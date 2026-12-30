@@ -29,14 +29,11 @@ pub use spl_skeleton.{
     try_project_flow_to_spl_with_defs,
 }
 use std.mem.alloc_effect;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 
 pub struct LivenessResult
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub live_in: SlabBitset<.A = A, .allocator = allocator>,
     pub live_out: SlabBitset<.A = A, .allocator = allocator>,
@@ -72,9 +69,7 @@ pub fn try_run_spl_liveness(
     var_classes: Slice<RegClass>,
 ) -> ![AllocErr, SplErr] LivenessResult<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(skel) and alloc_effect(alloc) and read(gen_def, var_classes),
 {
     let n = skel.node_count();
@@ -376,9 +371,7 @@ pub fn run_spl_liveness(
     var_classes: Slice<RegClass>,
 ) -> !DecideAllocErr(alloc) !SplErr LivenessResult<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(skel) and alloc_effect(alloc) and read(gen_def, var_classes),
 {
     deliver_domain_alloc<alloc>(SplErr, try_run_spl_liveness(skel, gen_def, var_classes))
@@ -389,9 +382,7 @@ pub fn try_analyze_flow_liveness(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, SplErr] LivenessResult<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(graph) and alloc_effect(alloc),
 {
     let proj = try_project_flow_to_spl_with_defs(graph)!;
@@ -402,9 +393,7 @@ pub fn analyze_flow_liveness(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> !DecideAllocErr(alloc) !SplErr LivenessResult<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(graph) and alloc_effect(alloc),
 {
     deliver_domain_alloc<alloc>(SplErr, try_analyze_flow_liveness(graph))

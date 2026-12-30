@@ -124,12 +124,14 @@ impl Splice for SystemAllocator {
 ^lang_default_allocator
 pub typealias DefaultAllocator = SystemAllocator;
 
+-- Export optional policy and identity slots. An explicit handle can infer A.
 pub template where alloc_params {
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 }
 
+-- Bind an existing identity in an impl or helper, without applying defaults.
 pub template where alloc_binding {
     A: Type,
     requires A :- Allocator,

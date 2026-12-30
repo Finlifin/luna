@@ -5,10 +5,9 @@
 -}
 use body.{BodyIr, BodyMark}
 use luna_pool.RuntimeEnvId;
-use std.mem.Allocator;
 use std.prelude.*;
 
-impl:transaction BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:transaction BodyIr<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn checkpoint(*self) -> BodyMark {
         BodyMark {
             expr_len: self.hot.len(),

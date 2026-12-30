@@ -8,7 +8,6 @@
 use errors.RegAllocErr;
 use ids.{MachBlockId, PReg, PhysLoc, VReg}
 use ir.{EditMove, MachFunc, MachOperand, RegClass, RegTargetConfig, SpillSlotDesc}
-use std.mem.Allocator;
 use std.prelude.*;
 
 fn pick_bank_scratch(bk: usize, target: RegTargetConfig, forbidden_mask: u32) -> ?PReg {
@@ -71,8 +70,7 @@ fn borrow_input_register(
     req_cls: RegClass,
 ) -> !RegAllocErr PReg
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         func.mutate_outcomes(alloc) and modify(restores, homes) and kill(homes.buffer(), restores.buffer()),
 {
@@ -143,8 +141,7 @@ fn pin_temp_vreg_with_pre_edit(
     remat_c: ?u32,
 ) -> !RegAllocErr VReg
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc),
 {
     let tv = func.try_new_vreg(cls, .remat_const = remat_c)! {
@@ -185,8 +182,7 @@ fn merge_post_def_edits_before_existing(
     post_def_edits: *Vec<EditMove>,
 ) -> !RegAllocErr void
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc) and read(post_def_edits),
 {
     return while post_def_edits.is_empty();
@@ -234,7 +230,7 @@ fn reload_copy_destination(
     target: RegTargetConfig,
     first: usize,
     src: MachOperand,
-) -> ?PReg where A :- Allocator, quote alloc: lift *A {
+) -> ?PReg where use std.mem.alloc_binding {
     let dst = func.operands.get(first)?;
     return null while dst.role != .def_vreg or src.role != .use_vreg or dst.reg_class != src.reg_class;
     let cls = dst.reg_class;
@@ -256,8 +252,7 @@ pub fn materialize_spills_and_remats(
     target: RegTargetConfig,
 ) -> !RegAllocErr u32
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc),
 {
     -- Fast early-exit: skip all allocations and block scans when every assigned VReg is in a register.

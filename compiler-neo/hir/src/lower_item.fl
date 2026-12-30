@@ -57,20 +57,16 @@ use ir.{HirItemId, HirOwnerRecord}
 use lower.{Builder, Frame}
 use luna_base.{DeclId, Digest128, ExtraSlice, ModuleId, SymId, Visibility}
 use source_map.{FileId, SourceMap}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 
 impl:owners Builder<A, alloc, map, file, AA, aalloc, RA, ralloc, SA, salloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote map: *SourceMap,
     quote file: FileId,
-    AA :- Allocator,
-    quote aalloc: lift *AA,
-    RA :- Allocator,
-    quote ralloc: lift *RA,
-    SA :- Allocator,
-    quote salloc: lift *SA,
+    use std.mem.alloc_binding as { A = AA, alloc = aalloc },
+    use std.mem.alloc_binding as { A = RA, alloc = ralloc },
+    use std.mem.alloc_binding as { A = SA, alloc = salloc },
 {
     fn owner_edges(*self, range: ExtraSlice, filter: HirClauseTag) -> !AllocErr ExtraSlice {
         let start = self.hir.*.extra.len();

@@ -2,7 +2,6 @@ use bytecode.{Inst, PHASE, REF_ARG}
 use engine.{ComptimeErr, comptime_host_observe, comptime_side_effect}
 use luna_body_ir.{ExprId, RawOp, WitnessIdx}
 use luna_pool.{RawTermTag, TermId}
-use std.mem.Allocator;
 use std.prelude.*;
 use tier0.Walk;
 
@@ -11,7 +10,7 @@ struct DeferredRef {
     path: Vec<u32>,
 }
 
-impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
+impl:operands Walk<A, a> where use std.mem.alloc_binding as { alloc = a } {
     -- Descend to the root without evaluating projections. Walk back
     -- outwards to evaluate dynamic indices once, in source order,
     -- returning the pending `REF_ARG` so ordinary call arguments finish

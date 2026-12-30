@@ -1,5 +1,5 @@
 use indices.{Idx, IndexRange}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 -- Subviews keep absolute IDs, including when sliced repeatedly.
@@ -57,14 +57,12 @@ pub struct IndexVec
 where
     Tag,
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     values: Vec<T, .A = A, .allocator = allocator>,
 }
 
-impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, quote alloc: lift *A {
+impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, use std.mem.alloc_binding {
     pub spec fn length(*self) -> usize = self.values.length();
 
     pub spec fn cap(*self) -> usize {
@@ -187,7 +185,7 @@ impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, 
     pub fn into_vec(self) -> Vec<T, .A = A, .allocator = alloc> = self.values;
 }
 
-impl Index<Idx<Tag>> for IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, quote alloc: lift *A {
+impl Index<Idx<Tag>> for IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, use std.mem.alloc_binding {
     assoc Output: Type = T;
 
     spec fn index_view(*self) -> MemoryView = self.buffer();

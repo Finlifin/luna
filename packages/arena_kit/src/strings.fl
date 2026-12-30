@@ -1,5 +1,5 @@
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.string.String;
 use typed.{ArenaErr, ArenaKey, Checkpoint, TypedArena}
@@ -24,10 +24,7 @@ impl StringKey {
 }
 
 pub struct StringArena
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     slabs: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
     ranges: TypedArena<TextRange, .A = A, .allocator = allocator>,
@@ -35,10 +32,7 @@ where
 }
 
 impl StringArena<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new(.slab_bytes: usize = 4096usize, .chunk_len: usize = 128usize) -> Self {
         StringArena<.A = A, .allocator = alloc> {
@@ -158,19 +152,13 @@ where
 }
 
 pub struct FrozenStrings
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     arena: StringArena<.A = A, .allocator = allocator>,
 }
 
 impl FrozenStrings<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn buffer(*self) -> MemoryView = self.arena.buffer();
 
@@ -182,10 +170,7 @@ where
 }
 
 impl Default for StringArena<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn default() -> Self = Self.new();
 }

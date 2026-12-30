@@ -16,7 +16,7 @@ use body.{
 use body_ids.{ExprId, LocalIdx, PatId, RawOp, RawPatOp, WitnessIdx}
 use luna_base.{DeclId, ExtraSlice, ItemRelSpan, deliver_domain_alloc}
 use luna_pool.{TermId, TypeRef}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 pub enum BodyErr {
@@ -47,10 +47,7 @@ fn room(start: usize, count: usize) -> !BodyErr ExtraSlice {
 }
 
 pub struct BodyIrBuilder
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub body: BodyIr<.A = A, .allocator = allocator>,
 
@@ -60,7 +57,7 @@ where
     impl use matrix.matrix;
 }
 
-impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl BodyIrBuilder<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn new(owner: DeclId) -> Self {
         Self { body: BodyIr<.A = A, .allocator = alloc>.new(owner) }
     }

@@ -49,15 +49,12 @@ use isa.{
 }
 use luna_base.deliver_domain_alloc;
 use regs.{ActiveMaskReg, CondCode, Gpr64, IndexReg, KMaskReg, MemAddr, OpSize, XmmReg, YmmReg, ZmmReg}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 {- Allocator-parametric direct machine-code emitter owning bytes + label/reloc table. -}
 pub struct CodeBuffer
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     bytes: Vec<u8, .A = A, .allocator = allocator>,
     fixups: FixupTable<.A = A, .allocator = allocator>,
@@ -84,10 +81,7 @@ where
 }
 
 impl CodeBuffer<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn buffer(*self) -> MemoryView = self.bytes.buffer();
 
@@ -469,20 +463,14 @@ where
 
 {- Finalized x86-64 machine-code image with all intra-function fixups resolved and all labels verified bound. -}
 pub struct ResolvedCode
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     bytes: Vec<u8, .A = A, .allocator = allocator>,
     fixups: FixupTable<.A = A, .allocator = allocator>,
 }
 
 impl ResolvedCode<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn buffer(*self) -> MemoryView = self.bytes.buffer();
 
@@ -508,19 +496,13 @@ pure fn hex_nibble(n: u8) -> u8 {
 }
 
 pub struct CodeBufferDisplay
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub code: *CodeBuffer<.A = A, .allocator = allocator>,
 }
 
 impl Display for CodeBufferDisplay<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let c = self.code.*;

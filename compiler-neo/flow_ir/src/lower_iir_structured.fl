@@ -25,7 +25,7 @@ use luna_fcu.{Fcu, FnVerificationSummary}
 use luna_iir.{CodegenInfo, IirInstId, IirInstView, IirUnit, RawIirOp}
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
 use ops.{EarlyExitKind, FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, RegionKind}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 use verify.verify_flow_graph;
 
@@ -44,10 +44,7 @@ fn unit_needs_structured_lowering(unit: *IirUnit) -> bool {
 
 -- 扫描全部局部槽：仅被 address_of 取址的局部落为 stack_slot；其余全部提升为纯 SSA FlowValId！
 fn scan_escaped_locals(unit: *IirUnit) -> !AllocErr Vec<bool, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var max_local: usize = 8usize;
     for p in 0usize..unit.params.len() {
@@ -102,10 +99,7 @@ where
 }
 
 fn push_unique_usize(buf: *Vec<usize, .A = A, .allocator = alloc>, val: usize) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     for i in 0usize..buf.len() {
         return while buf[i].* == val;
@@ -120,10 +114,7 @@ fn collect_mutated_locals(
     escaped: Slice<bool>,
     out_locals: *Vec<usize, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n = unit.inst_count();
     var visited = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n)!;
@@ -162,10 +153,7 @@ where
 }
 
 fn clone_val_env(src: Slice<?FlowValId>) -> !AllocErr Vec<?FlowValId, .A = A, .allocator = alloc>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params as { allocator = alloc }
 {
     var out = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(src.len())!;
     for i in 0usize..src.len() {
@@ -175,10 +163,7 @@ where
 }
 
 fn clone_ty_env(src: Slice<?TypeId>) -> !AllocErr Vec<?TypeId, .A = A, .allocator = alloc>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params as { allocator = alloc }
 {
     var out = Vec<?TypeId, .A = A, .allocator = alloc>.try_with_capacity(src.len())!;
     for i in 0usize..src.len() {
@@ -227,10 +212,7 @@ fn collect_nodes_touched_chains(
     node_ids: *Vec<u32, .A = A, .allocator = alloc>,
     out_chains: *Vec<StateChainId, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     for i in 0usize..node_ids.len() {
         let nid? = FlowNodeId.new(node_ids[i].*) else { continue; }
@@ -294,9 +276,7 @@ fn lower_inst_in_region(
     .pool: ?*SemanticPool = null,
 ) -> ![AllocErr, FlowErr] Tuple<FlowValId, ?u32, u32>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(union_view(cur_nodes, region_memo, local_env, local_tys), graph.ir_views()),
 {
     let raw_op? = unit.op_of(inst_id) else { return error FlowErr.UnsupportedIirInst; }
@@ -1067,10 +1047,7 @@ fn try_lower_root_in_graph(
     .codegen_info: ?*CodegenInfo = null,
     .pool: ?*SemanticPool = null,
 ) -> ![AllocErr, FlowErr] Tuple<FlowValId, u32, Vec<u32, .A = A, .allocator = alloc>>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var root_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
     var root_memo = Vec<Tuple<u32, FlowValId, ?u32>, .A = A, .allocator = alloc>.new();
@@ -1105,10 +1082,7 @@ pub fn try_lower_iir_to_flow_structured(
     .codegen_info: ?*CodegenInfo = null,
     .pool: ?*SemanticPool = null,
 ) -> ![AllocErr, FlowErr] LowerResult<.A = A, .allocator = alloc>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params as { allocator = alloc }
 {
     var graph = FlowGraph<.A = A, .allocator = alloc>.try_new(unit.physical_key.*, unit.symbol.*)!;
     var plan = try_build_state_partition(graph.ref, unit, summary, summary_extra)!;
@@ -1203,10 +1177,7 @@ pub fn lower_iir_to_flow_structured(
     .codegen_info: ?*CodegenInfo = null,
     .pool: ?*SemanticPool = null,
 ) -> !DecideAllocErr(alloc) !FlowErr LowerResult<.A = A, .allocator = alloc>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params as { allocator = alloc }
 {
     deliver_domain_alloc<alloc>(
         FlowErr,

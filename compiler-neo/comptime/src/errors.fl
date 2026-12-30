@@ -3,7 +3,6 @@ use bytecode.{FALSE_JUMP, Inst, JUMP, MATCH_BIND}
 use engine.{ComptimeErr, comptime_host_observe, comptime_side_effect}
 use kernel.{Frame, Vm}
 use luna_body_ir.{PatId, RawPatOp}
-use std.mem.Allocator;
 use std.prelude.*;
 use tier0.Walk;
 use val.ComptimeVal;
@@ -12,7 +11,7 @@ const LABEL: u8 = 233u8;
 
 const PAYLOAD: u8 = 234u8;
 
-impl:errors Walk<A, a> where A :- Allocator, quote a: lift *A {
+impl:errors Walk<A, a> where use std.mem.alloc_binding as { alloc = a } {
     fn catch_body(
         *self,
         i: Inst,

@@ -6,7 +6,7 @@ use luna_base.{ModuleId, PackageId, StringPool, emit_diag}
 use luna_resolve.ResolvedPackageSet;
 use luna_syntax.AstTree;
 use source_map.{FileId, SourceMap}
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.DecideAllocErr;
 use std.prelude.*;
 
 use graph.HirNodeId;
@@ -38,18 +38,10 @@ pub fn lower_file_to_hir(
 where
     quote map: *SourceMap,
     quote file: FileId,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
-    AA: Type,
-    requires AA :- Allocator,
-    quote aalloc: lift *AA,
-    RA: Type,
-    requires RA :- Allocator,
-    quote ralloc: lift *RA,
-    SA: Type,
-    requires SA :- Allocator,
-    quote salloc: lift *SA,
+    use std.mem.alloc_params,
+    use std.mem.alloc_binding as { A = AA, alloc = aalloc },
+    use std.mem.alloc_binding as { A = RA, alloc = ralloc },
+    use std.mem.alloc_binding as { A = SA, alloc = salloc },
 {
     var hir = FileHir<.A = A, .allocator = allocator>.new(pkg, file, module);
     deliver_alloc<allocator>(lower_into(hir.ref, ast, resolved, strings, editor)#)!;
@@ -57,10 +49,7 @@ where
 }
 
 fn reserve_links(hir: *FileHir<.A = A, .allocator = allocator>, count: usize) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote allocator: lift *A,
+where use std.mem.alloc_binding as { alloc = allocator }
 {
     -- A materialized link usually corresponds to one syntax node.
     -- Reserve once also for arenas, where growing a vector can retain
@@ -81,18 +70,10 @@ fn lower_into(
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote allocator: lift *A,
-    AA: Type,
-    requires AA :- Allocator,
-    quote aalloc: lift *AA,
-    RA: Type,
-    requires RA :- Allocator,
-    quote ralloc: lift *RA,
-    SA: Type,
-    requires SA :- Allocator,
-    quote salloc: lift *SA,
+    use std.mem.alloc_binding as { alloc = allocator },
+    use std.mem.alloc_binding as { A = AA, alloc = aalloc },
+    use std.mem.alloc_binding as { A = RA, alloc = ralloc },
+    use std.mem.alloc_binding as { A = SA, alloc = salloc },
 {
     reserve_links(hir, ast.len())!;
     let issues = do {
@@ -179,16 +160,12 @@ derive Clone, Copy for Storage;
 
 struct Builder
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote map: *SourceMap,
     quote file: FileId,
-    AA :- Allocator,
-    quote aalloc: lift *AA,
-    RA :- Allocator,
-    quote ralloc: lift *RA,
-    SA :- Allocator,
-    quote salloc: lift *SA,
+    use std.mem.alloc_binding as { A = AA, alloc = aalloc },
+    use std.mem.alloc_binding as { A = RA, alloc = ralloc },
+    use std.mem.alloc_binding as { A = SA, alloc = salloc },
 {
     impl use take_view.view_plans;
     impl use lower_item.owners;
@@ -212,16 +189,12 @@ where
 
 impl Builder<A, alloc, map, file, AA, aalloc, RA, ralloc, SA, salloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote map: *SourceMap,
     quote file: FileId,
-    AA :- Allocator,
-    quote aalloc: lift *AA,
-    RA :- Allocator,
-    quote ralloc: lift *RA,
-    SA :- Allocator,
-    quote salloc: lift *SA,
+    use std.mem.alloc_binding as { A = AA, alloc = aalloc },
+    use std.mem.alloc_binding as { A = RA, alloc = ralloc },
+    use std.mem.alloc_binding as { A = SA, alloc = salloc },
 {
     fn location(*self, node: AstId) -> DiagSpan {
         let span = self.ast.*.rel_span(node).unwrap_or(ItemRelSpan.SYNTHETIC);

@@ -1,7 +1,7 @@
 use builtin.StepIterator;
 use ecs_grid.{Cell, Grid}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 pub struct Route {
@@ -21,17 +21,14 @@ derive Copy, Clone for IndexedRoute;
 
 -- One reverse breadth-first search serves every agent heading to this goal.
 pub struct FlowField
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     grid: Grid,
     routes: Vec<?IndexedRoute, .A = A, .allocator = allocator>,
     queue: Vec<usize, .A = A, .allocator = allocator>,
 }
 
-impl FlowField<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl FlowField<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     fn try_new(grid: Grid) -> !AllocErr Self {
         var routes = Vec<?IndexedRoute, .A = A, .allocator = alloc>.try_with_capacity(grid.len())!;
         var queue = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(grid.len())!;

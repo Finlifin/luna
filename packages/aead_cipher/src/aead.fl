@@ -3,7 +3,7 @@ use crypto_hash.ct_eq;
 use errors.AeadErr;
 use poly1305.Poly1305;
 use secret.{SecretKey, zeroize_array, zeroize_slice}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 pub const AEAD_TAG_LEN: usize = 16;
@@ -140,10 +140,7 @@ impl ChaCha20Poly1305 {
     }
 
     fn seal_inner(*self, nonce: Array<u8, 12>, aad: Slice<u8>, plaintext: Slice<u8>) -> !AllocErr Vec<u8, .A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         let total = plaintext.len().checked_add(AEAD_TAG_LEN).ok_or(AllocErr.InvalidLayout)!;
         var out = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(total)!;
@@ -159,10 +156,7 @@ impl ChaCha20Poly1305 {
         aad: Slice<u8>,
         plaintext: Slice<u8>,
     ) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         deliver_alloc<allocator>(self.seal_inner<.A = A, .allocator = allocator>(nonce, aad, plaintext))
     }
@@ -179,10 +173,7 @@ impl ChaCha20Poly1305 {
         aad: Slice<u8>,
         plaintext: Slice<u8>,
     ) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         let nonce = ticket.into_bytes();
         deliver_alloc<allocator>(self.seal_inner<.A = A, .allocator = allocator>(nonce, aad, plaintext))
@@ -194,10 +185,7 @@ impl ChaCha20Poly1305 {
         aad: Slice<u8>,
         ciphertext_with_tag: Slice<u8>,
     ) -> !DecideAllocErr(allocator) !AeadErr Vec<u8, .A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         let total = ciphertext_with_tag.len();
         if total < AEAD_TAG_LEN {
@@ -267,10 +255,7 @@ impl XChaCha20Poly1305 {
         aad: Slice<u8>,
         plaintext: Slice<u8>,
     ) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         let (cipher, sub_nonce) = self.derive_sub_cipher(nonce);
         cipher.ref.seal<.A = A, .allocator = allocator>(sub_nonce, aad, plaintext)
@@ -282,10 +267,7 @@ impl XChaCha20Poly1305 {
         aad: Slice<u8>,
         ciphertext_with_tag: Slice<u8>,
     ) -> !DecideAllocErr(allocator) !AeadErr Vec<u8, .A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         let (cipher, sub_nonce) = self.derive_sub_cipher(nonce);
         cipher.ref.open<.A = A, .allocator = allocator>(sub_nonce, aad, ciphertext_with_tag)

@@ -11,7 +11,6 @@ use flimg_terms.decode_term_in;
 use luna_base.{DeclId, Digest128, ExtraSlice, SymId}
 use luna_body_ir.BodyIr;
 use luna_pool.{RawTermTag, SemanticPool, TermId}
-use std.mem.Allocator;
 use std.prelude.*;
 
 pub enum SynthDeclKind {
@@ -1413,7 +1412,7 @@ impl:read_synth MappedFlimg {
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: usize,
-    ) -> !FlimgErr SynthDefinition where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr SynthDefinition where use std.mem.alloc_binding as { alloc = a } {
         let key = self.synth_key(index)!;
         let count = self.synth_count()!;
         if (self.synth_width()!) == 32usize {

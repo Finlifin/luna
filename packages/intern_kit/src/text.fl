@@ -1,6 +1,6 @@
 use index_vec.Idx;
 use std.hash.rapid_hash_str;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.string.String;
 use std.sync.{Send, Sync}
@@ -9,14 +9,12 @@ use storage.Storage;
 pub struct StringInterner
 where
     .Tag: Type = str,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     table: FrozenStrings<.Tag = Tag, .A = A, .allocator = allocator>,
 }
 
-impl StringInterner<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator, quote alloc: lift *A {
+impl StringInterner<.Tag = Tag, .A = A, .allocator = alloc> where Tag, use std.mem.alloc_binding {
     pub fn new() -> Self {
         Self {
             table: FrozenStrings<
@@ -65,14 +63,12 @@ impl StringInterner<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allo
 pub struct FrozenStrings
 where
     .Tag: Type = str,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     storage: Storage<Tag, String<.A = A, .allocator = allocator>, A, allocator>,
 }
 
-impl FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator, quote alloc: lift *A {
+impl FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, use std.mem.alloc_binding {
     pub fn len(*self) -> usize = self.storage.len();
     pub fn is_empty(*self) -> bool = self.len() == 0usize;
     pub spec fn buffer(*self) -> MemoryView = self.storage.buffer();
@@ -102,8 +98,8 @@ impl FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Alloc
     }
 }
 
-unsafe impl Send for StringInterner<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {}
+unsafe impl Send for StringInterner<.Tag = Tag, .A = A, .allocator = alloc> where Tag, use std.mem.alloc_binding, requires A :- Send + Sync {}
 
-unsafe impl Send for FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {}
+unsafe impl Send for FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, use std.mem.alloc_binding, requires A :- Send + Sync {}
 
-unsafe impl Sync for FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Sync, quote alloc: lift *A {}
+unsafe impl Sync for FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, use std.mem.alloc_binding, requires A :- Sync {}

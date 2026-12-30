@@ -15,7 +15,7 @@ use luna_base.{Digest256, SymId, deliver_domain_alloc}
 use luna_pipeline.{IsaFeatureMask, PluginTrustTier, RulePkgId, SandboxLimits}
 use proof_cert.ProofCert;
 use rule_ir.{RuleBody, RuleFamily}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -75,10 +75,7 @@ pub pure fn verify_sandbox_telemetry(
 }
 
 pub struct RulePool
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     active_features: IsaFeatureMask,
     tier2_authorized: bool,
@@ -91,10 +88,7 @@ where
 }
 
 impl RulePool<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn packages_view(*self) -> MemoryView = self.packages.buffer();
 

@@ -5,7 +5,7 @@ use descriptors.{BatchDecodeStatus, DecodeBudget, SchemaField, SchemaKind, Strea
 use errors.{DeserializeErr, SchemaErr, SerializeErr}
 use meta.List;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, Id}
 
 {-
     Format-parameterized runtime serialization, streaming serialization,
@@ -22,10 +22,7 @@ pub trait Serialize where format: Symbol {
         outcomes read(self) and modify(writer) and heap_effect() and W.as(ByteWriter).sink_effect(writer);
 
     fn serialize(*self) -> !DecideAllocErr(allocator) !SerializeErr Vec<u8, .A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         var buffer = Vec<u8, .A = A, .allocator = allocator>.new();
         inline if Id<allocator> == Id<DefaultAllocator.default> {
@@ -68,9 +65,7 @@ pub trait StreamingSerialize where format: Symbol {
 pub trait OwnedDeserialize where format: Symbol, T: Type {
     fn deserialize_owned(input: Slice<u8>) -> &empty_view() !DecideAllocErr(allocator) !DeserializeErr T
     where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default;
+        use std.mem.alloc_params;
 }
 
 pub trait Deserialize where format: Symbol {
@@ -81,9 +76,7 @@ pub trait Deserialize where format: Symbol {
     fn try_deserialize_cursor(cursor: *C, budget: DecodeBudget) -> &cursor.* !DecideAllocErr(allocator) !DeserializeErr ?Self
     where
         C :- DecodeCursor,
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+        use std.mem.alloc_params,
     {
         null
     }
@@ -97,9 +90,7 @@ pub trait Deserialize where format: Symbol {
     ) -> !DecideAllocErr(allocator) !DeserializeErr ?BatchDecodeStatus
     where
         C :- DecodeCursor,
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+        use std.mem.alloc_params,
         outcomes modify(cursor, slots'reach)
             and connect(cursor.*'reach, slots'reach) and std.mem.alloc_effect(allocator),
     {
@@ -108,9 +99,7 @@ pub trait Deserialize where format: Symbol {
 
     fn deserialize(input: Slice<u8>) -> &input !DecideAllocErr(allocator) !DeserializeErr Self
     where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default;
+        use std.mem.alloc_params;
 }
 
 pub trait ZeroCopyDeserialize where format: Symbol {
@@ -148,9 +137,7 @@ pub trait DecodeCursor {
 pub trait CursorDeserialize where format: Symbol, Cursor: Type {
     fn deserialize_cursor(cursor: *Cursor, budget: DecodeBudget) -> &cursor.* !DecideAllocErr(allocator) !DeserializeErr Self
     where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default;
+        use std.mem.alloc_params;
 }
 
 {-
@@ -166,9 +153,7 @@ pub trait CursorDeserialize where format: Symbol, Cursor: Type {
 pub trait InPlaceDeserialize where format: Symbol, Cursor: Type {
     fn deserialize_into(cursor: *Cursor, budget: DecodeBudget, out: *MaybeUninit<Self>) -> !DecideAllocErr(allocator) !DeserializeErr void
     where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+        use std.mem.alloc_params,
         outcomes modify(cursor, out) and connect(cursor.*'reach, out) and std.mem.alloc_effect(allocator);
 }
 
@@ -190,9 +175,7 @@ pub trait BatchDeserialize where format: Symbol, Cursor: Type {
         slots: Slice<MaybeUninit<Self>>,
     ) -> !DecideAllocErr(allocator) !DeserializeErr BatchDecodeStatus
     where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+        use std.mem.alloc_params,
         outcomes modify(cursor, slots'reach)
             and connect(cursor.*'reach, slots'reach) and std.mem.alloc_effect(allocator);
 }

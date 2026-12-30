@@ -1,6 +1,5 @@
 use builtin.iterator.emit_item;
 use dom.{JsonBorrowedDoc, JsonDoc, JsonNodeId}
-use std.mem.Allocator;
 use std.prelude.*;
 
 -- A view borrows its document. Strings keep their original backing storage.
@@ -82,8 +81,8 @@ derive fn document_view for JsonDocument {
     }
 }
 
-derive JsonDocument.use(document_view) for JsonDoc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A;
-derive JsonDocument.use(document_view) for JsonBorrowedDoc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A;
+derive JsonDocument.use(document_view) for JsonDoc<.A = A, .allocator = alloc> where use std.mem.alloc_binding;
+derive JsonDocument.use(document_view) for JsonBorrowedDoc<.A = A, .allocator = alloc> where use std.mem.alloc_binding;
 
 impl JsonValue<D> where D :- JsonDocument {
     pub fn id(self) -> ?JsonNodeId {

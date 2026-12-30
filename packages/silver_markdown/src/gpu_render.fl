@@ -31,7 +31,6 @@ use silver_layout.{CornerRadii, Rect, Vec2, f32_max}
 use silver_raster.FillStyle;
 use silver_text.{FontErr, GlyphAtlas, TextShaper, TextStyle}
 use std.collections.Vec;
-use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 use theme.MarkdownTheme;
 use types.MarkdownDoc;
@@ -396,9 +395,7 @@ impl MarkdownGpuRenderer {
     -- Lay out `doc` at the current logical viewport width.
     pub fn prepare(*self, doc: *MarkdownDoc<.A = A, .allocator = alloc>, .direction: Direction = Direction.ltr) -> !MarkdownErr void
     where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         requires separated(self, doc),
         outcomes modify(self, doc) and kill(self.shaper, self.atlas, self.scene) and heap_effect(),
     {

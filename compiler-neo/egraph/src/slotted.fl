@@ -18,7 +18,7 @@ use luna_base.{Blake3Hasher, Digest128, ExtraSlice, PurityTier, deliver_domain_a
 use luna_flow_ir.{FlowCmpKind, FlowOpKind, purity_min}
 use luna_pool.TypeId;
 use soa_kit.{SoaRecord, SoaVec}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -197,10 +197,7 @@ pub struct EGraphTx {
 impl Linear for EGraphTx {}
 
 pub struct SlottedEGraph
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     integers: aegraph.IntegerContext,
     pub completed_iters: u16,
@@ -276,9 +273,7 @@ pure fn cmp_kind_is_ordered(cc_raw: u32) -> bool {
 impl EGraphTx {
     pub fn commit(self, eg: *SlottedEGraph<.A = A, .allocator = alloc>)
     where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         outcomes modify(eg) and kill(eg.undo_views()) and heap_effect(),
     {
         let EGraphTx { mark } = self;
@@ -295,9 +290,7 @@ impl EGraphTx {
 
     pub fn rollback(self, eg: *SlottedEGraph<.A = A, .allocator = alloc>)
     where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         outcomes modify(eg) and kill(eg.state_view()) and heap_effect(),
     {
         let EGraphTx { mark } = self;
@@ -362,10 +355,7 @@ impl EGraphTx {
 }
 
 impl SlottedEGraph<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn extra_slots_view(*self) -> MemoryView = self.extra_slots.storage_view();
 

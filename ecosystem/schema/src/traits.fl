@@ -1,7 +1,7 @@
 use builtin.{Symbol, Type}
 use doc.SchemaDoc;
 use errors.SchemaSpecErr;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.DecideAllocErr;
 
 {-
     Specification-parameterized schema export protocol (e.g. `.json_schema_2020`,
@@ -14,7 +14,5 @@ use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 pub trait SchemaDescribe where specification: Symbol {
     fn describe_schema() -> !DecideAllocErr(allocator) !SchemaSpecErr SchemaDoc<.A = A, .allocator = allocator>
     where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default;
+        use std.mem.alloc_params;
 }

@@ -20,7 +20,7 @@ use luna_flow_ir.{
 }
 use luna_mach_ir.tpde_align_up_u32;
 use regs.{Gpr64, GprOrSp, RegWidth, ShiftType}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use tpde_ctx.{TpdeCtx, map_enc, preg_to_gpr}
 
@@ -35,10 +35,7 @@ pure fn map_atomic_order(ord: FlowAtomicOrdering) -> AtomicOrder {
 }
 
 impl:mem TpdeCtx<A, alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn try_emit_multiword_copy(
         *self,
@@ -73,10 +70,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
     ) -> ![AllocErr, Aarch64CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
         let ptr_v? = graph.packet_val_in(pkt, 0usize) else {
@@ -134,10 +128,7 @@ where
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         nid: FlowNodeId,
     ) -> ![AllocErr, Aarch64CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
         let ptr_v? = graph.packet_val_in(pkt, 0usize) else {
@@ -252,10 +243,7 @@ where
         hot: FlowNodeHotRow,
         out_slot: usize,
     ) -> ![AllocErr, Aarch64CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
         let base_v? = graph.packet_val_in(pkt, 0usize) else {
@@ -321,10 +309,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
     ) -> ![AllocErr, Aarch64CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         -- `field_get`:    aux = [field_idx, byte_off_u32, field_width_bytes, is_addr_flag]
         -- `enum_tag_get`: aux = [tag_byte_off_u32, tag_width_bytes, is_addr_flag]
@@ -387,10 +372,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
     ) -> ![AllocErr, Aarch64CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let hot = graph.hot_row(nid).unwrap();
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
@@ -490,10 +472,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
     ) -> ![AllocErr, Aarch64CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         -- `aux = [tag_u32, payload_w, slot_bytes]`
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
@@ -534,10 +513,7 @@ where
         hot: FlowNodeHotRow,
         out_slot: usize,
     ) -> ![AllocErr, Aarch64CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         if hot.op == .const_str and hot.flags.is_packet {
             let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
@@ -583,10 +559,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
     ) -> ![AllocErr, Aarch64CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
         let aop_raw = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
@@ -739,10 +712,7 @@ where
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         nid: FlowNodeId,
     ) -> ![AllocErr, Aarch64CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
         let hint_raw = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);

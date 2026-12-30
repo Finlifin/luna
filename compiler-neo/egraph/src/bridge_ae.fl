@@ -48,15 +48,12 @@ use luna_flow_ir.{
 }
 use luna_pipeline.IsaFeatureMask;
 use luna_pool.TypeId;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, alloc_effect}
 use std.prelude.*;
 use superopt_rules.try_build_phase1_certified_rule_pool;
 
 struct OwnerChildIndex
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     head: Vec<u32, .A = A, .allocator = allocator>,
     next: Vec<u32, .A = A, .allocator = allocator>,
@@ -64,10 +61,7 @@ where
 }
 
 impl OwnerChildIndex<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     spec fn all_views(*self) -> MemoryView =
         union_view(self.head.buffer(), self.next.buffer(), self.child_rids.buffer());
@@ -76,10 +70,7 @@ where
 fn try_build_owner_child_index(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> !AllocErr OwnerChildIndex<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n_nodes = graph.node_count();
     let n_regs = graph.region_count();
@@ -110,10 +101,7 @@ where
 }
 
 fn operand_ty_of(graph: *FlowGraph<.A = A, .allocator = alloc>, v: FlowValId, fallback: TypeId) -> TypeId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     graph.value_type(v).unwrap_or(fallback)
 }
@@ -125,10 +113,7 @@ fn peek_ae_child_resolution(
     ae_to_live_val: *ScopedDenseU32Map<.A = A, .allocator = alloc>,
     depth: usize,
 ) -> Tuple<bool, ?FlowValId>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let rep = ae.best_of(child).unwrap_or(child);
     if ae_to_live_val.get(rep.index()) is live_raw? do {
@@ -172,9 +157,7 @@ fn try_resolve_ae_child_to_flow_val(
     depth: usize,
 ) -> ![AllocErr, EGraphErr] ?FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(pre_nodes, graph.node_views()),
     outcomes
         graph
@@ -270,9 +253,7 @@ fn try_get_or_add_ae_val(
     fallback_ty: TypeId,
 ) -> ![AllocErr, EGraphErr] Tuple<FlowValId, AeNodeId>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         ae.mutate_outcomes(alloc)
             and modify(graph, val_to_ae, ae_to_live_val, val_remap)
@@ -296,9 +277,7 @@ fn try_flush_mat_memo_to_live(
     ae_to_live_val: *ScopedDenseU32Map<.A = A, .allocator = alloc>,
 ) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         modify(ae_to_live_val, mat_memo)
             and alloc_effect(alloc)
@@ -329,9 +308,7 @@ fn try_commit_ae_simple_rewrite(
     allow_const_fold: bool,
 ) -> ![AllocErr, EGraphErr] bool
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         modify(graph, ae, ae_to_live_val, val_to_const, val_remap, stats) and alloc_effect(alloc)
             and kill(
@@ -418,9 +395,7 @@ fn try_visit_region_ae(
     stats: *FlowRewriteStats,
 ) -> ![AllocErr, EGraphErr] void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         graph.mutate_outcomes(alloc)
             and modify(visited, ae, val_to_ae, ae_to_live_val, val_to_const, val_remap, stats, children)
@@ -545,9 +520,7 @@ fn try_visit_node_ae(
     stats: *FlowRewriteStats,
 ) -> ![AllocErr, EGraphErr] bool
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         graph.mutate_outcomes(alloc)
             and modify(ae, val_to_ae, ae_to_live_val, val_to_const, val_remap, rebuilt_nodes, stats)
@@ -1369,9 +1342,7 @@ fn try_apply_aegraph_body(
     integers: aegraph.IntegerContext,
 ) -> ![AllocErr, EGraphErr] FlowRewriteStats
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc) and read(integers'reach),
 {
     var stats = FlowRewriteStats.ZERO;
@@ -1472,9 +1443,7 @@ pub fn try_apply_aegraph_to_flow(
     .integers: aegraph.IntegerContext = aegraph.IntegerContext {},
 ) -> ![AllocErr, EGraphErr] FlowRewriteStats
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc) and read(integers'reach),
 {
     let tx = graph.begin_tx();
@@ -1499,9 +1468,7 @@ pub fn apply_aegraph_to_flow(
     .integers: aegraph.IntegerContext = aegraph.IntegerContext {},
 ) -> !DecideAllocErr(alloc) !EGraphErr FlowRewriteStats
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc) and read(integers'reach),
 {
     deliver_domain_alloc<alloc>(

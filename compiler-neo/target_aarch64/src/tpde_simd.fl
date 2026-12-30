@@ -5,7 +5,7 @@
 use errors.Aarch64CodegenErr;
 use luna_flow_ir.{FlowGraph, FlowNodeId, SimdMemMode, SimdSubOp}
 use regs.{FloatWidth, Gpr64, RegWidth, Vec128, VecElemSize}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use tpde_ctx.{TpdeCtx, map_enc, preg_to_gpr, preg_to_vec}
 
@@ -19,10 +19,7 @@ pure fn vec_elem_of_bits(bits: u32) -> VecElemSize {
 }
 
 impl:simd TpdeCtx<A, alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn try_emit_simd_mem(
         *self,
@@ -30,10 +27,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
     ) -> ![AllocErr, Aarch64CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
         let mode_raw = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
@@ -225,10 +219,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
     ) -> ![AllocErr, Aarch64CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
         let sub_raw = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
@@ -436,10 +427,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
     ) -> ![AllocErr, Aarch64CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
         let ptr_v? = graph.packet_val_in(pkt, 0usize) else {

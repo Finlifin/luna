@@ -32,7 +32,7 @@ use ops.{
     StateChainKind,
     purity_rank,
 }
-use std.mem.{AllocErr, Allocator, DecideAllocErr}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 use unroll.{flow_const_int_of, try_collect_region_node_ids}
@@ -159,10 +159,7 @@ fn resolve_const_offset_addr(
     elem_bytes: u32,
     .depth: usize = 0usize,
 ) -> ?ConstOffsetAddr
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if depth >= 8usize or ptr_val.is_region_arg() {
         return ConstOffsetAddr { base_val: ptr_val, elem_bytes: elem_bytes, byte_off: extra_disp.as(i64) }
@@ -283,10 +280,7 @@ fn single_state_chain_of(
     nid: FlowNodeId,
     require_matching_store_out: bool,
 ) -> Tuple<bool, ?StateChainId>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let pkt? = graph.decode_packet(nid) else { return (false, null); }
     let n_in = pkt.state_in.len_usize();
@@ -325,10 +319,7 @@ fn opt_chain_eq(a: ?StateChainId, b: ?StateChainId) -> bool {
 }
 
 fn chains_disjoint(graph: *FlowGraph<.A = A, .allocator = alloc>, a: StateChainId, b: StateChainId) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let ka? = graph.state_chain_kind(a) else { return false; }
     let kb? = graph.state_chain_kind(b) else { return false; }
@@ -349,10 +340,7 @@ fn node_only_used_inside_set(
     target_nid: FlowNodeId,
     allowed_users: Slice<FlowNodeId>,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let target_val? = FlowValId.out_at(target_nid.raw_u32()) else { return false; }
     let traw = target_val.raw_u32();
@@ -429,10 +417,7 @@ pure fn binop_is_commutative(op: FlowIntBinOp) -> bool {
 }
 
 fn flow_const_float_of(graph: *FlowGraph<.A = A, .allocator = alloc>, val: FlowValId) -> ?Tuple<u64, TypeId>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return null while val.is_region_arg();
     let nid? = FlowNodeId.from_index(val.slot_index()) else { return null; }
@@ -446,10 +431,7 @@ fn match_all_splat(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     vals: Slice<FlowValId>,
 ) -> ?Tuple<FlowValId, ?u64>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return null while vals.is_empty();
     let v0 = vals[0usize].*;
@@ -496,10 +478,7 @@ fn match_contiguous_loads(
     seed_store_pos: Slice<usize>,
     out_nids: *Vec<FlowNodeId, .A = A, .allocator = alloc>,
 ) -> !AllocErr ?Tuple<SlpLoadBundleMeta, usize, TypeId>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n = vals.len();
     return null while n < 2usize or n != seed_store_pos.len();
@@ -592,9 +571,7 @@ fn try_build_slp_subtree(
     load_metas: *Vec<SlpLoadBundleMeta, .A = A, .allocator = alloc>,
 ) -> !AllocErr ?Tuple<usize, usize>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         verification.modify(graph, reg_nodes, vals, seed_store_pos)
             and verification.read(alloc)
@@ -1136,10 +1113,7 @@ fn slp_internal_load_store_safe(
     absorbed_loads: Slice<FlowNodeId>,
     load_metas: Slice<SlpLoadBundleMeta>,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let w64 = width_bytes.as(i64);
     for li in 0usize..load_metas.len() {
@@ -1193,10 +1167,7 @@ fn slp_span_is_ho_dosl_safe(
     store_chain: ?StateChainId,
     load_metas: Slice<SlpLoadBundleMeta>,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     for pos in span_min..=span_max {
         let nid = reg_nodes[pos].*;
@@ -1311,9 +1282,7 @@ fn try_slp_region_body(
     report: *SlpReport,
 ) -> ![AllocErr, FlowErr] bool
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc) and verification.read(alloc) and verification.modify(report),
 {
     let reg_nodes = try_collect_region_node_ids(graph, region)!;
@@ -1683,9 +1652,7 @@ pub fn try_slp_vectorize_region(
     .isa: ?PipelineIsaMask = null,
 ) -> ![AllocErr, FlowErr] SlpReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc) and verification.read(alloc),
 {
     let eff_cfg = if tuning is snap? do {
@@ -1740,9 +1707,7 @@ pub fn slp_vectorize_region(
     .isa: ?PipelineIsaMask = null,
 ) -> !DecideAllocErr(alloc) !FlowErr SlpReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc) and verification.read(alloc),
 {
     deliver_domain_alloc<alloc>(
@@ -1759,9 +1724,7 @@ pub fn try_slp_vectorize_graph(
     .isa: ?PipelineIsaMask = null,
 ) -> ![AllocErr, FlowErr] SlpReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc) and verification.read(alloc),
 {
     var total = SlpReport.EMPTY;
@@ -1787,9 +1750,7 @@ pub fn slp_vectorize_graph(
     .isa: ?PipelineIsaMask = null,
 ) -> !DecideAllocErr(alloc) !FlowErr SlpReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc) and verification.read(alloc),
 {
     deliver_domain_alloc<alloc>(

@@ -6,7 +6,6 @@ use keys.PhysicalCodegenKey;
 use luna_base.{Blake3Hasher, Digest128, Digest256, ExtraSlice, StableHasher}
 use luna_body_ir.{Projection, RawPatOp}
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId}
-use std.mem.Allocator;
 use std.prelude.*;
 use unit.{IirInstId, IirUnit, RawIirOp}
 
@@ -270,7 +269,7 @@ fn aux_word_value(
     }
 }
 
-impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:hashes IirUnit<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn aux_value(*self, pool: *SemanticPool, op: RawIirOp, aux: ExtraSlice, index: usize) -> u64 {
         let all = self.extra_slice();
         let words? = all.slice(aux.start_usize(), aux.end_usize()) else { return u64.MAX; }

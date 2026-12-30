@@ -1,7 +1,7 @@
 use calculus.Formula;
 use deduction.{Line, Sequent, try_derive_global}
 use errors.{Limits, ReplayErr, deliver_replay_alloc}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 
 -- Identity is supplied by the consumer's import resolution. Symbols are
@@ -26,10 +26,7 @@ derive Clone, Copy for TheoremArtifact;
 
 impl GlobalTask {
     pub fn try_check(self, steps: Slice<Line>, .limits: Limits = Limits {}) -> ![AllocErr, ReplayErr] Sequent<.A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         try_derive_global<.A = A, .allocator = allocator>(self.formulas, self.premises, self.goal, steps, .limits = limits)
     }
@@ -39,10 +36,7 @@ impl GlobalTask {
         steps: Slice<Line>,
         .limits: Limits = Limits {},
     ) -> !DecideAllocErr(allocator) !ReplayErr Sequent<.A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         deliver_replay_alloc<allocator>(self.try_check<.A = A, .allocator = allocator>(steps, .limits = limits))
     }
@@ -53,10 +47,7 @@ impl GlobalTask {
         artifact: TheoremArtifact,
         .limits: Limits = Limits {},
     ) -> ![AllocErr, ReplayErr] Sequent<.A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         return error ReplayErr.Version while artifact.version != 1u32;
         let saved = artifact.task;
@@ -92,10 +83,7 @@ impl GlobalTask {
         artifact: TheoremArtifact,
         .limits: Limits = Limits {},
     ) -> !DecideAllocErr(allocator) !ReplayErr Sequent<.A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         deliver_replay_alloc<allocator>(self.try_check_import<.A = A, .allocator = allocator>(artifact, .limits = limits))
     }

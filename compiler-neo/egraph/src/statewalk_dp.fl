@@ -20,7 +20,7 @@ use luna_base.TargetSpec;
 use luna_flow_ir.{FlowFloatBinOp, FlowFloatUnOp, FlowOpKind, SimdSubOp, TargetArch}
 use luna_pipeline.{CoreModelInfo, CoreOpCosts, OpCostEntry, TuningFlags, TuningSnapshot}
 use slotted.{ENodeRow, SlottedEGraph}
-use std.mem.{AllocErr, Allocator, DefaultAllocator, alloc_effect}
+use std.mem.{AllocErr, alloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -212,10 +212,7 @@ impl StatewalkExtractorConfig {
 }
 
 pub struct ExtractionPlan
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub chosen_nodes: Vec<?ENodeId, .A = A, .allocator = allocator>,
     pub total_cost: u64,
@@ -882,10 +879,7 @@ fn can_materialize(
     eg: *SlottedEGraph<.A = A, .allocator = alloc>,
     row: ENodeRow,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let cls? = eg.class_row(row.parent_class) else { return false; }
     return false while row.parent_slots.len_usize() != cls.canonical_slots.len_usize();
@@ -912,9 +906,7 @@ pub fn verify_effectful_extraction_multi(
     roots: Slice<EClassId>,
 ) -> ![AllocErr, EGraphErr] void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(eg) and alloc_effect(alloc) and read(chosen, roots),
 {
     let n_cls = eg.class_count();
@@ -982,9 +974,7 @@ pub fn verify_effectful_extraction(
     root: EClassId,
 ) -> ![AllocErr, EGraphErr] void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(eg) and alloc_effect(alloc) and read(chosen),
 {
     let single = [root];
@@ -1001,9 +991,7 @@ fn try_reference_multi(
     explored: u32,
 ) -> ![AllocErr, EGraphErr] ExtractionPlan<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(eg) and alloc_effect(alloc) and read(roots),
 {
     let cost_model = cfg.cost_model();
@@ -1073,9 +1061,7 @@ pub fn try_extract_reference_fallback(
     cfg: StatewalkExtractorConfig,
 ) -> ![AllocErr, EGraphErr] ExtractionPlan<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(eg) and alloc_effect(alloc),
 {
     let single = [root];
@@ -1086,10 +1072,7 @@ where
 -- edges. Keep the endpoints of those edges and the intervening ranks
 -- together until every reachable choice in the cyclic band is known.
 struct WalkOrder
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     classes: Vec<EClassId, .A = A, .allocator = allocator>,
     ranks: Vec<usize, .A = A, .allocator = allocator>,
@@ -1098,10 +1081,7 @@ where
 }
 
 impl WalkOrder<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn at(*self, rank: usize) -> EClassId = self.classes.get(self.classes.len() - 1usize - rank).unwrap();
 
@@ -1214,19 +1194,13 @@ impl FrontierState {
 -- one consuming edge. The objective and the decision trail are not part
 -- of the frontier key.
 struct Pending
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     items: Vec<Point, .A = A, .allocator = allocator>,
 }
 
 impl Pending<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn new() -> Self = Self { items: Vec<Point, .A = A, .allocator = alloc>.new() }
 
@@ -1313,10 +1287,7 @@ where
 -- Two reusable layers keep only the live cut in memory. Trail entries
 -- are compact backpointers into the previous feasible prefix.
 struct Frontier
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     states: Vec<FrontierState, .A = A, .allocator = allocator>,
     points: Vec<Point, .A = A, .allocator = allocator>,
@@ -1324,10 +1295,7 @@ where
 }
 
 impl Frontier<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn try_new() -> !AllocErr Self {
         var buckets = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(1024usize)!;
@@ -1427,9 +1395,7 @@ pub fn try_extract_statewalk_dp_multi(
     cfg: StatewalkExtractorConfig,
 ) -> ![AllocErr, EGraphErr] ExtractionPlan<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(eg) and alloc_effect(alloc) and read(roots),
 {
     return error EGraphErr.InvalidClassId while roots.is_empty();
@@ -1592,9 +1558,7 @@ pub fn try_extract_statewalk_dp(
     cfg: StatewalkExtractorConfig,
 ) -> ![AllocErr, EGraphErr] ExtractionPlan<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(eg) and alloc_effect(alloc),
 {
     let single = [root];

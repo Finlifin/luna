@@ -10,7 +10,7 @@ use layout.Layout;
 use luna_base.str_as_bytes;
 use luna_lex.{TokenKind, TriviaKind}
 use spacing.{Edge, Gap}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 struct PathSlice {
@@ -20,7 +20,7 @@ struct PathSlice {
 
 derive Clone, Copy for PathSlice;
 
-impl:order_imports Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
+impl:order_imports Layout<A, alloc> where use std.mem.alloc_binding {
     fn import_partition(*self, i: usize) -> u8 {
         let first = self.kind(i);
         let second = if i + 1usize < self.marks.*.len() { self.kind(i + 1usize) } else { TokenKind.eof }

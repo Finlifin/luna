@@ -6,7 +6,7 @@ use luna_pipeline.{IsaFeatureMask, PluginTrustTier, RulePkgId, SandboxLimits}
 use proof_cert.verify_word_rule;
 use rule_ir.RuleFamily;
 use rule_loader.{DeclarativeRule, RulePackageDescriptor, RulePool, features_supported}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, alloc_effect, realloc_effect}
 use std.prelude.*;
 
 pub const PHASE1_RULE_BMI1_BLSR: u32 = 1004u32;
@@ -51,9 +51,7 @@ fn try_admit_if_supported(
     cost: i16,
 ) -> ![AllocErr, RulePkgErr] void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes realloc_effect(pool, pool.rules_view(), alloc),
 {
     return while not features_supported(required, active);
@@ -67,9 +65,7 @@ pub fn try_build_phase1_certified_rule_pool(
     .require_constant_time: bool = false,
 ) -> ![AllocErr, RulePkgErr] RulePool<.A = A, .allocator = alloc>
 where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params as { allocator = alloc },
     outcomes alloc_effect(alloc),
 {
     var pool =
@@ -192,10 +188,7 @@ pub fn build_phase1_certified_rule_pool(
     active_features: IsaFeatureMask,
     .require_constant_time: bool = false,
 ) -> !DecideAllocErr(alloc) !RulePkgErr RulePool<.A = A, .allocator = alloc>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params as { allocator = alloc }
 {
     deliver_domain_alloc<alloc>(
         RulePkgErr,

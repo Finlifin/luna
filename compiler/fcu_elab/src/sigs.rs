@@ -11940,19 +11940,27 @@ pub fn elaborate_trait_assoc(
                 OwnedItemKind::Trait(tr_def) => &tr_def.clause_params,
                 _ => &[],
             };
-            for (idx, cp) in p_clauses.iter().enumerate() {
-                let pd = tparams.get(idx).copied().unwrap_or(ParamDecl::ty());
+            // Associated equations share the expanded impl binder with the
+            // subject and methods, including renamed and specialized slots.
+            let (opens, fixeds) =
+                collect_effective_clauses_for_decl(pt.fcu, parent_impl, p_clauses, &tparams, 0);
+            for cp in opens {
                 let bound = pt.fcu.pool.intern_term(
                     pt.tid,
                     &TermKey::Bound {
                         depth: 0,
-                        index: idx as u32,
-                        sort: pd.sort,
+                        index: cp.open_index,
+                        sort: cp.sort,
                     },
                 );
                 scope
                     .params
-                    .push((cp.name.clone(), cp.def_id, bound, pd.domain, pd.sort));
+                    .push((cp.name, cp.def_id, bound, cp.domain, cp.sort));
+            }
+            for cp in fixeds {
+                scope
+                    .params
+                    .push((cp.name, cp.def_id, cp.term, cp.domain, cp.sort));
             }
         }
     }

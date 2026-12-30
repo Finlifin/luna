@@ -8,7 +8,7 @@ use errors.Aarch64EncodeErr;
 use luna_base.deliver_domain_alloc;
 pub use luna_mach_ir.MachSymId;
 use regs.{CondCode, GprOrZr, RegWidth}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 {- 4B zero-niche dense label handle (`0..0xFFFF_FFFF`). -}
@@ -338,10 +338,7 @@ derive Clone, Copy, Eq, Debug for LabelEntry;
 
 {- Allocator-parametric flat table of labels, intra-function fixups, and ELF64 relocations. -}
 pub struct FixupTable
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     labels: Vec<LabelEntry, .A = A, .allocator = allocator>,
     fixups: Vec<LabelFixup, .A = A, .allocator = allocator>,
@@ -349,10 +346,7 @@ where
 }
 
 impl FixupTable<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn labels_storage_view(*self) -> MemoryView = self.labels.storage_view();
 
@@ -470,19 +464,13 @@ where
 }
 
 pub struct FixupTableDisplay
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     table: *FixupTable<.A = A, .allocator = alloc>,
 }
 
 impl Display for FixupTableDisplay<A, alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let tbl = self.table.*;

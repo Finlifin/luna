@@ -1,5 +1,5 @@
 use ecs_core.{Entities, Entity}
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{Allocator, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub enum JobErr {
@@ -24,14 +24,12 @@ struct Job where T {
 pub struct Board
 where
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     jobs: Entities<Job<T>, .A = A, .allocator = allocator>,
 }
 
-impl Board<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: lift *A {
+impl Board<T, .A = A, .allocator = alloc> where T, use std.mem.alloc_binding {
     pub fn new() -> Self {
         Self { jobs: Entities<Job<T>, .A = A, .allocator = alloc>.new() }
     }
@@ -51,8 +49,7 @@ impl Board<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: 
     ) -> !DecideAllocErr(alloc) !JobErr JobId
     where
         Q,
-        D :- Allocator,
-        quote d: lift *D,
+        use std.mem.alloc_binding as { A = D, alloc = d },
         requires separated(self.jobs.insert_storage(), payload'reach),
         outcomes
             read(targets)
@@ -74,11 +71,9 @@ impl Board<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: 
     pub fn claim(*self, worker: Entity, workers: *Entities<P, .A = B, .allocator = b>, targets: *Entities<Q, .A = D, .allocator = d>) -> ?JobId
     where
         Q,
-        D :- Allocator,
-        quote d: lift *D,
+        use std.mem.alloc_binding as { A = D, alloc = d },
         P,
-        B :- Allocator,
-        quote b: lift *B,
+        use std.mem.alloc_binding as { A = B, alloc = b },
         requires separated(self, workers),
         requires separated(self, targets),
     {
@@ -145,11 +140,9 @@ impl Board<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: 
     ) -> ?T
     where
         Q,
-        D :- Allocator,
-        quote d: lift *D,
+        use std.mem.alloc_binding as { A = D, alloc = d },
         P,
-        B :- Allocator,
-        quote b: lift *B,
+        use std.mem.alloc_binding as { A = B, alloc = b },
         requires separated(self, workers),
         requires separated(self, targets),
         outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), .external) and kill(self.entry_views(), .external) and system(),
@@ -164,8 +157,7 @@ impl Board<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: 
 impl Board<T, .A = A, .allocator = alloc>
 where
     T :- Copy,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn payload(*self, id: JobId) -> &self.buffer() ?T
     where

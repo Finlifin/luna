@@ -45,9 +45,7 @@ pure fn pool_slot_size(comptime T: Type) -> usize {
 pub struct PoolAllocator
 where
     T,
-    .Backing: Type = DefaultAllocator,
-    requires Backing :- Allocator,
-    quote .backing: lift *Backing = DefaultAllocator.default,
+    use mem.allocator.alloc_params as { A = Backing, allocator = backing },
 {
     free_head: usize,
     bump_ptr: usize,
@@ -62,9 +60,7 @@ where
 impl Drop for PoolAllocator<T, .Backing = Backing, .backing = backing>
 where
     T,
-    Backing: Type,
-    requires Backing :- Allocator,
-    quote backing: lift *Backing,
+    use mem.allocator.alloc_binding as { A = Backing, alloc = backing },
 {
     fn drop(*self) {
         unsafe {
@@ -76,9 +72,7 @@ where
 impl PoolAllocator<T, .Backing = Backing, .backing = backing>
 where
     T,
-    Backing: Type,
-    requires Backing :- Allocator,
-    quote backing: lift *Backing,
+    use mem.allocator.alloc_binding as { A = Backing, alloc = backing },
 {
     pub pure fn new() -> Self {
         PoolAllocator<T, .Backing = Backing, .backing = backing> {
@@ -323,9 +317,7 @@ where
 unsafe impl Allocator for PoolAllocator<T, .Backing = Backing, .backing = backing>
 where
     T,
-    Backing: Type,
-    requires Backing :- Allocator,
-    quote backing: lift *Backing,
+    use mem.allocator.alloc_binding as { A = Backing, alloc = backing },
 {
     spec fn alloc_state_view(*self) -> MemoryView {
         union_view(self, Backing.alloc_state_view(backing))

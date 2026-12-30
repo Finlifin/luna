@@ -7,11 +7,10 @@
 use bytecode.{FAIL, FALSE_JUMP, Inst, JUMP, MATCH_BIND, MATCH_TEST}
 use engine.{ComptimeErr, comptime_host_observe, comptime_side_effect}
 use luna_body_ir.{PatId, RawPatOp}
-use std.mem.Allocator;
 use std.prelude.*;
 use tier0.Walk;
 
-impl:binding Walk<A, a> where A :- Allocator, quote a: lift *A {
+impl:binding Walk<A, a> where use std.mem.alloc_binding as { alloc = a } {
     fn accept(*self, reg: u32, failures: *Vec<u32>) -> !ComptimeErr bool {
         return false while self.flow.* != 0u8;
         if self.vm.* is machine? do {

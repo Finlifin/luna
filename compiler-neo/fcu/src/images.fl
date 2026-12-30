@@ -19,7 +19,7 @@ use flimg_terms.{TermPlan, mapped_lane}
 use flimg_writer.{Archive, Section, publish_image}
 use luna_base.{Blake3Hasher, DeclId, Digest128, Digest256, PackageId, TargetSpec}
 use std.fs.File;
-use std.mem.{Allocator, realloc_effect}
+use std.mem.realloc_effect;
 use std.prelude.*;
 
 pub fn compiler_abi_hash(target: TargetSpec) -> Digest128 {
@@ -108,7 +108,7 @@ fn publish(path: str, data: *Vec<u8>, .durability_fsync: bool = true) -> !FlimgE
     key
 }
 
-impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:image_access Fcu<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     fn summaries(*self, table: *DeclColumns, input: TermPlan) -> !FlimgErr Tuple<TermPlan, Section> {
         var plan = input;
         var out =

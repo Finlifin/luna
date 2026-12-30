@@ -7,7 +7,7 @@ use graph.{FlowGraph, FlowRegionRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId}
 use luna_pool.TypeId;
 use ops.{FlowCmpKind, FlowIntBinOp, OverflowMode, SimdSubOp, purity_rank}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use unroll.{CountedThetaInfo, try_emit_const_int, try_emit_int_binary}
 use vectorize.{ReductionInfo, count_uses_in_body_except, try_emit_simd_op}
@@ -18,7 +18,7 @@ fn operands(
     ty: TypeId,
     id: FlowNodeId,
     op: FlowIntBinOp,
-) -> ?Tuple<FlowValId, FlowValId> where A :- Allocator, quote alloc: lift *A {
+) -> ?Tuple<FlowValId, FlowValId> where use std.mem.alloc_binding {
     let h = graph.hot_row(id)?;
     return null while h.region != region
         or h.op != .int_binary
@@ -50,7 +50,7 @@ fn recognize(
     update: FlowNodeId,
     acc: FlowValId,
     ty: TypeId,
-) -> ?Tuple<FlowNodeId, FlowValId> where A :- Allocator, quote alloc: lift *A {
+) -> ?Tuple<FlowNodeId, FlowValId> where use std.mem.alloc_binding {
     let (width, signed) = sccp.scalar_int_info(ty)?;
     return null while signed or (width != 32u32 and width != 64u32);
     let (a, b) = operands(graph, info.body_rid, ty, update, .bit_or)?;
@@ -111,8 +111,7 @@ fn append(
     out: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out, graph.node_views()),
 {
     let width = bytes * lanes;
@@ -156,8 +155,7 @@ fn compare(
     out: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out, graph.node_views()),
 {
     let op = cc match {

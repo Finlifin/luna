@@ -4,7 +4,7 @@ use database.{Connection, RowAccessor, Transaction}
 use database.{Executor, RowCursor, SqlErr, SqlParamSink, ToSql}
 use decoding.CardinalityErr;
 use sqlite;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr}
 use std.prelude.*;
 
 pub struct Session where E {
@@ -114,9 +114,7 @@ impl Session<E> where E :- Prepare {
     pub fn all(*self, comptime T: Type, comptime sql: str, ...params: P) -> !DecideAllocErr(allocator) !SqlErr Vec<T, .A = A, .allocator = allocator>
     where
         P,
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+        use std.mem.alloc_params,
     {
         var result = Vec<T, .A = A, .allocator = allocator>.new();
         self.all_into(result.ref, sql, .params = params)!;
@@ -127,8 +125,7 @@ impl Session<E> where E :- Prepare {
     where
         T,
         P,
-        A :- Allocator,
-        quote allocator: lift *A,
+        use std.mem.alloc_binding as { alloc = allocator },
         requires separated(self, out.buffer()),
         outcomes
             modify(self, out, A.as(Allocator).alloc_state_view(allocator))
@@ -149,8 +146,7 @@ fn collect_into(
 ) -> !DecideAllocErr(allocator) !SqlErr void
 where
     T,
-    A :- Allocator,
-    quote allocator: lift *A,
+    use std.mem.alloc_binding as { alloc = allocator },
     requires separated(c, out.buffer()),
 {
     while (c.advance()!) {
@@ -218,9 +214,7 @@ impl Query<T, text> where T, text: str {
     where
         E :- Prepare,
         P,
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+        use std.mem.alloc_params,
     {
         session.all<.A = A, .allocator = allocator>(T, text, .params = params)
     }

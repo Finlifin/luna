@@ -2,7 +2,7 @@ use builtin.fmt.{ByteWriter, Debug, Display}
 use diagnostic.{Color, Config, Kind, Label, Location, Report, Stream}
 use parser_protocol.{ExpectedToken, ParseDiagnostic, ParseErr, ParseSpan, TextLocation}
 use source_map.{FileId, SourceMap}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 {-
@@ -378,9 +378,7 @@ impl PegDiagnostic {
         .stream: Stream = Stream.stderr,
     ) -> !DecideAllocErr(alloc) !W.Err void
     where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         W :- ByteWriter,
         requires separated(self, writer),
     {
@@ -395,10 +393,7 @@ impl PegDiagnostic {
         .config: Config = Config.new(.color = .never, .index_type = .byte),
         .stream: Stream = Stream.stderr,
     ) -> !DecideAllocErr(alloc) String<.A = A, .allocator = alloc>
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         var header_buf = StackMsgBuf.new();
         if self.committed_rule.* is rule_name? do {

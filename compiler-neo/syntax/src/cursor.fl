@@ -12,16 +12,14 @@ use parse_macro.Capture;
 use parser.{ParseCheckpoint, ParseConfig}
 use source_map.{FileId, SourceMap}
 use std.collections.HashMap;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, DefaultAllocator}
 use std.prelude.*;
 
 struct Cursor
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A: Type,
-    quote alloc: lift *A,
-    requires A :- Allocator,
+    use std.mem.alloc_binding,
 {
     tree: AstTree<map, file, .A = A, .allocator = alloc>,
     pending: Vec<AstId, .A = A, .allocator = alloc>,
@@ -40,9 +38,7 @@ impl Cursor<map, file, A, alloc>
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn new(config: ParseConfig) -> Self {
         Self {
@@ -74,9 +70,7 @@ where
 
     fn load(*self, tokens: *TokenStream<map, file, .A = TA, .allocator = talloc>) -> !AllocErr void
     where
-        TA: Type,
-        requires TA :- Allocator,
-        quote talloc: lift *TA,
+        use std.mem.alloc_binding as { A = TA, alloc = talloc },
         requires separated(self, tokens),
     {
         self.reserve_nodes(tokens.len())!;
@@ -273,10 +267,7 @@ where
     }
 
     fn intern_keywords(*self, strings: *StringPool<.A = SA, .allocator = salloc>) -> !AllocErr void
-    where
-        SA: Type,
-        requires SA :- Allocator,
-        quote salloc: lift *SA,
+    where use std.mem.alloc_binding as { A = SA, alloc = salloc }
     {
         for i in 0usize..self.keyword_nodes.len() {
             let (id, tok) = self.keyword_nodes[i].*;

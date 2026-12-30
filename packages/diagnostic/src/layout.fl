@@ -1,6 +1,6 @@
 use model.{Config, IndexType, Label, LabelAttach, Report}
 use source_map.{FileId, Line, SourceMap}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use style.Color;
 
@@ -59,19 +59,13 @@ impl Mark {
 }
 
 fn scalar_offset(sources: *SourceMap<.A = A, .allocator = alloc>, file: FileId, offset: usize, units: IndexType) -> ?usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if units == .byte { sources.byte_to_char(file, offset) } else { offset }
 }
 
 fn normalize(sources: *SourceMap<.A = A, .allocator = alloc>, label: Label, ordinal: usize, units: IndexType, previous: Slice<Mark>) -> ?Mark
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return null while label.start > label.end;
     let start? = scalar_offset(sources, label.file, label.start, units) else { return null; }
@@ -132,10 +126,7 @@ fn digits(n: usize) -> usize {
 
 -- One scratch row per valid input. Reuse the same bounded storage on every line.
 struct Plan
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     marks: Vec<Mark, .A = A, .allocator = alloc>,
     rows: Vec<Row, .A = A, .allocator = alloc>,
@@ -143,10 +134,7 @@ where
 }
 
 impl Plan<A, alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn prepare(report: *Report, sources: *SourceMap<.A = A, .allocator = alloc>) -> !AllocErr Self {
         var marks = Vec<Mark, .A = A, .allocator = alloc>.new();

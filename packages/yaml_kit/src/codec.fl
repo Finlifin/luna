@@ -9,7 +9,7 @@ use meta;
 use meta.reflection.FieldOf;
 use parser.{parse_yaml_alloc, parse_yaml_slice_alloc}
 use serialization.{OwnedDeserialize, Deserialize, DeserializeErr, Serialize, SerializeErr}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 use std.string.CowStr;
 use types.{YamlNodeId, YamlOptions}
@@ -47,9 +47,7 @@ pub trait YamlEncode {
 pub trait YamlDecode {
     fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> &empty_view() !DeserializeErr Self
     where
-        DA: Type,
-        requires DA :- Allocator,
-        quote da: lift *DA;
+        use std.mem.alloc_binding as { A = DA, alloc = da };
 
     fn default_when_missing() -> !DeserializeErr Self {
         error DeserializeErr.MissingField
@@ -98,9 +96,7 @@ fn read_using(input: Slice<u8>) -> &empty_view() !DecideAllocErr(allocator) !Des
 where
     T: Type,
     D :- OwnedDeserialize<.yaml, T>,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     D.as(OwnedDeserialize<.yaml, T>).deserialize_owned<.A = A, .allocator = allocator>(input)
 }
@@ -109,9 +105,7 @@ pub fn read_owned(input: Slice<u8>) -> &empty_view() !DecideAllocErr(allocator) 
 where
     T :- Deserialize<.yaml>,
     requires T.as(Deserialize<.yaml>).OwnedDecoder :- OwnedDeserialize<.yaml, T>,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     read_using<T, T.as(Deserialize<.yaml>).OwnedDecoder, .A = A, .allocator = allocator>(input)
 }
@@ -124,10 +118,7 @@ where
     requires T.as(Deserialize<.yaml>).OwnedDecoder :- OwnedDeserialize<.yaml, T>,
 {
     fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> &empty_view() !DeserializeErr Self
-    where
-        DA: Type,
-        requires DA :- Allocator,
-        quote da: lift *DA,
+    where use std.mem.alloc_binding as { A = DA, alloc = da }
     {
         var tmp = Vec<u8, .A = DA, .allocator = da>.new();
         emit_yaml_node(doc, node_id, tmp.ref, 2usize, 0usize, true, 0usize, 64usize)! {
@@ -172,10 +163,7 @@ impl YamlEncode for void {
 
 impl YamlDecode for void {
     fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> &empty_view() !DeserializeErr void
-    where
-        DA: Type,
-        requires DA :- Allocator,
-        quote da: lift *DA,
+    where use std.mem.alloc_binding as { A = DA, alloc = da }
     {
         return error DeserializeErr.TypeMismatch while not doc.is_null(node_id);
     }
@@ -201,10 +189,7 @@ impl YamlEncode for bool {
 
 impl YamlDecode for bool {
     fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> &empty_view() !DeserializeErr bool
-    where
-        DA: Type,
-        requires DA :- Allocator,
-        quote da: lift *DA,
+    where use std.mem.alloc_binding as { A = DA, alloc = da }
     {
         let b? = doc.as_bool(node_id) else { return error DeserializeErr.TypeMismatch; }
         b
@@ -241,10 +226,7 @@ where
 
 derive fn numeric_yaml_decode for YamlDecode {
     fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> &empty_view() !DeserializeErr Self
-    where
-        DA: Type,
-        requires DA :- Allocator,
-        quote da: lift *DA,
+    where use std.mem.alloc_binding as { A = DA, alloc = da }
     {
         inline if Self is do {
             'f32 => {
@@ -341,10 +323,7 @@ impl YamlEncode for str {
 }
 
 impl YamlEncode for String<.A = SA, .allocator = sa>
-where
-    SA: Type,
-    requires SA :- Allocator,
-    quote sa: lift *SA,
+where use std.mem.alloc_binding as { A = SA, alloc = sa }
 {
     fn encode_yaml(
         *self,
@@ -364,16 +343,10 @@ where
 }
 
 impl YamlDecode for String<.A = SA, .allocator = sa>
-where
-    SA: Type,
-    requires SA :- Allocator,
-    quote sa: lift *SA,
+where use std.mem.alloc_binding as { A = SA, alloc = sa }
 {
     fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> &empty_view() !DeserializeErr Self
-    where
-        DA: Type,
-        requires DA :- Allocator,
-        quote da: lift *DA,
+    where use std.mem.alloc_binding as { A = DA, alloc = da }
     {
         let text? = doc.as_str(node_id) else { return error DeserializeErr.TypeMismatch; }
         String<.A = SA, .allocator = sa>.from_str(text)! {
@@ -384,10 +357,7 @@ where
 }
 
 impl YamlEncode for CowStr<.A = SA, .allocator = sa>
-where
-    SA: Type,
-    requires SA :- Allocator,
-    quote sa: lift *SA,
+where use std.mem.alloc_binding as { A = SA, alloc = sa }
 {
     fn encode_yaml(
         *self,
@@ -407,16 +377,10 @@ where
 }
 
 impl YamlDecode for CowStr<.A = SA, .allocator = sa>
-where
-    SA: Type,
-    requires SA :- Allocator,
-    quote sa: lift *SA,
+where use std.mem.alloc_binding as { A = SA, alloc = sa }
 {
     fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> &empty_view() !DeserializeErr Self
-    where
-        DA: Type,
-        requires DA :- Allocator,
-        quote da: lift *DA,
+    where use std.mem.alloc_binding as { A = DA, alloc = da }
     {
         let text? = doc.as_str(node_id) else { return error DeserializeErr.TypeMismatch; }
         let owned = String<.A = SA, .allocator = sa>.from_str(text)! {
@@ -466,10 +430,7 @@ where
 
 impl YamlDecode for ?T where T :- YamlDecode {
     fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> &empty_view() !DeserializeErr ?T
-    where
-        DA: Type,
-        requires DA :- Allocator,
-        quote da: lift *DA,
+    where use std.mem.alloc_binding as { A = DA, alloc = da }
     {
         return null while doc.is_null(node_id);
         T.decode_yaml<DA, da>(doc, node_id)!
@@ -482,9 +443,7 @@ impl YamlEncode for Vec<T, .A = VA, .allocator = va>
 where
     T: Type,
     requires T :- YamlEncode,
-    VA: Type,
-    requires VA :- Allocator,
-    quote va: lift *VA,
+    use std.mem.alloc_binding as { A = VA, alloc = va },
 {
     fn encode_yaml(
         *self,
@@ -532,15 +491,10 @@ impl YamlDecode for Vec<T, .A = VA, .allocator = va>
 where
     T: Type,
     requires T :- YamlDecode,
-    VA: Type,
-    requires VA :- Allocator,
-    quote va: lift *VA,
+    use std.mem.alloc_binding as { A = VA, alloc = va },
 {
     fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> &empty_view() !DeserializeErr Self
-    where
-        DA: Type,
-        requires DA :- Allocator,
-        quote da: lift *DA,
+    where use std.mem.alloc_binding as { A = DA, alloc = da }
     {
         let count? = doc.seq_len(node_id) else { return error DeserializeErr.TypeMismatch; }
         var out = Self.new();
@@ -579,9 +533,7 @@ pub fn to_yaml_into(
 where
     T: Type,
     requires T :- YamlEncode,
-    OA: Type,
-    requires OA :- Allocator,
-    quote oa: lift *OA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
     outcomes read(value, oa) and out.grow_effect(oa),
 {
     let raw = to_yaml_writer(value, out, .indent = indent, .max_depth = max_depth);
@@ -592,9 +544,7 @@ fn to_yaml_string_alloc(value: *T, indent: usize, max_depth: usize) -> ![AllocEr
 where
     T: Type,
     requires T :- YamlEncode,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     var buf = Vec<u8, .A = A, .allocator = alloc>.new();
     to_yaml_writer(value, buf.ref, .indent = indent, .max_depth = max_depth)!;
@@ -611,9 +561,7 @@ pub fn to_yaml_string(
 where
     T: Type,
     requires T :- YamlEncode,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     deliver_domain_alloc<allocator>(SerializeErr, to_yaml_string_alloc<.A = A, .alloc = allocator>(value, indent, max_depth))
 }
@@ -621,9 +569,7 @@ where
 fn from_yaml_str_alloc(comptime T: Type, input: str, options: YamlOptions) -> &empty_view() ![AllocErr, YamlErr, DeserializeErr] T
 where
     requires T :- YamlDecode,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     let doc = parse_yaml_alloc<.A = A, .allocator = allocator>(input, .options = options)!;
     let root? = doc.root_id() else { return error DeserializeErr.UnexpectedEof; }
@@ -642,9 +588,7 @@ pub fn from_yaml_str(
 ) -> &empty_view() !DecideAllocErr(allocator) !DeserializeErr T
 where
     requires T :- YamlDecode,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     deliver_domain_alloc<allocator>(DeserializeErr, from_yaml_str_alloc<.A = A, .allocator = allocator>(T, input, options).use(yaml_err_to_deserialize_err))
 }
@@ -652,9 +596,7 @@ where
 fn from_yaml_slice_alloc(comptime T: Type, input: Slice<u8>, options: YamlOptions) -> &empty_view() ![AllocErr, YamlErr, DeserializeErr] T
 where
     requires T :- YamlDecode,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     let doc = parse_yaml_slice_alloc<.A = A, .allocator = allocator>(input, .options = options)!;
     let root? = doc.root_id() else { return error DeserializeErr.UnexpectedEof; }
@@ -673,9 +615,7 @@ pub fn from_yaml_slice(
 ) -> &empty_view() !DecideAllocErr(allocator) !DeserializeErr T
 where
     requires T :- YamlDecode,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     deliver_domain_alloc<allocator>(DeserializeErr, from_yaml_slice_alloc<.A = A, .allocator = allocator>(T, input, options).use(yaml_err_to_deserialize_err))
 }

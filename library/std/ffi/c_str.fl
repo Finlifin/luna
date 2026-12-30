@@ -14,7 +14,7 @@ use builtin.text.{Utf8Err, str_data_addr}
 use collections.slice.Slice;
 use collections.vec.Vec;
 use ffi.c;
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, TryCloneInAlloc, deliver_alloc, deliver_domain_alloc}
+use mem.allocator.{AllocErr, DecideAllocErr, DefaultAllocator, TryCloneInAlloc, deliver_alloc, deliver_domain_alloc}
 use simd.bytes.{find_byte, find_byte_raw}
 use string.string.String;
 use text.utf8.validate_utf8_slice;
@@ -74,10 +74,7 @@ pub fn escape_c_bytes_into(bytes: Slice<u8>, out: *W) -> !W.Err void where W :- 
 }
 
 pub fn try_escape_c_bytes(bytes: Slice<u8>) -> !AllocErr String<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use mem.allocator.alloc_params
 {
     var out = String<.A = A, .allocator = allocator>.try_with_capacity(bytes.len())!;
     escape_c_bytes_into(bytes, out.ref)!;
@@ -85,19 +82,13 @@ where
 }
 
 pub fn escape_c_bytes(bytes: Slice<u8>) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use mem.allocator.alloc_params
 {
     deliver_alloc<allocator>(try_escape_c_bytes<.A = A, .allocator = allocator>(bytes))
 }
 
 pub fn try_escape_c_str(text: str) -> !AllocErr String<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use mem.allocator.alloc_params
 {
     let len = text.len();
     return String<.A = A, .allocator = allocator>.new() while len == 0usize;
@@ -106,10 +97,7 @@ where
 }
 
 pub fn escape_c_str(text: str) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use mem.allocator.alloc_params
 {
     deliver_alloc<allocator>(try_escape_c_str<.A = A, .allocator = allocator>(text))
 }
@@ -276,19 +264,13 @@ impl Debug for CStr {
 -- `CString`: Owned NUL-Terminated C String
 -- ============================================================================
 pub struct CString
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use mem.allocator.alloc_params
 {
     bytes: Vec<u8, .A = A, .allocator = allocator>,
 }
 
 impl CString<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     pub fn try_from_bytes(bytes: Slice<u8>) -> ![AllocErr, NulErr] Self {
         let len = bytes.len();
@@ -404,10 +386,7 @@ impl Clone for CString {
 }
 
 impl TryCloneInAlloc for CString<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn try_clone_in_alloc(*self) -> !AllocErr Self {
         self.try_clone()
@@ -415,10 +394,7 @@ where
 }
 
 impl TryClone for CString<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     assoc Err: Type = AllocErr;
 
@@ -429,12 +405,8 @@ where
 
 impl Eq<.Rhs = CString<.A = B, .allocator = b>> for CString<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    B: Type,
-    requires B :- Allocator,
-    quote b: lift *B,
+    use mem.allocator.alloc_binding,
+    use mem.allocator.alloc_binding as { A = B, alloc = b },
 {
     fn eq(*self, other: *CString<.A = B, .allocator = b>) -> bool {
         self.as_c_str().eq(other.as_c_str().ref)
@@ -442,10 +414,7 @@ where
 }
 
 impl Eq<.Rhs = CStr> for CString<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn eq(*self, other: *CStr) -> bool {
         self.as_c_str().eq(other)
@@ -453,10 +422,7 @@ where
 }
 
 impl Ord for CString<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn cmp(*self, other: *Self) -> Order {
         self.as_c_str().cmp(other.as_c_str().ref)
@@ -464,10 +430,7 @@ where
 }
 
 impl Hash for CString<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn hash(*self, state: *H)
     where
@@ -479,10 +442,7 @@ where
 }
 
 impl Debug for CString<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as_c_str().write_debug(output)
@@ -504,9 +464,7 @@ where
     R: Type,
     c: Type.vars.Closure,
     requires nonescaping_args(f),
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     let len = builtin.compiler.str_byte_length(text).as(usize);
     if len < 4096usize {
@@ -537,9 +495,7 @@ where
     R: Type,
     c: Type.vars.Closure,
     requires nonescaping_args(f),
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     deliver_domain_alloc<allocator>(NulErr, try_with_cstr<R, c, .A = A, .allocator = allocator>(text, f))
 }
@@ -552,9 +508,7 @@ where
     R: Type,
     cl: Type.vars.Closure,
     requires nonescaping_args(f),
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     let len = builtin.compiler.str_byte_length(text).as(usize);
     if len < 4096usize {
@@ -585,9 +539,7 @@ where
     R: Type,
     cl: Type.vars.Closure,
     requires nonescaping_args(f),
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     deliver_domain_alloc<allocator>(NulErr, try_with_c_ptr<R, cl, .A = A, .allocator = allocator>(text, f))
 }

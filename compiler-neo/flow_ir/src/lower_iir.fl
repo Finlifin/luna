@@ -21,7 +21,7 @@ use luna_fcu.{Fcu, FnVerificationSummary}
 use luna_iir.{CodegenInfo, IirInstId, IirUnit, RawIirOp}
 use luna_pool.{RuntimeEnvId, SemanticPool, TypeId}
 use ops.{EarlyExitKind, FlowOpKind, OverflowMode, RegionKind}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 pub use verify.verify_flow_graph;
 
@@ -33,10 +33,7 @@ pub fn try_lower_iir_to_flow(
     .codegen_info: ?*CodegenInfo = null,
     .pool: ?*SemanticPool = null,
 ) -> ![AllocErr, FlowErr] LowerResult<.A = A, .allocator = alloc>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params as { allocator = alloc }
 {
     if unit_needs_structured_lowering(unit) {
         return try_lower_iir_to_flow_structured<.A = A, .alloc = alloc>(
@@ -313,10 +310,7 @@ pub fn lower_iir_to_flow(
     .codegen_info: ?*CodegenInfo = null,
     .pool: ?*SemanticPool = null,
 ) -> !DecideAllocErr(alloc) !FlowErr LowerResult<.A = A, .allocator = alloc>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params as { allocator = alloc }
 {
     deliver_domain_alloc<alloc>(
         FlowErr,

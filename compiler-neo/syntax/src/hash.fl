@@ -8,7 +8,6 @@ use ast.{AstLinks, AstTag, AstTree, Atom, TopLevelEntry}
 use luna_base.{Digest128, FastHasher128, StringPool, str_as_bytes}
 use luna_lex.TokenId;
 use source_map.{FileId, SourceMap}
-use std.mem.Allocator;
 use std.prelude.*;
 
 ^attrs.compilation.inline_always
@@ -91,12 +90,8 @@ pub fn compute_top_level_hashes(
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    SA: Type,
-    requires SA :- Allocator,
-    quote salloc: lift *SA,
+    use std.mem.alloc_binding,
+    use std.mem.alloc_binding as { A = SA, alloc = salloc },
 {
     let count = tree.top_levels.len();
     return while count == 0usize;
@@ -143,9 +138,7 @@ fn hash_entry(tree: *AstTree<map, file, .A = A, .allocator = alloc>, i: usize)
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     let first_node = if i == 0usize { 0usize } else { tree.top_levels[i - 1usize].node.*.index() + 1usize }
     let entry = tree.top_levels[i].*;

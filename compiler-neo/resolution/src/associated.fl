@@ -11,7 +11,6 @@ use overlay.{ImplOverlay, abstract_head}
 use ptc.PtcSolver;
 use search.{Query, Search}
 use solver.{AssocOutcome, SelectOutcome}
-use std.mem.Allocator;
 use std.prelude.*;
 
 struct Projection {
@@ -165,12 +164,9 @@ pub fn normalize_assoc_projection(
 ) -> AssocOutcome
 where
     quote fcu: *Fcu,
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
 {
     let tag = fcu.pool.tag_of(value.core);
     return .selection_failed(.invalid_image(.InvalidRecord)) while not (tag
@@ -204,12 +200,9 @@ pub fn normalize_assoc_type(
 ) -> AssocOutcome
 where
     quote fcu: *Fcu,
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
 {
     var search = Search<
         OA,
@@ -253,12 +246,9 @@ pub fn has_pending_specialization(
 ) -> bool
 where
     quote fcu: *Fcu,
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
 {
     var search = Search<
         OA,

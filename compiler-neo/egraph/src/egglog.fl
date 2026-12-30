@@ -38,7 +38,7 @@ use magic_div.{
 }
 use rule_loader.RulePool;
 use slotted.{AppliedId, ENodeRow, SlottedEGraph, SmallSlotMap}
-use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
+use std.mem.{AllocErr, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -141,10 +141,7 @@ pure fn hash_sep_pair(lo: u32, hi: u32) -> usize {
 }
 
 pub struct EgglogRelDb
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub bit_ranges: Vec<BitRangeFact, .A = A, .allocator = allocator>,
     pub pattern_domains: Vec<PatternDomainFact, .A = A, .allocator = allocator>,
@@ -158,10 +155,7 @@ where
 }
 
 impl EgglogRelDb<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn bit_ranges_view(*self) -> MemoryView = self.bit_ranges.storage_view();
 
@@ -529,10 +523,7 @@ pub struct SaturationReport {
 derive Clone, Copy, Eq, Debug for SaturationReport;
 
 fn class_const_val(eg: *SlottedEGraph<.A = A, .allocator = alloc>, cid: EClassId) -> ?u64
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let root = eg.find(cid);
     let crow = eg.class_row(root)?;
@@ -553,9 +544,7 @@ fn try_add_pure_bin(
     rhs: AppliedId,
 ) -> ![AllocErr, EGraphErr] AppliedId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc),
 {
     eg.try_add_node(.int_binary, sub, ty, lhs, rhs, null, 0u64, 0u32, .p5, false, false, Digest128.ZERO)
@@ -563,10 +552,7 @@ where
 
 -- 严格全类校验：仅当等价类中全部节点均数学保证为 32 位符号扩展到 64 位时返回 true（对任意提取选择 100% 健全！）
 fn is_class_sign_extended_i32(eg: *SlottedEGraph<.A = A, .allocator = alloc>, cid: EClassId) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let root = eg.find(cid);
     let crow? = eg.class_row(root) else { return false; }
@@ -596,10 +582,7 @@ where
 
 -- 严格全类校验：仅当等价类中全部节点均数学保证为 32 位零扩展到 64 位时返回 true（对任意提取选择 100% 健全！）
 fn is_class_zero_extended_u32(eg: *SlottedEGraph<.A = A, .allocator = alloc>, cid: EClassId) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let root = eg.find(cid);
     let crow? = eg.class_row(root) else { return false; }
@@ -648,9 +631,7 @@ fn try_build_unsigned_magic_quotient(
     rv: u64,
 ) -> ![AllocErr, EGraphErr] ?AppliedId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc),
 {
     var m_val: u64 = 0u64;
@@ -720,9 +701,7 @@ fn try_build_signed_magic_quotient(
     rv: u64,
 ) -> ![AllocErr, EGraphErr] ?AppliedId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc),
 {
     if bw == 32u32 {
@@ -808,9 +787,7 @@ fn try_union_if_distinct(
     target: AppliedId,
 ) -> ![AllocErr, EGraphErr] u32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc),
 {
     return 0u32 while eg.find(target.class_id) == eg.find(pc);
@@ -827,9 +804,7 @@ fn try_add_pure_unary(
     lhs: AppliedId,
 ) -> ![AllocErr, EGraphErr] AppliedId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc),
 {
     eg.try_add_node(.int_binary, sub, ty, lhs, null, null, 0u64, 0u32, .p5, false, false, Digest128.ZERO)
@@ -844,9 +819,7 @@ fn try_saturate_unary_not(
     l_app: AppliedId,
 ) -> ![AllocErr, EGraphErr] u32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc) and modify(db) and kill(db.bit_range_views()),
 {
     let l_root = eg.find(l_app.class_id);
@@ -887,9 +860,7 @@ fn try_saturate_const_fold(
     eff_r: ?u64,
 ) -> ![AllocErr, EGraphErr] Tuple<bool, u32>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc) and modify(db) and kill(db.bit_range_views()),
 {
     let raw_a? = eff_l else { return (false, 0u32); }
@@ -913,9 +884,7 @@ fn try_saturate_mul_const(
     c_val: u64,
 ) -> ![AllocErr, EGraphErr] u32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc),
 {
     if pow2_shift_u64(c_val) is sh_amt? do {
@@ -946,9 +915,7 @@ fn try_saturate_mul(
     eff_r: ?u64,
 ) -> ![AllocErr, EGraphErr] u32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc),
 {
     let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
@@ -986,9 +953,7 @@ fn try_saturate_mul_reassoc(
     c2_raw: u64,
 ) -> ![AllocErr, EGraphErr] u32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc),
 {
     let side_root = eg.find(side_app.class_id);
@@ -1050,9 +1015,7 @@ fn try_saturate_udiv_urem(
     rules: CertifiedRuleMask,
 ) -> ![AllocErr, EGraphErr] Tuple<u32, u32>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc),
 {
     return (0u32, 0u32) while eg.integers.*.signed(row.ty);
@@ -1104,9 +1067,7 @@ fn try_saturate_sdiv_srem(
     eff_r: ?u64,
 ) -> ![AllocErr, EGraphErr] u32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc),
 {
     let is_sdiv = row.sub_op.code() == AeSubOp.int_sdiv.code();
@@ -1145,9 +1106,7 @@ fn try_saturate_bmi1_bextr(
     mask_c: u64,
 ) -> ![AllocErr, EGraphErr] u32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc),
 {
     let l_root = eg.find(l_app.class_id);
@@ -1185,9 +1144,7 @@ fn try_saturate_bmi1_and_side(
     allow_blsr: bool,
 ) -> ![AllocErr, EGraphErr] u32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc),
 {
     let side_root = eg.find(side_app.class_id);
@@ -1236,9 +1193,7 @@ fn try_saturate_bit_and(
     eff_r: ?u64,
 ) -> ![AllocErr, EGraphErr] Tuple<u32, u32>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc) and modify(db) and kill(db.bit_range_views()),
 {
     var added: u32 = 0u32;
@@ -1327,9 +1282,7 @@ fn try_saturate_int_madd_side(
     acc_app: AppliedId,
 ) -> ![AllocErr, EGraphErr] u32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc),
 {
     let mul_root = eg.find(mul_app.class_id);
@@ -1376,9 +1329,7 @@ fn try_saturate_bit_sbfx(
     eff_r: ?u64,
 ) -> ![AllocErr, EGraphErr] u32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc),
 {
     let l_root = eg.find(l_app.class_id);
@@ -1419,9 +1370,7 @@ fn try_saturate_bit_or_extr(
     r_app: AppliedId,
 ) -> ![AllocErr, EGraphErr] u32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc),
 {
     let r_root = eg.find(r_app.class_id);
@@ -1473,9 +1422,7 @@ fn try_saturate_bit_or_rotl(
     r_app: AppliedId,
 ) -> ![AllocErr, EGraphErr] u32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc),
 {
     let r_root = eg.find(r_app.class_id);
@@ -1527,9 +1474,7 @@ fn try_saturate_add_sub_reassoc(
     outer_is_sub: bool,
 ) -> ![AllocErr, EGraphErr] u32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc),
 {
     let side_root = eg.find(side_app.class_id);
@@ -1616,9 +1561,7 @@ fn try_saturate_add_sub(
     eff_r: ?u64,
 ) -> ![AllocErr, EGraphErr] u32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc),
 {
     let is_sub = row.sub_op.code() == AeSubOp.int_sub.code();
@@ -1662,9 +1605,7 @@ fn try_saturate_bit_or_xor_reassoc(
     c2_raw: u64,
 ) -> ![AllocErr, EGraphErr] u32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc),
 {
     let ty_mask? = eg.integers.*.mask(ty) else { return 0u32; }
@@ -1722,10 +1663,7 @@ fn resolve_effective_const(
     db: *EgglogRelDb<.A = A, .allocator = alloc>,
     root: EClassId,
 ) -> ?u64
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if class_const_val(eg, root) is cv? do {
         return cv;
@@ -1735,10 +1673,7 @@ where
 }
 
 fn class_const_with_ty(eg: *SlottedEGraph<.A = A, .allocator = alloc>, cid: EClassId) -> ?Tuple<TypeId, u64>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let root = eg.find(cid);
     let crow = eg.class_row(root)?;
@@ -1760,9 +1695,7 @@ fn try_saturate_unary_ext(
     l_root: EClassId,
 ) -> ![AllocErr, EGraphErr] u32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc) and modify(db) and kill(db.bit_range_views()),
 {
     var added: u32 = 0u32;
@@ -1869,10 +1802,7 @@ where
 }
 
 fn class_type_of(eg: *SlottedEGraph<.A = A, .allocator = alloc>, cid: EClassId) -> ?TypeId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let root = eg.find(cid);
     let crow = eg.class_row(root)?;
@@ -1887,10 +1817,7 @@ fn class_unsigned_range(
     root: EClassId,
     ty_mask: u64,
 ) -> Tuple<u64, u64>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if class_const_val(eg, root) is cv? do {
         let v = bit_and(cv, ty_mask);
@@ -1965,9 +1892,7 @@ fn try_saturate_scalar_cmp(
     r_root: EClassId,
 ) -> ![AllocErr, EGraphErr] u32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc) and modify(db) and kill(db.bit_range_views()),
 {
     let cc_raw = row.imm.as(u32);
@@ -2052,10 +1977,7 @@ where
 -- after a union. Newly canonicalized rows install edges on the new root.
 -- Both row and class queues are deduplicated, including cyclic e-graphs.
 struct MatchAgenda
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     heads: Vec<usize, .A = A, .allocator = allocator>,
     users: Vec<Tuple<ENodeId, usize>, .A = A, .allocator = allocator>,
@@ -2066,10 +1988,7 @@ where
 }
 
 impl MatchAgenda<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn new() -> Self {
         Self {
@@ -2180,9 +2099,7 @@ fn try_fire_row(
     p_app: AppliedId,
 ) -> ![AllocErr, EGraphErr] Tuple<u32, u32>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc) and modify(db) and kill(db.domain_views()),
 {
     var rewrites = 0u32;
@@ -2531,9 +2448,7 @@ pub fn try_run_bounded_saturation(
     budget: SaturationBudget,
 ) -> ![AllocErr, EGraphErr] SaturationReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes eg.mutate_outcomes(alloc) and modify(db) and kill(db.domain_views()),
 {
     var iters: u16 = 0u16;
@@ -2624,12 +2539,8 @@ pub fn try_run_bounded_saturation_with_pool(
     pool: *RulePool<.A = PA, .allocator = palloc>,
 ) -> ![AllocErr, EGraphErr] SaturationReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    PA: Type,
-    requires PA :- Allocator,
-    quote palloc: lift *PA,
+    use std.mem.alloc_binding,
+    use std.mem.alloc_binding as { A = PA, alloc = palloc },
     outcomes eg.mutate_outcomes(alloc) and modify(db) and kill(db.domain_views()) and read(pool'reach),
 {
     var b = budget;

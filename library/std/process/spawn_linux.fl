@@ -21,7 +21,7 @@ use env.env.cached_environ_bytes;
 use hal;
 use hal.fd.OwnedFd;
 use io.errors.{IoErr, check}
-use mem.allocator.{AllocErr, Allocator}
+use mem.allocator.AllocErr;
 use stdio.Stdio;
 use string.string.String;
 
@@ -33,9 +33,7 @@ const DEFAULT_PATH: str = "/bin:/usr/bin";
 
 pub struct EnvMutation
 where
-    .A: Type = mem.allocator.DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = mem.allocator.DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     pub key: String<.A = A, .allocator = allocator>,
     pub value: ?String<.A = A, .allocator = allocator>,
@@ -47,9 +45,7 @@ fn push_cstr_to_blob(
     text: str,
 ) -> ![AllocErr, IoErr] void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
     requires separated(blob, offsets),
     requires separated(blob, alloc),
     requires separated(offsets, alloc),
@@ -76,9 +72,7 @@ fn push_kv_to_blob(
     val: str,
 ) -> ![AllocErr, IoErr] void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
     requires separated(blob, offsets),
     requires separated(blob, alloc),
     requires separated(offsets, alloc),
@@ -124,10 +118,7 @@ fn has_env_mutation_key(
     start: usize,
     len: usize,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     let n = envs.len();
     for i in 0usize..n {
@@ -138,10 +129,7 @@ where
 }
 
 fn has_later_env_mutation(envs: *Vec<EnvMutation<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>, after_idx: usize, key: str) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     let n = envs.len();
     var j = after_idx + 1usize;
@@ -160,9 +148,7 @@ fn build_envp_blob(
     env_offsets: *Vec<usize, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, IoErr] void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
     requires separated(env_blob, env_offsets),
     requires separated(env_blob, alloc),
     requires separated(env_offsets, alloc),
@@ -224,10 +210,7 @@ where
 }
 
 fn find_effective_path(env_blob: *Vec<u8, .A = A, .allocator = alloc>, env_offsets: *Vec<usize, .A = A, .allocator = alloc>) -> ?Tuple<usize, usize>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     let base = env_blob.as_addr();
     let total = env_blob.len();
@@ -264,9 +247,7 @@ fn build_exec_candidates(
     cand_offsets: *Vec<usize, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, IoErr] void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
     requires separated(cand_blob, cand_offsets),
     requires separated(cand_blob, alloc),
     requires separated(cand_offsets, alloc),
@@ -397,10 +378,7 @@ pub fn try_spawn_linux(
     stdout_cfg: Stdio,
     stderr_cfg: Stdio,
 ) -> ![AllocErr, IoErr] Child
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     -- 1. Build flat `argv` blob + pointer table.
     let arg_count = args.len();

@@ -9,7 +9,7 @@ use luna_base.{DeclId, DiagSpan, ExtraSlice, SymId, Visibility}
 use luna_body_ir.{BodyIr, BodyIrBudget}
 use luna_hir.{FileHir, HirOwnerRecord}
 use luna_pool.{NominalKind, TermId, TypeLayout}
-use std.mem.{AllocErr, Allocator, Box}
+use std.mem.{AllocErr, Box}
 use std.prelude.*;
 use std.sync.{AtomicUsize, FrozenArc, Send, Sync}
 use synth.SynthDefinition;
@@ -311,8 +311,7 @@ impl DeclColumns {
 
     fn register_hir(*self, hir: *FileHir<.A = A, .allocator = a>) -> !AllocErr ExtraSlice
     where
-        A :- Allocator,
-        quote a: lift *A,
+        use std.mem.alloc_binding as { alloc = a },
         outcomes self.mutate_heap(self.columns()) and modify(hir),
     {
         let local_start = self.len();

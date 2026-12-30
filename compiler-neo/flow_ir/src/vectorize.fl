@@ -41,7 +41,7 @@ use ops.{
     purity_min,
     purity_rank,
 }
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 use unroll.{
@@ -418,10 +418,7 @@ fn match_iv_plus_small_const(
     iv_arg: FlowValId,
     idx_v: FlowValId,
 ) -> ?i32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return 0i32 while idx_v.raw_u32() == iv_arg.raw_u32();
     return null while idx_v.is_region_arg();
@@ -464,10 +461,7 @@ fn resolve_unit_stride_addr(
     addr_val: FlowValId,
     expected_bytes: u32,
 ) -> ?UnitStrideAddr
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return null while addr_val.is_region_arg();
     let nid = FlowNodeId.from_index(addr_val.slot_index())?;
@@ -530,10 +524,7 @@ fn is_scaled_iv(
     val: FlowValId,
     expected_bytes: u32,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if val.raw_u32() == iv_arg.raw_u32() {
         return expected_bytes == 1u32;
@@ -581,10 +572,7 @@ fn mem_pair_ho_dosl_separated(
     store_rec: MemAccessRecord,
     other_rec: MemAccessRecord,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- 1. 同元素原地读写 `a[i] = f(a[i])`（distance = 0，读严格先于写，零跨迭代依赖）
     if
@@ -646,10 +634,7 @@ where
 
 -- 扫描已有状态链，返回保证全局不碰撞的新 `StateChainKind.mem_disjoint(group)` 编号
 fn next_fresh_disjoint_group(graph: *FlowGraph<.A = A, .allocator = alloc>) -> u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var max_g: u32 = 0u32;
     var has_any = false;
@@ -682,10 +667,7 @@ fn only_mask_uses(
     reductions: Slice<ReductionInfo>,
     mask_nodes: Slice<FlowNodeId>,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let cmp_val? = FlowValId.out_at(cmp_nid.raw_u32()) else { return false; }
     let target = cmp_val.raw_u32();
@@ -729,10 +711,7 @@ fn match_pure_select_gamma(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     nid: FlowNodeId,
 ) -> ?Tuple<FlowValId, FlowValId, FlowValId>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let hot = graph.hot_row(nid)?;
     return null while hot.flags.is_dead
@@ -787,10 +766,7 @@ fn decode_float_cmp(
     cond_v: FlowValId,
     expected_bits: u32,
 ) -> ?Tuple<FlowCmpKind, FlowValId, FlowValId, FlowNodeId>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return null while cond_v.is_region_arg() or (expected_bits != 32u32 and expected_bits != 64u32);
     let cmp_nid = FlowNodeId.from_index(cond_v.slot_index())?;
@@ -831,10 +807,7 @@ fn match_fp_select_minmax(
     false_v: FlowValId,
     lane_bits: u32,
 ) -> ?Tuple<ReductionKind, FlowNodeId>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let (cc, lhs, rhs, cmp_nid) = decode_float_cmp(graph, body_rid, cond_v, lane_bits)?;
     let direct = lhs == true_v and rhs == false_v;
@@ -866,10 +839,7 @@ fn match_cmov_minmax(
     true_v: FlowValId,
     false_v: FlowValId,
 ) -> ?Tuple<ReductionKind, FlowNodeId>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return null while cond_v.is_region_arg();
     let cmp_nid = FlowNodeId.from_index(cond_v.slot_index())?;
@@ -917,10 +887,7 @@ fn count_uses_in_body_except(
     skip_a: FlowNodeId,
     skip_b: ?FlowNodeId,
 ) -> u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var uses: u32 = 0u32;
     let t_raw = target.raw_u32();
@@ -953,10 +920,7 @@ fn map_int_binop_to_simd(
     rhs_val: FlowValId,
     lane_bits: u32,
 ) -> ?Tuple<u32, u32, u8>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- 返回 `(simd_sub_code, imm_u32, rhs_mode)`:
     -- `rhs_mode`: `0` = normal vector/splat rhs, `1` = imm shift/rot (unary vec), `2` = scalar gpr count
@@ -1054,9 +1018,7 @@ pub fn try_emit_simd_op(
     out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.node_views()),
     outcomes
         graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), out_nodes.buffer()))
@@ -1112,9 +1074,7 @@ pub fn try_emit_simd_mem(
     out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.node_views()),
     outcomes
         graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), out_nodes.buffer()))
@@ -1165,9 +1125,7 @@ pub fn try_emit_ptr_elem(
     out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.node_views()),
     outcomes
         graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), out_nodes.buffer()))
@@ -1208,10 +1166,7 @@ where
 }
 
 fn flow_const_float_of(graph: *FlowGraph<.A = A, .allocator = alloc>, val: FlowValId) -> ?Tuple<u64, TypeId>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return null while val.is_region_arg();
     let nid? = FlowNodeId.from_index(val.slot_index()) else { return null; }
@@ -1228,9 +1183,7 @@ fn try_emit_const_float(
     out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.node_views()),
 {
     let nid =
@@ -1266,9 +1219,7 @@ fn try_emit_scalar_float_binary(
     out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.node_views()),
 {
     let data =
@@ -1313,9 +1264,7 @@ fn try_emit_scalar_slot_load(
     out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.node_views()),
 {
     let data =
@@ -1360,9 +1309,7 @@ fn try_emit_simd_fp_neg(
     out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.node_views()),
 {
     let sign_bits = if lane_bits == 32u32 { 0x8000_0000u64 } else { 0x8000_0000_0000_0000u64 }
@@ -1406,9 +1353,7 @@ fn try_emit_simd_fp_cmp_mask(
     out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.node_views()),
 {
     let abs_mask = if lane_bits == 32u32 { 0x7FFF_FFFFu64 } else { 0x7FFF_FFFF_FFFF_FFFFu64 }
@@ -1856,9 +1801,7 @@ fn try_emit_simd_fp_minmax(
     out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.node_views()),
 {
     let cc = if is_min { FlowCmpKind.slt } else { FlowCmpKind.sgt }
@@ -1956,9 +1899,7 @@ fn try_get_or_emit_splat(
     preheader_nodes: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(preheader_nodes, graph.node_views()),
 {
     let raw = scalar_val.raw_u32();
@@ -2035,9 +1976,7 @@ fn try_resolve_vec_operand(
     preheader_nodes: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(preheader_nodes, graph.node_views()),
 {
     let mapped = lookup_val_remap(vec_keys, vec_vals, scalar_val);
@@ -2083,10 +2022,7 @@ fn collect_addr_only_nodes(
     accesses: Slice<MemAccessRecord>,
     out_addr_nodes: *Vec<FlowNodeId, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- 收集连续访存的地址链上的 `ptr_elem`/`ptr_field`/地址 `int_add`/`int_mul`/`bit_shl`
     var cand = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
@@ -2171,10 +2107,7 @@ fn try_vectorize_one_theta_inner(
     report: *VectorizeReport,
     .scan_only: bool = false,
 ) -> ![AllocErr, FlowErr] bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return false while width_bytes != 16u32 and width_bytes != 32u32 and width_bytes != 64u32;
     if info.step != 1u64 {
@@ -4392,9 +4325,7 @@ pub fn try_vectorize_loop(
     .config: VectorizeConfig = VectorizeConfig.DEFAULT,
 ) -> ![AllocErr, FlowErr] VectorizeReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     var report = VectorizeReport.EMPTY;
@@ -4438,9 +4369,7 @@ pub fn vectorize_loop(
     .config: VectorizeConfig = VectorizeConfig.DEFAULT,
 ) -> !DecideAllocErr(alloc) !FlowErr VectorizeReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(
@@ -4456,9 +4385,7 @@ fn try_vectorize_candidates(
     .config: VectorizeConfig = VectorizeConfig.AVX2,
 ) -> ![AllocErr, FlowErr] VectorizeReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     var report = VectorizeReport.EMPTY;
@@ -4580,9 +4507,7 @@ pub fn auto_vectorize_loops(
     .isa: ?PipelineIsaMask = null,
 ) -> !DecideAllocErr(alloc) !FlowErr VectorizeReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(
@@ -4598,9 +4523,7 @@ pub fn try_auto_vectorize_loops(
     .isa: ?PipelineIsaMask = null,
 ) -> ![AllocErr, FlowErr] VectorizeReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     let eff_cfg = if tuning is snap? do {
@@ -4619,9 +4542,7 @@ pub fn try_auto_vectorize_scan_loops(
     .isa: ?PipelineIsaMask = null,
 ) -> ![AllocErr, FlowErr] VectorizeReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     let eff_cfg = if tuning is snap? do {
@@ -4640,9 +4561,7 @@ pub fn auto_vectorize_scan_loops(
     .isa: ?PipelineIsaMask = null,
 ) -> !DecideAllocErr(alloc) !FlowErr VectorizeReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(

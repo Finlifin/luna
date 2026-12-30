@@ -5,7 +5,6 @@ use emit_mach_inst.preg_to_gpr;
 use isel.X86MachOp;
 use luna_mach_ir.{MachBlockId, MachFunc, MachInstId, edit_range}
 use regs.{CondCode, Gpr64}
-use std.mem.Allocator;
 use std.prelude.*;
 
 struct EarlyClear {
@@ -23,7 +22,7 @@ fn plan_early_clear(
     insts: Slice<MachInstId>,
     start: usize,
     live_after: Slice<bool>,
-) -> ?EarlyClear where A :- Allocator, quote alloc: lift *A {
+) -> ?EarlyClear where use std.mem.alloc_binding {
     let producer = func.inst_row(insts[start].*)?;
     return null while not producer.flags.defs_flags or producer.flags.uses_flags;
     let op = X86MachOp.from_code(producer.opcode)?;

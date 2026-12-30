@@ -7,15 +7,13 @@ use graph.FlowGraph;
 use ids.{FlowNodeId, FlowValId}
 use luna_pool.{TermId, TypeId}
 use ops.{FlowIntBinOp, FlowPacket, OverflowMode, SimdSubOp, purity_rank}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use unroll.{CountedThetaInfo, lookup_val_remap, try_emit_const_int}
 use vectorize.{slice_contains_nid, try_emit_simd_op}
 
 fn literal(graph: *FlowGraph<.A = A, .allocator = alloc>, val: FlowValId) -> ?bool
-where
-    A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return null while val.is_region_arg();
     let row = graph.hot_row(FlowNodeId.from_index(val.slot_index())?)?;
@@ -38,7 +36,7 @@ fn is_mask(
     info: CountedThetaInfo,
     val: FlowValId,
     mask_nodes: Slice<FlowNodeId>,
-) -> bool where A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     return false while val.is_region_arg();
     let id? = FlowNodeId.from_index(val.slot_index()) else { return false; }
     return true while slice_contains_nid(mask_nodes, id);
@@ -62,9 +60,7 @@ fn is_mask(
 }
 
 fn operation(graph: *FlowGraph<.A = A, .allocator = alloc>, p: FlowPacket) -> ?SimdSubOp
-where
-    A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let code = graph.packet_aux(p, 0usize)?;
     let n = p.val_in.len();
@@ -85,7 +81,7 @@ fn can_combine(
     info: CountedThetaInfo,
     id: FlowNodeId,
     mask_nodes: Slice<FlowNodeId>,
-) -> bool where A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     let row? = graph.hot_row(id) else { return false; }
     return false while not (row.op matches .bool_logic or .int_binary)
         or row.result_ty.term() != TermId.ty_bool
@@ -123,8 +119,7 @@ fn emit(
     out: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out, graph.node_views()),
 {
     let op = operation(graph, p).ok_or(FlowErr.MalformedPacket)!;

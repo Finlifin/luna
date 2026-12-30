@@ -8,7 +8,7 @@ use silver_layout.{CornerRadii, Rect, Vec2, f32_abs, f32_clamp}
 use silver_raster.FillStyle;
 use silver_text.{FontErr, GlyphAtlas, InkSpans, TextLayout, TextShaper, TextStyle}
 use std.collections.Vec;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, realloc_effect}
+use std.mem.{Allocator, DecideAllocErr, alloc_effect, realloc_effect}
 use std.prelude.*;
 use wgpu_kit.LinearColor;
 
@@ -368,10 +368,7 @@ struct PositionedRun {
 }
 
 pub struct PrimitiveStream
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     commands: Vec<DrawCmd, .A = A, .allocator = allocator>,
     text_runs: Vec<PositionedRun>,
@@ -384,10 +381,7 @@ where
 }
 
 impl PrimitiveStream<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new() -> Self {
         PrimitiveStream<.A = A, .allocator = alloc> {

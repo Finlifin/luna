@@ -1,20 +1,18 @@
 use std.collections.VecDeque;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, realloc_effect}
+use std.mem.{DecideAllocErr, realloc_effect}
 use std.prelude.*;
 
 -- A single consumer sees a stable FIFO prefix between publication barriers.
 pub struct Events
 where
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     queue: VecDeque<T, .A = A, .allocator = allocator>,
     visible: usize,
 }
 
-impl Events<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: lift *A {
+impl Events<T, .A = A, .allocator = alloc> where T, use std.mem.alloc_binding {
     pub fn new() -> Self {
         Self { queue: VecDeque<T, .A = A, .allocator = alloc>.new(), visible: 0usize }
     }

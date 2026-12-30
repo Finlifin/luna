@@ -27,7 +27,7 @@ use reflect_schema.{
     variant_wire_name,
 }
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, FixedBufferAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, FixedBufferAllocator, deliver_alloc}
 use std.prelude.*;
 use traits.{BatchDeserialize, CursorDeserialize, DecodeCursor, InPlaceDeserialize, ZeroCopyDeserialize}
 
@@ -119,26 +119,17 @@ impl ByteCursor {
 }
 
 struct OwnedLabel
-where
-    .OA: Type = DefaultAllocator,
-    requires OA :- Allocator,
-    quote .oalloc: lift *OA = DefaultAllocator.default,
+where use std.mem.alloc_params as { A = OA, allocator = oalloc }
 {
     tag: u8,
     bytes: Vec<u8, .A = OA, .allocator = oalloc>,
 }
 
 impl CursorDeserialize<.mock, ByteCursor> for OwnedLabel<.OA = OA, .oalloc = oalloc>
-where
-    OA: Type,
-    requires OA :- Allocator,
-    quote oalloc: lift *OA,
+where use std.mem.alloc_binding as { A = OA, alloc = oalloc }
 {
     fn deserialize_cursor(cursor: *ByteCursor, budget: DecodeBudget) -> !DecideAllocErr(allocator) !DeserializeErr Self
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         -- Target's own allocator `oalloc` is passed directly, orthogonal to `cursor`!
         let _ = budget.enter()!;
@@ -165,9 +156,7 @@ struct AllocCursorBox {
 impl CursorDeserialize<.mock, ByteCursor> for AllocCursorBox {
     fn deserialize_cursor(cursor: *ByteCursor, budget: DecodeBudget) -> !DecideAllocErr(allocator) !DeserializeErr Self
     where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+        use std.mem.alloc_params,
         outcomes modify(cursor) and std.mem.alloc_effect(allocator),
     {
         let _ = budget.enter()!;
@@ -184,10 +173,7 @@ impl CursorDeserialize<.mock, ByteCursor> for AllocCursorBox {
 
 impl InPlaceDeserialize<.mock, ByteCursor> for AllocCursorBox {
     fn deserialize_into(cursor: *ByteCursor, budget: DecodeBudget, out: *MaybeUninit<Self>) -> !DecideAllocErr(allocator) !DeserializeErr void
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         let val = AllocCursorBox.as(CursorDeserialize<.mock, ByteCursor>).deserialize_cursor<.A = A, .allocator = allocator>(cursor, budget)!;
         unsafe {
@@ -207,10 +193,7 @@ impl BatchDeserialize<.mock, ByteCursor> for Digit {
         budget: DecodeBudget,
         slots: Slice<MaybeUninit<Self>>,
     ) -> !DecideAllocErr(allocator) !DeserializeErr BatchDecodeStatus
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         let _ = budget.enter()!;
         let cap = slots.len();

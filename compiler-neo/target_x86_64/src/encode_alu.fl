@@ -8,14 +8,11 @@ use fixup.LabelId;
 use isa.{InstImm, LegacyInst, OpcodeBytes, fits_i8}
 use luna_flow_ir.{FlowCmpKind, FlowIntBinOp}
 use regs.{CondCode, Gpr64, MemAddr, OpSize}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 impl:alu CodeBuffer<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- =========================================================================
     -- Baseline x86-64 ALU, Multiply/Divide, Shifts, and BSWAP

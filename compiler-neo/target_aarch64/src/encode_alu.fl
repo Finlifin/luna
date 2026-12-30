@@ -15,7 +15,7 @@ use regs.{
     Shift12,
     ShiftType,
 }
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 -- ADD/ADDS/SUB/SUBS (immediate): sf|op|S|100010|sh|imm12|Rn|Rd
@@ -260,10 +260,7 @@ pub pure fn encode_bitfield(
 }
 
 impl:alu CodeBuffer<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- ADD / SUB immediate (Rd and Rn are GprOrSp: sp valid, xzr NOT valid!)
     pub fn try_add_imm(

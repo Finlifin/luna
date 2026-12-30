@@ -7,7 +7,7 @@ use errors.SchedErr;
 use ids.{MachBlockId, MachInstId, PReg, VReg}
 use ir.{EditMove, MachFunc, MachOperand, OperandRole, RegTargetConfig}
 use luna_base.deliver_domain_alloc;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 
 ^attrs.layout.base_type(u8)
@@ -80,10 +80,7 @@ struct RawArc {
 derive Clone, Copy, Eq, Debug for RawArc;
 
 pub struct MachDdg
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub node_count: usize,
     pub offsets: Vec<u32, .A = A, .allocator = allocator>,
@@ -93,7 +90,7 @@ where
     pub sethi_ullman: Vec<u16, .A = A, .allocator = allocator>,
 }
 
-impl MachDdg<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl MachDdg<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub spec fn edges_view(*self) -> MemoryView = self.edges.buffer();
 
     pub spec fn state_view(*self) -> MemoryView {
@@ -502,7 +499,7 @@ fn spill_slots_alias(
     func: *MachFunc<.A = A, .allocator = alloc>,
     s1: usize,
     s2: usize,
-) -> bool where A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     return true while s1 == s2;
     if func.spill_slots.get(s1) is d1? do {
         if func.spill_slots.get(s2) is d2? do {
@@ -530,7 +527,7 @@ fn record_stack_access(
     slot: usize,
     write: bool,
     i: usize,
-) where A :- Allocator, quote alloc: lift *A {
+) where use std.mem.alloc_binding {
     for s in 0usize..writes.len() {
         continue while not spill_slots_alias(func, slot, s);
         if writes.get(s).unwrap() is w? do {
@@ -594,7 +591,7 @@ fn record_edit_move_deps(
     bypass_info: ?Slice<BypassInfo>,
     ed: EditMove,
     i: usize,
-) where A :- Allocator, quote alloc: lift *A {
+) where use std.mem.alloc_binding {
     let slot_count = slot_last_write.len();
     if ed.src.as_reg() is sp? do {
         let pf = sp.flat_index();
@@ -636,8 +633,7 @@ fn build_block_ddg_core(
     post_ra: bool,
 ) -> !SchedErr MachDdg
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, .heap) and read(latencies, bypass_info) and kill(.heap) and system(),
 {
     let insts = func.block_inst_slice(block);
@@ -1243,8 +1239,7 @@ pub fn build_block_ddg_latencies(
     .post_ra: bool = false,
 ) -> !SchedErr MachDdg
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, .heap) and read(latencies) and kill(.heap) and system(),
 {
     build_block_ddg_core(func, block, latencies, null, null, target, post_ra)
@@ -1262,8 +1257,7 @@ pub fn build_block_ddg_with_bypass(
     .post_ra: bool = false,
 ) -> !SchedErr MachDdg
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, .heap) and read(info) and kill(.heap) and system(),
 {
     build_block_ddg_core(func, block, Slice<u16>.empty(), info, read_advance_of, target, post_ra)
@@ -1277,8 +1271,7 @@ pub fn build_block_ddg(
     .post_ra: bool = false,
 ) -> !SchedErr MachDdg
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, .heap) and kill(.heap) and system(),
 {
     let insts = func.block_inst_slice(block);
@@ -1299,8 +1292,7 @@ pub fn apply_cc22_reductions(
     block: MachBlockId,
 ) -> !SchedErr usize
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(ddg, func, .heap) and kill(ddg.state_view(), .heap) and system(),
 {
     let n = ddg.node_count.*;

@@ -2,7 +2,7 @@ use builtin.fmt.{ByteWriter, Debug}
 use builtin.iterator.emit_item;
 use collections.hash_map.{HashMap, HashMapIter, HashMapKeysIter}
 use hash.rapid.RapidBuildHasher;
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, TryCloneInAlloc, deliver_alloc}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, TryCloneInAlloc, deliver_alloc}
 
 {-
     Hash-indexed set `HashSet<T, .S, .A, .allocator>` and consuming iterator
@@ -18,9 +18,7 @@ where
     T,
     .S: Type = RapidBuildHasher,
     requires S :- BuildHasher,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     raw_map: HashMap<T, void, .S = S, .A = A, .allocator = allocator>,
 }
@@ -30,9 +28,7 @@ where
     T,
     S: Type,
     requires S :- BuildHasher + Default,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub fn new() -> Self {
         HashSet<T, .S = S, .A = A, .allocator = alloc> { raw_map: HashMap<T, void, .S = S, .A = A, .allocator = alloc>.new() }
@@ -53,9 +49,7 @@ where
     T,
     S: Type,
     requires S :- BuildHasher + Default,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn default() -> Self = HashSet<T, .S = S, .A = A, .allocator = alloc>.new();
 }
@@ -65,9 +59,7 @@ where
     T,
     S: Type,
     requires S :- BuildHasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub fn with_hasher(hash_builder: S) -> Self {
         HashSet<T, .S = S, .A = A, .allocator = alloc> { raw_map: HashMap<T, void, .S = S, .A = A, .allocator = alloc>.with_hasher(hash_builder) }
@@ -138,9 +130,7 @@ where
     S: Type,
     requires S :- BuildHasher,
     requires S.HasherTy :- Hasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub fn try_insert(*self, value: T) -> !AllocErr bool
     where
@@ -192,9 +182,7 @@ where
         OS: Type,
         requires OS :- BuildHasher,
         requires OS.HasherTy :- Hasher,
-        B: Type,
-        requires B :- Allocator,
-        quote other_alloc: lift *B,
+        use mem.allocator.alloc_binding as { A = B, alloc = other_alloc },
     {
         return false while self.raw_map.len() > other.raw_map.len();
         let cap = self.raw_map.bucket_count();
@@ -214,9 +202,7 @@ where
         OS: Type,
         requires OS :- BuildHasher,
         requires OS.HasherTy :- Hasher,
-        B: Type,
-        requires B :- Allocator,
-        quote other_alloc: lift *B,
+        use mem.allocator.alloc_binding as { A = B, alloc = other_alloc },
     {
         let cap = self.raw_map.bucket_count();
         for i in 0usize..cap {
@@ -251,9 +237,7 @@ where
     T :- TryCloneInAlloc,
     S: Type,
     requires S :- BuildHasher + TryCloneInAlloc,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     spec fn try_clone_alloc_view(*self) -> MemoryView {
         HashMap<T, void, .S = S, .A = A, .allocator = alloc>.as(TryCloneInAlloc).try_clone_alloc_view(self.raw_map)
@@ -270,9 +254,7 @@ where
     T :- TryCloneInAlloc,
     S: Type,
     requires S :- BuildHasher + TryCloneInAlloc,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     assoc Err: Type = AllocErr;
 
@@ -294,12 +276,8 @@ where
     OS: Type,
     requires OS :- BuildHasher,
     requires OS.HasherTy :- Hasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    B: Type,
-    requires B :- Allocator,
-    quote other_alloc: lift *B,
+    use mem.allocator.alloc_binding,
+    use mem.allocator.alloc_binding as { A = B, alloc = other_alloc },
 {
     fn eq(*self, other: *HashSet<T, .S = OS, .A = B, .allocator = other_alloc>) -> bool {
         self.raw_map.len() == other.raw_map.len() and self.is_subset(other)
@@ -349,9 +327,7 @@ impl IntoIterator for HashSetRefIter<T> where T {
 pub struct HashSetIter
 where
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     raw_iter: HashMapIter<T, void, .A = A, .allocator = allocator>,
 }
@@ -359,9 +335,7 @@ where
 impl Iterator for HashSetIter<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     assoc Item: Type = T;
 
@@ -379,9 +353,7 @@ where
     T,
     S: Type,
     requires S :- BuildHasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     assoc Iter: Type = HashSetIter<T, .A = A, .allocator = alloc>;
 
@@ -395,9 +367,7 @@ where
     T :- Debug,
     S: Type,
     requires S :- BuildHasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.raw_map.write_debug_keys(output)
@@ -409,9 +379,7 @@ where
     T,
     S: Type,
     requires S :- BuildHasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn as_ref(*self) -> *HashMap<T, void, .S = S, .A = A, .allocator = alloc> = self.raw_map;
 }

@@ -8,7 +8,6 @@ use builtin.{Clone, Copy, Eq, Integer, Slice, Symbol, Type, bool, u32, usize}
 use errors.TensorErr;
 use meta.List;
 use std.collections.Vec;
-use std.mem.{Allocator, DefaultAllocator}
 
 pub enum DTypeTag {
     bool_dt,
@@ -107,10 +106,7 @@ derive Clone, Copy, Eq, Debug for DeviceId;
     default global allocator).
 -}
 pub struct TensorLayout
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     dtype: DTypeTag,
     order: MemoryOrder,
@@ -120,10 +116,7 @@ where
 }
 
 impl TensorLayout<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn rank(*self) -> usize {
         self.shape.len()

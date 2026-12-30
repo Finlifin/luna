@@ -19,7 +19,7 @@ use body_ids.{ExprId, LocalIdx, PatId, RawOp, RawPatOp}
 use builder.BodyErr;
 use builtin.math.{bit_and, bit_or, bit_xor}
 use luna_pool.{RawTermTag, SemanticPool, TermId}
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 const SIGN_BIT_U128: u128 = 0x8000_0000_0000_0000_0000_0000_0000_0000u128;
@@ -161,19 +161,13 @@ impl IntInterval {
 }
 
 pub struct IntervalSet
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub ranges: Vec<IntInterval, .A = A, .allocator = allocator>,
 }
 
 impl IntervalSet<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn empty() -> Self = Self { ranges: Vec<IntInterval, .A = A, .allocator = alloc>.new() }
 
@@ -513,20 +507,14 @@ impl BitCube {
 }
 
 pub struct BitCubeSet
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub width: u32,
     pub cubes: Vec<BitCube, .A = A, .allocator = allocator>,
 }
 
 impl BitCubeSet<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn empty(width: u32) -> Self =
         Self { width: width, cubes: Vec<BitCube, .A = A, .allocator = alloc>.new() }
@@ -709,7 +697,7 @@ impl ScalarDomain {
         pool: *SemanticPool<.A = A, .allocator = alloc>,
         ty: TermId,
         pointer_bits: ?u32,
-    ) -> Self where A :- Allocator, quote alloc: lift *A {
+    ) -> Self where use std.mem.alloc_binding {
         return Self {} while not pool.contains(ty);
         if pool.tag_of(ty) == RawTermTag.primitive_bitvec {
             let width = pool.data_of(ty);
@@ -750,10 +738,7 @@ pub struct DomainEvidence {
 derive Clone, Copy for DomainEvidence;
 
 pub struct OwnedDomainEvidence
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub root: ScalarDomain,
     pub locals: Vec<ScalarDomain, .A = A, .allocator = allocator>,
@@ -763,10 +748,7 @@ where
 }
 
 impl OwnedDomainEvidence<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn as_evidence(*self) -> &self DomainEvidence =
         DomainEvidence {
@@ -788,12 +770,8 @@ pub fn try_extract_domain_evidence(
     .literal_types: Slice<Tuple<PatId, TermId>> = Slice<Tuple<PatId, TermId>>.empty(),
 ) -> !AllocErr OwnedDomainEvidence<.A = BA, .allocator = balloc>
 where
-    BA: Type,
-    requires BA :- Allocator,
-    quote balloc: lift *BA,
-    PA: Type,
-    requires PA :- Allocator,
-    quote palloc: lift *PA,
+    use std.mem.alloc_binding as { A = BA, alloc = balloc },
+    use std.mem.alloc_binding as { A = PA, alloc = palloc },
 {
     let root = ScalarDomain.from_type(pool, subject, pointer_bits);
     let slots = body.locals_slice();
@@ -845,12 +823,8 @@ fn try_record_pool_term(
     int_terms: *Vec<IntTermValue, .A = BA, .allocator = balloc>,
 ) -> !AllocErr void
 where
-    BA: Type,
-    requires BA :- Allocator,
-    quote balloc: lift *BA,
-    PA: Type,
-    requires PA :- Allocator,
-    quote palloc: lift *PA,
+    use std.mem.alloc_binding as { A = BA, alloc = balloc },
+    use std.mem.alloc_binding as { A = PA, alloc = palloc },
 {
     return while not pool.contains(term);
     pool.tag_of(term) match {
@@ -950,9 +924,7 @@ pub fn extract_const_int_key(
     int_terms: Slice<IntTermValue>,
 ) -> ?u128
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(body, int_terms),
 {
     let op = body.op_of(expr)?;
@@ -994,10 +966,7 @@ where
 }
 
 fn is_local_read(body: *BodyIr<.A = A, .allocator = alloc>, expr: ExprId, local: u32) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let op? = body.op_of(expr) else { return false; }
     return false while op != RawOp.local;
@@ -1051,9 +1020,7 @@ pub fn try_extract_int_guard_set(
     depth: usize,
 ) -> !AllocErr ?IntervalSet<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(body, int_terms) and std.mem.alloc_effect(alloc),
 {
     let meta? = body.locals.get(obs_local.as(usize)) else { return null; }
@@ -1071,10 +1038,7 @@ fn guard_set(
     depth: usize,
     fuel: *usize,
 ) -> !AllocErr ?IntervalSet<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- A DAG can reuse both arms of a logical operation. Bound total work
     -- as well as recursion, falling back to the original guard on exhaustion.
@@ -1136,9 +1100,7 @@ pub fn extract_pat_int_key(
     int_terms: Slice<IntTermValue>,
 ) -> ?u128
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(body, int_terms),
 {
     let op = body.pat_op(pat)?;
@@ -1172,9 +1134,7 @@ pub fn extract_bit_slice_expr(
     expr: ExprId,
 ) -> ?Tuple<u32, u32, u32>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(body),
 {
     -- Follow conversions without growing the call stack. Visiting more
@@ -1215,9 +1175,7 @@ pub fn extract_slice_bit_cube(
     bit_terms: Slice<BitTermValue>,
 ) -> ?BitCube
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(body, bit_terms),
 {
     let op = body.pat_op(pat)?;
@@ -1247,9 +1205,7 @@ pub fn extract_full_bit_cube(
     bit_terms: Slice<BitTermValue>,
 ) -> ?BitCube
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(body, bit_terms),
 {
     extract_slice_bit_cube(body, total_width, 0u32, total_width, pat, bit_terms)

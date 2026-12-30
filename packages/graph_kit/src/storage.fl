@@ -1,9 +1,9 @@
 use builtin.iterator.emit_item;
 use collections_ext.{DirectedGraphView, EdgeDirection, GraphErr, GraphView}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
-struct Vertex where N, A :- Allocator, quote allocator: lift *A {
+struct Vertex where N, use std.mem.alloc_binding as { alloc = allocator } {
     value: N,
     out: Vec<usize, .A = A, .allocator = allocator>,
     incoming: Vec<usize, .A = A, .allocator = allocator>,
@@ -19,16 +19,14 @@ pub struct Graph
 where
     N,
     E,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     vertices: Vec<Vertex<N, A, allocator>, .A = A, .allocator = allocator>,
     edges: Vec<Edge<E>, .A = A, .allocator = allocator>,
     directed: bool,
 }
 
-impl Graph<N, E, .A = A, .allocator = alloc> where N, E, A :- Allocator, quote alloc: lift *A {
+impl Graph<N, E, .A = A, .allocator = alloc> where N, E, use std.mem.alloc_binding {
     pub pure fn new(.directed: bool = true) -> Self {
         Self {
             vertices: Vec<Vertex<N, A, alloc>, .A = A, .allocator = alloc>.new(),
@@ -157,7 +155,7 @@ impl Graph<N, E, .A = A, .allocator = alloc> where N, E, A :- Allocator, quote a
     pub fn csr(*self) -> !DecideAllocErr(alloc) Csr<.A = A, .allocator = alloc> = deliver_alloc<alloc>(self.try_csr());
 }
 
-impl GraphView for Graph<N, E, .A = A, .allocator = alloc> where N, E, A :- Allocator, quote alloc: lift *A {
+impl GraphView for Graph<N, E, .A = A, .allocator = alloc> where N, E, use std.mem.alloc_binding {
     assoc NodeId: Type = usize;
     assoc EdgeId: Type = usize;
     assoc NodeWeight: Type = N;
@@ -192,7 +190,7 @@ impl GraphView for Graph<N, E, .A = A, .allocator = alloc> where N, E, A :- Allo
     }
 }
 
-impl DirectedGraphView for Graph<N, E, .A = A, .allocator = alloc> where N, E, A :- Allocator, quote alloc: lift *A {
+impl DirectedGraphView for Graph<N, E, .A = A, .allocator = alloc> where N, E, use std.mem.alloc_binding {
     fn in_degree(*self, node: usize) -> usize {
         let v? = self.vertices.get_ref(node) else { return 0usize; }
         v.incoming.len()
@@ -213,25 +211,19 @@ impl DirectedGraphView for Graph<N, E, .A = A, .allocator = alloc> where N, E, A
 }
 
 struct Rows
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     starts: Vec<usize, .A = A, .allocator = allocator>,
     targets: Vec<usize, .A = A, .allocator = allocator>,
 }
 
-impl Rows<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl Rows<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     fn degree(*self, i: usize) -> usize = self.starts[i + 1usize].* - self.starts[i].*;
     fn at(*self, i: usize, j: usize) -> usize = self.targets[self.starts[i].* + j].*;
 }
 
 pub struct Csr
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     forward: Rows<.A = A, .allocator = allocator>,
     reverse: Rows<.A = A, .allocator = allocator>,
@@ -241,7 +233,7 @@ where
 impl use traversal.walks;
 impl use dominance.analysis;
 
-impl Csr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl Csr<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn len(*self) -> usize = self.forward.starts.len() - 1usize;
     pub fn arc_count(*self) -> usize = self.forward.targets.len();
     pub fn is_directed(*self) -> bool = self.directed.*;

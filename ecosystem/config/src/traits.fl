@@ -1,6 +1,6 @@
 use builtin.{Slice, Symbol, Type, str, u8}
 use errors.ConfigErr;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.DecideAllocErr;
 
 {-
     Format-parameterized configuration deserialization protocol
@@ -14,9 +14,7 @@ use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 pub trait ConfigLoad where format: Symbol {
     fn load_config(bytes: Slice<u8>) -> !DecideAllocErr(allocator) !ConfigErr Self
     where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default;
+        use std.mem.alloc_params;
 }
 
 {-

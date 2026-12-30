@@ -8,7 +8,7 @@ use encoding.{Roles, Word, data_is_term}
 use luna_base.{DeclId, ExtraSlice}
 use pool.SemanticPool;
 use runtime_env.{OpenInstanceKey, RuntimeAtom}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 use storage.PoolLocal;
 use term_ids.{RawTermTag, RuntimeEnvId, TermId, TypeRef}
@@ -21,7 +21,7 @@ fn reach_path(
     pool: *SemanticPool<.A = P, .allocator = pa>,
     owner: TermId,
     index: usize,
-) -> bool where P :- Allocator, quote pa: lift *P {
+) -> bool where use std.mem.alloc_binding as { A = P, alloc = pa } {
     index == 2usize
         and pool.tag_of(owner) == RawTermTag.refinement
         and pool.extra_word(owner, 1usize) == TermId.ty_reachability.raw_u32()
@@ -29,13 +29,13 @@ fn reach_path(
 
 -- A substitution has one binder depth and one alpha map for all inputs,
 -- including the signature and the types of the holes it introduces.
-struct Rewrite where A :- Allocator, quote alloc: lift *A {
+struct Rewrite where use std.mem.alloc_binding {
     atoms: Vec<RuntimeAtom, .A = A, .allocator = alloc>,
     abstract_rigid: bool,
     local: ?*PoolLocal = null,
 }
 
-impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
+impl Rewrite<A, alloc> where use std.mem.alloc_binding {
     fn new(open: bool, .local: ?*PoolLocal = null) -> Self =
         Self {
             atoms: Vec<RuntimeAtom, .A = A, .allocator = alloc>.new(),
@@ -267,7 +267,7 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
     }
 }
 
-impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:substitutions SemanticPool<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn try_runtime_hole(*self, index: u16, .local: ?*PoolLocal = null) -> !AllocErr TermId
     where
         outcomes self.intern_local_outcomes(alloc, local),

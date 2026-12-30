@@ -6,7 +6,7 @@
 use luna_base.{DeclId, ExtraSlice, deliver_domain_alloc}
 use pool.SemanticPool;
 use std.collections.HashMap;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use term_ids.{RawTermTag, Sort, TermId, TypeRef}
 use worlds.{DiscreteNiche, LayoutErr, LayoutWorld, NicheKind, TypeLayout}
@@ -75,10 +75,7 @@ fn tagged(size: u64, align: u32, count: usize) -> !LayoutErr TypeLayout {
 }
 
 pub struct PoolLayoutWorld
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     impl use packed.packed_layout;
 
@@ -102,7 +99,7 @@ where
     offsets: Vec<u64, .A = A, .allocator = allocator>,
 }
 
-impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl PoolLayoutWorld<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn new(
         pool: *SemanticPool<.A = A, .allocator = alloc>,
         .pointer_bytes: u32 = 8u32,
@@ -858,7 +855,7 @@ impl LayoutWorld for PoolLayoutWorld {
 -- ordinary arguments without opening a normal-form head. Concatenation
 -- parts are collections or individual elements, never storage fields
 -- merely because they occur in a list's extra column.
-impl:products SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:products SemanticPool<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     fn collect_product(
         *self,
         arg: TermId,

@@ -15,7 +15,7 @@ use manifest.{
 }
 use paths.{check_relative, default_entry}
 use semver_kit.{VersionRef, VersionReq}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.path.Path;
 use std.prelude.*;
 use values.{Document, Value}
@@ -106,14 +106,14 @@ fn mode(text: ?str) -> !ManifestErr ?BuildMode {
     }
 }
 
-struct Decoder where A :- Allocator, quote alloc: lift *A {
+struct Decoder where use std.mem.alloc_binding {
     doc: *Document,
     root: str,
     inputs: ?*GraphInputs = null,
     vfs: ?*vfs_kit.Vfs = null,
 }
 
-impl Decoder<A, alloc> where A :- Allocator, quote alloc: lift *A {
+impl Decoder<A, alloc> where use std.mem.alloc_binding {
     fn validate(*self, obj: ExtraSlice, schema: Schema) -> !ManifestErr void {
         for i in obj.start_usize()..obj.end_usize() {
             let key? = self.doc.*.entries[i].key.* else { return error ManifestErr.ParseFailed; }

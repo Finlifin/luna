@@ -3,7 +3,7 @@ use isel.X86MachOp;
 use luna_base.{ExtraSlice, SymId}
 use luna_flow_ir.FlowFloatBinOp;
 use luna_mach_ir.{MachBlockId, MachFunc, MachInstFlags, MachInstId, MachOperand, SpillSlotDesc, VReg}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 -- A frame index is available in every block and has no register inputs.
@@ -13,9 +13,7 @@ pub fn try_sink_frame_addresses(
     func: *MachFunc<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] bool
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc),
 {
     return false while func.block_count() < 2usize
@@ -151,9 +149,7 @@ pure fn is_sinkable_scalar_load(op: X86MachOp) -> bool =
 -- dominance while eliminating live-across prologue spill pressure.
 fn try_sink_single_arm_loads(func: *MachFunc<.A = A, .allocator = alloc>) -> ![AllocErr, X86CodegenErr] bool
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc),
 {
     return false while func.block_count() < 2usize
@@ -336,10 +332,7 @@ fn guarded_successor(
     source: MachBlockId,
     site: MachBlockId,
 ) -> ?MachBlockId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var cur = site;
     let depth = func.blocks.get(source.index())?.loop_depth;
@@ -361,9 +354,7 @@ pub fn try_sink_guarded_arithmetic(
     func: *MachFunc<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] bool
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc),
 {
     return false while func.block_count() < 3usize

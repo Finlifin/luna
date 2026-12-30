@@ -9,7 +9,6 @@ use luna_pool.{TermId, TypeRef}
 use ptc.{Evidence, PtcProp}
 use search.{Query, Search, TrialErr}
 use solver.TermNormalizer;
-use std.mem.Allocator;
 use std.prelude.*;
 
 fn contains_rigid_type(pool: *luna_pool.SemanticPool, term: TermId, depth: u32) -> bool {
@@ -33,12 +32,9 @@ fn contains_rigid_type(pool: *luna_pool.SemanticPool, term: TermId, depth: u32) 
 
 impl:requirements Search<OA, oa, IA, ia, PA, pa, .N = N>
 where
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
     N: Type,
     requires N :- TermNormalizer,
 {

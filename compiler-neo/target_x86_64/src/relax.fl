@@ -32,9 +32,7 @@ pub fn try_record_branches(
     first: usize,
 ) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         modify(edits, A.as(Allocator).alloc_state_view(alloc))
             and read(sites, .heap)
@@ -118,10 +116,7 @@ fn plan_layout(edits: Slice<LayoutEdit>, sites: Slice<LabelFixup>, labels: Slice
 }
 
 impl:relaxation CodeBuffer<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- Only used on the instruction stream, before any base-relative table
     -- entries. Every existing PC-relative fixup ends at the next instruction.

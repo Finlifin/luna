@@ -6,11 +6,11 @@
 use config.{FormatConfig, FormatErr, NewlineStyle}
 use doc.{Doc, Docs, LayoutErr}
 use spacing.{Binary, Gap}
-use std.mem.{AllocErr, Allocator, realloc_effect}
+use std.mem.{AllocErr, realloc_effect}
 use std.prelude.*;
 use unicode_kit.display_width;
 
-struct AnnotatedLine where A :- Allocator, quote alloc: lift *A {
+struct AnnotatedLine where use std.mem.alloc_binding {
     code: String<.A = A, .allocator = alloc>,
     column: usize,
     source_column: usize,
@@ -44,10 +44,7 @@ struct ListGroup {
 derive Clone, Copy for ListGroup;
 
 struct Lines
-where
-    .A: Type = std.mem.DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = std.mem.DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     output: String<.A = A, .allocator = allocator>,
     docs: Docs<.A = A, .allocator = allocator>,
@@ -67,7 +64,7 @@ where
     continued: bool = false,
 }
 
-impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl Lines<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     spec fn emit_outcomes(*self, allocator: *A) -> MemoryEffect =
         realloc_effect(
             self,

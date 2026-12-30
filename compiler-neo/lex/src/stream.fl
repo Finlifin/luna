@@ -17,7 +17,7 @@ use luna_base.{ExtraSlice, OpPostfix, StringPool, SymId, deliver_domain_alloc, e
 use raw_input.MacroLexBinding;
 use soa_kit.{SoaRecord, SoaVec}
 use source_map.{FileId, SourceMap, SourceSpan}
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr}
 use std.prelude.*;
 use token.{TokenId, TokenKind}
 use trivia.TriviaPiece;
@@ -50,9 +50,7 @@ pub struct TokenStream
 where
     quote map: *SourceMap,
     quote file: FileId,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     hot: SoaVec<TokenHotRow, .A = A, .allocator = allocator>,
     trivia_ranges: SoaVec<TokenTriviaRangeRow, .A = A, .allocator = allocator>,
@@ -64,9 +62,7 @@ impl TokenStream<map, file, .A = A, .allocator = alloc>
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub spec fn hot_view(*self) -> MemoryView {
         self.hot.buffer()
@@ -144,9 +140,7 @@ fn empty_stream() -> TokenStream<map, file, .A = A, .allocator = allocator>
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote allocator: lift *A,
+    use std.mem.alloc_binding as { alloc = allocator },
 {
     TokenStream<map, file, .A = A, .allocator = allocator> {
         hot: SoaVec<TokenHotRow, .A = A, .allocator = allocator>.new(),
@@ -164,12 +158,8 @@ pub fn tokenize_file(
 where
     quote map: *SourceMap,
     quote file: FileId,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
-    SA: Type,
-    requires SA :- Allocator,
-    quote salloc: lift *SA,
+    use std.mem.alloc_params,
+    use std.mem.alloc_binding as { A = SA, alloc = salloc },
     outcomes
         modify(
         strings,

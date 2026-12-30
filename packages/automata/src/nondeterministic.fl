@@ -1,6 +1,6 @@
 use alphabet.{AutomatonErr, CharSet, END, Span, State, deliver, rank}
 use deterministic.Dfa;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, Id, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 struct Edge {
@@ -12,16 +12,13 @@ struct Edge {
 derive Clone, Copy for Edge;
 
 pub struct Nfa
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     final_states: Vec<bool, .A = A, .allocator = allocator>,
     edges: Vec<Edge, .A = A, .allocator = allocator>,
 }
 
-impl Nfa<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl Nfa<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn new() -> Self {
         Self { final_states: Vec<bool, .A = A, .allocator = alloc>.new(), edges: Vec<Edge, .A = A, .allocator = alloc>.new() }
     }
@@ -62,8 +59,7 @@ impl Nfa<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
 
     pub fn on_set(*self, source: State, set: *CharSet<.A = B, .allocator = other>, target: State) -> !DecideAllocErr(alloc) !AutomatonErr void
     where
-        B :- Allocator,
-        quote other: lift *B,
+        use std.mem.alloc_binding as { A = B, alloc = other },
         outcomes realloc_effect(self, self.edges.buffer(), alloc) and read(set),
     {
         self.check(source)!;

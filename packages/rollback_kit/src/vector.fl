@@ -1,5 +1,5 @@
 use journal.{CheckpointErr, UndoLog}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, alloc_effect, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 enum Change where T {
@@ -10,15 +10,13 @@ enum Change where T {
 pub struct RollbackVec
 where
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     items: Vec<T, .A = A, .allocator = allocator>,
     log: UndoLog<Change<T>, .A = A, .allocator = allocator>,
 }
 
-impl RollbackVec<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: lift *A {
+impl RollbackVec<T, .A = A, .allocator = alloc> where T, use std.mem.alloc_binding {
     spec fn checkpoint_effect(*self, allocator: *A) -> MemoryEffect {
         realloc_effect(self, self.log.buffer(), allocator)
     }

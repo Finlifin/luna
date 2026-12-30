@@ -1,4 +1,4 @@
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc, usize_size_align}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, RawBlock, deliver_alloc, usize_size_align}
 use mem.layout.Layout;
 
 {-
@@ -228,10 +228,7 @@ pub struct ArenaMark {
 derive Clone, Copy, Eq for ArenaMark;
 
 pub struct ArenaAllocator
-where
-    .Backing: Type = DefaultAllocator,
-    requires Backing :- Allocator,
-    quote .backing: lift *Backing = DefaultAllocator.default,
+where use mem.allocator.alloc_params as { A = Backing, allocator = backing }
 {
     raw_cursor: usize,
     raw_end: usize,
@@ -248,10 +245,7 @@ where
 }
 
 impl Drop for ArenaAllocator<.Backing = Backing, .backing = backing>
-where
-    Backing: Type,
-    requires Backing :- Allocator,
-    quote backing: lift *Backing,
+where use mem.allocator.alloc_binding as { A = Backing, alloc = backing }
 {
     fn drop(*self) {
         unsafe {
@@ -261,10 +255,7 @@ where
 }
 
 impl ArenaAllocator<.Backing = Backing, .backing = backing>
-where
-    Backing: Type,
-    requires Backing :- Allocator,
-    quote backing: lift *Backing,
+where use mem.allocator.alloc_binding as { A = Backing, alloc = backing }
 {
     pub pure fn new() -> Self {
         ArenaAllocator<.Backing = Backing, .backing = backing> {
@@ -791,10 +782,7 @@ where
 }
 
 unsafe impl Allocator for ArenaAllocator<.Backing = Backing, .backing = backing>
-where
-    Backing: Type,
-    requires Backing :- Allocator,
-    quote backing: lift *Backing,
+where use mem.allocator.alloc_binding as { A = Backing, alloc = backing }
 {
     spec fn alloc_state_view(*self) -> MemoryView {
         union_view(self, Backing.alloc_state_view(backing))

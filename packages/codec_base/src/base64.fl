@@ -1,7 +1,7 @@
 use builtin.fmt.ByteWriter;
 use encoding.{CodecErr, PaddingMode, WireEncode}
 use luts.{b64_std_dec_lut, b64_std_enc_lut, b64_url_dec_lut, b64_url_enc_lut}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 use wire.{deliver_decode, encoded_len, should_emit_pad}
 
@@ -352,10 +352,7 @@ pub fn decode_base64_into(input: str, out: *W, .config: Base64Config = Base64Con
 }
 
 fn encode_base64_alloc(input: Slice<u8>, config: Base64Config) -> !AllocErr String<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     let len = input.len();
     let emit_pad = should_emit_pad(config.padding);
@@ -375,19 +372,13 @@ pub fn encode_base64(
     input: Slice<u8>,
     .config: Base64Config = Base64Config.new(),
 ) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     deliver_alloc<allocator>(encode_base64_alloc<.A = A, .allocator = allocator>(input, config))
 }
 
 fn decode_base64_alloc(input: str, config: Base64Config) -> ![AllocErr, CodecErr] Vec<u8, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     let total = input.len();
     if total == 0usize {
@@ -421,10 +412,7 @@ pub fn decode_base64(
     input: str,
     .config: Base64Config = Base64Config.new(),
 ) -> !DecideAllocErr(allocator) !CodecErr Vec<u8, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     deliver_decode<allocator>(decode_base64_alloc<.A = A, .allocator = allocator>(input, config))
 }

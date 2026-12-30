@@ -10,7 +10,7 @@
 use builtin.iterator.emit_item;
 use builtin.{Tuple, Type, bool, usize, void}
 use errors.GraphErr;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.DecideAllocErr;
 
 pub trait PersistentSeq {
     assoc Element: Type;
@@ -25,21 +25,15 @@ pub trait PersistentSeq {
 
     fn push_back_persistent(*self, value: Element) -> !DecideAllocErr(allocator) Self
     where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default;
+        use std.mem.alloc_params;
 
     fn pop_back_persistent(*self) -> !DecideAllocErr(allocator) ?Tuple<Self, Element>
     where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default;
+        use std.mem.alloc_params;
 
     fn update_persistent(*self, index: usize, value: Element) -> !DecideAllocErr(allocator) !GraphErr Self
     where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default;
+        use std.mem.alloc_params;
 
     inline fn iter_elements(*self) -> #emit_item<*Element> void;
 }
@@ -58,15 +52,11 @@ pub trait PersistentMap {
 
     fn insert_persistent(*self, key: Key, value: Value) -> !DecideAllocErr(allocator) Self
     where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default;
+        use std.mem.alloc_params;
 
     fn remove_persistent(*self, key: *Key) -> !DecideAllocErr(allocator) Tuple<Self, ?Value>
     where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default;
+        use std.mem.alloc_params;
 
     inline fn iter_entries(*self) -> #emit_item<Tuple<*Key, *Value>> void;
 }
@@ -84,15 +74,11 @@ pub trait PersistentSet {
 
     fn insert_persistent(*self, elem: Element) -> !DecideAllocErr(allocator) Self
     where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default;
+        use std.mem.alloc_params;
 
     fn remove_persistent(*self, elem: *Element) -> !DecideAllocErr(allocator) Tuple<Self, bool>
     where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default;
+        use std.mem.alloc_params;
 
     inline fn iter_elements(*self) -> #emit_item<*Element> void;
 }

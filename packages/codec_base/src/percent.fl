@@ -1,7 +1,7 @@
 use builtin.fmt.ByteWriter;
 use encoding.{CodecErr, WireEncode}
 use luts.{hex_dec_lut, hex_lower_pair_lut, hex_upper_pair_lut, rfc3986_unreserved_lut}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 use wire.deliver_decode;
 
@@ -121,10 +121,7 @@ pub fn decode_percent_into(input: str, out: *W, .plus_as_space: bool = false) ->
 }
 
 fn encode_percent_alloc(input: Slice<u8>, uppercase: bool, space_as_plus: bool) -> !AllocErr String<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     var buf = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(input.len())!;
     write_percent(input, buf.ref, uppercase, space_as_plus)!;
@@ -136,19 +133,13 @@ pub fn encode_percent(
     .uppercase: bool = true,
     .space_as_plus: bool = false,
 ) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     deliver_alloc<allocator>(encode_percent_alloc<.A = A, .allocator = allocator>(input, uppercase, space_as_plus))
 }
 
 fn decode_percent_alloc(input: str, plus_as_space: bool) -> ![AllocErr, CodecErr] Vec<u8, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     var buf = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(input.len())!;
     decode_percent_into(input, buf.ref, .plus_as_space = plus_as_space)!;
@@ -156,10 +147,7 @@ where
 }
 
 pub fn decode_percent(input: str, .plus_as_space: bool = false) -> !DecideAllocErr(allocator) !CodecErr Vec<u8, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     deliver_decode<allocator>(decode_percent_alloc<.A = A, .allocator = allocator>(input, plus_as_space))
 }

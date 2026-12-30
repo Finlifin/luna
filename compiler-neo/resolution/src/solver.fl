@@ -21,7 +21,6 @@ use overlay.{ImplOverlay, WaitKey}
 use ptc.{PtcSolver, PtcUnknownReason}
 use search.{Query, Search, Selection}
 use std.mem.AllocErr;
-use std.mem.Allocator;
 use std.prelude.*;
 
 pub enum PatternProtoKind {
@@ -141,12 +140,9 @@ pub fn select_trait_impl(
 ) -> SelectOutcome
 where
     quote fcu: *Fcu,
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
 {
     var search = Search<
         OA,
@@ -177,12 +173,9 @@ pub fn select_trait_impl_with_normalizer(
 ) -> SelectOutcome
 where
     quote fcu: *Fcu,
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
     N: Type,
     requires N :- TermNormalizer,
 {
@@ -223,12 +216,9 @@ pub fn select_infer_impl(
 ) -> SelectOutcome
 where
     quote fcu: *Fcu,
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
     outcomes
         modify(pt, inf, ptc, fcu, builder'cell) and read(overlay, trait_args, delivery'cell)
             and kill(
@@ -281,12 +271,9 @@ pub fn match_inherent(
 ) -> InherentMatch
 where
     quote fcu: *Fcu,
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
 {
     match_inherent_with_normalizer<.N = NoNormalizer>(
         pt,
@@ -314,12 +301,9 @@ pub fn match_inherent_with_normalizer(
 ) -> InherentMatch
 where
     quote fcu: *Fcu,
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
     .N: Type = NoNormalizer,
     requires N :- TermNormalizer,
 {
@@ -386,12 +370,9 @@ fn probe_instance(
     candidate: overlay.Candidate,
 ) -> !search.TrialErr Vec<TypeRef>
 where
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
 {
     let mark = probe.inf.*.checkpoint();
     let scope = probe.ptc.*.checkpoint();
@@ -407,12 +388,9 @@ fn instance_arguments(
     candidate: overlay.Candidate,
 ) -> !search.TrialErr Vec<TypeRef>
 where
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
 {
     let entry = candidate.entry;
     let source = TypeRef.with_env(entry.subject, candidate.env);
@@ -483,12 +461,9 @@ pub fn member_instances(
 ) -> MemberInstances
 where
     quote fcu: *Fcu,
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
     outcomes
         modify(pt, inf, ptc, fcu)
             and read(world)

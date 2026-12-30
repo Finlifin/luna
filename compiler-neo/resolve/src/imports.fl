@@ -21,7 +21,7 @@ use ordered_map.{OrderedMap, OrderedSet}
 use scopes.{BindingTarget, ExportEntry, ExportSlotKey, ImportKind, ModuleTree, PathAnchor, ResolveErr, Slot}
 use source_map.{FileId, SourceMap}
 use std.collections.HashMap;
-use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
+use std.mem.{AllocErr, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 
 struct Import {
@@ -169,7 +169,7 @@ fn collect_import(
     }
 }
 
-impl:resolve_imports ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:resolve_imports ModuleTree<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     fn anchor_scope(*self, module: ModuleId, anchor: PathAnchor) -> !ResolveErr ModuleId {
         let _ = self.get(module).ok_or(ResolveErr.UnknownModule)!;
         anchor match {

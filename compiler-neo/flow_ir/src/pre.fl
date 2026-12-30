@@ -46,7 +46,7 @@ use spl_liveness.{
     try_project_flow_to_spl_with_defs,
     try_run_spl_liveness,
 }
-use std.mem.{AllocErr, Allocator, DecideAllocErr}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 use unroll.try_encode_packet_raw_tys;
@@ -224,10 +224,7 @@ pure fn expr_reg_class(op: FlowOpKind, aux0: u32) -> RegClass {
 
 -- 提取纯无状态、无陷阱可推测表达式规范键（含交换律归一化）
 fn extract_pure_expr_key(graph: *FlowGraph<.A = A, .allocator = alloc>, nid: FlowNodeId) -> ?ExprKey
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let hot = graph.hot_row(nid)?;
     return null while hot.flags.is_dead
@@ -319,10 +316,7 @@ fn find_node_pos_in_region(
     rid: FlowRegionId,
     target_nid: FlowNodeId,
 ) -> ?usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let rrow = graph.region_row(rid)?;
     let want = target_nid.raw_u32();
@@ -342,10 +336,7 @@ fn operands_dominate_point(
     target_pos: usize,
     key: ExprKey,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let target_nest? = nesting.nest_for_region(target_rid) else { return false; }
     let raw_ins = [key.in0, key.in1, key.in2];
@@ -386,10 +377,7 @@ fn collect_region_pure_exprs(
     min_pos: usize,
     out: *Vec<ExprOccurrence, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let rrow? = graph.region_row(rid) else { return; }
     let n = rrow.nodes.len_usize();
@@ -408,10 +396,7 @@ fn arm_has_early_exit(
     rid: FlowRegionId,
     depth: usize,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return true while depth > graph.region_count();
     let rrow? = graph.region_row(rid) else { return true; }
@@ -451,10 +436,7 @@ fn find_spl_node_for_anchor(
     kind: SplNodeKind,
     anchor_nid: FlowNodeId,
 ) -> ?SplNodeId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let want_kind = kind.code();
     let want_raw = anchor_nid.raw_u32();
@@ -473,10 +455,7 @@ where
 }
 
 fn mark_vertex_allowed(v_flags: *Vec<VertexCandFlags, .A = A, .allocator = alloc>, v: u32)
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let idx = v.as(usize);
     return while idx >= v_flags.len();
@@ -486,10 +465,7 @@ where
 }
 
 fn mark_vertex_used(v_flags: *Vec<VertexCandFlags, .A = A, .allocator = alloc>, v: u32)
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let idx = v.as(usize);
     return while idx >= v_flags.len();
@@ -503,10 +479,7 @@ fn mark_spl_subtree_allowed_live(
     sub_root: SplNodeId,
     v_flags: *Vec<VertexCandFlags, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var stack = Vec<SplNodeId, .A = A, .allocator = alloc>.new();
     stack.try_push(sub_root)!;
@@ -545,10 +518,7 @@ fn mark_post_chain_allowed_live(
     last_post_pos: usize,
     v_flags: *Vec<VertexCandFlags, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let prow? = graph.region_row(parent_rid) else { return; }
     let limit = if last_post_pos + 1usize < prow.nodes.len_usize() {
@@ -631,10 +601,7 @@ fn try_materialize_expr_clone(
     template_nid: FlowNodeId,
     target_rid: FlowRegionId,
 ) -> ![AllocErr, FlowErr] FlowNodeId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let hot = graph.hot_row(template_nid).ok_or(FlowErr.InvalidNodeId)!;
     let cold = graph.cold_row(template_nid).unwrap_or(SYNTHETIC_COLD);
@@ -678,10 +645,7 @@ fn try_insert_node_relative_to(
     anchor_nid: ?FlowNodeId,
     insert_after: bool,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let rrow = graph.region_row(rid).ok_or(FlowErr.InvalidRegionId)!;
     var next_nodes =
@@ -729,10 +693,7 @@ fn try_apply_val_remaps(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     remaps: Slice<ValRemapPair>,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return while remaps.len() == 0usize;
 
@@ -824,10 +785,7 @@ fn try_mark_node_dead(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     nid: FlowNodeId,
 ) -> ![AllocErr, FlowErr] bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let hot? = graph.hot_row(nid) else { return false; }
     return false while hot.flags.is_dead;
@@ -842,10 +800,7 @@ fn try_append_region_result(
     rid: FlowRegionId,
     new_val: FlowValId,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let rrow = graph.region_row(rid).ok_or(FlowErr.InvalidRegionId)!;
     var next_res =
@@ -872,10 +827,7 @@ fn try_extend_gamma_with_merged_output(
     else_val: FlowValId,
     out_ty: TypeId,
 ) -> ![AllocErr, FlowErr] FlowValId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let ghot = graph.hot_row(gamma_nid).ok_or(FlowErr.InvalidNodeId)!;
     let gpkt = graph.decode_packet(gamma_nid).ok_or(FlowErr.MalformedPacket)!;
@@ -971,10 +923,7 @@ fn record_load_use(
     value: FlowValId,
     region: FlowRegionId,
 ) -> !FlowErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return while not value.is_node_out();
     let index = value.slot_index();
@@ -1003,10 +952,7 @@ fn try_sink_branch_loads(
     nesting: *NestingTree<.A = A, .allocator = alloc>,
     report: *PreReport,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return while graph.region_count() < 2usize;
     let root? = graph.root_region.* else { return; }
@@ -1134,10 +1080,7 @@ fn try_run_gamma_pre(
     cfg: PreConfig,
     report: *PreReport,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let vcount = skel.vertex_count.*.as(usize);
 
@@ -1557,10 +1500,7 @@ fn try_run_theta_pre(
     cfg: PreConfig,
     report: *PreReport,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let vcount = skel.vertex_count.*.as(usize);
 
@@ -1817,10 +1757,7 @@ fn collect_nested_const_splats(
     out: *Vec<ConstSplatOcc, .A = A, .allocator = alloc>,
     depth: usize,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return while depth > 12usize;
     let rrow? = graph.region_row(rid) else { return; }
@@ -1911,10 +1848,7 @@ fn try_hoist_nested_theta_const_splats(
     body_rid: FlowRegionId,
     body_start_v: u32,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var occs = Vec<ConstSplatOcc, .A = A, .allocator = alloc>.new();
     collect_nested_const_splats(graph, body_rid, occs.ref, 0usize)!;
@@ -2029,10 +1963,7 @@ fn try_run_pre_phase(
     is_gamma_phase: bool,
     report: *PreReport,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let nesting = try_build_nesting_tree(graph)!;
     var proj = try_project_flow_to_spl_with_defs(graph)! {
@@ -2131,10 +2062,7 @@ fn try_eliminate_pre_body(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     cfg: PreConfig,
 ) -> ![AllocErr, FlowErr] PreReport
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var report = PreReport.EMPTY;
     return report while cfg.max_candidates == 0u32;
@@ -2242,9 +2170,7 @@ pub fn try_eliminate_partial_redundancies_with_lospre(
     cfg: PreConfig,
 ) -> ![AllocErr, FlowErr] PreReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     let tx = graph.begin_tx();
@@ -2275,9 +2201,7 @@ pub fn eliminate_partial_redundancies_with_lospre(
     cfg: PreConfig,
 ) -> !DecideAllocErr(alloc) !FlowErr PreReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_eliminate_partial_redundancies_with_lospre(graph, cfg))

@@ -8,17 +8,15 @@
 pub use node.{BTreeErr, DEFAULT_MIN_DEGREE, KeyValue}
 use node.{Entry, NO_NODE, Node, key_within_upper, move_tail_preserve_order, node_binary_search, range_bounds_empty, vec_insert_at, vec_remove_at}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub struct BTreeMap
 where
     K,
     V,
-    .A: Type = DefaultAllocator,
     requires K :- Ord,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     nodes: Vec<Node<K, V, .A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
     free_nodes: Vec<usize, .A = A, .allocator = allocator>,
@@ -31,9 +29,7 @@ impl BTreeMap<K, V, .A = A, .allocator = alloc>
 where
     K :- Ord,
     V,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub spec fn all_buffers(*self) -> MemoryView = union_view(self.nodes.buffer(), self.free_nodes.buffer());
     pub spec fn live_buffers(*self) -> MemoryView = union_view(self.nodes.live_view(), self.free_nodes.live_view());
@@ -705,9 +701,7 @@ impl BTreeMap<K, V, .A = A, .allocator = alloc>
 where
     K :- Ord,
     V :- Copy,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn get(*self, key: *K) -> ?V {
         let (id, i) = self.locate_key(key)?;
@@ -721,9 +715,7 @@ impl BTreeMap<K, V, .A = A, .allocator = alloc>
 where
     K :- Ord,
     V :- Clone,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn get_cloned(*self, key: *K) -> ?V {
         let (id, i) = self.locate_key(key)?;
@@ -737,9 +729,7 @@ impl BTreeMap<K, V, .A = A, .allocator = alloc>
 where
     K :- Ord + Copy,
     V,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn min_key(*self) -> ?K {
         let leaf = self.leftmost_leaf() match {
@@ -805,9 +795,7 @@ impl BTreeMap<K, V, .A = A, .allocator = alloc>
 where
     K :- Ord + Copy,
     V :- Copy,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn min(*self) -> ?Tuple<K, V> {
         let leaf = self.leftmost_leaf() match {

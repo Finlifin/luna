@@ -3,7 +3,7 @@ use cursor.{SourceCursor, Span}
 use diagnostics.{Diagnostic, ParseErr, emit_diagnostic}
 use lexer.{Token, TokenKind, next_token, tag_to_binary_op, tag_to_prefix_op}
 use pratt.{OP_BANG, OP_QUESTION, PrattTable, RuleView}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 {-
@@ -11,10 +11,7 @@ use std.prelude.*;
     error recovery and runtime-dependent allocator support.
 -}
 struct PrattDriver
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     cursor: SourceCursor,
     lookahead: Token,
@@ -26,10 +23,7 @@ where
 }
 
 impl PrattDriver<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn new(source: str) -> &source Self {
         var cur = SourceCursor.new(source);
@@ -322,10 +316,7 @@ fn parse_to_parts_raw(
     source: str,
     table: RuleView,
 ) -> !AllocErr Tuple<ExprTree<.A = A, .allocator = alloc>, Vec<Diagnostic, .A = A, .allocator = alloc>>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var drv = PrattDriver<.A = A, .allocator = alloc>.new(source);
     let root = drv.ref.parse_bp(0u16, table)!;
@@ -352,12 +343,8 @@ pub fn parse_recovering_with_table_raw(
     table: *PrattTable<.A = B, .allocator = b>,
 ) -> #emit_diagnostic !AllocErr ExprTree<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    B: Type,
-    requires B :- Allocator,
-    quote b: lift *B,
+    use std.mem.alloc_binding,
+    use std.mem.alloc_binding as { A = B, alloc = b },
 {
     let (tree, diags) = parse_to_parts_raw<A, alloc>(source, table.view())!;
     emit_all_diagnostics(diags.ref.as_slice())#;
@@ -369,12 +356,8 @@ pub fn parse_expr_recovering_with_table(
     table: *PrattTable<.A = B, .allocator = b>,
 ) -> #emit_diagnostic !DecideAllocErr(allocator) ExprTree<.A = A, .allocator = allocator>
 where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
-    B: Type,
-    requires B :- Allocator,
-    quote b: lift *B,
+    use std.mem.alloc_params,
+    use std.mem.alloc_binding as { A = B, alloc = b },
 {
     let (tree, diags) = deliver_alloc<allocator>(parse_to_parts_raw<A, allocator>(source, table.view()))!;
     emit_all_diagnostics(diags.ref.as_slice())#;
@@ -382,10 +365,7 @@ where
 }
 
 pub fn parse_expr_recovering(source: str) -> #emit_diagnostic !DecideAllocErr(allocator) ExprTree<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     let table = PrattTable<.A = A, .allocator = allocator>.default_expr_table()!;
     let (tree, diags) = deliver_alloc<allocator>(parse_to_parts_raw<A, allocator>(source, table.view()))!;
@@ -398,12 +378,8 @@ pub fn parse_expr_with_table(
     table: *PrattTable<.A = B, .allocator = b>,
 ) -> !DecideAllocErr(allocator) !ParseErr ExprTree<.A = A, .allocator = allocator>
 where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
-    B: Type,
-    requires B :- Allocator,
-    quote b: lift *B,
+    use std.mem.alloc_params,
+    use std.mem.alloc_binding as { A = B, alloc = b },
 {
     let (tree, diags) = deliver_alloc<allocator>(parse_to_parts_raw<A, allocator>(source, table.view()))!;
     if diags.ref.get(0usize) is first? do {
@@ -413,10 +389,7 @@ where
 }
 
 pub fn parse_expr(source: str) -> !DecideAllocErr(allocator) !ParseErr ExprTree<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     let table = PrattTable<.A = A, .allocator = allocator>.default_expr_table()!;
     let (tree, diags) = deliver_alloc<allocator>(parse_to_parts_raw<A, allocator>(source, table.view()))!;

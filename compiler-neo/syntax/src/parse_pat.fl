@@ -8,7 +8,7 @@ use cursor.Cursor;
 use luna_lex.TokenKind;
 use parser.{ParseBoundary, ParseCheckpoint}
 use source_map.{FileId, SourceMap}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 -- The lexer ends an integer at the first wildcard. Its remaining bit
@@ -36,9 +36,7 @@ impl:parse_pat_methods Cursor<map, file, A, alloc>
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn pattern(*self, floor: u8, b: ParseBoundary) -> !AllocErr void {
         let entered = self.enter()!;

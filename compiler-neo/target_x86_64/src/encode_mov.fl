@@ -8,14 +8,11 @@ use fixup.{FixupKind, LabelId, MachSymId, RelocKind}
 use isa.{InstImm, LegacyInst, LegacyPrefix, MemImm, ModRmByte, OpcodeBytes, encode_mem_operand}
 use luna_base.deliver_domain_alloc;
 use regs.{CondCode, Gpr64, MemAddr, OpSize}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 impl:mov CodeBuffer<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn try_mov_rr64(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where

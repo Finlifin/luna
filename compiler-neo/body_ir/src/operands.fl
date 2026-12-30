@@ -46,7 +46,7 @@ impl BodyOperand {
     }
 }
 
-impl:operands BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:operands BodyIrBuilder<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     fn check_operand(*self, operand: BodyOperand) -> !BodyErr void {
         operand match {
             .expr(i) => return error BodyErr.InvalidExpression while i.index() >= self.body.expr_count(),

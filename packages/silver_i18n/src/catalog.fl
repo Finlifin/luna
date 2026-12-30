@@ -7,7 +7,7 @@
 -}
 use locale.{I18nErr, LocaleTag, PluralCategory}
 use std.collections.Vec;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, realloc_effect}
+use std.mem.{DecideAllocErr, realloc_effect}
 use std.prelude.*;
 
 {-
@@ -264,19 +264,13 @@ pub fn format_pseudolocalized(source: str) -> !I18nErr String {
     Lookups are O(1) array indexing by `MessageKey` with zero runtime hashing.
 -}
 pub struct MessageCatalog
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     entries: Vec<CompiledMessage, .A = A, .allocator = allocator>,
 }
 
 impl MessageCatalog<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new() -> Self {
         MessageCatalog<.A = A, .allocator = alloc> { entries: Vec<CompiledMessage, .A = A, .allocator = alloc>.new() }

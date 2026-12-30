@@ -1,6 +1,6 @@
 use builtin.mem.MaybeUninit;
 use std.collections.{Slice, Vec}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Layout, NonNull, RawBlock, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, Layout, NonNull, RawBlock, deliver_alloc, realloc_effect}
 use storage.{buffer_layout, compute_growth_cap, dangling_ptr, dealloc_heap_buffer, drop_range, map_realloc_err, retire_value, slot_ptr}
 
 {-
@@ -17,9 +17,7 @@ pub struct SmallVec
 where
     T,
     N: usize,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     raw_len: usize,
     raw_cap: usize,
@@ -33,9 +31,7 @@ impl Drop for SmallVec<T, N, .A = A, .allocator = alloc>
 where
     T,
     N: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn drop(*self) {
         let len = self.raw_len.*;
@@ -65,9 +61,7 @@ impl SmallVec<T, N, .A = A, .allocator = alloc>
 where
     T,
     N: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn new() -> Self {
         SmallVec<
@@ -587,9 +581,7 @@ impl SmallVec<T, N, .A = A, .allocator = alloc>
 where
     T :- Copy,
     N: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn get(*self, index: usize) -> ?T {
         if index >= self.raw_len.* {
@@ -642,9 +634,7 @@ impl SmallVec<T, N, .A = A, .allocator = alloc>
 where
     T :- Clone,
     N: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn try_clone_raw(*self) -> !AllocErr Self {
         let len = self.raw_len.*;

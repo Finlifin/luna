@@ -14,22 +14,18 @@ use luna_base.{ExtraSlice, ItemRelSpan, SymId}
 use luna_lex.{TokenId, TokenKind}
 use luna_syntax.{AstId, AstTag}
 use source_map.{FileId, SourceMap}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use take_view.ViewPlan;
 
 impl:lower_nodes Builder<A, alloc, map, file, AA, aalloc, RA, ralloc, SA, salloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote map: *SourceMap,
     quote file: FileId,
-    AA :- Allocator,
-    quote aalloc: lift *AA,
-    RA :- Allocator,
-    quote ralloc: lift *RA,
-    SA :- Allocator,
-    quote salloc: lift *SA,
+    use std.mem.alloc_binding as { A = AA, alloc = aalloc },
+    use std.mem.alloc_binding as { A = RA, alloc = ralloc },
+    use std.mem.alloc_binding as { A = SA, alloc = salloc },
 {
     fn child_expr(*self, children: ExtraSlice, i: usize) -> ?HirExprId {
         let child = self.hir.*.edge(children, i)?;

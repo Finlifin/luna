@@ -520,9 +520,7 @@ fn in_arena(
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     parse_file<map, file, .A = A, .allocator = alloc>(tokens, strings)# {
         emit_diag(_) => std.panic.panic("unexpected syntax diagnostic"),

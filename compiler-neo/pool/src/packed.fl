@@ -5,12 +5,12 @@
 -}
 use layout.PoolLayoutWorld;
 use luna_base.{DeclId, ExtraSlice}
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use term_ids.{RawTermTag, TermId}
 use worlds.{LayoutErr, TypeLayout}
 
-impl:packed_layout PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:packed_layout PoolLayoutWorld<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn try_bit_width(*self, core: TermId) -> ![AllocErr, LayoutErr] u32
     where
         outcomes self.layout_outcomes(),

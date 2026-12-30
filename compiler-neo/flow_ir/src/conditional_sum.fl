@@ -8,7 +8,7 @@ use if_convert.{CMOV_SELECT_SUBOP, identity_ports, node_is_speculation_safe}
 use luna_base.ExtraSlice;
 use luna_pool.TermId;
 use ops.{FlowCmpKind, FlowIntBinOp, FlowNodeFlags, OverflowMode}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 -- One saturating use count per argument and original node output.
@@ -22,7 +22,7 @@ fn record(
     uses: *Vec<u8, .A = A, .allocator = alloc>,
     v: FlowValId,
     args: usize,
-) where A :- Allocator, quote alloc: lift *A {
+) where use std.mem.alloc_binding {
     let i = slot(v, args);
     if i < uses.len() {
         uses.set(i, (uses.get(i).unwrap() + 1u8).min(3u8));
@@ -32,7 +32,7 @@ fn record(
 fn count_uses(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     uses: *Vec<u8, .A = A, .allocator = alloc>,
-) -> !AllocErr void where A :- Allocator, quote alloc: lift *A {
+) -> !AllocErr void where use std.mem.alloc_binding {
     return while not uses.is_empty();
     let args = graph.next_val_slot.*.as(usize);
     let n = args + graph.node_count();
@@ -69,7 +69,7 @@ fn private_accumulator(
     branch: FlowNodeId,
     acc: FlowValId,
     uses: Slice<u8>,
-) -> bool where A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     let next = FlowValId.out_at(branch.raw_u32()).unwrap();
     let args = graph.next_val_slot.*.as(usize);
     return false while not acc.is_region_arg()
@@ -92,7 +92,7 @@ fn simplify_boolean_switch(
     owner: FlowNodeId,
     out: *Vec<u32, .A = A, .allocator = alloc>,
     fold_identity: bool,
-) -> ![AllocErr, FlowErr] bool where A :- Allocator, quote alloc: lift *A {
+) -> ![AllocErr, FlowErr] bool where use std.mem.alloc_binding {
     var row = graph.hot_row(owner).unwrap();
     return false while row.result_ty.term() != TermId.ty_bool
         or row.region != parent
@@ -188,7 +188,7 @@ fn try_select_update(
     out: *Vec<u32, .A = A, .allocator = alloc>,
     uses: *Vec<u8, .A = A, .allocator = alloc>,
     max_arm_nodes: u32,
-) -> ![AllocErr, FlowErr] ?u32 where A :- Allocator, quote alloc: lift *A {
+) -> ![AllocErr, FlowErr] ?u32 where use std.mem.alloc_binding {
     let t = graph.region_row(yes).unwrap();
     let e = graph.region_row(no).unwrap();
     return null while not t.args.is_empty()
@@ -331,7 +331,7 @@ fn try_select_update(
 fn clear_arm(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     arm: FlowRegionId,
-) -> ![AllocErr, FlowErr] void where A :- Allocator, quote alloc: lift *A {
+) -> ![AllocErr, FlowErr] void where use std.mem.alloc_binding {
     var row = graph.region_row(arm).unwrap();
     row.nodes = ExtraSlice.EMPTY;
     row.results = ExtraSlice.EMPTY;
@@ -345,7 +345,7 @@ fn clear_arm(
 -- transactional conversion logic without rescanning unrelated regions.
 fn fold_rotated_sums(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
-) -> ![AllocErr, FlowErr] void where A :- Allocator, quote alloc: lift *A {
+) -> ![AllocErr, FlowErr] void where use std.mem.alloc_binding {
     let _ =
         if_convert
             .try_if_convert_body(

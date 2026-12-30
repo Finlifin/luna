@@ -7,7 +7,6 @@ use builtin.fmt.{ByteWriter, Debug}
 use graph.{HirNode, HirNodeId}
 use ir.FileHir;
 use luna_base.StringPool;
-use std.mem.Allocator;
 use std.prelude.*;
 
 fn write_quoted(out: *W, value: str) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
@@ -41,12 +40,8 @@ pub fn dump_hir_sexpr(
     out: *W,
 ) -> !W.as(ByteWriter).Err void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    SA: Type,
-    requires SA :- Allocator,
-    quote salloc: lift *SA,
+    use std.mem.alloc_binding,
+    use std.mem.alloc_binding as { A = SA, alloc = salloc },
     W: Type,
     requires W :- ByteWriter,
 {

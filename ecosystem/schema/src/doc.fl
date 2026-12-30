@@ -1,7 +1,7 @@
 use builtin.fmt.Debug;
 use builtin.{Type, bool, str, usize, void}
 use std.collections.Vec;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc, realloc_effect}
+use std.mem.{DecideAllocErr, DefaultAllocator, Id, deliver_alloc, realloc_effect}
 use std.string.String;
 
 {-
@@ -23,10 +23,7 @@ pub enum SchemaPrimitiveKind {
 derive Clone, Copy, Eq, Debug for SchemaPrimitiveKind;
 
 pub struct SchemaProperty
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     name: String<.A = A, .allocator = allocator>,
     required: bool,
@@ -34,10 +31,7 @@ where
 }
 
 impl SchemaProperty<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new(name: str, required: bool, type_ref: str) -> !DecideAllocErr(alloc) Self {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
@@ -65,10 +59,7 @@ where
 }
 
 pub struct SchemaDoc
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     title: String<.A = A, .allocator = allocator>,
     kind: SchemaPrimitiveKind,
@@ -76,10 +67,7 @@ where
 }
 
 impl SchemaDoc<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new(title: str, kind: SchemaPrimitiveKind) -> !DecideAllocErr(alloc) Self {
         inline if Id<alloc> == Id<DefaultAllocator.default> {

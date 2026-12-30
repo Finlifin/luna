@@ -1,13 +1,11 @@
 use pages.{Pages, WIDTH}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 pub struct PersistentVector
 where
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     data: Pages<T, A, allocator>,
 }
@@ -15,8 +13,7 @@ where
 impl PersistentVector<T, .A = A, .allocator = alloc>
 where
     T :- Copy,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub pure fn new() -> Self = Self { data: Pages<T, A, alloc>.new() }
     pub fn len(*self) -> usize = self.data.count.*;

@@ -7,7 +7,7 @@ use errors.Aarch64EncodeErr;
 use fixup.{BranchKind, FixupKind, LabelFixup, LabelId, MachSymId, RelocKind}
 use isa.BarrierDomain;
 use regs.{CondCode, Gpr64, GprOrSp, GprOrZr, RegWidth, Shift12}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 -- B / BL: op[31]|00101[30:26]|imm26[25:0]
@@ -114,10 +114,7 @@ pub pure fn encode_adr_word(is_page: bool, rd: GprOrZr, imm21: i32) -> u32 {
 }
 
 impl:branch CodeBuffer<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- Direct PC-relative branches to labels (auto-relaxed during `finish()`)
     pub fn try_b_label(*self, label: LabelId) -> ![AllocErr, Aarch64EncodeErr] void

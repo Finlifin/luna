@@ -10,7 +10,7 @@ use encode.CodeBuffer;
 use errors.Aarch64EncodeErr;
 use isa.{AtomicOrder, AtomicSize, BarrierDomain, IsaFeatureMask, LseAtomicOp}
 use regs.{EvenRegPair, Gpr64, GprOrSp, GprOrZr, RegWidth}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 -- LDAR / STLR: size[31:30]|001000|1|L[22]|0|11111|1|11111|Rn[9:5]|Rt[4:0]
@@ -91,10 +91,7 @@ struct LseCaspWord {
 }
 
 impl:atomics CodeBuffer<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- Load-Acquire (`LDARB`/`LDARH`/`LDAR W`/`LDAR X`)
     pub fn try_ldar(*self, sz: AtomicSize, rt: GprOrZr, rn: GprOrSp) -> !AllocErr void

@@ -6,7 +6,7 @@
 use key.{DenseEntry, DenseView, SlotKey, usize_to_u32_checked}
 use slot_map.SlotMap;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, alloc_effect, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 struct SparseSlot {
@@ -26,9 +26,7 @@ unsafe impl OptionCase for SparseSlot {
 pub struct SecondaryMap
 where
     V,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     sparse: Vec<?SparseSlot, .A = A, .allocator = allocator>,
     entries: Vec<DenseEntry<V>, .A = A, .allocator = allocator>,
@@ -37,9 +35,7 @@ where
 impl SecondaryMap<V, .A = A, .allocator = alloc>
 where
     V,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub spec fn entries_view(*self) -> MemoryView {
         self.entries.live_view()
@@ -228,9 +224,7 @@ where
     pub fn prune_dead(*self, primary: *SlotMap<P, .A = B, .allocator = b>) -> usize
     where
         P,
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use std.mem.alloc_binding as { A = B, alloc = b },
         requires separated(self, primary),
         outcomes self.remove_effect(alloc) and read(primary),
     {
@@ -264,9 +258,7 @@ where
 impl SecondaryMap<V, .A = A, .allocator = alloc>
 where
     V :- Copy,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn get(*self, key: SlotKey) -> ?V {
         let dense_idx? = self.dense_index_of(key) else { return null; }
@@ -277,9 +269,7 @@ where
 impl SecondaryMap<V, .A = A, .allocator = alloc>
 where
     V :- Clone,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn get_cloned(*self, key: SlotKey) -> ?V {
         let dense_idx? = self.dense_index_of(key) else { return null; }

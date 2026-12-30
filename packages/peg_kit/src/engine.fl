@@ -72,7 +72,7 @@ use kernels.{
     materialize_peg_output_typed,
 }
 use parser_protocol.{ExpectedToken, ParseSpan, TextLocation}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, alloc_effect, deliver_alloc}
 use std.prelude.*;
 use types.{
     PEG_TOKEN_ATOMIC,
@@ -1170,10 +1170,7 @@ struct DocCheckpoint {
 derive Clone, Copy, Eq for DocCheckpoint;
 
 struct DocBuilder
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     doc: *PegDoc<.A = A, .allocator = allocator>,
     child_stack: Vec<PegNodeId, .A = A, .allocator = allocator>,
@@ -1181,10 +1178,7 @@ where
 }
 
 impl DocBuilder<.A = A, .allocator = allocator>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote allocator: lift *A,
+where use std.mem.alloc_binding as { alloc = allocator }
 {
     fn new(doc: *PegDoc<.A = A, .allocator = allocator>) -> &doc Self {
         DocBuilder<.A = A, .allocator = allocator> {
@@ -1257,10 +1251,7 @@ fn exec_rule_doc(
     tr: *PegTraceCtx,
     builder: *DocBuilder<.A = A, .allocator = allocator>,
 ) -> ![AllocErr, PegErr] bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote allocator: lift *A,
+where use std.mem.alloc_binding as { alloc = allocator }
 {
     const is_silent: bool = ct_rule_is_silent(grammar, rule_idx);
     const is_atomic: bool = ct_rule_is_atomic(grammar, rule_idx);
@@ -1308,10 +1299,7 @@ fn exec_climb_doc(
     builder: *DocBuilder<.A = A, .allocator = allocator>,
     min_prec: usize,
 ) -> ![AllocErr, PegErr] bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote allocator: lift *A,
+where use std.mem.alloc_binding as { alloc = allocator }
 {
     const atom_expr: Integer = ct_climb_atom(grammar, expr_id);
     const tier_count: Integer = ct_climb_tier_count(grammar, expr_id);
@@ -1446,10 +1434,7 @@ fn exec_expr_doc(
     tr: *PegTraceCtx,
     builder: *DocBuilder<.A = A, .allocator = allocator>,
 ) -> ![AllocErr, PegErr] bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote allocator: lift *A,
+where use std.mem.alloc_binding as { alloc = allocator }
 {
     const opt_tag: usize = ct_expr_opt_tag(grammar, expr_id);
     const etag: usize = ct_expr_tag(grammar, expr_id);
@@ -1627,10 +1612,7 @@ where
 }
 
 private fn populate_doc_metadata(comptime grammar: str, doc: *PegDoc<.A = A, .allocator = allocator>) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote allocator: lift *A,
+where use std.mem.alloc_binding as { alloc = allocator }
 {
     const rcount: Integer = ct_rule_count(grammar);
     inline for r in 0..rcount {
@@ -1652,9 +1634,7 @@ private fn parse_peg_doc_into_alloc(
     budget: PegBudget,
 ) -> ![AllocErr, PegErr] PegNodeId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote allocator: lift *A,
+    use std.mem.alloc_binding as { alloc = allocator },
     outcomes modify(doc) and read(input) and alloc_effect(allocator) and kill(doc.buffers_view(), .external),
 {
     const ridx: Integer = ct_require_start_rule(grammar, start);
@@ -1696,9 +1676,7 @@ pub fn parse_peg_doc_into(
 ) -> !DecideAllocErr(allocator) !PegErr PegNodeId
 where
     requires peg_is_valid(grammar),
-    A: Type,
-    requires A :- Allocator,
-    quote allocator: lift *A,
+    use std.mem.alloc_binding as { alloc = allocator },
     outcomes modify(doc) and read(input) and alloc_effect(allocator) and kill(doc.buffers_view(), .external),
 {
     parse_peg_doc_into_alloc(grammar, input, doc, start, budget) match {
@@ -1723,9 +1701,7 @@ fn try_parse_peg_doc(
 ) -> ![AllocErr, PegErr] PegDoc<.A = A, .allocator = allocator>
 where
     requires peg_is_valid(grammar),
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     var doc = PegDoc<.A = A, .allocator = allocator>.new();
     let _ = parse_peg_doc_into_alloc(grammar, input, doc.ref, start, budget)!;
@@ -1740,9 +1716,7 @@ pub fn parse_peg_doc(
 ) -> !DecideAllocErr(allocator) !PegErr PegDoc<.A = A, .allocator = allocator>
 where
     requires peg_is_valid(grammar),
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     var doc = PegDoc<.A = A, .allocator = allocator>.new();
     let _ = parse_peg_doc_into(grammar, input, doc.ref, .start = start, .budget = budget)!;

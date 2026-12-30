@@ -5,7 +5,7 @@
 use inference.{FreezeErr, InferTerm, InferTermId, InferenceArena, MetaId}
 use luna_base.{ExtraSlice, deliver_domain_alloc}
 use pool.SemanticPool;
-use std.mem.{AllocErr, Allocator, DecideAllocErr}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 use term_ids.{TermId, TypeRef}
 
@@ -16,7 +16,7 @@ struct Visit {
 
 derive Clone, Copy for Visit;
 
-impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:walk InferenceArena<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn resolve_shallow(*self, root: InferTermId) -> !FreezeErr InferTermId {
         var id = root;
         for _ in 0usize..=self.metas.len() {
@@ -229,7 +229,7 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
         m: MetaId,
         term: InferTermId,
         context: ?*SemanticPool<.A = P, .allocator = pa>,
-    ) -> ![AllocErr, FreezeErr] bool where P :- Allocator, quote pa: lift *P {
+    ) -> ![AllocErr, FreezeErr] bool where use std.mem.alloc_binding as { A = P, alloc = pa } {
         let sort = self.metas.get(m.index()).unwrap().sort;
         let core: ?TermId = self.term(term).unwrap() match {
             .meta(other) => {
@@ -277,7 +277,7 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
         left: InferTermId,
         right: InferTermId,
         context: ?*SemanticPool<.A = P, .allocator = pa>,
-    ) -> ![AllocErr, FreezeErr] bool where P :- Allocator, quote pa: lift *P {
+    ) -> ![AllocErr, FreezeErr] bool where use std.mem.alloc_binding as { A = P, alloc = pa } {
         self.check_root(left)!;
         self.check_root(right)!;
         var todo = Vec<Tuple<InferTermId, InferTermId>, .A = A, .allocator = alloc>.new();
@@ -371,8 +371,7 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
         right: InferTermId,
     ) -> !DecideAllocErr(alloc) !DecideAllocErr(pa) !FreezeErr bool
     where
-        P :- Allocator,
-        quote pa: lift *P,
+        use std.mem.alloc_binding as { A = P, alloc = pa },
         outcomes self.mutate_outcomes(alloc) and pool.write_outcomes(pa),
     {
         inline if std.mem.Id<alloc> == std.mem.Id<std.mem.DefaultAllocator.default> {
@@ -389,8 +388,7 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
         right: InferTermId,
     ) -> ![AllocErr, FreezeErr] bool
     where
-        P :- Allocator,
-        quote pa: lift *P,
+        use std.mem.alloc_binding as { A = P, alloc = pa },
         outcomes self.mutate_outcomes(alloc) and pool.write_outcomes(pa),
     {
         let mark = self.checkpoint();

@@ -2,7 +2,6 @@ use luna_base.DeclId;
 use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
 use pipeline.{CodegenInfo, IirVerifyErr}
 use std.collections.HashSet;
-use std.mem.Allocator;
 use std.prelude.*;
 use unit.{IirInstId, IirUnit, RawIirOp}
 
@@ -10,7 +9,7 @@ use unit.{IirInstId, IirUnit, RawIirOp}
 fn operand(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     at: usize,
-) -> TypeRef where A :- Allocator, quote alloc: lift *A {
+) -> TypeRef where use std.mem.alloc_binding {
     let id = IirInstId.new(unit.extra.get(at).unwrap()).unwrap();
     TypeRef.with_env(unit.ty_of(id).unwrap().term(), unit.env_of(id).unwrap())
 }
@@ -141,7 +140,7 @@ fn aggregate_inputs(
     start: usize,
     n: usize,
     mapping: usize,
-) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+) -> !IirVerifyErr void where use std.mem.alloc_binding {
     let tag = pool.tag_of(target.core);
     if op == .anon_record {
         return error IirVerifyErr.MalformedTypeRef while tag != .record
@@ -284,7 +283,7 @@ fn nominal_inputs(
     start: usize,
     n: usize,
     shape: usize,
-) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+) -> !IirVerifyErr void where use std.mem.alloc_binding {
     let variant = op matches .variant_unit or .variant_op;
     return error IirVerifyErr.MalformedInstruction while shape == 0usize
         or (variant and shape != 2usize)

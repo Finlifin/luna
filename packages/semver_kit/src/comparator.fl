@@ -1,6 +1,6 @@
 use errors.SemVerErr;
 use scanner.{byte_or_zero, compare_semver_parts, scan_u64_strict, slice_str, trim_ascii_range}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 use version.{VersionByte, VersionRef, has_prefix, parse_metadata}
 
@@ -18,10 +18,7 @@ pub enum CompOp {
 derive Copy, Clone, Eq, Debug for CompOp;
 
 pub struct Comparator
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     op: CompOp,
     major: u64,
@@ -176,10 +173,7 @@ impl ComparatorRef {
 }
 
 impl Comparator<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn op(*self) -> CompOp = self.op.*;
 
@@ -262,19 +256,13 @@ where
 }
 
 pub struct ComparatorSet
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     comparators: Vec<Comparator<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
 }
 
 impl ComparatorSet<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn len(*self) -> usize = self.comparators.len();
 

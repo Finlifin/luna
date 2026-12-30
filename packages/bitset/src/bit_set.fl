@@ -4,7 +4,7 @@
 -}
 use bit_types.{BitSetErr, WordSpan}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use word_ops.{WORD_BITS, WordOp, apply_words, bulk_count_ones, bulk_is_zero, result_is_empty, words_for_bits}
 
@@ -19,20 +19,14 @@ pure fn select_in_word(word: BitVec<64>, rank: usize) -> usize {
 }
 
 pub struct BitSet
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     words: Vec<u64, .A = A, .allocator = allocator>,
     bit_len: usize,
 }
 
 impl BitSet<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn buffer(*self) -> MemoryView {
         self.words.buffer()
@@ -374,9 +368,7 @@ where
     fn try_combine(*self, other: *BitSet<.A = B, .allocator = b>) -> !AllocErr void
     where
         op: WordOp,
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use std.mem.alloc_binding as { A = B, alloc = b },
     {
         self.grow_to(other.bit_len())!;
         apply_words<op>(self.as_words(), other.as_words());
@@ -384,9 +376,7 @@ where
 
     pub fn union_with(*self, other: *BitSet<.A = B, .allocator = b>) -> !DecideAllocErr(alloc) void
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use std.mem.alloc_binding as { A = B, alloc = b },
         outcomes self.grow_effect(alloc) and read(other),
     {
         deliver_alloc<alloc>(self.try_combine<.merge>(other))
@@ -394,10 +384,7 @@ where
 
     -- Non-allocating SIMD bitwise OR over the overlapping word prefix (`min(self.word_len, other.word_len)`).
     pub fn union_in_place(*self, other: *BitSet<.A = B, .allocator = b>)
-    where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+    where use std.mem.alloc_binding as { A = B, alloc = b }
     {
         let common = self.word_len().min(other.word_len());
         apply_words<.merge>(self.as_words(), other.as_words());
@@ -407,9 +394,7 @@ where
 
     pub fn intersect_with(*self, other: *BitSet<.A = B, .allocator = b>)
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use std.mem.alloc_binding as { A = B, alloc = b },
         outcomes modify(self) and read(other) and kill(self.buffer()) and heap_effect(),
     {
         let common = self.word_len().min(other.word_len());
@@ -418,47 +403,33 @@ where
     }
 
     pub fn difference_with(*self, other: *BitSet<.A = B, .allocator = b>)
-    where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+    where use std.mem.alloc_binding as { A = B, alloc = b }
     {
         apply_words<.subtract>(self.as_words(), other.as_words());
     }
 
     pub fn sym_diff_with(*self, other: *BitSet<.A = B, .allocator = b>) -> !DecideAllocErr(alloc) void
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use std.mem.alloc_binding as { A = B, alloc = b },
         outcomes self.grow_effect(alloc) and read(other),
     {
         deliver_alloc<alloc>(self.try_combine<.toggle>(other))
     }
 
     pub fn is_subset_of(*self, other: *BitSet<.A = B, .allocator = b>) -> bool
-    where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+    where use std.mem.alloc_binding as { A = B, alloc = b }
     {
         result_is_empty<.subtract>(self.as_words(), other.as_words())
     }
 
     pub fn is_disjoint(*self, other: *BitSet<.A = B, .allocator = b>) -> bool
-    where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+    where use std.mem.alloc_binding as { A = B, alloc = b }
     {
         result_is_empty<.keep>(self.as_words(), other.as_words())
     }
 
     pub fn equals(*self, other: *BitSet<.A = B, .allocator = b>) -> bool
-    where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+    where use std.mem.alloc_binding as { A = B, alloc = b }
     {
         result_is_empty<.toggle>(self.as_words(), other.as_words())
     }

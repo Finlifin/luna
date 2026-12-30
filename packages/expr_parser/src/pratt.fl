@@ -1,4 +1,4 @@
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub enum Assoc {
@@ -60,19 +60,13 @@ pub const OP_QUESTION: u32 = 17;
     and postfix operators with arbitrary precedence levels.
 -}
 pub struct PrattTable
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     rules: Vec<OpRule, .A = A, .allocator = allocator>,
 }
 
 impl PrattTable<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new() -> Self {
         PrattTable<.A = A, .allocator = alloc> { rules: Vec<OpRule, .A = A, .allocator = alloc>.new() }

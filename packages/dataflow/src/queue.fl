@@ -1,4 +1,4 @@
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 pub enum FlowErr {
@@ -12,10 +12,7 @@ derive Clone, Copy, Eq, Debug for FlowErr;
 -- At most one outstanding entry for each node. A fixed ring can therefore
 -- serve arbitrarily many rounds without growing or shifting any items.
 pub struct Worklist
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     queue: Vec<usize, .A = A, .allocator = allocator>,
     queued: Vec<bool, .A = A, .allocator = allocator>,
@@ -23,7 +20,7 @@ where
     count: usize,
 }
 
-impl Worklist<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl Worklist<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn try_new(n: usize) -> !AllocErr Self {
         var queue = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
         var queued = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n)!;

@@ -10,7 +10,7 @@ use ids.{FlowNodeId, FlowRegionId, FlowValId}
 use luna_pool.TypeId;
 use mem2reg_simd.is_simd_packet_value;
 use ops.{FlowOpKind, RegionKind, SimdMemMode}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -112,10 +112,7 @@ fn find_slot_index(slots: Slice<SlotInfo>, val: FlowValId) -> ?usize {
 }
 
 fn clone_bool_vec(src: Slice<bool>) -> !AllocErr Vec<bool, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var dst = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(src.len())!;
     for i in 0usize..src.len() {
@@ -125,10 +122,7 @@ where
 }
 
 fn clone_val_env(src: Slice<?FlowValId>) -> !AllocErr Vec<?FlowValId, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var dst = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(src.len())!;
     for i in 0usize..src.len() {
@@ -138,10 +132,7 @@ where
 }
 
 fn clone_ty_env(src: Slice<TypeId>) -> !AllocErr Vec<TypeId, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var dst = Vec<TypeId, .A = A, .allocator = alloc>.try_with_capacity(src.len())!;
     for i in 0usize..src.len() {
@@ -167,10 +158,7 @@ fn resolve_val(node_remap: Slice<?FlowValId>, v: FlowValId) -> FlowValId {
 }
 
 fn value_ty_of(graph: *FlowGraph<.A = A, .allocator = alloc>, v: FlowValId, fallback: TypeId) -> TypeId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if v.is_node_out() {
         if FlowNodeId.from_index(v.slot_index()) is nid? do {
@@ -188,10 +176,7 @@ fn collect_gamma_switch_arms(
     nid: FlowNodeId,
     out_arms: *Vec<FlowRegionId, .A = A, .allocator = alloc>,
 ) -> !AllocErr bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let pkt? = graph.decode_packet(nid) else { return false; }
     return false while pkt.aux.len_usize() < 2usize;
@@ -214,10 +199,7 @@ where
 
 -- 提取 `seq_node` / `handle_scope` 拥有的子区域
 fn owned_child_region_of(graph: *FlowGraph<.A = A, .allocator = alloc>, nid: FlowNodeId) -> ?FlowRegionId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let pkt = graph.decode_packet(nid)?;
     let raw = graph.packet_aux(pkt, 0usize)?;
@@ -236,10 +218,7 @@ fn collect_written_slots_in_region(
     written: *Vec<bool, .A = A, .allocator = alloc>,
     depth: usize,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return while depth > graph.region_count();
     let rrow? = graph.region_row(rid) else { return; }
@@ -320,10 +299,7 @@ fn collect_read_slots_in_region_from(
     out_read: *Vec<bool, .A = A, .allocator = alloc>,
     depth: usize,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return while depth > graph.region_count();
     let rrow? = graph.region_row(rid) else { return; }
@@ -428,10 +404,7 @@ where
 fn scan_promotable_slots(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> !AllocErr Vec<SlotInfo, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var slots = Vec<SlotInfo, .A = A, .allocator = alloc>.new();
 
@@ -613,10 +586,7 @@ fn verify_dominating_defs_in_region(
     outer_read_after: *Vec<bool, .A = A, .allocator = alloc>,
     depth: usize,
 ) -> !AllocErr bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return false while depth > graph.region_count();
     let rrow? = graph.region_row(rid) else { return false; }

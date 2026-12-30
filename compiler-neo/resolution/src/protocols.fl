@@ -63,7 +63,6 @@ use luna_pool.{InferenceArena, TypeRef}
 use overlay.ImplOverlay;
 use ptc.PtcSolver;
 use solver.{PatternViewWitness, SelectOutcome, select_trait_impl}
-use std.mem.Allocator;
 
 pub enum PatternOutcome {
     resolved(PatternViewWitness),
@@ -86,12 +85,9 @@ pub fn observe_pattern_view(
 ) -> PatternOutcome
 where
     quote fcu: *Fcu,
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
 {
     let iface? = overlay.lookup(.pattern(proto)) else { return .rejected(.no_matching_impl); }
     let inputs = args.unwrap_or(Slice<TypeRef>.empty());
@@ -137,12 +133,9 @@ pub fn resolve_pattern_view(
 ) -> ?PatternViewWitness
 where
     quote fcu: *Fcu,
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
 {
     let result =
         observe_pattern_view(
@@ -175,12 +168,9 @@ pub fn resolve_capability(
 ) -> SelectOutcome
 where
     quote fcu: *Fcu,
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
 {
     let iface? = overlay.lookup(.capability(cap)) else { return .no_matching_impl; }
     select_trait_impl(

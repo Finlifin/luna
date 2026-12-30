@@ -32,7 +32,7 @@ use luna_flow_ir.{
     FlowScalarConvKind,
     FlowValId,
 }
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 -- Only the value operand of a width-matched scalar store accepts XMM.
@@ -43,10 +43,7 @@ fn accepts_float_store(
     packet: FlowPacket,
     value: FlowNodeId,
 ) -> bool
-where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     let width? = graph.packet_aux(packet, 1usize) else { return false; }
     let ty? = graph.result_ty_of(value) else { return false; }
@@ -61,10 +58,7 @@ where
 }
 
 fn flow_const_u64(graph: *FlowGraph<.A = FA, .allocator = fa>, fv: FlowValId) -> ?u64
-where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     return null while fv.is_region_arg();
     let nid? = FlowNodeId.from_index(fv.slot_index()) else { return null; }
@@ -76,10 +70,7 @@ where
 pure fn is_safe_small_disp(d: i32) -> bool = d >= -16_777_216i32 and d <= 16_777_216i32;
 
 fn flow_const_i32_small(graph: *FlowGraph<.A = FA, .allocator = fa>, fv: FlowValId) -> ?i32
-where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     let raw? = flow_const_u64(graph, fv) else { return null; }
     return null while not (raw <= 0x7FFF_FFFFu64 or raw >= 0xFFFF_FFFF_8000_0000u64);
@@ -95,10 +86,7 @@ pure fn is_mask32_fusable_binop(op: FlowIntBinOp) -> bool {
 }
 
 impl:preanalyze IselState<A, alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn record_shl32_fusible_use(
         *self,
@@ -106,10 +94,7 @@ where
         pkt: FlowPacket,
         n_nodes: usize,
     )
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let sh_lhs? = graph.packet_val_in(pkt, 0usize) else { return; }
         let sh_rhs? = graph.packet_val_in(pkt, 1usize) else { return; }
@@ -138,10 +123,7 @@ where
         pkt: FlowPacket,
         n_nodes: usize,
     )
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let lhs? = graph.packet_val_in(pkt, 0usize) else { return; }
         let rhs? = graph.packet_val_in(pkt, 1usize) else { return; }
@@ -181,10 +163,7 @@ where
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         nid: FlowNodeId,
     ) -> Tuple<bool, bool>
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let hot? = graph.hot_row(nid) else { return (false, false); }
         return (false, false) while hot.flags.is_dead;
@@ -429,10 +408,7 @@ where
         pkt: FlowPacket,
         out_idx: usize,
     ) -> Tuple<bool, bool>
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         return (false, false) while pkt.aux.len_usize() < 2usize;
         let ncases = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
@@ -472,10 +448,7 @@ where
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         n_nodes: usize,
     ) -> !AllocErr void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         -- Size `arg_is_sext32`/`arg_is_zext32` to cover all region args in `graph`.
         var max_arg_len = 0usize;
@@ -630,10 +603,7 @@ where
         target_arg: FlowValId,
         depth: usize,
     ) -> bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         return false while depth >= 8usize;
         let row? = graph.region_row(rid) else { return false; }
@@ -834,10 +804,7 @@ where
     }
 
     fn try_preanalyze_isel_flow(*self, graph: *FlowGraph<.A = FA, .allocator = fa>) -> !AllocErr void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let n_nodes = graph.node_count();
         self.projection_links.try_reserve(n_nodes)!;
@@ -1117,10 +1084,7 @@ where
         fv: FlowValId,
         n_nodes: usize,
     ) -> bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         return false while fv.is_region_arg();
         let s = fv.slot_index();
@@ -1164,10 +1128,7 @@ where
         n_nodes: usize,
         allow_chained_ptr_field: bool,
     ) -> bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         return false while fv.is_region_arg();
         let s = fv.slot_index();
@@ -1238,10 +1199,7 @@ where
     }
 
     fn preanalyze_sib_and_scale_elision(*self, graph: *FlowGraph<.A = FA, .allocator = fa>, n_nodes: usize)
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         for ni in 0usize..n_nodes {
             let nid? = FlowNodeId.from_index(ni) else { continue; }
@@ -1428,10 +1386,7 @@ where
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         rid: FlowRegionId,
     ) -> bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let rrow? = graph.region_row(rid) else { return false; }
         for ri in 0usize..rrow.results.len_usize() {
@@ -1455,10 +1410,7 @@ where
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         n_nodes: usize,
     ) -> !AllocErr void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let n_args = self.arg_is_sext32.len();
         self.arg_is_local_stack_addr.try_reserve(n_args)!;

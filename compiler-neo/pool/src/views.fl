@@ -1,6 +1,5 @@
 use luna_base.ExtraSlice;
 use pool.SemanticPool;
-use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 use term_ids.{RawTermTag, TermId}
 
@@ -63,9 +62,7 @@ pub pure comptime fn TermViewPayload(tag: Symbol) -> Type {
 
 pub struct TermView
 where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
     quote pool: *SemanticPool<.A = A, .allocator = allocator>,
 {
     pub id: TermId,
@@ -77,8 +74,7 @@ impl Clone
         .A = A,
         .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote pool: *SemanticPool<.A = A, .allocator = alloc>,
 {
     fn clone(*self) -> Self = self.*;
@@ -90,8 +86,7 @@ impl Copy
         .A = A,
         .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote pool: *SemanticPool<.A = A, .allocator = alloc>,
 {}
 
@@ -101,8 +96,7 @@ impl VariantPatternView
         .A = A,
         .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote pool: *SemanticPool<.A = A, .allocator = alloc>,
 {
     assoc Tag: Type = TermViewTag;
@@ -178,7 +172,6 @@ unsafe impl StableVariantPatternView
         .A = A,
         .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote pool: *SemanticPool<.A = A, .allocator = alloc>,
 {}

@@ -8,7 +8,6 @@ use builtin.fmt.Debug;
 use luna_base.{DeclId, ExtraSlice, SymId}
 use luna_pool.{FrozenConstant, SemanticPool, TypeId}
 use luna_pool.{RuntimeEnvId, TermId, TypeRef}
-use std.mem.Allocator;
 use std.prelude.*;
 
 pub enum ConstantExpr {
@@ -401,7 +400,7 @@ impl ConstantExpr {
     pub fn frozen(
         self,
         pool: *SemanticPool<.A = A, .allocator = alloc>,
-    ) -> ?FrozenConstant where A :- Allocator, quote alloc: lift *A {
+    ) -> ?FrozenConstant where use std.mem.alloc_binding {
         self match {
             .type_value(t) => {
                 return null while t.has_runtime_env();

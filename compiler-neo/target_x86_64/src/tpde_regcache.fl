@@ -30,7 +30,7 @@ use luna_mach_ir.{
 }
 use luna_pipeline.{BB_FLAG_CAN_FALLTHROUGH, BB_FLAG_LOOP_HEADER, BbLayoutEntry, TuningFlags}
 use regs.{Gpr64, MemAddr, XmmReg, YmmReg, ZmmReg}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use tpde.TpdeRegLock;
 
@@ -144,10 +144,7 @@ fn map_tpde_enc(res: ![AllocErr, X86EncodeErr] T) -> ![AllocErr, X86CodegenErr] 
 }
 
 struct TpdeCtx
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     code: CodeBuffer<.A = A, .allocator = alloc>,
     regs: TpdeRegFile,
@@ -174,10 +171,7 @@ where
 }
 
 impl TpdeCtx<A, alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn val_slot_of(*self, fv: FlowValId) -> usize =
         self.vals.val_slot_of(fv.is_region_arg(), fv.slot_index());
@@ -410,10 +404,7 @@ where
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let n_nodes = graph.node_count();
         self.vals.try_preallocate_nodes(n_nodes)!;
@@ -483,10 +474,7 @@ where
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         region_id: FlowRegionId,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let row? = graph.region_row(region_id) else { return error X86CodegenErr.MalformedFlowGraph; }
         let bb_start = map_tpde_enc_err(self.code.cur_offset_u32())!;

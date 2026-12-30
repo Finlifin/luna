@@ -6,7 +6,7 @@
 use errors.LexErr;
 use luna_base.{DiagCode, DiagSpan, StringPool, emit_diag}
 use source_map.{FileId, SourceMap}
-use std.mem.{Allocator, ArenaAllocator, DecideAllocErr}
+use std.mem.{ArenaAllocator, DecideAllocErr}
 use std.prelude.*;
 use stream.{TokenStream, tokenize_file}
 use tests.read_tokens;
@@ -25,9 +25,7 @@ fn roundtrip(tokens: *TokenStream<map, file, .A = A, .allocator = alloc>)
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     let source = map.text(file).unwrap();
     var out = String.new();
@@ -49,9 +47,7 @@ fn with_arena(
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     tokenize_file<map, file, .A = A, .allocator = alloc>(strings)# {
         emit_diag(_) => std.panic.panic("unexpected lexical error"),

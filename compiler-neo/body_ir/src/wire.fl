@@ -37,7 +37,7 @@ use builder.{BodyErr, pack2}
 use luna_base.{DeclId, ExtraSlice, GlobalRuntimeId, ItemRelSpan, StagePhase, SymId, deliver_domain_alloc}
 use luna_pool.{EnvDeliverySource, RuntimeEnvId, TermId, TypeRef}
 use match_plan.{DecisionIdx, DecisionKind, DecisionNode, MatchArm}
-use std.mem.{Allocator, DecideAllocErr, alloc_effect, deliver_alloc}
+use std.mem.{DecideAllocErr, alloc_effect, deliver_alloc}
 use std.prelude.*;
 use wire_tags.Word;
 
@@ -380,7 +380,7 @@ fn read_kind(src: *S) -> !S.as(BodyWordSource).Err !BodyErr WitnessKind where S 
     }
 }
 
-impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:write_body BodyIr<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn word_count(*self) -> usize {
         32usize
             + 6usize * self.expr_count()

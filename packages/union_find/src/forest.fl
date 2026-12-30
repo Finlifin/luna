@@ -1,5 +1,5 @@
 use rollback_kit.{CheckpointErr, UndoLog}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub enum UnionErr {
@@ -22,16 +22,13 @@ struct Link {
 derive Clone, Copy for Link;
 
 pub struct UnionFind
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     nodes: Vec<Node, .A = A, .allocator = allocator>,
     groups: usize,
 }
 
-impl UnionFind<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl UnionFind<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn try_new(n: usize) -> !AllocErr Self {
         var nodes = Vec<Node, .A = A, .allocator = alloc>.try_with_capacity(n)!;
         for i in 0usize..n {
@@ -87,16 +84,13 @@ impl UnionFind<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
 }
 
 pub struct RollbackUnionFind
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     sets: UnionFind<.A = A, .allocator = allocator>,
     log: UndoLog<Link, .A = A, .allocator = allocator>,
 }
 
-impl RollbackUnionFind<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl RollbackUnionFind<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn try_new(n: usize) -> !AllocErr Self {
         let sets = UnionFind<.A = A, .allocator = alloc>.try_new(n)!;
         Self { sets: sets, log: UndoLog<Link, .A = A, .allocator = alloc>.new() }

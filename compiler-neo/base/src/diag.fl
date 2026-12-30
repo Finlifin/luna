@@ -16,7 +16,7 @@ use builtin.fmt.ByteWriter;
 use diagnostic.{Code, Color, ColorMode, Config, IndexType, Kind, Label, Location, Report}
 use source_map.SourceMap;
 use span.DiagSpan;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub enum Severity {
@@ -72,10 +72,7 @@ pub pure fn stage_for_code(code: DiagCode) -> str {
 }
 
 pub struct DiagSuggestion
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub span: DiagSpan,
     pub replacement: String<.A = A, .allocator = allocator>,
@@ -84,10 +81,7 @@ where
 }
 
 pub struct DiagLabel
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub span: DiagSpan,
     pub message: String<.A = A, .allocator = allocator>,
@@ -95,10 +89,7 @@ where
 }
 
 pub struct CompilerDiag
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub code: DiagCode,
     pub severity: Severity,
@@ -115,10 +106,7 @@ where
 }
 
 impl CompilerDiag<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn try_new(code: DiagCode, severity: Severity, primary: DiagSpan, message: str) -> !AllocErr Self {
         let msg = String<.A = A, .allocator = alloc>.try_from_str(message)!;
@@ -251,7 +239,7 @@ private fn report_label(
     message: ?str,
     color: Color,
     primary: bool,
-) -> &message ?Label where A :- Allocator, quote alloc: lift *A {
+) -> &message ?Label where use std.mem.alloc_binding {
     let end = span.start.checked_add(span.len)?;
     let label =
         Label
@@ -272,7 +260,7 @@ private fn report_label(
 fn file_order(
     sources: *SourceMap<.A = A, .allocator = alloc>,
     span: DiagSpan,
-) -> u64 where A :- Allocator, quote alloc: lift *A {
+) -> u64 where use std.mem.alloc_binding {
     let (start, _)? = sources.global_range_for(span.file, 0usize, 0usize) else { return u64.MAX; }
     start
 }
@@ -281,7 +269,7 @@ fn related_span_order(
     sources: *SourceMap<.A = A, .allocator = alloc>,
     a: DiagSpan,
     b: DiagSpan,
-) -> Order where A :- Allocator, quote alloc: lift *A {
+) -> Order where use std.mem.alloc_binding {
     let l = file_order(sources, a);
     let r = file_order(sources, b);
     return l.cmp(r.ref) while l != r;
@@ -302,10 +290,8 @@ fn report_order(
     sources: *SourceMap<.A = A, .allocator = alloc>,
 ) -> Order
 where
-    A :- Allocator,
-    quote alloc: lift *A,
-    D :- Allocator,
-    quote diag_alloc: lift *D,
+    use std.mem.alloc_binding,
+    use std.mem.alloc_binding as { A = D, alloc = diag_alloc },
 {
     return a.severity.cmp(b.severity) while a.severity.* != b.severity.*;
     let text = a.message.cmp(b.message);
@@ -352,10 +338,8 @@ pub fn sort_diagnostics(
     sources: *SourceMap<.A = A, .allocator = alloc>,
 )
 where
-    A :- Allocator,
-    quote alloc: lift *A,
-    D :- Allocator,
-    quote diag_alloc: lift *D,
+    use std.mem.alloc_binding,
+    use std.mem.alloc_binding as { A = D, alloc = diag_alloc },
     outcomes modify(items) and read(sources) and kill(items.ref.*) and io_effect(),
 {
     items
@@ -382,14 +366,14 @@ where
 
 -- The report borrows the renderer's scratch buffers and the diagnostic
 -- throughout streaming. Keep them alive until the writer returns.
-struct RenderScratch where A :- Allocator, quote alloc: lift *A {
+struct RenderScratch where use std.mem.alloc_binding {
     labels: Vec<Label, .A = A, .allocator = alloc>,
     notes: Vec<str, .A = A, .allocator = alloc>,
     helps: Vec<str, .A = A, .allocator = alloc>,
     code: String<.A = A, .allocator = alloc>,
 }
 
-impl RenderScratch<A, alloc> where A :- Allocator, quote alloc: lift *A {
+impl RenderScratch<A, alloc> where use std.mem.alloc_binding {
     fn write(
         self,
         diag: *CompilerDiag<.A = D, .allocator = diag_alloc>,
@@ -399,8 +383,7 @@ impl RenderScratch<A, alloc> where A :- Allocator, quote alloc: lift *A {
     ) -> !DecideAllocErr(alloc) !W.Err void
     where
         W :- ByteWriter,
-        D :- Allocator,
-        quote diag_alloc: lift *D,
+        use std.mem.alloc_binding as { A = D, alloc = diag_alloc },
         requires separated(self'reach, out),
         requires separated(self.labels.buffer(), out),
         requires separated(self.notes.buffer(), out),
@@ -435,10 +418,8 @@ pub fn render_diag_to_writer(
 ) -> !DecideAllocErr(alloc) !W.Err void
 where
     W :- ByteWriter,
-    A :- Allocator,
-    quote alloc: lift *A,
-    D :- Allocator,
-    quote diag_alloc: lift *D,
+    use std.mem.alloc_binding,
+    use std.mem.alloc_binding as { A = D, alloc = diag_alloc },
     requires separated(diag.labels.buffer(), out),
     requires separated(diag.notes.buffer(), out),
     requires separated(diag.helps.buffer(), out),

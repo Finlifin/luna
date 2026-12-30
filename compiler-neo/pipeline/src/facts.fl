@@ -11,7 +11,7 @@ use errors.ReflectErr;
 use ids.CguAtomId;
 use luna_base.{Blake3Hasher, Digest128, Digest256, deliver_domain_alloc}
 use std.collections.HashMap;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -123,9 +123,7 @@ impl FactFlightGuard {
         cert: CguMetricCert,
     ) -> !ReflectErr void
     where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         outcomes modify(table) and heap_effect(),
     {
         let FactFlightGuard { atom_id, epoch } = self;
@@ -134,9 +132,7 @@ impl FactFlightGuard {
 
     pub fn abort_flight(self, table: *CguFactsTable<.A = A, .allocator = alloc>, err: ReflectErr)
     where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         outcomes modify(table) and heap_effect(),
     {
         let FactFlightGuard { atom_id, epoch } = self;
@@ -145,10 +141,7 @@ impl FactFlightGuard {
 }
 
 pub struct CguFactsTable
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     -- The slot state is also the active set. Guards keep IDs, never
     -- bucket pointers, so pending flights survive a rehash.
@@ -156,10 +149,7 @@ where
 }
 
 impl CguFactsTable<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn slots_view(*self) -> MemoryView = self.slots.buffer();
 

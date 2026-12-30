@@ -18,7 +18,7 @@ use luna_pool.{PoolLocal, SemanticPool, TermId, TypeRef}
 pub use arena.ComptimeArena;
 pub use slots.ComptimeSlots;
 pub use slots.SlotCell;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.DecideAllocErr;
 use std.prelude.*;
 use val.ComptimeVal;
 
@@ -95,10 +95,7 @@ impl Eq for BcInst {
 }
 
 pub struct ComptimeBc
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub owner: DeclId,
 
@@ -313,8 +310,7 @@ pub fn eval_tier0(
     comptime_side_effect,
 ] !ComptimeErr TermId
 where
-    A :- Allocator,
-    quote a: lift *A,
+    use std.mem.alloc_binding as { alloc = a },
     outcomes
         read(body, args, scoped_types)
             and modify(pool, budget, workspace'reach, session'reach, generated'reach, local'reach)
@@ -432,8 +428,7 @@ pub fn eval_body_comptime(
     comptime_side_effect,
 ] !ComptimeErr TermId
 where
-    A :- Allocator,
-    quote a: lift *A,
+    use std.mem.alloc_binding as { alloc = a },
     outcomes
         read(body, args)
             and modify(pool, budget, workspace'reach, session'reach, generated'reach, local'reach)
@@ -476,7 +471,7 @@ pub fn compile_body_to_bc(
     body: *BodyIr<.A = A, .allocator = a>,
     .source_slot: u32 = 0u32,
     .expression: ?luna_body_ir.ExprId = null,
-) -> !ComptimeErr ComptimeBc where A :- Allocator, quote a: lift *A {
+) -> !ComptimeErr ComptimeBc where use std.mem.alloc_binding as { alloc = a } {
     var code = bytecode.create(body.owner.*);
     let args = Vec<ComptimeVal>.new();
     let _ =

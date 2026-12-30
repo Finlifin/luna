@@ -18,7 +18,7 @@ use luna_fcu.Fcu;
 use luna_iir.{CodegenInfo, IirInstId}
 use luna_pool.{BitEncoding, EnumRepr, RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId}
 use ops.{FlowCmpKind, FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode}
-use std.mem.{AllocErr, Allocator, alloc_effect}
+use std.mem.{AllocErr, alloc_effect}
 use std.prelude.*;
 
 pub struct EnumTagShape {
@@ -95,9 +95,7 @@ fn emit_const_u64_node(
     env: RuntimeEnvId,
 ) -> !AllocErr FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.ir_views()),
 {
     let nid =
@@ -130,9 +128,7 @@ fn emit_pure_packet_node(
     env: RuntimeEnvId,
 ) -> !AllocErr FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.ir_views()),
 {
     let data =
@@ -177,9 +173,7 @@ fn emit_raw_enum_tag_load(
     is_cold: bool,
 ) -> !AllocErr FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.ir_views()),
 {
     var st_in = Vec<StateChainId, .A = A, .allocator = alloc>.new();
@@ -232,9 +226,7 @@ fn emit_cmp_u64(
     env: RuntimeEnvId,
 ) -> !AllocErr FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.ir_views()),
 {
     emit_pure_packet_node(
@@ -264,9 +256,7 @@ fn emit_bool_binop(
     env: RuntimeEnvId,
 ) -> !AllocErr FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.ir_views()),
 {
     emit_pure_packet_node(
@@ -296,9 +286,7 @@ fn emit_int_wrap_binop(
     env: RuntimeEnvId,
 ) -> !AllocErr FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.ir_views()),
 {
     emit_pure_packet_node(
@@ -328,9 +316,7 @@ fn emit_cmov_select(
     env: RuntimeEnvId,
 ) -> !AllocErr FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.ir_views()),
 {
     emit_pure_packet_node(
@@ -431,9 +417,7 @@ fn emit_leaf_matches_u64(
     env: RuntimeEnvId,
 ) -> !AllocErr FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.ir_views()),
 {
     if leaf.is_range {
@@ -495,9 +479,7 @@ fn emit_u128_ge(
     env: RuntimeEnvId,
 ) -> !AllocErr FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.ir_views()),
 {
     if bound_hi == 0u64 and bound_lo == 0u64 {
@@ -531,9 +513,7 @@ fn emit_u128_le(
     env: RuntimeEnvId,
 ) -> !AllocErr FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.ir_views()),
 {
     if bound_hi == hi_full_mask and bound_lo == u64.MAX {
@@ -566,9 +546,7 @@ fn emit_leaf_matches_u128(
     env: RuntimeEnvId,
 ) -> !AllocErr FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.ir_views()),
 {
     if leaf.is_range {
@@ -672,9 +650,7 @@ pub fn try_emit_enum_repr_ordinal(
     env: RuntimeEnvId,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.ir_views()),
     outcomes
         modify(graph, out_nodes, pool)
@@ -885,9 +861,7 @@ pub fn try_emit_discrete_enum_tag_index(
     is_cold: bool,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.ir_views()),
     outcomes
         modify(graph, out_nodes, pool)
@@ -1023,9 +997,7 @@ pub fn try_emit_enum_variant_index_for_shape(
     is_cold: bool,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.ir_views()),
     outcomes
         modify(graph, out_nodes, pool)
@@ -1084,9 +1056,7 @@ pub fn try_emit_fallback_enum_tag_get(
     is_cold: bool,
 ) -> !AllocErr FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.ir_views()),
     outcomes
         modify(graph, out_nodes) and kill(graph.ir_views(), out_nodes.buffer()) and alloc_effect(alloc),
@@ -1125,9 +1095,7 @@ fn try_lower_iir_enum_variant_index(
     is_cold: bool,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.ir_views()),
 {
     if src_term is sterm? do {

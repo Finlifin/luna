@@ -7,7 +7,7 @@ use errors.{YamlErr, yaml_err_to_deserialize_err}
 use grammar.YamlByte;
 use parser.parse_yaml_slice_alloc;
 use serialization.{OwnedDeserialize, ComptimeSchemaFieldOps, Deserialize, DeserializeErr, Schema, SchemaErr, SchemaField, SchemaKind, Serialize, SerializeErr}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, MaybeUninit}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, MaybeUninit}
 use std.prelude.*;
 use types.{YamlNodeId, YamlOptions}
 
@@ -98,9 +98,7 @@ impl Drop for PartialStructGuard<T> where T {
 
 pub fn init_field_from_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, val_id: YamlNodeId, fptr: *F, mask: *u64, bit: u64) -> !DeserializeErr void
 where
-    DA: Type,
-    requires DA :- Allocator,
-    quote da: lift *DA,
+    use std.mem.alloc_binding as { A = DA, alloc = da },
     F: Type,
     requires F :- YamlDecode,
 {
@@ -222,9 +220,7 @@ where
     max_depth: usize,
     max_alias_expansions: usize,
     resolve_merge_keys: bool,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     let decoded = decode_mapping_alloc<T, deny_unknown_fields, max_depth, max_alias_expansions, resolve_merge_keys, .A = A, .allocator = allocator>(input);
     std.mem.deliver_domain_alloc<allocator>(DeserializeErr, decoded.use(yaml_err_to_deserialize_err))
@@ -237,9 +233,7 @@ where
     max_depth: usize,
     max_alias_expansions: usize,
     resolve_merge_keys: bool,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     inline if not Type.predicates.is_struct(T) {
         meta.compilation.err("yaml_kit.deserialize_yaml only supports structs")
@@ -351,10 +345,7 @@ where
     resolve_merge_keys: bool,
 {
     fn deserialize_owned(input: Slice<u8>) -> &empty_view() !DecideAllocErr(allocator) !DeserializeErr T
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         decode_mapping<T, deny_unknown_fields, max_depth, max_alias_expansions, resolve_merge_keys, .A = A, .allocator = allocator>(input)
     }
@@ -375,10 +366,7 @@ pub derive fn deserialize_yaml(
     assoc OwnedDecoder: Type = MappingDecoder<deny_unknown_fields, max_depth, max_alias_expansions, resolve_merge_keys>;
 
     fn deserialize(input: Slice<u8>) -> &input !DecideAllocErr(allocator) !DeserializeErr Self
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         decode_mapping<Self, deny_unknown_fields, max_depth, max_alias_expansions, resolve_merge_keys, .A = A, .allocator = allocator>(input)
     }
@@ -444,10 +432,7 @@ where
     requires Self.as(Deserialize<.yaml>).OwnedDecoder :- OwnedDeserialize<.yaml, Self>,
 {
     fn load_config(bytes: Slice<u8>) -> !DecideAllocErr(allocator) !ConfigErr Self
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         inline if std.mem.Id<allocator> == std.mem.Id<DefaultAllocator.default> {
             read_owned<Self>(bytes).use(deserialize_err_to_config_err)

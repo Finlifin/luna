@@ -64,7 +64,7 @@ use luna_pipeline.{
     SymbolVisibility,
 }
 use regs.{FloatWidth, Gpr64, GprOrSp, RegWidth, Vec128}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 use tpde_ctx.{IncomingStackParam, TpdeCtx, map_enc, map_enc_only}
 
@@ -84,10 +84,7 @@ pub struct TpdeConfig {
 derive Clone, Copy, Eq, Debug for TpdeConfig;
 
 pub struct TpdeOutput
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub product: CguProduct<.A = A, .allocator = allocator>,
     pub code: Vec<u8, .A = A, .allocator = allocator>,
@@ -195,10 +192,7 @@ fn try_emit_callee_saves(
     save_base: u32,
     is_restore: bool,
 ) -> ![AllocErr, Aarch64CodegenErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var off = save_base.as(i32);
     var gi = 0usize;
@@ -271,12 +265,8 @@ pub fn try_compile_flow_tpde_aarch64(
     config: TpdeConfig,
 ) -> ![AllocErr, Aarch64CodegenErr] TpdeOutput<.A = A, .allocator = alloc>
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_params as { allocator = alloc },
 {
     let root_rid? = graph.root_region.* else { return error Aarch64CodegenErr.MalformedFlowGraph; }
 
@@ -694,12 +684,8 @@ pub fn compile_flow_tpde_aarch64(
     config: TpdeConfig,
 ) -> !DecideAllocErr(alloc) !Aarch64CodegenErr TpdeOutput<.A = A, .allocator = alloc>
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_params as { allocator = alloc },
 {
     deliver_domain_alloc<alloc>(
         Aarch64CodegenErr,

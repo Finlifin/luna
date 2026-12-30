@@ -1,17 +1,14 @@
 use builtin.fmt.options.{compute_pad_counts, parse_text_options, write_char_repeat}
 use builtin.fmt.{ByteWriter, Debug, Display, FormatOptions}
 use collections.vec.Vec;
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, TryCloneInAlloc, deliver_alloc, deliver_domain_alloc, realloc_effect}
+use mem.allocator.{AllocErr, DecideAllocErr, DefaultAllocator, TryCloneInAlloc, deliver_alloc, deliver_domain_alloc, realloc_effect}
 use simd.bytes.{find_byte, find_byte_raw}
 use text.utf8.{decode_utf8_step, encode_utf8_raw, utf8_byte, validate_utf8_slice}
 
 pub use builtin.text.Utf8Err;
 
 fn add_str_alloc(lhs: String<.A = A, .allocator = a>, rhs: str) -> !AllocErr String<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+where use mem.allocator.alloc_binding as { alloc = a }
 {
     var out = lhs;
     out.try_push_str(rhs)!;
@@ -24,19 +21,13 @@ where
     maintaining valid UTF-8 across all public mutators and constructors.
 -}
 pub struct String
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use mem.allocator.alloc_params
 {
     bytes: Vec<u8, .A = A, .allocator = allocator>,
 }
 
 impl String<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+where use mem.allocator.alloc_binding as { alloc = a }
 {
     pub spec fn length(*self) -> usize {
         self.bytes.length()
@@ -318,9 +309,7 @@ where
 
     pub fn try_push_string(*self, other: *String<.A = B, .allocator = b>) -> !AllocErr void
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use mem.allocator.alloc_binding as { A = B, alloc = b },
         outcomes self.grow_effect(a) and modify(other) and read(other.buffer()),
     {
         let other_len = other.len();
@@ -332,9 +321,7 @@ where
 
     pub fn push_string(*self, other: *String<.A = B, .allocator = b>) -> !DecideAllocErr(a) void
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use mem.allocator.alloc_binding as { A = B, alloc = b },
         outcomes self.grow_effect(a) and modify(other) and read(other.buffer()),
     {
         deliver_alloc<a>(self.try_push_string(other))
@@ -407,10 +394,7 @@ where
     }
 
     pub fn equals(*self, other: *String<.A = B, .allocator = b>) -> bool
-    where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+    where use mem.allocator.alloc_binding as { A = B, alloc = b }
     {
         let len = self.len();
         return false while len != other.len();
@@ -430,10 +414,7 @@ where
     }
 
     pub fn cmp_ref(*self, other: *String<.A = B, .allocator = b>) -> Order
-    where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+    where use mem.allocator.alloc_binding as { A = B, alloc = b }
     {
         let a_len = self.len();
         let b_len = other.len();
@@ -549,10 +530,7 @@ where
 }
 
 impl Default for String<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+where use mem.allocator.alloc_binding as { alloc = a }
 {
     fn default() -> Self = Self.new();
 }
@@ -564,10 +542,7 @@ impl Clone for String {
 }
 
 impl TryCloneInAlloc for String<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+where use mem.allocator.alloc_binding as { alloc = a }
 {
     fn try_clone_in_alloc(*self) -> !AllocErr Self {
         self.try_clone()
@@ -575,10 +550,7 @@ where
 }
 
 impl TryClone for String<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+where use mem.allocator.alloc_binding as { alloc = a }
 {
     assoc Err: Type = AllocErr;
 
@@ -588,10 +560,7 @@ where
 }
 
 impl Display for String<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+where use mem.allocator.alloc_binding as { alloc = a }
 {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_text_options(format);
@@ -600,10 +569,7 @@ where
 }
 
 impl Debug for String<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+where use mem.allocator.alloc_binding as { alloc = a }
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as_str().write_debug(output)
@@ -612,39 +578,26 @@ where
 
 impl Eq<.Rhs = String<.A = B, .allocator = b>> for String<.A = A, .allocator = a>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
-    B: Type,
-    requires B :- Allocator,
-    quote b: lift *B,
+    use mem.allocator.alloc_binding as { alloc = a },
+    use mem.allocator.alloc_binding as { A = B, alloc = b },
 {
     fn eq(*self, other: *String<.A = B, .allocator = b>) -> bool = self.equals(other);
 }
 
 impl Eq<.Rhs = str> for String<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+where use mem.allocator.alloc_binding as { alloc = a }
 {
     fn eq(*self, other: *str) -> bool = self.equals_str(other.*);
 }
 
 impl Ord for String<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+where use mem.allocator.alloc_binding as { alloc = a }
 {
     fn cmp(*self, other: *Self) -> Order = self.cmp_ref(other);
 }
 
 impl Hash for String<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+where use mem.allocator.alloc_binding as { alloc = a }
 {
     fn hash(*self, state: *H)
     where
@@ -657,10 +610,7 @@ where
 }
 
 impl ConcatPatternView for String<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+where use mem.allocator.alloc_binding as { alloc = a }
 {
     assoc Part: Type = str;
     assoc Rest: Type = str;
@@ -691,17 +641,11 @@ where
 }
 
 unsafe impl StableConcatPatternView for String<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+where use mem.allocator.alloc_binding as { alloc = a }
 {}
 
 impl Add<.Rhs = str, .postfix = "+"> for String<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+where use mem.allocator.alloc_binding as { alloc = a }
 {
     assoc Output: Type = !DecideAllocErr(a) String<.A = A, .allocator = a>;
 
@@ -711,10 +655,7 @@ where
 }
 
 impl ByteWriter for String<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+where use mem.allocator.alloc_binding as { alloc = a }
 {
     assoc Err: Type = AllocErr;
 

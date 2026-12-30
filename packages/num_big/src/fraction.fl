@@ -1,20 +1,17 @@
 use bigint.BigInt;
 use natural.deliver;
 use numerics.NumericErr;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, Id, deliver_alloc}
 use std.prelude.*;
 
 pub struct BigRational
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     num: BigInt<.A = A, .allocator = allocator>,
     den: BigInt<.A = A, .allocator = allocator>,
 }
 
-impl BigRational<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl BigRational<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn try_new(num: BigInt<.A = A, .allocator = alloc>, den: BigInt<.A = A, .allocator = alloc>) -> ![AllocErr, NumericErr] Self {
         return error NumericErr.DivisionByZero while den.is_zero();
         let gcd = num.gcd(den.ref)!;

@@ -15,7 +15,7 @@ use luna_flow_ir.{FlowCmpKind, FlowFloatBinOp, FlowFloatUnOp, FlowIntBinOp, Flow
 use luna_mach_ir.{MachFunc, MachInstId, MachOperand, PReg, PhysLoc, RegClass}
 use luna_pipeline.TuningFlags;
 use regs.{ActiveMaskReg, CondCode, Gpr64, IndexReg, KMaskReg, MemAddr, Scale, XmmReg, YmmReg, ZmmReg}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 pub enum InlineTableKind {
@@ -51,10 +51,7 @@ fn try_emit_jmp_target(
     cross_fixups: *Vec<CrossSectionFixup, .A = A, .allocator = alloc>,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if cur_sec == dst_sec {
         map_enc(code.try_jmp_label(dst_label))!;
@@ -87,10 +84,7 @@ fn try_emit_jcc_target(
     cross_fixups: *Vec<CrossSectionFixup, .A = A, .allocator = alloc>,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if cur_sec == dst_sec {
         map_enc(code.try_jcc_label(cc, dst_label))!;
@@ -147,10 +141,7 @@ pure fn preg_to_kmask(p: PReg) -> ?KMaskReg {
 }
 
 fn resolve_operand_gpr(func: *MachFunc<.A = FA, .allocator = fa>, op: MachOperand) -> !X86CodegenErr Gpr64
-where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     if op.as_fixed_preg() is fp? do {
         let g? = preg_to_gpr(fp) else { return error X86CodegenErr.InvalidMachOperand; }
@@ -181,9 +172,7 @@ fn resolve_disp_addr(
     disp: i32,
     .depth: i32 = 0i32,
 ) -> !X86CodegenErr MemAddr
-where
-    FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     if base.role == .mem_slot {
         let slot? = func.spill_slots.get(base.payload.as(usize)) else {
@@ -196,10 +185,7 @@ where
 }
 
 fn resolve_operand_ymm(func: *MachFunc<.A = FA, .allocator = fa>, op: MachOperand) -> !X86CodegenErr YmmReg
-where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     if op.as_fixed_preg() is fp? do {
         let y? = preg_to_ymm(fp) else { return error X86CodegenErr.InvalidMachOperand; }
@@ -213,10 +199,7 @@ where
 }
 
 fn resolve_operand_zmm(func: *MachFunc<.A = FA, .allocator = fa>, op: MachOperand) -> !X86CodegenErr ZmmReg
-where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     if op.as_fixed_preg() is fp? do {
         let z? = preg_to_zmm(fp) else { return error X86CodegenErr.InvalidMachOperand; }
@@ -233,10 +216,7 @@ fn resolve_operand_kmask(
     func: *MachFunc<.A = FA, .allocator = fa>,
     op: MachOperand,
 ) -> !X86CodegenErr KMaskReg
-where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     if op.as_fixed_preg() is fp? do {
         let k? = preg_to_kmask(fp) else { return error X86CodegenErr.InvalidMachOperand; }
@@ -291,7 +271,7 @@ fn edit_stack_addr(
     id: u32,
     reg_class: RegClass,
     depth: i32,
-) -> !X86CodegenErr MemAddr where FA :- Allocator, quote fa: lift *FA {
+) -> !X86CodegenErr MemAddr where use std.mem.alloc_binding as { A = FA, alloc = fa } {
     let slot? = func.spill_slots.get(id.as(usize)) else { return error X86CodegenErr.InvalidMachOperand; }
     let size = if slot.size_bytes == 0u32 { 8u32 } else { slot.size_bytes }
     return error X86CodegenErr.InvalidMachOperand while size < reg_class.byte_size();
@@ -307,12 +287,8 @@ fn try_emit_phys_move(
     .use_vex: bool = true,
 ) -> ![AllocErr, X86CodegenErr] void
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
 {
     var unused_tables = Vec<PendingInlineTable, .A = A, .allocator = alloc>.new();
     try_emit_phys_move_impl(
@@ -337,12 +313,8 @@ fn try_emit_phys_move_with_tables(
     .use_vex: bool = true,
 ) -> ![AllocErr, X86CodegenErr] void
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
 {
     try_emit_phys_move_impl(func, code, src, dst, reg_class, tables, true, .use_vex = use_vex)
 }
@@ -358,12 +330,8 @@ fn try_emit_phys_move_impl(
     .use_vex: bool = true,
 ) -> ![AllocErr, X86CodegenErr] void
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
 {
     return while src == dst;
     if src.as_recipe() is id? do {
@@ -676,10 +644,7 @@ fn try_emit_epilogue_teardown(
     has_frame: bool,
     emit_vzeroupper: bool,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if emit_vzeroupper {
         code.try_vzeroupper()!;
@@ -712,10 +677,7 @@ fn try_emit_epilogue_seq(
     has_frame: bool,
     emit_vzeroupper: bool,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     try_emit_epilogue_teardown(code, saved_regs, has_frame, emit_vzeroupper)!;
     code.try_ret()
@@ -730,12 +692,8 @@ fn try_emit_mov_lea_inst(
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] bool
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
 {
     op match {
         .mov_rr64 => {
@@ -1001,12 +959,8 @@ fn try_emit_alu_bit_inst(
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] bool
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
 {
     op match {
         .mulhi_u64 => {
@@ -1661,10 +1615,7 @@ fn try_emit_sse_p66_3op(
     s2: XmmReg,
     commutative: bool,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     when {
         dst == s1 => code.try_sse_p66_xx(opcode, dst, s2)!,
@@ -1691,10 +1642,7 @@ fn try_emit_sse_float_3op(
     s2: XmmReg,
     commutative: bool,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     when {
         dst == s1 => code.try_sse_packed_float(opcode, double, dst, s2)!,
@@ -1720,12 +1668,8 @@ fn try_emit_simd_inst(
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] bool
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
 {
     op match {
         .vmovdqu_ym or .vmovdqa_ym or .vmovdqu_xm or .vmovdqa_xm => {
@@ -2487,12 +2431,8 @@ fn try_emit_simd_avx512_inst(
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] bool
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
 {
     op match {
         -- =====================================================================
@@ -2850,10 +2790,7 @@ fn try_get_or_alloc_trap_label(
     trap_label: *?LabelId,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] LabelId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if trap_label.* is lbl? do {
         return lbl;
@@ -2882,12 +2819,8 @@ fn try_emit_mach_inst(
     .tuning: TuningFlags = TuningFlags.EMPTY,
 ) -> ![AllocErr, X86CodegenErr] void
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
 {
     let row? = func.inst_row(inst_id) else { return error X86CodegenErr.InvalidMachOperand; }
     let op? = X86MachOp.from_code(row.opcode) else { return error X86CodegenErr.UnsupportedMachOpcode; }
@@ -3281,12 +3214,8 @@ fn try_emit_pending_inline_tables(
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] void
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
 {
     var sections = Vec<u16, .A = A, .allocator = alloc>.new();
     var unused_fixups = Vec<CrossSectionFixup, .A = A, .allocator = alloc>.new();
@@ -3311,12 +3240,8 @@ fn try_emit_pending_inline_tables_in_sec(
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] void
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
 {
     for ti in 0usize..pending_tables.len() {
         let tbl = pending_tables.get(ti).unwrap();

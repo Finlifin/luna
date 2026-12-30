@@ -14,7 +14,7 @@ use builtin.{
     async_slot_cancel,
     async_slot_complete,
 }
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Layout, RawBlock, alloc_effect, deliver_alloc, is_default_allocator}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, Layout, RawBlock, alloc_effect, deliver_alloc, is_default_allocator}
 use std.prelude.*;
 
 const ORDER_ACQUIRE: u8 = 1u8;
@@ -200,9 +200,7 @@ fn park_on_queue(q: *IntrusiveWaitQueue, payload: usize) -> #AsyncRuntimeOps voi
 fn try_alloc_box(val: T) -> !AllocErr NonNull<T>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     let sz = size_of(T);
     let al = align_of(T);
@@ -220,9 +218,7 @@ where
 fn free_box(ptr: NonNull<T>)
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     let raw = unsafe { ptr.as_ptr() }
     let val = unsafe { raw.read_ptr() }
@@ -382,9 +378,7 @@ pure fn ring_inc(index: usize, cap: usize) -> usize {
 struct ChannelRing
 where
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     raw_addr: usize,
     head: usize,
@@ -395,9 +389,7 @@ where
 impl ChannelRing<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn new() -> Self {
         ChannelRing<T, .A = A, .allocator = alloc> { raw_addr: 0usize, head: 0usize, len: 0usize, cap: 0usize }
@@ -502,9 +494,7 @@ where
 impl Drop for ChannelRing<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn drop(*self) {
         let len = self.len.*;
@@ -628,9 +618,7 @@ fn rendezvous_recv_wait(q: *IntrusiveWaitQueue) -> #AsyncRuntimeOps !ChannelErr 
 struct ChannelState
 where
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     buf: ChannelRing<T, .A = A, .allocator = allocator>,
     capacity: usize,
@@ -643,9 +631,7 @@ where
 pub struct Sender
 where
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     state: usize,
 }
@@ -653,9 +639,7 @@ where
 pub struct Receiver
 where
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     state: usize,
 }
@@ -670,9 +654,7 @@ where
 pub fn try_channel(capacity: usize) -> !AllocErr Tuple<Sender<T, .A = A, .allocator = allocator>, Receiver<T, .A = A, .allocator = allocator>>
 where
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     let st = ChannelState<T, .A = A, .allocator = allocator> {
         buf: ChannelRing<T, .A = A, .allocator = allocator>.new(),
@@ -696,9 +678,7 @@ pub fn channel(
 ) -> !DecideAllocErr(allocator) Tuple<Sender<T, .A = A, .allocator = allocator>, Receiver<T, .A = A, .allocator = allocator>>
 where
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     deliver_alloc<allocator>(try_channel<T, .A = A, .allocator = allocator>(capacity))
 }
@@ -706,9 +686,7 @@ where
 impl Sender<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub spec fn buffer(*self) -> MemoryView {
         ptr_from_addr<ChannelState<T, .A = A, .allocator = alloc>>(self.state.*)'refcell
@@ -831,9 +809,7 @@ where
 impl Drop for Sender<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn drop(*self) {
         let addr = self.state.*;
@@ -858,9 +834,7 @@ where
 impl Receiver<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub spec fn buffer(*self) -> MemoryView {
         ptr_from_addr<ChannelState<T, .A = A, .allocator = alloc>>(self.state.*)'refcell
@@ -949,9 +923,7 @@ where
 impl Drop for Receiver<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn drop(*self) {
         let addr = self.state.*;

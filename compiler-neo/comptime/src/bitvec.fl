@@ -124,7 +124,7 @@ struct Target {
 
 derive Clone, Copy for Target;
 
-impl:write_bits tier0.Walk<A, a> where A :- std.mem.Allocator, quote a: lift *A {
+impl:write_bits tier0.Walk<A, a> where use std.mem.alloc_binding as { alloc = a } {
     fn write_bits(
         *self,
         i: Inst,

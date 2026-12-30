@@ -5,25 +5,19 @@ use config.ConfigErr;
 use dom.TomlDoc;
 use errors.TomlErr;
 use parser.parse_toml_alloc;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
 use std.prelude.*;
 use types.TomlNodeId;
 
 pub struct LayeredConfig
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     doc: TomlDoc<.A = A, .allocator = allocator>,
     layers: usize,
 }
 
 impl LayeredConfig<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn buffer(*self) -> MemoryView {
         self.doc.buffer()

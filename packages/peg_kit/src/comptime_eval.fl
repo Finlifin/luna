@@ -18,7 +18,7 @@ use parser_protocol.{
     ParseSpan,
     Parser,
 }
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 use types.{PegBudget, PegParseSummary, PegRuleId}
 
@@ -714,10 +714,7 @@ where
     assoc Output: Type = PegParseSummary;
 
     fn parse_prefix_with(*self, cursor: *ParseCursor) -> !DecideAllocErr(allocator) !ParseErr PegParseSummary
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         let span = check_peg_prefix(grammar, cursor.source(), cursor.offset()).use(peg_err_to_parse_err)!;
         let slice = cursor.source().slice(span.start_byte().as(u64), span.end_byte().as(u64)).unwrap_or("");
@@ -743,10 +740,7 @@ where
     }
 
     fn parse_all_with(*self, input: str) -> !DecideAllocErr(allocator) !ParseErr PegParseSummary
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         let doc = try_parse_peg_doc(grammar, input, .A = A, .allocator = allocator) match {
             d! => d,

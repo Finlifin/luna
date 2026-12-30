@@ -12,7 +12,6 @@ use luna_base.{DeclId, ExtraSlice, SymId}
 use luna_pool.{SemanticPool, TermId}
 use mmap_kit.ReadView;
 use std.collections.{HashMap, HashSet}
-use std.mem.Allocator;
 use std.prelude.*;
 
 fn phase_id(phase: ImplPhase) -> u32 {
@@ -178,7 +177,7 @@ impl:impl_access MappedFlimg {
     fn build_candidates(
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
-    ) -> !FlimgErr MappedCandidates where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr MappedCandidates where use std.mem.alloc_binding as { alloc = a } {
         let n = self.slabs()!.entries;
         var by_impl = HashMap<DeclId, Tuple<usize, usize>>.new();
         var foreign_owner = false;
@@ -273,7 +272,7 @@ impl:impl_access MappedFlimg {
         owner: u32,
         head: Head,
         inherent: bool,
-    ) -> !FlimgErr ExtraSlice where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr ExtraSlice where use std.mem.alloc_binding as { alloc = a } {
         let key = head.bucket(owner, inherent);
         var word = key.head;
         if head.decl is decl? do {
@@ -292,7 +291,7 @@ impl:impl_access MappedFlimg {
         pool: *SemanticPool<.A = A, .allocator = a>,
         id: DeclId,
         head: u32,
-    ) -> !FlimgErr ExtraSlice where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr ExtraSlice where use std.mem.alloc_binding as { alloc = a } {
         return ExtraSlice.EMPTY while head > 255u32 and head != BLANKET and head != NAMED;
         let key? = pool.disk_decl_in(self.image_idx.*, id) else { return ExtraSlice.EMPTY; }
         let r = self.impl_bucket(key, head)!;
@@ -309,7 +308,7 @@ impl:impl_access MappedFlimg {
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: usize,
-    ) -> !FlimgErr ImplEntry where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr ImplEntry where use std.mem.alloc_binding as { alloc = a } {
         let layout = self.slabs()!;
         return error FlimgErr.InvalidHandle while index >= layout.entries;
         let data = self.view(.impl_swiss_table, layout.rows + index * 64usize, 64usize)!;
@@ -351,7 +350,7 @@ impl:impl_access MappedFlimg {
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: usize,
-    ) -> !FlimgErr TermId where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr TermId where use std.mem.alloc_binding as { alloc = a } {
         let layout = self.slabs()!;
         return error FlimgErr.InvalidHandle while index >= layout.params;
         let value = self.word(.impl_swiss_table, layout.terms + 4usize * index)!;
@@ -362,7 +361,7 @@ impl:impl_access MappedFlimg {
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: usize,
-    ) -> !FlimgErr ImplRequirement where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr ImplRequirement where use std.mem.alloc_binding as { alloc = a } {
         let layout = self.slabs()!;
         return error FlimgErr.InvalidHandle while index >= layout.constraints;
         let data = self.view(.impl_swiss_table, layout.reqs + 12usize * index, 12usize)!;

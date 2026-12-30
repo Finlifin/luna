@@ -11,7 +11,6 @@ use kernel.{Frame, Vm}
 use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyIr, ExprId, LocalIdx}
 use luna_pool.{CODE_EXPR_UNSAFE_BIT, RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeRef}
-use std.mem.Allocator;
 use std.prelude.*;
 use tier0.Walk;
 use val.ComptimeVal;
@@ -214,7 +213,7 @@ impl CodeWitness {
     }
 }
 
-impl:quotes Walk<A, a> where A :- Allocator, quote a: lift *A {
+impl:quotes Walk<A, a> where use std.mem.alloc_binding as { alloc = a } {
     fn quoted(
         *self,
         i: Inst,

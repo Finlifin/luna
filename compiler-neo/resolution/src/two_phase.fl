@@ -7,7 +7,6 @@ use luna_base.{DeclId, StagePhase}
 use luna_fcu.{Fcu, FlimgErr, ImplEntry, ImplPhase, ImplRequirement}
 use luna_pool.RawTermTag;
 use overlay.{Candidate, ImplOverlay}
-use std.mem.Allocator;
 use std.prelude.*;
 
 fn phase_of(stage: StagePhase) -> ImplPhase {
@@ -28,7 +27,7 @@ fn paired_requirement(
     world: *ImplOverlay<.A = A, .allocator = alloc>,
     runtime: ImplRequirement,
     staged: ImplRequirement,
-) -> !FlimgErr bool where A :- Allocator, quote alloc: lift *A {
+) -> !FlimgErr bool where use std.mem.alloc_binding {
     return true while runtime == staged;
     runtime match {
         .satisfies(subject, iface) => {
@@ -68,7 +67,7 @@ fn complementary(
     world: *ImplOverlay<.A = A, .allocator = alloc>,
     x: Candidate,
     y: Candidate,
-) -> !FlimgErr bool where A :- Allocator, quote alloc: lift *A {
+) -> !FlimgErr bool where use std.mem.alloc_binding {
     let a = x.entry;
     let b = y.entry;
     return false while a.phase == b.phase or a.phase == .two_phase or b.phase == .two_phase;

@@ -11,7 +11,7 @@ use graph.FlowGraph;
 use luna_base.deliver_domain_alloc;
 use mem2reg_promote.try_promote_body;
 pub use mem2reg_scan.Mem2RegReport;
-use std.mem.{AllocErr, Allocator, DecideAllocErr}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 use verify.verify_flow_graph;
 
@@ -22,9 +22,7 @@ pub fn try_promote_stack_slots_to_ssa(
     .pointer_bytes: u32 = 0u32,
 ) -> ![AllocErr, FlowErr] Mem2RegReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     let tx = graph.begin_tx();
@@ -64,9 +62,7 @@ pub fn promote_stack_slots_to_ssa(
     .pointer_bytes: u32 = 0u32,
 ) -> !DecideAllocErr(alloc) !FlowErr Mem2RegReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(

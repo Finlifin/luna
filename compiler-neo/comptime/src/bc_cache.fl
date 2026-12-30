@@ -7,7 +7,6 @@ use engine.{ComptimeBc, ComptimeErr, compile_body_to_bc}
 use luna_base.{DeclId, Digest128, FastHasher128, StableHasher}
 use luna_body_ir.BodyIr;
 use luna_pool.TermId;
-use std.mem.Allocator;
 use std.prelude.*;
 use std.sync.{AtomicOrdering, AtomicU64, RwLock, Send, Sync}
 
@@ -79,9 +78,7 @@ unsafe impl Send for ComptimeBcCache {}
 unsafe impl Sync for ComptimeBcCache {}
 
 pub fn body_digest(body: *BodyIr<.A = A, .allocator = a>) -> Digest128
-where
-    A :- Allocator,
-    quote a: lift *A,
+where use std.mem.alloc_binding as { alloc = a }
 {
     var h = FastHasher128.new();
     h.write_u32(body.owner.*.raw_u32());
@@ -265,8 +262,7 @@ impl ComptimeBcCache {
         .instance: ?TermId = null,
     ) -> !ComptimeErr ComptimeBc
     where
-        A :- Allocator,
-        quote a: lift *A,
+        use std.mem.alloc_binding as { alloc = a },
         outcomes read(body) and modify(self) and io_effect(),
     {
         self.get_or_compile_local(session, body, .revision = revision, .instance = instance)
@@ -279,9 +275,7 @@ impl ComptimeBcCache {
         .revision: ?Digest128 = null,
         .instance: ?TermId = null,
     ) -> !ComptimeErr ComptimeBc
-    where
-        A :- Allocator,
-        quote a: lift *A,
+    where use std.mem.alloc_binding as { alloc = a }
     {
         let rev = if revision is r? do { r } else { body_digest(body) }
         let key = BcCacheKey {

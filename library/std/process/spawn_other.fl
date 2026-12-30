@@ -9,7 +9,7 @@ use child.Child;
 use collections.vec.Vec;
 use hal.fd.OwnedFd;
 use io.errors.IoErr;
-use mem.allocator.{AllocErr, Allocator}
+use mem.allocator.AllocErr;
 use spawn_linux.EnvMutation;
 use stdio.{ExitStatus, Stdio}
 use string.string.String;
@@ -34,10 +34,7 @@ pub fn drain_two_pipes_other(
     _stdout_buf: *Vec<u8, .A = A, .allocator = alloc>,
     _stderr_buf: *Vec<u8, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, IoErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     error IoErr.Os(ENOSYS_I64)
 }
@@ -52,10 +49,7 @@ pub fn try_spawn_other(
     _stdout_cfg: Stdio,
     _stderr_cfg: Stdio,
 ) -> ![AllocErr, IoErr] Child
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     error IoErr.Os(ENOSYS_I64)
 }

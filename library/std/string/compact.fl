@@ -3,7 +3,7 @@ use attrs.compilation.inline_always;
 use builtin.fmt.{ByteWriter, Debug, Display}
 use builtin.text.Utf8Err;
 use collections.slice.Slice;
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, TryCloneInAlloc, deliver_alloc, deliver_domain_alloc}
+use mem.allocator.{AllocErr, DecideAllocErr, DefaultAllocator, RawBlock, TryCloneInAlloc, deliver_alloc, deliver_domain_alloc}
 use mem.layout.Layout;
 use simd.backend.native_lanes;
 use simd.bytes.copy_bytes_short_64;
@@ -28,10 +28,7 @@ use text.utf8.validate_utf8_slice;
       ordering, or hashing.
 -}
 pub struct CompactStr
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use mem.allocator.alloc_params
 {
     w0: usize,
     w1: usize,
@@ -46,10 +43,7 @@ const HEAP_KIND: u8 = 127u8;
 const NULL_NICHE: u8 = 254u8;
 
 impl CompactStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     pub spec fn buffer(*self) -> MemoryView {
         union_view(self, ptr_from_addr<u8>(self.w0.*)'refcell(0usize..self.w1.*))
@@ -350,9 +344,7 @@ where
 
     pub fn equals(*self, other: *CompactStr<.A = B, .allocator = b>) -> bool
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use mem.allocator.alloc_binding as { A = B, alloc = b },
         outcomes read(self, other) and read(.heap) and system(),
     {
         let len = self.len();
@@ -363,9 +355,7 @@ where
 
     pub fn cmp_ref(*self, other: *CompactStr<.A = B, .allocator = b>) -> Order
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use mem.allocator.alloc_binding as { A = B, alloc = b },
         outcomes read(self, other) and read(.heap) and system(),
     {
         let a_len = self.len();
@@ -402,10 +392,7 @@ where
 }
 
 impl AsCell for CompactStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     spec fn as_cell(self) -> MemoryView {
         union_view(self'cell, ptr_from_addr<u8>(self.w0)'refcell(0usize..self.w1))
@@ -413,10 +400,7 @@ where
 }
 
 impl Drop for CompactStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn drop(*self) {
         return while self.is_inline();
@@ -428,10 +412,7 @@ where
 }
 
 unsafe impl OptionCase for CompactStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     ^inline_always
     pure fn option_case_is_some(*self) -> bool {
@@ -445,10 +426,7 @@ where
 }
 
 impl Default for CompactStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn default() -> Self = Self.new();
 }
@@ -464,10 +442,7 @@ impl Clone for CompactStr {
 }
 
 impl TryCloneInAlloc for CompactStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     spec fn try_clone_alloc_view(*self) -> MemoryView {
         empty_view()
@@ -479,10 +454,7 @@ where
 }
 
 impl TryClone for CompactStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     assoc Err: Type = AllocErr;
 
@@ -497,51 +469,34 @@ where
 
 impl Eq<.Rhs = CompactStr<.A = B, .allocator = b>> for CompactStr<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    B: Type,
-    requires B :- Allocator,
-    quote b: lift *B,
+    use mem.allocator.alloc_binding,
+    use mem.allocator.alloc_binding as { A = B, alloc = b },
 {
     fn eq(*self, other: *CompactStr<.A = B, .allocator = b>) -> bool = self.equals(other);
 }
 
 impl Eq<.Rhs = str> for CompactStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn eq(*self, other: *str) -> bool = self.equals_str(other.*);
 }
 
 impl Eq<.Rhs = String<.A = B, .allocator = b>> for CompactStr<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    B: Type,
-    requires B :- Allocator,
-    quote b: lift *B,
+    use mem.allocator.alloc_binding,
+    use mem.allocator.alloc_binding as { A = B, alloc = b },
 {
     fn eq(*self, other: *String<.A = B, .allocator = b>) -> bool = self.equals_str(other.as_str());
 }
 
 impl Ord for CompactStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn cmp(*self, other: *Self) -> Order = self.cmp_ref(other);
 }
 
 impl Hash for CompactStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn hash(*self, state: *H)
     where
@@ -554,10 +509,7 @@ where
 }
 
 impl Display for CompactStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         self.as_str().fmt(output, .format = format)
@@ -565,10 +517,7 @@ where
 }
 
 impl Debug for CompactStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as_str().write_debug(output)

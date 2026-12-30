@@ -9,7 +9,7 @@ use io.errors.{IoErr, check}
 use io.reader.Reader;
 use io.vectored.{IoSlice, IoSliceMut, read_vectored_fd, write_all_vectored_fd, write_vectored_fd}
 use io.writer.{Write, read_byte_handle, write_all_raw_handle, write_all_str_handle, write_byte_handle}
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_domain_alloc}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, deliver_domain_alloc}
 use path.path.{AsPath, OsPathBytes}
 use string.string.{String, Utf8Err}
 
@@ -174,20 +174,14 @@ impl File {
     }
 
     pub fn write_bytes(*self, bytes: *Vec<u8, .A = A, .allocator = a>) -> !IoErr void
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote a: lift *A,
+    where use mem.allocator.alloc_binding as { alloc = a }
     {
         return while bytes.is_empty();
         unsafe { write_all_raw_handle(self.as_raw_handle(), bytes.as_addr(), bytes.len()) }
     }
 
     pub fn write_string(*self, text: *String<.A = A, .allocator = a>) -> !IoErr void
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote a: lift *A,
+    where use mem.allocator.alloc_binding as { alloc = a }
     {
         let len = text.len();
         return while len == 0usize;
@@ -227,9 +221,7 @@ pub fn remove_file(path: P) -> !IoErr void where P :- AsPath {
 
 fn read_alloc(path: OsPathBytes) -> ![IoErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote allocator: lift *A,
+    use mem.allocator.alloc_binding as { alloc = allocator },
     outcomes
         modify(A.as(Allocator).alloc_state_view(allocator))
             and verification.read(path, .heap, .external)
@@ -247,9 +239,7 @@ where
 pub fn try_read(path: P) -> ![IoErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
 where
     P :- AsPath,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
     read_alloc<A, allocator>(os_bytes)
@@ -258,9 +248,7 @@ where
 pub fn read(path: P) -> !DecideAllocErr(allocator) !IoErr Vec<u8, .A = A, .allocator = allocator>
 where
     P :- AsPath,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
     deliver_domain_alloc<allocator>(IoErr, read_alloc<A, allocator>(os_bytes))
@@ -269,9 +257,7 @@ where
 pub fn read_str(path: P) -> !DecideAllocErr(allocator) !IoErr Vec<u8, .A = A, .allocator = allocator>
 where
     P :- AsPath,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     read<P, .A = A, .allocator = allocator>(path)
 }
@@ -279,9 +265,7 @@ where
 pub fn try_read_to_string(path: P) -> ![IoErr, AllocErr, Utf8Err] String<.A = A, .allocator = allocator>
 where
     P :- AsPath,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
     let bytes = read_alloc<A, allocator>(os_bytes)!;
@@ -291,9 +275,7 @@ where
 pub fn read_to_string(path: P) -> !DecideAllocErr(allocator) ![IoErr, Utf8Err] String<.A = A, .allocator = allocator>
 where
     P :- AsPath,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
     let bytes = deliver_domain_alloc<allocator>(IoErr, read_alloc<A, allocator>(os_bytes))!;
@@ -319,9 +301,7 @@ pub fn write_slice(path: P, data: Slice<u8>) -> !IoErr void where P :- AsPath {
 pub fn write_bytes(path: P, bytes: *Vec<u8, .A = A, .allocator = allocator>) -> !IoErr void
 where
     P :- AsPath,
-    A: Type,
-    requires A :- Allocator,
-    quote allocator: lift *A,
+    use mem.allocator.alloc_binding as { alloc = allocator },
 {
     var file = File.create(path)!;
     file.write_bytes(bytes)!;

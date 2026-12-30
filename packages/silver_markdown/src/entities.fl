@@ -6,7 +6,7 @@
 -}
 use meta;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
+use std.mem.{AllocErr, realloc_effect}
 use std.prelude.*;
 use types.str_bytes;
 
@@ -162,9 +162,7 @@ pub fn is_unicode_whitespace(cp: u32) -> bool {
 -- ── UTF-8 Scalar Encoding ────────────────────────────────────────────────────
 pub fn push_utf8_scalar(out: *Vec<u8, .A = A, .allocator = alloc>, cp: u32) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes out.grow_effect(alloc),
 {
     -- CommonMark §2.3: U+0000 and invalid surrogates map to U+FFFD replacement character.
@@ -399,9 +397,7 @@ where
 -- transformation occurred (so callers can stay zero-copy when false).
 pub fn unescape_into(bytes: Slice<u8>, start: usize, end: usize, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr bool
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(alloc, out.buffer()),
     requires separated(bytes, out.storage_view()),
     outcomes realloc_effect(out, out.storage_view(), alloc) and read(bytes),
@@ -449,9 +445,7 @@ where
 -- and lowercase ASCII letters.
 pub fn normalize_label_into(bytes: Slice<u8>, start: usize, end: usize, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(bytes, out.storage_view()),
     outcomes realloc_effect(out, out.storage_view(), alloc) and read(bytes),
 {
@@ -482,9 +476,7 @@ where
 -- Generate GitHub-compatible heading anchor slug (`Hello, World!` -> `hello-world`).
 pub fn slugify_into(text: Slice<u8>, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(text, out.storage_view()),
     outcomes realloc_effect(out, out.storage_view(), alloc) and read(text),
 {

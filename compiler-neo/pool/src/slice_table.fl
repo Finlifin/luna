@@ -5,7 +5,7 @@
 -}
 use luna_base.ExtraSlice;
 use std.collections.HashMap;
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 ^attrs.layout.base_type(u32)
@@ -92,8 +92,7 @@ struct Pending {
 struct SliceTable
 where
     T :- Copy + Eq,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     values: Vec<T, .A = A, .allocator = alloc>,
     ranges: Vec<Entry, .A = A, .allocator = alloc>,
@@ -103,8 +102,7 @@ where
 impl SliceTable<T, A, alloc>
 where
     T :- Copy + Eq,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn new() -> Self {
         Self {

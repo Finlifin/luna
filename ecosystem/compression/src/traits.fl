@@ -2,7 +2,7 @@ use builtin.{Slice, Symbol, Tuple, Type, u8, usize, void}
 use descriptors.{CompressStatus, FlushMode}
 use errors.CompressErr;
 use std.collections.Vec;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.DecideAllocErr;
 
 {-
     Codec-parameterized streaming and allocating compression/decompression
@@ -19,9 +19,7 @@ pub trait Compress where codec: Symbol {
 
     fn compress_to_vec(*self, input: Slice<u8>) -> !DecideAllocErr(allocator) !CompressErr Vec<u8, .A = A, .allocator = allocator>
     where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default;
+        use std.mem.alloc_params;
 
     fn reset(*self);
 }
@@ -32,9 +30,7 @@ pub trait Decompress where codec: Symbol {
 
     fn decompress_to_vec(*self, input: Slice<u8>) -> !DecideAllocErr(allocator) !CompressErr Vec<u8, .A = A, .allocator = allocator>
     where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default;
+        use std.mem.alloc_params;
 
     fn reset(*self);
 }

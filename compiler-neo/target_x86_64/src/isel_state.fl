@@ -47,7 +47,7 @@ use luna_mach_ir.{
 }
 use luna_pipeline.TuningFlags;
 use luna_pool.{TermId, TypeId}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 -- Operators lowered on scalar `vec128` (XMM) operands when AVX is active.
@@ -123,10 +123,7 @@ fn projection_range(
     field: FlowPacket,
     size: u32,
 ) -> ?Tuple<u32, u32>
-where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     let index = if hot.op == .field_get { 1usize } else { 0usize }
     let off = graph.packet_aux(field, index)?;
@@ -148,10 +145,7 @@ fn try_add_block_pred(
     bid: MachBlockId,
     new_pred: MachBlockId,
 ) -> ![AllocErr, X86CodegenErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var insts = Vec<MachInstId, .A = A, .allocator = alloc>.new();
     let is_s = func.block_inst_slice(bid);
@@ -198,10 +192,7 @@ where
 }
 
 fn block_has_terminator(func: *MachFunc<.A = A, .allocator = alloc>, bid: MachBlockId) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let is_s = func.block_inst_slice(bid);
     return false while is_s.is_empty();
@@ -216,10 +207,7 @@ fn try_patch_block_tail(
     new_succs: Slice<MachBlockId>,
     new_edge_args: Slice<VReg>,
 ) -> ![AllocErr, X86CodegenErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var insts = Vec<MachInstId, .A = A, .allocator = alloc>.new();
     let is_s = func.block_inst_slice(bid);
@@ -298,10 +286,7 @@ fn part_for_transfer(parts: Slice<ResultPart>, nid: FlowNodeId) -> bool {
 
 {- Mutable open-block cursor threaded across CFG-splitting control ops inside a region. -}
 struct IselBlockBuilder
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     cur_bb: MachBlockId,
     insts: Vec<MachInstId, .A = A, .allocator = alloc>,
@@ -317,10 +302,7 @@ where
 }
 
 struct IselState
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     func: MachFunc<.A = A, .allocator = alloc>,
     abi: AbiRegSpec,
@@ -400,10 +382,7 @@ where
 }
 
 impl IselState<A, alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn try_ensure_arg(*self, idx: usize) -> !AllocErr void {
         if idx >= self.arg_to_vreg.len() {
@@ -532,10 +511,7 @@ where
     }
 
     fn infer_flow_val_bit_width(*self, graph: *FlowGraph<.A = FA, .allocator = fa>, fv: FlowValId) -> ?u32
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let idx = fv.slot_index();
         if fv.is_region_arg() {
@@ -1110,9 +1086,7 @@ where
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         pkt: FlowPacket,
     ) -> ?Tuple<usize, usize>
-    where
-        FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let count = graph.packet_aux(pkt, 0usize)?;
         let fallback = graph.packet_aux(pkt, 1usize)?;
@@ -1305,10 +1279,7 @@ where
         ni: usize,
         first: FlowNodeId,
     ) -> !AllocErr usize
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let init? = graph.decode_packet(first) else { return 0usize; }
         let slot? = graph.packet_val_in(init, 0usize) else { return 0usize; }
@@ -1375,10 +1346,7 @@ where
         bytes: u32,
         depth: u32,
     ) -> u32
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         var reads = 0u32;
         let end = row.nodes.len_usize().min(start + 32usize);
@@ -1450,10 +1418,7 @@ where
         ni: usize,
         nid: FlowNodeId,
     ) -> bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let init? = graph.decode_packet(nid) else { return false; }
         let bytes? = graph.packet_aux(init, 1usize) else { return false; }
@@ -1493,10 +1458,7 @@ where
         ni: usize,
         nid: FlowNodeId,
     ) -> !AllocErr bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         return false while self.node_use_count.get(nid.index()) != 1u32;
         let pkt? = graph.decode_packet(nid) else { return false; }
@@ -1563,10 +1525,7 @@ where
         ni: usize,
         nid: FlowNodeId,
     ) -> !AllocErr bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         return false while ni == 0usize;
         let raw? = graph.extra_word(row.nodes.start_usize() + ni - 1usize) else { return false; }
@@ -1599,10 +1558,7 @@ where
         count: u32,
         bytes: u32,
     ) -> bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         -- A wide field_get produces a view into its parent. Account for
         -- every use of that view before ending the read-only interval.
@@ -1688,10 +1644,7 @@ where
         ptr: FlowValId,
         bytes: u32,
     ) -> ![AllocErr, X86CodegenErr] bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         return false while bytes != 16u32 and (bytes != 32u32 or not self.features.avx2.*);
         let raw = self.projection_links.get(nid.index()).unwrap();
@@ -1773,10 +1726,7 @@ where
         ni: usize,
         nid: FlowNodeId,
     ) -> ![AllocErr, X86CodegenErr] bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let packet? = graph.decode_packet(nid) else { return false; }
         let bytes? = graph.packet_aux(packet, 1usize) else { return false; }
@@ -1880,10 +1830,7 @@ where
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         row: FlowRegionRow,
     ) -> ?Tuple<ResultPart, FlowValId, FlowNodeId>
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let start = row.nodes.start_usize();
         var i = row.nodes.len_usize();
@@ -1957,10 +1904,7 @@ where
         first: ResultPart,
         parts: *Vec<ResultPart, .A = A, .allocator = alloc>,
     ) -> !AllocErr bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         var part = first;
         while part.before > 0usize {
@@ -2041,10 +1985,7 @@ where
         nid: FlowNodeId,
         hot: FlowNodeHotRow,
     ) -> ![AllocErr, X86CodegenErr] bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         if part_for_transfer(parts, nid) {
             let last = parts[parts.len() - 1usize].*;
@@ -2085,10 +2026,7 @@ where
         dst: FlowNodeId,
         bytes: u64,
     ) -> ?Tuple<FlowValId, FlowNodeId>
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         return null while bytes <= 8u64 or at + 1usize >= row.nodes.len_usize();
         let copy = FlowNodeId.new(graph.extra_word(row.nodes.start_usize() + at + 1usize)?)?;
@@ -2122,10 +2060,7 @@ where
         .disp: u32 = 0u32,
         .defer_from: ?*usize = null,
     ) -> ?bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let node = FlowNodeId.from_index(slot.slot_index())?;
         let uses = self.node_use_count.get(node.index())?;
@@ -2249,10 +2184,7 @@ where
         depth: u32,
         .stores: bool = false,
     ) -> bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         return false while depth >= 12u32 or self.max_region_out_of(nid.index()) != 0usize;
         let pkt? = graph.decode_packet(nid) else { return false; }
@@ -2294,10 +2226,7 @@ where
         check: FlowNodeId,
         packet: FlowPacket,
     ) -> bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let producer? = graph.hot_row(call) else { return false; }
         return false while producer.op != .apply_direct
@@ -2346,10 +2275,7 @@ where
         ni: usize,
         nid: FlowNodeId,
     ) -> ?FlowNodeId
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let v = FlowValId.out_at(nid.raw_u32()).unwrap();
         for i in ni + 1usize..row.nodes.len_usize() {
@@ -2411,10 +2337,7 @@ where
         uses: u32,
         .count: usize = 2usize,
     ) -> ?Array<FlowValId, 4>
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         return null while slot.is_region_arg();
         return null while self.node_use_count.get(slot.slot_index()) != uses;
@@ -2447,10 +2370,7 @@ where
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         row: FlowRegionRow,
     ) -> ?Array<FlowValId, 4>
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         return null while row.nodes.len_usize() < 2usize or row.results.len_usize() != 1usize;
         let slot = FlowValId.new(graph.extra_word(row.results.start_usize())?)?;
@@ -2468,10 +2388,7 @@ where
         .origin: u32 = 0u32,
         .depth: u32 = 0u32,
     ) -> bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         -- Keep analysis stack use bounded even for deeply nested views.
         return false while depth > 16u32;
@@ -2523,10 +2440,7 @@ where
         result: RegisterWords,
         .origin: u32 = 0u32,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         var raw = if graph.op_of(nid) == FlowOpKind.field_get {
             self.nested_projection_heads.get(nid.index()).unwrap_or(u32.MAX)
@@ -2609,10 +2523,7 @@ where
         slot: FlowValId,
         size: u32,
     ) -> ![AllocErr, X86CodegenErr] bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let stores = row.nodes.len_usize() - ni - 2usize;
         let prefix = (size / 8u32 - 1u32).as(usize);
@@ -2790,10 +2701,7 @@ where
         row: FlowRegionRow,
         ni: usize,
     ) -> ![AllocErr, X86CodegenErr] bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         return false while ni + 2usize >= row.nodes.len_usize();
         let start = row.nodes.start_usize() + ni;
@@ -2848,10 +2756,7 @@ where
         nid: FlowNodeId,
         in_tail_pos: bool,
     ) -> ?u32
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         return null while row.kind == .handle;
 
@@ -2921,10 +2826,7 @@ where
         carried: usize,
         depth: usize,
     ) -> ?FlowNodeId
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         return null while depth >= 16usize or row.results.len_usize() != carried + 1usize;
         var cursor = row.nodes.end_usize();
@@ -2993,10 +2895,7 @@ where
         .in_tail_pos: bool = false,
         .exec_weight_override: ?u32 = null,
     ) -> ![AllocErr, X86CodegenErr] Tuple<MachBlockId, MachBlockId, SplNodeId>
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let row? = graph.region_row(region_id) else { return error X86CodegenErr.MalformedFlowGraph; }
 

@@ -24,7 +24,7 @@ use luna_base.{DeclId, ExtraSlice, SymId}
 use readonly.ReadonlyLane;
 use runtime_env.{OpenInstanceKey, RuntimeAtom}
 use slice_table.SliceTable;
-use std.mem.{AllocErr, Allocator, Box, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, Box, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.atomics.static_atomic_u64;
 use std.sync.{AtomicU64, RwLock, RwLockWriteGuard}
@@ -62,10 +62,7 @@ fn opt_max(current: ?u32, candidate: u32) -> u32 {
 }
 
 pub struct SemanticPool
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     session: u64,
     symbols: ?luna_base.SymbolKeys = null,
@@ -162,7 +159,7 @@ impl SemanticPool {
     }
 }
 
-impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl SemanticPool<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub spec fn bindings_view(*self) -> MemoryView =
         union_view(self.environments.buffer(), self.keys.buffer());
 

@@ -18,15 +18,12 @@ use luna_flow_ir.{
     FlowRegionId,
     FlowValId,
 }
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use types.{Align8, BlockType, ValType, WasmFuncId, WasmLocalId, WasmNullaryOp}
 
 impl:control WasmLowerCtx<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn try_copy_region_results_to_owner(
         *self,
@@ -35,10 +32,7 @@ where
         owner_nid: FlowNodeId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         return while graph.arm_always_exits(rid);
         let rrow? = graph.region_row(rid) else { return error WasmErr.MalformedFlowGraph; }
@@ -66,10 +60,7 @@ where
         owner_nid: FlowNodeId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         self.try_lower_region(graph, rid, body)!;
         self.try_copy_region_results_to_owner(graph, rid, owner_nid, body)
@@ -81,10 +72,7 @@ where
         nid: FlowNodeId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let pkt = graph.decode_packet(nid).ok_or(WasmErr.MalformedFlowGraph)!;
         let import_index = graph.packet_aux(pkt, 0usize).ok_or(WasmErr.MalformedFlowGraph)!;
@@ -167,10 +155,7 @@ where
         nid: FlowNodeId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
         let owner_v? = graph.packet_val_in(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }
@@ -195,10 +180,7 @@ where
         nid: FlowNodeId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
         if graph.packet_val_in(pkt, 0usize) is cond_v? do {
@@ -246,10 +228,7 @@ where
         span: u64,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let def_depth = num_cases.as(u32);
         let diff_loc = body.try_alloc_local(ValType.i64)!;
@@ -298,10 +277,7 @@ where
         span: u64,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         if rem == 0usize {
             return self.try_emit_switch_dense_dispatch(graph, pkt, sel_loc, num_cases, min_tag, span, body);
@@ -348,10 +324,7 @@ where
         span: u64,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let def_blk = body.try_block(BlockType.empty)!;
         self.nesting_depth.* += 1u32;
@@ -395,10 +368,7 @@ where
         span: u64,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let outer_blk = body.try_block(BlockType.empty)!;
         self.nesting_depth.* += 1u32;
@@ -430,10 +400,7 @@ where
         arm_raw_opt: ?u32,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         if arm_raw_opt is arm_raw? do {
             if FlowRegionId.new(arm_raw) is arm_rid? do {
@@ -453,10 +420,7 @@ where
         default_raw: u32,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         for ci in 0usize..num_cases {
             let t = graph.packet_aux(pkt, 2usize + ci * 2usize).unwrap_or(0u32).as(u64);
@@ -492,10 +456,7 @@ where
         default_raw: u32,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let outer_blk = body.try_block(BlockType.empty)!;
         self.nesting_depth.* += 1u32;
@@ -524,10 +485,7 @@ where
         nid: FlowNodeId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
         let aux_n = pkt.aux.len_usize();
@@ -600,10 +558,7 @@ where
         out_loc: WasmLocalId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         self.try_lower_region(graph, body_rid, body)!;
 
@@ -673,10 +628,7 @@ where
         out_loc: WasmLocalId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let lp_g = body.try_loop(BlockType.empty)!;
         self.nesting_depth.* += 1u32;
@@ -708,10 +660,7 @@ where
         nid: FlowNodeId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
         let body_raw? = graph.packet_aux(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }
@@ -803,10 +752,7 @@ where
         nid: FlowNodeId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
         let child_raw? = graph.packet_aux(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }
@@ -820,10 +766,7 @@ where
         nid: FlowNodeId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let pkt = graph.decode_packet(nid).ok_or(WasmErr.MalformedFlowGraph)!;
         let kind = graph.early_exit_kind(pkt).ok_or(WasmErr.MalformedFlowGraph)!;

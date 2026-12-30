@@ -1,6 +1,6 @@
 use builtin.fmt.ByteWriter;
 use lookup.{mapping, pair, properties, scalar}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 use unicode_protocol.{NormalizationForm, Normalizer, QuickCheckAnswer, UnicodeErr}
 
@@ -29,20 +29,14 @@ struct Unit {
 derive Clone, Copy for Unit;
 
 struct Buffer
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     units: Vec<Unit, .A = A, .allocator = alloc>,
     compatibility: bool,
 }
 
 impl Buffer<A, alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- Stable canonical ordering never crosses a starter.
     fn append(*self, code: u32) -> !AllocErr void {
@@ -106,10 +100,7 @@ where
 }
 
 pub fn try_normalize(input: str, form: NormalizationForm) -> !AllocErr String<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     var buf = Buffer<A, allocator> { units: Vec<Unit, .A = A, .allocator = allocator>.new(), compatibility: form == .nfkc or form == .nfkd }
     var it = input.chars();
@@ -128,10 +119,7 @@ where
 }
 
 pub fn normalize(input: str, form: NormalizationForm) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     deliver_alloc<allocator>(try_normalize<.A = A, .allocator = allocator>(input, form))
 }
@@ -183,10 +171,7 @@ where
     }
 
     fn normalize_string(*self, input: str) -> !DecideAllocErr(allocator) !UnicodeErr String<.A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         normalize<.A = A, .allocator = allocator>(input, Self.mode())!
     }

@@ -215,8 +215,7 @@ test soa_vec_non_copy_strings_zst_and_drop_safety {
 -- allocator used to create the column.
 fn particle_id(rows: *SoaVec<Particle, .A = A, .allocator = alloc>, index: usize) -> ?u64
 where
-    A :- std.mem.Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(rows, rows.buffer()),
 {
     rows.col_get(.id, index)

@@ -1,6 +1,6 @@
 use errors.CryptoHashErr;
 use hmac_impl.{HmacSha256, hmac_sha256}
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 pub const HKDF_SHA256_MAX_OUTPUT_LEN: usize = 8160;
@@ -29,10 +29,7 @@ impl HkdfSha256 {
     }
 
     pub fn expand(*self, info: Slice<u8>, out_len: usize) -> ![CryptoHashErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         if out_len > HKDF_SHA256_MAX_OUTPUT_LEN {
             return error CryptoHashErr.InvalidOutputLength;

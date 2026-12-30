@@ -7,7 +7,6 @@ use luna_base.ExtraSlice;
 use luna_body_ir.{InstanceArgs, LocalIdx}
 use luna_pool.{RuntimeEnvId, TermId, TypeRef}
 use payloads.{Call, Closure, Indirect, InstList}
-use std.mem.Allocator;
 use std.prelude.*;
 use unit.{IirInstId, IirUnit}
 
@@ -47,7 +46,7 @@ pub struct ClosureSlot {
 
 derive Clone, Copy, Eq, Debug for ClosureSlot;
 
-impl:invocations IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:invocations IirUnit<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn direct_call(*self, call: Call) -> ?Invocation {
         self.invocation(call.arguments, call.bindings, 1usize)
     }

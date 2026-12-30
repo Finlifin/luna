@@ -17,7 +17,7 @@ use luna_pipeline.IsaFeatureMask as PipelineIsaMask;
 use luna_pool.TypeId;
 use ops.{FlowNodeFlags, FlowOpKind, purity_rank}
 use std.mem.alloc_effect;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -139,10 +139,7 @@ unsafe impl Send for FrozenFlowNode {}
 unsafe impl Sync for FrozenFlowNode {}
 
 pub struct FrozenFlowSlice
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub root_region: FlowRegionId,
     pub node_count: u32,
@@ -155,10 +152,7 @@ where
 }
 
 pub struct InlineSummary
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub callee_key: PhysicalCodegenKey,
     pub summary_hash: Digest128,
@@ -178,10 +172,7 @@ where
 }
 
 impl InlineSummary<.A = A, .allocator = allocator>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote allocator: lift *A,
+where use std.mem.alloc_binding as { alloc = allocator }
 {
     -- Small pure/readonly leaf or tiny loop-free fast-path wrapper eligible for
     -- priority cross-module inlining at loop sites without bloating binary size.
@@ -233,10 +224,7 @@ fn is_local_stack_slot_ptr(
     v: FlowValId,
     depth: usize,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return false while depth >= 8usize or not v.is_node_out();
     let nid? = FlowNodeId.from_index(v.slot_index()) else { return false; }
@@ -258,10 +246,7 @@ fn is_cold_trap_region(
     rid: FlowRegionId,
     depth: usize,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return false while depth >= 8usize;
     let row? = graph.region_row(rid) else { return false; }
@@ -314,9 +299,7 @@ pub fn try_build_inline_summary(
     max_slice_nodes: u32,
 ) -> !AllocErr InlineSummary<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(graph) and alloc_effect(alloc),
 {
     var cold_regions = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(graph.region_count())!;
@@ -517,9 +500,7 @@ pub fn build_inline_summary(
     max_slice_nodes: u32,
 ) -> !DecideAllocErr(alloc) InlineSummary<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(graph) and alloc_effect(alloc),
 {
     deliver_alloc<alloc>(
@@ -540,9 +521,7 @@ pub fn check_inline_gates(
     cfg: InlineGateConfig,
 ) -> !FlowErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(summary) and system(),
 {
     -- 门禁 1: DR-0017 ISA 特性超集门禁
@@ -581,9 +560,7 @@ pub fn is_hot_inline_profitable(
     call_in_loop: bool,
 ) -> bool
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(summary) and system(),
 {
     var effective_cfg = cfg;
@@ -634,10 +611,7 @@ fn try_splice_lambda_body(
     apply_hot: FlowNodeHotRow,
     callee: *InlineSummary<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] SpliceReport
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let target_region = apply_hot.region;
     let slice_ref = callee.body_slice;
@@ -875,9 +849,7 @@ pub fn try_splice_lambda_into_call(
     caller_has_drop_node: bool,
 ) -> ![AllocErr, FlowErr] SpliceReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes caller.mutate_outcomes(alloc) and modify(callee),
 {
     check_inline_gates(callee, cfg)!;

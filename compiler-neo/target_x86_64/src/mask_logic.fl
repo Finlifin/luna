@@ -13,7 +13,7 @@ use luna_mach_ir.{
     eliminate_dead_mach_insts,
     rflags_live_before,
 }
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 struct ByteMask {
@@ -53,9 +53,7 @@ pure fn kmask_op(code: u16) -> ?X86MachOp {
 -- the old extractions and their two-address copies.
 pub fn try_fold_byte_masks(func: *MachFunc<.A = A, .allocator = alloc>) -> ![AllocErr, X86CodegenErr] bool
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc),
 {
     return false while not func.ssa_valid.*

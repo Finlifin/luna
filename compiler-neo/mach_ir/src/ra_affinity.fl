@@ -5,7 +5,6 @@
 -}
 use ids.{MachBlockId, PReg, VReg}
 use ir.{MachBlock, MachFunc, RegTargetConfig}
-use std.mem.Allocator;
 use std.prelude.*;
 
 -- Capped loop-depth multiplier `10^min(depth, 6)` for hot-loop spill & coalescing weighting.
@@ -29,8 +28,7 @@ pure fn block_weight(blk: MachBlock) -> u64 {
 -- SIMD vectors receive a 2x spill penalty; rematerializable constants receive a 4x discount.
 pub fn compute_vreg_spill_weights(func: *MachFunc<.A = A, .allocator = alloc>) -> Vec<u64>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, .heap) and kill(.heap) and system(),
 {
     let vc = func.vreg_count();
@@ -100,8 +98,7 @@ where
 -- so loop-carried accumulators and SIMD registers coalesce to zero-copy PRegs!
 pub fn compute_vreg_affinities(func: *MachFunc<.A = A, .allocator = alloc>) -> Vec<?VReg>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, .heap) and kill(.heap) and system(),
 {
     let vc = func.vreg_count();
@@ -276,8 +273,7 @@ pub fn resolve_affinity_preg_with_hints(
     .forbid_mask: u32 = 0u32,
 ) -> ?PReg
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, .heap) and read(affinity, affinity.buffer(), fixed_hints) and system(),
 {
     var cur = start_v;
@@ -318,8 +314,7 @@ pub fn resolve_affinity_preg(
     bank: usize,
 ) -> ?PReg
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, .heap) and read(affinity, affinity.buffer()) and system(),
 {
     resolve_affinity_preg_with_hints(func, affinity, Slice<?PReg>.empty(), start_v, bank)
@@ -335,8 +330,7 @@ pub fn resolve_incoming_edge_arg_preg(
     .forbid_mask: u32 = 0u32,
 ) -> ?PReg
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, .heap) and system(),
 {
     let preds = func.block_pred_slice(bid);
@@ -382,8 +376,7 @@ pub struct EdgePeerAvoid {
 impl EdgePeerAvoid {
     pub fn build(func: *MachFunc<.A = A, .allocator = alloc>) -> Self
     where
-        A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         outcomes modify(func, .heap) and kill(.heap) and system(),
     {
         let nb = func.block_count();
@@ -469,8 +462,7 @@ impl EdgePeerAvoid {
         bank: usize,
     ) -> u32
     where
-        A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         outcomes
             modify(func, .heap)
                 and read(self, self.offsets.buffer(), self.peers.buffer(), affinity, affinity.buffer())

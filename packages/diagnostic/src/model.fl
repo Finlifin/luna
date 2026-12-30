@@ -8,7 +8,7 @@ use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use style.Stream;
 
 use source_map.{FileId, GlobalSpan, SourceMap}
-use std.mem.{Allocator, Id}
+use std.mem.Id;
 use std.prelude.*;
 use style.{Color, ColorMode}
 
@@ -121,9 +121,7 @@ impl Label {
         .priority: i32 = 0i32,
     ) -> &message ?Self
     where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         quote span_map: *SourceMap<.A = A, .allocator = alloc>,
         requires Id<span_map> == Id<sources>,
     {
@@ -159,10 +157,7 @@ impl Label {
     }
 
     pub fn is_valid(self, sources: *SourceMap<.A = A, .allocator = alloc>, units: IndexType) -> bool
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         return false while self.start > self.end;
         if units == .byte {
@@ -199,9 +194,7 @@ impl Report {
         last_group: bool,
     ) -> !W.Err void
     where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         W :- ByteWriter,
         requires separated(self, target),
     {
@@ -278,9 +271,7 @@ impl Report {
 
     fn emit(*self, sources: *SourceMap<.A = A, .allocator = alloc>, plan: *Plan<A, alloc>, output: *W, stream: Stream) -> !W.Err void
     where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         W :- ByteWriter,
         requires separated(self, output),
     {
@@ -310,9 +301,7 @@ impl Report {
         .stream: Stream = Stream.stderr,
     ) -> !DecideAllocErr(alloc) !W.Err void
     where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         W :- ByteWriter,
         requires separated(self'reach, output),
     {
@@ -325,10 +314,7 @@ impl Report {
         sources: *SourceMap<.A = A, .allocator = alloc>,
         .stream: Stream = Stream.stderr,
     ) -> !AllocErr String<.A = A, .allocator = alloc>
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         let plan = Plan<A, alloc>.prepare(self, sources)!;
         var result = String<.A = A, .allocator = alloc>.new();
@@ -341,29 +327,20 @@ impl Report {
         sources: *SourceMap<.A = A, .allocator = alloc>,
         .stream: Stream = Stream.stderr,
     ) -> !DecideAllocErr(alloc) String<.A = A, .allocator = alloc>
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         deliver_alloc<alloc>(self.try_render(sources, .stream = stream))
     }
 
     pub fn print(*self, sources: *SourceMap<.A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) !IoErr void
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         var output = std.io.stdout();
         self.write(sources, output.ref, .stream = .stdout)
     }
 
     pub fn eprint(*self, sources: *SourceMap<.A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) !IoErr void
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         var output = std.io.stderr();
         self.write(sources, output.ref, .stream = .stderr)

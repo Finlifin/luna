@@ -1,5 +1,5 @@
 use indices.Idx;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 -- A side table can lag the primary. Holes consume space, never IDs.
@@ -7,15 +7,13 @@ pub struct SecondaryTable
 where
     Tag,
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     slots: Vec<?T, .A = A, .allocator = allocator>,
     occupied: usize,
 }
 
-impl SecondaryTable<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, quote alloc: lift *A {
+impl SecondaryTable<Tag, T, .A = A, .allocator = alloc> where Tag, T, use std.mem.alloc_binding {
     pub pure fn new() -> Self {
         Self { slots: Vec<?T, .A = A, .allocator = alloc>.new(), occupied: 0usize }
     }

@@ -12,7 +12,6 @@ use flimg.FlimgErr;
 use luna_base.{DeclId, ExtraSlice}
 use luna_body_ir.BodyIr;
 use luna_pool.{SemanticPool, TermId}
-use std.mem.Allocator;
 use std.prelude.*;
 use verify_summary.FnVerificationSummary;
 
@@ -604,7 +603,7 @@ impl:verified_products DenseDeclTable {
     }
 }
 
-impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:verified_queries Fcu<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     -- The caller exclusively owns this epoch and has checked dense
     -- identities for every file. Reset the provider and payload together
     -- before admitting any jobs. Unaffected signatures remain available.

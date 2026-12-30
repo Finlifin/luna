@@ -581,12 +581,23 @@ pub fn elaborate_open_instance(
                         } else {
                             fcu_tyres::QueryPhase::Runtime
                         };
-                    elab.capabilities.push(fcu_tyres::TraitGoal::new(
-                        TypeRef::from_closed(s),
-                        trait_id,
-                        targs,
-                        qphase,
-                    ));
+                    // A bound imported by `where use` has no predicate in the
+                    // host HIR. Seed it from the instantiated signature, like
+                    // an ordinary body. PTC atoms cannot carry a use-site
+                    // environment, so keep holed bounds in the lexical solver.
+                    let has_holes = crate::exprs::term_contains_hole(elab.pool(), s, 0)
+                        || targs
+                            .iter()
+                            .any(|&a| crate::exprs::term_contains_hole(elab.pool(), a, 0));
+                    let subject = if has_holes {
+                        TypeRef::new(s, open_env)
+                    } else {
+                        let args = elab.pool().alloc_term_slice(elab.tid(), &targs);
+                        elab.ptc.assume_trait(s, trait_id, args);
+                        TypeRef::from_closed(s)
+                    };
+                    elab.capabilities
+                        .push(fcu_tyres::TraitGoal::new(subject, trait_id, targs, qphase));
                 }
                 _ => {}
             }

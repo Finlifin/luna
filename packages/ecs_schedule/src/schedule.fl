@@ -1,6 +1,5 @@
 use builtin.math.{bit_and, bit_or}
 use ecs_events.Events;
-use std.mem.Allocator;
 use std.prelude.*;
 
 -- Assign a bit to each component or shared resource in a schedule.
@@ -32,8 +31,7 @@ pub fn run(
 ) -> usize
 where
     T,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     c: Type.vars.Closure,
     d: Type.vars.Closure,
     requires repeatable_scoped(execute),
@@ -61,7 +59,6 @@ where
     batch + 1usize
 }
 
-use std.mem.DefaultAllocator;
 
 pure comptime fn mask(resources: Type, keys: meta.List<Symbol>) -> u64 {
     let fields = meta.reflection.struct_field_names(resources);
@@ -91,16 +88,14 @@ pure comptime fn mask(resources: Type, keys: meta.List<Symbol>) -> u64 {
 pub struct Schedule
 where
     Resources, T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     commands: Events<T, .A = A, .allocator = allocator>,
     active: Access,
     batches: usize,
 }
 
-impl Schedule<R, T, .A = A, .allocator = alloc> where R, T, A :- Allocator, quote alloc: lift *A {
+impl Schedule<R, T, .A = A, .allocator = alloc> where R, T, use std.mem.alloc_binding {
     pub fn new() -> Self {
         Self {
             commands: Events<T, .A = A, .allocator = alloc>.new(),

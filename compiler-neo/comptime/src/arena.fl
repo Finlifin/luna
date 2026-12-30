@@ -5,7 +5,7 @@
 -}
 use engine.{ComptimeErr, VmBudget}
 use luna_pool.{RawTermTag, SemanticPool, TermId}
-use std.mem.{Allocator, DefaultAllocator, realloc_effect}
+use std.mem.realloc_effect;
 use std.prelude.*;
 use val.ComptimeVal;
 
@@ -95,10 +95,7 @@ pub fn remap_val(v: ComptimeVal, remap: Slice<u32>) -> ComptimeVal {
 }
 
 pub struct ComptimeArena
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub live_bytes: usize = 0usize,
     limit: usize,
@@ -117,7 +114,7 @@ where
     impl use numbers.numbers;
 }
 
-impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl ComptimeArena<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn new(.limit: usize = 67108864usize) -> Self {
         Self {
             limit: limit,

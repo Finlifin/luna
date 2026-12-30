@@ -14,7 +14,7 @@ use errors.X86EncodeErr;
 use isa.{EncodedMem, EvexInst, EvexLen, LegacyInst, LegacyPrefix, OpcodeBytes, VexMap, VexPp, WriteMask}
 use luna_flow_ir.{FlowCmpKind, FlowFloatBinOp, FlowFloatUnOp, FlowScalarConvKind}
 use regs.{CondCode, Gpr64, MemAddr, OpSize, XmmReg}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 pure fn scalar_scratch(dst: Gpr64) -> Gpr64 {
@@ -22,10 +22,7 @@ pure fn scalar_scratch(dst: Gpr64) -> Gpr64 {
 }
 
 impl:float CodeBuffer<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- =========================================================================
     -- Primitive Baseline SSE2 Scalar Float Instruction Encoders

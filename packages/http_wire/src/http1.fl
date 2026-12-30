@@ -25,7 +25,7 @@ use http1_types.{
 use scan_simd.{find_byte_range_raw, find_cr_or_lf}
 use std.collections.Vec;
 use std.io.{IoSlice, VecByteSink}
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use wire.WireErr;
 
@@ -94,10 +94,7 @@ fn parse_headers_block(
     len: usize,
     max_headers: usize,
 ) -> ![WireErr, AllocErr] Tuple<Vec<HeaderSpan, .A = A, .allocator = allocator>, usize>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     var spans = Vec<HeaderSpan, .A = A, .allocator = allocator>.new();
     var pos = start;
@@ -124,10 +121,7 @@ where
 
 -- Zero-copy SIMD HTTP/1.1 request parser (`METHOD SP target SP HTTP/1.x CRLF ... CRLF`).
 pub fn parse_request(input: str, .max_headers: usize = 128usize) -> ![WireErr, AllocErr] RequestView<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     let len = input.len();
     if len == 0usize {
@@ -180,10 +174,7 @@ unsafe fn parse_status_code_raw(base: *u8, start: usize, end: usize) -> !WireErr
 
 -- Zero-copy SIMD HTTP/1.1 response parser (`HTTP/1.x SP status SP reason CRLF ... CRLF`).
 pub fn parse_response(input: str, .max_headers: usize = 128usize) -> ![WireErr, AllocErr] ResponseView<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     let len = input.len();
     if len == 0usize {
@@ -213,10 +204,7 @@ where
 }
 
 fn validate_header_list(headers: *HeaderList<.A = A, .allocator = alloc>) -> !WireErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let buf = headers.storage_str();
     let base = unsafe { buf.ptr() }
@@ -237,9 +225,7 @@ where
 
 fn write_headers_block(headers: *HeaderList<.A = A, .allocator = alloc>, out: *W) -> !W.Err void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     W :- ByteWriter,
 {
     let hcount = headers.len();
@@ -283,9 +269,7 @@ pub fn write_request_head(
     .version: HttpVersion = HttpVersion.http11,
 ) -> ![WireErr, W.Err] void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     W :- ByteWriter,
 {
     validate_request_target(target)!;
@@ -309,9 +293,7 @@ pub fn write_response_head(
     .reason: ?str = null,
 ) -> ![WireErr, W.Err] void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     W :- ByteWriter,
 {
     let reason_text = reason match {
@@ -332,10 +314,7 @@ where
 
 -- ── Incremental Streaming Parser & Scatter-Gather Response Iovec (Proposal 0005) ──
 pub enum StreamParseResult
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     need_more,
     complete(RequestView<.A = A, .allocator = allocator>, usize),
@@ -376,10 +355,7 @@ fn parse_content_length_decimal(raw: str) -> !WireErr usize {
       buffer by `consumed_bytes` to parse subsequent pipelined requests.
 -}
 pub fn parse_request_streaming(input: str, .max_headers: usize = 128usize) -> ![WireErr, AllocErr] StreamParseResult<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     if input.len() == 0usize {
         return StreamParseResult<.A = A, .allocator = allocator>.need_more;
@@ -472,12 +448,8 @@ pub fn write_response_iovec(
     .reason: ?str = null,
 ) -> &(head_buf.buffer(), body) ![WireErr, AllocErr] ResponseIovec
 where
-    HA: Type,
-    requires HA :- Allocator,
-    quote halloc: lift *HA,
-    BA: Type,
-    requires BA :- Allocator,
-    quote balloc: lift *BA,
+    use std.mem.alloc_binding as { A = HA, alloc = halloc },
+    use std.mem.alloc_binding as { A = BA, alloc = balloc },
 {
     let start_len = head_buf.len();
     var sink = VecByteSink.from_vec(head_buf);
@@ -501,9 +473,7 @@ pub fn write_fast_response_iovec(
     head_buf: *Vec<u8, .A = BA, .allocator = balloc>,
 ) -> &(head_buf.buffer(), body) ![WireErr, AllocErr] ResponseIovec
 where
-    BA: Type,
-    requires BA :- Allocator,
-    quote balloc: lift *BA,
+    use std.mem.alloc_binding as { A = BA, alloc = balloc },
     outcomes modify(head_buf, .external) and kill(head_buf.buffer(), .external) and system(),
 {
     validate_header_value(content_type)!;

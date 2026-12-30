@@ -17,7 +17,7 @@ use builtin.fmt.{ByteWriter, Debug}
 use frame.{FrameArch, FrameLayoutPolicy}
 use ids.PReg;
 use ir.RegTargetConfig;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
 -- TpdeValueSlot.flags bit positions
@@ -518,8 +518,7 @@ impl TpdeLoopPinSet {
         slots: *Vec<TpdeValueSlot, .A = A, .allocator = alloc>,
     )
     where
-        A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         outcomes read(self) and modify(regs, slots),
     {
         for i in 0usize..self.count.* {
@@ -559,10 +558,7 @@ derive Clone, Copy, Eq, Debug for TpdeFinalFrame;
       16B `[x29, x30]` frame record, with 8B `d8..d15` callee-saved VEC sizing.
 -}
 pub struct TpdeFrameAllocator
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub arch: FrameArch,
     pub cursor: u32,
@@ -572,7 +568,7 @@ where
     pub region_extra_off: Vec<i32, .A = A, .allocator = allocator>,
 }
 
-impl TpdeFrameAllocator<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl TpdeFrameAllocator<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub spec fn state_view(*self) -> MemoryView {
         union_view(
             self.region_extra_owner.storage_view(),
@@ -689,17 +685,14 @@ impl TpdeFrameAllocator<.A = A, .allocator = alloc> where A :- Allocator, quote 
     Partitions `[0 .. arg_slot_base)` for node outputs and `[arg_slot_base ..)` for region args.
 -}
 pub struct TpdeValueTable
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub arg_slot_base: usize,
     pub slots: Vec<TpdeValueSlot, .A = A, .allocator = allocator>,
     pub const_vals: Vec<u64, .A = A, .allocator = allocator>,
 }
 
-impl TpdeValueTable<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl TpdeValueTable<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub spec fn state_view(*self) -> MemoryView {
         union_view(self.slots.storage_view(), self.const_vals.storage_view())
     }
@@ -954,15 +947,12 @@ derive Clone, Copy, Eq, Debug for TpdeRegionPlanEntry;
 
 {- Target-independent linear region/block plan built during TPDE traversal. -}
 pub struct TpdeLinearPlan
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub entries: Vec<TpdeRegionPlanEntry, .A = A, .allocator = allocator>,
 }
 
-impl TpdeLinearPlan<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl TpdeLinearPlan<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub spec fn state_view(*self) -> MemoryView = self.entries.storage_view();
 
     pub spec fn mutate_outcomes(*self, allocator: *A) -> MemoryEffect =

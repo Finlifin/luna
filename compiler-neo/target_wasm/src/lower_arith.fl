@@ -10,7 +10,7 @@ use lower_flow.WasmLowerCtx;
 use lower_integer.{integer_bits, signed_term}
 use luna_flow_ir.{FlowCmpKind, FlowGraph, FlowIntBinOp, FlowNodeId, OverflowMode}
 use luna_pool.TermId;
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use types.{BlockType, ValType, WasmLocalId, WasmNullaryOp}
 
@@ -47,10 +47,7 @@ fn try_emit_prefix_xor_body(
     l_loc: WasmLocalId,
     dst: WasmLocalId,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     body.try_local_get(l_loc)!;
     body.try_local_set(dst)!;
@@ -71,10 +68,7 @@ fn try_emit_pdep_or_bit(
     res_tmp: WasmLocalId,
     bit_tmp: WasmLocalId,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     body.try_local_get(res_tmp)!;
     body.try_local_get(bit_tmp)!;
@@ -89,10 +83,7 @@ fn try_emit_pdep_loop_inner(
     res_tmp: WasmLocalId,
     bit_tmp: WasmLocalId,
 ) -> ![AllocErr, WasmErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     body.try_local_get(mask_tmp)!;
     body.try_op(WasmNullaryOp.i64_eqz)!;
@@ -140,10 +131,7 @@ fn try_emit_pdep_block_inner(
     res_tmp: WasmLocalId,
     bit_tmp: WasmLocalId,
 ) -> ![AllocErr, WasmErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let lp_g = body.try_loop(BlockType.empty)!;
     if try_emit_pdep_loop_inner(body, src_tmp, mask_tmp, res_tmp, bit_tmp) is error e do {
@@ -158,10 +146,7 @@ fn try_emit_bit_pdep_body(
     l_loc: WasmLocalId,
     r_loc: WasmLocalId,
 ) -> ![AllocErr, WasmErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let src_tmp = body.try_alloc_local(ValType.i64)!;
     let mask_tmp = body.try_alloc_local(ValType.i64)!;
@@ -188,10 +173,7 @@ fn try_emit_sub_i64_locals(
     hi_loc: WasmLocalId,
     lo_loc: WasmLocalId,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     body.try_local_get(hi_loc)!;
     body.try_local_get(lo_loc)!;
@@ -203,10 +185,7 @@ fn try_emit_set_const_i64(
     dst: WasmLocalId,
     val: i64,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     body.try_i64_const(val)!;
     body.try_local_set(dst)
@@ -217,10 +196,7 @@ fn try_emit_copy_local(
     src: WasmLocalId,
     dst: WasmLocalId,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     body.try_local_get(src)!;
     body.try_local_set(dst)
@@ -232,10 +208,7 @@ fn try_emit_bit_window_masked(
     w_tmp: WasmLocalId,
     dst: WasmLocalId,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     body.try_local_get(sh_tmp)!;
     body.try_i64_const(1i64)!;
@@ -253,10 +226,7 @@ fn try_emit_bit_window_nonempty(
     sh_tmp: WasmLocalId,
     dst: WasmLocalId,
 ) -> ![AllocErr, WasmErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     body.try_local_get(w_tmp)!;
     body.try_i64_const(64i64)!;
@@ -275,10 +245,7 @@ where
 }
 
 impl:arith WasmLowerCtx<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn try_lower_int_binary(
         *self,
@@ -286,10 +253,7 @@ where
         nid: FlowNodeId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
         let lhs_v? = graph.packet_val_in(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }
@@ -403,10 +367,7 @@ where
         nid: FlowNodeId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
         let src_v? = graph.packet_val_in(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }
@@ -450,10 +411,7 @@ where
         nid: FlowNodeId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
         let lhs_v? = graph.packet_val_in(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }
@@ -499,10 +457,7 @@ where
         nid: FlowNodeId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
         let src_v? = graph.packet_val_in(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }
@@ -534,10 +489,7 @@ where
         nid: FlowNodeId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
         let hi_v? = graph.packet_val_in(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }
@@ -560,10 +512,7 @@ where
         nid: FlowNodeId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
         let src_v? = graph.packet_val_in(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }
@@ -587,10 +536,7 @@ where
         nid: FlowNodeId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
         let src_v? = graph.packet_val_in(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }
@@ -679,10 +625,7 @@ where
         nid: FlowNodeId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
         let a_v? = graph.packet_val_in(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }

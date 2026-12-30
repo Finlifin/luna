@@ -2,7 +2,7 @@ use builtin.fmt.Debug;
 use builtin.{Slice, Type, bool, str, u16, usize, void}
 use errors.DeserializeErr;
 use std.collections.Vec;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{Allocator, DecideAllocErr, deliver_alloc, realloc_effect}
 
 {-
     Pure value descriptors for serialization structure metadata and streaming
@@ -109,10 +109,7 @@ comptime impl ComptimeSchemaFieldOps for SchemaField {
 derive Clone, Copy, Eq, Debug for SchemaField;
 
 pub struct SchemaDescriptor
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     kind: SchemaKind,
     name: str,
@@ -120,10 +117,7 @@ where
 }
 
 impl SchemaDescriptor<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new(kind: SchemaKind, name: str) -> &name Self {
         SchemaDescriptor<.A = A, .allocator = alloc> { kind: kind, name: name, fields: Vec<SchemaField, .A = A, .allocator = alloc>.new() }

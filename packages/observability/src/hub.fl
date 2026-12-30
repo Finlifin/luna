@@ -1,7 +1,7 @@
 use logger.LogCollector;
 use metrics.MetricsRegistry;
 use rings.{LogRing, MetricRing, TraceRing}
-use std.mem.{AllocErr, Allocator, DefaultAllocator, alloc_effect, realloc_effect}
+use std.mem.{AllocErr, alloc_effect, realloc_effect}
 use std.prelude.*;
 use telemetry.{LogField, Severity, SpanId, TelemetryErr}
 use tracer.SpanTracer;
@@ -14,10 +14,7 @@ use wire.{InlineBytes32, WireField, WireFieldBatch}
     `TelemetryRing` buffers populated live inside `# { ... }` effect handlers.
 -}
 pub struct ObservabilityHub
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     logger: LogCollector<.A = A, .allocator = allocator>,
     tracer: SpanTracer<.A = A, .allocator = allocator>,
@@ -26,10 +23,7 @@ where
 }
 
 impl ObservabilityHub<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     spec fn hub_effect(*self, killed: MemoryView, allocator: *A) -> MemoryEffect {
         realloc_effect(self, killed, allocator)

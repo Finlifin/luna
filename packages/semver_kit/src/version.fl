@@ -10,7 +10,7 @@ use scanner.{
     validate_build_range,
     validate_prerelease_range,
 }
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 pub use scanner.{compare_prerelease, compare_semver_parts}
@@ -150,10 +150,7 @@ impl Ord for VersionRef {
 
 -- ── Owned Allocator-Aware Version ────────────────────────────────────────────
 pub struct Version
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     major_val: u64,
     minor_val: u64,
@@ -163,10 +160,7 @@ where
 }
 
 impl Version<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn buffer(*self) -> MemoryView = self.meta_buf.buffer();
 
@@ -297,19 +291,13 @@ where
 }
 
 impl Eq for Version<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn eq(*self, other: *Self) -> bool = self.to_ref().cmp_version(other.to_ref()) matches .equal;
 }
 
 impl Ord for Version<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn cmp(*self, other: *Self) -> Order = self.to_ref().cmp_version(other.to_ref());
 }

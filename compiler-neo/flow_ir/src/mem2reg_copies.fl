@@ -18,7 +18,7 @@ use mem2reg_snapshot.{
     snapshot_base,
 }
 use ops.{FlowNodeFlags, FlowOpKind}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 ^attrs.layout.base_type(u32)
@@ -96,10 +96,7 @@ derive Clone, Copy for Projection;
 -- Wide stores can also consume SIMD registers. Only lower sources
 -- whose FlowIR representation guarantees an address-backed value.
 fn copy_source(graph: *FlowGraph<.A = A, .allocator = alloc>, source: FlowValId, bytes: u32) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if source.is_region_arg() {
         let root = graph.region_row(graph.root_region.*.unwrap()).unwrap();
@@ -122,10 +119,7 @@ fn try_split_copy_fields(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     pointer_bytes: u32,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n = graph.node_count();
     var copies = Vec<Transfer, .A = A, .allocator = alloc>.new();
@@ -429,10 +423,7 @@ fn add_slot_lane(
     width: u32,
     ty_opt: ?TypeId,
 ) -> !AllocErr bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let obj = objs[obj_idx].*;
     if off >= obj.size or width == 0u32 or width > obj.size - off {
@@ -475,10 +466,7 @@ fn try_split_slot_copies(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     pointer_bytes: u32,
 ) -> ![AllocErr, FlowErr] u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var objs = Vec<SlotNode, .A = A, .allocator = alloc>.new();
     for ri in 0usize..graph.region_count() {
@@ -1040,10 +1028,7 @@ fn is_external_addr_source(
     src_v: FlowValId,
     copy_size: u32,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if src_v.is_region_arg() {
         let root_rid? = graph.root_region.* else { return false; }
@@ -1083,10 +1068,7 @@ fn try_split_external_slot_inits(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     pointer_bytes: u32,
 ) -> ![AllocErr, FlowErr] u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var objs = Vec<SlotNode, .A = A, .allocator = alloc>.new();
     for ri in 0usize..graph.region_count() {

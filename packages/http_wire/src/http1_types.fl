@@ -7,7 +7,7 @@ use meta;
 use scan_simd.is_tchar_lut;
 use staged_lookup.lookup_exact_str;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
+use std.mem.{AllocErr, realloc_effect}
 use std.prelude.*;
 use std.string.String;
 use wire.WireErr;
@@ -310,19 +310,13 @@ pub fn validate_request_target(target: str) -> !WireErr void {
 }
 
 pub struct HeadersView
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     spans: Vec<HeaderSpan, .A = A, .allocator = allocator>,
 }
 
 impl HeadersView<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn from_spans(spans: Vec<HeaderSpan, .A = A, .allocator = alloc>) -> Self {
         HeadersView<.A = A, .allocator = alloc> { spans: spans }
@@ -409,20 +403,14 @@ where
 }
 
 pub struct HeaderList
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     storage: String<.A = A, .allocator = allocator>,
     spans: Vec<HeaderSpan, .A = A, .allocator = allocator>,
 }
 
 impl HeaderList<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new() -> Self {
         HeaderList<
@@ -460,10 +448,7 @@ where
 }
 
 pub struct RequestView
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     method: Method,
     target_start: u64,
@@ -474,10 +459,7 @@ where
 }
 
 impl RequestView<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new(
         method: Method,
@@ -531,10 +513,7 @@ where
 }
 
 pub struct ResponseView
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     version: HttpVersion,
     status: StatusCode,
@@ -545,10 +524,7 @@ where
 }
 
 impl ResponseView<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new(
         version: HttpVersion,

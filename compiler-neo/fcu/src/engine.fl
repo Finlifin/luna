@@ -10,11 +10,10 @@ use luna_base.{Blake3Hasher, CompilerDiag, DeclId, DiagCode, DiagSpan, sort_diag
 use luna_pool.TermId;
 use slot.{InFlightGuard, MAX_SLOT_EPOCH, QueryErr, UnitResult, UnitSlot, decode, epoch}
 use source_map.SourceMap;
-use std.mem.Allocator;
 use std.prelude.*;
 use verify_summary.FnVerificationSummary;
 
-impl:epoch_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+impl:epoch_queries Fcu<.A = A, .allocator = a> where use std.mem.alloc_binding as { alloc = a } {
     spec fn diag_outcomes(*self) -> MemoryEffect =
         modify(self) and kill(self.diags.buffer()) and io_effect();
 
@@ -447,7 +446,7 @@ fn optional_words(data: *?Vec<u32>) -> &data ?*Vec<u32> {
     value
 }
 
-impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+impl:signature_queries Fcu<.A = A, .allocator = a> where use std.mem.alloc_binding as { alloc = a } {
     fn hash_facts(*self, h: *Blake3Hasher, data: ?*Vec<u32>) -> !flimg.FlimgErr void {
         let words? = data else {
             h.write_u64(u64.MAX);

@@ -6,7 +6,7 @@ use lower.Builder;
 use luna_base.{DiagCode, diag_codes}
 use luna_syntax.{AstId, AstTag}
 use source_map.{FileId, SourceMap}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 fn guidance(code: DiagCode) -> str {
@@ -29,16 +29,12 @@ fn guidance(code: DiagCode) -> str {
 
 impl:validation Builder<A, alloc, map, file, AA, aalloc, RA, ralloc, SA, salloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote map: *SourceMap,
     quote file: FileId,
-    AA :- Allocator,
-    quote aalloc: lift *AA,
-    RA :- Allocator,
-    quote ralloc: lift *RA,
-    SA :- Allocator,
-    quote salloc: lift *SA,
+    use std.mem.alloc_binding as { A = AA, alloc = aalloc },
+    use std.mem.alloc_binding as { A = RA, alloc = ralloc },
+    use std.mem.alloc_binding as { A = SA, alloc = salloc },
 {
     fn validate(*self, node: AstId, tag: AstTag) -> !AllocErr void {
         let ast = self.ast.*;

@@ -1,6 +1,6 @@
 use graph_kit.Csr;
 use queue.{FlowErr, Worklist}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 pub enum Direction {
@@ -13,9 +13,7 @@ derive Clone, Copy, Eq, Debug for Direction;
 pub struct Solution
 where
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     work: Worklist<.A = A, .allocator = allocator>,
     incoming: Vec<T, .A = A, .allocator = allocator>,
@@ -27,8 +25,7 @@ where
 impl Solution<T, .A = A, .allocator = alloc>
 where
     T :- Copy + Eq,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn try_new(n: usize, bottom: T) -> !AllocErr Self {
         let work = Worklist<.A = A, .allocator = alloc>.try_new(n)!;
@@ -65,8 +62,7 @@ where
         .max_steps: usize = usize.MAX,
     ) -> !FlowErr usize
     where
-        G :- Allocator,
-        quote ga: lift *G,
+        use std.mem.alloc_binding as { A = G, alloc = ga },
         s: Type.vars.Closure,
         j: Type.vars.Closure,
         f: Type.vars.Closure,

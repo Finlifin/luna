@@ -35,14 +35,14 @@ struct ActiveBitSlice {
 
 derive Clone, Copy for ActiveBitSlice;
 
-struct IntColumnState where A :- Allocator, quote alloc: lift *A {
+struct IntColumnState where use std.mem.alloc_binding {
     path: ExtraSlice,
     scope: usize,
     domain: IntDomain,
     remaining: IntervalSet<.A = A, .allocator = alloc>,
 }
 
-struct BitColumnState where A :- Allocator, quote alloc: lift *A {
+struct BitColumnState where use std.mem.alloc_binding {
     path: ExtraSlice,
     scope: usize,
     width: u32,
@@ -90,7 +90,7 @@ struct Row {
 
 derive Clone, Copy for Row;
 
-struct Matrix where A :- Allocator, quote alloc: lift *A {
+struct Matrix where use std.mem.alloc_binding {
     body: *BodyIr<.A = A, .allocator = alloc>,
     subject: TypeRef,
     paths: Vec<u32, .A = A, .allocator = alloc>,
@@ -114,7 +114,7 @@ struct Matrix where A :- Allocator, quote alloc: lift *A {
     impl use specialize.specialize;
 }
 
-impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
+impl Matrix<A, alloc> where use std.mem.alloc_binding {
     fn burn(*self, depth: usize) -> !BodyErr void {
         return error BodyErr.DecisionBudgetExceeded while depth > 256usize or self.fuel.* == 0usize;
         self.fuel.* -= 1usize;
@@ -589,7 +589,7 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
     }
 }
 
-impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     fn try_compile(
         *self,
         subject: TypeRef,

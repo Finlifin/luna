@@ -11,7 +11,6 @@
 use graph.FlowGraph;
 use ids.{DialectOpId, FlowNodeId, FlowRegionId}
 use ops.{FlowNodeFlags, FlowOpKind, FlowPacket}
-use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
 pub enum FlowNodeViewTag {
@@ -158,9 +157,7 @@ impl FlowNodeReader {
 
 pub struct FlowNodeView
 where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
     quote graph: *FlowGraph<.A = A, .allocator = allocator>,
 {
     pub id: FlowNodeId,
@@ -168,9 +165,7 @@ where
 
 impl FlowNodeView<.graph = graph, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote graph: *FlowGraph<.A = A, .allocator = alloc>,
 {
     fn reader(*self) -> ?FlowNodeReader {
@@ -228,9 +223,7 @@ where
 
 impl VariantPatternView for FlowNodeView<.graph = graph, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote graph: *FlowGraph<.A = A, .allocator = alloc>,
 {
     assoc Tag: Type = FlowNodeViewTag;
@@ -264,8 +257,6 @@ where
 
 unsafe impl StableVariantPatternView for FlowNodeView<.graph = graph, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote graph: *FlowGraph<.A = A, .allocator = alloc>,
 {}

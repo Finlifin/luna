@@ -1,6 +1,6 @@
 use byte_class.ByteClass;
 use errors.GlobErr;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 pub enum GlobToken {
@@ -28,10 +28,7 @@ pub enum BranchFastKind {
 derive Copy, Clone, Eq for BranchFastKind;
 
 pub struct CompiledBranch
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     tokens: Vec<GlobToken, .A = A, .allocator = allocator>,
     classes: Vec<ByteClass, .A = A, .allocator = allocator>,
@@ -120,10 +117,7 @@ impl Cursor {
     }
 
     fn star_run(*self, tokens: *Vec<GlobToken, .A = A, .allocator = alloc>) -> !AllocErr void
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         let start = self.pos.* - 1;
         while self.peek() matches .star? {
@@ -189,10 +183,7 @@ fn precompute_epsilon_masks(tokens: Slice<GlobToken>) -> Tuple<u64, u64> {
 }
 
 pub fn compile_single_branch(pat: str) -> ![AllocErr, GlobErr] CompiledBranch<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var tokens = Vec<GlobToken, .A = A, .allocator = alloc>.new();
     var classes = Vec<ByteClass, .A = A, .allocator = alloc>.new();

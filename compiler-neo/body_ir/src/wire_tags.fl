@@ -7,7 +7,7 @@ use body.BodyIr;
 use body_ids.RawPatOp;
 use builder.BodyErr;
 use match_plan.DecisionKind;
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 enum Word {
@@ -38,7 +38,7 @@ fn series(words: Slice<Word>, start: usize, n: usize, stride: usize, kind: Word)
     }
 }
 
-impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:wire_tags BodyIr<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     fn number(*self, pos: usize) -> !BodyErr usize {
         let n? = self.extra.get(pos) else { return error BodyErr.InvalidWireData; }
         n.as(usize)

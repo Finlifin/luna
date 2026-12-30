@@ -1,5 +1,5 @@
 use errors.SemVerErr;
-use std.mem.{AllocErr, Allocator, realloc_effect}
+use std.mem.{AllocErr, realloc_effect}
 use std.prelude.*;
 
 const DIGITS_10: str = "0123456789";
@@ -285,9 +285,7 @@ pub pure fn compare_semver_parts(maj_a: u64, min_a: u64, pat_a: u64, pre_a: str,
 -- Zero-heap-allocation decimal u64 formatting via stack Array<u8, 24>.
 pub fn push_u64_decimal(out: *String<.A = A, .allocator = a>, value: u64) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+    use std.mem.alloc_binding as { alloc = a },
     outcomes realloc_effect(out, out.buffer(), a),
 {
     if value == 0 {

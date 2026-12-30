@@ -6,7 +6,7 @@ use encode.WasmFuncBody;
 use errors.WasmErr;
 use lower_flow.WasmLowerCtx;
 use luna_flow_ir.{FlowGraph, FlowNodeId}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use types.{
     Align1,
@@ -94,10 +94,7 @@ pure fn simd_binary_op(sub: u32, lane_bits: u32) -> ?WasmSimdNullaryOp {
 }
 
 impl:simd WasmLowerCtx<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn try_lower_simd_op(
         *self,
@@ -105,10 +102,7 @@ where
         nid: FlowNodeId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         return error WasmErr.UnsupportedFlowOp while not self.enable_simd128.*;
         let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
@@ -349,10 +343,7 @@ where
         nid: FlowNodeId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         return error WasmErr.UnsupportedFlowOp while not self.enable_simd128.*;
         let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
@@ -384,10 +375,7 @@ where
         nid: FlowNodeId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
         let ptr_v? = graph.packet_val_in(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }

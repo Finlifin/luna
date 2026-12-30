@@ -1,7 +1,7 @@
 use builtin.emit_item;
 use builtin.fmt.{ByteWriter, Debug}
 use header.{ThinHeader, dealloc_thin_block, drop_range, read_header, sentinel_header, slot_ptr}
-use std.mem.{Allocator, DefaultAllocator, Id, NonNull}
+use std.mem.{DefaultAllocator, Id, NonNull}
 use thin_vec.ThinVec;
 
 {-
@@ -11,9 +11,7 @@ use thin_vec.ThinVec;
 impl:thin_vec_clone Clone for ThinVec<T, .A = A, .allocator = alloc>
 where
     T :- Clone,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires Id<alloc> == Id<DefaultAllocator.default>,
 {
     spec fn clone_view(*self) -> MemoryView {
@@ -28,9 +26,7 @@ where
 impl:thin_vec_eq Eq for ThinVec<T, .A = A, .allocator = alloc>
 where
     T :- Eq,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn eq(*self, other: *Self) -> bool {
         let hdr_a = self.header.*;
@@ -58,9 +54,7 @@ where
 impl:thin_vec_hash Hash for ThinVec<T, .A = A, .allocator = alloc>
 where
     T :- Hash,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn hash(*self, state: *H)
     where
@@ -80,9 +74,7 @@ where
 impl:thin_vec_debug Debug for ThinVec<T, .A = A, .allocator = alloc>
 where
     T :- Debug,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_byte(91u8)!;
@@ -103,9 +95,7 @@ where
 impl:thin_vec_index Index<usize> for ThinVec<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     assoc Output: Type = T;
 
@@ -120,9 +110,7 @@ where
 pub struct ThinVecIter
 where
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     header: NonNull<ThinHeader>,
     head: usize,
@@ -131,9 +119,7 @@ where
 impl Drop for ThinVecIter<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn drop(*self) {
         let header = self.header.*;
@@ -153,9 +139,7 @@ where
 impl Iterator for ThinVecIter<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     assoc Item: Type = T;
 
@@ -175,9 +159,7 @@ where
 impl:thin_vec_into_iter IntoIterator for ThinVec<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     assoc Iter: Type = ThinVecIter<T, .A = A, .allocator = alloc>;
 

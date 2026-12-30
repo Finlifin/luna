@@ -2,7 +2,7 @@ use builtin.fmt.ByteWriter;
 use builtin.{Slice, Symbol, Type, str, u8, usize, void}
 use errors.CodecErr;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
 use std.string.{String, Utf8Err}
 
 {-
@@ -23,10 +23,7 @@ pub trait TextCodec where charset: Symbol {
     fn decoded_len_upper_bound(*self, input_len: usize) -> usize;
 
     fn decode_to_string(*self, input: Slice<u8>) -> !DecideAllocErr(allocator) ![CodecErr, Utf8Err] String<.A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         let bound = self.decoded_len_upper_bound(input.len());
         inline if Id<allocator> == Id<DefaultAllocator.default> {
@@ -46,10 +43,7 @@ pub trait TextCodec where charset: Symbol {
     }
 
     fn encode_to_vec(*self, input: str) -> !DecideAllocErr(allocator) !CodecErr Vec<u8, .A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         var buffer = Vec<u8, .A = A, .allocator = allocator>.new();
         inline if Id<allocator> == Id<DefaultAllocator.default> {
@@ -73,10 +67,7 @@ pub trait WireEncode where scheme: Symbol {
     fn decode_wire(*self, input: str, out: *W) -> ![CodecErr, W.Err] void where W :- ByteWriter;
 
     fn encode_wire_to_string(*self, input: Slice<u8>) -> !DecideAllocErr(allocator) ![CodecErr, Utf8Err] String<.A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         var buffer = Vec<u8, .A = A, .allocator = allocator>.new();
         inline if Id<allocator> == Id<DefaultAllocator.default> {
@@ -92,10 +83,7 @@ pub trait WireEncode where scheme: Symbol {
     }
 
     fn decode_wire_to_vec(*self, input: str) -> !DecideAllocErr(allocator) !CodecErr Vec<u8, .A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         var buffer = Vec<u8, .A = A, .allocator = allocator>.new();
         inline if Id<allocator> == Id<DefaultAllocator.default> {

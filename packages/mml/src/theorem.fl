@@ -5,7 +5,7 @@ use expressions.{Goal, Inclusion, Pattern}
 use induction.{CtInduction, CtRowRef}
 use kernel.CheckedJudgment;
 use meta.{List, Object, compilation}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 
 pub enum Clause {
@@ -143,10 +143,7 @@ impl Plan<N, M, task, code, names> where N: usize, M: usize, task: List<u8>, cod
     pub fn certificate() -> Array<u8, M> = materialize(M, code);
 
     pub fn try_replay(.limits: Limits = Limits {}) -> ![AllocErr, ReplayErr] CheckedJudgment<.A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         let data = Self.task_bytes();
         let proof = Self.certificate();
@@ -154,10 +151,7 @@ impl Plan<N, M, task, code, names> where N: usize, M: usize, task: List<u8>, cod
     }
 
     pub fn replay(.limits: Limits = Limits {}) -> !DecideAllocErr(allocator) !ReplayErr CheckedJudgment<.A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         deliver_replay_alloc<allocator>(Self.try_replay<.A = A, .allocator = allocator>(.limits = limits))
     }

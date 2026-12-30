@@ -15,15 +15,13 @@ use inline_summary.FrameBudget;
 use luna_base.{ItemRelSpan, PurityTier}
 use nesting.NestingTree;
 use ops.{FlowNodeFlags, FlowOpKind, purity_rank}
-use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
+use std.mem.{AllocErr, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
 pub struct FlowCursor
 where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
     quote graph: *FlowGraph<.A = A, .allocator = allocator>,
 {
     pub node: FlowNodeId,
@@ -32,9 +30,7 @@ where
 
 impl Clone for FlowCursor<.graph = graph, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote graph: *FlowGraph<.A = A, .allocator = alloc>,
 {
     fn clone(*self) -> Self = self.*;
@@ -42,34 +38,25 @@ where
 
 impl Copy for FlowCursor<.graph = graph, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote graph: *FlowGraph<.A = A, .allocator = alloc>,
 {}
 
 unsafe impl Send for FlowCursor<.graph = graph, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote graph: *FlowGraph<.A = A, .allocator = alloc>,
 {}
 
 unsafe impl Sync for FlowCursor<.graph = graph, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote graph: *FlowGraph<.A = A, .allocator = alloc>,
 {}
 
 -- 转发映射表：对应 Exo 2 Forwarding Function f: Cursor -> Cursor ∪ {⊥}
 pub struct CursorForwardMap
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub from_epoch: u64,
     pub to_epoch: u64,
@@ -77,10 +64,7 @@ where
 }
 
 impl CursorForwardMap<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn pairs_view(*self) -> MemoryView = self.pairs.buffer();
 
@@ -113,9 +97,7 @@ where
         cur: FlowCursor<.graph = graph, .A = GA, .allocator = ga>,
     ) -> !CursorErr FlowCursor<.graph = graph, .A = GA, .allocator = ga>
     where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+        use std.mem.alloc_binding as { A = GA, alloc = ga },
         quote graph: *FlowGraph<.A = GA, .allocator = ga>,
     {
         return error CursorErr.StaleCursor while cur.epoch != self.from_epoch.*;
@@ -140,10 +122,7 @@ fn state_chains_disjoint(
     a: FlowNodeId,
     b: FlowNodeId,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let pa? = graph.decode_packet(a) else { return true; }
     let pb? = graph.decode_packet(b) else { return true; }
@@ -159,9 +138,7 @@ where
 
 impl FlowCursor<.graph = graph, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote graph: *FlowGraph<.A = A, .allocator = alloc>,
 {
     pub fn at(node: FlowNodeId) -> !CursorErr Self {

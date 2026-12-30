@@ -22,15 +22,12 @@ use fixup.{
 use isa.EncodedInst;
 use luna_base.deliver_domain_alloc;
 use regs.{Gpr64, GprOrSp, GprOrZr, RegWidth, Shift12}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 {- Allocator-parametric AArch64 machine-code emitter owning 4B-aligned instruction words + fixups. -}
 pub struct CodeBuffer
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     bytes: Vec<u8, .A = A, .allocator = allocator>,
     fixups: FixupTable<.A = A, .allocator = allocator>,
@@ -46,10 +43,7 @@ where
 }
 
 impl CodeBuffer<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn buffer(*self) -> MemoryView = self.bytes.buffer();
 
@@ -416,10 +410,7 @@ where
 
 {- Sealed, relocation-resolved AArch64 machine code bytes ready for `.flprod` packaging or execution. -}
 pub struct ResolvedCode
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     bytes: Vec<u8, .A = A, .allocator = allocator>,
     relocs: Vec<CodeReloc, .A = A, .allocator = allocator>,
@@ -427,10 +418,7 @@ where
 }
 
 impl ResolvedCode<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn bytes_view(*self) -> MemoryView = self.bytes.buffer();
 
@@ -453,19 +441,13 @@ where
 }
 
 pub struct CodeBufferDisplay
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     buf: *CodeBuffer<.A = A, .allocator = alloc>,
 }
 
 impl Display for CodeBufferDisplay<A, alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let b = self.buf.*;

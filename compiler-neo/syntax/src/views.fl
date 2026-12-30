@@ -17,7 +17,6 @@
 use ast.{AstId, AstTag, AstTree}
 use luna_base.{SymId, Visibility}
 use source_map.{FileId, SourceMap}
-use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
 pub enum AstViewTag {
@@ -79,9 +78,7 @@ pub struct AstNodeView
 where
     quote map: *SourceMap,
     quote file: FileId,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
     quote tree: *AstTree<map, file, .A = A, .allocator = allocator>,
 {
     pub id: AstId,
@@ -97,8 +94,7 @@ impl Clone
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote tree: *AstTree<map, file, .A = A, .allocator = alloc>,
 {
     fn clone(*self) -> Self = self.*;
@@ -114,8 +110,7 @@ impl Copy
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote tree: *AstTree<map, file, .A = A, .allocator = alloc>,
 {}
 
@@ -129,8 +124,7 @@ impl VariantPatternView
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote tree: *AstTree<map, file, .A = A, .allocator = alloc>,
 {
     assoc Tag: Type = AstViewTag;
@@ -356,7 +350,6 @@ unsafe impl StableVariantPatternView
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote tree: *AstTree<map, file, .A = A, .allocator = alloc>,
 {}

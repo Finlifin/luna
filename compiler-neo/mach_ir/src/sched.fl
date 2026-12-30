@@ -18,7 +18,6 @@ use errors.SchedErr;
 use ids.{MachBlockId, MachInstId}
 use ir.{MachFunc, RegTargetConfig, TargetArch}
 use luna_pipeline.TuningSnapshot;
-use std.mem.Allocator;
 use std.prelude.*;
 
 pub const MAX_SCHED_RESOURCES: usize = 48usize;
@@ -831,7 +830,7 @@ fn collect_macro_fuse_targets(ddg: *MachDdg, n: usize) -> Vec<?usize> {
 fn is_trivially_ordered_block(
     func: *MachFunc<.A = A, .allocator = alloc>,
     insts: Slice<MachInstId>,
-) -> bool where A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     let n = insts.len();
     return true while n <= 1usize;
     var first_term = n;
@@ -857,8 +856,7 @@ pub fn schedule_pre_ra(
     .pressure_margin: usize = 2usize,
 ) -> !SchedErr PreRaSchedResult
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, .heap) and kill(.heap) and system(),
 {
     let insts = func.block_inst_slice(block);
@@ -1124,7 +1122,7 @@ where
 fn block_has_edits(
     func: *MachFunc<.A = A, .allocator = alloc>,
     block: MachBlockId,
-) -> bool where A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     return false while func.edits.is_empty();
     for i in 0usize..func.edits.len() {
         return true while func.edits.get(i).unwrap().block == block;
@@ -1142,7 +1140,7 @@ fn collect_macro_fuse_targets_with_hook(
     n: usize,
     profile: MicroArchProfile,
     macro_fuse_hook: ?(fn(MicroArchProfile, u16, u16) -> bool),
-) -> Vec<?usize> where A :- Allocator, quote alloc: lift *A {
+) -> Vec<?usize> where use std.mem.alloc_binding {
     var fuse_target = collect_macro_fuse_targets(ddg, n);
     let fuse_fn? = macro_fuse_hook else { return fuse_target; }
     for u in 0usize..n {
@@ -1172,7 +1170,7 @@ fn build_baseline_post_ra_result(
     align_bytes: u8,
     macro_fuse_hook: ?(fn(MicroArchProfile, u16, u16) -> bool),
     fell_back: bool,
-) -> PostRaSchedResult where A :- Allocator, quote alloc: lift *A {
+) -> PostRaSchedResult where use std.mem.alloc_binding {
     let n = insts.len();
     var preserved = Vec<MachInstId>.with_capacity(n);
     var makespan = 0u32;
@@ -1236,8 +1234,7 @@ pub fn schedule_post_ra(
     .macro_fuse_hook: ?(fn(MicroArchProfile, u16, u16) -> bool) = null,
 ) -> !SchedErr PostRaSchedResult
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, .heap) and kill(.heap) and system(),
 {
     let insts = func.block_inst_slice(block);
@@ -1423,8 +1420,7 @@ pub fn schedule_post_ra_multi_cycle(
     .macro_fuse_hook: ?(fn(MicroArchProfile, u16, u16) -> bool) = null,
 ) -> !SchedErr PostRaSchedResult
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, .heap) and read(resource_units) and kill(.heap) and system(),
 {
     let insts = func.block_inst_slice(block);
@@ -1611,8 +1607,7 @@ pub fn apply_post_ra_schedule(
     res: *PostRaSchedResult,
 )
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc) and read(res),
 {
     if func.blocks.get(block.index()) is blk? do {

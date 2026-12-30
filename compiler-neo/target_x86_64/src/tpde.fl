@@ -57,7 +57,7 @@ use luna_pipeline.{
     TuningSnapshot,
 }
 use regs.{Gpr64, MemAddr}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 use tpde_regcache.{TpdeCtx, TpdeRegFile, map_tpde_enc, map_tpde_enc_err}
 
@@ -86,10 +86,7 @@ pub struct TpdeConfig {
 derive Clone, Copy, Eq, Debug for TpdeConfig;
 
 pub struct TpdeOutput
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub product: CguProduct<.A = A, .allocator = allocator>,
     pub frame_bytes: u32,
@@ -179,12 +176,8 @@ fn try_package_tpde_product(
     body_end: usize,
 ) -> ![AllocErr, X86CodegenErr] TpdeOutput<.A = A, .allocator = alloc>
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
 {
     let emitted = resolved.as_bytes();
     var sec_bytes = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(emitted.len())!;
@@ -323,12 +316,8 @@ pub fn try_compile_flow_tpde(
     config: TpdeConfig,
 ) -> ![AllocErr, X86CodegenErr] TpdeOutput<.A = A, .allocator = alloc>
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_params as { allocator = alloc },
 {
     let root_rid? = graph.root_region.* else { return error X86CodegenErr.MalformedFlowGraph; }
 
@@ -570,12 +559,8 @@ pub fn compile_flow_tpde(
     config: TpdeConfig,
 ) -> !DecideAllocErr(alloc) !X86CodegenErr TpdeOutput<.A = A, .allocator = alloc>
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_params as { allocator = alloc },
 {
     deliver_domain_alloc<alloc>(
         X86CodegenErr,

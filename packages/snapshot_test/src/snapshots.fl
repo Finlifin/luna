@@ -1,6 +1,6 @@
 use diff_kit.{EditOp, diff_lines, unified_diff}
 use std.io.IoErr;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, Id, deliver_alloc}
 use std.prelude.*;
 use std.string.Utf8Err;
 
@@ -29,10 +29,7 @@ impl Rules {
     }
 
     pub fn try_normalize(self, input: str) -> !AllocErr String<.A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         return String<.A = A, .allocator = allocator>.from_str(input) while self == Self.EXACT;
         var out = String<.A = A, .allocator = allocator>.new();
@@ -69,10 +66,7 @@ impl Rules {
     }
 
     pub fn normalize(self, input: str) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         deliver_alloc<allocator>(self.try_normalize<.A = A, .allocator = allocator>(input))
     }
@@ -90,17 +84,14 @@ fn line_count(input: str) -> usize {
 }
 
 pub struct Snapshot
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     expected: String<.A = A, .allocator = allocator>,
     actual: String<.A = A, .allocator = allocator>,
     edits: Vec<EditOp, .A = A, .allocator = allocator>,
 }
 
-impl Snapshot<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl Snapshot<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn compare(
         expected: str,
         actual: str,

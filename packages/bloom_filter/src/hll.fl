@@ -9,7 +9,7 @@
 use builtin.math;
 use hashing.{BloomErr, DEFAULT_HLL_SEED, f64_to_u64_trunc, hash_bytes_64, hash_str_64, hash_u64_64, hash_value_64, usize_to_f64}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 pub const MIN_HLL_PRECISION: u32 = 4;
@@ -149,10 +149,7 @@ pure fn hll_invert_poisson_load(target_s: f64) -> f64 {
 }
 
 pub struct HyperLogLog
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     registers: Vec<u8, .A = A, .allocator = allocator>,
     precision: u32,
@@ -160,10 +157,7 @@ where
 }
 
 impl HyperLogLog<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn buffer(*self) -> MemoryView {
         self.registers.buffer()
@@ -276,10 +270,7 @@ where
 
     -- Associative, commutative, idempotent merge (`reg[i] = max(self[i], other[i])`).
     pub fn merge(*self, other: *HyperLogLog<.A = B, .allocator = b>) -> !BloomErr void
-    where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+    where use std.mem.alloc_binding as { A = B, alloc = b }
     {
         return error BloomErr.IncompatibleRegisters while self.precision.* != other.precision.* or self.seed.* != other.seed.*;
         let src = other.registers_slice();

@@ -22,7 +22,7 @@ use luna_mach_ir.{
     verify_allocation,
 }
 use regs.CondCode;
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 struct InvertedInput {
@@ -41,7 +41,7 @@ fn inverted_input(
     flip: MachInstId,
     dst: VReg,
     uses: Slice<u32>,
-) -> ?InvertedInput where A :- Allocator, quote alloc: lift *A {
+) -> ?InvertedInput where use std.mem.alloc_binding {
     let mov = func.inst_row(copy).unwrap();
     let xor = func.inst_row(flip).unwrap();
     return null while mov.opcode != X86MachOp.mov_rr64.code()
@@ -83,7 +83,7 @@ fn try_thread_predicate_edges(
     fall: MachBlockId,
     take_zero: bool,
     uses: Slice<u32>,
-) -> ![AllocErr, X86CodegenErr] bool where A :- Allocator, quote alloc: lift *A {
+) -> ![AllocErr, X86CodegenErr] bool where use std.mem.alloc_binding {
     var b = func.blocks.get(join.index()).unwrap();
     var destination = func.blocks.get(taken.index()).unwrap();
     var actions = Vec<ArmDecision, .A = A, .allocator = alloc>.new();
@@ -237,9 +237,7 @@ pub fn try_thread_boolean_joins(
     func: *MachFunc<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] bool
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc),
 {
     var changed = false;

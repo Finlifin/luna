@@ -1457,26 +1457,20 @@ test ieee754_float_and_extreme_int_bit_exact_roundtrip {
 
 -- Level 5: leaf metric point (allocator-parametric!)
 struct MetricPoint
-where
-    .A: Type = std.mem.DefaultAllocator,
-    requires A :- std.mem.Allocator,
-    quote .allocator: lift *A = std.mem.DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     label: String<.A = A, .allocator = allocator>,
     weight: f64,
     samples: Vec<i64, .A = A, .allocator = allocator>,
 }
 
-derive Serialize<.json>.use(without_allocation) for MetricPoint<.A = A, .allocator = alloc> where A :- std.mem.Allocator, quote alloc: lift *A;
+derive Serialize<.json>.use(without_allocation) for MetricPoint<.A = A, .allocator = alloc> where use std.mem.alloc_binding;
 
-derive Deserialize<.json>.use(from_json) for MetricPoint<.A = A, .allocator = alloc> where A :- std.mem.Allocator, quote alloc: lift *A;
+derive Deserialize<.json>.use(from_json) for MetricPoint<.A = A, .allocator = alloc> where use std.mem.alloc_binding;
 
 -- Level 4: member with optional note & nested MetricPoint
 struct AgentProfile
-where
-    .A: Type = std.mem.DefaultAllocator,
-    requires A :- std.mem.Allocator,
-    quote .allocator: lift *A = std.mem.DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     id: u64,
     handle: String<.A = A, .allocator = allocator>,
@@ -1486,55 +1480,46 @@ where
     metric: MetricPoint<.A = A, .allocator = allocator>,
 }
 
-derive Serialize<.json>.use(without_allocation) for AgentProfile<.A = A, .allocator = alloc> where A :- std.mem.Allocator, quote alloc: lift *A;
+derive Serialize<.json>.use(without_allocation) for AgentProfile<.A = A, .allocator = alloc> where use std.mem.alloc_binding;
 
-derive Deserialize<.json>.use(from_json) for AgentProfile<.A = A, .allocator = alloc> where A :- std.mem.Allocator, quote alloc: lift *A;
+derive Deserialize<.json>.use(from_json) for AgentProfile<.A = A, .allocator = alloc> where use std.mem.alloc_binding;
 
 -- Level 3: squad containing Vec<AgentProfile>
 struct SquadNode
-where
-    .A: Type = std.mem.DefaultAllocator,
-    requires A :- std.mem.Allocator,
-    quote .allocator: lift *A = std.mem.DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     code: String<.A = A, .allocator = allocator>,
     agents: Vec<AgentProfile<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
 }
 
-derive Serialize<.json>.use(without_allocation) for SquadNode<.A = A, .allocator = alloc> where A :- std.mem.Allocator, quote alloc: lift *A;
+derive Serialize<.json>.use(without_allocation) for SquadNode<.A = A, .allocator = alloc> where use std.mem.alloc_binding;
 
-derive Deserialize<.json>.use(from_json) for SquadNode<.A = A, .allocator = alloc> where A :- std.mem.Allocator, quote alloc: lift *A;
+derive Deserialize<.json>.use(from_json) for SquadNode<.A = A, .allocator = alloc> where use std.mem.alloc_binding;
 
 -- Level 2: department containing Vec<SquadNode>
 struct DeptUnit
-where
-    .A: Type = std.mem.DefaultAllocator,
-    requires A :- std.mem.Allocator,
-    quote .allocator: lift *A = std.mem.DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     dept_name: String<.A = A, .allocator = allocator>,
     squads: Vec<SquadNode<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
 }
 
-derive Serialize<.json>.use(without_allocation) for DeptUnit<.A = A, .allocator = alloc> where A :- std.mem.Allocator, quote alloc: lift *A;
+derive Serialize<.json>.use(without_allocation) for DeptUnit<.A = A, .allocator = alloc> where use std.mem.alloc_binding;
 
-derive Deserialize<.json>.use(from_json) for DeptUnit<.A = A, .allocator = alloc> where A :- std.mem.Allocator, quote alloc: lift *A;
+derive Deserialize<.json>.use(from_json) for DeptUnit<.A = A, .allocator = alloc> where use std.mem.alloc_binding;
 
 -- Level 1: root organization envelope (5 levels deep!)
 struct OrgEnvelope
-where
-    .A: Type = std.mem.DefaultAllocator,
-    requires A :- std.mem.Allocator,
-    quote .allocator: lift *A = std.mem.DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     org: String<.A = A, .allocator = allocator>,
     revision: u64,
     depts: Vec<DeptUnit<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
 }
 
-derive Serialize<.json>.use(without_allocation) for OrgEnvelope<.A = A, .allocator = alloc> where A :- std.mem.Allocator, quote alloc: lift *A;
+derive Serialize<.json>.use(without_allocation) for OrgEnvelope<.A = A, .allocator = alloc> where use std.mem.alloc_binding;
 
-derive Deserialize<.json>.use(from_json) for OrgEnvelope<.A = A, .allocator = alloc> where A :- std.mem.Allocator, quote alloc: lift *A;
+derive Deserialize<.json>.use(from_json) for OrgEnvelope<.A = A, .allocator = alloc> where use std.mem.alloc_binding;
 
 -- Untagged enum with BOTH Serialize and Deserialize!
 ^serialization.attrs.untagged
@@ -2629,22 +2614,19 @@ test string_writer_preserves_the_last_active_byte {
 }
 
 struct BatchItem
-where
-    .A: Type = std.mem.DefaultAllocator,
-    requires A :- Allocator,
-    quote .storage: lift *A = std.mem.DefaultAllocator.default,
+where use std.mem.alloc_params as { allocator = storage }
 {
     label: JsonString<.A = A, .allocator = storage>,
     number: u32,
 }
 
-derive Deserialize<.json>.use(from_json) for BatchItem<.A = A, .storage = storage> where A :- Allocator, quote storage: lift *A;
+derive Deserialize<.json>.use(from_json) for BatchItem<.A = A, .storage = storage> where use std.mem.alloc_binding as { alloc = storage };
 derive CursorDeserialize<.json, JsonRawReader>
-    .use(from_json_cursor) for BatchItem<.A = A, .storage = storage> where A :- Allocator, quote storage: lift *A;
+    .use(from_json_cursor) for BatchItem<.A = A, .storage = storage> where use std.mem.alloc_binding as { alloc = storage };
 derive InPlaceDeserialize<.json, JsonRawReader>
-    .use(from_json_in_place) for BatchItem<.A = A, .storage = storage> where A :- Allocator, quote storage: lift *A;
+    .use(from_json_in_place) for BatchItem<.A = A, .storage = storage> where use std.mem.alloc_binding as { alloc = storage };
 derive BatchDeserialize<.json, JsonRawReader>
-    .use(from_json_batch) for BatchItem<.A = A, .storage = storage> where A :- Allocator, quote storage: lift *A;
+    .use(from_json_batch) for BatchItem<.A = A, .storage = storage> where use std.mem.alloc_binding as { alloc = storage };
 
 test batch_error_releases_prefix_and_partial_record {
     var bytes = Array<u8, 96>.from_repeat(0u8);
@@ -2666,10 +2648,7 @@ struct WrappedCount {
 
 impl Deserialize<.json> for WrappedCount {
     fn deserialize(input: Slice<u8>) -> &input !std.mem.DecideAllocErr(allocator) !DeserializeErr Self
-    where
-        .A: Type = std.mem.DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = std.mem.DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         let inner = SmallStruct.as(Deserialize<.json>).deserialize<.A = A, .allocator = allocator>(input)!;
         WrappedCount { number: inner.a, extra: inner.a + 1i64 }
@@ -2883,10 +2862,7 @@ test failed_defaults_leave_an_exact_initialized_field_mask {
 }
 
 struct SparseOptionalStrings
-where
-    .A: Type = std.mem.DefaultAllocator,
-    requires A :- Allocator,
-    quote .storage: lift *A = std.mem.DefaultAllocator.default,
+where use std.mem.alloc_params as { allocator = storage }
 {
     ^serialization.attrs.skip_if_null
     empty: ?JsonString<.A = A, .allocator = storage>,
@@ -2902,15 +2878,15 @@ where
     omitted_b: ?JsonString<.A = A, .allocator = storage>,
 }
 
-derive Serialize<.json>.use(without_allocation) for SparseOptionalStrings<.A = A, .storage = storage> where A :- Allocator, quote storage: lift *A;
+derive Serialize<.json>.use(without_allocation) for SparseOptionalStrings<.A = A, .storage = storage> where use std.mem.alloc_binding as { alloc = storage };
 
-derive Deserialize<.json>.use(from_json) for SparseOptionalStrings<.A = A, .storage = storage> where A :- Allocator, quote storage: lift *A;
+derive Deserialize<.json>.use(from_json) for SparseOptionalStrings<.A = A, .storage = storage> where use std.mem.alloc_binding as { alloc = storage };
 derive CursorDeserialize<.json, JsonRawReader>
-    .use(from_json_cursor) for SparseOptionalStrings<.A = A, .storage = storage> where A :- Allocator, quote storage: lift *A;
+    .use(from_json_cursor) for SparseOptionalStrings<.A = A, .storage = storage> where use std.mem.alloc_binding as { alloc = storage };
 derive InPlaceDeserialize<.json, JsonRawReader>
-    .use(from_json_in_place) for SparseOptionalStrings<.A = A, .storage = storage> where A :- Allocator, quote storage: lift *A;
+    .use(from_json_in_place) for SparseOptionalStrings<.A = A, .storage = storage> where use std.mem.alloc_binding as { alloc = storage };
 derive BatchDeserialize<.json, JsonRawReader>
-    .use(from_json_batch) for SparseOptionalStrings<.A = A, .storage = storage> where A :- Allocator, quote storage: lift *A;
+    .use(from_json_batch) for SparseOptionalStrings<.A = A, .storage = storage> where use std.mem.alloc_binding as { alloc = storage };
 
 test optional_json_string_uses_inline_niche_and_drops_cleanly {
     std.panic.assert(Type.size_of(?JsonString) == Type.size_of(JsonString), .message = "default ?JsonString size");

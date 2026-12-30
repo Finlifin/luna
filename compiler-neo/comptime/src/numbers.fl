@@ -1,11 +1,10 @@
 use arena.{ArenaObjKind, ComptimeArena}
 use engine.ComptimeErr;
 use luna_pool.TermId;
-use std.mem.Allocator;
 use std.prelude.*;
 use val.ComptimeVal;
 
-impl:numbers ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:numbers ComptimeArena<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     fn boxed(*self, kind: ArenaObjKind, ty: TermId, bits: u64) -> !ComptimeErr ComptimeVal {
         let v = self.allocate(kind, ty, 0u32, 0usize, 2usize)!;
         let row = self.row(v)!;

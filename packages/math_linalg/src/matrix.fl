@@ -2,7 +2,7 @@ use builtin.math;
 use numerics.NumericErr;
 use simd_kernels.{add_into, axpy, dot_f64, matmul_4x4, scale_into, sum_sq_sub}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 fn matrix_len(rows: usize, cols: usize) -> !NumericErr usize {
@@ -17,10 +17,7 @@ fn row(data: Slice<f64>, index: usize, width: usize) -> &data Slice<f64> {
 }
 
 pub struct Matrix
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     rows: usize,
     cols: usize,
@@ -28,10 +25,7 @@ where
 }
 
 pub struct LuDecomposition
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     n: usize,
     lu: Vec<f64, .A = A, .allocator = allocator>,
@@ -40,10 +34,7 @@ where
 }
 
 impl Matrix<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn zeros(rows: usize, cols: usize) -> !DecideAllocErr(alloc) !NumericErr Self {
         let total = matrix_len(rows, cols)!;
@@ -235,10 +226,7 @@ fn pivot_row(data: Slice<f64>, n: usize, k: usize, tolerance: f64) -> !NumericEr
 }
 
 impl LuDecomposition<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn det(*self) -> f64 {
         let n = self.n.*;

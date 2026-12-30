@@ -1,4 +1,4 @@
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, alloc_effect, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, Id, alloc_effect, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.atomics.static_atomic_u64;
 use std.sync.{AtomicOrdering, AtomicU64}
@@ -68,10 +68,7 @@ fn summary(text: str) -> Tuple<usize, usize> {
 }
 
 pub struct Rope
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     sources: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
     nodes: Vec<Node, .A = A, .allocator = allocator>,
@@ -79,7 +76,7 @@ where
     owner: u64,
 }
 
-impl Rope<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl Rope<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn new() -> Self {
         Self {
             sources: Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),

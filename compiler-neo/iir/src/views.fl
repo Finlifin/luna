@@ -43,7 +43,6 @@ use payloads.{
     Switch,
     TemporaryDrop,
 }
-use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 use unit.{IirInstId, IirUnit, RawIirOp}
 
@@ -207,9 +206,7 @@ pub pure comptime fn IirInstViewPayload(tag: Symbol) -> Type {
 
 pub struct IirInstView
 where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
     quote unit: *IirUnit<.A = A, .allocator = allocator>,
 {
     pub id: IirInstId,
@@ -221,8 +218,7 @@ impl Clone
         .A = A,
         .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote unit: *IirUnit<.A = A, .allocator = alloc>,
 {
     fn clone(*self) -> Self = self.*;
@@ -234,8 +230,7 @@ impl Copy
         .A = A,
         .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote unit: *IirUnit<.A = A, .allocator = alloc>,
 {}
 
@@ -244,8 +239,7 @@ impl IirInstView<
     .A = A,
     .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote unit: *IirUnit<.A = A, .allocator = alloc>,
 {
     ^attrs.compilation.inline_always
@@ -292,8 +286,7 @@ impl VariantPatternView
         .A = A,
         .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote unit: *IirUnit<.A = A, .allocator = alloc>,
 {
     assoc Tag: Type = IirInstViewTag;
@@ -369,8 +362,7 @@ unsafe impl StableVariantPatternView
         .A = A,
         .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote unit: *IirUnit<.A = A, .allocator = alloc>,
 {}
 

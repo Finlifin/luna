@@ -11,7 +11,7 @@ use luna_body_ir.WitnessKind;
 use luna_fcu.{BLANKET, Fcu, FlimgErr, ImplEntry, ImplPhase, NAMED}
 use luna_pool.{MetaId, RawTermTag, RuntimeEnvId, TermId, TypeRef}
 use protocols.{Protocol, Registration}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use two_phase.phase_of;
 
@@ -71,10 +71,7 @@ pub struct BodyAssumptions {
 }
 
 pub struct ImplOverlay
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     standalone: bool = false,
     heads: Array<usize, 16usize>,
@@ -86,10 +83,7 @@ where
 }
 
 impl ImplOverlay<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new() -> Self {
         Self {

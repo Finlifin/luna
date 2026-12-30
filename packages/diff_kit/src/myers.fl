@@ -1,5 +1,5 @@
 use lines.{HashedLine, split_hashed_lines_raw}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 pub use lines.LineSpan;
@@ -19,20 +19,14 @@ derive Copy, Clone, Eq, Debug for EditOp;
     same tie break so equal-cost edit scripts stay deterministic.
 -}
 struct Trace
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     rows: Vec<usize, .A = A, .allocator = allocator>,
     ends: Vec<usize, .A = A, .allocator = allocator>,
 }
 
 impl Trace<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn deletion(*self, d: usize, r: usize) -> bool {
         return false while r == 0;
@@ -105,9 +99,7 @@ where
 -}
 pub fn myers_core_raw(n: usize, m: usize, eq_at: %c fn(usize, usize) -> bool) -> !AllocErr Vec<EditOp, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     c: Type.vars.Closure,
     requires repeatable(eq_at),
 {
@@ -159,10 +151,7 @@ pub fn diff_hashed_lines_raw(
     new_lines: Slice<HashedLine>,
     .compare_terminator: bool = false,
 ) -> !AllocErr Vec<EditOp, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n = old_lines.len();
     let m = new_lines.len();
@@ -184,10 +173,7 @@ where
 }
 
 pub fn diff_lines_raw(old_text: str, new_text: str) -> !AllocErr Vec<EditOp, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let (old_lines, _) = split_hashed_lines_raw<A, alloc>(old_text)!;
     let (new_lines, _) = split_hashed_lines_raw<A, alloc>(new_text)!;
@@ -195,19 +181,13 @@ where
 }
 
 pub fn diff_lines(old_text: str, new_text: str) -> !DecideAllocErr(allocator) Vec<EditOp, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     deliver_alloc<allocator>(diff_lines_raw<A, allocator>(old_text, new_text))
 }
 
 pub fn diff_bytes_raw(old_text: str, new_text: str) -> !AllocErr Vec<EditOp, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n = old_text.len();
     let m = new_text.len();
@@ -215,10 +195,7 @@ where
 }
 
 pub fn diff_bytes(old_text: str, new_text: str) -> !DecideAllocErr(allocator) Vec<EditOp, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     deliver_alloc<allocator>(diff_bytes_raw<A, allocator>(old_text, new_text))
 }
@@ -226,9 +203,7 @@ where
 pub fn diff_slice_raw(old_items: Slice<T>, new_items: Slice<T>) -> !AllocErr Vec<EditOp, .A = A, .allocator = alloc>
 where
     T :- Copy + Eq,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     let n = old_items.ref.len();
     let m = new_items.ref.len();
@@ -238,9 +213,7 @@ where
 pub fn diff_slice(old_items: Slice<T>, new_items: Slice<T>) -> !DecideAllocErr(allocator) Vec<EditOp, .A = A, .allocator = allocator>
 where
     T :- Copy + Eq,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     deliver_alloc<allocator>(diff_slice_raw<T, A, allocator>(old_items, new_items))
 }

@@ -560,9 +560,7 @@ where
 fn try_alloc_typed(val: T) -> !AllocErr NonNull<T>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     let sz = size_of(T);
     let al = align_of(T);
@@ -580,9 +578,7 @@ where
 fn free_typed(ptr: NonNull<T>)
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     let raw = unsafe { ptr.as_ptr() }
     let _ = unsafe { raw.read_ptr() }
@@ -2022,10 +2018,7 @@ fn try_alloc_runtime_state(
     launch_fn: fn(usize, NonNull<u8>, fn(usize) -> #AsyncRuntimeOps void, usize) -> #AsyncRuntimeOps StepOutcome,
     resume_fn: fn(usize, NonNull<u8>, Continuation) -> #AsyncRuntimeOps StepOutcome,
 ) -> !AllocErr NonNull<RuntimeState>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let alloc_addr = unsafe { ptr_addr(alloc) }
     let alloc_raw_fn: fn(usize, usize, usize) -> Tuple<usize, fn(usize, usize, usize) -> void> = inline if is_default_allocator(alloc) {
@@ -2073,10 +2066,7 @@ where
 }
 
 fn free_runtime_state(state_nn: NonNull<RuntimeState>)
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let state = unsafe { state_nn.as_ptr() }
     var ci: usize = 0;
@@ -2184,10 +2174,7 @@ fn execute_root_on_state(
     Install on any async computation via `(do { ... }# { async ... }).use(rt)`.
 -}
 pub struct LocalRuntime
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     state: ?NonNull<RuntimeState>,
     pool: ?NonNull<u8>,
@@ -2195,10 +2182,7 @@ where
 }
 
 impl LocalRuntime<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn try_create(virtual_clock: bool) -> !AllocErr Self {
         let pool_nn: NonNull<u8> = inline if is_default_allocator(alloc) {
@@ -2337,10 +2321,7 @@ where
 }
 
 impl AsyncRuntime for LocalRuntime<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn run_async(*self, body: %c fn() -> #AsyncRuntimeOps R) -> &body R where R, c: Type.vars.Closure {
         self.block_on(body)
@@ -2348,10 +2329,7 @@ where
 }
 
 impl Drop for LocalRuntime<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn drop(*self) {
         self.state.* match {
@@ -2389,9 +2367,7 @@ where
 pub struct BoundedRuntime
 where
     slot_bytes: usize,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     state: ?NonNull<RuntimeState>,
     child_pool: ?NonNull<u8>,
@@ -2402,9 +2378,7 @@ where
 impl BoundedRuntime<slot_bytes, .A = A, .allocator = alloc>
 where
     slot_bytes: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn try_create(virtual_clock: bool, slots_per_slab: usize) -> !AllocErr Self {
         let bp_nn: NonNull<u8> = inline if is_default_allocator(alloc) {
@@ -2627,9 +2601,7 @@ where
 impl AsyncRuntime for BoundedRuntime<slot_bytes, .A = A, .allocator = alloc>
 where
     slot_bytes: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn run_async(*self, body: %c fn() -> #AsyncRuntimeOps R) -> &body R where R, c: Type.vars.Closure {
         self.block_on(body)
@@ -2639,9 +2611,7 @@ where
 impl Drop for BoundedRuntime<slot_bytes, .A = A, .allocator = alloc>
 where
     slot_bytes: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn drop(*self) {
         self.state.* match {

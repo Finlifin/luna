@@ -5,7 +5,7 @@ use graph.FlowGraph;
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use luna_pipeline.{IsaFeatureMask as PipelineIsaMask, TuningSnapshot}
 use ops.SimdMemMode;
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use std.sync.{Send, Sync}
 use unroll.{
@@ -103,7 +103,7 @@ fn factor(
     reductions: Slice<ReductionInfo>,
     nodes: Slice<u32>,
     shared: usize,
-) -> u32 where A :- Allocator, quote alloc: lift *A {
+) -> u32 where use std.mem.alloc_binding {
     var uf = cfg.preferred_unroll_factor.as(u32);
     return 1u32 while uf <= 1u32;
     for r in reductions {
@@ -175,7 +175,7 @@ fn set_inline(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     v: FlowValId,
     value: u64,
-) -> ![AllocErr, FlowErr] void where A :- Allocator, quote alloc: lift *A {
+) -> ![AllocErr, FlowErr] void where use std.mem.alloc_binding {
     let id = FlowNodeId.from_index(v.slot_index()).ok_or(FlowErr.InvalidNodeId)!;
     var hot = graph.hot_row(id).ok_or(FlowErr.InvalidNodeId)!;
     return error FlowErr.MalformedPacket while not v.is_node_out()
@@ -197,8 +197,7 @@ fn copy_mem(
     out: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out, graph.node_views()),
 {
     let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
@@ -244,8 +243,7 @@ fn expand(
     body: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] void
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(body, graph.node_views()),
 {
     return while uf <= 1u32;

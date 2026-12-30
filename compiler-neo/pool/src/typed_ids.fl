@@ -4,7 +4,6 @@
     The domain parameter is erased, including in optional fields.
 -}
 use pool.SemanticPool;
-use std.mem.Allocator;
 use std.prelude.*;
 use std.sync.{Send, Sync}
 use term_ids.{RawTermTag, Sort, TermId}
@@ -43,7 +42,7 @@ impl TermHandle<Domain> where Domain {
     pub fn from_term(
         pool: *SemanticPool<.A = A, .allocator = alloc>,
         id: TermId,
-    ) -> ?Self where A :- Allocator, quote alloc: lift *A {
+    ) -> ?Self where use std.mem.alloc_binding {
         return null while not pool.contains(id);
         let tag = pool.tag_of(id);
         inline when {
@@ -114,7 +113,7 @@ impl FrozenConstant {
     pub fn from_term(
         pool: *SemanticPool<.A = A, .allocator = alloc>,
         id: TermId,
-    ) -> ?Self where A :- Allocator, quote alloc: lift *A {
+    ) -> ?Self where use std.mem.alloc_binding {
         return null while not pool.contains(id);
         let tag = pool.tag_of(id);
         when {

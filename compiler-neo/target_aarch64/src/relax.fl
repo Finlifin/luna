@@ -13,7 +13,7 @@ use encode.CodeBuffer;
 use encode_branch.{encode_b_cond_word, encode_b_word, encode_cbz_word, encode_tbz_word}
 use errors.Aarch64EncodeErr;
 use fixup.{BranchKind, CodeOffset, FixupKind, LabelFixup}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 pure fn patch_imm26(word: u32, delta_bytes: i64) -> !Aarch64EncodeErr u32 {
@@ -67,10 +67,7 @@ pure fn inverted_skip_word(br: BranchKind) -> ?u32 {
 }
 
 impl:relaxation CodeBuffer<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn try_relax_and_resolve_fixups(*self) -> ![AllocErr, Aarch64EncodeErr] void
     where

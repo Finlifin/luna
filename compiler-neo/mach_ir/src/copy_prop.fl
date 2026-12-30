@@ -27,7 +27,7 @@ use errors.MachErr;
 use ids.{MachBlockId, MachInstId, VReg}
 use ir.{MachFunc, MachInstHotRow, MachOperand, OperandRole}
 use luna_base.{ExtraSlice, deliver_domain_alloc}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 
 pub struct CopyPropReport {
@@ -56,17 +56,14 @@ impl CopyPropReport {
 const MAX_COPY_PROP_ROUNDS: usize = 32usize;
 
 struct DomInfo
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     rpo_num: Vec<u32, .A = A, .allocator = allocator>,
     rpo_order: Vec<u32, .A = A, .allocator = allocator>,
     idom: Vec<?MachBlockId, .A = A, .allocator = allocator>,
 }
 
-impl DomInfo<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl DomInfo<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     spec fn all_views(*self) -> MemoryView {
         union_view(self.rpo_num.buffer(), self.rpo_order.buffer(), self.idom.buffer())
     }
@@ -105,8 +102,7 @@ fn try_compute_dom_info(
     func: *MachFunc<.A = A, .allocator = alloc>,
 ) -> !AllocErr DomInfo<.A = A, .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc),
 {
     let n = func.block_count();
@@ -257,7 +253,7 @@ pure fn is_pure_copy_row(row: MachInstHotRow) -> bool {
 fn match_pure_ssa_copy(
     func: *MachFunc<.A = A, .allocator = alloc>,
     iid: MachInstId,
-) -> ?Tuple<VReg, VReg> where A :- Allocator, quote alloc: lift *A {
+) -> ?Tuple<VReg, VReg> where use std.mem.alloc_binding {
     let row? = func.inst_row(iid) else { return null; }
     return null while not is_pure_copy_row(row);
     let ops = func.inst_operands(iid);
@@ -293,7 +289,7 @@ fn remat_and_alias_compatible(
     func: *MachFunc<.A = A, .allocator = alloc>,
     dst: VReg,
     src: VReg,
-) -> bool where A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     let di = dst.index();
     let si = src.index();
     let vc = func.vreg_count();
@@ -327,8 +323,7 @@ pub fn compact_block_insts_in_place(
     keep: Slice<bool>,
 )
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc) and read(keep),
 {
     let blk? = func.blocks.get(block.index()) else { return; }
@@ -362,8 +357,7 @@ pub fn compact_ssa_params(
     param_subst: Slice<?VReg>,
 ) -> u32
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc) and read(param_keep, param_subst),
 {
     let n_blocks = func.block_count();
@@ -450,8 +444,7 @@ fn verify_mach_ssa_invariants(
     func: *MachFunc<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, MachErr] SsaScanSummary
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc),
 {
     let n_blocks = func.block_count();
@@ -529,10 +522,7 @@ where
 }
 
 struct CopyPropScratch
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     def_count: Vec<u32, .A = A, .allocator = allocator>,
     def_block: Vec<?MachBlockId, .A = A, .allocator = allocator>,
@@ -547,7 +537,7 @@ where
     keep_insts: Vec<bool, .A = A, .allocator = allocator>,
 }
 
-impl CopyPropScratch<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl CopyPropScratch<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     spec fn all_views(*self) -> MemoryView {
         union_view(
             self.def_count.live_view(),
@@ -574,8 +564,7 @@ fn try_run_copy_prop_round(
     report: *CopyPropReport,
 ) -> ![AllocErr, MachErr] bool
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(report, func.state_view()),
     outcomes
         func.mutate_outcomes(alloc)
@@ -951,8 +940,7 @@ pub fn try_propagate_ssa_mach_copies(
     func: *MachFunc<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, MachErr] CopyPropReport
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc),
 {
     return error MachErr.InvalidSsaForm while not func.ssa_valid.*;
@@ -1031,8 +1019,7 @@ pub fn propagate_ssa_mach_copies(
     func: *MachFunc<.A = A, .allocator = alloc>,
 ) -> !DecideAllocErr(alloc) !MachErr CopyPropReport
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(MachErr, try_propagate_ssa_mach_copies(func))

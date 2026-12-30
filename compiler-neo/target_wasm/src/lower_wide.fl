@@ -11,7 +11,7 @@ use errors.WasmErr;
 use lower_flow.WasmLowerCtx;
 use luna_flow_ir.{FLOW_RET_ABI_PAIR16, FLOW_RET_ABI_SCALAR, FlowGraph, FlowNodeId, FlowPacket}
 use luna_pool.TermId;
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use types.{Align8, BlockType, WasmLocalId}
 
@@ -23,10 +23,7 @@ struct Limbs {
 derive Clone, Copy for Limbs;
 
 impl:wide WasmLowerCtx<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn new_limbs(body: *WasmFuncBody<.A = A, .allocator = alloc>) -> ![AllocErr, WasmErr] Limbs {
         Limbs { lo: body.try_alloc_local(.i64)!, hi: body.try_alloc_local(.i64)! }
@@ -284,10 +281,7 @@ where
         ret_abi: u32,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         return error WasmErr.SignatureMismatch while pkt.val_in.len() != 3u32
             or pkt.val_out_tys.len() != 1u32;

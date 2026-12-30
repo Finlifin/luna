@@ -7,7 +7,6 @@ use luna_base.{DeclId, ExtraSlice}
 use luna_body_ir.{PatId, RawPatOp}
 use luna_pool.{RuntimeEnvId, TermId, TypeRef}
 use payloads.{EffectAbi, Handler}
-use std.mem.Allocator;
 use std.prelude.*;
 use unit.{IirInstId, IirUnit}
 
@@ -31,7 +30,7 @@ pub struct EffectArm {
 
 derive Clone, Copy, Eq, Debug for EffectArm;
 
-impl:slots IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:slots IirUnit<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     -- A wildcard retains the dispatcher's obligation. An observation can
     -- test the continuation without taking ownership of its binding.
     pub fn continuation_local(*self, pattern: PatId) -> ?u32 {

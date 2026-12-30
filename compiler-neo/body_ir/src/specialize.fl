@@ -24,7 +24,7 @@ use domain_prove.{
 use luna_base.ExtraSlice;
 use match_plan.{DecisionIdx, DecisionKind, DecisionNode}
 use matrix.{BitColumnState, IntColumnState, Matrix, Observation, Probe, Row}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 fn row_tail(rows: ExtraSlice, skip: usize) -> !BodyErr ExtraSlice {
@@ -32,7 +32,7 @@ fn row_tail(rows: ExtraSlice, skip: usize) -> !BodyErr ExtraSlice {
     room(rows.start_usize() + skip, rows.len_usize() - skip)
 }
 
-impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
+impl:specialize Matrix<A, alloc> where use std.mem.alloc_binding {
     fn publish_path(*self, path: ExtraSlice) -> ![AllocErr, BodyErr] ExtraSlice {
         return ExtraSlice.EMPTY while path.is_empty();
         let slot = path.start_usize() - 1usize;

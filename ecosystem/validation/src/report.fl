@@ -10,10 +10,7 @@ use std.string.String;
     `FixedBufferAllocator` or per-request arenas) without global heap coupling.
 -}
 pub struct ValidationIssue
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     field_path: String<.A = A, .allocator = allocator>,
     code: str,
@@ -21,10 +18,7 @@ where
 }
 
 impl ValidationIssue<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new(field_path: str, code: str, message: str) -> &(code, message) !DecideAllocErr(alloc) Self {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
@@ -50,19 +44,13 @@ where
 }
 
 pub struct ValidationReport
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     issues: Vec<ValidationIssue<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
 }
 
 impl ValidationReport<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new() -> Self {
         ValidationReport<.A = A, .allocator = alloc> { issues: Vec<ValidationIssue<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new() }

@@ -28,7 +28,6 @@ use view_types.{
 use body_ids.{ExprId, LocalIdx, RawOp, WitnessIdx}
 use luna_base.{DeclId, SymId}
 use luna_pool.{RuntimeEnvId, TermId}
-use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
 pub enum BodyExprViewTag {
@@ -88,9 +87,7 @@ pub pure comptime fn BodyExprViewPayload(tag: Symbol) -> Type {
 
 pub struct BodyExprView
 where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
     quote body: *BodyIr<.A = A, .allocator = allocator>,
 {
     pub id: ExprId,
@@ -102,8 +99,7 @@ impl Clone
         .A = A,
         .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote body: *BodyIr<.A = A, .allocator = alloc>,
 {
     fn clone(*self) -> Self = self.*;
@@ -115,8 +111,7 @@ impl Copy
         .A = A,
         .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote body: *BodyIr<.A = A, .allocator = alloc>,
 {}
 
@@ -125,8 +120,7 @@ impl BodyExprView<
     .A = A,
     .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote body: *BodyIr<.A = A, .allocator = alloc>,
 {
     ^attrs.compilation.inline_always
@@ -164,8 +158,7 @@ impl VariantPatternView
         .A = A,
         .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote body: *BodyIr<.A = A, .allocator = alloc>,
 {
     assoc Tag: Type = BodyExprViewTag;
@@ -352,8 +345,7 @@ unsafe impl StableVariantPatternView
         .A = A,
         .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote body: *BodyIr<.A = A, .allocator = alloc>,
 {}
 

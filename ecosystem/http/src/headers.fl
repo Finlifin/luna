@@ -9,20 +9,14 @@ use std.string.String;
     global allocator references.
 -}
 pub struct HeaderEntry
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     name: String<.A = A, .allocator = allocator>,
     value: String<.A = A, .allocator = allocator>,
 }
 
 impl HeaderEntry<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new(name: String<.A = A, .allocator = alloc>, value: String<.A = A, .allocator = alloc>) -> Self {
         HeaderEntry<.A = A, .allocator = alloc> { name: name, value: value }
@@ -50,19 +44,13 @@ where
 }
 
 pub struct Headers
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     entries: Vec<HeaderEntry<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
 }
 
 impl Headers<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new() -> Self {
         Headers<.A = A, .allocator = alloc> { entries: Vec<HeaderEntry<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new() }

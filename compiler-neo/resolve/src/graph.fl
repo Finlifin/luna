@@ -17,7 +17,7 @@ use manifest.{
 use ordered_map.OrderedMap;
 use paths.{canonical, check_relative, parent}
 use semver_kit.{VersionRef, VersionReq}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.path.join_paths;
 use std.prelude.*;
 use vfs_kit.Vfs;
@@ -640,7 +640,7 @@ impl Graph {
     ) -> ![
         ManifestErr,
         AllocErr,
-    ] WorkspaceGraph<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    ] WorkspaceGraph<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
         let order = self.order(cycle_path)!;
         var packages = Vec<ResolvedPackage<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
         for i in 0usize..order.len() {

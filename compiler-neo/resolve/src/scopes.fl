@@ -37,7 +37,7 @@ use source_map.{FileId, SourceMap}
 use std.collections.HashMap;
 use std.fs.File;
 use std.io.Reader;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Arc, OnceLock, Send, Sync}
 
@@ -156,15 +156,13 @@ derive Clone, Copy, Eq for PackageRoot;
 -- The ordered maps own all entries. These lists contain only insertion
 -- indices and can be rebuilt from a frozen prefix or decoded snapshot.
 struct ScopeRows
-where
-    A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     heads: Vec<?usize, .A = A, .allocator = alloc>,
     previous: Vec<?usize, .A = A, .allocator = alloc>,
 }
 
-impl ScopeRows<A, alloc> where A :- Allocator, quote alloc: lift *A {
+impl ScopeRows<A, alloc> where use std.mem.alloc_binding {
     fn new() -> Self {
         Self {
             heads: Vec<?usize, .A = A, .allocator = alloc>.new(),
@@ -196,10 +194,7 @@ impl ScopeRows<A, alloc> where A :- Allocator, quote alloc: lift *A {
 }
 
 pub struct ModuleTree
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     impl use imports.resolve_imports;
     impl use diagnostics.diagnostics;
@@ -225,10 +220,7 @@ where
 }
 
 impl ModuleTree<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new() -> Self {
         Self {
@@ -261,10 +253,7 @@ where
 }
 
 pub struct PackageSetBase
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub tree: ModuleTree<.A = A, .allocator = allocator>,
     pub next_decl_raw: u32,
@@ -272,10 +261,7 @@ where
 }
 
 pub struct ResolvedPackageSet
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub tree: ModuleTree<.A = A, .allocator = allocator>,
     pub upstream_decl_end: u32,
@@ -317,7 +303,7 @@ struct Glob {
 
 derive Clone, Copy, Eq for Glob;
 
-impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl ModuleTree<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn local(*self, module: ModuleId, name: SymId) -> ?ExportEntry {
         let slot? = self.slots.get(ExportSlotKey { module: module, name: name }) else { return null; }
         slot.entry

@@ -1,4 +1,4 @@
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 -- Small expressions keep pending work in the caller's stack frame.
@@ -8,9 +8,7 @@ const LOCAL: usize = 16usize;
 struct Frames
 where
     T :- Copy,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     local: Array<?T, LOCAL>,
     used: usize,
@@ -20,9 +18,7 @@ where
 impl Frames<T, .A = A, .allocator = alloc>
 where
     T :- Copy,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn new() -> Self {
         Frames<T, .A = A, .allocator = alloc> { local: Array<?T, LOCAL>.from_repeat(null), used: 0, spill: Vec<T, .A = A, .allocator = alloc>.new() }

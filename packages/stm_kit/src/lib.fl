@@ -204,9 +204,8 @@ pub struct TVar
 where
     T: Type,
     requires T :- Clone + Send + Sync,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
+    requires A :- Sync,
 {
     raw_addr: usize,
     raw_layout: Layout,
@@ -216,27 +215,24 @@ unsafe impl Send for TVar<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Clone + Send + Sync,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
+    requires A :- Sync,
 {}
 
 unsafe impl Sync for TVar<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Clone + Send + Sync,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
+    requires A :- Sync,
 {}
 
 impl Clone for TVar<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Clone + Send + Sync,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
+    requires A :- Sync,
 {
     fn clone(*self) -> Self {
         let addr = self.raw_addr.*;
@@ -251,9 +247,8 @@ impl Drop for TVar<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Clone + Send + Sync,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
+    requires A :- Sync,
 {
     fn drop(*self) {
         let addr = self.raw_addr.*;
@@ -268,9 +263,8 @@ impl TVar<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Clone + Send + Sync,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
+    requires A :- Sync,
 {
     pub fn try_new(value: T) -> !AllocErr Self {
         let layout? = Layout.of(TVarCell<T>) else { return error AllocErr.InvalidLayout; }
@@ -324,9 +318,7 @@ where
 
     pub fn try_read(*self, tx: *Tx<.A = TA, .allocator = ta>) -> ![AllocErr, StmErr] T
     where
-        TA: Type,
-        requires TA :- Allocator,
-        quote ta: lift *TA,
+        use std.mem.alloc_binding as { A = TA, alloc = ta },
         requires separated(self, tx.reads.buffer()),
         outcomes tx.read_effect(self),
     {
@@ -335,9 +327,7 @@ where
 
     pub fn read(*self, tx: *Tx<.A = TA, .allocator = ta>) -> !DecideAllocErr(ta) !StmErr T
     where
-        TA: Type,
-        requires TA :- Allocator,
-        quote ta: lift *TA,
+        use std.mem.alloc_binding as { A = TA, alloc = ta },
         requires separated(self, tx.reads.buffer()),
         outcomes tx.read_effect(self),
     {
@@ -346,9 +336,7 @@ where
 
     pub fn try_write(*self, tx: *Tx<.A = TA, .allocator = ta>, value: T) -> ![AllocErr, StmErr] void
     where
-        TA: Type,
-        requires TA :- Allocator,
-        quote ta: lift *TA,
+        use std.mem.alloc_binding as { A = TA, alloc = ta },
         outcomes tx.write_effect(self),
     {
         tx.try_write(self, value)
@@ -356,9 +344,7 @@ where
 
     pub fn write(*self, tx: *Tx<.A = TA, .allocator = ta>, value: T) -> !DecideAllocErr(ta) !StmErr void
     where
-        TA: Type,
-        requires TA :- Allocator,
-        quote ta: lift *TA,
+        use std.mem.alloc_binding as { A = TA, alloc = ta },
         outcomes tx.write_effect(self),
     {
         tx.write(self, value)
@@ -366,9 +352,7 @@ where
 
     pub fn try_modify(*self, tx: *Tx<.A = TA, .allocator = ta>, f: %c fn(T) -> T) -> ![AllocErr, StmErr] void
     where
-        TA: Type,
-        requires TA :- Allocator,
-        quote ta: lift *TA,
+        use std.mem.alloc_binding as { A = TA, alloc = ta },
         c: Type.vars.Closure,
         requires tx.can_modify(self, f'reach),
         requires returns_only(f),
@@ -380,9 +364,7 @@ where
 
     pub fn modify(*self, tx: *Tx<.A = TA, .allocator = ta>, f: %c fn(T) -> T) -> !DecideAllocErr(ta) !StmErr void
     where
-        TA: Type,
-        requires TA :- Allocator,
-        quote ta: lift *TA,
+        use std.mem.alloc_binding as { A = TA, alloc = ta },
         c: Type.vars.Closure,
         requires tx.can_modify(self, f'reach),
         requires returns_only(f),
@@ -435,10 +417,7 @@ fn drop_staged_value(staged_addr: usize) where T: Type {
     buffered type-erased write-set updates.
 -}
 pub struct Tx
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     read_version: u64,
     reads: Vec<ReadEntry, .A = A, .allocator = allocator>,
@@ -449,10 +428,7 @@ where
 pub typealias Transaction = Tx;
 
 impl Drop for Tx<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn drop(*self)
     where
@@ -464,10 +440,7 @@ where
 }
 
 impl Tx<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn read_effect(*self, tv: MemoryView) -> MemoryEffect {
         verification.modify(self, tv, A.as(Allocator).alloc_state_view(alloc)) and kill(self.reads.buffer()) and io_effect()
@@ -582,9 +555,8 @@ where
     where
         T: Type,
         requires T :- Clone + Send + Sync,
-        VA: Type,
-        requires VA :- Allocator + Sync,
-        quote va: lift *VA,
+        use std.mem.alloc_binding as { A = VA, alloc = va },
+        requires VA :- Sync,
         requires separated(tv, self.reads.buffer()),
         outcomes self.read_effect(tv),
     {
@@ -617,9 +589,8 @@ where
     where
         T: Type,
         requires T :- Clone + Send + Sync,
-        VA: Type,
-        requires VA :- Allocator + Sync,
-        quote va: lift *VA,
+        use std.mem.alloc_binding as { A = VA, alloc = va },
+        requires VA :- Sync,
         requires separated(tv, self.reads.buffer()),
         outcomes self.read_effect(tv),
     {
@@ -630,9 +601,8 @@ where
     where
         T: Type,
         requires T :- Clone + Send + Sync,
-        VA: Type,
-        requires VA :- Allocator + Sync,
-        quote va: lift *VA,
+        use std.mem.alloc_binding as { A = VA, alloc = va },
+        requires VA :- Sync,
         outcomes self.write_effect(tv),
     {
         let h_addr = tv.header_addr();
@@ -678,9 +648,8 @@ where
     where
         T: Type,
         requires T :- Clone + Send + Sync,
-        VA: Type,
-        requires VA :- Allocator + Sync,
-        quote va: lift *VA,
+        use std.mem.alloc_binding as { A = VA, alloc = va },
+        requires VA :- Sync,
         outcomes self.write_effect(tv),
     {
         deliver_stm_alloc<alloc, void>(self.try_write(tv, value))
@@ -690,9 +659,8 @@ where
     where
         T: Type,
         requires T :- Clone + Send + Sync,
-        VA: Type,
-        requires VA :- Allocator + Sync,
-        quote va: lift *VA,
+        use std.mem.alloc_binding as { A = VA, alloc = va },
+        requires VA :- Sync,
         c: Type.vars.Closure,
         requires self.can_modify_with_alloc(tv, va, f'reach),
         requires returns_only(f),
@@ -706,9 +674,8 @@ where
     where
         T: Type,
         requires T :- Clone + Send + Sync,
-        VA: Type,
-        requires VA :- Allocator + Sync,
-        quote va: lift *VA,
+        use std.mem.alloc_binding as { A = VA, alloc = va },
+        requires VA :- Sync,
         c: Type.vars.Closure,
         requires self.can_modify_with_alloc(tv, va, f'reach),
         requires returns_only(f),
@@ -948,9 +915,7 @@ pub fn or_else(
 ) -> !DecideAllocErr(alloc) !StmErr R
 where
     R: Type,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     c1: Type.vars.Closure,
     c2: Type.vars.Closure,
     requires nonescaping_args(primary),
@@ -983,9 +948,7 @@ where
     R: Type,
     c: Type.vars.Closure,
     requires repeatable_scoped(body),
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     var tx = Tx<.A = A, .allocator = allocator>.new(stm_global_clock.load(AtomicOrdering.acquire));
     var conflict_attempt: usize = 0usize;
@@ -1039,9 +1002,7 @@ where
     R: Type,
     c: Type.vars.Closure,
     requires repeatable_scoped(body),
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     deliver_alloc<allocator>(try_atomically<.A = A, .allocator = allocator>(body))
 }
@@ -1051,9 +1012,7 @@ where
     R: Type,
     c: Type.vars.Closure,
     requires repeatable_scoped(body),
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     var tx = Tx<.A = A, .allocator = allocator>.new(stm_global_clock.load(AtomicOrdering.acquire));
     var attempts: usize = 0usize;
@@ -1111,9 +1070,7 @@ where
     R: Type,
     c: Type.vars.Closure,
     requires repeatable_scoped(body),
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     deliver_stm_alloc<allocator, R>(try_atomically_bounded<.A = A, .allocator = allocator>(max_retries, body))
 }

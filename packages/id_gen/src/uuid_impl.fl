@@ -1,6 +1,6 @@
 use errors.IdErr;
 use prng.{Random, RngCore}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 pub const UUID_MAX_TIMESTAMP_MS: u64 = 0x0000FFFFFFFFFFFF;
@@ -152,10 +152,7 @@ impl Uuid {
     }
 
     fn to_string_inner(*self) -> !AllocErr String<.A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         var raw_chars = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(36usize)!;
         let bytes = self.as_bytes();
@@ -173,10 +170,7 @@ impl Uuid {
     }
 
     pub fn to_string(*self) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         deliver_alloc<allocator>(self.to_string_inner<.A = A, .allocator = allocator>())
     }

@@ -40,9 +40,7 @@ pub struct SoaTupleVec
 where
     Tup: Type,
     requires Type.predicates.is_tuple(Tup),
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     data: ?NonNull<u8>,
     raw_len: usize,
@@ -251,9 +249,7 @@ impl Drop for SoaTupleVec<Tup, .A = A, .allocator = alloc>
 where
     Tup: Type,
     requires Type.predicates.is_tuple(Tup),
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn drop(*self) {
         let len = self.raw_len.*;
@@ -271,9 +267,7 @@ impl SoaTupleVec<Tup, .A = A, .allocator = alloc>
 where
     Tup: Type,
     requires Type.predicates.is_tuple(Tup),
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub spec fn buffer(*self) -> MemoryView {
         self.data.*
@@ -541,9 +535,7 @@ where
     Tup: Type,
     requires Type.predicates.is_tuple(Tup),
     requires Tup :- Copy,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn get(*self, index: usize) -> ?Tup
     where

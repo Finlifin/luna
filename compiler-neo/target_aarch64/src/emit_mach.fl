@@ -105,7 +105,7 @@ use schedule.{
     aarch64_post_ra_desc_fn,
     aarch64_profile_for_tuning,
 }
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
 use tpde.compute_canonical_section_digest;
 use tpde_ctx.{map_enc, map_enc_only, preg_to_gpr, preg_to_vec}
@@ -124,10 +124,7 @@ pub struct EmitMachConfig {
 derive Clone, Copy, Eq, Debug for EmitMachConfig;
 
 pub struct EmitMachOutput
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub product: CguProduct<.A = A, .allocator = allocator>,
     pub code: Vec<u8, .A = A, .allocator = allocator>,
@@ -190,9 +187,7 @@ fn resolve_op_gpr(
     func: *MachFunc<.A = FA, .allocator = fa>,
     op: MachOperand,
 ) -> !Aarch64CodegenErr Gpr64
-where
-    FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     if op.as_fixed_preg() is fp? do {
         if preg_to_gpr(fp) is r? do {
@@ -215,9 +210,7 @@ fn try_resolve_op_gpr_opt(
     func: *MachFunc<.A = FA, .allocator = fa>,
     op: MachOperand,
 ) -> ?Gpr64
-where
-    FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     if op.as_fixed_preg() is fp? do {
         if preg_to_gpr(fp) is r? do {
@@ -240,9 +233,7 @@ fn resolve_op_vec(
     func: *MachFunc<.A = FA, .allocator = fa>,
     op: MachOperand,
 ) -> !Aarch64CodegenErr Vec128
-where
-    FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     if op.as_fixed_preg() is fp? do {
         if preg_to_vec(fp) is r? do {
@@ -265,9 +256,7 @@ fn slot_offset_of(
     func: *MachFunc<.A = FA, .allocator = fa>,
     slot_idx: usize,
 ) -> !Aarch64CodegenErr i32
-where
-    FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     let desc? = func.spill_slots.get(slot_idx) else { return error Aarch64CodegenErr.InvalidMachOperand; }
     desc.frame_offset()
@@ -311,10 +300,7 @@ impl ReloadState {
         dst_slot: u32,
         write_bytes: u32,
     )
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let dst_desc = func.spill_slots.get(dst_slot.as(usize));
         var mask = self.known.*;
@@ -346,10 +332,7 @@ impl ReloadState {
     }
 
     fn edit_source(*self, func: *MachFunc<.A = FA, .allocator = fa>, edit: EditMove) -> PhysLoc
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         if edit.dst.as_stack_slot() is dst_slot? do {
             self.invalidate_overlapping_slot(func, dst_slot, edit.reg_class.byte_size());
@@ -400,10 +383,7 @@ impl ReloadState {
     }
 
     fn after_inst(*self, func: *MachFunc<.A = FA, .allocator = fa>, id: MachInstId)
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         return while self.known.* == 0u32;
         let row = func.inst_row(id).unwrap();
@@ -589,10 +569,7 @@ impl ExtState {
     }
 
     fn on_phys_move(*self, func: *MachFunc<.A = FA, .allocator = fa>, src: PhysLoc, dst: PhysLoc)
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let dp? = dst.as_reg() else { return; }
         let dg? = preg_to_gpr(dp) else { return; }
@@ -626,12 +603,8 @@ fn try_classify_cold_blocks(
     func: *MachFunc<.A = FA, .allocator = fa>,
 ) -> !AllocErr Vec<bool, .A = A, .allocator = alloc>
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
 {
     let n = func.block_count();
     var trap = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n)!;
@@ -712,10 +685,7 @@ pure fn is_explicit_nonfallthrough_term(op: Aarch64MachOp) -> bool =
     op matches .b or .brk or .ret or .b_sym or .br_tail;
 
 fn detached_path(func: *MachFunc<.A = FA, .allocator = fa>, bi: usize, truly_cold: Slice<bool>) -> bool
-where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     return false while bi == 0usize;
     let id? = MachBlockId.from_index(bi) else { return false; }
@@ -763,10 +733,7 @@ where
 }
 
 fn estimate_block_bytes(func: *MachFunc<.A = FA, .allocator = fa>, index: Slice<usize>, bi: usize) -> usize
-where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     let id = MachBlockId.from_index(bi).unwrap();
     let insts = func.block_inst_slice(id);
@@ -799,10 +766,7 @@ fn should_split_cold_section(
     placement: Slice<BlockPlacement>,
     truly_cold: Slice<bool>,
 ) -> bool
-where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     let n = func.block_count();
     return false while n < 2usize or func.blocks.get(0usize).unwrap().is_cold;
@@ -841,10 +805,7 @@ fn try_emit_b_target(
     cross_fixups: *Vec<CrossSectionFixup, .A = A, .allocator = alloc>,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, Aarch64CodegenErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if cur_sec == dst_sec {
         map_enc(code.try_b_label(dst_label))!;
@@ -877,10 +838,8 @@ fn try_emit_phys_move(
     ext: *ExtState,
 ) -> ![AllocErr, Aarch64CodegenErr] void
 where
-    FA :- Allocator,
-    quote fa: lift *FA,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
 {
     return while src == dst;
     ext.on_phys_move(func, src, dst);
@@ -972,10 +931,8 @@ fn try_emit_paired_frame_moves(
     ext: *ExtState,
 ) -> ![AllocErr, Aarch64CodegenErr] bool
 where
-    FA :- Allocator,
-    quote fa: lift *FA,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
 {
     -- Pair 1: two GPR64 or VEC128 spills (`reg -> [x29, #off]`) -> `STP`
     if m0.src.as_reg() is sp0? and m1.src.as_reg() is sp1? do {
@@ -1033,10 +990,8 @@ fn try_emit_resolved_moves(
     ext: *ExtState,
 ) -> ![AllocErr, Aarch64CodegenErr] void
 where
-    FA :- Allocator,
-    quote fa: lift *FA,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
 {
     var mi = 0usize;
     while mi < moves.len() {
@@ -1064,10 +1019,8 @@ fn try_emit_edits_phase(
     scratch_moves: *Vec<ResolvedEdit, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, Aarch64CodegenErr] void
 where
-    FA :- Allocator,
-    quote fa: lift *FA,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
 {
     return while eb >= ee;
     scratch_moves.clear();
@@ -1087,9 +1040,7 @@ fn has_edge_copies_for(
     to_b: MachBlockId,
     branch: MachInstId,
 ) -> bool
-where
-    FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     for i in 0usize..func.edge_copies.len() {
         let ec = func.edge_copies.get(i).unwrap();
@@ -1111,10 +1062,8 @@ fn try_emit_edge_copies_for(
     scratch_moves: *Vec<ResolvedEdit, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, Aarch64CodegenErr] void
 where
-    FA :- Allocator,
-    quote fa: lift *FA,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
 {
     scratch_moves.clear();
     for i in 0usize..func.edge_copies.len() {
@@ -1166,9 +1115,7 @@ fn try_emit_mach_callee_saves(
     vec_list: Slice<Vec128>,
     is_restore: bool,
 ) -> ![AllocErr, Aarch64CodegenErr] void
-where
-    A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var off = code.realigned_frame.*.select(24i32, 16i32);
     var gi = 0usize;
@@ -1232,9 +1179,7 @@ fn incoming_address(
     total: u32,
     offset: u32,
 ) -> ![AllocErr, Aarch64CodegenErr] Tuple<GprOrSp, i32>
-where
-    A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if code.realigned_frame.* {
         map_enc(code.try_ldr_uoff(RegWidth.w64, GprOrZr.x17, Gpr64.fp.as_sp(), 16u32))!;
@@ -1251,9 +1196,7 @@ fn try_emit_epilogue_teardown(
     vec_list: Slice<Vec128>,
     total: u32,
 ) -> ![AllocErr, Aarch64CodegenErr] void
-where
-    A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return while total == 0u32;
     try_emit_mach_callee_saves(code, gp_list, vec_list, true)!;
@@ -1288,10 +1231,8 @@ fn try_emit_outgoing_stack_args(
     start_idx: usize,
 ) -> ![AllocErr, Aarch64CodegenErr] u32
 where
-    FA :- Allocator,
-    quote fa: lift *FA,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
 {
     var raw_stack_bytes = 0u32;
     for oi in start_idx..ops.len() {
@@ -1360,10 +1301,8 @@ fn try_emit_paired_mem_insts(
     ext: *ExtState,
 ) -> ![AllocErr, Aarch64CodegenErr] bool
 where
-    FA :- Allocator,
-    quote fa: lift *FA,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
 {
     let r0 = func.inst_row(id0).unwrap();
     let r1 = func.inst_row(id1).unwrap();
@@ -1538,10 +1477,8 @@ fn try_emit_mach_inst(
     scratch_moves: *Vec<ResolvedEdit, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, Aarch64CodegenErr] void
 where
-    FA :- Allocator,
-    quote fa: lift *FA,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
 {
     let row = func.inst_row(iid).unwrap();
     let op? = Aarch64MachOp.from_code(row.opcode) else {
@@ -3055,10 +2992,7 @@ fn try_append_section_relocs(
     cross_fixups: Slice<CrossSectionFixup>,
     prod_relocs: *Vec<CompactReloc, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let raw_relocs = src_code.relocs();
     var cross_map = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(raw_relocs.len())!;
@@ -3132,10 +3066,8 @@ fn try_emit_block_body(
     scratch_moves: *Vec<ResolvedEdit, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, Aarch64CodegenErr] void
 where
-    FA :- Allocator,
-    quote fa: lift *FA,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
 {
     let bid = MachBlockId.from_index(bi).unwrap();
     let insts = func.block_inst_slice(bid);
@@ -3244,9 +3176,7 @@ fn block_has_edits_for_emit(
     func: *MachFunc<.A = FA, .allocator = fa>,
     block: MachBlockId,
 ) -> bool
-where
-    FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     for i in 0usize..func.edits.len() {
         return true while func.edits.get(i).unwrap().block == block;
@@ -3263,12 +3193,8 @@ pub fn try_emit_mach_func_aarch64(
     .tuning: ?TuningSnapshot = null,
 ) -> ![AllocErr, Aarch64CodegenErr] EmitMachOutput<.A = A, .allocator = alloc>
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_params as { allocator = alloc },
     outcomes
         modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
             and kill(func.spill_slots.sub_view(0usize, func.spill_slots.length()), .heap)
@@ -3832,12 +3758,8 @@ pub fn emit_mach_func_aarch64(
     .tuning: ?TuningSnapshot = null,
 ) -> !DecideAllocErr(alloc) !Aarch64CodegenErr EmitMachOutput<.A = A, .allocator = alloc>
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_params as { allocator = alloc },
     outcomes
         modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
             and kill(func.spill_slots.sub_view(0usize, func.spill_slots.length()), .heap)

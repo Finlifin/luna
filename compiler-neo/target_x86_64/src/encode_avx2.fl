@@ -31,14 +31,11 @@ use isa.{
     encode_mem_operand_scaled,
 }
 use regs.{Gpr64, KMaskReg, MemAddr, OpSize, XmmReg, YmmReg, ZmmReg}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 impl:avx2 CodeBuffer<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- =========================================================================
     -- SSE2 / SSSE3 / PCLMULQDQ

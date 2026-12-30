@@ -3,7 +3,7 @@ use encode.{flush_vec_to_writer, write_json_escaped_string, write_logfmt_string}
 use fields.{FieldBag, OwnedField, clone_fields_slice, clone_wire_field_batch, write_owned_field_json, write_owned_field_logfmt}
 use rings.LogRing;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
+use std.mem.{AllocErr, realloc_effect}
 use std.prelude.*;
 use std.string.String;
 use telemetry.{LogField, Severity}
@@ -14,10 +14,7 @@ use wire.{InlineBytes32, WireFieldBatch}
     pre-sized, SIMD-escaped JSON Lines & logfmt formatters.
 -}
 pub struct LogRecord
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     level: Severity,
     target: String<.A = A, .allocator = allocator>,
@@ -27,9 +24,7 @@ where
 
 fn write_record_jsonl(rec: *LogRecord<.A = A, .allocator = alloc>, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(rec, out),
     requires separated(rec.fields.buffer(), out),
 {
@@ -53,9 +48,7 @@ where
 
 fn write_record_logfmt(rec: *LogRecord<.A = A, .allocator = alloc>, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(rec, out),
     requires separated(rec.fields.buffer(), out),
 {
@@ -75,10 +68,7 @@ where
 }
 
 pub struct LogCollector
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     min_level: Severity,
     records: Vec<LogRecord<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
@@ -86,10 +76,7 @@ where
 }
 
 impl LogCollector<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn append_effect(*self, allocator: *A) -> MemoryEffect {
         realloc_effect(self, self.records.buffer(), allocator)

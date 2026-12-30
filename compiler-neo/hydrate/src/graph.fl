@@ -20,7 +20,7 @@ use luna_base.{
     str_as_bytes,
 }
 use luna_pipeline.DomainId;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -100,20 +100,14 @@ unsafe impl Send for ManifestArtifact {}
 unsafe impl Sync for ManifestArtifact {}
 
 pub struct HydrationManifest
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub graph_digest: Digest256,
     pub entries: Vec<ManifestArtifact, .A = A, .allocator = allocator>,
 }
 
 impl HydrationManifest<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn entries_view(*self) -> MemoryView = self.entries.buffer();
 
@@ -144,10 +138,7 @@ where
 }
 
 pub struct HydrationGraph
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     nodes: Vec<HydrationOp, .A = A, .allocator = allocator>,
     inputs_extra: Vec<HydrationNodeId, .A = A, .allocator = allocator>,
@@ -155,10 +146,7 @@ where
 }
 
 impl HydrationGraph<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn nodes_view(*self) -> MemoryView = self.nodes.buffer();
 

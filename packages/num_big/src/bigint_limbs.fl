@@ -5,14 +5,12 @@
 -}
 use numerics.NumericErr;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, realloc_effect}
+use std.mem.{AllocErr, realloc_effect}
 use std.prelude.*;
 
 pub fn trim_limbs(limbs: *Vec<u32, .A = A, .allocator = alloc>)
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes realloc_effect(limbs, limbs.storage_view(), alloc),
 {
     while limbs.len() > 0usize {
@@ -28,10 +26,7 @@ where
 }
 
 pub fn cmp_limbs(a: *Vec<u32, .A = A, .allocator = alloc>, b: *Vec<u32, .A = A, .allocator = alloc>) -> Order
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let la = a.len();
     let lb = b.len();
@@ -63,10 +58,7 @@ where
 }
 
 pub fn add_limbs(a: *Vec<u32, .A = A, .allocator = alloc>, b: *Vec<u32, .A = A, .allocator = alloc>) -> !AllocErr Vec<u32, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let la = a.len();
     let lb = b.len();
@@ -100,10 +92,7 @@ pub fn sub_limbs_ge(
     a: *Vec<u32, .A = A, .allocator = alloc>,
     b: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> !AllocErr Vec<u32, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let la = a.len();
     var out = Vec<u32, .A = A, .allocator = alloc>.with_capacity(la)!;
@@ -129,10 +118,7 @@ where
 
 -- Schoolbook multiplication using `u64` fused multiply-accumulate.
 pub fn mul_limbs(a: *Vec<u32, .A = A, .allocator = alloc>, b: *Vec<u32, .A = A, .allocator = alloc>) -> !AllocErr Vec<u32, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let la = a.len();
     let lb = b.len();
@@ -161,9 +147,7 @@ where
 
 pub fn mul_add_u32_in_place(limbs: *Vec<u32, .A = A, .allocator = alloc>, m: u32, addend: u32) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes realloc_effect(limbs, limbs.storage_view(), alloc),
 {
     let n = limbs.len();
@@ -184,10 +168,7 @@ pub fn div_rem_limbs_u32(
     a: *Vec<u32, .A = A, .allocator = alloc>,
     divisor: u32,
 ) -> ![NumericErr, AllocErr] Tuple<Vec<u32, .A = A, .allocator = alloc>, u32>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if divisor == 0u32 {
         return error NumericErr.DivisionByZero;
@@ -225,9 +206,7 @@ where
 
 pub fn shl1_add_bit_in_place(limbs: *Vec<u32, .A = A, .allocator = alloc>, bit: u32) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes realloc_effect(limbs, limbs.storage_view(), alloc),
 {
     var carry: u32 = bit;
@@ -251,9 +230,7 @@ where
 
 pub fn set_bit_in_place(limbs: *Vec<u32, .A = A, .allocator = alloc>, bit_index: usize) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes realloc_effect(limbs, limbs.storage_view(), alloc),
 {
     let word_idx = bit_index.wrapping_shr(5u32);
@@ -270,10 +247,7 @@ where
 }
 
 pub fn get_bit_at(limbs: *Vec<u32, .A = A, .allocator = alloc>, bit_index: usize) -> u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let word_idx = bit_index.wrapping_shr(5u32);
     let bit_off: u32 = bit_index'bitvec[0..5].as(u32);
@@ -285,10 +259,7 @@ where
 }
 
 pub fn limbs_bit_len(limbs: *Vec<u32, .A = A, .allocator = alloc>) -> usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n = limbs.len();
     if n == 0usize {
@@ -305,10 +276,7 @@ pub fn div_rem_limbs(
     a: *Vec<u32, .A = A, .allocator = alloc>,
     b: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![NumericErr, AllocErr] Tuple<Vec<u32, .A = A, .allocator = alloc>, Vec<u32, .A = A, .allocator = alloc>>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if b.len() == 0usize {
         return error NumericErr.DivisionByZero;

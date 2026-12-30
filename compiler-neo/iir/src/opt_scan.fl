@@ -10,7 +10,6 @@ use luna_body_ir.{LocalIdx, RawOp}
 use luna_pool.{SemanticPool, TermId}
 use opt_eval.evaluate;
 use payloads.Loop;
-use std.mem.Allocator;
 use std.prelude.*;
 use unit.{IirInstId, IirUnit, RawIirOp}
 use views.IirInstView;
@@ -24,7 +23,7 @@ fn induction(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     pool: *SemanticPool,
     step: IirInstId,
-) -> ?Induction where A :- Allocator, quote alloc: lift *A {
+) -> ?Induction where use std.mem.alloc_binding {
     let assignment = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: step }
     let .assign_local(store) = assignment else { return null; }
     let add = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: store.value }
@@ -51,7 +50,7 @@ fn scan_limit(
     cycle: Loop,
     statement: IirInstId,
     index: LocalIdx,
-) -> ?IirInstId where A :- Allocator, quote alloc: lift *A {
+) -> ?IirInstId where use std.mem.alloc_binding {
     let branch = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: statement }
     let .if_op(check) = branch else { return null; }
     return null while check.no.is_some();
@@ -84,7 +83,7 @@ fn recognizes(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     pool: *SemanticPool,
     cycle: Loop,
-) -> bool where A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     let body = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cycle.body }
     let .block(seq) = body else { return false; }
     let count = seq.statements.len();
@@ -168,8 +167,7 @@ fn recognizes(
 
 pub fn mark_byte_scans(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool) -> usize
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes unit.opt_extra_outcomes(alloc) and read(pool),
 {
     var changed = 0usize;

@@ -1,6 +1,6 @@
 use journal.{CheckpointErr, UndoLog}
 use std.collections.HashMap;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, alloc_effect, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 -- A transactional deletion hides a value without moving it out. A
@@ -28,9 +28,7 @@ pub struct RollbackMap
 where
     K,
     V,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     slots: HashMap<K, Slot<V>, .A = A, .allocator = allocator>,
     log: UndoLog<Edit<K, V>, .A = A, .allocator = allocator>,
@@ -41,8 +39,7 @@ impl RollbackMap<K, V, .A = A, .allocator = alloc>
 where
     K :- Copy + Eq + Hash,
     V,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn new() -> Self {
         Self {
@@ -210,9 +207,7 @@ pub struct ScopedTable
 where
     K,
     V,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     names: RollbackMap<K, V, .A = A, .allocator = allocator>,
 }
@@ -221,8 +216,7 @@ impl ScopedTable<K, V, .A = A, .allocator = alloc>
 where
     K :- Copy + Eq + Hash,
     V,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     spec fn enter_effect(*self, allocator: *A) -> MemoryEffect {
         realloc_effect(self, self.names.buffer(), allocator)

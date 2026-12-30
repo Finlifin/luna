@@ -8,7 +8,6 @@ use body.BodyIr;
 use body_ids.{LocalIdx, PatId, RawPatOp}
 use luna_base.{DeclId, ExtraSlice}
 use luna_pool.TermId;
-use std.mem.Allocator;
 use std.prelude.*;
 
 pub struct Projection {
@@ -48,7 +47,7 @@ impl Projection {
     }
 }
 
-impl:projections BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:projections BodyIr<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     -- Offset is relative to path.start. Advance it by the returned width.
     pub fn projection(*self, path: ExtraSlice, offset: usize) -> ?Projection {
         return null while path.end_usize() > self.extra.len() or offset >= path.len_usize();

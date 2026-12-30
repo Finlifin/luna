@@ -4,7 +4,7 @@
     parameters, grouped imports, closures, and `where` clauses synthesize
     trailing commas only when their enclosing group breaks across lines.
 -}
-use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
+use std.mem.{AllocErr, realloc_effect}
 use std.prelude.*;
 use unicode_kit.display_width;
 
@@ -59,7 +59,7 @@ impl Size {
     }
 }
 
-struct Node where A :- Allocator, quote alloc: lift *A {
+struct Node where use std.mem.alloc_binding {
     op: Op,
     text: String<.A = A, .allocator = alloc>,
     size: !LayoutErr Size,
@@ -74,15 +74,12 @@ struct Command {
 derive Clone, Copy for Command;
 
 struct Docs
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     nodes: Vec<Node<A, allocator>, .A = A, .allocator = allocator>,
 }
 
-impl Docs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl Docs<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     spec fn add_effect(*self, allocator: *A) -> MemoryEffect {
         realloc_effect(self, self.nodes.buffer(), allocator)
     }

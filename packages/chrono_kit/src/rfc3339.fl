@@ -11,7 +11,7 @@ use digits.{
     write_frac_nanos_raw,
 }
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use std.string.String;
 use timezone.{civil_to_epoch_nanos, utc_nanos_to_civil_parts}
@@ -32,10 +32,7 @@ fn format_to_string_raw(
     fractional_digits: ?u8,
     use_z_for_utc: bool,
 ) -> ![DateTimeErr, AllocErr] String<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var stack_buf = Array<u8, 40usize>.from_repeat(0u8);
     let written = format_rfc3339_to_buf(utc_epoch_nanos, offset, fractional_digits, use_z_for_utc, stack_buf.ref)!;
@@ -63,10 +60,7 @@ impl Rfc3339Codec {
     }
 
     pub fn format_to_string(*self, utc_epoch_nanos: i128, offset: UtcOffset) -> ![DateTimeErr, AllocErr] String<.A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         format_to_string_raw<A, allocator>(utc_epoch_nanos, offset, self.fractional_digits.*, self.use_z_for_utc.*)
     }

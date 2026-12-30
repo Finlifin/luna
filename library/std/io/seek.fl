@@ -6,7 +6,6 @@ use builtin.fmt.Debug;
 use fs.file.File;
 use io.errors.IoErr;
 use io.reader.{Cursor, SliceCursor}
-use mem.allocator.Allocator;
 use sys;
 
 pub enum SeekFrom {
@@ -63,10 +62,7 @@ fn compute_memory_seek(cur_pos: usize, total_len: usize, pos: SeekFrom) -> !IoEr
 }
 
 impl Seek for Cursor<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     assoc Err: Type = IoErr;
 

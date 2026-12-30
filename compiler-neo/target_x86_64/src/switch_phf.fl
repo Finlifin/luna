@@ -17,7 +17,7 @@
 -}
 use luna_flow_ir.{FlowGraph, FlowNodeId, FlowRegionId, FlowValId}
 use luna_mach_ir.MachFunc;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 pub const SWITCH_LINEAR_MAX: usize = 4usize;
@@ -90,10 +90,7 @@ fn try_search_phf_at_size(
     stamps: *Vec<u32, .A = A, .allocator = alloc>,
     stamp_base: u32,
 ) -> ?SwitchPhfParams
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let shift: u8 = 64u8 - bits;
     let mask: u16 = table_size - 1u16;
@@ -158,10 +155,7 @@ where
     Returns `null` if duplicate tags exist or search budget is exceeded.
 -}
 pub fn try_solve_switch_phf(tags: Slice<u32>) -> !AllocErr ?SwitchPhfParams
-where
-    .A: Type = std.mem.DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = std.mem.DefaultAllocator.default,
+where use std.mem.alloc_params as { allocator = alloc }
 {
     let n = tags.len();
     return null while n < SWITCH_PHF_MIN or n > SWITCH_PHF_MAX_CASES;
@@ -205,10 +199,7 @@ where
     or `opt_none`). Returns `null` for region args or non-constant nodes.
 -}
 pub fn flow_region_const_val_u64(graph: *FlowGraph<.A = FA, .allocator = fa>, fv: FlowValId) -> ?u64
-where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     return null while fv.is_region_arg();
     let nid? = FlowNodeId.from_index(fv.slot_index()) else { return null; }
@@ -232,10 +223,7 @@ pub fn try_extract_pure_const_arm_u64(
     graph: *FlowGraph<.A = FA, .allocator = fa>,
     region_id: FlowRegionId,
 ) -> ?u64
-where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     let row? = graph.region_row(region_id) else { return null; }
     return null while row.args.len_usize() != 0usize or row.results.len_usize() != 1usize;
@@ -272,10 +260,7 @@ pub fn try_plan_gamma_switch(
     def_is_exhaustive: bool,
     def_is_pure_const: bool,
 ) -> !AllocErr SwitchDispatchKind
-where
-    .A: Type = std.mem.DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = std.mem.DefaultAllocator.default,
+where use std.mem.alloc_params as { allocator = alloc }
 {
     let n = tags.len();
     return .empty_default while n == 0usize;
@@ -327,9 +312,7 @@ where
 {- Append a contiguous `u64` constant LUT into `func.imm64_pool`, returning its start index. -}
 pub fn try_push_u64_lut_pool(func: *MachFunc<.A = A, .allocator = alloc>, vals: Slice<u64>) -> !AllocErr u32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_view_outcomes(alloc, func.imm64_pool.buffer()) and read(vals),
 {
     let start = func.imm64_pool.len().as(u32);
@@ -343,9 +326,7 @@ where
 -}
 pub fn try_pack_u32_key_pool(func: *MachFunc<.A = A, .allocator = alloc>, keys: Slice<u32>) -> !AllocErr u32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_view_outcomes(alloc, func.imm64_pool.buffer()) and read(keys),
 {
     let start = func.imm64_pool.len().as(u32);

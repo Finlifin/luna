@@ -8,7 +8,7 @@ use cursor.Cursor;
 use errors.{LexErr, LexicalErr}
 use luna_base.{CompilerDiag, DiagSpan, emit_diag}
 use source_map.FileId;
-use std.mem.{AllocErr, Allocator, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 use stream.LexMode;
 use token.TokenKind;
@@ -186,10 +186,7 @@ fn update_modes(
     limit: usize,
     start: u32,
 ) -> ![AllocErr, LexErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if kind == TokenKind.lit_str_start {
         return error LexErr.InterpolationDepthExceeded while stack.len() >= limit;

@@ -10,7 +10,7 @@ use luna_base.{ExtraSlice, TargetSpec, deliver_domain_alloc}
 use luna_pool.{TermId, TypeId}
 use ops.{FlowIntBinOp, FlowOpKind, OverflowMode}
 use sccp.{ValRemapPair, try_apply_val_remaps_global}
-use std.mem.{AllocErr, Allocator, DecideAllocErr}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 use unroll.{
@@ -97,10 +97,7 @@ fn infer_ptr_access_bytes(
     ptr_id: FlowNodeId,
     regions: Slice<FlowRegionId>,
 ) -> u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let target_val = FlowValId.out_at(ptr_id.raw_u32()).unwrap();
     var found_bytes: u32 = 0u32;
@@ -143,10 +140,7 @@ fn resolve_index_with_offset(
     v: FlowValId,
     scale: u32,
 ) -> ?Tuple<FlowValId, i32>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return (v, 0i32) while v.is_region_arg();
     let nid = FlowNodeId.from_index(v.slot_index())?;
@@ -192,10 +186,7 @@ fn scaled_index(
     regions: Slice<FlowRegionId>,
     arch: TargetArch,
 ) -> ?ScaledIndex
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let row = graph.hot_row(id)?;
     return null while row.flags.is_dead
@@ -248,10 +239,7 @@ fn collect_loop_branch_regions(
     out: *Vec<FlowRegionId, .A = A, .allocator = alloc>,
     depth: usize,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return while depth > 6usize;
     out.try_push(rid)!;
@@ -306,10 +294,7 @@ fn find_stride(
     regions: Slice<FlowRegionId>,
     arch: TargetArch,
 ) -> ?Stride
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     for ri in 0usize..regions.len() {
         let cur_rid = regions[ri].*;
@@ -379,10 +364,7 @@ fn reduce_one(
     remaps: *Vec<ValRemapPair, .A = A, .allocator = alloc>,
     arch: TargetArch,
 ) -> ![AllocErr, FlowErr] usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var hot = graph.hot_row(owner).unwrap();
     return 0usize while hot.flags.is_dead or hot.flags.is_volatile or not (hot.op matches .theta_loop);
@@ -514,10 +496,7 @@ where
 }
 
 fn reduce_all(graph: *FlowGraph<.A = A, .allocator = alloc>, arch: TargetArch) -> ![AllocErr, FlowErr] usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var count = 0usize;
     let end = graph.node_count();
@@ -546,9 +525,7 @@ pub fn try_reduce_loop_strides(
     .arch: TargetArch = .x86_64,
 ) -> ![AllocErr, FlowErr] usize
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     let tx = graph.begin_tx();
@@ -579,9 +556,7 @@ pub fn reduce_loop_strides(
     .arch: TargetArch = .x86_64,
 ) -> !DecideAllocErr(alloc) !FlowErr usize
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_reduce_loop_strides(graph, .arch = arch))

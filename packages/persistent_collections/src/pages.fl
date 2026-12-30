@@ -1,5 +1,5 @@
 use std.mem.Rc;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 const WIDTH: usize = 32usize;
@@ -51,7 +51,7 @@ impl Leaf<T> where T :- Copy {
 
 fn clone_leaf(item: *R) -> R where R :- Clone = R.as(Clone).clone(item);
 
-struct Pages where T, A :- Allocator, quote allocator: lift *A {
+struct Pages where T, use std.mem.alloc_binding as { alloc = allocator } {
     leaves: Vec<Rc<Leaf<T>, .A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
     count: usize,
 }
@@ -59,8 +59,7 @@ struct Pages where T, A :- Allocator, quote allocator: lift *A {
 impl Pages<T, A, alloc>
 where
     T :- Copy,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pure fn new() -> Self = Self { leaves: Vec<Rc<Leaf<T>, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(), count: 0usize }
     fn len(*self) -> usize = self.leaves.len();

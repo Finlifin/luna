@@ -9,7 +9,6 @@ use luna_base.str_as_bytes;
 use memory_effects.MemoryEffects;
 use passes.{CleanupKind, CleanupSite, MemoryIssue, OwnershipIssue, VerifyErr, VerifyOutput}
 use places.{Action, Fact, Place}
-use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
 const ASCII_TAB: u8 = 0x09u8;
@@ -254,19 +253,13 @@ impl Display for MemoryEffectsDisplay {
 }
 
 pub struct VerifyOutputDisplay
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub output: *VerifyOutput<.A = A, .allocator = allocator>,
 }
 
 impl Display for VerifyOutputDisplay<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let vo = self.output.*;

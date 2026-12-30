@@ -10,7 +10,7 @@ use raw_input.{Alias, MacroLexBinding, Paths, Prefix, capture}
 use scanner.{Step, StringFrame, update_modes}
 
 use source_map.{FileId, SourceMap, SourceSpan}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use stream.{LexMode, TokenHotRow, TokenStream, TokenTriviaRangeRow}
 use token.TokenKind;
@@ -20,9 +20,7 @@ impl:tokenize TokenStream<map, file, .A = A, .allocator = alloc>
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     ^attrs.compilation.inline_always
     fn payload_for(
@@ -31,10 +29,7 @@ where
         text: str,
         strings: *StringPool<.A = SA, .allocator = salloc>,
     ) -> ![AllocErr, LexErr] u32
-    where
-        SA: Type,
-        requires SA :- Allocator,
-        quote salloc: lift *SA,
+    where use std.mem.alloc_binding as { A = SA, alloc = salloc }
     {
         if kind == TokenKind.ident or kind == TokenKind.interp_ident {
             let name = if kind == TokenKind.interp_ident {
@@ -96,9 +91,7 @@ where
         bindings: Slice<MacroLexBinding>,
     ) -> #emit_diag ![AllocErr, LexErr] void
     where
-        SA: Type,
-        requires SA :- Allocator,
-        quote salloc: lift *SA,
+        use std.mem.alloc_binding as { A = SA, alloc = salloc },
         requires separated(strings, self),
         requires separated(salloc, self),
     {

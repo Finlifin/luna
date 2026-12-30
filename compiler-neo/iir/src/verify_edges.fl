@@ -3,7 +3,6 @@ use luna_body_ir.{DecisionIdx, PatId, RawPatOp}
 use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
 use pipeline.{CodegenInfo, IirVerifyErr}
 use std.collections.HashSet;
-use std.mem.Allocator;
 use std.prelude.*;
 use unit.{IirInstId, IirUnit, SwitchTagViewCall}
 use verify_iir.{Types, push_unique_atom}
@@ -47,7 +46,7 @@ fn pattern_inputs(
     parent: IirInstId,
     root: PatId,
     side: *SideInputs,
-) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+) -> !IirVerifyErr void where use std.mem.alloc_binding {
     var todo = Vec<PatId>.new();
     var visited = HashSet<u32>.new();
     todo.push(root);
@@ -159,8 +158,7 @@ fn check_side_tables(
     leaves: *HashSet<u64>,
 ) -> !IirVerifyErr void
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(unit, union_view(types, side)) and separated(types, side),
 {
     let pool = types.pool.*;

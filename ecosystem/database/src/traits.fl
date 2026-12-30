@@ -124,10 +124,9 @@ impl ToSql<dialect> for Slice<u8> where dialect: Symbol {
     }
 }
 
-use std.mem.Allocator;
 use std.string.String;
 
-impl ToSql<dialect> for String<.A = A, .allocator = a> where dialect: Symbol, A :- Allocator, quote a: lift *A {
+impl ToSql<dialect> for String<.A = A, .allocator = a> where dialect: Symbol, use std.mem.alloc_binding as { alloc = a } {
     fn to_sql(*self, sink: *S, index: usize) -> !SqlErr void where S :- SqlParamSink {
         sink.bind(index, SqlValueRef.text_val(self.as_str()))
     }

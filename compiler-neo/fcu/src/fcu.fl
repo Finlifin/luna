@@ -16,7 +16,7 @@ use impl_index.FrozenImplIndex;
 use luna_base.StringPool;
 use luna_base.{CompilerDiag, TargetSpec}
 use luna_pool.{PoolLocal, SemanticPool}
-use std.mem.{Allocator, Box, DecideAllocErr, DefaultAllocator}
+use std.mem.{Box, DecideAllocErr}
 use std.prelude.*;
 use std.sync.Mutex;
 
@@ -37,10 +37,7 @@ pub struct CapacityTelemetry {
 derive Clone, Copy, Eq, Debug for CapacityTelemetry;
 
 pub struct Fcu
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub target: TargetSpec,
     pub host_bindings: luna_host_ops.HostBindings = luna_host_ops.HostBindings.new(),
@@ -125,10 +122,7 @@ impl Fcu {
 }
 
 impl Fcu<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn decls_outcomes(*self) -> MemoryEffect =
         modify(self) and kill(self.decls.storage) and io_effect();

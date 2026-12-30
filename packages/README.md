@@ -34,7 +34,7 @@ symbols described in the [LLVM setup guide](llvm_kit/README.md).
 
 ## Flurry Language Sweet Spots Showcased
 
-- **Runtime-dependent Allocator paradigm & Zero-`AllocErr`**: containers and parsers parameterize `.A: Type = DefaultAllocator, requires A :- Allocator, quote .allocator: lift *A = DefaultAllocator.default`, use `DecideAllocErr`/`deliver_alloc`, and are natively verified with `DefaultAllocator`, `ArenaAllocator`, and `FixedBufferAllocator`.
+- **Runtime-dependent Allocator paradigm & Zero-`AllocErr`**: containers and parsers declare `where use std.mem.alloc_params` and bind an existing allocator with `where use std.mem.alloc_binding`, use `DecideAllocErr`/`deliver_alloc`, and are natively verified with `DefaultAllocator`, `ArenaAllocator`, and `FixedBufferAllocator`.
 - **Native `?T` optionals & open error rows**: `!E T`, `![E1, E2] T`, `!` propagation, `! { ... }` elimination, `PascalCase` `*Err` enums & variants vs. `snake_case` ordinary enum variants.
 - **Two-graph memory views & `&r T` reachability**: `AsCell`, `spec fn` views, and zero-copy `&input` / `&self.buffer()` slices across parsers, regex captures, URI views, and containers.
 - **Multi-trait `derive`**, named default parameters (`.indent = 2`, `.delimiter = 44`, `.context = 3`), **`pure comptime fn`** lookup tables, **`BitVec<N>`** bit algebra, **affine `Drop`** (e.g. volatile key zeroization), and **algebraic effects** (`effect Random`, `effect on_evict`, `effect on_row`, `effect emit_diagnostic`, `WireLog`/`WireTrace`/`WireMetric`).

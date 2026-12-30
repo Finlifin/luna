@@ -1,5 +1,5 @@
 use alphabet.{State, rank, scalar}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, Id, deliver_alloc}
 use std.prelude.*;
 
 pub struct Transition {
@@ -12,17 +12,14 @@ derive Clone, Copy, Eq, Debug for Transition;
 
 -- The first row is the initial state. The table is total and row-major.
 pub struct Dfa
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     bounds: Vec<u32, .A = A, .allocator = allocator>,
     final_states: Vec<bool, .A = A, .allocator = allocator>,
     table: Vec<usize, .A = A, .allocator = allocator>,
 }
 
-impl Dfa<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl Dfa<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     fn empty(bounds: Vec<u32, .A = A, .allocator = alloc>) -> Self {
         Self { bounds: bounds, final_states: Vec<bool, .A = A, .allocator = alloc>.new(), table: Vec<usize, .A = A, .allocator = alloc>.new() }
     }

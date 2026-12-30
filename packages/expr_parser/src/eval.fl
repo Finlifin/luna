@@ -1,7 +1,7 @@
 use ast.{BinaryOp, Env, ExprNode, ExprTree, UnaryOp, Value, factorial_i64, i64_to_f64, pow_i64}
 use diagnostics.ParseErr;
 use frames.Frames;
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 {-
@@ -206,10 +206,7 @@ pub fn eval_node_raw(
     node_id: usize,
     env: *Env<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, ParseErr] Value
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var frames = Frames<Frame, .A = A, .allocator = alloc>.new();
     var args = Vec<Value, .A = A, .allocator = alloc>.new();

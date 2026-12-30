@@ -1,4 +1,4 @@
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, is_default_allocator, realloc_effect}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc, is_default_allocator, realloc_effect}
 use std.prelude.*;
 use std.sync.Send;
 
@@ -47,7 +47,7 @@ fn lpt_order(
     count: usize,
     weights: Slice<u32>,
     cancelled: bool,
-) -> ![AllocErr, PoolErr] Vec<usize, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+) -> ![AllocErr, PoolErr] Vec<usize, .A = A, .allocator = alloc> where use std.mem.alloc_binding {
     return error PoolErr.InvalidRange while weights.len() != count;
     return Vec<usize, .A = A, .allocator = alloc>.new() while cancelled;
     var order = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(count)!;
@@ -68,9 +68,7 @@ fn lpt_order(
 pub struct TaskGroup
 where
     T :- Task,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     jobs: Vec<?T, .A = A, .allocator = allocator>,
     cancelled: bool,
@@ -79,8 +77,7 @@ where
 impl TaskGroup<T, .A = A, .allocator = alloc>
 where
     T :- Task,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     spec fn push_effect(*self, job: MemoryView) -> MemoryEffect {
         realloc_effect(self, self.jobs.buffer(), alloc) and modify(job) and connect(job, self)

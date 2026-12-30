@@ -7,23 +7,17 @@
 use bit_set.BitSet;
 use bit_types.{BitRange, BitSetErr}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub struct RunBitmap
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     runs: Vec<BitRange, .A = A, .allocator = allocator>,
 }
 
 impl RunBitmap<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn buffer(*self) -> MemoryView {
         self.runs.buffer()
@@ -241,9 +235,7 @@ where
 
     pub fn union_with(*self, other: *RunBitmap<.A = B, .allocator = b>) -> !DecideAllocErr(alloc) void
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use std.mem.alloc_binding as { A = B, alloc = b },
         outcomes self.grow_effect(alloc) and read(other),
     {
         deliver_alloc<alloc>(self.union_with_raw(other.runs_slice()))
@@ -273,9 +265,7 @@ where
 
     pub fn intersect_with(*self, other: *RunBitmap<.A = B, .allocator = b>) -> !DecideAllocErr(alloc) void
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use std.mem.alloc_binding as { A = B, alloc = b },
         outcomes self.grow_effect(alloc) and read(other),
     {
         deliver_alloc<alloc>(self.intersect_with_raw(other.runs_slice()))
@@ -309,9 +299,7 @@ where
 
     pub fn difference_with(*self, other: *RunBitmap<.A = B, .allocator = b>) -> !DecideAllocErr(alloc) void
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use std.mem.alloc_binding as { A = B, alloc = b },
         outcomes self.grow_effect(alloc) and read(other),
     {
         deliver_alloc<alloc>(self.difference_with_raw(other.runs_slice()))
@@ -319,10 +307,7 @@ where
 
     -- Bidirectional conversion: builds a `RunBitmap` from any `BitSet` using hardware ctz/word-skipping.
     pub fn from_bitset(bs: *BitSet<.A = B, .allocator = b>) -> !DecideAllocErr(alloc) Self
-    where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+    where use std.mem.alloc_binding as { A = B, alloc = b }
     {
         let words = bs.as_word_span();
         var runs = Vec<BitRange, .A = A, .allocator = alloc>.new();

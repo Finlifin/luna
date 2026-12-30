@@ -8,7 +8,7 @@ use scanner.decode_hex4_digit;
 use serialization.{DecodeCursor, DeserializeErr}
 use simd;
 use simd_json;
-use std.mem.{AllocErr, Allocator, DefaultAllocator, Id}
+use std.mem.{AllocErr, DefaultAllocator, Id}
 use std.prelude.*;
 use std.string.CowStr as JsonStr;
 use std.text.encode_utf8_raw;
@@ -380,12 +380,10 @@ fn read_string_escaped_tail(
     e: *u8,
 ) -> !DeserializeErr void
 where
-    A: Type,
-    requires A :- Allocator,
+    use std.mem.alloc_binding,
     requires separated(buf, p_in),
     requires separated(buf, e),
     requires separated(buf, reader),
-    quote alloc: lift *A,
 {
     var base = unsafe { buf.as_ptr() }
     var cap = buf.capacity();
@@ -572,10 +570,7 @@ fn read_string_escaped_slow(
     hit: *u8,
     e: *u8,
 ) -> &empty_view() !DeserializeErr String<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var cap = if first_clean < 64 { 256usize } else { first_clean.wrapping_add(192usize) }
     var buf = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(cap) match {
@@ -1002,10 +997,7 @@ impl JsonRawReader {
     }
 
     pub fn read_string_owned(*self) -> !DeserializeErr String<.A = A, .allocator = alloc>
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         let (start, hit, e, b) = self.scan_string_open(true) match {
             ok! => ok,
@@ -1043,10 +1035,7 @@ impl JsonRawReader {
     }
 
     pub fn read_json_str(*self) -> &self.pos.* !DeserializeErr JsonStr<.A = A, .allocator = alloc>
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         let (start, hit, e, b) = self.scan_string_open(true) match {
             ok! => ok,

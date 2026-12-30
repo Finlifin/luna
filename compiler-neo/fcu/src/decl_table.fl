@@ -396,8 +396,7 @@ impl DenseDeclTable {
 
     pub fn try_register_hir(*self, hir: *FileHir<.A = A, .allocator = a>) -> !AllocErr ExtraSlice
     where
-        A :- Allocator,
-        quote a: lift *A,
+        use std.mem.alloc_binding as { alloc = a },
         outcomes self.mutate_outcomes() and modify(hir),
     {
         let guard = self.storage.write();
@@ -412,8 +411,7 @@ impl DenseDeclTable {
 
     pub fn register_hir(*self, hir: *FileHir<.A = A, .allocator = a>) -> ExtraSlice
     where
-        A :- Allocator,
-        quote a: lift *A,
+        use std.mem.alloc_binding as { alloc = a },
         outcomes self.mutate_outcomes() and modify(hir),
     {
         deliver_alloc<DefaultAllocator.default>(self.try_register_hir(hir))
@@ -712,7 +710,7 @@ impl DenseDeclTable {
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
         cert: FnVerificationSummary,
-    ) -> !SummaryErr FnVerificationSummary where A :- Allocator, quote a: lift *A {
+    ) -> !SummaryErr FnVerificationSummary where use std.mem.alloc_binding as { alloc = a } {
         let guard = self.storage.read();
         cert.seal(pool, unsafe { guard.as_ptr() }.summary_words())
     }

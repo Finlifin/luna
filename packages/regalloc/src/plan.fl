@@ -1,6 +1,6 @@
 use intervals.{Intervals, RegErr, VReg}
 use std.collections.BinaryHeap;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 pub enum Location {
@@ -40,17 +40,14 @@ impl Ord for Slot {
 }
 
 pub struct Allocation
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     locations: Vec<?Location, .A = A, .allocator = allocator>,
     registers: usize,
     slots: usize,
 }
 
-impl Allocation<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl Allocation<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn len(*self) -> usize = self.locations.len();
     pub fn spill_slots(*self) -> usize = self.slots.*;
     pub fn location(*self, id: VReg) -> ?Location = self.locations.get(id.index()).flatten();

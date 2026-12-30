@@ -1,6 +1,6 @@
 use charset.{CharClass, find_literal_simd, is_word_byte}
 use compiler.Inst;
-use std.mem.{AllocErr, Allocator, DefaultAllocator, alloc_effect}
+use std.mem.{AllocErr, alloc_effect}
 use std.prelude.*;
 
 -- Captures.span uses negative offsets for unmatched groups. Keep the
@@ -22,20 +22,14 @@ enum ClosureWork {
 derive Copy, Clone, Eq for ClosureWork;
 
 struct ThreadList
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     threads: Vec<Thread, .A = A, .allocator = allocator>,
     pool: Vec<i64, .A = A, .allocator = allocator>,
 }
 
 impl ThreadList<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn new() -> Self {
         ThreadList<
@@ -68,10 +62,7 @@ fn word_boundary(text: str, pos: usize) -> bool {
 }
 
 struct Search
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     text: str,
     insts: Slice<Inst>,
@@ -81,10 +72,7 @@ where
 }
 
 impl Search<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn seed(*self, pos: usize, target: *ThreadList<.A = A, .allocator = alloc>) -> !AllocErr void {
         for i in 0usize..self.slots.len() {
@@ -173,9 +161,7 @@ pub fn pike_search_raw(
     num_slots: usize,
 ) -> !AllocErr ?Vec<i64, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes alloc_effect(alloc) and read(inst_slice, class_slice, prefix_slice, text),
 {
     let text_len = text.len();

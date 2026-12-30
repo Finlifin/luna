@@ -19,7 +19,7 @@ use payloads.{InstList, Operands}
 use soa_kit.{SoaRecord, SoaVec}
 use std.collections.HashMap;
 use std.hash.{Hash, Hasher}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -567,10 +567,7 @@ pub struct IirHotRow {
 derive Clone, Copy, Eq, Debug, SoaRecord for IirHotRow;
 
 pub struct IirUnit
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub key: MonoKey,
     pub physical_key: PhysicalCodegenKey,
@@ -631,10 +628,7 @@ where
 }
 
 impl IirUnit<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn hot_view(*self) -> MemoryView {
         self.hot.buffer()

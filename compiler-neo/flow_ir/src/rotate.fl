@@ -9,7 +9,7 @@ use lower_iir.verify_flow_graph;
 use luna_base.{ExtraSlice, deliver_domain_alloc}
 use luna_pool.TermId;
 use ops.{FlowCmpKind, FlowIntBinOp, OverflowMode}
-use std.mem.{AllocErr, Allocator, DecideAllocErr}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 use unroll.{
     flow_const_int_of,
@@ -29,10 +29,7 @@ fn prove_unit_step(
     next: FlowValId,
     lane_ty: u32,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return while not next.is_node_out();
     let id = FlowNodeId.from_index(next.slot_index()).unwrap();
@@ -75,10 +72,7 @@ fn rotate_one(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     loop_id: FlowNodeId,
 ) -> ![AllocErr, FlowErr] bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var outer = graph.hot_row(loop_id).unwrap();
     return false while outer.flags.is_dead
@@ -292,10 +286,7 @@ where
 }
 
 fn rotate_all(graph: *FlowGraph<.A = A, .allocator = alloc>) -> ![AllocErr, FlowErr] usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var count = 0usize;
     let end = graph.node_count();
@@ -315,9 +306,7 @@ pub fn try_rotate_pretested_loops(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] usize
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     let tx = graph.begin_tx();
@@ -347,9 +336,7 @@ pub fn rotate_pretested_loops(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> !DecideAllocErr(alloc) !FlowErr usize
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_rotate_pretested_loops(graph))

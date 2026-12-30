@@ -5,7 +5,6 @@
 -}
 use luna_pool.{RawTermTag, SemanticPool, TermId}
 use payloads.Handler;
-use std.mem.Allocator;
 use std.prelude.*;
 use unit.{IirInstId, IirUnit}
 use views.IirInstView;
@@ -31,7 +30,7 @@ fn logical_width(pool: *SemanticPool, ty: TermId) -> ?u32 {
 fn only_handler(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     h: Handler,
-) -> ?IirInstId where A :- Allocator, quote alloc: lift *A {
+) -> ?IirInstId where use std.mem.alloc_binding {
     -- One unguarded arm, no forwarded slots, no continuation.
     return null while h.handlers.len() != 1usize or h.slots.len() != 12u32;
     let slot = unit.handler_slot(h, 0usize)?;
@@ -93,7 +92,7 @@ pub fn evaluate(
     pool: *SemanticPool,
     id: IirInstId,
     .fuel: usize = 256usize,
-) -> ?KnownBits where A :- Allocator, quote alloc: lift *A {
+) -> ?KnownBits where use std.mem.alloc_binding {
     var remaining = fuel;
     evaluate_node(unit, pool, id, remaining.ref)
 }
@@ -106,7 +105,7 @@ fn evaluate_node(
     pool: *SemanticPool,
     id: IirInstId,
     fuel: *usize,
-) -> ?KnownBits where A :- Allocator, quote alloc: lift *A {
+) -> ?KnownBits where use std.mem.alloc_binding {
     return null while fuel.* == 0usize;
     fuel.* -= 1usize;
     let ty = unit.ty_of(id)?.term();

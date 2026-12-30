@@ -13,7 +13,6 @@ use ptc.PtcSolver;
 use search.{Query, Search}
 use solver.{NoNormalizer, ResourceTraits, SelectOutcome, TermNormalizer}
 use std.collections.HashMap;
-use std.mem.Allocator;
 use std.prelude.*;
 
 -- Resource protocols have no type arguments. Keep just the two
@@ -109,12 +108,9 @@ derive Clone, Copy for CachedWalk;
 
 struct Classifier
 where
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
     .N: Type = NoNormalizer,
     requires N :- TermNormalizer,
 {
@@ -146,12 +142,9 @@ fn opposite_split_gate(gate: ImplRequirement) -> ?ImplRequirement {
 
 impl Classifier<OA, oa, IA, ia, PA, pa, .N = N>
 where
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
     N: Type,
     requires N :- TermNormalizer,
 {
@@ -774,12 +767,9 @@ fn requires_consumption(
     depth: u32,
 ) -> !ResourceErr bool
 where
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
     N: Type,
     requires N :- TermNormalizer,
 {
@@ -840,12 +830,9 @@ pub fn requires_exact_use(
 ) -> !ResourceErr bool
 where
     quote fcu: *Fcu,
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
 {
     var parent = Search<
         OA,
@@ -868,12 +855,9 @@ pub fn classify_resource_traits(
 ) -> !ResourceErr ResourceTraits
 where
     quote fcu: *Fcu,
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
 {
     let report =
         resource_report(
@@ -900,12 +884,9 @@ pub fn resource_report(
 ) -> !ResourceErr ResourceReport
 where
     quote fcu: *Fcu,
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
 {
     let search = Search<
         OA,
@@ -947,12 +928,9 @@ pub fn resource_report_with_normalizer(
 ) -> !ResourceErr ResourceReport
 where
     quote fcu: *Fcu,
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
     N: Type,
     requires N :- TermNormalizer,
 {

@@ -1,17 +1,14 @@
 use comparator.{CompOp, Comparator, ComparatorSet}
 use errors.SemVerErr;
 use scanner.{byte_or_zero, slice_str, trim_ascii_range}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, Id}
 use std.prelude.*;
 use version.{Version, VersionRef}
 
 pub use comparator.{CompOp, Comparator, ComparatorSet}
 
 fn parse_clause_raw(input: str, clause_start: usize, clause_end: usize) -> ![AllocErr, SemVerErr] ComparatorSet<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let (c_lo, c_hi) = trim_ascii_range(input, clause_start, clause_end);
     if c_lo >= c_hi {
@@ -34,19 +31,13 @@ where
 }
 
 pub struct VersionReq
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     clauses: Vec<ComparatorSet<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
 }
 
 impl VersionReq<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn parse_impl(input: str) -> ![AllocErr, SemVerErr] Self {
         let (start, end) = trim_ascii_range(input, 0, input.len());
@@ -106,10 +97,7 @@ where
     }
 
     pub fn matches_version(*self, v: *Version<.A = B, .allocator = b>, .include_prerelease: bool = false) -> bool
-    where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+    where use std.mem.alloc_binding as { A = B, alloc = b }
     {
         self.matches_ref(v.to_ref(), .include_prerelease = include_prerelease)
     }

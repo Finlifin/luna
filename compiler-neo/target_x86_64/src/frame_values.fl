@@ -7,7 +7,7 @@
 use isel.X86MachOp;
 use luna_base.ExtraSlice;
 use luna_mach_ir.{MachBlockId, MachFunc, MachInstFlags, MachInstId, MachOperand, RegClass, SpillSlotId}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 struct Local {
@@ -43,7 +43,7 @@ pure fn width_of(op: X86MachOp) -> u32 {
 fn unique_predecessor(
     func: *MachFunc<.A = A, .allocator = alloc>,
     bi: usize,
-) -> ?usize where A :- Allocator, quote alloc: lift *A {
+) -> ?usize where use std.mem.alloc_binding {
     return null while bi == 0usize or func.blocks[bi].is_loop_header.*;
     let block = MachBlockId.from_index(bi)?;
     let preds = func.block_pred_slice(block);
@@ -85,7 +85,7 @@ fn zero_extended(
     func: *MachFunc<.A = A, .allocator = alloc>,
     src: MachOperand,
     width: u32,
-) -> bool where A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     let mask = width match {
         1u32 => 255u32,
         2u32 => 65535u32,
@@ -173,7 +173,7 @@ fn bypass_low_use(
     current: usize,
     operand: usize,
     bytes: u32,
-) where A :- Allocator, quote alloc: lift *A {
+) where use std.mem.alloc_binding {
     let arg = func.operands[operand].*;
     return while arg.role != .use_vreg or arg.reg_class != .gpr64 or arg.flags != 0u8;
     let value? = arg.as_vreg() else { return; }
@@ -195,7 +195,7 @@ fn bypass_low_use(
 fn sign_extended32(
     func: *MachFunc<.A = A, .allocator = alloc>,
     src: MachOperand,
-) -> bool where A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     var input = src;
     for _ in 0usize..4usize {
         return false while input.role != .use_vreg or input.reg_class != .gpr64;
@@ -253,7 +253,7 @@ fn sign_extended32(
 -- have the same opportunities. Preserve the SSA copy for coalescing.
 fn fold_redundant_extensions(
     func: *MachFunc<.A = A, .allocator = alloc>,
-) where A :- Allocator, quote alloc: lift *A {
+) where use std.mem.alloc_binding {
     for i in 0usize..func.inst_count() {
         var row = func.hot.get(i).unwrap();
         let op? = X86MachOp.from_code(row.opcode) else { continue; }
@@ -342,7 +342,7 @@ fn replacement(
     dst_class: RegClass,
     store_width: u32,
     load_width: u32,
-) -> ?Tuple<X86MachOp, MachOperand> where A :- Allocator, quote alloc: lift *A {
+) -> ?Tuple<X86MachOp, MachOperand> where use std.mem.alloc_binding {
     if dst_class == .vec128 {
         return null while load_width != 4u32 and load_width != 8u32;
         if src.role == .imm32 {
@@ -390,7 +390,7 @@ fn preceding_store(
     offset: u32,
     width: u32,
     dst_class: RegClass,
-) -> ?Tuple<X86MachOp, MachOperand> where A :- Allocator, quote alloc: lift *A {
+) -> ?Tuple<X86MachOp, MachOperand> where use std.mem.alloc_binding {
     var bi = block;
     var pos = before;
     var budget = 32usize;
@@ -421,7 +421,7 @@ fn preceding_store(
 fn try_forward_frame_values(
     func: *MachFunc<.A = A, .allocator = alloc>,
     homes: Slice<?SpillSlotId>,
-) -> !AllocErr void where A :- Allocator, quote alloc: lift *A {
+) -> !AllocErr void where use std.mem.alloc_binding {
     let n_slots = func.spill_slot_count();
     return while n_slots == 0usize;
     var has_local = false;

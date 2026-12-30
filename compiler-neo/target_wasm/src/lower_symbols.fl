@@ -10,7 +10,7 @@ use luna_base.SymId;
 use luna_flow_ir.native_rodata.RodataEntry;
 use module.WasmModule;
 use std.collections.HashMap;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use types.{WasmFuncId, WasmMemoryId}
 
@@ -30,10 +30,7 @@ struct DataBinding {
 derive Copy, Clone for DataBinding;
 
 struct WasmSymbols
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     funcs: HashMap<SymId, FuncBinding, .A = A, .allocator = allocator>,
     data: HashMap<SymId, DataBinding, .A = A, .allocator = allocator>,
@@ -41,10 +38,7 @@ where
 }
 
 impl WasmSymbols<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn new() -> Self {
         Self {

@@ -1,6 +1,6 @@
 use lines.{HashedLine, LineSpan, push_usize_decimal, split_hashed_lines_raw}
 use myers.{EditOp, diff_hashed_lines_raw}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 const NO_NEWLINE_MARKER: str = "\\ No newline at end of file";
@@ -66,10 +66,7 @@ impl HunkCursor {
 }
 
 fn emit_diff_line(out: *String<.A = A, .allocator = alloc>, sigil: str, text: str, span: LineSpan) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     out.push_str(sigil)!;
     out.push_str(span.as_str(text))!;
@@ -89,10 +86,7 @@ fn format_hunk_raw(
     new_text: str,
     new_s: Slice<HashedLine>,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let o_hdr = if h.old_len == 0 { h.old_start } else { h.old_start + 1 }
     let n_hdr = if h.new_len == 0 { h.new_start } else { h.new_start + 1 }
@@ -126,10 +120,7 @@ where
 }
 
 pub fn unified_diff_raw(old_text: str, new_text: str, old_label: str, new_label: str, context: usize) -> !AllocErr String<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var out = String<.A = A, .allocator = alloc>.new();
     return out while old_text == new_text;
@@ -164,10 +155,7 @@ pub fn unified_diff(
     .new_label: str = "b",
     .context: usize = 3,
 ) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     deliver_alloc<allocator>(unified_diff_raw<A, allocator>(old_text, new_text, old_label, new_label, context))
 }

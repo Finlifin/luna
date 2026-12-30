@@ -1118,9 +1118,8 @@ fn finish_packet_handle_once(hdr: *ThreadPacketHeader, join: bool) {
 pub struct ThreadJoinHandle
 where
     T: Type,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     raw_handle: usize,
     state_addr: usize,
@@ -1129,9 +1128,8 @@ where
 impl ThreadJoinHandle<T, .A = A, .allocator = alloc>
 where
     T: Type,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     pub spec fn state_view(*self) -> MemoryView {
         ptr_from_addr<ThreadPacket<T>>(self.state_addr.*)'refcell
@@ -1166,9 +1164,8 @@ where
 impl Drop for ThreadJoinHandle<T, .A = A, .allocator = alloc>
 where
     T: Type,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     fn drop(*self) {
         let addr = self.state_addr.*;
@@ -1184,17 +1181,15 @@ where
 unsafe impl Send for ThreadJoinHandle<T, .A = A, .allocator = alloc>
 where
     T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync + Send,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync + Send,
 {}
 
 pub struct ScopedJoinHandle
 where
     T: Type,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     raw_handle: usize,
     state_addr: usize,
@@ -1203,9 +1198,8 @@ where
 impl ScopedJoinHandle<T, .A = A, .allocator = alloc>
 where
     T: Type,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     pub spec fn state_view(*self) -> MemoryView {
         ptr_from_addr<ThreadPacket<T>>(self.state_addr.*)'refcell
@@ -1240,9 +1234,8 @@ where
 impl Drop for ScopedJoinHandle<T, .A = A, .allocator = alloc>
 where
     T: Type,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     fn drop(*self) {
         let addr = self.state_addr.*;
@@ -1255,17 +1248,15 @@ where
 unsafe impl Send for ScopedJoinHandle<T, .A = A, .allocator = alloc>
 where
     T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync + Send,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync + Send,
 {}
 
 -- ── `ThreadBuilder` ──────────────────────────────────────────────────────────
 pub struct ThreadBuilder
 where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     thread_name: ?String<.A = A, .allocator = allocator>,
     thread_stack_size: ?usize,
@@ -1303,9 +1294,8 @@ fn allocate_thread_id() -> ThreadId {
 
 impl ThreadBuilder<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     pub fn new() -> Self {
         ThreadBuilder<.A = A, .allocator = alloc> { thread_name: null, thread_stack_size: null }
@@ -1547,9 +1537,8 @@ where
 -- ── `ThreadScope` ────────────────────────────────────────────────────────────
 pub struct ThreadScope
 where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     active_threads: AtomicUsize,
     children: Vec<usize, .A = A, .allocator = allocator>,
@@ -1557,9 +1546,8 @@ where
 
 impl ThreadScope<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     -- NOTE: Scoped threads are unconditionally joined in `ThreadScope.drop` before
     -- `thread.scope` returns, so `body`/`arg` MUST NOT declare `connect(..., .external)`.
@@ -1813,9 +1801,8 @@ where
 
 impl Drop for ThreadScope<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     fn drop(*self) {
         var remaining = self.children.len();
@@ -1838,9 +1825,8 @@ where
     requires T :- Send,
     c: Type.vars.Closure,
     requires (%c fn() -> T) :- Send,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
     requires:lasting reach_static(body),
     outcomes spawn_body_effect(empty_view(), body, allocator),
 {
@@ -1853,9 +1839,8 @@ where
     requires T :- Send,
     c: Type.vars.Closure,
     requires (%c fn() -> T) :- Send,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
     requires:lasting reach_static(body),
     outcomes spawn_body_effect(empty_view(), body, allocator),
 {
@@ -1868,9 +1853,8 @@ where
     requires Arg :- Send,
     T: Type,
     requires T :- Send,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
     requires:lasting reach_static(arg),
     outcomes spawn_arg_effect(empty_view(), arg, allocator),
 {
@@ -1883,9 +1867,8 @@ where
     requires Arg :- Send,
     T: Type,
     requires T :- Send,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
     requires:lasting reach_static(arg),
     outcomes spawn_arg_effect(empty_view(), arg, allocator),
 {
@@ -1897,9 +1880,8 @@ where
     T: Type,
     requires T :- Send,
     c: Type.vars.Closure,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     ThreadBuilder<.A = A, .allocator = allocator>.new().try_spawn_unchecked(body)
 }
@@ -1909,9 +1891,8 @@ where
     T: Type,
     requires T :- Send,
     c: Type.vars.Closure,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     ThreadBuilder<.A = A, .allocator = allocator>.new().spawn_unchecked(body)
 }
@@ -1921,9 +1902,8 @@ where
     R: Type,
     c: Type.vars.Closure,
     requires nonescaping_args(f),
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     var s = ThreadScope<
         .A = A,

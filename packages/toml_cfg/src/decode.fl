@@ -3,7 +3,7 @@ use dom.TomlDoc;
 use errors.TomlErr;
 use layered.LayeredConfig;
 use parser.{parse_toml, parse_toml_alloc}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_domain_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_domain_alloc}
 use std.prelude.*;
 use types.TomlNodeId;
 
@@ -11,12 +11,12 @@ pure comptime fn field_at(fields: meta.List<meta.FieldOf<S>>, i: Integer) -> met
 
 pub trait TomlDecode {
     fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> &empty_view() !ConfigErr Self
-    where A :- Allocator, quote a: lift *A;
+    where use std.mem.alloc_binding as { alloc = a };
 }
 
 impl TomlDecode for T where T, requires Type.predicates.is_integer(T) {
     fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> &empty_view() !ConfigErr Self
-    where A :- Allocator, quote a: lift *A
+    where use std.mem.alloc_binding as { alloc = a }
     {
         let .int_val(n)? = doc.node(id) else { return error ConfigErr.TypeMismatch; }
         inline if T == i64 {
@@ -33,7 +33,7 @@ impl TomlDecode for T where T, requires Type.predicates.is_integer(T) {
 
 impl TomlDecode for bool {
     fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> &empty_view() !ConfigErr Self
-    where A :- Allocator, quote a: lift *A
+    where use std.mem.alloc_binding as { alloc = a }
     {
         let .bool_val(n)? = doc.node(id) else { return error ConfigErr.TypeMismatch; }
         n
@@ -42,7 +42,7 @@ impl TomlDecode for bool {
 
 impl TomlDecode for f64 {
     fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> &empty_view() !ConfigErr Self
-    where A :- Allocator, quote a: lift *A
+    where use std.mem.alloc_binding as { alloc = a }
     {
         let .float_val(n)? = doc.node(id) else { return error ConfigErr.TypeMismatch; }
         n
@@ -51,7 +51,7 @@ impl TomlDecode for f64 {
 
 impl TomlDecode for String {
     fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> &empty_view() !ConfigErr Self
-    where A :- Allocator, quote a: lift *A
+    where use std.mem.alloc_binding as { alloc = a }
     {
         let text? = doc.node_as_str(id) else { return error ConfigErr.TypeMismatch; }
         String.from_str(text)
@@ -60,14 +60,14 @@ impl TomlDecode for String {
 
 impl TomlDecode for ?T where T {
     fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> &empty_view() !ConfigErr Self
-    where A :- Allocator, quote a: lift *A
+    where use std.mem.alloc_binding as { alloc = a }
     {
         read(T, doc, id)!
     }
 }
 
 fn read(comptime T: Type, doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> &empty_view() !ConfigErr T
-where A :- Allocator, quote a: lift *A
+where use std.mem.alloc_binding as { alloc = a }
 {
     inline if T :- TomlDecode {
         T.as(TomlDecode).decode_toml(doc, id)
@@ -102,13 +102,13 @@ where A :- Allocator, quote a: lift *A
     }
 }
 
-impl:document TomlDoc<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+impl:document TomlDoc<.A = A, .allocator = a> where use std.mem.alloc_binding as { alloc = a } {
     pub fn decode(*self, comptime T: Type) -> &empty_view() !ConfigErr T {
         read(T, self, self.root_id())
     }
 }
 
-impl:layers LayeredConfig<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+impl:layers LayeredConfig<.A = A, .allocator = a> where use std.mem.alloc_binding as { alloc = a } {
     pub fn decode(*self, comptime T: Type) -> &empty_view() !ConfigErr T {
         self.doc_ref().decode(T)
     }
@@ -120,7 +120,7 @@ pub fn from_str(comptime T: Type, text: str) -> &empty_view() !ConfigErr T {
 }
 
 fn decode_config(comptime T: Type, bytes: Slice<u8>) -> &empty_view() ![AllocErr, ConfigErr] T
-where A :- Allocator, quote allocator: lift *A
+where use std.mem.alloc_binding as { alloc = allocator }
 {
     let text = builtin.text.from_utf8(bytes.ref)! {
         _ => return error ConfigErr.ParseFailed,
@@ -137,10 +137,7 @@ where A :- Allocator, quote allocator: lift *A
 
 pub derive fn config_load for ConfigLoad<.toml> {
     fn load_config(bytes: Slice<u8>) -> !DecideAllocErr(allocator) !ConfigErr Self
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         deliver_domain_alloc<allocator>(ConfigErr, decode_config<.A = A, .allocator = allocator>(Self, bytes))
     }

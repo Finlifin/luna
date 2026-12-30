@@ -6,7 +6,6 @@ use bytecode.{Inst, PHASE}
 use engine.ComptimeErr;
 use luna_base.ExtraSlice;
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, RawOp}
-use std.mem.Allocator;
 use std.prelude.*;
 
 struct Step {
@@ -31,7 +30,7 @@ fn register(arg: ?ExprId) -> u32 {
 fn lower(
     b: *BodyIr<.A = A, .allocator = a>,
     id: ExprId,
-) -> !ComptimeErr Step where A :- Allocator, quote a: lift *A {
+) -> !ComptimeErr Step where use std.mem.alloc_binding as { alloc = a } {
     let op? = b.op_of(id) else { return error ComptimeErr.InvalidBody; }
     let ty? = b.ty_of(id) else { return error ComptimeErr.InvalidBody; }
     var i = Inst { op: op.code(), dst: id.raw_u32(), ty: ty.core }

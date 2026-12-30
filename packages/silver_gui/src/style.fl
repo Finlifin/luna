@@ -1,6 +1,6 @@
 -- Paint and typography only. Geometry, clocks and compositing are separate.
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use wgpu_kit.LinearColor;
 
@@ -170,9 +170,7 @@ pub struct StyleSheet
 where
     R: Type,
     requires R :- Copy + Eq,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     rules: Vec<Rule<R>, .A = A, .allocator = allocator>,
 }
@@ -181,9 +179,7 @@ impl StyleSheet<R, .A = A, .allocator = alloc>
 where
     R: Type,
     requires R :- Copy + Eq,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn new() -> Self {
         StyleSheet<R, .A = A, .allocator = alloc> { rules: Vec<Rule<R>, .A = A, .allocator = alloc>.new() }

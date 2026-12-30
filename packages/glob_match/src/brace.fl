@@ -1,6 +1,6 @@
 use byte_class.{find_byte_from_simd, read_byte_ptr}
 use errors.GlobErr;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, Id}
 use std.prelude.*;
 
 pub const MAX_BRACE_EXPANSIONS: usize = 1024;
@@ -112,10 +112,7 @@ fn find_first_outer_brace(s: str) -> !GlobErr ?BraceSpan {
 }
 
 fn split_top_level_alts(s: str, inner_start: usize, inner_end: usize) -> ![AllocErr, GlobErr] Vec<AltSpan, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var alts = Vec<AltSpan, .A = A, .allocator = alloc>.new();
     let ptr = unsafe { s.ptr() };
@@ -171,10 +168,7 @@ fn enqueue_brace_alts(
     out_len: usize,
     queue: *Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, GlobErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let alts = split_top_level_alts<A, alloc>(cur_str, span.open_idx + 1, span.close_idx)!;
     let prefix = slice_or_empty(cur_str, 0, span.open_idx);
@@ -201,10 +195,7 @@ where
 }
 
 pub fn expand_braces_raw(pattern: str) -> ![AllocErr, GlobErr] Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var queue = Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
     var out = Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
@@ -233,10 +224,7 @@ where
 }
 
 pub fn expand_braces(pattern: str) -> !DecideAllocErr(allocator) !GlobErr Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         expand_braces_raw<A, allocator>(pattern)! {

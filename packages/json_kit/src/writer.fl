@@ -189,9 +189,7 @@ pub struct JsonRawSink {
 impl JsonRawSink {
     pub fn for_vec(vec: *Vec<u8, .A = A, .allocator = alloc>) -> &(vec, alloc) Self
     where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         outcomes read(vec, alloc),
     {
         JsonRawSink { inner: VecByteSink.from_vec(vec), pending_err: null }
@@ -207,9 +205,7 @@ impl JsonRawSink {
 
     pub fn sync_len(*self, _vec: *Vec<u8, .A = A, .allocator = alloc>)
     where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         outcomes modify(self, _vec) and read(alloc) and heap_effect(),
     {
         self.inner.sync_len();

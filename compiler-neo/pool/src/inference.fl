@@ -8,7 +8,7 @@
 use builtin.fmt.{ByteWriter, Debug}
 use luna_base.{ExtraSlice, ItemRelSpan}
 use std.hash.{Hash, Hasher}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use term_ids.{RuntimeEnvId, Sort, TermId, TypeRef}
 
@@ -169,10 +169,7 @@ struct UndoEntry {
 derive Clone, Copy, Eq, Debug for UndoEntry;
 
 pub struct InferenceArena
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     metas: Vec<MetaSlot, .A = A, .allocator = allocator>,
     terms: Vec<InferTerm, .A = A, .allocator = allocator>,
@@ -186,10 +183,7 @@ where
 }
 
 impl InferenceArena<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new() -> Self {
         Self {

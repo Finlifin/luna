@@ -55,7 +55,7 @@ use luna_pipeline.IsaFeatureMask;
 use luna_pool.TypeId;
 use slotted.{AppliedId, SlottedEGraph}
 use statewalk_dp.{StatewalkExtractorConfig, try_extract_statewalk_dp_multi}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, alloc_effect, realloc_effect}
 use std.prelude.*;
 use superopt_rules.try_build_phase1_certified_rule_pool;
 
@@ -98,10 +98,7 @@ pure fn hash_mem_addr_key(addr_raw: u32, disp: i32) -> usize {
 
 -- O(1) 哈希索引活跃内存事实表：按 `(addr_root, eff_disp)` 分桶查找，配合紧凑 `live_indices` 均摊 O(1) Clobber
 struct ActiveMemFactTable
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     facts: Vec<ActiveMemFact, .A = A, .allocator = allocator>,
     buckets: Vec<u32, .A = A, .allocator = allocator>,
@@ -109,10 +106,7 @@ where
 }
 
 impl ActiveMemFactTable<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     spec fn facts_view(*self) -> MemoryView = self.facts.storage_view();
 
@@ -236,10 +230,7 @@ where
 }
 
 fn sw_operand_ty_of(graph: *FlowGraph<.A = A, .allocator = alloc>, v: FlowValId, fallback: TypeId) -> TypeId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     graph.value_type(v).unwrap_or(fallback)
 }
@@ -253,9 +244,7 @@ fn try_get_or_add_app_val(
     fallback_ty: TypeId,
 ) -> ![AllocErr, EGraphErr] Tuple<FlowValId, AppliedId>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         eg.mutate_view_outcomes(alloc, union_view(eg.core_views(), val_to_app.all_views()))
             and modify(graph, val_to_app, val_remap)
@@ -298,9 +287,7 @@ fn try_ingest_pure_node_into_eg(
     out_val: FlowValId,
 ) -> ![AllocErr, EGraphErr] ?Tuple<AppliedId, bool, u32, FlowValId, FlowValId>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         eg
         .mutate_view_outcomes(
@@ -809,10 +796,7 @@ fn resolve_canonical_mem_addr(
     ptr_cls: EClassId,
     base_disp: i32,
 ) -> Tuple<EClassId, i32>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var cur = eg.find(ptr_cls);
     var disp64 = base_disp.as(i64);
@@ -851,10 +835,7 @@ where
 }
 
 fn packet_has_volatile_chain(graph: *FlowGraph<.A = A, .allocator = alloc>, pkt: FlowPacket) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     for i in 0usize..pkt.state_in.len_usize() {
         if graph.packet_state_in(pkt, i) is sc? do {
@@ -878,10 +859,7 @@ fn single_mem_chain_or_null(
     hot: FlowNodeHotRow,
     pkt: FlowPacket,
 ) -> Tuple<bool, ?StateChainId>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n_sin = pkt.state_in.len_usize();
     let n_sout = pkt.state_out.len_usize();
@@ -922,10 +900,7 @@ fn decode_scalar_mem_read(
     op: FlowOpKind,
     pkt: FlowPacket,
 ) -> ?Tuple<i32, u32>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return null while pkt.val_in.len_usize() != 1usize;
     let (disp, width) = op match {
@@ -965,10 +940,7 @@ fn is_proven_zext_for_width(
     v: FlowValId,
     width: u32,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return true while width == 8u32;
     return false while not is_scalar_mem_width(width);
@@ -1037,10 +1009,7 @@ fn chains_proven_separated(
     a: StateChainId,
     b: StateChainId,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return false while a.raw_u32() == b.raw_u32();
     return true while db.is_separated(a.raw_u32(), b.raw_u32());
@@ -1057,10 +1026,7 @@ fn resolve_stack_slot_id(
     eg: *SlottedEGraph<.A = A, .allocator = alloc>,
     addr_root: EClassId,
 ) -> ?u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let crow? = eg.class_row(addr_root) else { return null; }
     let rnode? = eg.node_row(crow.ref_node) else { return null; }
@@ -1097,9 +1063,7 @@ fn clobber_mem_facts_for_packet(
     .store_slot: ?u32 = null,
 )
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         modify(graph, db, table)
             and read(eg'cell, eg'reach, db.separated_view(), db.sep_buckets_view(), db.sep_next_view())
@@ -1201,10 +1165,7 @@ fn peek_eclass_child_resolution(
     cls_to_live_val: *ScopedDenseU32Map<.A = A, .allocator = alloc>,
     depth: usize,
 ) -> Tuple<bool, ?FlowValId>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let root_c = eg.find(child_cls);
     if cls_to_live_val.get(root_c.index()) is live_raw? do {
@@ -1258,9 +1219,7 @@ fn try_resolve_eclass_child_to_flow_val(
     depth: usize,
 ) -> ![AllocErr, EGraphErr] ?FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(pre_nodes, graph.node_views()),
     outcomes
         graph
@@ -1356,9 +1315,7 @@ fn try_flush_sw_mat_memo_to_live(
     live_after_sat: *ScopedDenseU32Map<.A = A, .allocator = alloc>,
 ) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         modify(eg, live_after_sat, mat_memo)
             and alloc_effect(alloc)
@@ -1379,10 +1336,7 @@ where
 fn try_compute_region_topo_order(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> !AllocErr Vec<FlowRegionId, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n = graph.region_count();
     var order = Vec<FlowRegionId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
@@ -1448,9 +1402,7 @@ fn try_apply_statewalk_body(
     integers: aegraph.IntegerContext,
 ) -> ![AllocErr, EGraphErr] FlowRewriteStats
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc) and read(integers'reach),
 {
     var stats = FlowRewriteStats.ZERO;
@@ -2304,9 +2256,7 @@ pub fn try_apply_statewalk_extraction_to_flow(
     .integers: aegraph.IntegerContext = aegraph.IntegerContext {},
 ) -> ![AllocErr, EGraphErr] FlowRewriteStats
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc) and read(integers'reach),
 {
     let tx = graph.begin_tx();
@@ -2331,9 +2281,7 @@ pub fn apply_statewalk_extraction_to_flow(
     .integers: aegraph.IntegerContext = aegraph.IntegerContext {},
 ) -> !DecideAllocErr(alloc) !EGraphErr FlowRewriteStats
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc) and read(integers'reach),
 {
     deliver_domain_alloc<alloc>(

@@ -17,7 +17,7 @@ use errors.SplErr;
 use ids.SplNodeId;
 use luna_base.{TargetSpec, deliver_domain_alloc}
 use spl_liveness.{PressurePoint, RegClass, SplNodeKind, SplSkeleton}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -123,20 +123,14 @@ derive Clone, Copy, Eq, Debug for LospreTraceRow;
 
 -- 零遍历可重置 DP 暂存竞技场（候选间 O(1) 复用容量）
 pub struct LospreDpScratch
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     tables: Vec<LospreDpTable, .A = A, .allocator = allocator>,
     traces: Vec<LospreTraceRow, .A = A, .allocator = allocator>,
 }
 
 impl LospreDpScratch<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn tables_view(*self) -> MemoryView = self.tables.storage_view();
 
@@ -161,10 +155,7 @@ where
 }
 
 pub struct LospreSolution
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub optimal_cost: u64,
     pub vertex_live: Vec<bool, .A = A, .allocator = allocator>,
@@ -183,10 +174,7 @@ fn maybe_push_compute_edge(
     dy: usize,
     v_flags: Slice<VertexCandFlags>,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let fx = v_flags.get(vx.as(usize)).unwrap_or(VertexCandFlags.NONE);
     let fy = v_flags.get(vy.as(usize)).unwrap_or(VertexCandFlags.NONE);
@@ -271,9 +259,7 @@ pub fn try_solve_lospre_candidate(
     scratch: *LospreDpScratch<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, SplErr] LospreSolution<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         realloc_effect(union_view(scratch, skel), scratch.all_views(), alloc)
             and read(v_flags, v_freq, pressure),
@@ -597,9 +583,7 @@ pub fn solve_lospre_candidate(
     scratch: *LospreDpScratch<.A = A, .allocator = alloc>,
 ) -> !DecideAllocErr(alloc) !SplErr LospreSolution<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         realloc_effect(union_view(scratch, skel), scratch.all_views(), alloc)
             and read(v_flags, v_freq, pressure),
@@ -617,9 +601,7 @@ pub fn apply_pressure_delta(
     reg_class: RegClass,
 )
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(pressure) and read(sol) and kill(pressure.live_view()) and heap_effect(),
 {
     let n = if pressure.len() < sol.vertex_live.len() { pressure.len() } else { sol.vertex_live.len() }

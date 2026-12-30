@@ -9,7 +9,6 @@ use ddg.{DepKind, MachDdg}
 use ids.{MachBlockId, MachInstId, PReg, PhysLoc, SplNodeId, VReg}
 use ir.{MachFunc, MachOperand, OperandRole, RegClass, SplKind}
 use luna_base.{StringPool, str_as_bytes}
-use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
 fn write_escaped_str(output: *W, text: str) -> !W.Err void where W :- ByteWriter {
@@ -96,8 +95,7 @@ fn write_spl_node(
     depth: u32,
 ) -> !W.Err void
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     W :- ByteWriter,
 {
     if depth > 64u32 or id.index() >= func.spl_nodes.len() {
@@ -153,10 +151,7 @@ where
 }
 
 pub struct MachFuncDisplay
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub func: *MachFunc<.A = A, .allocator = allocator>,
     pub strings: *StringPool,
@@ -166,7 +161,7 @@ where
     pub show_edits: bool = true,
 }
 
-impl Display for MachFuncDisplay<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl Display for MachFuncDisplay<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         output.write_str("(mach-func (name ")!;
         write_escaped_str(output, self.strings.*.get(self.func.*.name.*).unwrap_or(""))!;

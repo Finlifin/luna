@@ -13,7 +13,7 @@ use luna_pool.TermId;
 use mem2reg_promote.try_remap_packet_inputs;
 use mem2reg_scan.resolve_val;
 use ops.{FlowNodeFlags, FlowOpKind, FlowPacket, purity_rank}
-use std.mem.{AllocErr, Allocator, DecideAllocErr}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 use verify.verify_flow_graph;
 
@@ -36,10 +36,7 @@ fn same_expression(
     remap: Slice<?FlowValId>,
     .cross_region: bool = false,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let prev? = graph.hot_row(left) else { return false; }
     return false while prev.op != hot.op
@@ -74,10 +71,7 @@ fn packet_key(
     pkt: FlowPacket,
     values: Slice<?FlowValId>,
 ) -> !FlowErr u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var key = op.code().as(u32);
     for k in 0usize..pkt.val_in.len_usize() {
@@ -107,10 +101,7 @@ fn arm_never_reaches_join(
     rid: FlowRegionId,
     depth: usize,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return false while depth >= 8usize;
     let row? = graph.region_row(rid) else { return false; }
@@ -183,10 +174,7 @@ fn try_number_control(
     .depth: usize = 0usize,
     .scope: ReadScope = .prefix,
 ) -> ![AllocErr, FlowErr] Tuple<bool, usize>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- The table belongs to the dominating region. Descendants only read
     -- it, never publish entries back to a sibling or into the join.
@@ -368,10 +356,7 @@ fn index_local_uses(
     .snapshot: bool = false,
     .count_results: bool = false,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     for _ in 0usize..graph.node_count() {
         uses.try_push(0u8)!;
@@ -411,10 +396,7 @@ where
 }
 
 fn scalar_projection(graph: *FlowGraph<.A = A, .allocator = alloc>, op: FlowOpKind, pkt: FlowPacket) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let index = if op == .field_get { 2usize } else { 1usize }
     let width? = graph.packet_aux(pkt, index) else { return false; }
@@ -431,10 +413,7 @@ fn preserved_read(
     begin: usize,
     end: usize,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return false while begin >= end or end - begin > 16usize;
     for i in begin..end {
@@ -470,10 +449,7 @@ fn try_project_immutable_read(
     hot: FlowNodeHotRow,
     values: Slice<?FlowValId>,
 ) -> ![AllocErr, FlowErr] FlowNodeHotRow
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let p? = graph.decode_packet(id) else { return hot; }
     return hot while p.val_in.len() != 1u32
@@ -523,10 +499,7 @@ where
 }
 
 fn try_number_body(graph: *FlowGraph<.A = A, .allocator = alloc>) -> ![AllocErr, FlowErr] usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n = graph.node_count();
     return 0usize while n < 2usize;
@@ -708,9 +681,7 @@ pub fn try_eliminate_local_redundancies(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] usize
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     let tx = graph.begin_tx();
@@ -740,9 +711,7 @@ pub fn eliminate_local_redundancies(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> !DecideAllocErr(alloc) !FlowErr usize
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_eliminate_local_redundancies(graph))

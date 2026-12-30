@@ -4,7 +4,7 @@ use fields.{OwnedField, clone_fields_slice, clone_wire_field_batch}
 use prometheus.export_prometheus_buf;
 use rings.MetricRing;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator, alloc_effect, realloc_effect}
+use std.mem.{AllocErr, alloc_effect, realloc_effect}
 use std.prelude.*;
 use std.string.String;
 use telemetry.LogField;
@@ -19,10 +19,7 @@ fn labels_equal(
     a: *Vec<OwnedField<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
     b: *Vec<OwnedField<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return false while a.len() != b.len();
     for i in 0usize..a.len() {
@@ -34,10 +31,7 @@ where
 }
 
 pub struct CounterSeries
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     name: String<.A = A, .allocator = allocator>,
     labels: Vec<OwnedField<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
@@ -45,10 +39,7 @@ where
 }
 
 pub struct GaugeSeries
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     name: String<.A = A, .allocator = allocator>,
     labels: Vec<OwnedField<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
@@ -56,20 +47,14 @@ where
 }
 
 pub struct HistogramBucketConfig
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     name: String<.A = A, .allocator = allocator>,
     bounds: Vec<f64, .A = A, .allocator = allocator>,
 }
 
 pub struct HistogramSeries
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     name: String<.A = A, .allocator = allocator>,
     labels: Vec<OwnedField<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
@@ -80,10 +65,7 @@ where
 }
 
 impl HistogramSeries<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn observe(*self, value: f64) {
         self.sum.* = self.sum.* + value;
@@ -109,10 +91,7 @@ where
 }
 
 pub struct MetricsRegistry
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     counters: Vec<CounterSeries<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
     gauges: Vec<GaugeSeries<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
@@ -121,10 +100,7 @@ where
 }
 
 fn default_histogram_bounds() -> !AllocErr Vec<f64, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     var b = Vec<f64, .A = A, .allocator = allocator>.with_capacity(8usize)!;
     b.ref.push(0.01f64)!;
@@ -139,10 +115,7 @@ where
 }
 
 fn clone_bounds_into(cfg: *HistogramBucketConfig<.A = A, .allocator = alloc>, out: *Vec<f64, .A = A, .allocator = alloc>) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let bn = cfg.bounds.len();
     var bi: usize = 0usize;
@@ -157,10 +130,7 @@ where
 }
 
 impl MetricsRegistry<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn record_effect(*self, buf: MemoryView, allocator: *A) -> MemoryEffect {
         realloc_effect(self, buf, allocator)

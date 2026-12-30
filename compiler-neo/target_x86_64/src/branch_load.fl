@@ -15,7 +15,7 @@ use isa.{InstImm, LegacyInst, OpcodeBytes, fits_i8}
 use isel.X86MachOp;
 use luna_mach_ir.{MachBlockId, MachFunc, MachInstId, edit_range}
 use regs.{CondCode, Gpr64, MemAddr, OpSize, Scale}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 struct BranchLoad {
@@ -49,7 +49,7 @@ fn adjacent_load(
     block: MachBlockId,
     insts: Slice<MachInstId>,
     pos: usize,
-) -> ?BranchLoad where FA :- Allocator, quote fa: lift *FA {
+) -> ?BranchLoad where use std.mem.alloc_binding as { A = FA, alloc = fa } {
     let (start, end) = edit_range(index, block.index(), pos);
     if end > start {
         -- A spill reload immediately before the compare is itself
@@ -136,7 +136,7 @@ fn plan_memory_compare(
     block: MachBlockId,
     insts: Slice<MachInstId>,
     live_in: Slice<u16>,
-) -> ?MemoryCompare where FA :- Allocator, quote fa: lift *FA {
+) -> ?MemoryCompare where use std.mem.alloc_binding as { A = FA, alloc = fa } {
     let n = insts.len();
     return null while n < 3usize;
     let succs = func.block_succ_slice(block);
@@ -261,7 +261,7 @@ fn try_compare_immediate(
     code: *CodeBuffer<.A = A, .allocator = alloc>,
     load: BranchLoad,
     imm: i32,
-) -> !AllocErr void where A :- Allocator, quote alloc: lift *A {
+) -> !AllocErr void where use std.mem.alloc_binding {
     let size = op_size_for_bits(load.bits);
     let short = if load.bits == 16u8 { fits_i8(imm'bitvec[0..16].as(i16).as(i32)) } else { fits_i8(imm) }
     let opcode = when {
@@ -285,7 +285,7 @@ fn try_compare_register(
     load: BranchLoad,
     reg: Gpr64,
     left: bool,
-) -> !AllocErr void where A :- Allocator, quote alloc: lift *A {
+) -> !AllocErr void where use std.mem.alloc_binding {
     let size = op_size_for_bits(load.bits);
     let opcode = if load.bits == 8u8 {
         if left { 0x38u8 } else { 0x3Au8 }
@@ -298,7 +298,7 @@ fn try_compare_register(
 fn try_emit_memory_compare(
     code: *CodeBuffer<.A = A, .allocator = alloc>,
     cmp: MemoryCompare,
-) -> ![AllocErr, X86CodegenErr] void where A :- Allocator, quote alloc: lift *A {
+) -> ![AllocErr, X86CodegenErr] void where use std.mem.alloc_binding {
     let load = cmp.load;
     cmp.operand match {
         .memory_left(reg) => try_compare_register(code, load, reg, true)!,

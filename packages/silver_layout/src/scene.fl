@@ -8,7 +8,7 @@ use geometry.{Dimension, Insets, Rect, Size, Vec2, f32_max, f32_min, snap_rect_t
 use silver_i18n.{Direction, mirror_x}
 use soa_kit.{SoaRecord, SoaVec}
 use std.collections.Vec;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, realloc_effect}
+use std.mem.{DecideAllocErr, realloc_effect}
 use std.prelude.*;
 use style.{AlignItems, FlexDirection, JustifyContent, LayoutErr, LayoutMode, LayoutStyle}
 
@@ -121,10 +121,7 @@ derive Clone, Copy, SoaRecord for LayoutNodeRow;
 
 -- ── LayoutScene ──────────────────────────────────────────────────────────────
 pub struct LayoutScene
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     nodes: SoaVec<LayoutNodeRow, .A = A, .allocator = allocator>,
     direction: Direction,
@@ -133,10 +130,7 @@ where
 }
 
 impl LayoutScene<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new() -> Self {
         LayoutScene<

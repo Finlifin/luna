@@ -8,7 +8,6 @@ use edit_index.{edit_range, index_edits}
 use errors.VerifyAllocErr;
 use ids.{MachBlockId, PReg, PhysLoc, VReg}
 use ir.{EditMove, MachFunc, OperandRole, RegClass, RegTargetConfig}
-use std.mem.Allocator;
 use std.prelude.*;
 
 -- Height-2 abstract lattice per physical location:
@@ -60,7 +59,7 @@ fn symval_meet(
     func: *MachFunc<.A = A, .allocator = alloc>,
     a: SymVal,
     b: SymVal,
-) -> SymVal where A :- Allocator, quote alloc: lift *A {
+) -> SymVal where use std.mem.alloc_binding {
     a match {
         .holds(v) => {
             if b is .remat_const(cid) do {
@@ -118,7 +117,7 @@ fn apply_edits_at(
     end: usize,
     before_inst: bool,
     slot_count: usize,
-) where A :- Allocator, quote alloc: lift *A {
+) where use std.mem.alloc_binding {
     for i in begin..end {
         let ed = func.edits.get(edits[i].*).unwrap();
         if ed.before_inst == before_inst {
@@ -133,7 +132,7 @@ fn valid_location(
     loc: PhysLoc,
     cls: RegClass,
     destination: bool,
-) -> bool where A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     if loc.as_reg() is reg? do {
         let bank = reg.bank_bits().as(usize);
         return bank == cls.bank_index() and reg.hw_index() < target.reg_count(bank);
@@ -153,7 +152,7 @@ fn valid_location(
 fn validate_edits(
     func: *MachFunc<.A = A, .allocator = alloc>,
     target: RegTargetConfig,
-) -> !VerifyAllocErr void where A :- Allocator, quote alloc: lift *A {
+) -> !VerifyAllocErr void where use std.mem.alloc_binding {
     -- Reject invalid edits before index construction. Indexing deliberately
     -- skips out-of-range entries, which would otherwise conceal them.
     for i in 0usize..func.edits.len() {
@@ -186,7 +185,7 @@ fn check_vreg(
     func: *MachFunc<.A = A, .allocator = alloc>,
     target: RegTargetConfig,
     v: VReg,
-) -> !VerifyAllocErr PhysLoc where A :- Allocator, quote alloc: lift *A {
+) -> !VerifyAllocErr PhysLoc where use std.mem.alloc_binding {
     let cls? = func.vreg_class(v) else { return error VerifyAllocErr.UnassignedVReg { vreg: v.raw_u32() } }
     let loc? = func.assigned_loc(v) else {
         return error VerifyAllocErr.UnassignedVReg { vreg: v.raw_u32() }
@@ -206,7 +205,7 @@ fn check_vreg(
 fn validate_rows(
     func: *MachFunc<.A = A, .allocator = alloc>,
     target: RegTargetConfig,
-) -> !VerifyAllocErr void where A :- Allocator, quote alloc: lift *A {
+) -> !VerifyAllocErr void where use std.mem.alloc_binding {
     for bi in 0usize..func.block_count() {
         let bid = MachBlockId.from_index(bi).unwrap();
         let row = func.blocks.get(bi).unwrap();
@@ -309,8 +308,7 @@ pub fn verify_allocation(
     .check_callee_saved: bool = false,
 ) -> !VerifyAllocErr void
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(alloc) and modify(func, .heap) and kill(.heap) and system(),
 {
     validate_edits(func, target)!;

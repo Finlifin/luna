@@ -1,5 +1,5 @@
 use forest.UnionErr;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 struct PotentialNode {
@@ -11,16 +11,13 @@ struct PotentialNode {
 }
 
 pub struct WeightedUnionFind
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     nodes: Vec<PotentialNode, .A = A, .allocator = allocator>,
     groups: usize,
 }
 
-impl WeightedUnionFind<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl WeightedUnionFind<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn try_new(n: usize) -> !AllocErr Self {
         var nodes = Vec<PotentialNode, .A = A, .allocator = alloc>.try_with_capacity(n)!;
         for i in 0usize..n {

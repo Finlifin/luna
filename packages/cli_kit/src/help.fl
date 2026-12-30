@@ -1,7 +1,7 @@
 use builtin.fmt.ByteWriter;
 use schema.{CommandNode, CommandSpec, OwnedArgSpec}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use std.string.String;
 
@@ -22,10 +22,7 @@ fn write_spaces(count: usize, out: *W) -> !W.Err void where W :- ByteWriter {
 }
 
 fn option_signature_width(arg: *OwnedArgSpec<.A = A, .allocator = alloc>) -> usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var w: usize = 0usize;
     if arg.short_name.* matches _? {
@@ -43,9 +40,7 @@ where
 
 fn write_option_signature(arg: *OwnedArgSpec<.A = A, .allocator = alloc>, out: *W) -> !W.Err void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     W :- ByteWriter,
 {
     arg.short_name.* match {
@@ -78,9 +73,7 @@ fn write_arg_annotations(
     out: *Vec<u8, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(cmd_spec, out.buffer()),
 {
     let node? = cmd_spec.nodes.get_ref(node_idx) else { return error AllocErr.InvalidLayout; }
@@ -105,9 +98,7 @@ fn write_command_path_buf(
     out: *Vec<u8, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(cmd_spec, out.buffer()),
 {
     var chain = Vec<usize, .A = A, .allocator = alloc>.new();
@@ -143,10 +134,7 @@ struct HelpLayoutMetrics {
 derive Copy, Clone, Eq, Debug for HelpLayoutMetrics;
 
 fn measure_node_layout(node: *CommandNode<.A = A, .allocator = alloc>) -> HelpLayoutMetrics
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let arg_count = node.args.len();
     var pos_count: usize = 0usize;
@@ -182,10 +170,7 @@ where
 }
 
 fn write_usage_positional(arg: *OwnedArgSpec<.A = A, .allocator = alloc>, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if not arg.is_positional() {
         return;
@@ -206,9 +191,7 @@ fn write_positional_row(
     out: *Vec<u8, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(cmd_spec, out.buffer()),
 {
     let node? = cmd_spec.nodes.get_ref(node_idx) else { return error AllocErr.InvalidLayout; }
@@ -234,9 +217,7 @@ fn write_option_row(
     out: *Vec<u8, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(cmd_spec, out.buffer()),
 {
     let node? = cmd_spec.nodes.get_ref(node_idx) else { return error AllocErr.InvalidLayout; }
@@ -260,9 +241,7 @@ fn write_command_row(
     out: *Vec<u8, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(cmd_spec, out.buffer()),
 {
     let child? = cmd_spec.nodes.get_ref(child_idx) else { return error AllocErr.InvalidLayout; }
@@ -280,9 +259,7 @@ fn write_commands_section(
     out: *Vec<u8, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(cmd_spec, out.buffer()),
 {
     var cmd_max_w: usize = 4usize;
@@ -353,9 +330,7 @@ fn render_help_into_vec(
     node_idx: usize,
 ) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(cmd_spec, out.buffer()),
 {
     let node? = cmd_spec.nodes.get_ref(node_idx) else { return error AllocErr.InvalidLayout; }
@@ -407,9 +382,7 @@ where
 
 pub fn render_help(cmd_spec: *CommandSpec<.A = A, .allocator = alloc>, out: *W, .node_idx: usize = 0usize) -> ![AllocErr, W.Err] void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     W :- ByteWriter,
 {
     let text = render_help_string(cmd_spec, .node_idx = node_idx)!;
@@ -420,10 +393,7 @@ pub fn render_help_string(
     cmd_spec: *CommandSpec<.A = A, .allocator = alloc>,
     .node_idx: usize = 0usize,
 ) -> !AllocErr String<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(256usize)!;
     render_help_into_vec(cmd_spec, buf.ref, node_idx)!;

@@ -21,7 +21,7 @@ use luna_mach_ir.{
     SpillSlotKind,
     VReg,
 }
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 pure fn isel_simd_lane_bytes(lane_bits: u32) -> u32 {
@@ -44,10 +44,7 @@ pure fn isel_simd_effective_lanes(lanes_aux: u32, lane_b: u32) -> u32 {
 }
 
 impl:simd IselState<A, alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- Block-local CSE for pointer-backed vector loads (`vmovdqu8_zm`/`vmovdqu_ym`/`vmovdqu_xm` from `[base + disp]`).
     -- Stops immediately at any memory write, call, side effect, or terminator to preserve aliasing soundness.
@@ -1078,10 +1075,7 @@ where
         v0: FlowValId,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let vcls = RegClass.vec128;
         when {
@@ -1989,10 +1983,7 @@ where
         v0: FlowValId,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         when {
             sub == 0u32 => {
@@ -2725,10 +2716,7 @@ where
         v0: FlowValId,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let vcls = RegClass.vec256;
         when {
@@ -3229,10 +3217,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         -- `#212` §2: Portable + AVX-512BW / AVX2 / SSE2 SIMD op (`aux = [SimdSubOp, lane_bits, lanes, imm_u32]`).
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
@@ -4618,10 +4603,7 @@ where
         hot: FlowNodeHotRow,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         -- `#212` §2: `aux = [mode(0=loadu,1=loada,2=storeu,3=storea), width_bytes(16|32), disp_i32_bits]`.
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
@@ -5074,10 +5056,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         -- Proposal 0008: lower byte-scan primitive to AVX2 with SIB/disp addressing fusion:
         -- mode 0: `vmovdqu chunk, [addr]; vpbroadcastb needle; vpcmpeqb; vpmovmskb` (equality scan)

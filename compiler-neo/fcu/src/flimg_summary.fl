@@ -10,7 +10,6 @@ use flimg_writer.Section;
 use luna_base.ExtraSlice;
 use luna_pool.{EffectRowId, ErrorRowId, SemanticPool}
 use mmap_kit.ReadView;
-use std.mem.Allocator;
 use std.prelude.*;
 use verify_summary.{FnVerificationSummary, VerifyFlags}
 
@@ -71,7 +70,7 @@ impl:summary_access MappedFlimg {
         *self,
         pool: *SemanticPool<.A = A, .allocator = alloc>,
         index: u32,
-    ) -> !FlimgErr ?FnVerificationSummary where A :- Allocator, quote alloc: lift *A {
+    ) -> !FlimgErr ?FnVerificationSummary where use std.mem.alloc_binding {
         let desc = self.section(.fn_summary_section);
         let slab = desc.entry_count * 96u64;
         return error FlimgErr.InvalidRecord while slab > desc.byte_len or desc.byte_len % 4u64 != 0u64;

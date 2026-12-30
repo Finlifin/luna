@@ -19,7 +19,7 @@ use scanner.{decode_hex4_digit, is_json_ws}
 use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
 use simd;
 use simd_json;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, Id, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.simd.{Mask, Simd, blsr64_fast, ctz64_usize, u8x16, u8x32, u8x64}
 use value.{JsonKind, JsonValue}
@@ -1569,10 +1569,7 @@ fn node_kind(tag: u32) -> JsonKind {
 }
 
 pub struct JsonDoc
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     nodes: Vec<CompactNode, .A = A, .allocator = allocator>,
     string_slab: String<.A = A, .allocator = allocator>,
@@ -1583,10 +1580,7 @@ where
 }
 
 impl JsonDoc<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn buffer(*self) -> MemoryView {
         self.string_slab.buffer()
@@ -2110,10 +2104,7 @@ where
 }
 
 impl Serialize<.json> for JsonDoc<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn serialize_into(*self, writer: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
         self.emit_into(writer, .format = JsonFormat.compact)
@@ -6794,10 +6785,7 @@ fn parse_json_with_caps(
     cap_items: usize,
     cap_slab: usize,
 ) -> ![AllocErr, JsonErr] ?JsonDoc<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     var nodes = Vec<CompactNode, .A = A, .allocator = allocator>.with_capacity(cap_nodes)!;
     var entries = Vec<CompactEntry, .A = A, .allocator = allocator>.with_capacity(cap_entries)!;
@@ -6844,10 +6832,7 @@ where
 }
 
 fn parse_json_alloc(input: str, max_depth: usize) -> ![AllocErr, JsonErr] JsonDoc<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     let base = unsafe { input.ptr() }
     let len = input.len();
@@ -6887,10 +6872,7 @@ where
 }
 
 pub fn parse_json(input: str, .max_depth: usize = 64usize) -> !DecideAllocErr(allocator) !JsonErr JsonDoc<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         parse_json_alloc<.A = A, .allocator = allocator>(input, max_depth)! {
@@ -6904,10 +6886,7 @@ where
 
 impl Deserialize<.json> for JsonDoc {
     fn deserialize(input: Slice<u8>) -> &input !DecideAllocErr(allocator) !DeserializeErr Self
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         if not simd.bytes.validate_utf8(input) {
             return error DeserializeErr.InvalidUtf8;
@@ -6941,10 +6920,7 @@ const BORROWED_LEN_MASK: u32 = 0x7FFFFFFFu32;
     `JsonBorrowedDoc` (analogous to `JsonStr`).
 -}
 pub struct JsonBorrowedDoc
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     input_base: *u8,
     input_len: usize,
@@ -6956,10 +6932,7 @@ where
 }
 
 impl JsonBorrowedDoc<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn root(*self) -> &self JsonValue<Self> {
         JsonValue<Self> { doc: self, id: self.root_id() }
@@ -7530,10 +7503,7 @@ fn parse_json_borrowed_with_caps(
     cap_entries: usize,
     cap_items: usize,
 ) -> &base ![AllocErr, JsonErr] ?JsonBorrowedDoc<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     var nodes = Vec<CompactNode, .A = A, .allocator = allocator>.with_capacity(cap_nodes)!;
     var entries = Vec<CompactEntry, .A = A, .allocator = allocator>.with_capacity(cap_entries)!;
@@ -7585,10 +7555,7 @@ where
 }
 
 fn parse_json_borrowed_alloc(input: str, max_depth: usize) -> &input ![AllocErr, JsonErr] JsonBorrowedDoc<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     let base = unsafe { input.ptr() }
     let len = input.len();
@@ -7622,10 +7589,7 @@ pub fn parse_json_borrowed(
     input: str,
     .max_depth: usize = 64usize,
 ) -> &input !DecideAllocErr(allocator) !JsonErr JsonBorrowedDoc<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         parse_json_borrowed_alloc<.A = A, .allocator = allocator>(input, max_depth)! {

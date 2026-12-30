@@ -1,6 +1,5 @@
 use builtin.Type;
 use message.{HttpRequest, HttpResponse}
-use std.mem.{Allocator, DefaultAllocator}
 
 {-
     Composable HTTP service and middleware protocol traits.
@@ -13,9 +12,7 @@ pub trait HttpService {
 
     fn call(*self, req: HttpRequest<ReqBody, .A = A, .allocator = allocator>) -> !Err HttpResponse<ResBody, .A = A, .allocator = allocator>
     where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default;
+        use std.mem.alloc_params;
 }
 
 pub trait Middleware {

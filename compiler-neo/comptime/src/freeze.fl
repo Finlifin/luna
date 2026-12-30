@@ -1,11 +1,11 @@
 use arena.{ArenaObjKind, ComptimeArena}
 use engine.ComptimeErr;
 use luna_pool.{PoolLocal, RawTermTag, SemanticPool, TermId}
-use std.mem.{Allocator, realloc_effect}
+use std.mem.realloc_effect;
 use std.prelude.*;
 use val.ComptimeVal;
 
-impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:boundary ComptimeArena<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     fn audited_descriptor(
         *self,
         pool: *SemanticPool,

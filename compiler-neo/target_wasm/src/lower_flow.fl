@@ -39,7 +39,7 @@ use luna_pipeline.{
 }
 use luna_pool.{TermId, TypeId}
 use module.{WasmExportTarget, WasmGlobalInit, WasmModule, try_validate_wasm_binary}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 use types.{
     Align8,
@@ -91,10 +91,7 @@ pub struct WasmLowerConfig {
 derive Clone, Copy, Eq, Debug for WasmLowerConfig;
 
 pub struct WasmLowerOutput
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub module: WasmModule<.A = A, .allocator = allocator>,
     pub product: CguProduct<.A = A, .allocator = allocator>,
@@ -103,10 +100,7 @@ where
 }
 
 struct WasmLowerCtx
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     -- Compact 4B zero-cost optional tables (`Type.size_of(?WasmLocalId) == 4usize`).
     arg_to_local: Vec<?WasmLocalId, .A = A, .allocator = allocator>,
@@ -145,10 +139,7 @@ where
 }
 
 impl WasmLowerCtx<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn bound_val(*self, value: FlowValId) -> ?WasmLocalId {
         if value.is_region_arg() {
@@ -239,10 +230,7 @@ where
         abi: u32,
         width: u32,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         if abi == FLOW_RET_ABI_PAIR16 or abi == FLOW_RET_ABI_SRET {
             let expected = if abi == FLOW_RET_ABI_PAIR16 { 1u32 } else { 2u32 }
@@ -454,10 +442,7 @@ where
         rid: FlowRegionId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let row? = graph.region_row(rid) else { return error WasmErr.MalformedFlowGraph; }
         for idx in row.nodes.start_usize()..row.nodes.end_usize() {
@@ -537,10 +522,7 @@ fn compute_wasm_frame_bytes(
     graph: *FlowGraph<.A = GA, .allocator = ga>,
     need_table: *bool,
 ) -> !WasmErr u32
-where
-    GA: Type,
-    requires GA :- Allocator,
-    quote ga: lift *GA,
+where use std.mem.alloc_binding as { A = GA, alloc = ga }
 {
     var total = 0u64;
     for ni in 0usize..graph.node_count() {
@@ -618,12 +600,8 @@ fn try_add_body(
     frame_bytes: u32,
 ) -> ![AllocErr, WasmErr] WasmFuncId
 where
-    GA: Type,
-    requires GA :- Allocator,
-    quote ga: lift *GA,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = GA, alloc = ga },
+    use std.mem.alloc_binding,
 {
     let root_rid? = graph.root_region.* else { return error WasmErr.MalformedFlowGraph; }
     let root_row? = graph.region_row(root_rid) else { return error WasmErr.MalformedFlowGraph; }
@@ -741,10 +719,7 @@ where
 }
 
 pub struct WasmFunction
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub graph: *FlowGraph<.A = A, .allocator = allocator>,
     pub imports: Slice<SymId>,
@@ -760,12 +735,8 @@ pub fn try_lower_wasm_program(
     entries: Slice<RodataEntry>,
 ) -> ![AllocErr, WasmErr] WasmLowerOutput<.A = A, .allocator = alloc>
 where
-    GA: Type,
-    requires GA :- Allocator,
-    quote ga: lift *GA,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_binding as { A = GA, alloc = ga },
+    use std.mem.alloc_params as { allocator = alloc },
 {
     return error WasmErr.InvalidFuncIndex while units.is_empty();
     let config = units[0usize].config.*;
@@ -921,12 +892,8 @@ pub fn lower_flow_to_wasm(
     config: WasmLowerConfig,
 ) -> !DecideAllocErr(alloc) !WasmErr WasmLowerOutput<.A = A, .allocator = alloc>
 where
-    GA: Type,
-    requires GA :- Allocator,
-    quote ga: lift *GA,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_binding as { A = GA, alloc = ga },
+    use std.mem.alloc_params as { allocator = alloc },
 {
     deliver_domain_alloc<alloc>(
         WasmErr,
@@ -953,12 +920,8 @@ pub fn try_lower_flow_to_wasm(
     config: WasmLowerConfig,
 ) -> ![AllocErr, WasmErr] WasmLowerOutput<.A = A, .allocator = alloc>
 where
-    GA: Type,
-    requires GA :- Allocator,
-    quote ga: lift *GA,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_binding as { A = GA, alloc = ga },
+    use std.mem.alloc_params as { allocator = alloc },
 {
     let unit = WasmFunction<
         .A = GA,

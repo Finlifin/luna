@@ -1,6 +1,6 @@
 use charset.{CharClass, is_digit_byte}
 use errors.RegexErr;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 pub const MAX_QUANTIFIER: usize = 1024;
@@ -74,10 +74,7 @@ pub enum AstNode {
 derive Copy, Clone for AstNode;
 
 pub struct ParsedAst
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     root: usize,
     num_groups: usize,
@@ -103,10 +100,7 @@ fn decode_escape(esc: u8) -> ClassItem {
 }
 
 struct ParserState
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pattern: str,
     depth: usize,
@@ -119,10 +113,7 @@ where
 }
 
 impl ParserState<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn new(pattern: str, dot_matches_newline: bool) -> &pattern Self {
         ParserState<.A = A, .allocator = alloc> {
@@ -350,10 +341,7 @@ where
 }
 
 pub fn parse_pattern(pattern: str, dot_matches_newline: bool) -> ![AllocErr, RegexErr] ParsedAst<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     var parser = ParserState<.A = A, .allocator = allocator>.new(pattern, dot_matches_newline);
     let root = parser.ref.parse_alternation()!;

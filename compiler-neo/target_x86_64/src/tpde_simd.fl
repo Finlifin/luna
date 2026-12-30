@@ -15,7 +15,7 @@ use errors.X86CodegenErr;
 use isa.{MergeOnlyMask, Perm2i128Ctrl, Perm2i128Lane, WriteMask}
 use luna_flow_ir.{FlowFloatBinOp, FlowGraph, FlowNodeId, FlowPacket, FlowValId}
 use regs.{ActiveMaskReg, CondCode, Gpr64, IndexReg, KMaskReg, MemAddr, Scale, XmmReg, YmmReg, ZmmReg}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use tpde_regcache.{TpdeCtx, map_tpde_enc, map_tpde_enc_err}
 
@@ -50,10 +50,7 @@ pure fn simd_caller_scratch_mask() -> BitVec<16> {
 }
 
 impl:simd TpdeCtx<A, alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn try_emit_mask_clamp_and_invert(*self, dst_reg: Gpr64, lanes: u32, invert: bool) -> !AllocErr void {
         if lanes >= 32u32 {
@@ -244,10 +241,7 @@ where
         v0: FlowValId,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         -- Exact x86-64 baseline (non-AVX2) scalar-loop fallback for ALL 51 `SimdSubOp`s.
         let lb = simd_lane_bytes(lane_bits);
@@ -877,10 +871,7 @@ where
         v0: FlowValId,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         -- Track-1 TPDE native 512-bit AVX-512F/BW lowering over 64B stack home slots!
         let lb = simd_lane_bytes(lane_bits);
@@ -1188,10 +1179,7 @@ where
         v0: FlowValId,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         -- Safe 2x256-bit AVX2 fallback for 64B vectors on x86-64-v3 (ZERO EVEX bytes!).
         self.vec_used.* = (self.vec_used.*'bitvec or 0x000Fu16'bitvec).as(u16);
@@ -1544,10 +1532,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         -- Track-1 AVX-512BW / AVX2 / baseline scalar SIMD op backed by stack home slots.
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
@@ -2352,10 +2337,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         -- `aux = [mode(0=loadu,1=loada,2=storeu,3=storea,4=masked_load,5=masked_store), width_bytes(16|32), disp_i32_bits, lane_bits?]`.
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
@@ -2723,10 +2705,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
         let ptr_v? = graph

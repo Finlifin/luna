@@ -541,9 +541,7 @@ impl Drop for Arguments {
 
 pub fn command_bytes() -> ![IoErr, mem.allocator.AllocErr] collections.Vec<u8, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- mem.allocator.Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     let shell = ffi.c.DynamicLib.open("shell32.dll")! {
         _ => return error last_os_err(),

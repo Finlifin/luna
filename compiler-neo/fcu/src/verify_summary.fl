@@ -102,7 +102,6 @@ unsafe impl Sync for FnVerificationSummary {}
 
 use luna_base.FastHasher128;
 use luna_pool.SemanticPool;
-use std.mem.Allocator;
 
 impl VerifyFlags {
     pub pure fn bits(self) -> u32 = self'bitvec.as(u32);
@@ -213,7 +212,7 @@ impl FnVerificationSummary {
         self,
         pool: *SemanticPool<.A = A, .allocator = alloc>,
         extra: Slice<u32>,
-    ) -> !SummaryErr Self where A :- Allocator, quote alloc: lift *A {
+    ) -> !SummaryErr Self where use std.mem.alloc_binding {
         return error SummaryErr.InvalidRow while not pool.contains(self.error_row.term())
             or not pool.contains(self.effect_row.term());
         return error SummaryErr.InvalidRow while pool.tag_of(self.error_row.term()) != RawTermTag.error_row

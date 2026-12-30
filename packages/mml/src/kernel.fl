@@ -1,7 +1,7 @@
 use builtin.fmt.{ByteWriter, Display}
 use errors.{Limits, ReplayErr, deliver_replay_alloc}
 use pattern.{Arena, Node}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 use wire.{MMP1_MAGIC, MMT1_MAGIC, Reader}
 
@@ -11,10 +11,7 @@ use wire.{MMP1_MAGIC, MMT1_MAGIC, Reader}
     reachable global assumptions.
 -}
 pub struct CheckedJudgment
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub canonical_task: Vec<u8, .A = A, .allocator = allocator>,
     pub body: u32,
@@ -24,10 +21,7 @@ where
 }
 
 impl CheckedJudgment<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn task_view(*self) -> MemoryView {
         self.canonical_task.buffer()
@@ -75,10 +69,7 @@ derive Clone, Copy for Source;
 derive Clone, Copy for Row;
 
 struct Proof
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     rows: Vec<Row, .A = A, .allocator = allocator>,
     facts: Vec<Inclusion, .A = A, .allocator = allocator>,
@@ -86,10 +77,7 @@ where
 }
 
 impl Proof<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn new(patterns: usize) -> Self {
         Self { rows: Vec<Row, .A = A, .allocator = alloc>.new(), facts: Vec<Inclusion, .A = A, .allocator = alloc>.new(), patterns: patterns }
@@ -166,10 +154,7 @@ pub fn try_replay(
     certificate: Slice<u8>,
     .limits: Limits = Limits {},
 ) -> ![AllocErr, ReplayErr] CheckedJudgment<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     return error ReplayErr.Budget while task.len() > limits.bytes or certificate.len() > limits.bytes - task.len();
     var input = Reader { data: task }
@@ -235,19 +220,13 @@ pub fn replay(
     certificate: Slice<u8>,
     .limits: Limits = Limits {},
 ) -> !DecideAllocErr(allocator) !ReplayErr CheckedJudgment<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     deliver_replay_alloc<allocator>(try_replay<.A = A, .allocator = allocator>(task, certificate, .limits = limits))
 }
 
 impl Display for CheckedJudgment<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         output.write_str("(judgment (subset (mu (node ")!;

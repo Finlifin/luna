@@ -16,7 +16,7 @@ use luna_base.{
     TargetSpec,
 }
 use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -266,10 +266,7 @@ unsafe impl Send for CguAtomMeta {}
 unsafe impl Sync for CguAtomMeta {}
 
 pub struct AtomicCguSet
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     atoms: Vec<CguAtomMeta, .A = A, .allocator = allocator>,
 
@@ -279,10 +276,7 @@ where
 }
 
 impl AtomicCguSet<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn atoms_view(*self) -> MemoryView = self.atoms.buffer();
 

@@ -1,4 +1,4 @@
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, Id, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub enum AutomatonErr {
@@ -47,15 +47,12 @@ struct Span {
 derive Clone, Copy for Span;
 
 pub struct CharSet
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     ranges: Vec<Span, .A = A, .allocator = allocator>,
 }
 
-impl CharSet<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl CharSet<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn new() -> Self = Self { ranges: Vec<Span, .A = A, .allocator = alloc>.new() }
 
     pub fn range_count(*self) -> usize

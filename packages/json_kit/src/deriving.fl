@@ -63,7 +63,7 @@ use staged_lookup.{
     uniform_homogeneous_stride,
     uniform_key_width as sl_uniform_key_width,
 }
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.DecideAllocErr;
 use std.prelude.*;
 use std.simd.{Simd, native_lanes, u8x32}
 use writer.{
@@ -1333,8 +1333,7 @@ where
 pub fn abort_fields_mask(_reader: *JsonRawReader, ptr: *T, mask: u64)
 where
     T: Type,
-    A: Type,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires Type.predicates.is_struct(T),
 {
     drop_fields_mask<T>(ptr, mask);
@@ -1344,8 +1343,7 @@ where
 pub fn abort_fields_present(_reader: *JsonRawReader, ptr: *T, present: *bool)
 where
     T: Type,
-    A: Type,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires Type.predicates.is_struct(T),
 {
     const fields = T.fields(.include_private = true);
@@ -2869,10 +2867,7 @@ pub derive fn serialize_json(.wrap_key: ?str = null, .format: JsonFormat = JsonF
 -}
 pub derive fn from_json_cursor for CursorDeserialize<.json, JsonRawReader> {
     fn deserialize_cursor(cursor: *JsonRawReader, budget: DecodeBudget) -> &cursor.* !DecideAllocErr(allocator) !DeserializeErr Self
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         let value = decode_cursor<Self>(cursor, budget)!;
         value
@@ -2885,10 +2880,7 @@ pub derive fn from_json_cursor for CursorDeserialize<.json, JsonRawReader> {
 -}
 pub derive fn from_json_in_place for InPlaceDeserialize<.json, JsonRawReader> {
     fn deserialize_into(cursor: *JsonRawReader, budget: DecodeBudget, out: *MaybeUninit<Self>) -> !DecideAllocErr(allocator) !DeserializeErr void
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         inline when {
             Type.predicates.is_struct(Self) => decode_struct_into<Self>(cursor, budget, out)!,
@@ -2913,10 +2905,7 @@ pub derive fn from_json_batch for BatchDeserialize<.json, JsonRawReader> {
         budget: DecodeBudget,
         slots: Slice<MaybeUninit<Self>>,
     ) -> !DecideAllocErr(allocator) !DeserializeErr BatchDecodeStatus
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         inline if not Type.predicates.is_struct(Self) {
             meta.compilation.err("json_kit.from_json_batch only supports structs")
@@ -2936,9 +2925,7 @@ pub derive fn from_json for Deserialize<.json> {
     fn try_deserialize_cursor(cursor: *C, budget: DecodeBudget) -> &cursor.* !DecideAllocErr(allocator) !DeserializeErr ?Self
     where
         C :- DecodeCursor,
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+        use std.mem.alloc_params,
     {
         inline if C == JsonRawReader {
             return decode_cursor<Self>(cursor, budget)!;
@@ -2954,9 +2941,7 @@ pub derive fn from_json for Deserialize<.json> {
     ) -> !DecideAllocErr(allocator) !DeserializeErr ?BatchDecodeStatus
     where
         C :- DecodeCursor,
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+        use std.mem.alloc_params,
     {
         inline if C == JsonRawReader and Type.predicates.is_struct(Self) {
             return decode_struct_batch<Self>(cursor, budget, slots)!;
@@ -2966,10 +2951,7 @@ pub derive fn from_json for Deserialize<.json> {
     }
 
     fn deserialize(input: Slice<u8>) -> &input !DecideAllocErr(allocator) !DeserializeErr Self
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         var reader = JsonRawReader.from_validated_slice(input)!;
         let value = decode_cursor<Self>(reader.ref, DecodeBudget.new(.max_depth = 64usize))!;
@@ -2984,10 +2966,7 @@ pub derive fn from_json for Deserialize<.json> {
 -}
 pub derive fn deserialize_json_cursor(.deny_unknown_fields: bool = false, .max_depth: usize = 64usize) for CursorDeserialize<.json, JsonRawReader> {
     fn deserialize_cursor(cursor: *JsonRawReader, budget: DecodeBudget) -> &cursor.* !DecideAllocErr(allocator) !DeserializeErr Self
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         inline if not Type.predicates.is_struct(Self) {
             meta.compilation.err("json_kit.deserialize_json_cursor only supports structs")
@@ -3010,9 +2989,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
     fn try_deserialize_cursor(cursor: *C, budget: DecodeBudget) -> &cursor.* !DecideAllocErr(allocator) !DeserializeErr ?Self
     where
         C :- DecodeCursor,
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+        use std.mem.alloc_params,
     {
         inline if C == JsonRawReader and Type.predicates.is_struct(Self) {
             let end = budget.max_depth().min(max_depth);
@@ -3024,10 +3001,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
     }
 
     fn deserialize(input: Slice<u8>) -> &input !DecideAllocErr(allocator) !DeserializeErr Self
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         inline if not Type.predicates.is_struct(Self) {
             meta.compilation.err("json_kit.deserialize_json only supports structs")

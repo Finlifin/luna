@@ -9,7 +9,7 @@ use luna_base.{CompilerDiag, DiagSpan, SymId, diag_codes}
 use luna_lex.TokenKind;
 use parser.ParseCheckpoint;
 use source_map.{FileId, SourceMap}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 use builtin.text.FromStr;
@@ -26,9 +26,7 @@ impl:parse_macro_methods Cursor<map, file, A, alloc>
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn define_macro(*self, cp: ParseCheckpoint, header: Header) -> !AllocErr void {
         let focus = self.tok();

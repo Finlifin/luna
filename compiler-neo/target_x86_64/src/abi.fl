@@ -597,9 +597,7 @@ pub fn decode_sysv_ret_pair(
     ret_abi_aux_idx: usize,
 ) -> ?SysVPairLayout
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
     outcomes read(graph, graph.all_views()),
 {
     let ret_abi = graph.packet_aux(pkt, ret_abi_aux_idx)?;
@@ -616,10 +614,7 @@ pub fn decode_sysv_arg_abi(
     pkt: FlowPacket,
     start_aux_idx: usize,
 ) -> SysVParamAbiMap
-where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     var map = SysVParamAbiMap.empty();
     let aux_len = pkt.aux.len_usize();
@@ -649,9 +644,7 @@ fn flow_val_derived_from(
     depth: u8,
 ) -> bool
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
     outcomes read(graph, graph.all_views()),
 {
     return true while fv == target;
@@ -671,9 +664,7 @@ fn region_mutates_ptr_target(
     depth: u8,
 ) -> bool
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
     outcomes read(graph, graph.all_views()),
 {
     return false while depth >= 4u8;
@@ -728,9 +719,7 @@ fn infer_flow_agg_bytes(
     depth: u8,
 ) -> u32
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
     outcomes read(graph, graph.all_views(), arg_fvs, sizes) and system(),
 {
     for k in 0usize..arg_fvs.len() {
@@ -920,12 +909,8 @@ pub fn try_classify_theta_carried_aggregates(
     out_sizes: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> !AllocErr usize
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_binding,
     outcomes
         modify(out_sizes, graph, A.as(Allocator).alloc_state_view(alloc))
             and read(graph.all_views(), .heap)

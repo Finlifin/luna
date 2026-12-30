@@ -17,7 +17,7 @@ use luna_fcu.{FnVerificationSummary, VerifyFlags}
 use luna_iir.{IirParam, IirUnit}
 use luna_pool.TermId;
 use ops.{FlowIntBinOp, FlowOpKind, SimdMemMode, StateChainKind, purity_from_u3, purity_rank}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 use unroll.{flow_const_int_of, try_encode_packet_raw_tys}
@@ -61,10 +61,7 @@ unsafe impl Send for ParamPair {}
 unsafe impl Sync for ParamPair {}
 
 pub struct StatePartitionPlan
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub fn_purity: PurityTier,
     pub is_conservative: bool,
@@ -82,10 +79,7 @@ where
 }
 
 impl StatePartitionPlan<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn params_view(*self) -> MemoryView = self.param_partitions.buffer();
 
@@ -234,10 +228,7 @@ fn try_summary_upper_closure(
     sub_views: Slice<SummaryRootPair>,
     start: SummaryRootKey,
 ) -> !AllocErr Vec<SummaryRootKey, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var queue = Vec<SummaryRootKey, .A = A, .allocator = alloc>.new();
     queue.try_push(start)!;
@@ -262,10 +253,7 @@ fn try_summary_roots_separated(
     a: SummaryRootKey,
     b: SummaryRootKey,
 ) -> !AllocErr bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return false while a == b or sep_edges.is_empty();
     let upper_a = try_summary_upper_closure<.A = A, .alloc = alloc>(sub_views, a)!;
@@ -316,9 +304,7 @@ pub fn try_build_state_partition(
     .allow_summary_separation: bool = true,
 ) -> !AllocErr StatePartitionPlan<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         graph.mutate_view_outcomes(alloc, graph.state_view())
             and modify(unit)
@@ -691,9 +677,7 @@ pub fn build_state_partition(
     .allow_summary_separation: bool = true,
 ) -> !DecideAllocErr(alloc) StatePartitionPlan<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         graph.mutate_view_outcomes(alloc, graph.state_view())
             and modify(unit)
@@ -718,9 +702,7 @@ pub fn ensure_volatile_chain(
     plan: *StatePartitionPlan<.A = A, .allocator = alloc>,
 ) -> !AllocErr StateChainId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_view_outcomes(alloc, graph.state_view()) and modify(plan),
 {
     if plan.volatile_chain.* is v? do {
@@ -787,10 +769,7 @@ fn resolve_ptr_root(
     has_const: bool,
     depth: usize,
 ) -> Tuple<FlowValId, i64, bool>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if depth >= 8usize or ptr_val.is_region_arg() {
         return (ptr_val, extra_disp, has_const);
@@ -881,9 +860,7 @@ where
 
 pub fn resolve_mem_root_info(graph: *FlowGraph<.A = A, .allocator = alloc>, nid: FlowNodeId) -> ?MemRootInfo
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(graph, graph.all_views()),
 {
     let hot = graph.hot_row(nid)?;
@@ -972,9 +949,7 @@ pub fn is_non_escaping_stack_slot(
     slot_nid: FlowNodeId,
 ) -> bool
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(graph, graph.all_views()),
 {
     let shot? = graph.hot_row(slot_nid) else { return false; }
@@ -1094,9 +1069,7 @@ pub fn mem_accesses_separated(
     nid_b: FlowNodeId,
 ) -> bool
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(graph, graph.all_views()),
 {
     let ha? = graph.hot_row(nid_a) else { return false; }
@@ -1265,10 +1238,7 @@ where
 }
 
 fn next_free_disjoint_group(graph: *FlowGraph<.A = A, .allocator = alloc>) -> u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var max_g: u32 = 0u32;
     var has_any = false;
@@ -1290,10 +1260,7 @@ fn try_append_chain_to_region(
     rid: FlowRegionId,
     raw: u32,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var rrow = graph.region_row(rid).ok_or(FlowErr.InvalidRegionId)!;
     var has_in = false;
@@ -1338,10 +1305,7 @@ fn try_append_chain_to_enclosing(
     start_rid: FlowRegionId,
     chain: StateChainId,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let raw = chain.raw_u32();
     var cur: ?FlowRegionId = start_rid;
@@ -1425,10 +1389,7 @@ where
 }
 
 fn try_refine_ho_dosl_body(graph: *FlowGraph<.A = A, .allocator = alloc>) -> ![AllocErr, FlowErr] u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var refined: u32 = 0u32;
     let n = graph.node_count();
@@ -1596,9 +1557,7 @@ where
 
 pub fn try_refine_ho_dosl_chains(graph: *FlowGraph<.A = A, .allocator = alloc>) -> ![AllocErr, FlowErr] u32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     let tx = graph.begin_tx();
@@ -1628,9 +1587,7 @@ pub fn refine_ho_dosl_chains(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> !DecideAllocErr(alloc) !FlowErr u32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_refine_ho_dosl_chains(graph))

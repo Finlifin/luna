@@ -16,7 +16,6 @@ use ra_chordal.{
     compute_vreg_affinities,
 }
 use sched.{MicroArchProfile, ReservationTable, SchedInstDesc}
-use std.mem.Allocator;
 use std.prelude.*;
 use tx.MachTx;
 
@@ -43,8 +42,7 @@ pub fn is_unison_eligible(
     cfg: UnisonConfig,
 ) -> bool
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, .heap) and system(),
 {
     let n = func.block_inst_slice(block).len();
@@ -131,7 +129,7 @@ fn search_destinations(
     inst_def_mask: Array<u32, 4usize>,
     first: usize,
     lower_bound: u32,
-) where A :- Allocator, quote alloc: lift *A {
+) where use std.mem.alloc_binding {
     let iid = insts[cur_order.get(step).unwrap()].*;
     let ops = func.inst_operands(iid);
     for oi in first..ops.len() {
@@ -259,7 +257,7 @@ fn search_joint(
     table: ReservationTable,
     cur_makespan: u32,
     state: *SearchState,
-) where A :- Allocator, quote alloc: lift *A {
+) where use std.mem.alloc_binding {
     return while state.fuel_exhausted.*;
     state.nodes_explored.* += 1u64;
     if state.nodes_explored.* > cfg.max_search_nodes {
@@ -434,8 +432,7 @@ pub fn solve_unison_block(
     .cfg: UnisonConfig = UnisonConfig {},
 ) -> !RegAllocErr UnisonOutcome
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc),
 {
     return .fallback while not is_unison_eligible(func, block, cfg);
@@ -458,8 +455,7 @@ fn solve_live_block(
     cfg: UnisonConfig,
 ) -> !RegAllocErr UnisonOutcome
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc) and modify(live, vreg_affinity),
 {
     return .fallback while not is_unison_eligible(func, block, cfg);

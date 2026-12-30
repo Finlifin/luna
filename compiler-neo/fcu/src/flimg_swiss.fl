@@ -10,7 +10,6 @@ use flimg_terms.TermPlan;
 use flimg_writer.Section;
 use luna_base.{DeclId, ExtraSlice, StableHasher, StringPool, SymId, str_as_bytes}
 use mmap_kit.ReadView;
-use std.mem.Allocator;
 use std.prelude.*;
 use std.simd.Simd;
 
@@ -20,7 +19,7 @@ const EMPTY: u8 = 0x80u8;
 
 fn encode_strings(
     strings: *StringPool<.A = A, .allocator = alloc>,
-) -> !FlimgErr Section where A :- Allocator, quote alloc: lift *A {
+) -> !FlimgErr Section where use std.mem.alloc_binding {
     let n = strings.len();
     var result = Section.with_capacity(.string_pool, n, (n + 1usize) * 4usize + n * 12usize);
     var pos = 0u32;

@@ -16,25 +16,19 @@ use bigint_limbs.{
 }
 use numerics.{AbelianGroup, CommutativeRing, EuclideanDomain, Group, Monoid, NumericErr, Ring, Semigroup}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use std.string.String;
 
 pub struct BigInt
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     limbs: Vec<u32, .A = A, .allocator = allocator>,
     negative: bool,
 }
 
 fn push_u32_decimal(val: u32, pad9: bool, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if pad9 {
         var tmp = Array<u8, 9>.from_repeat(48u8);
@@ -71,10 +65,7 @@ where
 }
 
 impl BigInt<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn zero() -> Self {
         BigInt<.A = A, .allocator = alloc> { limbs: Vec<u32, .A = A, .allocator = alloc>.new(), negative: false }

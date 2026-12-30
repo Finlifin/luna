@@ -1,7 +1,7 @@
 use arena.ComptimeArena;
 use engine.ComptimeErr;
 use luna_pool.{RawTermTag, SemanticPool, TermId}
-use std.mem.{Allocator, DefaultAllocator, realloc_effect}
+use std.mem.realloc_effect;
 use std.prelude.*;
 use val.ComptimeVal;
 
@@ -16,15 +16,12 @@ pub struct SlotCell {
 derive Clone, Copy, Eq, Debug for SlotCell;
 
 pub struct ComptimeSlots
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     cells: Vec<SlotCell, .A = A, .allocator = allocator>,
 }
 
-impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl ComptimeSlots<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn new() -> Self {
         Self { cells: Vec<SlotCell, .A = A, .allocator = alloc>.new() }
     }

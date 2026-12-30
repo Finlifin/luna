@@ -109,9 +109,7 @@ impl VecByteSink {
     {- Creates a bump sink borrowing `vec` and its runtime-dependent allocator. -}
     pub fn from_vec(vec: *Vec<u8, .A = A, .allocator = alloc>) -> &(vec, alloc) Self
     where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+        use mem.allocator.alloc_binding,
         outcomes read(vec, alloc),
     {
         let len = vec.len();
@@ -147,9 +145,7 @@ impl VecByteSink {
     -}
     pub unsafe fn from_string(text: *String<.A = A, .allocator = alloc>) -> &(text, alloc) Self
     where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+        use mem.allocator.alloc_binding,
         outcomes modify(text) and read(alloc) and system(),
     {
         Self.from_vec(text.as_mut_vec())

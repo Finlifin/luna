@@ -127,10 +127,7 @@ impl SseWriter {
 }
 
 fn append_str_to_vec(v: *Vec<u8, .A = A, .allocator = alloc>, s: str)
-where
-    A: Type,
-    requires A :- std.mem.Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let sl = unsafe { builtin.Slice<u8>.from_raw_parts(s.ptr().addr(), s.len()) }
     let _ = v.extend_from_slice(sl);

@@ -1,5 +1,5 @@
 use std.io.IoErr;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, Id, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub enum Backing {
@@ -27,7 +27,7 @@ fn check_path(path: str) -> !VfsErr void {
     return error VfsErr.InvalidPath while path.is_empty() or path.contains("\x{0}");
 }
 
-struct Entry where A :- Allocator, quote alloc: lift *A {
+struct Entry where use std.mem.alloc_binding {
     path: String<.A = A, .allocator = alloc>,
     data: Vec<u8, .A = A, .allocator = alloc>,
     hidden: bool,
@@ -51,15 +51,12 @@ fn path_order(a: str, b: str) -> Order {
 
 -- An owned snapshot never consults a mutable filesystem after capture.
 pub struct Snapshot
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     files: Vec<Entry<A, allocator>, .A = A, .allocator = allocator>,
 }
 
-impl Snapshot<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl Snapshot<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     fn empty() -> Self = Self { files: Vec<Entry<A, alloc>, .A = A, .allocator = alloc>.new() }
     pub fn len(*self) -> usize = self.files.len();
     pub fn is_empty(*self) -> bool = self.files.is_empty();
@@ -132,16 +129,13 @@ impl Snapshot<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
 }
 
 pub struct Vfs
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     backing: Backing,
     overlay: Snapshot<.A = A, .allocator = allocator>,
 }
 
-impl Vfs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl Vfs<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn new(.backing: Backing = .disk) -> Self = Self { backing: backing, overlay: Snapshot<.A = A, .allocator = alloc>.empty() }
 
     -- Entries are valid until the next overlay mutation. The backing

@@ -30,7 +30,7 @@ use ops.{
     StateChainKind,
 }
 use soa_kit.{SoaRecord, SoaVec}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -147,10 +147,7 @@ unsafe impl Send for FlowUndoEntry {}
 unsafe impl Sync for FlowUndoEntry {}
 
 pub struct FlowGraph
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub physical_key: PhysicalCodegenKey,
     pub symbol: SymId,
@@ -175,10 +172,7 @@ where
 }
 
 impl FlowGraph<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn hot_view(*self) -> MemoryView = self.hot.buffer();
 

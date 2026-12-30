@@ -1,19 +1,16 @@
 use collections_ext.GraphErr;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 use storage.Csr;
 
 pub struct Dominators
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     parent: Vec<?usize, .A = A, .allocator = allocator>,
     boundaries: Vec<Vec<usize, .A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
 }
 
-impl Dominators<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl Dominators<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn immediate(*self, v: usize) -> ?usize {
         let p? = self.parent.get(v) else { return null; }
         let id? = p else { return null; }
@@ -69,7 +66,7 @@ impl Dominators<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
     }
 }
 
-impl:analysis Csr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:analysis Csr<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     -- Intersect initialized predecessor chains in reverse postorder until
     -- stable. Unreachable vertices never acquire parents.
     fn tree(*self, start: usize, reverse: bool) -> !AllocErr Dominators<.A = A, .allocator = alloc> {

@@ -15,7 +15,7 @@ use ids.{FlowNodeId, FlowRegionId, FlowValId, NestNodeId}
 use luna_base.ExtraSlice;
 use soa_kit.{SoaRecord, SoaVec}
 use std.mem.alloc_effect;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -34,10 +34,7 @@ unsafe impl Send for NestNodeRow {}
 unsafe impl Sync for NestNodeRow {}
 
 pub struct NestingTree
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     nodes: SoaVec<NestNodeRow, .A = A, .allocator = allocator>,
     extra: Vec<u32, .A = A, .allocator = allocator>,
@@ -52,10 +49,7 @@ fn contains_u32(slice: Slice<u32>, needle: u32) -> bool {
 }
 
 fn push_unique_sorted(buf: *Vec<u32, .A = A, .allocator = alloc>, val: u32) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return while contains_u32(buf.as_slice(), val);
     buf.try_push(val)!;
@@ -72,10 +66,7 @@ where
 }
 
 impl NestingTree<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn nodes_view(*self) -> MemoryView = self.nodes.buffer();
 
@@ -191,9 +182,7 @@ pub fn try_build_nesting_tree(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> !AllocErr NestingTree<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(graph) and alloc_effect(alloc),
 {
     let n_reg = graph.region_count();
@@ -304,9 +293,7 @@ pub fn build_nesting_tree(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> !DecideAllocErr(alloc) NestingTree<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(graph) and alloc_effect(alloc),
 {
     deliver_alloc<alloc>(try_build_nesting_tree(graph))

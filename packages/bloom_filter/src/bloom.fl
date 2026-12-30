@@ -17,7 +17,7 @@ use hashing.{
     f64_to_u64_trunc,
     usize_to_f64,
 }
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.DecideAllocErr;
 use std.prelude.*;
 
 const LN2: f64 = 0.6931471805599453;
@@ -48,10 +48,7 @@ pub fn optimal_num_hashes(num_bits: usize, expected_items: usize) -> !BloomErr u
 }
 
 pub struct BloomFilter
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     bits: BitSet<.A = A, .allocator = allocator>,
     num_bits: usize,
@@ -62,10 +59,7 @@ where
 }
 
 impl BloomFilter<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn buffer(*self) -> MemoryView {
         self.bits.buffer()
@@ -192,9 +186,7 @@ where
 
     fn is_compatible(*self, other: *BloomFilter<.A = B, .allocator = b>) -> bool
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use std.mem.alloc_binding as { A = B, alloc = b },
         outcomes read(self, other),
     {
         self.num_bits.* == other.num_bits.*
@@ -205,10 +197,7 @@ where
 
     -- SIMD-accelerated bitwise union of two compatible Bloom filters (cross-allocator).
     pub fn union_with(*self, other: *BloomFilter<.A = B, .allocator = b>) -> !BloomErr void
-    where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+    where use std.mem.alloc_binding as { A = B, alloc = b }
     {
         return error BloomErr.IncompatibleFilters while not self.is_compatible(other);
         self.bits.union_in_place(other.bits);
@@ -218,9 +207,7 @@ where
     -- SIMD-accelerated bitwise intersection of two compatible Bloom filters.
     pub fn intersect_with(*self, other: *BloomFilter<.A = B, .allocator = b>) -> !BloomErr void
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use std.mem.alloc_binding as { A = B, alloc = b },
         outcomes modify(self) and read(other) and kill(self.buffer()) and heap_effect(),
     {
         return error BloomErr.IncompatibleFilters while not self.is_compatible(other);

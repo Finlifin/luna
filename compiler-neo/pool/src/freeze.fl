@@ -6,18 +6,18 @@ use inference.{FreezeErr, InferTerm, InferTermId, InferenceArena}
 use luna_base.deliver_domain_alloc;
 use pool.SemanticPool;
 use runtime_env.RuntimeAtomKind;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, alloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, Id, alloc_effect}
 use std.prelude.*;
 use storage.PoolLocal;
 use term_ids.{RawTermTag, RuntimeEnvId, Sort, TypeRef}
 
-impl:freeze InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:freeze InferenceArena<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     fn check_scope(
         *self,
         pool: *SemanticPool<.A = P, .allocator = pa>,
         ty: TypeRef,
         allowed_scope: u32,
-    ) -> !FreezeErr void where P :- Allocator, quote pa: lift *P {
+    ) -> !FreezeErr void where use std.mem.alloc_binding as { A = P, alloc = pa } {
         return error FreezeErr.InvalidReference while not pool.contains(ty.core);
         pool.check_env_scope(ty.env, allowed_scope) match {
             0u8 => {},
@@ -34,8 +34,7 @@ impl:freeze InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quo
         .local: ?*PoolLocal = null,
     ) -> !DecideAllocErr(alloc) !DecideAllocErr(pa) !FreezeErr TypeRef
     where
-        P :- Allocator,
-        quote pa: lift *P,
+        use std.mem.alloc_binding as { A = P, alloc = pa },
         outcomes modify(self) and alloc_effect(alloc) and pool.substitute_outcomes(pa, local),
     {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
@@ -56,8 +55,7 @@ impl:freeze InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quo
         .local: ?*PoolLocal = null,
     ) -> ![AllocErr, FreezeErr] TypeRef
     where
-        P :- Allocator,
-        quote pa: lift *P,
+        use std.mem.alloc_binding as { A = P, alloc = pa },
         outcomes modify(self) and alloc_effect(alloc) and pool.substitute_outcomes(pa, local),
     {
         -- Fast zero-allocation path for directly frozen terms.

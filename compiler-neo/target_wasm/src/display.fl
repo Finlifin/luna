@@ -5,7 +5,6 @@
 use builtin.fmt.{ByteWriter, Display}
 use luna_base.ExtraSlice;
 use module.{WasmGlobalInit, WasmImportDesc, WasmModule}
-use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
 pure fn hex_nibble(n: u8) -> u8 {
@@ -53,9 +52,7 @@ fn write_name(
 ) -> !W.Err void
 where
     W :- ByteWriter,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     output.write_str("\"")!;
     for i in slice.start_usize()..slice.end_usize() {
@@ -92,9 +89,7 @@ fn write_global_init(output: *W, init: WasmGlobalInit) -> !W.Err void where W :-
 
 pub fn write_wasm_module_sexpr(module: *WasmModule<.A = A, .allocator = alloc>, output: *W) -> !W.Err void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     W :- ByteWriter,
 {
     output.write_str("(wasm-module")!;
@@ -244,19 +239,13 @@ where
 }
 
 pub struct WasmModuleDisplay
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub module: *WasmModule<.A = A, .allocator = allocator>,
 }
 
 impl Display for WasmModuleDisplay<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         write_wasm_module_sexpr<.A = A, .alloc = alloc, .W = W>(self.module.*, output)
@@ -264,10 +253,7 @@ where
 }
 
 pub fn dump_wasm_module(module: *WasmModule<.A = A, .allocator = alloc>) -> String
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var out = String.new();
     let _ = write_wasm_module_sexpr<.A = A, .alloc = alloc>(module, out.ref);

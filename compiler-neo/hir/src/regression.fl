@@ -356,7 +356,7 @@ test stage_zero_owner_projection {
     std.panic.assert_eq(first.as_str(), second.as_str());
 }
 
-use std.mem.{Allocator, ArenaAllocator, DecideAllocErr}
+use std.mem.{ArenaAllocator, DecideAllocErr}
 
 fn in_arena(
     tree: *AstTree<map, file>,
@@ -367,8 +367,7 @@ fn in_arena(
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     let pkg = PackageId.new(0u16).unwrap();
     var scope = resolve(tree, strings, pkg);

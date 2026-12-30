@@ -18,7 +18,6 @@ use luna_pool.{
 }
 use pipeline.{CodegenInfo, IirVerifyErr, VerificationSite}
 use std.collections.HashSet;
-use std.mem.Allocator;
 use std.prelude.*;
 use unit.{IirInstId, IirUnit, RawIirOp}
 use verify_edges.{SideInputs, check_side_tables, leaf_key, pattern_inputs}
@@ -295,8 +294,7 @@ pub fn verify_iir_unit(
     .info: ?*CodegenInfo = null,
 ) -> !IirVerifyErr void
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(unit, info) and modify(site) and pool.write_outcomes(std.mem.DefaultAllocator.default),
 {
     if site is cursor? do {
@@ -452,8 +450,7 @@ fn check_instructions(
     side: *SideInputs,
 ) -> !IirVerifyErr InstCheckFlags
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(unit, side),
 {
     var types = cache;
@@ -851,8 +848,7 @@ fn check_invocation(
     types: *Types,
 ) -> !IirVerifyErr void
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(unit, types),
 {
     let pool = types.pool.*;
@@ -918,8 +914,7 @@ fn check_dyn_cast(
     info: ?*CodegenInfo,
 ) -> !IirVerifyErr void
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(unit, types),
 {
     types.check(cast.subject)!;
@@ -987,8 +982,7 @@ fn check_closure(
     types: *Types,
 ) -> !IirVerifyErr void
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(unit, types),
 {
     let words = closure.parameters;
@@ -1021,7 +1015,7 @@ fn check_transfer(
     env: RuntimeEnvId,
     tag: RawTermTag,
     pool: *SemanticPool,
-) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+) -> !IirVerifyErr void where use std.mem.alloc_binding {
     let input =
         TypeRef
             .with_env(unit.ty_of(transfer.source).unwrap().term(), unit.env_of(transfer.source).unwrap());
@@ -1063,7 +1057,7 @@ fn check_catch_site(
     ty: TermId,
     id: IirInstId,
     pool: *SemanticPool,
-) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+) -> !IirVerifyErr void where use std.mem.alloc_binding {
     let source = unit.ty_of(site.source).unwrap().term();
     return error IirVerifyErr.ErrorEffectAbiMismatch while pool.tag_of(source)
         != RawTermTag.error_qualified;
@@ -1085,7 +1079,7 @@ fn check_request(
     types: *Types,
     ty: TermId,
     tag: RawTermTag,
-) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+) -> !IirVerifyErr void where use std.mem.alloc_binding {
     let pool = types.pool.*;
     return error IirVerifyErr.UnverifiedEffect while (req.abi matches .capturing or .async_request)
         and not unit.non_direct_effect_verified.*;
@@ -1103,7 +1097,7 @@ fn check_computation(
     ty: TermId,
     env: RuntimeEnvId,
     pool: *SemanticPool,
-) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+) -> !IirVerifyErr void where use std.mem.alloc_binding {
     if handler.stack_pool is scope? do {
         return error IirVerifyErr.ErrorEffectAbiMismatch while unit.op_of(scope.acquire) != RawIirOp.fn_ref
             or unit.op_of(scope.release) != RawIirOp.fn_ref
@@ -1124,8 +1118,7 @@ fn check_handler(
     types: *Types,
 ) -> !IirVerifyErr void
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(unit, types),
 {
     let pool = types.pool.*;
@@ -1168,7 +1161,7 @@ where
 fn check_cleanup(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     scope: payloads.Cleanup,
-) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+) -> !IirVerifyErr void where use std.mem.alloc_binding {
     var live = 0usize;
     for j in 0usize..scope.drops.len() {
         let drop = unit.input(scope.drops, j).unwrap();
@@ -1190,7 +1183,7 @@ fn check_callee_target(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     id: IirInstId,
     expected: DeclId,
-) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+) -> !IirVerifyErr void where use std.mem.alloc_binding {
     let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
     let target: ?DeclId = view match {
         .fn_ref(d) => d,
@@ -1205,7 +1198,7 @@ fn check_callee_target(
 fn check_callees(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     site: ?*VerificationSite,
-) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+) -> !IirVerifyErr void where use std.mem.alloc_binding {
     let n = unit.callees.len();
     return error IirVerifyErr.InvalidTableIndex while unit.callee_sites.len() != n;
     return while n == 0usize;
@@ -1430,7 +1423,7 @@ fn scopes(
     root: IirInstId,
     site: ?*VerificationSite,
     side: *SideInputs,
-) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+) -> !IirVerifyErr void where use std.mem.alloc_binding {
     let root_idx = root.index();
     var incoming = Vec<?Scope>.with_capacity(root_idx + 1usize);
     for _ in 0usize..root_idx {
@@ -1650,7 +1643,7 @@ fn check_all_labels(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     site: ?*VerificationSite,
     side: *SideInputs,
-) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+) -> !IirVerifyErr void where use std.mem.alloc_binding {
     let n = unit.inst_count();
     var enclosing = Vec<?usize>.with_capacity(n);
     for _ in 0usize..n {

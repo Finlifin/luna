@@ -933,7 +933,7 @@ impl:decl_access MappedFlimg {
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: u32,
         .trait_bound: bool = false,
-    ) -> !FlimgErr ?Vec<u32> where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr ?Vec<u32> where use std.mem.alloc_binding as { alloc = a } {
         let v = self.decl_view(index)!;
         let count = self.section(.decl_table).entry_count.as(usize);
         let (base, total) = self.contract_column_info(v, if trait_bound { 2usize } else { 0usize })!;
@@ -979,7 +979,7 @@ impl:decl_access MappedFlimg {
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: u32,
         .trait_bound: bool = false,
-    ) -> !FlimgErr ?Vec<u32> where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr ?Vec<u32> where use std.mem.alloc_binding as { alloc = a } {
         let v = self.decl_view(index)!;
         let count = self.section(.decl_table).entry_count.as(usize);
         let (base, total) = self.contract_column_info(v, if trait_bound { 3usize } else { 1usize })!;
@@ -1025,7 +1025,7 @@ impl:decl_access MappedFlimg {
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: u32,
         exits: bool,
-    ) -> !FlimgErr ?Vec<u32> where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr ?Vec<u32> where use std.mem.alloc_binding as { alloc = a } {
         let v = self.decl_view(index)!;
         let count = self.section(.decl_table).entry_count.as(usize);
         let (base, total) = self.contract_column_info(v, exits.select(5usize, 4usize))!;
@@ -1077,7 +1077,7 @@ impl:decl_access MappedFlimg {
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: u32,
-    ) -> !FlimgErr ?Vec<TermId> where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr ?Vec<TermId> where use std.mem.alloc_binding as { alloc = a } {
         let v = self.decl_view(index)!;
         let count = self.section(.decl_table).entry_count.as(usize);
         let (base, _) = self.contract_column_info(v, 6usize)!;
@@ -1106,7 +1106,7 @@ impl:decl_access MappedFlimg {
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: u32,
-    ) -> !FlimgErr ?TermId where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr ?TermId where use std.mem.alloc_binding as { alloc = a } {
         let v = self.decl_view(index)!;
         let direct_start = self.direct_view_base(v)!;
         let raw = self.word(.decl_table, direct_start + 4usize * index.as(usize))!;
@@ -1118,7 +1118,7 @@ impl:decl_access MappedFlimg {
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: u32,
-    ) -> !FlimgErr ?WhereTemplatePayload where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr ?WhereTemplatePayload where use std.mem.alloc_binding as { alloc = a } {
         let _ = self.decl_view(index)!;
         let count = self.section(.decl_table).entry_count.as(usize);
         let tail = self.decl_tail_offsets.get_copy().ok_or(FlimgErr.InvalidRecord)!;
@@ -1167,7 +1167,7 @@ impl:decl_access MappedFlimg {
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: u32,
-    ) -> !FlimgErr Vec<u32> where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr Vec<u32> where use std.mem.alloc_binding as { alloc = a } {
         let v = self.decl_view(index)!;
         let count = self.section(.decl_table).entry_count.as(usize);
         let base = if self.decl_tail_offsets.get_copy() is cached? do {
@@ -1210,7 +1210,7 @@ impl:decl_access MappedFlimg {
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: u32,
-    ) -> !FlimgErr DeclMeta where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr DeclMeta where use std.mem.alloc_binding as { alloc = a } {
         self.cached_header(pool, index)!.meta
     }
 
@@ -1218,7 +1218,7 @@ impl:decl_access MappedFlimg {
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: u32,
-    ) -> !FlimgErr DecodedHeader where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr DecodedHeader where use std.mem.alloc_binding as { alloc = a } {
         let page = index.as(usize) / PAGE_ROWS;
         if self.header_owner.* == pool.session_id() {
             let block = self.header_pages.get_ref(page).ok_or(FlimgErr.InvalidHandle)!;
@@ -1253,7 +1253,7 @@ impl:decl_access MappedFlimg {
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: u32,
-    ) -> !FlimgErr DecodedHeader where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr DecodedHeader where use std.mem.alloc_binding as { alloc = a } {
         let v = self.decl_view(index)!;
         let flags = col(v, 2usize);
         let abi_word = col(v, 20usize);
@@ -1352,7 +1352,7 @@ impl:decl_access MappedFlimg {
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: u32,
-    ) -> !FlimgErr ?luna_pool.FrozenConstant where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr ?luna_pool.FrozenConstant where use std.mem.alloc_binding as { alloc = a } {
         let raw = col(self.decl_view(index)!, 9usize);
         return null while raw == u32.MAX;
         let term = decode_term_in(pool, self.image_idx.*, raw)!;
@@ -1366,7 +1366,7 @@ impl:decl_access MappedFlimg {
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: u32,
-    ) -> !FlimgErr ?luna_pool.TypeId where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr ?luna_pool.TypeId where use std.mem.alloc_binding as { alloc = a } {
         let v = self.decl_view(index)!;
         let raw = col(v, 3usize);
         return null while raw == u32.MAX;
@@ -1405,7 +1405,7 @@ impl:decl_access MappedFlimg {
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: u32,
         i: usize,
-    ) -> !FlimgErr Tuple<SymId, bool> where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr Tuple<SymId, bool> where use std.mem.alloc_binding as { alloc = a } {
         let r = self.metadata(pool, index)!.fields;
         return error FlimgErr.InvalidHandle while i >= r.len_usize();
         let start = self.section(.decl_table).entry_count.as(usize) * STRIDE;
@@ -1421,7 +1421,7 @@ impl:decl_access MappedFlimg {
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: u32,
         i: usize,
-    ) -> !FlimgErr TermId where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr TermId where use std.mem.alloc_binding as { alloc = a } {
         let r = self.metadata(pool, index)!.fields;
         return error FlimgErr.InvalidHandle while i >= r.len_usize();
         let start = self.section(.decl_table).entry_count.as(usize) * STRIDE;
@@ -1434,7 +1434,7 @@ impl:decl_access MappedFlimg {
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: u32,
         i: usize,
-    ) -> !FlimgErr DeclId where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr DeclId where use std.mem.alloc_binding as { alloc = a } {
         let header = self.cached_header(pool, index)!;
         let r = header.meta.associated;
         return error FlimgErr.InvalidHandle while i >= r.len_usize();

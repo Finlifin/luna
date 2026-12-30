@@ -11,16 +11,16 @@ use luna_base.{StringPool, deliver_domain_alloc, emit_diag}
 use luna_lex.{LexErr, TokenKind, TokenStream, decode_string_literal, tokenize_file}
 use luna_syntax.{AstId, AstTag, AstTree, parse_file}
 use source_map.{FileId, SourceMap}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
-struct IgnoreRule where A :- Allocator, quote alloc: lift *A {
+struct IgnoreRule where use std.mem.alloc_binding {
     pattern: Glob<.A = A, .allocator = alloc>,
     component: bool,
     directory: bool,
 }
 
-impl IgnoreRule<A, alloc> where A :- Allocator, quote alloc: lift *A {
+impl IgnoreRule<A, alloc> where use std.mem.alloc_binding {
     fn accepts(*self, path: str) -> !AllocErr bool {
         if self.component.* {
             for part in path.split("/") {
@@ -39,16 +39,13 @@ impl IgnoreRule<A, alloc> where A :- Allocator, quote alloc: lift *A {
 }
 
 pub struct FormatSettings
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub style: FormatConfig,
     ignore: Vec<IgnoreRule<A, allocator>, .A = A, .allocator = allocator>,
 }
 
-impl FormatSettings<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl FormatSettings<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn parse(source: str) -> !DecideAllocErr(alloc) !FormatErr Self {
         deliver_domain_alloc<alloc>(FormatErr, Self.read(source))
     }

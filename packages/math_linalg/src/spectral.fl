@@ -7,7 +7,7 @@ use complex.Complex;
 use numerics.NumericErr;
 use simd_kernels.{sum_f64, sum_sq_diff}
 use std.collections.Vec;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 pub const PI: f64 = math.consts.f64.PI;
@@ -60,10 +60,7 @@ fn transform(buf: Slice<Complex>, inverse: bool) {
 }
 
 fn transform_copy(input: Slice<Complex>, inverse: bool) -> !DecideAllocErr(allocator) !NumericErr Vec<Complex, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     let n = input.len();
     return error NumericErr.DimensionMismatch while n == 0usize or not n.is_power_of_two();
@@ -74,28 +71,19 @@ where
 }
 
 pub fn fft(input: Slice<Complex>) -> !DecideAllocErr(allocator) !NumericErr Vec<Complex, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     transform_copy<.A = A, .allocator = allocator>(input, false)
 }
 
 pub fn ifft(input: Slice<Complex>) -> !DecideAllocErr(allocator) !NumericErr Vec<Complex, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     transform_copy<.A = A, .allocator = allocator>(input, true)
 }
 
 pub fn fft_real(samples: Slice<f64>) -> !DecideAllocErr(allocator) !NumericErr Vec<Complex, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     let n = samples.len();
     return error NumericErr.DimensionMismatch while n == 0usize or not n.is_power_of_two();
@@ -108,10 +96,7 @@ where
 }
 
 pub fn magnitude_spectrum(bins: Slice<Complex>) -> !DecideAllocErr(allocator) Vec<f64, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     var mags = Vec<f64, .A = A, .allocator = allocator>.with_capacity(bins.len())!;
     for i in 0usize..bins.len() {
@@ -142,10 +127,7 @@ pub fn std_dev(data: Slice<f64>, .sample: bool = false) -> !NumericErr f64 {
 }
 
 pub fn median(data: Slice<f64>) -> !DecideAllocErr(allocator) !NumericErr f64
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     let n = data.len();
     return error NumericErr.DomainError while n == 0usize;

@@ -9,16 +9,14 @@ use luna_base.{FnModifiers, Visibility, diag_codes}
 use luna_lex.TokenKind;
 use parser.ParseCheckpoint;
 use source_map.{FileId, SourceMap}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 impl:parse_item_methods Cursor<map, file, A, alloc>
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     -- Contextual modifiers are ordinary identifiers outside their
     -- declaration prefix. Lookahead and consumption use the same test.

@@ -1,6 +1,6 @@
 use collections_ext.GraphErr;
 use std.mem.is_default_allocator;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 use storage.Csr;
 
@@ -9,7 +9,7 @@ struct Frame {
     next: usize,
 }
 
-impl:walks Csr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:walks Csr<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     fn breadth(*self, start: usize) -> !AllocErr Vec<usize, .A = A, .allocator = alloc> {
         var seen = self.filled(false)!;
         var order = Vec<usize, .A = A, .allocator = alloc>.new();

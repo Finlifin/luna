@@ -21,7 +21,7 @@ use luna_base.{
     spend_fuel,
 }
 use soa_kit.{SoaRecord, SoaVec}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 use target_spec.{IsaFeatureMask, TargetLayoutSpec}
@@ -65,9 +65,7 @@ pub struct ForkedPayload where O: Type {
 pub enum PassOutput
 where
     O: Type,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     single(O),
     forked { dispatch_stub: ?O, children: Vec<ForkedPayload<O>, .A = A, .allocator = allocator> },
@@ -177,20 +175,14 @@ pub struct PassNodeRow {
 derive Clone, Copy, Eq, Debug, SoaRecord for PassNodeRow;
 
 pub struct PassDag
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     nodes: SoaVec<PassNodeRow, .A = A, .allocator = allocator>,
     extra: Vec<u32, .A = A, .allocator = allocator>,
 }
 
 impl PassDag<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn nodes_view(*self) -> MemoryView = self.nodes.buffer();
 

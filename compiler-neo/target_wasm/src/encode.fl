@@ -14,7 +14,7 @@ use leb128.{
     try_encode_uleb32,
 }
 use luna_base.deliver_domain_alloc;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 use types.{
     BlockType,
@@ -136,10 +136,7 @@ impl ElseGuard {
 
 {- Owning DOD Wasm32 function body builder (explicit `spec fn -> MemoryView`, no `AsCell`). -}
 pub struct WasmFuncBody
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub param_count: u32,
     pub total_locals: u32,
@@ -149,10 +146,7 @@ where
 }
 
 impl WasmFuncBody<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn code_view(*self) -> MemoryView = self.code.buffer();
 
@@ -905,9 +899,7 @@ where
         out: *Vec<u8, .A = OA, .allocator = oa>,
     ) -> ![AllocErr, WasmErr] void
     where
-        OA: Type,
-        requires OA :- Allocator,
-        quote oa: lift *OA,
+        use std.mem.alloc_binding as { A = OA, alloc = oa },
         outcomes byte_append_outcomes(out, oa) and read(self),
     {
         return error WasmErr.InvalidControlNesting while self.depth.* != 0u32;
@@ -939,9 +931,7 @@ where
         out: *Vec<u8, .A = OA, .allocator = oa>,
     ) -> !DecideAllocErr(oa) !WasmErr void
     where
-        .OA: Type = DefaultAllocator,
-        requires OA :- Allocator,
-        quote .oa: lift *OA = DefaultAllocator.default,
+        use std.mem.alloc_params as { A = OA, allocator = oa },
         outcomes byte_append_outcomes(out, oa) and read(self),
     {
         deliver_domain_alloc<oa>(WasmErr, self.try_encode_code_entry<.OA = OA, .oa = oa>(out))

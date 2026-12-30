@@ -7,7 +7,7 @@
 use errors.PipelineErr;
 use ids.{DomainId, HydrateGroupId, RulePkgId}
 use luna_base.{Blake3Hasher, DeclId, Digest128, Digest256, StringPool, SymId, deliver_domain_alloc}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -155,10 +155,7 @@ pub pure fn validate_section_align(bytes: usize) -> !PipelineErr u32 {
 }
 
 pub struct AugmentPlan
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub route_domain: ?DomainId = null,
     pub profile: ?OptProfile = null,
@@ -176,10 +173,7 @@ where
 }
 
 impl AugmentPlan<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn rules_view(*self) -> MemoryView = self.rules.buffer();
 

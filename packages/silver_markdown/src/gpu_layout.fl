@@ -23,7 +23,6 @@ use silver_layout.{CornerRadii, Rect, Size, Vec2, f32_abs, f32_clamp, f32_max, f
 use silver_raster.FillStyle;
 use silver_text.{FontErr, GlyphAtlas, InkSpans, RunRange, SelectionRun, SelectionSource, TextShaper, TextStyle}
 use std.collections.Vec;
-use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 use theme.MarkdownTheme;
 use types.{
@@ -389,9 +388,7 @@ pub fn layout_markdown_into(
     .direction: Direction = Direction.ltr,
 ) -> !MarkdownErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires layout_inputs_separated(doc, scene, shaper, atlas),
     outcomes modify(doc, shaper, atlas, scene) and kill(shaper, atlas, scene.all_storage()) and heap_effect(),
 {
@@ -409,9 +406,7 @@ fn layout_markdown_inner(
     .recycle_atlas: bool = false,
 ) -> !MarkdownErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires layout_inputs_separated(doc, scene, shaper, atlas),
 {
     return error MarkdownErr.InvalidViewport while not viewport_width.is_finite() or viewport_width < 48.0f32;
@@ -478,9 +473,7 @@ pub fn layout_markdown(
     .direction: Direction = Direction.ltr,
 ) -> !MarkdownErr MarkdownScene
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(shaper, atlas),
     outcomes modify(doc, shaper, atlas) and kill(shaper, atlas) and heap_effect(),
 {
@@ -504,9 +497,7 @@ fn layout_block(
     scene: *MarkdownScene,
 ) -> !MarkdownErr f32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires layout_inputs_separated(doc, scene, shaper, atlas),
 {
     let blk = doc.block(bid);
@@ -720,9 +711,7 @@ fn layout_list_item(
     scene: *MarkdownScene,
 ) -> !MarkdownErr f32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires layout_inputs_separated(doc, scene, shaper, atlas),
 {
     let blk = doc.block(item_id);
@@ -831,9 +820,7 @@ fn layout_code_block(
     scene: *MarkdownScene,
 ) -> !MarkdownErr f32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires layout_inputs_separated(doc, scene, shaper, atlas),
 {
     let th = ctx.theme.*;
@@ -1022,9 +1009,7 @@ fn layout_math_block(
     scene: *MarkdownScene,
 ) -> !MarkdownErr f32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires layout_inputs_separated(doc, scene, shaper, atlas),
 {
     let th = ctx.theme.*;
@@ -1076,9 +1061,7 @@ fn layout_table(
     scene: *MarkdownScene,
 ) -> !MarkdownErr f32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires layout_inputs_separated(doc, scene, shaper, atlas),
 {
     let th = ctx.theme.*;
@@ -1177,9 +1160,7 @@ fn layout_inline_range(
     scene: *MarkdownScene,
 ) -> !MarkdownErr f32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires layout_inputs_separated(doc, scene, shaper, atlas),
 {
     layout_inline_range_aligned(doc, start, count, x, y, max_width, font_px, base_ink, force_bold, TableAlign.none, ctx, shaper, atlas, scene)
@@ -1202,9 +1183,7 @@ fn layout_inline_range_aligned(
     scene: *MarkdownScene,
 ) -> !MarkdownErr f32
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires layout_inputs_separated(doc, scene, shaper, atlas),
 {
     let lh = TextStyle.new(font_px).line_height();

@@ -20,7 +20,7 @@ use encoding.{Word, data_is_decl, data_is_symbol, data_is_term}
 use luna_base.{Blake3Hasher, DeclId, Digest128, GlobalRuntimeId, SymId, deliver_domain_alloc}
 use pool.SemanticPool;
 use std.collections.HashMap;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use term_ids.{RawTermTag, Sort, TermId, TypeRef}
 use worlds.{TypeIdErr, TypeIdWorld}
@@ -28,10 +28,7 @@ use worlds.{TypeIdErr, TypeIdWorld}
 const TYPE_ID_DOMAIN: str = "flurry:type_id:v1";
 
 pub struct PoolTypeIdWorld
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pool: *SemanticPool<.A = A, .allocator = allocator>,
     cache: HashMap<TermId, Digest128, .A = A, .allocator = allocator>,
@@ -165,7 +162,7 @@ fn is_incomplete_term(tag: RawTermTag) -> bool {
     }
 }
 
-impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl PoolTypeIdWorld<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     spec fn bind_outcomes(*self, allocator: *A) -> MemoryEffect =
         realloc_effect(self, union_view(self.names.buffer(), self.cache.buffer()), allocator)
             and io_effect();

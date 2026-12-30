@@ -1,6 +1,6 @@
 use index_vec.Idx;
 use std.hash.{Hash, Hasher, RapidHasher}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use storage.Storage;
 
@@ -14,8 +14,7 @@ struct Node
 where
     T :- Eq,
     Tag,
-    A :- Allocator,
-    quote allocator: lift *A,
+    use std.mem.alloc_binding as { alloc = allocator },
 {
     label: T,
     edges: Vec<Idx<Tag>, .A = A, .allocator = allocator>,
@@ -25,8 +24,7 @@ impl Node<T, Tag, A, alloc>
 where
     T :- Eq,
     Tag,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn same(*self, label: *T, children: Slice<Idx<Tag>>) -> bool {
         return false while self.edges.len() != children.len() or not self.label.eq(label);
@@ -43,9 +41,7 @@ pub struct HashCons
 where
     T :- Eq + Hash,
     .Tag: Type = T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     nodes: Storage<Tag, Node<T, Tag, A, allocator>, A, allocator>,
 }
@@ -54,8 +50,7 @@ impl HashCons<T, .Tag = Tag, .A = A, .allocator = alloc>
 where
     T :- Eq + Hash,
     Tag,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn new() -> Self {
         Self { nodes: Storage<Tag, Node<T, Tag, A, alloc>, A, alloc>.new() }

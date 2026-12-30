@@ -18,7 +18,7 @@ use errors.{BaseErr, deliver_domain_alloc}
 use hash.{Digest128, stable_hash64_str}
 use ids.SymId;
 use std.mem.Arc;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Mutex, RwLock}
 
@@ -42,7 +42,7 @@ derive Clone, Copy, Eq, Debug for SymEntry;
 -- A movable, read-only directory for interner clients that need the
 -- identity of a symbol but cannot borrow the growing UTF-8 storage.
 -- Only the interner can append. No session ordinal enters the digest.
-struct SymbolRows where A :- Allocator, quote alloc: lift *A {
+struct SymbolRows where use std.mem.alloc_binding {
     lock: RwLock<u8>,
     pages: Vec<Vec<Digest128, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
 }
@@ -59,15 +59,12 @@ fn key_page(index: usize) -> Tuple<usize, usize> {
 }
 
 pub struct SymbolKeys
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     keys: Arc<SymbolRows<A, allocator>, .A = A, .allocator = allocator>,
 }
 
-impl SymbolKeys<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl SymbolKeys<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     fn create() -> !AllocErr Self {
         var pages =
             Vec<Vec<Digest128, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>
@@ -108,10 +105,7 @@ impl SymbolKeys<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
 }
 
 pub struct StringPool
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     -- Source text is packed before handing the pool to workers. Each
     -- synthesized string owns immutable bytes so publishing a new symbol
@@ -128,10 +122,7 @@ where
 }
 
 impl StringPool<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn buffer(*self) -> MemoryView {
         -- Generated text lives in each owned string allocation. Its

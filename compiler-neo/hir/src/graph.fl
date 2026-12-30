@@ -6,7 +6,7 @@
 use ir.{FileHir, HirExprId, HirExprTag, HirItemId, HirOwnerRecord, HirPatId, HirPatTag, HirTakeViewKind}
 use luna_base.{ExtraSlice, ItemRelSpan, SymId}
 use soa_kit.SoaRecord;
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 ^attrs.layout.base_type(u32)
@@ -148,7 +148,7 @@ struct Link {
 
 derive Clone, Copy, SoaRecord for Link;
 
-impl:node_access FileHir<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:node_access FileHir<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn root_id(*self) -> ?HirNodeId = self.root.*;
 
     pub fn node_count(*self) -> usize = self.nodes.len();

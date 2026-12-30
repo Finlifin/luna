@@ -16,19 +16,19 @@ use luna_body_ir.{BodyIr, BodyWordSource}
 use luna_pool.{RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeLayout}
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use std.collections.HashMap;
-use std.mem.{AllocErr, Allocator, realloc_effect}
+use std.mem.{AllocErr, realloc_effect}
 use std.prelude.*;
 use std.sync.{Barrier, Send}
 use verify_summary.FnVerificationSummary;
 
-struct MappedBodySource where A :- Allocator, quote alloc: lift *A {
+struct MappedBodySource where use std.mem.alloc_binding {
     mapped: MappedBody,
     pool: *SemanticPool<.A = A, .allocator = alloc>,
     pos: usize = 0usize,
     env_cache: Vec<?RuntimeEnvId> = Vec<?RuntimeEnvId>.new(),
 }
 
-impl BodyWordSource for MappedBodySource<A, alloc> where A :- Allocator, quote alloc: lift *A {
+impl BodyWordSource for MappedBodySource<A, alloc> where use std.mem.alloc_binding {
     assoc Err: Type = FlimgErr;
 
     fn get(*self) -> !FlimgErr u32 {
@@ -132,7 +132,7 @@ impl ImplLane for u8 {
     pure fn lane_u32(self) -> u32 = if self == 255u8 { u32.MAX } else { self.as(u32) }
 }
 
-impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:frozen_queries Fcu<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn image_at(*self, image_idx: u32) -> &self ?*MappedFlimg =
         self.mounted_images.get_ref(image_idx.as(usize));
 
@@ -318,7 +318,7 @@ impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote 
     }
 }
 
-impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:decl_queries Fcu<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn simd_storage(*self) -> ?DeclId = self.decls.published.vector_storage();
 
     pub fn upstream(*self, id: DeclId) -> &self ?*MappedFlimg {

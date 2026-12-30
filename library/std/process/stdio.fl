@@ -13,7 +13,6 @@ use hal.fd.OwnedFd;
 use io.errors.IoErr;
 use io.reader.Reader;
 use io.writer.Write;
-use mem.allocator.{Allocator, DefaultAllocator}
 
 -- ── Stdio Configuration ──────────────────────────────────────────────────────
 {- Configuration for a child process's standard I/O stream (`stdin`/`stdout`/`stderr`). -}
@@ -209,10 +208,7 @@ impl Reader for ChildStderr {
 -- ── Output ───────────────────────────────────────────────────────────────────
 {- Captured exit status, stdout bytes, and stderr bytes of a finished child process. -}
 pub struct Output
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use mem.allocator.alloc_params
 {
     pub status: ExitStatus,
     -- Distinct from a child that voluntarily returns the same exit code.
@@ -222,10 +218,7 @@ where
 }
 
 impl Output<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     pub fn exit_status(*self) -> ExitStatus = self.status.*;
 
@@ -249,10 +242,7 @@ where
 }
 
 impl Debug for Output<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("Output { status: ")!;

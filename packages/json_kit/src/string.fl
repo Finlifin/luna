@@ -3,7 +3,7 @@ use builtin.fmt.ByteWriter;
 use codec.{JsonDecode, JsonEncode}
 use reader.{JsonRawReader, read_string_bounded}
 use serialization.{DeserializeErr, SerializeErr}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, is_default_allocator}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, is_default_allocator}
 use std.prelude.*;
 use std.simd.native_lanes;
 use std.string.CompactStr;
@@ -17,10 +17,7 @@ use writer.JsonRawSink;
     while inheriting exact 24B layout, 23B inline SSO, and `?JsonString` niche.
 -}
 pub struct JsonString
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     inner: CompactStr<.A = A, .allocator = allocator>,
 }
@@ -28,10 +25,7 @@ where
 const CAPACITY: usize = Type.size_of(usize) * 3usize - 1usize;
 
 impl JsonString<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub pure fn inline_capacity() -> usize = CompactStr.inline_capacity();
 
@@ -78,10 +72,7 @@ where
 }
 
 unsafe impl OptionCase for JsonString<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     ^inline_always
     pure fn option_case_is_some(*self) -> bool {
@@ -95,10 +86,7 @@ where
 }
 
 impl JsonDecode for JsonString<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         let start = reader.position();
@@ -168,10 +156,7 @@ where
 }
 
 impl JsonEncode for JsonString<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     ^inline_always
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {

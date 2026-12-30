@@ -2,7 +2,6 @@ use async_runtime.{PollState, WakerHandle}
 use builtin.{Type, bool, u64}
 use errors.HttpErr;
 use headers.Headers;
-use std.mem.{Allocator, DefaultAllocator}
 use types.{Method, StatusCode, Version}
 use wire.OwnedUri;
 
@@ -22,9 +21,7 @@ pub trait HttpBody {
 pub struct HttpRequest
 where
     B,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     method: Method,
     uri: OwnedUri<.A = A, .allocator = allocator>,
@@ -36,9 +33,7 @@ where
 impl HttpRequest<B, .A = A, .allocator = alloc>
 where
     B,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn new(
         method: Method,
@@ -78,9 +73,7 @@ where
 pub struct HttpResponse
 where
     B,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     status: StatusCode,
     version: Version,
@@ -91,9 +84,7 @@ where
 impl HttpResponse<B, .A = A, .allocator = alloc>
 where
     B,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn new(status: StatusCode, version: Version, headers: Headers<.A = A, .allocator = alloc>, body: B) -> Self {
         HttpResponse<B, .A = A, .allocator = alloc> { status: status, version: version, headers: headers, body: body }

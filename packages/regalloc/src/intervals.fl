@@ -1,6 +1,6 @@
 use index_vec.{Idx, IndexVec}
 use plan.Allocation;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub enum RegErr {
@@ -33,15 +33,12 @@ impl Interval {
 }
 
 pub struct Intervals
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     rows: IndexVec<Interval, Interval, .A = A, .allocator = allocator>,
 }
 
-impl Intervals<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl Intervals<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub pure fn new() -> Self = Self { rows: IndexVec<Interval, Interval, .A = A, .allocator = alloc>.new() }
     pub fn len(*self) -> usize = self.rows.len();
     pub fn get(*self, id: VReg) -> ?Interval = self.rows.get(id);

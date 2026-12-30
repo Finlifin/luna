@@ -10,7 +10,7 @@ use luna_base.{Digest128, ExtraSlice}
 use pages.Pages;
 use readonly.ReadonlyLane;
 use std.collections.HashMap;
-use std.mem.{AllocErr, Allocator, Box}
+use std.mem.{AllocErr, Box}
 use std.prelude.*;
 use std.sync.{AtomicBool, AtomicU32, AtomicUsize, Mutex, RwLock, Send}
 use term_ids.{RawTermTag, TermId}
@@ -86,14 +86,14 @@ fn row_location(offset: usize) -> Tuple<usize, usize, usize> {
     ((shift - FIRST_ROW_SHIFT + 1u32).as(usize), width, offset - width)
 }
 
-struct RowChunk where A :- Allocator, quote alloc: lift *A {
+struct RowChunk where use std.mem.alloc_binding {
     published: AtomicU32,
     entries: Vec<Vec<RowEntry, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
     extra: Pages<u32, A, alloc>,
     extra_tail: usize,
 }
 
-impl RowChunk<A, alloc> where A :- Allocator, quote alloc: lift *A {
+impl RowChunk<A, alloc> where use std.mem.alloc_binding {
     fn try_new(chunk_id: u32) -> !AllocErr Self {
         var entries =
             Vec<Vec<RowEntry, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>
@@ -209,11 +209,11 @@ impl RowChunk<A, alloc> where A :- Allocator, quote alloc: lift *A {
     }
 }
 
-struct L2Table where A :- Allocator, quote alloc: lift *A {
+struct L2Table where use std.mem.alloc_binding {
     chunks: Vec<AtomicUsize, .A = A, .allocator = alloc>,
 }
 
-impl L2Table<A, alloc> where A :- Allocator, quote alloc: lift *A {
+impl L2Table<A, alloc> where use std.mem.alloc_binding {
     fn try_new() -> !AllocErr Self {
         var chunks = Vec<AtomicUsize, .A = A, .allocator = alloc>.try_with_capacity(DIR_L2_LEN)!;
         for _ in 0usize..DIR_L2_LEN {
@@ -252,13 +252,13 @@ impl PoolLocal {
     pub fn remaining(*self) -> u32 = self.limit.* - self.cursor.*;
 }
 
-struct LocalSlab where A :- Allocator, quote alloc: lift *A {
+struct LocalSlab where use std.mem.alloc_binding {
     dir_l1: Array<AtomicUsize, DIR_L1_LEN>,
     next_chunk: AtomicU32,
     shared_writer: Mutex<SharedCursor>,
 }
 
-impl Drop for LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
+impl Drop for LocalSlab<A, alloc> where use std.mem.alloc_binding {
     fn drop(*self) {
         for l1 in 0usize..DIR_L1_LEN {
             let l2_addr = self.dir_l1[l1].swap(0usize, .acq_rel);
@@ -279,7 +279,7 @@ impl Drop for LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
     }
 }
 
-impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
+impl LocalSlab<A, alloc> where use std.mem.alloc_binding {
     fn new() -> Self {
         Self {
             dir_l1: Array<AtomicUsize, DIR_L1_LEN>.from_fn(|_i| AtomicUsize.new(0usize)),
@@ -566,13 +566,13 @@ impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
 -- Aligned to 128 bytes so adjacent shards never share a cache line (x86-64
 -- adjacent-line prefetcher / ARM64 128-byte lines) under 32-thread contention.
 ^attrs.layout.align(128)
-struct Shard where A :- Allocator, quote alloc: lift *A {
+struct Shard where use std.mem.alloc_binding {
     lock: RwLock<usize>,
     heads: HashMap<u64, TermId, .A = A, .allocator = alloc>,
     mounted_chains: HashMap<TermId, TermId, .A = A, .allocator = alloc>,
 }
 
-impl Shard<A, alloc> where A :- Allocator, quote alloc: lift *A {
+impl Shard<A, alloc> where use std.mem.alloc_binding {
     fn reserve(*self, extra: usize) -> !AllocErr void {
         self.heads.try_reserve(extra)!;
     }
@@ -601,11 +601,11 @@ impl Shard<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
 }
 
-struct MountU32L2Table where A :- Allocator, quote alloc: lift *A {
+struct MountU32L2Table where use std.mem.alloc_binding {
     entries: Vec<AtomicU32, .A = A, .allocator = alloc>,
 }
 
-impl MountU32L2Table<A, alloc> where A :- Allocator, quote alloc: lift *A {
+impl MountU32L2Table<A, alloc> where use std.mem.alloc_binding {
     fn try_new() -> !AllocErr Self {
         var entries = Vec<AtomicU32, .A = A, .allocator = alloc>.try_with_capacity(MOUNT_DIR_L2_LEN)!;
         for _ in 0usize..MOUNT_DIR_L2_LEN {
@@ -618,7 +618,7 @@ impl MountU32L2Table<A, alloc> where A :- Allocator, quote alloc: lift *A {
 -- Lock-free directory for unbounded mounted readonly `.flimg` images.
 -- Readers never lock: every `ReadonlyLane` lives in a stable heap `Box`,
 -- every L2 table is allocated once and freed on `SemanticPool.drop`.
-struct MountedTable where A :- Allocator, quote alloc: lift *A {
+struct MountedTable where use std.mem.alloc_binding {
     img_l1: Array<AtomicUsize, MOUNT_L1_LEN>,
     dir_l1: Array<AtomicUsize, MOUNT_DIR_L1_LEN>,
     anchored_l1: Array<AtomicUsize, MOUNT_L1_LEN>,
@@ -631,7 +631,7 @@ struct MountedTable where A :- Allocator, quote alloc: lift *A {
     prev_decl_end: u32,
 }
 
-impl Drop for MountedTable<A, alloc> where A :- Allocator, quote alloc: lift *A {
+impl Drop for MountedTable<A, alloc> where use std.mem.alloc_binding {
     fn drop(*self) {
         for l1 in 0usize..MOUNT_L1_LEN {
             let l2_addr = self.img_l1[l1].swap(0usize, .acq_rel);
@@ -678,7 +678,7 @@ impl Drop for MountedTable<A, alloc> where A :- Allocator, quote alloc: lift *A 
     }
 }
 
-impl MountedTable<A, alloc> where A :- Allocator, quote alloc: lift *A {
+impl MountedTable<A, alloc> where use std.mem.alloc_binding {
     fn new() -> Self {
         Self {
             img_l1: Array<AtomicUsize, MOUNT_L1_LEN>.from_fn(|_i| AtomicUsize.new(0usize)),

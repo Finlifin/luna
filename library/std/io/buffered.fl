@@ -5,7 +5,7 @@ use collections.vec.Vec;
 use io.reader.{BufRead, Reader}
 use io.scan.find_byte;
 use io.writer.Write;
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use mem.allocator.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use string.string.{String, Utf8Err}
 
 {-
@@ -18,9 +18,7 @@ pub struct BufReader
 where
     R,
     requires R :- Reader,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     inner: R,
     buf: Vec<u8, .A = A, .allocator = allocator>,
@@ -32,9 +30,7 @@ impl BufReader<R, .A = A, .allocator = alloc>
 where
     R,
     requires R :- Reader,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub fn try_new(inner: R) -> !AllocErr Self {
         Self.try_with_capacity(8192usize, inner)
@@ -228,9 +224,7 @@ where
 
     pub fn read_until(*self, delim: u8, out: *Vec<u8, .A = B, .allocator = b>) -> ![R.Err, AllocErr] usize
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use mem.allocator.alloc_binding as { A = B, alloc = b },
         requires separated(self, out),
         outcomes self.refill_effect() and realloc_effect(out, out.buffer(), b),
     {
@@ -268,9 +262,7 @@ where
 
     pub fn read_line(*self, out: *String<.A = B, .allocator = b>) -> ![R.Err, AllocErr, Utf8Err] usize
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use mem.allocator.alloc_binding as { A = B, alloc = b },
         requires separated(self, out),
         requires separated(self, b),
         outcomes self.refill_effect() and realloc_effect(out, out.buffer(), b),
@@ -288,9 +280,7 @@ impl Reader for BufReader<R, .A = A, .allocator = alloc>
 where
     R,
     requires R :- Reader,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     assoc Err: Type = R.Err;
 
@@ -359,9 +349,7 @@ impl BufRead for BufReader<R, .A = A, .allocator = alloc>
 where
     R,
     requires R :- Reader,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     spec fn buf_view(*self) -> MemoryView {
         self.buffer()
@@ -396,9 +384,7 @@ pub struct BufWriter
 where
     W,
     requires W :- Write,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     inner: W,
     buf: Vec<u8, .A = A, .allocator = allocator>,
@@ -409,9 +395,7 @@ impl BufWriter<W, .A = A, .allocator = alloc>
 where
     W,
     requires W :- Write,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub fn try_new(inner: W) -> !AllocErr Self {
         Self.try_with_capacity(8192usize, inner)
@@ -535,9 +519,7 @@ where
 
     pub fn write_bytes(*self, bytes: *Vec<u8, .A = B, .allocator = b>) -> !W.Err void
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use mem.allocator.alloc_binding as { A = B, alloc = b },
         outcomes self.flush_effect() and read(bytes),
     {
         return while bytes.is_empty();
@@ -554,9 +536,7 @@ where
 
     pub fn write_string(*self, text: *String<.A = B, .allocator = b>) -> !W.Err void
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use mem.allocator.alloc_binding as { A = B, alloc = b },
         outcomes self.flush_effect() and read(text),
     {
         let len = text.len();
@@ -570,9 +550,7 @@ impl Drop for BufWriter<W, .A = A, .allocator = alloc>
 where
     W,
     requires W :- Write,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn drop(*self)
     where
@@ -587,9 +565,7 @@ impl Write for BufWriter<W, .A = A, .allocator = alloc>
 where
     W,
     requires W :- Write,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     assoc Err: Type = W.Err;
 
@@ -659,9 +635,7 @@ impl ByteWriter for BufWriter<W, .A = A, .allocator = alloc>
 where
     W,
     requires W :- Write,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     assoc Err: Type = W.Err;
 
@@ -711,9 +685,7 @@ pub struct CheckedWriter
 where
     W,
     requires W :- Write,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     inner: BufWriter<W, .A = A, .allocator = allocator>,
 }
@@ -722,18 +694,14 @@ impl Linear for CheckedWriter<W, .A = A, .allocator = alloc>
 where
     W,
     requires W :- Write,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {}
 
 impl CheckedWriter<W, .A = A, .allocator = alloc>
 where
     W,
     requires W :- Write,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub fn try_new(inner: W) -> !AllocErr Self {
         let bw = BufWriter<W, .A = A, .allocator = alloc>.try_new(inner)!;

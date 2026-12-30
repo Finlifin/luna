@@ -1,6 +1,6 @@
 use index_vec.Idx;
 use std.hash.{Hash, Hasher, RapidHasher}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 use storage.Storage;
@@ -15,9 +15,7 @@ pub struct Interner
 where
     T :- Eq + Hash,
     .Tag: Type = T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     table: FrozenInterner<T, .Tag = Tag, .A = A, .allocator = allocator>,
 }
@@ -26,8 +24,7 @@ impl Interner<T, .Tag = Tag, .A = A, .allocator = alloc>
 where
     T :- Eq + Hash,
     Tag,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub spec fn buffer(*self) -> MemoryView = self.table.storage.buffer();
 
@@ -88,9 +85,7 @@ pub struct FrozenInterner
 where
     T :- Eq + Hash,
     .Tag: Type = T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     storage: Storage<Tag, T, A, allocator>,
 }
@@ -99,8 +94,7 @@ impl FrozenInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
 where
     T :- Eq + Hash,
     Tag,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn len(*self) -> usize = self.storage.len();
     pub fn is_empty(*self) -> bool = self.len() == 0usize;
@@ -141,22 +135,22 @@ unsafe impl Send for Interner<T, .Tag = Tag, .A = A, .allocator = alloc>
 where
     T :- Eq + Hash + Send,
     Tag,
-    A :- Allocator + Send + Sync,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
+    requires A :- Send + Sync,
 {}
 
 unsafe impl Send for FrozenInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
 where
     T :- Eq + Hash + Send,
     Tag,
-    A :- Allocator + Send + Sync,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
+    requires A :- Send + Sync,
 {}
 
 unsafe impl Sync for FrozenInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
 where
     T :- Eq + Hash + Sync,
     Tag,
-    A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
+    requires A :- Sync,
 {}

@@ -2,7 +2,7 @@ use brace.expand_braces_raw;
 use byte_class.{ByteClass, bytes_eq_ptr, has_slash_in_range, read_byte_ptr}
 use errors.GlobErr;
 use glob_compile.{BranchFastKind, CompiledBranch, GlobToken, compile_single_branch}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
 use std.prelude.*;
 
 pub use brace.{MAX_BRACE_EXPANSIONS, expand_braces}
@@ -128,10 +128,7 @@ fn match_branch_bitset_u64(tokens: Slice<GlobToken>, classes: Slice<ByteClass>, 
 
 -- ── General Fallback DP Matcher (m >= 64 tokens) ─────────────────────────────
 fn close_epsilon_vec(tokens: Slice<GlobToken>, dp: *Vec<bool, .A = A, .allocator = alloc>)
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let m = tokens.len();
     var j: usize = 0;
@@ -167,10 +164,7 @@ where
 }
 
 fn step_token_vec(tok: GlobToken, classes: Slice<ByteClass>, ch: u8, j: usize, m: usize, next: *Vec<bool, .A = A, .allocator = alloc>) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     tok match {
         .lit(expected) => {
@@ -235,10 +229,7 @@ where
 }
 
 fn match_branch_vec_dp(tokens: Slice<GlobToken>, classes: Slice<ByteClass>, text_ptr: *u8, n: usize) -> !AllocErr bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let m = tokens.len();
     var curr = Vec<bool, .A = A, .allocator = alloc>.with_capacity(m + 1)!;
@@ -295,10 +286,7 @@ where
 }
 
 fn match_branch_raw(branch: *CompiledBranch<.A = A, .allocator = alloc>, text_ptr: *u8, n: usize) -> !AllocErr bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let pref = branch.prefix_lit.as_slice();
     let suf = branch.suffix_lit.as_slice();
@@ -336,19 +324,13 @@ where
 
 -- ── Public Glob Matcher ──────────────────────────────────────────────────────
 pub struct Glob
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     branches: Vec<CompiledBranch<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
 }
 
 impl Glob<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn compile_raw(pattern: str) -> ![AllocErr, GlobErr] Self {
         let expanded = expand_braces_raw<A, alloc>(pattern)!;

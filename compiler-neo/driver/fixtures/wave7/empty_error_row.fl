@@ -1,15 +1,13 @@
-use std.mem.{AllocErr, Allocator, ArenaAllocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, ArenaAllocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 
-fn next(counter: *i32) -> !DecideAllocErr(alloc) i32 where A :- Allocator, quote alloc: lift *A {
+fn next(counter: *i32) -> !DecideAllocErr(alloc) i32 where use std.mem.alloc_binding {
     counter.* += 1i32;
     42i32
 }
 
 fn attempt(counter: *i32, comptime enable: bool) -> !AllocErr i32
-where
-    A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let x = next<A, alloc>(counter)!;
     inline if enable { x } else { 0i32 }

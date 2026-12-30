@@ -7,7 +7,7 @@ use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use luna_base.ExtraSlice;
 use luna_pipeline.TuningSnapshot;
 use luna_pool.TermId;
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use unroll.{
     CountedThetaInfo,
@@ -24,7 +24,7 @@ fn is_guard(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     id: FlowNodeId,
     body: FlowRegionId,
-) -> bool where A: Type, requires A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     let pkt? = graph.decode_packet(id) else { return false; }
     return false while pkt.aux.len() != 2u32 or pkt.val_in.len() != 1u32 or not pkt.val_out_tys.is_empty();
     var traps = 0usize;
@@ -68,7 +68,7 @@ fn trip_count_for_tuning(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     info: CountedThetaInfo,
     tuning: TuningSnapshot,
-) -> ?u32 where A: Type, requires A :- Allocator, quote alloc: lift *A {
+) -> ?u32 where use std.mem.alloc_binding {
     trip_count(graph, info, max_exact_trips_for(tuning, info.live_body_nodes))
 }
 
@@ -76,7 +76,7 @@ fn trip_count(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     info: CountedThetaInfo,
     cap: u32,
-) -> ?u32 where A: Type, requires A :- Allocator, quote alloc: lift *A {
+) -> ?u32 where use std.mem.alloc_binding {
     let t = info.iv_ty.term();
     return null while info.is_signed
         or (t != TermId.ty_u32 and t != TermId.ty_u64 and t != TermId.ty_usize);
@@ -104,7 +104,7 @@ fn trip_count(
 fn duplicate_guard(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     copy: FlowNodeId,
-) -> ![AllocErr, FlowErr] void where A: Type, requires A :- Allocator, quote alloc: lift *A {
+) -> ![AllocErr, FlowErr] void where use std.mem.alloc_binding {
     var hot = graph.hot_row(copy).unwrap();
     let packet = graph.decode_packet(copy).unwrap();
     var arms = Vec<u32, .A = A, .allocator = alloc>.new();
@@ -158,7 +158,7 @@ fn expand(
     trips: u32,
     inputs: Slice<StateChainId>,
     outputs: Slice<StateChainId>,
-) -> ![AllocErr, FlowErr] void where A: Type, requires A :- Allocator, quote alloc: lift *A {
+) -> ![AllocErr, FlowErr] void where use std.mem.alloc_binding {
     var owner = graph.hot_row(info.theta_nid).unwrap();
     var row = graph.region_row(info.body_rid).unwrap();
     let packet = graph.decode_packet(info.theta_nid).unwrap();

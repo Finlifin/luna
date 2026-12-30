@@ -17,7 +17,7 @@ use lexer.{
 }
 use scan_simd.find_byte_from;
 use simd.lex.skip_ws_fast;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, is_default_allocator}
+use std.mem.{AllocErr, DecideAllocErr, alloc_effect, is_default_allocator}
 use std.prelude.*;
 use types.{TomlNode, TomlNodeId, TomlSpan, TomlTableData}
 
@@ -107,10 +107,7 @@ fn parse_string_to_span(
     quote_byte: u8,
     allow_multiline: bool,
 ) -> ![AllocErr, TomlErr] TomlSpan
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let p1 = cur.peek_at(1usize) match {
         v? => v == quote_byte,
@@ -159,10 +156,7 @@ where
 }
 
 fn parse_key_segment_span(cur: *TomlCursor, doc: *TomlDoc<.A = A, .allocator = alloc>) -> ![AllocErr, TomlErr] TomlSpan
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     cur.skip_hws();
     let b = cur.peek().ok_or(TomlErr.InvalidKey)!;
@@ -184,10 +178,7 @@ where
 }
 
 fn parse_dotted_key(cur: *TomlCursor, doc: *TomlDoc<.A = A, .allocator = alloc>) -> ![AllocErr, TomlErr] Vec<TomlSpan, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var spans = Vec<TomlSpan, .A = A, .allocator = alloc>.new();
     while true {
@@ -204,10 +195,7 @@ where
 }
 
 fn descend_existing_node(doc: *TomlDoc<.A = A, .allocator = alloc>, next_id: TomlNodeId) -> !TomlErr TomlNodeId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     doc.node(next_id).ok_or(TomlErr.TypeConflict)! match {
         .table_val(tid) => {
@@ -231,9 +219,7 @@ fn descend_or_create_table(
     count: usize,
 ) -> ![AllocErr, TomlErr] TomlNodeId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(keys, doc.storage_view()),
 {
     var cur = start_table;
@@ -271,10 +257,7 @@ fn has_float_marker(raw: str) -> bool {
 }
 
 fn parse_bare_scalar(cur: *TomlCursor, doc: *TomlDoc<.A = A, .allocator = alloc>) -> ![AllocErr, TomlErr] TomlNodeId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let start = cur.pos.*;
     let base = unsafe { cur.input.*.ptr() }
@@ -314,9 +297,7 @@ where
 
 fn parse_array_value(cur: *TomlCursor, doc: *TomlDoc<.A = A, .allocator = alloc>, depth: usize) -> ![AllocErr, TomlErr] TomlNodeId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(cur) and doc.full_mutate_effect(alloc) and read(cur.input.*),
 {
     cur.advance(1usize);
@@ -345,9 +326,7 @@ where
 
 fn parse_inline_table(cur: *TomlCursor, doc: *TomlDoc<.A = A, .allocator = alloc>, depth: usize) -> ![AllocErr, TomlErr] TomlNodeId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(cur) and doc.full_mutate_effect(alloc) and read(cur.input.*),
 {
     cur.advance(1usize);
@@ -385,9 +364,7 @@ where
 
 fn parse_toml_value(cur: *TomlCursor, doc: *TomlDoc<.A = A, .allocator = alloc>, depth: usize) -> ![AllocErr, TomlErr] TomlNodeId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(cur) and doc.full_mutate_effect(alloc) and read(cur.input.*),
 {
     return error TomlErr.DepthLimitExceeded while depth > 64usize;
@@ -405,10 +382,7 @@ where
 }
 
 fn open_aot_section(doc: *TomlDoc<.A = A, .allocator = alloc>, parent: TomlNodeId, last_sp: TomlSpan) -> ![AllocErr, TomlErr] TomlNodeId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let arr_id = doc.table_get_span(parent, last_sp) match {
         id? => {
@@ -429,10 +403,7 @@ where
 }
 
 fn open_table_section(doc: *TomlDoc<.A = A, .allocator = alloc>, parent: TomlNodeId, last_sp: TomlSpan) -> ![AllocErr, TomlErr] TomlNodeId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     doc.table_get_span(parent, last_sp) match {
         id? => {
@@ -451,10 +422,7 @@ where
 }
 
 fn parse_section_header(cur: *TomlCursor, doc: *TomlDoc<.A = A, .allocator = alloc>) -> ![AllocErr, TomlErr] TomlNodeId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let is_aot = cur.peek_at(1usize) matches 91u8?;
     cur.advance(if is_aot { 2usize } else { 1usize });
@@ -476,9 +444,7 @@ where
 
 pub fn parse_toml_alloc(input: str) -> ![AllocErr, TomlErr] TomlDoc<.A = A, .allocator = allocator>
 where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
     outcomes alloc_effect(allocator) and read(input),
 {
     var out_doc = TomlDoc<.A = A, .allocator = allocator>.new_with_hint(input.len())!;
@@ -510,10 +476,7 @@ where
 }
 
 pub fn parse_toml(input: str) -> !DecideAllocErr(allocator) !TomlErr TomlDoc<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     let parsed = parse_toml_alloc<.A = A, .allocator = allocator>(input);
     inline if is_default_allocator(allocator) {

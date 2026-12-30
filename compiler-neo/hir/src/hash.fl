@@ -12,7 +12,7 @@ use graph.{HirElement, HirNodeId, HirTakeView, Link}
 use ir.{FileHir, HirExprTag, HirItemTag}
 use luna_base.{DeclId, Digest128, FastHasher128, ModuleId, StringPool, Visibility}
 use luna_resolve.ResolvedPackageSet;
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 ^attrs.compilation.inline_always
@@ -42,12 +42,8 @@ fn path_hash(
     module: ModuleId,
 )
 where
-    RA: Type,
-    requires RA :- Allocator,
-    quote ralloc: lift *RA,
-    SA: Type,
-    requires SA :- Allocator,
-    quote salloc: lift *SA,
+    use std.mem.alloc_binding as { A = RA, alloc = ralloc },
+    use std.mem.alloc_binding as { A = SA, alloc = salloc },
 {
     var current = module;
     while resolved.tree.get(current) is meta? do {
@@ -63,10 +59,7 @@ where
 
 ^attrs.compilation.inline_always
 fn kind_name_for_link(hir: *FileHir<.A = A, .allocator = alloc>, link: Link) -> str
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     link.element match {
         .file_scope => "file_hir",
@@ -89,10 +82,7 @@ where
 
 ^attrs.compilation.inline_always
 fn link_view(hir: *FileHir<.A = A, .allocator = alloc>, link: Link) -> ?HirTakeView
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if link.cold is slot? do {
         if link.element is .expr(_) do {
@@ -111,15 +101,9 @@ fn link_identity(
     link: Link,
 )
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    RA: Type,
-    requires RA :- Allocator,
-    quote ralloc: lift *RA,
-    SA: Type,
-    requires SA :- Allocator,
-    quote salloc: lift *SA,
+    use std.mem.alloc_binding,
+    use std.mem.alloc_binding as { A = RA, alloc = ralloc },
+    use std.mem.alloc_binding as { A = SA, alloc = salloc },
 {
     if link.element is .expr(expr) do {
         let tag = hir.expr_tag(expr).unwrap();
@@ -155,15 +139,9 @@ fn stream_subtree(
     exported: bool,
 ) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    RA: Type,
-    requires RA :- Allocator,
-    quote ralloc: lift *RA,
-    SA: Type,
-    requires SA :- Allocator,
-    quote salloc: lift *SA,
+    use std.mem.alloc_binding,
+    use std.mem.alloc_binding as { A = RA, alloc = ralloc },
+    use std.mem.alloc_binding as { A = SA, alloc = salloc },
     requires separated(hash, stack),
 {
     let base = stack.len();
@@ -267,12 +245,9 @@ fn owner_key(
     context: Digest128,
 )
 where
-    A :- Allocator,
-    quote alloc: lift *A,
-    RA :- Allocator,
-    quote ralloc: lift *RA,
-    SA :- Allocator,
-    quote salloc: lift *SA,
+    use std.mem.alloc_binding,
+    use std.mem.alloc_binding as { A = RA, alloc = ralloc },
+    use std.mem.alloc_binding as { A = SA, alloc = salloc },
 {
     feed(header, context);
     header.write_u8(owner.is_transparent_body.select(1u8, 0u8));
@@ -323,15 +298,9 @@ pub fn compute_owner_hashes(
     strings: *StringPool<.A = SA, .allocator = salloc>,
 ) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    RA: Type,
-    requires RA :- Allocator,
-    quote ralloc: lift *RA,
-    SA: Type,
-    requires SA :- Allocator,
-    quote salloc: lift *SA,
+    use std.mem.alloc_binding,
+    use std.mem.alloc_binding as { A = RA, alloc = ralloc },
+    use std.mem.alloc_binding as { A = SA, alloc = salloc },
 {
     var header = FastHasher128.new();
     var body = FastHasher128.new();

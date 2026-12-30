@@ -3,7 +3,6 @@
 use emit_mach.operand_phys_reg;
 use isel.X86MachOp;
 use luna_mach_ir.{EditMove, MachFunc, MachInstId, PReg, PhysLoc, edit_range}
-use std.mem.Allocator;
 use std.prelude.*;
 
 fn overwritten_locally(
@@ -13,7 +12,7 @@ fn overwritten_locally(
     insts: Slice<MachInstId>,
     pos: usize,
     reg: PReg,
-) -> bool where FA :- Allocator, quote fa: lift *FA {
+) -> bool where use std.mem.alloc_binding as { A = FA, alloc = fa } {
     let temp = PhysLoc.from_reg(reg);
     for i in pos + 1usize..insts.len().min(pos + 13usize) {
         let (start, end) = edit_range(index, block, i);
@@ -83,7 +82,7 @@ fn direct_spill(
     insts: Slice<MachInstId>,
     pos: usize,
     edit: EditMove,
-) -> ?EditMove where FA :- Allocator, quote fa: lift *FA {
+) -> ?EditMove where use std.mem.alloc_binding as { A = FA, alloc = fa } {
     let id = insts[pos].*;
     let row = func.inst_row(id)?;
     return null while row.opcode != X86MachOp.mov_rr64.code()

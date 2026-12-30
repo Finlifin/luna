@@ -10,7 +10,7 @@
 -}
 use construction.MacroRegistry;
 use luna_base.{DiagSpan, ExpansionId, SymId}
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.DecideAllocErr;
 use std.prelude.*;
 
 pub enum MacroErr {
@@ -60,10 +60,7 @@ pub struct MacroCallSite {
 derive Clone, Copy, Eq, Debug for MacroCallSite;
 
 pub struct MacroExpansion
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub expansion_id: ExpansionId,
     pub included_digest: ?luna_base.Digest128 = null,

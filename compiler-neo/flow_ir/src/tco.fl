@@ -33,7 +33,7 @@ use ops.{
     FlowOpKind,
     purity_rank,
 }
-use std.mem.{AllocErr, Allocator, DecideAllocErr, alloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, alloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 use unroll.try_encode_packet_raw_tys;
@@ -120,10 +120,7 @@ pure fn is_handle_or_osdc_op(op: FlowOpKind) -> bool {
 }
 
 fn graph_has_handle_or_osdc(graph: *FlowGraph<.A = A, .allocator = alloc>) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     for i in 0usize..graph.node_count() {
         let nid? = FlowNodeId.from_index(i) else { continue; }
@@ -151,9 +148,7 @@ fn collect_region_owner_map(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> !AllocErr Vec<?FlowNodeId, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(graph) and alloc_effect(alloc),
 {
     let n_regs = graph.region_count();
@@ -246,9 +241,7 @@ pub fn may_use_local_stack_home(
     hot: FlowNodeHotRow,
 ) -> bool
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(graph, graph.hot_view(), graph.extra_view()),
 {
     hot.op match {
@@ -293,9 +286,7 @@ fn compute_stack_slot_taint(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> !AllocErr Tuple<Vec<bool, .A = A, .allocator = alloc>, Vec<bool, .A = A, .allocator = alloc>, bool>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(graph) and alloc_effect(alloc),
 {
     let n_nodes = graph.node_count();
@@ -678,10 +669,7 @@ fn call_has_tainted_arg(
     tainted: Slice<bool>,
     arg_tainted: Slice<bool>,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let pkt? = graph.decode_packet(call_nid) else { return true; }
     for k in 0usize..pkt.val_in.len_usize() {
@@ -695,10 +683,7 @@ where
 }
 
 fn count_val_live_uses(graph: *FlowGraph<.A = A, .allocator = alloc>, target: FlowValId) -> u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let raw = target.raw_u32();
     var uses: u32 = 0u32;
@@ -734,10 +719,7 @@ fn node_is_in_verified_tail_position(
     start_nid: FlowNodeId,
     is_void_call: bool,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let root_rid? = graph.root_region.* else { return false; }
     var cur_nid = start_nid;
@@ -841,10 +823,7 @@ fn try_apply_remaps_in_subtree(
     sub_root: FlowRegionId,
     remaps: Slice<ValRemapPair>,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return while remaps.len() == 0usize;
     let n_regs = graph.region_count();
@@ -956,10 +935,7 @@ fn try_append_node_to_region_list(
     rid: FlowRegionId,
     new_nid: FlowNodeId,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let rrow = graph.region_row(rid).ok_or(FlowErr.InvalidRegionId)!;
     var next_nodes =
@@ -979,10 +955,7 @@ fn try_mark_dead(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     nid: FlowNodeId,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let hot? = graph.hot_row(nid) else { return; }
     return while hot.flags.is_dead;
@@ -1001,10 +974,7 @@ fn region_is_tre_rewritable(
     arg_tainted: Slice<bool>,
     depth: usize,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return false while depth > graph.region_count();
     let rrow? = graph.region_row(rid) else { return false; }
@@ -1200,10 +1170,7 @@ pure fn is_scalar_int_or_bool_raw(raw: u32) -> bool {
 }
 
 fn find_flag_ty(graph: *FlowGraph<.A = A, .allocator = alloc>, fallback: TypeId) -> ?TypeId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var int_fallback: ?TypeId = null;
     for i in 0usize..graph.node_count() {
@@ -1232,10 +1199,7 @@ fn try_infer_tre_param_tys(
     orig_args: Slice<FlowValId>,
     ret_ty: TypeId,
 ) -> !AllocErr ?Vec<TypeId, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return null while not is_scalar_int_or_bool_raw(ret_ty.term().raw_u32());
     let n_params = orig_args.len();
@@ -1370,10 +1334,7 @@ fn try_rewrite_tre_region(
     loop_args: Slice<FlowValId>,
     depth: usize,
 ) -> ![AllocErr, FlowErr] Tuple<Vec<FlowValId, .A = A, .allocator = alloc>, u32>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return error FlowErr.RegionCycleDetected while depth > graph.region_count();
     let rrow = graph.region_row(rid).ok_or(FlowErr.InvalidRegionId)!;
@@ -1630,10 +1591,7 @@ where
 fn try_compact_dead_nodes_in_all_regions(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     for r in 0usize..graph.region_count() {
         let rid = FlowRegionId.from_index(r).ok_or(AllocErr.InvalidLayout)!;
@@ -1680,10 +1638,7 @@ fn try_apply_tre(
     tainted: Slice<bool>,
     arg_tainted: Slice<bool>,
 ) -> ![AllocErr, FlowErr] u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let root_rid? = graph.root_region.* else { return 0u32; }
     let root_row = graph.region_row(root_rid).ok_or(FlowErr.InvalidRegionId)!;
@@ -1928,9 +1883,7 @@ fn try_tco_body(
     cfg: TcoConfig,
 ) -> ![AllocErr, FlowErr] TcoReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     var report = TcoReport.EMPTY;
@@ -2072,9 +2025,7 @@ pub fn try_optimize_tail_calls_and_tre(
     cfg: TcoConfig,
 ) -> ![AllocErr, FlowErr] TcoReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     let tx = graph.begin_tx();
@@ -2105,9 +2056,7 @@ pub fn optimize_tail_calls_and_tre(
     cfg: TcoConfig,
 ) -> !DecideAllocErr(alloc) !FlowErr TcoReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_optimize_tail_calls_and_tre(graph, cfg))

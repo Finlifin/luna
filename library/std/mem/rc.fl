@@ -147,9 +147,7 @@ struct RcBox where T {
 pub struct Rc
 where
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     raw_addr: usize,
 }
@@ -157,9 +155,7 @@ where
 unsafe impl OptionCase for Rc<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pure fn option_case_is_some(*self) -> bool {
         self.raw_addr.* != 0usize
@@ -173,9 +169,7 @@ where
 impl Drop for Rc<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn drop(*self) {
         let addr = self.raw_addr.*;
@@ -200,9 +194,7 @@ where
 impl Clone for Rc<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn clone(*self) -> Self
     where
@@ -221,9 +213,7 @@ where
 impl Rc<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub spec fn pointee(*self) -> MemoryView {
         ptr_from_addr<RcBox<T>>(self.raw_addr.*)'refcell
@@ -355,9 +345,7 @@ where
 impl Rc<T, .A = A, .allocator = alloc>
 where
     T :- Copy,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub fn get(*self) -> T {
         let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, self.raw_addr.*) }
@@ -368,9 +356,7 @@ where
 impl Rc<T, .A = A, .allocator = alloc>
 where
     T :- Clone,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub fn clone_inner(*self) -> &self.pointee() T {
         let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, self.raw_addr.*) }
@@ -387,9 +373,7 @@ impl Default for Rc<T> where T :- Default {
 impl Eq for Rc<T, .A = A, .allocator = alloc>
 where
     T :- Eq,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn eq(*self, other: *Self) -> bool {
         let lhs = unsafe { self.as_ptr() }
@@ -401,9 +385,7 @@ where
 impl Ord for Rc<T, .A = A, .allocator = alloc>
 where
     T :- Ord,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn cmp(*self, other: *Self) -> Order {
         let lhs = unsafe { self.as_ptr() }
@@ -415,9 +397,7 @@ where
 impl Hash for Rc<T, .A = A, .allocator = alloc>
 where
     T :- Hash,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn hash(*self, state: *H)
     where
@@ -432,9 +412,7 @@ where
 impl Debug for Rc<T, .A = A, .allocator = alloc>
 where
     T :- Debug,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         let inner = unsafe { self.as_ptr() }
@@ -445,9 +423,7 @@ where
 impl Display for Rc<T, .A = A, .allocator = alloc>
 where
     T :- Display,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let inner = unsafe { self.as_ptr() }

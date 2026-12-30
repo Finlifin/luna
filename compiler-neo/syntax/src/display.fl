@@ -8,7 +8,6 @@ use builtin.fmt.{ByteWriter, Debug}
 use luna_base.StringPool;
 use luna_lex.TokenStream;
 use source_map.{FileId, SourceMap}
-use std.mem.Allocator;
 use std.prelude.*;
 
 fn write_quoted(out: *W, value: str) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
@@ -45,15 +44,9 @@ pub fn dump_ast_sexpr(
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    TA: Type,
-    requires TA :- Allocator,
-    quote talloc: lift *TA,
-    SA: Type,
-    requires SA :- Allocator,
-    quote salloc: lift *SA,
+    use std.mem.alloc_binding,
+    use std.mem.alloc_binding as { A = TA, alloc = talloc },
+    use std.mem.alloc_binding as { A = SA, alloc = salloc },
     W: Type,
     requires W :- ByteWriter,
 {

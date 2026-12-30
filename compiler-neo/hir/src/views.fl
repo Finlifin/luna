@@ -3,7 +3,6 @@
 -}
 use ir.{FileHir, HirExprId, HirExprTag, HirTakeViewKind}
 use luna_base.{DeclId, ExtraSlice, SymId}
-use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
 pub enum HirExprViewTag {
@@ -57,9 +56,7 @@ pub pure comptime fn HirExprViewPayload(tag: Symbol) -> Type {
 
 pub struct HirExprView
 where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
     quote hir: *FileHir<.A = A, .allocator = allocator>,
 {
     pub id: HirExprId,
@@ -71,8 +68,7 @@ impl Clone
         .A = A,
         .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote hir: *FileHir<.A = A, .allocator = alloc>,
 {
     fn clone(*self) -> Self = self.*;
@@ -84,8 +80,7 @@ impl Copy
         .A = A,
         .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote hir: *FileHir<.A = A, .allocator = alloc>,
 {}
 
@@ -95,8 +90,7 @@ impl VariantPatternView
         .A = A,
         .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote hir: *FileHir<.A = A, .allocator = alloc>,
 {
     assoc Tag: Type = HirExprViewTag;
@@ -154,7 +148,6 @@ unsafe impl StableVariantPatternView
         .A = A,
         .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote hir: *FileHir<.A = A, .allocator = alloc>,
 {}

@@ -10,7 +10,7 @@ use lines.Lines;
 use luna_lex.{TokenId, TokenKind, TriviaPiece}
 use plan.Mark;
 use spacing.{Edge, Gap}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 struct Block {
@@ -22,7 +22,7 @@ struct Block {
 
 derive Clone, Copy for Block;
 
-struct Layout where A :- Allocator, quote alloc: lift *A {
+struct Layout where use std.mem.alloc_binding {
     source: str,
     marks: Slice<Mark>,
     pieces: Slice<TriviaPiece>,
@@ -49,7 +49,7 @@ struct Layout where A :- Allocator, quote alloc: lift *A {
 
 fn token(i: usize) -> TokenId = TokenId.new(i.as(u32)).unwrap();
 
-impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
+impl Layout<A, alloc> where use std.mem.alloc_binding {
     fn new(
         source: str,
         marks: Slice<Mark>,

@@ -10,7 +10,6 @@
 use luna_base.{BuildMode, CompilerDiag, TargetSpec}
 use luna_iir.{ArtifactKind, DebugLevel}
 use source_map.SourceMap;
-use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
 pub enum OutputFormat {
@@ -345,10 +344,7 @@ impl AnalysisProgress {
 }
 
 pub struct DriverResponse
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub exit_code: i32,
     pub analysis: AnalysisProgress = AnalysisProgress {},

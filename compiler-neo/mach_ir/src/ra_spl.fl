@@ -100,7 +100,7 @@ fn check_block_eligibility(
     cfg: SplDpConfig,
     target: RegTargetConfig,
     max_boundary: *usize,
-) -> ?SplFallbackReason where A :- Allocator, quote alloc: lift *A {
+) -> ?SplFallbackReason where use std.mem.alloc_binding {
     let bi = bid.index();
     let ins = live.live_in_slice(bi);
     let outs = live.live_out_slice(bi);
@@ -273,7 +273,7 @@ fn introduce_spl(
     cfg: SplDpConfig,
     target: RegTargetConfig,
     graph: *SplGraph,
-) -> !SplFallbackReason Vec<u64> where A :- Allocator, quote alloc: lift *A {
+) -> !SplFallbackReason Vec<u64> where use std.mem.alloc_binding {
     var visited = Vec<bool>.with_capacity(func.spl_nodes.len());
     var weights = Vec<u64>.with_capacity(func.block_count());
     var pending = Vec<SplVisit>.new();
@@ -360,7 +360,7 @@ fn build_graph(
     root: SplNodeId,
     cfg: SplDpConfig,
     target: RegTargetConfig,
-) -> !SplFallbackReason SplGraph where A :- Allocator, quote alloc: lift *A {
+) -> !SplFallbackReason SplGraph where use std.mem.alloc_binding {
     let (forbidden, constraints) = compute_register_constraints(func, live, target);
     let n = func.vreg_count();
     var graph = SplGraph {}
@@ -675,8 +675,7 @@ fn allocate_spl_dp_with_liveness(
     cfg: SplDpConfig,
 ) -> !RegAllocErr SplRaOutcome
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc) and modify(live),
 {
     let root? = func.spl_root.* else { return .fallback(.no_spl_root); }
@@ -775,8 +774,7 @@ pub fn allocate_spl_dp(
     .cfg: SplDpConfig = SplDpConfig {},
 ) -> !RegAllocErr SplRaOutcome
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc),
 {
     return .fallback(.no_spl_root) while func.spl_root.*.is_none();
@@ -816,7 +814,7 @@ pure fn hot_candidate(blk: MachBlock) -> bool {
 fn prefer_chordal(
     func: *MachFunc<.A = A, .allocator = alloc>,
     target: RegTargetConfig,
-) -> bool where A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     var has_hot_loop = false;
     for bi in 0usize..func.block_count() {
         let blk = func.blocks.get(bi).unwrap();
@@ -858,8 +856,7 @@ pub fn allocate_hybrid_3tier(
     .verify: bool = true,
 ) -> !RegAllocErr HybridAllocResult
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc) and read(alloc),
 {
     var used_spl = false;

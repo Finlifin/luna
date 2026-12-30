@@ -5,7 +5,7 @@ use collections.vec.Vec;
 use fmt.console.{Console, ConsoleCaptureBuf, ConsoleLineWriter, ConsoleSink, DecideConsoleErr, DefaultConsole, deliver_console}
 use fmt.parse.{CompiledFormatPlan, ComptimeParse, FormatPlan, Parse}
 use io.errors.IoErr;
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
 use string.string.String;
 use text.utf8.utf8_byte;
 
@@ -175,10 +175,7 @@ pub comptime fn comptime_format(comptime format: str, ...varargs: defer Comptime
 -- String Formatting (`format`, `try_format`, `format_into`, `format_debug`)
 -- ============================================================================
 fn format_tuple_alloc(comptime format: str, values: Parse(format)) -> !AllocErr String<.A = A, .allocator = allocator>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote allocator: lift *A,
+where use mem.allocator.alloc_binding as { alloc = allocator }
 {
     var bytes = Vec<u8, .A = A, .allocator = allocator>.new();
     write_fmt_tuple_impl(bytes.ref, format, values)!;
@@ -186,28 +183,20 @@ where
 }
 
 pub fn try_format(comptime format: str, ...varargs: defer Parse(format)) -> !AllocErr String<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use mem.allocator.alloc_params
 {
     format_tuple_alloc<.A = A, .allocator = allocator>(format, varargs)
 }
 
 pub fn format(comptime format: str, ...varargs: defer Parse(format)) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use mem.allocator.alloc_params
 {
     deliver_alloc<allocator>(format_tuple_alloc<.A = A, .allocator = allocator>(format, varargs))
 }
 
 pub fn try_format_into(target: *String<.A = A, .allocator = a>, comptime format: str, ...varargs: defer Parse(format)) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+    use mem.allocator.alloc_binding as { alloc = a },
     requires separated(varargs'reach, target),
     outcomes
         modify(target, A.as(Allocator).alloc_state_view(a))
@@ -222,9 +211,7 @@ where
 
 pub fn format_into(target: *String<.A = A, .allocator = a>, comptime format: str, ...varargs: defer Parse(format)) -> !DecideAllocErr(a) void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+    use mem.allocator.alloc_binding as { alloc = a },
     requires separated(varargs'reach, target),
     outcomes
         modify(target, A.as(Allocator).alloc_state_view(a))
@@ -240,9 +227,7 @@ where
 pub fn try_format_debug(value: *T) -> !AllocErr String<.A = A, .allocator = allocator>
 where
     T :- Debug,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     var bytes = Vec<u8, .A = A, .allocator = allocator>.new();
     value.write_debug(bytes.ref)!;
@@ -252,9 +237,7 @@ where
 pub fn format_debug(value: *T) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
 where
     T :- Debug,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     deliver_alloc<allocator>(try_format_debug<T, .A = A, .allocator = allocator>(value))
 }

@@ -1,5 +1,5 @@
 use req.VersionReq;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 use version.{Version, VersionRef}
 
@@ -27,10 +27,7 @@ impl Candidate {
 }
 
 fn count_satisfied_reqs(cand: VersionRef, reqs: Slice<VersionReq<.A = A, .allocator = a>>, include_prerelease: bool) -> usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+where use std.mem.alloc_binding as { alloc = a }
 {
     var satisfied = 0usize;
     for i in 0usize..reqs.len() {
@@ -47,12 +44,8 @@ pub fn resolve_best(
     .include_prerelease: bool = false,
 ) -> ?usize
 where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
-    B: Type,
-    requires B :- Allocator,
-    quote b: lift *B,
+    use std.mem.alloc_binding as { alloc = a },
+    use std.mem.alloc_binding as { A = B, alloc = b },
 {
     var best: ?Candidate = null;
     for i in 0usize..versions.len() {
@@ -68,10 +61,7 @@ where
 pub use solver.resolve_best as resolve_best_owned;
 
 pub fn satisfies_all(version: VersionRef, reqs: Slice<VersionReq<.A = A, .allocator = a>>, .include_prerelease: bool = false) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+where use std.mem.alloc_binding as { alloc = a }
 {
     for i in 0usize..reqs.len() {
         return false while not reqs[i].matches_ref(version, .include_prerelease = include_prerelease);
@@ -85,12 +75,8 @@ pub fn resolve_best_all(
     .include_prerelease: bool = false,
 ) -> ?usize
 where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
-    B: Type,
-    requires B :- Allocator,
-    quote b: lift *B,
+    use std.mem.alloc_binding as { alloc = a },
+    use std.mem.alloc_binding as { A = B, alloc = b },
 {
     var best: ?Candidate = null;
     for i in 0usize..versions.len() {
@@ -111,10 +97,7 @@ pub enum ConflictKind {
 derive Copy, Clone, Eq, Debug for ConflictKind;
 
 pub struct ConflictReport
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     kind: ConflictKind,
     resolved_index: ?usize,
@@ -125,10 +108,7 @@ where
 }
 
 impl ConflictReport<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn kind(*self) -> ConflictKind = self.kind.*;
 
@@ -148,12 +128,8 @@ where
         .include_prerelease: bool = false,
     ) -> !AllocErr Self
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
-        C: Type,
-        requires C :- Allocator,
-        quote c: lift *C,
+        use std.mem.alloc_binding as { A = B, alloc = b },
+        use std.mem.alloc_binding as { A = C, alloc = c },
     {
         let total = reqs.len();
         var unsat = Vec<usize, .A = A, .allocator = alloc>.new();
@@ -201,12 +177,8 @@ where
         .include_prerelease: bool = false,
     ) -> !DecideAllocErr(alloc) Self
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
-        C: Type,
-        requires C :- Allocator,
-        quote c: lift *C,
+        use std.mem.alloc_binding as { A = B, alloc = b },
+        use std.mem.alloc_binding as { A = C, alloc = c },
     {
         deliver_alloc<alloc>(Self.diagnose_raw(versions, reqs, .include_prerelease = include_prerelease))
     }

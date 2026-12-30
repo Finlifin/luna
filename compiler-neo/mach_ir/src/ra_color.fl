@@ -103,7 +103,7 @@ impl NaturalLoopMap {
         func: *MachFunc<.A = A, .allocator = alloc>,
         dom: *DomTreeInfo,
         live: *LivenessInfo,
-    ) -> Self where A :- Allocator, quote alloc: lift *A {
+    ) -> Self where use std.mem.alloc_binding {
         let nb = func.block_count();
         var has_candidate = false;
         for bi in 1usize..nb {
@@ -301,7 +301,7 @@ impl NaturalLoopMap {
         live: *LivenessInfo,
         loop_idx: NaturalLoopId,
         av: VReg,
-    ) -> bool where A :- Allocator, quote alloc: lift *A {
+    ) -> bool where use std.mem.alloc_binding {
         let lp = self.loops.get(loop_idx.index()).unwrap();
         let avi = av.index();
         return false while not live.is_live_in(lp.header, avi);
@@ -343,7 +343,7 @@ impl NaturalLoopMap {
         live: *LivenessInfo,
         loop_idx: NaturalLoopId,
         v: VReg,
-    ) -> bool where A :- Allocator, quote alloc: lift *A {
+    ) -> bool where use std.mem.alloc_binding {
         let lp = self.loops.get(loop_idx.index()).unwrap();
         let vi = v.index();
         for k in lp.blocks_start..lp.blocks_end {
@@ -411,7 +411,7 @@ fn loop_split_forbid_mask(
     bi: usize,
     v: VReg,
     bk: usize,
-) -> u32 where A :- Allocator, quote alloc: lift *A {
+) -> u32 where use std.mem.alloc_binding {
     return 0u32 while splits.is_empty();
     var mask = 0u32;
     for i in 0usize..splits.len() {
@@ -433,8 +433,7 @@ fn spill_vreg_to_new_slot(
     cls: RegClass,
 ) -> !RegAllocErr PhysLoc
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc) and read(live),
 {
     -- Flags have no ordinary spill instruction on either native target.
@@ -468,8 +467,7 @@ fn evict_vreg_remat_or_spill(
     v: VReg,
 ) -> !RegAllocErr bool
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         func.mutate_outcomes(alloc)
             and modify(spilled)
@@ -508,8 +506,7 @@ fn evict_fixed_active_conflict(
     bk: usize,
 ) -> !RegAllocErr FixedEvictResult
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         func.mutate_outcomes(alloc) and modify(active_vregs, bank_used, spilled) and read(live, constraints)
             and kill(
@@ -583,8 +580,7 @@ fn try_evict_for_def(
     dv_clobber_forbid: u32,
 ) -> !RegAllocErr EvictOutcome
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         func.mutate_outcomes(alloc)
             and modify(loop_splits, active_vregs, bank_used, spilled)
@@ -838,8 +834,7 @@ pub fn allocate_chordal_with_liveness(
     live: *LivenessInfo,
 ) -> !RegAllocErr ChordalAllocResult
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc) and modify(live),
 {
     let vc = func.vreg_count();
@@ -1764,8 +1759,7 @@ pub fn allocate_chordal(
     target: RegTargetConfig,
 ) -> !RegAllocErr ChordalAllocResult
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc),
 {
     var live = compute_liveness_and_next_use(func);

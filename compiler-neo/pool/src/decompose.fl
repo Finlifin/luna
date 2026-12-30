@@ -8,7 +8,7 @@ use encoding.{Roles, data_is_term}
 use inference.{FreezeErr, InferTerm, InferTermId, InferenceArena}
 use luna_base.ExtraSlice;
 use pool.SemanticPool;
-use std.mem.{AllocErr, Allocator, alloc_effect}
+use std.mem.{AllocErr, alloc_effect}
 use std.prelude.*;
 use term_ids.{RawTermTag, TermId, TypeRef}
 
@@ -48,7 +48,7 @@ fn project(
     open: bool,
     slots: *Vec<u32, .A = P, .allocator = pa>,
     .path: bool = false,
-) -> !AllocErr ?TermId where P :- Allocator, quote pa: lift *P {
+) -> !AllocErr ?TermId where use std.mem.alloc_binding as { A = P, alloc = pa } {
     return value while not open and amount == 0u32;
     let row = pool.lookup(value).unwrap();
     let tag = row.tag;
@@ -135,7 +135,7 @@ fn projected_origin(
     ty: TypeRef,
     args: ExtraSlice,
     depth: u32,
-) -> !AllocErr TypeRef where P :- Allocator, quote pa: lift *P {
+) -> !AllocErr TypeRef where use std.mem.alloc_binding as { A = P, alloc = pa } {
     let tag = pool.tag_of(ty.core);
     if tag == RawTermTag.hole {
         return pool.try_instantiate(ty, Slice<TypeRef>.empty(), .under = depth);
@@ -149,7 +149,7 @@ fn projected_origin(
     TypeRef.pure_core(ty.core)
 }
 
-impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:decomposition InferenceArena<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     -- Freeze a projection without forcing unrelated call arguments. A
     -- lambda can supply its capture context once its own signature is
     -- known, even if other arguments are still waiting in the scheduler.
@@ -161,8 +161,7 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
         allowed_scope: u32,
     ) -> ![AllocErr, FreezeErr] TypeRef
     where
-        P :- Allocator,
-        quote pa: lift *P,
+        use std.mem.alloc_binding as { A = P, alloc = pa },
         outcomes modify(self) and alloc_effect(alloc) and pool.write_outcomes(pa) and read(args),
     {
         return error FreezeErr.InvalidReference while not pool.contains(formal.core)
@@ -190,7 +189,7 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
         *self,
         pool: *SemanticPool<.A = P, .allocator = pa>,
         id: InferTermId,
-    ) -> ![AllocErr, FreezeErr] InferTerm where P :- Allocator, quote pa: lift *P {
+    ) -> ![AllocErr, FreezeErr] InferTerm where use std.mem.alloc_binding as { A = P, alloc = pa } {
         let term = self.term(id).unwrap();
 
         -- Compare frozen references in the same canonical form as fully
@@ -213,7 +212,7 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
         id: TermId,
         args: ExtraSlice,
         depth: u32,
-    ) -> !FreezeErr ?InferTermId where P :- Allocator, quote pa: lift *P {
+    ) -> !FreezeErr ?InferTermId where use std.mem.alloc_binding as { A = P, alloc = pa } {
         let tag = pool.tag_of(id);
         return null while args.is_empty() or (tag != RawTermTag.bound and tag != RawTermTag.bound_large);
         let (level, index, _) = pool.bound_parts(id);
@@ -249,7 +248,7 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
         actual: TypeRef,
         other: ExtraSlice,
         equations: *Vec<Tuple<InferTermId, InferTermId>, .A = A, .allocator = alloc>,
-    ) -> ![AllocErr, FreezeErr] bool where P :- Allocator, quote pa: lift *P {
+    ) -> ![AllocErr, FreezeErr] bool where use std.mem.alloc_binding as { A = P, alloc = pa } {
         return error FreezeErr.InvalidReference while not pool.contains(pattern.core)
             or not pool.contains(actual.core);
         return error FreezeErr.InvalidReference while not pool.has_env(pattern.env)

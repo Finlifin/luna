@@ -8,7 +8,6 @@ use errors.RegAllocErr;
 use ids.{MachBlockId, MachInstId, PReg, PhysLoc, VReg}
 use ir.{EdgeCopy, MachFunc, RegClass, RegTargetConfig, SpillSlotDesc}
 use ra_affinity.loop_depth_weight;
-use std.mem.Allocator;
 use std.prelude.*;
 
 pub const LOOP_EXIT_PENALTY: u32 = 100_000u32;
@@ -379,8 +378,7 @@ impl LivenessInfo {
 
 pub fn compute_liveness_and_next_use(func: *MachFunc<.A = A, .allocator = alloc>) -> LivenessInfo
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, .heap) and kill(.heap) and system(),
 {
     let nb = func.block_count();
@@ -730,8 +728,7 @@ where
 
 pub fn find_fixed_constraint(func: *MachFunc<.A = A, .allocator = alloc>, target_v: VReg) -> ?PReg
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, .heap) and system(),
 {
     for bi in 0usize..func.block_count() {
@@ -759,8 +756,7 @@ pub fn lower_all_edge_copies_with_extra(
     extra: Slice<ExtraEdgeMove>,
 ) -> !RegAllocErr u32
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc) and read(extra),
 {
     var total = 0u32;
@@ -898,8 +894,7 @@ pub fn lower_all_edge_copies(
     target: RegTargetConfig,
 ) -> !RegAllocErr u32
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc),
 {
     lower_all_edge_copies_with_extra(func, target, Slice<ExtraEdgeMove>.empty())
@@ -912,8 +907,7 @@ pub fn compute_inst_clobber_mask(
     target: RegTargetConfig,
 ) -> Array<u32, 4usize>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, .heap) and system(),
 {
     var mask = Array<u32, 4usize>.from_repeat(0u32);
@@ -1003,8 +997,7 @@ impl DomTreeInfo {
 -- Compute dominator tree + preorder traversal using flat linked-list children (zero per-block Vecs).
 pub fn compute_dom_tree(func: *MachFunc<.A = A, .allocator = alloc>) -> DomTreeInfo
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, .heap) and kill(.heap) and system(),
 {
     let nb = func.block_count();
@@ -1142,8 +1135,7 @@ where
 -- Compute dominator-tree preorder traversal of blocks (Cooper-Harvey-Kennedy iterative idom).
 pub fn compute_dom_preorder(func: *MachFunc<.A = A, .allocator = alloc>) -> Vec<usize>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, .heap) and kill(.heap) and system(),
 {
     compute_dom_tree(func).preorder
@@ -1159,8 +1151,7 @@ pub fn reset_and_fill_block_last_use(
     touched: *Vec<usize>,
 )
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         modify(func, live, out, touched, .heap)
             and kill(out.storage_view(), touched.storage_view(), .heap)
@@ -1235,8 +1226,7 @@ pub fn fill_block_last_use_inst(
     out: *Vec<i32>,
 )
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, live, out, .heap) and kill(out.storage_view(), .heap) and system(),
 {
     let vc = func.vreg_count();
@@ -1283,8 +1273,7 @@ pub fn compute_block_last_use_inst(
     bid: MachBlockId,
 ) -> Vec<i32>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, live, .heap) and kill(.heap) and system(),
 {
     var last_use = Vec<i32>.new();
@@ -1300,8 +1289,7 @@ pub fn compute_vreg_forbidden_masks(
     target: RegTargetConfig,
 ) -> Vec<Array<u32, 4usize>>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, live, .heap) and kill(.heap) and system(),
 {
     let (masks, _) = compute_register_constraints(func, live, target);
@@ -1363,8 +1351,7 @@ pub fn compute_register_constraints(
     .split_calls: bool = false,
 ) -> Tuple<Vec<Array<u32, 4usize>>, Vec<VRegConstraint>>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, live, .heap) and kill(.heap) and system(),
 {
     let vc = func.vreg_count();

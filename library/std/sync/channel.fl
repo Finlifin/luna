@@ -1,6 +1,6 @@
 use builtin.fmt.{ByteWriter, Debug}
 use builtin.mem.drop as retire_value;
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc, deliver_domain_alloc}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, RawBlock, deliver_alloc, deliver_domain_alloc}
 use mem.layout.Layout;
 use sync.atomics.{AtomicOrdering, AtomicU32, AtomicUsize}
 use sync.futex.{futex_wait, futex_wait_timeout, futex_wake_all, futex_wake_one}
@@ -250,9 +250,8 @@ pub struct MpscSender
 where
     T: Type,
     requires T :- Send,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     shared_addr: usize,
 }
@@ -261,9 +260,8 @@ pub struct MpscReceiver
 where
     T: Type,
     requires T :- Send,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     shared_addr: usize,
 }
@@ -272,9 +270,8 @@ fn mpsc_create(bound: usize) -> !AllocErr Tuple<MpscSender<T, .A = A, .allocator
 where
     T: Type,
     requires T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote allocator: lift *A,
+    use mem.allocator.alloc_binding as { alloc = allocator },
+    requires A :- Sync,
 {
     let init_cap: usize = if bound == 0usize { 8usize } else { bound }
     let buf = alloc_ring_buffer<T, A>(allocator, init_cap)!;
@@ -310,9 +307,8 @@ pub fn try_mpsc_channel() -> !AllocErr Tuple<MpscSender<T, .A = A, .allocator = 
 where
     T: Type,
     requires T :- Send,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     mpsc_create<T, A, allocator>(0usize)
 }
@@ -323,9 +319,8 @@ pub fn mpsc_channel() -> !DecideAllocErr(
 where
     T: Type,
     requires T :- Send,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     deliver_alloc<allocator>(mpsc_create<T, A, allocator>(0usize))
 }
@@ -336,9 +331,8 @@ pub fn try_mpsc_sync_channel(
 where
     T: Type,
     requires T :- Send,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     let eff_bound: usize = if bound == 0usize { 1usize } else { bound }
     mpsc_create<T, A, allocator>(eff_bound)
@@ -350,9 +344,8 @@ pub fn mpsc_sync_channel(
 where
     T: Type,
     requires T :- Send,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     let eff_bound: usize = if bound == 0usize { 1usize } else { bound }
     deliver_alloc<allocator>(mpsc_create<T, A, allocator>(eff_bound))
@@ -389,9 +382,8 @@ impl MpscSender<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     fn try_send_with_seq(*self, value: T, out_seq: *u32) -> &value ![TrySendErr<T>, AllocErr] void
     where
@@ -495,9 +487,8 @@ impl Clone for MpscSender<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     fn clone(*self) -> Self {
         self.clone_sender()
@@ -508,9 +499,8 @@ impl MpscReceiver<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     fn try_recv_with_seq(*self, out_seq: *u32) -> !TryRecvErr T {
         let addr = self.shared_addr.*;
@@ -595,9 +585,8 @@ impl Drop for MpscSender<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     fn drop(*self) {
         let addr = self.shared_addr.*;
@@ -628,9 +617,8 @@ impl Drop for MpscReceiver<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     fn drop(*self) {
         let addr = self.shared_addr.*;
@@ -650,25 +638,22 @@ where
 unsafe impl Send for MpscSender<T, .A = A, .allocator = alloc>
 where
     T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync + Send,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync + Send,
 {}
 
 unsafe impl Sync for MpscSender<T, .A = A, .allocator = alloc>
 where
     T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {}
 
 unsafe impl Send for MpscReceiver<T, .A = A, .allocator = alloc>
 where
     T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync + Send,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync + Send,
 {}
 
 -- ── 2. MPMC Channel ──────────────────────────────────────────────────────────
@@ -728,9 +713,8 @@ pub struct MpmcSender
 where
     T: Type,
     requires T :- Send,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     shared_addr: usize,
 }
@@ -739,9 +723,8 @@ pub struct MpmcReceiver
 where
     T: Type,
     requires T :- Send,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     shared_addr: usize,
 }
@@ -752,9 +735,8 @@ pub fn try_mpmc_channel(
 where
     T: Type,
     requires T :- Send,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     let cap: usize = if capacity == 0usize { 1usize } else { capacity }
     let buf = alloc_ring_buffer<T, A>(allocator, cap)!;
@@ -787,9 +769,8 @@ impl MpmcSender<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     fn try_send_with_seq(*self, value: T, out_seq: *u32) -> &value !TrySendErr<T> void
     where
@@ -871,9 +852,8 @@ impl Clone for MpmcSender<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     fn clone(*self) -> Self {
         self.clone_sender()
@@ -884,9 +864,8 @@ impl MpmcReceiver<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     fn try_recv_with_seq(*self, out_seq: *u32) -> !TryRecvErr T {
         let addr = self.shared_addr.*;
@@ -981,9 +960,8 @@ impl Clone for MpmcReceiver<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     fn clone(*self) -> Self {
         self.clone_receiver()
@@ -994,9 +972,8 @@ impl Drop for MpmcSender<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     fn drop(*self) {
         let addr = self.shared_addr.*;
@@ -1027,9 +1004,8 @@ impl Drop for MpmcReceiver<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     fn drop(*self) {
         let addr = self.shared_addr.*;
@@ -1059,33 +1035,29 @@ where
 unsafe impl Send for MpmcSender<T, .A = A, .allocator = alloc>
 where
     T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync + Send,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync + Send,
 {}
 
 unsafe impl Sync for MpmcSender<T, .A = A, .allocator = alloc>
 where
     T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {}
 
 unsafe impl Send for MpmcReceiver<T, .A = A, .allocator = alloc>
 where
     T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync + Send,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync + Send,
 {}
 
 unsafe impl Sync for MpmcReceiver<T, .A = A, .allocator = alloc>
 where
     T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {}
 
 -- ── 3. Oneshot Channel (CAS State Machine + Futex Wait) ──────────────────────
@@ -1128,9 +1100,8 @@ pub struct OneshotSender
 where
     T: Type,
     requires T :- Send,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     shared_addr: usize,
 }
@@ -1139,9 +1110,8 @@ pub struct OneshotReceiver
 where
     T: Type,
     requires T :- Send,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     shared_addr: usize,
 }
@@ -1150,9 +1120,8 @@ pub fn try_oneshot_channel() -> !AllocErr Tuple<OneshotSender<T, .A = A, .alloca
 where
     T: Type,
     requires T :- Send,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     let layout? = Layout.of(OneshotShared<T>) else { return error AllocErr.InvalidLayout; }
     let block = alloc_shared_block(allocator, layout)!;
@@ -1169,9 +1138,8 @@ impl OneshotSender<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     pub fn is_closed(*self) -> bool {
         let addr = self.shared_addr.*;
@@ -1224,9 +1192,8 @@ impl OneshotReceiver<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     pub fn try_recv(*self) -> !TryRecvErr T {
         let addr = self.shared_addr.*;
@@ -1304,9 +1271,8 @@ impl Drop for OneshotSender<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     fn drop(*self) {
         let addr = self.shared_addr.*;
@@ -1327,9 +1293,8 @@ impl Drop for OneshotReceiver<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     fn drop(*self) {
         let addr = self.shared_addr.*;
@@ -1366,17 +1331,15 @@ where
 unsafe impl Send for OneshotSender<T, .A = A, .allocator = alloc>
 where
     T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync + Send,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync + Send,
 {}
 
 unsafe impl Send for OneshotReceiver<T, .A = A, .allocator = alloc>
 where
     T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync + Send,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync + Send,
 {}
 
 -- ── 4. Broadcast Channel (Full `Clone` Support + `Lagged(u64)` + Futex) ──────
@@ -1440,9 +1403,8 @@ pub struct BroadcastSender
 where
     T: Type,
     requires T :- Send + Clone,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     shared_addr: usize,
 }
@@ -1451,9 +1413,8 @@ pub struct BroadcastReceiver
 where
     T: Type,
     requires T :- Send + Clone,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     shared_addr: usize,
     cursor: u64,
@@ -1465,9 +1426,8 @@ pub fn try_broadcast_channel(
 where
     T: Type,
     requires T :- Send + Clone,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     let cap: usize = if capacity == 0usize { 1usize } else { capacity }
     let buf = alloc_ring_buffer<BroadcastSlot<T>, A>(allocator, cap)!;
@@ -1505,9 +1465,8 @@ impl BroadcastSender<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Send + Clone,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     pub fn send(*self, value: T) -> &value !SendErr<T> usize
     where
@@ -1573,9 +1532,8 @@ impl Clone for BroadcastSender<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Send + Clone,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     fn clone(*self) -> Self {
         self.clone_sender()
@@ -1586,9 +1544,8 @@ impl BroadcastReceiver<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Send + Clone,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     fn try_recv_with_seq(*self, out_seq: *u32) -> !TryRecvErr T {
         let addr = self.shared_addr.*;
@@ -1690,9 +1647,8 @@ impl Clone for BroadcastReceiver<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Send + Clone,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     fn clone(*self) -> Self {
         self.clone_receiver()
@@ -1703,9 +1659,8 @@ impl Drop for BroadcastSender<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Send + Clone,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     fn drop(*self) {
         let addr = self.shared_addr.*;
@@ -1736,9 +1691,8 @@ impl Drop for BroadcastReceiver<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Send + Clone,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {
     fn drop(*self) {
         let addr = self.shared_addr.*;
@@ -1760,25 +1714,22 @@ where
 unsafe impl Send for BroadcastSender<T, .A = A, .allocator = alloc>
 where
     T :- Send + Clone,
-    A: Type,
-    requires A :- Allocator + Sync + Send,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync + Send,
 {}
 
 unsafe impl Sync for BroadcastSender<T, .A = A, .allocator = alloc>
 where
     T :- Send + Clone,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {}
 
 unsafe impl Send for BroadcastReceiver<T, .A = A, .allocator = alloc>
 where
     T :- Send + Clone,
-    A: Type,
-    requires A :- Allocator + Sync + Send,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync + Send,
 {}
 
 pub fn mpmc_channel(
@@ -1787,9 +1738,8 @@ pub fn mpmc_channel(
 where
     T: Type,
     requires T :- Send,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     deliver_alloc<allocator>(try_mpmc_channel<T, .A = A, .allocator = allocator>(capacity))
 }
@@ -1800,9 +1750,8 @@ pub fn oneshot_channel() -> !DecideAllocErr(
 where
     T: Type,
     requires T :- Send,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     deliver_alloc<allocator>(try_oneshot_channel<T, .A = A, .allocator = allocator>())
 }
@@ -1813,9 +1762,8 @@ pub fn broadcast_channel(
 where
     T: Type,
     requires T :- Send + Clone,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
+    requires A :- Sync,
 {
     deliver_alloc<allocator>(try_broadcast_channel<T, .A = A, .allocator = allocator>(capacity))
 }

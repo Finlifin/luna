@@ -1,6 +1,6 @@
 use errors.ReplayErr;
 use meta.ComptimeEq;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 pub const MMT1_MAGIC: u32 = 0x31544D4Du32;
@@ -79,9 +79,7 @@ impl Reader {
 
 fn push_word_le(out: *Vec<u8, .A = A, .allocator = alloc>, word: u32) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes out.grow_effect(alloc),
 {
     let bytes = word.to_le_bytes();
@@ -96,9 +94,7 @@ pub fn try_encode_v1_task_into(
     out: *Vec<u8, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes out.grow_effect(alloc) and read(nodes, facts),
 {
     let needed = 20usize + 12usize * nodes.len() + 8usize * facts.len();
@@ -147,19 +143,14 @@ pub fn encode_v1_task_into(
     out: *Vec<u8, .A = A, .allocator = alloc>,
 ) -> !DecideAllocErr(alloc) void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes out.grow_effect(alloc) and read(nodes, facts),
 {
     deliver_alloc<alloc>(try_encode_v1_task_into(nodes, facts, body, upper, out))
 }
 
 pub fn try_encode_v1_task(nodes: Slice<V1Node>, facts: Slice<V1Fact>, body: u32, upper: u32) -> !AllocErr Vec<u8, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     var out = Vec<u8, .A = A, .allocator = allocator>.new();
     try_encode_v1_task_into(nodes, facts, body, upper, out.ref)!;
@@ -172,19 +163,14 @@ pub fn encode_v1_task(
     body: u32,
     upper: u32,
 ) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     deliver_alloc<allocator>(try_encode_v1_task<.A = A, .allocator = allocator>(nodes, facts, body, upper))
 }
 
 pub fn try_encode_v1_proof_into(task: Slice<u8>, steps: Slice<V1Step>, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(task, out.buffer()),
     outcomes out.grow_effect(alloc) and read(task, steps),
 {
@@ -221,9 +207,7 @@ where
 
 pub fn encode_v1_proof_into(task: Slice<u8>, steps: Slice<V1Step>, out: *Vec<u8, .A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(task, out.buffer()),
     outcomes out.grow_effect(alloc) and read(task, steps),
 {
@@ -231,10 +215,7 @@ where
 }
 
 pub fn try_encode_v1_proof(task: Slice<u8>, steps: Slice<V1Step>) -> !AllocErr Vec<u8, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     var out = Vec<u8, .A = A, .allocator = allocator>.new();
     try_encode_v1_proof_into(task, steps, out.ref)!;
@@ -242,10 +223,7 @@ where
 }
 
 pub fn encode_v1_proof(task: Slice<u8>, steps: Slice<V1Step>) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     deliver_alloc<allocator>(try_encode_v1_proof<.A = A, .allocator = allocator>(task, steps))
 }

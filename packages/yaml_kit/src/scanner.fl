@@ -13,7 +13,7 @@ use grammar.{
     parse_hex2_bytes,
     parse_hex8_bytes,
 }
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use std.string.CowStr;
 use std.text.utf8.{decode_utf16_surrogate_pair, parse_hex4_bytes, validate_utf8_slice}
@@ -46,10 +46,7 @@ impl AsCell for YamlCursor {
 -- Helper functions for UTF-8 and CowStr assembly
 -- ============================================================================
 fn push_codepoint_alloc(out: *String<.A = A, .allocator = alloc>, cp: u32) -> ![AllocErr, YamlErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return error YamlErr.InvalidUnicode while cp > 0x10FFFFu32 or (cp >= 0xD800u32 and cp <= 0xDFFFu32);
     let ch? = char.from_u32(cp) else { return error YamlErr.InvalidUnicode; }
@@ -57,10 +54,7 @@ where
 }
 
 fn trim_trailing_spaces_in_string(out: *String<.A = A, .allocator = alloc>, floor_len: usize)
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var new_len = out.len();
     while new_len > floor_len {
@@ -148,10 +142,7 @@ impl YamlCursor {
 
     {- Zero-copy `CowStr` view over validated UTF-8 range `[start..end)` of `self.source`. -}
     pub fn borrow_cow_str(*self, start: usize, end: usize) -> CowStr<.A = A, .allocator = alloc>
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         return CowStr<.A = A, .allocator = alloc>.empty() while start >= end;
         let sub? = self.source.*.slice(start.as(u64), end.as(u64)) else { return CowStr<.A = A, .allocator = alloc>.empty(); }
@@ -459,10 +450,7 @@ impl YamlCursor {
     -- Single-Quoted String Decoder (`'...'`, zero-copy fast path)
     -- ========================================================================
     pub fn read_single_quoted(*self) -> ![AllocErr, YamlErr] CowStr<.A = A, .allocator = alloc>
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         return error YamlErr.UnexpectedToken while not self.peek_is(YamlByte.squote.as(u8));
         self.advance(1usize);
@@ -491,10 +479,7 @@ impl YamlCursor {
 
     ^cold
     fn read_single_quoted_slow(*self, prefix_start: usize) -> ![AllocErr, YamlErr] CowStr<.A = A, .allocator = alloc>
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         var out = String<.A = A, .allocator = alloc>.new();
         let prefix_end = self.pos.*;
@@ -555,10 +540,7 @@ impl YamlCursor {
     -- Double-Quoted String Decoder (`"..."`, YAML 1.2 escapes, zero-copy fast path)
     -- ========================================================================
     pub fn read_double_quoted(*self) -> ![AllocErr, YamlErr] CowStr<.A = A, .allocator = alloc>
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         return error YamlErr.UnexpectedToken while not self.peek_is(YamlByte.dquote.as(u8));
         self.advance(1usize);
@@ -582,10 +564,7 @@ impl YamlCursor {
 
     ^cold
     fn read_double_quoted_slow(*self, prefix_start: usize) -> ![AllocErr, YamlErr] CowStr<.A = A, .allocator = alloc>
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         var out = String<.A = A, .allocator = alloc>.new();
         let prefix_end = self.pos.*;
@@ -651,10 +630,7 @@ impl YamlCursor {
     }
 
     fn decode_double_quote_escape(*self, out: *String<.A = A, .allocator = alloc>) -> ![AllocErr, YamlErr] void
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         let esc? = self.peek() else { return error YamlErr.UnterminatedString; }
         let kind? = YamlEscapeByte.try_from(esc) else { return error YamlErr.InvalidEscape; }
@@ -840,10 +816,7 @@ impl YamlCursor {
     }
 
     pub fn read_block_scalar(*self, parent_indent: usize, is_root: bool) -> ![AllocErr, YamlErr] CowStr<.A = A, .allocator = alloc>
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         let header = self.parse_block_header()!;
         let base_indent = if is_root { 0usize } else { parent_indent }
@@ -1010,10 +983,7 @@ impl YamlCursor {
         in_flow: bool,
         allow_multiline: bool,
     ) -> ![AllocErr, YamlErr] CowStr<.A = A, .allocator = alloc>
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         let start = self.pos.*;
         let first_end = self.scan_plain_line_end(in_flow);
@@ -1076,10 +1046,7 @@ impl YamlCursor {
         min_indent: usize,
         in_flow: bool,
     ) -> ![AllocErr, YamlErr] CowStr<.A = A, .allocator = alloc>
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         var out = String<.A = A, .allocator = alloc>.new();
         if first_end > first_start {

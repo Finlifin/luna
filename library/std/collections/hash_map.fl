@@ -195,9 +195,7 @@ where
     V,
     .S: Type = RapidBuildHasher,
     requires S :- BuildHasher,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     raw_addr: usize,
     raw_len: usize,
@@ -212,9 +210,7 @@ where
     V,
     S: Type,
     requires S :- BuildHasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn drop(*self) {
         let addr = self.raw_addr.*;
@@ -255,9 +251,7 @@ where
     V,
     S: Type,
     requires S :- BuildHasher + Default,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub fn new() -> Self {
         Self.with_hasher(S.as(Default).default())
@@ -278,9 +272,7 @@ where
     V,
     S: Type,
     requires S :- BuildHasher + Default,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn default() -> Self = HashMap<K, V, .S = S, .A = A, .allocator = alloc>.new();
 }
@@ -291,9 +283,7 @@ where
     V,
     S: Type,
     requires S :- BuildHasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub fn with_hasher(hash_builder: S) -> Self {
         HashMap<
@@ -547,9 +537,7 @@ where
     S: Type,
     requires S :- BuildHasher,
     requires S.HasherTy :- Hasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn hash_key(*self, key: *K) -> u64 {
         mix_hash(self.raw_build_hasher.as(BuildHasher).hash_one(key))
@@ -861,9 +849,7 @@ where
     V,
     .S: Type = RapidBuildHasher,
     requires S :- BuildHasher,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     map: *HashMap<K, V, .S = S, .A = A, .allocator = allocator>,
     slot: usize,
@@ -875,9 +861,7 @@ where
     V,
     S: Type,
     requires S :- BuildHasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     spec fn as_cell(self) -> MemoryView {
         self.map.buffer()
@@ -891,9 +875,7 @@ where
     S: Type,
     requires S :- BuildHasher,
     requires S.HasherTy :- Hasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub fn key(*self) -> &self.map.*.buffer() *K {
         let m = self.map.*;
@@ -950,9 +932,7 @@ where
     V,
     .S: Type = RapidBuildHasher,
     requires S :- BuildHasher,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     map: *HashMap<K, V, .S = S, .A = A, .allocator = allocator>,
     key: K,
@@ -965,9 +945,7 @@ where
     V,
     S: Type,
     requires S :- BuildHasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     spec fn as_cell(self) -> MemoryView {
         self.map.buffer()
@@ -981,9 +959,7 @@ where
     S: Type,
     requires S :- BuildHasher,
     requires S.HasherTy :- Hasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub fn key(*self) -> &self.key *K = self.key;
 
@@ -1026,9 +1002,7 @@ where
     V,
     .S: Type = RapidBuildHasher,
     requires S :- BuildHasher,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     occupied(OccupiedEntry<K, V, .S = S, .A = A, .allocator = allocator>),
     vacant(VacantEntry<K, V, .S = S, .A = A, .allocator = allocator>),
@@ -1040,9 +1014,7 @@ where
     V,
     S: Type,
     requires S :- BuildHasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     spec fn as_cell(self) -> MemoryView {
         self match {
@@ -1058,9 +1030,7 @@ where
     V,
     S: Type,
     requires S :- BuildHasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     -- The entry's default cell is the backing allocation. Inserting a
     -- missing key also updates metadata in the map descriptor.
@@ -1086,9 +1056,7 @@ where
     S: Type,
     requires S :- BuildHasher,
     requires S.HasherTy :- Hasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     spec fn insert_effect(self, allocator: *A) -> MemoryEffect {
         modify(self) and realloc_effect(self.map_storage(), self.buffer(), allocator)
@@ -1158,9 +1126,7 @@ where
     S: Type,
     requires S :- BuildHasher,
     requires S.HasherTy :- Hasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn lookup_copy(*self, key: *K) -> ?V {
         let target_hash = self.hash_key(key);
@@ -1191,9 +1157,7 @@ where
     S: Type,
     requires S :- BuildHasher,
     requires S.HasherTy :- Hasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub fn get_cloned_ref(*self, key: *K) -> ?V {
         let target_hash = self.hash_key(key);
@@ -1219,9 +1183,7 @@ where
     V,
     S: Type,
     requires S :- BuildHasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub fn clone_key_at(*self, index: usize) -> &self.* &self.buffer() ?K {
         let k_ptr? = self.key_ptr_at(index) else { return null; }
@@ -1235,9 +1197,7 @@ where
     V :- Clone,
     S: Type,
     requires S :- BuildHasher + Clone,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn clone_entries_with_hasher(*self, cloned_hasher: S) -> &cloned_hasher !AllocErr Self {
         let src_addr = self.raw_addr.*;
@@ -1306,9 +1266,7 @@ where
     V :- TryCloneInAlloc,
     S: Type,
     requires S :- BuildHasher + TryCloneInAlloc,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn try_clone_entries_with_hasher(*self, cloned_hasher: S) -> &cloned_hasher !AllocErr Self {
         let src_addr = self.raw_addr.*;
@@ -1362,9 +1320,7 @@ where
     V :- TryCloneInAlloc,
     S: Type,
     requires S :- BuildHasher + TryCloneInAlloc,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     spec fn try_clone_alloc_view(*self) -> MemoryView {
         S.as(TryCloneInAlloc).try_clone_alloc_view(self.raw_build_hasher)
@@ -1382,9 +1338,7 @@ where
     V :- TryCloneInAlloc,
     S: Type,
     requires S :- BuildHasher + TryCloneInAlloc,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     assoc Err: Type = AllocErr;
 
@@ -1408,12 +1362,8 @@ where
     OS: Type,
     requires OS :- BuildHasher,
     requires OS.HasherTy :- Hasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    B: Type,
-    requires B :- Allocator,
-    quote other_alloc: lift *B,
+    use mem.allocator.alloc_binding,
+    use mem.allocator.alloc_binding as { A = B, alloc = other_alloc },
 {
     fn eq(*self, other: *HashMap<K, V, .S = OS, .A = B, .allocator = other_alloc>) -> bool {
         let len = self.raw_len.*;
@@ -1608,9 +1558,7 @@ pub struct HashMapIter
 where
     K,
     V,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     raw_addr: usize,
     raw_cursor: usize,
@@ -1621,9 +1569,7 @@ impl Drop for HashMapIter<K, V, .A = A, .allocator = alloc>
 where
     K,
     V,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn drop(*self) {
         let addr = self.raw_addr.*;
@@ -1654,9 +1600,7 @@ impl HashMapIter<K, V, .A = A, .allocator = alloc>
 where
     K,
     V,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub fn next_entry(*self) -> ?Tuple<K, V> {
         let addr = self.raw_addr.*;
@@ -1686,9 +1630,7 @@ impl Iterator for HashMapIter<K, V, .A = A, .allocator = alloc>
 where
     K,
     V,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     assoc Item: Type = Tuple<K, V>;
 
@@ -1707,9 +1649,7 @@ where
     V,
     S: Type,
     requires S :- BuildHasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     assoc Iter: Type = HashMapIter<K, V, .A = A, .allocator = alloc>;
 
@@ -1732,9 +1672,7 @@ where
     V,
     S: Type,
     requires S :- BuildHasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub fn write_debug_keys(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_byte(0x7Bu8)!; -- '{'
@@ -1765,9 +1703,7 @@ where
     V :- Debug,
     S: Type,
     requires S :- BuildHasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_byte(0x7Bu8)!; -- '{'
@@ -1807,9 +1743,7 @@ where
     S: Type,
     requires S :- BuildHasher,
     requires S.HasherTy :- Hasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     assoc FieldType: pure comptime fn(Symbol) -> Type = hash_map_field_type<V>;
 
@@ -1825,9 +1759,7 @@ where
     S: Type,
     requires S :- BuildHasher,
     requires S.HasherTy :- Hasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {}
 
 impl MapPatternView for HashMap<str, V, .S = S, .A = A, .allocator = alloc>
@@ -1836,9 +1768,7 @@ where
     S: Type,
     requires S :- BuildHasher,
     requires S.HasherTy :- Hasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     assoc FieldType: pure comptime fn(Symbol) -> Type = hash_map_field_type<V>;
 
@@ -1853,23 +1783,17 @@ where
     S: Type,
     requires S :- BuildHasher,
     requires S.HasherTy :- Hasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {}
 
 impl MapPatternView for HashMap<String<.A = SA, .allocator = sa>, V, .S = S, .A = A, .allocator = alloc>
 where
     V :- Copy,
-    SA: Type,
-    requires SA :- Allocator,
-    quote sa: lift *SA,
+    use mem.allocator.alloc_binding as { A = SA, alloc = sa },
     S: Type,
     requires S :- BuildHasher,
     requires S.HasherTy :- Hasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     assoc FieldType: pure comptime fn(Symbol) -> Type = hash_map_field_type<V>;
 
@@ -1884,15 +1808,11 @@ where
 unsafe impl StableMapPatternView for HashMap<String<.A = SA, .allocator = sa>, V, .S = S, .A = A, .allocator = alloc>
 where
     V :- Copy,
-    SA: Type,
-    requires SA :- Allocator,
-    quote sa: lift *SA,
+    use mem.allocator.alloc_binding as { A = SA, alloc = sa },
     S: Type,
     requires S :- BuildHasher,
     requires S.HasherTy :- Hasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {}
 
 -- ── Index ────────────────────────────────────────────────────────────────────
@@ -1903,9 +1823,7 @@ where
     S: Type,
     requires S :- BuildHasher,
     requires S.HasherTy :- Hasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn value_address(*self, key: *K, target_hash: u64) -> ?usize {
         let slot? = self.find_slot(key, target_hash) else { return null; }
@@ -1923,9 +1841,7 @@ where
     S: Type,
     requires S :- BuildHasher,
     requires S.HasherTy :- Hasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     assoc Output: Type = V;
 

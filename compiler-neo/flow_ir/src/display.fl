@@ -12,7 +12,6 @@ use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use luna_base.{StringPool, str_as_bytes}
 use luna_pool.SemanticPool;
 use ops.{FLOW_RET_ABI_GPRS, FLOW_RET_ABI_HFA, FLOW_RET_ABI_SRET, FlowOpKind, StateChainKind, purity_name}
-use std.mem.Allocator;
 use std.prelude.*;
 
 fn hex_nibble(n: u8) -> u8 {
@@ -441,10 +440,7 @@ pub fn dump_flow_graph(graph: *FlowGraph, pool: *SemanticPool, strings: *StringP
 }
 
 impl:sexpr FlowGraph<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn dump_sexpr_summary(*self) -> String {
         std

@@ -11,7 +11,6 @@ use copy_prop.{compact_block_insts_in_place, compact_ssa_params}
 use edit_index.{edit_range, index_edits}
 use ids.{MachBlockId, MachInstId, PReg, PhysLoc, VReg}
 use ir.{MachFunc, MachInstHotRow, MachOperand, OperandRole, RegClass, RegTargetConfig}
-use std.mem.Allocator;
 use std.prelude.*;
 
 fn inst_uses_flags(row: MachInstHotRow, ops: Slice<MachOperand>) -> bool {
@@ -65,8 +64,7 @@ pub fn compute_rflags_live_out(
     func: *MachFunc<.A = A, .allocator = alloc>,
 ) -> Vec<bool>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(func) and heap_effect(),
 {
     let n_blocks = func.block_count();
@@ -150,8 +148,7 @@ pub fn count_vreg_uses(
     func: *MachFunc<.A = A, .allocator = alloc>,
 ) -> Vec<u32>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(func) and heap_effect(),
 {
     let vc = func.vreg_count();
@@ -247,7 +244,7 @@ impl LiveValues {
     fn index_edges(
         *self,
         func: *MachFunc<.A = A, .allocator = alloc>,
-    ) -> bool where A :- Allocator, quote alloc: lift *A {
+    ) -> bool where use std.mem.alloc_binding {
         for bi in 0usize..func.block_count() {
             let b = func.blocks.get(bi).unwrap();
             let bid = MachBlockId.from_index(bi).unwrap();
@@ -284,7 +281,7 @@ impl LiveValues {
     fn trace(
         *self,
         func: *MachFunc<.A = A, .allocator = alloc>,
-    ) where A :- Allocator, quote alloc: lift *A {
+    ) where use std.mem.alloc_binding {
         while self.pending.len() > 0usize {
             let vi = self.pending.pop().unwrap().index();
             if self.defs.get(vi).unwrap() is id? do {
@@ -305,8 +302,7 @@ impl LiveValues {
 -- The return count excludes removed parameters.
 pub fn eliminate_dead_mach_insts(func: *MachFunc<.A = A, .allocator = alloc>) -> u32
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc) and read(alloc),
 {
     return 0u32 while not func.ssa_valid.*
@@ -398,8 +394,7 @@ where
 -- Zero-allocation in-place filter removing identity `EditMove`s (`src == dst`).
 fn prune_noop_edits(func: *MachFunc<.A = A, .allocator = alloc>) -> u32
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc),
 {
     let n = func.edits.len();
@@ -425,8 +420,7 @@ where
 -- Zero-allocation in-place filter removing identity `EdgeCopy`s (`src == dst`).
 fn prune_noop_edge_copies(func: *MachFunc<.A = A, .allocator = alloc>) -> u32
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc),
 {
     let n = func.edge_copies.len();
@@ -457,7 +451,7 @@ fn is_eligible_spill_slot(
     func: *MachFunc<.A = A, .allocator = alloc>,
     si: usize,
     cls: RegClass,
-) -> bool where A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     let slot? = func.spill_slots.get(si) else { return false; }
     slot.kind == .spill and slot.size_bytes == cls.byte_size()
 }
@@ -466,7 +460,7 @@ fn invalidate_slot_equivalences(
     func: *MachFunc<.A = A, .allocator = alloc>,
     reg_slot: *Array<u32, 73usize>,
     slot_idx: usize,
-) where A :- Allocator, quote alloc: lift *A {
+) where use std.mem.alloc_binding {
     let target_off = if func.spill_slots.get(slot_idx) is s? do { s.rbp_offset } else { 0i32 }
     for p in 0usize..73usize {
         let cur = reg_slot[p].*;
@@ -516,8 +510,7 @@ fn process_spill_edit(
     forwarded_slots: *Vec<bool>,
 ) -> bool
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         func.mutate_outcomes(alloc)
             and read(exposed)
@@ -644,8 +637,7 @@ fn forward_spill_edits(
     target: RegTargetConfig,
 ) -> bool
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc) and read(index),
 {
     let count = func.spill_slot_count();
@@ -935,8 +927,7 @@ pub fn elide_redundant_post_ra_moves(
     target: RegTargetConfig,
 ) -> u32
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes func.mutate_outcomes(alloc) and read(alloc),
 {
     var total_removed = prune_noop_edits(func) + prune_noop_edge_copies(func);

@@ -14,7 +14,7 @@ use ids.{DialectOpId, FlowNodeId}
 use luna_base.{Digest128, PurityTier, SymId}
 use luna_pool.TypeId;
 use ops.{FlowOpKind, purity_rank}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -57,19 +57,13 @@ pub trait FlowDialect {
 
 -- 扁平只追加方言操作元数据注册表（供核心校验器 O(1)/O(k) 核验方言节点）
 pub struct DialectRegistry
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     specs: Vec<DialectOpSpec, .A = A, .allocator = allocator>,
 }
 
 impl DialectRegistry<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn specs_view(*self) -> MemoryView = self.specs.buffer();
 
@@ -110,10 +104,7 @@ where
         graph: *FlowGraph<.A = GA, .allocator = ga>,
         node: FlowNodeId,
     ) -> !FlowErr void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let hot? = graph.hot_row(node) else { return error FlowErr.InvalidNodeId; }
         return error FlowErr.UnknownDialectOp while hot.op.code() != FlowOpKind.dialect_ext.code();

@@ -13,7 +13,7 @@ use luna_pool.{RuntimeEnvId, TypeId}
 use mem2reg_promote.try_remap_packet_inputs;
 use mem2reg_scan.{Mem2RegReport, resolve_val, value_ty_of}
 use ops.{FlowNodeFlags, FlowOpKind, FlowPacket, SimdMemMode, SimdSubOp}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 struct Backing {
@@ -43,10 +43,7 @@ fn packet_width(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     value: FlowValId,
 ) -> ?u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var cur = value;
     var expected: ?u32 = null;
@@ -107,10 +104,7 @@ fn same_address(
     pkt: FlowPacket,
     size: u32,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return false while pkt.val_in.len_usize() != 1usize
         or pkt.val_out_tys.len_usize() != 1usize
@@ -130,10 +124,7 @@ fn try_promote_simd_slots(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     root: FlowRegionId,
 ) -> ![AllocErr, FlowErr] Mem2RegReport
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let ops = graph.ops_slice();
     var objects = Vec<Backing, .A = A, .allocator = alloc>.new();
@@ -382,10 +373,7 @@ fn is_simd_packet_value(
     value: FlowValId,
     width: u32,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return true while packet_width(graph, value) == width;
     var cur = value;
@@ -429,10 +417,7 @@ fn try_prepare_simd_slots(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     root: FlowRegionId,
 ) -> ![AllocErr, FlowErr] u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n = graph.node_count();
     let ops = graph.ops_slice();

@@ -8,15 +8,12 @@
 use encode.WasmFuncBody;
 use errors.WasmErr;
 use lower_flow.WasmLowerCtx;
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use types.{ValType, WasmLocalId, WasmNullaryOp}
 
 impl:mulhi WasmLowerCtx<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     {-
         Emit 64x64 -> hi64 multiplication using 4 exact 32-bit partial products.

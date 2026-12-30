@@ -6,7 +6,7 @@
 use encoding.{PoolErr, Roles, Word, data_is_decl, data_is_symbol, data_is_term, valid_shape}
 use luna_base.{DeclId, SymId, deliver_domain_alloc}
 use pool.SemanticPool;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 use storage.PoolLocal;
 use term_ids.{RawTermTag, Sort, TermId}
@@ -69,9 +69,7 @@ derive Clone, Copy for ConstructorView;
 
 impl ConstructorView {
     pub fn word(self, pool: *SemanticPool<.A = A, .allocator = alloc>, i: usize) -> u32
-    where
-        A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         if self.width is n? do {
             return (i == 0usize).select(self.data, n.raw_u32());
@@ -80,9 +78,7 @@ impl ConstructorView {
     }
 
     pub fn is_term(self, pool: *SemanticPool<.A = A, .allocator = alloc>, i: usize) -> bool
-    where
-        A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         return i == 1usize while self.width.is_some();
         pool.extra_is_term(self.id, i)
@@ -115,7 +111,7 @@ impl CallbackPredicate {
         }
 }
 
-impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:constructors SemanticPool<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     -- A pointer to a dynamic interface is a data/table aggregate.
     -- Only direct pointers have the single address ABI and LLVM attributes.
     pub fn is_thin_pointer(*self, id: TermId) -> bool {

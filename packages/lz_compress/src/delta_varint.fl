@@ -9,7 +9,7 @@
 -}
 use compression.{Compress, CompressErr, CompressStatus, Decompress, FlushMode}
 use raw_ops.{copy_slice_checked, deliver_compression, raw_read_u64_le}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
 pub pure fn zigzag_encode(v: i64) -> u64 {
@@ -25,10 +25,7 @@ pub pure fn zigzag_decode(n: u64) -> i64 {
 }
 
 fn push_varint_u64(value: u64, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var v = value;
     while v >= 128u64 {
@@ -97,10 +94,7 @@ impl DeltaReader {
 }
 
 fn delta_varint_encode_alloc(values: Slice<i64>) -> !AllocErr Vec<u8, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     let count = values.len();
     var out = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(count.saturating_add(16usize))!;
@@ -123,10 +117,7 @@ where
 
 -- Direct zero-intermediate-Vec encode from packed little-endian `i64` byte slice.
 fn delta_varint_encode_le_bytes_alloc(input: Slice<u8>) -> ![CompressErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     return error CompressErr.CorruptStream while builtin.math.bit_and(input.len(), 7usize) != 0usize;
     let count = input.len().wrapping_shr(3u32);
@@ -149,19 +140,13 @@ where
 }
 
 pub fn delta_varint_encode(values: Slice<i64>) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     deliver_alloc<allocator>(delta_varint_encode_alloc<.A = A, .allocator = allocator>(values))
 }
 
 fn delta_varint_decode_alloc(input: Slice<u8>, max_elements: usize) -> ![CompressErr, AllocErr] Vec<i64, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     var reader = DeltaReader.new(input, max_elements)!;
     var out = Vec<i64, .A = A, .allocator = allocator>.try_with_capacity(reader.count)!;
@@ -176,10 +161,7 @@ pub fn delta_varint_decode(
     input: Slice<u8>,
     .max_elements: usize = 4194304usize,
 ) -> !DecideAllocErr(allocator) !CompressErr Vec<i64, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     deliver_compression<allocator>(delta_varint_decode_alloc<.A = A, .allocator = allocator>(input, max_elements))
 }
@@ -204,10 +186,7 @@ impl Compress<.delta_varint> for DeltaVarintCodec {
     }
 
     fn compress_to_vec(*self, input: Slice<u8>) -> !DecideAllocErr(allocator) !CompressErr Vec<u8, .A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         deliver_compression<allocator>(delta_varint_encode_le_bytes_alloc<.A = A, .allocator = allocator>(input))
     }
@@ -216,10 +195,7 @@ impl Compress<.delta_varint> for DeltaVarintCodec {
 }
 
 fn delta_varint_decode_le_bytes_alloc(input: Slice<u8>, max_elements: usize) -> ![CompressErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     var reader = DeltaReader.new(input, max_elements)!;
     let total = reader.count.checked_mul(8usize).ok_or(CompressErr.BufferTooSmall)!;
@@ -243,10 +219,7 @@ impl Decompress<.delta_varint> for DeltaVarintCodec {
     }
 
     fn decompress_to_vec(*self, input: Slice<u8>) -> !DecideAllocErr(allocator) !CompressErr Vec<u8, .A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         deliver_compression<allocator>(delta_varint_decode_le_bytes_alloc<.A = A, .allocator = allocator>(input, self.max_elements.*))
     }

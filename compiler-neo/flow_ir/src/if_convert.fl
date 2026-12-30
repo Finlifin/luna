@@ -17,7 +17,7 @@ use lower_iir.verify_flow_graph;
 use luna_base.{ExtraSlice, deliver_domain_alloc}
 use luna_pipeline.TuningSnapshot;
 use ops.{FlowIntBinOp, FlowNodeFlags, FlowOpKind, FlowPacket, OverflowMode, purity_rank}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -113,10 +113,7 @@ fn node_is_speculation_safe(
     nid: FlowNodeId,
     hot: FlowNodeHotRow,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return false while hot.flags.has_state_edge
         or hot.flags.is_volatile
@@ -177,10 +174,7 @@ fn identity_ports(
     parent: FlowRegionId,
     arm: FlowRegionId,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let row? = graph.region_row(arm) else { return false; }
     return false while row.kind != .gamma
@@ -204,10 +198,7 @@ fn inspect_speculatable_arm(
     max_arm_nodes: u32,
     out_nodes: *Vec<FlowNodeId, .A = A, .allocator = alloc>,
 ) -> !AllocErr u8
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- 返回码：0 = 可转换，1 = 有状态/陷阱/不安全，2 = 节点数超限，3 = 端口形状不匹配
     let rrow? = graph.region_row(arm_rid) else { return 3u8; }
@@ -239,10 +230,7 @@ fn try_if_convert_body(
     fold_identity: bool,
     .only_loop_updates: bool = false,
 ) -> ![AllocErr, FlowErr] IfConvertReport
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var report = IfConvertReport.EMPTY;
     var uses = Vec<u8, .A = A, .allocator = alloc>.new();
@@ -503,9 +491,7 @@ pub fn try_if_convert_pure_gammas(
     .tuning: ?TuningSnapshot = null,
 ) -> ![AllocErr, FlowErr] IfConvertReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     let effective_limit = if tuning is snap? do {
@@ -547,9 +533,7 @@ pub fn if_convert_pure_gammas(
     .tuning: ?TuningSnapshot = null,
 ) -> !DecideAllocErr(alloc) !FlowErr IfConvertReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(

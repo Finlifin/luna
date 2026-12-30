@@ -12,7 +12,7 @@ use luna_body_ir.{BodyIr, BodyWordSink}
 use luna_pool.{RuntimeAtom, RuntimeAtomKind, RuntimeEnvId, SemanticPool, TermId, TypeRef}
 use mmap_kit.ReadView;
 use std.collections.HashMap;
-use std.mem.{Allocator, realloc_effect}
+use std.mem.realloc_effect;
 use std.prelude.*;
 
 struct BodySection {
@@ -141,10 +141,8 @@ impl BodySection {
         pool: *SemanticPool<.A = P, .allocator = p>,
     ) -> !FlimgErr void
     where
-        A :- Allocator,
-        quote a: lift *A,
-        P :- Allocator,
-        quote p: lift *P,
+        use std.mem.alloc_binding as { alloc = a },
+        use std.mem.alloc_binding as { A = P, alloc = p },
         requires separated(self, pool),
     {
         let start = self.data.bytes.len();
@@ -227,7 +225,7 @@ impl MappedBody {
         self,
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: usize,
-    ) -> !FlimgErr SymId where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr SymId where use std.mem.alloc_binding as { alloc = a } {
         pool.mapped_symbol_in(self.image_idx, self.word(index)!).ok_or(FlimgErr.InvalidHandle)
     }
 
@@ -235,7 +233,7 @@ impl MappedBody {
         self,
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: usize,
-    ) -> !FlimgErr SymId where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr SymId where use std.mem.alloc_binding as { alloc = a } {
         let count = self.word(11usize)!.as(usize);
         return error FlimgErr.InvalidHandle while index >= count;
         let n = self.expr_count()!;
@@ -255,7 +253,7 @@ impl MappedBody {
         self,
         offset: usize,
         pool: *SemanticPool<.A = A, .allocator = a>,
-    ) -> !FlimgErr RuntimeAtom where A :- Allocator, quote a: lift *A {
+    ) -> !FlimgErr RuntimeAtom where use std.mem.alloc_binding as { alloc = a } {
         let kind: RuntimeAtomKind = uint(self.dictionary, offset, 4usize) match {
             0u64 => .global_val,
             1u64 => .rigid_param,
@@ -279,8 +277,7 @@ impl MappedBody {
 
     fn bind_env(self, id: u32, pool: *SemanticPool<.A = A, .allocator = a>) -> !FlimgErr RuntimeEnvId
     where
-        A :- Allocator,
-        quote a: lift *A,
+        use std.mem.alloc_binding as { alloc = a },
         outcomes realloc_effect(pool, pool.bindings_view(), a) and io_effect(),
     {
         return RuntimeEnvId.empty while id == 0u32;
@@ -316,8 +313,7 @@ impl MappedBody {
 
     pub fn expr_type(self, pool: *SemanticPool<.A = A, .allocator = a>, index: usize) -> !FlimgErr TypeRef
     where
-        A :- Allocator,
-        quote a: lift *A,
+        use std.mem.alloc_binding as { alloc = a },
         outcomes realloc_effect(pool, pool.bindings_view(), a) and io_effect(),
     {
         let n = self.expr_count()!;

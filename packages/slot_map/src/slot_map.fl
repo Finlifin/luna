@@ -5,7 +5,7 @@
 -}
 use key.{DenseEntry, DenseView, FREE_LIST_END, MAX_LIVE_GENERATION, SlotKey, SlotMapErr, usize_to_u32_checked}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, alloc_effect, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 -- The reserved index lies outside both vectors. Optional links therefore
@@ -53,9 +53,7 @@ impl SlotDir {
 pub struct SlotMap
 where
     V,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     slots: Vec<SlotDir, .A = A, .allocator = allocator>,
     entries: Vec<DenseEntry<V>, .A = A, .allocator = allocator>,
@@ -67,9 +65,7 @@ where
 impl SlotMap<V, .A = A, .allocator = alloc>
 where
     V,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub spec fn entries_view(*self) -> MemoryView {
         self.entries.live_view()
@@ -320,9 +316,7 @@ where
 impl SlotMap<V, .A = A, .allocator = alloc>
 where
     V :- Copy,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn get(*self, key: SlotKey) -> ?V {
         let dense_idx? = self.dense_index_of(key) else { return null; }
@@ -333,9 +327,7 @@ where
 impl SlotMap<V, .A = A, .allocator = alloc>
 where
     V :- Clone,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn get_cloned(*self, key: SlotKey) -> ?V {
         let dense_idx? = self.dense_index_of(key) else { return null; }

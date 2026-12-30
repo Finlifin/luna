@@ -4,7 +4,7 @@ use errors.FlowErr;
 use graph.FlowGraph;
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use ops.{FlowOpKind, SimdMemMode, StateChainKind}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 struct Origin {
@@ -16,10 +16,7 @@ struct Origin {
 derive Clone, Copy for Origin;
 
 fn formal_index(g: *FlowGraph<.A = A, .allocator = alloc>, v: FlowValId) -> ?usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return null while not v.is_region_arg();
     let args = g.region_row(g.root_region.*?)?.args;
@@ -31,9 +28,7 @@ where
 
 fn origins(g: *FlowGraph<.A = A, .allocator = alloc>) -> !AllocErr Vec<Origin, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(g, g.all_views()) and std.mem.alloc_effect(alloc),
 {
     var table = Vec<Origin, .A = A, .allocator = alloc>.try_with_capacity(g.state_chain_count())!;
@@ -78,7 +73,7 @@ fn find_unique(
     ports: Slice<Origin>,
     actuals: Slice<FlowValId>,
     source: Origin,
-) -> ?StateChainId where A: Type, requires A :- Allocator, quote alloc: lift *A {
+) -> ?StateChainId where use std.mem.alloc_binding {
     return null while source.unknown;
     let actual = actuals.get(source.formal?)?;
     let index = formal_index(caller, actual)?;
@@ -101,7 +96,7 @@ fn find_unique(
 fn ensure(
     caller: *FlowGraph<.A = A, .allocator = alloc>,
     kind: StateChainKind,
-) -> !AllocErr StateChainId where A: Type, requires A :- Allocator, quote alloc: lift *A {
+) -> !AllocErr StateChainId where use std.mem.alloc_binding {
     for i in 0usize..caller.state_chain_count() {
         let id = StateChainId.from_index(i).unwrap();
         return id while caller.state_chain_kind(id) == kind;
@@ -116,8 +111,7 @@ fn map_call(
     actuals: Slice<FlowValId>,
 ) -> ![AllocErr, FlowErr] Vec<StateChainId, .A = A, .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes caller.mutate_outcomes(alloc) and read(sources, actuals),
 {
     var out = Vec<StateChainId, .A = A, .allocator = alloc>.try_with_capacity(sources.len())!;
@@ -155,8 +149,7 @@ fn reattach_detached_loads(
     first_new_node: usize,
 ) -> ![AllocErr, FlowErr] void
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes caller.mutate_outcomes(alloc),
 {
     let total = caller.node_count();

@@ -6,7 +6,7 @@ use graph.FlowGraph;
 use ids.{FlowRegionId, FlowValId}
 use luna_pool.TypeId;
 use ops.{FlowIntBinOp, SimdSubOp}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use unroll.try_emit_const_int;
 use vectorize.try_emit_simd_op;
@@ -58,8 +58,7 @@ fn splat_bits(
     out: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out, graph.node_views()),
     outcomes
         graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), out.buffer())) and modify(out),
@@ -98,8 +97,7 @@ fn try_emit_immediate(
     out: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out, graph.node_views()),
     outcomes
         graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), out.buffer())) and modify(out),

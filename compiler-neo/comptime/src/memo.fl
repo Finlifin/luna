@@ -13,7 +13,6 @@ use luna_body_ir.BodyIr;
 use luna_fcu.{Fcu, Observation, PerThread}
 use luna_pool.{RawTermTag, SemanticPool, TermId}
 use std.collections.HashMap;
-use std.mem.Allocator;
 use std.prelude.*;
 use std.sync.{RwLock, Send, Sync}
 
@@ -80,8 +79,7 @@ impl ComptimeMemo {
         .instance: ?TermId = null,
     ) -> !ComptimeErr ComptimeBc
     where
-        A :- Allocator,
-        quote a: lift *A,
+        use std.mem.alloc_binding as { alloc = a },
         outcomes read(body) and modify(self) and io_effect(),
     {
         self.bc_cache.get_or_compile(session, body, .revision = revision, .instance = instance)
@@ -94,9 +92,7 @@ impl ComptimeMemo {
         .revision: ?Digest128 = null,
         .instance: ?TermId = null,
     ) -> !ComptimeErr ComptimeBc
-    where
-        A :- Allocator,
-        quote a: lift *A,
+    where use std.mem.alloc_binding as { alloc = a }
     {
         self.bc_cache.get_or_compile_local(session, body, .revision = revision, .instance = instance)
     }

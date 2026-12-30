@@ -13,14 +13,11 @@ use luna_base.{ExtraSlice, PurityTier}
 use luna_fcu.VerifyFlags;
 use luna_iir.RawIirOp;
 use ops.{FlowNodeFlags, FlowOpKind, RegionKind}
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 pub struct LowerResult
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub graph: FlowGraph<.A = A, .allocator = allocator>,
     pub state_plan: StatePartitionPlan<.A = A, .allocator = allocator>,
@@ -139,10 +136,7 @@ fn select_state_chain(
     param_hint: ?u32,
     .call_flags: ?VerifyFlags = null,
 ) -> ?StateChainId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     op match {
         .cleanup_scope or .drop_call or .drop_trait_object or .drop_call_ptr => {
@@ -264,10 +258,7 @@ fn build_child_region_for_op(
     kind: RegionKind,
     purity: PurityTier,
 ) -> !AllocErr FlowRegionId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     graph
         .try_append_region(

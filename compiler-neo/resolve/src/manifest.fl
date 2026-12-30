@@ -19,7 +19,7 @@ use evaluate.evaluate;
 use graph.{Graph, Node}
 use luna_base.{BuildMode, PackageId, deliver_domain_alloc}
 use paths.parent;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, alloc_effect}
+use std.mem.{DecideAllocErr, DefaultAllocator, alloc_effect}
 use std.prelude.*;
 
 -- The parser owns a private source map. Keep the failed snapshot and
@@ -411,10 +411,7 @@ where
 }
 
 pub struct DepSpec
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub alias: String<.A = A, .allocator = allocator>,
     pub package_name: String<.A = A, .allocator = allocator>,
@@ -431,20 +428,14 @@ where
 }
 
 pub struct NamedTarget
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub name: String<.A = A, .allocator = allocator>,
     pub rel_path: String<.A = A, .allocator = allocator>,
 }
 
 pub struct PackageManifest
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub name: String<.A = A, .allocator = allocator>,
     pub namespace: ?String<.A = A, .allocator = allocator>,
@@ -469,10 +460,7 @@ where
 }
 
 pub struct UmbrellaManifest
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub name: String<.A = A, .allocator = allocator>,
     pub members: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
@@ -482,10 +470,7 @@ where
 }
 
 pub struct ResolvedPackage
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub id: PackageId,
     pub identity: luna_base.Digest128,
@@ -508,10 +493,7 @@ where
 }
 
 pub struct WorkspaceGraph
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub packages: Vec<ResolvedPackage<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
 
@@ -521,7 +503,7 @@ where
     pub sysroot_count: usize,
 }
 
-impl WorkspaceGraph<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl WorkspaceGraph<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn canonical_path(path: str) -> !ManifestErr String = paths.canonical(path);
 }
 
@@ -547,10 +529,7 @@ pub fn parse_package_manifest(
     .inputs: ?*GraphInputs = null,
     .issue: ?*ManifestIssue = null,
 ) -> !DecideAllocErr(allocator) !ManifestErr PackageManifest<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     var doc = evaluate(source, manifest_path, .issue = issue)!;
     let decoder = Decoder<
@@ -564,10 +543,7 @@ pub fn parse_umbrella_manifest(
     manifest_path: str,
     .issue: ?*ManifestIssue = null,
 ) -> !DecideAllocErr(allocator) !ManifestErr UmbrellaManifest<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     var doc = evaluate(source, manifest_path, .issue = issue)!;
     let decoder = Decoder<A, allocator> { doc: doc.ref, root: parent(manifest_path) }
@@ -618,9 +594,7 @@ pub fn resolve_workspace_graph(
     .issue: ?*ManifestIssue = null,
 ) -> !DecideAllocErr(allocator) !ManifestErr WorkspaceGraph<.A = A, .allocator = allocator>
 where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
     outcomes
         modify(cycle_path, inputs, issue)
             and alloc_effect(allocator)

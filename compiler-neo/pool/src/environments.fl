@@ -6,11 +6,11 @@
 use luna_base.{ExtraSlice, StableHasher}
 use pool.SemanticPool;
 use runtime_env.RuntimeAtom;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 use term_ids.{RuntimeEnvId, TermId}
 
-impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:environments SemanticPool<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn has_env(*self, id: RuntimeEnvId) -> bool {
         return true while id.is_empty();
         let guard = self.env_lock.read();

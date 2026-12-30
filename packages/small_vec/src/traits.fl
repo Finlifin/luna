@@ -2,7 +2,7 @@ use builtin.emit_item;
 use builtin.fmt.{ByteWriter, Debug}
 use builtin.mem.MaybeUninit;
 use small_vec.SmallVec;
-use std.mem.{Allocator, DefaultAllocator, Id, NonNull}
+use std.mem.{DefaultAllocator, Id, NonNull}
 use storage.{dangling_ptr, dealloc_heap_buffer, drop_range, slot_ptr}
 
 {-
@@ -13,9 +13,7 @@ impl:small_vec_clone Clone for SmallVec<T, N, .A = A, .allocator = alloc>
 where
     T :- Clone,
     N: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires Id<alloc> == Id<DefaultAllocator.default>,
 {
     fn clone(*self) -> Self {
@@ -27,9 +25,7 @@ impl:small_vec_eq Eq for SmallVec<T, N, .A = A, .allocator = alloc>
 where
     T :- Eq,
     N: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn eq(*self, other: *Self) -> bool {
         let len = self.len();
@@ -60,9 +56,7 @@ impl:small_vec_hash Hash for SmallVec<T, N, .A = A, .allocator = alloc>
 where
     T :- Hash,
     N: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn hash(*self, state: *H)
     where
@@ -86,9 +80,7 @@ impl:small_vec_debug Debug for SmallVec<T, N, .A = A, .allocator = alloc>
 where
     T :- Debug,
     N: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_byte(91u8)!;
@@ -110,9 +102,7 @@ impl:small_vec_index Index<usize> for SmallVec<T, N, .A = A, .allocator = alloc>
 where
     T,
     N: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     assoc Output: Type = T;
 
@@ -127,9 +117,7 @@ pub struct SmallVecIter
 where
     T,
     N: usize,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     head: usize,
     raw_len: usize,
@@ -142,9 +130,7 @@ impl Drop for SmallVecIter<T, N, .A = A, .allocator = alloc>
 where
     T,
     N: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn drop(*self) {
         let head = self.head.*;
@@ -176,9 +162,7 @@ impl Iterator for SmallVecIter<T, N, .A = A, .allocator = alloc>
 where
     T,
     N: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     assoc Item: Type = T;
 
@@ -207,9 +191,7 @@ impl:small_vec_into_iter IntoIterator for SmallVec<T, N, .A = A, .allocator = al
 where
     T,
     N: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     assoc Iter: Type = SmallVecIter<T, N, .A = A, .allocator = alloc>;
 

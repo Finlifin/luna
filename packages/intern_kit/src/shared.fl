@@ -1,6 +1,6 @@
 use index_vec.Idx;
 use std.hash.Hash;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 use std.string.String;
 use std.sync.{Mutex, Send, Sync}
@@ -11,9 +11,8 @@ pub struct ConcurrentInterner
 where
     T :- Eq + Hash + Send,
     .Tag: Type = T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Send + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
+    requires A :- Send + Sync,
 {
     table: Mutex<Interner<T, .Tag = Tag, .A = A, .allocator = allocator>>,
 }
@@ -22,24 +21,24 @@ unsafe impl Send for ConcurrentInterner<T, .Tag = Tag, .A = A, .allocator = allo
 where
     T :- Eq + Hash + Send,
     Tag,
-    A :- Allocator + Send + Sync,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
+    requires A :- Send + Sync,
 {}
 
 unsafe impl Sync for ConcurrentInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
 where
     T :- Eq + Hash + Send,
     Tag,
-    A :- Allocator + Send + Sync,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
+    requires A :- Send + Sync,
 {}
 
 impl ConcurrentInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
 where
     T :- Eq + Hash + Send,
     Tag,
-    A :- Allocator + Send + Sync,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
+    requires A :- Send + Sync,
 {
     pub fn new() -> Self {
         let inner = Interner<T, .Tag = Tag, .A = A, .allocator = alloc>.new();
@@ -91,18 +90,17 @@ where
 pub struct ConcurrentStrings
 where
     .Tag: Type = str,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Send + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
+    requires A :- Send + Sync,
 {
     table: Mutex<StringInterner<.Tag = Tag, .A = A, .allocator = allocator>>,
 }
 
-unsafe impl Send for ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {}
+unsafe impl Send for ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, use std.mem.alloc_binding, requires A :- Send + Sync {}
 
-unsafe impl Sync for ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {}
+unsafe impl Sync for ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, use std.mem.alloc_binding, requires A :- Send + Sync {}
 
-impl ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {
+impl ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, use std.mem.alloc_binding, requires A :- Send + Sync {
     pub fn new() -> Self {
         let inner = StringInterner<.Tag = Tag, .A = A, .allocator = alloc>.new();
         Self { table: Mutex<StringInterner<.Tag = Tag, .A = A, .allocator = alloc>>.new(inner) }

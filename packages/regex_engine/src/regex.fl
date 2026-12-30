@@ -1,7 +1,7 @@
 use charset.{CharClass, bytes_eq_ptr, find_literal_simd, read_byte_ptr}
 use compiler.{FastKind, Inst, compile_program}
 use errors.RegexErr;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, alloc_effect, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, Id, alloc_effect, deliver_alloc}
 use std.prelude.*;
 use vm.pike_search_raw;
 
@@ -42,19 +42,13 @@ impl MatchSpan {
 }
 
 pub struct Captures
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     slots: Vec<i64, .A = A, .allocator = allocator>,
 }
 
 impl Captures<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn group_count(*self) -> usize {
         self.slots.len() / 2
@@ -163,9 +157,7 @@ fn append_expanded_replacement(
     expand_captures: bool,
 ) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes out.grow_effect(alloc) and read(text, caps, replacement),
 {
     if not expand_captures {
@@ -208,10 +200,7 @@ where
 }
 
 pub struct Regex
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     insts: Vec<Inst, .A = A, .allocator = allocator>,
     classes: Vec<CharClass, .A = A, .allocator = allocator>,
@@ -222,10 +211,7 @@ where
 }
 
 impl Regex<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn compile(pattern: str, .dot_matches_newline: bool = false) -> !DecideAllocErr(alloc) !RegexErr Self {
         inline if Id<alloc> == Id<DefaultAllocator.default> {

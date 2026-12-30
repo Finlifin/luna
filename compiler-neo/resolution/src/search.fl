@@ -11,7 +11,6 @@ use overlay.{Candidate, Candidates, ImplOverlay, WaitKey, abstract_head}
 use precision.Shape;
 use ptc.PtcSolver;
 use solver.{NoNormalizer, SelectOutcome, TermNormalizer}
-use std.mem.Allocator;
 use std.prelude.*;
 use two_phase.{available, complementary}
 
@@ -39,12 +38,9 @@ struct Selection {
 
 struct Search
 where
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
     .N: Type = NoNormalizer,
     requires N :- TermNormalizer,
 {
@@ -176,7 +172,7 @@ impl Ranking {
         depth: u32,
         args: Vec<TypeRef>,
         phase: StagePhase,
-    ) -> !TrialErr void where A :- Allocator, quote alloc: lift *A {
+    ) -> !TrialErr void where use std.mem.alloc_binding {
         let current = self.best.*;
         if current is old? do {
             -- A separate `pure comptime trait` (`Comptime*`) never overrides
@@ -296,12 +292,9 @@ impl Ranking {
 
 impl Search<OA, oa, IA, ia, PA, pa, .N = N>
 where
-    OA :- Allocator,
-    quote oa: lift *OA,
-    IA :- Allocator,
-    quote ia: lift *IA,
-    PA :- Allocator,
-    quote pa: lift *PA,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
     N: Type,
     requires N :- TermNormalizer,
 {

@@ -5,7 +5,6 @@
 use body.{BodyIr, CompactMatchPlan}
 use body_ids.RawPatOp;
 use match_plan.{DecisionIdx, DecisionKind, DecisionNode}
-use std.mem.Allocator;
 use std.prelude.*;
 
 fn edge_valid(id: ?DecisionIdx, base: usize, end: usize) -> bool {
@@ -13,7 +12,7 @@ fn edge_valid(id: ?DecisionIdx, base: usize, end: usize) -> bool {
     target.index() >= base and target.index() < end
 }
 
-impl:plan_check BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:plan_check BodyIr<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     fn literal_valid(*self, node: DecisionNode) -> bool {
         let p? = node.pattern else { return false; }
         let op = self.pat_op(p).unwrap();

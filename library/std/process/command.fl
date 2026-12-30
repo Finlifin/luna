@@ -33,10 +33,7 @@ pub pure comptime fn DecideOutputAllocErr(quote a: lift Type.vars.Any, quote b: 
 }
 
 pub struct Command
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use mem.allocator.alloc_params
 {
     program: String<.A = A, .allocator = allocator>,
     args: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
@@ -49,10 +46,7 @@ where
 }
 
 impl Command<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     pub fn try_new(program: str) -> !AllocErr Self {
         let prog = String<.A = A, .allocator = alloc>.try_from_str(program)!;
@@ -221,10 +215,7 @@ where
         decoupled from the `Command` builder's allocator `(.A, .allocator)`.
     -}
     pub fn try_output(*self) -> ![AllocErr, IoErr] Output<.A = OA, .allocator = out_allocator>
-    where
-        .OA: Type = DefaultAllocator,
-        requires OA :- Allocator,
-        quote .out_allocator: lift *OA = DefaultAllocator.default,
+    where use mem.allocator.alloc_params as { A = OA, allocator = out_allocator }
     {
         let eff_stdin = self.stdin_cfg.* match {
             .inherit => Stdio.null_io,
@@ -235,10 +226,7 @@ where
     }
 
     pub fn output(*self) -> !DecideOutputAllocErr(alloc, out_allocator) !IoErr Output<.A = OA, .allocator = out_allocator>
-    where
-        .OA: Type = DefaultAllocator,
-        requires OA :- Allocator,
-        quote .out_allocator: lift *OA = DefaultAllocator.default,
+    where use mem.allocator.alloc_params as { A = OA, allocator = out_allocator }
     {
         inline if is_default_allocator(alloc) and is_default_allocator(out_allocator) {
             self.try_output<.OA = OA, .out_allocator = out_allocator>()! {

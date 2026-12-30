@@ -8,7 +8,7 @@ use luna_base.{DeclId, ItemRelSpan}
 use std.mem.{Allocator, DecideAllocErr}
 use std.prelude.*;
 
-impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn bind_pattern(
         *self,
         local: LocalIdx,

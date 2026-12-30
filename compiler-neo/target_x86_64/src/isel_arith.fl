@@ -46,7 +46,7 @@ use luna_mach_ir.{
 use luna_pool.TermId;
 use regs.CondCode;
 use schedule.scalar_fp_class;
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 -- Decompose a stride into (1 + scale) << shift. The shift can be
@@ -159,10 +159,7 @@ test range_comparisons_handle_wrapping_signed_and_strict_bounds {
 }
 
 impl:arith IselState<A, alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn try_lower_const(
         *self,
@@ -1065,10 +1062,7 @@ where
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         source: FlowValId,
     ) -> u32
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         var value = source;
         var fallback = 64u32;
@@ -1159,10 +1153,7 @@ where
         hot: FlowNodeHotRow,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
         let lhs_v? = graph
@@ -1979,10 +1970,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
         let src_v? = graph
@@ -2215,7 +2203,7 @@ where
         lhs_v: FlowValId,
         rhs_v: FlowValId,
         cmp_kind: FlowCmpKind,
-    ) -> u32 where FA: Type, requires FA :- Allocator, quote fa: lift *FA {
+    ) -> u32 where use std.mem.alloc_binding as { A = FA, alloc = fa } {
         -- A redundant zero extension can disappear when a helper is
         -- inlined. Never truncate a wider unsigned bound to the index width.
         let left_bits = self.infer_flow_val_bit_width(graph, lhs_v);
@@ -2231,7 +2219,7 @@ where
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         v: FlowValId,
         invert: bool,
-    ) -> ?RangeBound where FA: Type, requires FA :- Allocator, quote fa: lift *FA {
+    ) -> ?RangeBound where use std.mem.alloc_binding as { A = FA, alloc = fa } {
         return null while not v.is_node_out() or self.node_use_count.get(v.slot_index()) != 1u32;
         let id = FlowNodeId.from_index(v.slot_index())?;
         let hot = graph.hot_row(id)?;
@@ -2272,7 +2260,7 @@ where
         right: FlowValId,
         outside: bool,
         out_slot: usize,
-    ) -> ![AllocErr, X86CodegenErr] bool where FA: Type, requires FA :- Allocator, quote fa: lift *FA {
+    ) -> ![AllocErr, X86CodegenErr] bool where use std.mem.alloc_binding as { A = FA, alloc = fa } {
         let a? = self.range_bound(graph, left, outside) else { return false; }
         let b? = self.range_bound(graph, right, outside) else { return false; }
         let (disp, imm)? = range_immediates(a, b) else { return false; }
@@ -2319,10 +2307,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
         let lhs_v? = graph
@@ -2418,10 +2403,7 @@ where
         hot: FlowNodeHotRow,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
         let src_v? = graph
@@ -2515,7 +2497,7 @@ where
         user: FlowNodeHotRow,
         width: u32,
         .allow_any_const: bool = false,
-    ) -> !AllocErr ?MachOperand where FA :- Allocator, quote fa: lift *FA {
+    ) -> !AllocErr ?MachOperand where use std.mem.alloc_binding as { A = FA, alloc = fa } {
         return null while rhs.is_region_arg();
         return null while not allow_any_const and self.node_use_count.get(rhs.slot_index()) != 1u32;
         let id? = FlowNodeId.from_index(rhs.slot_index()) else { return null; }
@@ -2550,10 +2532,7 @@ where
         hot: FlowNodeHotRow,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
         let lhs_v? = graph
@@ -2620,10 +2599,7 @@ where
         hot: FlowNodeHotRow,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
         let src_v? = graph
@@ -2723,9 +2699,7 @@ where
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         count: FlowValId,
     ) -> FlowValId
-    where
-        FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         var v = count;
         for _ in 0usize..4usize {
@@ -2774,10 +2748,7 @@ where
         hot: FlowNodeHotRow,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         -- `#212` §3 exact zero-poison BitVec extraction:
         -- `bit_index`: `val_in.len >= 2` -> `(word >> val_in[1]) & 1`; `val_in.len == 1` -> `(word >> aux[0]) & 1`.
@@ -3277,10 +3248,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         -- MSB-first Flurry `a ++ b` (`iir/src/views.fl:721`): val_in[0] = hi, val_in[1] = lo!
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
@@ -3334,10 +3302,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         -- Update bitfield: `aux = [start, width]` -> `(base & ~field_mask) | ((ins & low_mask) << start)`.
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
@@ -3690,10 +3655,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
         let raw_lhs_v? = graph.packet_val_in(pkt, 0usize) else {

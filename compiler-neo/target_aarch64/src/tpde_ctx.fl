@@ -28,7 +28,7 @@ use luna_mach_ir.{
 }
 use luna_pipeline.BbLayoutEntry;
 use regs.{FloatWidth, Gpr64, GprOrSp, GprOrZr, RegWidth, Vec128}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 pub fn map_enc_err(e: Aarch64EncodeErr) -> Aarch64CodegenErr = Aarch64CodegenErr.EncodeFailure(e);
@@ -92,10 +92,7 @@ pub struct IncomingStackParam {
 derive Clone, Copy, Eq, Debug for IncomingStackParam;
 
 pub struct TpdeCtx
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub code: CodeBuffer<.A = A, .allocator = alloc>,
     pub regs: TpdeRegCache,
@@ -121,10 +118,7 @@ where
 }
 
 impl TpdeCtx<A, alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn val_slot_of(*self, fv: FlowValId) -> usize =
         self.vals.val_slot_of(fv.is_region_arg(), fv.slot_index());
@@ -474,10 +468,7 @@ where
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
     ) -> ![AllocErr, Aarch64CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let n = graph.node_count();
         self.vals.try_preallocate_nodes(n)!;
@@ -554,10 +545,7 @@ where
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         rid: FlowRegionId,
     ) -> ![AllocErr, Aarch64CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let row? = graph.region_row(rid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
         let start_off = map_enc_only(self.code.cur_offset_u32())!;

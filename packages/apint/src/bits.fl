@@ -1,5 +1,5 @@
 use num_big.{BigInt, NumericErr}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
 use std.prelude.*;
 
 pub enum Binary {
@@ -44,16 +44,13 @@ fn deliver(result: ![AllocErr, NumericErr] T) -> !DecideAllocErr(allocator) !Num
 
 -- Always store the canonical unsigned residue, including for negative inputs.
 pub struct APInt
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     width: usize,
     bits: BigInt<.A = A, .allocator = allocator>,
 }
 
-impl APInt<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl APInt<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     fn modulus(width: usize) -> !AllocErr BigInt<.A = A, .allocator = alloc> {
         let one = BigInt<.A = A, .allocator = alloc>.one()!;
         one.try_shl(width)

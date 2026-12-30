@@ -27,7 +27,7 @@ use serialization.{
 }
 use simd;
 use simd_json;
-use std.mem.{AllocErr, Allocator, Box, DecideAllocErr, DefaultAllocator, Id}
+use std.mem.{AllocErr, Box, DecideAllocErr, DefaultAllocator, Id}
 use std.prelude.*;
 use std.string.CowStr as JsonStr;
 use std.text.encode_utf8_raw;
@@ -400,10 +400,7 @@ impl JsonEncode for str {
 }
 
 impl JsonEncode for String<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     ^inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
@@ -418,10 +415,7 @@ where
 }
 
 impl JsonEncode for JsonStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     ^inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
@@ -555,9 +549,7 @@ impl JsonEncode for Vec<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- JsonEncode,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     ^inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
@@ -606,9 +598,7 @@ impl JsonEncode for Box<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- JsonEncode,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
         self.as_ptr().encode_json(out)
@@ -671,10 +661,7 @@ fn abort_oom_cold() -> NoReturn {
 }
 
 fn try_decode_string_inline_alloc(p: *u8, e: *u8, out: *String<.A = A, .allocator = alloc>) -> &p ?*u8
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- The reader validates the quote and the entire clean UTF-8 span
     -- before we allocate or publish an initialized String.
@@ -710,10 +697,7 @@ where
 }
 
 impl JsonDecode for String<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         reader.read_string_owned<A, alloc>()
@@ -726,10 +710,7 @@ where
 }
 
 fn try_decode_json_str_inline_alloc(p: *u8, e: *u8, out: *JsonStr<.A = A, .allocator = alloc>) -> &p ?*u8
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var len = 0usize;
     let next? = unsafe { JsonRawReader.try_scan_clean_string_inline(p, e, len.ref) } else { return null; }
@@ -743,10 +724,7 @@ where
 }
 
 impl JsonDecode for JsonStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         reader.read_json_str<A, alloc>()
@@ -829,10 +807,7 @@ where
 }
 
 fn decode_vec_i64_fast(reader: *JsonRawReader) -> !DeserializeErr Vec<i64, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- Fast stack-buffered path for short integer arrays (<= 16 elements):
     -- zero capacity checks during parse + 1 exact-fit allocation at `]`.
@@ -1127,9 +1102,7 @@ fn decode_vec_float(reader: *JsonRawReader, depth: usize) -> !DeserializeErr Vec
 where
     T: Type,
     requires T == f32 or T == f64,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     -- Estimate top-level capacity from the first token. Nested arrays
     -- share the outer input's end, so stage up to 16 values instead.
@@ -1225,9 +1198,7 @@ unsafe fn decode_int_array_u64_elems(base: *u8, dst_in: *i64, rem_in: u64, m_min
 fn try_decode_vec_int64_inline_alloc(comptime signed: bool, p0: *u8, e: *u8, out: *Vec<T, .A = A, .allocator = alloc>) -> &p0 ?*u8
 where
     T: Type,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     if unsafe { e.byte_diff(p0) } < 72usize or unsafe { p0.* } != 91u8 {
         return null;
@@ -1344,9 +1315,7 @@ fn try_decode_vec_float_inline(p0: *u8, e: *u8, out: *Vec<T, .A = A, .allocator 
 where
     T: Type,
     requires T == f32 or T == f64,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     return null while unsafe { e.byte_diff(p0) } == 0usize or unsafe { p0.* } != 91u8;
     var p = unsafe { p0.padding_add(1usize) }
@@ -1388,9 +1357,7 @@ where
 fn try_decode_vec_inline_dispatch(p0: *u8, e: *u8, out: *Vec<T, .A = A, .allocator = alloc>) -> &p0 ?*u8
 where
     T: Type,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     -- Empty arrays need neither an element decoder nor an allocation.
     if unsafe { e.byte_diff(p0) } >= 2usize and unsafe { p0.* } == 91u8 {
@@ -1414,9 +1381,7 @@ where
 fn vec_with_cap_de(cap: usize) -> !DeserializeErr Vec<T, .A = A, .allocator = alloc>
 where
     T: Type,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     Vec<T, .A = A, .allocator = alloc>.try_with_capacity(cap) match {
         v! => v,
@@ -1433,9 +1398,7 @@ where
 fn vec_reserve_de(v: *Vec<T, .A = A, .allocator = alloc>, extra: usize) -> !DeserializeErr void
 where
     T: Type,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     v.try_reserve(extra) match {
         _! => {},
@@ -1452,9 +1415,7 @@ where
 fn vec_push_de(v: *Vec<T, .A = A, .allocator = alloc>, elem: T) -> !DeserializeErr void
 where
     T: Type,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     v.try_push(elem) match {
         _! => {},
@@ -1471,9 +1432,7 @@ where
 fn box_new_de(inner: T) -> !DeserializeErr Box<T, .A = A, .allocator = alloc>
 where
     T: Type,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     Box<T, .A = A, .allocator = alloc>.try_new(inner) match {
         b! => b,
@@ -1509,9 +1468,7 @@ impl JsonDecode for Vec<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- JsonDecode,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr Self {
         return error DeserializeErr.DepthLimitExceeded while depth >= max_depth;
@@ -1676,9 +1633,7 @@ impl JsonDecode for Box<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- JsonDecode,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr Self {
         let inner = T.decode_json_raw(reader, depth, max_depth)!;
@@ -1691,10 +1646,7 @@ where
 }
 
 impl JsonDecode for JsonDoc<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr Self {
         let (start, end) = reader.scan_raw_value_range(depth, max_depth)!;
@@ -1740,9 +1692,7 @@ pub fn to_json_into(value: *T, buf: *Vec<u8, .A = A, .allocator = allocator>) ->
 where
     T: Type,
     requires T :- JsonEncode,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
     outcomes modify(value) and read(allocator) and buf.grow_effect(allocator),
 {
     var sink = JsonRawSink.for_vec(buf);
@@ -1762,9 +1712,7 @@ fn to_json_vec_alloc(value: *T, initial_cap: usize) -> ![AllocErr, SerializeErr]
 where
     T: Type,
     requires T :- JsonEncode,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(initial_cap)!;
     var sink = JsonRawSink.for_vec(buf.ref);
@@ -1781,9 +1729,7 @@ pub fn to_json_vec(
 where
     T: Type,
     requires T :- JsonEncode,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         to_json_vec_alloc<T, .A = A, .allocator = allocator>(value, initial_capacity)! {
@@ -1802,9 +1748,7 @@ pub fn to_json_string(
 where
     T: Type,
     requires T :- JsonEncode,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     let buf = inline if Id<allocator> == Id<DefaultAllocator.default> {
         to_json_vec_alloc<T, .A = A, .allocator = allocator>(value, initial_capacity)! {

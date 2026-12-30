@@ -6,14 +6,11 @@
       规范 AST 结构指纹一致（允许在无内嵌注释时重排 `use` 语句）。
 -}
 use config.{FormatConfig, FormatErr}
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.DecideAllocErr;
 use std.prelude.*;
 
 pub struct FormatOutput
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub text: String<.A = A, .allocator = allocator>,
     pub changed: bool,
@@ -24,10 +21,7 @@ pub fn format_source(
     config: *FormatConfig,
     .verify: bool = true,
 ) -> !DecideAllocErr(allocator) !FormatErr FormatOutput<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     luna_base
         .deliver_domain_alloc<allocator>(FormatErr, format_alloc<A, allocator>(source, config.*, verify))
@@ -45,7 +39,7 @@ fn format_alloc(
 ) -> ![
     AllocErr,
     FormatErr,
-] FormatOutput<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+] FormatOutput<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     return error FormatErr.ConfigInvalid while style.max_width == 0u32 or style.tab_spaces == 0u32;
     let initial = analyze(source, true)!;
     let expected = initial.fingerprint;
@@ -76,7 +70,7 @@ fn render(
     source: str,
     style: FormatConfig,
     input: verify.Snapshot,
-) -> ![AllocErr, FormatErr] String<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+) -> ![AllocErr, FormatErr] String<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     var snapshot = input;
     let (first, _) = source.split_once("\n").unwrap_or((source, ""));
     let lines = Lines<.A = A, .allocator = alloc>.new(style, first.ends_with("\r"));
@@ -86,7 +80,7 @@ fn render(
     layout.lines.output
 }
 
-impl FormatOutput<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl FormatOutput<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn unified(
         *self,
         original: str,

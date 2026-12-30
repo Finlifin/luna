@@ -1,16 +1,13 @@
 use ast.{ExprNode, ExprTree, Value}
 use eval.{eval_binary_eager, eval_builtin_call, eval_unary_value, short_circuit}
 use frames.Frames;
-use std.mem.{AllocErr, Allocator, realloc_effect}
+use std.mem.{AllocErr, realloc_effect}
 use std.prelude.*;
 
 -- Fold only completed subexpressions. Domain errors stay in the tree for
 -- evaluation, so a failed optimization never turns into a parse failure.
 fn replacement(tree: *ExprTree<.A = A, .allocator = alloc>, node: ExprNode, args: *Vec<Value, .A = A, .allocator = alloc>) -> !AllocErr ?ExprNode
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let value = node match {
         .unary(op, child, _) => {
@@ -58,9 +55,7 @@ derive Copy, Clone for Fold;
 
 pub fn fold_node(tree: *ExprTree<.A = A, .allocator = alloc>, node_id: usize) -> !AllocErr usize
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes realloc_effect(tree, tree.nodes.live_view(), alloc),
 {
     var work = Frames<Fold, .A = A, .allocator = alloc>.new();

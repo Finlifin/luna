@@ -33,15 +33,12 @@ use mem2reg_scan.{
 use mem2reg_simd.{try_prepare_simd_slots, try_promote_simd_slots}
 use mem2reg_snapshot.{try_split_private_fields, try_split_snapshots}
 use ops.{FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, RegionKind, SimdMemMode}
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use verify.verify_flow_graph;
 
 struct PromoteCtx
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     slots: Vec<SlotInfo, .A = A, .allocator = allocator>,
     node_remap: Vec<?FlowValId, .A = A, .allocator = allocator>,
@@ -58,10 +55,7 @@ fn try_encode_packet_raw_tys(
     state_out: Slice<StateChainId>,
     aux: Slice<u32>,
 ) -> !AllocErr u64
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let total =
         4usize + val_in.len() + state_in.len() + val_out_raw_tys.len() + state_out.len() + aux.len();
@@ -98,10 +92,7 @@ fn try_bind_region_output(
     ty: TypeId,
     next_nodes: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let owner_val = FlowValId.out_at(owner_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
     if out_idx == 0usize {
@@ -142,10 +133,7 @@ fn try_pad_exiting_arm(
     rid: FlowRegionId,
     ty: TypeId,
 ) -> ![AllocErr, FlowErr] FlowValId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let const_op = if ty.term() == TermId.ty_f32 or ty.term() == TermId.ty_f64 {
         FlowOpKind.const_float
@@ -186,10 +174,7 @@ fn try_remap_packet_inputs(
     nid: FlowNodeId,
     node_remap: Slice<?FlowValId>,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let hot? = graph.hot_row(nid) else { return; }
     return while hot.flags.is_dead or not hot.flags.is_packet;
@@ -221,10 +206,7 @@ fn region_has_live_stateful_or_trap(
     rid: FlowRegionId,
     depth: usize,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return true while depth > graph.region_count();
     let rrow? = graph.region_row(rid) else { return true; }
@@ -290,10 +272,7 @@ fn try_promote_region(
     outer_read_after: *Vec<bool, .A = A, .allocator = alloc>,
     depth: usize,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return while depth > graph.region_count();
     let rrow? = graph.region_row(rid) else { return error FlowErr.InvalidRegionId; }
@@ -1167,10 +1146,7 @@ fn try_promote_body(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     pointer_bytes: u32,
 ) -> ![AllocErr, FlowErr] Mem2RegReport
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let root_rid? = graph.root_region.* else { return Mem2RegReport.EMPTY; }
     try_split_copy_fields(graph, pointer_bytes)!;
@@ -1200,10 +1176,7 @@ fn try_promote_slots(
     pointer_bytes: u32,
     prior: ?Mem2RegReport,
 ) -> ![AllocErr, FlowErr] Tuple<Mem2RegReport, bool>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let gamma_promoted = try_promote_gamma_aggregates(graph, pointer_bytes)!;
     let simd_prepped = try_prepare_simd_slots(graph, root_rid)!;

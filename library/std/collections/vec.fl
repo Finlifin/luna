@@ -19,9 +19,7 @@ use mem.layout.Layout;
 pub struct Vec
 where
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     raw_addr: usize,
     raw_len: usize,
@@ -77,9 +75,7 @@ fn retire_range(addr: usize, start: usize, end: usize) where T {
 impl Drop for Vec<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn drop(*self) {
         let len = self.raw_len.*;
@@ -96,9 +92,7 @@ where
 impl Vec<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub spec fn length(*self) -> usize {
         self.raw_len.*
@@ -644,9 +638,7 @@ where
 
     pub fn try_append(*self, other: *Vec<T, .A = B, .allocator = b>) -> !AllocErr void
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use mem.allocator.alloc_binding as { A = B, alloc = b },
         outcomes self.grow_effect(alloc) and modify(other) and kill(other.buffer()),
     {
         -- Issue 0124: self-aliasing `v.append(v.ref)` would duplicate non-Copy element
@@ -696,9 +688,7 @@ where
 
     pub fn append(*self, other: *Vec<T, .A = B, .allocator = b>) -> !DecideAllocErr(alloc) void
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use mem.allocator.alloc_binding as { A = B, alloc = b },
         outcomes self.grow_effect(alloc) and modify(other) and kill(other.buffer()),
     {
         deliver_alloc<alloc>(self.try_append(other))
@@ -748,9 +738,7 @@ where
 impl Vec<T, .A = A, .allocator = alloc>
 where
     T :- Copy,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub fn get(*self, index: usize) -> ?T
     where
@@ -812,10 +800,7 @@ where
 }
 
 impl Vec<u8, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     pub unsafe fn extend_from_raw(*self, src_addr: usize, count: usize) -> !AllocErr void
     where
@@ -871,9 +856,7 @@ where
 impl Vec<T, .A = A, .allocator = alloc>
 where
     T :- Copy + Eq,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub fn contains(*self, needle: T) -> bool {
         let len = self.raw_len.*;
@@ -889,9 +872,7 @@ where
 impl Default for Vec<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn default() -> Self = Vec<T, .A = A, .allocator = alloc>.new();
 }
@@ -899,9 +880,7 @@ where
 impl Vec<T, .A = A, .allocator = alloc>
 where
     T :- TryCloneInAlloc,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn try_clone_vec(*self) -> !AllocErr Self {
         let len = self.raw_len.*;
@@ -929,9 +908,7 @@ impl Clone for Vec<T> where T :- Clone {
 impl TryCloneInAlloc for Vec<T, .A = A, .allocator = alloc>
 where
     T :- TryCloneInAlloc,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     spec fn try_clone_alloc_view(*self) -> MemoryView {
         empty_view()
@@ -945,9 +922,7 @@ where
 impl TryClone for Vec<T, .A = A, .allocator = alloc>
 where
     T :- TryCloneInAlloc,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     assoc Err: Type = AllocErr;
 
@@ -963,9 +938,7 @@ where
 pub struct VecIter
 where
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     raw_addr: usize,
     raw_head: usize,
@@ -976,9 +949,7 @@ where
 impl Drop for VecIter<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn drop(*self) {
         let head = self.raw_head.*;
@@ -997,9 +968,7 @@ where
 impl Iterator for VecIter<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     assoc Item: Type = T;
 
@@ -1019,9 +988,7 @@ where
 impl IntoIterator for Vec<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     assoc Iter: Type = VecIter<T, .A = A, .allocator = alloc>;
 
@@ -1040,12 +1007,8 @@ where
 impl Eq<.Rhs = Vec<T, .A = B, .allocator = other_alloc>> for Vec<T, .A = A, .allocator = alloc>
 where
     T :- Eq,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    B: Type,
-    requires B :- Allocator,
-    quote other_alloc: lift *B,
+    use mem.allocator.alloc_binding,
+    use mem.allocator.alloc_binding as { A = B, alloc = other_alloc },
 {
     fn eq(*self, other: *Vec<T, .A = B, .allocator = other_alloc>) -> bool {
         let len = self.raw_len.*;
@@ -1067,9 +1030,7 @@ where
 impl Hash for Vec<T, .A = A, .allocator = alloc>
 where
     T :- Hash,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn hash(*self, state: *H)
     where
@@ -1088,10 +1049,7 @@ where
 }
 
 impl ByteWriter for Vec<u8, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     assoc Err: Type = AllocErr;
 
@@ -1147,9 +1105,7 @@ where
 impl Debug for Vec<T, .A = A, .allocator = alloc>
 where
     T :- Debug,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_byte(0x5Bu8)!; -- '['
@@ -1167,9 +1123,7 @@ where
 impl ListPatternView for Vec<T, .A = A, .allocator = alloc>
 where
     T :- Copy,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     assoc Element: Type = T;
     assoc Rest: Type = Slice<T>;
@@ -1198,17 +1152,13 @@ where
 unsafe impl StableListPatternView for Vec<T, .A = A, .allocator = alloc>
 where
     T :- Copy,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {}
 
 impl Index<usize> for Vec<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     assoc Output: Type = T;
 
@@ -1225,9 +1175,7 @@ where
 impl SpaceApply for Vec<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     assoc CollectTo: Type = SliceBounds;
     assoc Target: Type = Slice<T>;
@@ -1282,9 +1230,7 @@ impl VariadicCollector for Vec<T> where T {
 impl TryVariadicCollector for Vec<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { void }
     assoc Err: Type = AllocErr;

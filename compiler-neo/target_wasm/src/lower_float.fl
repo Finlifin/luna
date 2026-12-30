@@ -6,7 +6,7 @@ use encode.WasmFuncBody;
 use errors.WasmErr;
 use lower_flow.WasmLowerCtx;
 use luna_flow_ir.{FlowCmpKind, FlowFloatBinOp, FlowFloatUnOp, FlowGraph, FlowNodeId, FlowScalarConvKind}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use types.{BlockType, ValType, WasmLocalId, WasmNullaryOp}
 
@@ -28,10 +28,7 @@ pure fn float_compare(kind: FlowCmpKind, wide: bool) -> ?WasmNullaryOp {
 pure fn float_val(wide: bool) -> ValType = if wide { .f64 } else { .f32 }
 
 impl:floats WasmLowerCtx<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn try_push_float(
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
@@ -219,10 +216,7 @@ where
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
         binary: bool,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let pkt = graph.decode_packet(nid).ok_or(WasmErr.MalformedFlowGraph)!;
         let raw = graph.packet_aux(pkt, 0usize).ok_or(WasmErr.MalformedFlowGraph)!;
@@ -266,10 +260,7 @@ where
         nid: FlowNodeId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
-    where
-        GA: Type,
-        requires GA :- Allocator,
-        quote ga: lift *GA,
+    where use std.mem.alloc_binding as { A = GA, alloc = ga }
     {
         let pkt = graph.decode_packet(nid).ok_or(WasmErr.MalformedFlowGraph)!;
         let src = graph.packet_val_in(pkt, 0usize).ok_or(WasmErr.MalformedFlowGraph)!;

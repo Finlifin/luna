@@ -7,7 +7,7 @@ use luna_base.{CompilerDiag, DiagCode, DiagSpan, ModuleId, StringPool, SymId, be
 use ordered_map.OrderedSet;
 use scopes.{BindingTarget, ExportSlotKey, ModuleTree, Slot}
 use std.collections.HashMap;
-use std.mem.{Allocator, DefaultAllocator, deliver_alloc}
+use std.mem.{DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
 fn report(code: DiagCode, site: DiagSpan, message: str, help: str) -> CompilerDiag {
@@ -58,7 +58,7 @@ fn inaccessible(site: DiagSpan, name: str, slot: Slot) -> CompilerDiag {
     diag
 }
 
-impl:diagnostics ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:diagnostics ModuleTree<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     -- Search a qualified namespace directly, or each visible ancestor and
     -- its glob imports for a lexical name. Candidates are never resolved as
     -- uses and cannot invalidate incremental subscribers.
@@ -116,7 +116,7 @@ impl:diagnostics ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, qu
         .importing: bool = false,
         .container: bool = false,
         .mount: bool = false,
-    ) -> CompilerDiag where S :- Allocator, quote sa: lift *S {
+    ) -> CompilerDiag where use std.mem.alloc_binding as { A = S, alloc = sa } {
         let query = strings.get(name).unwrap_or("");
         let code = importing.select(diag_codes.E4008, diag_codes.E4005);
         let problem = importing.select("cannot resolve import path segment", "unresolved identifier");

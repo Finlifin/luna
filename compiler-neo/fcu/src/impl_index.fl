@@ -7,7 +7,6 @@ use luna_base.{DeclId, ExtraSlice, SymId}
 use luna_pool.{RawTermTag, SemanticPool, TermId}
 use ordered_map.OrderedMap;
 use std.collections.{HashMap, HashSet}
-use std.mem.Allocator;
 use std.prelude.*;
 
 pub enum ImplPhase {
@@ -86,7 +85,7 @@ impl Head {
     fn of(
         pool: *SemanticPool<.A = A, .allocator = a>,
         core: TermId,
-    ) -> ?Self where A :- Allocator, quote a: lift *A {
+    ) -> ?Self where use std.mem.alloc_binding as { alloc = a } {
         return null while not pool.contains(core);
         let tag = pool.dispatch_tag(core);
         let raw = when {
@@ -269,8 +268,7 @@ impl ImplIndexBuilder {
         e: ImplEntry,
     ) -> bool
     where
-        A :- Allocator,
-        quote a: lift *A,
+        use std.mem.alloc_binding as { alloc = a },
         outcomes modify(self, pool) and kill(self.header_views()) and io_effect(),
     {
         let head? = Head.of(pool, e.subject) else { return false; }

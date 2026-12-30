@@ -32,7 +32,7 @@ use luna_mach_ir.{
     VReg,
 }
 use luna_pipeline.{TuningFlags, TuningSnapshot}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 
 {- Canonical x86-64 `MachIR` instruction opcodes (`u16` wire codes). -}
@@ -839,9 +839,7 @@ fn try_fold_frame_bases(
     func: *MachFunc<.A = A, .allocator = alloc>,
     .forward: bool = false,
 ) -> !AllocErr void
-where
-    A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return while func.spill_slot_count() == 0usize;
     var homes = Vec<?SpillSlotId, .A = A, .allocator = alloc>.try_with_capacity(func.vreg_count())!;
@@ -930,12 +928,8 @@ pub fn try_lower_flow_to_mach_x86(
     config: IselConfig,
 ) -> ![AllocErr, X86CodegenErr] MachFunc<.A = A, .allocator = alloc>
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_params as { allocator = alloc },
 {
     let root_rid? = graph.root_region.* else { return error X86CodegenErr.MalformedFlowGraph; }
 
@@ -1030,12 +1024,8 @@ pub fn lower_flow_to_mach_x86(
     config: IselConfig,
 ) -> !DecideAllocErr(alloc) !X86CodegenErr MachFunc<.A = A, .allocator = alloc>
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_params as { allocator = alloc },
 {
     deliver_domain_alloc<alloc>(
         X86CodegenErr,
@@ -1058,9 +1048,7 @@ fn scalar_const_recipe_u64(
     func: *MachFunc<.A = A, .allocator = alloc>,
     id: MachInstId,
 ) -> ?u64
-where
-    A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let row = func.inst_row(id)?;
     let flags = row.flags;
@@ -1088,9 +1076,7 @@ where
 }
 
 fn remat_recipe(func: *MachFunc<.A = A, .allocator = alloc>, id: MachInstId) -> ?RematRecipe
-where
-    A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let row = func.inst_row(id)?;
     let flags = row.flags;
@@ -1177,8 +1163,7 @@ where
 -- need their defining instruction, so only mark them when the consumer accepts recipes.
 pub fn mark_immediate_remats(func: *MachFunc<.A = A, .allocator = alloc>, .recipes: bool = false)
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, .heap) and kill(func.vreg_remat_const.storage_view(), .heap) and system(),
 {
     for bi in 0usize..func.block_count() {

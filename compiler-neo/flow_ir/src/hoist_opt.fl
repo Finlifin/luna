@@ -33,7 +33,7 @@ use ops.{
     purity_rank,
 }
 use spl_liveness.try_analyze_flow_liveness;
-use std.mem.{AllocErr, Allocator, DecideAllocErr}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 use unroll.{
@@ -135,10 +135,7 @@ fn all_operands_invariant(
     target_nest: NestNodeId,
     hoisted_nodes: Slice<u32>,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let hot? = graph.hot_row(nid) else { return false; }
     return true while not hot.flags.is_packet;
@@ -161,10 +158,7 @@ fn nodes_state_separated(
     load_nid: FlowNodeId,
     writer_nid: FlowNodeId,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let fl? = graph.flags_of(load_nid) else { return false; }
     let fw? = graph.flags_of(writer_nid) else { return false; }
@@ -206,10 +200,7 @@ fn count_uses_and_mulhi64_in_subtree(
     loop_nest: NestNodeId,
     target_val: FlowValId,
 ) -> Tuple<u32, bool>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var uses: u32 = 0u32;
     var used_by_mulhi64 = false;
@@ -263,10 +254,7 @@ fn collect_loop_nodes(
     out_writers: *Vec<FlowNodeId, .A = A, .allocator = alloc>,
     candidates: *Vec<FlowNodeId, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let init_region_count = graph.region_count();
     for r in 0usize..init_region_count {
@@ -297,10 +285,7 @@ fn nested_loop_candidate(
     nid: FlowNodeId,
     loop_rid: FlowRegionId,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let hot? = graph.hot_row(nid) else { return false; }
     return false while not hoist_slice.eligible(graph, nid, hot);
@@ -322,10 +307,7 @@ fn try_relocate_before_theta(
     parent: FlowRegionId,
     owner: FlowNodeId,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var moved = Vec<u32, .A = A, .allocator = alloc>.new();
     moved.try_extend_from_slice(input)!;
@@ -380,10 +362,7 @@ fn invariant_guard(
     body: FlowRegionId,
     theta: FlowNodeId,
 ) -> ?Tuple<FlowNodeId, FlowRegionId, FlowRegionId>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let loop_row = graph.region_row(body)?;
     let parent = loop_row.parent?;
@@ -450,10 +429,7 @@ fn scalar_memory_read_width(
     op: FlowOpKind,
     pkt: FlowPacket,
 ) -> ?u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return null while pkt.val_in.len() != 1u32 or pkt.val_out_tys.len() != 1u32;
     let width = op match {
@@ -481,10 +457,7 @@ fn next_mandatory_read(
     owner: FlowNodeId,
     moved: Slice<u32>,
 ) -> ?FlowNodeId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let row = graph.region_row(rid)?;
     let parent = row.parent?;
@@ -602,10 +575,7 @@ fn match_iv_plus_const(
     iv_arg: FlowValId,
     v: FlowValId,
 ) -> ?Tuple<u64, bool>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return (0u64, false) while v == iv_arg;
     return null while not v.is_node_out();
@@ -640,10 +610,7 @@ fn recognize_unit_unsigned_iv(
     body_rid: FlowRegionId,
     theta_nid: FlowNodeId,
 ) -> ?LoopIvHeader
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let thot = graph.hot_row(theta_nid)?;
     return null while thot.flags.is_dead
@@ -727,10 +694,7 @@ fn lo_lt_hi_proven_at(
     lo: FlowValId,
     hi: FlowValId,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if flow_const_int_of(graph, lo) is c_lo? do {
         if flow_const_int_of(graph, hi) is c_hi? do {
@@ -782,10 +746,7 @@ fn is_pure_node_only_used_by(
     cand_nid: FlowNodeId,
     only_consumer: FlowNodeId,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let chot? = graph.hot_row(cand_nid) else { return false; }
     return false while chot.flags.is_dead
@@ -822,10 +783,7 @@ fn match_iv_bounds_guard(
     iv: LoopIvHeader,
     nid: FlowNodeId,
 ) -> ?IvBoundsGuard
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let hot = graph.hot_row(nid)?;
     return null while hot.flags.is_dead
@@ -934,10 +892,7 @@ fn try_elide_iv_checked_add(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     iv_next_nid: FlowNodeId,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var hot? = graph.hot_row(iv_next_nid) else { return; }
     return while hot.flags.is_dead or hot.flags.no_trap or hot.op != .int_binary or not hot.flags.is_packet;
@@ -977,10 +932,7 @@ fn try_hoist_iv_bounds_guards(
     writers: Slice<FlowNodeId>,
     report: *HoistReport,
 ) -> ![AllocErr, FlowErr] bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let iv? = recognize_unit_unsigned_iv(graph, body_rid, owner_theta) else { return false; }
     let brow? = graph.region_row(body_rid) else { return false; }
@@ -1770,10 +1722,7 @@ fn load_guaranteed_safe_to_hoist(
     owner_theta: FlowNodeId,
     parent_rid: FlowRegionId,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let hot? = graph.hot_row(load_nid) else { return false; }
     return false while hot.flags.is_dead
@@ -1857,10 +1806,7 @@ fn try_hoist_body(
     base_loop_gpr_pressure: u16,
     .includes_free_vars: bool = false,
 ) -> ![AllocErr, FlowErr] HoistReport
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var report = HoistReport.EMPTY;
     var uses = Vec<hoist_slice.Use, .A = A, .allocator = alloc>.new();
@@ -2100,9 +2046,7 @@ pub fn try_hoist_loop_invariants_with_lospre(
     .includes_free_vars: bool = false,
 ) -> ![AllocErr, FlowErr] HoistReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc) and verification.read(alloc),
 {
     let tx = graph.begin_tx();
@@ -2126,9 +2070,7 @@ pub fn hoist_loop_invariants_with_lospre(
     .includes_free_vars: bool = false,
 ) -> !DecideAllocErr(alloc) !FlowErr HoistReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc) and verification.read(alloc),
 {
     deliver_domain_alloc<alloc>(

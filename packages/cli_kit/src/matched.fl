@@ -1,7 +1,7 @@
 use cli.CliErr;
 use schema.{parse_i64_strict, parse_u64_strict}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
+use std.mem.{AllocErr, realloc_effect}
 use std.prelude.*;
 use std.string.String;
 
@@ -10,10 +10,7 @@ use std.string.String;
     borrows values for lookups and clones only on owned reads.
 -}
 pub struct ArgBinding
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     id: String<.A = A, .allocator = allocator>,
     values: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
@@ -23,10 +20,7 @@ where
 }
 
 impl ArgBinding<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn last(*self) -> &self.values.buffer() ?*String<.A = A, .allocator = alloc> {
         let n = self.values.len();
@@ -36,10 +30,7 @@ where
 }
 
 pub struct CommandMatch
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     node_idx: usize,
     command_name: String<.A = A, .allocator = allocator>,
@@ -48,10 +39,7 @@ where
 }
 
 impl CommandMatch<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new_owned(node_idx: usize, cname: String<.A = A, .allocator = alloc>) -> Self {
         CommandMatch<.A = A, .allocator = alloc> {
@@ -189,20 +177,14 @@ where
 }
 
 pub struct ParsedMatches
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     tail: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
     levels: Vec<CommandMatch<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
 }
 
 impl ParsedMatches<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn depth(*self) -> usize {
         self.levels.len()
@@ -335,7 +317,7 @@ where
     }
 }
 
-impl ParsedMatches<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl ParsedMatches<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn value(*self, id: str, .index: ?usize = null) -> &self.levels.buffer() ?str {
         let level? = self.find_level_with(id) else { return null; }
         let m? = self.levels.get_ref(level) else { return null; }

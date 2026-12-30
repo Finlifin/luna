@@ -10,12 +10,11 @@ use kernel.{Frame, Vm}
 use luna_base.DeclId;
 use luna_body_ir.RawOp;
 use luna_pool.TermId;
-use std.mem.Allocator;
 use std.prelude.*;
 use tier0.{Loop, Walk}
 use val.ComptimeVal;
 
-impl:closures Walk<A, a> where A :- Allocator, quote a: lift *A {
+impl:closures Walk<A, a> where use std.mem.alloc_binding as { alloc = a } {
     fn closure(
         *self,
         inst: Inst,

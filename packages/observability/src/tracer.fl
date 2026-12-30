@@ -3,7 +3,7 @@ use encode.{flush_vec_to_writer, write_string_bytes, write_u64_dec}
 use fields.{FieldBag, OwnedField, clone_fields_slice, clone_wire_field_batch, write_owned_field_logfmt}
 use rings.TraceRing;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator, alloc_effect, realloc_effect}
+use std.mem.{AllocErr, alloc_effect, realloc_effect}
 use std.prelude.*;
 use std.string.String;
 use telemetry.{LogField, SpanId, TelemetryErr}
@@ -15,10 +15,7 @@ use wire.{InlineBytes32, WireField, WireFieldBatch}
     lifecycle tracking, and bulk-flushed tree snapshot rendering.
 -}
 pub struct SpanRecord
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     id: SpanId,
     parent_id: ?SpanId,
@@ -31,9 +28,7 @@ where
 
 fn write_span_tree_row(s: *SpanRecord<.A = A, .allocator = alloc>, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(s, out),
     requires separated(s.fields.buffer(), out),
 {
@@ -65,10 +60,7 @@ where
 }
 
 pub struct SpanTracer
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     next_id: u64,
     active_stack: Vec<SpanId, .A = A, .allocator = allocator>,
@@ -76,10 +68,7 @@ where
 }
 
 impl SpanTracer<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new() -> Self {
         SpanTracer<.A = A, .allocator = alloc> {
@@ -350,9 +339,7 @@ impl Linear for SpanToken {}
 impl SpanToken {
     pub fn start(tracer: *SpanTracer<.A = A, .allocator = alloc>, name: str, target: str) -> #std.time.Clock !AllocErr Self
     where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         outcomes tracer.enter_effect(alloc) and read(name, target),
     {
         let id = tracer.enter_span(name, target, Slice<LogField>.empty())!;
@@ -366,9 +353,7 @@ impl SpanToken {
 
     pub fn finish(self, tracer: *SpanTracer<.A = A, .allocator = alloc>) -> #std.time.Clock !TelemetryErr std.time.Duration
     where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         outcomes tracer.exit_effect(alloc),
     {
         let SpanToken { id, started_at } = self;

@@ -2,7 +2,7 @@ use builtin.fmt.ByteWriter;
 use builtin.math;
 use simd;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use std.string.String;
 
@@ -20,9 +20,7 @@ const HEX_LOWER: str = "0123456789abcdef";
 
 pub fn flush_vec_to_writer(buf: *Vec<u8, .A = A, .allocator = alloc>, out: *W) -> !W.Err void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     W :- ByteWriter,
 {
     let len = buf.len();
@@ -245,9 +243,7 @@ where
 
 pub fn write_string_bytes(s: *String<.A = A, .allocator = alloc>, out: *W) -> !W.Err void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     W :- ByteWriter,
 {
     let len = s.len();
@@ -259,9 +255,7 @@ where
 
 pub fn write_json_escaped_string(s: *String<.A = A, .allocator = alloc>, out: *W) -> !W.Err void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     W :- ByteWriter,
     requires separated(s.buffer(), out),
 {
@@ -284,9 +278,7 @@ where
 
 pub fn write_logfmt_string(s: *String<.A = A, .allocator = alloc>, out: *W) -> !W.Err void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     W :- ByteWriter,
     requires separated(s.buffer(), out),
 {

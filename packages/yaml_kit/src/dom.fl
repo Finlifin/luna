@@ -26,10 +26,7 @@ use types.{YamlEntry, YamlEvent, YamlNode, YamlNodeId, on_yaml_event}
       algebraic-effect replay (`visit_events`).
 -}
 pub struct YamlDoc
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     nodes: Vec<YamlNode, .A = A, .allocator = allocator>,
     strings: Vec<CowStr<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
@@ -57,10 +54,7 @@ pure fn parse_path_index(seg: str) -> ?usize {
 }
 
 impl YamlDoc<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn buffer(*self) -> MemoryView {
         self.strings.buffer()
@@ -436,10 +430,7 @@ where
     -- Deep Cross-Allocator Structural Equality
     -- ========================================================================
     pub fn nodes_equal(*self, a: YamlNodeId, other: *YamlDoc<.A = OA, .allocator = oa>, b: YamlNodeId) -> bool
-    where
-        OA: Type,
-        requires OA :- Allocator,
-        quote oa: lift *OA,
+    where use std.mem.alloc_binding as { A = OA, alloc = oa }
     {
         let na? = self.node(a) else { return false; }
         let nb? = other.node(b) else { return false; }
@@ -481,10 +472,7 @@ where
 }
 
 impl Eq for YamlDoc<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn eq(*self, other: *Self) -> bool {
         let count = self.doc_count();
@@ -499,10 +487,7 @@ where
 }
 
 impl Debug for YamlDoc<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("YamlDoc(docs=")!;
@@ -517,10 +502,7 @@ where
 -- Tier 2 Protocol Impls on `YamlDoc`: `Serialize<.yaml>`, `Deserialize<.yaml>`, `ConfigLoad<.yaml>`
 -- ============================================================================
 impl Serialize<.yaml> for YamlDoc<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn serialize_into(*self, writer: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
         emit_yaml_doc_writer(self, writer, .indent = 2usize, .max_depth = 64usize)
@@ -528,16 +510,10 @@ where
 }
 
 impl Deserialize<.yaml> for YamlDoc<.A = DocA, .allocator = doc_alloc>
-where
-    DocA: Type,
-    requires DocA :- Allocator,
-    quote doc_alloc: lift *DocA,
+where use std.mem.alloc_binding as { A = DocA, alloc = doc_alloc }
 {
     fn deserialize(input: Slice<u8>) -> &input !DecideAllocErr(allocator) !DeserializeErr Self
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         let parsed = parse_yaml_slice_alloc<.A = DocA, .allocator = doc_alloc>(input);
         let mapped: ![AllocErr, DeserializeErr] Self = parsed.use(yaml_err_to_deserialize_err);
@@ -550,13 +526,10 @@ where
 }
 
 impl OwnedDeserialize<.yaml, YamlDoc<.A = DocA, .allocator = doc_alloc>> for YamlDoc<.A = DocA, .allocator = doc_alloc>
-where DocA :- Allocator, quote doc_alloc: lift *DocA
+where use std.mem.alloc_binding as { A = DocA, alloc = doc_alloc }
 {
     fn deserialize_owned(input: Slice<u8>) -> &empty_view() !DecideAllocErr(allocator) !DeserializeErr Self
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         let parsed = parse_owned_yaml_slice_alloc<.A = DocA, .allocator = doc_alloc>(input);
         let mapped: ![AllocErr, DeserializeErr] Self = parsed.use(yaml_err_to_deserialize_err);
@@ -569,16 +542,10 @@ where DocA :- Allocator, quote doc_alloc: lift *DocA
 }
 
 impl ConfigLoad<.yaml> for YamlDoc<.A = DocA, .allocator = doc_alloc>
-where
-    DocA: Type,
-    requires DocA :- Allocator,
-    quote doc_alloc: lift *DocA,
+where use std.mem.alloc_binding as { A = DocA, alloc = doc_alloc }
 {
     fn load_config(bytes: Slice<u8>) -> !DecideAllocErr(allocator) !ConfigErr Self
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         let parsed = parse_owned_yaml_slice_alloc<.A = DocA, .allocator = doc_alloc>(bytes);
         let mapped: ![AllocErr, ConfigErr] Self = parsed.use(yaml_err_to_config_err);

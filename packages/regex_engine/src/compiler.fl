@@ -1,7 +1,7 @@
 use charset.CharClass;
 use errors.RegexErr;
 use parser.{AstNode, MAX_NESTING, Repetition, parse_pattern}
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 pub use parser.MAX_QUANTIFIER;
@@ -36,10 +36,7 @@ pub enum FastKind {
 derive Copy, Clone, Eq, Debug for FastKind;
 
 pub struct CompiledProgram
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     insts: Vec<Inst, .A = A, .allocator = allocator>,
     classes: Vec<CharClass, .A = A, .allocator = allocator>,
@@ -50,10 +47,7 @@ where
 }
 
 struct Emitter
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     nodes: Slice<AstNode>,
     children: Slice<usize>,
@@ -61,10 +55,7 @@ where
 }
 
 impl Emitter<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn emit(*self, inst: Inst) -> ![AllocErr, RegexErr] usize {
         let pc = self.insts.len();
@@ -160,10 +151,7 @@ fn analyze_pure_lit(
     state: *FastAnalysis,
     out: *Vec<u8, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if not state.pure_lit.* {
         return;
@@ -234,10 +222,7 @@ fn extract_mandatory_prefix(
     node_id: usize,
     out: *Vec<u8, .A = A, .allocator = alloc>,
 ) -> !AllocErr bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if out.len() >= MAX_PREFIX_LIT {
         return false;
@@ -285,10 +270,7 @@ where
 }
 
 pub fn compile_program(pattern: str, dot_matches_newline: bool) -> ![AllocErr, RegexErr] CompiledProgram<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     let ast = parse_pattern<.A = A, .allocator = allocator>(pattern, dot_matches_newline)!;
     let node_slice = ast.nodes.ref.as_slice();

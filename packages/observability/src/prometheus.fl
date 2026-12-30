@@ -3,7 +3,7 @@ use encode.{write_f64_clean, write_i64_dec, write_json_escaped_string, write_str
 use fields.OwnedField;
 use metrics.{CounterSeries, GaugeSeries, HistogramSeries, MetricsRegistry}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 {-
@@ -12,9 +12,7 @@ use std.prelude.*;
 -}
 fn write_prom_label_value(field: *OwnedField<.A = A, .allocator = alloc>, out: *W) -> !W.Err void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     W :- ByteWriter,
     requires separated(field, out),
 {
@@ -41,9 +39,7 @@ where
 
 fn write_prom_label_pair(field: *OwnedField<.A = A, .allocator = alloc>, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(field, out),
 {
     write_string_bytes(field.key, out)!;
@@ -58,9 +54,7 @@ fn write_prom_labels_buf(
     out: *Vec<u8, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(labels.buffer(), out),
 {
     let n = labels.len();
@@ -96,9 +90,7 @@ where
 
 fn write_counter_prom(c: *CounterSeries<.A = A, .allocator = alloc>, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(c.labels, out),
     requires separated(c.labels.buffer(), out),
 {
@@ -114,9 +106,7 @@ where
 
 fn write_gauge_prom(g: *GaugeSeries<.A = A, .allocator = alloc>, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(g.labels, out),
     requires separated(g.labels.buffer(), out),
 {
@@ -132,9 +122,7 @@ where
 
 fn write_histogram_prom(h: *HistogramSeries<.A = A, .allocator = alloc>, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(h.labels, out),
     requires separated(h.labels.buffer(), out),
 {
@@ -186,9 +174,7 @@ where
 
 pub fn export_prometheus_buf(reg: *MetricsRegistry<.A = A, .allocator = alloc>, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(out) and kill(out.buffer()) and read(.external) and write(.external) and kill(.external) and system(),
     requires separated(reg.counters.buffer(), out),
     requires separated(reg.counters.elements().labels.buffer(), out),

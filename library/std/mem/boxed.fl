@@ -1,6 +1,6 @@
 use builtin.fmt.{ByteWriter, Debug, Display}
 use builtin.mem.{NonNull, drop as retire_value}
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, TryCloneInAlloc, deliver_alloc}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, RawBlock, TryCloneInAlloc, deliver_alloc}
 use mem.layout.Layout;
 use mem.shared_ref.SharedRef;
 
@@ -20,9 +20,7 @@ use mem.shared_ref.SharedRef;
 pub struct Box
 where
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     raw_addr: usize,
 }
@@ -30,9 +28,7 @@ where
 unsafe impl OptionCase for Box<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pure fn option_case_is_some(*self) -> bool {
         self.raw_addr.* != 0usize
@@ -46,9 +42,7 @@ where
 impl Drop for Box<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn drop(*self) {
         let addr = self.raw_addr.*;
@@ -67,9 +61,7 @@ where
 impl Box<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub spec fn pointee(*self) -> MemoryView {
         ptr_from_addr<T>(self.raw_addr.*)'refcell
@@ -222,9 +214,7 @@ where
 impl Box<T, .A = A, .allocator = alloc>
 where
     T :- Copy,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     pub fn get(*self) -> T {
         unsafe { builtin.mem.raw_read(T, self.raw_addr.*) }
@@ -245,9 +235,7 @@ impl Clone for Box<T> where T :- Clone {
 impl TryCloneInAlloc for Box<T, .A = A, .allocator = alloc>
 where
     T :- TryCloneInAlloc,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     spec fn try_clone_alloc_view(*self) -> MemoryView {
         T.as(TryCloneInAlloc).try_clone_alloc_view(self.as_ptr())
@@ -262,9 +250,7 @@ where
 impl TryClone for Box<T, .A = A, .allocator = alloc>
 where
     T :- TryCloneInAlloc,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     assoc Err: Type = AllocErr;
 
@@ -287,9 +273,7 @@ impl Default for Box<T> where T :- Default {
 impl Eq for Box<T, .A = A, .allocator = alloc>
 where
     T :- Eq,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn eq(*self, other: *Self) -> bool {
         self.as_ptr().as(Eq).eq(other.as_ptr())
@@ -299,9 +283,7 @@ where
 impl Ord for Box<T, .A = A, .allocator = alloc>
 where
     T :- Ord,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn cmp(*self, other: *Self) -> Order {
         self.as_ptr().as(Ord).cmp(other.as_ptr())
@@ -311,9 +293,7 @@ where
 impl Hash for Box<T, .A = A, .allocator = alloc>
 where
     T :- Hash,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn hash(*self, state: *H)
     where
@@ -327,9 +307,7 @@ where
 impl Debug for Box<T, .A = A, .allocator = alloc>
 where
     T :- Debug,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as_ptr().as(Debug).write_debug(output)
@@ -339,9 +317,7 @@ where
 impl Display for Box<T, .A = A, .allocator = alloc>
 where
     T :- Display,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         self.as_ptr().as(Display).fmt(output, .format = format)

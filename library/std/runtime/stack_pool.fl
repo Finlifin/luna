@@ -10,7 +10,7 @@ use hal;
 use hal.flags.{MemProt, MmapFlags}
 use hal.linux;
 use io.errors.IoErr;
-use mem.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock}
+use mem.allocator.{AllocErr, Allocator, RawBlock}
 use mem.layout.Layout;
 use meta.{compilation, runtime}
 use panic.hook.panic;
@@ -245,9 +245,7 @@ pub comptime fn require_bounded_stack_bytes(entry_fn: F, slot_bytes: usize) -> u
 pub struct BoundedStackPool
 where
     slot_bytes: usize,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     pool_uid: u64,
     free_list_head: usize,
@@ -264,9 +262,7 @@ const DEFAULT_BOUNDED_SLAB_BYTES: usize = 16777216; -- 16 MiB contiguous slab
 impl BoundedStackPool<slot_bytes, .A = A, .allocator = alloc>
 where
     slot_bytes: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     {-
         Construct an unguarded fixed-slot slab pool.
@@ -361,9 +357,7 @@ where
 unsafe impl StackPool for BoundedStackPool<slot_bytes, .A = A, .allocator = alloc>
 where
     slot_bytes: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn acquire_stack(*self, min_bytes: usize) -> &self !StackPoolErr StackSlot {
         return error StackPoolErr.StackSizeOverflow(min_bytes, slot_bytes) while min_bytes > slot_bytes;
@@ -409,9 +403,7 @@ where
 impl Drop for BoundedStackPool<slot_bytes, .A = A, .allocator = alloc>
 where
     slot_bytes: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
 {
     fn drop(*self) {
         if self.active_count.* != 0 {
@@ -442,9 +434,8 @@ where
 unsafe impl Send for BoundedStackPool<slot_bytes, .A = A, .allocator = alloc>
 where
     slot_bytes: usize,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {}
 
 -- ── Cross-Platform Hardware Guard Page Helpers (`std.hal`) ───────────────────
@@ -554,10 +545,7 @@ fn free_cached_slot(guard_bytes: usize, slot: CachedGuardedSlot) {
     physical RSS while caching up to `max_cached_slots` VMAs.
 -}
 pub struct GuardedStackPool
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use mem.allocator.alloc_params
 {
     pool_uid: u64,
     default_stack_bytes: usize,
@@ -571,10 +559,7 @@ where
 }
 
 impl GuardedStackPool<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     pub fn new(default_stack_bytes: usize) -> !StackPoolErr Self {
         Self.with_max_cached(default_stack_bytes, DEFAULT_MAX_CACHED_GUARDED_SLOTS)
@@ -618,10 +603,7 @@ where
 }
 
 unsafe impl StackPool for GuardedStackPool<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     spec fn cache_view(*self) -> MemoryView {
         self.free_slots.storage_view()
@@ -712,10 +694,7 @@ where
 }
 
 impl Drop for GuardedStackPool<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn drop(*self)
     where
@@ -739,7 +718,6 @@ where
 
 unsafe impl Send for GuardedStackPool<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
 {}

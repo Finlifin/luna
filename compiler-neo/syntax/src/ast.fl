@@ -14,7 +14,7 @@ use luna_base.{Digest128, ExtraSlice, FnModifiers, ItemRelSpan, SymId, Visibilit
 use luna_lex.{TokenId, TokenKind}
 use soa_kit.{SoaRecord, SoaVec}
 use source_map.{FileId, SourceMap}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -346,9 +346,7 @@ pub struct AstTree
 where
     quote map: *SourceMap,
     quote file: FileId,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     hot: SoaVec<AstHotRow, .A = A, .allocator = allocator>,
     cold: SoaVec<AstColdRow, .A = A, .allocator = allocator>,
@@ -368,9 +366,7 @@ impl AstTree<map, file, .A = A, .allocator = alloc>
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub spec fn hot_view(*self) -> MemoryView {
         self.hot.buffer()
@@ -576,9 +572,7 @@ fn empty_tree() -> AstTree<map, file, .A = A, .allocator = alloc>
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     AstTree<map, file, .A = A, .allocator = alloc> {
         hot: SoaVec<AstHotRow, .A = A, .allocator = alloc>.new(),

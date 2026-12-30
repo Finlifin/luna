@@ -68,7 +68,7 @@ use luna_mach_ir.{
 use luna_pool.TermId;
 use regs.CondCode;
 use std.collections.HashSet;
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use switch_phf.{
     SwitchDispatchKind,
@@ -99,10 +99,7 @@ fn region_is_provably_cold(
     rid: FlowRegionId,
     depth: usize,
 ) -> bool
-where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     return false while depth >= 8usize;
     let row? = graph.region_row(rid) else { return false; }
@@ -164,10 +161,7 @@ fn region_is_error_return(
     rid: FlowRegionId,
     depth: usize,
 ) -> bool
-where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     return false while depth >= 6usize;
     let row? = graph.region_row(rid) else { return false; }
@@ -220,10 +214,7 @@ fn region_always_early_exits(
     rid: FlowRegionId,
     depth: usize,
 ) -> bool
-where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     return false while depth >= 6usize;
     let row? = graph.region_row(rid) else { return false; }
@@ -252,10 +243,7 @@ where
 }
 
 impl:control IselState<A, alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- Publish the new root only after the SPL table has grown successfully.
     fn try_sequence_spl(
@@ -582,10 +570,7 @@ where
         arm_row: FlowRegionRow,
         want_res: usize,
     ) -> ?usize
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         return null while arm_row.results.len_usize() < want_res;
 
@@ -745,10 +730,7 @@ where
         pkt: FlowPacket,
         arm_row: FlowRegionRow,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         for ai in 0usize..arm_row.args.len_usize() {
             let in_v = graph.packet_val_in(pkt, 1usize + ai).unwrap();
@@ -1137,10 +1119,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         -- Wave-4 `#300`: multi-output RVSDG projection (`val_in=[owner]`, `aux=[out_idx]`).
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
@@ -1201,10 +1180,7 @@ where
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         fv: FlowValId,
     ) -> bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         if not fv.is_region_arg() {
             if FlowNodeId.from_index(fv.slot_index()) is nid? do {
@@ -1227,10 +1203,7 @@ where
         out_slot: usize,
         ri: usize,
     ) -> bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         return self.scalar_xmm_only(out_slot) while ri == 0usize;
         let owner_hot? = graph.hot_row(owner_nid) else { return false; }
@@ -1260,10 +1233,7 @@ where
         ret_abi: u32,
         tail_ret_abi: ?u32,
     ) -> bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let call_regs = self.abi.for_call(hot.flags.call_abi());
         return false while not is_flow_tail_call_flagged(hot);
@@ -1318,10 +1288,7 @@ where
         arg_abi: SysVParamAbiMap,
         call_ops: *Vec<MachOperand, .A = A, .allocator = alloc>,
     ) -> ![AllocErr, X86CodegenErr] u32
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         var cursor = SysVArgCursor.new();
         var stack_words: usize = 0usize;
@@ -1685,10 +1652,7 @@ where
         sret: ?FlowValId,
         projected: ?*?RegisterWords,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let call_regs = self.abi.for_call(hot.flags.call_abi());
         -- `#212` §2: ALL call-bearing OSDC & `intrinsic_call` ops carry valid `import_syms` `MachSymId` in `aux[0]`.
@@ -2044,10 +2008,7 @@ where
         out_slot: usize,
         tail_ret_abi: ?u32,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let call_regs = self.abi.for_call(hot.flags.call_abi());
         let insts = bb.insts;
@@ -2380,10 +2341,7 @@ where
         propagated: ?VReg,
         wide: ?RegisterWords,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let exec_w = bb.exec_w.*;
         let loop_depth = bb.loop_depth.*;
@@ -2853,10 +2811,7 @@ where
         nid: FlowNodeId,
         .in_tail_pos: bool = false,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let exec_w = bb.exec_w.*;
         let loop_depth = bb.loop_depth.*;
@@ -2961,10 +2916,7 @@ where
         .pair_out: ?*?Tuple<VReg, VReg> = null,
         .propagate: ?*Propagation = null,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let exec_w = bb.exec_w.*;
         let loop_depth = bb.loop_depth.*;
@@ -3784,10 +3736,7 @@ where
         out_slot: usize,
         .in_tail_pos: bool = false,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let exec_w = bb.exec_w.*;
         let loop_depth = bb.loop_depth.*;
@@ -5172,10 +5121,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         let exec_w = bb.exec_w.*;
         let loop_depth = bb.loop_depth.*;
@@ -5795,10 +5741,7 @@ where
         bb: *IselBlockBuilder<A, alloc>,
         nid: FlowNodeId,
     ) -> ![AllocErr, X86CodegenErr] void
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
         if graph.decode_packet(nid) is pkt? do {
             let ret_abi = graph.packet_aux(pkt, 0usize).unwrap_or(FLOW_RET_ABI_SCALAR);

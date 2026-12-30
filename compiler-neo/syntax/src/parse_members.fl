@@ -10,16 +10,14 @@ use luna_lex.TokenKind;
 use parse_expr.is_member_keyword;
 use parser.ParseCheckpoint;
 use source_map.{FileId, SourceMap}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 impl:parse_members_methods Cursor<map, file, A, alloc>
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn members(*self, scope: AstTag, .recover_body: bool = false) -> !AllocErr void {
         let entered = self.enter()!;

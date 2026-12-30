@@ -8,14 +8,14 @@ use cursor.Cursor;
 use luna_base.{CompilerDiag, DiagCode, DiagSpan, Severity, diag_codes}
 use luna_lex.TokenKind;
 use source_map.{FileId, SourceMap}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 impl:diagnostic_methods Cursor<
     map,
     file,
     A,
-    alloc> where quote map: *SourceMap, quote file: FileId, A :- Allocator, quote alloc: lift *A {
+    alloc> where quote map: *SourceMap, quote file: FileId, use std.mem.alloc_binding {
     fn site(*self, index: usize) -> DiagSpan {
         let token = self.at(index);
         DiagSpan.new(file, token.start, token.len)

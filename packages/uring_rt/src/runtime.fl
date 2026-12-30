@@ -9,7 +9,7 @@ use builtin.mem.{align_of, ptr_addr, raw_ptr, raw_read, raw_write, size_of}
 use builtin.{AsyncRuntime, AsyncRuntimeOps, Slice}
 use reactor.{CoreWakeHandle, IoBackendKind, IoOpKind, IoReactor, IoWaitGuard, IoWaitNode}
 use std.io.IoSlice;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Layout, RawBlock, is_default_allocator}
+use std.mem.{AllocErr, DecideAllocErr, Layout, RawBlock, is_default_allocator}
 use std.os.linux;
 use std.prelude.*;
 use sys.{LinuxErrno, UringErr}
@@ -21,10 +21,7 @@ pub effect enum UringContextOps {
 
 -- ── Low-Level Reactor Box Allocation & Poller Callback ───────────────────────
 fn try_alloc_reactor_box(ring_entries: u32, force_epoll: bool) -> ![AllocErr, UringErr] usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let r = IoReactor.new(ring_entries, force_epoll)!;
     let layout? = Layout.new(size_of(IoReactor).as(u64), align_of(IoReactor).as(u64)) else { return error AllocErr.InvalidLayout; }
@@ -37,10 +34,7 @@ where
 }
 
 fn free_reactor_box(addr: usize)
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if addr == 0 {
         return;
@@ -65,20 +59,14 @@ fn reactor_poll_callback(reactor_addr: usize, max_wait_ns: u64) -> bool {
 
 -- ── UringRuntime (GuardedStackPool + IoReactor) ──────────────────────────────
 pub struct UringRuntime
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     inner: LocalRuntime<.A = A, .allocator = allocator>,
     reactor_addr: usize,
 }
 
 impl UringRuntime<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn try_with_config(ring_entries: u32, force_epoll: bool) -> ![AllocErr, UringErr] Self {
         let r_addr = try_alloc_reactor_box<A, alloc>(ring_entries, force_epoll)!;
@@ -181,10 +169,7 @@ where
 }
 
 impl AsyncRuntime for UringRuntime<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn run_async(*self, body: %c fn() -> #AsyncRuntimeOps R) -> &body R where R, c: Type.vars.Closure {
         self.inner.block_on(body)
@@ -192,10 +177,7 @@ where
 }
 
 impl Drop for UringRuntime<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn drop(*self) {
         self.inner.set_io_poller(0, reactor_poll_callback);
@@ -209,9 +191,7 @@ where
 pub struct UringBoundedRuntime
 where
     slot_bytes: usize,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     inner: BoundedRuntime<slot_bytes, .A = A, .allocator = allocator>,
     reactor_addr: usize,
@@ -220,9 +200,7 @@ where
 impl UringBoundedRuntime<slot_bytes, .A = A, .allocator = alloc>
 where
     slot_bytes: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn try_with_config(ring_entries: u32, slots_per_slab: usize, force_epoll: bool) -> ![AllocErr, UringErr] Self {
         let r_addr = try_alloc_reactor_box<A, alloc>(ring_entries, force_epoll)!;
@@ -316,9 +294,7 @@ where
 impl AsyncRuntime for UringBoundedRuntime<slot_bytes, .A = A, .allocator = alloc>
 where
     slot_bytes: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn run_async(*self, body: %c fn() -> #AsyncRuntimeOps R) -> &body R where R, c: Type.vars.Closure {
         self.inner.block_on(body)
@@ -328,9 +304,7 @@ where
 impl Drop for UringBoundedRuntime<slot_bytes, .A = A, .allocator = alloc>
 where
     slot_bytes: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn drop(*self) {
         self.inner.set_io_poller(0, reactor_poll_callback);

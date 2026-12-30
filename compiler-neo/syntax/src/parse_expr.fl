@@ -9,16 +9,14 @@ use luna_base.diag_codes;
 use luna_lex.{TokenId, TokenKind}
 use parser.{ParseBoundary, ParseCheckpoint}
 use source_map.{FileId, SourceMap}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 impl:parse_expr_methods Cursor<map, file, A, alloc>
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     -- A statement-position if without a final else normally yields void.
     -- After its closing brace a separated .name can start the next

@@ -8,7 +8,7 @@ use hal;
 use hal.fd.{BorrowedFd, OwnedFd, RawFd}
 use hal.flags.OpenFlags;
 use io.errors.{IoErr, check}
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_domain_alloc}
+use mem.allocator.{AllocErr, DecideAllocErr, DefaultAllocator, Id, deliver_domain_alloc}
 use path.path.{AsPath, OsPathBytes, is_separator}
 use string.string.String;
 use sync.marker.{Send, Sync}
@@ -163,10 +163,7 @@ impl File {
     explicitly via `file_name()`.
 -}
 pub struct DirEntry
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use mem.allocator.alloc_params
 {
     raw_name: Vec<u8, .A = A, .allocator = allocator>,
     raw_ino: u64,
@@ -174,10 +171,7 @@ where
 }
 
 impl DirEntry<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     pub spec fn buffer(*self) -> MemoryView {
         self.raw_name.buffer()
@@ -476,10 +470,7 @@ impl Dir {
 
     {- Open an independent streaming `ReadDir` cursor over this directory. -}
     pub fn read_dir(*self) -> !IoErr ReadDir<.A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use mem.allocator.alloc_params
     {
         let dot = OsPathBytes.from_str(".");
         let stream_fd = open_dir_fd_at(self.fd.as_raw_i32(), dot)!;
@@ -487,10 +478,7 @@ impl Dir {
     }
 
     pub fn into_read_dir(self) -> ReadDir<.A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use mem.allocator.alloc_params
     {
         ReadDir<.A = A, .allocator = allocator>.from_fd(self.fd)
     }
@@ -503,10 +491,7 @@ impl Dir {
     entire directory listing in memory.
 -}
 pub struct ReadDir
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use mem.allocator.alloc_params
 {
     fd: OwnedFd,
     buf: Array<u8, 4096>,
@@ -516,10 +501,7 @@ where
 }
 
 impl ReadDir<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     pub fn from_fd(fd: OwnedFd) -> Self {
         ReadDir<.A = A, .allocator = alloc> { fd: fd, buf: unsafe { builtin.mem.zeroed(Array<u8, 4096>) }, pos: 0usize, limit: 0usize, done: false }
@@ -611,10 +593,7 @@ where
 }
 
 fn make_dir_entry_alloc(name_start: usize, name_len: usize, d_ino: u64, d_type: u8) -> !AllocErr DirEntry<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     var name_buf = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(name_len)!;
     if name_len > 0usize {
@@ -648,9 +627,7 @@ impl Iterator for ReadDir {
 
 impl Iterator for ReadDir<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
     requires Id<alloc> != Id<DefaultAllocator.default>,
 {
     assoc Item: Type = ![IoErr, AllocErr] DirEntry<.A = A, .allocator = alloc>;
@@ -775,18 +752,13 @@ pub fn read_link(path: P) -> !IoErr String where P :- AsPath {
 pub fn open_read_dir(path: P) -> !IoErr ReadDir<.A = A, .allocator = allocator>
 where
     P :- AsPath,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     ReadDir<.A = A, .allocator = allocator>.open(path)
 }
 
 fn read_dir_collect_alloc(path: OsPathBytes) -> ![IoErr, AllocErr] Vec<DirEntry<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote allocator: lift *A,
+where use mem.allocator.alloc_binding as { alloc = allocator }
 {
     let dir_fd = open_dir_fd_at(target_at_fdcwd(), path)!;
     var entries = Vec<DirEntry<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>.new();
@@ -836,9 +808,7 @@ where
 pub fn read_dir(path: P) -> !DecideAllocErr(allocator) !IoErr Vec<DirEntry<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>
 where
     P :- AsPath,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use mem.allocator.alloc_params,
 {
     let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
     deliver_domain_alloc<allocator>(IoErr, read_dir_collect_alloc<A, allocator>(os_bytes))

@@ -1,6 +1,6 @@
 use builtin.fmt.ByteWriter;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator, alloc_effect}
+use std.mem.{AllocErr, alloc_effect}
 use std.prelude.*;
 use std.string.String;
 use telemetry.{Log, LogField, Metric, Severity, SpanId, Trace}
@@ -71,9 +71,7 @@ impl InlineBytes32 {
 
     pub fn to_string(self) -> !AllocErr String<.A = A, .allocator = allocator>
     where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+        use std.mem.alloc_params,
         outcomes alloc_effect(allocator) and read(self'cell),
     {
         let n = self.len.as(usize);
@@ -88,10 +86,7 @@ impl InlineBytes32 {
     }
 
     pub fn equals_string(self, s: *String<.A = A, .allocator = alloc>) -> bool
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         let text = s.as_str();
         return false while self.len() != text.len();

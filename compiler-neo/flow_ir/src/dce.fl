@@ -24,7 +24,7 @@ use local_cse.same_expression;
 use luna_base.{ExtraSlice, deliver_domain_alloc}
 use luna_pool.{TermId, TypeId}
 use ops.{FlowCmpKind, FlowIntBinOp, FlowOpKind, OverflowMode, SimdMemMode, StateChainKind, purity_rank}
-use std.mem.{AllocErr, Allocator, DecideAllocErr}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 use unroll.try_encode_packet_raw_tys;
@@ -140,10 +140,7 @@ fn lookup_remap(remaps: Slice<ValRemapPair>, val: FlowValId) -> FlowValId {
 }
 
 fn flow_const_int_of(graph: *FlowGraph<.A = A, .allocator = alloc>, v: FlowValId) -> ?u64
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return null while not v.is_node_out();
     let nid = FlowNodeId.from_index(v.slot_index())?;
@@ -162,10 +159,7 @@ fn collect_child_regions(
     nid: FlowNodeId,
     out_regions: *Vec<FlowRegionId, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let hot? = graph.hot_row(nid) else { return; }
     return while not hot.flags.is_packet;
@@ -228,10 +222,7 @@ fn try_mark_node_dead(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     nid: FlowNodeId,
 ) -> ![AllocErr, FlowErr] bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let hot? = graph.hot_row(nid) else { return false; }
     return false while hot.flags.is_dead;
@@ -245,10 +236,7 @@ fn try_clear_dead_region_subtree(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     root_dead_rid: FlowRegionId,
 ) -> ![AllocErr, FlowErr] u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var work = Vec<FlowRegionId, .A = A, .allocator = alloc>.new();
     work.try_push(root_dead_rid)!;
@@ -295,10 +283,7 @@ fn try_apply_val_remaps(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     remaps: Slice<ValRemapPair>,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return while remaps.len() == 0usize;
 
@@ -407,10 +392,7 @@ impl IntegerTest {
 }
 
 fn integer_test(graph: *FlowGraph<.A = A, .allocator = alloc>, v: FlowValId) -> ?IntegerTest
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var cur = v;
     var invert = false;
@@ -454,10 +436,7 @@ where
 -- An inlined guard can rebuild constants and packed projections using
 -- fresh value IDs. Only compare immutable operations, never address loads.
 fn same_guard_value(graph: *FlowGraph<.A = A, .allocator = alloc>, lhs: FlowValId, rhs: FlowValId) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return true while lhs == rhs;
     return false while not lhs.is_node_out() or not rhs.is_node_out();
@@ -485,10 +464,7 @@ fn match_unsigned_add_const(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     val: FlowValId,
 ) -> ?Tuple<FlowValId, u64, bool>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return null while not val.is_node_out();
     let nid = FlowNodeId.from_index(val.slot_index())?;
@@ -534,10 +510,7 @@ fn match_unsigned_sub_bound(
     before: ?FlowNodeId,
     val: FlowValId,
 ) -> ?Tuple<FlowValId, FlowValId, ?u64>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return null while not val.is_node_out();
     let nid = FlowNodeId.from_index(val.slot_index())?;
@@ -586,10 +559,7 @@ fn match_unsigned_min_operands(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     val: FlowValId,
 ) -> ?Tuple<FlowValId, FlowValId>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return null while not val.is_node_out();
     let nid = FlowNodeId.from_index(val.slot_index())?;
@@ -666,10 +636,7 @@ fn structural_upper_bound_le(
     length: FlowValId,
     depth: usize,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return true while same_guard_value_mem_aware(graph, limit, length);
     return false while depth >= 4usize;
@@ -773,10 +740,7 @@ fn upper_bound_proven(
     length: FlowValId,
     .before: ?FlowNodeId = null,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return true while structural_upper_bound_le(graph, region, before, limit, length, 0usize);
 
@@ -837,10 +801,7 @@ fn region_range_no_aliasing_write(
     end_pos: usize,
     depth: usize,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return false while depth > 4usize;
     let rrow? = graph.region_row(rid) else { return false; }
@@ -980,10 +941,7 @@ fn find_node_pos_in_region(
     rid: FlowRegionId,
     target: FlowNodeId,
 ) -> ?usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let rrow = graph.region_row(rid)?;
     let raw = target.raw_u32();
@@ -999,10 +957,7 @@ fn load_preserved_to(
     earlier: FlowNodeId,
     later: FlowNodeId,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let eh? = graph.hot_row(earlier) else { return false; }
     let lh? = graph.hot_row(later) else { return false; }
@@ -1062,10 +1017,7 @@ fn same_guard_value_mem_aware(
     lhs: FlowValId,
     rhs: FlowValId,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return true while same_guard_value(graph, lhs, rhs);
     return false while not lhs.is_node_out() or not rhs.is_node_out();
@@ -1106,10 +1058,7 @@ fn compare_with_fact_basic(
     fact: IntegerTest,
     taken: bool,
 ) -> ?u64
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var relation = if taken { fact.kind } else { fact.kind.invert() }
 
@@ -1205,10 +1154,7 @@ fn compare_with_fact(
     fact: IntegerTest,
     taken: bool,
 ) -> ?u64
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if compare_with_fact_basic(graph, wanted, fact, taken) is ans? do {
         return ans;
@@ -1294,10 +1240,7 @@ where
 -- reaches the join after `gamma_branch`, proving the opposite predicate at
 -- every dominating point after the branch.
 fn traps_on_entry(graph: *FlowGraph<.A = A, .allocator = alloc>, id: FlowNodeId, raw: u32) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let rid? = FlowRegionId.new(raw) else { return false; }
     let row? = graph.region_row(rid) else { return false; }
@@ -1324,10 +1267,7 @@ fn prior_guard_constant(
     wanted: IntegerTest,
     stop: usize,
 ) -> ?u64
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let row = graph.region_row(rid)?;
     return null while stop > row.nodes.len_usize();
@@ -1358,10 +1298,7 @@ fn collect_dominating_facts(
     .before: ?FlowNodeId = null,
     out_facts: *Array<IntegerTest, 16usize>,
 ) -> usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var count: usize = 0usize;
     var anchor = before;
@@ -1524,10 +1461,7 @@ fn transitive_guard_constant(
     wanted: IntegerTest,
     facts: Slice<IntegerTest>,
 ) -> ?u64
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     for i in 0usize..facts.len() {
         let (a, b, strict1)? = as_unsigned_le_fact(facts[i].*) else { continue; }
@@ -1554,10 +1488,7 @@ fn dominated_guard_constant(
     cond: FlowValId,
     .before: ?FlowNodeId = null,
 ) -> ?u64
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let wanted = integer_test(graph, cond)?;
     var anchor = before;
@@ -1622,10 +1553,7 @@ fn is_region_arg_of(
     row: FlowRegionRow,
     v: FlowValId,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return false while not v.is_region_arg();
     let raw = v.raw_u32();
@@ -1640,10 +1568,7 @@ fn loop_guard_constant(
     rid: FlowRegionId,
     cond: FlowValId,
 ) -> ?u64
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let body = graph.region_row(rid)?;
     return null while body.kind != .theta or body.results.len_usize() != body.args.len_usize() + 1usize;
@@ -1821,9 +1746,7 @@ fn try_fold_const_gammas_round(
     report: *DceReport,
 ) -> ![AllocErr, FlowErr] bool
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(report, graph.ir_views()),
 {
     var any_changed = false;
@@ -2036,10 +1959,7 @@ fn single_state_chain_exact(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     nid: FlowNodeId,
 ) -> Tuple<bool, ?StateChainId>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let hot? = graph.hot_row(nid) else { return (false, null); }
     return (true, null) while not hot.flags.has_state_edge;
@@ -2071,10 +1991,7 @@ fn dse_resolve_addr(
     extra_disp: i32,
     depth: usize,
 ) -> ?ConstOffsetAddr
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if depth >= 8usize or ptr_val.is_region_arg() {
         return ConstOffsetAddr { base_val: ptr_val, byte_off: extra_disp.as(i64) }
@@ -2154,10 +2071,7 @@ fn is_pure_memory_transparent(
     nid: FlowNodeId,
     hot: FlowNodeHotRow,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return false while hot.flags.is_volatile or not hot.flags.no_trap or hot.flags.has_state_edge;
     hot.op match {
@@ -2221,10 +2135,7 @@ fn disjoint_scalar_accesses(
     read: FlowNodeId,
     write: FlowNodeId,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let r? = graph.hot_row(read) else { return false; }
     let w? = graph.hot_row(write) else { return false; }
@@ -2263,10 +2174,7 @@ fn load_is_disjoint_from_store(
     load_nid: FlowNodeId,
     store_chain: ?StateChainId,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let sc? = store_chain else { return false; }
     let sk? = graph.state_chain_kind(sc) else { return false; }
@@ -2288,10 +2196,7 @@ where
 }
 
 fn clear_all_pending(pending: *Vec<PendingStore, .A = A, .allocator = alloc>)
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     for i in 0usize..pending.len() {
         var ps = pending[i].*;
@@ -2304,10 +2209,7 @@ fn try_eliminate_dead_stores_round(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     report: *DceReport,
 ) -> ![AllocErr, FlowErr] bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var any_changed = false;
 
@@ -2463,10 +2365,7 @@ fn node_is_eliminable_if_unused(
     nid: FlowNodeId,
     hot: FlowNodeHotRow,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return false while hot.flags.is_volatile or not hot.flags.no_trap;
 
@@ -2542,10 +2441,7 @@ where
 }
 
 fn value_has_any_live_use(graph: *FlowGraph<.A = A, .allocator = alloc>, target: FlowValId) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let raw = target.raw_u32();
     for i in 0usize..graph.node_count() {
@@ -2579,10 +2475,7 @@ fn theta_body_depends_on_arg(
     excluded_slot: usize,
     arg_val: FlowValId,
 ) -> !AllocErr bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n_nodes = graph.node_count();
     let brow? = graph.region_row(body_rid) else { return true; }
@@ -2732,10 +2625,7 @@ fn try_prune_dead_loop_carried_round(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     report: *DceReport,
 ) -> ![AllocErr, FlowErr] bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var any_changed = false;
 
@@ -2918,10 +2808,7 @@ fn mark_live_val(
     live: *Vec<bool, .A = A, .allocator = alloc>,
     work: *Vec<FlowNodeId, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return while not fv.is_node_out();
     let nid? = FlowNodeId.from_index(fv.slot_index()) else { return; }
@@ -2939,10 +2826,7 @@ fn mark_live_node(
     live: *Vec<bool, .A = A, .allocator = alloc>,
     work: *Vec<FlowNodeId, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let idx = nid.index();
     return while idx >= live.len() or live[idx].*;
@@ -2957,10 +2841,7 @@ fn try_sweep_unreachable_and_compact_round(
     compact_region_nodes: bool,
     report: *DceReport,
 ) -> ![AllocErr, FlowErr] bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let root_rid? = graph.root_region.* else { return false; }
     let root_row? = graph.region_row(root_rid) else { return false; }
@@ -3160,10 +3041,7 @@ fn try_eliminate_dead_flow_nodes_body(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     cfg: DceConfig,
 ) -> ![AllocErr, FlowErr] DceReport
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var report = DceReport.EMPTY;
     let max_rounds = if cfg.max_rounds == 0u32 { 1u32 } else { cfg.max_rounds }
@@ -3206,9 +3084,7 @@ pub fn try_eliminate_dead_flow_nodes(
     cfg: DceConfig,
 ) -> ![AllocErr, FlowErr] DceReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc) and verification.read(alloc),
 {
     let tx = graph.begin_tx();
@@ -3239,9 +3115,7 @@ pub fn eliminate_dead_flow_nodes(
     cfg: DceConfig,
 ) -> !DecideAllocErr(alloc) !FlowErr DceReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc) and verification.read(alloc),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_eliminate_dead_flow_nodes(graph, cfg))

@@ -5,10 +5,10 @@ use errors.X86EncodeErr;
 use fixup.{FixupKind, LabelId}
 use isa.{ModRmByte, VexLen, VexMap, VexPp}
 use regs.XmmReg;
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
-impl:scalar_literal CodeBuffer<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:scalar_literal CodeBuffer<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     fn try_scalar_vex_literal(
         *self,
         opcode: u8,

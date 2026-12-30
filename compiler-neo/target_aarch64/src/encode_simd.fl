@@ -5,7 +5,7 @@
 use encode.CodeBuffer;
 use errors.Aarch64EncodeErr;
 use regs.{FloatWidth, Gpr64, GprOrSp, GprOrZr, RegWidth, Vec128, VecElemSize}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 -- Scalar FP 2-source: 000|11110|ftype|1|Rm|opcode[15:12]|10|Rn|Rd
@@ -116,10 +116,7 @@ pure fn encode_neon_3same(
 }
 
 impl:simd CodeBuffer<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- =========================================================================
     -- Scalar IEEE-754 Floating-Point (S = f32, D = f64)

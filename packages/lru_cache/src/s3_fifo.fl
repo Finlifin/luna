@@ -7,7 +7,7 @@ use effects.{CacheErr, Eviction, EvictionReason, on_evict}
 use lru.LruCache;
 use queue.{Node, NodeId, Queue}
 use std.collections.{HashMap, Vec}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 enum QueueKind {
@@ -34,10 +34,8 @@ pub struct S3FifoCache
 where
     K,
     V,
-    .A: Type = DefaultAllocator,
     requires K :- Eq + Hash + Clone,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     nodes: Vec<Node<K, V, Admission>, .A = A, .allocator = allocator>,
     index: HashMap<K, NodeId, .A = A, .allocator = allocator>,
@@ -53,9 +51,7 @@ impl S3FifoCache<K, V, .A = A, .allocator = alloc>
 where
     K :- Eq + Hash + Clone,
     V,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub spec fn all_buffers(*self) -> MemoryView =
         union_view(self.nodes.buffer(), self.index.buffer(), self.ghosts.nodes.buffer(), self.ghosts.index.buffer());

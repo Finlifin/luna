@@ -18,10 +18,9 @@ use luna_base.ItemRelSpan;
 use luna_pool.{RuntimeEnvId, TermId}
 use match_plan.{DecisionNode, MatchArm}
 use soa_kit.SoaRecord;
-use std.mem.Allocator;
 use std.prelude.*;
 
-impl:columns BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:columns BodyIr<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn has_envs_allocated(*self) -> bool = self.envs.capacity() != 0usize;
 
     pub fn env_bytes(*self) -> usize = self.envs.len() * Type.size_of(RuntimeEnvId);

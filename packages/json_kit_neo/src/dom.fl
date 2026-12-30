@@ -1,6 +1,5 @@
 use grammar.{JsonByte, JsonErr, json_byte}
 use reader.{JsonReader, JsonStr}
-use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 use writer.{write_byte, write_bytes, write_json_num, write_json_str}
 
@@ -29,10 +28,7 @@ pub struct JsonField {
 derive Clone, Copy for JsonField;
 
 pub struct JsonDoc
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     nodes: Vec<JsonNode, .A = A, .allocator = allocator>,
     strings: Vec<JsonStr<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
@@ -42,10 +38,7 @@ where
 }
 
 fn push_node(doc: *JsonDoc<.A = A, .allocator = alloc>, node: JsonNode) -> !JsonErr usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let idx = doc.nodes.len();
     doc.nodes.try_push(node) match {
@@ -55,10 +48,7 @@ where
 }
 
 fn push_str(doc: *JsonDoc<.A = A, .allocator = alloc>, s: JsonStr<.A = A, .allocator = alloc>) -> !JsonErr usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let idx = doc.strings.len();
     doc.strings.try_push(s) match {
@@ -75,10 +65,7 @@ fn parse_node_into(
     depth: usize,
     max_depth: usize,
 ) -> !JsonErr usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let b = reader.peek_ws_byte()!;
     json_byte(b) match {
@@ -165,10 +152,7 @@ where
 }
 
 fn new_doc_with_hint(input_len: usize) -> !JsonErr JsonDoc<.A = A, .allocator = allocator>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote allocator: lift *A,
+where use std.mem.alloc_binding as { alloc = allocator }
 {
     let est_nodes = if input_len < 64usize { 8usize } else { input_len.wrapping_shr(3u32) }
     let est_strings = if input_len < 64usize { 8usize } else { input_len.wrapping_shr(4u32) }
@@ -194,10 +178,7 @@ where
 }
 
 pub fn parse_json(input: str, .max_depth: usize = 64usize) -> !JsonErr JsonDoc<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     var reader = JsonReader.from_str(input);
     var doc = new_doc_with_hint<.A = A, .allocator = allocator>(input.len())!;
@@ -216,10 +197,7 @@ where
 }
 
 pub fn parse_json_slice(input: Slice<u8>, .max_depth: usize = 64usize) -> !JsonErr JsonDoc<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     var reader = JsonReader.from_slice(input)!;
     var doc = new_doc_with_hint<.A = A, .allocator = allocator>(input.len())!;
@@ -238,10 +216,7 @@ where
 }
 
 impl JsonDoc<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn node_count(*self) -> usize {
         self.nodes.len()
@@ -249,9 +224,7 @@ where
 
     pub fn encode_node_to(*self, node_idx: usize, out: *Vec<u8, .A = OA, .allocator = oa>) -> !JsonErr void
     where
-        OA: Type,
-        requires OA :- Allocator,
-        quote oa: lift *OA,
+        use std.mem.alloc_binding as { A = OA, alloc = oa },
         outcomes read(self) and out.grow_effect(oa),
     {
         let node? = self.nodes.get_ref(node_idx) else { return error JsonErr.SyntaxError; }

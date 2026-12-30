@@ -29,7 +29,7 @@ use mem2reg_promote.{
 use mem2reg_scan.{collect_gamma_switch_arms, is_pad_safe_scalar_ty, resolve_val}
 use mem2reg_snapshot.{is_sroa_projection_op, lane_width_matches_ty, private_access, sroa_projection_step}
 use ops.{FlowNodeFlags, FlowOpKind, SimdMemMode}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 const MAX_GAMMA_PROMOTED_FIELDS: usize = 8usize;
@@ -40,10 +40,7 @@ fn strip_ptr_field_chain(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     v: FlowValId,
 ) -> ?Tuple<FlowValId, u32>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var cur = v;
     var off: u32 = 0u32;
@@ -67,10 +64,7 @@ where
 fn compute_in_catch_subtree(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> !AllocErr Vec<bool, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n_regs = graph.region_count();
     var is_catch_root = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_regs)!;
@@ -163,10 +157,7 @@ fn region_is_ancestor_or_eq(
     anc: FlowRegionId,
     desc: FlowRegionId,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var cur: ?FlowRegionId = desc;
     var hops: usize = 0usize;
@@ -188,10 +179,7 @@ fn slot_is_non_escaping_for_gamma(
     allowed_res_idx: usize,
     in_catch: Slice<bool>,
 ) -> !AllocErr Tuple<bool, ?StateChainId>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n = graph.node_count();
     var derived = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n)!;
@@ -299,10 +287,7 @@ fn region_from_writes_any_slot(
     target_slots: Slice<FlowNodeId>,
     depth: usize,
 ) -> !AllocErr bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return true while depth > graph.region_count();
     let row? = graph.region_row(rid) else { return true; }
@@ -419,10 +404,7 @@ fn verify_nested_gamma_source(
     out_slots: *Vec<FlowNodeId, .A = A, .allocator = alloc>,
     depth: usize,
 ) -> !AllocErr ?Tuple<u32, ?StateChainId>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return null while depth >= 3usize;
     let hot? = graph.hot_row(nested_nid) else { return null; }
@@ -527,10 +509,7 @@ fn ensure_chain_in_vec(
     vec: *Vec<StateChainId, .A = A, .allocator = alloc>,
     ch: StateChainId,
 ) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     for i in 0usize..vec.len() {
         return while vec[i].* == ch;
@@ -543,10 +522,7 @@ fn ensure_chain_in_region_row(
     rid: FlowRegionId,
     ch: StateChainId,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var row = graph.region_row(rid).ok_or(FlowErr.InvalidRegionId)!;
     let raw = ch.raw_u32();
@@ -598,10 +574,7 @@ fn try_promote_one_gamma_output(
     in_catch: Slice<bool>,
     pointer_bytes: u32,
 ) -> ![AllocErr, FlowErr] bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n_arms = arms.len();
     var arm_sources = Vec<ArmAggSource, .A = A, .allocator = alloc>.try_with_capacity(n_arms)!;
@@ -1129,10 +1102,7 @@ fn try_promote_gamma_aggregates(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     pointer_bytes: u32,
 ) -> ![AllocErr, FlowErr] u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let in_catch = compute_in_catch_subtree(graph)!;
     var promoted: u32 = 0u32;
@@ -1262,10 +1232,7 @@ fn try_forward_local_slot_stores(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     pointer_bytes: u32,
 ) -> ![AllocErr, FlowErr] u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n = graph.node_count();
     return 0u32 while n < 2usize;

@@ -8,7 +8,7 @@ use encoding.{Info, Roles, Word, data_is_decl, data_is_symbol, data_is_term}
 use luna_base.{DeclId, Digest128, FastHasher128, SymId, SymbolKeys}
 use pool.SemanticPool;
 use readonly.ReadonlyLane;
-use std.mem.{AllocErr, Allocator, Arc, DecideAllocErr, deliver_alloc}
+use std.mem.{AllocErr, Arc, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 use std.sync.RwLock;
 use term_ids.{RawTermTag, TermId}
@@ -77,7 +77,7 @@ fn inline_word(tag: RawTermTag) -> Word {
     }
 }
 
-impl:digests SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:digests SemanticPool<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn with_keys(symbols: SymbolKeys, declarations: DeclKeys) -> !DecideAllocErr(alloc) Self {
         var result = Self.new()!;
         result.symbols = symbols;

@@ -1,6 +1,6 @@
 use builtin.StepIterator;
 use index_vec.{Idx, IndexVec}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 -- Keep values dense. A slot only holds a compact typed ID. The cached hash
@@ -15,7 +15,7 @@ struct Probe {
     slot: usize,
 }
 
-struct Storage where Tag, T, A :- Allocator, quote allocator: lift *A {
+struct Storage where Tag, T, use std.mem.alloc_binding as { alloc = allocator } {
     slots: Vec<?Idx<Tag>, .A = A, .allocator = allocator>,
     rows: IndexVec<Tag, Row<T>, .A = A, .allocator = allocator>,
 }
@@ -28,7 +28,7 @@ pure fn advance(slot: usize, capacity: usize) -> usize {
     if slot + 1usize == capacity { 0usize } else { slot + 1usize }
 }
 
-impl Storage<Tag, T, A, alloc> where Tag, T, A :- Allocator, quote alloc: lift *A {
+impl Storage<Tag, T, A, alloc> where Tag, T, use std.mem.alloc_binding {
     spec fn buffer(*self) -> MemoryView = self.rows.buffer();
 
     -- Rehashing replaces the probe index independently of dense row

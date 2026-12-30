@@ -24,7 +24,7 @@ use luna_pipeline.TuningSnapshot;
 use luna_pool.{RuntimeEnvId, TypeId}
 use ops.{FlowCmpKind, FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, RegionKind, purity_min}
 use std.mem.alloc_effect;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -170,9 +170,7 @@ pub fn try_encode_packet_raw_tys(
     aux: Slice<u32>,
 ) -> !AllocErr u64
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         graph.mutate_view_outcomes(alloc, graph.extra_view())
             and read(val_in, state_in, val_out_raw_tys, state_out, aux),
@@ -206,9 +204,7 @@ where
 -- 读取单节点的 `const_int` 立即数值（内联标量常量）
 pub fn flow_const_int_of(graph: *FlowGraph<.A = A, .allocator = alloc>, val: FlowValId) -> ?u64
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(graph, graph.hot_view()),
 {
     return null while val.is_region_arg();
@@ -226,9 +222,7 @@ pub fn region_is_self_or_descendant(
     child_rid: FlowRegionId,
 ) -> bool
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(graph, .heap) and system(),
 {
     var cur: ?FlowRegionId = child_rid;
@@ -251,9 +245,7 @@ pub fn is_val_loop_invariant(
     val: FlowValId,
 ) -> bool
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(graph, .heap) and system(),
 {
     if val.is_region_arg() {
@@ -322,9 +314,7 @@ pub fn analyze_counted_theta(
     theta_nid: FlowNodeId,
 ) -> ?CountedThetaInfo
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(graph, .heap) and system(),
 {
     recognize_counted_theta(graph, theta_nid, false, false)
@@ -335,10 +325,7 @@ fn analyze_counted_theta_for_vectorize(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     theta_nid: FlowNodeId,
 ) -> ?CountedThetaInfo
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     recognize_counted_theta(graph, theta_nid, false, true)
 }
@@ -350,9 +337,7 @@ fn recognize_counted_theta(
     allow_pure_select_gamma: bool,
 ) -> ?CountedThetaInfo
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(graph, .heap) and system(),
 {
     let hot = graph.hot_row(theta_nid)?;
@@ -526,9 +511,7 @@ pub fn try_collect_region_node_ids(
     rid: FlowRegionId,
 ) -> !AllocErr Vec<FlowNodeId, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(graph) and alloc_effect(alloc),
 {
     var out = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
@@ -554,9 +537,7 @@ pub fn try_bind_region_output(
     region_nodes: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(region_nodes, graph.node_views()),
     outcomes
         graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), region_nodes.buffer()))
@@ -607,9 +588,7 @@ pub fn try_clone_flat_node_remapped(
     remap_vals: Slice<FlowValId>,
 ) -> ![AllocErr, FlowErr] FlowNodeId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_view_outcomes(alloc, graph.node_views()) and read(remap_keys, remap_vals),
 {
     let hot? = graph.hot_row(src_nid) else { return error FlowErr.InvalidNodeId; }
@@ -682,9 +661,7 @@ pub fn try_insert_nodes_before(
     prefix_nodes: Slice<u32>,
 ) -> ![AllocErr, FlowErr] void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         graph
         .mutate_view_outcomes(
@@ -728,9 +705,7 @@ pub fn try_emit_const_int(
     out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.node_views()),
     outcomes
         graph
@@ -773,9 +748,7 @@ pub fn try_emit_int_binary(
     out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.node_views()),
     outcomes
         graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), out_nodes.buffer()))
@@ -826,9 +799,7 @@ pub fn try_emit_scalar_cmp(
     out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.node_views()),
     outcomes
         graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), out_nodes.buffer()))
@@ -877,9 +848,7 @@ pub fn try_emit_bool_not(
     out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.node_views()),
     outcomes
         graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), out_nodes.buffer()))
@@ -929,9 +898,7 @@ pub fn try_emit_bool_binary(
     out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(out_nodes, graph.node_views()),
     outcomes
         graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), out_nodes.buffer()))
@@ -978,10 +945,7 @@ fn cmp_only_used_as_loop_pred(
     body_row: FlowRegionRow,
     cmp_nid: FlowNodeId,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let cmp_val? = FlowValId.out_at(cmp_nid.raw_u32()) else { return false; }
     let target = cmp_val.raw_u32();
@@ -1011,9 +975,7 @@ pub fn carried_slot_ty(
     fallback_ty: TypeId,
 ) -> TypeId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(graph, .heap) and system(),
 {
     if graph.extra_word(body_row.results.start_usize() + 1usize + slot) is rw? do {
@@ -1039,10 +1001,7 @@ fn try_unroll_one_theta_inner(
     report: *UnrollReport,
     .exact: bool = false,
 ) -> ![AllocErr, FlowErr] bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return false while factor < 2u32 or factor > 8u32;
     let stride_opt = info.step.checked_mul(factor.as(u64));
@@ -1564,9 +1523,7 @@ pub fn try_unroll_counted_theta(
     .tuning: ?TuningSnapshot = null,
 ) -> ![AllocErr, FlowErr] UnrollReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     var report = UnrollReport.EMPTY;
@@ -1612,9 +1569,7 @@ pub fn unroll_counted_theta(
     .tuning: ?TuningSnapshot = null,
 ) -> !DecideAllocErr(alloc) !FlowErr UnrollReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(
@@ -1630,9 +1585,7 @@ pub fn try_unroll_counted_loops(
     .tuning: ?TuningSnapshot = null,
 ) -> ![AllocErr, FlowErr] UnrollReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     let eff_config = if tuning is snap? do { config.with_tuning(snap) } else { config }
@@ -1721,9 +1674,7 @@ pub fn unroll_counted_loops(
     .tuning: ?TuningSnapshot = null,
 ) -> !DecideAllocErr(alloc) !FlowErr UnrollReport
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(

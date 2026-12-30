@@ -8,7 +8,7 @@ use errors.MachErr;
 use ids.{MachBlockId, MachInstId, MachSymId, PReg, PhysLoc, SpillSlotId, SplNodeId, VReg}
 use luna_base.{ExtraSlice, ItemRelSpan, SymId, deliver_domain_alloc}
 use soa_kit.{SoaRecord, SoaVec}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, alloc_effect, deliver_alloc}
 use std.prelude.*;
 
 ^attrs.layout.base_type(u8)
@@ -544,8 +544,7 @@ struct BlockIds
 where
     T :- Copy,
     requires T == VReg or T == MachBlockId,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     first: Array<u32, 4usize>,
     count: usize,
@@ -556,8 +555,7 @@ impl BlockIds<T, A, alloc>
 where
     T :- Copy,
     requires T == VReg or T == MachBlockId,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn capture(source: Slice<T>) -> !AllocErr Self
     where
@@ -629,10 +627,7 @@ derive Clone, Copy for MachUndo;
 
 -- Owning DOD MachIR function container (does NOT implement AsCell; uses named spec fn views).
 pub struct MachFunc
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub name: SymId,
     pub call_conv: MachCallConv,
@@ -666,7 +661,7 @@ where
     pub debug_spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
 }
 
-impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl MachFunc<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub spec fn hot_view(*self) -> MemoryView = self.hot.buffer();
     pub spec fn operands_view(*self) -> MemoryView = self.operands.buffer();
     pub spec fn blocks_view(*self) -> MemoryView = self.blocks.buffer();

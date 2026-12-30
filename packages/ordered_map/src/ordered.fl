@@ -1,5 +1,5 @@
 use std.collections.HashMap;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, alloc_effect, deliver_alloc}
 use std.prelude.*;
 
 struct Row where K, V {
@@ -11,9 +11,7 @@ pub struct OrderedMap
 where
     K,
     V,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     rows: Vec<Row<K, V>, .A = A, .allocator = allocator>,
     positions: HashMap<K, usize, .A = A, .allocator = allocator>,
@@ -23,8 +21,7 @@ impl OrderedMap<K, V, .A = A, .allocator = alloc>
 where
     K :- Copy + Eq + Hash,
     V,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn new() -> Self {
         Self { rows: Vec<Row<K, V>, .A = A, .allocator = alloc>.new(), positions: HashMap<K, usize, .A = A, .allocator = alloc>.new() }
@@ -144,9 +141,7 @@ where
 pub struct OrderedSet
 where
     K,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     entries: OrderedMap<K, bool, .A = A, .allocator = allocator>,
 }
@@ -154,8 +149,7 @@ where
 impl OrderedSet<K, .A = A, .allocator = alloc>
 where
     K :- Copy + Eq + Hash,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn new() -> Self = Self { entries: OrderedMap<K, bool, .A = A, .allocator = alloc>.new() }
     pub fn len(*self) -> usize = self.entries.len();

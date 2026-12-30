@@ -11,7 +11,6 @@ use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
 use ptc.{PtcCompatibilityDomain, PtcMatchDomain, PtcSolver, PtcTypeKind, SuperTraitEdge}
 use ptc_rows.{SubsetGraph, extract_error_row, is_closed_non_error_class}
 use ptc_theories.TheoryGraph;
-use std.mem.Allocator;
 use std.prelude.*;
 
 pub enum RelTheoryStatus {
@@ -790,7 +789,7 @@ fn eval_matches(
     subj: usize,
     pat_id: u32,
     depth: usize,
-) -> SubEval where A :- Allocator, quote alloc: lift *A {
+) -> SubEval where use std.mem.alloc_binding {
     return .budget while not g.tick();
     return .unknown while depth >= 32usize or pat_id.as(usize) >= solver.patterns.len();
     let pat = solver.patterns[pat_id.as(usize)].*;
@@ -911,7 +910,7 @@ fn check_matches(
     solver: *PtcSolver<.A = A, .allocator = alloc>,
     items: *Vec<MatchItem>,
     implied_unions: *Vec<Tuple<usize, usize>>,
-) -> RelTheoryStatus where A :- Allocator, quote alloc: lift *A {
+) -> RelTheoryStatus where use std.mem.alloc_binding {
     return .consistent while items.is_empty();
     var head_subjs = Vec<usize>.new();
     var head_decls = Vec<DeclId>.new();
@@ -958,7 +957,7 @@ fn check_relations_and_classification(
     constraints: *RelationConstraints,
     solver: *PtcSolver<.A = A, .allocator = alloc>,
     implied_unions: *Vec<Tuple<usize, usize>>,
-) -> RelTheoryStatus where A :- Allocator, quote alloc: lift *A {
+) -> RelTheoryStatus where use std.mem.alloc_binding {
     let s1 = check_subtypes(pool, g, err_sub, constraints.subtypes);
     return s1 while s1 != .consistent;
     let s2 = check_compatibles(pool, g, constraints.compatibles);

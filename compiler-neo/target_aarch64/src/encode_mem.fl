@@ -12,7 +12,7 @@ use encode.CodeBuffer;
 use errors.Aarch64EncodeErr;
 use isa.PrefetchOp;
 use regs.{Gpr64, GprOrSp, GprOrZr, MemScale, RegWidth, Shift12, Vec128}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 -- Unsigned scaled offset: size[31:30]|111|V[26]|01|opc[23:22]|imm12[21:10]|Rn[9:5]|Rt[4:0]
@@ -200,10 +200,7 @@ pure fn encode_pair(
 }
 
 impl:mem CodeBuffer<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- Unsigned scaled offset GP loads/stores
     pub fn try_ldr_uoff(*self, width: RegWidth, rt: GprOrZr, rn: GprOrSp, byte_off: u32) -> ![

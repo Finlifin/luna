@@ -35,7 +35,7 @@ use entities.{
 }
 use errors.{MarkdownErr, alloc_to_markdown_err}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, alloc_effect, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use types.{
     BlockId,
@@ -376,9 +376,7 @@ fn strip_blockquote_prefix(bytes: Slice<u8>, start: usize, end: usize) -> ?usize
 -- GFM table delimiter row (`| :--- | :---: | ---: | --- |`).
 fn parse_table_delimiter_row(bytes: Slice<u8>, start: usize, end: usize, out_aligns: *Vec<TableAlign, .A = A, .allocator = alloc>) -> !AllocErr bool
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes realloc_effect(out_aligns, out_aligns.storage_view(), alloc) and read(bytes),
 {
     out_aligns.clear();
@@ -1091,10 +1089,7 @@ impl MarkdownParser {
     }
 
     pub fn parse_with_alloc(*self, input: str) -> !MarkdownErr MarkdownDoc<.A = A, .allocator = alloc>
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         var doc = MarkdownDoc<.A = A, .allocator = alloc>.new();
         self.parse_into(input, doc.ref)!;
@@ -1103,9 +1098,7 @@ impl MarkdownParser {
 
     pub fn parse_into(*self, input: str, doc: *MarkdownDoc<.A = A, .allocator = alloc>) -> !MarkdownErr void
     where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         outcomes doc.mutate_effect(doc.all_storage(), alloc) and read(self, input),
     {
         let opts = self.options.*;
@@ -1223,9 +1216,7 @@ fn parse_blocks_slice(
     jobs: *Vec<DeferredInlineJob>,
 ) -> !MarkdownErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(doc, jobs) and alloc_effect(alloc) and read(lines) and kill(doc.all_buffers(), jobs.buffer()),
 {
     return error MarkdownErr.MaxDepthExceeded while depth.as(usize) > opts.max_depth;
@@ -1920,9 +1911,7 @@ where
 
 fn normalize_table_cell_pipes(doc: *MarkdownDoc<.A = A, .allocator = alloc>, lo: usize, hi: usize) -> !MarkdownErr TextSlice
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes doc.mutate_effect(doc.pool.buffer(), alloc),
 {
     var has_esc_pipe = false;
@@ -1949,9 +1938,7 @@ where
 
 fn unescape_or_slice(doc: *MarkdownDoc<.A = A, .allocator = alloc>, lo: usize, hi: usize) -> !MarkdownErr TextSlice
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes doc.mutate_effect(doc.pool.buffer(), alloc),
 {
     unescape_work(doc, doc.source.as_slice(), .source, 0usize, lo, hi)
@@ -1969,9 +1956,7 @@ fn unescape_work(
     hi: usize,
 ) -> !MarkdownErr TextSlice
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes doc.mutate_effect(doc.pool.buffer(), alloc) and read(work),
 {
     return TextSlice.empty() while hi <= lo;
@@ -1986,9 +1971,7 @@ where
 
 fn register_unique_slug(doc: *MarkdownDoc<.A = A, .allocator = alloc>, title: TextSlice) -> !MarkdownErr TextSlice
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes doc.mutate_effect(doc.pool.buffer(), alloc),
 {
     var base = Vec<u8>.new();
@@ -2014,9 +1997,7 @@ where
 -- ── Phase 2 Implementation: O(N) Delimiter-Stack Inline Parser ───────────────
 fn parse_inlines_for_slice(doc: *MarkdownDoc<.A = A, .allocator = alloc>, raw: TextSlice, opts: ParseOptions, depth: usize) -> !MarkdownErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(doc) and alloc_effect(alloc) and kill(doc.pool.buffer(), doc.inlines.buffer(), doc.links.buffer()),
 {
     return while raw.len == 0u32;
@@ -2049,9 +2030,7 @@ fn slice_from_work(
     hi: usize,
 ) -> !MarkdownErr TextSlice
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes doc.mutate_effect(doc.pool.buffer(), alloc) and read(work),
 {
     return TextSlice.empty() while hi <= lo;
@@ -2074,9 +2053,7 @@ fn parse_inlines_bytes(
     inherited_link: ?LinkMetaId,
 ) -> !MarkdownErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(work.buffer(), union_view(doc.pool.buffer(), doc.inlines.buffer(), doc.links.buffer())),
     outcomes modify(doc) and alloc_effect(alloc) and read(work, work.buffer()) and kill(doc.pool.buffer(), doc.inlines.buffer(), doc.links.buffer()),
 {
@@ -2827,9 +2804,7 @@ fn push_coalesced_inline(
     link: ?LinkMetaId,
 ) -> !MarkdownErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes doc.mutate_effect(doc.inlines.buffer(), alloc),
 {
     return while text.len == 0u32 and kind == InlineKind.text;

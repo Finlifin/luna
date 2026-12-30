@@ -1,5 +1,5 @@
 use lines.read_byte_ptr;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 pure fn min2(a: usize, b: usize) -> usize {
@@ -50,10 +50,7 @@ fn trim_common_bounds(a_ptr: *u8, n: usize, b_ptr: *u8, m: usize) -> Tuple<usize
     common prefix/suffix trimming and typed-pointer inner loops.
 -}
 pub fn levenshtein_raw(a: str, b: str) -> !AllocErr usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var a_ptr = unsafe { a.ptr() }
     var b_ptr = unsafe { b.ptr() }
@@ -126,10 +123,7 @@ where
 }
 
 pub fn levenshtein(a: str, b: str) -> !DecideAllocErr(allocator) usize
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     deliver_alloc<allocator>(levenshtein_raw<A, allocator>(a, b))
 }
@@ -139,10 +133,7 @@ where
     supporting insertions, deletions, substitutions, and adjacent transpositions.
 -}
 pub fn damerau_levenshtein_raw(a: str, b: str) -> !AllocErr usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n = a.len();
     let m = b.len();
@@ -235,19 +226,13 @@ where
 }
 
 pub fn damerau_levenshtein(a: str, b: str) -> !DecideAllocErr(allocator) usize
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     deliver_alloc<allocator>(damerau_levenshtein_raw<A, allocator>(a, b))
 }
 
 fn find_jaro_match(ca: u8, b_ptr: *u8, lo: usize, hi: usize, b_matched: *Vec<bool, .A = A, .allocator = alloc>) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var j = lo;
     while j < hi {
@@ -268,10 +253,7 @@ where
     Jaro similarity in [0.0, 1.0].
 -}
 pub fn jaro_similarity_raw(a: str, b: str) -> !AllocErr f64
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n = a.len();
     let m = b.len();
@@ -352,19 +334,13 @@ where
 }
 
 pub fn jaro_similarity(a: str, b: str) -> !DecideAllocErr(allocator) f64
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     deliver_alloc<allocator>(jaro_similarity_raw<A, allocator>(a, b))
 }
 
 pub fn jaro_winkler_similarity_raw(a: str, b: str, prefix_scale: f64) -> !AllocErr f64
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let jaro = jaro_similarity_raw<A, alloc>(a, b)!;
     let a_ptr = unsafe { a.ptr() }
@@ -395,10 +371,7 @@ where
 }
 
 pub fn jaro_winkler_similarity(a: str, b: str, .prefix_scale: f64 = 0.1) -> !DecideAllocErr(allocator) f64
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     deliver_alloc<allocator>(jaro_winkler_similarity_raw<A, allocator>(a, b, prefix_scale))
 }
@@ -408,10 +381,7 @@ where
     with common prefix/suffix trimming.
 -}
 pub fn lcs_length_raw(a: str, b: str) -> !AllocErr usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let a_len = a.len();
     let b_len = b.len();
@@ -486,10 +456,7 @@ where
 }
 
 pub fn lcs_length(a: str, b: str) -> !DecideAllocErr(allocator) usize
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     deliver_alloc<allocator>(lcs_length_raw<A, allocator>(a, b))
 }

@@ -17,14 +17,11 @@ use isel.X86MachOp;
 use isel_state.IselState;
 use luna_flow_ir.{FlowIntBinOp, FlowValId}
 use luna_mach_ir.{MachInstFlags, MachInstId, MachOperand, PReg, RegClass, VReg}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 impl:mulhi IselState<A, alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn try_lower_shl32_right_shift_fusion(
         *self,

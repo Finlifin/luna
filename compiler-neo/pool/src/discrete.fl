@@ -4,7 +4,7 @@
     The declaration must establish pairwise disjointness before counting.
 -}
 use pool.SemanticPool;
-use std.mem.{Allocator, DefaultAllocator}
+use std.mem.DefaultAllocator;
 use std.prelude.*;
 use term_ids.{RawTermTag, TermId}
 
@@ -410,7 +410,7 @@ fn plane(
     bits: TermId,
     start: usize,
     n: usize,
-) -> ?u128 where A :- Allocator, quote a: lift *A {
+) -> ?u128 where use std.mem.alloc_binding as { alloc = a } {
     var value = 0u128;
     for i in 0usize..n {
         let raw = pool.extra_word(bits, start + i)?;
@@ -423,7 +423,7 @@ impl EnumRepr {
     pub fn is_dst(
         self,
         pool: *SemanticPool<.A = A, .allocator = a>,
-    ) -> bool where A :- Allocator, quote a: lift *A {
+    ) -> bool where use std.mem.alloc_binding as { alloc = a } {
         let raw_w? = pool.extra_word(self.bits, 1usize) else { return false; }
         builtin.math.bit_and(raw_w, 0x4000_0000u32) != 0u32
     }
@@ -432,7 +432,7 @@ impl EnumRepr {
         self,
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: usize,
-    ) -> ?BitEncoding where A :- Allocator, quote a: lift *A {
+    ) -> ?BitEncoding where use std.mem.alloc_binding as { alloc = a } {
         let n = limbs(self.width);
         let raw_w = pool.extra_word(self.bits, 1usize)?;
         let dst = builtin.math.bit_and(raw_w, 0x4000_0000u32) != 0u32;
@@ -479,7 +479,7 @@ impl EnumRepr {
     pub fn leaf_count(
         self,
         pool: *SemanticPool<.A = A, .allocator = a>,
-    ) -> ?usize where A :- Allocator, quote a: lift *A {
+    ) -> ?usize where use std.mem.alloc_binding as { alloc = a } {
         return null while self.width == 0u32 or self.width > 128u32;
         let n = limbs(self.width);
         let raw_w = pool.extra_word(self.bits, 1usize)?;
@@ -497,7 +497,7 @@ impl EnumRepr {
         prefix_mask: u128,
         prefix_val: u128,
         rem_bits: u32,
-    ) -> ?Tuple<u128, u128> where A :- Allocator, quote a: lift *A {
+    ) -> ?Tuple<u128, u128> where use std.mem.alloc_binding as { alloc = a } {
         var acc = (0u128, 0u128);
         for i in 0usize..count {
             let leaf = self.leaf(pool, i)?;
@@ -513,7 +513,7 @@ impl EnumRepr {
     pub fn niche_range_and_sentinel(
         self,
         pool: *SemanticPool<.A = A, .allocator = a>,
-    ) -> ?Tuple<u128, u128, u128> where A :- Allocator, quote a: lift *A {
+    ) -> ?Tuple<u128, u128, u128> where use std.mem.alloc_binding as { alloc = a } {
         return null while self.exhaustive or self.width == 0u32 or self.width > 128u32 or self.is_dst(pool);
         let count = self.leaf_count(pool)?;
         return null while count == 0usize;
@@ -558,7 +558,7 @@ impl EnumRepr {
     pub fn niche_sentinel(
         self,
         pool: *SemanticPool<.A = A, .allocator = a>,
-    ) -> ?u128 where A :- Allocator, quote a: lift *A {
+    ) -> ?u128 where use std.mem.alloc_binding as { alloc = a } {
         let (_, _, sentinel) = self.niche_range_and_sentinel(pool)?;
         sentinel
     }
@@ -568,7 +568,7 @@ impl EnumRepr {
         base: TermId,
         bits: TermId,
         count: usize,
-    ) -> ?Self where A :- Allocator, quote a: lift *A {
+    ) -> ?Self where use std.mem.alloc_binding as { alloc = a } {
         return null while not pool.contains(base)
             or not pool.contains(bits)
             or pool.tag_of(bits) != RawTermTag.val_bitvec;

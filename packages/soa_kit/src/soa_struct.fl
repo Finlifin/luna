@@ -17,9 +17,7 @@ where
     T,
     requires Type.predicates.is_struct(T),
     requires T :- SoaRecord,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     data: ?NonNull<u8>,
     raw_len: usize,
@@ -61,9 +59,7 @@ where
     T,
     requires Type.predicates.is_struct(T),
     requires T :- SoaRecord,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn drop(*self) {
         let len = self.raw_len.*;
@@ -82,9 +78,7 @@ where
     T,
     requires Type.predicates.is_struct(T),
     requires T :- SoaRecord,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub spec fn buffer(*self) -> MemoryView {
         self.data.*
@@ -368,9 +362,7 @@ where
     T :- Copy,
     requires Type.predicates.is_struct(T),
     requires T :- SoaRecord,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     -- Only Copy rows may be duplicated without running field clones.
     -- The destination has its own capacity and therefore different offsets.

@@ -1,7 +1,7 @@
 use attrs.compilation.inline_always;
 use builtin.iterator.emit_item;
 use builtin.text.Utf8Err;
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
 use simd.backend.native_lanes;
 use simd.mask.Mask;
 use simd.vec.Simd;
@@ -560,10 +560,7 @@ impl Iterator for Utf8CodePoints {
 }
 
 fn push_utf8_codepoint_alloc(out: *String<.A = A, .allocator = alloc>, cp: u32) -> !AllocErr bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     let ch? = char.from_u32(cp) else { return false; }
     out.try_push_char(ch)!;
@@ -573,9 +570,7 @@ where
 {- Appends a Unicode scalar value `cp` to `out` as UTF-8. Returns `false` if `cp` is invalid. -}
 pub fn push_utf8_codepoint(out: *String<.A = A, .allocator = alloc>, cp: u32) -> !DecideAllocErr(alloc) bool
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use mem.allocator.alloc_binding,
     requires separated(out, alloc),
     outcomes
         modify(out, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(out.buffer()) and kill(.heap) and system(),

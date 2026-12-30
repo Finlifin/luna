@@ -1,5 +1,5 @@
 use chunks.ChunkedArena;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.atomics.static_atomic_u64;
 use std.sync.{AtomicOrdering, AtomicU64}
@@ -53,9 +53,7 @@ struct Entry where T {
 pub struct TypedArena
 where
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     items: ChunkedArena<Entry<T>, .A = A, .allocator = allocator>,
     owner: u64,
@@ -65,9 +63,7 @@ where
 impl TypedArena<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn new(.chunk_len: usize = 256usize) -> Self {
         TypedArena<
@@ -159,9 +155,7 @@ where
 impl TypedArena<T, .A = A, .allocator = alloc>
 where
     T :- Copy,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn get(*self, key: ArenaKey<T>) -> ?T {
         let value? = self.get_ref(key) else { return null; }
@@ -173,9 +167,7 @@ where
 pub struct FrozenArena
 where
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     arena: TypedArena<T, .A = A, .allocator = allocator>,
 }
@@ -183,9 +175,7 @@ where
 impl FrozenArena<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn len(*self) -> usize = self.arena.len();
     pub fn is_empty(*self) -> bool = self.arena.is_empty();
@@ -211,9 +201,7 @@ where
 impl Default for TypedArena<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn default() -> Self = Self.new();
 }

@@ -10,7 +10,7 @@ use luna_pool.TypeRef;
 use std.mem.{Allocator, DecideAllocErr}
 use std.prelude.*;
 
-impl:expr_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl:expr_builder BodyIrBuilder<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn local_read(
         *self,
         local: LocalIdx,

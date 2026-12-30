@@ -9,7 +9,7 @@ use outline.Mask;
 use sfnt.{FontErr, GlyphId}
 use silver_layout.{f32_abs, f32_clamp, f32_max, f32_min}
 use std.collections.Vec;
-use std.mem.{Allocator, DefaultAllocator, alloc_effect, realloc_effect}
+use std.mem.{alloc_effect, realloc_effect}
 use std.prelude.*;
 use std.sync.atomics.static_atomic_u64;
 use std.sync.{AtomicOrdering, AtomicU64}
@@ -198,10 +198,7 @@ fn glyph_hash(cp: u32, px: u16, phase: u8) -> usize {
     - Parameterized over Flurry's runtime-dependent allocator.
 -}
 pub struct GlyphAtlas
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     identity: u64,
     generation: u32,
@@ -313,10 +310,7 @@ pub pure fn is_wide_codepoint(cp: u32) -> bool {
 }
 
 impl GlyphAtlas<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn pixels(width: u32, height: u32, channels: usize) -> !FontErr Vec<u8, .A = A, .allocator = alloc> {
         let area? = builtin.mem.checked_mul_usize(width.as(usize), height.as(usize)) else { return error FontErr.OutOfMemory; }

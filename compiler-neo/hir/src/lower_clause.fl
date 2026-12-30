@@ -39,7 +39,7 @@ pure fn clause_kind(tag: AstTag) -> ?HirClauseTag {
 use lower.{Builder, Frame}
 use luna_lex.{TokenId, TokenKind}
 use source_map.{FileId, SourceMap}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 
 ^attrs.packed.bit
 pub struct ParameterFlags {
@@ -103,16 +103,12 @@ impl ParameterFlags {
 
 impl:parameter_modes Builder<A, alloc, map, file, AA, aalloc, RA, ralloc, SA, salloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote map: *SourceMap,
     quote file: FileId,
-    AA :- Allocator,
-    quote aalloc: lift *AA,
-    RA :- Allocator,
-    quote ralloc: lift *RA,
-    SA :- Allocator,
-    quote salloc: lift *SA,
+    use std.mem.alloc_binding as { A = AA, alloc = aalloc },
+    use std.mem.alloc_binding as { A = RA, alloc = ralloc },
+    use std.mem.alloc_binding as { A = SA, alloc = salloc },
 {
     fn flags(*self, frame: Frame) -> !AllocErr u16 {
         let ast = self.ast.*;

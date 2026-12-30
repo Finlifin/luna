@@ -7,7 +7,7 @@
 use builtin.fmt.ByteWriter;
 use errors.TomlErr;
 use scan_simd.{find_basic_str_stop, find_byte_from, find_literal_str_stop}
-use std.mem.{AllocErr, Allocator, alloc_effect}
+use std.mem.{AllocErr, alloc_effect}
 use std.prelude.*;
 
 pub pure fn is_toml_ws(b: u8) -> bool {
@@ -24,9 +24,7 @@ pub pure fn is_digit(b: u8) -> bool {
 
 pub fn push_utf8_scalar(cp: u32, out: *Vec<u8, .A = A, .allocator = alloc>) -> ![AllocErr, TomlErr] void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes out.grow_effect(alloc),
 {
     if cp > 1114111u32 or (cp >= 55296u32 and cp <= 57343u32) {
@@ -91,10 +89,7 @@ unsafe fn count_same_byte(base: *u8, pos: usize, len: usize, needle: u8) -> usiz
 }
 
 fn decode_basic_escape(base: *u8, pos: usize, len: usize, multiline: bool, buf: *Vec<u8, .A = A, .allocator = alloc>) -> ![AllocErr, TomlErr] usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let p = pos.wrapping_add(1usize);
     if p >= len {
@@ -191,9 +186,7 @@ pub fn scan_clean_literal_string(base: *u8, start: usize, len: usize) -> !TomlEr
 
 pub fn parse_basic_string_into(input: str, start_pos: usize, multiline: bool, buf: *Vec<u8, .A = A, .allocator = alloc>) -> ![AllocErr, TomlErr] usize
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes buf.grow_effect(alloc) and read(input),
 {
     let len = input.len();
@@ -264,9 +257,7 @@ where
 
 pub fn parse_multiline_literal_into(input: str, start_pos: usize, buf: *Vec<u8, .A = A, .allocator = alloc>) -> ![AllocErr, TomlErr] usize
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes buf.grow_effect(alloc) and read(input),
 {
     let len = input.len();
@@ -423,9 +414,7 @@ pub fn parse_toml_decimal_int(raw: str) -> !TomlErr i64 {
 
 pub fn parse_toml_float(raw: str) -> ![AllocErr, TomlErr] f64
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes alloc_effect(alloc) and read(raw),
 {
     if raw == "inf" or raw == "+inf" {

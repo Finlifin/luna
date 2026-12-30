@@ -16,20 +16,14 @@ use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_allo
 use std.prelude.*;
 
 pub struct TypeRefColumn
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     cores: Vec<TermId, .A = A, .allocator = allocator>,
     envs: Vec<RuntimeEnvId, .A = A, .allocator = allocator>,
 }
 
 impl TypeRefColumn<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new() -> Self {
         Self {
@@ -211,10 +205,7 @@ pub struct PatHotRow {
 derive Clone, Copy, Eq, Debug, SoaRecord for PatHotRow;
 
 pub struct PatternStore
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub hot: SoaVec<PatHotRow, .A = A, .allocator = allocator>,
     pub extra: Vec<u32, .A = A, .allocator = allocator>,
@@ -222,10 +213,7 @@ where
 }
 
 impl PatternStore<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new() -> Self {
         Self {
@@ -290,10 +278,7 @@ impl ImplFrame {
 }
 
 pub struct BodyIr
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub owner: DeclId,
     pub impl_frame: ?ImplFrame = null,
@@ -328,10 +313,7 @@ where
 }
 
 impl BodyIr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn hot_view(*self) -> MemoryView {
         self.hot.buffer()

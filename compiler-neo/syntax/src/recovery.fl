@@ -7,16 +7,14 @@ use cursor.Cursor;
 use luna_base.{CompilerDiag, DiagCode, DiagSpan, SymId, diag_codes}
 use luna_lex.TokenKind;
 use source_map.{FileId, SourceMap}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 impl:recovery_methods Cursor<map, file, A, alloc>
 where
     quote map: *SourceMap,
     quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn complain(*self, message: str, .code: DiagCode = diag_codes.E2002) -> !AllocErr void {
         let span = self.site(self.pos.*);

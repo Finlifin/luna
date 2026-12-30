@@ -8,7 +8,7 @@ use errors.WasmErr;
 use lower_flow.WasmLowerCtx;
 use luna_flow_ir.{FlowIntBinOp, OverflowMode}
 use luna_pool.TermId;
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use types.{BlockType, ValType, WasmLocalId, WasmNullaryOp}
 
@@ -38,10 +38,7 @@ pure fn word_mask(bits: u32) -> i64 {
 pure fn signed_max(bits: u32) -> i64 = word_mask(bits - 1u32);
 
 impl:integer WasmLowerCtx<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn try_int_width(
         body: *WasmFuncBody<.A = A, .allocator = alloc>,

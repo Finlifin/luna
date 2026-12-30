@@ -17,7 +17,7 @@ use errors.HydrateErr;
 use ids.{GlobalSymId, InputCguId}
 use luna_base.{Digest128, SymId, stable_hash64_str}
 use std.hash.{Hash, Hasher}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{AtomicOrdering, AtomicU32, AtomicU64, Send, Sync}
 
@@ -346,20 +346,14 @@ impl SymbolShard {
     Table capacity is always a power of two (load factor <= 0.5).
 -}
 pub struct GlobalSymbolTable
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     slots: Vec<LockFreeSymbolSlot, .A = A, .allocator = allocator>,
     buckets: Vec<?GlobalSymId, .A = A, .allocator = allocator>,
 }
 
 impl GlobalSymbolTable<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn slots_view(*self) -> MemoryView = self.slots.buffer();
 

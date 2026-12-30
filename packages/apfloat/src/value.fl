@@ -1,6 +1,6 @@
 use formats.{Class, Format, Operation, Rounding, Status}
 use num_big.{BigInt, BigRational, NumericErr}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
 use std.prelude.*;
 
 fn deliver(result: ![AllocErr, NumericErr] T) -> !DecideAllocErr(allocator) !NumericErr T where quote allocator: lift Type.vars.Any, T: Type {
@@ -16,10 +16,7 @@ fn deliver(result: ![AllocErr, NumericErr] T) -> !DecideAllocErr(allocator) !Num
 
 -- Every finite value is (-1)^negative * significand * 2^scale.
 pub struct APFloat
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     format: Format,
     kind: Class,
@@ -29,7 +26,7 @@ where
     status: Status,
 }
 
-impl APFloat<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+impl APFloat<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn class(*self) -> Class = self.kind.*;
     pub fn format(*self) -> Format = self.format.*;
     pub fn is_negative(*self) -> bool = self.negative.*;

@@ -28,7 +28,6 @@ use ptc_relations.{
 }
 use ptc_rows.{EffectContainsItem, RowConstraints, RowPairItem, SubsetGraph, check_rows}
 use std.collections.HashMap;
-use std.mem.Allocator;
 use std.prelude.*;
 use union_find.RollbackUnionFind;
 
@@ -382,7 +381,7 @@ fn check_signed_literals(
     lits: Slice<SignedLit>,
     solver: *PtcSolver<.A = A, .allocator = alloc>,
     fuel: u32,
-) -> SatResult where A :- Allocator, quote alloc: lift *A {
+) -> SatResult where use std.mem.alloc_binding {
     var g = TheoryGraph.new(fuel);
     var int_c = IntConstraints.new();
     var row_c = RowConstraints.new();
@@ -815,7 +814,7 @@ fn check_formula_sat_rec(
     solver: *PtcSolver<.A = A, .allocator = alloc>,
     fuel_in: u32,
     depth: usize,
-) -> SatResult where A :- Allocator, quote alloc: lift *A {
+) -> SatResult where use std.mem.alloc_binding {
     var fuel = fuel_in;
     return SatResult { status: .unknown(.budget_exhausted), fuel: 0u32 } while depth >= 16usize
         or fuel == 0u32;
@@ -985,7 +984,7 @@ fn prove_theory_prop(
     solver: *PtcSolver<.A = A, .allocator = alloc>,
     prop: PtcProp,
     fuel_in: u32,
-) -> PtcOutcome where A :- Allocator, quote alloc: lift *A {
+) -> PtcOutcome where use std.mem.alloc_binding {
     return .unknown(.unsupported_fragment) while prop matches .unsupported_fragment;
     let p? = pool else { return .unknown(.unsupported_fragment); }
     var fuel = fuel_in;
@@ -1083,7 +1082,7 @@ fn prove_formula_in(
     solver: *PtcSolver<.A = A, .allocator = alloc>,
     formula_id: u32,
     fuel_in: u32,
-) -> PtcOutcome where A :- Allocator, quote alloc: lift *A {
+) -> PtcOutcome where use std.mem.alloc_binding {
     let p? = pool else { return .unknown(.unsupported_fragment); }
     var fuel = fuel_in;
     return .unknown(.budget_exhausted) while fuel == 0u32;
@@ -1166,7 +1165,7 @@ fn is_satisfiable_in(
     solver: *PtcSolver<.A = A, .allocator = alloc>,
     formula_id: u32,
     fuel_in: u32,
-) -> PtcOutcome where A :- Allocator, quote alloc: lift *A {
+) -> PtcOutcome where use std.mem.alloc_binding {
     let p? = pool else { return .unknown(.unsupported_fragment); }
     return .unknown(.budget_exhausted) while fuel_in == 0u32;
 

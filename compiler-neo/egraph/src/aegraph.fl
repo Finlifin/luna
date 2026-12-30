@@ -16,7 +16,7 @@ use luna_flow_ir.{FlowCmpKind, FlowOpKind}
 use luna_pipeline.IsaFeatureMask;
 use luna_pool.{TermId, TypeId}
 use soa_kit.{SoaRecord, SoaVec}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -545,10 +545,7 @@ struct AeGvnEntry {
 derive Clone, Copy, Eq, Debug for AeGvnEntry;
 
 pub struct AeElaboratedPlan
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub order: Vec<AeNodeId, .A = A, .allocator = allocator>,
     pub remat_count: u32,
@@ -556,10 +553,7 @@ where
 }
 
 pub struct AeGraph
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     integers: IntegerContext,
     pub max_nodes: u32,
@@ -575,10 +569,7 @@ where
 }
 
 impl AeGraph<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn nodes_view(*self) -> MemoryView = self.nodes.buffer();
 

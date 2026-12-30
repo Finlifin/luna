@@ -6,7 +6,6 @@ use luna_fcu.{Fcu, PerThread}
 use luna_pool.{InferenceArena, RuntimeEnvId, TermId, TypeRef}
 use luna_resolution.{ImplOverlay, PtcSolver}
 use scheduler.LocalScheduler;
-use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
 pub spec fn fcu_elab_view(fc: *Fcu) -> MemoryView = union_view(fc.decls, fc.pool);
@@ -138,10 +137,7 @@ pub struct CheckedContract {
 }
 
 pub struct UnitElab
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub owner: DeclId,
     pub inf: InferenceArena<.A = A, .allocator = allocator>,
@@ -191,10 +187,7 @@ where
 }
 
 impl UnitElab<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new(owner: DeclId) -> Self {
         Self {

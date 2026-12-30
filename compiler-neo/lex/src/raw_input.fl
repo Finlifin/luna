@@ -5,7 +5,7 @@
 -}
 use cursor.Cursor;
 use luna_base.SymId;
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use token.TokenKind;
 
@@ -98,10 +98,7 @@ impl Paths {
     }
 
     fn record_alias(*self, names: *Vec<Alias, .A = A, .allocator = alloc>) -> !AllocErr void
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         if not self.expect_member.* and not self.star_seen.* {
             names.try_push(Alias { symbol: self.symbol.*, path: self.path.*, depth: self.depth.* })!;
@@ -111,10 +108,7 @@ impl Paths {
     -- Import groups use braces but do not introduce lexical scopes.
     -- The same is true of the optional alias on a nested group.
     fn boundary(*self, kind: TokenKind, in_group: bool, names: *Vec<Alias, .A = A, .allocator = alloc>)
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         if kind == TokenKind.punct_lbrace {
             return while self.active.* and self.imports.* and self.expect_member.*;
@@ -137,10 +131,7 @@ impl Paths {
         groups: *Vec<Prefix, .A = A, .allocator = alloc>,
         names: *Vec<Alias, .A = A, .allocator = alloc>,
     ) -> !AllocErr bool
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote alloc: lift *A,
+    where use std.mem.alloc_binding
     {
         if kind == .punct_at {
             self.active.* = true;

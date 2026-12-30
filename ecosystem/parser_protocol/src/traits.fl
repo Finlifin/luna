@@ -1,6 +1,6 @@
 use builtin.{Slice, Symbol, Type, bool, emit_item, str, u8, usize, void}
 use errors.ParseErr;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr}
 use types.{ParseCursor, ParseDiagnostic, ParseSpan, ParseStep}
 
 {-
@@ -38,15 +38,11 @@ pub trait AllocParser where grammar: Symbol {
 
     fn parse_prefix_with(*self, cursor: *ParseCursor) -> !DecideAllocErr(allocator) !ParseErr Output
     where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default;
+        use std.mem.alloc_params;
 
     fn parse_all_with(*self, input: str) -> !DecideAllocErr(allocator) !ParseErr Output
     where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default;
+        use std.mem.alloc_params;
 }
 
 {-

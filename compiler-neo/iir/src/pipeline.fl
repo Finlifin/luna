@@ -23,7 +23,6 @@ use luna_base.{
     TargetSpec,
 }
 use luna_pool.{NominalKind, SemanticPool, TermId, TypeRef}
-use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 use unit.{IirInstId, IirUnit}
 
@@ -419,10 +418,7 @@ impl CodegenConfig {
 }
 
 pub struct CguUnit
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub kind: CguKind,
     pub cache_key: Digest256,
@@ -462,7 +458,7 @@ use views.IirInstView;
 pub fn verify_iir_callees(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     .site: ?*VerificationSite = null,
-) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+) -> !IirVerifyErr void where use std.mem.alloc_binding {
     if site is cursor? do {
         cursor.started.* = true;
         cursor.span.* = ItemRelSpan.SYNTHETIC;
@@ -524,8 +520,7 @@ pub fn run_iir_opt_passes_tracked(
     .pending_discovery: bool = false,
 ) -> usize
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes unit.opt_callees_outcomes(alloc) and read(pool),
 {
     return 0usize while opt_level == 0u8;
@@ -568,8 +563,7 @@ pub fn run_iir_opt_passes(
     .pending_discovery: bool = false,
 )
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes unit.opt_callees_outcomes(alloc) and read(pool),
 {
     let _ = run_iir_opt_passes_tracked(unit, pool, opt_level, .pending_discovery = pending_discovery);

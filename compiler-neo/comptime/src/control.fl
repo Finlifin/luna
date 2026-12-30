@@ -2,7 +2,6 @@ use bytecode.{FALSE_JUMP, Inst, JUMP, RET, TRUE_JUMP, TUPLE_STEP, emit}
 use engine.{ComptimeErr, comptime_host_observe, comptime_side_effect}
 use luna_body_ir.{BodyIr, ExprId, RawOp}
 use luna_pool.{RawTermTag, TermId}
-use std.mem.Allocator;
 use std.prelude.*;
 use tier0.{Loop, Walk}
 use val.ComptimeVal;
@@ -24,7 +23,7 @@ derive Clone, Copy for TupleLoopPlan;
 fn unwrap_exit_loop(
     body: *BodyIr<.A = A, .allocator = a>,
     expr: ExprId,
-) -> ?Tuple<u32, ExprId> where A :- Allocator, quote a: lift *A {
+) -> ?Tuple<u32, ExprId> where use std.mem.alloc_binding as { alloc = a } {
     return null while body.op_of(expr)? != RawOp.loop_op;
     let step = lower.lower(body, expr)! {
         _ => return null,
@@ -51,7 +50,7 @@ fn unwrap_exit_loop(
 fn decode_tuple_loop(
     body: *BodyIr<.A = A, .allocator = a>,
     child_raw: u32,
-) -> ?TupleLoopPlan where A :- Allocator, quote a: lift *A {
+) -> ?TupleLoopPlan where use std.mem.alloc_binding as { alloc = a } {
     var cur = ExprId.new(child_raw)?;
     var exit_label: ?u32 = null;
     if unwrap_exit_loop(body, cur) is (lbl, inner)? do {
@@ -113,7 +112,7 @@ fn decode_tuple_loop(
 
 fn supports_inline_control(
     body: *BodyIr<.A = A, .allocator = a>,
-) -> bool where A :- Allocator, quote a: lift *A {
+) -> bool where use std.mem.alloc_binding as { alloc = a } {
     let ops = body.ops_slice();
     for idx in 0usize..ops.len() {
         continue while ops[idx].* != RawOp.inline_control;
@@ -126,7 +125,7 @@ fn supports_inline_control(
     true
 }
 
-impl:control Walk<A, a> where A :- Allocator, quote a: lift *A {
+impl:control Walk<A, a> where use std.mem.alloc_binding as { alloc = a } {
     fn control_op(
         *self,
         i: Inst,

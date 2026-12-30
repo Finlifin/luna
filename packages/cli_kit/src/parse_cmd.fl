@@ -4,7 +4,7 @@ use matched.{CommandMatch, ParsedMatches}
 use parse_flags;
 use schema.{CommandSpec, ParseDiagnostic}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, is_default_allocator}
+use std.mem.{AllocErr, DecideAllocErr, is_default_allocator}
 use std.prelude.*;
 use token.{ArgTokenKind, token_bytes}
 
@@ -28,12 +28,8 @@ pub fn try_parse_argv(
     argv: *ArgvList<.A = VA, .allocator = valloc>,
 ) -> ![CliErr, AllocErr] ParsedMatches<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    VA: Type,
-    requires VA :- Allocator,
-    quote valloc: lift *VA,
+    use std.mem.alloc_binding,
+    use std.mem.alloc_binding as { A = VA, alloc = valloc },
 {
     var active = 0usize;
     var diag = ParseDiagnostic<.A = A, .allocator = alloc>.empty();
@@ -47,12 +43,8 @@ fn scan(
     diag: *ParseDiagnostic<.A = A, .allocator = alloc>,
 ) -> ![CliErr, AllocErr] ParsedMatches<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    VA: Type,
-    requires VA :- Allocator,
-    quote valloc: lift *VA,
+    use std.mem.alloc_binding,
+    use std.mem.alloc_binding as { A = VA, alloc = valloc },
 {
     let root? = cmd_spec.nodes.get_ref(0usize) else { return error CliErr.InvalidValue; }
     active.* = 0usize;
@@ -165,12 +157,8 @@ pub fn parse_argv(
     argv: *ArgvList<.A = VA, .allocator = valloc>,
 ) -> !DecideAllocErr(alloc) !CliErr ParsedMatches<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    VA: Type,
-    requires VA :- Allocator,
-    quote valloc: lift *VA,
+    use std.mem.alloc_binding,
+    use std.mem.alloc_binding as { A = VA, alloc = valloc },
 {
     deliver_parse<alloc>(try_parse_argv<A, alloc, VA, valloc>(cmd_spec, argv))
 }
@@ -183,10 +171,7 @@ pub fn try_parse_cmdline(
     cmd_spec: *CommandSpec<.A = A, .allocator = alloc>,
     cmdline: str,
 ) -> ![CliErr, AllocErr] ParsedMatches<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let argv = ArgvList<.A = A, .allocator = alloc>.from_cmdline(cmdline)!;
     try_parse_argv<A, alloc, A, alloc>(cmd_spec, argv.ref)
@@ -196,10 +181,7 @@ pub fn parse_cmdline(
     cmd_spec: *CommandSpec<.A = A, .allocator = alloc>,
     cmdline: str,
 ) -> !DecideAllocErr(alloc) !CliErr ParsedMatches<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     deliver_parse<alloc>(try_parse_cmdline<A, alloc>(cmd_spec, cmdline))
 }

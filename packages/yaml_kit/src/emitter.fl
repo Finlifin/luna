@@ -3,7 +3,7 @@ use dom.YamlDoc;
 use errors.{alloc_err_to_serialize_err, deliver_domain_alloc}
 use grammar.{YamlByte, YamlEmitByte, hex_nibble_upper, plain_scalar_needs_quoting}
 use serialization.SerializeErr;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 use types.{YamlNode, YamlNodeId}
 
@@ -195,9 +195,7 @@ pub fn write_yaml_f64(out: *W, value: f64) -> !W.Err void where W :- ByteWriter 
 
 fn node_is_nonempty_block(doc: *YamlDoc<.A = A, .allocator = alloc>, id: YamlNodeId) -> bool
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(doc) and read(.heap),
 {
     let n? = doc.node(id) else { return false; }
@@ -227,9 +225,7 @@ fn emit_nested_yaml_child(
     max_depth: usize,
 ) -> ![SerializeErr, W.Err] void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     W :- ByteWriter,
     outcomes read(doc) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
 {
@@ -253,9 +249,7 @@ pub fn emit_yaml_node(
     max_depth: usize,
 ) -> ![SerializeErr, W.Err] void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     W :- ByteWriter,
     outcomes read(doc) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
 {
@@ -310,9 +304,7 @@ pub fn emit_yaml_doc_writer(
     .max_depth: usize = 64usize,
 ) -> ![SerializeErr, W.Err] void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     W :- ByteWriter,
     outcomes read(doc) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
 {
@@ -335,10 +327,7 @@ where
 }
 
 impl:yaml_doc_emit YamlDoc<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn write_yaml(*self, out: *W, .indent: usize = 2usize, .max_depth: usize = 64usize) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
         emit_yaml_doc_writer(self, out, .indent = indent, .max_depth = max_depth)
@@ -351,9 +340,7 @@ where
         .max_depth: usize = 64usize,
     ) -> !DecideAllocErr(oa) !SerializeErr void
     where
-        OA: Type,
-        requires OA :- Allocator,
-        quote oa: lift *OA,
+        use std.mem.alloc_binding as { A = OA, alloc = oa },
         outcomes read(self, oa) and out.grow_effect(oa),
     {
         let raw = emit_yaml_doc_writer(self, out, .indent = indent, .max_depth = max_depth);
@@ -386,10 +373,7 @@ impl HandleError<SerializeErr, void> for IgnoreSerializeErrAdaptor {
 const ignore_serialize_err: IgnoreSerializeErrAdaptor = IgnoreSerializeErrAdaptor {}
 
 impl:yaml_doc_display Display for YamlDoc<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         -- Best-effort Display projection: structural depth/value errors cannot occur on valid YamlDoc.

@@ -7,7 +7,6 @@ use errors.MachErr;
 use ids.{MachBlockId, MachInstId, PReg, PhysLoc}
 use ir.{MachBlock, MachFunc, RegTargetConfig, SpillSlotDesc, SpillSlotKind, TargetArch}
 use ra_affinity.loop_depth_weight;
-use std.mem.Allocator;
 use std.prelude.*;
 
 ^attrs.layout.base_type(u8)
@@ -148,7 +147,7 @@ fn mark_used_reg(p: PReg, gpr_used: *u32, vec_used: *u32, kmask_used: *u8) {
 fn collect_used_regs(
     func: *MachFunc<.A = A, .allocator = alloc>,
     target: RegTargetConfig,
-) -> Tuple<u32, u32, u8, bool> where A :- Allocator, quote alloc: lift *A {
+) -> Tuple<u32, u32, u8, bool> where use std.mem.alloc_binding {
     var gpr_used = 0u32;
     var vec_used = 0u32;
     var kmask_used = 0u8;
@@ -244,9 +243,7 @@ fn mark_instruction_slots(
     uses: *Vec<SlotUse>,
     weight: u64,
 )
-where
-    A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let ops = func.inst_operands(id);
     for i in 0usize..ops.len() {
@@ -269,9 +266,7 @@ fn mark_location_slots(
     uses: *Vec<SlotUse>,
     weight: u64,
 )
-where
-    A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if loc.as_stack_slot() is slot? do {
         mark_slot(uses, slot.as(usize), 0u32, weight);
@@ -286,9 +281,7 @@ pure fn access_weight(block: MachBlock) -> u64 {
 }
 
 fn referenced_slots(func: *MachFunc<.A = A, .allocator = alloc>) -> Vec<SlotUse>
-where
-    A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n = func.spill_slot_count();
     var uses = Vec<SlotUse>.with_capacity(n);
@@ -338,9 +331,7 @@ fn merge_alias_uses(
     aliases: Slice<SpillAlias>,
     uses: *Vec<SlotUse>,
 )
-where
-    A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     for i in 0usize..aliases.len() {
         let pair = aliases[i].*;
@@ -369,9 +360,7 @@ fn pack_short_offsets(
     aliases: Slice<SpillAlias>,
     uses: *Vec<SlotUse>,
 )
-where
-    A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     merge_alias_uses(func, aliases, uses);
 
@@ -484,9 +473,7 @@ fn pack_positive_window(
     window_end: u32,
     min_start_off: u32,
 )
-where
-    A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return while window_end <= 8u32;
     let max_word_off = window_end - 8u32;
@@ -596,8 +583,7 @@ pub fn compute_frame_layout(
     .arch: ?FrameArch = null,
 ) -> !MachErr FrameLayout
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         modify(func, .heap)
             and kill(func.spill_slots.sub_view(0usize, func.spill_slots.length()), .heap)
@@ -871,8 +857,7 @@ pub fn compute_ipra_summary(
     target: RegTargetConfig,
 ) -> IpraSummary
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(func, .heap) and system(),
 {
     let (gpr_used, vec_used, kmask_used, _) = collect_used_regs(func, target);

@@ -4,14 +4,14 @@
     Every vector reaches its final length before a row using it is
     published. Readers acquire the lane length before following slots.
 -}
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
-struct Block where T, A :- Allocator, quote alloc: lift *A {
+struct Block where T, use std.mem.alloc_binding {
     cells: Vec<Vec<T, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
 }
 
-struct Pages where T, A :- Allocator, quote alloc: lift *A {
+struct Pages where T, use std.mem.alloc_binding {
     table: Vec<Block<T, A, alloc>, .A = A, .allocator = alloc>,
 }
 
@@ -25,7 +25,7 @@ fn address(page: usize) -> Tuple<usize, usize, usize> {
     (level.as(usize), width, one - width)
 }
 
-impl Pages<T, A, alloc> where T, A :- Allocator, quote alloc: lift *A {
+impl Pages<T, A, alloc> where T, use std.mem.alloc_binding {
     fn new() -> Self = Self { table: Vec<Block<T, A, alloc>, .A = A, .allocator = alloc>.new() }
 
     ^attrs.compilation.inline_always

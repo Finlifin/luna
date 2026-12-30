@@ -14,7 +14,6 @@ use luna_base.ExtraSlice;
 use luna_body_ir.{ExprId, LocalIdx, WitnessIdx}
 use luna_fcu.{Fcu, FnVerificationSummary, PerThread}
 use luna_pool.TermId;
-use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
 -- Preserved for callers that report the historical round budget.
@@ -142,10 +141,7 @@ pub struct CleanupSite {
 derive Clone, Copy, Eq, Debug for CleanupSite;
 
 pub struct VerifyOutput
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub summary: FnVerificationSummary,
 

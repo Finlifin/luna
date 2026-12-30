@@ -29,7 +29,7 @@ use luna_flow_ir.{
 }
 use luna_pool.TermId;
 use regs.{Gpr64, Vec128}
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 pub enum CallingConv {
@@ -879,10 +879,7 @@ pub fn infer_c_abi_val_kind(
     graph: *FlowGraph<.A = FA, .allocator = fa>,
     fv: FlowValId,
 ) -> Aarch64ValAbiKind
-where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     if fv.is_node_out() {
         if FlowNodeId.from_index(fv.slot_index()) is nid? do {
@@ -924,10 +921,7 @@ pub fn infer_c_abi_param_kind(
     graph: *FlowGraph<.A = FA, .allocator = fa>,
     param_val: FlowValId,
 ) -> Aarch64ValAbiKind
-where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     if graph.value_type(param_val) is ty? do {
         let tk = Aarch64ValAbiKind.from_term(ty.term());
@@ -1055,10 +1049,7 @@ pub struct Aarch64EntryParamItem {
 derive Clone, Copy, Eq, Debug for Aarch64EntryParamItem;
 
 pub struct Aarch64EntryParamPlan
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub abi: AbiRegSpec,
     pub params: Vec<Aarch64EntryParamItem, .A = A, .allocator = allocator>,
@@ -1073,12 +1064,8 @@ pub fn try_plan_entry_params(
     fixed_param_count: ?usize,
 ) -> !AllocErr Aarch64EntryParamPlan<.A = A, .allocator = alloc>
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_params as { allocator = alloc },
 {
     var params = Vec<Aarch64EntryParamItem, .A = A, .allocator = alloc>.new();
     if graph.region_row(root_rid) is root_row? do {
@@ -1117,10 +1104,7 @@ where
 }
 
 pub struct Aarch64CallPlan
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub callee_abi: AbiRegSpec,
     pub arg_locs: Vec<Aarch64AssignedLoc, .A = A, .allocator = allocator>,
@@ -1147,12 +1131,8 @@ pub fn try_plan_outgoing_call(
     .platform_cc: ?CallingConv = null,
 ) -> !AllocErr Aarch64CallPlan<.A = A, .allocator = alloc>
 where
-    FA: Type,
-    requires FA :- Allocator,
-    quote fa: lift *FA,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    use std.mem.alloc_params as { allocator = alloc },
 {
     let callee_abi = caller_abi.for_call(call_abi, .platform_cc = platform_cc);
     var assigner = Aarch64CallAssigner.new(callee_abi);

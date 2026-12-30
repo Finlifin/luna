@@ -5,7 +5,6 @@
 use ids.MachInstId;
 use ir.{MachFunc, MachInstFlags, MachInstHotRow}
 use luna_base.ExtraSlice;
-use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
 pub enum MachInstViewTag {
@@ -47,9 +46,7 @@ pub pure comptime fn MachInstViewPayload(tag: Symbol) -> Type {
 -- 4-byte zero-overhead view handle; owning `MachFunc` lives solely in `quote` env.
 pub struct MachInstView
 where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
     quote func: *MachFunc<.A = A, .allocator = allocator>,
 {
     pub id: MachInstId,
@@ -60,8 +57,7 @@ impl MachInstView<
     .A = A,
     .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote func: *MachFunc<.A = A, .allocator = alloc>,
 {
     fn read_valid(*self) -> ?MachInstHotRow {
@@ -89,8 +85,7 @@ impl VariantPatternView
         .A = A,
         .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote func: *MachFunc<.A = A, .allocator = alloc>,
 {
     assoc Tag: Type = MachInstViewTag;
@@ -123,7 +118,6 @@ unsafe impl StableVariantPatternView
         .A = A,
         .allocator = alloc>
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote func: *MachFunc<.A = A, .allocator = alloc>,
 {}

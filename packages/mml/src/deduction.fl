@@ -1,7 +1,7 @@
 use builtin.fmt.{ByteWriter, Display}
 use calculus.{Formula, Graph}
 use errors.{Limits, ReplayErr, deliver_replay_alloc}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 
 pub enum Rule {
@@ -26,20 +26,14 @@ derive Clone, Copy, Eq, Debug for Rule;
 derive Clone, Copy, Eq, Debug for Line;
 
 pub struct Sequent
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub root: usize,
     pub used_assumptions: Vec<usize, .A = A, .allocator = allocator>,
 }
 
 impl Sequent<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn assumptions_view(*self) -> MemoryView {
         self.used_assumptions.buffer()
@@ -51,10 +45,7 @@ where
 }
 
 impl Display for Sequent<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         output.write_str("(sequent (root ")!;
@@ -76,10 +67,7 @@ struct Scope {
 derive Clone, Copy for Scope;
 
 struct Context
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     scopes: Vec<Scope, .A = A, .allocator = allocator>,
     levels: Vec<usize, .A = A, .allocator = allocator>,
@@ -87,10 +75,7 @@ where
 }
 
 impl Context<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn new() -> Self {
         Self {
@@ -218,10 +203,7 @@ pub fn try_derive_global(
     steps: Slice<Line>,
     .limits: Limits = Limits {},
 ) -> ![AllocErr, ReplayErr] Sequent<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     return error ReplayErr.Budget while facts.len() > limits.facts or steps.len() > limits.steps;
     var graph = Graph<.A = A, .allocator = allocator>.from_formulas(terms, limits)!;
@@ -247,10 +229,7 @@ pub fn derive_global(
     steps: Slice<Line>,
     .limits: Limits = Limits {},
 ) -> !DecideAllocErr(allocator) !ReplayErr Sequent<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     deliver_replay_alloc<allocator>(try_derive_global<.A = A, .allocator = allocator>(terms, facts, goal, steps, .limits = limits))
 }

@@ -1,5 +1,5 @@
 use intern_kit.{Idx, Interner}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub enum QueryErr {
@@ -10,14 +10,14 @@ pub enum QueryErr {
 
 derive Clone, Copy, Eq, Debug for QueryErr;
 
-struct Query where K, V, A :- Allocator, quote allocator: lift *A {
+struct Query where K, V, use std.mem.alloc_binding as { alloc = allocator } {
     value: ?V,
     active: ?usize,
     deps: Vec<Idx<K>, .A = A, .allocator = allocator>,
     users: Vec<Idx<K>, .A = A, .allocator = allocator>,
 }
 
-impl Query<K, V, A, alloc> where K, V, A :- Allocator, quote alloc: lift *A {
+impl Query<K, V, A, alloc> where K, V, use std.mem.alloc_binding {
     pure fn empty() -> Self {
         Self { value: null, active: null, deps: Vec<Idx<K>, .A = A, .allocator = alloc>.new(), users: Vec<Idx<K>, .A = A, .allocator = alloc>.new() }
     }
@@ -36,9 +36,7 @@ pub struct Database
 where
     K :- Eq + Hash,
     V,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     keys: Interner<K, .A = A, .allocator = allocator>,
     rows: Vec<Query<K, V, A, allocator>, .A = A, .allocator = allocator>,
@@ -50,8 +48,7 @@ impl Database<K, V, .A = A, .allocator = alloc>
 where
     K :- Copy + Eq + Hash,
     V :- Copy,
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn new() -> Self {
         Self {

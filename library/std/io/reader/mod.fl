@@ -4,7 +4,7 @@ use collections.vec.Vec;
 use io.errors.IoErr;
 use io.scan.find_byte;
 use io.writer.read_byte_handle;
-use mem.allocator.{AllocErr, Allocator, DefaultAllocator}
+use mem.allocator.{AllocErr, Allocator}
 use string.string.{String, Utf8Err}
 use sys;
 
@@ -36,9 +36,7 @@ pub trait Reader {
 
     fn read_into(*self, target: *Vec<u8, .A = A, .allocator = a>, max_bytes: usize) -> ![Err, AllocErr] usize
     where
-        A: Type,
-        requires A :- Allocator,
-        quote a: lift *A,
+        use mem.allocator.alloc_binding as { alloc = a },
         requires separated(self, target.buffer()),
         requires separated(a, target.buffer()),
         outcomes
@@ -67,9 +65,7 @@ pub trait Reader {
 
     fn read_exact(*self, target: *Vec<u8, .A = A, .allocator = a>, count: usize) -> ![Err, IoErr, AllocErr] void
     where
-        A: Type,
-        requires A :- Allocator,
-        quote a: lift *A,
+        use mem.allocator.alloc_binding as { alloc = a },
         requires separated(self, target.buffer()),
         requires separated(a, target.buffer()),
         outcomes
@@ -93,9 +89,7 @@ pub trait Reader {
 
     fn read_to_end(*self, target: *Vec<u8, .A = A, .allocator = a>) -> ![Err, AllocErr] usize
     where
-        A: Type,
-        requires A :- Allocator,
-        quote a: lift *A,
+        use mem.allocator.alloc_binding as { alloc = a },
         requires separated(self, target.buffer()),
         requires separated(a, target.buffer()),
         outcomes
@@ -119,9 +113,7 @@ pub trait Reader {
 
     fn read_to_string(*self, target: *String<.A = A, .allocator = a>) -> ![Err, AllocErr, Utf8Err] usize
     where
-        A: Type,
-        requires A :- Allocator,
-        quote a: lift *A,
+        use mem.allocator.alloc_binding as { alloc = a },
         requires separated(self, target.buffer()),
         outcomes
             modify(self, target, A.as(Allocator).alloc_state_view(a))
@@ -157,9 +149,7 @@ pub trait BufRead :- Reader {
 
     fn read_until(*self, delim: u8, out: *Vec<u8, .A = A, .allocator = a>) -> ![Self.as(Reader).Err, AllocErr] usize
     where
-        A: Type,
-        requires A :- Allocator,
-        quote a: lift *A,
+        use mem.allocator.alloc_binding as { alloc = a },
         requires separated(self, out),
         requires separated(self, a),
         outcomes
@@ -198,9 +188,7 @@ pub trait BufRead :- Reader {
 
     fn read_line(*self, out: *String<.A = A, .allocator = a>) -> ![Self.as(Reader).Err, AllocErr, Utf8Err] usize
     where
-        A: Type,
-        requires A :- Allocator,
-        quote a: lift *A,
+        use mem.allocator.alloc_binding as { alloc = a },
         requires separated(self, out),
         requires separated(self, a),
         outcomes
@@ -414,20 +402,14 @@ impl Reader for Stdin {
 
 -- ── `Cursor` (Owned `Vec<u8>` Cursor) ────────────────────────────────────────
 pub struct Cursor
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use mem.allocator.alloc_params
 {
     data: Vec<u8, .A = A, .allocator = allocator>,
     pos: usize,
 }
 
 impl Cursor<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     pub fn new(data: Vec<u8, .A = A, .allocator = alloc>) -> Self {
         Cursor<.A = A, .allocator = alloc> { data: data, pos: 0usize }
@@ -470,10 +452,7 @@ where
 }
 
 impl Reader for Cursor<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     assoc Err: Type = IoErr;
 
@@ -503,10 +482,7 @@ where
 }
 
 impl BufRead for Cursor<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     spec fn buf_view(*self) -> MemoryView {
         self.buffer()

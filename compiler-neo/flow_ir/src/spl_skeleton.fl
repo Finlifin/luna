@@ -155,10 +155,7 @@ unsafe impl Send for SplBoundaryRow {}
 unsafe impl Sync for SplBoundaryRow {}
 
 pub struct SplSkeleton
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     hot: SoaVec<SplHotRow, .A = A, .allocator = allocator>,
     bounds: SoaVec<SplBoundaryRow, .A = A, .allocator = allocator>,
@@ -185,10 +182,7 @@ pub pure fn static_freq_q8(loop_depth: u16, is_cold: bool) -> u32 {
 }
 
 impl SplSkeleton<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn hot_view(*self) -> MemoryView = self.hot.buffer();
 
@@ -479,10 +473,7 @@ where
 }
 
 pub struct SplFlowProjection
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub skel: SplSkeleton<.A = A, .allocator = allocator>,
     pub gen_def: Vec<AtomGenDef, .A = A, .allocator = allocator>,
@@ -491,10 +482,7 @@ where
 }
 
 struct SplProjectCtx
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     skel: SplSkeleton<.A = A, .allocator = allocator>,
     gen_def: Vec<AtomGenDef, .A = A, .allocator = allocator>,
@@ -504,10 +492,7 @@ where
 }
 
 fn classify_flow_val_reg_class(graph: *FlowGraph<.A = A, .allocator = alloc>, fv: FlowValId) -> RegClass
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return RegClass.gpr while fv.is_region_arg();
     let nid? = FlowNodeId.from_index(fv.slot_index()) else { return RegClass.gpr; }
@@ -562,10 +547,7 @@ fn intern_val_bit(
     ctx: *SplProjectCtx<.A = A, .allocator = alloc>,
     fv: FlowValId,
 ) -> !AllocErr u64
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let raw = fv.raw_u32();
     for i in 0usize..ctx.val_keys.len() {
@@ -591,10 +573,7 @@ fn push_atom_with_gd(
     anchor: ?FlowNodeId,
     gd: AtomGenDef,
 ) -> !AllocErr SplNodeId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let id = ctx.skel.try_push_atom(kind, loop_depth, is_cold, anchor)!;
     ctx.gen_def.try_push(gd)!;
@@ -607,10 +586,7 @@ fn push_series_with_gd(
     rhs: SplNodeId,
     loop_depth: u16,
 ) -> ![AllocErr, SplErr] SplNodeId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let id = ctx.skel.try_push_series(lhs, rhs, loop_depth)!;
     ctx.gen_def.try_push(AtomGenDef.EMPTY)!;
@@ -625,10 +601,7 @@ fn push_parallel_with_gd(
     anchor: ?FlowNodeId,
     cond_mask: u64,
 ) -> ![AllocErr, SplErr] SplNodeId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let id = ctx.skel.try_push_parallel(lhs, rhs, loop_depth, anchor)!;
     ctx
@@ -647,10 +620,7 @@ fn push_loop_with_gd(
     anchor: ?FlowNodeId,
     cond_mask: u64,
 ) -> ![AllocErr, SplErr] SplNodeId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let id = ctx.skel.try_push_loop(body, is_theta, outer_depth, anchor)!;
     ctx
@@ -667,10 +637,7 @@ fn append_to_seq(
     item: SplNodeId,
     loop_depth: u16,
 ) -> ![AllocErr, SplErr] SplNodeId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if acc is prev? do { push_series_with_gd(ctx, prev, item, loop_depth) } else { item }
 }
@@ -680,10 +647,7 @@ fn packet_val_in_mask(
     ctx: *SplProjectCtx<.A = A, .allocator = alloc>,
     nid: FlowNodeId,
 ) -> !AllocErr u64
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let pkt? = graph.decode_packet(nid) else { return 0u64; }
     var mask: u64 = 0u64;
@@ -701,10 +665,7 @@ fn region_words_mask(
     start: usize,
     len: usize,
 ) -> !AllocErr u64
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var mask: u64 = 0u64;
     for i in 0usize..len {
@@ -725,10 +686,7 @@ fn project_region_to_spl(
     is_root: bool,
     depth: usize,
 ) -> ![AllocErr, SplErr] SplNodeId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if depth > graph.region_count() {
         return push_atom_with_gd(ctx, .atom_eps, loop_depth, false, null, AtomGenDef.EMPTY)!;
@@ -1125,9 +1083,7 @@ pub fn try_project_flow_to_spl_with_defs(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, SplErr] SplFlowProjection<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(graph) and alloc_effect(alloc),
 {
     var ctx = SplProjectCtx<.A = A, .allocator = alloc> {
@@ -1153,9 +1109,7 @@ pub fn try_project_flow_to_spl(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, SplErr] SplSkeleton<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes modify(graph) and alloc_effect(alloc),
 {
     let proj = try_project_flow_to_spl_with_defs(graph)!;
@@ -1195,10 +1149,7 @@ impl AtomGenDef {
 
 -- 扁平定宽位集 Slab（支持任意变量数，单次分配零每节点 Vec 指针！）
 pub struct SlabBitset
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub rows: usize,
     pub stride: usize,
@@ -1206,10 +1157,7 @@ where
 }
 
 impl SlabBitset<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn words_view(*self) -> MemoryView = self.words.live_view();
 

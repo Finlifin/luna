@@ -1,6 +1,6 @@
 use errors.ReplayErr;
 use std.collections.HashMap;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use wire.Reader;
 
@@ -23,10 +23,7 @@ derive Clone, Copy for Node;
 
 -- IDs are local to a single replay. Only structurally equal forms share an ID.
 struct Arena
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     ids: HashMap<Form, usize, .A = A, .allocator = allocator>,
     nodes: Vec<Node, .A = A, .allocator = allocator>,
@@ -36,10 +33,7 @@ where
 }
 
 impl Arena<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn new(max_depth: usize, max_nodes: usize) -> Self {
         Self {

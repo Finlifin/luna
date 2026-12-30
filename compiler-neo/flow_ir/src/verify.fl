@@ -26,7 +26,6 @@ use ops.{
     StateChainKind,
     purity_rank,
 }
-use std.mem.Allocator;
 use std.prelude.*;
 
 fn slice_in_bounds(slice: ExtraSlice, extra_len: usize) -> bool {
@@ -37,10 +36,7 @@ fn check_state_slice_unique(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     slice: ExtraSlice,
 ) -> !FlowErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n = slice.len_usize();
     let base = slice.start_usize();
@@ -61,10 +57,7 @@ fn state_slice_contains(
     slice: ExtraSlice,
     raw: u32,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n = slice.len_usize();
     let base = slice.start_usize();
@@ -80,10 +73,7 @@ fn check_region_state_conservation(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     row: FlowRegionRow,
 ) -> !FlowErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     check_state_slice_unique(graph, row.state_in)!;
     check_state_slice_unique(graph, row.state_out)!;
@@ -101,10 +91,7 @@ fn check_val_dominates(
     use_pos: u32,
     v: FlowValId,
 ) -> !FlowErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     if v.is_node_out() {
         let def_nid = FlowNodeId.from_index(v.slot_index()).ok_or(FlowErr.InvalidValId)!;
@@ -235,10 +222,7 @@ fn check_gamma_arm_outputs(
     pkt: FlowPacket,
     any_arm_has_results: bool,
 ) -> !FlowErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let n_out = pkt.val_out_tys.len_usize();
     let arm_res_n = arm_row.results.len_usize();
@@ -270,10 +254,7 @@ fn op_requires_state_preservation(
     hot: FlowNodeHotRow,
     pkt: FlowPacket,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     hot.op match {
         .mem_store or .bit_mem_write or .atomic_op => true,
@@ -291,9 +272,7 @@ where
 
 pub fn verify_flow_graph(graph: *FlowGraph<.A = A, .allocator = alloc>) -> !FlowErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes read(graph, graph.all_views()) and heap_effect(),
 {
     let region_count = graph.region_count();

@@ -27,7 +27,7 @@ use luna_flow_ir.{
 }
 use luna_pool.{RuntimeEnvId, TermId, TypeId}
 use slotted.AppliedId;
-use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
+use std.mem.{AllocErr, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -147,10 +147,7 @@ fn is_non_trapping_binary(
     hot: FlowNodeHotRow,
     pkt: FlowPacket,
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return false while not hot.flags.no_trap;
     if pkt.aux.len_usize() >= 2usize {
@@ -170,10 +167,7 @@ fn is_safe_to_ingest_binary(
     rhs_const: ?u64,
     .integers: aegraph.IntegerContext = aegraph.IntegerContext {},
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- The shift count has its own type (normally u32). Never truncate
     -- it to the width of the shifted value before checking its range.
@@ -202,10 +196,7 @@ fn comparable_operands(
     right: FlowValId,
     .integers: aegraph.IntegerContext = aegraph.IntegerContext {},
 ) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let a? = graph.value_type(left) else { return false; }
     let b? = graph.value_type(right) else { return false; }
@@ -221,10 +212,7 @@ pure fn hash_u32_key(k: u32) -> usize {
 
 -- O(1) 密集数组映射（索引为 AeNodeId.index() / EClassId.index()），带作用域回滚栈（O(writes) pop）
 struct ScopedDenseU32Map
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     vals: Vec<u32, .A = A, .allocator = allocator>,
     undo: Vec<Tuple<u32, u32>, .A = A, .allocator = allocator>,
@@ -232,10 +220,7 @@ where
 }
 
 impl ScopedDenseU32Map<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     spec fn vals_view(*self) -> MemoryView = self.vals.storage_view();
 
@@ -345,10 +330,7 @@ derive Clone, Copy, Eq, Debug for U32ToU32Entry;
 
 -- O(1) 侵入式桶链哈希映射 `u32 -> u32`（支持精确 LIFO 作用域弹出与 O(hops) 传递重映射）
 struct ScopedU32ToU32Map
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     buckets: Vec<u32, .A = A, .allocator = allocator>,
     entries: Vec<U32ToU32Entry, .A = A, .allocator = allocator>,
@@ -356,10 +338,7 @@ where
 }
 
 impl ScopedU32ToU32Map<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     spec fn buckets_view(*self) -> MemoryView = self.buckets.storage_view();
 
@@ -506,10 +485,7 @@ struct U32ToU64Entry {
 derive Clone, Copy, Eq, Debug for U32ToU64Entry;
 
 struct ScopedU32ToU64Map
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     buckets: Vec<u32, .A = A, .allocator = allocator>,
     entries: Vec<U32ToU64Entry, .A = A, .allocator = allocator>,
@@ -517,10 +493,7 @@ where
 }
 
 impl ScopedU32ToU64Map<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     spec fn buckets_view(*self) -> MemoryView = self.buckets.storage_view();
 
@@ -643,10 +616,7 @@ struct U32ToAeEntry {
 derive Clone, Copy, Eq, Debug for U32ToAeEntry;
 
 struct ScopedU32ToAeMap
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     buckets: Vec<u32, .A = A, .allocator = allocator>,
     entries: Vec<U32ToAeEntry, .A = A, .allocator = allocator>,
@@ -654,10 +624,7 @@ where
 }
 
 impl ScopedU32ToAeMap<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     spec fn buckets_view(*self) -> MemoryView = self.buckets.storage_view();
 
@@ -777,20 +744,14 @@ struct U32ToAppEntry {
 derive Clone, Copy, Eq, Debug for U32ToAppEntry;
 
 struct U32ToAppMap
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     buckets: Vec<u32, .A = A, .allocator = allocator>,
     entries: Vec<U32ToAppEntry, .A = A, .allocator = allocator>,
 }
 
 impl U32ToAppMap<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     spec fn buckets_view(*self) -> MemoryView = self.buckets.storage_view();
 
@@ -857,10 +818,7 @@ where
 }
 
 fn pack_simd_aux_u64(graph: *FlowGraph<.A = A, .allocator = alloc>, pkt: FlowPacket) -> ?u64
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     return null while pkt.aux.len_usize() != 4usize;
     let a0 = graph.packet_aux(pkt, 0usize)?;
@@ -882,9 +840,7 @@ fn try_rewrite_ptr_field_packet(
     new_off_u32: u32,
 ) -> ![AllocErr, EGraphErr] void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_view_outcomes(alloc, union_view(graph.extra_view(), graph.undo_view())),
 {
     let start = hot.data'bitvec[0..32].as(u32).as(usize);
@@ -931,9 +887,7 @@ fn try_materialize_const_node(
     pre_nodes: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, EGraphErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(pre_nodes, graph.node_views()),
     outcomes
         graph
@@ -975,9 +929,7 @@ fn try_materialize_binary_node(
     pre_nodes: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, EGraphErr] FlowValId
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     requires separated(pre_nodes, graph.node_views()),
     outcomes
         graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), pre_nodes.buffer()))
@@ -1038,9 +990,7 @@ fn try_rewrite_binary_packet(
     force_wrapping_no_trap: bool,
 ) -> ![AllocErr, EGraphErr] void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_view_outcomes(alloc, union_view(graph.extra_view(), graph.undo_view())),
 {
     let start = hot.data'bitvec[0..32].as(u32).as(usize);
@@ -1099,9 +1049,7 @@ fn try_rewrite_unary_packet(
     new_aux0: u32,
 ) -> ![AllocErr, EGraphErr] void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes graph.mutate_view_outcomes(alloc, union_view(graph.extra_view(), graph.undo_view())),
 {
     let start = hot.data'bitvec[0..32].as(u32).as(usize);
@@ -1148,9 +1096,7 @@ fn try_patch_global_val_remap_map(
     val_remap: *ScopedU32ToU32Map<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, EGraphErr] void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes
         graph.mutate_view_outcomes(alloc, union_view(graph.extra_view(), graph.undo_view()))
             and modify(val_remap)

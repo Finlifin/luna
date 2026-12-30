@@ -7,7 +7,6 @@
 use ids.{PhysLoc, SplNodeId}
 use ir.{FrameBudget, MachCallConv, MachFunc, UndoBoundary}
 use luna_base.SymId;
-use std.mem.Allocator;
 use std.prelude.*;
 
 pub struct MachMark {
@@ -48,8 +47,7 @@ impl Linear for MachTx {}
 impl MachTx {
     pub fn begin(func: *MachFunc<.A = A, .allocator = alloc>) -> Self
     where
-        A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         outcomes modify(func, .heap) and system(),
     {
         let previous = func.undo_boundary.*;
@@ -95,8 +93,7 @@ impl MachTx {
 
     pub fn commit(self, func: *MachFunc<.A = A, .allocator = alloc>)
     where
-        A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         outcomes func.mutate_outcomes(alloc),
     {
         let MachTx { mark } = self;
@@ -111,8 +108,7 @@ impl MachTx {
 
     pub fn rollback(self, func: *MachFunc<.A = A, .allocator = alloc>)
     where
-        A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         outcomes func.mutate_outcomes(alloc),
     {
         let MachTx { mark } = self;

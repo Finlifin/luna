@@ -7,7 +7,7 @@ use errors.{YamlErr, yaml_err_to_config_err, yaml_err_to_deserialize_err}
 use grammar.{BlockScalarHeader, ParserFlags}
 use parser.{parse_yaml, parse_yaml_slice, stream_yaml_events, stream_yaml_events_alloc}
 use serialization.{ComptimeSchemaFieldOps, Deserialize, DeserializeErr, OwnedDeserialize, Schema, SchemaField, SchemaKind, Serialize}
-use std.mem.{AllocErr, Allocator, ArenaAllocator, DecideAllocErr, DefaultAllocator, FixedBufferAllocator, Layout}
+use std.mem.{AllocErr, Allocator, ArenaAllocator, DecideAllocErr, FixedBufferAllocator, Layout}
 use std.prelude.*;
 use types.{YamlEvent, YamlNodeId, YamlOptions, on_yaml_event}
 
@@ -562,10 +562,7 @@ derive Serialize<.yaml>.use(serialize_yaml(.indent = 2usize)) for Endpoint;
 derive Deserialize<.yaml>.use(deserialize_yaml()) for Endpoint;
 
 struct ServiceConfig
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     ^serialization.attrs.rename("service_name")
     name: String<.A = A, .allocator = allocator>,
@@ -578,9 +575,9 @@ where
 }
 
 derive Serialize<.yaml>
-    .use(serialize_yaml(.indent = 2usize)) for ServiceConfig<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A;
+    .use(serialize_yaml(.indent = 2usize)) for ServiceConfig<.A = A, .allocator = alloc> where use std.mem.alloc_binding;
 
-derive Deserialize<.yaml>.use(deserialize_yaml()) for ServiceConfig<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A;
+derive Deserialize<.yaml>.use(deserialize_yaml()) for ServiceConfig<.A = A, .allocator = alloc> where use std.mem.alloc_binding;
 
 derive Schema<.yaml>.use(yaml_schema) for ServiceConfig;
 derive ConfigLoad<.yaml>.use(config_load_yaml) for ServiceConfig;
@@ -837,10 +834,7 @@ struct BorrowedBytes {
 
 impl Deserialize<.yaml> for BorrowedBytes {
     fn deserialize(input: Slice<u8>) -> &input !DecideAllocErr(allocator) !DeserializeErr Self
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         BorrowedBytes { data: input }
     }
@@ -852,10 +846,7 @@ struct ByteCount {
 
 impl Deserialize<.yaml> for ByteCount {
     fn deserialize(input: Slice<u8>) -> &empty_view() !DecideAllocErr(allocator) !DeserializeErr Self
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         Self.as(OwnedDeserialize<.yaml, Self>).deserialize_owned<.A = A, .allocator = allocator>(input)
     }
@@ -863,10 +854,7 @@ impl Deserialize<.yaml> for ByteCount {
 
 impl OwnedDeserialize<.yaml, ByteCount> for ByteCount {
     fn deserialize_owned(input: Slice<u8>) -> &empty_view() !DecideAllocErr(allocator) !DeserializeErr Self
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         ByteCount { count: input.len() }
     }

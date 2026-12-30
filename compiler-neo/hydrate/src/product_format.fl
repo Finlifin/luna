@@ -80,7 +80,7 @@ use luna_pipeline.{
     SectionToc,
     SymbolVisibility,
 }
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 pub const FLPROD_HEADER_BYTES: usize = 144usize;
@@ -112,19 +112,13 @@ pub pure fn align_up_usize(val: usize, align: usize) -> ?usize {
 }
 
 fn push_u8(out: *Vec<u8, .A = A, .allocator = alloc>, v: u8) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     out.try_push(v)
 }
 
 fn push_u16_le(out: *Vec<u8, .A = A, .allocator = alloc>, v: u16) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let b = v.to_le_bytes();
     for i in 0usize..2usize {
@@ -133,10 +127,7 @@ where
 }
 
 fn push_u32_le(out: *Vec<u8, .A = A, .allocator = alloc>, v: u32) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let b = v.to_le_bytes();
     for i in 0usize..4usize {
@@ -145,19 +136,13 @@ where
 }
 
 fn push_i32_le(out: *Vec<u8, .A = A, .allocator = alloc>, v: i32) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     push_u32_le(out, v'bitvec.as(u32))
 }
 
 fn push_u64_le(out: *Vec<u8, .A = A, .allocator = alloc>, v: u64) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let b = v.to_le_bytes();
     for i in 0usize..8usize {
@@ -166,19 +151,13 @@ where
 }
 
 fn push_slice(out: *Vec<u8, .A = A, .allocator = alloc>, data: Slice<u8>) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     out.try_extend_from_slice(data)
 }
 
 fn pad_to_page(out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let align = FLPROD_PAGE_ALIGN.as(usize);
     let rem = out.len() % align;
@@ -368,10 +347,7 @@ fn append_wire_str(
     strings: *StringPool,
     sym: SymId,
 ) -> !AllocErr u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let off = strtab.len().as(u32);
     let text = strings.get(sym).unwrap_or("");
@@ -405,10 +381,7 @@ where
 }
 
 fn write_flprod_header(out: *Vec<u8, .A = A, .allocator = alloc>, hdr: FlprodHeader) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     push_u64_le(out, hdr.magic)!;
     push_u32_le(out, hdr.format_version)!;
@@ -534,10 +507,7 @@ pub fn try_encode_flprod(
     product: *CguProduct,
     strings: *StringPool,
 ) -> ![AllocErr, ProductErr] Vec<u8, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     var strtab = Vec<u8, .A = A, .allocator = allocator>.new();
     let hdr = product.header;
@@ -835,10 +805,7 @@ pub fn encode_flprod(
     product: *CguProduct,
     strings: *StringPool,
 ) -> !DecideAllocErr(allocator) !ProductErr Vec<u8, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     deliver_domain_alloc<allocator>(
         ProductErr,

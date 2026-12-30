@@ -6,17 +6,14 @@
 use config.{ConfigErr, ConfigLoad}
 use errors.TomlErr;
 use parser;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, alloc_effect, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use types.{TomlArrayData, TomlArrayItem, TomlNode, TomlNodeId, TomlSpan, TomlTableData, TomlTableEntry, path_index}
 
 const MAX_MERGE_DEPTH: usize = 64usize;
 
 pub struct TomlDoc
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     nodes: Vec<TomlNode, .A = A, .allocator = allocator>,
     string_slab: String<.A = A, .allocator = allocator>,
@@ -29,10 +26,7 @@ where
 }
 
 impl TomlDoc<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub spec fn buffer(*self) -> MemoryView = self.string_slab.buffer();
 
@@ -430,9 +424,7 @@ where
 
     fn clone_node_from(*self, src: *TomlDoc<.A = SrcA, .allocator = src_alloc>, id: TomlNodeId, depth: usize) -> ![AllocErr, TomlErr] TomlNodeId
     where
-        SrcA: Type,
-        requires SrcA :- Allocator,
-        quote src_alloc: lift *SrcA,
+        use std.mem.alloc_binding as { A = SrcA, alloc = src_alloc },
         requires separated(self, src),
         requires separated(self.storage_view(), src.storage_view()),
         outcomes self.full_mutate_effect(alloc) and read(src, src.storage_view()),
@@ -473,9 +465,7 @@ where
 
     fn merge_tables_from(*self, dst: TomlNodeId, src: *TomlDoc<.A = SrcA, .allocator = src_alloc>, id: TomlNodeId, depth: usize) -> ![AllocErr, TomlErr] void
     where
-        SrcA: Type,
-        requires SrcA :- Allocator,
-        quote src_alloc: lift *SrcA,
+        use std.mem.alloc_binding as { A = SrcA, alloc = src_alloc },
         requires separated(self, src),
         requires separated(self.storage_view(), src.storage_view()),
         outcomes self.full_mutate_effect(alloc) and read(src, src.storage_view()),
@@ -505,9 +495,7 @@ where
 
     pub fn merge_from(*self, override_doc: *TomlDoc<.A = SrcA, .allocator = src_alloc>) -> ![AllocErr, TomlErr] void
     where
-        SrcA: Type,
-        requires SrcA :- Allocator,
-        quote src_alloc: lift *SrcA,
+        use std.mem.alloc_binding as { A = SrcA, alloc = src_alloc },
         requires separated(self, override_doc),
         requires separated(self.storage_view(), override_doc.storage_view()),
         outcomes self.full_mutate_effect(alloc) and read(override_doc, override_doc.storage_view()),
@@ -518,10 +506,7 @@ where
 
 impl ConfigLoad<.toml> for TomlDoc {
     fn load_config(bytes: Slice<u8>) -> !DecideAllocErr(allocator) !ConfigErr Self
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         Self.from_bytes(bytes)! {
             e => error e.to_config_err(),

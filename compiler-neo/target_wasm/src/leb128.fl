@@ -4,14 +4,12 @@
     upper-bit validation, plus checked `usize -> u32` wire length narrowing.
 -}
 use errors.WasmErr;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 pub spec fn byte_append_outcomes(out: *Vec<u8, .A = A, .allocator = alloc>, allocator: *A) -> MemoryEffect
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A =
+    use std.mem.alloc_binding =
     modify(out, A.as(Allocator).alloc_state_view(allocator))
         and read(.heap)
         and write(.heap)
@@ -25,9 +23,7 @@ pub pure fn try_checked_u32_len(n: usize) -> !WasmErr u32 {
 
 pub fn try_encode_uleb32(out: *Vec<u8, .A = A, .allocator = alloc>, value: u32) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes byte_append_outcomes(out, alloc),
 {
     var v = value;
@@ -44,9 +40,7 @@ where
 
 pub fn encode_uleb32(out: *Vec<u8, .A = A, .allocator = alloc>, value: u32) -> !DecideAllocErr(alloc) void
 where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params as { allocator = alloc },
     outcomes byte_append_outcomes(out, alloc),
 {
     deliver_alloc<alloc>(try_encode_uleb32<.A = A, .alloc = alloc>(out, value))
@@ -54,9 +48,7 @@ where
 
 pub fn try_encode_uleb64(out: *Vec<u8, .A = A, .allocator = alloc>, value: u64) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes byte_append_outcomes(out, alloc),
 {
     var v = value;
@@ -73,9 +65,7 @@ where
 
 pub fn try_encode_sleb32(out: *Vec<u8, .A = A, .allocator = alloc>, value: i32) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes byte_append_outcomes(out, alloc),
 {
     var v = value;
@@ -94,9 +84,7 @@ where
 
 pub fn encode_sleb32(out: *Vec<u8, .A = A, .allocator = alloc>, value: i32) -> !DecideAllocErr(alloc) void
 where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params as { allocator = alloc },
     outcomes byte_append_outcomes(out, alloc),
 {
     deliver_alloc<alloc>(try_encode_sleb32<.A = A, .alloc = alloc>(out, value))
@@ -108,9 +96,7 @@ where
 -}
 pub fn try_encode_sleb33_u32(out: *Vec<u8, .A = A, .allocator = alloc>, raw: u32) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes byte_append_outcomes(out, alloc),
 {
     var v = raw.as(u64);
@@ -129,9 +115,7 @@ where
 
 pub fn encode_sleb33_u32(out: *Vec<u8, .A = A, .allocator = alloc>, raw: u32) -> !DecideAllocErr(alloc) void
 where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params as { allocator = alloc },
     outcomes byte_append_outcomes(out, alloc),
 {
     deliver_alloc<alloc>(try_encode_sleb33_u32<.A = A, .alloc = alloc>(out, raw))
@@ -139,9 +123,7 @@ where
 
 pub fn try_encode_sleb64(out: *Vec<u8, .A = A, .allocator = alloc>, value: i64) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes byte_append_outcomes(out, alloc),
 {
     var v = value;
@@ -160,9 +142,7 @@ where
 
 pub fn encode_sleb64(out: *Vec<u8, .A = A, .allocator = alloc>, value: i64) -> !DecideAllocErr(alloc) void
 where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params as { allocator = alloc },
     outcomes byte_append_outcomes(out, alloc),
 {
     deliver_alloc<alloc>(try_encode_sleb64<.A = A, .alloc = alloc>(out, value))

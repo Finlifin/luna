@@ -1,7 +1,6 @@
 use attrs.compilation.inline_always;
 use fast_num.write_num_ptr;
 use grammar.{JsonErr, JsonStringByte, json_string_byte}
-use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
 {-
@@ -17,9 +16,7 @@ pure fn hex_nibble_lower(n: BitVec<4>) -> u8 {
 ^inline_always
 pub fn write_bytes(out: *Vec<u8, .A = A, .allocator = alloc>, s: str) -> !JsonErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes out.grow_effect(alloc) and read(s),
 {
     let sl = unsafe { Slice<u8>.from_raw_parts(s.ptr().addr(), s.len()) }
@@ -32,9 +29,7 @@ where
 ^inline_always
 pub fn write_byte(out: *Vec<u8, .A = A, .allocator = alloc>, b: u8) -> !JsonErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes out.grow_effect(alloc),
 {
     out.try_push(b) match {
@@ -46,9 +41,7 @@ where
 ^inline_always
 pub fn write_json_field_key(out: *Vec<u8, .A = A, .allocator = alloc>, key: str, leading_comma: bool) -> !JsonErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes out.grow_effect(alloc) and read(key),
 {
     let klen = key.len();
@@ -67,9 +60,7 @@ where
 
 pub fn write_json_str(out: *Vec<u8, .A = A, .allocator = alloc>, s: str) -> !JsonErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes out.grow_effect(alloc) and read(s),
 {
     let len = s.len();
@@ -159,9 +150,7 @@ where
 pub fn write_json_num(out: *Vec<u8, .A = A, .allocator = alloc>, v: *T) -> !JsonErr void
 where
     T :- Copy,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes out.grow_effect(alloc) and read(v),
 {
     let old_len = out.len();

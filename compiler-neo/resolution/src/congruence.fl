@@ -9,7 +9,6 @@ use luna_base.ExtraSlice;
 use luna_pool.{RawTermTag, SemanticPool, Sort, TermId, TypeRef, data_is_term}
 use ptc.{Assertion, Evidence, PtcOutcome, PtcProp, PtcUnknownReason}
 use std.collections.HashMap;
-use std.mem.Allocator;
 use std.prelude.*;
 use union_find.RollbackUnionFind;
 
@@ -30,14 +29,14 @@ struct ExtraEntry {
 
 derive Clone, Copy for ExtraEntry;
 
-struct Graph where A :- Allocator, quote alloc: lift *A {
+struct Graph where use std.mem.alloc_binding {
     terms: Vec<TermId, .A = A, .allocator = alloc>,
     ids: HashMap<TermId, usize, .A = A, .allocator = alloc>,
     fuel: u32,
     reason: PtcUnknownReason = .budget_exhausted,
 }
 
-impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
+impl Graph<A, alloc> where use std.mem.alloc_binding {
     fn tick(*self) -> bool {
         return false while self.fuel.* == 0u32;
         self.fuel.* -= 1u32;
@@ -377,7 +376,7 @@ struct Activation {
 
 derive Clone, Copy for Activation;
 
-struct Active where A :- Allocator, quote alloc: lift *A {
+struct Active where use std.mem.alloc_binding {
     base: ?Activation = null,
     graph: Graph<A, alloc>,
     uf: RollbackUnionFind<.A = A, .allocator = alloc>,
@@ -389,7 +388,7 @@ struct Active where A :- Allocator, quote alloc: lift *A {
     representative: ?TermId = null,
 }
 
-impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
+impl Active<A, alloc> where use std.mem.alloc_binding {
     fn new() -> Self {
         Self {
             graph: Graph<A, alloc> {

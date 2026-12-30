@@ -2,7 +2,7 @@ use builtin.math.{bit_and, bit_or}
 use errors.{Limits, ReplayErr}
 use meta.ComptimeEq;
 use std.collections.HashMap;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 {-
@@ -71,10 +71,7 @@ pure fn bit(i: u32) -> !ReplayErr u64 {
 }
 
 struct Graph
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     terms: Vec<Formula, .A = A, .allocator = allocator>,
     info: Vec<Info, .A = A, .allocator = allocator>,
@@ -82,10 +79,7 @@ where
 }
 
 impl Graph<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn new(fuel: usize) -> Self {
         Self { terms: Vec<Formula, .A = A, .allocator = alloc>.new(), info: Vec<Info, .A = A, .allocator = alloc>.new(), fuel: fuel }

@@ -8,14 +8,14 @@ use isa.{LegacyInst, OpcodeBytes}
 use isel.X86MachOp;
 use luna_mach_ir.{MachFunc, MachInstId, PReg}
 use regs.OpSize;
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 fn ignores_auxiliary_carry(
     func: *MachFunc<.A = FA, .allocator = fa>,
     insts: Slice<MachInstId>,
     start: usize,
-) -> bool where FA :- Allocator, quote fa: lift *FA {
+) -> bool where use std.mem.alloc_binding as { A = FA, alloc = fa } {
     let n = insts.len();
     for i in start..n.min(start + 12usize) {
         let id = insts[i].*;
@@ -47,7 +47,7 @@ fn try_emit_zero_test(
     insts: Slice<MachInstId>,
     pos: usize,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
-) -> !AllocErr bool where FA :- Allocator, quote fa: lift *FA, A :- Allocator, quote alloc: lift *A {
+) -> !AllocErr bool where use std.mem.alloc_binding as { A = FA, alloc = fa }, use std.mem.alloc_binding {
     let id = insts[pos].*;
     let row? = func.inst_row(id) else { return false; }
     return false while not row.flags.defs_flags or row.flags.uses_flags;

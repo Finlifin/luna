@@ -1,4 +1,4 @@
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 const DIGITS_10: str = "0123456789";
@@ -121,10 +121,7 @@ pub fn hashed_line_equals(a_ptr: *u8, a: HashedLine, b_ptr: *u8, b: HashedLine) 
 }
 
 pub fn split_line_spans_raw(text: str) -> !AllocErr Tuple<Vec<LineSpan, .A = A, .allocator = alloc>, bool>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var spans = Vec<LineSpan, .A = A, .allocator = alloc>.new();
     let len = text.len();
@@ -149,10 +146,7 @@ where
 }
 
 pub fn split_hashed_lines_raw(text: str) -> !AllocErr Tuple<Vec<HashedLine, .A = A, .allocator = alloc>, bool>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     var lines = Vec<HashedLine, .A = A, .allocator = alloc>.new();
     let len = text.len();
@@ -185,9 +179,7 @@ where
 -- Zero-heap-allocation decimal integer formatting using a fixed stack buffer.
 pub fn push_usize_decimal(out: *String<.A = A, .allocator = alloc>, value: usize) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes out.grow_effect(alloc),
 {
     if value == 0 {

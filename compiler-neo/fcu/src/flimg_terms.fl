@@ -22,7 +22,6 @@ use luna_pool.{
 use luna_pool.{TermProbe, term_capacity}
 use ordered_map.OrderedMap;
 use std.collections.HashMap;
-use std.mem.Allocator;
 use std.prelude.*;
 
 const ANCHORED_MARK: u32 = 0x8000_0000u32;
@@ -34,7 +33,7 @@ const EPHEMERAL_MARK: u32 = 0xFFFF_FFFEu32;
 fn is_staged_placeholder(
     pool: *SemanticPool<.A = A, .allocator = alloc>,
     id: TermId,
-) -> bool where A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     pool.tag_of(id) == RawTermTag.rigid_type and pool.data_of(id) >= 0x8000_0000u32
 }
 
@@ -92,7 +91,7 @@ impl TermPlan {
     fn reachable(
         self,
         pool: *SemanticPool<.A = A, .allocator = alloc>,
-    ) -> !FlimgErr Self where A :- Allocator, quote alloc: lift *A {
+    ) -> !FlimgErr Self where use std.mem.alloc_binding {
         var discovered = self;
         var roots = Vec<TermId>.with_capacity(discovered.external.len());
         for i in 0usize..discovered.external.len() {
@@ -106,7 +105,7 @@ impl TermPlan {
     fn make(
         pool: *SemanticPool<.A = A, .allocator = alloc>,
         local_base: u32,
-    ) -> !FlimgErr Self where A :- Allocator, quote alloc: lift *A {
+    ) -> !FlimgErr Self where use std.mem.alloc_binding {
         var roots = Vec<TermId>.new();
         pool.collect_local_terms(roots.ref);
         Self.from_roots(pool, local_base, roots.as_slice())
@@ -116,7 +115,7 @@ impl TermPlan {
         pool: *SemanticPool<.A = A, .allocator = alloc>,
         local_base: u32,
         roots: Slice<TermId>,
-    ) -> !FlimgErr Self where A :- Allocator, quote alloc: lift *A {
+    ) -> !FlimgErr Self where use std.mem.alloc_binding {
         var keyed = Vec<SortRoot>.with_capacity(roots.len());
         for i in 0usize..roots.len() {
             let id = roots[i].*;
@@ -189,7 +188,7 @@ impl TermPlan {
         *self,
         pool: *SemanticPool<.A = A, .allocator = alloc>,
         id: TermId,
-    ) -> u8 where A :- Allocator, quote alloc: lift *A {
+    ) -> u8 where use std.mem.alloc_binding {
         let row = pool.row_info(id).unwrap();
         let tag = row.tag;
         if data_is_decl(tag) {
@@ -258,8 +257,7 @@ impl TermPlan {
         visit: Pending,
     ) -> !FlimgErr void
     where
-        A :- Allocator,
-        quote alloc: lift *A,
+        use std.mem.alloc_binding,
         outcomes
             modify(self, pool, stack)
                 and kill(
@@ -401,7 +399,7 @@ impl TermPlan {
         self,
         decl_count: usize,
         pool: *SemanticPool<.A = A, .allocator = alloc>,
-    ) -> !FlimgErr Tuple<Self, Section> where A :- Allocator, quote alloc: lift *A {
+    ) -> !FlimgErr Tuple<Self, Section> where use std.mem.alloc_binding {
         var plan = self;
         plan.local_count = decl_count;
         let n = plan.order.len();
@@ -516,7 +514,7 @@ impl TermPlan {
         *self,
         pool: *SemanticPool<.A = A, .allocator = alloc>,
         images: Slice<MappedFlimg>,
-    ) -> !FlimgErr Section where A :- Allocator, quote alloc: lift *A {
+    ) -> !FlimgErr Section where use std.mem.alloc_binding {
         let total_imports = self.external.len() + self.decls.len();
         var result = Section.with_capacity(.import_table, total_imports, 8usize + total_imports * 36usize);
         result.word(self.external.len().as(u32));
@@ -703,7 +701,7 @@ fn decode_term_in(
     pool: *SemanticPool<.A = A, .allocator = a>,
     image_idx: u32,
     raw: u32,
-) -> !FlimgErr TermId where A :- Allocator, quote a: lift *A {
+) -> !FlimgErr TermId where use std.mem.alloc_binding as { alloc = a } {
     pool.try_mapped_term_in(image_idx, raw)! {
         .ChunkChecksumMismatch => return error FlimgErr.ChunkChecksumMismatch,
         .InvalidLane or .InvalidReference => return error FlimgErr.InvalidHandle,

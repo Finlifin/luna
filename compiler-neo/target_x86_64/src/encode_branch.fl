@@ -8,14 +8,11 @@ use fixup.{BranchKind, FixupKind, LabelId, MachSymId, RelocKind}
 use isa.{InstImm, LegacyInst, LegacyPrefix, OpcodeBytes}
 use luna_base.deliver_domain_alloc;
 use regs.{CondCode, Gpr64, IndexReg, MemAddr, OpSize, Scale}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
 impl:branch CodeBuffer<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- =========================================================================
     -- Control Flow, Labels, System & Barriers

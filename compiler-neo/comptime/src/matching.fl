@@ -9,12 +9,11 @@ use engine.{ComptimeErr, comptime_host_observe, comptime_side_effect}
 use kernel.{Frame, Vm}
 use luna_body_ir.{DecisionNode, MatchPlanIdx, RawPatOp}
 use luna_pool.{RawTermTag, TermId}
-use std.mem.Allocator;
 use std.prelude.*;
 use tier0.Walk;
 use val.ComptimeVal;
 
-impl:decisions Walk<A, a> where A :- Allocator, quote a: lift *A {
+impl:decisions Walk<A, a> where use std.mem.alloc_binding as { alloc = a } {
     fn dispatch(
         *self,
         i: Inst,

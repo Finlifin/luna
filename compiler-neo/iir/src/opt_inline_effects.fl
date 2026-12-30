@@ -9,7 +9,7 @@ use luna_body_ir.LocalIdx;
 use luna_pool.{RawTermTag, RuntimeAtom, RuntimeEnvId, SemanticPool, TermId, TypeId, TypeRef}
 use opt_eval.{evaluate, only_handler}
 use std.collections.HashMap;
-use std.mem.{Allocator, DefaultAllocator}
+use std.mem.DefaultAllocator;
 use std.prelude.*;
 use unit.{IirInstId, IirUnit, RawIirOp}
 use views.IirInstView;
@@ -55,7 +55,7 @@ fn remap_env_slot(
     src: *IirUnit<.A = A, .allocator = alloc>,
     local_remap: *HashMap<LocalIdx, LocalIdx>,
     hole: u32,
-) -> ?RuntimeAtom where A :- Allocator, quote alloc: lift *A {
+) -> ?RuntimeAtom where use std.mem.alloc_binding {
     for i in 0usize..src.env_params.len() {
         let ep = src.env_params.get(i).unwrap();
         if ep.hole_index.as(u32) == hole {
@@ -111,8 +111,7 @@ pub fn remap_type_ref_env(
     tr: TypeRef,
 ) -> TypeRef
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes pool.bindings_outcomes(DefaultAllocator.default) and read(src, local_remap),
 {
     return tr while tr.env.is_empty() or not pool.has_env(tr.env);
@@ -186,7 +185,7 @@ fn safe_subtree(
     root: IirInstId,
     fuel: *usize,
     no_requests: bool,
-) -> bool where A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     return false while fuel.* == 0usize;
     fuel.* -= 1usize;
     let op? = unit.op_of(root) else { return false; }
@@ -236,7 +235,7 @@ fn expr_has_no_resume(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     root: IirInstId,
     fuel: *usize,
-) -> bool where A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     safe_subtree(unit, root, fuel, false)
 }
 
@@ -244,14 +243,14 @@ fn expr_is_effect_free(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     root: IirInstId,
     fuel: *usize,
-) -> bool where A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     safe_subtree(unit, root, fuel, true)
 }
 
 fn unwrap_effect_computation(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     root: IirInstId,
-) -> IirInstId where A :- Allocator, quote alloc: lift *A {
+) -> IirInstId where use std.mem.alloc_binding {
     var cur = root;
     for _ in 0usize..16usize {
         let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cur }
@@ -270,7 +269,7 @@ fn match_block_direct_request(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     h: payloads.Handler,
     prefix_out: *Vec<IirInstId, .A = A, .allocator = alloc>,
-) -> ?IirInstId where A :- Allocator, quote alloc: lift *A {
+) -> ?IirInstId where use std.mem.alloc_binding {
     return null while h.stack_pool.is_some() or h.handlers.len() != 1usize or h.slots.len() != 12u32;
     let slot = unit.handler_slot(h, 0usize)?;
     let arm = unit.handler_arm(h, slot, 0usize)?;
@@ -336,7 +335,7 @@ fn compatible_direct_call(
     pool: *SemanticPool,
     call: payloads.Indirect,
     target: keys.PhysicalCodegenKey,
-) -> bool where A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     let invocation? = unit.indirect_call(call) else { return false; }
     let empty = target.env_abi_kind == .empty_env;
     return false while empty != invocation.environments.is_empty();
@@ -357,8 +356,7 @@ fn compatible_direct_call(
 
 pub fn inline_effects(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool) -> usize
 where
-    A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes unit.opt_callees_outcomes(alloc) and read(pool),
 {
     var changed = 0usize;

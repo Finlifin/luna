@@ -1,7 +1,7 @@
 use errors.JsonErr;
 use scanner.decode_hex4_digit;
 use simd.lex.find_byte_fast;
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 use std.text.utf8.{decode_utf16_surrogate_pair_char, is_high_surrogate, is_low_surrogate}
 
@@ -28,9 +28,7 @@ pub fn parse_u16_hex4(raw: str, pos: u64) -> !JsonErr u32 {
 
 pub fn push_utf8_codepoint(cp: u32, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     outcomes out.grow_effect(alloc),
 {
     if cp <= 127u32 {
@@ -51,10 +49,7 @@ where
 }
 
 pub fn unescape_json_to_string(raw: str) -> ![AllocErr, JsonErr] String<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let len = raw.byte_length();
     var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(raw.len())!;

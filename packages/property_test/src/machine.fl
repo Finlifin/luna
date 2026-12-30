@@ -1,5 +1,5 @@
 use random_values.Seeded;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, Id, deliver_alloc}
 use std.prelude.*;
 use testing.{Arbitrary, PropertyConfig, TestErr}
 
@@ -12,9 +12,7 @@ pub trait Machine where Command {
 pub struct Trace
 where
     Command,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     seed: u64,
     iteration: usize,
@@ -22,7 +20,7 @@ where
     commands: Vec<Command, .A = A, .allocator = allocator>,
 }
 
-impl Trace<C, .A = A, .allocator = alloc> where C, A :- Allocator, quote alloc: lift *A {
+impl Trace<C, .A = A, .allocator = alloc> where C, use std.mem.alloc_binding {
     fn new(seed: u64, iteration: usize) -> Self {
         Self { seed: seed, iteration: iteration, shrink_steps: 0usize, commands: Vec<C, .A = A, .allocator = alloc>.new() }
     }
@@ -110,9 +108,7 @@ where
     .strategy: Symbol = .uniform,
     requires M :- Machine<C>,
     requires C :- Arbitrary<strategy>,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     Trace<C, .A = A, .allocator = allocator>.check<.strategy = strategy>(M, .config = config, .steps = steps)
 }

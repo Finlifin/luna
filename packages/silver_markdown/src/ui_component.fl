@@ -23,7 +23,6 @@ use silver_layout.{Dimension, Rect, Vec2, f32_max}
 use silver_text.TextAnchor;
 use silver_text.{GlyphAtlas, TextShaper, TextStyle}
 use std.collections.Vec;
-use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 use theme.{MarkdownMetrics, MarkdownTheme}
 use types.{BlockId, MarkdownDoc, TaskState, str_bytes}
@@ -231,10 +230,7 @@ pub fn render_markdown_ui(
     .scroll_y: f32 = 0.0f32,
     .canvas_tag: ?u32 = null,
 ) -> #[theme_ctx] UiNode
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let w = f32_max(120.0f32, width);
     var atlas = GlyphAtlas.new(512u32, 512u32, 32u32, 32u32)! {

@@ -3,7 +3,7 @@ use builtin.iterator.emit_item;
 use builtin.text.{Utf8Err, str_data_addr}
 use collections.slice.Slice;
 use collections.vec.Vec;
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, TryCloneInAlloc, deliver_alloc}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, TryCloneInAlloc, deliver_alloc}
 use meta.{ComptimeEq, ComptimeOrd, ComptimeTextBytes}
 use string.cow.CowStr;
 use string.string.String;
@@ -229,10 +229,7 @@ impl AsPath for Path {
 }
 
 impl AsPath for String<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     spec fn path_view(*self) -> MemoryView {
         self.buffer()
@@ -242,10 +239,7 @@ where
 }
 
 impl AsPath for PathBuf<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     spec fn path_view(*self) -> MemoryView {
         self.buffer()
@@ -255,10 +249,7 @@ where
 }
 
 impl AsPath for CowStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     spec fn path_view(*self) -> MemoryView {
         self.buffer()
@@ -737,37 +728,25 @@ impl Path {
     }
 
     pub fn try_join(self, child: str) -> !AllocErr PathBuf<.A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use mem.allocator.alloc_params
     {
         join_alloc<A, allocator>(self.raw, child)
     }
 
     pub fn join(self, child: str) -> !DecideAllocErr(allocator) PathBuf<.A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use mem.allocator.alloc_params
     {
         deliver_alloc<allocator>(join_alloc<A, allocator>(self.raw, child))
     }
 
     pub fn try_normalize(self) -> !AllocErr PathBuf<.A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use mem.allocator.alloc_params
     {
         normalize_alloc<A, allocator>(self.raw)
     }
 
     pub fn normalize(self) -> !DecideAllocErr(allocator) PathBuf<.A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use mem.allocator.alloc_params
     {
         deliver_alloc<allocator>(normalize_alloc<A, allocator>(self.raw))
     }
@@ -775,19 +754,13 @@ impl Path {
 
 -- ── `PathBuf` Allocator-Owned Path Buffer ────────────────────────────────────
 pub struct PathBuf
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use mem.allocator.alloc_params
 {
     inner: String<.A = A, .allocator = allocator>,
 }
 
 fn push_alloc(buf: *String<.A = A, .allocator = a>, part: str) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+where use mem.allocator.alloc_binding as { alloc = a }
 {
     let plen = builtin.compiler.str_byte_length(part);
     return while plen == 0u64;
@@ -816,10 +789,7 @@ where
 }
 
 fn join_alloc(base: str, child: str) -> !AllocErr PathBuf<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+where use mem.allocator.alloc_binding as { alloc = a }
 {
     var s = String<.A = A, .allocator = a>.try_from_str(base)!;
     push_alloc<A, a>(s.ref, child)!;
@@ -827,10 +797,7 @@ where
 }
 
 fn normalize_alloc(raw: str) -> !AllocErr PathBuf<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+where use mem.allocator.alloc_binding as { alloc = a }
 {
     let total = builtin.compiler.str_byte_length(raw);
     if total == 0u64 {
@@ -926,10 +893,7 @@ where
 }
 
 impl PathBuf<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     pub pure fn new() -> Self {
         PathBuf<.A = A, .allocator = alloc> { inner: String<.A = A, .allocator = alloc>.new() }
@@ -1080,10 +1044,7 @@ where
 }
 
 impl Default for PathBuf<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn default() -> Self = PathBuf<.A = A, .allocator = alloc>.new();
 }
@@ -1095,10 +1056,7 @@ impl Clone for PathBuf {
 }
 
 impl TryClone for PathBuf<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     assoc Err: Type = AllocErr;
 
@@ -1108,10 +1066,7 @@ where
 }
 
 impl TryCloneInAlloc for PathBuf<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn try_clone_in_alloc(*self) -> !AllocErr Self {
         PathBuf<.A = A, .allocator = alloc>.try_from_str(self.as_str())
@@ -1120,12 +1075,8 @@ where
 
 impl Eq<.Rhs = PathBuf<.A = B, .allocator = b>> for PathBuf<.A = A, .allocator = a>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
-    B: Type,
-    requires B :- Allocator,
-    quote b: lift *B,
+    use mem.allocator.alloc_binding as { alloc = a },
+    use mem.allocator.alloc_binding as { A = B, alloc = b },
 {
     fn eq(*self, other: *PathBuf<.A = B, .allocator = b>) -> bool {
         self.as_str() == other.as_str()
@@ -1133,28 +1084,19 @@ where
 }
 
 impl Eq<.Rhs = str> for PathBuf<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
+where use mem.allocator.alloc_binding as { alloc = a }
 {
     fn eq(*self, other: *str) -> bool = self.as_str() == other.*;
 }
 
 impl Ord for PathBuf<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn cmp(*self, other: *Self) -> Order = self.inner.cmp(other.inner);
 }
 
 impl Hash for PathBuf<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn hash(*self, state: *H)
     where
@@ -1166,10 +1108,7 @@ where
 }
 
 impl Debug for PathBuf<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("PathBuf(\"")!;
@@ -1179,10 +1118,7 @@ where
 }
 
 impl Display for PathBuf<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let _ = format;
@@ -1191,19 +1127,13 @@ where
 }
 
 pub fn normalize_path(path: str) -> !DecideAllocErr(allocator) PathBuf<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use mem.allocator.alloc_params
 {
     deliver_alloc<allocator>(normalize_alloc<A, allocator>(path))
 }
 
 pub fn join_paths(base: str, child: str) -> !DecideAllocErr(allocator) PathBuf<.A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use mem.allocator.alloc_params
 {
     deliver_alloc<allocator>(join_alloc<A, allocator>(base, child))
 }

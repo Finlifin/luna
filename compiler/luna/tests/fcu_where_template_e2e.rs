@@ -1366,3 +1366,48 @@ fn bad() {
         }
     });
 }
+
+#[test]
+fn open_spec_method_keeps_template_bounds_for_as_cell() {
+    with_large_stack(|| {
+        let dir = TempCaseDir::new("open_spec_bounds");
+        let src = r#"
+pub struct Window
+where T, use std.mem.alloc_params
+{
+    data: *T,
+}
+
+impl AsCell for Window<T, .A = A, .allocator = alloc>
+where T, use std.mem.alloc_binding
+{
+    spec fn as_cell(self) -> MemoryView = self.data'refcell;
+}
+
+impl Window<T, .A = B, .allocator = owner>
+where T, use std.mem.alloc_binding as { A = B, alloc = owner }
+{
+    spec fn edit(self, handle: *B) -> MemoryEffect = modify(self) and read(handle);
+
+    pub fn reserve_edit(self)
+    where outcomes self.edit(owner)
+    {}
+}
+"#;
+        let (errors, diagnostics) = check_case(dir.path(), "valid", src);
+        assert_eq!(errors, 0, "{diagnostics}");
+
+        // The imported allocator bound cannot satisfy an independent
+        // requirement on the element type.
+        let invalid = src.replacen(
+            "where T, use std.mem.alloc_binding\n",
+            "where T, requires T :- Copy, use std.mem.alloc_binding\n",
+            1,
+        );
+        let (errors, diagnostics) = check_case(dir.path(), "missing_bound", &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E2202") && diagnostics.contains("AsCell"),
+            "{diagnostics}"
+        );
+    });
+}

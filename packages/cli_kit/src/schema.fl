@@ -4,7 +4,7 @@ use cli.{ArgDescriptor, ArgValue, CliErr}
 use matched.CommandMatch;
 use parse_flags.{MatchedArgMeta, take_next_arg_slice}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, realloc_effect}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, alloc_effect, realloc_effect}
 use std.prelude.*;
 use std.string.String;
 use token.token_bytes;
@@ -169,10 +169,7 @@ derive Copy, Clone, Eq, Debug for SubcommandSpec;
     self-contained and obeys Flurry's runtime-dependent `Allocator` paradigm.
 -}
 pub struct OwnedArgSpec
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     id: String<.A = A, .allocator = allocator>,
     join: String<.A = A, .allocator = allocator>,
@@ -192,10 +189,7 @@ where
 }
 
 impl OwnedArgSpec<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn from_spec(cmd_spec: ArgSpec) -> !AllocErr Self
     where
@@ -253,7 +247,7 @@ where
 }
 
 struct Shortcut
-where A :- Allocator, quote alloc: lift *A
+where use std.mem.alloc_binding
 {
     token: String<.A = A, .allocator = alloc>,
     option: String<.A = A, .allocator = alloc>,
@@ -261,10 +255,7 @@ where A :- Allocator, quote alloc: lift *A
 }
 
 pub struct ParseDiagnostic
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub kind: CliErr = .InvalidValue,
     pub node: usize = 0usize,
@@ -273,10 +264,7 @@ where
 }
 
 impl ParseDiagnostic<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn empty() -> Self {
         Self {
@@ -305,10 +293,7 @@ where
 }
 
 pub struct CommandNode
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     name: String<.A = A, .allocator = allocator>,
     version: String<.A = A, .allocator = allocator>,
@@ -324,10 +309,7 @@ where
 }
 
 impl CommandNode<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new(
         name: str,
@@ -361,20 +343,14 @@ where
     arbitrarily nested subcommands.
 -}
 pub struct CommandSpec
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     strict: bool = false,
     nodes: Vec<CommandNode<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
 }
 
 impl CommandSpec<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new(name: str, .version: str = "", .about: str = "", .subcommand_required: bool = false, .strict: bool = false) -> !AllocErr Self {
         var nodes = Vec<CommandNode<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
@@ -553,10 +529,7 @@ pub newtype CliBool = pub bool;
 
 impl ArgValue<.gnu> for CliI64 {
     fn parse_arg_value(raw: str) -> !DecideAllocErr(allocator) !CliErr Self
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         let v = parse_i64_strict(raw)!;
         v.as(CliI64)
@@ -565,10 +538,7 @@ impl ArgValue<.gnu> for CliI64 {
 
 impl ArgValue<.gnu> for CliU64 {
     fn parse_arg_value(raw: str) -> !DecideAllocErr(allocator) !CliErr Self
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         let v = parse_u64_strict(raw)!;
         v.as(CliU64)
@@ -577,10 +547,7 @@ impl ArgValue<.gnu> for CliU64 {
 
 impl ArgValue<.gnu> for CliBool {
     fn parse_arg_value(raw: str) -> !DecideAllocErr(allocator) !CliErr Self
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+    where use std.mem.alloc_params
     {
         let v = parse_bool_strict(raw)!;
         v.as(CliBool)
@@ -588,10 +555,7 @@ impl ArgValue<.gnu> for CliBool {
 }
 
 impl CommandSpec<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn find_long_arg_bytes(*self, node_idx: usize, long_bytes: Slice<u8>) -> ?MatchedArgMeta {
         let node? = self.nodes.get_ref(node_idx) else { return null; }

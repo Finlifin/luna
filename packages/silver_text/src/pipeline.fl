@@ -12,7 +12,7 @@ use sfnt.FontErr;
 use silver_i18n.Direction;
 use silver_layout.{Rect, Size, f32_abs, f32_max}
 use std.collections.{HashMap, Vec}
-use std.mem.{Allocator, DefaultAllocator, alloc_effect}
+use std.mem.alloc_effect;
 use std.prelude.*;
 
 pub enum ScriptKind {
@@ -395,10 +395,7 @@ derive Clone, Copy for DecodedCluster;
     advance widths per `(codepoint, font_px)` key.
 -}
 pub struct TextShaper
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     advance_cache: HashMap<u64, f32, .A = A, .allocator = allocator>,
     cache_capacity: usize,
@@ -407,10 +404,7 @@ where
 }
 
 impl TextShaper<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new(cache_capacity: usize) -> !FontErr Self {
         let cap = if cache_capacity < 64usize { 64usize } else { cache_capacity }

@@ -36,7 +36,7 @@ use sccp.{
     scalar_int_info,
     try_apply_val_remaps_global,
 }
-use std.mem.{AllocErr, Allocator}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 struct Field {
@@ -52,7 +52,7 @@ fn projection(
     id: FlowNodeId,
     source: FlowValId,
     .pointer_bits: u32 = 64u32,
-) -> ?Field where A: Type, requires A :- Allocator, quote alloc: lift *A {
+) -> ?Field where use std.mem.alloc_binding {
     let hot = graph.hot_row(id)?;
     let pkt = graph.decode_packet(id)?;
     return null while hot.op != .field_get
@@ -87,7 +87,7 @@ fn packed_input(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     value: FlowValId,
     field: Field,
-) -> ?FlowValId where A: Type, requires A :- Allocator, quote alloc: lift *A {
+) -> ?FlowValId where use std.mem.alloc_binding {
     return null while not value.is_node_out();
     let id = FlowNodeId.from_index(value.slot_index())?;
     let hot = graph.hot_row(id)?;
@@ -135,7 +135,7 @@ fn decode_route(
     dispatch: FlowPacket,
     switch: bool,
     pointer_bits: u32,
-) -> ?Route where A: Type, requires A :- Allocator, quote alloc: lift *A {
+) -> ?Route where use std.mem.alloc_binding {
     let source = FlowValId.out_at(branch.raw_u32())?;
     let cond = graph.packet_val_in(dispatch, 0usize)?;
     if switch {
@@ -186,7 +186,7 @@ fn stored_tag(
     field: Field,
     uses: *Vec<u8, .A = A, .allocator = alloc>,
     .pointer_bits: u32 = 64u32,
-) -> ?u64 where A: Type, requires A :- Allocator, quote alloc: lift *A {
+) -> ?u64 where use std.mem.alloc_binding {
     return null while not value.is_node_out();
     let slot = graph.hot_row(FlowNodeId.from_index(value.slot_index())?)?;
     return null while slot.op != .stack_slot
@@ -244,7 +244,7 @@ fn has_chain(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     pkt: FlowPacket,
     raw: u32,
-) -> bool where A: Type, requires A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     for k in pkt.state_in.start_usize()..pkt.state_in.end_usize() {
         return true while graph.extra_word(k) == raw;
     }
@@ -258,7 +258,7 @@ fn selected_arm(
     dispatch: FlowPacket,
     uses: *Vec<u8, .A = A, .allocator = alloc>,
     pointer_bits: u32,
-) -> ?FlowRegionId where A: Type, requires A :- Allocator, quote alloc: lift *A {
+) -> ?FlowRegionId where use std.mem.alloc_binding {
     let row = graph.region_row(source)?;
     return null while row.results.len() != 1u32;
     let value = FlowValId.new(graph.extra_word(row.results.start_usize())?)?;
@@ -295,7 +295,7 @@ fn compatible_arm(
     arm: FlowRegionId,
     owner: FlowNodeId,
     pkt: FlowPacket,
-) -> bool where A: Type, requires A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     let row? = graph.region_row(arm) else { return false; }
     return false while row.owner_node != owner
         or row.kind != .gamma
@@ -317,7 +317,7 @@ fn movable(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     row: FlowRegionRow,
     address: bool,
-) -> bool where A: Type, requires A :- Allocator, quote alloc: lift *A {
+) -> bool where use std.mem.alloc_binding {
     for i in row.nodes.start_usize()..row.nodes.end_usize() {
         let id = FlowNodeId.new(graph.extra_word(i).unwrap()).unwrap();
         let hot = graph.hot_row(id).unwrap();
@@ -361,7 +361,7 @@ fn try_prepend(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     source: FlowRegionId,
     target: FlowRegionId,
-) -> ![AllocErr, FlowErr] void where A: Type, requires A :- Allocator, quote alloc: lift *A {
+) -> ![AllocErr, FlowErr] void where use std.mem.alloc_binding {
     let src = graph.region_row(source).unwrap();
     var dst = graph.region_row(target).unwrap();
     var nodes = Vec<u32, .A = A, .allocator = alloc>.new();
@@ -399,7 +399,7 @@ fn try_fuse(
     uses: *Vec<u8, .A = A, .allocator = alloc>,
     batch: *Vec<ValRemapPair, .A = A, .allocator = alloc>,
     pointer_bits: u32,
-) -> ![AllocErr, FlowErr] bool where A: Type, requires A :- Allocator, quote alloc: lift *A {
+) -> ![AllocErr, FlowErr] bool where use std.mem.alloc_binding {
     let prev = graph.hot_row(branch).unwrap();
     var hot = graph.hot_row(owner).unwrap();
     return false while prev.op != .gamma_branch
@@ -563,7 +563,7 @@ fn count_uses_in_region_subtree(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     root: FlowRegionId,
     target: FlowValId,
-) -> !AllocErr usize where A: Type, requires A :- Allocator, quote alloc: lift *A {
+) -> !AllocErr usize where use std.mem.alloc_binding {
     var stack = Vec<FlowRegionId, .A = A, .allocator = alloc>.new();
     stack.try_push(root)!;
     var count = 0usize;
@@ -620,7 +620,7 @@ fn try_remap_vals_in_region_subtree(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     root: FlowRegionId,
     pairs: Slice<ValRemapPair>,
-) -> ![AllocErr, FlowErr] void where A: Type, requires A :- Allocator, quote alloc: lift *A {
+) -> ![AllocErr, FlowErr] void where use std.mem.alloc_binding {
     return while pairs.is_empty();
     var stack = Vec<FlowRegionId, .A = A, .allocator = alloc>.new();
     var new_ins = Vec<FlowValId, .A = A, .allocator = alloc>.new();
@@ -708,7 +708,7 @@ fn try_fuse_pure_direct_switch(
     routs: Slice<FlowNodeId>,
     owner: FlowNodeId,
     uses: *Vec<u8, .A = A, .allocator = alloc>,
-) -> ![AllocErr, FlowErr] bool where A: Type, requires A :- Allocator, quote alloc: lift *A {
+) -> ![AllocErr, FlowErr] bool where use std.mem.alloc_binding {
     let prev = graph.hot_row(branch).unwrap();
     var hot = graph.hot_row(owner).unwrap();
     return false while prev.op != .gamma_branch
@@ -945,7 +945,7 @@ fn try_thread_tag_dispatch(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     cfg: SccpConfig,
     report: *SccpReport,
-) -> ![AllocErr, FlowErr] void where A: Type, requires A :- Allocator, quote alloc: lift *A {
+) -> ![AllocErr, FlowErr] void where use std.mem.alloc_binding {
     -- The guard use moves to the surviving branch. Mark any stack
     -- address made explicit by a payload read as unavailable for reuse.
     -- Counts in discarded arms can only be conservative overestimates.

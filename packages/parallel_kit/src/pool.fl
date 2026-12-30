@@ -3,7 +3,7 @@ use scheduler.{JobSlots, Lane, Shared}
 use std.io.IoErr;
 use std.mem.Box;
 use std.mem.is_default_allocator;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
 use std.sync.thread.{ThreadBuilder, ThreadJoinHandle}
 use std.sync.{Send, Sync}
@@ -11,9 +11,8 @@ use std.sync.{Send, Sync}
 pub struct ThreadPool
 where
     T :- Task,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator + Send + Sync,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
+    requires A :- Send + Sync,
 {
     shared: Box<Shared<T>, .A = A, .allocator = allocator>,
     lanes: Vec<Lane, .A = A, .allocator = allocator>,
@@ -23,8 +22,8 @@ where
 impl ThreadPool<T, .A = A, .allocator = alloc>
 where
     T :- Task,
-    A :- Allocator + Send + Sync,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
+    requires A :- Send + Sync,
 {
     spec fn ext_kill_effect(killed: MemoryView) -> MemoryEffect {
         read(.external) and write(.external) and kill(killed, .external) and system()
@@ -113,8 +112,7 @@ where
     -- Set ranked for jobs already sorted in descending priority order.
     pub fn run(*self, group: TaskGroup<T, .A = G, .allocator = ga>, .ranked: bool = false) -> !PoolErr GroupStats
     where
-        G :- Allocator,
-        quote ga: lift *G,
+        use std.mem.alloc_binding as { A = G, alloc = ga },
         outcomes self.submit_effect(ga, group'cell, group'reach),
     {
         self.submit(group, ranked)
@@ -124,8 +122,7 @@ where
     -- pushed at the same index. Prepare the order outside the mutex.
     pub fn try_run_lpt(*self, group: TaskGroup<T, .A = G, .allocator = ga>, weights: Slice<u32>) -> ![AllocErr, PoolErr] GroupStats
     where
-        G :- Allocator,
-        quote ga: lift *G,
+        use std.mem.alloc_binding as { A = G, alloc = ga },
         outcomes self.lpt_effect(ga, group'cell, group'reach, weights),
     {
         let order = lpt_order<A, alloc>(group.jobs.len(), weights, group.cancelled)!;
@@ -148,8 +145,7 @@ where
 
     pub fn run_lpt(*self, group: TaskGroup<T, .A = G, .allocator = ga>, weights: Slice<u32>) -> !DecideAllocErr(alloc) !PoolErr GroupStats
     where
-        G :- Allocator,
-        quote ga: lift *G,
+        use std.mem.alloc_binding as { A = G, alloc = ga },
         outcomes self.lpt_effect(ga, group'cell, group'reach, weights),
     {
         inline if is_default_allocator(alloc) {
@@ -163,8 +159,7 @@ where
 
     fn submit(*self, group: TaskGroup<T, .A = G, .allocator = ga>, prioritized: bool) -> !PoolErr GroupStats
     where
-        G :- Allocator,
-        quote ga: lift *G,
+        use std.mem.alloc_binding as { A = G, alloc = ga },
         outcomes self.submit_effect(ga, group'cell, group'reach),
     {
         var jobs = group.jobs;
@@ -232,8 +227,8 @@ where
 impl Drop for ThreadPool<T, .A = A, .allocator = alloc>
 where
     T :- Task,
-    A :- Allocator + Send + Sync,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
+    requires A :- Send + Sync,
 {
     fn drop(*self)
     where

@@ -2,7 +2,7 @@ use builtin.fmt.{ByteWriter, Debug}
 use std.collections.HashMap;
 use std.hash.rapid_hash_str;
 use std.io.IoErr;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, alloc_effect, deliver_alloc}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, Id, alloc_effect, deliver_alloc}
 use std.prelude.*;
 use std.string.Utf8Err;
 use width.scalar_width;
@@ -86,9 +86,7 @@ unsafe impl OptionCase for FileId {
 ^attrs.packed.bit
 pub struct GlobalSpan
 where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
     quote map: *SourceMap<.A = A, .allocator = allocator>,
 {
     start: BitVec<34>,
@@ -97,9 +95,7 @@ where
 
 impl Clone for GlobalSpan<map, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote map: *SourceMap<.A = A, .allocator = alloc>,
 {
     fn clone(*self) -> Self = self.*;
@@ -107,17 +103,13 @@ where
 
 impl Copy for GlobalSpan<map, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote map: *SourceMap<.A = A, .allocator = alloc>,
 {}
 
 impl Eq for GlobalSpan<map, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote map: *SourceMap<.A = A, .allocator = alloc>,
 {
     fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u64) == other.*'bitvec.as(u64);
@@ -125,9 +117,7 @@ where
 
 impl Debug for GlobalSpan<map, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote map: *SourceMap<.A = A, .allocator = alloc>,
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
@@ -141,9 +131,7 @@ where
 
 impl GlobalSpan<map, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote map: *SourceMap<.A = A, .allocator = alloc>,
 {
     pub pure fn from_raw_parts(global_start: u64, byte_len: u64) -> ?Self {
@@ -169,9 +157,7 @@ where
 ^attrs.packed.bit
 pub struct SourceSpan
 where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
     quote map: *SourceMap<.A = A, .allocator = allocator>,
     quote file: FileId,
 {
@@ -181,9 +167,7 @@ where
 
 impl Clone for SourceSpan<map, file, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote map: *SourceMap<.A = A, .allocator = alloc>,
     quote file: FileId,
 {
@@ -192,18 +176,14 @@ where
 
 impl Copy for SourceSpan<map, file, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote map: *SourceMap<.A = A, .allocator = alloc>,
     quote file: FileId,
 {}
 
 impl Eq for SourceSpan<map, file, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote map: *SourceMap<.A = A, .allocator = alloc>,
     quote file: FileId,
 {
@@ -212,9 +192,7 @@ where
 
 impl Debug for SourceSpan<map, file, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote map: *SourceMap<.A = A, .allocator = alloc>,
     quote file: FileId,
 {
@@ -229,9 +207,7 @@ where
 
 impl SourceSpan<map, file, .A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
     quote map: *SourceMap<.A = A, .allocator = alloc>,
     quote file: FileId,
 {
@@ -287,10 +263,7 @@ pure fn is_break(ch: char) -> bool {
 }
 
 struct Snapshot
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     name: String<.A = A, .allocator = alloc>,
     text: String<.A = A, .allocator = alloc>,
@@ -302,10 +275,7 @@ where
 }
 
 impl Snapshot<A, alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     fn build(name: str, policy: LineBreaks, global_start: u64, text: String<.A = A, .allocator = alloc>) -> !AllocErr Self {
         var lines = Vec<Line, .A = A, .allocator = alloc>.new();
@@ -398,10 +368,7 @@ where
 }
 
 pub struct SourceMap
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     generation: u64,
     policy: LineBreaks,
@@ -412,10 +379,7 @@ where
 }
 
 impl SourceMap<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     -- A directory reallocation moves descriptors but preserves each snapshot's text.
     spec fn snapshot_storage(*self, count: usize) -> MemoryView {

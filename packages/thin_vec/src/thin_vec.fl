@@ -14,7 +14,7 @@ use header.{
     write_header,
 }
 use std.collections.{Slice, Vec}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, NonNull, RawBlock, deliver_alloc, realloc_effect}
+use std.mem.{AllocErr, DecideAllocErr, NonNull, RawBlock, deliver_alloc, realloc_effect}
 
 {-
     Single-pointer-width (8-byte) growable vector `ThinVec<T, .A, quote .allocator>`.
@@ -26,9 +26,7 @@ use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, NonNull, Raw
 pub struct ThinVec
 where
     T,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+    use std.mem.alloc_params,
 {
     header: NonNull<ThinHeader>,
 }
@@ -38,9 +36,7 @@ impl use traits.{thin_vec_clone, thin_vec_debug, thin_vec_eq, thin_vec_hash, thi
 impl Drop for ThinVec<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     fn drop(*self) {
         let header = self.header.*;
@@ -58,9 +54,7 @@ where
 impl ThinVec<T, .A = A, .allocator = alloc>
 where
     T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn new() -> Self {
         ThinVec<T, .A = A, .allocator = alloc> { header: sentinel_header() }
@@ -559,9 +553,7 @@ where
 impl ThinVec<T, .A = A, .allocator = alloc>
 where
     T :- Copy,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn get(*self, index: usize) -> ?T {
         let header = self.header.*;
@@ -617,9 +609,7 @@ where
 impl ThinVec<T, .A = A, .allocator = alloc>
 where
     T :- Clone,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+    use std.mem.alloc_binding,
 {
     pub fn try_clone_raw(*self) -> &self.*'reach !AllocErr Self {
         let hdr = read_header(self.header.*);

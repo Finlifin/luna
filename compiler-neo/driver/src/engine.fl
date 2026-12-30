@@ -14,7 +14,7 @@ use frontend.{FormatMode, process_file}
 use luna_backend_llvm.LlvmBackend;
 use luna_base.{CompilerDiag, deliver_domain_alloc}
 use requests.{DriverCommand, DriverErr, DriverResponse, SemanticRequest, SessionOptions}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
 use vfs_kit.Vfs;
 
@@ -30,10 +30,7 @@ pub enum LockDriftKind {
 derive Clone, Copy, Eq, Debug for LockDriftKind;
 
 pub struct DriverEngine
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use std.mem.alloc_params
 {
     pub options: SessionOptions,
     pub backend: LlvmBackend,
@@ -43,10 +40,7 @@ where
 }
 
 impl DriverEngine<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     pub fn new(options: SessionOptions) -> Self {
         Self {

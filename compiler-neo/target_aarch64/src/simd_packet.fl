@@ -2,13 +2,10 @@
 -- [subop, lane_bits, lanes, immediate]. Validate before narrowing to
 -- the instruction encoder's u8 index so e.g. lane 256 cannot wrap to 0.
 use luna_flow_ir.{FlowGraph, FlowPacket}
-use std.mem.Allocator;
 use std.prelude.*;
 
 fn extract_index(graph: *FlowGraph<.A = A, .allocator = alloc>, packet: FlowPacket) -> ?u8
-where
-    A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let bits = graph.packet_aux(packet, 1usize)?;
     let lanes = graph.packet_aux(packet, 2usize)?;
@@ -19,9 +16,7 @@ where
 }
 
 fn full_vector(graph: *FlowGraph<.A = A, .allocator = alloc>, packet: FlowPacket) -> bool
-where
-    A :- Allocator,
-    quote alloc: lift *A,
+where use std.mem.alloc_binding
 {
     let bits? = graph.packet_aux(packet, 1usize) else { return false; }
     return false while not (bits matches 8u32 or 16u32 or 32u32 or 64u32);

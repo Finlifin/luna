@@ -7,11 +7,10 @@ use arena.{ArenaObjKind, ComptimeArena}
 use engine.ComptimeErr;
 use luna_pool.{PoolLocal, RawTermTag, SemanticPool, TermId, data_is_term}
 use std.collections.{HashMap, HashSet}
-use std.mem.Allocator;
 use std.prelude.*;
 use val.ComptimeVal;
 
-struct Boundary where A :- Allocator, quote alloc: lift *A {
+struct Boundary where use std.mem.alloc_binding {
     arena: *ComptimeArena<.A = A, .allocator = alloc>,
     pool: *SemanticPool,
     local: ?*PoolLocal = null,
@@ -20,7 +19,7 @@ struct Boundary where A :- Allocator, quote alloc: lift *A {
     saved: HashMap<ComptimeVal, TermId>,
 }
 
-impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
+impl Boundary<A, alloc> where use std.mem.alloc_binding {
     fn new(
         pool: *SemanticPool,
         arena: *ComptimeArena<.A = A, .allocator = alloc>,

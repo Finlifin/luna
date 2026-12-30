@@ -65,10 +65,7 @@ impl Writer {
     }
 
     pub fn write_bytes(self, bytes: *Vec<u8, .A = A, .allocator = a>) -> !IoErr void
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote a: lift *A,
+    where use mem.allocator.alloc_binding as { alloc = a }
     {
         let len = bytes.len();
         return while len == 0usize;
@@ -76,10 +73,7 @@ impl Writer {
     }
 
     pub fn write_string(self, text: *String<.A = A, .allocator = a>) -> !IoErr void
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote a: lift *A,
+    where use mem.allocator.alloc_binding as { alloc = a }
     {
         let len = text.len();
         return while len == 0usize;
@@ -165,20 +159,14 @@ pub trait Write {
     }
 
     fn write_bytes(*self, bytes: *Vec<u8, .A = A, .allocator = a>) -> !Err void
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote a: lift *A,
+    where use mem.allocator.alloc_binding as { alloc = a }
     {
         return while bytes.is_empty();
         self.write_all_slice(bytes.as_slice())
     }
 
     fn write_string(*self, text: *String<.A = A, .allocator = a>) -> !Err void
-    where
-        A: Type,
-        requires A :- Allocator,
-        quote a: lift *A,
+    where use mem.allocator.alloc_binding as { alloc = a }
     {
         let len = text.len();
         return while len == 0usize;
@@ -202,10 +190,7 @@ impl Write for Writer {
 }
 
 impl Write for Vec<u8, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     assoc Err: Type = AllocErr;
 

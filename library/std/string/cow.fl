@@ -1,6 +1,6 @@
 use .string.String;
 use builtin.fmt.{ByteWriter, Debug, Display}
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, TryCloneInAlloc, deliver_alloc}
+use mem.allocator.{AllocErr, DecideAllocErr, DefaultAllocator, TryCloneInAlloc, deliver_alloc}
 use text.utf8.validate_utf8_slice;
 
 {-
@@ -13,29 +13,20 @@ use text.utf8.validate_utf8_slice;
       `into_string(self)` and inherit structural affine `Drop` from `String`.
 -}
 private enum CowStrInner
-where
-    A: Type,
-    requires A :- Allocator,
-    quote allocator: lift *A,
+where use mem.allocator.alloc_binding as { alloc = allocator }
 {
     borrowed(str),
     owned(String<.A = A, .allocator = allocator>),
 }
 
 pub struct CowStr
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
+where use mem.allocator.alloc_params
 {
     inner: CowStrInner<A, allocator>,
 }
 
 impl CowStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     pub spec fn buffer(*self) -> MemoryView {
         self.inner match {
@@ -200,9 +191,7 @@ where
 
     pub fn equals(*self, other: *CowStr<.A = B, .allocator = b>) -> bool
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use mem.allocator.alloc_binding as { A = B, alloc = b },
         outcomes read(self, self.buffer(), other, other.buffer()) and read(.heap) and system(),
     {
         let len = self.len();
@@ -213,9 +202,7 @@ where
 
     pub fn cmp_ref(*self, other: *CowStr<.A = B, .allocator = b>) -> Order
     where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
+        use mem.allocator.alloc_binding as { A = B, alloc = b },
         outcomes read(self, self.buffer(), other, other.buffer()) and read(.heap) and system(),
     {
         let a_len = self.len();
@@ -274,10 +261,7 @@ where
 }
 
 impl Default for CowStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn default() -> Self = Self.empty();
 }
@@ -293,10 +277,7 @@ impl Clone for CowStr {
 }
 
 impl TryCloneInAlloc for CowStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     spec fn try_clone_alloc_view(*self) -> MemoryView {
         empty_view()
@@ -308,10 +289,7 @@ where
 }
 
 impl TryClone for CowStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     assoc Err: Type = AllocErr;
 
@@ -326,51 +304,34 @@ where
 
 impl Eq<.Rhs = CowStr<.A = B, .allocator = b>> for CowStr<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    B: Type,
-    requires B :- Allocator,
-    quote b: lift *B,
+    use mem.allocator.alloc_binding,
+    use mem.allocator.alloc_binding as { A = B, alloc = b },
 {
     fn eq(*self, other: *CowStr<.A = B, .allocator = b>) -> bool = self.equals(other);
 }
 
 impl Eq<.Rhs = str> for CowStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn eq(*self, other: *str) -> bool = self.equals_str(other.*);
 }
 
 impl Eq<.Rhs = String<.A = B, .allocator = b>> for CowStr<.A = A, .allocator = alloc>
 where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    B: Type,
-    requires B :- Allocator,
-    quote b: lift *B,
+    use mem.allocator.alloc_binding,
+    use mem.allocator.alloc_binding as { A = B, alloc = b },
 {
     fn eq(*self, other: *String<.A = B, .allocator = b>) -> bool = self.equals_str(other.as_str());
 }
 
 impl Ord for CowStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn cmp(*self, other: *Self) -> Order = self.cmp_ref(other);
 }
 
 impl Hash for CowStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn hash(*self, state: *H)
     where
@@ -383,10 +344,7 @@ where
 }
 
 impl Display for CowStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         self.as_str().fmt(output, .format = format)
@@ -394,10 +352,7 @@ where
 }
 
 impl Debug for CowStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as_str().write_debug(output)
@@ -405,10 +360,7 @@ where
 }
 
 impl ConcatPatternView for CowStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {
     assoc Part: Type = str;
     assoc Rest: Type = str;
@@ -441,8 +393,5 @@ where
 }
 
 unsafe impl StableConcatPatternView for CowStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where use mem.allocator.alloc_binding
 {}
