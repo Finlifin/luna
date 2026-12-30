@@ -3014,17 +3014,24 @@ impl Analysis {
             return drop_effects
                 .opaque_drop(resources, self.output.calls, id, false, .projected = projected);
         }
-        for i in 0usize..sites.len() {
-            let cleanup = sites[i].*;
+        for i in sites.start..sites.end {
+            let cleanup = self.drop_calls.*.unwrap().sites.get(i).unwrap();
             let idx? = cleanup.witness else {
-                drop_effects.opaque_drop(resources, self.output.calls, id, false, .projected = projected)!;
+                drop_effects
+                    .opaque_drop(
+                        self.output.resources,
+                        self.output.calls,
+                        id,
+                        false,
+                        .projected = projected,
+                    )!;
                 continue;
             }
             implicit_drop(
                 self.fc.*,
-                body,
+                self.body.*,
                 self.oracle.*,
-                resources,
+                self.output.resources,
                 graph,
                 self.output.calls,
                 cleanup,

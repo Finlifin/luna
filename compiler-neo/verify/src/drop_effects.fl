@@ -787,17 +787,17 @@ impl DropCalls {
         self.starts.push(self.sites.len());
     }
 
-    -- Absent means unknown. An empty slice proves the actual needs
-    -- no cleanup. An opaque destructor is a site without a witness.
-    fn lookup(*self, id: ExprId, path: Place) -> &self.sites.buffer() ?Slice<CleanupSite> {
+    -- The plan is frozen during replay. Keep only offsets across graph
+    -- updates so no site borrow spans a destructor's effects. Absent
+    -- means unknown, an empty range proves the actual needs no cleanup.
+    fn lookup(*self, id: ExprId, path: Place) -> ?Range<usize> {
         let start? = self.calls.get(id.index()) else { return null; }
         let end = self.calls.get(id.index() + 1usize).unwrap_or(self.paths.len());
         for i in start..end {
             continue while self.paths.get(i) != path;
             let first = self.starts.get(i).unwrap();
             let last = self.starts.get(i + 1usize).unwrap_or(self.sites.len());
-            let values = self.sites.as_slice();
-            return values.slice(first, last).unwrap();
+            return first..last;
         }
         null
     }
@@ -860,14 +860,14 @@ test drop_projection_preserves_all_witnesses_at_the_same_call {
         );
 
     let all = store.ref.lookup(call, first).unwrap();
-    std.panic.assert_eq(all.len(), 2usize);
-    std.panic.assert(all[0usize].witness.* == WitnessIdx.new(0u32));
-    std.panic.assert(all[1usize].witness.* == WitnessIdx.new(1u32));
+    std.panic.assert_eq(all, 0usize..2usize);
+    std.panic.assert(store.sites.get(all.start).unwrap().witness == WitnessIdx.new(0u32));
+    std.panic.assert(store.sites.get(all.start + 1usize).unwrap().witness == WitnessIdx.new(1u32));
     std.panic.assert(store.ref.lookup(call, second).unwrap().is_empty());
     std.panic.assert(store.ref.lookup(ExprId.new(9u32).unwrap(), first).is_none());
     let dynamic = store.ref.lookup(next, first).unwrap();
-    std.panic.assert_eq(dynamic.len(), 1usize);
-    std.panic.assert(dynamic[0usize].witness.*.is_none());
+    std.panic.assert_eq(dynamic, 2usize..3usize);
+    std.panic.assert(store.sites.get(dynamic.start).unwrap().witness.is_none());
     std.panic.assert(store.ref.lookup(next, second).is_none());
 }
 
