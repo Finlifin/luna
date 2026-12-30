@@ -79,6 +79,97 @@ pub fn elaborate_and_check_fcu(
     elaborate_and_check_fcu_with_executor(fcu, &exec, roots, jobs)
 }
 
+/// The roots of a phase are closed before dispatch. Claim them in LPT order
+/// one at a time, so no worker hoards a batch of the heaviest bodies. Nested
+/// queries still use drive_unit and the FCU's single-flight wait graph.
+struct ClosedWave {
+    roots: Vec<WeightedUnit>,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl ClosedWave {
+    fn new(mut roots: Vec<WeightedUnit>) -> Self {
+        roots.sort_unstable_by_key(|w| (std::cmp::Reverse(w.weight), w.unit));
+        Self {
+            roots,
+            next: 0.into(),
+        }
+    }
+
+    fn claim(&self) -> Option<AnalUnit> {
+        // The channel publishes the immutable array. Only uniqueness of
+        // indices depends on this counter.
+        let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.roots.get(i).map(|w| w.unit)
+    }
+}
+
+struct AnalysisLane {
+    start: std::sync::mpsc::Sender<std::sync::Arc<ClosedWave>>,
+    finished: std::sync::mpsc::Receiver<ThreadStats>,
+}
+
+/// A package owns its worker stacks. Only active lanes acquire their FCU
+/// scratch, and all release it before the coordinator can use MAIN again.
+struct AnalysisTeam<'s, 'env: 's> {
+    scope: &'s std::thread::Scope<'s, 'env>,
+    fcu: &'env Fcu,
+    exec: &'env FcuElabExecutor,
+    jobs: usize,
+    lanes: Vec<AnalysisLane>,
+    stats: Vec<ThreadStats>,
+}
+
+impl AnalysisTeam<'_, '_> {
+    fn drive(&mut self, roots: Vec<WeightedUnit>) {
+        let width = self.jobs.min(roots.len());
+        if width == 0 {
+            return;
+        }
+        while self.lanes.len() < width {
+            let raw = self.lanes.len();
+            let tid = ThreadId(raw as u16);
+            let (start, commands) = std::sync::mpsc::channel::<std::sync::Arc<ClosedWave>>();
+            let (complete, finished) = std::sync::mpsc::channel();
+            let (fcu, exec) = (self.fcu, self.exec);
+            std::thread::Builder::new()
+                .name(format!("fcu-elab-{raw}"))
+                .stack_size(ELAB_STACK_BYTES)
+                .spawn_scoped(self.scope, move || {
+                    while let Ok(wave) = commands.recv() {
+                        let stats = {
+                            let mut pt = fcu.per_thread(tid);
+                            // A callee waiting on another lane must never steal
+                            // its own caller and report a spurious query cycle.
+                            pt.steal_depth = u16::MAX;
+                            while let Some(unit) = wave.claim() {
+                                let _ = pt.drive_unit(unit, exec);
+                            }
+                            pt.stats
+                        };
+                        drop(wave);
+                        if complete.send(stats).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .expect("spawn FCU elab worker");
+            self.lanes.push(AnalysisLane { start, finished });
+        }
+        let wave = std::sync::Arc::new(ClosedWave::new(roots));
+        for lane in &self.lanes[..width] {
+            lane.start.send(wave.clone()).expect("FCU worker stopped");
+        }
+        for (acc, lane) in self.stats.iter_mut().zip(&self.lanes[..width]) {
+            let s = lane.finished.recv().expect("FCU worker panicked");
+            acc.units_executed += s.units_executed;
+            acc.units_hit_fast += s.units_hit_fast;
+            acc.steals += s.steals;
+            acc.parks += s.parks;
+        }
+    }
+}
+
 /// Variant accepting a pre-configured [`FcuElabExecutor`] (e.g., with registered `NormalFormRole`s
 /// or preserved across incremental re-check rounds).
 pub fn elaborate_and_check_fcu_with_executor(
@@ -88,7 +179,7 @@ pub fn elaborate_and_check_fcu_with_executor(
     jobs: usize,
 ) -> ElabReport {
     exec.sync_builtin_nf_roles(fcu);
-    // Partition into four dependency-ordered parallel waves so EVERY type signature,
+    // Partition into five dependency-ordered parallel waves so EVERY type signature,
     // nominal header, trait/impl header, fn signature, layout, and associated recipe is
     // published and immutable BEFORE `body_wave` (`FnBody` / `FnVerify`) starts —
     // guaranteeing 100% 1T-vs-NT determinism and zero cooperative-stealing false cycles!
@@ -129,162 +220,101 @@ pub fn elaborate_and_check_fcu_with_executor(
     }
 
     let effective_jobs = jobs.clamp(1, fcu.num_threads());
-    let run_wave = |wave: Vec<WeightedUnit>, allow_steal: bool| -> Vec<ThreadStats> {
-        if wave.is_empty() {
-            return Vec::new();
-        }
-        if effective_jobs == 1 {
-            let mut sorted = wave;
-            sorted.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.unit.cmp(&b.unit)));
-            let stats = std::thread::scope(|s| {
-                std::thread::Builder::new()
-                    .name("fcu-elab-0".to_string())
-                    .stack_size(ELAB_STACK_BYTES)
-                    .spawn_scoped(s, move || {
-                        let mut pt = fcu.per_thread(ThreadId::MAIN);
-                        for wu in sorted {
-                            let _ = pt.drive_unit(wu.unit, exec);
-                        }
-                        pt.stats
-                    })
-                    .expect("spawn FCU elab worker thread")
-                    .join()
-                    .expect("FCU worker thread panicked")
-            });
-            vec![stats]
-        } else {
-            // Bounded N-worker pool using the exact single-flight `drive_unit` path.
-            // In `body_wave` (`allow_steal = false`), disable nested cooperative root-stealing
-            // while a thread is waiting on an active callee (`steal_depth = u16::MAX`), preventing
-            // a worker parked on callee `FnVerify(B)` from stealing caller `FnVerify(A)` onto its
-            // own active stack and triggering a false intra-thread `WaitGraph` cycle!
-            fcu.scheduler.enqueue_lpt(wave);
-            let mut stats = vec![ThreadStats::default(); effective_jobs];
-            std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(effective_jobs);
-                for raw_tid in 0..effective_jobs {
-                    let tid = ThreadId(raw_tid as u16);
-                    let h = std::thread::Builder::new()
-                        .name(format!("fcu-elab-{raw_tid}"))
-                        .stack_size(ELAB_STACK_BYTES)
-                        .spawn_scoped(s, move || {
-                            let mut pt = fcu.per_thread(tid);
-                            if !allow_steal {
-                                pt.steal_depth = u16::MAX;
-                            }
-                            while let Some(u) = fcu.scheduler.next_work(tid) {
-                                let _ = pt.drive_unit(u, exec);
-                            }
-                            pt.stats
-                        })
-                        .expect("spawn FCU elab worker thread");
-                    handles.push(h);
-                }
-                for (i, h) in handles.into_iter().enumerate() {
-                    stats[i] = h.join().expect("FCU worker thread panicked");
-                }
-            });
-            stats
-        }
-    };
+    let (thread_stats, roots_scheduled) = std::thread::scope(|scope| {
+        let mut team = AnalysisTeam {
+            scope,
+            fcu,
+            exec,
+            jobs: effective_jobs,
+            lanes: Vec::new(),
+            stats: if roots.is_empty() {
+                Vec::new()
+            } else {
+                vec![ThreadStats::default(); effective_jobs]
+            },
+        };
+        team.drive(wave_where_templates);
+        team.drive(wave_type_headers);
+        team.drive(wave_nominal_and_fn_sigs);
+        team.drive(wave_layouts);
+        let mut generated = Vec::new();
+        verify_trait_impls_and_coherence(fcu, exec, roots, &mut generated);
+        team.drive(body_wave);
+        elaborate_called_derive_specializations(fcu, exec, generated);
 
-    let mut thread_stats: Vec<ThreadStats> = Vec::new();
-    let mut drive_wave = |wave| {
-        let wave_stats = run_wave(wave, false);
-        if wave_stats.is_empty() {
-            return;
-        }
-        if thread_stats.is_empty() {
-            thread_stats = wave_stats;
-        } else {
-            for (acc, s) in thread_stats.iter_mut().zip(wave_stats.into_iter()) {
-                acc.units_executed += s.units_executed;
-                acc.units_hit_fast += s.units_hit_fast;
-                acc.steals += s.steals;
-                acc.parks += s.parks;
-            }
-        }
-    };
-
-    drive_wave(wave_where_templates);
-    drive_wave(wave_type_headers);
-    drive_wave(wave_nominal_and_fn_sigs);
-    drive_wave(wave_layouts);
-    let mut generated = Vec::new();
-    verify_trait_impls_and_coherence(fcu, exec, roots, &mut generated);
-    drive_wave(body_wave);
-    elaborate_called_derive_specializations(fcu, exec, generated);
-
-    // A factory can publish a method after package roots have been collected, and calls to
-    // open / comptime-parameterized runtime functions can specialize `OpenInstance` bodies
-    // whose deferred parameter types (e.g. `x: defer Pick(b)` resolving to a `Linear` type)
-    // must be verified with full affine/linear and purity checks.
-    let mut roots_scheduled = roots.len();
-    let mut scheduled = rustc_hash::FxHashSet::default();
-    let mut scheduled_instances = rustc_hash::FxHashSet::default();
-    while !roots.is_empty() {
-        let mut methods: Vec<_> = fcu
-            .decls
-            .synth_methods
-            .read()
-            .keys()
-            .copied()
-            .filter(|d| scheduled.insert(*d) && fcu.decls.verify_summaries.get(d.0).is_none())
-            .collect();
-        let mut instances: Vec<fcu::OpenInstanceId> = Vec::new();
-        let inst_count = fcu.open_instances.len();
-        for raw in 0..inst_count {
-            let inst_id = fcu::OpenInstanceId(raw);
-            if scheduled_instances.contains(&inst_id) {
-                continue;
-            }
-            let Some(key) = fcu.open_instances.key(inst_id) else {
-                continue;
-            };
-            let has_non_none_ordinary = fcu
-                .pool
-                .extra_slice(key.ordinary_inputs)
-                .iter()
-                .any(|&w| w != fcu::OptTermId::NONE.0);
-            if !has_non_none_ordinary {
-                continue;
-            }
-            let is_local_pkg = fcu
+        // A factory can publish a method after package roots have been collected, and calls to
+        // open / comptime-parameterized runtime functions can specialize `OpenInstance` bodies
+        // whose deferred parameter types (e.g. `x: defer Pick(b)` resolving to a `Linear` type)
+        // must be verified with full affine/linear and purity checks.
+        let mut roots_scheduled = roots.len();
+        let mut scheduled = rustc_hash::FxHashSet::default();
+        let mut scheduled_instances = rustc_hash::FxHashSet::default();
+        while !roots.is_empty() {
+            let mut methods: Vec<_> = fcu
                 .decls
-                .meta(key.owner)
-                .is_some_and(|m| fcu.packages.mounted_flimg(m.pkg).is_none());
-            if !is_local_pkg {
-                continue;
+                .synth_methods
+                .read()
+                .keys()
+                .copied()
+                .filter(|d| scheduled.insert(*d) && fcu.decls.verify_summaries.get(d.0).is_none())
+                .collect();
+            let mut instances: Vec<fcu::OpenInstanceId> = Vec::new();
+            let inst_count = fcu.open_instances.len();
+            for raw in 0..inst_count {
+                let inst_id = fcu::OpenInstanceId(raw);
+                if scheduled_instances.contains(&inst_id) {
+                    continue;
+                }
+                let Some(key) = fcu.open_instances.key(inst_id) else {
+                    continue;
+                };
+                let has_non_none_ordinary = fcu
+                    .pool
+                    .extra_slice(key.ordinary_inputs)
+                    .iter()
+                    .any(|&w| w != fcu::OptTermId::NONE.0);
+                if !has_non_none_ordinary {
+                    continue;
+                }
+                let is_local_pkg = fcu
+                    .decls
+                    .meta(key.owner)
+                    .is_some_and(|m| fcu.packages.mounted_flimg(m.pkg).is_none());
+                if !is_local_pkg {
+                    continue;
+                }
+                if exec
+                    .open_instance_body(inst_id)
+                    .is_some_and(|h| h.is_live())
+                {
+                    scheduled_instances.insert(inst_id);
+                    instances.push(inst_id);
+                }
             }
-            if exec
-                .open_instance_body(inst_id)
-                .is_some_and(|h| h.is_live())
-            {
-                scheduled_instances.insert(inst_id);
-                instances.push(inst_id);
+            if methods.is_empty() && instances.is_empty() {
+                break;
             }
+            methods.sort_unstable_by_key(|d| d.0);
+            roots_scheduled += methods.len() + instances.len();
+            let mut wave: Vec<WeightedUnit> = Vec::with_capacity(methods.len() + instances.len());
+            for decl in methods {
+                let unit = AnalUnit::fn_verify(VerifyKey::Decl(decl));
+                wave.push(WeightedUnit::new(unit, estimate_unit_weight(fcu, unit)));
+            }
+            for inst_id in instances {
+                let unit = AnalUnit::fn_verify(VerifyKey::Instance(inst_id));
+                let weight = exec
+                    .open_instance_body(inst_id)
+                    .and_then(|h| fcu.body_store.get(h))
+                    .map(|b| (b.node_count() as u32).max(1))
+                    .unwrap_or_else(|| estimate_unit_weight(fcu, unit));
+                wave.push(WeightedUnit::new(unit, weight));
+            }
+            team.drive(wave);
         }
-        if methods.is_empty() && instances.is_empty() {
-            break;
-        }
-        methods.sort_unstable_by_key(|d| d.0);
-        roots_scheduled += methods.len() + instances.len();
-        let mut wave: Vec<WeightedUnit> = Vec::with_capacity(methods.len() + instances.len());
-        for decl in methods {
-            let unit = AnalUnit::fn_verify(VerifyKey::Decl(decl));
-            wave.push(WeightedUnit::new(unit, estimate_unit_weight(fcu, unit)));
-        }
-        for inst_id in instances {
-            let unit = AnalUnit::fn_verify(VerifyKey::Instance(inst_id));
-            let weight = exec
-                .open_instance_body(inst_id)
-                .and_then(|h| fcu.body_store.get(h))
-                .map(|b| (b.node_count() as u32).max(1))
-                .unwrap_or_else(|| estimate_unit_weight(fcu, unit));
-            wave.push(WeightedUnit::new(unit, weight));
-        }
-        drive_wave(wave);
-    }
+
+        (team.stats, roots_scheduled)
+    });
 
     let diagnostics = fcu.diags.sorted_diagnostics();
     let diagnostics_sexpr = fcu.diags.render_sorted_sexpr();
@@ -3539,6 +3569,38 @@ mod tests {
         ContractBoundary, DeclFlags, DeclMeta, ExtraSlice, FileHir, FileHirBacking, FileHirItem,
         FileId, ModuleId, OpenInstanceKey, OptDeclId, SourceSpan, StableDefHash128, TermId,
     };
+
+    #[test]
+    fn closed_waves_claim_heavy_roots_first_and_exactly_once() {
+        let wave = ClosedWave::new(
+            (0..1024)
+                .rev()
+                .map(|i| {
+                    WeightedUnit::new(AnalUnit::decl_sig(DeclId(i)), if i == 7 { 4 } else { 1 })
+                })
+                .collect(),
+        );
+        assert_eq!(wave.claim(), Some(AnalUnit::decl_sig(DeclId(7))));
+        assert_eq!(wave.claim(), Some(AnalUnit::decl_sig(DeclId(0))));
+        let mut ids = std::thread::scope(|scope| {
+            let lanes: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        std::iter::from_fn(|| wave.claim())
+                            .map(|unit| unit.id)
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            lanes
+                .into_iter()
+                .flat_map(|lane| lane.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        ids.sort_unstable();
+        assert_eq!(ids, (1..1024).filter(|&i| i != 7).collect::<Vec<_>>());
+        assert!(wave.claim().is_none());
+    }
 
     #[test]
     fn estimate_unit_weight_resolves_fn_verify_instance_to_owner_decl_not_raw_decl_id() {
