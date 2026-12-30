@@ -325,7 +325,33 @@ impl PegDiagnostic {
             found? => {
                 if found != "" {
                     output.write_str(", found `")!;
-                    output.write_str(found)!;
+                    var seg_start: usize = 0usize;
+                    var bi: usize = 0usize;
+                    let flen = found.len();
+                    while bi < flen {
+                        let b = found.byte(bi.as(u64)).unwrap_or(0u8);
+                        if b == 10u8 or b == 13u8 or b == 9u8 {
+                            if bi > seg_start {
+                                if found.slice(seg_start.as(u64), bi.as(u64)) is seg? do {
+                                    output.write_str(seg)!;
+                                }
+                            }
+                            if b == 10u8 {
+                                output.write_str("\\n")!;
+                            } else if b == 13u8 {
+                                output.write_str("\\r")!;
+                            } else {
+                                output.write_str("\\t")!;
+                            }
+                            seg_start = bi + 1usize;
+                        }
+                        bi += 1usize;
+                    }
+                    if seg_start < flen {
+                        if found.slice(seg_start.as(u64), flen.as(u64)) is tail? do {
+                            output.write_str(tail)!;
+                        }
+                    }
                     output.write_str("`")!;
                 }
             },

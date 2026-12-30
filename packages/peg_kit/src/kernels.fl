@@ -152,19 +152,18 @@ impl PegTraceCtx {
 
     inline fn record_commit(*self, comptime trace: bool, rule_name: str, open_start: usize, open_end: usize, input_len: usize) {
         inline if trace {
-            if not self.committed.* {
-                self.committed.* = true;
-                self.committed_rule.* = rule_name;
-                self.committed_open_start.* = open_start;
-                self.committed_open_end.* = if open_end > open_start {
-                    open_end
-                } else if open_start < input_len {
-                    open_start + 1usize
-                } else {
-                    open_start
-                }
-                self.has_committed_span.* = true;
+            return () while self.silent_depth.* > 0usize;
+            self.committed.* = true;
+            self.committed_rule.* = rule_name;
+            self.committed_open_start.* = open_start;
+            self.committed_open_end.* = if open_end > open_start {
+                open_end
+            } else if open_start < input_len {
+                open_start + 1usize
+            } else {
+                open_start
             }
+            self.has_committed_span.* = true;
         }
     }
 

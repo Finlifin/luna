@@ -208,6 +208,8 @@ fn exec_climb_check(
                     }
                     if not blocked {
                         let op_start = ctx.pos.*;
+                        let tr_far = tr.farthest_pos.*;
+                        let tr_elen = tr.expected_len.*;
                         if (exec_expr_check(grammar, t_op, rule_idx, skip_ws, trace, ctx, tr)!) {
                             inline if fixity == 4usize {
                                 matched_any = true;
@@ -230,6 +232,12 @@ fn exec_climb_check(
                             }
                         } else {
                             ctx.pos.* = op_start;
+                            inline if trace {
+                                if tr.farthest_pos.* == op_start {
+                                    tr.farthest_pos.* = tr_far;
+                                    tr.expected_len.* = tr_elen;
+                                }
+                            }
                         }
                     }
                 }
@@ -335,8 +343,16 @@ fn exec_expr_check(
         return not ok;
     } else if etag == 11usize {
         let saved = ctx.pos.*;
+        let tr_far = tr.farthest_pos.*;
+        let tr_elen = tr.expected_len.*;
         if not (exec_expr_check(grammar, ct_expr_sub(grammar, expr_id), rule_idx, skip_ws, trace, ctx, tr)!) {
             ctx.pos.* = saved;
+            inline if trace {
+                if tr.farthest_pos.* == saved {
+                    tr.farthest_pos.* = tr_far;
+                    tr.expected_len.* = tr_elen;
+                }
+            }
         }
         return true;
     } else if etag == 12usize {
@@ -351,13 +367,22 @@ fn exec_expr_check(
                 break while count >= max_v;
             }
             let iter_save = ctx.pos.*;
+            let tr_far = tr.farthest_pos.*;
+            let tr_elen = tr.expected_len.*;
             inline if skip_ws {
                 if count > 0usize {
                     skip_trivia_check(grammar, trace, ctx, tr)!;
                 }
             }
+            let probe_pos = ctx.pos.*;
             if not (exec_expr_check(grammar, sub, rule_idx, skip_ws, trace, ctx, tr)!) {
                 ctx.pos.* = iter_save;
+                inline if trace {
+                    if count >= min_v and tr.farthest_pos.* == probe_pos {
+                        tr.farthest_pos.* = tr_far;
+                        tr.expected_len.* = tr_elen;
+                    }
+                }
                 break;
             }
             count += 1usize;
@@ -379,15 +404,22 @@ fn exec_expr_check(
                 did_cut = true;
                 tr.record_commit(trace, rdisp, saved, ctx.pos.*, ctx.len.*);
             } else {
+                let pre_ws = ctx.pos.*;
                 inline if skip_ws and i > 0 and ct_expr_tag(grammar, child) != 9usize and ct_expr_tag(grammar, child) != 10usize {
                     skip_trivia_check(grammar, trace, ctx, tr)!;
                 }
+                let after_ws = ctx.pos.*;
                 if not (exec_expr_check(grammar, child, rule_idx, skip_ws, trace, ctx, tr)!) {
                     if did_cut {
                         return error PegErr.CutFailure;
                     }
                     ctx.pos.* = saved;
                     return false;
+                }
+                inline if skip_ws and i > 0 and ct_expr_tag(grammar, child) != 4usize {
+                    if ctx.pos.* == after_ws {
+                        ctx.pos.* = pre_ws;
+                    }
                 }
             }
         }
@@ -613,13 +645,20 @@ fn exec_named_capture_tree(
             inline if ct_expr_tag(grammar, child) == 5usize {
                 did_cut = true;
             } else {
+                let pre_ws = ctx.pos.*;
                 inline if skip_ws and i > 0 and ct_expr_tag(grammar, child) != 9usize and ct_expr_tag(grammar, child) != 10usize {
                     skip_trivia_check(grammar, false, ctx, tr)!;
                 }
+                let after_ws = ctx.pos.*;
                 if not (exec_named_capture_tree(grammar, child, ridx, skip_ws, ctx, tr, frame)!) {
                     return error PegErr.CutFailure while did_cut;
                     ctx.pos.* = saved;
                     return false;
+                }
+                inline if skip_ws and i > 0 and ct_expr_tag(grammar, child) != 4usize {
+                    if ctx.pos.* == after_ws {
+                        ctx.pos.* = pre_ws;
+                    }
                 }
             }
         }
@@ -1019,13 +1058,20 @@ fn exec_expr_stream(
             inline if ct_expr_tag(grammar, child) == 5usize {
                 did_cut = true;
             } else {
+                let pre_ws = ctx.pos.*;
                 inline if skip_ws and i > 0 and ct_expr_tag(grammar, child) != 9usize and ct_expr_tag(grammar, child) != 10usize {
                     skip_trivia_check(grammar, false, ctx, tr)!;
                 }
+                let after_ws = ctx.pos.*;
                 if not (exec_expr_stream(grammar, child, rule_idx, skip_ws, ctx, tr, emit_enabled)!) {
                     return error PegErr.CutFailure while did_cut;
                     ctx.pos.* = saved;
                     return false;
+                }
+                inline if skip_ws and i > 0 and ct_expr_tag(grammar, child) != 4usize {
+                    if ctx.pos.* == after_ws {
+                        ctx.pos.* = pre_ws;
+                    }
                 }
             }
         }
@@ -1515,15 +1561,22 @@ where
             inline if ct_expr_tag(grammar, child) == 5usize {
                 did_cut = true;
             } else {
+                let pre_ws = ctx.pos.*;
                 inline if skip_ws and i > 0 and ct_expr_tag(grammar, child) != 9usize and ct_expr_tag(grammar, child) != 10usize {
                     skip_trivia_check(grammar, false, ctx, tr)!;
                 }
+                let after_ws = ctx.pos.*;
                 if not (exec_expr_doc(grammar, child, rule_idx, skip_ws, ctx, tr, builder)!) {
                     if did_cut {
                         return error PegErr.CutFailure;
                     }
                     builder.rollback(ctx, cp);
                     return false;
+                }
+                inline if skip_ws and i > 0 and ct_expr_tag(grammar, child) != 4usize {
+                    if ctx.pos.* == after_ws {
+                        ctx.pos.* = pre_ws;
+                    }
                 }
             }
         }
