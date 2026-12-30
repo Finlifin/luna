@@ -1895,7 +1895,23 @@ impl DependencyGraph {
         self.clear_isolated_place(p);
         let scope = if resources is res? do { res.scope.* } else { null }
         return while self.edges.is_empty();
+        let private_root = p.private_storage();
         for i in 0usize..self.edges.len() {
+            -- Direct overlap and indirect prefix matching both preserve
+            -- the local root. Cross-root alias checks concern formals.
+            continue while private_root
+                and (self.edges[i].place.root.* != p.root or self.edges[i].place.ordinal.* != p.ordinal);
+            -- Only the first event of each kind is retained. A layout
+            -- write can affect a link only through its recorded owner.
+            -- Check the two columns before decoding paths or consulting
+            -- any allocation, pointer or alias evidence.
+            if layout_only {
+                continue while self.edges[i].invalidated.*.is_some();
+                let owner? = self.edges[i].layout_owner.* else { continue; }
+                continue while not p.covers(owner);
+            } else {
+                continue while self.edges[i].killed.*.is_some();
+            }
             var link = self.edges[i].*;
             continue while not layout_only and alloc_only and link.place.reached_through(p);
             continue while not layout_only
@@ -1920,6 +1936,7 @@ impl DependencyGraph {
                             link.slot,
                             link.place,
                             p,
+                            .memo = if resources is res? do { res.aliases } else { null },
                             .scope = scope,
                         );
             continue while not layout_only
@@ -1939,28 +1956,27 @@ impl DependencyGraph {
                 -- field of the same root cannot invalidate a direct inline
                 -- sibling field, and killing a container's internal backing
                 -- buffer cannot invalidate an owned element moved out of it.
-                continue while alias_domain.sibling_indirect_kill(p, link.place);
-                let drop_tr = if resources is res? do { res.drop_trait.* } else { null }
-                continue while (link.transported_element
-                    or (alloc_only
-                        and alias_domain
+                let proof? = resources else { continue; }
+                continue while (layout_only and link.killed.is_some())
+                    or not (p.root matches .param or .env_param)
+                    or not (link.place.root matches .param or .env_param)
+                    or alias_domain.sibling_indirect_kill(p, link.place);
+                continue while (link.transported_element or alloc_only)
+                    and alias_domain.transported_element_buffer_disjoint(p, link.place)
+                    and (link.transported_element
+                        or alias_domain
                             .transported_prefix_is_owning_container(
                                 fc,
                                 body,
                                 p,
                                 link.place,
-                                .drop_trait = drop_tr,
+                                .drop_trait = proof.drop_trait.*,
                                 .scope = scope,
-                            )))
-                    and alias_domain.transported_element_buffer_disjoint(p, link.place);
+                            ));
 
                 -- Distinct pointer parameters can refer to the same
                 -- storage. A separation precondition rules that out.
-                let proof? = resources else { continue; }
-                continue while link.killed.is_some()
-                    or not (p.root matches .param or .env_param)
-                    or not (link.place.root matches .param or .env_param)
-                    or proof.separated(p, link.place, .fc = fc);
+                continue while proof.separated(p, link.place, .fc = fc);
                 if fc is unit? do {
                     if body is ir? do {
                         continue while alias_domain.param_is_open_by_value(unit, ir, p, .scope = scope)
@@ -2006,11 +2022,8 @@ impl DependencyGraph {
                 }
             }
             if layout_only {
-                let owner? = link.layout_owner else { continue; }
-                if p.covers(owner) and link.invalidated.is_none() {
-                    link.invalidated = at;
-                }
-            } else if link.killed.is_none() {
+                link.invalidated = at;
+            } else {
                 link.killed = at;
                 if p != link.place {
                     link.alias = p;
@@ -2317,6 +2330,34 @@ test join_preserves_kill_and_layout_dependencies_without_invalidating_siblings {
     std.panic.assert_eq(flow.origins(b, id).unwrap().get(0usize).unwrap(), right);
     flow.invalidate(parent, id);
     std.panic.assert(flow.transfer(b, .register(id), id) matches error VerifyErr.UseAfterKill(_));
+}
+
+test first_layout_and_storage_invalidations_are_independent {
+    let slot = Slot.local(LocalIdx.new(0u32).unwrap());
+    let parent = Place { root: .param, ordinal: 0u32 }
+    let first = ExprId.new(0u32).unwrap();
+    let second = ExprId.new(1u32).unwrap();
+    let third = ExprId.new(2u32).unwrap();
+    let left = parent.project(0u32, first).unwrap();
+    let right = parent.project(1u32, first).unwrap();
+    var flow = DependencyGraph {}
+    flow.depend(slot, parent, .layout_owner = left);
+    flow.invalidate(right, first, .layout_only = true);
+    std.panic.assert(flow.origins(slot, first).is_ok());
+    flow.invalidate(left, second, .layout_only = true);
+    flow.invalidate(parent, third, .layout_only = true);
+    let layout = flow.origins(slot, third) match {
+        error VerifyErr.LayoutInvalidated(issue) => issue.invalidated == second and issue.fact.place == left,
+        _ => false,
+    }
+    std.panic.assert(layout);
+    flow.invalidate(parent, third);
+    flow.invalidate(parent, first);
+    let storage = flow.origins(slot, third) match {
+        error VerifyErr.UseAfterKill(issue) => issue.invalidated == third and issue.fact.place == parent,
+        _ => false,
+    }
+    std.panic.assert(storage);
 }
 
 test indexed_join_agrees_with_ordered_insertion {

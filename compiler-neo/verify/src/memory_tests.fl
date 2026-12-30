@@ -1828,6 +1828,36 @@ test connected_pointer_fields_preserve_the_loaded_source_and_local_lifetime {
     }
 }
 
+test layout_proofs_distinguish_bound_environments_and_transport_modes {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let allocator = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(allocator, Slice<TermId>.empty()));
+    let owner = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(owner, [TermId.ty_usize].as_slice(), .has_quote_params = true));
+    let handle = pool.alloc_term(RawTermTag.nominal_nullary, allocator.raw_u32());
+    let hole = pool.alloc_term(RawTermTag.hole, 131_072u32);
+    let core = pool.application(RawTermTag.nominal, owner, [TermId.ty_u8, handle, hole].as_slice());
+    let address = luna_pool.RuntimeAtom { kind: .global_addr, payload_a: allocator.raw_u32(), payload_b: 0u32 }
+    let value = luna_pool.RuntimeAtom { kind: .global_val, payload_a: allocator.raw_u32(), payload_b: 0u32 }
+    let local = luna_pool.RuntimeAtom { kind: .local_slot, payload_a: 0u32, payload_b: 0u32 }
+    let by_address = TypeRef.with_env(core, pool.intern_env([address].as_slice()));
+    let by_value = TypeRef.with_env(core, pool.intern_env([value].as_slice()));
+    let by_local = TypeRef.with_env(core, pool.intern_env([local].as_slice()));
+
+    -- Alternate positive and negative proofs twice to cover warm lookups.
+    var layouts = memory_effects.LayoutMemo {}
+    for _ in 0usize..2usize {
+        std.panic.assert(layouts.independent(fc, by_value, .transported = true));
+        std.panic.assert(not layouts.independent(fc, by_value));
+        std.panic.assert(not layouts.independent(fc, by_local, .transported = true));
+        std.panic.assert(layouts.independent(fc, by_address, .transported = true, .addresses = true));
+        std.panic.assert(not layouts.independent(fc, by_value, .transported = true, .addresses = true));
+        std.panic.assert(not layouts.independent(fc, by_address));
+    }
+}
+
 test effect_rows_preserve_payload_dependencies_only {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;

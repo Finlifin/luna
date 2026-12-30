@@ -7,6 +7,7 @@
 use luna_base.DeclId;
 use luna_pool.{RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeRef}
 use places.Place;
+use std.collections.HashMap;
 use std.prelude.*;
 
 struct ResolvedType {
@@ -195,6 +196,7 @@ fn slot_is_direct_pointer_to_place(
     slot: graphs.Slot,
     place: Place,
     kill_place: Place,
+    .memo: ?*AliasMemo = null,
     .scope: ?graphs.ClosureScope = null,
 ) -> bool {
     let unit? = fc else { return false; }
@@ -225,17 +227,31 @@ fn slot_is_direct_pointer_to_place(
     -- Reject self-recursive containers (`struct Node { children: Vec<Node> }`,
     -- `Box<Node>`, `*Node`): an opaque `fn first_child(n: *Node) -> &n *Node`
     -- yields a `*Node` backed by `n.children`'s buffer rather than `n` itself.
-    return false while container_owns_buffer_of_elem(
-        unit,
-        slot_pt,
-        slot_pt,
-        Slice<TermId>.empty(),
-        0u32,
-        .body = ir,
-        .ty_env = st.ty_env,
-    )
-        or pointer_targets_aliased_by(unit, slot_pt, slot_pt);
-    true
+    -- Paths are checked on every use. Only the recursive layout check
+    -- below is independent of the place, slot and depth of this kill.
+    let key = TypeRef.with_env(slot_pt, st.ty_env);
+    if memo is cache? do {
+        if cache.active.* {
+            if cache.direct.get(key) is answer? do { return answer; }
+        }
+    }
+    let recursive =
+        container_owns_buffer_of_elem(
+            unit,
+            slot_pt,
+            slot_pt,
+            Slice<TermId>.empty(),
+            0u32,
+            .body = ir,
+            .ty_env = st.ty_env,
+        )
+            or pointer_targets_aliased_by(unit, slot_pt, slot_pt);
+    if memo is cache? do {
+        if cache.active.* and cache.direct.len() < 512usize {
+            let _ = cache.direct.insert(key, not recursive);
+        }
+    }
+    not recursive
 }
 
 fn formal_type_ref(body: *luna_body_ir.BodyIr, root: places.Root, ordinal: u32) -> ?TypeRef {
@@ -1443,15 +1459,21 @@ fn resolve_nominal_args(
     out: *Vec<TermId>,
     .reject_captured_bound: bool = false,
 ) -> bool {
-    var resolved = Vec<TermId>.new();
     let n = if pool.tag_of(term) == RawTermTag.nominal_nullary {
         2usize
     } else {
         pool.extra_slice(term).len_usize().max(2usize)
     }
+    var resolved = Vec<TermId>.with_capacity(n - 2usize);
     for i in 2usize..n {
         let raw? = pool.extra_word(term, i) else { return false; }
         let arg? = TermId.from_raw(raw) else { return false; }
+        -- No ambient bindings and no peeling means identity, including
+        -- open arguments. Reject only a bound captured from a parent.
+        if env.is_empty() {
+            resolved.push(arg);
+            continue;
+        }
         let res = resolve_in_env(pool, arg, env, .peel = false);
         if
             reject_captured_bound
@@ -3146,6 +3168,15 @@ fn regions_may_alias(
     }
 }
 
+-- This cache is ordered. A caller's runtime environment affects
+-- quote-handle recognition, even on a hit for both interned heads.
+struct PointeePair {
+    first: TypeRef,
+    second: TypeRef,
+}
+
+derive Clone, Copy, Eq, Hash for PointeePair;
+
 fn pointee_types_may_alias(
     fc: *luna_fcu.Fcu,
     body: *luna_body_ir.BodyIr,
@@ -3154,6 +3185,30 @@ fn pointee_types_may_alias(
     b: TermId,
     env_b: RuntimeEnvId,
     .a_env: Slice<TermId> = Slice<TermId>.empty(),
+    .memo: ?*AliasMemo = null,
+) -> bool {
+    -- A nested generic field can borrow a separate substitution slice.
+    -- Never retain it, or key the result only by the uninstantiated core.
+    let cache? = memo else { return compare_pointees(fc, body, a, env_a, b, env_b, a_env); }
+    return compare_pointees(fc, body, a, env_a, b, env_b, a_env) while not cache.active.*
+        or not a_env.is_empty();
+    let key = PointeePair { first: TypeRef.with_env(a, env_a), second: TypeRef.with_env(b, env_b) }
+    if cache.pairs.get(key) is answer? do { return answer; }
+    let answer = compare_pointees(fc, body, a, env_a, b, env_b, a_env);
+    if cache.pairs.len() < 1024usize {
+        let _ = cache.pairs.insert(key, answer);
+    }
+    answer
+}
+
+fn compare_pointees(
+    fc: *luna_fcu.Fcu,
+    body: *luna_body_ir.BodyIr,
+    a: TermId,
+    env_a: RuntimeEnvId,
+    b: TermId,
+    env_b: RuntimeEnvId,
+    a_env: Slice<TermId>,
 ) -> bool {
     let empty = Slice<TermId>.empty();
     return true while subobject_pair_may_alias(fc, a, b, .a_env = a_env, .allow_raw_byte = true)
@@ -4527,9 +4582,28 @@ struct CachedAlias {
 
 derive Clone, Copy for CachedAlias;
 
+struct StorageQuery {
+    left: Place,
+    right: Place,
+    drop_trait: ?DeclId,
+    direct_capture: bool,
+}
+
+derive Clone, Copy, Eq for StorageQuery;
+
+struct CachedStorage {
+    key: StorageQuery,
+    disjoint: bool,
+}
+
+derive Clone, Copy for CachedStorage;
+
 struct AliasMemo {
     active: bool = false,
-    rows: std.collections.HashMap<u64, CachedAlias> = std.collections.HashMap<u64, CachedAlias>.new(),
+    rows: HashMap<u64, CachedAlias> = HashMap<u64, CachedAlias>.new(),
+    storage: HashMap<u64, CachedStorage> = HashMap<u64, CachedStorage>.new(),
+    direct: HashMap<TypeRef, bool> = HashMap<TypeRef, bool>.new(),
+    pairs: HashMap<PointeePair, bool> = HashMap<PointeePair, bool>.new(),
 }
 
 fn place_hash(p: Place) -> u64 {
@@ -4541,7 +4615,47 @@ fn place_hash(p: Place) -> u64 {
 impl AliasMemo {
     fn reset_active(*self) {
         self.rows.clear();
+        self.storage.clear();
+        self.direct.clear();
+        self.pairs.clear();
         self.active.* = true;
+    }
+
+    -- Cache only the two structural proofs. Isolation, carried origins,
+    -- and declared separation depend on flow state at the call site.
+    fn disjoint_storage(
+        *self,
+        fc: *luna_fcu.Fcu,
+        body: *luna_body_ir.BodyIr,
+        a: Place,
+        b: Place,
+        .drop_trait: ?DeclId = null,
+        .scope: ?graphs.ClosureScope = null,
+        .direct_capture: bool = false,
+    ) -> bool {
+        let key = StorageQuery { left: a, right: b, drop_trait: drop_trait, direct_capture: direct_capture }
+        let slot =
+            (place_hash(a) *% 65599u64 +% place_hash(b)) *% 2u64 +% direct_capture.select(1u64, 0u64);
+        if self.active.* {
+            if self.storage.get(slot) is row? do {
+                return row.disjoint while row.key == key;
+            }
+        }
+        let answer =
+            typed_buffer_disjoint_from_direct_local(
+                fc,
+                body,
+                a,
+                b,
+                .drop_trait = drop_trait,
+                .scope = scope,
+                .direct_capture = direct_capture,
+            )
+                or distinct_stack_owning_buffers(fc, body, a, b, .drop_trait = drop_trait, .scope = scope);
+        if self.active.* and self.storage.len() < 4096usize {
+            let _ = self.storage.insert(slot, CachedStorage { key: key, disjoint: answer });
+        }
+        answer
     }
 
     fn check(
@@ -4576,7 +4690,18 @@ impl AliasMemo {
             drop_trait: drop_trait,
         }
         let word = if ty is t? do { t.raw_u32().as(u64) } else { u64.MAX }
-        let slot = (place_hash(p) *% 65599u64 +% place_hash(link.place)) *% 16777619u64 +% word;
+        -- Structural and transported views of the same typed slot are
+        -- often queried in alternation. Keep both hot and compare the
+        -- complete key before using any hit.
+        let flags =
+            key.structural.select(1u64, 0u64)
+                + key.projected.select(2u64, 0u64)
+                + key.direct_repack.select(4u64, 0u64)
+                + key.transported.select(8u64, 0u64)
+                + key.alloc_only.select(16u64, 0u64)
+                + key.with_solver.select(32u64, 0u64);
+        let pair = place_hash(p) *% 65599u64 +% place_hash(link.place);
+        let slot = (pair *% 16777619u64 +% word) *% 64u64 +% flags;
         if self.active.* {
             if self.rows.get(slot) is row? do {
                 return row.result while row.key == key;
@@ -4591,6 +4716,7 @@ impl AliasMemo {
                 .ptc = ptc,
                 .drop_trait = drop_trait,
                 .alloc_only = alloc_only,
+                .memo = self,
                 .scope = scope,
             );
         if self.active.* and self.rows.len() < 4096usize {
@@ -4608,6 +4734,7 @@ fn kill_may_invalidate_view(
     .ptc: ?*luna_resolution.PtcSolver = null,
     .drop_trait: ?DeclId = null,
     .alloc_only: bool = false,
+    .memo: ?*AliasMemo = null,
     .scope: ?graphs.ClosureScope = null,
 ) -> bool {
     let q = link.place;
@@ -4674,7 +4801,7 @@ fn kill_may_invalidate_view(
                 .from_raw(fc.pool.data_of(p_opt_ptr_ty)) is a? and TermId
                 .from_raw(fc.pool.data_of(q_opt_ptr_ty)) is b? do
         {
-            return false while not pointee_types_may_alias(fc, body, a, raw_p.env, b, raw_q.env);
+            return false while not pointee_types_may_alias(fc, body, a, raw_p.env, b, raw_q.env, .memo = memo);
             let pa = peel_type(fc.pool, a);
             let pb = peel_type(fc.pool, b);
             return false while pa == pb;
@@ -4821,7 +4948,9 @@ fn kill_may_invalidate_view(
                     if
                         owner.env.is_empty()
                             and distinct
-                            and slot_is_direct_pointer_to_place(fc, body, link.slot, q, p, .scope = scope)
+                            and slot_is_direct_pointer_to_place(
+                                fc, body, link.slot, q, p, .scope = scope, .memo = memo,
+                            )
                     {
                         let slot? = slot_type(body, link.slot) else { return true; }
                         let ptr = peel_type(fc.pool, slot);
@@ -4879,7 +5008,7 @@ fn kill_may_invalidate_view(
     if p_is_opt_ptr and q_is_opt_ptr {
         let a? = TermId.from_raw(fc.pool.data_of(p_opt_ptr_ty)) else { return true; }
         let b? = TermId.from_raw(fc.pool.data_of(q_opt_ptr_ty)) else { return true; }
-        if not pointee_types_may_alias(fc, body, a, raw_p.env, b, raw_q.env) {
+        if not pointee_types_may_alias(fc, body, a, raw_p.env, b, raw_q.env, .memo = memo) {
             return false;
         }
         if
@@ -4918,13 +5047,69 @@ fn kill_may_invalidate_view(
         if has_sp and p.indirect == 0u32 and p.depth > 0u32 {
             if sp.region is .direct_slot { ty: p_slot_ty, owner_ty: _ } do {
                 let rp = resolve_in_env(fc.pool, p_slot_ty, sp.env.as_slice());
-                return pointee_types_may_alias(fc, body, rp.core, sp.ty_env, b, raw_q.env, .a_env = rp.env);
+                return pointee_types_may_alias(
+                    fc, body, rp.core, sp.ty_env, b, raw_q.env, .a_env = rp.env, .memo = memo,
+                );
             }
         }
         return true;
     }
     return false while q_is_ptr and memory_flow.read_only_view_type(fc, p_ty);
     true
+}
+
+test alias_memo_preserves_projection_checks_and_substitution_frames {
+    var unit = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let decl = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(decl, [TermId.ty_u32].as_slice()));
+    let owner = fc.pool.alloc_term(.nominal_nullary, decl.raw_u32());
+    let ptr = fc.pool.alloc_term(.pointer, owner.raw_u32());
+    var b = luna_body_ir.BodyIrBuilder.new(fc.decls.add());
+    let slot =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: TypeRef.pure_core(ptr),
+                    is_param: true,
+                    is_mutable: true,
+                    is_comptime: false,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let root = b.push_expr(.unit, 0u64, TypeRef.pure_core(TermId.ty_void));
+    let body = b.finish(root).unwrap();
+    let p = Place { root: .param, ordinal: 0u32 }
+    let field = p.project(0u32, root).unwrap();
+    let deref = p.pointee(root).unwrap();
+    var memo = AliasMemo {}
+    memo.reset_active();
+    for _ in 0usize..2usize {
+        std.panic.assert(slot_is_direct_pointer_to_place(fc, body.ref, .local(slot), p, field, .memo = memo.ref));
+        std.panic.assert(not slot_is_direct_pointer_to_place(fc, body.ref, .local(slot), p, deref, .memo = memo.ref));
+    }
+    let bound = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let empty = RuntimeEnvId.empty;
+    std.panic.assert(pointee_types_may_alias(fc, body.ref, bound, empty, TermId.ty_u32, empty, .memo = memo.ref));
+    for ty in [TermId.ty_u64, TermId.ty_u32] {
+        let aliases = pointee_types_may_alias(
+            fc,
+            body.ref,
+            bound,
+            empty,
+            TermId.ty_u32,
+            empty,
+            .a_env = [ty].as_slice(),
+            .memo = memo.ref,
+        );
+        std.panic.assert_eq(aliases, ty == TermId.ty_u32);
+    }
+    std.panic.assert_eq(memo.pairs.len(), 1usize);
+    std.panic.assert_eq(memo.direct.len(), 1usize);
+    memo.reset_active();
+    std.panic.assert(memo.direct.is_empty() and memo.pairs.is_empty());
 }
 
 test typed_payload_suffix_requires_a_declared_receiver_and_exact_projection {
@@ -5080,6 +5265,16 @@ fn check_payload_projection(direct: bool) {
         .panic
         .assert_eq(distinct_stack_owning_buffers(fc, body.ref, local, single, .drop_trait = drop), direct);
     std.panic.assert(not distinct_stack_owning_buffers(fc, body.ref, single, pointer, .drop_trait = drop));
+    -- The trait is part of the key even when both place paths hash to
+    -- the same row. A miss must never reuse a different Drop witness.
+    var memo = AliasMemo { active: true }
+    for _ in 0usize..2usize {
+        std.panic.assert_eq(memo.disjoint_storage(fc, body.ref, single, local, .drop_trait = drop), direct);
+        std.panic.assert(not memo.disjoint_storage(fc, body.ref, single, local));
+        std.panic.assert(not memo.disjoint_storage(fc, body.ref, single, pointer, .drop_trait = drop));
+    }
+    memo.reset_active();
+    std.panic.assert(memo.storage.is_empty());
     std.panic.assert(not owned_element_chain(fc, body.ref, chain, destructor, null));
     std.panic.assert(projected_owned_storage(fc, body.ref, target, drop, null, storage.ref));
     std.panic.assert(storage.traversed_non_owning);

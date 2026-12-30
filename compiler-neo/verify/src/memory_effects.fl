@@ -18,6 +18,7 @@ use oracle.{Behavior, Draft, Oracle}
 use passes.{CleanupSite, MemoryIssue, VerifyErr, fcu_verify_outcomes}
 use places.{Action, Fact, Place}
 use signatures.Signature;
+use std.collections.HashMap;
 use std.prelude.*;
 
 pub struct MemoryEffects {
@@ -48,7 +49,83 @@ fn separation_arguments(body: *BodyIr, site: Call, f: Fact) -> ?passes.CallEvide
     passes.CallEvidence.separation { left: left, right: right }
 }
 
+-- A root representation proof depends on the full runtime environment.
+-- Keep the modes separate. A global allocator value can be transported
+-- without establishing that a loaded address is global.
+struct LayoutFacts {
+    independent: ?bool = null,
+    transported: ?bool = null,
+    addresses: ?bool = null,
+    holds_views: ?bool = null,
+}
+
+derive Clone, Copy for LayoutFacts;
+
+struct LayoutMemo {
+    rows: HashMap<TypeRef, LayoutFacts> = HashMap<TypeRef, LayoutFacts>.new(),
+}
+
+impl LayoutMemo {
+    -- The proof budget is per root. Never use a cached child to bypass
+    -- a depth or work limit during the recursive representation walk.
+    fn independent(
+        *self,
+        fc: *Fcu,
+        ty: TypeRef,
+        .transported: bool = false,
+        .addresses: bool = false,
+    ) -> bool {
+        if ty.core.is_preinterned() and ty.env.is_empty() {
+            return element_origins.dependency_free(fc, ty, .transported = transported, .addresses = addresses);
+        }
+        var row = self.rows.get(ty).unwrap_or(LayoutFacts {});
+        let known = if not transported {
+            row.independent
+        } else if addresses {
+            row.addresses
+        } else {
+            row.transported
+        }
+        if known is prior? do {
+            return prior;
+        }
+        let result =
+            element_origins.dependency_free(fc, ty, .transported = transported, .addresses = addresses);
+        if not transported {
+            row.independent = result;
+        } else if addresses {
+            row.addresses = result;
+        } else {
+            row.transported = result;
+        }
+        if self.rows.len() < 4096usize {
+            let _ = self.rows.insert(ty, row);
+        }
+        result
+    }
+
+    fn holds_views(
+        *self,
+        fc: *Fcu,
+        ty: TypeRef,
+        drop_trait: ?DeclId,
+        clone_trait: ?DeclId,
+    ) -> !VerifyErr bool {
+        var row = self.rows.get(ty).unwrap_or(LayoutFacts {});
+        if row.holds_views is known? do {
+            return known;
+        }
+        let result = type_can_hold_views(fc, ty, drop_trait, clone_trait, 0u32)!;
+        if self.rows.len() < 4096usize {
+            row.holds_views = result;
+            let _ = self.rows.insert(ty, row);
+        }
+        result
+    }
+}
+
 struct Analysis {
+    layouts: LayoutMemo = LayoutMemo {},
     instance: InstanceBindings = InstanceBindings {},
     bounds: outcome_cases.Bounds = outcome_cases.Bounds {},
     drop_calls: ?*drop_effects.DropCalls = null,
@@ -1675,8 +1752,7 @@ impl Analysis {
                     }
                 }
                 if
-                    not element_origins
-                        .dependency_free(self.fc.*, body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!)
+                    not self.layouts.independent(self.fc.*, body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!)
                 {
                     graph.transfer(.register(x), reg, id)!;
                 }
@@ -1777,8 +1853,7 @@ impl Analysis {
                     }
                 }
                 if
-                    not element_origins
-                        .dependency_free(self.fc.*, body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!)
+                    not self.layouts.independent(self.fc.*, body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!)
                 {
                     self.aggregate(graph, id, arguments, 1usize)!;
                 }
@@ -1790,7 +1865,7 @@ impl Analysis {
                 -- computation. It can contribute a dependency to the
                 -- handler result only if that result can carry one.
                 let result = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!;
-                if not element_origins.dependency_free(self.fc.*, result, .transported = true) {
+                if not self.layouts.independent(self.fc.*, result, .transported = true) {
                     self.effects(graph, handlers, computation, id)!;
                 }
                 graph.invalidate(Place { root: .temporary, ordinal: id.raw_u32() }, id);
@@ -2238,7 +2313,7 @@ impl Analysis {
         return false while not element_origins.is_generic_return(fc.pool, result);
         let ty? = self.body.*.ty_of(id) else { return false; }
         let core = alias_domain.peel_type(fc.pool, ty.core);
-        element_origins.dependency_free(fc, TypeRef.with_env(core, ty.env))
+        self.layouts.independent(fc, TypeRef.with_env(core, ty.env))
             and not alias_domain
                 .nominal_has_memory_view_spec(
                     fc,
@@ -2277,7 +2352,7 @@ impl Analysis {
                     .scoped_formal(body, .env_param, i.as(u32), scope, .capture_local = local) else {
                     return false;
                 }
-                return false while not element_origins.dependency_free(self.fc.*, ty);
+                return false while not self.layouts.independent(self.fc.*, ty);
             }
             return true;
         }
@@ -2309,7 +2384,7 @@ impl Analysis {
 
         -- An empty graph alone cannot discharge an abstract or
         -- recursive operand. Require independent type evidence.
-        element_origins.dependency_free(self.fc.*, ty)
+        self.layouts.independent(self.fc.*, ty)
     }
 
     -- An unmodified incoming value cannot already contain the address of
@@ -2370,8 +2445,7 @@ impl Analysis {
         let actual = site.argument(body, path.ordinal.as(usize))!;
         let ty = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
         let fc = self.fc.*;
-        return false while not element_origins
-            .dependency_free(fc, ty, .transported = true, .addresses = true);
+        return false while not self.layouts.independent(fc, ty, .transported = true, .addresses = true);
         self.owned_buffers(other)
     }
 
@@ -2635,8 +2709,7 @@ impl Analysis {
             let ir = self.body.*;
             let actual = site.argument(ir, f.place.ordinal.as(usize))!;
             let ty = ir.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
-            return while element_origins
-                .dependency_free(self.fc.*, ty, .transported = true, .addresses = true);
+            return while self.layouts.independent(self.fc.*, ty, .transported = true, .addresses = true);
         }
 
         -- A recursive return may still lack its draft origins. Once the
@@ -2723,8 +2796,11 @@ impl Analysis {
                                     and isolated_direct_disjoint(t, p.ordinal))
                                 or (graph.is_isolated_direct(t, .carried = f.target.carried)
                                     and isolated_direct_disjoint(p, t.ordinal))
-                                or alias_domain
-                                    .typed_buffer_disjoint_from_direct_local(
+                                or self
+                                    .output
+                                    .resources
+                                    .aliases
+                                    .disjoint_storage(
                                         self.fc.*,
                                         self.body.*,
                                         p,
@@ -2732,15 +2808,6 @@ impl Analysis {
                                         .drop_trait = self.output.resources.drop_trait.*,
                                         .scope = self.output.resources.scope.*,
                                         .direct_capture = direct_capture,
-                                    )
-                                or alias_domain
-                                    .distinct_stack_owning_buffers(
-                                        self.fc.*,
-                                        self.body.*,
-                                        p,
-                                        t,
-                                        .drop_trait = self.output.resources.drop_trait.*,
-                                        .scope = self.output.resources.scope.*,
                                     ));
                     continue while isolated_sep;
                     if formal.carried and formal.root == .param and formal.depth == 0u32 {
@@ -3133,6 +3200,17 @@ impl Analysis {
             }
         }
 
+        -- Opaque fallback and inferred return relocation consult the
+        -- same instantiated result. Concrete declared bounds skip it.
+        let call_scalar_result = if d.default_bound or not d.declared_bound or d.parametric_returns {
+            if body.ty_of(id) is call_ty? do {
+                self.layouts.independent(fc, call_ty)
+            } else {
+                false
+            }
+        } else {
+            false
+        }
         if d.default_bound {
             let observe = d.behavior.flags.is_spec;
             let resources = self.output.resources;
@@ -3190,12 +3268,7 @@ impl Analysis {
             -- excluding inputs the signature does not borrow from.
             -- A closed set of element source slots follows directly
             -- from the type. A closure may carry additional captures.
-            let scalar_result = if body.ty_of(id) is call_ty? do {
-                element_origins.dependency_free(fc, call_ty)
-            } else {
-                false
-            }
-            var infer_result = not d.empty_result and not scalar_result;
+            var infer_result = not d.empty_result and not call_scalar_result;
             for i in 0usize..d.facts.len() {
                 if
                     (not d.parametric_returns or d.transports_elements)
@@ -3325,11 +3398,6 @@ impl Analysis {
             }
             results.push(result);
         }
-        let call_scalar_result = if self.body.*.ty_of(id) is call_ty? do {
-            element_origins.dependency_free(self.fc.*, call_ty)
-        } else {
-            false
-        }
         -- An explicit source on a polymorphic result restricts the views
         -- carried by R. A scalar instantiation has no such dependency.
         -- Keep concrete return contracts and opaque descriptors, including
@@ -3346,12 +3414,11 @@ impl Analysis {
         }
         let empty_elements =
             (d.transports_elements
-                and not (type_can_hold_views(
+                and not (self.layouts.holds_views(
                     self.fc.*,
                     self.body.*.ty_of(id).unwrap(),
                     self.output.resources.drop_trait.*,
                     self.output.resources.clone_trait.*,
-                    0u32,
                 )!))
                 or ((not d.declared_bound or d.parametric_returns) and call_scalar_result)
                 or scalar_instance;
@@ -3569,12 +3636,11 @@ impl Analysis {
             continue while fc.pool.tag_of(dst_carrier) != RawTermTag.pointer;
             let pointee_core? = TermId.from_raw(fc.pool.data_of(dst_carrier)) else { continue; }
             let pointee_ty = luna_pool.TypeRef.with_env(pointee_core, dst_ty.env);
-            continue while not (type_can_hold_views(
+            continue while not (self.layouts.holds_views(
                 fc,
                 pointee_ty,
                 self.output.resources.drop_trait.*,
                 self.output.resources.clone_trait.*,
-                0u32,
             )!);
 
             let dst_origins =
@@ -3603,12 +3669,11 @@ impl Analysis {
                         if body.locals_slice().get(local.index()) is meta? do {
                             if
                                 not meta.is_comptime and (meta.is_param or meta.is_env_param)
-                                    and (type_can_hold_views(
+                                    and (self.layouts.holds_views(
                                         fc,
                                         meta.ty,
                                         self.output.resources.drop_trait.*,
                                         self.output.resources.clone_trait.*,
-                                        0u32,
                                     )!)
                             {
                                 other_origins.push(Place.local(body, local)!);
@@ -4026,6 +4091,9 @@ where
     let count = ctx.body.*.expr_count();
     ctx.bounds.* = outcome_cases.Bounds {}
     ctx.output.resources.aliases.reset_active();
+    -- A closure and its enclosing body may use different trait scopes.
+    -- Each region has frozen layout metadata and fixed Drop/Clone traits.
+    ctx.layouts.rows.clear();
 
     if region.closure.is_none() {
         ctx
