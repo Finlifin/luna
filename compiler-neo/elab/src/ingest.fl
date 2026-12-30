@@ -98,6 +98,7 @@ pub struct LanguageItems {
     standalone: bool,
     anchors: HashMap<u32, ?DeclId>,
     anchor_keys: Vec<u32>,
+    protocols: Vec<Tuple<Protocol, DeclId>>,
 }
 
 fn record_u32(table: *HashMap<u32, ?DeclId>, keys: *Vec<u32>, key: u32, decl: DeclId) {
@@ -144,6 +145,7 @@ impl LanguageItems {
         Self {
             anchors: HashMap<u32, ?DeclId>.new(),
             anchor_keys: Vec<u32>.new(),
+            protocols: Vec<Tuple<Protocol, DeclId>>.new(),
             symbols: HashMap<SymId, ?DeclId>.new(),
             symbol_keys: Vec<SymId>.new(),
             standalone: true,
@@ -209,6 +211,7 @@ impl LanguageItems {
                 }
             }
         }
+        result.ref.freeze_protocols();
         result
     }
 
@@ -225,22 +228,19 @@ impl LanguageItems {
         -- never by package name, module path, declaration spelling, or prefix.
         for i in 0usize..count {
             let file = if input.files is files? do { files[i] } else { input.hir }
+            continue while pkg_opt != file.pkg.* and not trusted(input, file.pkg.*);
             let range = if input.ranges is ranges? do { ranges[i].* } else { input.range }
             let owners = file.owners_slice();
-            let is_trusted_pkg = (pkg_opt == file.pkg.*) or trusted(input, file.pkg.*);
             for j in 0usize..owners.len() {
                 let owner = owners[j].*;
                 let id = DeclId.new(range.start() + j.as(u32)).unwrap();
 
-                if is_trusted_pkg {
-                    if symbol_of(file, owner) is symbol? do {
-                        record(result.ref.symbols, result.ref.symbol_keys, symbol, id);
-                    }
+                if symbol_of(file, owner) is symbol? do {
+                    record(result.ref.symbols, result.ref.symbol_keys, symbol, id);
                 }
 
                 let anchor? = infra_attrs.decl_builtin_id(fc, input, id) else { continue; }
                 continue while not anchor.is_language_item();
-                continue while not is_trusted_pkg;
                 if anchor.is_trait_protocol() {
                     continue while owner.item_tag != .trait_def
                         or owner.modifiers.is_comptime != anchor.is_comptime_protocol();
@@ -249,20 +249,31 @@ impl LanguageItems {
                 record_u32(result.ref.anchors, result.ref.anchor_keys, anchor.code(), id);
             }
         }
+        result.ref.freeze_protocols();
         result
+    }
+
+    -- Resolve ambiguity and relocation before sharing the catalog.
+    -- Each body still owns its registration stack and rollback marks.
+    fn freeze_protocols(*self) {
+        self.protocols.reserve(self.anchor_keys.len());
+        for i in 0usize..self.anchor_keys.len() {
+            let code = self.anchor_keys.get(i).unwrap();
+            let anchor? = BuiltinId.from_code(code) else { continue; }
+            let declaration? = self.anchor_decl(anchor) else { continue; }
+            if protocol(anchor) is key? do {
+                self.protocols.push((key, declaration));
+            }
+        }
     }
 
     fn bind(*self, overlay: *ImplOverlay) {
         if self.standalone.* {
             overlay.use_standalone_primitives();
         }
-        for i in 0usize..self.anchor_keys.len() {
-            let code = self.anchor_keys.get(i).unwrap();
-            let anchor? = BuiltinId.from_code(code) else { continue; }
-            let declaration? = self.anchor_decl(anchor) else { continue; }
-            if protocol(anchor) is key? do {
-                overlay.register(key, declaration);
-            }
+        for i in 0usize..self.protocols.len() {
+            let (key, declaration) = self.protocols.get(i).unwrap();
+            overlay.register(key, declaration);
         }
     }
 }
@@ -409,6 +420,28 @@ test repeated_exports_of_one_declaration_preserve_its_protocol {
     let restored = LanguageItems.from_records(false, rows.as_slice(), .decl_base = 40u32);
     std.panic.assert_eq(restored.anchor_decl(.lang_comptime_eq), DeclId.new(42u32));
     std.panic.assert_eq(restored.export_records().len(), 1usize);
+}
+
+test protocol_registration_rollback_is_local_to_the_body {
+    let original = DeclId.new(2u32).unwrap();
+    let other = DeclId.new(3u32).unwrap();
+    let rows = [
+        (RECORD_ANCHOR, SymId.empty, original, BuiltinId.lang_copy.code()),
+        (RECORD_ANCHOR, SymId.empty, original, BuiltinId.lang_comptime_eq.code()),
+        (RECORD_ANCHOR, SymId.empty, other, BuiltinId.lang_comptime_eq.code()),
+    ];
+    let catalog = LanguageItems.from_records(false, rows.as_slice(), .decl_base = 40u32);
+    var left = ImplOverlay.new();
+    var right = ImplOverlay.new();
+    left.register(.resource(.copy), other);
+    let mark = left.checkpoint();
+    catalog.ref.bind(left.ref);
+    std.panic.assert_eq(left.lookup(.resource(.copy)), DeclId.new(42u32));
+    left.rollback(mark);
+    catalog.ref.bind(right.ref);
+    std.panic.assert_eq(left.lookup(.resource(.copy)), DeclId.new(3u32));
+    std.panic.assert_eq(right.lookup(.resource(.copy)), DeclId.new(42u32));
+    std.panic.assert(right.lookup(.staged(.lang_comptime_eq)).is_none());
 }
 
 test protocol_catalog_preserves_ambiguity_and_ignores_legacy_pairs {
