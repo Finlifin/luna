@@ -381,6 +381,22 @@ test mounted_upstream_image_supports_verify_fn_unit_spec_and_trait_conformance {
     }
 }
 
+fn private_call_bodies(ids: Slice<DeclId>, targets: Slice<?usize>) -> Vec<BodyIr> {
+    var bodies = Vec<BodyIr>.with_capacity(targets.len());
+    let ty = TypeRef.pure_core(TermId.ty_unit);
+    for i in 0usize..targets.len() {
+        var builder = BodyIrBuilder.new(ids[i].*);
+        let root = if targets[i].* is next? do {
+            let callee = builder.push_expr(RawOp.function, ids[next].*.raw_u32().as(u64), ty);
+            builder.call(callee, Slice<ExprId>.empty(), ty).unwrap()
+        } else {
+            builder.push_expr(RawOp.unit, 0u64, ty)
+        }
+        bodies.push(builder.finish(root).unwrap());
+    }
+    bodies
+}
+
 test private_waves_separate_dependencies_and_preserve_certificate_order {
     -- Two independent chains in caller-first order and a recursive pair.
     var bodies = Vec<BodyIr>.new();
@@ -464,6 +480,55 @@ test private_waves_separate_dependencies_and_preserve_certificate_order {
     std.panic.assert_eq(loaded.len(), expected.len());
     for i in 0usize..loaded.len() {
         std.panic.assert_eq(loaded[i].summary.summary_hash.*, expected[i].summary.summary_hash.*);
+    }
+}
+
+test private_terminal_callers_share_one_inference_wave_across_chain_depths {
+    -- 0 -> 1 -> 2, 3 -> 4, and an isolated function 5. Callers 0, 3
+    -- and 5 can run together once both producer chains have completed.
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<fc.ref>.new(0u16);
+    var overlay = ImplOverlay.new();
+    let targets: Array<?usize, 6usize> = [1usize, 2usize, null, 4usize, null, null];
+    let rounds = [2usize, 1usize, 0usize, 2usize, 0usize, 2usize];
+    let counts = [2usize, 1usize, 3usize];
+    var ids = Vec<DeclId>.new();
+    for _ in 0usize..targets.len() {
+        ids.push(fc.ref.decls.add());
+    }
+    let bodies = private_call_bodies(ids.as_slice(), targets.as_slice());
+    var views = Vec<*BodyIr>.new();
+    for i in 0usize..bodies.len() {
+        views.push(bodies[i]);
+    }
+    var round = 0usize;
+    let checked = verify_scheduled(pt.ref, views.as_slice(), overlay.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected terminal caller diagnostic"),
+        run_verification(tasks) => {
+            if tasks[0usize].phase() == "infer" {
+                std.panic.assert(round < counts.len());
+                std.panic.assert_eq(tasks.len(), counts[round].*);
+                for i in 0usize..tasks.len() {
+                    let owner = tasks[i].owner();
+                    for j in 0usize..ids.len() {
+                        if owner == ids[j].* {
+                            std.panic.assert_eq(round, rounds[j].*);
+                        }
+                    }
+                }
+                round += 1usize;
+            }
+            for i in 0usize..tasks.len() {
+                tasks[tasks.len() - i - 1usize].run(i);
+            }
+        },
+    }
+    let results = checked.unwrap();
+    std.panic.assert_eq(round, counts.len());
+    std.panic.assert_eq(results.len(), targets.len());
+    for i in 0usize..results.len() {
+        let flags = results[i].summary.flags.*;
+        std.panic.assert(flags.terminates);
     }
 }
 

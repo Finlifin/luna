@@ -289,6 +289,7 @@ struct Schedule {
     remaining: Vec<usize> = Vec<usize>.new(),
     consumers: Vec<Vec<usize>> = Vec<Vec<usize>>.new(),
     ready: Vec<usize> = Vec<usize>.new(),
+    terminal: Vec<usize> = Vec<usize>.new(),
 }
 
 impl Schedule {
@@ -303,6 +304,29 @@ impl Schedule {
                 self.ready.push(i);
             }
         }
+    }
+
+    -- A nonrecursive caller with no consumers cannot unblock any other
+    -- component. Collect these callers across frontiers so a long body
+    -- does not stall every dependency level. Keep even terminal cycles
+    -- on the critical path because they may need several more rounds.
+    fn take_wave(*self, order: Slice<Component>, active: *Vec<usize>) -> bool
+    where requires separated(self, active)
+    {
+        active.clear();
+        for i in 0usize..self.ready.len() {
+            let index = self.ready[i].*;
+            if self.consumers[index].is_empty() and not order[index].cyclic.* {
+                self.terminal.push(index);
+            } else {
+                active.push(index);
+            }
+        }
+        self.ready.clear();
+        if active.is_empty() {
+            active.append(self.terminal);
+        }
+        not active.is_empty()
     }
 
     fn finish(*self, index: usize) {

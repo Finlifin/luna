@@ -338,9 +338,7 @@ impl Wave {
         var completed = 0usize;
         var active = Vec<usize>.new();
         var wave_members = Vec<usize>.new();
-        while not plan.ready.is_empty() {
-            active.clear();
-            active.append(plan.ready);
+        while plan.take_wave(order.as_slice(), active.ref) {
             for i in 0usize..active.len() {
                 let index = active[i].*;
                 let component = order[index];
