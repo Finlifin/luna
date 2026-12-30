@@ -135,28 +135,33 @@ use std.sync.{Arc, Mutex, Send}
 -- Keep their original columns. In particular, a first parse is never a
 -- revision cache hit and need not be serialized, hashed or reparsed.
 struct Fresh {
-    module: ModuleId,
     tree: AstSnapshot,
     strings: StringPool,
 }
 
--- Detached syntax and a private, unlocked string pool are moved once.
-unsafe impl Send for Fresh {}
-
-struct ParseJob {
-    sources: *SourceMap,
-    file: FileId,
+struct ParseSlot {
     module: ModuleId,
-    done: Arc<Mutex<Vec<Fresh>>>,
+    file: FileId,
+    result: ?Fresh = null,
 }
 
--- The map remains immutable until the whole group joins. No worker
--- touches the session pool, the macro registry or the diagnostic sink.
+struct ParseWindow {
+    sources: *SourceMap,
+    slots: Slice<?ParseSlot>,
+}
+
+struct ParseJob {
+    window: *ParseWindow,
+    index: usize,
+}
+
+-- The source map stays immutable until the join. Each job can write
+-- only its own slot. No worker touches the session's string pool.
 unsafe impl Send for ParseJob {}
 
 -- Quote the job's source identities for the lifetime of the parse.
 -- No stack-local source ID participates in the published columns.
-fn parse_fresh(module: ModuleId) -> ?Fresh
+fn parse_fresh() -> ?Fresh
 where
     quote map: *SourceMap,
     quote file: FileId,
@@ -182,26 +187,41 @@ where
     }
     return null while diagnosed;
     let tree = AstSnapshot.detach<map, file>(ast);
-    Fresh { module: module, tree: tree, strings: strings }
+    Fresh { tree: tree, strings: strings }
 }
 
 impl Task for ParseJob {
     fn run(self, worker: usize) -> Control {
-        let map = self.sources;
-        let file = self.file;
-        let fresh? = parse_fresh<map, file>(self.module) else { return Control.proceed; }
-        let cell = self.done.as_ref();
-        let guard = cell.lock();
-        guard.as_ptr().push(fresh);
+        let map = self.window.sources.*;
+        let row? = self.window.slots.*[self.index] else { return Control.proceed; }
+        let file = row.file.*;
+        row.result.* = parse_fresh<map, file>();
         Control.proceed
     }
+}
+
+fn parse_window(pool: *ThreadPool<ParseJob>, window: *ParseWindow, weights: Slice<u32>) -> bool
+where
+    outcomes modify(pool, window) and kill(pool) and read(weights) and io_effect(),
+{
+    var tasks = TaskGroup<ParseJob>.new();
+    let count = window.slots.*.len();
+    for i in 0usize..count {
+        tasks.push(ParseJob { window: window, index: i });
+    }
+    let stats = pool.try_run_batch_lpt(tasks.ref, weights)! {
+        _ => return false,
+    }
+    not stats.cancelled() and stats.completed() == count
 }
 
 struct ParseBatch {
     workers: usize,
     threads: ?ThreadPool<ParseJob> = null,
     next: usize = 0usize,
-    ready: Vec<Fresh> = Vec<Fresh>.new(),
+    cursor: usize = 0usize,
+    count: usize = 0usize,
+    ready: Vec<?ParseSlot>,
 }
 
 impl ParseBatch {
@@ -217,13 +237,13 @@ impl ParseBatch {
     ) {
         return while self.workers.* < 2usize or start < self.next.* or end - start < 2usize;
         self.next.* = start;
-        let limit = self.workers.* * 2usize;
-        let out = Arc<Mutex<Vec<Fresh>>>.new(Mutex<Vec<Fresh>>.new(Vec<Fresh>.with_capacity(limit)));
-        var tasks = TaskGroup<ParseJob>.new();
+        let limit = self.ready.len();
+        self.cursor.* = 0usize;
+        self.count.* = 0usize;
         var weights = Vec<u32>.with_capacity(limit);
         let byte_limit = 512usize * 1024usize;
         var remaining = byte_limit;
-        while self.next.* < end and tasks.len() < limit {
+        while self.next.* < end and weights.len() < limit {
             let i = self.next.*;
             self.next.* += 1usize;
             let meta = tree.modules[i].*;
@@ -237,22 +257,22 @@ impl ParseBatch {
             if bytes > remaining {
                 -- Oversized files run serially. Defer smaller ones to
                 -- the next window when this batch is already full.
-                if tasks.len() != 0usize {
+                if weights.len() != 0usize {
                     self.next.* = i;
                 }
                 break;
             }
             remaining -= bytes;
+            self.ready[weights.len()].* = ParseSlot { module: meta.id, file: file }
             weights.push(bytes.as(u32));
-            tasks.push(ParseJob { sources: sources, file: file, module: meta.id, done: out.clone() });
         }
-        return while tasks.len() < 2usize;
+        return while weights.len() < 2usize;
         let pool = if self.threads is existing? do {
             existing
         } else {
             -- A new pool costs more than parsing a couple of small files.
-            return while tasks.len() < 4usize and byte_limit - remaining < 4096usize;
-            let count = self.workers.*.min(tasks.len());
+            return while weights.len() < 4usize and byte_limit - remaining < 4096usize;
+            let count = self.workers.*.min(weights.len());
             self.threads.* = ThreadPool<ParseJob>.new(count, .stack_size = 8usize * 1024usize * 1024usize)! {
                 _ => {
                     self.workers.* = 0usize;
@@ -262,13 +282,21 @@ impl ParseBatch {
             let created? = self.threads else { return; }
             created
         }
-        pool.run_lpt(tasks, weights.as_slice())! {
-            _ => return,
+        let window = ParseWindow { sources: sources, slots: self.ready.as_slice().slice(0usize, weights.len()).unwrap() }
+        if parse_window(pool, window.ref, weights.as_slice()) {
+            self.count.* = weights.len();
         }
-        let finished? = out.into_inner() else { return; }
-        var ready = finished.into_inner();
-        ready.as_slice().sort_unstable_by(|a, b| b.module.*.index().cmp(a.module.*.index().ref));
-        self.ready.* = ready;
+    }
+
+    -- Allocate the window once. No submission invalidates the storage
+    -- holding earlier results, including the short final wave.
+    fn new(jobs: u16) -> Self {
+        let capacity = if jobs < 2u16 { 0usize } else { jobs.as(usize).min(32usize) * 2usize }
+        var ready = Vec<?ParseSlot>.with_capacity(capacity);
+        for i in 0usize..capacity {
+            ready.push(null);
+        }
+        Self { workers: jobs.as(usize).min(32usize), ready: ready }
     }
 
     fn take(*self, module: ModuleId, strings: *StringPool) -> ?AstTree<map, file>
@@ -277,9 +305,15 @@ impl ParseBatch {
         quote file: FileId,
         requires separated(self, strings),
     {
-        let n = self.ready.len();
-        return null while n == 0usize or self.ready[n - 1usize].module.* != module;
-        let fresh = self.ready.pop().unwrap();
+        -- Only consume the matching slot. An empty result requests a
+        -- serial diagnostic pass, and must not block later modules.
+        let at = self.cursor.*;
+        return null while at >= self.count.*;
+        let slot? = self.ready[at] else { return null; }
+        return null while slot.module.* != module;
+        self.cursor.* = at + 1usize;
+        let owned? = self.ready[at].take() else { return null; }
+        let fresh? = owned.result else { return null; }
         return null while not fresh.tree.belongs_to<map, file>();
         -- Replay just the distinct spelling insertions in original order,
         -- after the preceding file's expansion and declaration side effects.

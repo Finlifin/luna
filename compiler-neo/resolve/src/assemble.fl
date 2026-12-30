@@ -63,16 +63,6 @@ fn module_context(diag: CompilerDiag, first: bool) -> CompilerDiag {
     annotated
 }
 
-struct Context {
-    jobs: u16 = 1u16,
-    sources: *SourceMap,
-    packages: Slice<PackageSources>,
-    vfs: ?*vfs_kit.Vfs = null,
-    inputs: ?*Vec<String> = null,
-    macro_limits: MacroBudget,
-    strings: *StringPool,
-}
-
 struct Builder {
     registry: MacroRegistry = MacroRegistry.new(),
     recover: bool = false,
@@ -544,6 +534,9 @@ impl Builder {
         quote file: FileId,
         requires separated(self, previous),
         requires separated(batch, strings),
+        requires separated(batch, self),
+        requires separated(batch, inputs'reach),
+        requires separated(batch, vfs'reach),
     {
         var failed = false;
         var diagnosed = false;
@@ -688,25 +681,37 @@ impl Builder {
 
     fn add_packages(
         *self,
-        ctx: Context,
+        sources: *SourceMap,
+        packages: Slice<PackageSources>,
+        macro_limits: MacroBudget,
+        inputs: ?*Vec<String>,
+        vfs: ?*vfs_kit.Vfs,
+        strings: *StringPool,
         previous: *ast_cache.SyntaxCache,
+        batch: *ast_cache.ParseBatch,
     ) -> #[emit_diag, stop_resolution] !ResolveErr void
     where
-        requires separated(self, ctx.strings),
-        requires separated(previous, ctx.strings.intern_view()),
+        requires separated(self, strings),
+        requires separated(previous, strings.intern_view()),
         requires separated(self, previous),
+        requires separated(batch, self),
+        requires separated(batch, previous),
+        requires separated(batch, strings),
+        requires separated(batch, sources),
+        requires separated(batch, packages),
+        requires separated(batch, inputs'reach),
+        requires separated(batch, vfs'reach),
     {
-        var batch = ast_cache.ParseBatch { workers: ctx.jobs.as(usize).min(8usize) }
         -- Complete one package's identity range before reserving the next
         -- root. Inline modules and file modules then use the same order in
         -- a cold build and in any extension of its frozen prefix.
-        for index in 0usize..ctx.packages.len() {
+        for index in 0usize..packages.len() {
             checkpoint()#!;
             let first = self.tree.module_count();
-            let plan = Plan.make(ctx.packages[index], ctx.strings)!;
+            let plan = Plan.make(packages[index], strings)!;
             self.register(plan)! {
                 .DuplicateName => {
-                    let span = DiagSpan.new(ctx.packages[index].entry.*, 0u32, 0u32);
+                    let span = DiagSpan.new(packages[index].entry.*, 0u32, 0u32);
                     emit_diag(
                         report(
                             diag_codes.E4001,
@@ -721,7 +726,7 @@ impl Builder {
             }
 
             let end = self.tree.module_count();
-            let bindings = self.registry.lex_bindings(ctx.packages[index]);
+            let bindings = self.registry.lex_bindings(packages[index]);
             var parse_failed = false;
             for i in first..end {
                 let meta = self.tree.modules[i].*;
@@ -729,30 +734,30 @@ impl Builder {
 
                 var current = self.tree.files[meta.files.start_usize()].*;
                 var depth = 0usize;
-                var budget = ctx.macro_limits;
+                var budget = macro_limits;
 
                 while true {
                     checkpoint()#!;
-                    if batch.workers > 1usize and depth == 0usize and bindings.is_empty() and i >= batch.next {
-                        batch.ref.prepare(ctx.sources, self.tree, previous, i, end);
-                        if not batch.ready.is_empty() {
+                    if batch.workers.* > 1usize and depth == 0usize and bindings.is_empty() and i >= batch.next.* {
+                        batch.prepare(sources, self.tree, previous, i, end);
+                        if batch.count.* != 0usize {
                             checkpoint()#!;
                         }
                     }
-                    let map = ctx.sources;
+                    let map = sources;
                     let file = current;
                     let attempt = self
                         .process<map, file>(
                             previous,
-                            batch.ref,
-                            ctx.strings,
+                            batch,
+                            strings,
                             meta.id,
                             depth,
                             budget.ref,
-                            ctx.packages[index],
+                            packages[index],
                             bindings.as_slice(),
-                            ctx.inputs,
-                            ctx.vfs,
+                            inputs,
+                            vfs,
                         )#! {
                         .ParseFailed => {
                             parse_failed = true;
@@ -761,7 +766,7 @@ impl Builder {
                     }
                     let changes? = attempt else { break; }
 
-                    current = changes.publish(ctx.sources, ctx.strings, self.tree)!;
+                    current = changes.publish(sources, strings, self.tree)!;
                     depth += 1usize;
                 }
             }
@@ -771,14 +776,14 @@ impl Builder {
             return error ResolveErr.ParseFailed while parse_failed;
         }
 
-        for i in 0usize..ctx.packages.len() {
-            let source = ctx.packages[i];
+        for i in 0usize..packages.len() {
+            let source = packages[i];
             for j in 0usize..source.dependencies.len() {
                 let (alias, id, fallback) = source.dependencies[j].*;
                 continue while self.tree.package_root(id).is_some() and (fallback or id != source.pkg.*);
 
                 let message =
-                    std.fmt.format("invalid package dependency '{}'", ctx.strings.get(alias).unwrap_or(""));
+                    std.fmt.format("invalid package dependency '{}'", strings.get(alias).unwrap_or(""));
                 emit_diag(
                     report(
                         diag_codes.E4010,
@@ -793,11 +798,11 @@ impl Builder {
         }
 
         checkpoint()#!;
-        register_preludes(self.tree, ctx.packages, ctx.strings)!;
-        for i in 0usize..ctx.packages.len() {
+        register_preludes(self.tree, packages, strings)!;
+        for i in 0usize..packages.len() {
             -- A package's own prelude metadata cannot opt it out of
             -- receiving the language preludes from the sysroot.
-            inject_preludes(self.tree, ctx.packages[i].pkg.*)!;
+            inject_preludes(self.tree, packages[i].pkg.*)!;
         }
     }
 }
@@ -878,16 +883,8 @@ fn build_package_set_internal(
     b.registry.prepare()#! {
         err => return error ResolveErr.MacroFailed(err),
     }
-    let ctx = Context {
-        jobs: jobs,
-        sources: sources,
-        packages: packages,
-        strings: strings,
-        macro_limits: macro_limits,
-        inputs: inputs,
-        vfs: vfs,
-    }
-    b.add_packages(ctx, cache.ref)#!;
+    var batch = ast_cache.ParseBatch.new(jobs);
+    b.add_packages(sources, packages, macro_limits, inputs, vfs, strings, cache.ref, batch.ref)#!;
     let next_scope = b.ref.tree.module_count().as(u32);
     let next_decl = b.ref.tree.items.len().as(u32);
     var tree = b.tree;
@@ -1112,14 +1109,8 @@ fn extend_package_set_internal(
     b.registry.prepare()#! {
         err => return error ResolveErr.MacroFailed(err),
     }
-    let ctx = Context {
-        jobs: jobs,
-        sources: sources,
-        packages: packages,
-        strings: strings,
-        macro_limits: macro_limits,
-    }
-    b.add_packages(ctx, cache.ref)#!;
+    var batch = ast_cache.ParseBatch.new(jobs);
+    b.add_packages(sources, packages, macro_limits, null, null, strings, cache.ref, batch.ref)#!;
     var tree = b.tree;
     let asts = b.asts;
     link_imports(tree.ref, strings, b.imports)#!;

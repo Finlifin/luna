@@ -2043,7 +2043,7 @@ test cold_worker_syntax_preserves_serial_symbol_and_declaration_order {
     std.panic.assert(name == sym(parallel.ref, "sample"));
     let root = map.add("lib.fl", "pub use part0.entry;");
     var package = PackageSources.new(pkg, name, root);
-    for i in 0usize..24usize {
+    for i in 0usize..72usize {
         let path = std.fmt.format("part{}.fl", i);
         let arg = std.fmt.format("input{}", i);
         var text = String.from_str("pub fn entry(");
@@ -2062,7 +2062,7 @@ test cold_worker_syntax_preserves_serial_symbol_and_declaration_order {
         inputs.as_slice(),
         map.ref,
         parallel.ref,
-        .jobs = 4u16,
+        .jobs = 32u16,
     )# {
         emit_diag(_) => std.panic.panic("unexpected parallel diagnostic"),
     }
