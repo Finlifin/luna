@@ -12,6 +12,14 @@
 4. [Refinement](Flurry/Neo/Pipeline/Refinement.lean) 的 `Witness.host_refines` 对任意初始内存及满足 `x + y < 2^64` 的两个无符号参数，比较检查加法与两份给定的已分配 Mach 叶函数。它没有从选择器和分配器推导出这两份函数。[Witness](Flurry/Neo/Pipeline/Witness.lean) 保留了最大值加一的反例。缺少范围证明时，回绕加法无法交付源端所要求的溢出陷阱。
 5. [Preservation](Flurry/Neo/Pipeline/Preservation.lean) 中 `replay_facts` 只提取实际成功路径上的事实。`conditional_preservation` 还要求为降码、优化、选择、每个非恒等 Mach 变换及发码提供模拟关系。TPDE 路径需要证明区域投影正确和字节执行实现符号产品。`BackendProof` 将义务绑定到本次请求、目标和产物。仅有快照相等、表项一致或结构检查通过，均不能交付这些证明。
 
+## 已经消除的证明前提
+
+- [Lower.Tree.sound](Flurry/Neo/Lower/Preserve.lean) 在双参数、单函数、同符号的 64 位整数表达式上，按前序检查 IIR 引用、按求值顺序核对 Flow 输出。检查接受后，任意深度的加、减、乘树和常量都保持正常结果、内部节点溢出和初始内存。共享子表达式按实际引用次数展开。
+- [Projection.replayed](Flurry/Neo/Pipeline/ProjectionNative.lean) 对所有成功的直接重放，从投影前的 Flow 证明到发布后回读的字节。参数为符合入口元数的 64 位字，无隐含环境。[x86-64](Flurry/Neo/X86/RunTPDE.lean) 和 [AArch64](Flurry/Neo/TPDE/ArmRun.lean) 分别验证调用约定、每条指令的字节执行、返回和内存保持。当前仅接受无栈、无溢出槽的直线代码。直接路径仍拒绝一般带溢出陷阱的整数运算。
+- [Schedule.Semantics](Flurry/Neo/Schedule/Semantics.lean) 在调度依赖检查、操作数和控制流保护条件下证明 Mach 调度前后的双向精化。固定位置的调用和访存仍可出现。[finish_refines](Flurry/Neo/Schedule/Semantics.lean) 还可消去只改变分配元数据的变换。物理机器码正确性另行证明。
+- [Optimizing.source_to_fetched](Flurry/Neo/Pipeline/Optimizing.lean) 为检查加法的两个目标构造了完整的 O3 请求、列快照、分配前后状态和逐阶段证明。量词覆盖任意初始内存及和小于 2^64 的两个无符号数。此例使用手工列快照，中端各轮没有改变图。
+- [ELFRead.fetch_origin](Flurry/Neo/Hydrate/ELFRead.lean) 从同一份静态 ELF64 文件读取符号、名字、节和可执行装载段，证明返回的字节与文件偏移一致。要求保留符号表，拒绝不一致的地址和可写代码段。程序入口约定、内核装载和动态链接仍在证明范围外。
+
 ## 精化关系与内存
 
 [Behavior](Flurry/Neo/Pipeline/Behavior.lean) 要求保留可启动的输入。对于目标执行的每段可观察前缀、退出、发散及卡死，源端都必须有对应行为。退出带完整可见内存、事件顺序以及正常值、错误行或陷阱。发散可包含无限事件，也允许有限事件后无限静默。[Simulation](Flurry/Neo/Pipeline/Simulation.lean) 用递减自然数排除目标无限空转。[Finite](Flurry/Neo/Pipeline/Finite.lean) 允许多个合法初始寄存器文件，要求确定性机器从每个初态完成。选择输入范围时只限制起点。
@@ -38,7 +46,7 @@
 | `driver/src/native_rt.fl`、`pipeline/src/facts.fl` | [Runtime](Flurry/Neo/Runtime.lean) 的效应请求、续延、异步交接、回收、栈布局和界限证书 | 回调实现和合成运行时代码的对应 |
 | `hydrate/src`、`driver/src/native_pipeline_hydrate.fl` | [Hydrate](Flurry/Neo/Hydrate.lean) 的静态符号、GC、ICF、IPRA、布局、重定位与 ELF／Mach-O 装载视图 | 完整文件元数据、动态链接、自动跳板、签名及真实系统加载器 |
 
-IIR、Flow、x86-64 Mach、AArch64 Mach 四张表有 83、65、361、124 个操作标签。[CheckedMul](Flurry/Neo/Mach/CheckedMul.lean) 验证了 AArch64 的 `muls_checked` 按两倍位宽加符号位解包。对应的机器码发射及其正确性证明仍待接通。未定义的后继、拒绝操作及外部服务是不同边界。完整枚举不能代替操作语义。模型没有对自举编译器自身的构建、宿主系统或实际硬件给出正确性结论。
+IIR、Flow、x86-64 Mach、AArch64 Mach 四张表有 83、65、361、124 个操作标签。[CheckedMul](Flurry/Neo/Mach/CheckedMul.lean) 验证了 AArch64 的 `muls_checked` 按两倍位宽加符号位解包。[发射与执行证明](Flurry/Neo/ARM/CheckedMul.lean) 覆盖 8、16、32、64 位的有符号和无符号乘法。原始指令 `BRK #1` 交付 `abort`，Mach 交付 `overflow`。[raw_refines_iff](Flurry/Neo/ARM/CheckedMulRefinement.lean) 证明该叶函数在原始观察下精化的充要条件是输入域排除溢出。若另有精确的陷阱位置和原因映射，`site_refines` 给出全输入结论。目前没有证明 Neo 实际发布了该映射。未定义的后继、拒绝操作及外部服务是不同边界。完整枚举不能代替操作语义。模型没有对自举编译器自身的构建、宿主系统或实际硬件给出正确性结论。
 
 ## 需要核实的差异
 
@@ -64,12 +72,12 @@ python3 -B neo_check.py
 
 只核对源码可用 `python3 -B neo_sources.py`。它在临时目录重建四张操作表和八种 ABI 寄存器描述，检查入口可达性、导入环和常见占位记号。提取器依赖源码格式。表项一致无法证明分类、传参或发码符合具体实现。
 
-本轮在 `formal/` 内分模块串行构建，最终 `lake build Flurry.Neo` 退出码为 0，覆盖全部 188 个可达模块。已有 Lake 构建缓存时，可单独复查公理依赖。
+在 `formal/` 目录可用 `lake build Flurry.Neo` 构建聚合入口。已有 Lake 构建缓存时，可单独复查公理依赖。
 
 ```sh
 lake env lean -j1 -M3072 -DwarningAsError=true NeoAudit.lean
 ```
 
-审计按定义所在的模块筛选定理，包含私有声明和 Lean 自动生成的引理。本轮共检查 8582 个定理声明，传递依赖只使用 `propext`、`Classical.choice`、`Quot.sound`。审计还逐项输出九条关键定理的公理依赖。声明数量不衡量后端覆盖率，带前提的定理仍需逐项证明其前提。
+审计按定义所在的模块筛选定理，包含私有声明和 Lean 自动生成的引理。传递依赖只使用 `propext`、`Classical.choice`、`Quot.sound`。审计还逐项输出关键定理的公理依赖。声明数量不衡量后端覆盖率，带前提的定理仍需逐项证明其前提。
 
 下一步需要从 Neo 同一次编译采集已提交的 IIR、Flow 和 Mach 列快照及代码字节，核对 `Snapshot.check`，再逐项消除 `Obligations` 的前提。当前缺少这个真实采集器。面向阅读的 dump 会丢失列信息，不能用作无损输入。
