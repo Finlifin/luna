@@ -28,7 +28,7 @@ struct RuntimeScope {
 }
 
 impl RuntimeScope {
-    fn carrier(*self, pool: *luna_pool.SemanticPool, unit: *UnitElab, atom: RuntimeAtom) -> TypeRef {
+    fn carrier(pool: *luna_pool.SemanticPool, unit: *UnitElab, atom: RuntimeAtom) -> TypeRef {
         let body = unit.body.body;
         let formals = body.env_params_slice();
         atom.kind match {
@@ -76,7 +76,7 @@ impl RuntimeScope {
         }
         for i in self.atoms.*.len()..pool.env_len(value.env) {
             let atom = pool.env_atom(value.env, i).unwrap();
-            let carrier = self.carrier(pool, unit, atom);
+            let carrier = RuntimeScope.carrier(pool, unit, atom);
             self.atoms.*.push(atom);
             self.carriers.push(carrier);
         }
@@ -155,15 +155,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     ) -> !ElabErr TypeRef {
         let body = self.unit.*.body.body;
         var atoms = Vec<RuntimeAtom>.new();
-        var scope = RuntimeScope {
-            atoms: atoms.ref,
-            unsafe_access: self.unsafe_access(),
-            slots: self.unit.*.slots,
-            start: self.scope_start.*,
-            end: self.unit.*.slots.len(),
-            body: body,
-        }
-
+        var carriers = Vec<TypeRef>.new();
         let formals = body.env_params_slice();
         let use_instance =
             self.unit.*.normalized_instance.*
@@ -190,40 +182,23 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             } else {
                 TypeRef.pure_core(formals[i].ty.*)
             }
-            scope.carriers.push(formal_carrier);
+            carriers.push(formal_carrier);
         }
 
-        var binder =
-            sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
-        binder.runtime_scope = scope.ref;
-        binder.alias_scope = scope.ref;
-        binder.pattern_owner = pattern_owner;
-        binder.trait_subject = self.probe_receiver.*;
-        -- A fully unrolled loop has no local initializer for its index.
-        -- Reuse the same physical slot evidence as a type expression.
-        if not self.tx.indices.is_empty() {
-            binder.inline_indices = self.tx.indices.as_slice();
+        -- A global carrier may require a signature query that grows the
+        -- worker's observations. Keep only owned inputs across that query.
+        var params = Vec<sigs.CallableParam>.new();
+        params.extend_from_slice(callable_params);
+        -- Validate the default's owner before requesting its field signatures.
+        if self.input.default_owner.* is owner? do {
+            return error ElabErr.InvalidDeclaration while self.input.*.owner(owner).is_none();
         }
-        if self.quote_scope.* is scope_id? do {
-            binder.quote_captures = cmtt.QuoteCaptures { scope: scope_id, locals: self.tx.quote_captures }
-        }
-        binder.evidence = self.unit.*;
-        if self.input.default_owner.*.is_some() {
-            binder.scope_start = self.scope_start.*;
-        }
-        if not callable_params.is_empty() {
-            binder.frames = 1u32;
-            for i in 0usize..callable_params.len() {
-                binder.params.push(callable_params[i].*);
-            }
-        }
-
         let args = self.field_arguments()!;
         if not args.is_empty() {
             let (instance, _) = self.tx.field_defaults.get(self.tx.field_defaults.len() - 1usize).unwrap();
             if instance.has_runtime_env() {
                 atoms.clear();
-                scope.carriers.clear();
+                carriers.clear();
                 for i in 0usize..fc.pool.env_len(instance.env) {
                     let atom = fc.pool.env_atom(instance.env, i).unwrap();
                     atoms.push(atom);
@@ -244,11 +219,46 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                             }
                             ty(actual)
                         },
-                        _ => scope.ref.carrier(fc.pool, self.unit.*, atom),
+                        _ => RuntimeScope.carrier(fc.pool, self.unit.*, atom),
                     }
-                    scope.carriers.push(carrier);
+                    carriers.push(carrier);
                 }
             }
+        }
+
+        var scope = RuntimeScope {
+            atoms: atoms.ref,
+            unsafe_access: self.unsafe_access(),
+            slots: self.unit.*.slots,
+            start: self.scope_start.*,
+            end: self.unit.*.slots.len(),
+            body: self.unit.*.body.body,
+            carriers: carriers,
+        }
+
+        var binder =
+            sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
+        binder.runtime_scope = scope.ref;
+        binder.alias_scope = scope.ref;
+        binder.pattern_owner = pattern_owner;
+        binder.trait_subject = self.probe_receiver.*;
+        -- A fully unrolled loop has no local initializer for its index.
+        -- Reuse the same physical slot evidence as a type expression.
+        if not self.tx.indices.is_empty() {
+            binder.inline_indices = self.tx.indices.as_slice();
+        }
+        if self.quote_scope.* is scope_id? do {
+            binder.quote_captures = cmtt.QuoteCaptures { scope: scope_id, locals: self.tx.quote_captures }
+        }
+        binder.evidence = self.unit.*;
+        if self.input.default_owner.*.is_some() {
+            binder.scope_start = self.scope_start.*;
+        }
+        if not params.is_empty() {
+            binder.frames = 1u32;
+            binder.params = params;
+        }
+        if not args.is_empty() {
             binder.alias_args = args.as_slice();
         } else if self.input.default_owner.*.is_none() {
             binder.alias_args = sigs.unit_alias_args(self.unit.*);
@@ -779,8 +789,25 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
             count += 1usize;
         }
+        let original = clauses.env.*;
         clauses.env.* = fc.pool.intern_env(atoms.as_slice());
-        let env = fc.pool.compose_env(open_env, clauses.env.*);
+        -- The call already crossed the callee's binder. Fill only holes in
+        -- that frame. Receiver and positional origins are in caller scope.
+        let env = if open_env == original {
+            clauses.env.*
+        } else {
+            var slots = Vec<RuntimeAtom>.new();
+            for i in 0usize..fc.pool.env_len(open_env) {
+                let slot = fc.pool.env_atom(open_env, i).unwrap();
+                let resolved = if slot.pending() {
+                    atoms.get(slot.payload_a.as(usize)).ok_or(ElabErr.InvalidCall)!
+                } else {
+                    slot
+                }
+                slots.push(resolved);
+            }
+            fc.pool.intern_env(slots.as_slice())
+        }
         for i in 0usize..args.len() {
             let a = args.get(i).unwrap();
             let v? = a.value else { continue; }
@@ -960,21 +987,21 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 .comptime_val
             }
 
-            let meta = self.unit.*.inf.fresh_meta(sort, node.span);
-            let t = self.unit.*.inf.try_intern_term(.meta(meta)).unwrap();
-
             -- Proposal 0016 §4: before falling back to a default for an omitted
             -- type clause parameter `A`, inspect later explicitly supplied
             -- arguments whose formal domain is `*A` (or `lift *A`) and solve
             -- `A = B` from their independently known pointer type `*B`.
+            let span = node.span;
             var inferred_from_later: ?TypeRef = null;
             if defaulted and sort == .ty {
                 for j in i + 1usize..items.len() {
                     let arg_src? = given.get(j).unwrap() else { continue; }
                     let item_j = items.get(j).unwrap();
-                    let j_node = file.hir.node(item_j).unwrap();
+                    let later = self.input.*.for_decl(d).ok_or(ElabErr.InvalidDeclaration)!;
+                    let j_node = later.hir.node(item_j).unwrap();
                     continue while not has(j_node.flags, 1u16);
-                    let dom_j = binder.ref.parameter(item_j)!;
+                    var formal = sigs.Binder.open(fc, later, d)!;
+                    let dom_j = formal.ref.parameter(item_j)!;
                     let inner_j = if fc.pool.tag_of(dom_j) == RawTermTag.lift_op {
                         TermId.from_raw(fc.pool.data_of(dom_j)).ok_or(ElabErr.InvalidType)!
                     } else {
@@ -1008,6 +1035,10 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 }
             }
             non_quote_slot += 1usize;
+
+            -- Finish inspecting the declaration before growing the inference arena.
+            let meta = self.unit.*.inf.fresh_meta(sort, span);
+            let t = self.unit.*.inf.try_intern_term(.meta(meta)).unwrap();
 
             if inferred_from_later is solved_ty? do {
                 let actual = self.unit.*.inf.try_intern_term(.frozen(solved_ty)).unwrap();
@@ -1260,6 +1291,19 @@ test implicit_quotes_follow_nested_argument_origins {
     let plans = body.deliveries_slice();
     std.panic.assert(plans.len() == 1usize);
     std.panic.assert(plans[0usize].source.* matches .from_env_param(0u16));
+}
+
+test implicit_quotes_preserve_explicit_origins_from_the_enclosing_impl {
+    var code = 0u16;
+    let source =
+        "struct B where T, quote p: lift *T {} "
+        "fn make(x: *B<U,q>) -> B<T,p> where U, quote q: lift *U, T, quote p: lift *T { B<T,p> {} } "
+        "impl B<T,p> where T, quote p: lift *T { "
+        "fn go(*self, x: *B<U,q>) -> B<T,p> where U, quote q: lift *U { "
+        "let y = make<.T = T, .p = p>(x); y } }";
+    let _ = expr_tests.program(source, code.ref, .nested_owner = true)! {
+        err => std.panic.panic("nested quote inference failed {} {}", code, err'tag_name),
+    }
 }
 
 test implicit_quotes_contextualize_later_arguments_and_defaults {

@@ -250,8 +250,8 @@ impl LocalScheduler {
                 } else {
                     state.first = slot;
                 }
-                self.waiters.push(Waiter { key: key, observed: observed_gen, previous: state.last });
                 self.stacks.push(cont);
+                self.waiters.push(Waiter { key: key, observed: observed_gen, previous: state.last });
                 self.live.* += 1usize;
                 state.last = slot;
                 let _ = self.cursors.insert(key, state);
@@ -427,7 +427,7 @@ impl LocalScheduler {
             let pool = unsafe { BoundedStackPool<524288usize>.new(4usize) }! {
                 _ => return error ScheduleErr.NoStack,
             }
-            let _ = self.slab.replace(Box<BoundedStackPool<524288usize>>.new(pool));
+            self.slab.* = Box<BoundedStackPool<524288usize>>.new(pool);
         }
         let result = run_goal_step(stack_pool(self.slab), entry);
         self.park(result)

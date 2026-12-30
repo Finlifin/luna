@@ -351,6 +351,22 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where use std.mem.al
         self.shift_bound(id, amount, 0u32, .local = local)
     }
 
+    -- Move a complete argument into a nested signature. Inherited origins
+    -- in the environment and explicit bound terms cross the same binders.
+    pub fn try_lift_ref_under_binders(
+        *self,
+        value: TypeRef,
+        amount: u32,
+        .local: ?*PoolLocal = null,
+    ) -> !AllocErr TypeRef
+    where
+        outcomes self.substitute_outcomes(alloc, local),
+    {
+        var map = Rewrite<A, alloc>.new(false, .local = local);
+        let core = map.insert(self, value, amount)!;
+        TypeRef.with_env(core, self.try_intern_env(map.atoms.as_slice())!)
+    }
+
     -- Transport a potential solution back out of a nested function.
     -- Locally bound names cannot become free variables of the caller.
     pub fn try_lower_under_binders(
@@ -738,6 +754,19 @@ test opening_a_qualified_signature_consumes_only_its_outer_frame {
     std.panic.assert(pool.is_collector(opened.core, 0usize));
     std.panic.assert_eq(pool.extra_word(bare, 0usize).unwrap(), TermId.ty_i32.raw_u32());
     std.panic.assert_eq(pool.extra_word(bare, 2usize).unwrap(), nested.raw_u32());
+}
+
+test callback_argument_lifting_preserves_type_and_inherited_origin_depth {
+    var pool = SemanticPool.new();
+    let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let env = pool.intern_env([RuntimeAtom.inherited(0u32, 1u32)].as_slice());
+    let owner = DeclId.new(27u32).unwrap();
+    let fields = [t, pool.runtime_hole(0u16)];
+    let subject = pool.application(RawTermTag.nominal, owner, fields.as_slice());
+    let lifted = pool.try_lift_ref_under_binders(TypeRef.with_env(subject, env), 1u32).unwrap();
+    let expected = [pool.try_bound(1u32, 0u32, 0u32).unwrap(), pool.try_bound(1u32, 1u32, 2u32).unwrap()];
+    std.panic.assert_eq(lifted.core, pool.application(RawTermTag.nominal, owner, expected.as_slice()));
+    std.panic.assert(lifted.env.is_empty());
 }
 
 test scoped_lifting_round_trips_without_capturing_inner_parameters {

@@ -651,9 +651,19 @@ where use std.mem.alloc_binding
 
     pub fn expr_tags_slice(*self) -> &self.exprs_view() Slice<HirExprTag> = self.exprs.col(.tag);
 
-    pub fn expr_tag(*self, id: HirExprId) -> ?HirExprTag = self.exprs.col_get(.tag, id.index());
+    pub fn expr_tag(*self, id: HirExprId) -> ?HirExprTag
+    where
+        outcomes read(self, self.exprs.buffer()),
+    {
+        self.exprs.col_get(.tag, id.index())
+    }
 
-    pub fn expr_raw_data(*self, id: HirExprId) -> ?u64 = self.exprs.col_get(.data, id.index());
+    pub fn expr_raw_data(*self, id: HirExprId) -> ?u64
+    where
+        outcomes read(self, self.exprs.buffer()),
+    {
+        self.exprs.col_get(.data, id.index())
+    }
 
     pub fn owners_slice(*self) -> &self.owners_view() Slice<HirOwnerRecord> = self.owners.as_slice();
 

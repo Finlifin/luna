@@ -780,6 +780,31 @@ impl:binders Binder {
         out.push(term);
     }
 
+    fn argument_domain(
+        *self,
+        src: HirNodeId,
+        actual: TermId,
+        formal: ?*Binder,
+        substitutions: Slice<TypeRef>,
+        receiver: ?Tuple<DeclId, TypeRef>,
+    ) -> !ElabErr ?TermId {
+        let binder? = formal else { return self.value_domain(src, actual); }
+        -- The formal's query can grow binder storage. Preserve only the
+        -- substitutions needed for this particular domain.
+        var saved = Vec<TypeRef>.new();
+        saved.extend_from_slice(substitutions);
+        let raw? = binder.value_domain(src, actual)! else { return null; }
+        let domain = self.fc.*.pool.try_instantiate(
+            TypeRef.pure_core(raw),
+            saved.as_slice(),
+            .receiver = receiver,
+            .local = self.pool_local.*,
+        )! {
+            _ => return error ElabErr.InvalidType,
+        }
+        domain.core
+    }
+
     fn validate_argument(
         *self,
         actual: TermId,
@@ -883,21 +908,7 @@ impl:binders Binder {
                     return error ElabErr.TypeMismatch while not int_term_fits(pool, actual, width, signed);
                     return actual;
                 }
-                if src_binder.value_domain(src, actual)! is raw_dom? do {
-                    let dom = if formal_scope.is_some() {
-                        pool
-                            .try_instantiate(
-                                TypeRef.pure_core(raw_dom),
-                                substitutions,
-                                .receiver = receiver,
-                                .local = self.pool_local.*,
-                            )! {
-                            _ => return error ElabErr.InvalidType,
-                        }
-                            .core
-                    } else {
-                        raw_dom
-                    }
+                if self.argument_domain(src, actual, formal_scope, substitutions, receiver)! is dom? do {
                     if dom == TermId.ty_integer {
                         return actual while base_expected == TermId.ty_integer;
                         let (width, signed)? = literals.int_info(fc, base_expected) else {
@@ -1001,21 +1012,7 @@ impl:binders Binder {
                 if meta.known_ty is kt? do {
                     return error ElabErr.TypeMismatch while not self.domains_match(kt, base_expected);
                 } else if meta.source is src? do {
-                    if src_binder.value_domain(src, actual)! is raw_dom? do {
-                        let dom = if formal_scope.is_some() {
-                            pool
-                                .try_instantiate(
-                                    TypeRef.pure_core(raw_dom),
-                                    substitutions,
-                                    .receiver = receiver,
-                                    .local = self.pool_local.*,
-                                )! {
-                                _ => return error ElabErr.InvalidType,
-                            }
-                                .core
-                        } else {
-                            raw_dom
-                        }
+                    if self.argument_domain(src, actual, formal_scope, substitutions, receiver)! is dom? do {
                         return error ElabErr.TypeMismatch while not self.domains_match(dom, base_expected);
                     }
                 }
@@ -1114,6 +1111,7 @@ impl:binders Binder {
         .nominal: bool = false,
     ) -> !ElabErr void
     where
+        requires separated(union_view(values, substitutions), self.obligations'reach),
         requires separated(union_view(values, substitutions), unit_elab.fcu_elab_view(self.fc.*)),
     {
         var at = 0usize;
@@ -1244,6 +1242,8 @@ impl:binders Binder {
         owned_pos_meta.extend_from_slice(pos_meta);
         var owned_named_meta = Vec<ArgMeta>.new();
         owned_named_meta.extend_from_slice(named_meta);
+        var carriers = Vec<AddressArgument>.new();
+        carriers.extend_from_slice(addresses);
         var actuals = Vec<TypeRef>.new();
         var bound = Vec<TypeRef>.new();
         bound.extend_from_slice(substitutions.as_slice());
@@ -1261,9 +1261,9 @@ impl:binders Binder {
                 bound.ref,
                 .subject = subject,
                 .runtime_inputs = runtime_inputs,
-                .addresses = addresses,
-                .pos_meta = owned_pos_meta.as_slice(),
-                .named_meta = owned_named_meta.as_slice(),
+                .addresses = carriers,
+                .pos_meta = owned_pos_meta,
+                .named_meta = owned_named_meta,
             )!;
         values.append(actuals.ref);
         for i in start..bound.len() {
@@ -1344,9 +1344,9 @@ impl:binders Binder {
                         supplied,
                         values.ref,
                         substitutions.ref,
-                        .addresses = carriers.as_slice(),
-                        .pos_meta = owned_pos_meta.as_slice(),
-                        .named_meta = owned_named_meta.as_slice(),
+                        .addresses = carriers,
+                        .pos_meta = owned_pos_meta,
+                        .named_meta = owned_named_meta,
                     )!;
             }
             if self.obligations.* is pending? do {
@@ -1577,8 +1577,7 @@ impl ArgumentBinding {
         addresses: Slice<AddressArgument>,
     ) -> !ElabErr ?TermId {
         let fc = self.caller.*.fc.*;
-        let h = self.formal.*.input.*.hir;
-        let member = h.node(formal_owner).unwrap();
+        let count = self.formal.*.input.*.hir.node(formal_owner).unwrap().children.len_usize();
         var local_names = Vec<SymId>.new();
         local_names.extend_from_slice(names);
         var local_named = Vec<TermId>.new();
@@ -1587,7 +1586,8 @@ impl ArgumentBinding {
         local_addrs.extend_from_slice(addresses);
         var inferred: ?TermId = null;
 
-        for k in current_child + 1usize..member.children.len_usize() {
+        for k in current_child + 1usize..count {
+            let h = self.formal.*.input.*.hir;
             let edge_k = h.child(formal_owner, k).unwrap();
             let param_k = h.node(edge_k).unwrap();
             let relevant_k = param_k.element match {
@@ -1663,11 +1663,12 @@ impl ArgumentBinding {
         substitutions: *Vec<TypeRef>,
         .subject: ?TermId = null,
         .runtime_inputs: bool = false,
-        .addresses: Slice<AddressArgument> = Slice<AddressArgument>.empty(),
-        .pos_meta: Slice<ArgMeta> = Slice<ArgMeta>.empty(),
-        .named_meta: Slice<ArgMeta> = Slice<ArgMeta>.empty(),
+        .addresses: Vec<AddressArgument> = Vec<AddressArgument>.new(),
+        .pos_meta: Vec<ArgMeta> = Vec<ArgMeta>.new(),
+        .named_meta: Vec<ArgMeta> = Vec<ArgMeta>.new(),
     ) -> !ElabErr void
     where
+        requires separated(union_view(values, substitutions), self.caller.*.obligations'reach),
         requires separated(union_view(values, substitutions), self.formal.*.obligations'reach),
         requires separated(union_view(values, substitutions), unit_elab.fcu_elab_view(self.formal.*.fc.*)),
     {
@@ -1682,8 +1683,8 @@ impl ArgumentBinding {
         if subject is t? do {
             receiver = (self.formal.*.decl.*, TypeRef.pure_core(t));
         }
-        let member = self.formal.*.input.*.hir.node(formal_owner).unwrap();
-        for i in 0usize..member.children.len_usize() {
+        let child_count = self.formal.*.input.*.hir.node(formal_owner).unwrap().children.len_usize();
+        for i in 0usize..child_count {
             let edge = self.formal.*.input.*.hir.child(formal_owner, i).unwrap();
             let parameter = self.formal.*.input.*.hir.node(edge).unwrap();
             let pflags = parameter.parameter_flags();
@@ -1703,8 +1704,8 @@ impl ArgumentBinding {
                 continue while parameter.name != names[j].*;
                 return error ElabErr.InvalidCall while chosen.is_some();
                 chosen = owned_named.as_slice()[j].*;
-                chosen_meta = meta_at(named_meta, j);
-                address = address_at(addresses, true, j);
+                chosen_meta = meta_at(named_meta.as_slice(), j);
+                address = address_at(addresses.as_slice(), true, j);
                 used += 1usize;
             }
 
@@ -1724,7 +1725,7 @@ impl ArgumentBinding {
                                 runtime_inputs,
                                 names.as_slice(),
                                 owned_named.as_slice(),
-                                addresses,
+                                addresses.as_slice(),
                             )! is inferred? do
                     {
                         chosen = inferred;
@@ -1736,7 +1737,7 @@ impl ArgumentBinding {
                 chosen = when {
                     pflags.is_variadic => {
                         var suffix = 0usize;
-                        for j in i + 1usize..member.children.len_usize() {
+                        for j in i + 1usize..child_count {
                             let tail =
                                 self
                                     .formal
@@ -1766,7 +1767,7 @@ impl ArgumentBinding {
                         let domain = self.formal.*.parameter(edge)!;
                         let items = owned_args.as_slice().slice(at, end).ok_or(ElabErr.InvalidCall)!;
                         let item_metas = if end <= pos_meta.len() {
-                            pos_meta.slice(at, end).unwrap()
+                            pos_meta.as_slice().slice(at, end).unwrap()
                         } else {
                             Slice<ArgMeta>.empty()
                         }
@@ -1783,8 +1784,8 @@ impl ArgumentBinding {
                             )!
                     },
                     not pflags.is_optional and at < owned_args.len() => {
-                        address = address_at(addresses, false, at);
-                        chosen_meta = meta_at(pos_meta, at);
+                        address = address_at(addresses.as_slice(), false, at);
+                        chosen_meta = meta_at(pos_meta.as_slice(), at);
                         at += 1usize;
                         owned_args.as_slice()[at - 1usize].*
                     },

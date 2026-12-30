@@ -209,17 +209,20 @@ derive Clone, Copy for ErrorDispatch;
 
 impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn operation(*self, id: DeclId, args: Slice<TermId>) -> !ElabErr Operation {
-        let input = self.input.*.for_decl(id).ok_or(ElabErr.InvalidDeclaration)!;
-        let item = input.owner(id).ok_or(ElabErr.InvalidDeclaration)!;
+        let original = self.input.*.for_decl(id).ok_or(ElabErr.InvalidDeclaration)!;
+        let item = original.owner(id).ok_or(ElabErr.InvalidDeclaration)!;
+        let lexical_parent = item.lexical_parent;
         return error ElabErr.InvalidCall while item.item_tag != .effect_def;
 
         let sig? = self.callable(self.signature(id)!) else { return error ElabErr.InvalidType; }
         let direct = if fc.decls.effect_abi(id) is published? do {
             published == 1u8
         } else {
+            let input = self.input.*.for_decl(id).ok_or(ElabErr.InvalidDeclaration)!;
             var context = sigs.Binder.open(fc, input, id)!;
             infra_attrs.read_with(self.pt.*, context.ref)!.direct_passing
         }
+        let input = self.input.*.for_decl(id).ok_or(ElabErr.InvalidDeclaration)!;
         let (abi, count, continuation) = operation_shape(input, id, direct)!;
         var caller =
             sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
@@ -227,7 +230,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         -- Group parameters are bound by the enclosing declaration.
         -- The operation identity and callable signature stay distinct.
         var domain = id;
-        if item.lexical_parent is local? do {
+        if lexical_parent is local? do {
             let parent = input.relocate(local).ok_or(ElabErr.InvalidDeclaration)!;
             if input.owner(parent).ok_or(ElabErr.InvalidDeclaration)!.item_tag == .effect_group {
                 domain = parent;
@@ -956,14 +959,20 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let abi = attrs.abi.ok_or(ElabErr.InvalidDeclaration)!;
         return error ElabErr.InvalidDeclaration while fc.strings.get(abi) != "c";
 
-        let args = [subject];
-        let sig = self.member_signature(self.signature(decl)!, decl, subject, args.as_slice())!;
-        let target = self.callable(sig).ok_or(ElabErr.InvalidCall)!;
+        -- The callback is stored as a function value. Its parameter type
+        -- crosses a binder, but the instance arguments below stay outside.
+        let inner =
+            fc.pool.try_lift_ref_under_binders(subject, 1u32, .local = self.pt.*.pool_local).unwrap();
+        let args = [inner];
+        let sig =
+            infra_methods
+                .specialize_ref(fc, ty(self.signature(decl)!), decl, inner, args.as_slice(), false)!;
+        let target = self.callable(sig.core).ok_or(ElabErr.InvalidCall)!;
         let buffer = self.pointer_to(ty(TermId.ty_u8));
         let size = ty(TermId.ty_usize);
         let result = if acquiring { buffer } else { ty(TermId.ty_void) }
         let inputs = [
-            self.pointer_to(subject),
+            self.pointer_to(inner),
             if acquiring { size } else { buffer },
             if acquiring { self.pointer_to(size) } else { size },
             self.pointer_to(receipt),
@@ -982,7 +991,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 RawOp.function_instance,
                 .decl(decl),
                 words.as_slice(),
-                TypeRef.with_env(sig, subject.env),
+                sig,
             )
     }
 
@@ -1154,7 +1163,6 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         -- The source operand retains its delayed row for specialization.
         let row = self.handler_domain(source)!;
         let ok_ty = self.component(row, self.signature_term(row.core, 0usize)!);
-        let unit = self.unit.*;
         let handler_type = self.value_type(root.value);
         let count = fc.pool.extra_slice(row.core).len_usize();
         var dispatches = Vec<ErrorDispatch>.new();
@@ -1234,7 +1242,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 }
                 continue;
             }
-            let flags = unit.body.body.flags;
+            let flags = self.unit.*.body.body.flags;
             flags.has_residual_comptime.* = true;
             let recipe = TypeRef.with_env(term, source.env);
             var members = Vec<TermId>.new();
@@ -1271,12 +1279,12 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 let call = self.protocol_call(d.subject, .handle_error, self.phase(), inputs.as_slice())!;
                 let member = self.protocol_member(n, call, "handle_error", null)!;
                 let slot = self.declare(SymId.empty, d.error_type, false, false)!;
-                let _ = unit.slots.pop();
-                let wild = unit.body.push_pattern(luna_body_ir.RawPatOp.wild, 0u64, .span = n.span);
-                let bind = unit.body.bind_pattern(slot, wild, .span = n.span)! {
+                let _ = self.unit.*.slots.pop();
+                let wild = self.unit.*.body.push_pattern(luna_body_ir.RawPatOp.wild, 0u64, .span = n.span);
+                let bind = self.unit.*.body.bind_pattern(slot, wild, .span = n.span)! {
                     _ => return error ElabErr.InvalidPattern,
                 }
-                let local = unit.body.local_read(slot, .span = n.span)! {
+                let local = self.unit.*.body.local_read(slot, .span = n.span)! {
                     _ => return error ElabErr.InvalidExpression,
                 }
                 let actuals = [pointer, local];
@@ -1286,7 +1294,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     and branch_ty.core != TermId.ty_noreturn;
 
                 let branches = [luna_body_ir.MatchArm { pattern: bind, body: branch }];
-                let plan = unit.body.compile_match(d.error_type, branches.as_slice())! {
+                let plan = self.unit.*.body.compile_match(d.error_type, branches.as_slice())! {
                     _ => return error ElabErr.InvalidPattern,
                 }
                 packet.push(.term(d.term));
@@ -1307,13 +1315,13 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         var row_errors = Vec<TermId>.new();
 
         let ok_slot = self.declare(SymId.empty, ok_ty, false, false)!;
-        let _ = unit.slots.pop();
-        let ok_wild = unit.body.push_pattern(luna_body_ir.RawPatOp.wild, 0u64, .span = n.span);
-        let ok_bind = unit.body.bind_pattern(ok_slot, ok_wild, .span = n.span)! {
+        let _ = self.unit.*.slots.pop();
+        let ok_wild = self.unit.*.body.push_pattern(luna_body_ir.RawPatOp.wild, 0u64, .span = n.span);
+        let ok_bind = self.unit.*.body.bind_pattern(ok_slot, ok_wild, .span = n.span)! {
             _ => return error ElabErr.InvalidPattern,
         }
         let ok_pat = self.result_pattern(n, row.core, ok_bind, u32.MAX, domains.ref);
-        let ok_local = unit.body.local_read(ok_slot, .span = n.span)! {
+        let ok_local = self.unit.*.body.local_read(ok_slot, .span = n.span)! {
             _ => return error ElabErr.InvalidExpression,
         }
         let ok_body = self.coerce(n, ok_local, out_ty)!;

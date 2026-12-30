@@ -278,13 +278,10 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         null
     }
 
-    fn ensure_leaf_variant_index(
-        *self,
-        decl: DeclId,
-        scope: UnitInput,
-        root: HirNodeId,
-    ) -> !ElabErr void {
+    fn ensure_leaf_variant_index(*self, decl: DeclId) -> !ElabErr void {
         if not self.unit.*.enum_leaf_indices.contains_key(decl) {
+            let scope? = self.input.*.for_decl(decl) else { return error ElabErr.UnknownName; }
+            let root = scope.owner(decl).ok_or(ElabErr.InvalidDeclaration)!.node;
             let built = infra_headers.LeafVariantIndex.build(scope, root)!;
             let _ = self.unit.*.enum_leaf_indices.insert(decl, built);
         }
@@ -297,9 +294,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         .target: ?HirNodeId = null,
     ) -> !ElabErr Tuple<DeclId, u32, infra_headers.VariantPayload, u32> {
         let decl? = self.nominal(value.core) else { return error ElabErr.InvalidPattern; }
+        self.ensure_leaf_variant_index(decl)!;
         let scope? = self.input.*.for_decl(decl) else { return error ElabErr.UnknownName; }
-        let owner = scope.owner(decl).unwrap();
-        self.ensure_leaf_variant_index(decl, scope, owner.node)!;
         let leaf_index = self.unit.*.enum_leaf_indices.get_ptr(decl.ref).unwrap();
         let (index, variant)? = leaf_index.lookup(scope, name, target)! else {
             return error ElabErr.InvalidPattern;
@@ -539,9 +535,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
 
         let decl? = self.nominal(tags.core) else { return error ElabErr.InvalidPattern; }
+        self.ensure_leaf_variant_index(decl)!;
         let scope? = self.input.*.for_decl(decl) else { return error ElabErr.UnknownName; }
-        let owner = scope.owner(decl).unwrap();
-        self.ensure_leaf_variant_index(decl, scope, owner.node)!;
         let matched = self
             .unit
             .*
@@ -555,7 +550,6 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             found_path match {
                 .group(group_node) => {
                     return error ElabErr.InvalidPattern while kind != .symbol;
-                    self.ensure_leaf_variant_index(decl, scope, owner.node)!;
                     let count = self
                         .unit
                         .*

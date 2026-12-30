@@ -307,7 +307,7 @@ where
     requires separated(source, pt.scratch()),
 {
     let pool = fc.pool;
-    var result = MergedObject { tracked: tracked }
+    let result = MergedObject { tracked: tracked }
 
     var instance: ?TermId = null;
     let decl = target match {
@@ -356,7 +356,22 @@ where
     }
     file.attribute_stack = frame.ref;
     file.default_owner = null;
+    merge_rows(pt, file, decl, instance, configs, attrs, header, result)
+}
 
+-- Pass the selected unit by value. Reporting a conflicting key may
+-- grow the diagnostic buffer while this declaration is being folded.
+fn merge_rows(
+    pt: *PerThread<fc>,
+    file: UnitInput,
+    decl: DeclId,
+    instance: ?TermId,
+    configs: luna_base.ExtraSlice,
+    attrs: luna_base.ExtraSlice,
+    header: bool,
+    initial: MergedObject,
+) -> !ElabErr MergedObject where quote fc: *Fcu {
+    var result = initial;
     -- Source-order readers reuse the same answers. Do not let them
     -- change the order in which the source expressions execute.
     for i in 0usize..configs.len_usize() {
@@ -465,9 +480,10 @@ fn attachment(
     let slot = (root.index() - site.index()).as(u16);
     let query = luna_fcu.AnalUnit.of(.attribute, decl.raw_u32(), .sub = slot);
     let answer = pt.ensure_unit(query, |worker, _unit| do {
+        let span = file.span(site);
         let value = evaluate_attachment(worker, file, decl, site, key, null)! {
             e => {
-                fc.report(e.diagnostic(file.span(site)));
+                fc.report(e.diagnostic(span));
                 return error luna_fcu.QueryErr.Failed;
             },
         }
@@ -1393,14 +1409,13 @@ fn field_alignment(b: *Binder, id: HirNodeId, kind: NominalKind) -> !ElabErr ?u3
 
 fn callable_abi(b: *Binder, id: HirNodeId, count: usize) -> !ElabErr ?SymId {
     let fc = b.fc.*;
-    let file = b.input.*;
     var worker = PerThread<fc>.new(b.input.query_worker.*);
     var entries = MergedObject {}
     for i in 0usize..count {
         let edge = b.child(id, count - i - 1usize)!;
         let site = b.child(edge, 0usize)!;
-        let value = attachment(worker.ref, file, b.decl.*, site, null, null)!;
-        entries.ref.apply(fc, file, value, site)!;
+        let value = attachment(worker.ref, b.input.*, b.decl.*, site, null, null)!;
+        entries.ref.apply(fc, b.input.*, value, site)!;
     }
     var facts = Attributes {}
     consume(b, facts.ref, entries.ref, .fn_type = true)!;
@@ -1575,21 +1590,21 @@ fn read_with(
 ) -> !ElabErr Attributes where quote fc: *Fcu {
     var result = Attributes {}
     let owner = b.owner.*;
-    let file = b.input.*;
     if owner.attrs.is_empty() and owner.configs.is_empty() {
         if publish {
             let snapshot = luna_fcu.AttributeSnapshot {
                 forward_alias: owner.item_tag == .typealias_def,
-                abi_digest: infra_reflect.source_decl_digest(fc, file, b.decl.*, null),
+                abi_digest: infra_reflect.source_decl_digest(fc, b.input.*, b.decl.*, null),
             }
             return error ElabErr.InvalidDeclaration while not fc.decls.set_attributes(b.decl.*, snapshot);
         }
         return result;
     }
     for i in 0usize..owner.attrs.len_usize() {
-        let node = file.hir.edge(owner.attrs, i).unwrap();
+        let node = b.input.hir.*.edge(owner.attrs, i).unwrap();
         let _ = apply_builtin_attr(b, result.ref, node)!;
     }
+    let file = b.input.*;
     var entries = merge_attributes(pt, file.ref, .declaration(b.decl.*), null, null, .header = true)!;
     consume(b, result.ref, entries.ref)!;
     if result.inline_always {
@@ -1607,7 +1622,7 @@ fn read_with(
             source_order: entries.ref.freeze(fc, .all = true, .source_order = true),
             deferred: entries.deferred,
             target_features: result.target_features,
-            abi_digest: infra_reflect.source_decl_digest(fc, file, b.decl.*, result.stable_since),
+            abi_digest: infra_reflect.source_decl_digest(fc, b.input.*, b.decl.*, result.stable_since),
         }
         return error ElabErr.InvalidDeclaration while not fc.decls.set_attributes(b.decl.*, snapshot);
     }

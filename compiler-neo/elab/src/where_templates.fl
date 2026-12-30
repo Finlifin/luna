@@ -275,7 +275,14 @@ fn snapshot_subtree(
     nodes: *Vec<SnapNode>,
     child_indices: *Vec<SnapIdx>,
     depth: u32,
-) -> !ElabErr usize {
+) -> !ElabErr usize
+where
+    outcomes
+        read(src)
+            and modify(nodes, child_indices)
+            and kill(nodes.buffer(), child_indices.buffer())
+            and heap_effect(),
+{
     return error ElabErr.BudgetExhausted while depth >= 256u32;
     let node = src.node(id).ok_or(ElabErr.InvalidDeclaration)!;
     var mapped_kids = Vec<SnapIdx>.with_capacity(node.children.len_usize());
@@ -345,7 +352,10 @@ fn materialize_snapshot(
     dst: *FileHir,
     span_override: ?ItemRelSpan,
     depth: u32,
-) -> !ElabErr HirNodeId {
+) -> !ElabErr HirNodeId
+where
+    outcomes read(nodes, child_indices) and modify(dst) and kill(dst'reach) and heap_effect(),
+{
     return error ElabErr.BudgetExhausted while depth >= 256u32;
     let snap = nodes[root_idx].*;
     let cstart = snap.child_start.as(usize);
@@ -1438,7 +1448,14 @@ fn emit_expanded_clauses_into(
     dst: *FileHir,
     span_override: ?ItemRelSpan,
     out_children: *Vec<u32>,
-) -> !ElabErr void {
+) -> !ElabErr void
+where
+    outcomes
+        read(arena, clauses)
+            and modify(dst, out_children)
+            and kill(dst'reach, out_children.buffer())
+            and heap_effect(),
+{
     var nodes = Vec<SnapNode>.new();
     var child_indices = Vec<SnapIdx>.new();
     var snap_clauses = Vec<SnapClause>.with_capacity(clauses.len());
@@ -2315,73 +2332,95 @@ where
         let _ = expander.ref.expand_template(fc, decl, span)#!;
     }
 
-    -- Pass 3: Rewrite each `template where` owner and each host owner with `where use`
-    -- into canonical expanded clauses!
-    for fi in 0usize..files.len() {
-        let file = files[fi];
-        let owner_count = file.owner_count();
+    let rewrite = TemplateRewrite { fc: fc, files: files }
+    rewrite_owners(rewrite.ref, expander.ref)#
+}
+
+-- Each owner can grow its file's HIR columns. Keep the expansion context
+-- stable and read the target file anew at each owner boundary.
+struct TemplateRewrite {
+    fc: *Fcu,
+    files: Slice<FileHir>,
+}
+
+fn rewrite_owners(context: *TemplateRewrite, expander: *Expander) -> #emit_diag !ElabErr void {
+    for fi in 0usize..context.files.len() {
+        let owner_count = context.files[fi].owner_count();
+        -- Pass 3 publishes the canonical template or host signature.
         for oi in 0usize..owner_count {
+            let file = context.files[fi];
             let owner = file.owners_slice()[oi].*;
             if owner.item_tag == .where_template {
                 let idx = expander.cache_by_decl.get(owner.decl_id).unwrap();
-                let tmpl = expander.cache[idx];
-                -- Replace `where_template` owner's children with its canonical expanded clauses!
-                let origin = file.origin_for_node(owner.node);
-                let start_node = file.node_count();
-                var expanded_children = Vec<u32>.new();
-                emit_expanded_clauses_into(
-                    tmpl.arena,
-                    tmpl.clauses.as_slice(),
-                    file,
-                    null,
-                    expanded_children.ref,
-                )!;
-                let range = file.try_push_extra_words(expanded_children.as_slice())! {
-                    _ => return error ElabErr.BudgetExhausted,
-                }
-                let old_node = file.node(owner.node).unwrap();
-                let new_owner_node = file
-                    .try_add_node(
-                        HirNode {
-                            element: .item(owner.item_id),
-                            children: range,
-                            name: old_node.name,
-                            token: old_node.token,
-                            flags: old_node.flags,
-                            view: null,
-                            span: old_node.span,
-                        },
-                    )! {
-                    _ => return error ElabErr.BudgetExhausted,
-                }
-                file.set_origin_for_new_nodes(start_node, origin)! {
-                    _ => return error ElabErr.BudgetExhausted,
-                }
-                file.set_owner_node(owner.item_id, new_owner_node, null);
-                file.set_owner_hashes(owner.item_id, tmpl.header_hash.*, owner.body_hash);
-                for ui in 0usize..tmpl.used_templates.len() {
-                    file
-                        .record_where_use(
-                            owner.item_id,
-                            tmpl.used_templates.get(ui).unwrap(),
-                            old_node.span,
-                        )! {
-                        _ => return error ElabErr.BudgetExhausted,
-                    }
-                }
+                expand_template_owner(file, owner, expander.cache[idx])!;
                 continue;
             }
 
             continue while not owner_has_where_use(file, owner);
-            expand_host_owner(fc, expander.ref, file, owner)#!;
+            expand_host_owner(context.fc.*, expander, file, owner)#!;
         }
 
-        -- Pass 4: Expand `fn_template_inst` / `test_template_inst` (after `template fn`
-        -- itself has already expanded any `where use`!).
+        -- Pass 4 instantiates functions and tests after signature expansion.
         for oi in 0usize..owner_count {
+            let file = context.files[fi];
             let owner = file.owners_slice()[oi].*;
             continue while not (owner.item_tag matches .fn_template_inst or .test_template_inst);
-            expand_fn_template_inst(fc, files, file, owner)#!;
+            expand_fn_template_inst(context.files.*, file, owner)#!;
+        }
+    }
+}
+
+-- Publish one canonical template in its destination file. Its temporary
+-- child list belongs to this owner alone, independent of the files slice.
+fn expand_template_owner(
+    file: *FileHir,
+    owner: HirOwnerRecord,
+    tmpl: *ExpandedTemplate,
+) -> !ElabErr void
+where
+    outcomes read(tmpl) and modify(file) and kill(file'reach) and heap_effect(),
+{
+    let origin = file.origin_for_node(owner.node);
+    let start_node = file.node_count();
+    var expanded_children = Vec<u32>.with_capacity(tmpl.clauses.len());
+    emit_expanded_clauses_into(
+        tmpl.arena,
+        tmpl.clauses.as_slice(),
+        file,
+        null,
+        expanded_children.ref,
+    )!;
+    let range = file.try_push_extra_words(expanded_children.as_slice())! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+    let old_node = file.node(owner.node).unwrap();
+    let new_owner_node = file
+        .try_add_node(
+            HirNode {
+                element: .item(owner.item_id),
+                children: range,
+                name: old_node.name,
+                token: old_node.token,
+                flags: old_node.flags,
+                view: null,
+                span: old_node.span,
+            },
+        )! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+    file.set_origin_for_new_nodes(start_node, origin)! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+    file.set_owner_node(owner.item_id, new_owner_node, null);
+    file.set_owner_hashes(owner.item_id, tmpl.header_hash.*, owner.body_hash);
+    for ui in 0usize..tmpl.used_templates.len() {
+        file
+            .record_where_use(
+                owner.item_id,
+                tmpl.used_templates.get(ui).unwrap(),
+                old_node.span,
+            )! {
+            _ => return error ElabErr.BudgetExhausted,
         }
     }
 }
@@ -2656,7 +2695,6 @@ fn expand_host_owner(
 -- Expand `fn second use choose_right { right }` (`fn_template_inst` / `test_template_inst`)
 -- into a normal `fn_def` / `test_def` carrying the template's expanded signature!
 fn expand_fn_template_inst(
-    fc: *Fcu,
     files: Slice<FileHir>,
     file: *FileHir,
     owner: HirOwnerRecord,

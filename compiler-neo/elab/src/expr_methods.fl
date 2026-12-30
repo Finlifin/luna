@@ -217,6 +217,9 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let stage = requested.unwrap_or(infra_contracts.trait_phase(fc, iface, self.phase()));
         let pt = self.pt.*;
         let u = self.unit.*;
+        -- The probe may grow the inference storage backing arguments.
+        let open_selector = selector and not commit
+            and not expr_inline.closed_trait_application(fc.pool, t, arguments, u.normalized_instance.*);
         let plans = self.witness_delivery(t, iface, arguments)!;
         let items = plans.as_slice();
         var norm = requirements.ElabNormalizer<fc> {
@@ -251,9 +254,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             -- An open trait test can be replayed after specialization.
             -- A conditional impl whose premise is still unknown supplies
             -- no witness yet. Keep ordinary lookup and closed tests strict.
-            .unresolved_requirement(.unprovable) if selector and not commit
-                and not expr_inline.closed_trait_application(fc.pool, t, arguments, u.normalized_instance.*) =>
-                null,
+            .unresolved_requirement(.unprovable) if open_selector => null,
             .unresolved_requirement(_) => error ElabErr.UnresolvedMandatoryObligation,
             .budget_exceeded => error ElabErr.BudgetExhausted,
             .ambiguous { candidate_count } => {
@@ -1697,10 +1698,10 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     -- A shape fact proves a constructor, not the values
                     -- of its parameters. Only a closed method interface
                     -- on an unconstrained impl is justified by it.
+                    let constrained = requirements.constrained(file, head.owner.node)
+                        or requirements.constrained(file, row.node);
                     let sig = self.signature(id)!;
-                    return error ElabErr.UnresolvedMandatoryObligation while requirements
-                        .constrained(file, head.owner.node)
-                        or requirements.constrained(file, row.node)
+                    return error ElabErr.UnresolvedMandatoryObligation while constrained
                         or not luna_pool.all_closed(fc.pool, [sig].as_slice());
                 } else {
                     inputs = infra_inherent.receiver_inputs(head.ref, selected)!;

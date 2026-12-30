@@ -55,22 +55,27 @@ where
         _ => return .rejected(.UnresolvedMandatoryObligation),
     }
     var query = requirements.TraitQuery<fc> { pt: pt, u: u, input: input, caller: caller, site: site }
+    check_bound(query.ref, goal, subject)
+}
+
+-- Keep one query for the resumed goal. Each case reads its context
+-- through the query after the previous trial has been rolled back.
+fn check_bound(
+    query: *requirements.TraitQuery<fc>,
+    goal: Bound,
+    subject: TypeRef,
+) -> GoalStep where quote fc: *Fcu {
     query.check_trait(subject, goal.iface, Slice<TypeRef>.empty(), goal.phase)! {
         .TypeMismatch => {
-            let cases = requirements.by_cases<fc>(input, u, 0u32)! {
+            let cases = requirements.by_cases<fc>(query.input.*.unwrap(), query.u.*, 0u32)! {
                 e => return .rejected(e),
             }
             let proved = cases.ref.prove_all()# {
                 requirements.prove_case(fact) =>
-                    fact.begin<fc>(u, input).check(u) do || -> !ElabErr bool {
-                        var branch = requirements.TraitQuery<fc> {
-                            pt: pt,
-                            u: u,
-                            input: input,
-                            caller: caller,
-                            site: site,
-                        }
-                        branch.check_trait(subject, goal.iface, Slice<TypeRef>.empty(), goal.phase)! {
+                    fact
+                        .begin<fc>(query.u.*, query.input.*.unwrap())
+                        .check(query.u.*) do || -> !ElabErr bool {
+                        query.check_trait(subject, goal.iface, Slice<TypeRef>.empty(), goal.phase)! {
                             .TypeMismatch => return false,
                             e => return error e,
                         }
@@ -80,9 +85,11 @@ where
             if proved is true! do {
                 return GoalStep.completed;
             }
+            let u = query.u.*;
             if goal.phase == .runtime_phase and u.overlay.lookup(.resource(.once)) == goal.iface {
                 -- Simple bounds may resume before the call checker has frozen
                 -- all inputs. Use the same transfer diagnostic on that path.
+                let pt = query.pt.*;
                 let linear = luna_resolution.requires_exact_use(pt, subject, u.overlay, u.inf, u.ptc)! {
                     .BudgetExceeded => return .rejected(.BudgetExhausted),
                     _ => return .rejected(.UnresolvedMandatoryObligation),

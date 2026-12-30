@@ -441,8 +441,8 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         let last = path.get(path.len() - 1usize).unwrap();
 
+        self.ensure_leaf_variant_index(decl)!;
         let current = self.input.*.for_decl(decl).ok_or(ElabErr.UnknownName)!;
-        self.ensure_leaf_variant_index(decl, current, owner.node)!;
         let matched = self
             .unit
             .*

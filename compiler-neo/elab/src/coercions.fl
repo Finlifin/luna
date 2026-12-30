@@ -75,8 +75,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
         let iface = ingest.builtin_trait(fc, self.input.*, "AsCell").ok_or(ElabErr.TypeMismatch)!;
         let name = fc.strings.lookup("as_cell").ok_or(ElabErr.InvalidDeclaration)!;
-        let body = self.unit.*.body;
-        let mark = body.checkpoint();
+        let mark = self.unit.*.body.checkpoint();
         let invoke = self.commit_method(n, carrier, name, value, iface, Slice<TypeRef>.empty())! {
             .InvalidCall => return error ElabErr.TypeMismatch,
             err => return error err,
@@ -84,7 +83,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
         let contract = invoke.contract.ok_or(ElabErr.InvalidDeclaration)!;
         let member =
-            calls.static_target(body.body, invoke.callee, true)!.ok_or(ElabErr.InvalidDeclaration)!;
+            calls.static_target(self.unit.*.body.body, invoke.callee, true)!.ok_or(ElabErr.InvalidDeclaration)!;
         return error ElabErr.InvalidDeclaration while not spec_member(fc, contract)!
             or not spec_member(fc, member)!;
         let signature = self.value_type(invoke.callee);
@@ -96,7 +95,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         return error ElabErr.TypeMismatch while receiver != carrier or out != ty(TermId.ty_memory_view);
 
         if pointer and direct_referent(self.input.*, iface, member) {
-            body.rollback(mark);
+            self.unit.*.body.rollback(mark);
             return self.pointer_cell(n, value);
         }
 
@@ -117,7 +116,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         -- their selected projection too. Generic evidence stays symbolic.
         return call while self.spec_depth.* == 0u32;
         let slot? = invoke.witness else { return call; }
-        let selected = body.body.witness_of(slot).ok_or(ElabErr.InvalidCall)!;
+        let selected = self.unit.*.body.body.witness_of(slot).ok_or(ElabErr.InvalidCall)!;
         return call while not (selected.kind
             matches .frozen_impl(_)
             or .local_impl(_)

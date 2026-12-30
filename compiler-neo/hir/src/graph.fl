@@ -202,7 +202,18 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where use std.mem.alloc_bin
     pub fn node_name(*self, id: HirNodeId) -> ?SymId = self.nodes.col_get(.name, id.index())?;
 
     ^attrs.compilation.inline_always
-    pub fn node(*self, id: HirNodeId) -> ?HirNode {
+    pub fn node(*self, id: HirNodeId) -> ?HirNode
+    where
+        outcomes
+            read(
+                self,
+                self.nodes.buffer(),
+                self.views.buffer(),
+                self.expr_spans.buffer(),
+                self.pat_spans.buffer(),
+                self.other_spans.buffer(),
+            ) and system(),
+    {
         let link = self.nodes.get(id.index())?;
         var view: ?HirTakeView = null;
         let span = link.element match {
@@ -231,18 +242,36 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where use std.mem.alloc_bin
 
     pub fn pat_count(*self) -> usize = self.pats.len();
 
-    pub fn pat_tag(*self, id: HirPatId) -> ?HirPatTag = self.pats.col_get(.tag, id.index());
+    pub fn pat_tag(*self, id: HirPatId) -> ?HirPatTag
+    where
+        outcomes read(self, self.pats.buffer()),
+    {
+        self.pats.col_get(.tag, id.index())
+    }
 
-    pub fn pat_span(*self, id: HirPatId) -> ?ItemRelSpan = self.pat_spans.get(id.index());
+    pub fn pat_span(*self, id: HirPatId) -> ?ItemRelSpan
+    where
+        outcomes read(self, self.pat_spans.buffer()),
+    {
+        self.pat_spans.get(id.index())
+    }
 
-    pub fn expr_span(*self, id: HirExprId) -> ?ItemRelSpan = self.expr_spans.get(id.index());
+    pub fn expr_span(*self, id: HirExprId) -> ?ItemRelSpan
+    where
+        outcomes read(self, self.expr_spans.buffer()),
+    {
+        self.expr_spans.get(id.index())
+    }
 
     pub fn child(*self, id: HirNodeId, index: usize) -> ?HirNodeId {
         self.edge(self.child_range(id)?, index)
     }
 
     ^attrs.compilation.inline_always
-    pub fn edge(*self, range: ExtraSlice, index: usize) -> ?HirNodeId {
+    pub fn edge(*self, range: ExtraSlice, index: usize) -> ?HirNodeId
+    where
+        outcomes read(self, self.extra.buffer()),
+    {
         return null while index >= range.len_usize();
         HirNodeId.from_index(self.extra.get(range.start_usize() + index)?.as(usize))
     }

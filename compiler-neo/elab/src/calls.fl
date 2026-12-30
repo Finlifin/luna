@@ -404,7 +404,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var call_env = initial;
         let source = self.input.*.for_call(decl);
         let owner = if decl is target? do { source.owner(target) } else { null }
-        let hir = source.hir;
+        let comptime_owner = if owner is item? do { item.modifiers.is_comptime } else { false }
+        let nested = if owner is item? do { item.lexical_parent.is_some() } else { false }
 
         -- A nullary associated function still owns a declaration. Its
         -- specialized result can mention caller binders, which must not be
@@ -419,10 +420,10 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- their parameter domains in the signature, without HIR formals.
         for i in 0usize..count {
             if declared {
-                return error ElabErr.InvalidCall while i >= params.len() or owner.is_none();
+                return error ElabErr.InvalidCall while i >= params.len();
 
-                let p = hir.node(params[i].*).unwrap();
-                continue while not owner.unwrap().modifiers.is_comptime and not has(p.flags, 3u16);
+                let p = self.input.*.for_call(decl).hir.node(params[i].*).unwrap();
+                continue while not comptime_owner and not has(p.flags, 3u16);
             }
 
             var actual: ?TermId = null;
@@ -515,7 +516,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             declared
                 and first == 0usize
                 and not positions.is_empty()
-                and owner.unwrap().lexical_parent.is_some();
+                and nested;
         return (sig, call_env) while not any and declared and not positional_frame;
 
         let substitutions: ?Slice<?TermId> = if any or positional_frame {
@@ -1855,9 +1856,6 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         )!;
             }
         }
-        -- Collector trials have joined. Only the immutable HIR is needed
-        -- for names, implicit modes and the default expression positions.
-        let hir = clauses.source(self.input.*).hir;
         var next = 0usize;
         for i in 1usize..n.children.len_usize() {
             let written = self.child(n, i)!;
@@ -1906,6 +1904,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
             }
 
+            -- Extended arguments may have grown their destination storage.
+            let hir = clauses.source(self.input.*).hir;
             if arg.element matches .clause(.named_argument) {
                 index = count;
                 for j in 0usize..clauses.params.len() {
@@ -2019,6 +2019,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 continue;
             }
             return error ElabErr.InvalidCall while i >= clauses.params.len();
+            let hir = clauses.source(self.input.*).hir;
             let param = hir.node(clauses.params.as_slice()[i].*).unwrap();
             if has(param.flags, 4u16) {
                 args
