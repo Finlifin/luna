@@ -22,7 +22,7 @@ pub enum DecisionKind {
     fail,
 }
 
-derive Clone, Copy, Eq, Debug for DecisionKind;
+derive Clone, Copy, Eq, Hash, Debug for DecisionKind;
 
 pub struct DecisionNode {
     pub kind: DecisionKind,
@@ -34,7 +34,7 @@ pub struct DecisionNode {
     pub witness: ?WitnessIdx = null,
 }
 
-derive Clone, Copy, Eq, Debug for DecisionNode;
+derive Clone, Copy, Eq, Hash, Debug for DecisionNode;
 
 pub struct MatchArm {
     pub pattern: PatId,

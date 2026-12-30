@@ -24,12 +24,30 @@ use domain_prove.{
 use luna_base.ExtraSlice;
 use match_plan.{DecisionIdx, DecisionKind, DecisionNode}
 use matrix.{BitColumnState, IntColumnState, Matrix, Observation, Probe, Row}
+use std.hash.{Hash, Hasher, RapidHasher}
 use std.mem.AllocErr;
 use std.prelude.*;
 
 fn row_tail(rows: ExtraSlice, skip: usize) -> !BodyErr ExtraSlice {
     return error BodyErr.InvalidPlan while skip > rows.len_usize();
     room(rows.start_usize() + skip, rows.len_usize() - skip)
+}
+
+-- The plan owns an append-only suffix of the body's decisions. Index
+-- only the stable ordinals, so growing the body cannot invalidate a slot.
+-- Power-of-two tables are at most half full and have no tombstones.
+const LINEAR_DECISIONS: usize = 16usize;
+
+fn decision_slot(node: DecisionNode, slots: Slice<?DecisionIdx>, nodes: Slice<DecisionNode>) -> usize {
+    var state = RapidHasher.new();
+    node.as(Hash).hash(state.ref);
+    let mask = slots.len() - 1usize;
+    var pos = builtin.math.bit_and(state.as(Hasher).finish().as(usize), mask);
+    while slots[pos].* is id? do {
+        return pos while nodes[id.index()].* == node;
+        pos = builtin.math.bit_and(pos + 1usize, mask);
+    }
+    pos
 }
 
 impl:specialize Matrix<A, alloc> where use std.mem.alloc_binding {
@@ -54,13 +72,45 @@ impl:specialize Matrix<A, alloc> where use std.mem.alloc_binding {
         var node = raw;
         node.path = self.publish_path(raw.path)!;
         let nodes = self.body.*.decisions;
-        for i in self.base.*..nodes.len() {
-            if nodes.get(i).unwrap() == node {
-                return DecisionIdx.new(i).unwrap();
+        let base = self.base.*;
+        let count = nodes.len() - base;
+        let slots = self.decision_slots;
+        var vacant: ?usize = null;
+        if slots.is_empty() {
+            for i in base..nodes.len() {
+                if nodes.get(i).unwrap() == node {
+                    return DecisionIdx.new(i).unwrap();
+                }
             }
+        } else {
+            let pos = decision_slot(node, slots.as_slice(), nodes.as_slice());
+            if slots[pos].* is existing? do {
+                return existing;
+            }
+            vacant = pos;
         }
+
         let id? = DecisionIdx.new(nodes.len()) else { return error BodyErr.IndexOverflow; }
+        -- Wait for a miss before allocating. Rebuild from the current
+        -- plan only and retain the first occurrence in publication order.
+        if count >= LINEAR_DECISIONS and count >= slots.len() / 2usize {
+            let size? = builtin.mem.checked_mul_usize(slots.len().max(LINEAR_DECISIONS * 2usize), 2usize)
+                else { return error AllocErr.OutOfMemory; }
+            slots.try_reserve(size - slots.len())!;
+            slots.clear();
+            for _ in 0usize..size {
+                slots.try_push(null)!;
+            }
+            for i in base..nodes.len() {
+                let pos = decision_slot(nodes.get(i).unwrap(), slots.as_slice(), nodes.as_slice());
+                slots.set(pos, DecisionIdx.new(i).unwrap());
+            }
+            vacant = decision_slot(node, slots.as_slice(), nodes.as_slice());
+        }
         nodes.try_push(node)!;
+        if vacant is pos? do {
+            slots.set(pos, id);
+        }
         id
     }
 

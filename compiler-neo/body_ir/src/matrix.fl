@@ -107,6 +107,7 @@ struct Matrix where use std.mem.alloc_binding {
     bit_states: Vec<BitColumnState<A, alloc>, .A = A, .allocator = alloc>,
     active_bit_slice: ?ActiveBitSlice = null,
     base: usize,
+    decision_slots: Vec<?DecisionIdx, .A = A, .allocator = alloc>,
     scope: usize = 0usize,
     fuel: usize,
     exhaustive: bool,
@@ -620,6 +621,7 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where use std.mem.alloc_bi
             int_states: Vec<IntColumnState<A, alloc>, .A = A, .allocator = alloc>.new(),
             bit_states: Vec<BitColumnState<A, alloc>, .A = A, .allocator = alloc>.new(),
             base: base,
+            decision_slots: Vec<?DecisionIdx, .A = A, .allocator = alloc>.new(),
             fuel: fuel,
             exhaustive: true,
         }

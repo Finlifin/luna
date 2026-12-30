@@ -196,6 +196,52 @@ test matrix_guard_and_stable_tag {
     std.panic.assert_eq(result.root, expr);
 }
 
+test wide_guarded_switch_shares_one_failure_per_plan_after_rollback {
+    var arena = ArenaAllocator.new();
+    var b = BodyIrBuilder<.A = ArenaAllocator, .allocator = arena.ref>.new(owner());
+    let result = b.push_expr(RawOp.lit_i64, 1u64, num()).unwrap();
+    let cond = b.push_expr(RawOp.lit_bool, 1u64, TypeRef.pure_core(TermId.ty_bool)).unwrap();
+    let domains = [VariantDomain { decl: owner(), tag_count: 96u32 }];
+    var rows = Vec<MatchArm>.new();
+    for tag in 0u32..96u32 {
+        let data = pack2(owner().raw_u32(), tag);
+        let pat = b.push_pattern(RawPatOp.variant_unit, data).unwrap();
+        rows.push(MatchArm { pattern: pat, body: result, guard: cond });
+    }
+
+    for _ in 0usize..2usize {
+        let before = b.checkpoint();
+        let interrupted =
+            b.compile_match(num(), rows.as_slice(), .domains = domains.as_slice(), .fuel = 340usize);
+        std.panic.assert(interrupted matches error BodyErr.DecisionBudgetExceeded);
+        std.panic.assert(before == b.checkpoint());
+
+        let start = b.body.decisions.len();
+        let id = b.compile_match(num(), rows.as_slice(), .domains = domains.as_slice()) match {
+            slot! => slot,
+            error _ => std.panic.panic("wide guarded switch failed"),
+        }
+        let plan = b.body.plan_of(id).unwrap();
+        std.panic.assert(not plan.is_exhaustive and b.body.validate_plan(plan));
+        std.panic.assert_eq(plan.nodes.start_usize(), start);
+        -- Distinct guarded leaves plus one shared failure and one tag switch.
+        std.panic.assert_eq(plan.nodes.len_usize(), rows.len() * 2usize + 2usize);
+        let root = b.body.decisions.get(plan.root_decision.as(usize)).unwrap();
+        std.panic.assert_eq(root.kind, DecisionKind.switch_tag);
+        let table = root.value'bitvec[0..32].as(usize);
+        for i in 0usize..rows.len() {
+            let tag = b.body.extra.get(table + i * 2usize).unwrap();
+            let child = b.body.extra.get(table + i * 2usize + 1usize).unwrap();
+            let guard = b.body.decisions.get(child.as(usize)).unwrap();
+            std.panic.assert_eq(guard.kind, DecisionKind.guard);
+            std.panic.assert_eq(guard.no.unwrap().index(), start + 1usize);
+            let leaf = b.body.decisions.get(guard.yes.unwrap().index()).unwrap();
+            std.panic.assert_eq(leaf.kind, DecisionKind.leaf_arm);
+            std.panic.assert_eq(leaf.value, (plan.arms.start() + tag).as(u64));
+        }
+    }
+}
+
 test transactions_restore_all_rows {
     var b = BodyIrBuilder.new(owner());
     let value = b.push_expr(RawOp.lit_i64, 42u64, num());
