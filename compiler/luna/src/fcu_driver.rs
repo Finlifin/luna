@@ -1514,6 +1514,14 @@ fn prepare_fcu_session_once(
     let mut vfs_refs: Vec<(u32, &mut vfs::Vfs)> =
         vfs_inputs.iter_mut().map(|(id, vfs)| (*id, vfs)).collect();
 
+    let is_ephemeral_nocache = cache_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("luna-nocache-"));
+
+    // A miss still has a provisional slot key. Preserve the encoded
+    // base until the upstream packages have their final identities.
+    let mut pending_resolve = None;
     let resolved = if let Some(base) = cached_resolve_base {
         resolve::extend_package_set_with_downstream(
             base,
@@ -1548,9 +1556,8 @@ fn prepare_fcu_session_once(
             e.emit(&diag_ctx, rustc_span::BytePos(0));
             reject_frontend("package resolution")
         })?;
-        if base.tree.errors.is_empty() && !diag_ctx.has_errors() {
-            let encoded = resolve::encode_package_set_base_for_downstream(&base);
-            let _ = write_bytes_atomic(&flres_path, &encoded);
+        if !is_ephemeral_nocache && base.tree.errors.is_empty() && !diag_ctx.has_errors() {
+            pending_resolve = Some(resolve::encode_package_set_base_for_downstream(&base));
         }
         resolve::extend_package_set_with_downstream(
             base,
@@ -1886,11 +1893,6 @@ fn prepare_fcu_session_once(
     let mut flimg_write_ms = 0.0f64;
     let mut written_flimg_paths = Vec::new();
 
-    let is_ephemeral_nocache = cache_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with("luna-nocache-"));
-
     // 6a. Elaborate & verify each uncached upstream package in topological order, then write its `.flimg`.
     for pkg_idx in 0..upstream_count {
         if upstream_flimg_paths[pkg_idx].is_some() {
@@ -1962,6 +1964,16 @@ fn prepare_fcu_session_once(
             written_flimg_paths.push(slot_cand_path);
             flimg_write_ms += elapsed_ms(t_w);
         }
+    }
+
+    // Every upstream package must either have passed the probe or
+    // completed verification and publication in this session.
+    if let Some(encoded) = pending_resolve
+        && written_flimg_paths.len() == upstream_flimg_paths.iter().filter(|p| p.is_none()).count()
+    {
+        let digest = compute_upstream_resolve_key(&graph, &selected_pkg_digests, upstream_count);
+        let path = flimg_dir.join(format!("{}.flres", flurry_hash::hex_encode(&digest)));
+        let _ = write_bytes_atomic(&path, &encoded);
     }
 
     // Apply explicit CLI `--copy-protocol` / `--drop-protocol` trait bindings after upstream

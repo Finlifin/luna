@@ -125,6 +125,27 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 }
 
 #[test]
+fn first_leaf_edit_reuses_the_resolve_base_from_cold_publication() {
+    let work = make_temp_dir("first_leaf_edit");
+    let sysroot = repo_root().join("library");
+    let cache = work.join("cache");
+    let program = work.join("leaf.fl");
+    let check = |jobs, source: &str| {
+        fs::write(&program, source).unwrap();
+        let report = check_path_fcu(&program, &sysroot, &cache, jobs).unwrap();
+        assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+        report
+    };
+    let cold = check(1, "pub fn value() -> usize { 1usize }");
+    assert!(!cold.warm_resolve_hit);
+    assert!(cold.mounted_flimg_packages.is_empty());
+    let warm = check(4, "pub fn value() -> usize { 2usize }");
+    assert_eq!(warm.mounted_flimg_packages.len() + 1, cold.total_packages);
+    assert_eq!(warm.compiled_source_packages, ["leaf"]);
+    assert!(warm.warm_resolve_hit);
+}
+
+#[test]
 fn sysroot_declaration_edits_invalidate_shared_image_handles() {
     let work = make_temp_dir("sysroot_generation");
     let sysroot = work.join("library");
@@ -141,9 +162,31 @@ fn sysroot_declaration_edits_invalidate_shared_image_handles() {
         assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
         report
     };
+    // An unchanged report-only request can mount its verified primary
+    // image too. Check each sysroot identity independently of that hit.
+    let check_reuse = || {
+        let warm = check();
+        assert!(warm.warm_resolve_hit);
+        assert_eq!(warm.primary_package, "generation");
+        assert!(warm.compiled_source_packages.is_empty());
+        let mut mounted = warm.mounted_flimg_packages;
+        mounted.sort();
+        assert_eq!(
+            mounted,
+            [
+                "attrs",
+                "build",
+                "builtin",
+                "generation",
+                "meta",
+                "std",
+                "verification"
+            ]
+        );
+    };
     let cold = check();
     assert!(cold.mounted_flimg_packages.is_empty());
-    assert_eq!(check().mounted_flimg_packages.len(), 6);
+    check_reuse();
 
     let module = sysroot.join("meta/deriving/runtime/eq.fl");
     let original = fs::read_to_string(&module).unwrap();
@@ -156,10 +199,11 @@ fn sysroot_declaration_edits_invalidate_shared_image_handles() {
     fs::write(&module, edited).unwrap();
     let rebuilt = check();
     assert!(rebuilt.mounted_flimg_packages.is_empty());
-    assert_eq!(check().mounted_flimg_packages.len(), 6);
+    assert!(!rebuilt.warm_resolve_hit);
+    check_reuse();
 
     fs::write(&module, original).unwrap();
-    assert_eq!(check().mounted_flimg_packages.len(), 6);
+    check_reuse();
 }
 
 #[test]
