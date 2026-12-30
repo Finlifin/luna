@@ -39,41 +39,82 @@ impl MonoErr {
     }
 }
 
-{-
-    Iterative nesting-depth bound over all semantic pool term constructors
-    (Stage-0 parity `#215`: catches infinite polymorphic recursion across unary
-    pointers/optionals and all compound nominals/records/functions/closures/tuples
-    without risking host stack overflow).
--}
-pub fn term_nesting_depth(pool: *SemanticPool, root: TermId, max_depth: usize) -> usize {
-    var stack = Vec<Tuple<TermId, usize>>.new();
-    stack.push((root, 0usize));
-    var max_seen = 0usize;
+-- Each frame enumerates one constructor. The stack contains only the
+-- active path, even when a signature has thousands of children.
+struct DepthFrame {
+    term: TermId,
+    count: usize,
+    next: usize = 0usize,
+    height: usize = 0usize,
+}
 
-    while stack.pop() is frame? do {
-        let (cur, d) = frame;
-        if d > max_seen {
-            max_seen = d;
-            return max_depth while max_seen >= max_depth;
-        }
-        continue while not pool.contains(cur);
-        let tag = pool.tag_of(cur);
-        if data_is_term(tag) {
-            if TermId.from_raw(pool.data_of(cur)) is child? do {
-                stack.push((child, d + 1usize));
-            }
-        }
-        let span = pool.extra_slice(cur);
-        for i in 0usize..span.len_usize() {
-            continue while not pool.extra_is_term(cur, i);
-            if pool.extra_word(cur, i) is raw? do {
-                if TermId.from_raw(raw) is child? do {
-                    stack.push((child, d + 1usize));
+impl DepthFrame {
+    fn child(*self, pool: *SemanticPool) -> ?TermId {
+        let id = self.term.*;
+        if self.next.* == 0usize {
+            self.next.* = 1usize;
+            if data_is_term(pool.tag_of(id)) {
+                if TermId.from_raw(pool.data_of(id)) is child? do {
+                    return child;
                 }
             }
         }
+        while self.next.* <= self.count.* {
+            let i = self.next.* - 1usize;
+            self.next.* += 1usize;
+            continue while not pool.extra_is_term(id, i);
+            if pool.extra_word(id, i) is raw? do {
+                if TermId.from_raw(raw) is child? do {
+                    return child;
+                }
+            }
+        }
+        null
     }
-    max_seen
+}
+
+-- Memoize completed heights, never the distance from this particular
+-- root. A shared child can also appear along a much deeper path. An
+-- unfinished path (including a cycle) still consumes the full depth budget.
+fn bounded_depth(
+    pool: *SemanticPool,
+    root: TermId,
+    limit: usize,
+    heights: *HashMap<TermId, usize>,
+) -> usize {
+    return 0usize while limit == 0usize or not pool.contains(root);
+    if heights.get(root) is known? do {
+        return known.min(limit);
+    }
+    var stack = Vec<DepthFrame>.new();
+    var frame = DepthFrame { term: root, count: pool.extra_slice(root).len_usize() }
+    while true {
+        if frame.ref.child(pool) is child? do {
+            let path = stack.len() + 1usize;
+            return limit while path >= limit;
+            if heights.get(child) is known? do {
+                return limit while known >= limit - path;
+                frame.height = frame.height.max(known + 1usize);
+            } else if pool.contains(child) {
+                stack.push(frame);
+                frame = DepthFrame { term: child, count: pool.extra_slice(child).len_usize() }
+            } else {
+                frame.height = frame.height.max(1usize);
+            }
+            continue;
+        }
+        let height = frame.height;
+        let _ = heights.insert(frame.term, height);
+        let parent? = stack.pop() else { return height; }
+        frame = parent;
+        frame.height = frame.height.max(height + 1usize);
+    }
+    limit
+}
+
+pub fn term_nesting_depth(pool: *SemanticPool, root: TermId, max_depth: usize) -> usize {
+    var heights = HashMap<TermId, usize>.new();
+    bounded_depth(pool, root, max_depth, heights.ref)
 }
 
 pub struct Instance {
@@ -435,7 +476,7 @@ pub struct MonoQueue where quote fc: *Fcu {
     lists: HashMap<Digest128, ExtraSlice> = HashMap<Digest128, ExtraSlice>.new(),
     shapes: HashMap<Digest128, RuntimeEnvShapeId> = HashMap<Digest128, RuntimeEnvShapeId>.new(),
     seen: HashMap<MonoKey, usize> = HashMap<MonoKey, usize>.new(),
-    depth_ok: HashMap<TermId, u8> = HashMap<TermId, u8>.new(),
+    heights: HashMap<TermId, usize> = HashMap<TermId, usize>.new(),
     body_facts: HashMap<DeclId, DeclMonoFacts> = HashMap<DeclId, DeclMonoFacts>.new(),
     skipped: Vec<Instance> = Vec<Instance>.new(),
     seen_skipped: HashMap<MonoKey, usize> = HashMap<MonoKey, usize>.new(),
@@ -488,7 +529,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
             self.seen.buffer(),
             self.shapes.buffer(),
             self.lists.buffer(),
-            self.depth_ok.buffer(),
+            self.heights.buffer(),
             self.body_facts.buffer(),
             self.skipped.buffer(),
             self.seen_skipped.buffer(),
@@ -667,6 +708,13 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         out
     }
 
+    fn check_depth(*self, core: TermId) -> !MonoErr void {
+        return while core.is_preinterned();
+        return error MonoErr.InvalidArgument while not fc.pool.contains(core);
+        let depth = bounded_depth(fc.pool, core, MAX_MONO_TYPE_DEPTH + 1usize, self.heights);
+        return error MonoErr.RecursionLimitExceeded while depth > MAX_MONO_TYPE_DEPTH;
+    }
+
     fn intern_instance(
         *self,
         body: *BodyIr,
@@ -742,34 +790,10 @@ impl MonoQueue<fc> where quote fc: *Fcu {
             not any_input_env and not recv_has_env and env.is_empty() and body.env_params_slice().is_empty()
         {
             for i in 0usize..inputs.len() {
-                let core = inputs[i].core.*;
-                if not core.is_preinterned() {
-                    return error MonoErr.InvalidArgument while not fc.pool.contains(core);
-                    if not self.depth_ok.contains_key(core) {
-                        return error MonoErr.RecursionLimitExceeded while term_nesting_depth(
-                            fc.pool,
-                            core,
-                            MAX_MONO_TYPE_DEPTH + 1usize,
-                        )
-                            > MAX_MONO_TYPE_DEPTH;
-                        let _ = self.depth_ok.insert(core, 1u8);
-                    }
-                }
+                self.check_depth(inputs[i].core.*)!;
             }
             if receiver is r? do {
-                let rcore = r.subject.core;
-                if not rcore.is_preinterned() {
-                    return error MonoErr.InvalidArgument while not fc.pool.contains(rcore);
-                    if not self.depth_ok.contains_key(rcore) {
-                        return error MonoErr.RecursionLimitExceeded while term_nesting_depth(
-                            fc.pool,
-                            rcore,
-                            MAX_MONO_TYPE_DEPTH + 1usize,
-                        )
-                            > MAX_MONO_TYPE_DEPTH;
-                        let _ = self.depth_ok.insert(rcore, 1u8);
-                    }
-                }
+                self.check_depth(r.subject.core)!;
             }
             let key = MonoKey {
                 decl: decl,
@@ -821,36 +845,14 @@ impl MonoQueue<fc> where quote fc: *Fcu {
 
         for i in 0usize..inputs.len() {
             let t = inputs[i].*;
-            if not t.core.is_preinterned() {
-                return error MonoErr.InvalidArgument while not fc.pool.contains(t.core);
-                if not self.depth_ok.contains_key(t.core) {
-                    return error MonoErr.RecursionLimitExceeded while term_nesting_depth(
-                        fc.pool,
-                        t.core,
-                        MAX_MONO_TYPE_DEPTH + 1usize,
-                    )
-                        > MAX_MONO_TYPE_DEPTH;
-                    let _ = self.depth_ok.insert(t.core, 1u8);
-                }
-            }
+            self.check_depth(t.core)!;
             args.push(shape.normalize_type<fc>(t)!);
         }
 
         var normalized: ?MethodReceiver = null;
         var binding: ?Tuple<DeclId, TypeRef> = null;
         if receiver is r? do {
-            if not r.subject.core.is_preinterned() {
-                return error MonoErr.InvalidArgument while not fc.pool.contains(r.subject.core);
-                if not self.depth_ok.contains_key(r.subject.core) {
-                    return error MonoErr.RecursionLimitExceeded while term_nesting_depth(
-                        fc.pool,
-                        r.subject.core,
-                        MAX_MONO_TYPE_DEPTH + 1usize,
-                    )
-                        > MAX_MONO_TYPE_DEPTH;
-                    let _ = self.depth_ok.insert(r.subject.core, 1u8);
-                }
-            }
+            self.check_depth(r.subject.core)!;
             let subject = shape.normalize_type<fc>(r.subject)!;
             normalized = MethodReceiver { iface: r.iface, subject: subject }
             binding = (r.iface, subject);
@@ -1004,6 +1006,29 @@ impl MonoQueue<fc> where quote fc: *Fcu {
                 .carriers = carriers,
             )
     }
+}
+
+test shared_signature_depth_is_relative_to_each_root {
+    var pool = SemanticPool.new();
+    var shared = TermId.ty_u32;
+    -- Each signature uses its predecessor twice. Expanding it as a
+    -- tree would visit billions of paths through these few terms.
+    for _ in 0usize..32usize {
+        let words = [shared.raw_u32(), 1u32, shared.raw_u32()];
+        shared = pool.intern(RawTermTag.function, 0u32, words.as_slice());
+    }
+    var heights = HashMap<TermId, usize>.new();
+    std.panic.assert_eq(bounded_depth(pool.ref, shared, 10usize, heights.ref), 10usize);
+    std.panic.assert_eq(bounded_depth(pool.ref, shared, 49usize, heights.ref), 32usize);
+    var deeper = shared;
+    for _ in 0usize..17usize {
+        deeper = pool.alloc_term(RawTermTag.optional, deeper.raw_u32());
+    }
+    let words = [shared.raw_u32(), 1u32, deeper.raw_u32()];
+    let root = pool.intern(RawTermTag.function, 0u32, words.as_slice());
+    std.panic.assert_eq(bounded_depth(pool.ref, root, 49usize, heights.ref), 49usize);
+    std.panic.assert_eq(bounded_depth(pool.ref, root, 64usize, heights.ref), 50usize);
+    std.panic.assert_eq(bounded_depth(pool.ref, shared, 16usize, heights.ref), 16usize);
 }
 
 test logical_pointer_instances_share_abi_but_work_is_bounded {

@@ -22,6 +22,10 @@ pub struct CodegenReach {
 impl CodegenReach {
     pub fn new() -> Self = Self {}
 
+    -- Snapshot mode records raw host sites in encounter order, including
+    -- malformed packets. The driver validates them after metadata lookup.
+    pub fn host_sites(*self) -> &self.sites.buffer() Slice<IirInstId> = self.sites.as_slice();
+
     pub spec fn term_view(*self) -> MemoryView =
         union_view(
             self.terms.buffer(),
@@ -165,9 +169,23 @@ impl CodegenReach {
                 self.term(pool, term);
             }
         }
+        let ops = u.ops_slice();
         for i in 0usize..u.inst_count() {
             let id = IirInstId.from_index(i).unwrap();
             self.term(pool, u.ty_of(id).unwrap().term());
+            -- Types are roots for every instruction. Only instructions
+            -- with embedded declaration or term operands need a packet view.
+            ops[i].* match {
+                .host_op => {
+                    if not self.indexed.* {
+                        self.sites.push(id);
+                    }
+                },
+                .lit_term or .static_addr or .fn_ref or .const_addr or .call_direct
+                or .intrinsic_op or .builtin_op or .dyn_cast or .dyn_call
+                or .record or .variant_unit or .variant_op or .union_init => {},
+                _ => continue,
+            }
             let view = IirInstView<.unit = u> { id: id }
             view match {
                 .lit_term(term) => self.term(pool, term),
