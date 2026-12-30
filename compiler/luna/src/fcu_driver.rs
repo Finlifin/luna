@@ -44,8 +44,8 @@ use flurry_hash::Sha256;
 use semantic_pool::{TermData, TermKey};
 
 use crate::host::fcu_codegen::{
-    CguCodegenReport, FcuCodegenConfig, build_executable_from_iir,
-    build_test_suite_with_shared_libs,
+    CguCodegenReport, FcuCodegenConfig, compile_cgus_parallel, link_executable, link_test_suite,
+    prepare_test_output,
 };
 use crate::host::llvm_capi_builder::LlvmBuilderEngine;
 use crate::package_cache::parallel_map_ordered;
@@ -2310,25 +2310,19 @@ pub fn build_path_fcu(
         fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create output directory '{}': {e}", parent.display()))?;
     }
-    let codegen = build_executable_from_iir(
-        &sess.fcu,
-        &lowered.units,
-        &cgu_plan,
-        &cgu_cache_dir,
-        output_path,
-        &cg_cfg,
-    )?;
+    let compiled = sess.emit_cgus(lowered, cgu_plan, &cgu_cache_dir, &cg_cfg)?;
+    link_executable(&compiled.codegen, &cgu_cache_dir, output_path, &cg_cfg)?;
     let codegen_and_link_ms = elapsed_ms(t_cg);
     crate::timings::record_ms("fcu.codegen_and_link_total", codegen_and_link_ms);
 
     Ok(FcuBuildReport {
         entry_path: entry.to_path_buf(),
         output_path: output_path.to_path_buf(),
-        primary_package: sess.primary_package,
-        mono_units_count: lowered.units.len(),
-        drop_glue_units_count: lowered.drop_glue_count,
-        cgu_count: cgu_plan.cgus.len(),
-        codegen,
+        primary_package: compiled.primary_package,
+        mono_units_count: compiled.mono_units_count,
+        drop_glue_units_count: compiled.drop_glue_units_count,
+        cgu_count: compiled.cgu_count,
+        codegen: compiled.codegen,
         pipeline_report,
         frontend_ms,
         mono_lower_ms,
@@ -3175,15 +3169,9 @@ pub fn test_path_fcu_with_timeout(
         plan_cgus(&sess.fcu, &lowered.units, &planner_cfg)
     };
     let cgu_cache_dir = cache_dir.join("cgu");
-    let link_res = build_test_suite_with_shared_libs(
-        &sess.fcu,
-        &lowered.units,
-        &cgu_plan,
-        &cgu_cache_dir,
-        output_dir,
-        &cg_cfg,
-        true,
-    )?;
+    prepare_test_output(output_dir)?;
+    let compiled = sess.emit_cgus(lowered, cgu_plan, &cgu_cache_dir, &cg_cfg)?;
+    let link_res = link_test_suite(compiled.codegen, &cgu_cache_dir, output_dir, &cg_cfg, true)?;
     let codegen_and_link_ms = elapsed_ms(t_cg);
     crate::timings::record_ms("fcu.codegen_and_link_total", codegen_and_link_ms);
 
@@ -3246,14 +3234,14 @@ pub fn test_path_fcu_with_timeout(
 
     Ok(FcuTestReport {
         entry_path: entry.to_path_buf(),
-        primary_package: sess.primary_package,
+        primary_package: compiled.primary_package,
         total_tests: test_entries.len(),
         passed_tests,
         failed_tests,
         filtered_out,
         cases,
-        mono_units_count: lowered.units.len(),
-        drop_glue_units_count: lowered.drop_glue_count,
+        mono_units_count: compiled.mono_units_count,
+        drop_glue_units_count: compiled.drop_glue_units_count,
         codegen: link_res.codegen,
         shared_lib_path: link_res.shared_lib_path,
         shared_lib_reused: link_res.shared_lib_reused,
@@ -3266,6 +3254,35 @@ pub fn test_path_fcu_with_timeout(
 }
 
 // ── Demand-Driven MonoWorklist Lowering & Drop-Glue / Entrypoint Synthesis ──
+
+struct CompiledSession {
+    primary_package: String,
+    mono_units_count: usize,
+    drop_glue_units_count: usize,
+    cgu_count: usize,
+    codegen: CguCodegenReport,
+}
+
+impl PreparedFcuSession {
+    /// Consume the session and IIR here so their storage is released before
+    /// the linker starts its own parallel optimization and code generation.
+    fn emit_cgus(
+        self,
+        lowered: LoweredMonoBatch,
+        plan: fcu_iir::CguPlan,
+        cache_dir: &Path,
+        config: &FcuCodegenConfig,
+    ) -> Result<CompiledSession, String> {
+        let codegen = compile_cgus_parallel(&self.fcu, &lowered.units, &plan, cache_dir, config)?;
+        Ok(CompiledSession {
+            primary_package: self.primary_package,
+            mono_units_count: lowered.units.len(),
+            drop_glue_units_count: lowered.drop_glue_count,
+            cgu_count: plan.cgus.len(),
+            codegen,
+        })
+    }
+}
 
 struct LoweredMonoBatch {
     units: Vec<IirUnit>,

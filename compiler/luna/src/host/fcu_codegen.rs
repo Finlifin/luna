@@ -1317,6 +1317,16 @@ pub fn build_executable_from_iir(
     config: &FcuCodegenConfig,
 ) -> Result<CguCodegenReport, String> {
     let report = compile_cgus_parallel(fcu, all_units, cgu_plan, cache_dir, config)?;
+    link_executable(&report, cache_dir, output_path, config)?;
+    Ok(report)
+}
+
+pub(crate) fn link_executable(
+    report: &CguCodegenReport,
+    cache_dir: &Path,
+    output_path: &Path,
+    config: &FcuCodegenConfig,
+) -> Result<(), String> {
     let paths = report.artifact_paths();
     link_cgu_artifacts(
         &paths,
@@ -1325,7 +1335,7 @@ pub fn build_executable_from_iir(
         config,
         cache_dir,
     )?;
-    Ok(report)
+    Ok(())
 }
 
 /// Compile and link a `luna test` suite using shared-library reuse for library CGUs and
@@ -1345,15 +1355,33 @@ pub fn build_test_suite_with_shared_libs(
     config: &FcuCodegenConfig,
     link_shards_as_executables: bool,
 ) -> Result<TestSuiteLinkResult, String> {
+    prepare_test_output(output_dir)?;
+    let report = compile_cgus_parallel(fcu, all_units, cgu_plan, cache_dir, config)?;
+    link_test_suite(
+        report,
+        cache_dir,
+        output_dir,
+        config,
+        link_shards_as_executables,
+    )
+}
+
+pub(crate) fn prepare_test_output(output_dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(output_dir).map_err(|e| {
         format!(
             "cannot create test output dir {}: {e}",
             output_dir.display()
         )
-    })?;
+    })
+}
 
-    let report = compile_cgus_parallel(fcu, all_units, cgu_plan, cache_dir, config)?;
-
+pub(crate) fn link_test_suite(
+    report: CguCodegenReport,
+    cache_dir: &Path,
+    output_dir: &Path,
+    config: &FcuCodegenConfig,
+    link_shards_as_executables: bool,
+) -> Result<TestSuiteLinkResult, String> {
     let lib_artifacts: Vec<&CompiledCguArtifact> = report
         .artifacts
         .iter()
