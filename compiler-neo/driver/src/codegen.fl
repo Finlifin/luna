@@ -73,6 +73,28 @@ fn restore_for_cleanup(
     }
 }
 
+-- The queue is single-writer. Only independent declaration providers can
+-- run ahead of it. Many concrete calls can name the same discarded body.
+struct RestoreList {
+    seen: HashSet<DeclId> = HashSet<DeclId>.new(),
+    ids: Vec<DeclId> = Vec<DeclId>.new(),
+}
+
+fn request_local_body(
+    fc: *Fcu,
+    id: DeclId,
+    bindings: *Bindings,
+    pending: ?*RestoreList,
+) -> !DriverErr void {
+    if pending is list? do {
+        return while list.seen.contains(id) or not missing_local_body(fc, id, true);
+        let _ = list.seen.insert(id);
+        list.ids.push(id);
+        return;
+    }
+    ensure_local_body_for_codegen(fc, id, bindings)
+}
+
 -- Implicit destructors are not call expressions. Restore concrete local
 -- bodies before discovery reads them, even when their effects alone would
 -- never have selected them as replay roots. Instance-only obligations are
@@ -82,6 +104,7 @@ fn ensure_cleanup_bodies_for_codegen(
     body: *luna_body_ir.BodyIr,
     cert: *luna_fcu.Certificate,
     bindings: *Bindings,
+    .pending: ?*RestoreList = null,
 ) -> !DriverErr void {
     return while not bindings.has_skipped_bodies.*;
     let count? = luna_iir.certified_cleanup_count(cert) else {
@@ -93,7 +116,7 @@ fn ensure_cleanup_bodies_for_codegen(
         } else {
             continue;
         }
-        ensure_local_body_for_codegen(fc, method, bindings)!;
+        request_local_body(fc, method, bindings, pending)!;
     }
 }
 
@@ -103,6 +126,7 @@ fn ensure_body_callees_for_codegen(
     fc: *Fcu,
     body: *luna_body_ir.BodyIr,
     bindings: *Bindings,
+    .pending: ?*RestoreList = null,
 ) -> !DriverErr void {
     return while not bindings.has_skipped_bodies.*;
     let _srcs? = bindings.pipeline.sources else { return; }
@@ -115,7 +139,7 @@ fn ensure_body_callees_for_codegen(
             let raw = body.data_slice()[i].*'bitvec[0..32].as(u32);
             if raw >= first {
                 if DeclId.new(raw) is d? do {
-                    ensure_local_body_for_codegen(fc, d, bindings)!;
+                    request_local_body(fc, d, bindings, pending)!;
                 }
             }
             continue;
@@ -125,7 +149,7 @@ fn ensure_body_callees_for_codegen(
         view match {
             .call(.function { decl, arguments: _ }) => {
                 if decl.raw_u32() >= first {
-                    ensure_local_body_for_codegen(fc, decl, bindings)!;
+                    request_local_body(fc, decl, bindings, pending)!;
                 }
             },
             .call(
@@ -135,7 +159,7 @@ fn ensure_body_callees_for_codegen(
                     let _ = called_method_names.insert(mmeta.name);
                 }
                 if member.raw_u32() >= first {
-                    ensure_local_body_for_codegen(fc, member, bindings)!;
+                    request_local_body(fc, member, bindings, pending)!;
                 }
             },
             _ => {},
@@ -158,7 +182,7 @@ fn ensure_body_callees_for_codegen(
                             _ => continue,
                         }
                         if called_method_names.contains(mmeta.name) {
-                            ensure_local_body_for_codegen(fc, member, bindings)!;
+                            request_local_body(fc, member, bindings, pending)!;
                         }
                     }
                 }
@@ -617,10 +641,22 @@ impl CleanupReplay {
             waves += 1usize;
             var outputs =
                 specialize_wave(queue.ref, self.bindings, proofs.ref, wave.as_slice(), weights, workers.ref)!;
+            let restore = timings.analysis_start();
+            let loaded = restore_wave_callees<fc>(
+                self.bindings, wave.as_slice(), proofs.ref, outputs.as_slice(), budget,
+            )!;
+            let restore_us = timings.PhaseTimings.elapsed_us(restore);
+            let lower = timings.analysis_start();
             for wi in 0usize..wave.len() {
                 let entry = wave.get(wi).unwrap();
                 let unit = lower_entry(queue.ref, self.bindings, proofs.ref, entry, outputs.ref)!;
                 collect_late_drops(fc, unit.ref, pending.ref)!;
+            }
+            if lower.is_some() {
+                eprintln(
+                    "[analysis] cleanup wave={} restored={} restore_us={} lower_us={}",
+                    waves, loaded, restore_us, timings.PhaseTimings.elapsed_us(lower),
+                )! { _ => {}, }
             }
             -- No declaration slot is reused by cleanup. Retain hydration
             -- knowledge but release this wave's certificates immediately.
@@ -636,6 +672,53 @@ impl CleanupReplay {
             validate_late_drops(queue.ref, pending[i])!;
         }
     }
+}
+
+-- Keep the body lease in the caller. Only owned declaration IDs can
+-- escape this scan, including when the lease decoded an archived body.
+fn collect_restore_dependencies(
+    body: *luna_body_ir.BodyIr,
+    cert: *luna_fcu.Certificate,
+    bindings: *Bindings,
+    pending: RestoreList,
+) -> !DriverErr RestoreList where quote fc: *Fcu {
+    var list = pending;
+    ensure_body_callees_for_codegen(fc, body, bindings, .pending = list.ref)!;
+    ensure_cleanup_bodies_for_codegen(fc, body, cert, bindings, .pending = list.ref)!;
+    list
+}
+
+-- Discover only the dependencies that serial lowering would request.
+-- Stop at a failed replay. Targets resolved by emitted instructions and
+-- instance-specific destructors still use the on-demand path in queue order.
+fn restore_wave_callees(
+    bindings: *Bindings,
+    wave: Slice<WaveEntry>,
+    proofs: *DeclarationProofs,
+    outputs: Slice<ReplayOutput>,
+    budget: u16,
+) -> !DriverErr usize where quote fc: *Fcu {
+    return 0usize while not bindings.restore_discarded.*;
+    var list = RestoreList {}
+    for i in 0usize..wave.len() {
+        let row = wave.get(i).unwrap();
+        if row.replay_slot is index? do {
+            let out = outputs[index];
+            if out.err is _? do { break; }
+            let body? = out.body else { return error DriverErr.CompilationFailed; }
+            let cert? = out.cert else { return error DriverErr.CompilationFailed; }
+            list = collect_restore_dependencies<fc>(body, cert, bindings, list)!;
+        } else {
+            let id = row.item.key.decl;
+            let guard = load_body_read(fc, id)!;
+            let cert = proofs.sealed[row.sealed_slot.unwrap()];
+            list = collect_restore_dependencies<fc>(guard.view(), cert, bindings, list)!;
+        }
+    }
+    return 0usize while list.ids.is_empty();
+    let sources? = bindings.pipeline.sources else { return error DriverErr.CompilationFailed; }
+    jobs.elaborate_skipped_bodies(fc, sources, list.ids.as_slice(), budget, .restore_cleanup = true)!;
+    list.ids.len()
 }
 
 -- One reverse traversal per distinct storage operation covers all shared
@@ -869,8 +952,10 @@ fn lower_verified(
     .declared_env_start: usize = 0usize,
 ) -> !DriverErr IirUnit where quote fc: *Fcu {
     let id = item.key.decl;
-    ensure_body_callees_for_codegen(fc, body, bindings)!;
-    ensure_cleanup_bodies_for_codegen(fc, body, cert, bindings)!;
+    if not bindings.restore_discarded.* {
+        ensure_body_callees_for_codegen(fc, body, bindings)!;
+        ensure_cleanup_bodies_for_codegen(fc, body, cert, bindings)!;
+    }
     let edges = queue.discover(item, body, cert)! {
         e => return error failure(fc, id, "discovery", e.description()),
     }
@@ -1119,6 +1204,7 @@ fn run_replay_task(
         return out;
     }
     var input = input_raw;
+    input.query_worker = tid;
     input.memo = memo;
     let actuals = task.actuals.as_slice();
     let hidden = task.hidden.as_slice();

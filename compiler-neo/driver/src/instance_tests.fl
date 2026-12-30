@@ -811,15 +811,23 @@ test symbols_and_enum_arguments_use_the_declared_clause_domain {
 -- Every caller shares one generic destructor edge. Only the last root
 -- changes its contract, after the first batch has already been joined.
 test parallel_cleanup_replay_checks_the_last_caller_and_recovers {
+    -- The first batch needs two discarded generic bodies. Their shared
+    -- transitive callee must retain the incoming edge from every root.
     var head = String.from_str(
         "use builtin.Drop; struct Notify {} "
         "impl Drop for Notify { fn drop(*self) where outcomes system() {} } "
-        "fn clear(x: T) where T { inline if T == Notify { let y = Notify {} } } ",
+        "fn clear(x: T) where T { inline if T == Notify { let y = Notify {} } } "
+        "fn left(x: T) where T { clear(x); } "
+        "fn right(x: T) where T { clear(x); } ",
     );
     for i in 0usize..260usize {
         let name = std.fmt.format("pub fn caller_{}()", i);
         head.push_str(name.as_str());
-        head.push_str(" { clear(Notify {}); } ");
+        if i % 2usize == 0usize {
+            head.push_str(" { left(Notify {}); } ");
+        } else {
+            head.push_str(" { right(Notify {}); } ");
+        }
     }
     let path = std.fmt.format("/tmp/luna-cleanup-tail-{}.fl", std.process.id());
     let parent = std.env.temp_dir();
