@@ -37,13 +37,12 @@ use body_ir::{PatId, PatInlineLit, PatView};
 use rustc_hash::FxHashSet;
 
 use super::*;
-use crate::mono::RuntimeEnvShapeId;
+use crate::concrete_calls::{Instance, instance};
 
-type UnitKeyLookup = FxHashMap<(DeclId, Vec<TermId>, RuntimeEnvShapeId), usize>;
+type UnitKeyLookup = FxHashMap<Instance, usize>;
 
 fn lookup_unit_index(fcu: &Fcu, map: &UnitKeyLookup, key: crate::MonoKey) -> Option<usize> {
-    let args = fcu.pool.term_slice(key.type_args).to_vec();
-    map.get(&(key.decl, args, key.env_shape)).copied()
+    map.get(&instance(fcu, key)).copied()
 }
 
 /// Maximum interpreter steps allowed per single probe path (bounded compile-time work).

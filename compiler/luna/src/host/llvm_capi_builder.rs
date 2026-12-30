@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use body_ir::{EffectAbi, FloatOp, IntegerOp, UnaryConvOp};
 use fcu::{DeclAttrBits, DeclFlags, DeclId, Fcu, TermId};
+use fcu_iir::mono::MonoLookupKey;
 use fcu_iir::{
     CallConv, CguArtifactKind, CguDescriptor, FxHashMap, IirUnit, LlvmBlockId, LlvmBuilderSink,
     LlvmCmpPred, LlvmFnAttr, LlvmFnId, LlvmMemoryAttr, LlvmParamAttr, LlvmTypeDesc, LlvmTypeId,
@@ -642,43 +643,40 @@ fn lower_c_abi_signature(
 /// (`O(U)` built once instead of `O(M * U)` per missed CGU).
 #[derive(Clone, Debug, Default)]
 pub struct SharedUnitSymbolIndex {
-    mono_to_unit: FxHashMap<(DeclId, Vec<u64>, fcu_iir::RuntimeEnvShapeId), usize>,
-    by_symbol: FxHashMap<String, ResolvedCalleeSpec>,
+    mono_to_spec: FxHashMap<MonoLookupKey, Arc<ResolvedCalleeSpec>>,
+    by_symbol: FxHashMap<String, Arc<ResolvedCalleeSpec>>,
     baseline_features: Vec<(String, bool)>,
 }
 
 impl SharedUnitSymbolIndex {
     /// Build the frozen read-only symbol index once over `all_units`.
     pub fn build(fcu: &Fcu, all_units: &[IirUnit]) -> Self {
-        let mut mono_to_unit: FxHashMap<(DeclId, Vec<u64>, fcu_iir::RuntimeEnvShapeId), usize> =
+        let mut mono_to_spec: FxHashMap<MonoLookupKey, Arc<ResolvedCalleeSpec>> =
             FxHashMap::with_capacity_and_hasher(all_units.len(), Default::default());
-        let mut by_symbol: FxHashMap<String, ResolvedCalleeSpec> =
+        let mut by_symbol: FxHashMap<String, Arc<ResolvedCalleeSpec>> =
             FxHashMap::with_capacity_and_hasher(all_units.len(), Default::default());
 
-        for (idx, u) in all_units.iter().enumerate() {
-            let key = mono_lookup_key(fcu, u.key);
-            mono_to_unit.entry(key).or_insert(idx);
-
-            let ev_slots = if u.link_attrs.abi == fcu_iir::CallConv::FlurryFast {
-                fcu_iir::collect_evidence_slots(fcu, u.effect_row)
-            } else {
-                Vec::new()
-            };
-            let ev_param_count: usize = ev_slots.iter().map(|s| s.param_count()).sum();
-            let takes_ctx = usize::from(fcu_iir::unit_takes_exec_ctx(fcu, u));
-            let (mut param_tys, ret_ty, param_type_attrs) = {
-                let raw_params: Vec<TermId> = u.params.iter().map(|p| p.ty.core).collect();
-                lower_c_abi_signature(fcu, u.link_attrs.abi, &raw_params, u.return_ty.core)
-            };
-            for ep in &u.env_params {
-                param_tys.push(ResolvedLlvmType::from_term(fcu, ep.ty.core));
-            }
-            for _ in 0..(ev_param_count + takes_ctx) {
-                param_tys.push(ResolvedLlvmType::Ptr);
-            }
-            by_symbol
-                .entry(u.symbol.clone())
-                .or_insert_with(|| ResolvedCalleeSpec {
+        for u in all_units {
+            let key = u.key.lookup_key(&fcu.pool);
+            let spec = by_symbol.entry(u.symbol.clone()).or_insert_with(|| {
+                let ev_slots = if u.link_attrs.abi == fcu_iir::CallConv::FlurryFast {
+                    fcu_iir::collect_evidence_slots(fcu, u.effect_row)
+                } else {
+                    Vec::new()
+                };
+                let ev_param_count: usize = ev_slots.iter().map(|s| s.param_count()).sum();
+                let takes_ctx = usize::from(fcu_iir::unit_takes_exec_ctx(fcu, u));
+                let (mut param_tys, ret_ty, param_type_attrs) = {
+                    let raw_params: Vec<TermId> = u.params.iter().map(|p| p.ty.core).collect();
+                    lower_c_abi_signature(fcu, u.link_attrs.abi, &raw_params, u.return_ty.core)
+                };
+                for ep in &u.env_params {
+                    param_tys.push(ResolvedLlvmType::from_term(fcu, ep.ty.core));
+                }
+                for _ in 0..(ev_param_count + takes_ctx) {
+                    param_tys.push(ResolvedLlvmType::Ptr);
+                }
+                Arc::new(ResolvedCalleeSpec {
                     symbol: u.symbol.clone(),
                     abi: u.link_attrs.abi,
                     param_tys: Some(param_tys),
@@ -687,11 +685,13 @@ impl SharedUnitSymbolIndex {
                     is_variadic: u.link_attrs.is_variadic,
                     is_weak: u.link_attrs.is_weak,
                     target_features: fcu.decls.target_features(u.key.decl),
-                });
+                })
+            });
+            mono_to_spec.entry(key).or_insert_with(|| Arc::clone(spec));
         }
 
         Self {
-            mono_to_unit,
+            mono_to_spec,
             by_symbol,
             baseline_features: fcu.target_features.clone(),
         }
@@ -703,10 +703,10 @@ impl SharedUnitSymbolIndex {
 pub struct CguSymbolResolver {
     /// Frozen program-wide unit symbol index shared across CGU workers.
     shared: Arc<SharedUnitSymbolIndex>,
-    /// `caller_symbol -> Vec<ResolvedCalleeSpec>` indexed by `callee_idx`.
-    caller_callees: FxHashMap<String, Vec<ResolvedCalleeSpec>>,
+    /// `caller_symbol -> Vec<Arc<ResolvedCalleeSpec>>` indexed by `callee_idx`.
+    caller_callees: FxHashMap<String, Vec<Arc<ResolvedCalleeSpec>>>,
     /// External declarations outside `all_units` referenced by this CGU.
-    extra_by_symbol: FxHashMap<String, ResolvedCalleeSpec>,
+    extra_by_symbol: FxHashMap<String, Arc<ResolvedCalleeSpec>>,
 }
 
 impl CguSymbolResolver {
@@ -724,28 +724,24 @@ impl CguSymbolResolver {
         all_units: &[IirUnit],
         shared: Arc<SharedUnitSymbolIndex>,
     ) -> Self {
-        let mut caller_callees: FxHashMap<String, Vec<ResolvedCalleeSpec>> =
+        let mut caller_callees: FxHashMap<String, Vec<Arc<ResolvedCalleeSpec>>> =
             FxHashMap::with_capacity_and_hasher(
                 cgu.unit_indices.len() + cgu.inline_imports.len(),
                 Default::default(),
             );
-        let mut extra_by_symbol: FxHashMap<String, ResolvedCalleeSpec> = FxHashMap::default();
+        let mut extra_by_symbol: FxHashMap<String, Arc<ResolvedCalleeSpec>> = FxHashMap::default();
 
         for &u_idx in cgu.unit_indices.iter().chain(&cgu.inline_imports) {
             let u = &all_units[u_idx];
             let mut resolved = Vec::with_capacity(u.callees.len());
             for &callee_key in &u.callees {
-                let lookup = mono_lookup_key(fcu, callee_key);
-                if let Some(&target_idx) = shared.mono_to_unit.get(&lookup) {
-                    let target = &all_units[target_idx];
-                    if let Some(spec) = shared.by_symbol.get(&target.symbol) {
-                        resolved.push(spec.clone());
-                        continue;
-                    }
+                if let Some(spec) = shared.mono_to_spec.get(&callee_key.lookup_key(&fcu.pool)) {
+                    resolved.push(Arc::clone(spec));
+                    continue;
                 }
                 // External declaration outside `all_units` (e.g. libc `puts`/`write` or
                 // runtime symbol): resolve name and calling convention from `fcu.decls`.
-                let spec = resolve_external_decl_spec(fcu, callee_key);
+                let spec = Arc::new(resolve_external_decl_spec(fcu, callee_key));
                 if !shared.by_symbol.contains_key(&spec.symbol) {
                     extra_by_symbol
                         .entry(spec.symbol.clone())
@@ -767,13 +763,13 @@ impl CguSymbolResolver {
         &self,
         caller_symbol: &str,
         callee_idx: u32,
-    ) -> Option<&ResolvedCalleeSpec> {
+    ) -> Option<&Arc<ResolvedCalleeSpec>> {
         self.caller_callees
             .get(caller_symbol)?
             .get(callee_idx as usize)
     }
 
-    fn resolve_symbol(&self, symbol: &str) -> Option<&ResolvedCalleeSpec> {
+    fn resolve_symbol(&self, symbol: &str) -> Option<&Arc<ResolvedCalleeSpec>> {
         self.shared
             .by_symbol
             .get(symbol)
@@ -783,16 +779,6 @@ impl CguSymbolResolver {
     fn baseline_features(&self) -> &[(String, bool)] {
         &self.shared.baseline_features
     }
-}
-
-fn mono_lookup_key(fcu: &Fcu, key: MonoKey) -> (DeclId, Vec<u64>, fcu_iir::RuntimeEnvShapeId) {
-    let args: Vec<u64> = fcu
-        .pool
-        .term_slice(key.type_args)
-        .iter()
-        .map(|&t| fcu.pool.stable_hash(t))
-        .collect();
-    (key.decl, args, key.env_shape)
 }
 
 fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
@@ -3848,17 +3834,16 @@ mod imp {
                 .and_then(|r| r.resolve_symbol(symbol))
                 .cloned();
 
-            let resolved_type_attrs: Vec<(u32, LlvmTypeParamAttr, ResolvedLlvmType)> =
-                resolved_spec
-                    .as_ref()
-                    .map(|s| s.param_type_attrs.clone())
-                    .unwrap_or_default();
+            let resolved_type_attrs = resolved_spec
+                .as_ref()
+                .map(|s| s.param_type_attrs.as_slice())
+                .unwrap_or_default();
             let (eff_abi, eff_params, eff_ret_ty, eff_ret_is_void, eff_vararg, eff_weak) =
-                if let Some(spec) = resolved_spec {
-                    if let (Some(ptys), Some(rty)) = (spec.param_tys, spec.ret_ty) {
+                if let Some(spec) = &resolved_spec {
+                    if let (Some(ptys), Some(rty)) = (&spec.param_tys, &spec.ret_ty) {
                         let param_ids: Vec<LlvmTypeId> =
                             ptys.iter().map(|t| self.intern_resolved_type(t)).collect();
-                        let ret_id = self.intern_resolved_type(&rty);
+                        let ret_id = self.intern_resolved_type(rty);
                         let p_llvm: Vec<LLVMTypeRef> =
                             param_ids.iter().map(|&p| self.get_value_type(p)).collect();
                         (
@@ -3915,8 +3900,8 @@ mod imp {
 
             let id = LlvmFnId(self.functions.len() as u32);
             self.functions.push(FnEntry::Concrete(info));
-            for (pidx, tattr, rty) in resolved_type_attrs {
-                let tid = self.intern_resolved_type(&rty);
+            for &(pidx, tattr, ref rty) in resolved_type_attrs {
+                let tid = self.intern_resolved_type(rty);
                 self.add_param_type_attr(id, pidx, tattr, tid);
                 if tattr == LlvmTypeParamAttr::SRet {
                     self.add_param_attr(id, pidx, LlvmParamAttr::NoAlias);

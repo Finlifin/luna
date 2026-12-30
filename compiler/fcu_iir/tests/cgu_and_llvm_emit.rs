@@ -4395,6 +4395,7 @@ fn frozen_codegen_index_matches_per_cgu_emission_across_cgus() {
     let plan = plan_cgus(&fcu, &units, &cfg);
     let frozen = fcu_iir::FrozenCodegenIndex::build(&fcu, &units);
 
+    let partial = fcu_iir::FrozenCodegenIndex::for_cgus(&fcu, &units, plan.cgus.iter().take(1));
     for cgu in &plan.cgus {
         let mut sink_plain = RecordingLlvmSink::new();
         let bytes_plain = IirToLlvmEmitter::new(&fcu, &mut sink_plain)
@@ -4406,9 +4407,110 @@ fn frozen_codegen_index_matches_per_cgu_emission_across_cgus() {
             .emit_cgu_with_index(cgu, &units, &cfg.target.triple, &frozen)
             .expect("emit_cgu_with_index");
 
+        let mut sink_partial = RecordingLlvmSink::new();
+        let bytes_partial = IirToLlvmEmitter::new(&fcu, &mut sink_partial)
+            .emit_cgu_with_index(cgu, &units, &cfg.target.triple, &partial)
+            .expect("emit_cgu_with_index using a partial cache-miss set");
+        assert_eq!(bytes_plain, bytes_partial);
         assert_eq!(
             bytes_plain, bytes_frozen,
             "emit_cgu_with_index must produce bit-identical output to emit_cgu"
         );
     }
+}
+
+#[test]
+fn cache_miss_follows_concrete_behavior_through_cached_modules() {
+    let fcu = Fcu::new(1);
+    let optimistic = fcu.summaries.publish(&SummaryInput {
+        flags: VerifyFlags::EMPTY
+            .with(VerifyFlags::TERMINATES)
+            .with(VerifyFlags::NO_TRAP_OR_UNWIND)
+            .with(VerifyFlags::NO_SYNC)
+            .with(VerifyFlags::NO_FREE),
+        memory_effect: MemoryEffect::None,
+        ..SummaryInput::default()
+    });
+    let mut decls = Vec::new();
+    let package = fcu.modules.add_module(
+        PackageId(0),
+        None,
+        true,
+        fcu.pool.intern_sym(ThreadId::MAIN, "pkg"),
+    );
+    for name in ["entry", "bridge", "leaf"] {
+        let module = fcu.modules.add_module(
+            PackageId(0),
+            Some(package),
+            true,
+            fcu.pool.intern_sym(ThreadId::MAIN, name),
+        );
+        let decl = reg_decl(
+            &fcu,
+            PackageId(0),
+            module,
+            name,
+            name,
+            DeclKind::Function,
+            DeclAttrBits::empty(),
+        );
+        fcu.decls.verify_summaries.publish(decl.0, optimistic);
+        decls.push(decl);
+    }
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let mut units = Vec::new();
+    for (i, &decl) in decls.iter().enumerate() {
+        let body = make_add_const_body(decl, 1, decls.get(i + 1).copied());
+        units.push(
+            lower_mono_unit(
+                &mut pt,
+                MonoKey::monomorphic(decl),
+                body.as_ref(),
+                fcu.summaries.get(optimistic).unwrap(),
+            )
+            .unwrap(),
+        );
+    }
+    // A concrete specialization can have weaker guarantees than its
+    // generic summary. Only the entry point needs a fresh artifact.
+    units[2].behavior.flags = units[2].behavior.flags.without(VerifyFlags::NO_SYNC);
+    units[2].behavior.memory_effect = MemoryEffect::ReadOnly;
+    units[2].recompute_hashes(&fcu);
+    let cfg = CguPlannerConfig::default();
+    let plan = plan_cgus(&fcu, &units, &cfg);
+    let entry = plan.cgu_for_symbol(&units[0].symbol).unwrap();
+    assert_eq!(entry.unit_indices.as_slice(), &[0]);
+    let index = fcu_iir::FrozenCodegenIndex::for_cgus(&fcu, &units, [entry]);
+    let mut sink = RecordingLlvmSink::new();
+    IirToLlvmEmitter::new(&fcu, &mut sink)
+        .emit_cgu_with_index(entry, &units, &cfg.target.triple, &index)
+        .unwrap();
+    let attrs = &sink.find_fn(&units[0].symbol).unwrap().fn_attrs;
+    assert!(!attrs.contains(&LlvmFnAttr::NoSync));
+    assert!(attrs.contains(&LlvmFnAttr::NoFree));
+    assert!(attrs.contains(&LlvmFnAttr::Memory(LlvmMemoryAttr::ReadOnly)));
+}
+
+#[test]
+fn mono_lookup_distinguishes_arguments_and_environment_across_lanes() {
+    use fcu_iir::{MonoWorklist, RuntimeEnvShapeId};
+    let fcu = Fcu::new(2);
+    let args = [TermId::U32, TermId::U64, TermId::I32];
+    let a = fcu.pool.alloc_term_slice(ThreadId::MAIN, &args);
+    let b = fcu.pool.alloc_term_slice(ThreadId(1), &args);
+    let c = fcu.pool.alloc_term_slice(ThreadId(1), &args[..2]);
+    let key = |args, env| MonoKey::new(DeclId(7), args, env);
+    let first = key(a, RuntimeEnvShapeId::EMPTY);
+    let repeated = key(b, RuntimeEnvShapeId::EMPTY);
+    let other_args = key(c, RuntimeEnvShapeId::EMPTY);
+    let other_env = key(b, RuntimeEnvShapeId::CUSTOM_ALLOCATOR_PTR);
+    let mut work = MonoWorklist::new();
+    assert!(work.enqueue_mono(&fcu.pool, first));
+    assert!(!work.enqueue_mono(&fcu.pool, repeated));
+    assert!(work.enqueue_mono(&fcu.pool, other_args));
+    assert!(work.enqueue_mono(&fcu.pool, other_env));
+    assert_eq!(work.pop_mono(), Some(first));
+    assert_eq!(work.pop_mono(), Some(other_args));
+    assert_eq!(work.pop_mono(), Some(other_env));
+    assert_eq!(work.pop_mono(), None);
 }

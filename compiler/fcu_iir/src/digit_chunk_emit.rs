@@ -26,7 +26,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::*;
-use crate::mono::RuntimeEnvShapeId;
+use crate::concrete_calls::{Instance, instance};
 
 const MAX_DIGIT_PROBE_STEPS: usize = 512;
 
@@ -160,11 +160,10 @@ enum DFlow {
     Bail,
 }
 
-type DigitUnitMap = FxHashMap<(DeclId, Vec<TermId>, RuntimeEnvShapeId), usize>;
+type DigitUnitMap = FxHashMap<Instance, usize>;
 
 fn lookup_digit_unit(fcu: &Fcu, map: &DigitUnitMap, key: crate::MonoKey) -> Option<usize> {
-    let args = fcu.pool.term_slice(key.type_args).to_vec();
-    map.get(&(key.decl, args, key.env_shape)).copied()
+    map.get(&instance(fcu, key)).copied()
 }
 
 struct DigitLoopEval<'a, 'u> {

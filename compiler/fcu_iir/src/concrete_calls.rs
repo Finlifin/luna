@@ -7,38 +7,75 @@ use crate::inline_effects::visit_inst_children;
 use crate::mono::{MonoKey, RuntimeEnvShapeId, mangle_drop_glue_symbol};
 use crate::unit::{IirInstView, IirUnit};
 
-type Instance = (DeclId, Vec<TermId>, RuntimeEnvShapeId);
+pub(crate) type Instance = (DeclId, smallvec::SmallVec<[TermId; 8]>, RuntimeEnvShapeId);
 
-fn instance(fcu: &Fcu, key: MonoKey) -> Instance {
-    (
-        key.decl,
-        fcu.pool.term_slice(key.type_args).to_vec(),
-        key.env_shape,
-    )
+pub(crate) fn instance(fcu: &Fcu, key: MonoKey) -> Instance {
+    (key.decl, fcu.pool.term_slice(key.type_args), key.env_shape)
 }
 
-pub(crate) struct ConcreteCalls {
-    pub(crate) by_key: FxHashMap<Instance, usize>,
-    pub(crate) reaches_cycle: Vec<bool>,
-}
+struct ConcreteCalls;
 
 /// Frozen read-only call graph and unit symbol lookup tables built once over `all_units`
 /// and shared across all parallel CGU emitter workers (eliminates O(M * U) per-CGU rebuilds).
 pub struct FrozenCodegenIndex<'a> {
     pub(crate) by_key: FxHashMap<Instance, usize>,
-    pub(crate) by_symbol: FxHashMap<&'a str, usize>,
+    pub(crate) units: &'a [IirUnit],
+    pub(crate) fcu: &'a Fcu,
+    pub(crate) volatile: crate::volatile::VolatileBodies,
     pub(crate) reaches_cycle: Vec<bool>,
+    pub(crate) safety: Vec<Option<crate::emit_safety::Safety>>,
 }
 
 impl<'a> FrozenCodegenIndex<'a> {
     /// Build the frozen read-only index over all concrete `units`.
-    pub fn build(fcu: &Fcu, units: &'a [IirUnit]) -> Self {
+    pub fn build(fcu: &'a Fcu, units: &'a [IirUnit]) -> Self {
+        Self::from_roots(fcu, units, 0..units.len())
+    }
+
+    /// Analyze only the modules being emitted and their transitive targets.
+    /// Keep every definition in the lookup tables, including disk cache hits.
+    pub fn for_cgus<'c>(
+        fcu: &'a Fcu,
+        units: &'a [IirUnit],
+        cgus: impl IntoIterator<Item = &'c crate::CguDescriptor>,
+    ) -> Self {
+        let roots = cgus
+            .into_iter()
+            .flat_map(|cgu| cgu.unit_indices.iter().chain(&cgu.inline_imports).copied())
+            .collect::<Vec<_>>();
+        Self::from_roots(fcu, units, roots.iter().copied())
+    }
+
+    fn from_roots(
+        fcu: &'a Fcu,
+        units: &'a [IirUnit],
+        roots: impl Iterator<Item = usize> + Clone,
+    ) -> Self {
         let (by_key, by_symbol, reaches_cycle) =
-            ConcreteCalls::build_tables(fcu, units, 0..units.len());
+            ConcreteCalls::build_tables(fcu, units, roots.clone());
+        let mut safety =
+            crate::emit_safety::analyze(fcu, units, &by_key, &by_symbol, roots.clone());
+        // A lifted body's effects can be reachable through an edge that
+        // termination analysis intentionally skips. Only requested roots
+        // have complete information from both analyses.
+        let volatile =
+            crate::volatile::VolatileBodies::collect(fcu, roots.clone().map(|i| &units[i]));
+        let mut requested = vec![false; units.len()];
+        for idx in roots {
+            requested[idx] = true;
+        }
+        for (entry, included) in safety.iter_mut().zip(requested) {
+            if !included {
+                *entry = None;
+            }
+        }
         Self {
             by_key,
-            by_symbol,
+            fcu,
+            units,
             reaches_cycle,
+            safety,
+            volatile,
         }
     }
 }
@@ -47,18 +84,6 @@ impl ConcreteCalls {
     /// Follow only instructions reachable from the supplied entry points.
     /// A reference to a function or the body of a lifted closure does not
     /// execute that function. Capture initializers do execute here.
-    pub(crate) fn new(
-        fcu: &Fcu,
-        units: &[IirUnit],
-        roots: impl IntoIterator<Item = usize>,
-    ) -> Self {
-        let (by_key, _by_symbol, reaches_cycle) = Self::build_tables(fcu, units, roots);
-        Self {
-            by_key,
-            reaches_cycle,
-        }
-    }
-
     fn build_tables<'a>(
         fcu: &Fcu,
         units: &'a [IirUnit],
@@ -163,9 +188,9 @@ impl ConcreteCalls {
 /// Reconcile generic proofs with the actual callees before caching or optimizing.
 /// Return declarations whose explicit P5 obligations cannot be discharged.
 pub fn reconcile_concrete_termination(fcu: &Fcu, units: &mut [IirUnit]) -> Vec<DeclId> {
-    let calls = ConcreteCalls::new(fcu, units, 0..units.len());
+    let (_, _, reaches_cycle) = ConcreteCalls::build_tables(fcu, units, 0..units.len());
     let mut failed = Vec::new();
-    for (unit, cyclic) in units.iter_mut().zip(calls.reaches_cycle) {
+    for (unit, cyclic) in units.iter_mut().zip(reaches_cycle) {
         if !cyclic {
             continue;
         }

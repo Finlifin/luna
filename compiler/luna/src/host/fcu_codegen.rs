@@ -496,6 +496,47 @@ pub(crate) fn has_lld_available() -> bool {
 
 // ── Parallel Per-CGU Compilation Driver ──────────────────────────────────────
 
+/// Schedule the heaviest modules first, retaining one single-writer result
+/// slot per cache miss. Reports and failures are consumed in plan order.
+fn compile_misses<T: Send + Sync>(
+    misses: &[usize],
+    workers: usize,
+    cost: impl Fn(usize) -> usize,
+    compile: impl Fn(usize) -> Result<T, String> + Sync,
+) -> Result<Vec<T>, String> {
+    use std::cmp::Reverse;
+    use std::sync::OnceLock;
+
+    let mut order: Vec<_> = misses
+        .iter()
+        .enumerate()
+        .map(|(slot, &idx)| (Reverse(cost(idx)), slot))
+        .collect();
+    order.sort_unstable();
+    let results: Vec<_> = (0..misses.len()).map(|_| OnceLock::new()).collect();
+    let next = AtomicUsize::new(0);
+    let run = || {
+        while let Some(&(_, slot)) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let outcome = compile(misses[slot]);
+            assert!(results[slot].set(outcome).is_ok());
+        }
+    };
+    std::thread::scope(|scope| -> Result<(), String> {
+        for worker in 0..workers {
+            std::thread::Builder::new()
+                .name(format!("fcu-codegen-{worker}"))
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(scope, &run)
+                .map_err(|err| format!("failed to spawn FCU codegen worker: {err}"))?;
+        }
+        Ok(())
+    })?;
+    results
+        .into_iter()
+        .map(|slot| slot.into_inner().expect("missing CGU result"))
+        .collect()
+}
+
 /// Compile all CGUs in `cgu_plan` using `CguDiskCache` at `cache_dir`.
 ///
 /// - Any CGU whose `(cache_key, artifact_kind)` is already cached and valid on disk is served
@@ -529,7 +570,11 @@ pub fn compile_cgus_parallel(
 
     // 1. Zero-LLVM disk cache lookup pass (parallelized for multi-CGU batches so warm
     // `.flbc` ThinLTO validation and large `.flobj` sets don't serialize on disk I/O).
-    let lookup_jobs = if total > 4 { config.jobs.max(1) } else { 1 };
+    let lookup_jobs = if total > 4 {
+        config.effective_jobs(total, true)
+    } else {
+        1
+    };
     let lookup_hits = crate::package_cache::parallel_map_ordered(
         &cgu_plan.cgus,
         lookup_jobs,
@@ -571,80 +616,65 @@ pub fn compile_cgus_parallel(
     };
 
     // 2. Parallel per-CGU compilation of all misses (isolated LLVMContext + TargetMachine per thread!).
-    // Sort misses largest-first (LPT scheduling by total IIR ops) to minimize tail latency.
     if !misses.is_empty() {
-        misses.sort_by(|&a, &b| {
-            let ops_a: usize = cgu_plan.cgus[a]
-                .unit_indices
-                .iter()
-                .map(|&u| all_units[u].ops.len())
-                .sum();
-            let ops_b: usize = cgu_plan.cgus[b]
-                .unit_indices
-                .iter()
-                .map(|&u| all_units[u].ops.len())
-                .sum();
-            ops_b.cmp(&ops_a)
-        });
-        let next_miss = AtomicUsize::new(0);
-        let compiled_out: Mutex<Vec<(usize, Result<CompiledCguArtifact, String>)>> =
-            Mutex::new(Vec::with_capacity(misses.len()));
-
-        // Build frozen program-wide read-only symbol and call-graph indexes ONCE and share
-        // them across all CGU workers instead of rebuilding O(U) tables per missed CGU.
-        let shared_sym_index = Arc::new(SharedUnitSymbolIndex::build(fcu, all_units));
-        let frozen_call_index = FrozenCodegenIndex::build(fcu, all_units);
-
-        let misses_ref = &misses;
-        let cgus_ref = &cgu_plan.cgus;
-        let disk_cache_ref = &disk_cache;
-        let target_ref = &target;
-        let cpu_ref = &cpu;
-        let attrs_ref = &attrs;
-        let shared_sym_ref = &shared_sym_index;
-        let frozen_call_ref = &frozen_call_index;
-
-        std::thread::scope(|scope| {
-            for w in 0..worker_threads_used {
-                std::thread::Builder::new()
-                    .name(format!("fcu-codegen-{w}"))
+        // These two indexes read the frozen program independently. Use at
+        // most one extra worker and join it before starting LLVM workers.
+        let build_calls = || {
+            let _t = crate::timings::phase("fcu.codegen_call_index");
+            FrozenCodegenIndex::for_cgus(fcu, all_units, misses.iter().map(|&i| &cgu_plan.cgus[i]))
+        };
+        let build_symbols = || {
+            let _t = crate::timings::phase("fcu.codegen_symbol_index");
+            Arc::new(SharedUnitSymbolIndex::build(fcu, all_units))
+        };
+        let (symbols, calls) = if worker_threads_used > 1 && all_units.len() >= 128 {
+            std::thread::scope(|scope| {
+                let calls = std::thread::Builder::new()
+                    .name("fcu-codegen-index".into())
                     .stack_size(16 * 1024 * 1024)
-                    .spawn_scoped(scope, || {
-                        loop {
-                            let slot = next_miss.fetch_add(1, Ordering::Relaxed);
-                            if slot >= misses_ref.len() {
-                                break;
-                            }
-                            let cgu_idx = misses_ref[slot];
-                            let cgu = &cgus_ref[cgu_idx];
-                            let res = compile_single_cgu(
-                                engine,
-                                fcu,
-                                all_units,
-                                cgu,
-                                disk_cache_ref,
-                                target_ref,
-                                cpu_ref.clone(),
-                                attrs_ref.clone(),
-                                config,
-                                Arc::clone(shared_sym_ref),
-                                frozen_call_ref,
-                            );
-                            compiled_out
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push((cgu_idx, res));
-                        }
-                    })
-                    .expect("spawn FCU codegen worker thread");
-            }
-        });
+                    .spawn_scoped(scope, &build_calls);
+                let symbols = build_symbols();
+                let calls = match calls {
+                    Ok(task) => task
+                        .join()
+                        .unwrap_or_else(|err| std::panic::resume_unwind(err)),
+                    Err(_) => build_calls(),
+                };
+                (symbols, calls)
+            })
+        } else {
+            (build_symbols(), build_calls())
+        };
+        let compiled = compile_misses(
+            &misses,
+            worker_threads_used,
+            |i| {
+                let cgu = &cgu_plan.cgus[i];
+                cgu.unit_indices
+                    .iter()
+                    .chain(&cgu.inline_imports)
+                    .map(|&u| all_units[u].inst_count())
+                    .sum()
+            },
+            |i| {
+                compile_single_cgu(
+                    engine,
+                    fcu,
+                    all_units,
+                    &cgu_plan.cgus[i],
+                    &disk_cache,
+                    &target,
+                    cpu.clone(),
+                    attrs.clone(),
+                    config,
+                    Arc::clone(&symbols),
+                    &calls,
+                )
+            },
+        );
         release_allocator_pages();
-
-        let mut pairs = compiled_out.into_inner().unwrap_or_else(|e| e.into_inner());
-        pairs.sort_unstable_by_key(|(cgu_idx, _)| *cgu_idx);
-        for (cgu_idx, res) in pairs {
-            results[cgu_idx] = Some(res?);
+        for (idx, artifact) in misses.into_iter().zip(compiled?) {
+            results[idx] = Some(artifact);
         }
     }
 
@@ -1423,6 +1453,37 @@ fn is_cross_unix_target(triple: Option<&str>) -> Option<(&str, bool)> {
 mod thinlto_cache_tests {
     use super::*;
     use fcu_iir::{CallConv, LlvmBuilderSink, LlvmTypeDesc};
+
+    #[test]
+    fn cgu_schedule_preserves_plan_order_for_hits_and_errors() {
+        let misses = [1, 4, 6, 8];
+        let weights = |idx| if idx == 1 { 0 } else { 20 };
+        let order = Mutex::new(Vec::new());
+        let out = compile_misses(&misses, 1, weights, |idx| {
+            order.lock().unwrap().push(idx);
+            Ok(idx)
+        })
+        .unwrap();
+        assert_eq!(order.into_inner().unwrap(), [4, 6, 8, 1]);
+        assert_eq!(out, misses);
+        let attempts = [const { AtomicUsize::new(0) }; 9];
+        let err = compile_misses(&misses, 3, weights, |idx| {
+            attempts[idx].fetch_add(1, Ordering::Relaxed);
+            if idx == 1 || idx == 8 {
+                Err(format!("bad {idx}"))
+            } else {
+                Ok(idx)
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err, "bad 1");
+        for (idx, n) in attempts.iter().enumerate() {
+            assert_eq!(
+                n.load(Ordering::Relaxed),
+                usize::from(misses.contains(&idx))
+            );
+        }
+    }
 
     #[test]
     fn planner_config_salts_thinlto_abi_to_invalidate_summaryless_flbc_caches() {

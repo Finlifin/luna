@@ -26,7 +26,7 @@ use flurry_hash::{Sha256, hex_encode};
 use rustc_hash::{FxHashMap, FxHashSet};
 use semantic_pool::TermData;
 
-use crate::mono::MonoKey;
+use crate::mono::MonoLookupKey;
 use crate::unit::{IirId, IirInstView, IirUnit};
 
 /// Default compiler codegen ABI version bumped on LLVM lowering ABI changes.
@@ -288,25 +288,24 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
 
     // The host validates full contracts before emitting a plan. A pointer-erased
     // planning key alone cannot prove that two bodies can share a definition.
-    let mut seen_sym: FxHashMap<String, usize> = FxHashMap::default();
-    let mut mono_to_winner: FxHashMap<
-        (fcu::DeclId, Vec<u64>, crate::mono::RuntimeEnvShapeId),
-        usize,
-    > = FxHashMap::default();
+    let mut seen_sym: FxHashMap<&str, usize> =
+        FxHashMap::with_capacity_and_hasher(units.len(), Default::default());
+    let mut mono_to_winner: FxHashMap<MonoLookupKey, usize> =
+        FxHashMap::with_capacity_and_hasher(units.len(), Default::default());
     let mut unique_indices: Vec<usize> = Vec::with_capacity(units.len());
     let mut abi_shared_dedup_count = 0usize;
 
     for idx in order {
         let u = &units[idx];
-        let winner = if let Some(&existing_idx) = seen_sym.get(&u.symbol) {
+        let winner = if let Some(&existing_idx) = seen_sym.get(u.symbol.as_str()) {
             abi_shared_dedup_count += 1;
             existing_idx
         } else {
-            seen_sym.insert(u.symbol.clone(), idx);
+            seen_sym.insert(u.symbol.as_str(), idx);
             unique_indices.push(idx);
             idx
         };
-        let mono_sig = mono_lookup_key(fcu, u.key);
+        let mono_sig = u.key.lookup_key(&fcu.pool);
         mono_to_winner.insert(mono_sig, winner);
     }
 
@@ -450,7 +449,7 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
                 let caller = &units[bodies[cursor]];
                 cursor += 1;
                 for &callee in &caller.callees {
-                    let Some(&idx) = mono_to_winner.get(&mono_lookup_key(fcu, callee)) else {
+                    let Some(&idx) = mono_to_winner.get(&callee.lookup_key(&fcu.pool)) else {
                         continue;
                     };
                     let target = &units[idx];
@@ -505,7 +504,7 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
                 owned_vtables.push((ik, crate::mono::hash_term_canonical_u64(fcu, vt.subject_ty)));
             }
             for &callee_key in &u.callees {
-                let lookup = mono_lookup_key(fcu, callee_key);
+                let lookup = callee_key.lookup_key(&fcu.pool);
                 if let Some(&target_idx) = mono_to_winner.get(&lookup) {
                     let target_unit = &units[target_idx];
                     if !defined_set.contains(target_unit.symbol.as_str()) {
@@ -843,19 +842,6 @@ fn hash_layout_dependencies(
     for digest in dependencies {
         hash.update(&digest);
     }
-}
-
-fn mono_lookup_key(
-    fcu: &Fcu,
-    key: MonoKey,
-) -> (fcu::DeclId, Vec<u64>, crate::mono::RuntimeEnvShapeId) {
-    let args: Vec<u64> = fcu
-        .pool
-        .term_slice(key.type_args)
-        .iter()
-        .map(|&t| fcu.pool.stable_hash(t))
-        .collect();
-    (key.decl, args, key.env_shape)
 }
 
 /// Compute the deterministic SHA-256 [`CguCacheKey`] (`04-downstream-no-package.md` §3.2.3).

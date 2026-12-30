@@ -12,6 +12,7 @@ pub mod c_abi;
 pub mod cgu;
 mod concrete_calls;
 pub mod display;
+mod emit_safety;
 pub mod fl3;
 pub mod inline_effects;
 pub mod llvm_emit;

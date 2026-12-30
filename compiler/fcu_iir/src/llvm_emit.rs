@@ -25,12 +25,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use semantic_pool::{Primitive, TermData, subst_term};
 
 use crate::cgu::{CguArtifactKind, CguDescriptor};
+use crate::concrete_calls::FrozenCodegenIndex;
+use crate::emit_safety::Safety;
 use crate::symbol::{Helper, helper};
 use crate::unit::{
     CallConv, IirId, IirInstView, IirUnit, InlineHint, PointerParamAttrs, ScalarCmpOp,
 };
 use crate::verify::{IirVerifyError, verify_iir_unit};
-use crate::volatile::{VolatileBodies, term_contains_volatile};
+use crate::volatile::term_contains_volatile;
 
 #[path = "match_dag_emit.rs"]
 mod match_dag_emit;
@@ -2820,7 +2822,6 @@ pub struct IirToLlvmEmitter<'a, S: LlvmBuilderSink> {
     fcu: &'a Fcu,
     sink: &'a mut S,
     target_triple: String,
-    volatile: VolatileBodies,
     type_cache: FxHashMap<TermId, LlvmTypeId>,
     fn_cache: FxHashMap<String, LlvmFnId>,
     vtable_cache: FxHashMap<String, LlvmValId>,
@@ -2837,7 +2838,6 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             fcu,
             sink,
             target_triple: String::new(),
-            volatile: VolatileBodies::default(),
             type_cache: FxHashMap::default(),
             fn_cache: FxHashMap::default(),
             vtable_cache: FxHashMap::default(),
@@ -2862,52 +2862,28 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         all_units: &[IirUnit],
         target_triple: &str,
     ) -> Result<Vec<u8>, EmitError> {
-        let bodies = cgu.unit_indices.iter().chain(&cgu.inline_imports).copied();
-        let calls = crate::concrete_calls::ConcreteCalls::new(self.fcu, all_units, bodies);
-        let unit_by_symbol: FxHashMap<&str, usize> = all_units
-            .iter()
-            .enumerate()
-            .map(|(i, u)| (u.symbol.as_str(), i))
-            .collect();
-        self.emit_cgu_inner(
-            cgu,
-            all_units,
-            target_triple,
-            &calls.by_key,
-            &unit_by_symbol,
-            &calls.reaches_cycle,
-        )
+        let index = FrozenCodegenIndex::for_cgus(self.fcu, all_units, [cgu]);
+        self.emit_cgu_with_index(cgu, all_units, target_triple, &index)
     }
 
-    /// Emit a complete [`CguDescriptor`] reusing a frozen read-only [`FrozenCodegenIndex`]
-    /// shared across parallel CGU workers (avoiding per-CGU `O(U)` call-graph and symbol-map
-    /// rebuilds).
+    /// Emit a CGU using the shared concrete call and safety analyses.
     pub fn emit_cgu_with_index(
         &mut self,
         cgu: &CguDescriptor,
         all_units: &[IirUnit],
         target_triple: &str,
-        index: &crate::concrete_calls::FrozenCodegenIndex<'_>,
+        index: &FrozenCodegenIndex<'_>,
     ) -> Result<Vec<u8>, EmitError> {
-        self.emit_cgu_inner(
-            cgu,
-            all_units,
-            target_triple,
-            &index.by_key,
-            &index.by_symbol,
-            &index.reaches_cycle,
-        )
-    }
-
-    fn emit_cgu_inner(
-        &mut self,
-        cgu: &CguDescriptor,
-        all_units: &[IirUnit],
-        target_triple: &str,
-        by_key: &FxHashMap<(DeclId, Vec<TermId>, crate::mono::RuntimeEnvShapeId), usize>,
-        unit_by_symbol: &FxHashMap<&str, usize>,
-        reaches_cycle: &[bool],
-    ) -> Result<Vec<u8>, EmitError> {
+        if !std::ptr::eq(self.fcu, index.fcu)
+            || !std::ptr::eq(index.units, all_units)
+            || cgu
+                .unit_indices
+                .iter()
+                .chain(&cgu.inline_imports)
+                .any(|&i| index.safety[i].is_none())
+        {
+            return self.emit_cgu(cgu, all_units, target_triple);
+        }
         self.target_triple = target_triple.to_string();
         self.sink.begin_module(&cgu.name, target_triple);
 
@@ -2917,18 +2893,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             verify_iir_unit(self.fcu, &all_units[idx]).map_err(EmitError::VerificationFailed)?;
         }
 
-        self.volatile = VolatileBodies::collect(self.fcu, bodies.clone().map(|i| &all_units[i]));
-
         // 2. Resolve external declarations at their typed uses. A CGU dependency
         // contains an ABI hash, not enough information to declare a prototype.
         for (position, idx) in bodies.enumerate() {
-            let func = self.emit_unit_body_unchecked(
-                &all_units[idx],
-                all_units,
-                by_key,
-                unit_by_symbol,
-                reaches_cycle[idx],
-            )?;
+            let func = self.emit_unit_body_unchecked(index, idx)?;
             if position >= cgu.unit_indices.len() {
                 self.sink.set_available_externally(func);
             }
@@ -2950,32 +2918,23 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         self.target_triple = target_triple.to_string();
         self.sink.begin_module(&unit.symbol, target_triple);
         let units = std::slice::from_ref(unit);
-        self.volatile = VolatileBodies::collect(self.fcu, units);
-        let calls = crate::concrete_calls::ConcreteCalls::new(self.fcu, units, [0]);
-        let unit_by_symbol: FxHashMap<&str, usize> = units
-            .iter()
-            .enumerate()
-            .map(|(i, u)| (u.symbol.as_str(), i))
-            .collect();
-        let fid = self.emit_unit_body_unchecked(
-            unit,
-            units,
-            &calls.by_key,
-            &unit_by_symbol,
-            calls.reaches_cycle[0],
-        )?;
+        let index = FrozenCodegenIndex::build(self.fcu, units);
+        let fid = self.emit_unit_body_unchecked(&index, 0)?;
         self.sink.end_module();
         Ok(fid)
     }
 
     fn emit_unit_body_unchecked(
         &mut self,
-        unit: &IirUnit,
-        all_units: &[IirUnit],
-        unit_by_key: &FxHashMap<(DeclId, Vec<TermId>, crate::mono::RuntimeEnvShapeId), usize>,
-        unit_by_symbol: &FxHashMap<&str, usize>,
-        reaches_cycle: bool,
+        index: &FrozenCodegenIndex<'_>,
+        idx: usize,
     ) -> Result<LlvmFnId, EmitError> {
+        let all_units = index.units;
+        let unit = &all_units[idx];
+        let unit_by_key = &index.by_key;
+        let safety = index.safety[idx].expect("checked CGU coverage");
+        let reaches_cycle = index.reaches_cycle[idx];
+        let has_volatile = index.volatile.any_callee(unit) || self.unit_accesses_volatile(unit);
         let ev_slots = if unit.link_attrs.abi == CallConv::FlurryFast {
             crate::unit::collect_evidence_slots(self.fcu, unit.effect_row)
         } else {
@@ -3100,9 +3059,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let (has_opaque_call, callee_mem) = self.attach_certified_fn_attrs(
             func,
             unit,
-            all_units,
-            unit_by_key,
-            unit_by_symbol,
+            safety,
+            has_volatile,
             reaches_cycle,
             has_sret,
             has_indirect_param,
@@ -3112,6 +3070,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             unit,
             &param_phys_indices,
             env_base,
+            has_volatile,
             has_opaque_call,
             callee_mem,
         );
@@ -4600,334 +4559,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         Ok(func)
     }
 
-    /// Layer-2 soundness guard (`SND-06-01`, Issue 0120): scan the lowered `IirUnit` (and
-    /// transitively any concrete monomorphized `CallDirect` callees present in `all_units`)
-    /// for any trap path, opaque/unsummarized call, or specialized callee effect that could
-    /// trap, fail to return, free memory, synchronize, or mutate arbitrary memory.
-    ///
-    /// Returns `(may_trap, has_opaque_call, callee_no_free, callee_no_sync, callee_mem)`.
-    fn scan_emit_safety(
-        &self,
-        root_unit: &IirUnit,
-        all_units: &[IirUnit],
-        unit_by_key: &FxHashMap<(DeclId, Vec<TermId>, crate::mono::RuntimeEnvShapeId), usize>,
-        unit_by_symbol: &FxHashMap<&str, usize>,
-    ) -> (bool, bool, bool, bool, MemoryEffect) {
-        let mut may_trap = false;
-        let mut has_opaque_call = false;
-        let mut callee_no_free = true;
-        let mut callee_no_sync = true;
-        let mut callee_mem = MemoryEffect::None;
-
-        let merge_callee_mem = |acc: &mut MemoryEffect, m: MemoryEffect| {
-            *acc = match (*acc, m) {
-                (MemoryEffect::Unknown, _) | (_, MemoryEffect::Unknown) => MemoryEffect::Unknown,
-                (MemoryEffect::ArgMemReadWrite, MemoryEffect::ReadOnly)
-                | (MemoryEffect::ReadOnly, MemoryEffect::ArgMemReadWrite) => MemoryEffect::Unknown,
-                (MemoryEffect::ArgMemReadWrite, _) | (_, MemoryEffect::ArgMemReadWrite) => {
-                    MemoryEffect::ArgMemReadWrite
-                }
-                (MemoryEffect::ReadOnly, _) | (_, MemoryEffect::ReadOnly) => MemoryEffect::ReadOnly,
-                (MemoryEffect::ArgMemRead, _) | (_, MemoryEffect::ArgMemRead) => {
-                    MemoryEffect::ArgMemRead
-                }
-                (MemoryEffect::None, MemoryEffect::None) => MemoryEffect::None,
-            };
-        };
-
-        let mut visited_units: FxHashSet<usize> = FxHashSet::default();
-        let mut worklist: Vec<&IirUnit> = vec![root_unit];
-
-        while let Some(unit) = worklist.pop() {
-            let is_root = std::ptr::eq(unit, root_unit);
-            if !is_root {
-                let ub = &unit.behavior;
-                if !ub.no_trap_or_unwind() || !ub.terminates() {
-                    may_trap = true;
-                }
-                if !ub.no_free() {
-                    callee_no_free = false;
-                }
-                if !ub.no_sync() {
-                    callee_no_sync = false;
-                }
-                merge_callee_mem(&mut callee_mem, ub.memory_effect);
-            }
-            let mut local_handled_ops: smallvec::SmallVec<[DeclId; 4]> = smallvec::SmallVec::new();
-            for idx in 0..unit.ops.len() {
-                if let Some(IirInstView::EffectHandle { handlers, .. }) =
-                    unit.inst_view(IirId::from_usize(idx))
-                {
-                    for hd in handlers {
-                        if !local_handled_ops.contains(&hd.op_decl) {
-                            local_handled_ops.push(hd.op_decl);
-                        }
-                    }
-                }
-            }
-            let open_effect_ops: smallvec::SmallVec<[DeclId; 4]> =
-                crate::unit::effect_operations(self.fcu, unit.effect_row)
-                    .map(|op| op.decl)
-                    .collect();
-
-            for idx in 0..unit.ops.len() {
-                let id = IirId::from_usize(idx);
-                let view = unit.inst_view(id);
-                if unwrap_value_term(self.fcu, unit.tys[idx].core) == TermId::NEVER
-                    && !matches!(
-                        view,
-                        Some(
-                            IirInstView::Break(_)
-                                | IirInstView::Continue(_)
-                                | IirInstView::Return(_)
-                                | IirInstView::Block { .. }
-                                | IirInstView::If { .. }
-                                | IirInstView::Match { .. }
-                                | IirInstView::Loop { .. }
-                                | IirInstView::UnsafeScope(_)
-                                | IirInstView::CleanupScope { .. }
-                                | IirInstView::Discard(_)
-                        )
-                    )
-                {
-                    may_trap = true;
-                }
-                match view {
-                    Some(
-                        IirInstView::RuntimeCheck { .. }
-                        | IirInstView::AbortOom
-                        | IirInstView::BitIndex(_, _)
-                        | IirInstView::BitWindow { .. },
-                    ) => {
-                        may_trap = true;
-                    }
-                    Some(
-                        IirInstView::BitUpdate { ref selections, .. }
-                        | IirInstView::BitWritePtr { ref selections, .. },
-                    ) => {
-                        if !is_root && matches!(view, Some(IirInstView::BitWritePtr { .. })) {
-                            merge_callee_mem(&mut callee_mem, MemoryEffect::ArgMemReadWrite);
-                        }
-                        if selections.iter().any(|s| {
-                            matches!(
-                                s,
-                                crate::unit::IirBitSelection::Index(_)
-                                    | crate::unit::IirBitSelection::Window { .. }
-                            )
-                        }) {
-                            may_trap = true;
-                        }
-                    }
-                    Some(IirInstView::BitSlice { value, start, end }) => {
-                        let vty = unwrap_value_term(self.fcu, unit.tys[value.index()].core);
-                        if let TermData::Primitive(semantic_pool::Primitive::BitVec(w)) =
-                            self.fcu.pool.view(vty)
-                            && (start > end || end > w)
-                        {
-                            may_trap = true;
-                        }
-                    }
-                    Some(IirInstView::IntBinary {
-                        op:
-                            IntegerOp::DivideTrunc
-                            | IntegerOp::WrappingDivideTrunc
-                            | IntegerOp::RemainderTrunc,
-                        right,
-                        ..
-                    }) => {
-                        let rhs_ty = unwrap_value_term(self.fcu, unit.tys[right.index()].core);
-                        let is_unsigned = matches!(
-                            self.fcu.pool.view(rhs_ty),
-                            TermData::Primitive(
-                                semantic_pool::Primitive::U8
-                                    | semantic_pool::Primitive::U16
-                                    | semantic_pool::Primitive::U32
-                                    | semantic_pool::Primitive::U64
-                                    | semantic_pool::Primitive::U128
-                                    | semantic_pool::Primitive::Usize
-                            )
-                        );
-                        let provably_safe_divisor = match unit.inst_view(right) {
-                            Some(IirInstView::LitU64(v)) => {
-                                v != 0 && (is_unsigned || v != u64::MAX)
-                            }
-                            Some(IirInstView::LitI64(v)) => v != 0 && (is_unsigned || v != -1),
-                            _ => false,
-                        };
-                        if !provably_safe_divisor {
-                            may_trap = true;
-                        }
-                    }
-                    Some(IirInstView::Intrinsic { variant, .. }) => {
-                        let canon = self.fcu.pool.try_sym_str(SymId(variant)).unwrap_or("");
-                        let op_short = canon.rsplit('.').next().unwrap_or(canon);
-                        if matches!(
-                            op_short,
-                            "abort"
-                                | "panic"
-                                | "resume_raw"
-                                | "abort_raw"
-                                | "cont_drop_abort"
-                                | "trap"
-                                | "representation_byte"
-                                | "simd_div"
-                                | "simd_rem"
-                        ) {
-                            may_trap = true;
-                        }
-                        if op_short.starts_with("atomic_")
-                            || op_short.contains("fence")
-                            || op_short.starts_with("volatile_")
-                        {
-                            callee_no_sync = false;
-                            callee_mem = MemoryEffect::Unknown;
-                        }
-                    }
-                    Some(IirInstView::CallDirect { callee_idx, .. }) => {
-                        let callee_key = unit.callees.get(callee_idx as usize);
-                        let summary_opt = callee_key
-                            .and_then(|k| self.fcu.decls.verify_summaries.get(k.decl.0))
-                            .and_then(|&sid| self.fcu.summaries.get(sid));
-                        match summary_opt {
-                            None => {
-                                // External FFI / unsummarized / synthetic callee: conservatively
-                                // assume it may trap, diverge, free, sync, or mutate memory.
-                                may_trap = true;
-                                has_opaque_call = true;
-                                callee_no_free = false;
-                                callee_no_sync = false;
-                                callee_mem = MemoryEffect::Unknown;
-                            }
-                            Some(summary) => {
-                                if !summary.flags.contains(fcu::VerifyFlags::NO_TRAP_OR_UNWIND)
-                                    || !summary.flags.contains(fcu::VerifyFlags::TERMINATES)
-                                {
-                                    may_trap = true;
-                                }
-                                if !summary.flags.contains(fcu::VerifyFlags::NO_FREE) {
-                                    callee_no_free = false;
-                                }
-                                if !summary.flags.contains(fcu::VerifyFlags::NO_SYNC) {
-                                    callee_no_sync = false;
-                                }
-                                merge_callee_mem(&mut callee_mem, summary.memory_effect_enum());
-                            }
-                        }
-                        // Issue 0120: Follow concrete monomorphized callees in `all_units` so
-                        // specialized trait impls (e.g. `impl Act for u64` writing globals or
-                        // trapping) ALWAYS override stale blanket summaries on callers!
-                        if let Some(k) = callee_key {
-                            let lookup = (
-                                k.decl,
-                                self.fcu.pool.term_slice(k.type_args).to_vec(),
-                                k.env_shape,
-                            );
-                            if let Some(&ui) = unit_by_key.get(&lookup)
-                                && visited_units.insert(ui)
-                                && let Some(callee_unit) = all_units.get(ui)
-                            {
-                                worklist.push(callee_unit);
-                            }
-                        }
-                    }
-                    Some(
-                        IirInstView::DropCall { drop_glue_idx, .. }
-                        | IirInstView::DropCallPtr { drop_glue_idx, .. },
-                    ) => {
-                        // DR-0013 / Issue 0120: Follow concrete monomorphized drop glue units
-                        // so specialized `Drop` impls on generic `T` override stale generic
-                        // summaries on callers.
-                        if let Some(root) = unit.drop_glues.get(drop_glue_idx as usize) {
-                            let sym = crate::mono::mangle_drop_glue_symbol(self.fcu, root);
-                            if let Some(&ui) = unit_by_symbol.get(sym.as_str()) {
-                                if visited_units.insert(ui)
-                                    && let Some(callee_unit) = all_units.get(ui)
-                                {
-                                    worklist.push(callee_unit);
-                                }
-                            } else if crate::lower::term_needs_drop_iir(self.fcu, root.ty, 0) {
-                                may_trap = true;
-                                has_opaque_call = true;
-                                callee_no_free = false;
-                                callee_no_sync = false;
-                                callee_mem = MemoryEffect::Unknown;
-                            }
-                        }
-                    }
-                    Some(IirInstView::WritePtr { .. }) if !is_root => {
-                        merge_callee_mem(&mut callee_mem, MemoryEffect::ArgMemReadWrite);
-                    }
-                    Some(IirInstView::StaticAddr(_)) if !is_root => {
-                        merge_callee_mem(&mut callee_mem, MemoryEffect::ReadOnly);
-                    }
-                    Some(
-                        IirInstView::CallIndirect { .. }
-                        | IirInstView::DynCall { .. }
-                        | IirInstView::DropTraitObject { .. },
-                    ) => {
-                        // Indirect function-pointer / closure / vtable calls invoke unknown targets
-                        // that may trap, diverge, free, sync, or write arbitrary memory.
-                        may_trap = true;
-                        has_opaque_call = true;
-                        callee_no_free = false;
-                        callee_no_sync = false;
-                        callee_mem = MemoryEffect::Unknown;
-                    }
-                    Some(IirInstView::EffectRequest { op_decl, abi, .. }) => {
-                        if matches!(abi, EffectAbi::Capturing | EffectAbi::Async)
-                            || open_effect_ops.contains(&op_decl)
-                            || !local_handled_ops.contains(&op_decl)
-                        {
-                            may_trap = true;
-                            has_opaque_call = true;
-                            callee_no_free = false;
-                            callee_no_sync = false;
-                            callee_mem = MemoryEffect::Unknown;
-                        }
-                    }
-                    _ => {}
-                }
-                if may_trap
-                    && has_opaque_call
-                    && !callee_no_free
-                    && !callee_no_sync
-                    && callee_mem == MemoryEffect::Unknown
-                {
-                    return (
-                        may_trap,
-                        has_opaque_call,
-                        callee_no_free,
-                        callee_no_sync,
-                        callee_mem,
-                    );
-                }
-            }
-        }
-        (
-            may_trap,
-            has_opaque_call,
-            callee_no_free,
-            callee_no_sync,
-            callee_mem,
-        )
-    }
-
-    #[allow(dead_code)]
-    fn unit_may_trap_at_llvm_emit(&self, unit: &IirUnit) -> bool {
-        let empty = FxHashMap::default();
-        let empty_syms = FxHashMap::default();
-        let (may_trap, has_opaque_call, _, _, _) =
-            self.scan_emit_safety(unit, &[], &empty, &empty_syms);
-        may_trap || has_opaque_call
-    }
-
     fn attach_certified_fn_attrs(
         &mut self,
         func: LlvmFnId,
         unit: &IirUnit,
-        all_units: &[IirUnit],
-        unit_by_key: &FxHashMap<(DeclId, Vec<TermId>, crate::mono::RuntimeEnvShapeId), usize>,
-        unit_by_symbol: &FxHashMap<&str, usize>,
+        safety: Safety,
+        has_volatile: bool,
         reaches_cycle: bool,
         has_sret: bool,
         has_indirect_param: bool,
@@ -4935,14 +4572,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let b = &unit.behavior;
         let uses_cap = unit.uses_capturing_continuations(self.fcu);
         let returns_never = unwrap_value_term(self.fcu, unit.return_ty.core) == TermId::NEVER;
-        let (scan_may_trap, has_opaque_call, callee_no_free, callee_no_sync, callee_mem) =
-            self.scan_emit_safety(unit, all_units, unit_by_key, unit_by_symbol);
+        let has_opaque_call = safety.contains(Safety::OPAQUE);
+        let callee_no_free = !safety.contains(Safety::FREE);
+        let callee_no_sync = !safety.contains(Safety::SYNC);
+        let callee_mem = safety.memory_effect();
         let may_trap = reaches_cycle
             || returns_never
             || !b.no_trap_or_unwind()
-            || scan_may_trap
+            || safety.contains(Safety::TRAP)
             || has_opaque_call;
-        let has_volatile = self.unit_accesses_volatile(unit);
         // Under OSDCU (Proposal 0004 §3.3), Flurry never uses Itanium/DWARF `invoke`/`landingpad`;
         // every Flurry function is LLVM `nounwind` while capturing functions still omit `willreturn`.
         self.sink.add_fn_attr(func, LlvmFnAttr::NoUnwind);
@@ -5069,10 +4707,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         unit: &IirUnit,
         param_phys_indices: &[Option<u32>],
         env_base: u32,
+        unit_volatile: bool,
         has_opaque_call: bool,
         callee_mem: MemoryEffect,
     ) {
-        let unit_volatile = self.unit_accesses_volatile(unit);
         // DR-0013 / Issue 0120: Reconcile pointer parameter attributes against concrete
         // monomorphized callees so a specialized trait or `Drop` impl writing/reading/capturing
         // a pointer argument never inherits stale blanket `readonly`/`writeonly`/`nocapture`.
@@ -16172,7 +15810,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         false
     }
 
-    /// Returns `true` if `unit` accesses any volatile storage directly or through a direct callee,
+    /// Returns `true` if `unit` accesses any volatile storage directly,
     /// requiring P0 purity gating (no `nosync`, no `memory(none|read|argmem: ...)`, no
     /// `readonly`/`writeonly` param attrs) at LLVM emission.
     fn unit_accesses_volatile(&self, unit: &IirUnit) -> bool {
@@ -16223,7 +15861,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 _ => {}
             }
         }
-        self.volatile.any_callee(unit)
+        false
     }
 
     /// Returns `true` if `ptr_inst` projects a field pointer inside a `^attrs.packed.byte`
@@ -19782,7 +19420,7 @@ struct FnEmitCtx<'a> {
     skip_bitvec_opt_id: Option<IirId>,
     skip_scan_loop_id: Option<IirId>,
     all_units: &'a [IirUnit],
-    unit_by_key: &'a FxHashMap<(DeclId, Vec<TermId>, crate::mono::RuntimeEnvShapeId), usize>,
+    unit_by_key: &'a FxHashMap<crate::concrete_calls::Instance, usize>,
     loop_targets: FxHashMap<LocalIdx, (LlvmBlockId, LlvmBlockId, usize)>,
     loop_depth: usize,
     current_bb: LlvmBlockId,

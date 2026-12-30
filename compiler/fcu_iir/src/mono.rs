@@ -533,7 +533,33 @@ pub struct MonoKey {
     pub env_shape: RuntimeEnvShapeId,
 }
 
+/// The worklist, CGU planner, and native symbol resolver use the same
+/// structural argument hashes across pool lanes. Keep common short argument
+/// lists inline instead of allocating a vector on each call edge.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MonoLookupKey {
+    decl: DeclId,
+    args: SmallVec<[u64; 2]>,
+    env_shape: RuntimeEnvShapeId,
+}
+
 impl MonoKey {
+    pub fn lookup_key(self, pool: &SemanticPool) -> MonoLookupKey {
+        let mut args = SmallVec::new();
+        if !self.type_args.is_empty() {
+            let terms = pool.term_slice(self.type_args);
+            args.reserve_exact(terms.len());
+            for term in terms {
+                args.push(pool.stable_hash(term));
+            }
+        }
+        MonoLookupKey {
+            decl: self.decl,
+            args,
+            env_shape: self.env_shape,
+        }
+    }
+
     #[inline]
     pub const fn new(decl: DeclId, type_args: ExtraSlice, env_shape: RuntimeEnvShapeId) -> Self {
         Self {
@@ -813,7 +839,7 @@ pub struct MonoOwner {
 #[derive(Clone, Debug, Default)]
 pub struct MonoWorklist {
     queue: VecDeque<MonoKey>,
-    seen_mono: FxHashSet<(DeclId, SmallVec<[u64; 4]>, RuntimeEnvShapeId)>,
+    seen_mono: FxHashSet<MonoLookupKey>,
     drop_glues: Vec<DropGlueRoot>,
     seen_drops: FxHashSet<(u64, RuntimeEnvShapeId)>,
     vtables: Vec<DynVtableKey>,
@@ -827,12 +853,7 @@ impl MonoWorklist {
 
     /// Enqueue a `MonoKey` if not already visited (deduplicating structurally across lanes).
     pub fn enqueue_mono(&mut self, pool: &SemanticPool, key: MonoKey) -> bool {
-        let arg_hashes: SmallVec<[u64; 4]> = pool
-            .term_slice(key.type_args)
-            .iter()
-            .map(|&t| pool.stable_hash(t))
-            .collect();
-        if self.seen_mono.insert((key.decl, arg_hashes, key.env_shape)) {
+        if self.seen_mono.insert(key.lookup_key(pool)) {
             self.queue.push_back(key);
             true
         } else {
