@@ -656,6 +656,7 @@ impl<'fcu> PerThread<'fcu> {
             }
             return;
         }
+        let epoch = self.fcu.trait_resolution_epoch();
         let prev_sink = self.dep_sink;
         let mut local_sink = LocalDepSink::new();
         self.dep_sink = &mut local_sink;
@@ -668,7 +669,7 @@ impl<'fcu> PerThread<'fcu> {
                 self.record_dep(dep);
             }
         }
-        self.fcu.record_ensured_trait(trait_id, ty, deps);
+        self.fcu.record_ensured_trait(epoch, trait_id, ty, deps);
     }
 
     /// Ensure `ImplHeader`s and concrete `COMPTIME_PRED` evaluations for `Copy`, `Linear`,
@@ -683,6 +684,7 @@ impl<'fcu> PerThread<'fcu> {
             }
             return;
         }
+        let epoch = self.fcu.type_props_epoch();
         let prev_sink = self.dep_sink;
         let mut local_sink = LocalDepSink::new();
         self.dep_sink = &mut local_sink;
@@ -696,7 +698,7 @@ impl<'fcu> PerThread<'fcu> {
                 self.record_dep(dep);
             }
         }
-        self.fcu.record_ensured_protocol(ty, deps);
+        self.fcu.record_ensured_protocol(epoch, ty, deps);
     }
 
     fn ensure_protocol_impl_headers_rec<E: UnitExecutor>(

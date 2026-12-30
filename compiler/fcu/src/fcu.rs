@@ -997,11 +997,17 @@ impl Fcu {
 
     pub(crate) fn record_ensured_protocol(
         &self,
+        epoch: TypePropsEpoch,
         ty: TermId,
         deps: smallvec::SmallVec<[Dependee; 4]>,
     ) {
-        let epoch = self.type_props_epoch();
         let mut guard = self.ensured_protocol_cache.write();
+        // The traversal may itself have published a header or another
+        // worker may have replaced a candidate list. Do not stamp the old
+        // dependency set with that newer generation.
+        if self.type_props_epoch() != epoch {
+            return;
+        }
         if guard.0 != epoch {
             guard.0 = epoch;
             guard.1.clear();
@@ -1025,12 +1031,18 @@ impl Fcu {
 
     pub(crate) fn record_ensured_trait(
         &self,
+        epoch: TraitEpoch,
         trait_id: DeclId,
         ty: TermId,
         deps: smallvec::SmallVec<[Dependee; 4]>,
     ) {
-        let epoch = self.trait_resolution_epoch();
         let mut guard = self.ensured_trait_cache.write();
+        // The traversal may itself have published a header or another
+        // worker may have replaced a candidate list. Do not stamp the old
+        // dependency set with that newer generation.
+        if self.trait_resolution_epoch() != epoch {
+            return;
+        }
         if guard.0 != epoch {
             guard.0 = epoch;
             guard.1.clear();

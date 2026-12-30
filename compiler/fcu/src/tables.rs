@@ -744,10 +744,55 @@ impl ImplBucketKey {
     }
 }
 
+// A single worker can serve several FCUs. Never key local hits by address:
+// the index can move, and later sessions can reuse the same allocation.
+static NEXT_IMPL_DOMAIN: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy)]
+struct ShortList {
+    values: [DeclId; 4],
+    len: u8,
+}
+
+type IndexSlot<K, V> = std::cell::Cell<Option<(u64, K, V)>>;
+
+thread_local! {
+    // Bucket IDs never change. Candidate lists, including empty lists,
+    // additionally depend on the publication generation.
+    static BUCKET_IDS: [IndexSlot<ImplBucketKey, BucketId>; 512] =
+        const { [const { std::cell::Cell::new(None) }; 512] };
+    static CANDIDATES: [IndexSlot<(u64, ImplBucketKey), ShortList>; 512] =
+        const { [const { std::cell::Cell::new(None) }; 512] };
+    static BLANKETS: [IndexSlot<(u64, DeclId), ShortList>; 64] =
+        const { [const { std::cell::Cell::new(None) }; 64] };
+}
+
+impl ShortList {
+    fn as_slice(&self) -> &[DeclId] {
+        &self.values[..self.len as usize]
+    }
+
+    fn save<K: Copy>(slot: &IndexSlot<K, Self>, domain: u64, key: K, entries: &[DeclId]) {
+        let mut values = [DeclId(0); 4];
+        if entries.len() <= values.len() {
+            values[..entries.len()].copy_from_slice(entries);
+            slot.set(Some((
+                domain,
+                key,
+                Self {
+                    values,
+                    len: entries.len() as u8,
+                },
+            )));
+        }
+    }
+}
+
 /// Demand-populated & freeze-capable head-indexed trait impl catalog (`02-fcu-and-concurrency.md` §2.2.3).
 ///
 /// Named `impl:name` / `derive:name` NEVER enter `FrozenImplIndex`; they live in `ModuleTree::exports`.
 pub struct FrozenImplIndex {
+    domain: u64,
     bucket_ids: RwLock<FxHashMap<ImplBucketKey, BucketId>>,
     bucket_keys: RwLock<Vec<ImplBucketKey>>,
     /// Demand-published buckets (used during incremental/on-demand elaboration).
@@ -772,6 +817,7 @@ pub struct FrozenImplIndex {
 impl FrozenImplIndex {
     pub fn new() -> Self {
         Self {
+            domain: NEXT_IMPL_DOMAIN.fetch_add(1, Ordering::Relaxed),
             bucket_ids: RwLock::new(FxHashMap::default()),
             bucket_keys: RwLock::new(Vec::new()),
             dynamic_buckets: RwLock::new(FxHashMap::default()),
@@ -791,6 +837,21 @@ impl FrozenImplIndex {
 
     pub fn get_or_alloc_bucket_id(&self, trait_id: DeclId, head: TypeHeadKey) -> BucketId {
         let key = ImplBucketKey { trait_id, head };
+        BUCKET_IDS.with(|slots| {
+            let slot = &slots[key.stable_hash() as usize % slots.len()];
+            if let Some((domain, saved, id)) = slot.get()
+                && domain == self.domain
+                && saved == key
+            {
+                return id;
+            }
+            let id = self.allocate_bucket_id(key);
+            slot.set(Some((self.domain, key, id)));
+            id
+        })
+    }
+
+    fn allocate_bucket_id(&self, key: ImplBucketKey) -> BucketId {
         {
             let map = self.bucket_ids.read();
             if let Some(&id) = map.get(&key) {
@@ -814,32 +875,44 @@ impl FrozenImplIndex {
 
     pub fn publish_bucket(&self, trait_id: DeclId, head: TypeHeadKey, impls: Vec<DeclId>) {
         let key = ImplBucketKey { trait_id, head };
-        self.dynamic_buckets
-            .write()
-            .insert(key, impls.into_boxed_slice());
-        self.has_post_freeze_dynamic.store(true, Ordering::Release);
-        self.publish_count.fetch_add(1, Ordering::Release);
+        self.publish_list(&self.dynamic_buckets, key, impls, true);
     }
 
     pub fn publish_blankets(&self, trait_id: DeclId, impls: Vec<DeclId>) {
-        self.blankets
-            .write()
-            .insert(trait_id, impls.into_boxed_slice());
-        self.publish_count.fetch_add(1, Ordering::Release);
+        self.publish_list(&self.blankets, trait_id, impls, false);
     }
 
     pub fn publish_negative_bucket(&self, trait_id: DeclId, head: TypeHeadKey, impls: Vec<DeclId>) {
         let key = ImplBucketKey { trait_id, head };
-        self.negative_buckets
-            .write()
-            .insert(key, impls.into_boxed_slice());
-        self.publish_count.fetch_add(1, Ordering::Release);
+        self.publish_list(&self.negative_buckets, key, impls, false);
     }
 
     pub fn publish_negative_blankets(&self, trait_id: DeclId, impls: Vec<DeclId>) {
-        self.negative_blankets
-            .write()
-            .insert(trait_id, impls.into_boxed_slice());
+        self.publish_list(&self.negative_blankets, trait_id, impls, false);
+    }
+
+    // Driving a previously unseen empty bucket is common. Missing and empty
+    // have identical lookup results. Only changes to the ordered candidate
+    // list invalidate the generation shared by structural queries.
+    fn publish_list<K: std::hash::Hash + Eq>(
+        &self,
+        table: &RwLock<FxHashMap<K, Box<[DeclId]>>>,
+        key: K,
+        impls: Vec<DeclId>,
+        affects_frozen: bool,
+    ) {
+        let mut entries = table.write();
+        if entries.get(&key).map(Box::as_ref).unwrap_or_default() == impls.as_slice() {
+            return;
+        }
+        if impls.is_empty() {
+            entries.remove(&key);
+        } else {
+            entries.insert(key, impls.into_boxed_slice());
+        }
+        if affects_frozen {
+            self.has_post_freeze_dynamic.store(true, Ordering::Release);
+        }
         self.publish_count.fetch_add(1, Ordering::Release);
     }
 
@@ -875,6 +948,23 @@ impl FrozenImplIndex {
         read: impl FnOnce(&[DeclId]) -> R,
     ) -> R {
         let key = ImplBucketKey { trait_id, head };
+        CANDIDATES.with(|slots| {
+            let slot = &slots[key.stable_hash() as usize % slots.len()];
+            let tag = (self.publish_count(), key);
+            if let Some((domain, saved, list)) = slot.get()
+                && domain == self.domain
+                && saved == tag
+            {
+                return read(list.as_slice());
+            }
+            self.read_bucket(key, |entries| {
+                ShortList::save(slot, self.domain, tag, entries);
+                read(entries)
+            })
+        })
+    }
+
+    fn read_bucket<R>(&self, key: ImplBucketKey, read: impl FnOnce(&[DeclId]) -> R) -> R {
         if !self.has_post_freeze_dynamic.load(Ordering::Acquire) {
             let frozen = self.frozen.read();
             if frozen.0.capacity() > 0 {
@@ -919,11 +1009,20 @@ impl FrozenImplIndex {
 
     /// Stack-allocated variant of [`Self::lookup_blankets`] avoiding heap allocation for small lists.
     pub fn lookup_blankets_small(&self, trait_id: DeclId) -> SmallVec<[DeclId; 4]> {
-        self.blankets
-            .read()
-            .get(&trait_id)
-            .map(|s| SmallVec::from_slice(s))
-            .unwrap_or_default()
+        BLANKETS.with(|slots| {
+            let slot = &slots[trait_id.0 as usize % slots.len()];
+            let tag = (self.publish_count(), trait_id);
+            if let Some((domain, saved, list)) = slot.get()
+                && domain == self.domain
+                && saved == tag
+            {
+                return SmallVec::from_slice(list.as_slice());
+            }
+            let guard = self.blankets.read();
+            let entries = guard.get(&trait_id).map(Box::as_ref).unwrap_or_default();
+            ShortList::save(slot, self.domain, tag, entries);
+            SmallVec::from_slice(entries)
+        })
     }
 
     pub fn lookup_negative_bucket(&self, trait_id: DeclId, head: TypeHeadKey) -> Vec<DeclId> {

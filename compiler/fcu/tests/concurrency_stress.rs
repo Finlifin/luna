@@ -660,3 +660,66 @@ fn true_cycle_beyond_300_depth_still_detected_deterministically() {
         );
     }
 }
+
+#[test]
+fn worker_bucket_hits_follow_replacement_freeze_and_index_identity() {
+    let first = Fcu::new(4);
+    let other = Fcu::new(1);
+    let tr = DeclId(800);
+    let head = fcu::TypeHeadKey::primitive(TermId::U32.0);
+    let index = &first.impl_index;
+    let id = index.get_or_alloc_bucket_id(tr, head);
+    other.impl_index.get_or_alloc_bucket_id(DeclId(1), head);
+    let other_id = other.impl_index.get_or_alloc_bucket_id(tr, head);
+    assert_ne!(id, other_id);
+    let sync = Barrier::new(5);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                // Retain the observed values across the barriers. A failed
+                // assertion must not strand another worker at a barrier.
+                let mut observed = Vec::new();
+                for n in [0, 1, 4, 5, 2, 0] {
+                    sync.wait();
+                    for _ in 0..3 {
+                        observed.push((
+                            n,
+                            index.get_or_alloc_bucket_id(tr, head),
+                            index.lookup_bucket(tr, head),
+                            index.lookup_blankets_small(tr),
+                        ));
+                    }
+                    observed.push((
+                        0,
+                        other.impl_index.get_or_alloc_bucket_id(tr, head),
+                        other.impl_index.lookup_bucket(tr, head),
+                        other.impl_index.lookup_blankets_small(tr),
+                    ));
+                    sync.wait();
+                }
+                for (i, (n, seen, bucket, blankets)) in observed.into_iter().enumerate() {
+                    let expected = (0..n).map(DeclId).collect::<Vec<_>>();
+                    assert_eq!(seen, if i % 4 == 3 { other_id } else { id });
+                    assert_eq!(bucket, expected);
+                    assert_eq!(blankets.as_slice(), expected);
+                }
+            });
+        }
+        let mut unchanged = true;
+        for n in [0, 1, 4, 5, 2, 0] {
+            let values = (0..n).map(DeclId).collect::<Vec<_>>();
+            index.publish_bucket(tr, head, values.clone());
+            index.publish_blankets(tr, values.clone());
+            if n % 2 == 0 {
+                index.freeze();
+            }
+            let epoch = index.publish_count();
+            index.publish_bucket(tr, head, values.clone());
+            index.publish_blankets(tr, values);
+            unchanged &= index.publish_count() == epoch;
+            sync.wait();
+            sync.wait();
+        }
+        assert!(unchanged);
+    });
+}
