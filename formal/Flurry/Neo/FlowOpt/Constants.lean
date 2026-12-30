@@ -227,9 +227,9 @@ theorem visit_sound (barrier : Barrier σ) (r : Row) (s : Frame σ)
       have source := potential_sound ok h r.1
       constructor
       · simp only [step, eligibleRow, literal_eligible eligibleRow,
-          if_true, literal_step, source]
+          ite_true, literal_step, source]
       · intro t advanced
-        simp only [step, eligibleRow, if_true, source, Result.more.injEq] at advanced
+        simp only [step, eligibleRow, ite_true, source, Result.more.injEq] at advanced
         subst t
         exact ok.bind _ _
   · exact ⟨rfl, fun t _ => clear_sound t.env⟩

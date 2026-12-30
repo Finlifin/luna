@@ -144,9 +144,9 @@ theorem plan_sound {f : Func} (erase : Inst → Bool) (src : List Inst)
       change SameOn (prepend erase i p).live r s at agree
       change ∃ u, run (pureStep f) (prepend erase i p).code (some s) = some u ∧ SameOn out t u
       by_cases dead : ((erase i && canRemove i p.flags) && apart p.live i.defs) = true
-      · rw [prepend, if_pos dead] at agree ⊢
+      · rw [prepend, ite_eq_left dead] at agree ⊢
         exact ih ok (erased_step e agree (Bool.and_eq_true_iff.mp dead).2)
-      · rw [prepend, if_neg dead] at agree ⊢
+      · rw [prepend, ite_eq_right dead] at agree ⊢
         obtain ⟨s', hs, related⟩ := retained_step (out := p.live) e agree
         obtain ⟨u, hu, final⟩ := ih ok related
         refine ⟨u, ?_, final⟩

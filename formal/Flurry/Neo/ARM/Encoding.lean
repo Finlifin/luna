@@ -23,7 +23,7 @@ def readWord : List Nat → Option Nat
 theorem read_le32 (w : Nat) (rest : List Nat) (hw : w < 4294967296) :
     readWord (le32 w ++ rest) = some w := by
   simp only [le32, List.cons_append, List.nil_append, readWord]
-  rw [if_pos (by omega)]
+  rw [ite_eq_left (by omega)]
   congr 1
   omega
 
@@ -314,7 +314,9 @@ theorem assemble_length {is : List Inst} {bytes : List Nat}
   | cons i is ih =>
     obtain ⟨head, tail, hi, ht, rfl⟩ := assemble_cons h
     obtain ⟨rfl, _⟩ := encoded_bytes hi
-    simp [le32, ih ht, Nat.mul_add, Nat.add_comm]
+    simp only [List.length_append, ih ht, List.length_cons]
+    have len : (le32 (word i)).length = 4 := rfl
+    omega
 
 theorem fetch_index {is : List Inst} {bytes : List Nat} (h : assemble is = some bytes)
     (k : Nat) : fetch bytes (4 * k) = is[k]? := by

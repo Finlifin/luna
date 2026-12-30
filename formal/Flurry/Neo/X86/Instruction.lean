@@ -59,21 +59,21 @@ def Insn.emit : Insn → Option Bytes
   | .neg w r => some (unaryBytes w r 3)
   | .complement w r => some (unaryBytes w r 2)
   | .imul w d s => some (emitRex (regRex w s d) ++ [0x0f, 0xaf, modRM s d])
-  | .imulImm w d s imm => do
-    guard (Rel.rel32.fits imm)
-    let (oc, k) : Octet × Rel := if Rel.rel8.fits imm then (0x6b, .rel8) else (0x69, .rel32)
-    return emitRex (regRex w s d) ++ [oc, modRM s d] ++ k.encode imm
+  | .imulImm w d s immediate => do
+    guard (Rel.rel32.fits immediate)
+    let (oc, k) : Octet × Rel := if Rel.rel8.fits immediate then (0x6b, .rel8) else (0x69, .rel32)
+    return emitRex (regRex w s d) ++ [oc, modRM s d] ++ k.encode immediate
   | .cmov w cc d s =>
     some (emitRex (regRex w s d) ++ [0x0f, oct (0x40 + cc.val), modRM s d])
   | .imm w r x => do
     guard (x < w.modulus)
     return emitRex (regRex w r 0) ++ [oct (0xb8 + r.val % 8)] ++ little w.bytes x
-  | .ri w op r imm => do
-    guard (Rel.rel32.fits imm)
+  | .ri w op r immediate => do
+    guard (Rel.rel32.fits immediate)
     let ext ← op.group
     let (opcode, k) : Octet × Rel :=
-      if Rel.rel8.fits imm then (0x83, .rel8) else (0x81, .rel32)
-    return emitRex (regRex w r 0) ++ [opcode, modRM r (regOf ext)] ++ k.encode imm
+      if Rel.rel8.fits immediate then (0x83, .rel8) else (0x81, .rel32)
+    return emitRex (regRex w r 0) ++ [opcode, modRM r (regOf ext)] ++ k.encode immediate
   | .mem w op r a => do
     let enc ← a.emit (r.val % 8)
     return emitRex (rex w (r.val / 8) enc.x enc.b) ++ [op.opcode] ++ enc.body

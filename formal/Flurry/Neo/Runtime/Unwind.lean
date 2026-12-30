@@ -103,7 +103,8 @@ theorem walk_clears (ctx : Nat) (stop : Option Nat) (ns : List Node) :
   | cons n ns ih =>
     by_cases h : stop = some n.addr
     · simp [walk, h]
-    · cases hk : n.kind <;> simp [walk, h, hk, Walk.prepend, ih]
+    · cases hk : n.kind <;> simp [walk, h, hk, Walk.prepend]
+      exact ih
 
 /-- Every invocation is selected exactly in chain order, and the remainder
 cannot include its node when the input is a valid intrusive chain. -/
@@ -114,14 +115,14 @@ theorem walk_sublist (ctx : Nat) (stop : Option Nat) (ns : List Node) :
   | nil => exact .slnil
   | cons n ns ih =>
     by_cases h : stop = some n.addr
-    · simpa [walk, h] using List.Sublist.refl ((n :: ns).map Node.addr)
+    · simp [walk, h]
     · cases hk : n.kind with
       | drop =>
         by_cases hl : n.live = true
         · simpa [walk, h, hk, Walk.prepend, Node.calls, hl, Node.call] using
             List.Sublist.cons_cons n.addr ih
         · simpa [walk, h, hk, Walk.prepend, Node.calls, hl] using List.Sublist.cons n.addr ih
-      | _ => simpa [walk, h, hk] using List.Sublist.refl ((n :: ns).map Node.addr)
+      | _ => simp [walk, h, hk]
 
 theorem callback_once {ns : List Node} (unique : (ns.map Node.addr).Nodup)
     (ctx : Nat) (stop : Option Nat) :

@@ -30,7 +30,7 @@ def decision? (u : IirUnit) (i : Inst) (index : Nat) : Option Branch := do
   guard ((f == niche || f < index) && (b == niche || b < index))
   guard (size ≤ words.length && (pid == niche || pid < u.patterns.length))
   let path := words.take size
-  let d ← match kind, words.drop size with
+  let d : Option Decision := match kind, words.drop size with
     | 0, [] => do
       guard (f == niche && b == niche)
       return Decision.fail
@@ -64,7 +64,7 @@ def decision? (u : IirUnit) (i : Inst) (index : Nat) : Option Branch := do
       guard ((targets.map Prod.fst).eraseDups.length == k)
       return Decision.tags (optionalId impl) domain targets (optionalId b)
     | _, _ => none
-  return ⟨path, optionalId pid, d⟩
+  return ⟨path, optionalId pid, ← d⟩
 
 def validSwitch (u : IirUnit) (i : Inst) : Bool :=
   i.a 2 ≤ 1 && i.a 1 == i.a 0 + 1 && i.a 1 + 3 ≤ i.aux.length &&
@@ -99,8 +99,7 @@ def projectPath (subjects : List (Nat × Value)) : List Nat → Value → Option
       | 3 | 6 | 10 | 11 => do
         let (t, payload) ← untag v
         guard (t == tag || tag == niche)
-        if field == niche then return payload
-        field? payload field
+        if field == niche then some payload else field? payload field
       | 12 | 13 => field? v field
       | _ => none
     projectPath subjects tail x

@@ -163,9 +163,10 @@ theorem CheckedSteps.sound {cs : List Change} {f last : Mach.Func}
   | next _ _ _ ih =>
     cases proofs with
     | next edge proofs =>
-      rcases edge with eq | ⟨d⟩
+      rcases edge with eq | evidence
       · rw [eq]; exact ih proofs
-      · exact d.sound.trans (ih proofs)
+      · obtain ⟨d⟩ := evidence
+        exact d.sound.trans (ih proofs)
 
 /-- A successful TPDE certificate supplies a concrete execution in the
 projected graph for all arguments. This boundary asks only about the bytes

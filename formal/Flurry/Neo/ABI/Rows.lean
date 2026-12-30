@@ -249,7 +249,7 @@ theorem transfer_payload {src dst : RowFormat} {m out : Memory} {p q : Ptr} {t v
     (hmove : transferRow src dst m p q = some out) :
     readParts dst out q = some (t, v) := by
   rw [w] at hd
-  refine read_after_write_parts fits representable ?_ hd
+  refine read_after_write_parts (m := m) fits representable ?_ hd
   simpa [transferRow, w, hr, representable] using hmove
 
 /-- Addressable-to-private direction including the short-payload zero fill.

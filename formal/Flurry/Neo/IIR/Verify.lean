@@ -171,7 +171,7 @@ def checkTypes (p : Pool) (u : IirUnit) (i : Inst) (args : List Ty) : Bool :=
   | .optional_present => match p.kind? out with
     | some (.optional t) => left.fits t
     | _ => false
-  | .optional_absent => p.kind? out matches some (.optional _)
+  | .optional_absent => (p.kind? out matches some (.optional _))
   | .block => i.a 0 == 0 || args.getLast?.any (·.fits out)
   | .if_op => left.core == 2 && (args.drop 1).all (·.fits out) &&
     (args.length == 3 || out.isUnit)
@@ -246,7 +246,8 @@ theorem Dependency.decreases {u : IirUnit} {a b : Nat} (h : Dependency u a b)
   induction h with
   | @edge parent child i row mem =>
     have lt : parent < u.body.length := by
-      by_contra not_lt
+      by_cases not_lt : parent < u.body.length
+      · exact not_lt
       have eq : u.body[parent]? = none := List.getElem?_eq_none_iff.mpr (by omega)
       unfold IirUnit.get? at row
       rw [eq] at row

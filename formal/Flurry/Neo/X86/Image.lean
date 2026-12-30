@@ -69,7 +69,8 @@ theorem step_fetch {s : State} {code : Bytes} (live : s.exit = none)
     split at read
     · rename_i ok
       cases read
-      simp [ok]
+      simp only [ite_eq_left ok]
+      simp [Function.comp_def]
     · contradiction
 
 theorem deliver_pc {args : List Value} {s t : State} {rs : List Nat}
@@ -85,9 +86,9 @@ theorem deliver_pc {args : List Value} {s t : State} {rs : List Nat}
         | none => simp [deliver, v, ok] at h
         | some pair =>
           obtain ⟨x, p⟩ := pair
-          simp [deliver, v, ok] at h
-          exact ih h
-      · simp [deliver, ok] at h
+          simp [guard, deliver, v, ok] at h
+          exact ih (s := s.write (regOf r) x p) h
+      · simp [deliver, ok] at h; cases h
 
 theorem entry_pc {cc : ABI.Conv} {input : Input} {rs : Regs} {s : State}
     (h : entry cc input rs = some s) : s.pc = 0 := by
@@ -95,8 +96,8 @@ theorem entry_pc {cc : ABI.Conv} {input : Input} {rs : Regs} {s : State}
   · by_cases empty : input.env.isEmpty = true
     · simp [entry, accepted, empty] at h
       exact deliver_pc h
-    · simp [entry, accepted, empty] at h
-  · simp [entry, accepted] at h
+    · simp [entry, accepted, empty] at h; cases h
+  · simp [entry, accepted] at h; cases h
 
 def Ready (img : Image) (s : State) : Prop := s.exit = none → startsAt img s.pc = true
 
@@ -207,7 +208,7 @@ theorem Cell.preserves {img : Image} {row : Cell} {s t : State}
         · cases h
           exact closed.1.2
   | _ =>
-    have same := fallthrough (i := row.insn) (by rw [hi]; rfl) h
+    have same := fallthrough (i := row.insn) (by rw [hi]) h
     rw [same]
     rw [hi] at closed
     exact closed

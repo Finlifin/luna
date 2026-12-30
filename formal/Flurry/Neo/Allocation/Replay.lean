@@ -119,7 +119,7 @@ theorem edits_fixed {α} (s : File α) (ms : List Move) (k : Key)
   | cons m ms ih =>
     change edits (edit s m) ms k = _
     rw [ih]
-    simp only [edit, if_neg (frozen m.2)]
+    simp only [edit, ite_eq_right (frozen m.2)]
 
 structure Transfer where
   pre : List Move := []
@@ -149,7 +149,8 @@ theorem Transfer.newValue_correct {α} {t : Transfer} {s : File α} {r : Results
   split
   · rename_i p found
     have hp : p ∈ t.material := List.mem_of_find?_eq_some found
-    have h : p.1 = v := of_decide_eq_true (List.find?_some found)
+    have matched := List.find?_some found
+    have h : p.1 = v := of_decide_eq_true matched
     subst v
     exact (hr p.1 p.2 hp).symm
   · rfl
@@ -165,7 +166,7 @@ def Transfer.body {α} (t : Transfer) (s : File α) (r : Results α) : File α
   | .loc l =>
     match t.defs.find? (fun p => decide (p.2 = l)) with
     | some p => r.value p.1
-    | none => if l ∈ t.kills then r.garbage l else edits s t.pre (.loc l)
+    | none => if t.kills.any (fun k => decide (k = l)) then r.garbage l else edits s t.pre (.loc l)
   | .entry p => s (.entry p)
   | .token k => s (.token k)
 

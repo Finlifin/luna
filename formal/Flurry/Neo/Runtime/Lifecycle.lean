@@ -113,7 +113,7 @@ def copyAnswer (m : Memory) (src dst : Ptr) (n : Nat) : Option Memory :=
 theorem copy_delivery {m m' : Memory} {src dst : Ptr} {n v : Nat} (positive : n ≠ 0)
     (h : copyAnswer m src dst n = some m') (read : m.read src n 1 = some v) :
     m'.read dst n 1 = some v := by
-  rw [copyAnswer, if_neg positive] at h
+  rw [copyAnswer, ite_eq_right positive] at h
   split at h
   · exact Memory.copy_value h read
   · contradiction
@@ -151,7 +151,7 @@ theorem prepare_spec {caller size : Nat} {f g : Frame} {m m' : Memory} {src : Pt
       | some mm =>
         simp [← hz, he] at h
         obtain ⟨rfl, rfl⟩ := h
-        exact ⟨ho, hp, hz, rfl, he⟩
+        exact ⟨ho, hp, hz, rfl, rfl⟩
     · simp [hz] at h
 
 theorem prepare_then_drive {caller size : Nat} {f g : Frame} {m m' : Memory} {src : Ptr}
@@ -188,7 +188,8 @@ def driveReturn (f : Frame) (m : Memory) (out : Ptr) : DriveResult :=
 buffers. It owns cancellation for the whole child chain until resumption. -/
 def forward (caller : Nat) (parent child : Frame) : Option (Frame × Frame) := do
   let held ← claim caller .suspended child
-  let p := {parent with pending := held.pending, phase := Phase.suspended,
+  let p := {parent with
+    pending := held.pending, phase := Phase.suspended
     children := held.cleanup :: held.children}
   return (p, held)
 

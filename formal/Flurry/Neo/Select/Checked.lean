@@ -79,8 +79,7 @@ private theorem signed_result (w : Width) (op : Op) (a b : Nat) :
     z (Mach.word w.bits z)
   have norm (x : Nat) :
       Flow.asSigned w.bits (x % 2^w.bits) = Mach.signed w.bits x := by
-    unfold Flow.asSigned Mach.signed
-    rw [Nat.mod_mod]
+    simp only [Flow.asSigned, Mach.signed, Nat.mod_mod]
     cases w <;> rfl
   have eq : Flow.evalInt op.flow .checked_trap w.bits true a b =
       Flow.intResult .checked_trap w.bits true z := by
@@ -96,22 +95,23 @@ private theorem unsigned_add (w : Width) (a b : Nat) :
   let x := a % 2^w.bits
   let y := b % 2^w.bits
   have eq : Mach.checkedResult .add w.bits a b false =
-      (if 0 ≤ Int.ofNat x + Int.ofNat y ∧
-          Int.ofNat x + Int.ofNat y < Int.ofNat (2^w.bits) then
-        .ok (Mach.word w.bits (Int.ofNat x + Int.ofNat y))
+      (if 0 ≤ (x : Int) + (y : Int) ∧
+          (x : Int) + (y : Int) < ((2^w.bits : Nat) : Int) then
+        .ok (Mach.word w.bits ((x : Int) + (y : Int)))
        else .error .overflow) := by
-    cases w <;> rfl
+    have ok : (w.bits == 8 || w.bits == 16 || w.bits == 32 || w.bits == 64) = true := by cases w <;> rfl
+    simp [Mach.checkedResult, ok, Mach.CheckOp.compute, x, y]
   have src : Flow.evalInt .int_add .checked_trap w.bits false a b =
       (if x + y < 2^w.bits then some (x+y) else none) := by cases w <;> rfl
   rw [src, eq]
   split
   · rename_i fits
-    rw [if_pos (by omega)]
-    change report (some (x+y)) = .ok (Mach.word w.bits (Int.ofNat (x+y)))
-    have lt : Int.ofNat (x+y) < Int.ofNat (2^w.bits) := by omega
-    unfold Mach.word
+    rw [ite_eq_left (by omega)]
+    change report (some (x+y)) = .ok (Mach.word w.bits (((x+y : Nat) : Int)))
+    have lt : ((x+y : Nat) : Int) < ((2^w.bits : Nat) : Int) := by omega
+    change report (some (x+y)) = .ok ((((x+y : Nat) : Int) % ((2^w.bits : Nat) : Int)).toNat)
     rw [Int.emod_eq_of_lt (by omega) lt] <;> rfl
-  · rw [if_neg (by omega)] <;> rfl
+  · rw [ite_eq_right (by omega)] <;> rfl
 
 private theorem unsigned_sub (w : Width) (a b : Nat) :
     report (Flow.evalInt .int_sub .checked_trap w.bits false a b) =
@@ -120,23 +120,23 @@ private theorem unsigned_sub (w : Width) (a b : Nat) :
   let y := b % 2^w.bits
   have lt : x < 2^w.bits := Nat.mod_lt _ (by cases w <;> decide)
   have eq : Mach.checkedResult .sub w.bits a b false =
-      (if 0 ≤ Int.ofNat x - Int.ofNat y ∧
-          Int.ofNat x - Int.ofNat y < Int.ofNat (2^w.bits) then
-        .ok (Mach.word w.bits (Int.ofNat x - Int.ofNat y))
+      (if 0 ≤ (x : Int) - (y : Int) ∧
+          (x : Int) - (y : Int) < ((2^w.bits : Nat) : Int) then
+        .ok (Mach.word w.bits ((x : Int) - (y : Int)))
        else .error .overflow) := by
     cases w <;> rfl
   have src : Flow.evalInt .int_sub .checked_trap w.bits false a b =
       (if y ≤ x then some (x-y) else none) := by cases w <;> rfl
   rw [src, eq]
   split
-  · rw [if_pos (by omega)]
-    have lo : 0 ≤ Int.ofNat x - Int.ofNat y := by omega
-    have hi : Int.ofNat x - Int.ofNat y < Int.ofNat (2^w.bits) := by omega
-    unfold Mach.word
+  · rw [ite_eq_left (by omega)]
+    have lo : 0 ≤ (x : Int) - (y : Int) := by omega
+    have hi : (x : Int) - (y : Int) < ((2^w.bits : Nat) : Int) := by omega
+    change report (some (x-y)) = .ok ((((x : Int) - (y : Int)) % ((2^w.bits : Nat) : Int)).toNat)
     rw [Int.emod_eq_of_lt lo hi]
-    have equal : (Int.ofNat x - Int.ofNat y).toNat = x-y := by omega
+    have equal : ((x : Int) - (y : Int)).toNat = x-y := by omega
     rw [equal] <;> rfl
-  · rw [if_neg (by omega)] <;> rfl
+  · rw [ite_eq_right (by omega)] <;> rfl
 
 /-- Both successful values and overflow errors, including the signed
 minimum and unsigned borrow boundaries. -/

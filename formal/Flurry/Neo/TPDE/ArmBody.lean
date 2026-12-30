@@ -36,7 +36,7 @@ theorem basic_op (b : ARM.Basic) : (basicAlu b).op = b.flow := by cases b <;> rf
 theorem arm_selected (b : ARM.Basic) (total d n m : Nat)
     (hd : d < 31) (hn : n < 31) (hm : m < 31) :
     armTemplate total (.rrr (basicAlu b) d n m) = some [.reg b.alu .w64 d n m] := by
-  cases b <;> simp [armTemplate, basicAlu, Alu.op, ARM.Basic.alu, ARM.tpdeInt, hd, hn, hm]
+  cases b <;> simp [armTemplate, basicAlu, Alu.op, ARM.Basic.alu, ARM.tpdeInt, guard, hd, hn, hm]
 
 /-- One selected scalar node, from TPDE register assignment to the effect
     of fetching the bytes. The tail may contain arbitrary other code. -/

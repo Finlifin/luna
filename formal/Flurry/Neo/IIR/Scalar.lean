@@ -72,13 +72,15 @@ theorem mul_comm (w a b : Nat) (s : Bool) :
 
 theorem encoded_range {w n : Nat} {v : Int} {s : Bool} (h : encode w s v = some n) :
     w > 0 ∧ n < 2 ^ w := by
-  unfold encode at h
+  simp only [encode] at h
+  generalize (if s then -((↑(2 ^ w : Nat) : Int) / 2) else 0) = lo at h
   split at h
   · rename_i hw
     cases h
     refine ⟨hw.1, ?_⟩
     have hp : (0 : Int) < ↑(2 ^ w : Nat) := by
-      exact Int.ofNat_pos.mpr (Nat.pow_pos (by decide))
+      have : 0 < (2 ^ w : Nat) := Nat.pow_pos (by decide)
+      omega
     have hm := Int.emod_lt_of_pos v hp
     omega
   · contradiction

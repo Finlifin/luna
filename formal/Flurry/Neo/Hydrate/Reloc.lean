@@ -185,6 +185,7 @@ theorem patch26_sound {insn word : Nat} {d : Int} (h : patch26 insn d = .ok word
   · rename_i fit
     cases h
     unfold decode26
+    dsimp only
     split <;> omega
   · contradiction
 
@@ -209,6 +210,7 @@ theorem read_enc32 (v : Int) (h : fits32 v = true) :
   simp only [fits32, Bool.and_eq_true, decide_eq_true_eq] at h
   unfold decode32 enc32
   rw [read_le _ _ bound]
+  dsimp only
   split <;> omega
 
 theorem signedEdit_sound {off : Nat} {v : Int} {e : Edit}
@@ -243,7 +245,7 @@ theorem pc32_destination (s : Site) (a : s.addend = -4) (bs : Bytes) {e : Edit}
 
 theorem adr_page_recompose (addr pc : Nat) :
     (pc / 4096 : Nat) * (4096 : Int) +
-      (Int.ofNat (addr / 4096) - Int.ofNat (pc / 4096)) * 4096 +
+      (((addr / 4096 : Nat) : Int) - ((pc / 4096 : Nat) : Int)) * 4096 +
       (addr % 4096 : Nat) = (addr : Int) := by
   omega
 

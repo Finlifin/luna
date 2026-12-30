@@ -11,8 +11,8 @@ theorem Bin.wrap (op : Bin) (x y : Nat) :
 private theorem mul_residue (a b : Nat) :
     Flow.residue 64 (Int.ofNat a * Int.ofNat b) = a * b % modulus := by
   unfold Flow.residue modulus
-  change (Int.ofNat (a*b) % (2^64 : Int)).toNat = _
-  omega
+  change (((a*b : Nat) : Int) % ((2^64 : Nat) : Int)).toNat = _
+  rw [← Int.natCast_emod, Int.toNat_natCast]
 
 /-- The elision certificate matters only to the source. A successful
 `elided_proven` computation has exactly the wrapping machine result. -/
@@ -35,8 +35,11 @@ theorem Bin.elided {x y z : Nat} (op : Bin)
     · rename_i le
       cases h
       change (x % modulus + modulus - y % modulus) % modulus = x % modulus - y % modulus
-      have lt := Nat.mod_lt x (show 0 < modulus by decide)
-      omega
+      let a := x % modulus
+      let b := y % modulus
+      have diff : a + modulus - b = a - b + modulus := by omega
+      have lt : a - b < modulus := Nat.lt_of_le_of_lt (Nat.sub_le a b) (Nat.mod_lt x (by decide))
+      rw [diff, Nat.add_mod_right, Nat.mod_eq_of_lt lt]
     · cases h
   | mul =>
     change Flow.intResult .elided_proven 64 false
@@ -74,16 +77,16 @@ theorem Agree.write {e : Flow.Env} {r : Mach.RegFile} (h : Agree e r)
   · subst w
     rw [Flow.Env.bind_same] at hw
     cases hw
-    exact ⟨if_pos rfl, hz⟩
+    exact ⟨ite_eq_left rfl, hz⟩
   · rw [Flow.Env.bind_other e v w _ same] at hw
     have neq : loc w ≠ loc v := fun eq => same (loc_inj eq)
-    rw [Mach.writeReg, if_neg neq]
+    rw [Mach.writeReg, ite_eq_right neq]
     exact h w x hw
 
 theorem Agree.scratch {e : Flow.Env} {r : Mach.RegFile} (h : Agree e r)
     (i x : Nat) : Agree e (Mach.writeReg r (Select.scratch i) x) := by
   intro v a hv
-  rw [Mach.writeReg, if_neg (loc_ne_scratch v i)]
+  rw [Mach.writeReg, ite_eq_right (loc_ne_scratch v i)]
   exact h v a hv
 
 /-- List execution delegates every read, instruction and write to Mach IR. -/
@@ -133,7 +136,7 @@ theorem eval_node {a b z : Nat} {n : Flow.Node} {c : Capture}
   rw [ty, aux]
   have w : Flow.widthOf 22 = 64 := rfl
   have u : Flow.isSigned 22 = false := rfl
-  simp [Flow.evalBinary, w, u, value]
+  simp [Flow.evalBinary, w, u, value] <;> rfl
 
 theorem flow_step {e : Flow.Env} {i a b z : Nat} {n : Flow.Node} {c : Capture}
     (decoded : capture n = some c)
@@ -153,7 +156,8 @@ theorem Executes.flow {g : Flow.Graph} {ids : List Nat} {e out : Flow.Env}
   | @cons i rest e out n c a b z lookup decoded left right value _ ih =>
     rw [runFlow, lookup]
     have step := flow_step (i := i) decoded left right value
-    simp [step, ih]
+    simp [step]
+    exact ih
 
 private theorem run_def (f : Mach.Func) (i : Mach.Inst) (r : Mach.RegFile)
     (d : Nat) (xs : List Nat) (v : Nat) (hd : i.defs = [d])

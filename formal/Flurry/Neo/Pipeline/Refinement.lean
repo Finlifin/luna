@@ -84,8 +84,8 @@ def entered (x y : Nat) (m : Memory) (rs : Regs) : State :=
 
 theorem entry_eq (x y : Nat) (m : Memory) (rs : Regs) (fits : x+y < 2^64) :
     entry .x86Fast (input x y m) rs = some (entered x y m rs) := by
-  have hx : argWord (.bits 64 x) = some (x, none) := if_pos ⟨by decide, by decide, by omega⟩
-  have hy : argWord (.bits 64 y) = some (y, none) := if_pos ⟨by decide, by decide, by omega⟩
+  have hx : argWord (.bits 64 x) = some (x, none) := ite_eq_left ⟨by decide, by decide, by omega⟩
+  have hy : argWord (.bits 64 y) = some (y, none) := ite_eq_left ⟨by decide, by decide, by omega⟩
   simp only [entry, input, ABI.Conv.regs, deliver, hx, hy]
   <;> rfl
 
@@ -105,13 +105,13 @@ theorem completes (x y : Nat) (m : Memory) (rs : Regs) (fits : x+y < 2^64) :
     have hx : x < 2^64 := by omega
     have hy : y < 2^64 := by omega
     change some (Exit.returned (.bits 64 ((((x % 2^64 + y % 2^64) % 2^64) % 2^64) % 2^64))) = _
-    simp only [Nat.mod_mod, Nat.mod_eq_of_lt hx, Nat.mod_eq_of_lt hy, Nat.mod_eq_of_lt fits]
+    simp only [Nat.mod_eq_of_lt hx, Nat.mod_eq_of_lt hy, Nat.mod_eq_of_lt fits]
   have path : cpu.Path s [] v := .next first (.next second (.single third))
   exact ⟨v, path, result, rfl⟩
 
 theorem realizes : Realizes (machine Examples.image) := by
   intro x y mem fits
-  refine ⟨⟨entered x y mem (fun _ => 0), (fun _ => 0), fun _ => by decide,
+  refine ⟨⟨entered x y mem (fun _ => 0), (fun _ => 0), fun _ => (by decide : 0 < 2^64),
     entry_eq x y mem _ fits⟩, ?_⟩
   rintro u ⟨rs, _, h⟩
   have eq : entered x y mem rs = u := Option.some.inj ((entry_eq x y mem rs fits).symm.trans h)

@@ -50,7 +50,11 @@ theorem fileByte_of_mem {cs : List Chunk} {c : Chunk} {off : Nat}
     · subst d
       have hfit := hc
       simp only [Chunk.includes, Chunk.stop, Bool.and_eq_true, decide_eq_true_eq] at hfit
-      have hidx : off - c.offset < c.bytes.length := by omega
+      have hidx : off - c.offset < c.bytes.length := by
+        have addBound : c.offset + (off - c.offset) < c.offset + c.bytes.length := by
+          rw [Nat.add_sub_of_le hfit.1]
+          exact of_decide_eq_true hfit.2
+        exact Nat.add_lt_add_iff_left.mp addBound
       simp [fileByte, Chunk.read, hc, List.getElem?_eq_getElem hidx]
     · have hd := separate_not_both (separate_symm (pair c hm)) hc
       rw [fileByte, Chunk.read, hd]
@@ -128,12 +132,12 @@ def Image.valid (im : Image) : Bool :=
   pairCheck Chunk.separate im.chunks &&
   (im.fetch im.entry).isSome
 
-def seal (im : Image) : Except LinkError Image :=
+def sealImage (im : Image) : Except LinkError Image :=
   if im.valid then .ok im else .error .badPlacement
 
-theorem valid_of_seal {im result : Image} (h : seal im = .ok result) :
+theorem valid_of_seal {im result : Image} (h : sealImage im = .ok result) :
     result.valid = true := by
-  unfold seal at h
+  unfold sealImage at h
   split at h
   · cases h; assumption
   · contradiction

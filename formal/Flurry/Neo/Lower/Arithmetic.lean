@@ -59,7 +59,11 @@ theorem signed_operand (w : Width) (x : Nat) :
     IIR.Scalar.interpret w.bits true x = Flow.asSigned w.bits (x % 2^w.bits) := by
   simp only [Flow.asSigned, Nat.mod_mod, IIR.Scalar.interpret,
     Bool.true_and, decide_eq_true_eq]
-  cases w <;> simp only [Width.bits] <;> split <;> split <;> first | rfl | omega
+  by_cases hi : 2 * (x % 2^w.bits) ≥ 2^w.bits
+  · have h : ¬ x % 2^w.bits < 2^w.bits / 2 := by cases w <;> simp only [Width.bits] at * <;> omega
+    rw [ite_eq_left hi, ite_eq_right h] <;> rfl
+  · have h : x % 2^w.bits < 2^w.bits / 2 := by cases w <;> simp only [Width.bits] at * <;> omega
+    rw [ite_eq_right hi, ite_eq_left h] <;> rfl
 
 private theorem closed_open (lo hi z : Int) (v : Nat) :
     (if lo ≤ z ∧ z < hi then some v else none) =
@@ -92,19 +96,19 @@ private theorem unsigned_add (w : Width) (a b : Nat) :
   let y := b % 2^w.bits
   let m := 2^w.bits
   have src : IIR.Scalar.binary 64 w.bits false a b =
-      (if 0 ≤ Int.ofNat (x+y) ∧ Int.ofNat (x+y) < Int.ofNat m
-       then some ((Int.ofNat (x+y) % Int.ofNat m).toNat) else none) := by
-    change IIR.Scalar.encode w.bits false (Int.ofNat (x+y)) = _
+      (if 0 ≤ ((x+y : Nat) : Int) ∧ ((x+y : Nat) : Int) < (m : Int)
+       then some ((((x+y : Nat) : Int) % (m : Int)).toNat) else none) := by
+    change IIR.Scalar.encode w.bits false (((x+y : Nat) : Int)) = _
     simp only [IIR.Scalar.encode, show 0 < w.bits by cases w <;> decide, true_and] <;>
       cases w <;> rfl
   have dst : Flow.evalInt .int_add .checked_trap w.bits false a b =
       (if x+y < m then some (x+y) else none) := by cases w <;> rfl
   rw [src, dst]
   by_cases small : x+y < m
-  · have lt : Int.ofNat (x+y) < Int.ofNat m := by omega
-    have lo : 0 ≤ Int.ofNat (x+y) := by omega
-    rw [if_pos ⟨lo,lt⟩, if_pos small, Int.emod_eq_of_lt lo lt] <;> rfl
-  · rw [if_neg small, if_neg (by omega)]
+  · have lt : ((x+y : Nat) : Int) < (m : Int) := by omega
+    have lo : 0 ≤ ((x+y : Nat) : Int) := by omega
+    rw [ite_eq_left ⟨lo,lt⟩, ite_eq_left small, Int.emod_eq_of_lt lo lt] <;> rfl
+  · rw [ite_eq_right small, ite_eq_right (by omega)]
 
 private theorem unsigned_sub (w : Width) (a b : Nat) :
     IIR.Scalar.binary 65 w.bits false a b =
@@ -113,9 +117,9 @@ private theorem unsigned_sub (w : Width) (a b : Nat) :
   let y := b % 2^w.bits
   let m := 2^w.bits
   have lt : x < m := Nat.mod_lt _ (by cases w <;> decide)
-  let z := Int.ofNat x - Int.ofNat y
+  let z := (x : Int) - (y : Int)
   have src : IIR.Scalar.binary 65 w.bits false a b =
-      (if 0 ≤ z ∧ z < Int.ofNat m then some ((z % Int.ofNat m).toNat) else none) := by
+      (if 0 ≤ z ∧ z < (m : Int) then some ((z % (m : Int)).toNat) else none) := by
     change IIR.Scalar.encode w.bits false z = _
     simp only [IIR.Scalar.encode, show 0 < w.bits by cases w <;> decide, true_and] <;>
       cases w <;> rfl
@@ -124,10 +128,10 @@ private theorem unsigned_sub (w : Width) (a b : Nat) :
   rw [src, dst]
   by_cases small : y ≤ x
   · have lo : 0 ≤ z := by omega
-    have hi : z < Int.ofNat m := by omega
-    rw [if_pos ⟨lo,hi⟩, if_pos small, Int.emod_eq_of_lt lo hi]
+    have hi : z < (m : Int) := by omega
+    rw [ite_eq_left ⟨lo,hi⟩, ite_eq_left small, Int.emod_eq_of_lt lo hi]
     exact congrArg some (by omega)
-  · rw [if_neg small, if_neg (by omega)]
+  · rw [ite_eq_right small, ite_eq_right (by omega)]
 
 theorem arithmetic (w : Width) (op : Arith) (s : Bool) (a b : Nat) :
     IIR.Scalar.binary op.code w.bits s a b =
@@ -139,8 +143,10 @@ theorem arithmetic (w : Width) (op : Arith) (s : Bool) (a b : Nat) :
     | add => exact unsigned_add w a b
     | sub => exact unsigned_sub w a b
     | mul =>
-      have h := encoding w false (Int.ofNat (a % 2^w.bits) * Int.ofNat (b % 2^w.bits))
-      cases w <;> exact h
+      have nz : w.bits ≠ 0 := by cases w <;> decide
+      simp only [Arith.code, Arith.flow, IIR.Scalar.binary, IIR.Scalar.interpret,
+        Bool.false_and, Bool.false_eq_true, ↓reduceIte, Flow.evalInt, nz, encoding]
+      rfl
 
 def checkedValue (w : Nat) : Option Nat → Except Fault Value
   | none => .error .overflow
@@ -192,19 +198,20 @@ theorem comparison (w : Width) (op : OrderingOp) (s : Bool) (a b : Nat) :
   | true =>
     cases op <;> simp only [OrderingOp.raw, IIR.Scalar.cmp, signed_operand] <;> rfl
   | false =>
-    cases op <;> simp [OrderingOp.raw, IIR.Scalar.cmp, IIR.Scalar.interpret,
-      Flow.evalCmp, OrderingOp.cc]
+    cases op <;> simp only [OrderingOp.raw, IIR.Scalar.cmp, IIR.Scalar.interpret,
+      Bool.false_and, Bool.false_eq_true, ↓reduceIte, Flow.evalCmp, OrderingOp.cc]
+      <;> simp only [Option.some.injEq, decide_eq_decide] <;> omega
 
 theorem slice_success (w x lo hi : Nat) (start : lo ≤ hi) (bound : hi ≤ w) :
     ∃ v, IIR.Scalar.slice w x lo hi = some v ∧ Flow.interval w x lo hi = .ok v := by
   refine ⟨.bits (hi-lo) ((x / 2^lo) % 2^(hi-lo)), ?_, ?_⟩
-  · exact if_pos ⟨start,bound⟩
+  · exact ite_eq_left ⟨start,bound⟩
   · simp [Flow.interval, start, bound, Nat.shiftRight_eq_div_pow]
 
 theorem slice_fault (w x lo hi : Nat) (bad : hi < lo ∨ w < hi) :
     IIR.Scalar.slice w x lo hi = none ∧ Flow.interval w x lo hi = .error .bounds := by
   have invalid : ¬ (lo ≤ hi ∧ hi ≤ w) := by omega
-  exact ⟨if_neg invalid, if_neg invalid⟩
+  exact ⟨ite_eq_right invalid, ite_eq_right invalid⟩
 
 theorem cmp_signedness_observable :
     IIR.Scalar.cmp 71 8 true 128 0 = some true ∧

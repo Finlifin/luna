@@ -234,7 +234,7 @@ theorem checked_correct (cfg : Config) (g : Flow.Graph) (p : Product)
       by_cases hv : validates cfg b q = true
       · simp [checked, hp, he, hv] at h
         subst q
-        exact ⟨by simp [compile, hp, he], b, by simp [hp],
+        exact ⟨by simp [compile, hp, he], b, rfl,
           (validation_sound cfg b p symbolic hv).1,
           fun args => (validation_sound cfg b p (concrete args) hv).2⟩
       · simp [checked, hp, he, hv] at h

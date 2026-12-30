@@ -1,6 +1,6 @@
 # Flurry 的 Lean 语义模型
 
-[Neo 原生后端模型](Neo.md)使用独立入口 `Flurry.Neo`，目前处于源码编写阶段，尚未运行 Lean 检查。
+[Neo 原生后端模型](Neo.md)使用独立入口 `Flurry.Neo`，已通过 Lean 4.36.0 检查。在本目录执行 `python3 -B neo_check.py` 可串行复核模型与公理依赖。一般程序的后端正确性仍有待证明。
 
 原有模型研究已实例化 host IIR 的**有限、顺序、标量片段**。Lean 4.36.0 和随附的 Std 即可在本目录执行 `lake build`。默认入口 `Flurry.lean` 导入原有模型的定理及反例，警告按错误处理。没有对 luna 添加构建依赖。
 

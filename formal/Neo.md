@@ -1,8 +1,8 @@
 # Neo 原生后端的 Lean 模型
 
-**源码草稿，尚未用 Lean 4.36.0 检查。** 基线为 luna 的 `fcd1c82820e7d8d9bc6f6b469a6aa7ad5ec496b2`。入口为 [Flurry.Neo](Flurry/Neo.lean)，命名空间为 `Flurry.Neo`。本目录原有的 `Flurry` 入口保持独立。没有改动编译器、库、提案或构建依赖。
+**现有模型和证明已通过 Lean 4.36.0 检查。** 本轮对照的 Neo 源码版本为 `2f6c1299e88d6ca1d1bc30d9e4ed03526a105597`。入口为 [Flurry.Neo](Flurry/Neo.lean)，命名空间为 `Flurry.Neo`。本目录原有的 `Flurry` 入口保持独立。没有改动编译器、库、提案或构建依赖。
 
-目标是对每个已实例化、合法的 host IIR 程序，在相同入口参数、环境、可见内存及允许的外部行为下，证明由自举 Neo 实际生成并装载的程序只产生源程序允许的行为。当前工作包括可执行模型、局部定理、反例和带前提的组合定理。**尚未建立该全称命题**。本说明中提到的定理均指待核验的 Lean 源码。
+目标是对每个已实例化、合法的 host IIR 程序，在相同入口参数、环境、可见内存及允许的外部行为下，证明由自举 Neo 实际生成并装载的程序只产生源程序允许的行为。当前工作包括可执行模型、局部定理、反例和带前提的组合定理。**尚未建立该全称命题**。
 
 ## 从一次执行读起
 
@@ -38,7 +38,7 @@
 | `driver/src/native_rt.fl`、`pipeline/src/facts.fl` | [Runtime](Flurry/Neo/Runtime.lean) 的效应请求、续延、异步交接、回收、栈布局和界限证书 | 回调实现和合成运行时代码的对应 |
 | `hydrate/src`、`driver/src/native_pipeline_hydrate.fl` | [Hydrate](Flurry/Neo/Hydrate.lean) 的静态符号、GC、ICF、IPRA、布局、重定位与 ELF／Mach-O 装载视图 | 完整文件元数据、动态链接、自动跳板、签名及真实系统加载器 |
 
-IIR、Flow、x86-64 Mach、AArch64 Mach 四张表有 83、65、361、123 个操作标签。未定义的后继、拒绝操作及外部服务是不同边界。完整枚举不能代替操作语义。模型没有对自举编译器自身的构建、宿主系统或实际硬件给出正确性结论。
+IIR、Flow、x86-64 Mach、AArch64 Mach 四张表有 83、65、361、124 个操作标签。[CheckedMul](Flurry/Neo/Mach/CheckedMul.lean) 验证了 AArch64 的 `muls_checked` 按两倍位宽加符号位解包。对应的机器码发射及其正确性证明仍待接通。未定义的后继、拒绝操作及外部服务是不同边界。完整枚举不能代替操作语义。模型没有对自举编译器自身的构建、宿主系统或实际硬件给出正确性结论。
 
 ## 需要核实的差异
 
@@ -54,22 +54,22 @@ IIR、Flow、x86-64 Mach、AArch64 Mach 四张表有 83、65、361、123 个操�
 
 ## 核验入口
 
-在本目录运行轻量检查只读取源码，在临时目录重建四张操作表和八种 ABI 描述。它还检查从入口可达的导入、环和常见占位证明记号。脚本依赖受限的源码格式，无法证明提取器正确，也不检查 Lean 类型和定理。
+在 Linux 的 `formal/` 目录运行以下命令。需要 Python 3 和仓库指定的 Lean 4.36.0。
 
 ```sh
-python3 -B neo_sources.py
+python3 -B neo_check.py
 ```
 
-资源允许后按依赖顺序分批检查。以下命令本轮未执行。保留 `lakefile.toml` 的警告即错误设置。
+[串行检查器](neo_check.py) 先运行 [源码检查](neo_sources.py)，再按依赖顺序将所有模块编译到独立的临时目录，最后运行 [NeoAudit](NeoAudit.lean)。每个 Lean 进程使用 `-j1 -M3072 -DwarningAsError=true`，限时 180 秒。检查器每 0.1 秒采样进程常驻内存和系统可用内存。常驻内存超过 3 GiB 或系统可用内存低于 5 GiB 与总内存 10% 中较大者时停止。此保护仅适用于这个脚本启动的检查。
+
+只核对源码可用 `python3 -B neo_sources.py`。它在临时目录重建四张操作表和八种 ABI 寄存器描述，检查入口可达性、导入环和常见占位记号。提取器依赖源码格式。表项一致无法证明分类、传参或发码符合具体实现。
+
+本轮在 `formal/` 内分模块串行构建，最终 `lake build Flurry.Neo` 退出码为 0，覆盖全部 188 个可达模块。已有 Lake 构建缓存时，可单独复查公理依赖。
 
 ```sh
-lake build Flurry.Neo.Pipeline.Behavior
-lake build Flurry.Neo.Concurrency Flurry.Neo.ABI
-lake build Flurry.Neo.IIR Flurry.Neo.Flow Flurry.Neo.Mach
-lake build Flurry.Neo.Lower Flurry.Neo.Select Flurry.Neo.FlowOpt
-lake build Flurry.Neo.Allocation Flurry.Neo.Schedule Flurry.Neo.Runtime
-lake build Flurry.Neo.X86 Flurry.Neo.ARM Flurry.Neo.Hydrate Flurry.Neo.TPDE
-lake build Flurry.Neo
+lake env lean -j1 -M3072 -DwarningAsError=true NeoAudit.lean
 ```
 
-完成内核检查后，应对关键结论执行 `#print axioms`，核实依赖与量词。随后从 Neo 同一次编译采集已提交的 IIR、Flow 和 Mach 列快照及代码字节，核对 `Snapshot.check`，再逐项消除 `Obligations` 的前提。当前缺少这个真实采集器。面向阅读的 dump 会丢失列信息，不能用作无损输入。
+审计按定义所在的模块筛选定理，包含私有声明和 Lean 自动生成的引理。本轮共检查 8582 个定理声明，传递依赖只使用 `propext`、`Classical.choice`、`Quot.sound`。审计还逐项输出九条关键定理的公理依赖。声明数量不衡量后端覆盖率，带前提的定理仍需逐项证明其前提。
+
+下一步需要从 Neo 同一次编译采集已提交的 IIR、Flow 和 Mach 列快照及代码字节，核对 `Snapshot.check`，再逐项消除 `Obligations` 的前提。当前缺少这个真实采集器。面向阅读的 dump 会丢失列信息，不能用作无损输入。

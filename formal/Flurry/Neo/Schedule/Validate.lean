@@ -49,7 +49,7 @@ theorem raw_success {p : Policy} {f g : Raw.MachFunc} (ok : validateRaw p f g = 
   | some src =>
     cases hg : g.decode with
     | none => simp [validateRaw, hf, hg] at ok
-    | some dst => exact ⟨src, dst, hf, hg, by simpa [validateRaw, hf, hg] using ok⟩
+    | some dst => exact ⟨src, dst, rfl, rfl, by simpa [validateRaw, hf, hg] using ok⟩
 
 variable {p : Policy} {f g : Func} {idx : Nat} {b d : Block}
 
@@ -80,15 +80,20 @@ theorem verified_order (ok : verifyPair p f idx b d = true) :
 theorem verified_edges (ok : verifyPair p f idx b d = true) :
     b.params = d.params ∧ b.preds = d.preds ∧ b.succs = d.succs := by
   have h := of_decide_eq_true (Bool.and_eq_true_iff.mp ok).1
-  exact ⟨congrArg Block.params h, congrArg Block.preds h, congrArg Block.succs h⟩
+  have params := congrArg Block.params h
+  have preds := congrArg Block.preds h
+  have succs := congrArg Block.succs h
+  exact ⟨params, preds, succs⟩
 
 theorem verified_edits (ok : verifyPair p f idx b d = true) (edits : hasEdits f idx = true) :
     b.insts = d.insts := by
   simpa [edits] using (Bool.and_eq_true_iff.mp ok).2
 
 theorem verified_pool (ok : validate p f g = true) : f.imm64Pool = g.imm64Pool :=
-  congrArg Func.imm64Pool (show { f with blocks := g.blocks, epoch := g.epoch } = g from
-    of_decide_eq_true (Bool.and_eq_true_iff.mp ok).1)
+  by
+    have h := of_decide_eq_true (Bool.and_eq_true_iff.mp ok).1
+    have pool := congrArg Func.imm64Pool h
+    exact pool
 
 theorem same_evaluator (pool : f.imm64Pool = g.imm64Pool) :
     pureStep f = pureStep g := by

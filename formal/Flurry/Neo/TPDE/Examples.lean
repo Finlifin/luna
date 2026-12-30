@@ -24,8 +24,8 @@ def armCode : Product :=
   { code := [.mov64 1 42, .rrr .add 2 0 1, .mov 0 2], saves := [], spills := 0,
     frame := ⟨0, 0, 0, 0, false⟩ }
 
-theorem x86_immediate : checked amd plus42 = some amdCode := by decide +kernel
-theorem arm_register : checked arm plus42 = some armCode := by decide +kernel
+theorem x86_immediate : checked amd plus42 = some amdCode := by rfl
+theorem arm_register : checked arm plus42 = some armCode := by rfl
 
 /-- On the Flow small-step machine the input
     supplies a whole machine word, and the final heap is unchanged. -/
@@ -38,8 +38,8 @@ def plus42Body : Body :=
   { args := [.arg 0], defs := [.literal 0 42, .binary 1 .add (.arg 0) (.out 0)],
     result := .out 1 }
 
-theorem accepted_x86 : certify amd plus42 = some (plus42Body, amdCode) := by decide +kernel
-theorem accepted_arm : certify arm plus42 = some (plus42Body, armCode) := by decide +kernel
+theorem accepted_x86 : certify amd plus42 = some (plus42Body, amdCode) := by rfl
+theorem accepted_arm : certify arm plus42 = some (plus42Body, armCode) := by rfl
 
 theorem both_targets (args : Nat → Nat) (m : Memory) :
     ∃ v, target amd 1 amdCode (concrete args) = some v ∧
@@ -55,34 +55,34 @@ theorem both_targets (args : Nat → Nat) (m : Memory) :
   exact ⟨v, lhs, by rw [eq]; exact rhs, flow⟩
 
 theorem reject_unmodelled_overflow : checked amd (plus .checked_trap 42) = none :=
-  by decide +kernel
+  by rfl
 
 theorem reject_too_small_frame : checked { amd with maxFrame := some 15 } plus42 = none :=
-  by decide +kernel
+  by rfl
 
 theorem fold_negative : foldImm 0xffffffffffffffff = some 0xffffffff := rfl
 theorem positive_not_sign_extended : foldImm 0xffffffff = none := rfl
 
 theorem reject_wrong_rhs :
     validates amd plus42Body { amdCode with code := [.mov 0 7, .ri .add 0 41] } = false :=
-  by decide +kernel
+  by rfl
 
 def spilled : Product :=
   { code := [.store (-8) 7, .zero32 7, .load 0 (-8), .ri .add 0 42],
     saves := [], spills := 1, frame := ⟨32, 16, 0, 16, false⟩ }
 
-theorem spill_transparent : validates amd plus42Body spilled = true := by decide +kernel
+theorem spill_transparent : validates amd plus42Body spilled = true := by rfl
 
 theorem reject_dead_uninitialized_read :
     validates amd plus42Body { spilled with code := .load 0 (-8) :: spilled.code } = false :=
-  by decide +kernel
+  by rfl
 
 theorem reject_incoming_write :
     validates amd plus42Body { spilled with code := .store 16 7 :: spilled.code } = false :=
-  by decide +kernel
+  by rfl
 
 theorem reject_unsaved_clobber :
     validates amd plus42Body { amdCode with code := .zero32 3 :: amdCode.code } = false :=
-  by decide +kernel
+  by rfl
 
 end Flurry.Neo.TPDE.Examples

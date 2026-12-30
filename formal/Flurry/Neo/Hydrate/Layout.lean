@@ -17,7 +17,7 @@ theorem align_ge (cursor n : Nat) : cursor ≤ align cursor n := by
 
 theorem align_mod (cursor n : Nat) (hn : 0 < n) : align cursor n % n = 0 := by
   unfold align
-  rw [if_neg (Nat.ne_of_gt hn)]
+  rw [ite_eq_right (Nat.ne_of_gt hn)]
   split
   · assumption
   · have hlt := Nat.mod_lt cursor hn
@@ -156,15 +156,15 @@ three segment commands and LC_MAIN, a projection of the driver image.
 No cryptographic or code-signing data is invented for this projection. -/
 def layout (g : Graph) : Except LinkError Plan := do
   let cfg := g.cfg
-  if cfg.base % cfg.page != 0 then throw .badPlacement
+  if cfg.base % cfg.page != 0 then throw LinkError.badPlacement
   let p := folds g
   let xs := items g p
-  let ro := xs.filter (fun x => !x.sec.kind.code && !x.sec.kind.mutableData)
+  let ro : List Item := xs.filter (fun x => !x.sec.kind.code && !x.sec.kind.mutableData)
   let rw := xs.filter (·.sec.kind == .dataRW)
   let zero := xs.filter (·.sec.kind == .bssZero)
   let got := gotBindings g
   let base := cfg.base
-  let (placed,regions,stop) := match cfg.format with
+  let (placed,regions,stop) : List Placed × List Region × Nat := match cfg.format with
     | .elf =>
       let r := assign (align (base+392) (strongest ro 64)) ro
       let start := align r.stop cfg.page
@@ -176,10 +176,10 @@ def layout (g : Graph) : Except LinkError Plan := do
     | .machO =>
       let text := placeCode cfg (align (base+272) 16) xs
       let cstr := fun (x : Item) =>
-        x.sec.kind == .rodata && [".cstring","__cstring",".rodata.str1.1"].contains x.sec.name
+        x.sec.kind == SectionKind.rodata && [".cstring","__cstring",".rodata.str1.1"].contains x.sec.name
       let c := ro.filter cstr
-      let k := ro.filter fun x => !cstr x && x.sec.kind != .ehFrame
-      let eh := ro.filter (·.sec.kind == .ehFrame)
+      let k := ro.filter fun (x : Item) => !cstr x && x.sec.kind != SectionKind.ehFrame
+      let eh := ro.filter (fun (x : Item) => x.sec.kind == SectionKind.ehFrame)
       let r := assign (align text.stop 8) (c ++ k ++ eh)
       let span := align r.stop cfg.page - base
       let rx : Region := ⟨base,0,span,span,false,true⟩
@@ -192,11 +192,11 @@ def layout (g : Graph) : Except LinkError Plan := do
   let bss := assign bssStart zero
   let writable : Region := ⟨start,start-base,fileEnd-start,max 1 (bss.stop-start),true,false⟩
   let all := placed ++ data.placed ++ bss.placed
-  let some entry := address all p g.entry | throw .badEntry
-  let some entrySec := getSection g.ps g.entry.id | throw .badEntry
-  if !entrySec.kind.code || g.entry.offset >= entrySec.size then throw .badEntry
-  if cfg.arch == .aarch64 && entry % 4 != 0 then throw .badEntry
-  if all.any (fun x => x.addr % (2^x.item.sec.alignLog) != 0) then throw .badPlacement
+  let some entry := address all p g.entry | throw LinkError.badEntry
+  let some entrySec := getSection g.ps g.entry.id | throw LinkError.badEntry
+  if !entrySec.kind.code || g.entry.offset >= entrySec.size then throw LinkError.badEntry
+  if cfg.arch == Arch.aarch64 && entry % 4 != 0 then throw LinkError.badEntry
+  if all.any (fun x => x.addr % (2^x.item.sec.alignLog) != 0) then throw LinkError.badPlacement
   return {g,p,placed := all,regions := regions ++ [writable],got,gotStart,entry}
 
 end Flurry.Neo.Hydrate

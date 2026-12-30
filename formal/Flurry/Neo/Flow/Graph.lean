@@ -24,7 +24,7 @@ def Val.decode (word : Nat) : Option Val :=
 theorem Val.decode_word (v : Val) (h : v.slotIndex < 0x40000000) :
     decode v.word = some v := by
   cases v with
-  | arg i => exact if_pos h
+  | arg i => exact ite_eq_left h
   | out i =>
     change i < 0x40000000 at h
     simp [decode, word, show ¬ 0x40000000 + i < 0x40000000 by omega,
@@ -116,6 +116,7 @@ def Packet.readExtra (extra : List Nat) (data : Nat) : Option Packet := do
 theorem Packet.encode_length (p : Packet) : p.encode.length =
     4 + p.inputs.length + p.stateIn.length + p.outputs.length + p.stateOut.length + p.aux.length := by
   simp [encode]
+  omega
 
 /-- The fourth word, when present with a scalar header, encodes control.
     Neither PAIR16 nor SRET is an unconditional break or continue. -/
@@ -226,9 +227,9 @@ def Env.bind (e : Env) (v : Val) (x : Value) : Env :=
   fun y => if y = v then some x else e y
 
 @[simp] theorem Env.bind_same (e : Env) (v : Val) (x : Value) :
-    e.bind v x v = some x := if_pos rfl
+    e.bind v x v = some x := ite_eq_left rfl
 
 theorem Env.bind_other (e : Env) (v y : Val) (x : Value) (h : y ≠ v) :
-    e.bind v x y = e y := if_neg h
+    e.bind v x y = e y := ite_eq_right h
 
 end Flurry.Neo.Flow

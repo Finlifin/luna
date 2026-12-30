@@ -44,14 +44,14 @@ theorem origin_commutation {f : Func} {a b : Inst} {ra rb t : RegFile} (s : Stat
     have e := derived_stable (a := a) (b := b) (r' := rb) s war ht
     change (if k ∈ b.defs then _ else (pureNext s a ra).origins k) =
       (if k ∈ a.defs then derivedOrigin (pureNext s b rb) a t k else _)
-    rw [if_neg hb, if_pos ha, e]
+    rw [ite_eq_right hb, ite_eq_left ha, e]
     simp [pureNext, ha]
   · by_cases hb : k ∈ b.defs
     · have ht := runPure_frame ba ha
       have e := derived_stable (a := b) (b := a) (r' := ra) s (apart_flip raw) ht
       change (if k ∈ b.defs then derivedOrigin (pureNext s a ra) b t k else _) =
         (if k ∈ a.defs then _ else (pureNext s b rb).origins k)
-      rw [if_pos hb, if_neg ha, e]
+      rw [ite_eq_left hb, ite_eq_right ha, e]
       simp [pureNext, hb]
     · simp [pureNext, ha, hb]
 
@@ -64,9 +64,12 @@ theorem state_diamond {f : Func} {a b : Inst} {ra rb t : RegFile} (s : State)
       (pureNext (pureNext s b rb) a t).flags := by
     cases ha : a.flags.defsFlags <;> cases hb : b.flags.defsFlags <;>
       simp [pureNext, ha, hb]
-  unfold pureNext State.advance
-  congr 1
-  all_goals first | exact eq | exact hf
+  let after := fun (origins : Nat → Option Ptr) (flags : Option Flags) =>
+    { s with pos := s.pos + 2, regs := t, origins, flags }
+  let left := pureNext (pureNext s a ra) b t
+  let right := pureNext (pureNext s b rb) a t
+  change after left.origins left.flags = after right.origins right.flags
+  rw [eq, hf]
 
 def stateStep (f : Func) (i : Inst) : Option State → Option State
   | none => none

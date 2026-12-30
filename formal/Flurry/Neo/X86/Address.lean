@@ -1,5 +1,5 @@
 import Flurry.Neo.X86.Register
-import Flurry.Neo.Core
+import Flurry.Neo.Memory.Bytes
 
 /-! ModRM memory modes and SIB. RSP is the no-index sentinel while R12,
 which has the same low three bits, is a legal index. A zero displacement
@@ -64,13 +64,13 @@ def Addr.decode (rx : Nat) (bs : Bytes) (tupleScale : Nat := 1) :
       let scale : Fin 4 := ⟨sib.val / 64, by omega⟩
       guard (mode ≠ 0 ∨ sib.val % 8 ≠ 5)
       let idx := if i = 4 then none else some (Index.mk i scale)
-      return (rmField rx sib.val, idx, tail)
+      pure (rmField rx sib.val, idx, tail)
     else some (rmField rx m.val, none, body)
   let (disp, rest) ← match mode with
-    | 0 => some (0, bytes)
+    | 0 => some ((0 : Int), bytes)
     | 1 => do
       let (short, tail) ← Rel.rel8.read bytes
-      return (short * tupleScale, tail)
+      pure (short * tupleScale, tail)
     | _ => Rel.rel32.read bytes
   return (reg, .based base idx disp, rest)
 
@@ -96,7 +96,7 @@ def Addr.pointer (a : Addr) (next : Nat) (rs : Regs) (tags : Tags)
     | .based r _ _ => do
       let p ← tags r
       guard (p.addr = rs r)
-      return p
+      pure p
   let raw := a.effective next rs
   guard ((origin.storage : Int) ≤ raw ∧ raw < 18446744073709551616)
   return { origin with offset := raw.toNat - origin.storage }
@@ -116,11 +116,11 @@ theorem Addr.origin_preserved {r : Gpr} {idx : Option Index} {d : Int} {next : N
   by_cases ok : old.addr = rs r
   · by_cases hr : (old.storage : Int) ≤ (Addr.based r idx d).effective next rs ∧
         (Addr.based r idx d).effective next rs < 18446744073709551616
-    · simp [ho, ok, hr] at h
+    · simp [guard, ho, ok, hr] at h
       cases h
       exact ⟨rfl, rfl⟩
-    · simp [ho, ok, hr] at h
-  · simp [ho, ok] at h
+    · simp [guard, ho, ok, hr] at h; cases h
+  · simp [guard, ho, ok] at h; cases h
 
 /-- emit_mach_inst.frame_addr and the eligibility condition on the
 invariant stack depth. The proof is before truncation, including negative

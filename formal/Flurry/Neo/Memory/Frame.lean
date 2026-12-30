@@ -87,7 +87,7 @@ theorem token (f : Frame) (m : Memory) :
 
 theorem public_slot (f : Frame) (m : Memory) (p : Ptr) (hp : f.Public p) :
     (f.project m).slots p.storage = m.slots p.storage := by
-  rw [slots, if_neg hp]
+  rw [slots, ite_eq_right hp]
 
 theorem push_project {m m' : Memory} {n a : Nat} {f : Frame}
     (h : push m n a = some (f, m')) : f.project m' = m := by
@@ -116,10 +116,12 @@ theorem activate_project {m m' : Memory} {base n a : Nat} {f : Frame}
 theorem read_project (f : Frame) (m : Memory) (p : Ptr) (w a : Nat)
     (hp : f.Public p) : (f.project m).read p w a = m.read p w a := by
   simp only [read, readable, valid, covers, alive, f.public_slot m p hp]
+  rfl
 
 theorem readPtr_project (f : Frame) (m : Memory) (p : Ptr) (a : Nat)
     (hp : f.Public p) : (f.project m).readPtr p a = m.readPtr p a := by
   simp only [readPtr, readable, valid, covers, alive, f.public_slot m p hp]
+  rfl
 
 theorem private_put (f : Frame) (m : Memory) (s : Slot) :
     f.project (m.put f.ptr.storage s) = f.project m := by
@@ -147,7 +149,7 @@ theorem public_put (f : Frame) (m : Memory) (p : Ptr) (s : Slot) (hp : f.Public 
     rw [slots]
     by_cases e : k = p.storage
     · subst k
-      rw [if_neg hp, put_here, put_here]
+      rw [ite_eq_right hp, put_here, put_here]
     · rw [put_other _ _ _ _ e, put_other _ _ _ _ e, slots]
 
 /-- Stores commute with projection including failure. In particular,
@@ -217,7 +219,7 @@ theorem noEscape_of_projection {f : Frame} {m : Memory}
     (h : f.NoEscape (f.project m)) : f.NoEscape m := by
   intro key ne
   have ok := h key ne
-  rw [slots, if_neg ne] at ok
+  rw [slots, ite_eq_right ne] at ok
   exact ok
 
 theorem pushed_removable {f : Frame} {m entered : Memory} {n a : Nat}

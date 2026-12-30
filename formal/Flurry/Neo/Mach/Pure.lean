@@ -125,7 +125,7 @@ theorem runPure_effect {f : Func} {i : Inst} {r r' : RegFile}
         | none => simp [runPure, h, hx, hv] at ok
         | some v =>
           have hw : writeReg r d v = r' := by simpa [runPure, h, hx, hv] using ok
-          exact ⟨d, xs, v, rfl, hx, hv, hw.symm⟩
+          exact ⟨d, xs, v, rfl, rfl, hv, hw.symm⟩
 
 theorem runPure_frame {f : Func} {i : Inst} {r r' : RegFile} {k : Nat}
     (ok : runPure f i r = some r') (fresh : k ∉ i.defs) : r' k = r k := by

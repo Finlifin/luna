@@ -11,8 +11,6 @@ does not collapse multiple volatile observations into one atomic observation.
 -/
 namespace Flurry.Neo.Lower.Word
 
-set_option maxHeartbeats 500000
-
 structure Part where
   disp : Nat
   bytes : Nat
@@ -69,20 +67,55 @@ theorem no_widening {width base addr : Nat} (h : 0 < width) (l : width ≤ 8) :
     refine ⟨addr - base, List.mem_range.mpr ?_, ?_⟩ <;> omega
 
 /-- Logical right shift at the store and truncation by the memory operation. -/
-def Part.extract (v : Nat) (p : Part) : Nat :=
-  (v / 256 ^ p.disp) % 256 ^ p.bytes
+def Part.digit (radix v : Nat) (p : Part) : Nat :=
+  (v / radix ^ p.disp) % radix ^ p.bytes
+
+def Part.extract := Part.digit 256
 
 /-- Assembly from disjoint subwords, in base 256. -/
-def join (load : Part → Nat) : List Part → Nat
+def joinAt (radix : Nat) (load : Part → Nat) : List Part → Nat
   | [] => 0
-  | p :: ps => load p * 256 ^ p.disp + join load ps
+  | p :: ps => load p * radix ^ p.disp + joinAt radix load ps
+
+def join := joinAt 256
+
+private theorem split_mod (v a b : Nat) (ha : 0 < a) (hb : 0 < b) :
+    v % a + (v / a % b) * a = v % (a * b) := by
+  have rem := Nat.mod_lt v ha
+  have quot := Nat.mod_lt (v / a) hb
+  have fits : v % a + (v / a % b) * a < a * b := calc
+    _ < a + (v / a % b) * a := Nat.add_lt_add_right rem _
+    _ = a * (v / a % b + 1) := by rw [Nat.mul_succ, Nat.mul_comm a, Nat.add_comm]
+    _ ≤ a * b := Nat.mul_le_mul_left a quot
+  have eq : v = v % a + (v / a % b) * a + a * b * (v / a / b) := calc
+    _ = v % a + a * (v / a) := (Nat.mod_add_div v a).symm
+    _ = v % a + a * ((v / a % b) + b * (v / a / b)) :=
+      congrArg (fun k => v % a + a * k) (Nat.mod_add_div (v / a) b).symm
+    _ = _ := by rw [Nat.mul_add, Nat.mul_comm a (v / a % b), Nat.add_assoc, Nat.mul_assoc]
+  conv => rhs; rw [eq, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt fits]
 
 /-- The load of the exact bytes just stored recovers precisely the low
 bits. The caller supplies preservation of the individual memory contents. -/
 theorem round_trip {width : Nat} (v : Nat) (h : 0 < width) (l : width ≤ 8) :
     join (Part.extract v) (parts width) = v % 256 ^ width := by
+  suffices ∀ radix : Nat, 0 < radix →
+      joinAt radix (Part.digit radix v) (parts width) = v % radix ^ width from this 256 (by decide)
+  intro radix positive
   rcases widths h l with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
-    simp [parts, join, Part.extract] <;> omega
+    simp only [parts, joinAt, Part.digit, Nat.pow_zero, Nat.mul_one, Nat.add_zero, Nat.div_one]
+  · simpa only [← Nat.pow_add] using split_mod v (radix^2) (radix^1)
+      (Nat.pow_pos positive) (Nat.pow_pos positive)
+  · simpa only [← Nat.pow_add] using split_mod v (radix^4) (radix^1)
+      (Nat.pow_pos positive) (Nat.pow_pos positive)
+  · simpa only [← Nat.pow_add] using split_mod v (radix^4) (radix^2)
+      (Nat.pow_pos positive) (Nat.pow_pos positive)
+  · have tail := split_mod (v / radix^4) (radix^2) (radix^1)
+      (Nat.pow_pos positive) (Nat.pow_pos positive)
+    rw [Nat.div_div_eq_div_mul] at tail
+    have top := split_mod v (radix^4) (radix^2 * radix^1)
+      (Nat.pow_pos positive) (Nat.mul_pos (Nat.pow_pos positive) (Nat.pow_pos positive))
+    rw [← tail, Nat.add_mul, Nat.mul_assoc, Nat.mul_comm (radix^2) (radix^4)] at top
+    simpa only [← Nat.pow_add] using top
 
 theorem join_congr {ps : List Part} {a b : Part → Nat}
     (h : ∀ p ∈ ps, a p = b p) : join a ps = join b ps := by
@@ -91,7 +124,8 @@ theorem join_congr {ps : List Part} {a b : Part → Nat}
   | cons p ps ih =>
     have head := h p (by simp)
     have tail := ih (fun q hq => h q (by simp [hq]))
-    simp only [join, head, tail]
+    change a p * 256 ^ p.disp + join a ps = b p * 256 ^ p.disp + join b ps
+    rw [head, tail]
 
 theorem reload {width v : Nat} {load : Part → Nat}
     (h : 0 < width) (l : width ≤ 8) (fits : v < 256 ^ width)
@@ -115,12 +149,12 @@ theorem minimal_tag {domain : Nat} {width : Nat}
     discriminantBytes domain ≤ width := by
   unfold discriminantBytes ABI.tagBytes
   by_cases small : domain ≤ 256
-  · rw [if_pos small]
+  · rw [ite_eq_left small]
     omega
   · by_cases medium : domain ≤ 65536
-    · rw [if_neg small, if_pos medium]
+    · rw [ite_eq_right small, ite_eq_left medium]
       rcases legal with rfl | rfl | rfl <;> omega
-    · rw [if_neg small, if_neg medium]
+    · rw [ite_eq_right small, ite_eq_right medium]
       rcases legal with rfl | rfl | rfl <;> omega
 
 end Flurry.Neo.Lower.Word

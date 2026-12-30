@@ -83,12 +83,20 @@ theorem arm : Executes (ARM.machine (Load.armBytes (text .aarch64)) 0) := by
   let s := (s₀.put 30 ARM.retAddr).put 0 x
   let t := {s with done := some (.returned s.result)}
   have init : ARM.start 0 (input x m) = some s := by
-    simp [ARM.start, ARM.argsAt, input, bound, s, s₀]
+    simp [ARM.start, ARM.argsAt, input, bound, s, s₀, guard]
   refine ⟨⟨s, init⟩, ?_⟩
   intro u entry
   have eq : s = u := Option.some.inj (init.symm.trans entry)
   subst u
-  have one : cpu.step s [] t := rfl
+  have one : cpu.step s [] t := by
+    have assembled : ARM.assemble [.jump .ret 30] = some (Load.armBytes (text .aarch64)) := by
+      decide
+    have link : s.zr 30 = ARM.retAddr := by
+      change ARM.retAddr % ARM.u64 = ARM.retAddr
+      decide
+    change ARM.step _ s = some ([], t)
+    rw [ARM.step_assembled (k := 0) (i := .jump .ret 30) assembled rfl rfl rfl]
+    simp only [ARM.execute, link, ite_true, t]
   refine ⟨t, .single one, ?_, rfl⟩
   change some (Exit.returned (.bits 64 (x % 2^64))) = some (.returned (.bits 64 x))
   rw [Nat.mod_eq_of_lt bound]
@@ -100,10 +108,10 @@ theorem amd : Executes (X86.machine (Load.x86Bytes (text .x86_64))) := by
   let start := fun rs : X86.Regs => ({bank := {regs := rs}, mem := m} : X86.State).write 7 x
   have init (rs : X86.Regs) : X86.entry .x86Fast (input x m) rs = some (start rs) := by
     have arg : X86.argWord (.bits 64 x) = some (x, none) :=
-      if_pos ⟨by decide, by decide, bound⟩
+      ite_eq_left ⟨by decide, by decide, bound⟩
     simp only [X86.entry, input, ABI.Conv.regs, X86.deliver, arg]
     <;> rfl
-  refine ⟨⟨start (fun _ => 0), fun _ => 0, fun _ => by decide, init _⟩, ?_⟩
+  refine ⟨⟨start (fun _ => 0), fun _ => 0, fun _ => (by decide : 0 < 2^64), init _⟩, ?_⟩
   rintro u ⟨rs, _, entry⟩
   have eq : start rs = u := Option.some.inj ((init rs).symm.trans entry)
   subst u

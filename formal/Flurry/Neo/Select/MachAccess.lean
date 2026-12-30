@@ -17,27 +17,35 @@ theorem decode_inst (id token : Nat) (d : Direction) (w : Size) (form : Form) (r
 
 private theorem effective (p : Ptr) (j k : Nat) (small : j < 2^63)
     (fits : (p.advance (j*k)).addr < modulus) :
-    Mach.displaced p (Mach.signed 64 j * Int.ofNat k) = some (p.advance (j*k)) := by
+    Mach.displaced p (Mach.signed 64 j * (k : Int)) = some (p.advance (j*k)) := by
   have lim : j < 2^64 := by omega
   have sign : Mach.signed 64 j = Int.ofNat j := by
     change (if j % 2^64 < 2^63 then Int.ofNat (j % 2^64)
       else Int.ofNat (j % 2^64) - Int.ofNat (2^64)) = _
-    rw [Nat.mod_eq_of_lt lim, if_pos small]
+    rw [Nat.mod_eq_of_lt lim, ite_eq_left small]
   rw [sign]
   change Mach.displaced p (Int.ofNat (j*k)) = _
   have bound : p.storage + (p.offset + j*k) < Memory.addressLimit := fits
-  simp [Mach.displaced, Ptr.advance, bound]
+  change (show Option Ptr from do
+    guard (0 ≤ ((p.offset + j*k : Nat) : Int) ∧ p.storage + (p.offset + j*k) < Memory.addressLimit)
+    pure (p.advance (j*k))) = _
+  have nonneg : 0 ≤ ((p.offset + j*k : Nat) : Int) := Int.natCast_nonneg _
+  have permitted : guard (0 ≤ ((p.offset + j*k : Nat) : Int) ∧
+      p.storage + (p.offset + j*k) < Memory.addressLimit) = some () := by
+    unfold guard
+    rw [ite_eq_left ⟨nonneg, bound⟩] <;> rfl
+  rw [permitted] <;> rfl
 
 private def calcAddress (s : Mach.State) (r : Regs) (k w : Nat) : Option Mach.Access := do
   let p ← s.pointer (rd r.base)
   let j ← s.regs r.index
-  let q ← Mach.displaced p (Mach.signed 64 j * Int.ofNat k)
+  let q ← Mach.displaced p (Mach.signed 64 j * (k : Int))
   return ⟨q,w,1⟩
 
 private def calcSib (s : Mach.State) (r : Regs) (k w : Nat) : Option Mach.Access := do
   let p ← s.pointer (rd r.base)
   let j ← s.regs r.index
-  let q ← Mach.displaced p (Mach.signed 64 j * Int.ofNat k + Mach.signed 32 0)
+  let q ← Mach.displaced p (Mach.signed 64 j * (k : Int) + Mach.signed 32 0)
   return ⟨q,w,1⟩
 
 private theorem address_formula (s : Mach.State) (id token : Nat) (d : Direction)
@@ -48,7 +56,7 @@ private theorem address_formula (s : Mach.State) (id token : Nat) (d : Direction
   | arm scaled => cases d <;> cases scaled <;> cases w <;> rfl
   | sib k =>
     have zero : Mach.signed 32 0 = 0 := rfl
-    trans calcSib s r k.bytes w.bytes
+    refine Eq.trans (b := calcSib s r k.bytes w.bytes) ?_ ?_
     · cases d <;> cases k <;> rfl
     · simp only [calcAddress, calcSib, Form.stride, zero, Int.add_zero]
 
@@ -109,6 +117,6 @@ theorem run_store (s : Mach.State) (id token : Nat) (w : Size) (form : Form)
   rw [run]
   change _ = s.mem.write q w.bytes 1 x
   cases update : s.mem.write q w.bytes 1 x <;>
-    simp [Mach.store, rd, Mach.Operand.isUse, value, plain, update]
+    simp [Mach.store, rd, Mach.Operand.isUse, value, plain, update] <;> rfl
 
 end Flurry.Neo.Select.Indexed

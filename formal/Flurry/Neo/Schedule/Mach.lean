@@ -87,7 +87,7 @@ theorem frameKey_present {f : Func} {n : Nat} {d : SpillSlot} {j : Nat}
   rw [e]
   apply List.mem_cons.mpr
   right
-  simp only [if_neg live]
+  simp only [ite_eq_right live]
   exact List.mem_map.mpr ⟨j, List.mem_range.mpr bound, rfl⟩
 
 def assignedKeys (c : Context) (v : VReg) : List Cell :=
@@ -120,7 +120,7 @@ theorem chain_alias_zero (n : Nat) : apart (chainKeys n) (chainKeys 0) = false :
     · subst n
       exact ⟨.memory 0, by simp [chainKeys], by simp [chainKeys]⟩
     · refine ⟨.memory (n % 63 + 1), by simp [chainKeys, he], ?_⟩
-      simp only [chainKeys, if_pos rfl]
+      change Cell.memory (n % 63 + 1) ∈ (List.range 64).map Cell.memory
       exact List.mem_map.mpr ⟨n % 63 + 1, List.mem_range.mpr (by omega), rfl⟩
   obtain ⟨k, hx, hy⟩ := occurrence
   cases h : apart (chainKeys n) (chainKeys 0) with
@@ -213,7 +213,7 @@ theorem order_is_permutation (c : Context) (b : Block) (candidate : List Inst) :
 
 theorem ordered_barriers (c : Context) (b : Block) (candidate : List Inst) :
     b.insts.filter (barrier c) = (schedule c b candidate).insts.filter (barrier c) :=
-  check_filter _ (fun _ _ h => Or.inl (no_cross h).1) (schedule_checked c b candidate)
+  check_filter (pass := allowed c) (barrier c) (fun a d h => Or.inl (no_cross (a := a) (b := d) h).1) (schedule_checked c b candidate)
 
 theorem schedule_pure (c : Context) (b : Block) (candidate : List Inst) (r : RegFile) :
     run (pureStep c.func) b.insts (some r) =

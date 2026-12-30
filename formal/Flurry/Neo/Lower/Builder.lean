@@ -160,7 +160,8 @@ theorem exit_preserves_kind (rid : Nat) (origin : Option Nat) (ty : Nat)
 def finishArm (rid owner : Nat) (chains : List Nat) (out : List Flow.Val) : M Unit := do
   let arm ← region rid
   let terminated := (← get).graph.exits arm
-  putRegion rid { arm with owner := some owner, stateIn := chains, stateOut := chains,
+  putRegion rid { arm with
+    owner := some owner, stateIn := chains, stateOut := chains,
     results := if terminated then [] else out }
 
 def gamma (rid id ty : Nat) (cond : Flow.Val) (yes no : Nat)

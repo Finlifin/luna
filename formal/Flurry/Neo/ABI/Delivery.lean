@@ -111,7 +111,7 @@ theorem marshal_frame (f : Frame) (ls : List Location) (vs : List Value)
     | cons v vs =>
       have h : key ≠ l ∧ key ∉ ls := by simpa using outside
       rw [marshal, ih _ _ h.2]
-      exact if_neg h.1
+      exact ite_eq_right h.1
 
 theorem marshal_roundtrip (f : Frame) (ls : List Location) (vs : List Value)
     (distinct : ls.Nodup) (arity : ls.length = vs.length) :
@@ -128,7 +128,7 @@ theorem marshal_roundtrip (f : Frame) (ls : List Location) (vs : List Value)
       obtain ⟨head, tail⟩ := List.nodup_cons.mp distinct
       have first : marshal (put f l v) ls vs l = some v := by
         rw [marshal_frame _ _ _ _ head]
-        exact if_pos rfl
+        exact ite_eq_left rfl
       have rest := ih (put f l v) vs tail (Nat.succ.inj arity)
       simp [marshal, unmarshal, first, rest]
 
@@ -184,7 +184,7 @@ theorem arm_sret_preserved (f : Frame) (p : Ptr) (args : List Value) :
     marshal (put f (.gp 8) (.ptr p)) slots args (.gp 8) = some (.ptr p) := by
   dsimp only
   rw [marshal_frame _ _ _ _ (gp_outside_bank .armFast 8 _ (by decide))]
-  exact if_pos rfl
+  exact ite_eq_left rfl
 
 theorem sysv_pair_locations :
     ResultMode.outbound sysvRegs (.mixed true) = some [.fp 0, .gp 0] ∧

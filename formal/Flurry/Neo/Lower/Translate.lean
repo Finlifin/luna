@@ -321,7 +321,7 @@ theorem verifyResult_valid {r : Except Error Flow.Graph} {g : Flow.Graph}
   cases r with
   | error => simp [verifyResult] at h
   | ok graph =>
-    unfold verifyResult at h
+    rw [verifyResult] at h
     split at h
     · cases h
       exact ⟨rfl, by assumption⟩
@@ -333,6 +333,6 @@ theorem lower_valid {pool : IIR.Pool} {fuel : Nat} {u : IIR.IirUnit} {entry : Bo
 
 theorem bad_abi {c : Context} (h : c.scalarABI = false) (fuel : Nat) :
     build c fuel = .error .abi := by
-  simp [build, h]
+  simp [build, h] <;> rfl
 
 end Flurry.Neo.Lower

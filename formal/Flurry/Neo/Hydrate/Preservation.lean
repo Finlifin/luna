@@ -12,8 +12,9 @@ theorem loaded_byte {cfg : Config} {ps : Products} {im : Image}
     im.read va = some c.bytes[i] := by
   have hs := (Image.valid_parts (link_valid h)).2.2.1
   have hc : c.includes (c.offset + i) = true := by
-    simp only [Chunk.includes, Chunk.stop, Bool.and_eq_true, decide_eq_true_eq]
-    omega
+    unfold Chunk.includes Chunk.stop
+    exact Bool.and_eq_true_iff.mpr ⟨decide_eq_true (Nat.le_add_right _ _),
+      decide_eq_true (Nat.add_lt_add_iff_left.mpr hi)⟩
   have he := fileByte_of_mem hs hm hc
   rw [Nat.add_sub_cancel_left, List.getElem?_eq_getElem hi] at he
   simp [Image.read, hr, hf, ha, he]
@@ -45,7 +46,7 @@ theorem pc32_after_edit (s : Site) (a : s.addend = -4) (bs : Bytes) {e : Edit}
     refine ⟨he.2.1,?_⟩
     rw [hslice]
     exact hd
-  · contradiction
+  · cases h
 
 theorem arm_call_after_edit {s : Site} {insn word : Nat} {bs out : Bytes}
     (hi : insn < 4294967296) (h : armWord 283 s insn = .ok word)

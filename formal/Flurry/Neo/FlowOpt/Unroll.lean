@@ -110,7 +110,7 @@ theorem cut (f : Body S) {step limit : Nat} (pos : 0 < step)
         have extra := Nat.mul_le_mul_right step (show 1 ≤ k + 1 from Nat.succ_pos k)
         rw [Nat.one_mul] at extra
         have before : i + step < limit := by omega
-        simp only [if_pos before]
+        simp only [ite_eq_left before]
         rw [ih (i + step) s' (Nat.succ_pos k) (by omega)]
         rw [show i + step + (k + 1) * step = i + ((k + 1) * step + step) by omega]
 
@@ -139,7 +139,7 @@ theorem grouped_eq_scalar (f : Body S) {step factor : Nat}
   | succ n ih =>
     rw [grouped]
     by_cases can : canMain i limit (factor * step) = true
-    · rw [if_pos can]
+    · rw [ite_eq_left can]
       have fits := (canMain_iff (Nat.mul_pos nonempty pos)).mp can
       rw [show (n + 1) * factor + tailFuel = factor + (n * factor + tailFuel) by
         rw [Nat.succ_mul]; omega]
@@ -147,15 +147,15 @@ theorem grouped_eq_scalar (f : Body S) {step factor : Nat}
       cases copies f step factor i s with
       | error => rfl
       | ok => simp only [after, ih]
-    · rw [if_neg can]
+    · rw [ite_eq_right can]
 
 theorem bypass_runs_body (f : Body S) {i limit : Nat} (h : limit ≤ i)
     (step factor tailFuel groups : Nat) (s : S) (hf : 0 < factor) :
     grouped f step limit factor tailFuel (groups + 1) i s = some (f i s) := by
   have bypass : canMain i limit (factor * step) ≠ true := by
-    simp only [canMain, decide_eq_true_eq]
-    omega
-  rw [grouped, if_neg bypass, Nat.succ_mul]
+    intro yes
+    exact Nat.not_lt_of_ge h (of_decide_eq_true yes).1
+  rw [grouped, ite_eq_right bypass, Nat.succ_mul]
   have positive : 0 < groups * factor + factor + tailFuel := by omega
   generalize groups * factor + factor + tailFuel = n at positive ⊢
   cases n with
@@ -164,7 +164,7 @@ theorem bypass_runs_body (f : Body S) {i limit : Nat} (h : limit ≤ i)
     rw [scalar]
     cases f i s with
     | error => rfl
-    | ok => simp only [if_neg (show ¬i + step < limit by omega)]
+    | ok => simp only [ite_eq_right (show ¬i + step < limit by omega)]
 
 /-- A pre-test outside the theta remains outside the transformation. -/
 def pretested (limit i : Nat) (s : S)

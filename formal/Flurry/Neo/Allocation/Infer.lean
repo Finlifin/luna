@@ -102,7 +102,7 @@ def infer (f : Func) (cfg : Config) (fuel : Nat) : Option Certificate :=
 
 theorem inferred_valid {f : Func} {cfg : Config} {fuel : Nat} {c : Certificate}
     (h : infer f cfg fuel = some c) : validate f cfg c = true := by
-  unfold infer at h
+  simp only [infer] at h
   split at h
   · rename_i ok
     cases h

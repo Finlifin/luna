@@ -49,7 +49,7 @@ theorem addLeaf_result (x y : Nat) (m : Memory) (rs : Regs) :
   have ay : argWord (.bits 64 (y % 2^64)) = some (y % 2^64, none) := by simp [argWord, hy]
   change result image _ rs = _
   simp only [result, entry, ABI.Conv.regs, deliver, ax, ay]
-  change some (((((x % 2^64) % 2^64) + ((y % 2^64) % 2^64)) % 2^64) % 2^64) =
+  change some (((((x % 2^64) % 2^64) + ((y % 2^64) % 2^64)) % 2^64) % 2^64 % 2^64) =
     some ((x + y) % 2^64)
   simp only [Nat.mod_mod, ← Nat.add_mod]
 

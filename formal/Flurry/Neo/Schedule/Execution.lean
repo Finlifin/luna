@@ -45,7 +45,7 @@ theorem fetched_prefix {f : Func} {b : Block} {s t : State} {xs tail : List Inst
   | nil =>
     change some s = some t at defined
     cases defined
-    exact ⟨.nil s, rfl, rfl, running, rfl⟩
+    exact ⟨.nil _, rfl, rfl, running, rfl⟩
   | cons i xs ih =>
     have pos : b.insts[s.pos]? = some i := by
       have h := congrArg (fun ys : List Inst => ys[0]?) atPos

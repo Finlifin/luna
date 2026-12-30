@@ -10,11 +10,11 @@ def Tokens.advance (t : Tokens) (n : Node) : Tokens :=
   fun c => if c ∈ n.stateIn then t c + 1 else t c
 
 theorem Tokens.unrelated (t : Tokens) (n : Node) (c : Nat) (h : c ∉ n.stateIn) :
-    t.advance n c = t c := if_neg h
+    t.advance n c = t c := ite_eq_right h
 
 theorem Tokens.fresh {g : Graph} {n : Node} (t : Tokens) (c : Nat)
     (h : n.linear g = true) (hout : c ∈ n.stateOut) :
-    t.advance n c = t c + 1 := if_pos (Node.no_fabrication h c hout)
+    t.advance n c = t c + 1 := ite_eq_left (Node.no_fabrication h c hout)
 
 def Env.bindMany : Env → List Val → List Value → Option Env
   | e, [], [] => some e
@@ -47,7 +47,7 @@ theorem Cursor.publish_primary (c : Cursor) (i : Nat) (x : Value) (xs : List Val
   simp [publish]
 
 theorem Cursor.publish_other (c : Cursor) (i j : Nat) (xs : List Value) (h : j ≠ i) :
-    (c.publish i xs).ports j = c.ports j := if_neg h
+    (c.publish i xs).ports j = c.ports j := ite_eq_right h
 
 structure Frame where
   owner : Nat
@@ -218,8 +218,8 @@ def State.wrap (s : State) (i : Nat) (n : Node) (args : List Value) : Transition
 def State.eliminate (s : State) (g : Graph) (id : Nat) (n : Node) (args : List Value) :
     Transition := do
   let source :: tail := args | throw .invalidIR
-  let propagate :: rid :: ok :: abi :: meta := n.aux | throw .invalidIR
-  let err := meta.head?.getD ok
+  let propagate :: rid :: ok :: abi :: metadata := n.aux | throw .invalidIR
+  let err := metadata.head?.getD ok
   let (tag,v) ← rowParts s.mem source ok err
   if tag = 0 then return ([],s.publish id [v])
   if propagate = 0 then return ← s.enter g id rid n [source]

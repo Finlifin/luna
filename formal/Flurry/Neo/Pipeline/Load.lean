@@ -65,11 +65,9 @@ theorem x86_linked_result (x y : Nat) (m : Memory) (rs : X86.Regs) :
     Mach.evalPure (.x86 .add_rr64) [x,y] := by
   have e := X86.Examples.addLeaf_result x y m rs
   rw [X86.Examples.addLeaf_emits] at e
-  cases h : linkLeaf {} X86.Examples.addLeaf with
-  | none => have := x86_add_image; rw [h] at this; contradiction
-  | some bs =>
-    have same : x86Bytes bs = X86.Examples.image := by simpa [h] using x86_add_image
-    simpa only [Option.bind_some, same] using e
+  obtain ⟨bs, linked, same⟩ := Option.map_eq_some_iff.mp x86_add_image
+  rw [linked]
+  simpa only [Option.bind_some, same] using e
 
 theorem arm_linked_result (x y : Nat) (hx : x < 2^64) (hy : y < 2^64) (mem : Memory) :
     ∃ bs, linkLeaf {arch := .aarch64} ARM.addLeaf = some bs ∧
@@ -77,10 +75,7 @@ theorem arm_linked_result (x y : Nat) (hx : x < 2^64) (hy : y < 2^64) (mem : Mem
         {exit := .returned (.bits 64 ((x + y) % 2^64)), mem} := by
   obtain ⟨code, emitted, result⟩ := ARM.addLeaf_returns x y hx hy mem
   have eq : code = ARM.addBytes := Option.some.inj (emitted.symm.trans ARM.addLeaf_bytes)
-  cases h : linkLeaf {arch := .aarch64} ARM.addLeaf with
-  | none => have := arm_add_image; rw [h] at this; contradiction
-  | some bs =>
-    have same : armBytes bs = ARM.addBytes := by simpa [h] using arm_add_image
-    exact ⟨bs, rfl, by rw [same, ← eq]; exact result⟩
+  obtain ⟨bs, linked, same⟩ := Option.map_eq_some_iff.mp arm_add_image
+  exact ⟨bs, linked, by rw [same, ← eq]; exact result⟩
 
 end Flurry.Neo.Load

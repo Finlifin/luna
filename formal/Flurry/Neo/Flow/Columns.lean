@@ -25,7 +25,7 @@ theorem Slice.fetch_exact {s : Slice} {pool data : List Nat} (h : s.fetch pool =
   · rename_i bounds
     cases h
     rw [List.length_take, List.length_drop]
-    exact ⟨min_eq_left (by omega),bounds.2⟩
+    exact ⟨Nat.min_eq_left (by omega),bounds.2⟩
   · contradiction
 
 def Slice.fetchVals (s : Slice) (pool : List Nat) : Option (List Val) := do
@@ -39,7 +39,7 @@ def optionalId (word : Nat) : Option (Option Nat) :=
 theorem optionalId_live {word : Nat} (h : word < 0xffffffff) :
     optionalId word = some (some word) := by
   unfold optionalId
-  rw [if_neg (by omega),if_neg (by omega)]
+  rw [ite_eq_right (by omega),ite_eq_right (by omega)]
 
 structure Hot where
   opcode : Nat
@@ -120,7 +120,7 @@ def Image.resolve (img : Image) : Option Graph := do
     | none => pure none
     | some v => do pure (some (← Val.decode v))
   return { nodes, regions, root := img.root, symbol := img.symbol, physicalKey := img.physicalKey,
-    epoch := img.epoch, chains := img.chains, argTypes := img.argTypes, sret, sretBytes := img.sretBytes }
+           epoch := img.epoch, chains := img.chains, argTypes := img.argTypes, sret, sretBytes := img.sretBytes }
 
 def Image.checkedGraph (img : Image) : Option Graph :=
   match img.resolve with
@@ -141,7 +141,7 @@ theorem Image.checked_valid {img : Image} {g : Graph} (h : img.checkedGraph = so
 
 theorem Image.cold_mismatch (img : Image) (h : img.hot.length ≠ img.cold.length) :
     img.resolve = none := by
-  simp [resolve,h]
+  simp [resolve,guard,h]
 
 theorem Image.lazy_empty (img : Image) (i : Nat) (h : img.envs = []) :
     img.envs[i]?.getD 0 = 0 := by simp [h]

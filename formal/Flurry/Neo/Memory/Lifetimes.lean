@@ -67,7 +67,7 @@ theorem Placed.reserve {m : Memory} (h : Placed m) {base n cap : Nat}
     (pos : 0 < cap) (sz : n ≤ cap) :
     Placed { m.put base (Slot.fresh 1 n cap) with next := base + cap } := by
   have nextPos := h.positive
-  refine ⟨limit, ?_, ?_, ?_, ?_, by omega⟩
+  refine ⟨limit, ?_, ?_, ?_, ?_, by change 0 < base + cap; omega⟩
   · intro k
     by_cases e : k = base
     · subst k

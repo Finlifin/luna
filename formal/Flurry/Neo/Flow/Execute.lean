@@ -55,7 +55,7 @@ theorem execute_iff (sv : Services) (g : Graph) (input : Input) (o : Outcome) :
   constructor
   · rintro ⟨k,h⟩
     cases hg : g.valid with
-    | false => simp [execute,hg] at h
+    | false => simp [execute,guard,hg] at h; cases h
     | true =>
       cases he : drive sv g k (start g input) with
       | none => simp [execute,hg,he] at h
@@ -66,7 +66,7 @@ theorem execute_iff (sv : Services) (g : Graph) (input : Input) (o : Outcome) :
         | some result =>
           obtain ⟨x,m⟩ := result
           have eq : (⟨x,m,a⟩ : Outcome) = o := by
-            simpa [execute,hg,he,ht] using h
+            simpa [execute,guard,hg,he,ht] using h
           subst o
           exact ⟨t,⟨start g input,⟨hg,rfl⟩,drive_sound he⟩,ht⟩
   · rintro ⟨t,⟨s,initial,path⟩,final⟩
@@ -74,7 +74,7 @@ theorem execute_iff (sv : Services) (g : Graph) (input : Input) (o : Outcome) :
     obtain ⟨hg,rfl⟩ := initial
     obtain ⟨k,hk⟩ := drive_complete path
     change finish t = some (o.exit,o.mem) at final
-    exact ⟨k, by simp [execute,hg,hk,final]⟩
+    exact ⟨k, by simp [execute,guard,hg,hk,final]⟩
 
 theorem never_blocks (sv : Services) (g : Graph) (input : Input) (trace : Trace) :
     ¬ (machineWith sv g).Blocks input trace := by

@@ -20,7 +20,7 @@ theorem replay_next (h : (machineWith host f).step s a t)
     (more : replay host f n t = some (b,u)) :
     replay host f (n+1) s = some (a ++ b,u) := by
   obtain ⟨running, i, fetchI, tick⟩ := h
-  simp [replay, running, fetchI, tick, more]
+  simp [replay, guard, running, fetchI, tick, more]
 
 theorem replay_sound (h : replay host f n s = some (a,t)) :
     (machineWith host f).Path s a t := by
@@ -31,7 +31,7 @@ theorem replay_sound (h : replay host f n s = some (a,t)) :
     exact .nil _
   | succ n ih =>
     cases live : s.exit with
-    | some x => simp [replay, live] at h
+    | some x => simp [replay, guard, live] at h; contradiction
     | none =>
       cases fetchI : fetch f s with
       | none => simp [replay, live, fetchI] at h

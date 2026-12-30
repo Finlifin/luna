@@ -61,7 +61,7 @@ def Rel.encode (k : Rel) (d : Int) : Bytes :=
   little k.bytes ((if d < 0 then d + 2 * k.half else d).toNat)
 
 def Rel.sign (k : Rel) (value : Nat) : Int :=
-  if Int.ofNat value ≥ k.half then Int.ofNat value - 2 * k.half else Int.ofNat value
+  if (value : Int) ≥ k.half then (value : Int) - 2 * k.half else (value : Int)
 
 def Rel.read (k : Rel) (bs : Bytes) : Option (Int × Bytes) := do
   let (n, rest) ← readLE k.bytes bs
@@ -81,9 +81,9 @@ theorem Rel.read_encode {k : Rel} {d : Int} (hd : k.fits d = true) (tail : Bytes
   have hs : k.sign n = d := by
     unfold sign
     by_cases h : d < 0
-    · simp only [n, if_pos h]
+    · simp only [n, ite_eq_left h]
       split <;> omega
-    · simp only [n, if_neg h]
+    · simp only [n, ite_eq_right h]
       split <;> omega
   unfold read encode
   rw [readLE_little _ _ _ hn]

@@ -18,7 +18,7 @@ def resolveGpr (f : Mach.Func) (o : Mach.Operand) : Option Gpr := do
 
 theorem resolveGpr_fixed (f : Mach.Func) (x : Gpr) :
     resolveGpr f { role := .fixed_use, aux := x.val } = some x := by
-  simp [resolveGpr, Mach.Operand.fixed?, Mach.Operand.isUse, gpr, x.isLt]
+  simp [guard, resolveGpr, Mach.Operand.fixed?, Mach.Operand.isUse, gpr, x.isLt]
 
 theorem resolveGpr_spilled (f : Mach.Func) (v slot : Nat)
     (h : f.assigned[v]? = some (some (.stack slot))) :

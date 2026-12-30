@@ -25,8 +25,8 @@ theorem checked (x y : Nat) (fits : x + y < 2^64) (m : Memory) :
   have op := Lower.arithmetic .w64 .add false x y
   change IIR.Scalar.binary Lower.Arith.add.code 64 false x y =
     (if x % 2^64 + y % 2^64 < 2^64 then some (x % 2^64 + y % 2^64) else none) at op
-  rw [Nat.mod_eq_of_lt (show x < 2^64 by omega),
-      Nat.mod_eq_of_lt (show y < 2^64 by omega), if_pos fits] at op
+  simp only [Nat.mod_eq_of_lt (show x < 2^64 by omega),
+      Nat.mod_eq_of_lt (show y < 2^64 by omega), ite_eq_left fits] at op
   dsimp only at h
   rw [op] at h
   exact h

@@ -62,9 +62,9 @@ theorem narrow_width {ty : Nat} (h : narrowSigned ty = true) :
 theorem canonical_idem (ty x : Nat) :
     canonicalize ty (canonicalize ty x) = canonicalize ty x := by
   by_cases s : narrowSigned ty = true
-  · simp only [canonicalize, if_pos s]
+  · simp only [canonicalize, ite_eq_left s]
     exact signFill_idem (narrow_width s) x
-  · cases h : narrowMask ty <;> simp [canonicalize, s, h, Nat.mod_mod]
+  · cases h : narrowMask ty <;> simp [canonicalize, s, h]
 
 def intOp (code : Nat) (signed : Bool) : Option Flow.IntBinOp :=
   match code with

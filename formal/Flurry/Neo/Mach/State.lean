@@ -47,7 +47,10 @@ def Flags.condition (f : Flags) (arch : TargetArch) (cc : Nat) : Option Bool :=
 theorem carry_duality (w x y : Nat) :
     (compareFlags .x86_64 w x y false).carry =
       !(compareFlags .aarch64 w x y false).carry := by
-  simp [compareFlags]
+  change decide (x % 2^w < y % 2^w) = !(decide (y % 2^w ≤ x % 2^w))
+  by_cases h : x % 2^w < y % 2^w
+  · simp [h, Nat.not_le.mpr h]
+  · simp [h, Nat.le_of_not_lt h]
 
 structure State where
   block : Nat := 0

@@ -27,7 +27,7 @@ theorem Slice.get_spec {xs ys : List α} {s : Slice} (h : s.get xs = some ys) :
     refine ⟨ok.1, ?_, ?_⟩
     · rw [List.length_take, List.length_drop, Nat.min_eq_left (by omega)]
     · intro k hk
-      simp [List.getElem?_take, hk, List.getElem?_drop]
+      simp [hk, List.getElem?_drop]
   · contradiction
 
 structure Row where
@@ -107,10 +107,10 @@ theorem partition_exact {arity : Nat → Option Nat} {targets args : List Nat} {
     | some n =>
       by_cases hn : n ≤ args.length
       · cases ht : partitionEdges arity ts (args.drop n) with
-        | none => simp [partitionEdges, ha, hn, ht] at h
+        | none => simp [partitionEdges, guard, ha, hn, ht] at h
         | some tail =>
           have eq : (⟨t, args.take n⟩ : Edge) :: tail = es := by
-            simpa [partitionEdges, ha, hn, ht] using h
+            simpa [partitionEdges, guard, ha, hn, ht] using h
           subst es
           obtain ⟨hts, hxs, hall⟩ := ih ht
           refine ⟨by simp [hts], by simp [hxs], ?_⟩
@@ -118,7 +118,8 @@ theorem partition_exact {arity : Nat → Option Nat} {targets args : List Nat} {
           rcases List.mem_cons.mp he with rfl | he
           · simp [ha, Nat.min_eq_left hn]
           · exact hall e he
-      · simp [partitionEdges, ha, hn] at h
+      · simp [partitionEdges, guard, ha, hn] at h
+        contradiction
 
 def MachFunc.readBlock (f : MachFunc) (r : BlockRow) : Option Block := do
   let ids ← r.insts.get f.blockInsts

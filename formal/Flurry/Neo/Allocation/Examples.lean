@@ -1,4 +1,5 @@
 import Flurry.Neo.Allocation.Pure
+import Flurry.Neo.Allocation.Infer
 import Flurry.Neo.Allocation.Frame
 
 namespace Flurry.Neo.Allocation.Examples
@@ -19,15 +20,17 @@ theorem two_cycle_lost_source :
       inputs outputs = false := by decide
 
 theorem call_spill :
-    Transfer.check { pre := [(.reg 1,.stack 0)], kills := [.reg 1],
-      post := [(.stack 0,.reg 1)] } inputs inputs = true := by decide
+    Transfer.check
+      { pre := [(.reg 1,.stack 0)], kills := [.reg 1], post := [(.stack 0,.reg 1)] }
+      inputs inputs = true := by decide
 
 theorem call_spill_missing :
     Transfer.check { kills := [.reg 1] } inputs inputs = false := by decide
 
 theorem wrong_edit_order :
-    Transfer.check { pre := [(.reg 0,.reg 1), (.reg 1,.stack 0)],
-      uses := [(1,.stack 0)] } inputs [] = false := by decide
+    Transfer.check
+      { pre := [(.reg 0,.reg 1), (.reg 1,.stack 0)], uses := [(1,.stack 0)] }
+      inputs [] = false := by decide
 
 theorem accepts_token :
     Transfer.check { pre := [(.recipe 7, .reg 10)], uses := [(1,.reg 10)] }
@@ -58,6 +61,13 @@ theorem repeated_dest : validate diamond {} diamondCert = true := by decide
 set_option maxHeartbeats 1000000 in
 theorem repeated_dest_missing :
     validate {diamond with copies := [both 0]} {} diamondCert = false := by decide
+
+set_option maxHeartbeats 1000000 in
+theorem synthesize_repeated_dest : (infer diamond {} 1).isSome = true := by decide
+
+set_option maxHeartbeats 1000000 in
+theorem reject_missing_copy : (infer {diamond with copies := [both 0]} {} 1).isSome = false :=
+  by decide
 
 private def slot (lo hi : Nat) : SpillSlot :=
   { offset := -8, liveStart := lo, liveEnd := hi }

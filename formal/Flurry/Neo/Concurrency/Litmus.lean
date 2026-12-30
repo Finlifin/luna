@@ -76,7 +76,7 @@ inductive Id where
   | initX | initY | spawn | start | wx | ry | wy | rx
   deriving DecidableEq, Repr
 
-open Id
+open Flurry.Neo.Concurrency.Litmus.StoreBuffer.Id
 
 def x : Object := ⟨⟨1, 1, 0, 1⟩, 0⟩
 def y : Object := ⟨⟨1, 1, 1, 1⟩, 0⟩

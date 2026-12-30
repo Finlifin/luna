@@ -17,7 +17,7 @@ theorem valid_of_read {m : Memory} {p : Ptr} {w a v : Nat}
 theorem read_bound {m : Memory} {p : Ptr} {w a x : Nat}
     (ok : m.read p w a = some x) : x < 256 ^ w := by
   have valid := (valid_of_read ok).1
-  rw [read, if_pos valid] at ok
+  rw [read, ite_eq_left valid] at ok
   exact decode_bound ok
 
 theorem read_rejected {m : Memory} {p : Ptr} (h : m.alive p = false) (w a : Nat) :
@@ -59,7 +59,7 @@ theorem read_storeBytes {m m' : Memory} {p : Ptr} {w a : Nat} {data : Bytes}
     (h : m.storeBytes p w a data = some m') :
     m'.read p w a = decode data w := by
   obtain ⟨ok, rfl⟩ := stored h
-  rw [read, if_pos ok]
+  rw [read, ite_eq_left ok]
   simp [patch, decode_replace]
 
 /-- A successful scalar store is visible to every alias of that place.
@@ -160,12 +160,12 @@ theorem readPtr_writePtr {m m' : Memory} {p value : Ptr} {a : Nat}
     have first : (f 0).origin = some ⟨value, 0⟩ := by
       simp only [lanes 0 (by decide), pointerBytes]
     unfold readPtr
-    rw [if_pos ok]
+    rw [ite_eq_left ok]
     change ((f 0).origin.bind (fun frag =>
           if (List.range 8).all (fun i => laneOf frag.ptr i (f i))
           then some frag.ptr else none)) = some value
     rw [first]
-    simp only [Option.bind_some, if_pos check]
+    simp only [Option.bind_some, ite_eq_left check]
   · contradiction
 
 theorem scalar_store_loses_origin {m m' : Memory} {p : Ptr} {a v : Nat}
@@ -173,7 +173,7 @@ theorem scalar_store_loses_origin {m m' : Memory} {p : Ptr} {a v : Nat}
   unfold write at h
   obtain ⟨ok, rfl⟩ := stored h
   unfold readPtr
-  rw [if_pos ok]
+  rw [ite_eq_left ok]
   simp [patch, window, replace, little]
 
 end Flurry.Neo.Memory

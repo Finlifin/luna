@@ -28,8 +28,8 @@ theorem decode_reg (op : RegOp) (w : Width) {d n m : Nat}
     change w = .w32 ∧ b + 2097152 ≤ 2147483648 ∨ w = .w64 ∧ 2147483648 ≤ b at size
     unfold sfOf
     rcases size with ⟨hw, hb⟩ | ⟨hw, hb⟩
-    · rw [if_pos (by omega), hw]
-    · rw [if_neg (by omega), hw]
+    · rw [ite_eq_left (by omega), hw]
+    · rw [ite_eq_right (by omega), hw]
   have hk : dataKey v = op.base := by
     calc
       dataKey v = dataKey b := by unfold dataKey; omega
@@ -39,13 +39,13 @@ theorem decode_reg (op : RegOp) (w : Width) {d n m : Nat}
   have hm' : v / 65536 % 32 = m := by omega
   change v < 4294967296 ∧ decode v = some (.reg op w d n m)
   refine ⟨hv, ?_⟩
-  simp only [decode, if_pos hv, hk, table, hw, hd', hn', hm']
+  simp only [decode, ite_eq_left hv, hk, table, hw, hd', hn', hm']
 
 theorem encode_reg (op : RegOp) (w : Width) {d n m : Nat}
     (hd : d < 32) (hn : n < 32) (hm : m < 32) :
     let i := Inst.reg op w d n m
     encode i = some (le32 (word i)) :=
-  if_pos (decode_reg op w hd hn hm)
+  ite_eq_left (decode_reg op w hd hn hm)
 
 theorem fetch_reg (op : RegOp) (w : Width) {d n m : Nat}
     (hd : d < 32) (hn : n < 32) (hm : m < 32) (tail : List Nat) :

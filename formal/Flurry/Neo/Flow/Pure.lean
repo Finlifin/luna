@@ -78,7 +78,7 @@ def evalComparison (aux : List Nat) (a b : Value) : Except Fault Value := do
   | .ptr p, .ptr q =>
     unless op == .eq || op == .ne do throw .badType
     return .bits 1 (if evalCmp op 64 p.addr q.addr then 1 else 0)
-  | _ => throw .badType
+  | _, _ => throw .badType
 
 /-- Immediate packets, computational nodes and logical aggregates. Memory-form
     projections, region selection, communication and exits have machine rules. -/
@@ -161,6 +161,7 @@ theorem pureStep_bind (i : Nat) (n : Node) (e : Env) {xs : List Value} {x : Valu
   unfold pureStep
   rw [hr]
   simp [hx]
+  rfl
 
 theorem pureStep_retains_arg {i : Nat} {n : Node} {e e' : Env}
     (h : pureStep i n e = .ok e') (a : Nat) : e' (.arg a) = e (.arg a) := by
@@ -168,7 +169,7 @@ theorem pureStep_retains_arg {i : Nat} {n : Node} {e e' : Env}
   | none => simp [pureStep, hr] at h
   | some xs =>
     cases hx : evalPure n xs with
-    | error f => simp [pureStep, hr, hx] at h
+    | error f => simp [pureStep, hr, hx] at h; cases h
     | ok v =>
       rw [pureStep_bind i n e hr hx] at h
       cases h

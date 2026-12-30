@@ -9,7 +9,7 @@ set_option maxRecDepth 8192
 theorem regStep_value (s : State) (op : RegOp) (w : Width) (d n m : Nat) (hd : d ≠ 31) :
     (regStep s op w d n m).regs d =
       regValue op w (s.zr n) (s.zr m) % modulus w := by
-  simp only [regStep, State.write, if_neg hd, State.put, if_pos rfl]
+  simp only [regStep, State.write, ite_eq_right hd, State.put, ite_true]
   cases w <;> simp only [modulus, Width.bits, u64] <;> omega
 
 theorem regStep_frame (s : State) (op : RegOp) (w : Width) (d n m k : Nat) (hk : k ≠ d) :
@@ -45,25 +45,26 @@ def Basic.flow : Basic → Flow.IntBinOp
 
 theorem basic_encoding (b : Basic) : regOpOf b.mach = some b.alu := by cases b <;> rfl
 
+private theorem eval_add (x y : Nat) :
+    Mach.evalPure (.arm .add_rr64) [x,y] = some ((x + y) % 2^64) := rfl
+
+private theorem eval_sub (x y : Nat) :
+    Mach.evalPure (.arm .sub_rr64) [x,y] = some ((x + 2^64 - y % 2^64) % 2^64) := rfl
+
+private theorem eval_andReg (x y : Nat) :
+    Mach.evalPure (.arm .and_rr64) [x,y] = some ((x &&& y) % 2^64) := rfl
+
+private theorem eval_orr (x y : Nat) :
+    Mach.evalPure (.arm .orr_rr64) [x,y] = some ((x ||| y) % 2^64) := rfl
+
+private theorem eval_eor (x y : Nat) :
+    Mach.evalPure (.arm .eor_rr64) [x,y] = some ((x ^^^ y) % 2^64) := rfl
+
 theorem basic_agree (b : Basic) {x y : Nat} (hx : x < 2^64) (hy : y < 2^64) :
     Mach.evalPure (.arm b.mach) [x,y] = some (regValue b.alu .w64 x y % (2^64)) := by
-  cases b with
-  | add =>
-    change some ((x + y) % 2^64) = some (((x + y) % 2^64) % 2^64)
-    rw [Nat.mod_mod]
-  | sub =>
-    change some ((x + 2^64 - y % 2^64) % 2^64) =
-      some (((x % 2^64 + 2^64 - y % 2^64) % 2^64) % 2^64)
-    rw [Nat.mod_eq_of_lt hx, Nat.mod_mod]
-  | andReg =>
-    change some ((x &&& y) % 2^64) = some (((x % 2^64) &&& (y % 2^64)) % 2^64)
-    rw [Nat.mod_eq_of_lt hx, Nat.mod_eq_of_lt hy]
-  | orr =>
-    change some ((x ||| y) % 2^64) = some (((x % 2^64) ||| (y % 2^64)) % 2^64)
-    rw [Nat.mod_eq_of_lt hx, Nat.mod_eq_of_lt hy]
-  | eor =>
-    change some ((x ^^^ y) % 2^64) = some (((x % 2^64) ^^^ (y % 2^64)) % 2^64)
-    rw [Nat.mod_eq_of_lt hx, Nat.mod_eq_of_lt hy]
+  cases b <;> simp only [Basic.mach, Basic.alu, eval_add, eval_sub, eval_andReg,
+    eval_orr, eval_eor, regValue, sumBits, modulus, Width.bits, Nat.mod_eq_of_lt hx,
+    Nat.mod_eq_of_lt hy, Nat.mod_mod, Bool.false_eq_true, ite_false, ite_true]
 
 theorem flow_mach (b : Basic) (sg : Bool) {x y : Nat} (hx : x < 2^64) (hy : y < 2^64) :
     Flow.evalInt b.flow .wrapping 64 sg x y = Mach.evalPure (.arm b.mach) [x,y] := by
@@ -158,7 +159,7 @@ theorem tpde_mach {f : Mach.Func} {ops : List Mach.Operand} {d n m : Nat}
     (rm : regAt f ops 2 = some m) (hd : d < 31) (hn : n < 31) (hm : m < 31) :
     tpdeInt b.flow .wrapping .w64 sg d n m = emitInst f (basicInst b ops) := by
   rw [basic_emit b rd rn rm]
-  cases b <;> simp [tpdeInt, Basic.flow, Basic.alu, hd, hn, hm]
+  cases b <;> simp [tpdeInt, Basic.flow, Basic.alu, hd, hn, hm, guard]
 
 /-- The hardware no-borrow bit has the opposite polarity to the trap
 predicate on subtraction. -/

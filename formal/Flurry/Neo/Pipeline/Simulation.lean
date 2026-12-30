@@ -81,7 +81,7 @@ theorem productive {R : T → Tape → Prop} (prod : n.Productive R) :
     · exact ⟨b, v', tail, p, shape, w', r, rest⟩
     · change z = tail at shape
       subst z
-      exact ih r rest (Nat.lt_of_lt_of_le lt (Nat.le_of_lt_succ bound))
+      exact ih tail w' r rest (Nat.lt_of_lt_of_le lt (Nat.le_of_lt_succ bound))
 
 include d in
 theorem sound : m.Refines n where

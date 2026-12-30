@@ -56,15 +56,16 @@ theorem first_iteration_underflow : (machine countdown).Returns { args := [.bits
 /-- Sorting the schedule by numeric ID would allow a use of the owner inside
     an arm. A proper ancestor check stops at the owner position. -/
 theorem cyclic_capture :
-    ({ countdown with nodes := countdown.nodes.set 2
-       { op := .int_binary, ty := 22, region := 1,
-         packet := some { inputs := [.arg 1,.out 4], outputs := [22], aux := [1,0] } } }
-      : Graph).valid = false := by decide
+    let cycle : Node :=
+      { op := .int_binary, ty := 22, region := 1,
+        packet := some { inputs := [.arg 1,.out 4], outputs := [22], aux := [1,0] } }
+    ({ countdown with nodes := countdown.nodes.set 2 cycle } : Graph).valid = false := by decide
 
 theorem no_new_chain :
     let g : Graph := { chains := [.system_io, .volatile_mmio] }
-    let n : Node := { op := .mem_store, flags := .io,
-      packet := some { stateIn := [0], stateOut := [1] } }
+    let n : Node :=
+      { op := .mem_store, flags := .io,
+        packet := some { stateIn := [0], stateOut := [1] } }
     n.linear g = false := by decide
 
 theorem signed_switch : (Switch.decode [1, 2, 255, 1]).bind

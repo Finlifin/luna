@@ -1,5 +1,4 @@
 import Flurry.Neo.Mach.Opcodes
-import Flurry.Neo.Core
 
 namespace Flurry.Neo.Mach
 

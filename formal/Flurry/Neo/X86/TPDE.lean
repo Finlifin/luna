@@ -49,7 +49,7 @@ theorem tpde_immediate (v x : Nat) (h : TPDE.foldImm v = some x) :
   obtain ⟨hx, hv⟩ := TPDE.foldImm_correct h
   simp only [Rel.sign, Rel.half]
   unfold TPDE.signExtend32 at hv
-  split at hv <;> split <;> omega
+  by_cases hi : (x : Int) ≥ 2147483648 <;> simp [hi] <;> split at hv <;> omega
 
 theorem tpde_register (a : TPDE.Alu) (d r : Gpr) (s : State) :
     ((tpdeInsn (.rr a d.val r.val)).bind (s.eval ·)).map (fun t => t.bank.regs d) =

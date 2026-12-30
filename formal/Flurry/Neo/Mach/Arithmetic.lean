@@ -1,4 +1,5 @@
 import Flurry.Neo.Mach.Model
+import Flurry.Neo.Core
 
 namespace Flurry.Neo.Mach
 
@@ -121,6 +122,7 @@ def exceptionalALU (op : Opcode) (xs : List Nat) : Option (Except Fault Nat) :=
   | .x86 .imul_checked, [a,b,w] => some (checkedResult .mul w a b true)
   | .x86 .mul_fixed_checked, [a,b,w,s] => some (checkedResult .mul w a b (s != 0))
   | .x86 .neg_checked, [a,w,s] => some (checkedResult .neg w a 0 (s != 0))
+  | .arm .muls_checked, [a,b,c] => some (checkedResult .mul (c / 2) a b (c % 2 == 1))
   | .arm .adds_checked, [a,b,c] =>
     some (checkedResult .add (if c % 2 == 1 then 64 else 32) a b (c.testBit 1))
   | .arm .subs_checked, [a,b,c] =>
@@ -130,6 +132,7 @@ def exceptionalALU (op : Opcode) (xs : List Nat) : Option (Except Fault Nat) :=
 /-- emit_mach.fl applies SXTW on signed 32-bit successes. -/
 def registerResult (op : Opcode) (xs : List Nat) (v : Nat) : Nat :=
   match op, xs with
+  | .arm .muls_checked, [_,_,c] => if c == 65 then sx32 v else v
   | .arm .adds_checked, [_,_,c] | .arm .subs_checked, [_,_,c] =>
     if c % 4 == 2 then sx32 v else v
   | _, _ => v

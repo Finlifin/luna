@@ -49,6 +49,7 @@ theorem advance_eligible (sv : Services) (g : Graph) (s : State)
   obtain ⟨ar, live, _, _⟩ := eligible_details ok
   have reduction := arithmetic_dispatch sv g (popHead s rest) i n xs ar
   rw [computed] at reduction
+  change (popHead s rest).dispatch sv g i n xs = .ok ([], (popHead s rest).publish i [v]) at reduction
   simpa [advance, pending, row, live, home, eligible_linear g ok,
     args, eligible_tokens s.active.tokens ok, popHead] using reduction
 

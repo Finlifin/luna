@@ -105,7 +105,7 @@ def put (m : Memory) (base : Nat) (b : Slot) : Memory :=
     (m.put a b).slots a = b := by simp [put]
 
 theorem put_other (m : Memory) (a k : Nat) (b : Slot) (hk : k ≠ a) :
-    (m.put a b).slots k = m.slots k := if_neg hk
+    (m.put a b).slots k = m.slots k := ite_eq_right hk
 
 def alive (m : Memory) (p : Ptr) : Bool :=
   (m.slots p.storage).live && decide ((m.slots p.storage).generation = p.generation)

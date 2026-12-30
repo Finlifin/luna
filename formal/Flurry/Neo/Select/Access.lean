@@ -40,7 +40,7 @@ theorem matches_address (arch : Arch) (w : Size) (s token : Nat) (d : Direction)
       some (inst 1 (token%65536) d w form (binding d)) := by
   cases d <;> cases w <;>
     simp [matchIndexed, addressNode, accessNode, Flow.Node.inputs, Flow.Node.aux,
-      Flow.Node.stateIn, Flow.Node.stateOut, Flow.Flags.io, Size.ty, chain, binding, h]
+      Flow.Node.stateIn, Flow.Node.stateOut, Flow.Flags.io, Size.ty, chain, binding, h] <;> rfl
 
 theorem ptr_elem (stride j : Nat) (p : Ptr) (fits : (p.advance (j*stride)).addr < modulus) :
     Flow.evalPure (addressNode stride) [.ptr p, .bits 64 j] =

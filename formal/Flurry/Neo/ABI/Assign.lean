@@ -1,4 +1,4 @@
-import Flurry.Neo.ABI.Packet
+import Flurry.Neo.ABI.Wire
 
 /-! Target argument assigners. Unlike the static C classifier, the physical
 methods receive a compact map from the caller and may use private or cold
@@ -163,7 +163,7 @@ theorem x86_no_partial_pair (cc : Conv) (c : Cursor) (m : PairMask)
     a.next.gp = c.gp ∧ a.next.fp = c.fp ∧
     a.mode = .stack (roundUp c.stack 8) 16 8 := by
   unfold x86Assign commit
-  rw [if_neg spillAll]
+  rw [ite_eq_right spillAll]
   obtain ⟨lo, hi⟩ := m
   cases lo <;> cases hi <;> exact ⟨rfl, rfl, rfl⟩
 

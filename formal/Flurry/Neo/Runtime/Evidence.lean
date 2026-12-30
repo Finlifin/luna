@@ -30,7 +30,7 @@ def key (digest : Nat) : Nat :=
 
 theorem key_range (digest : Nat) : 0 < key digest ∧ key digest < 2^64 := by
   have := Nat.mod_lt digest (show 0 < 2^64 by decide)
-  unfold key
+  dsimp only [key]
   split <;> omega
 
 structure Operation where

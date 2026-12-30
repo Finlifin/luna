@@ -51,10 +51,10 @@ def put {ι α : Type} [DecidableEq ι] (m : ι → α) (i : ι) (x : α) : ι �
   fun j => if j = i then x else m j
 
 @[simp] theorem put_here {ι α : Type} [DecidableEq ι] (m : ι → α) (i : ι) (x : α) :
-    put m i x i = x := if_pos rfl
+    put m i x i = x := ite_eq_left rfl
 
 theorem put_other {ι α : Type} [DecidableEq ι] (m : ι → α) (i j : ι) (x : α) (h : j ≠ i) :
-    put m i x j = m j := if_neg h
+    put m i x j = m j := ite_eq_right h
 
 def pick (ok : Nat → Bool) : List Nat → Option Nat
   | [] => none

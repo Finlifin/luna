@@ -56,11 +56,11 @@ theorem match_yes (s : Shape) (a b c : Flow.Val) (prodId out : Nat)
       some (fused s out (loc (.out out)) (loc a) (loc b) (loc c)) := by
   unfold matchMul
   rw [Capture.roundtrip, Capture.roundtrip]
-  cases s <;> simp [Shape.top, fresh]
+  cases s <;> simp [Shape.top, fresh] <;> rfl
 
 theorem match_shared (prod consumer : Flow.Node) (uses prodId out : Nat) (h : uses ≠ 1) :
     matchMul prod consumer uses prodId out = none := by
-  simp [matchMul, h]
+  simp [matchMul, h, guard]
 
 private theorem add_mod_left (a b : Nat) :
     (a % modulus + b) % modulus = (a + b) % modulus := by

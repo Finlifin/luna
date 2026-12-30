@@ -98,7 +98,7 @@ theorem transfer_token_count (ds : List Obligation) (s : Span) (dst token : Nat)
   | nil => rfl
   | cons d ds ih =>
     cases e : s.includes d.place <;> cases t : d.token == token <;>
-      simp [transferred, leftBehind, e, t, Obligation.rebase, List.countP_cons] at * <;> omega
+      simp [transferred, leftBehind, e, t, Obligation.rebase] at * <;> omega
 
 theorem rebase_external (d : Obligation) (a b : Nat) :
     (d.rebase a b).external = d.external := rfl
@@ -179,9 +179,9 @@ theorem move_no_second_read {m m' : Memory} {src dst : Ptr} {n a b : Nat}
   split at h
   · rename_i ok
     have separate := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).1).2
-    simp only [Bool.or_eq_true_iff, decide_eq_true_eq, Span.apart, Span.stop] at separate
+    have sep := (Bool.or_eq_true_iff.mp separate).imp of_decide_eq_true of_decide_eq_true
     cases h
-    have emptyByte := transfer_empties m src dst n 0 positive separate
+    have emptyByte := transfer_empties m src dst n 0 positive sep
     cases e : (m.transfer src dst n).read src n align with
     | none => rfl
     | some x =>
@@ -205,17 +205,17 @@ theorem move_value {m m' : Memory} {src dst : Ptr} {n a b x : Nat}
     have canStoreDst :=
       (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).1).1).2
     have installed : m.storeBytes dst n b blank = some (m.patch dst n blank) :=
-      if_pos canStoreDst
+      ite_eq_left canStoreDst
     have dest := (stored installed).1
     rw [patch_preserves_readable] at dest
     cases h
-    rw [read, transfer_access, if_pos dest]
+    rw [read, transfer_access, ite_eq_left dest]
     have eq : decode (window ((m.transfer src dst n).slots dst.storage).bytes dst.offset) n =
         decode (window (m.slots src.storage).bytes src.offset) n :=
       decode_congr (fun i hi => transfer_lane m src dst n i hi)
     rw [eq]
     have source := (valid_of_read hr).1
-    rw [read, if_pos source] at hr
+    rw [read, ite_eq_left source] at hr
     exact hr
   · contradiction
 
@@ -256,11 +256,18 @@ theorem outstanding_blocks_overwrite {m : Memory} {p : Ptr} {d : Obligation}
       | mk token destructor place fs env phase =>
         cases place with
         | mk start len =>
-          simp only [Obligation.allowsOverwrite, Span.apart, Span.interior, Span.includes,
-            Span.stop, Bool.or_eq_true_iff, Bool.and_eq_true_iff, decide_eq_true_eq,
-            ne_eq, Span.mk.injEq] at allowed
-          simp only [Span.stop] at contains
-          omega
+          change p.offset ≤ start at coversD
+          change 0 < len at nonempty
+          change start + len ≤ p.offset + n at contains
+          rcases Bool.or_eq_true_iff.mp allowed with apart | inner
+          · have h : start + len ≤ p.offset ∨ p.offset + n ≤ start := of_decide_eq_true apart
+            omega
+          · obtain ⟨inside, ne⟩ := Bool.and_eq_true_iff.mp inner
+            have h : start ≤ p.offset ∧ p.offset + n ≤ start + len := of_decide_eq_true inside
+            exfalso
+            apply of_decide_eq_true ne
+            change (⟨start, len⟩ : Span) = ⟨p.offset, n⟩
+            congr 1 <;> omega
   simp [write, storeBytes, canStore, blocked]
 
 def findObligation (m : Memory) (p : Ptr) (token : Nat) : Option Obligation :=

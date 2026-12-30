@@ -27,7 +27,7 @@ theorem fetch_all {code : List Inst} {bs : List Nat} (h : assemble code = some b
   by_cases align : pc % 4 = 0
   · have hd := fetch_index h (pc / 4)
     rw [show 4 * (pc / 4) = pc by omega] at hd
-    simpa only [indexed, if_pos align] using hd
+    simpa only [indexed, ite_eq_left align] using hd
   · simp [fetch, indexed, align]
 
 theorem machine_eq {code : List Inst} {bs : List Nat} (h : assemble code = some bs)
@@ -36,6 +36,7 @@ theorem machine_eq {code : List Inst} {bs : List Nat} (h : assemble code = some 
     funext s
     unfold step instructionStep
     rw [fetch_all h]
+    cases s.done <;> cases indexed code s.pc <;> rfl
   unfold machine instructions
   rw [steps]
 
@@ -80,9 +81,22 @@ theorem addLeaf_returns (x y : Nat) (hx : x < 2^64) (hy : y < 2^64) (mem : Memor
   let a := instructions addCode 0
   have init : a.initial { args := [.bits 64 x, .bits 64 y], mem := mem } s := by
     change start 0 _ = some s
-    simp [start, argsAt, hx, hy, s, s₀]
-  have first : a.step s [] t := by rfl
-  have second : a.step t [] u := by rfl
+    simp [start, argsAt, hx, hy, s, s₀, guard]
+  have first : a.step s [] t := by
+    change instructionStep addCode s = some ([], t)
+    have hi : indexed addCode s.pc = some (.reg .add .w64 0 0 1) := by
+      change indexed addCode 0 = _
+      decide
+    simp only [instructionStep, show s.done = none from rfl, hi, execute, t]
+  have second : a.step t [] u := by
+    change instructionStep addCode t = some ([], u)
+    have hi : indexed addCode t.pc = some (.jump .ret 30) := by
+      change indexed addCode 4 = _
+      decide
+    have link : t.zr 30 = retAddr := by
+      change retAddr % u64 = retAddr
+      decide
+    simp only [instructionStep, show t.done = none from rfl, hi, execute, link, ite_true, u]
   have result : t.regs 0 = (x + y) % 2^64 := by
     unfold t
     rw [regStep_value _ _ _ _ _ _ (by decide)]

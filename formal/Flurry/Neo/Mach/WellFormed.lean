@@ -75,7 +75,8 @@ theorem Func.checkShape_block {f : Func} {b : Block} {idx : Nat}
     (ok : f.checkShape = true) (lookup : f.blocks[idx]? = some b) :
     b.valid f idx = true := by
   have bound : idx < f.blocks.length := by
-    by_contra h
+    apply Decidable.by_contra
+    intro h
     have hx : f.blocks[idx]? = none := List.getElem?_eq_none_iff.mpr (by omega)
     rw [hx] at lookup
     contradiction
@@ -131,9 +132,9 @@ theorem accepted_shape {r : Raw.MachFunc} {f : Func} (ok : accepted r = some f) 
   | none => simp [accepted, h] at ok
   | some g =>
     cases v : g.checkShape with
-    | false => simp [accepted, h, v] at ok
+    | false => simp [accepted, guard, h, v] at ok; contradiction
     | true =>
-      have eq : g = f := by simpa [accepted, h, v] using ok
+      have eq : g = f := by simpa [accepted, guard, h, v] using ok
       subst f
       exact ⟨rfl, v⟩
 

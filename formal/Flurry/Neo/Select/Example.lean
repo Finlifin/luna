@@ -72,14 +72,16 @@ theorem arithmetic_overflow : addValue (fun i => if i = 0 then modulus - 1 else 
     modulus - 3 := rfl
 
 theorem reject_checked (a : Arch) :
-    let n : Flow.Node := { op := .int_binary, ty := 22,
-      packet := some { inputs := [.arg 0,.arg 1], aux := [0,0], outputs := [22] } }
+    let n : Flow.Node :=
+      { op := .int_binary, ty := 22,
+        packet := some { inputs := [.arg 0,.arg 1], aux := [0,0], outputs := [22] } }
     select a { nodes := [n] } [0] = none := by
   rfl
 
 theorem reject_state_input :
-    capture { op := .int_binary, ty := 22, packet := some
-      { inputs := [.arg 0,.arg 1], aux := [0,1], outputs := [22], stateIn := [1] } } = none :=
+    capture
+      { op := .int_binary, ty := 22, packet := some
+          { inputs := [.arg 0,.arg 1], aux := [0,1], outputs := [22], stateIn := [1] } } = none :=
   rfl
 
 def code (arch : Arch) := emit arch 0 product ++ emit arch 1 sum

@@ -1102,7 +1102,7 @@ def decode : Nat → Option X86MachOp
 @[simp] theorem decode_code (op : X86MachOp) : decode op.code = some op := by
   cases op <;> rfl
 
-theorem code_injective {a b : X86MachOp} (h : a.code = b.code) : a = b := by
+theorem code_injective {lhs rhs : X86MachOp} (h : lhs.code = rhs.code) : lhs = rhs := by
   have e := congrArg decode h
   simpa using e
 
@@ -1161,6 +1161,7 @@ inductive Aarch64MachOp where
   | cset_cc
   | csel_cc
   | cmp_rr32
+  | muls_checked
   | ldr_m64
   | ldr_m32
   | ldrh_m16
@@ -1289,6 +1290,7 @@ def code : Aarch64MachOp → Nat
   | .cset_cc => 53
   | .csel_cc => 54
   | .cmp_rr32 => 55
+  | .muls_checked => 56
   | .ldr_m64 => 60
   | .ldr_m32 => 61
   | .ldrh_m16 => 62
@@ -1414,6 +1416,7 @@ def decode : Nat → Option Aarch64MachOp
   | 53 => some .cset_cc
   | 54 => some .csel_cc
   | 55 => some .cmp_rr32
+  | 56 => some .muls_checked
   | 60 => some .ldr_m64
   | 61 => some .ldr_m32
   | 62 => some .ldrh_m16
@@ -1490,7 +1493,7 @@ def decode : Nat → Option Aarch64MachOp
 @[simp] theorem decode_code (op : Aarch64MachOp) : decode op.code = some op := by
   cases op <;> rfl
 
-theorem code_injective {a b : Aarch64MachOp} (h : a.code = b.code) : a = b := by
+theorem code_injective {lhs rhs : Aarch64MachOp} (h : lhs.code = rhs.code) : lhs = rhs := by
   have e := congrArg decode h
   simpa using e
 

@@ -34,7 +34,7 @@ theorem collect_inputs (ok : validate f cfg cert = true)
   · have member : o.payload ∈ i.uses :=
       List.mem_map.mpr ⟨o, List.mem_filter.mpr ⟨(List.mem_filter.mp ho).1,hu⟩,rfl⟩
     have eq := List.map_eq_map_iff.mp (row_inputs ok ha h) _ member
-    simp only [readInput, hu, if_true]
+    simp only [readInput, hu, ite_true]
     exact eq
   · simp [readInput, hu]
 

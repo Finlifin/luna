@@ -74,7 +74,7 @@ theorem replace_inside (old src : Bytes) (start len i : Nat) (hi : i < len) :
 theorem replace_outside (old src : Bytes) (start len i : Nat)
     (hi : i < start ∨ start + len ≤ i) :
     replace old start len src i = old i := by
-  exact if_neg (by omega)
+  exact ite_eq_right (by omega)
 
 theorem replace_commute (old left right : Bytes) (a b u v : Nat)
     (apart : a + u ≤ b ∨ b + v ≤ a) :
@@ -123,7 +123,7 @@ theorem decode_ready {f : Bytes} {n : Nat} :
         simp [h] at this
       simp [missing]
     | true =>
-      simp only [if_true, Option.isSome_map, tail]
+      simp only [ite_true, Option.isSome_map, tail]
       constructor
       · intro rest i hi
         cases i with

@@ -89,7 +89,7 @@ theorem publish_step {g : Flow.Graph} {i : Nat} {n : Flow.Node}
   change Flow.stepWith {} g _ = some ([], _)
   have hs : (running g (i :: todo) m e h).halted.isSome = false := rfl
   have hg : (running g (i :: todo) m e h).current.getD g = g := rfl
-  simp only [Flow.stepWith, hs, Bool.false_eq_true, if_false, hg,
+  simp only [Flow.stepWith, hs, Bool.false_eq_true, ite_false, hg,
     advance_row loc todo m e h vs read, dispatch]
   simp only [running, Flow.State.publish, Flow.Cursor.publish, History.publish, expand_put]
   <;> rfl
@@ -116,7 +116,7 @@ theorem return_step {g : Flow.Graph} {i : Nat} {n : Flow.Node}
     change Flow.stepWith {} g _ = some ([], t)
     have hs : (running g [i] m e h).halted.isSome = false := rfl
     have hg : (running g [i] m e h).current.getD g = g := rfl
-    simp only [Flow.stepWith, hs, Bool.false_eq_true, if_false, hg,
+    simp only [Flow.stepWith, hs, Bool.false_eq_true, ite_false, hg,
       advance_row loc [] m e h _ read]
     rcases packet with hp | hp <;> simp only [Flow.State.dispatch, op, hp] <;> rfl
   exact ⟨t, Machine.Path.single st, rfl⟩
@@ -205,7 +205,6 @@ theorem Corresponds.returns {g : Flow.Graph} {b : Body} (corr : Corresponds g b)
     exact he
   have start : Flow.start g (arguments b args m) = running g r.nodes m e {} := by
     simp [Flow.start, Flow.activate, arguments, root, corr.ordinary, names, bind, running]
-  rw [names] at rows
   obtain ⟨t, path, done⟩ := rows.execute args m e {} defined v h
   exact ⟨t, ⟨_, ⟨corr.valid, start⟩, path⟩, done⟩
 
@@ -294,7 +293,7 @@ theorem certified_flow {cfg : Config} {g : Flow.Graph} {p : Product} {b : Body}
     | none => simp [certify, hp, hi] at accepted
     | some proof =>
       cases hc : checked cfg g with
-      | none => simp [certify, hp, hi, hc] at accepted
+      | none => simp [certify, hp, hc] at accepted
       | some prod =>
         have eq : (body, prod) = (b,p) := by simpa [certify, hp, hi, hc] using accepted
         cases eq

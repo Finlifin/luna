@@ -22,9 +22,9 @@ theorem monotone {i j : ι} (incl : ∀ x, R x i → R x j) (xs : List ι) :
   | cons x xs ih =>
     rw [count, count]
     by_cases hx : R x i
-    · rw [if_pos hx, if_pos (incl x hx)]
+    · rw [ite_eq_left hx, ite_eq_left (incl x hx)]
       omega
-    · rw [if_neg hx]
+    · rw [ite_eq_right hx]
       split <;> omega
 
 theorem increases {i j : ι} (incl : ∀ x, R x i → R x j) (irr : ¬ R i i)
@@ -36,14 +36,14 @@ theorem increases {i j : ι} (incl : ∀ x, R x i → R x j) (irr : ¬ R i i)
     rw [count, count]
     rcases List.mem_cons.mp member with eq | inside
     · subst x
-      rw [if_neg irr, if_pos edge]
+      rw [ite_eq_right irr, ite_eq_left edge]
       have le := monotone R incl xs
       omega
     · have lt := ih inside
       by_cases hx : R x i
-      · rw [if_pos hx, if_pos (incl x hx)]
+      · rw [ite_eq_left hx, ite_eq_left (incl x hx)]
         omega
-      · rw [if_neg hx]
+      · rw [ite_eq_right hx]
         split <;> omega
 
 theorem blocks {n a b : Nat} {i j : Fin n} (lt : a < b) :

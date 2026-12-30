@@ -166,7 +166,7 @@ theorem consume_once {s next : State} {token : Nat} {k : Pending}
         rcases x with ⟨i, z⟩
         by_cases hi : i = token
         · simp [hi, ih]
-        · simp [hi, Ne.symm hi, List.lookup, ih]
+        · simp [hi, beq_eq_false_iff_ne.mpr (Ne.symm hi), List.lookup, ih]
     simp [consume, hnone]
 
 def finishArm (s : State) (token : Nat) (result : Signal) : StepM := do

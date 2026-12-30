@@ -1,3 +1,4 @@
+import Flurry.Neo.Core
 import Flurry.Neo.X86.Instruction
 import Flurry.Neo.ABI.Registers
 
@@ -169,6 +170,6 @@ theorem dispatch_rr (s : State) (i : RR) (tail : Bytes) :
   rw [decode_rr]
   have len : (i.emit ++ tail).length - tail.length = i.emit.length := by
     simp
-  simp only [smaller, bound, len, and_self, if_true]
+  simp only [smaller, bound, len, and_self, ite_true]
 
 end Flurry.Neo.X86

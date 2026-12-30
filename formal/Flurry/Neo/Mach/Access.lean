@@ -43,7 +43,7 @@ def displaced (p : Ptr) (off : Int) : Option Ptr := do
 theorem displaced_identity (p : Ptr) (h : p.addr < Memory.addressLimit) :
     displaced p 0 = some p := by
   unfold Ptr.addr at h
-  simp [displaced, h]
+  simp [displaced, guard, h]
 
 structure Access where
   addr : Ptr
@@ -81,7 +81,7 @@ theorem store_visible {s : State} {a : Access} {o : Operand} {v : Nat} {t : Stat
   | none => simp [store, useOp, notImm, value, plain, h] at ok
   | some m =>
     have ht : { s.advance with mem := m } = t := by
-      simpa [store, useOp, notImm, value, plain, h] using ok
+      simpa [store, guard, useOp, notImm, value, plain, h] using ok
     subst t
     exact Memory.read_write h
 

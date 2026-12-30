@@ -52,7 +52,7 @@ def code_only(text):
 def audit():
     files = [NEO.with_suffix(".lean"), *sorted(NEO.rglob("*.lean"))]
     modules = {'.'.join(p.relative_to(FORMAL).with_suffix('').parts): p for p in files}
-    done = set()
+    done = {}
 
     def visit(name, stack):
         if name in done:
@@ -66,12 +66,13 @@ def audit():
         for dep in re.findall(r'^import\s+([\w.]+)', text, re.M):
             if dep != "Std":
                 visit(dep, stack + [name])
-        done.add(name)
+        done[name] = modules[name]
 
     visit(ENTRY, [])
-    if set(modules) != done:
-        raise ValueError(f"unreachable modules {sorted(set(modules) - done)}")
+    if set(modules) != done.keys():
+        raise ValueError(f"unreachable modules {sorted(set(modules) - done.keys())}")
     print(f"{len(done)} reachable modules, no import cycle or flagged proof tokens")
+    return list(done.values())
 
 
 def generated():

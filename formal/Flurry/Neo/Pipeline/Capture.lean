@@ -1,3 +1,4 @@
+import Flurry.Neo.Flow.Columns
 import Flurry.Neo.Pipeline.Identity
 import Flurry.Neo.Pipeline.Preservation
 
@@ -116,9 +117,9 @@ def Snapshot.check (s : Snapshot) (r : Request) : Bool :=
 
 structure Alignment (s : Snapshot) (r : Request) : Prop where
   units : s.units.length = r.program.units.length
-  iir : ∀ {i u}, r.program.units[i]? = some u →
-    ∃ raw, s.units[i]? = some raw ∧ raw.decode = some u.body
-  flow : ∀ {u g}, r.program.units[r.program.entry]? = some u →
+  iir : ∀ {i : Nat} {u : IIR.IirUnit}, r.program.units[i]? = some u →
+    ∃ raw : IIR.RawBody, s.units[i]? = some raw ∧ raw.decode = some u.body
+  flow : ∀ {u : IIR.IirUnit} {g : Flow.Graph}, r.program.units[r.program.entry]? = some u →
     Lower.lowerWith r.program.pool r.depth u = .ok g → graphOf s.lower = some g
   middle : agrees flowChangeOK s.middle r.changes = true
   target : s.path.matchesRequest r.path = true

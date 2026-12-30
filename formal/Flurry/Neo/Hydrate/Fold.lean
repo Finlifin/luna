@@ -109,6 +109,7 @@ theorem replay_sound {g : Graph} {p : Partition} (h : certified g p = true) :
 
 theorem folds_sound (g : Graph) : FoldSound g (folds g) := by
   unfold folds
+  dsimp only
   split
   · rename_i h
     exact replay_sound (Bool.and_eq_true_iff.mp h).2

@@ -268,8 +268,9 @@ def lookupEntry (cfg : Config) (syms : Symbols) : Option Binding :=
   | some b => some b
   | none =>
     if cfg.format = .machO then
-      let alt := if cfg.entry.startsWith "_" then (cfg.entry.drop 1).toString
-                 else "_" ++ cfg.entry
+      let alt := match cfg.entry.toList with
+        | '_' :: rest => String.ofList rest
+        | _ => "_" ++ cfg.entry
       lookup syms alt
     else none
 

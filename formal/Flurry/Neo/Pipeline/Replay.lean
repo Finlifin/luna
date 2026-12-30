@@ -1,12 +1,11 @@
 import Flurry.Neo.Pipeline.Load
 import Flurry.Neo.Pipeline.Finite
 import Flurry.Neo.IIR
-import Flurry.Neo.Lower
+import Flurry.Neo.Lower.Translate
 import Flurry.Neo.FlowOpt
 import Flurry.Neo.Mach
 import Flurry.Neo.Schedule
 import Flurry.Neo.Allocation
-import Flurry.Neo.Select
 import Flurry.Neo.TPDE
 
 /-!
@@ -148,11 +147,11 @@ def forDirect (g : Flow.Graph) : Option Flow.Graph := do
   let erase := fun (i : Nat) (n : Flow.Node) =>
     n.op == .const_unit && n.packet.isNone && refs i == 0
   let ids := (rows.filter fun row => !erase row.1 row.2).map Prod.fst
-  let nodes := g.nodes.zipIdx.map fun (n,i) =>
+  let nodes : List Flow.Node := g.nodes.zipIdx.map fun (n,i) =>
     if i = last then {n with packet := some {inputs := [result]}}
     else if erase i n then {n with flags := {n.flags with dead := true}}
     else n
-  let resultGraph := {g with nodes, regions := [
+  let resultGraph : Flow.Graph := {g with nodes, regions := [
     {root with nodes := ids, results := [], stateIn := [], stateOut := []}]}
   guard resultGraph.valid
   return resultGraph

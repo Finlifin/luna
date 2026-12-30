@@ -29,10 +29,10 @@ theorem pow2_rem_mask {k w : Nat} (x : Nat) (valid : k < w) :
     evalInt .int_urem .wrapping w false x (2^k) =
       evalInt .bit_and .wrapping w false x (2^k - 1) := by
   have divisor : 2^k < (2:Nat)^w := Nat.pow_lt_pow_of_lt (by decide) valid
-  have mask : 2^k - 1 < (2:Nat)^w := by omega
+  have mask : 2^k - 1 < (2:Nat)^w := Nat.lt_of_le_of_lt (Nat.sub_le _ _) divisor
   have nonzero : (2:Nat)^k ≠ 0 := Nat.ne_of_gt (Nat.pow_pos (by decide))
   have small := Nat.lt_trans (Nat.mod_lt (x % 2^w) (Nat.pos_of_ne_zero nonzero)) divisor
-  simp only [evalInt, show w ≠ 0 by omega, if_false, Nat.mod_eq_of_lt divisor,
+  simp only [evalInt, show w ≠ 0 by omega, ite_false, Nat.mod_eq_of_lt divisor,
     Nat.mod_eq_of_lt mask, nonzero, Nat.and_two_pow_sub_one_eq_mod, Nat.mod_eq_of_lt small]
 
 /-- The guard is over every bit of the actual input. -/
@@ -53,7 +53,7 @@ theorem redundant_mask {w x mask : Nat} (width : w ≠ 0)
         rw [Nat.testBit_mod_two_pow] at hx
         exact of_decide_eq_true (Bool.and_eq_true_iff.mp hx).1
       simp [hi, cover i hx]
-  simp only [evalInt, width, if_false, same, Nat.mod_mod]
+  simp only [evalInt, width, ite_false, same, Nat.mod_mod]
 
 theorem andn (x y w : Nat) :
     evalInt .bit_and .wrapping w false ((x % 2^w) ^^^ (2^w - 1)) y =
@@ -88,7 +88,7 @@ theorem madd (x y z w : Nat) (hw : w ≠ 0) :
     some ((x * y + z) % 2^w) := by
   have product : (x % 2^w * (y % 2^w)) % 2^w = (x * y) % 2^w :=
     (Nat.mul_mod x y _).symm
-  simp only [evalInt, hw, if_false, beq_self_eq_true, if_true,
+  simp only [evalInt, hw, ite_false, beq_self_eq_true, ite_true,
     Option.bind_some, product, Nat.mod_mod]
   exact congrArg some (Nat.add_mod (x * y) z (2^w)).symm
 
@@ -101,7 +101,7 @@ theorem bextr {w start len : Nat} (x : Nat)
       some (((x % 2^w) >>> start) &&& (2^len - 1)) := by
   have lo : (start + len * 256) % 256 = start := by omega
   have hi : (start + len * 256) / 256 % 256 = len := by omega
-  simp only [evalInt, width, if_false, Nat.mod_eq_of_lt fits,
+  simp only [evalInt, width, ite_false, Nat.mod_eq_of_lt fits,
     lo, hi, Nat.and_two_pow_sub_one_eq_mod]
 
 /-- For projection rules Neo encodes a source bit by its one-based
@@ -173,7 +173,7 @@ theorem projection_equal (kind : Projection) {w start len : Nat}
   unfold project
   by_cases h : i < w
   · rw [origin_equal kind valid h]
-  · simp only [if_neg h]
+  · simp only [ite_eq_right h]
 
 /-- The exact three independent inputs used by a local rule extraction.
     Leaves have already been evaluated, so a rewrite cannot silently drop

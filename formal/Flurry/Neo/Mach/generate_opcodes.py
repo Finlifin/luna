@@ -27,7 +27,7 @@ for target, name in (("target_x86_64", "X86MachOp"), ("target_aarch64", "Aarch64
     out += ["", f"def decode : Nat → Option {name}"]
     out += [f"  | {code} => some .{op}" for code, op in entries.items()]
     out += ["  | _ => none", "", f"@[simp] theorem decode_code (op : {name}) : decode op.code = some op := by",
-            "  cases op <;> rfl", "", f"theorem code_injective {{a b : {name}}} (h : a.code = b.code) : a = b := by",
+            "  cases op <;> rfl", "", f"theorem code_injective {{lhs rhs : {name}}} (h : lhs.code = rhs.code) : lhs = rhs := by",
             "  have e := congrArg decode h", "  simpa using e", "", f"end {name}", ""]
 out += ["end Flurry.Neo.Mach", ""]
 Path(__file__).with_name("Opcodes.lean").write_text("\n".join(out))

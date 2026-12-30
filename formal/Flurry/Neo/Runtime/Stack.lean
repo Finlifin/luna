@@ -21,7 +21,8 @@ def Record.layout : Record → Layout
   | .drop => { size := 32, align := 8, fields := [0, 8, 16, 24, 28] }
   | .evidence => { size := 48, align := 8, fields := [0, 8, 16, 24, 32, 40] }
   | .context => { size := 80, align := 8, fields := [0,8,16,24,28,32,40,48,56,64,72] }
-  | .continuation => { size := 296, align := 8,
+  | .continuation =>
+    { size := 296, align := 8
       fields := [0,8,16,24,32,40,48,56,64,88,168,172,176,184,192,200,208,216,240,248] }
   | .token => { size := 16, align := 8, fields := [0,8] }
 

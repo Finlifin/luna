@@ -1,4 +1,4 @@
-import Flurry.Neo.ABI.Delivery
+import Flurry.Neo.ABI.Registers
 
 /-!
 Physical reception of the private Flow GPRS result. The producer chooses
@@ -84,7 +84,7 @@ theorem x86Fetch_lane (src : Source) (active off i : Nat) (lo : 8 ≤ active) (h
       if off + i < active then src (off + i) else 0 := by
   unfold x86Fetch
   split
-  · exact (if_neg (show ¬off + i < active by omega)).symm
+  · exact (ite_eq_right (show ¬off + i < active by omega)).symm
   · simp only [Fetch.lane]
     split <;> split
     · congr 1
@@ -99,9 +99,9 @@ theorem armPropagateFetch_lane (src : Source) (active index i : Nat)
       if 8 * index + i < active then src (8 * index + i) else 0 := by
   unfold armPropagateFetch
   split
-  · exact (if_neg (show ¬8 * index + i < active by omega)).symm
-  · rw [if_pos (show 8 * index + i < active by omega)]
-    exact if_pos hi
+  · exact (ite_eq_right (show ¬8 * index + i < active by omega)).symm
+  · rw [ite_eq_left (show 8 * index + i < active by omega)]
+    exact ite_eq_left hi
 
 abbrev Bank := Nat → Nat → Option Byte
 
@@ -123,11 +123,11 @@ theorem receive_emit {cc : Conv} {words i : Nat}
   have hw : i / 8 < words := by omega
   have hr := Nat.lt_of_lt_of_le hw fit
   have idx := cc.distinct_gp.2.idxOf_getElem (i / 8) hr
-  rw [receiveByte, if_pos hi, List.getElem?_eq_getElem hr]
+  rw [receiveByte, ite_eq_left hi, List.getElem?_eq_getElem hr]
   change emitBank cc words fetch src (cc.regs.gpRets[i / 8]'hr) (i % 8) = _
   unfold emitBank
   rw [idx]
-  exact if_pos ⟨hw, Nat.mod_lt _ (by decide)⟩
+  exact ite_eq_left ⟨hw, Nat.mod_lt _ (by decide)⟩
 
 /-- Short error exits preserve every active byte, zeroing even the unused
 part of the last register. The sender and receiver use the actual

@@ -102,14 +102,14 @@ def Layout.overalign (inner : Layout) (a : Nat) : Option Layout :=
 theorem Layout.tagged_capacity (s a n : Nat) (hn : n ≠ 0) :
     roundUp (tagBytes n) a + s ≤ (tagged s a n).size := by
   unfold tagged
-  rw [if_neg hn]
+  rw [ite_eq_right hn]
   exact le_roundUp _ _
 
 theorem Layout.tagged_no_overlap (s a n : Nat) (hn : n ≠ 0) :
     (tagged s a n).payload = some (roundUp (tagBytes n) a) ∧
     tagBytes n ≤ roundUp (tagBytes n) a := by
   unfold tagged
-  rw [if_neg hn]
+  rw [ite_eq_right hn]
   exact ⟨rfl, le_roundUp _ _⟩
 
 theorem Layout.optional_consumes (l : Layout) (h : l.niche ≠ .absent) :
@@ -184,7 +184,8 @@ def productLayout (k : ProductKind) (ms : List Member)
     let a := ms.foldl (fun n m => max n (m.alignment k)) 1
     let n := if propagate && decide (k ≠ .sharedStorage) then
         (firstSpare k 0 ms).getD baseNiche else baseNiche
-    Layout.checked {size := roundUp (endOfFields k 0 ms) a, align := a, niche := n,
+    Layout.checked {
+      size := roundUp (endOfFields k 0 ms) a, align := a, niche := n,
       fields := offsets k 0 ms}
   else none
 
@@ -216,7 +217,7 @@ theorem offsets_after (k : ProductKind) (hk : k ≠ .sharedStorage)
     rw [offsets, List.mem_cons] at h
     rcases h with rfl | h
     · unfold Member.start
-      rw [if_neg hk]
+      rw [ite_eq_right hk]
       exact le_roundUp _ _
     · exact Nat.le_trans (Nat.le_max_left _ _) (ih (m.finish k c) h)
 

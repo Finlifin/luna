@@ -62,7 +62,7 @@ theorem foldImm_correct {v lo : Nat} (h : foldImm v = some lo) :
     unfold signExtend32
     split <;> omega
   · split at h
-    · cases h
+    · have hlo := Option.some.inj h
       unfold signExtend32
       split <;> omega
     · contradiction

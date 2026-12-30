@@ -105,7 +105,18 @@ private def applyResult (t : IIR.State) (result : Option Nat) : IIR.StepM := do
 private theorem applied (op : Arith) (s : Bool) (m : Memory) (a b : Nat) :
     IIR.transition (program op s) (ready op s m a b) =
       applyResult (ready op s m a b) (IIR.Scalar.binary op.code 64 s a b) := by
-  cases op <;> cases s <;> rfl
+  change IIR.evalBinary (program op s) (ready op s m a b)
+    (source op s) (operation op s) [.bits 64 a,.bits 64 b] = _
+  have ty : IIR.inputType (source op s) (operation op s) 0 =
+      .ok {core := Width.w64.ty s} := by rfl
+  have kind : IIR.need .badType ((program op s).pool.kind? {core := Width.w64.ty s}) =
+      .ok (.integer s 64) := by cases s <;> rfl
+  have code : (operation op s).a 0 = op.code := by rfl
+  have div : (op.code == 67 || op.code == 68) = false := by cases op <;> rfl
+  have bind_ok {α : Type} (x : α) (f : α → IIR.StepM) :
+      ((Except.ok x : Except Fault α) >>= f) = f x := rfl
+  simp only [IIR.evalBinary, ty, bind_ok, kind, code, div, Bool.false_and]
+  rfl
 
 theorem source_returns (op : Arith) (s : Bool) (m : Memory) (a b : Nat) :
     (IIR.machine (program op s)).Returns (inputs m a b)

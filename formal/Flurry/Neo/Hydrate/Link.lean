@@ -90,7 +90,7 @@ def build (cfg : Config) (products : Products) : Except LinkError Image := do
 def link (cfg : Config) (products : List Product) : Except LinkError Image :=
   match build cfg products with
   | .error e => .error e
-  | .ok candidate => seal candidate
+  | .ok candidate => sealImage candidate
 
 theorem link_valid {cfg : Config} {ps : Products} {im : Image}
     (h : link cfg ps = .ok im) : im.valid = true := by

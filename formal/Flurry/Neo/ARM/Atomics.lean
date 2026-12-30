@@ -120,7 +120,7 @@ theorem failed_exclusive (s : State) (rel : Bool) (size status rt rn : Nat)
     {p : Ptr} (target : s.atOffset rn 0 = some p) :
     storeExclusive s rel size status rt rn =
       some ([], ({ s.next with reservation := none } : State).write .w32 status 1) := by
-  simp [storeExclusive, target, hr, ht, lost]
+  simp [storeExclusive, target, hr, ht, lost, guard]
 
 theorem failure_status (s : State) (status : Nat) (h : status ≠ 31) :
     let t := s.next.write .w32 status 1
@@ -137,10 +137,11 @@ theorem retry_pc (pc : Nat) (h : pc < u64) (s : State)
   unfold u64 at h
   omega
 
-example : encode (.acquireExclusive true 3 0 1) = some [0x20,0xfc,0x5f,0xc8] := by decide
-example : encode (.storeExclusive true 3 17 16 2) = some [0x50,0xfc,0x11,0xc8] := by decide
-example : encode (.lse false true true 3 2 0 1) = some [0x20,0x00,0xe2,0xf8] := by decide
-example : encode (.cas true true 3 17 3 1) = some [0x23,0xfc,0xf1,0xc8] := by decide
+
+example : encode (.acquireExclusive true 3 0 1) = some [0x20,0xfc,0x5f,0xc8] := by decide +kernel
+example : encode (.storeExclusive true 3 17 16 2) = some [0x50,0xfc,0x11,0xc8] := by decide +kernel
+example : encode (.lse false true true 3 2 0 1) = some [0x20,0x00,0xe2,0xf8] := by decide +kernel
+example : encode (.cas true true 3 17 3 1) = some [0x23,0xfc,0xf1,0xc8] := by decide +kernel
 example : emitRmw false 5 8 4 0 0 1 =
     some [.acquireExclusive true 3 16 0, .reg .add .w64 16 16 1,
           .storeExclusive true 3 17 16 0, .cb true .w32 17 (-12),

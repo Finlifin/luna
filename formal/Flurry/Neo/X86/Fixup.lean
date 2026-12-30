@@ -50,7 +50,7 @@ theorem Branch.decode_opcode {b : Branch} {k : Rel} {bs : Bytes}
     cases k <;> cases h
     · simp [decode, q₁, a, r, show 0x70 + cc.val ≠ 0xeb by omega,
         show 0x70 + cc.val ≠ 0xe9 by omega, show 0x70 + cc.val ≠ 0xe8 by omega]
-    · simp [decode, q₂, d, r]
+    · simp [decode, q₂, d, r, show (15 : Octet).val = 15 by rfl]
 
 def readTarget (k : Rel) (next : Nat) (bs : Bytes) : Option (Nat × Bytes) := do
   let (delta, tail) ← k.read bs
@@ -142,7 +142,7 @@ theorem patch_frame (before field after : Bytes) (k : Rel) (base target label : 
     rw [List.append_assoc, List.take_left]
   have right : (before ++ field ++ after).drop (before.length + k.bytes) = after := by
     rw [← len, ← List.length_append, List.drop_left]
-  simp only [patch, bound, if_false, fits, if_true, left, right]
+  simp only [patch, bound, ite_false, fits, ite_true, left, right]
 
 theorem patch_target (before field after : Bytes) (k : Rel) (base target label : Nat)
     (len : field.length = k.bytes) (fits : k.fits ((target : Int) - base) = true)
@@ -246,11 +246,11 @@ def reflow (bs : Bytes) (padding : Nat → Bytes) : List Edit → Nat → Bytes 
         let n := (e.align - prior.length % e.align) % e.align
         let ns := padding n
         guard (ns.length = n)
-        return ns
+        pure ns
       else do
         let br ← e.branch
         let opc ← br.opcode .rel8
-        return opc ++ [0]
+        pure (opc ++ [0])
     reflow bs padding es e.stop (prior ++ span)
 
 /-- Neo abandons the optimization if eight rounds cannot establish a

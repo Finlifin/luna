@@ -103,7 +103,7 @@ theorem Round.empty_promotes {r r' : Round} (h : r.next false = some r') :
   unfold next at h
   split at h
   · contradiction
-  · simp only [Bool.false_eq_true, if_false] at h
+  · simp only [Bool.false_eq_true, ite_false] at h
     split at h
     · contradiction
     · cases h
@@ -140,7 +140,8 @@ theorem Preserved.trans {a b c : Graph} (x : Preserved a b) (y : Preserved b c) 
 
 theorem accepted {a b : Graph} (h : accepts a b = true) : Preserved a b := by
   simp only [accepts, Bool.and_eq_true, decide_eq_true_eq] at h
-  refine ⟨congrArg Graph.regions h.1.1.2.symm, h.1.1.1.2, ?_⟩
+  have hrs := congrArg Graph.regions h.1.1.2.symm
+  refine ⟨hrs, h.1.1.1.2, ?_⟩
   intro σ barrier s id hi
   have same := List.all_eq_true.mp h.2 id (List.mem_range.mpr hi)
   unfold runRegion

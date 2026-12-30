@@ -35,14 +35,14 @@ theorem marker_roundtrip (m : Marker) : Marker.decode m.code = m := by
     unfold Marker.decode
     have nz : (i + 1) * 2 ≠ 0 := by omega
     have nr : (i + 1) * 2 ≠ 1 := by omega
-    rw [Marker.code, if_neg nz, if_neg nr, if_pos even, idx]
+    rw [Marker.code, ite_eq_right nz, ite_eq_right nr, ite_eq_left even, idx]
   | continueLoop i =>
     have odd : ((i + 1) * 2 + 1) % 2 ≠ 0 := by omega
     have idx : ((i + 1) * 2 + 1) / 2 - 1 = i := by omega
     unfold Marker.decode
     have nz : (i + 1) * 2 + 1 ≠ 0 := by omega
     have nr : (i + 1) * 2 + 1 ≠ 1 := by omega
-    rw [Marker.code, if_neg nz, if_neg nr, if_neg odd, idx]
+    rw [Marker.code, ite_eq_right nz, ite_eq_right nr, ite_eq_right odd, idx]
 
 theorem marker_unique {a b : Marker} (h : a.code = b.code) : a = b :=
   (marker_roundtrip a).symm.trans ((congrArg Marker.decode h).trans (marker_roundtrip b))

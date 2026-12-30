@@ -1,5 +1,5 @@
 import Flurry.Neo.Core
-import Flurry.Neo.ARM.CodecLaws
+import Flurry.Neo.ARM.Branch
 
 namespace Flurry.Neo.ARM
 
@@ -26,8 +26,6 @@ def Flags.holds (f : Flags) : Nat → Bool
   | 12 => !f.z && f.n == f.v
   | 13 => f.z || f.n != f.v
   | _ => true
-
-def invert (cc : Nat) := if cc < 14 then cc ^^^ 1 else 14
 
 theorem holds_invert (f : Flags) (cc : Nat) (h : cc < 14) :
     f.holds (invert cc) = !f.holds cc := by

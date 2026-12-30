@@ -43,8 +43,8 @@ theorem slot_agreement (o : Options) (u : IIR.IirUnit) (i : Nat) :
     cases o.link.arch with
     | aarch64 => simp [decodeIncoming, Nat.mul_comm]
     | x86_64 =>
-      have ok : 16 ≤ Int.ofNat (16 + 8*j) ∧ Int.ofNat (16 + 8*j) % 8 = 0 := by omega
-      simp [decodeIncoming, ok.1, ok.2, Nat.mul_comm]
+      simp [decodeIncoming, Nat.mul_comm]
+      omega
 
 def receivePorts (o : Options) (u : IIR.IirUnit) (n : Nat) : Option (List ABI.Location) :=
   (List.range n).mapM fun i => decodeIncoming o.link.arch ((directCfg o u).incoming i)
@@ -54,7 +54,9 @@ private theorem ports_aux (o : Options) (u : IIR.IirUnit) (ids : List Nat) :
       some (ids.map (ABI.gpLocation (o.cc u))) := by
   induction ids with
   | nil => rfl
-  | cons i rest ih => simp [slot_agreement, ih]
+  | cons i rest ih =>
+    rw [List.mapM_cons, ih, slot_agreement]
+    rfl
 
 theorem receive_ports (o : Options) (u : IIR.IirUnit) (n : Nat) :
     receivePorts o u n = some (ABI.wordPorts (o.cc u) n) :=

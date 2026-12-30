@@ -44,7 +44,7 @@ def extend (cursor size align : Nat) : Option Nat :=
 theorem extend_bounds {cursor size align stop : Nat}
     (h : extend cursor size align = some stop) :
     cursor + size ≤ stop ∧ stop ≤ 0x7fffffff := by
-  unfold extend at h
+  simp only [extend] at h
   split at h
   · rename_i hlim
     cases h
@@ -161,6 +161,7 @@ theorem live_disjoint {a b : SpillSlot} {i j tick : Nat}
   · exact apart
   · have h₁ := ha ac
     have h₂ := hb bc
+    change a.liveEnd ≤ b.liveStart ∨ b.liveEnd ≤ a.liveStart at order
     omega
 
 theorem check_disjoint {f : Func} {cursor : Nat} {l : Layout}
@@ -181,7 +182,7 @@ theorem byte_range {f : Func} {cursor : Nat} {l : Layout}
   have cap := List.all_eq_true.mp ok.1.2 _ member
   unfold fits at cap
   obtain ⟨_, _, _, hlo, hhi⟩ := of_decide_eq_true cap
-  exact ⟨hlo.trans hx.1, lt_of_lt_of_le hx.2 hhi⟩
+  exact ⟨Int.le_trans hlo hx.1, Int.lt_of_lt_of_le hx.2 hhi⟩
 
 abbrev Bytes := Int → Fin 256
 
@@ -192,8 +193,12 @@ def spill (mem : Bytes) (d : SpillSlot) (payload : Nat → Fin 256) : Bytes :=
 theorem reload_spill (mem : Bytes) (a : SpillSlot) (payload : Nat → Fin 256)
     {i : Nat} (hi : i < capacity a) :
     spill mem a payload (a.offset + Int.ofNat i) = payload i := by
-  unfold spill endByte
-  rw [if_pos (by omega)]
+  change spill mem a payload (a.offset + (i : Int)) = payload i
+  have h : a.offset ≤ a.offset + (i : Int) ∧ a.offset + (i : Int) < endByte a := by
+    change a.offset ≤ a.offset + (i : Int) ∧ a.offset + (i : Int) < a.offset + (capacity a : Int)
+    omega
+  unfold spill
+  rw [ite_eq_left h]
   congr 1
   omega
 
@@ -207,6 +212,6 @@ theorem spill_preserves_live {f : Func} {cursor : Nat} {l : Layout}
   unfold SeparateBytes at apart
   unfold ByteOf at hx
   unfold spill
-  exact if_neg (by omega)
+  exact ite_eq_right (by omega)
 
 end Flurry.Neo.Allocation.Frame

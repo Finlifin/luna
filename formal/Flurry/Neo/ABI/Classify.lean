@@ -283,14 +283,14 @@ theorem mixed_rollback (c : Cursor) (d : Desc) (low : Bool)
     (full : 6 ≤ c.gp ∨ 8 ≤ c.fp) :
     sysvReserve c d 1 1 (.mixed low c.gp c.fp) = byval c d := by
   unfold sysvReserve
-  rw [if_neg (by omega)]
+  rw [ite_eq_right (by omega)]
 
 theorem fp_saturates (p : Platform) (layer : Layer) (c : Cursor)
     (d : Desc) (h : Homogeneous) (full : p.regs.fpArgs < c.fp + h.count) :
     (placeFP p layer c d h.elem h.count false).next.fp = p.regs.fpArgs := by
   unfold placeFP
   dsimp only
-  rw [if_neg (by omega)] <;> rfl
+  rw [ite_eq_right (by omega)] <;> rfl
 
 theorem anonymous_preserves_banks (layer : Layer) (c : Cursor) (d : Desc) :
     (darwinAnon layer c d).next.gp = c.gp ∧ (darwinAnon layer c d).next.fp = c.fp := by

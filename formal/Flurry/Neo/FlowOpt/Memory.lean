@@ -72,7 +72,7 @@ def decode (e : Env) (n : Node) (alignment : Nat) : Option Action := do
 
 theorem volatile_rejected (e : Env) (n : Node) (a : Nat) (h : n.flags.volatile = true) :
     decode e n a = none := by
-  simp [decode, h]
+  simp [decode, h, guard, failure]
 
 theorem conflicting_chain_rejected (n : Node) {i j : Nat}
     (hi : n.stateIn = [i]) (ho : n.stateOut = [j]) (hne : i ≠ j) :
@@ -172,7 +172,7 @@ theorem canStore_patch (m : Memory) (p q : Place) (x : Nat) :
 private theorem put_shadow (m : Memory) (base : Nat) (a b : Slot) :
     (m.put base a).put base b = m.put base b := by
   unfold Memory.put
-  apply congrArg (fun slots => { m with slots := slots })
+  simp only [Memory.mk.injEq, true_and, and_true]
   funext i
   by_cases hi : i = base <;> simp [hi]
 
@@ -183,7 +183,7 @@ theorem patch_shadow (p : Place) (x y : Nat) (m : Memory) :
     intro old a b i len
     funext j
     unfold replace
-    by_cases inSpan : i ≤ j ∧ j < i + len <;> simp only [inSpan, if_true, if_false]
+    by_cases inSpan : i ≤ j ∧ j < i + len <;> simp [inSpan]
   simp only [Place.patch, Memory.patch, put_here, overwrite, put_shadow]
 
 theorem patch_commute {p q : Place} (x y : Nat) (m : Memory)
@@ -197,7 +197,7 @@ theorem patch_commute {p q : Place} (x y : Nat) (m : Memory)
   · simp only [Place.patch, Memory.patch, put_other m _ _ _ key,
         put_other m _ _ _ (Ne.symm key)]
     unfold Memory.put
-    apply congrArg (fun slots => { m with slots := slots })
+    simp only [Memory.mk.injEq, true_and, and_true]
     funext i
     by_cases hi : i = p.target.storage
     · simp [hi, key]

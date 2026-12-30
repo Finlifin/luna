@@ -1,3 +1,4 @@
+import Flurry.Neo.Core
 import Flurry.Neo.Allocation.Graph
 
 /-! Forward and backward simulation over every finite path, including arbitrary
@@ -49,7 +50,7 @@ theorem no_material_sound (h : ∀ a ∈ arcs f cfg, a.plan.material = []) :
     MaterialSound f cfg cert run := by
   intro a ha _ _ _ _ _ _ _ v k hv
   rw [h a ha] at hv
-  exact List.not_mem_nil hv
+  exact (List.not_mem_nil hv).elim
 
 theorem walk_simulation (ok : validate f cfg cert = true)
     (remat : MaterialSound f cfg cert run) (src dst : Side)

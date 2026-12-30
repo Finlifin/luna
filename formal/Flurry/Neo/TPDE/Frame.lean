@@ -17,7 +17,7 @@ theorem alignUp_ge (n a : Nat) : n ≤ alignUp n a := by
 theorem alignUp_multiple (n a : Nat) (ha : 0 < a) : alignUp n a % a = 0 := by
   have le : 1 ≤ a := ha
   have hr := Nat.mod_lt n ha
-  simp only [alignUp, max_eq_left le]
+  simp only [alignUp, Nat.max_eq_left le]
   split
   · assumption
   · rw [Nat.add_mod, Nat.mod_eq_of_lt (show a - n % a < a by omega)]
@@ -133,18 +133,18 @@ theorem Frame.final_alignment (f : Frame) (gp vec : Nat) (calls stack : Bool) :
     (f.finish gp vec calls stack).total % 16 = 0 := by
   cases h : f.arch <;> simp only [finish, h]
   · rw [Nat.add_mod, alignUp_multiple _ 16 (by decide)]
-  · split
-    · exact alignUp_multiple _ _ (by decide)
-    · rfl
+  · split <;> split
+    all_goals first | rfl | exact alignUp_multiple _ 16 (by decide)
 
 theorem Frame.saved_space (f : Frame) (gp vec : Nat) (calls stack : Bool)
     (used : (f.finish gp vec calls stack).total ≠ 0) :
     f.cursor + (f.finish gp vec calls stack).saved ≤ (f.finish gp vec calls stack).total := by
   cases h : f.arch <;> simp only [finish, h] at used ⊢
   · exact Nat.le_trans (alignUp_ge _ _) (Nat.le_add_left _ _)
-  · split
-    · exact Nat.le_trans (Nat.add_le_add_right (alignUp_ge _ _) _) (alignUp_ge _ _)
-    next hn => exact False.elim (used (if_neg hn))
+  · generalize (if vec > 0 ∧ gp % 2 ≠ 0 then 1 else 0) = pad at used ⊢
+    split
+    · exact Nat.le_trans (Nat.add_le_add_right (alignUp_ge _ 16) _) (alignUp_ge _ 16)
+    next hn => exact False.elim (used (ite_eq_right hn))
 
 def FinalFrame.accepts (f : FinalFrame) (bound : Option Nat) : Bool :=
   decide (f.total < 2^32) && (bound.map (fun limit => decide (f.total ≤ limit))).getD true
