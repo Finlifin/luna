@@ -7581,10 +7581,12 @@ impl Instruction {
         TABLE[index].opcode.*
     }
 
-    pub fn schedule(self) -> ?ScheduleClass = TABLE[self.as(usize)].scheduling.*;
+    pub fn schedule(self) -> ?ScheduleClass =
+        TABLE[meta.enums.enum_variant_index(self.ref)].scheduling.*;
 
     -- LLVM order, padded with null after the last predicate.
-    pub fn predicates(self) -> Array<?Predicate, 3> = TABLE[self.as(usize)].requirements.*;
+    pub fn predicates(self) -> Array<?Predicate, 3> =
+        TABLE[meta.enums.enum_variant_index(self.ref)].requirements.*;
 
     pub fn has_predicate(self, needle: Predicate) -> bool {
         let items = self.predicates();
@@ -7596,7 +7598,7 @@ impl Instruction {
     }
 }
 
--- One row per instruction, indexed by its dense tag.
+-- One row per instruction, indexed by declaration order.
 static TABLE: Array<Entry, Instruction.COUNT> =
     [
         Entry { opcode: .absw_r, scheduling: .id(1472), requirements: [.has_cssc, null, null] },

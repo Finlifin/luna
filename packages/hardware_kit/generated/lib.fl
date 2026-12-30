@@ -2,3 +2,19 @@
 pub mod scheduling;
 pub mod x86;
 pub mod aarch64;
+
+test instruction_accessors_follow_the_full_declaration_order {
+    let last_x86 = x86.Instruction.at(x86.Instruction.COUNT - 1usize).unwrap();
+    std.panic.assert(last_x86 == x86.Instruction.xtest);
+    std.panic.assert_eq(last_x86.schedule().unwrap().number(), 2444u16);
+    std.panic.assert(last_x86.has_predicate(.has_rtm));
+    std.panic.assert(x86.Instruction.at(x86.Instruction.COUNT).is_none());
+
+    let first_arm = aarch64.Instruction.at(0usize).unwrap();
+    std.panic.assert_eq(first_arm.schedule().unwrap().number(), 1472u16);
+    std.panic.assert(first_arm.has_predicate(.has_cssc));
+    let last_arm = aarch64.Instruction.at(aarch64.Instruction.COUNT - 1usize).unwrap();
+    std.panic.assert(last_arm == aarch64.Instruction.zip_vg4_4z4z_s);
+    std.panic.assert(last_arm.schedule().is_none());
+    std.panic.assert(last_arm.has_predicate(.has_sme2));
+}
