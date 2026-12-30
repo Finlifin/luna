@@ -38,6 +38,14 @@ pub struct OpenInstanceKey {
 }
 
 impl OpenInstanceKey {
+    /// A staged ordinary argument requires instance-specific verification
+    /// even when the generic declaration has already been verified.
+    pub fn has_staged_ordinary_input(&self, pool: &SemanticPool) -> bool {
+        pool.extra_slice(self.ordinary_inputs)
+            .iter()
+            .any(|&word| word != OptTermId::NONE.0)
+    }
+
     /// Deterministic thread- and lane-independent 64-bit hash of this key.
     pub fn stable_hash(&self, pool: &SemanticPool) -> u64 {
         let mut h = StableHasher::new(domains::OPEN_KEY);

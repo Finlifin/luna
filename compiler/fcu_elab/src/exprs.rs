@@ -19403,10 +19403,9 @@ fn finish_decl_call_with_carried_env(
         }
         if is_gradual_any_fn
             && has_any_ret
-            && let Some(handle) = exec.open_instance_body(inst_id)
-            && let Some(spec_body) = elab.pt.fcu.body_store.get(handle)
+            && let Some(inference) = exec.open_instance_return(elab.pt.fcu, inst_id)
         {
-            match infer_open_instance_return_ty(elab.pt.fcu, &spec_body) {
+            match inference {
                 Ok(Some(inferred_ret)) => {
                     inst_ret_core = inferred_ret.core;
                     if term_contains_hole(elab.pool(), inst_ret_core, 0)
@@ -37904,7 +37903,7 @@ fn find_member_in_trait_hierarchy(
 /// Infer the concrete return type of a specialized gradual `Any`-returning open instance body,
 /// checking both the root tail expression and all non-closure `return` statements so a gradual
 /// function cannot silently transmute `A -> Any -> B` or return conflicting concrete types.
-fn infer_open_instance_return_ty(
+pub(crate) fn infer_open_instance_return_ty(
     fcu: &fcu::Fcu,
     body: &body_ir::BodyIr,
 ) -> Result<Option<TypeRef>, (TermId, TermId)> {

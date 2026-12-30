@@ -76,6 +76,16 @@ fn case_arm_of(fcu: &Fcu, head: &OwnedItem, arm: &OwnedItem) -> bool {
         })
 }
 
+type GradualReturn = Result<Option<TypeRef>, (TermId, TermId)>;
+
+#[derive(Clone, Copy)]
+struct OpenInstanceOutput {
+    body: BodyIrHandle,
+    // A call may need this after verification has released its body.
+    // Preserve the complete result, including incompatible return types.
+    inference: Option<GradualReturn>,
+}
+
 /// Production single-flight elaborator + comptime VM + verifier driver implementing [`UnitExecutor`].
 pub struct FcuElabExecutor {
     pub check_mode: bool,
@@ -84,7 +94,8 @@ pub struct FcuElabExecutor {
     decoded_files: RwLock<FxHashMap<FileId, Arc<OwnedFileHir>>>,
     flimg_pkg_indices: RwLock<FxHashMap<PackageId, Option<Arc<crate::flimg_codec::FlimgHirIndex>>>>,
     flimg_decoded_files: RwLock<FxHashMap<(PackageId, u32), Arc<OwnedFileHir>>>,
-    open_instance_bodies: RwLock<FxHashMap<OpenInstanceId, BodyIrHandle>>,
+    open_instances: RwLock<FxHashMap<OpenInstanceId, OpenInstanceOutput>>,
+    stream_instances: bool,
     pending_called_derives: RwLock<Vec<(DeclId, Vec<TermId>)>>,
     specialized_spec_bodies:
         RwLock<FxHashMap<(DeclId, SmallVec<[TermId; 4]>), Option<Arc<BodyIr>>>>,
@@ -105,9 +116,20 @@ impl FcuElabExecutor {
             decoded_files: RwLock::new(FxHashMap::default()),
             flimg_pkg_indices: RwLock::new(FxHashMap::default()),
             flimg_decoded_files: RwLock::new(FxHashMap::default()),
-            open_instance_bodies: RwLock::new(FxHashMap::default()),
+            open_instances: RwLock::new(FxHashMap::default()),
+            stream_instances: false,
             pending_called_derives: RwLock::new(Vec::new()),
             specialized_spec_bodies: RwLock::new(FxHashMap::default()),
+        }
+    }
+
+    /// Batch compilation lowers concrete monomorphizations independently.
+    /// It never exposes arbitrary open bodies for subsequent inspection.
+    /// Only the instance verifier and gradual result inference need them.
+    pub fn for_batch_compilation(check_mode: bool) -> Self {
+        Self {
+            stream_instances: true,
+            ..Self::new(check_mode)
         }
     }
 
@@ -195,21 +217,66 @@ impl FcuElabExecutor {
         }
     }
 
-    /// Record the [`BodyIrHandle`] produced for an [`OpenInstanceId`].
-    pub fn record_open_instance_body(&self, id: OpenInstanceId, handle: BodyIrHandle) {
-        self.open_instance_bodies
+    fn record_instance(&self, id: OpenInstanceId, output: OpenInstanceOutput) {
+        self.open_instances
             .write()
-            .expect("open_instance_bodies lock poisoned")
-            .insert(id, handle);
+            .expect("open_instances lock poisoned")
+            .insert(id, output);
     }
 
-    /// Lookup the [`BodyIrHandle`] produced for an [`OpenInstanceId`].
-    pub fn open_instance_body(&self, id: OpenInstanceId) -> Option<BodyIrHandle> {
-        self.open_instance_bodies
+    pub fn record_open_instance_body(&self, id: OpenInstanceId, handle: BodyIrHandle) {
+        self.record_instance(
+            id,
+            OpenInstanceOutput {
+                body: handle,
+                inference: None,
+            },
+        );
+    }
+
+    pub(crate) fn publish_open_instance(
+        &self,
+        fcu: &Fcu,
+        id: OpenInstanceId,
+        key: &semantic_pool::OpenInstanceKey,
+        body: BodyIr,
+    ) -> BodyIrHandle {
+        let inference = self
+            .stream_instances
+            .then(|| crate::exprs::infer_open_instance_return_ty(fcu, &body));
+        // Use the same criterion as the verifier's instance wave. Never
+        // replace an unverified staged body with an interface summary.
+        let body = if self.stream_instances && !key.has_staged_ordinary_input(&fcu.pool) {
+            BodyIrHandle::DROPPED
+        } else {
+            fcu.body_store.insert(Arc::new(body))
+        };
+        self.record_instance(id, OpenInstanceOutput { body, inference });
+        body
+    }
+
+    fn instance_output(&self, id: OpenInstanceId) -> Option<OpenInstanceOutput> {
+        self.open_instances
             .read()
-            .expect("open_instance_bodies lock poisoned")
+            .expect("open_instances lock poisoned")
             .get(&id)
             .copied()
+    }
+
+    pub fn open_instance_body(&self, id: OpenInstanceId) -> Option<BodyIrHandle> {
+        self.instance_output(id).map(|out| out.body)
+    }
+
+    pub(crate) fn open_instance_return(
+        &self,
+        fcu: &Fcu,
+        id: OpenInstanceId,
+    ) -> Option<GradualReturn> {
+        let output = self.instance_output(id)?;
+        output.inference.or_else(|| {
+            let body = fcu.body_store.get(output.body)?;
+            Some(crate::exprs::infer_open_instance_return_ty(fcu, &body))
+        })
     }
 
     /// Return an already-decoded [`OwnedFileHir`] for `file_id` if present in the executor cache
@@ -4544,6 +4611,24 @@ impl VerifyBodyProvider for ElabVerifyProvider<'_> {
             VerifyKey::DropGlue(_) => return Ok(None),
         };
         let body_opt = pt.fcu.body_store.get(handle);
+        if body_opt.is_none()
+            && let VerifyKey::Instance(id) = key
+        {
+            let file = pt
+                .fcu
+                .open_instances
+                .key(id)
+                .and_then(|k| pt.fcu.decls.meta(k.owner))
+                .map_or(FileId(0), |m| m.file);
+            return Err(pt.fcu.diags.emit(
+                AnalUnit::fn_verify(key),
+                file,
+                fcu::SourceSpan::DUMMY,
+                Severity::Error,
+                Some(2902),
+                format!("missing body for verification of open instance {}", id.0),
+            ));
+        }
         if let Some(body) = &body_opt {
             ensure_body_protocol_impl_headers(pt, self.exec, body);
         }

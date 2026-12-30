@@ -302,12 +302,7 @@ pub fn elaborate_and_check_fcu_with_executor(
                 let Some(key) = fcu.open_instances.key(inst_id) else {
                     continue;
                 };
-                let has_non_none_ordinary = fcu
-                    .pool
-                    .extra_slice(key.ordinary_inputs)
-                    .iter()
-                    .any(|&w| w != fcu::OptTermId::NONE.0);
-                if !has_non_none_ordinary {
+                if !key.has_staged_ordinary_input(&fcu.pool) {
                     continue;
                 }
                 let is_local_pkg = fcu

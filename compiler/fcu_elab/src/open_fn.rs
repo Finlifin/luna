@@ -9,8 +9,6 @@
 //!   abstracted into a `Hole`), enabling `is_default_allocator(allocator) == true` and
 //!   `DecideAllocErr(allocator) == []` (zero-`AllocErr` paradigm).
 
-use std::sync::Arc;
-
 use body_ir::{BodyFlags, ContractBoundary, FunctionPhase, SafetyLevel};
 use fcu::{
     AnalUnit, BodyIrHandle, DeclFlags, DeclId, ElabError, ElabResult, Fcu, GlobalRuntimeOrigin,
@@ -173,7 +171,7 @@ pub fn make_runtime_dependent_type_ref(
 }
 
 /// Elaborate `AnalUnit::OpenInstance(inst_id)` once under single-flight semantics, producing
-/// a canonical specialized [`body_ir::BodyIr`] stored in `Fcu::body_store`.
+/// a frozen specialized [`body_ir::BodyIr`] for the requested consumers.
 pub fn elaborate_open_instance(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -708,9 +706,8 @@ pub fn elaborate_open_instance(
     elab.validate_and_emit_freeze_boundary()?;
     elab.flush_warnings();
     let _synth_commit = elab.staged_synth.commit_to_fcu(elab.pt.fcu, elab.pt.tid);
-    let body_ir = Arc::new(elab.body.finish(root_expr));
-    let handle = elab.pt.fcu.body_store.insert(body_ir);
-    exec.record_open_instance_body(inst_id, handle);
+    let body_ir = elab.body.finish(root_expr);
+    let handle = exec.publish_open_instance(elab.pt.fcu, inst_id, &key, body_ir);
 
     Ok(handle.0)
 }

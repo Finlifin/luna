@@ -248,6 +248,32 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn batch_open_instance_keeps_gradual_results_without_staged_arguments() {
+    let source = r#"
+fn answer() -> Any { 21i32 }
+fn first() -> i32 { answer() }
+fn second() -> i32 { answer() }
+pub fn main() -> i32 { first() + second() }
+"#;
+    assert_check_ok("open_any_ret_reused", source);
+    assert_eq!(
+        build_and_run_opt("open_any_ret_reused", source, OptimizationLevel::O2),
+        42
+    );
+    assert_check_rejects(
+        "open_any_ret_conflict",
+        r#"
+fn pick(flag: bool) -> Any {
+    if flag { return 1i32; }
+    return true;
+}
+pub fn main() -> i32 { pick(false) }
+"#,
+        &["E2202", "incompatible concrete return types"],
+    );
+}
+
+#[test]
 fn issue_0039_any_gradual_positive_native() {
     let src = r#"
 struct Pair { a: i32, b: i32 }

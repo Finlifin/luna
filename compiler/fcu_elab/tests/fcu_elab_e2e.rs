@@ -929,6 +929,60 @@ fn quote_allocator_open_instance_sharing_and_default_allocator_zero_alloc_err() 
     );
     assert!(!report.has_errors(), "errors: {:?}", report.diagnostics);
     assert_eq!(report.open_instances_count, 2);
+    assert!(report.live_bodies >= 2);
+
+    // Batch builds retain bodies for staged verification, while an
+    // ordinary runtime instance needs only its frozen inference result.
+    let mut batch = Fcu::new(4);
+    let ingest = ingest_single_hir_package(&mut batch, "alloc_pkg", "src/alloc.fl", &pkg);
+    let owner = ingest.name_to_decl[&(PackageId(0), "push".to_string())];
+    let gid = batch
+        .runtime_origins
+        .get_or_intern(GlobalRuntimeOrigin::DefaultAllocator);
+    let alloc = batch
+        .pool
+        .intern_term(ThreadId::MAIN, &TermKey::RuntimeGlobal(gid));
+    let mut pt = batch.per_thread(ThreadId::MAIN);
+    let i32_ty = TypeRef::from_closed(TermId::I32);
+    let intern = |arg| {
+        canonicalize_and_intern_open_instance(
+            &pt,
+            owner,
+            &[TypeRef::from_closed(alloc)],
+            &[arg],
+            i32_ty,
+            |_| unreachable!("a global allocator has no holes"),
+        )
+        .0
+    };
+    let runtime = intern(None);
+    let staged = intern(Some(i32_ty));
+    let exec = FcuElabExecutor::for_batch_compilation(false);
+    let rep = elaborate_and_check_fcu_with_executor(
+        &batch,
+        &exec,
+        &[
+            AnalUnit::open_instance(runtime),
+            AnalUnit::open_instance(staged),
+        ],
+        4,
+    );
+    assert!(!rep.has_errors(), "{:?}", rep.diagnostics);
+    assert_eq!(
+        pt.ensure_open_instance(runtime, &exec).unwrap(),
+        fcu::BodyIrHandle::DROPPED
+    );
+    let handle = pt.ensure_open_instance(staged, &exec).unwrap();
+    assert!(batch.body_store.get(handle).is_some());
+    assert!(
+        pt.ensure_fn_verify(fcu::VerifyKey::Instance(staged), &exec)
+            .is_ok()
+    );
+    assert!(
+        pt.ensure_fn_verify(fcu::VerifyKey::Instance(runtime), &exec)
+            .is_err(),
+        "a missing body must never be verified as an interface"
+    );
 }
 
 // ── Test 4: Direct `comptime_vm` Const/Type Eval & NormalForm Non-Unfolding ─

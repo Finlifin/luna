@@ -606,7 +606,7 @@ pub fn prepare_fcu_inspect_snapshot(
         sysroot,
         cache_dir,
         jobs,
-        include_bodies,
+        SessionBodies::Inspect { include_bodies },
         false,
         None,
         &FcuTargetSpec::host(),
@@ -639,7 +639,9 @@ pub fn analyze_path_fcu_for_lsp(
         sysroot,
         cache_dir,
         jobs,
-        true,
+        SessionBodies::Inspect {
+            include_bodies: true,
+        },
         false,
         None,
         &target,
@@ -704,7 +706,16 @@ pub fn invoke_comptime_entry_fcu_with_options(
     let default_target = FcuTargetSpec::host();
     let eff_target = target.unwrap_or(&default_target);
     let sess = prepare_fcu_session(
-        entry, sysroot, cache_dir, jobs, true, false, None, eff_target, build_ctx, false,
+        entry,
+        sysroot,
+        cache_dir,
+        jobs,
+        SessionBodies::Build,
+        false,
+        None,
+        eff_target,
+        build_ctx,
+        false,
     )?;
     if sess.error_count > 0 {
         emit_fcu_diagnostics_to_stderr(&sess.diagnostics);
@@ -852,7 +863,7 @@ pub fn check_path_fcu_with_context(
         sysroot,
         cache_dir,
         jobs,
-        false,
+        SessionBodies::Check,
         false,
         None,
         eff_target,
@@ -962,13 +973,20 @@ impl From<String> for SessionPrepError {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SessionBodies {
+    Inspect { include_bodies: bool },
+    Check,
+    Build,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_fcu_session(
     entry: &Path,
     sysroot: &Path,
     cache_dir: &Path,
     jobs: usize,
-    include_bodies: bool,
+    bodies: SessionBodies,
     include_dev_dependencies: bool,
     protocol_overrides: Option<(&str, &str)>,
     target: &FcuTargetSpec,
@@ -980,7 +998,7 @@ fn prepare_fcu_session(
         sysroot,
         cache_dir,
         jobs,
-        include_bodies,
+        bodies,
         include_dev_dependencies,
         protocol_overrides,
         target,
@@ -997,7 +1015,7 @@ fn prepare_fcu_session_with_diagnostics(
     sysroot: &Path,
     cache_dir: &Path,
     jobs: usize,
-    include_bodies: bool,
+    bodies: SessionBodies,
     include_dev_dependencies: bool,
     protocol_overrides: Option<(&str, &str)>,
     target: &FcuTargetSpec,
@@ -1011,7 +1029,7 @@ fn prepare_fcu_session_with_diagnostics(
             sysroot,
             cache_dir,
             jobs,
-            include_bodies,
+            bodies,
             include_dev_dependencies,
             protocol_overrides,
             target,
@@ -1124,7 +1142,7 @@ fn prepare_fcu_session_once(
     sysroot: &Path,
     cache_dir: &Path,
     jobs: usize,
-    include_bodies: bool,
+    bodies: SessionBodies,
     include_dev_dependencies: bool,
     protocol_overrides: Option<(&str, &str)>,
     target: &FcuTargetSpec,
@@ -1190,6 +1208,11 @@ fn prepare_fcu_session_once(
         .preludes
         .iter()
         .all(|&id| (id as usize) < upstream_count);
+    let include_bodies = match bodies {
+        SessionBodies::Inspect { include_bodies } => include_bodies,
+        SessionBodies::Check => false,
+        SessionBodies::Build => true,
+    };
     let allow_primary_flimg_cache = !include_bodies
         && !debug_sources
         && protocol_overrides.is_none()
@@ -1857,7 +1880,12 @@ fn prepare_fcu_session_once(
     // ── Phase 6: Demand-Driven Parallel `fcu_elab` + `fcu_verify` ──────────────────────
     // And atomic `.flimg` emission for every freshly verified upstream package!
     let t_elab = Instant::now();
-    let exec = FcuElabExecutor::new(!include_bodies);
+    let exec = match bodies {
+        SessionBodies::Inspect { .. } => FcuElabExecutor::new(!include_bodies),
+        SessionBodies::Check | SessionBodies::Build => {
+            FcuElabExecutor::for_batch_compilation(!include_bodies)
+        }
+    };
 
     // Register well-known NormalFormRole bindings if present (generic — zero name special-casing
     // inside SemanticPool, purely driver-bound roles matching `AGENTS.md` §5).
@@ -2178,7 +2206,7 @@ pub fn build_path_fcu(
         sysroot,
         cache_dir,
         options.jobs,
-        true,
+        SessionBodies::Build,
         options.include_dev_dependencies,
         protos,
         &target_spec,
@@ -2445,7 +2473,7 @@ pub fn dispatch_pipeline_projections_fcu_with_sandbox(
         sysroot,
         cache_dir,
         jobs,
-        true,
+        SessionBodies::Build,
         false,
         None,
         &target_spec,
@@ -2819,7 +2847,7 @@ pub fn emit_artifact_path_fcu(
         sysroot,
         cache_dir,
         options.jobs,
-        true,
+        SessionBodies::Build,
         options.include_dev_dependencies,
         protos,
         &target_spec,
@@ -2933,7 +2961,7 @@ pub fn dump_iir_entry_fcu(
         sysroot,
         cache_dir,
         jobs,
-        true,
+        SessionBodies::Build,
         false,
         None,
         eff_target,
@@ -3025,7 +3053,7 @@ pub fn test_path_fcu_with_timeout(
         sysroot,
         cache_dir,
         options.jobs,
-        true,
+        SessionBodies::Build,
         true,
         protos,
         &target_spec,
