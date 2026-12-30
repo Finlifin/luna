@@ -36,6 +36,7 @@ impl Rotation {
         Self { c: x / d, s: y / d, length: d }
     }
 
+    ^attrs.pipeline.profile(.max_opt)
     fn rotate(self, a: Slice<f64>, n: usize, k: usize) {
         let scale = Simd<f64, 2>.splat(self.c);
         let signs: Array<f64, 2> = [self.s, -self.s];

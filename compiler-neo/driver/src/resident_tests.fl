@@ -296,11 +296,13 @@ test editor_indirect_initializer_rechecks_inferred_and_declared_types {
     let modules = "pub mod api; pub mod unrelated;";
     let use_alias = "pub mod api; pub mod unrelated; pub fn read() -> u32 { unrelated.call(42u32) }";
 
-    for def in [
-        inferred,
-        "pub const call: fn(u32) -> u32 = api.load;",
-        "pub static call: fn(u32) -> u32 = api.load;",
-    ] {
+    for
+        def in [
+            inferred,
+            "pub const call: fn(u32) -> u32 = api.load;",
+            "pub static call: fn(u32) -> u32 = api.load;",
+        ]
+    {
         var live = session();
         let caller = if def == inferred { use_alias } else { modules }
         let affected = if def == inferred { entry.as_str() } else { alias.as_str() }
@@ -524,10 +526,7 @@ test editor_relinked_generic_callers_preserve_only_unchanged_generated_types {
     let main = std.path.join_paths(root.as_str(), "main.fl");
     let api = std.path.join_paths(root.as_str(), "api.fl");
     let caller = std.path.join_paths(root.as_str(), "caller.fl");
-    let req = SemanticRequest {
-        path: root.as_str(),
-        sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
-    }
+    let req = SemanticRequest { path: root.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
     let entry =
         "pub mod api; pub mod caller; use numbers.Row; pub fn get(x:Row)->u32 { caller.run(x.code) }";
     let names = ["load", "fetch", "load", "fetch"];
@@ -588,7 +587,7 @@ test editor_relinked_generic_callers_exclude_inferred_signatures_and_private_met
                     .format(
                         "pub struct Probe where T {{}} impl Probe<T> where T {{ "
                         "fn route(n:T)->T {{ {}(n) }} }}",
-                        name
+                        name,
                     )
             } else {
                 std.fmt.format("fn route(n:T) where T {{ let _ = {}(n); }}", name)
@@ -641,14 +640,7 @@ fn rename_across_buffers(parametric: bool) {
             engine.set_overlay(adapter.as_str(), method.as_str()).unwrap();
             cold.set_overlay(adapter.as_str(), method.as_str()).unwrap();
         }
-        let caller =
-            std
-                .fmt
-                .format(
-                    "use api.{}; pub fn read() -> u32 {{ {}(21u32) }}",
-                    name,
-                    name,
-                );
+        let caller = std.fmt.format("use api.{}; pub fn read() -> u32 {{ {}(21u32) }}", name, name);
         engine.set_overlay(main.as_str(), exports.as_str()).unwrap();
         engine.set_overlay(api.as_str(), definition.as_str()).unwrap();
         engine.set_overlay(client.as_str(), caller.as_str()).unwrap();
@@ -746,12 +738,14 @@ test resident_relink_replaces_dependencies_without_a_consumer_edit {
     var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let root = luna_fcu.AnalUnit.of(.package_attrs, 0u32, .sub = 1u16);
     let key = luna_base.Digest256.blake3_str("relink");
-    let inputs = [
-        luna_fcu.Observation.new(.build_config_key, 0u64, luna_base.Digest128.ZERO),
-        resident.source(0usize, luna_base.Digest128.hash_str("consumer")),
-        resident.source(1usize, luna_base.Digest128.hash_str("old")),
-        resident.source(2usize, luna_base.Digest128.hash_str("new")),
-    ];
+    let inputs =
+        [
+            luna_fcu.Observation.new(.build_config_key, 0u64, luna_base.Digest128.ZERO),
+            resident.source(0usize, luna_base.Digest128.hash_str("consumer")),
+            resident.source(1usize, luna_base.Digest128.hash_str("old")),
+            resident.source(2usize, luna_base.Digest128.hash_str("new")),
+        ];
+
     -- Simulate a scope change outside these three files. The caller
     -- and both providers have byte-identical, previously clean sources.
     for round in 0usize..2usize {
@@ -920,6 +914,7 @@ test editor_contract_retry_rechecks_unvisited_bodies_before_accepting_repair {
         recover_index: true,
         editor: .hints(0usize, broken.len().as(usize)),
     }
+
     -- The invalid dependency body is unreachable until the consumer's
     -- contract has been registered. It must still be checked afterwards.
     editor.set_overlay(numbers.as_str(), "pub fn answer(x:u32)->u32 { false }").unwrap();
@@ -1256,10 +1251,7 @@ test editor_generated_structures_keep_numbering_through_contract_repair {
     let root = project.absolute("compiler-neo/driver/fixtures/wave5/app").unwrap();
     let numbers = project.absolute("compiler-neo/driver/fixtures/wave5/numbers/lib.fl").unwrap();
     let main = std.path.join_paths(root.as_str(), "main.fl");
-    let req = SemanticRequest {
-        path: root.as_str(),
-        sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
-    }
+    let req = SemanticRequest { path: root.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
     let source =
         "pub comptime fn BuildRow()->Type { meta.CompilerBuildStruct(.Row,[.code],[u32],0usize,false) } "
         "pub typealias Row = BuildRow();";
@@ -1295,10 +1287,7 @@ test editor_generated_structures_retire_on_generator_and_site_changes {
     let root = project.absolute("compiler-neo/driver/fixtures/wave5/app").unwrap();
     let numbers = project.absolute("compiler-neo/driver/fixtures/wave5/numbers/lib.fl").unwrap();
     let main = std.path.join_paths(root.as_str(), "main.fl");
-    let req = SemanticRequest {
-        path: root.as_str(),
-        sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
-    }
+    let req = SemanticRequest { path: root.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
     let source =
         "pub comptime fn BuildRow()->Type { meta.CompilerBuildStruct(.Row,[.code],[u32],0usize,false) } "
         "pub typealias Row = BuildRow();";
@@ -1603,4 +1592,181 @@ test editor_regenerates_after_an_external_strategy_change {
     engine.set_overlay(api.as_str(), valid).unwrap();
     let fixed = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(fixed.exit_code, 0i32);
+}
+
+test where_template_dependency_edits_invalidate_incrementally_and_outline_works {
+    let root = project.absolute("compiler-neo/driver/fixtures/wave65_edit").unwrap();
+    let entry = std.path.join_paths(root.as_str(), "src/lib.fl");
+    let api = std.path.join_paths(root.as_str(), "src/api.fl");
+    let site = std.path.join_paths(root.as_str(), "src/unrelated.fl");
+    let req = SemanticRequest { path: root.as_str(), file: api.as_str() }
+
+    let base_api =
+        "pub trait Alloc {}\n"
+        "pub struct DefAlloc {}\n"
+        "impl Alloc for DefAlloc {}\n"
+        "pub struct AltAlloc {}\n"
+        "impl Alloc for AltAlloc {}\n"
+        "pub struct BadAlloc {}\n"
+        "pub trait Extra {}\n"
+        "pub template where alloc_clause {\n"
+        "    .A: Type = DefAlloc,\n"
+        "    requires A :- Alloc,\n"
+        "}\n";
+    let consumer =
+        "use api.{Alloc, DefAlloc, AltAlloc, alloc_clause}\n"
+        "pub struct Buf where T, use alloc_clause { len: u32, }\n"
+        "pub fn make(n: u32) -> Buf<u8, .A = AltAlloc> where use alloc_clause { Buf<u8, .A = AltAlloc> { len: n } }\n"
+        "pub fn default_buf() -> Buf<u8> { Buf<u8> { len: 1u32 } }\n"
+        "pub fn run() -> u32 { let b = make<.A = DefAlloc>(3u32); let d = default_buf(); b.len + d.len }\n";
+
+    var engine = session();
+    engine.set_overlay(entry.as_str(), "pub mod api; pub mod unrelated;").unwrap();
+    engine.set_overlay(api.as_str(), base_api).unwrap();
+    engine.set_overlay(site.as_str(), consumer).unwrap();
+
+    -- 1. Baseline check + outline recognizes `template where` cleanly.
+    let first = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(first.exit_code, 0i32);
+    let outlined = engine.execute_semantic(.outline_cmd, req).unwrap();
+    std.panic.assert_eq(outlined.exit_code, 0i32);
+    std.panic.assert(outlined.payload.contains("alloc_clause"));
+
+    -- 2. Edit dependency template DEFAULT to violate `A :- Alloc` -> incremental check rejects.
+    let bad_default_api =
+        "pub trait Alloc {}\n"
+        "pub struct DefAlloc {}\n"
+        "impl Alloc for DefAlloc {}\n"
+        "pub struct AltAlloc {}\n"
+        "impl Alloc for AltAlloc {}\n"
+        "pub struct BadAlloc {}\n"
+        "pub trait Extra {}\n"
+        "pub template where alloc_clause {\n"
+        "    .A: Type = BadAlloc,\n"
+        "    requires A :- Alloc,\n"
+        "}\n";
+    engine.set_overlay(api.as_str(), bad_default_api).unwrap();
+    let bad_default = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(bad_default.exit_code, 1i32);
+
+    -- Verify clean check agrees with incremental check.
+    var clean1 = session();
+    clean1.set_overlay(entry.as_str(), "pub mod api; pub mod unrelated;").unwrap();
+    clean1.set_overlay(api.as_str(), bad_default_api).unwrap();
+    clean1.set_overlay(site.as_str(), consumer).unwrap();
+    std.panic.assert_eq(clean1.execute_semantic(.check_cmd, req).unwrap().exit_code, 1i32);
+
+    -- Recover after reverting default.
+    engine.set_overlay(api.as_str(), base_api).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+
+    -- 3. Edit dependency template CONSTRAINT -> incremental check rejects & recovers.
+    let bad_constraint_api =
+        "pub trait Alloc {}\n"
+        "pub struct DefAlloc {}\n"
+        "impl Alloc for DefAlloc {}\n"
+        "pub struct AltAlloc {}\n"
+        "impl Alloc for AltAlloc {}\n"
+        "pub struct BadAlloc {}\n"
+        "pub trait Extra {}\n"
+        "pub template where alloc_clause {\n"
+        "    .A: Type = DefAlloc,\n"
+        "    requires A :- Alloc,\n"
+        "    requires A :- Extra,\n"
+        "}\n";
+    engine.set_overlay(api.as_str(), bad_constraint_api).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 1i32);
+    engine.set_overlay(api.as_str(), base_api).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+
+    -- 4. Edit dependency template LABEL (`.A` -> `.MyAlloc`) -> incremental check rejects & recovers.
+    let bad_label_api =
+        "pub trait Alloc {}\n"
+        "pub struct DefAlloc {}\n"
+        "impl Alloc for DefAlloc {}\n"
+        "pub struct AltAlloc {}\n"
+        "impl Alloc for AltAlloc {}\n"
+        "pub struct BadAlloc {}\n"
+        "pub trait Extra {}\n"
+        "pub template where alloc_clause {\n"
+        "    .MyAlloc: Type = DefAlloc,\n"
+        "    requires MyAlloc :- Alloc,\n"
+        "}\n";
+    engine.set_overlay(api.as_str(), bad_label_api).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 1i32);
+    engine.set_overlay(api.as_str(), base_api).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+
+    -- 5. Semantic-preserving internal refactor (factoring via nested `template where`) succeeds.
+    let refactored_api =
+        "pub trait Alloc {}\n"
+        "pub struct DefAlloc {}\n"
+        "impl Alloc for DefAlloc {}\n"
+        "pub struct AltAlloc {}\n"
+        "impl Alloc for AltAlloc {}\n"
+        "pub struct BadAlloc {}\n"
+        "pub trait Extra {}\n"
+        "template where inner_alloc {\n"
+        "    .A: Type = DefAlloc,\n"
+        "    requires A :- Alloc,\n"
+        "}\n"
+        "pub template where alloc_clause {\n"
+        "    use inner_alloc,\n"
+        "}\n";
+    engine.set_overlay(api.as_str(), refactored_api).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+}
+
+test resident_where_template_file_stays_stable_on_unrelated_edits {
+    var engine = session();
+    let root = project.absolute("compiler-neo/driver/fixtures/wave65_edit").unwrap();
+    let entry = std.path.join_paths(root.as_str(), "src/lib.fl");
+    let api = std.path.join_paths(root.as_str(), "src/api.fl");
+    let site = std.path.join_paths(root.as_str(), "src/unrelated.fl");
+    let req = SemanticRequest { path: root.as_str() }
+
+    let tmpl_src =
+        "pub trait Marker {}\n"
+        "pub struct Def {}\n"
+        "impl Marker for Def {}\n"
+        "pub template where marker_clause {\n"
+        "    .M: Type = Def,\n"
+        "    requires M :- Marker,\n"
+        "}\n";
+    let consumer1 =
+        "use api.{Marker, Def, marker_clause}\n"
+        "pub fn use_tmpl() -> i32 where use marker_clause { 0i32 }\n"
+        "pub fn calc() -> i32 { 1i32 }\n";
+    let consumer2 =
+        "use api.{Marker, Def, marker_clause}\n"
+        "pub fn use_tmpl() -> i32 where use marker_clause { 0i32 }\n"
+        "pub fn calc() -> i32 { 2i32 }\n";
+    let consumer3 =
+        "use api.{Marker, Def, marker_clause}\n"
+        "pub fn use_tmpl() -> i32 where use marker_clause { 0i32 }\n"
+        "pub fn calc() -> i32 { 3i32 }\n";
+
+    engine.set_overlay(entry.as_str(), "pub mod api;\npub mod unrelated;\n").unwrap();
+    engine.set_overlay(api.as_str(), tmpl_src).unwrap();
+    engine.set_overlay(site.as_str(), consumer1).unwrap();
+
+    let first = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(first.exit_code, 0i32);
+
+    -- Editing the consumer repeatedly forces `expand_where_templates` to run while
+    -- `api.fl` (the template-defining file) is unchanged and reused. Its HIR owner
+    -- nodes must stay identical across revisions so resident reuse succeeds every time.
+    engine.set_overlay(site.as_str(), consumer2).unwrap();
+    let second = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(second.exit_code, 0i32);
+    let stats2 = engine.check_stats();
+    std.panic.assert(stats2.reused_hirs >= 1usize);
+    std.panic.assert(stats2.reused_files >= 1usize);
+
+    engine.set_overlay(site.as_str(), consumer3).unwrap();
+    let third = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(third.exit_code, 0i32);
+    let stats3 = engine.check_stats();
+    std.panic.assert(stats3.reused_hirs > stats2.reused_hirs);
+    std.panic.assert(stats3.reused_files > stats2.reused_files);
 }

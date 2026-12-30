@@ -964,6 +964,7 @@ struct Sources {
     index: luna_elab.SourceNames,
     items: luna_elab.LanguageItems,
     build: luna_elab.BuildInputs,
+    build_mount: ?luna_elab.BuildMount = null,
     attrs: ?luna_base.ModuleId,
     builtin_root: ?luna_base.ModuleId,
     sysroot_count: usize,
@@ -988,6 +989,7 @@ impl Sources {
         builtin_root: ?luna_base.ModuleId,
         count: usize,
         fuel: u64,
+        .build_mount: ?luna_elab.BuildMount = null,
         .upstream_scope: ?luna_resolve.ResolvedPackageSet = null,
         .upstream_files: Vec<UpstreamFileEntry> = Vec<UpstreamFileEntry>.new(),
         .upstream_derived: Vec<UpstreamDerivedEntry> = Vec<UpstreamDerivedEntry>.new(),
@@ -1003,6 +1005,7 @@ impl Sources {
             index: index,
             items: items,
             build: build,
+            build_mount: build_mount,
             attrs: attrs,
             builtin_root: builtin_root,
             sysroot_count: count,
@@ -1130,6 +1133,9 @@ impl Sources {
         source.source_names = self.index;
         source.language_items = self.items;
         source.build_inputs = self.build.*;
+        if self.build_mount is mount? do {
+            source.build_mount = mount;
+        }
         source.attrs_root = self.attrs.*;
         source.builtin_root = self.builtin_root.*;
         source.sysroot_count = self.sysroot_count.*;

@@ -16,10 +16,11 @@ use luna_base.{
     ModuleId,
     SymId,
     diag_codes,
+    emit_diag,
 }
 use luna_elab.{UnitInput, ingest_file}
 use luna_fcu.{Fcu, compiler_abi_hash, mount_cache_entry, publish_cache_entry}
-use project.{Project, link_owners, lower_inputs, read_project, resolve_inputs}
+use project.{Project, build_mount_for_project, link_owners, lower_inputs, read_project, resolve_inputs}
 use requests.{DriverCommand, DriverErr, DriverResponse, SemanticRequest, SessionOptions}
 use revisions.Revision;
 use source_map.SourceMap;
@@ -44,12 +45,38 @@ enum MountAttempt {
     cached_bundle,
 }
 
+fn sysroot_has_overlay(project: *Project, sources: *SourceMap, vfs: ?*vfs_kit.Vfs) -> bool {
+    let fs? = vfs else { return false; }
+    let sys_n = project.sysroot_count.*;
+    return false while sys_n == 0usize or fs.overlay_len() == 0usize;
+    for j in 0usize..fs.overlay_len() {
+        let ov_path: ?str = fs.overlay_path(j) match {
+            .present(p)? => p,
+            .hidden(p)? => p,
+            null => null,
+        };
+        let p? = ov_path else { continue; }
+        for si in 0usize..sys_n {
+            let entry_file = project.packages[si].entry.*;
+            if sources.name(entry_file) is entry_name? do {
+                if std.path.Path.new(entry_name).parent() is dir? do {
+                    if not dir.is_empty() and p.starts_with(dir.as_str()) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn select_upstream_tier(project: *Project) -> ?UpstreamTier {
     let total = project.packages.len();
     return null while total <= 1usize;
 
     let primary_idx = project.primary.*.index();
     let sysroot_count = project.sysroot_count.*;
+
     -- The six registered packages are a closed prefix. Selecting its last
     -- entry must not turn the other five into a partial upstream image.
     return null while primary_idx < sysroot_count;
@@ -85,6 +112,11 @@ fn upstream_flimg_path(cache_dir: str, key: Digest256) -> String {
 fn upstream_flres_path(cache_dir: str, key: Digest256) -> String {
     let hex = upstream_hex(key);
     std.fmt.format("{}/{}.up.flres", cache_dir, hex.as_str())
+}
+
+fn upstream_flobs_path(cache_dir: str, key: Digest256) -> String {
+    let hex = upstream_hex(key);
+    std.fmt.format("{}/{}.up.flobs", cache_dir, hex.as_str())
 }
 
 -- A prepared upstream image is an input, never an eviction target.
@@ -227,6 +259,17 @@ fn publish_upstream_cache(
         _ => return false,
     }
 
+    var up_wt_diags = Vec<CompilerDiag>.new();
+    let up_wt_res = luna_elab.expand_where_templates(up_fc.ref, up_files.as_slice())# {
+        emit_diag(d) => frontend.record(up_wt_diags.ref, d),
+    }
+    let up_wt_failed = (up_wt_res matches error _) or has_errors(up_wt_diags.ref);
+    up_wt_diags.reverse();
+    while up_wt_diags.pop() is d? do {
+        up_fc.ref.report(d);
+    }
+    return false while up_wt_failed;
+
     var problems = Vec<CompilerDiag>.new();
     let markers = collect_structural_markers(up_fc.ref, up_files.as_slice(), standard, paths.as_slice());
     var generated = derivations
@@ -306,12 +349,29 @@ fn publish_upstream_cache(
             }
         }
     }
+    for i in 0usize..up_files.len() {
+        let _ = luna_elab.publish_where_templates(up_fc.ref, up_files[i], ranges[i].*, .links = links.ref);
+    }
 
     let features = native_attrs.effective_feature_names(project.isa_features.*, project.target_features.*);
-    let snapshot = luna_elab
-        .BuildInputs
-        .capture(up_fc.ref, project.build_mode.*, .enabled = features.as_slice())! {
-        _ => return false,
+    -- Never write project-specific values into shared sysroot images.
+    -- Only non-sysroot upstream tiers receive per-package BuildMount data.
+    let use_up_mount = tier.upstream_count > project.sysroot_count.*;
+    var up_mount: ?luna_elab.BuildMount = if use_up_mount {
+        build_mount_for_project(up_fc.ref, project, opts.target, .pkg_limit = tier.upstream_count)! {
+            _ => return false,
+        }
+    } else {
+        null
+    }
+    let snapshot = if up_mount.ref is m? do {
+        m.fallback.*
+    } else {
+        luna_elab
+            .BuildInputs
+            .capture(up_fc.ref, project.build_mode.*, .enabled = features.as_slice())! {
+            _ => return false,
+        }
     }
     let source_names = luna_elab.SourceNames.collect(up_files.as_slice(), ranges.as_slice());
 
@@ -322,6 +382,9 @@ fn publish_upstream_cache(
         for i in 0usize..up_files.len() {
             var input = UnitInput.new(up_files[i], ranges[i].*).unwrap();
             input.build_inputs = snapshot;
+            if up_mount.ref is m? do {
+                input.build_mount = m;
+            }
             input.source_names = source_names.ref;
             input.links = links.ref;
             input.memo = memo.ref;
@@ -336,6 +399,7 @@ fn publish_upstream_cache(
             input.module_name = modules.values.get(up_files[i].module.*.index());
             inputs.push(input);
         }
+
         -- Collect once from the complete file list. All workers borrow
         -- the same finalized table through the last joined analysis.
         if inputs.get(0usize) is first? do {
@@ -399,6 +463,7 @@ fn publish_upstream_cache(
             flimg_path.as_str(),
             .include_all_bodies = true,
             .durability_fsync = false,
+            .jobs = opts.jobs.as(usize),
         )! {
         _ => return false,
     }
@@ -442,6 +507,11 @@ fn publish_upstream_cache(
         template_words: template_words,
     }
     let flres_path = upstream_flres_path(cache_dir, tier.key);
+    let flres_jobs =
+        (requests.effective_workers(opts.jobs)! {
+            _ => 1usize,
+        })
+            .as(u16);
     luna_resolve
         .write_flres_file(
             flres_path.as_str(),
@@ -449,9 +519,19 @@ fn publish_upstream_cache(
             meta.ref,
             sources,
             up_fc.ref.strings,
-            .jobs = opts.jobs,
+            .jobs = flres_jobs,
         )! {
         _ => return false,
+    }
+    if up_mount.ref is m? do {
+        let up_obs = m.snapshot_observations();
+        if not up_obs.is_empty() {
+            let flobs_path = upstream_flobs_path(cache_dir, tier.key);
+            let obs_bytes = luna_elab.encode_observations(up_obs.as_slice());
+            native_pipeline_hydrate.publish_file_atomic(flobs_path.as_str(), obs_bytes.as_slice(), false)! {
+                _ => {},
+            }
+        }
     }
     true
 }
@@ -484,6 +564,7 @@ fn compile_mounted(
     .prof: ?*timings.PhaseTimings = null,
     .inc_ctx: ?*codegen_cache.IncrementalContext = null,
     .cancel: ?*cancellation.Token = null,
+    .obs_out: ?*Vec<luna_elab.BuildObservation> = null,
 ) -> !DriverErr MountAttempt
 where
     requires separated(fc, union_view(project, sources, diags, origins_out)),
@@ -496,6 +577,7 @@ where
 
     let t_res = timings.mark_opt(prof);
     let abi = compiler_abi_hash(target);
+    let flres_jobs = requests.effective_workers(jobs)!.as(u16);
     let bundle = luna_resolve
         .read_flres_file(
             flres_path.as_str(),
@@ -503,7 +585,7 @@ where
             fc.strings,
             .expected_abi = abi,
             .expected_key = tier.key,
-            .jobs = jobs,
+            .jobs = flres_jobs,
             .defer_templates = true,
         )! {
         _ => {
@@ -608,7 +690,7 @@ where
         pipeline_session
             .needs_upstream_syntax(fc, user_files.as_slice(), links.as_slice(), upstream_decl_end);
     if needs_syntax {
-        metadata.ref.load_templates(flres_path.as_str(), jobs)! {
+        metadata.ref.load_templates(flres_path.as_str(), flres_jobs)! {
             _ => {
                 if not read_only {
                     evict_upstream_files(flres_path.as_str(), flimg_path.as_str());
@@ -727,6 +809,18 @@ where
     let pre_user_count = all_files.len();
     all_files.append(user_files.ref);
 
+    var mount_wt_diags = Vec<CompilerDiag>.new();
+    let mount_wt_res = luna_elab
+        .expand_where_templates(fc, all_files.as_slice(), .links = links.as_slice())# {
+        emit_diag(d) => frontend.record(mount_wt_diags.ref, d),
+    }
+    let mount_wt_failed = (mount_wt_res matches error _) or has_errors(mount_wt_diags.ref);
+    mount_wt_diags.reverse();
+    while mount_wt_diags.pop() is d? do {
+        fc.report(d);
+    }
+    return error DriverErr.CompilationFailed while mount_wt_failed;
+
     if has_user_derive {
         var problems = Vec<CompilerDiag>.new();
         let markers =
@@ -822,6 +916,9 @@ where
                 );
         }
     }
+    for i in pre_user_count..all_files.len() {
+        let _ = luna_elab.publish_where_templates(fc, all_files[i], all_ranges[i].*, .links = links.ref);
+    }
 
     if inc_ctx is ctx? do {
         let files_all_snap = all_files.as_slice();
@@ -910,12 +1007,8 @@ where
     for i in 0usize..project.packages.len() {
         names.push(project.packages[i].name.*);
     }
-    let features = native_attrs.effective_feature_names(project.isa_features.*, project.target_features.*);
-    let snapshot = luna_elab
-        .BuildInputs
-        .capture(fc, project.build_mode.*, .enabled = features.as_slice())! {
-        _ => return error DriverErr.CompilationFailed,
-    }
+    let build_mount = build_mount_for_project(fc, project, target)!;
+    let snapshot = build_mount.fallback;
 
     -- The ordinary name and trait indexes exclude mounted declarations
     -- already represented by metadata. Inherent constants also need the
@@ -939,6 +1032,7 @@ where
         for i in user_start..all_files.len() {
             var input = UnitInput.new(all_files[i], all_ranges[i].*).unwrap();
             input.build_inputs = snapshot;
+            input.build_mount = build_mount.ref;
             input.source_names = source_names.ref;
             input.links = links.ref;
             input.memo = memo.ref;
@@ -988,6 +1082,22 @@ where
         projections
     }
 
+    if obs_out is dest? do {
+        var combined = build_mount.ref.snapshot_observations();
+        if tier.upstream_count > project.sysroot_count.* {
+            let up_flobs = upstream_flobs_path(cache_dir, tier.key);
+            if std.fs.path_exists(up_flobs.as_str()) {
+                if native_hotpatch.read_file_exact_bytes(up_flobs.as_str()) is raw_obs? do {
+                    if luna_elab.decode_observations(raw_obs.as_slice()) is parsed? do {
+                        for oi in 0usize..parsed.len() {
+                            combined.push(parsed[oi].clone_obs());
+                        }
+                    }
+                }
+            }
+        }
+        dest.* = combined;
+    }
     let destination: ?*codegen.Bindings = if cleanup.active() { cleanup.ref.bindings } else { bindings }
     if destination is output? do {
         if cleanup.active() or keep_sources or not projections.is_empty() or codegen.needs_sources(fc) {
@@ -1008,6 +1118,7 @@ where
                         builtin_root,
                         sysroot_count,
                         fuel,
+                        .build_mount = build_mount,
                         .upstream_scope = scope,
                         .hydration = hydration,
                         .upstream_files = upstream_files,
@@ -1204,6 +1315,7 @@ fn compile(
     .prof: ?*timings.PhaseTimings = null,
     .inc_ctx: ?*codegen_cache.IncrementalContext = null,
     .cancel: ?*cancellation.Token = null,
+    .obs_out: ?*Vec<luna_elab.BuildObservation> = null,
 ) -> !DriverErr ?DeclId
 where
     requires separated(project.asts, fc.strings),
@@ -1253,6 +1365,7 @@ where
         resident.copy_diagnostics(diags, builder.front_messages);
         luna_resolve
             .restore_expansion_diagnostics(builder.front_messages, scope.tree.expansions.as_slice());
+
         -- A recovered tree can supply navigation but is never safe to elaborate.
         if has_errors(diags) {
             builder.tree.* = scope.tree;
@@ -1262,6 +1375,7 @@ where
     }
     timings.analysis_boundary("prepare");
     let t_elab = timings.mark_opt(prof);
+
     -- The driver owns this record independently of FCU storage that
     -- can be retired by a resident refresh.
     project.analysis.reset();
@@ -1283,6 +1397,7 @@ where
             .cancel = cancel,
             .keep_sources = keep_sources,
             .inc_ctx = inc_ctx,
+            .obs_out = obs_out,
         );
     timings.add_elab_us(prof, t_elab);
     cancellation.checkpoint(cancel)!;
@@ -1311,9 +1426,11 @@ fn compile_resolved(
     .keep_sources: bool = false,
     .inc_ctx: ?*codegen_cache.IncrementalContext = null,
     .cancel: ?*cancellation.Token = null,
+    .obs_out: ?*Vec<luna_elab.BuildObservation> = null,
 ) -> !DriverErr ?DeclId
 where
     requires separated(progress'reach, fc),
+    requires separated(fc, project),
 {
     cancellation.checkpoint(cancel)!;
     var files = Vec<luna_hir.FileHir>.new();
@@ -1348,9 +1465,102 @@ where
     root_pkgs.extend_from_slice(project.roots.as_slice());
 
     let paths = module_paths<scope>(fc)!;
+    var need_wt_expand = revision.is_none();
+    if revision is edit? do {
+        for fi in 0usize..files.len() {
+            continue while edit.was_hir_reused(files[fi].file.*);
+            let f = files[fi];
+            for oi in 0usize..f.owner_count() {
+                if f.owners_slice()[oi].item_tag.* == .where_template {
+                    need_wt_expand = true;
+                    break;
+                }
+            }
+            break while need_wt_expand;
+            for ni in 0usize..f.node_count() {
+                let nid = luna_hir.HirNodeId.new(ni).unwrap();
+                if f.element(nid) matches .clause(.where_use)? {
+                    need_wt_expand = true;
+                    break;
+                }
+            }
+            break while need_wt_expand;
+        }
+    }
+
+    -- Snapshot pre-expansion words for freshly lowered template-defining files,
+    -- and carry forward saved pre-expansion words for reused template files so
+    -- future revisions can run `expand_where_templates` against temporary clones
+    -- without mutating reused `FileHir` owners or node counts.
+    var saved_reused = Vec<Tuple<usize, luna_hir.FileHir>>.new();
+    if revision is edit? do {
+        var identity_syms = Vec<SymId>.new();
+        for fi in 0usize..files.len() {
+            var has_template = false;
+            let f = files[fi];
+            for oi in 0usize..f.owner_count() {
+                if f.owners_slice()[oi].item_tag.* == .where_template {
+                    has_template = true;
+                    break;
+                }
+            }
+            continue while not has_template;
+            if edit.was_hir_reused(f.file.*) {
+                if edit.carry_pre_wt(f.file.*) is words? do {
+                    if need_wt_expand {
+                        if identity_syms.is_empty() {
+                            identity_syms = Vec<SymId>.with_capacity(fc.strings.len());
+                            for si in 0usize..fc.strings.len() {
+                                identity_syms.push(SymId.new(si.as(u32)).unwrap());
+                            }
+                        }
+                        if
+                            luna_hir
+                                .read_hir_words(
+                                    f.pkg.*,
+                                    f.file.*,
+                                    f.module.*,
+                                    words.as_slice(),
+                                    identity_syms.as_slice(),
+                                ) is cloned? do
+                        {
+                            let last = files.len();
+                            files.push(cloned);
+                            let _ = files.swap(fi, last);
+                            let original = files.pop().unwrap();
+                            saved_reused.push((fi, original));
+                        }
+                    }
+                }
+            } else {
+                var words = Vec<u32>.new();
+                luna_hir.append_hir_words(f, words.ref);
+                edit.save_pre_wt(f.file.*, words);
+            }
+        }
+    }
+    if need_wt_expand {
+        var wt_diags = Vec<CompilerDiag>.new();
+        let wt_res = luna_elab.expand_where_templates(fc, files.as_slice())# {
+            emit_diag(d) => frontend.record(wt_diags.ref, d),
+        }
+        while saved_reused.pop() is (fi, original)? do {
+            let last = files.len();
+            files.push(original);
+            let _ = files.swap(fi, last);
+            let _ = files.pop();
+        }
+        let wt_failed = (wt_res matches error _) or has_errors(wt_diags.ref);
+        wt_diags.reverse();
+        while wt_diags.pop() is d? do {
+            fc.report(d);
+        }
+        return error DriverErr.CompilationFailed while wt_failed;
+    }
     var problems = Vec<CompilerDiag>.new();
     let markers = collect_structural_markers(fc, files.as_slice(), standard, paths.as_slice());
     cancellation.checkpoint(cancel)!;
+
     -- The revision cache is consumed during expansion. Keep the entry
     -- spelling independent until both selection and HIR capture finish.
     let entry_name = String.from_str(entry);
@@ -1392,7 +1602,7 @@ where
     if revision is edit? do {
         let before = fc.decls.len();
         let synthetic = fc.decls.synth_count();
-        edit.prepare(fc, files.ref, project.original_files.*);
+        edit.prepare(fc, files.ref, project.original_files.*, .sources = sources);
         if timings.is_enabled() {
             var dirty = 0usize;
             for k in 0usize..edit.changed.len() {
@@ -1435,10 +1645,15 @@ where
         cursor += range.len();
         let input = UnitInput.new(files[i], range).unwrap();
         link_owners(input, links.ref)!;
+
         -- The interner is carried forward whenever a revision is
         -- refreshed. Tokens, operator suffixes and decoded strings in
         -- clean HIR inputs are already interned against that same pool.
-        let prepare = if revision is edit? do { not edit.incremental.* or edit.changed[i].* } else { true }
+        let prepare = if revision is edit? do {
+            not edit.incremental.* or edit.changed[i].* or edit.span_shifted.get(i).unwrap_or(false)
+        } else {
+            true
+        }
         if prepare {
             luna_elab.prepare_literals(fc, input);
         }
@@ -1454,6 +1669,9 @@ where
         }
 
         ranges.push(range);
+    }
+    for i in 0usize..files.len() {
+        let _ = luna_elab.publish_where_templates(fc, files[i], ranges[i].*, .links = links.ref);
     }
 
     if inc_ctx is ctx? do {
@@ -1490,9 +1708,8 @@ where
         }
     }
 
-    let snapshot = luna_elab.BuildInputs.capture(fc, build_mode, .enabled = features.as_slice())! {
-        _ => return error DriverErr.CompilationFailed,
-    }
+    let build_mount = build_mount_for_project(fc, project, fc.target.*)!;
+    let snapshot = build_mount.fallback;
 
     cancellation.checkpoint(cancel)!;
     let source_names = luna_elab.SourceNames.collect(files.as_slice(), ranges.as_slice());
@@ -1509,6 +1726,7 @@ where
             cancellation.checkpoint(cancel)!;
             var input = UnitInput.new(files[i], ranges[i].*).unwrap();
             input.build_inputs = snapshot;
+            input.build_mount = build_mount.ref;
             input.source_names = source_names.ref;
             input.links = links.ref;
             input.memo = memo.ref;
@@ -1572,6 +1790,9 @@ where
         projections
     }
 
+    if obs_out is dest? do {
+        dest.* = build_mount.ref.snapshot_observations();
+    }
     let destination: ?*codegen.Bindings = if cleanup.active() { cleanup.ref.bindings } else { bindings }
     if destination is output? do {
         if cleanup.active() or keep_sources or not projections.is_empty() or codegen.needs_sources(fc) {
@@ -1592,6 +1813,7 @@ where
                         builtin_root,
                         sysroot_count,
                         fuel,
+                        .build_mount = build_mount,
                     );
         }
     } else if revision is edit? do {
@@ -1708,7 +1930,9 @@ fn process(
     .vfs: ?*vfs_kit.Vfs = null,
     .state: ?*resident.Session = null,
 ) -> !DriverErr DriverResponse {
-    let opts = native_attrs.resolve_cpu(options);
+    var opts = native_attrs.resolve_cpu(options);
+    opts.jobs = requests.effective_workers(opts.jobs)!.as(u16);
+
     -- Resolve the artifact directory once for the entire native request.
     -- Keep the original request for project keys and sysroot publication:
     -- only an explicit directory should redirect the shared upstream tier.
@@ -1718,7 +1942,11 @@ fn process(
             and not opts.no_cache
             and (opts.backend == .tpde or opts.backend == .max_opt)
             and opts.hydrate_mode != .hotpatch
-    { codegen_cache.directory(req.cache_dir, false)! } else { String.new() }
+    {
+        codegen_cache.directory(req.cache_dir, false)!
+    } else {
+        String.new()
+    }
     var build_req = req;
     if not artifact_dir.is_empty() {
         build_req.cache_dir = artifact_dir.as_str();
@@ -1772,6 +2000,11 @@ fn process_request(
 
     timings.analysis_boundary("project");
     let t_read = prof.ref.mark();
+    let cfg_cache: ?*config_eval.ConfigEvalCache = if state is shared? do {
+        shared.config_cache
+    } else {
+        null
+    }
     let project = read_project(
         req,
         opts,
@@ -1782,6 +2015,7 @@ fn process_request(
         .diagnostics = diags.ref,
         .watch = if editor { watch.ref } else { null },
         .cancel = cancel,
+        .config_cache = cfg_cache,
     )! {
         .CompilationFailed
             if has_errors(
@@ -1833,6 +2067,7 @@ fn process_request(
     -- decode sealed CGU products and re-hydrate ELF64 without re-running front/mid-end.
     if vfs.is_none() and diags.is_empty() {
         var exact_digest = Digest128.ZERO;
+        var exact_ext_deps = Vec<codegen_cache.ExternalInputDep>.new();
         if
             codegen_cache
                 .try_exact_bundle_hydrate(
@@ -1843,11 +2078,20 @@ fn process_request(
                     fc.ref,
                     if cache_executable { exact_digest.ref } else { null },
                     .prof = prof.ref,
+                    .ext_deps_out = exact_ext_deps.ref,
                 )
         {
             if cache_executable {
                 native_hotpatch
-                    .persist_executable(project.ref, build_req, opts, exact_digest, diags.ref, input_files);
+                    .persist_executable(
+                        project.ref,
+                        build_req,
+                        opts,
+                        exact_digest,
+                        diags.ref,
+                        input_files,
+                        .ext_deps = exact_ext_deps.as_slice(),
+                    );
             }
             prof.ref.report_if_enabled();
             return DriverResponse {
@@ -1864,6 +2108,9 @@ fn process_request(
             and not req.cache_dir.is_empty()
             and (cmd == .check_cmd or cmd == .inspect_cmd(.verify_insp));
     let checkable = not opts.no_cache and (cmd == .check_cmd or cmd == .inspect_cmd(.verify_insp));
+
+    var probe_fc = Fcu.new(opts.target);
+    let probe_mount = build_mount_for_project(probe_fc.ref, project.ref, opts.target)!;
 
     if checkable {
         if state is shared? do {
@@ -1884,27 +2131,77 @@ fn process_request(
                     diagnostics: hit.diagnostics,
                 }
             }
+            if shared.lookup_candidate(req, cmd, project.ref, probe_mount.ref) is cand_hit? do {
+                if cand_hit.sources is restored? do {
+                    sources = restored;
+                }
+                return DriverResponse {
+                    exit_code: cand_hit.status,
+                    analysis: cand_hit.analysis,
+                    payload: cand_hit.text,
+                    sources: sources,
+                    diagnostics: cand_hit.diagnostics,
+                }
+            }
         }
     }
 
     if cache {
         var image = Fcu.new(opts.target);
-        let tier = if vfs.is_none() { select_upstream_tier(project.ref) } else { null }
+        let tier: ?UpstreamTier = if vfs.is_none() {
+            select_upstream_tier(project.ref)
+        } else if
+            project.sysroot_count > 0usize
+                and project.primary.index() >= project.sysroot_count
+                and not sysroot_has_overlay(project.ref, sources.ref, vfs)
+        {
+            UpstreamTier { upstream_count: project.sysroot_count, key: project.sysroot_key }
+        } else {
+            null
+        }
         if cached_from(image.ref, req, project.key, cmd, .jobs = opts.jobs, .tier = tier)! is hot? do {
-            if state is shared? do {
-                shared.stats.mounts.* += 1usize;
-
-                if cmd == .check_cmd {
-                    shared.store(req, project.ref, sources.ref, image, 0i32, diags.ref)!;
+            -- Validate any persisted `.flobs` build observations before accepting.
+            let obs_path = std.fmt.format("{}/{}.flobs", req.cache_dir, upstream_hex(project.key).as_str());
+            var obs_valid = true;
+            var loaded_obs = Vec<luna_elab.BuildObservation>.new();
+            if std.fs.path_exists(obs_path.as_str()) {
+                if native_hotpatch.read_file_exact_bytes(obs_path.as_str()) is raw_obs? do {
+                    if luna_elab.decode_observations(raw_obs.as_slice()) is parsed_obs? do {
+                        obs_valid = probe_mount.ref.revalidate_all(parsed_obs.as_slice());
+                        loaded_obs = parsed_obs;
+                    } else {
+                        obs_valid = false;
+                    }
+                } else {
+                    obs_valid = false;
                 }
             }
+            if obs_valid {
+                if state is shared? do {
+                    shared.stats.mounts.* += 1usize;
 
-            return DriverResponse { exit_code: 0i32, payload: hot, sources: sources, diagnostics: diags }
+                    if cmd == .check_cmd {
+                        shared
+                            .store(
+                                req,
+                                project.ref,
+                                sources.ref,
+                                image,
+                                0i32,
+                                diags.ref,
+                                .build_observations = loaded_obs,
+                            )!;
+                    }
+                }
+
+                return DriverResponse { exit_code: 0i32, payload: hot, sources: sources, diagnostics: diags }
+            }
         }
     }
 
     cancellation.checkpoint(cancel)!;
     var edit = Revision {}
+    var recorded_build_obs = Vec<luna_elab.BuildObservation>.new();
     if checkable and cmd == .check_cmd {
         if state is shared? do {
             shared.stats.checks.* += 1usize;
@@ -1916,7 +2213,15 @@ fn process_request(
                 let epoch = shared.epochs.remove(old).unwrap();
                 if not cache or editor {
                     resident
-                        .adopt(epoch, project.ref, sources.ref, fc.ref, edit.ref, .defer_check = editor);
+                        .adopt(
+                            epoch,
+                            project.ref,
+                            sources.ref,
+                            fc.ref,
+                            edit.ref,
+                            .defer_check = editor,
+                            .mount = probe_mount.ref,
+                        );
                 }
             }
         }
@@ -1947,6 +2252,7 @@ fn process_request(
     let use_p13_stack =
         p13_dump
             or (native and (opts.backend != .llvm or (opts.target.arch == .wasm32 and not llvm_only_cmd)));
+
     -- Automatic roots need the original binders for omitted arguments.
     let keep_codegen_sources = use_p13_stack or (entry.is_empty() and native_build.emits_module(cmd, req));
     var bindings = codegen.Bindings {}
@@ -1984,7 +2290,12 @@ fn process_request(
             codegen_cache
                 .inc_bundle_path(build_req.cache_dir, project.ref, active_be, opts, build_req) is bpath? do
         {
-            let loaded_bundle = codegen_cache.load_inc_bundle(bpath.as_str());
+            var loaded_bundle = codegen_cache.load_inc_bundle(bpath.as_str());
+            if loaded_bundle.ref is b? do {
+                if not codegen_cache.validate_external_deps(b.external_deps.as_slice()) {
+                    loaded_bundle = null;
+                }
+            }
             inc_ctx_storage.bundle_path = bpath;
             inc_ctx_storage.bundle = loaded_bundle;
             has_inc_ctx = true;
@@ -1996,11 +2307,32 @@ fn process_request(
         null
     }
 
-    -- A whole-project miss can still use the upstream image. An overlay or
-    -- live revision has its own source identities and must not take this path.
-    if vfs.is_none() and edit.warm_revisions == 0usize {
+    -- A whole-project miss can still use the upstream image. When an overlay is
+    -- active outside sysroot in a non-resident CLI check/build, only the
+    -- content-addressed sysroot prefix may mount so overlaid user packages always
+    -- elaborate fresh from `sources`. Resident/editor worlds stay unmounted so
+    -- navigation and incremental revisions survive across edits.
+    let allow_upstream_mount =
+        edit.warm_revisions == 0usize
+            and not editor
+            and (state.is_none() or not req.cache_dir.is_empty() or native);
+    let overlay_sysroot_only =
+        vfs.is_some()
+            and allow_upstream_mount
+            and project.sysroot_count > 0usize
+            and project.primary.index() >= project.sysroot_count
+            and not sysroot_has_overlay(project.ref, sources.ref, vfs);
+    if (vfs.is_none() or overlay_sysroot_only) and allow_upstream_mount {
         if upstream_cache_dir is udir? do {
-            if select_upstream_tier(project.ref) is tier? do {
+            let selected_tier: ?UpstreamTier = if overlay_sysroot_only {
+                UpstreamTier {
+                    upstream_count: project.sysroot_count,
+                    key: project.sysroot_key,
+                }
+            } else {
+                select_upstream_tier(project.ref)
+            }
+            if selected_tier is tier? do {
                 -- Lookup hierarchy:
                 -- 1. Project-local full upstream tier in `udir`.
                 -- 2. Explicit readonly `LUNA_PREBUILT_DIR` (never written or evicted).
@@ -2016,6 +2348,16 @@ fn process_request(
                 var mount_dir = String.from_str(udir.as_str());
                 var mount_ro = false;
                 if not has_upstream_pair(udir.as_str(), tier.key) {
+                    if
+                        project.sysroot_count > 0usize
+                            and tier.upstream_count > project.sysroot_count
+                            and has_upstream_pair(udir.as_str(), project.sysroot_key)
+                    {
+                        mount_tier = UpstreamTier {
+                            upstream_count: project.sysroot_count,
+                            key: project.sysroot_key,
+                        }
+                    } else {
                     if explicit_prebuilt is pdir? do {
                         if prepared_tier(project.ref, tier, udir.as_str(), pdir.as_str()) is pt? do {
                             mount_tier = pt;
@@ -2043,6 +2385,7 @@ fn process_request(
                             mount_ro = true;
                         }
                     }
+                    }
                 }
                 let first_try = compile_mounted(
                     fc.ref,
@@ -2063,6 +2406,7 @@ fn process_request(
                     .cancel = cancel,
                     .prof = prof.ref,
                     .inc_ctx = maybe_inc_ctx,
+                    .obs_out = recorded_build_obs.ref,
                 )! {
                     .CompilationFailed => {
                         code = 1i32;
@@ -2156,6 +2500,7 @@ fn process_request(
                                 .cancel = cancel,
                                 .prof = prof.ref,
                                 .inc_ctx = maybe_inc_ctx,
+                                .obs_out = recorded_build_obs.ref,
                             )! {
                                 .CompilationFailed => {
                                     code = 1i32;
@@ -2206,6 +2551,7 @@ fn process_request(
             .cancel = cancel,
             .prof = prof.ref,
             .inc_ctx = maybe_inc_ctx,
+            .obs_out = recorded_build_obs.ref,
         )! {
             .CompilationFailed => {
                 code = 1i32;
@@ -2395,22 +2741,29 @@ fn process_request(
         }
     }
 
+    let external = resident.has_external_inputs(expansions.as_slice());
+    let ext_deps_opt = if code == 0i32 and vfs.is_none() {
+        codegen_cache.collect_external_deps(fc.ref, sources.ref, expansions.as_slice())
+    } else {
+        null
+    }
+    if maybe_inc_ctx is ctx? do {
+        if ext_deps_opt.ref is deps? do {
+            ctx.external_deps.* = codegen_cache.clone_external_deps(deps.as_slice());
+            ctx.external_deps_valid.* = true;
+        } else if external {
+            ctx.external_deps_valid.* = false;
+        }
+    }
+
     if code == 0i32 and cmd == .test_cmd and project.roots.len() > 1usize {
         if use_p13_stack {
             code = native_pipeline.test_roots<fc.ref>(project.ref, req, opts, bindings.ref, payload.ref)!;
         } else {
             let host = backend.ok_or(DriverErr.InvalidRequest)!;
             code =
-                test_roots<fc.ref>(
-                    host,
-                    project.ref,
-                    cmd,
-                    req,
-                    opts,
-                    bindings.ref,
-                    payload.ref,
-                    sources.ref,
-                )!;
+                test_roots<
+                    fc.ref>(host, project.ref, cmd, req, opts, bindings.ref, payload.ref, sources.ref)!;
         }
     } else if code == 0i32 and use_p13_stack and (entry.is_empty() or selected.is_some()) {
         let p13_status =
@@ -2428,6 +2781,7 @@ fn process_request(
                     .sources = sources.ref,
                     .prof = prof.ref,
                     .inc_ctx = maybe_inc_ctx,
+                    .has_external = external,
                 );
         code = p13_status! {
             .CompilationFailed or .LinkFailed => 1i32,
@@ -2437,7 +2791,9 @@ fn process_request(
         let host = backend.ok_or(DriverErr.InvalidRequest)!;
         let native_status =
             native_build
-                .execute<fc.ref>(
+                .execute<
+                    fc
+                        .ref>(
                     host,
                     project.primary,
                     selected,
@@ -2515,6 +2871,7 @@ fn process_request(
             );
     }
     cancellation.checkpoint(cancel)!;
+
     -- Before normalization or deduplication, each diagnostic after the
     -- front-end prefix is semantic. Front-end warnings are re-emitted by
     -- scanning, resolution and lowering on the next revision.
@@ -2540,16 +2897,38 @@ fn process_request(
     code = finish_analysis(sources.ref, diags.ref, expansions.as_slice(), code, native);
 
     if cache_executable and code == 0i32 and payload.is_empty() and bindings.pipeline.artifacts.is_empty() {
-        native_hotpatch
-            .persist_executable(project.ref, build_req, opts, image_digest, diags.ref, input_files);
+        if ext_deps_opt is ext_deps? do {
+            native_hotpatch
+                .persist_executable(
+                    project.ref,
+                    build_req,
+                    opts,
+                    image_digest,
+                    diags.ref,
+                    input_files,
+                    .ext_deps = ext_deps.as_slice(),
+                );
+        }
     }
 
     -- Resident worlds retain old interner entries. Publishing those would
     -- make the image depend on edit history. Only persist a fresh world.
-    let external = resident.has_external_inputs(expansions.as_slice());
     if code == 0i32 and cache and diags.is_empty() and edit.warm_revisions == 0usize and not external {
-        let _ = publish_cache_entry(fc.ref, project.primary, req.cache_dir, project.key)! {
+        let _ = publish_cache_entry(
+            fc.ref,
+            project.primary,
+            req.cache_dir,
+            project.key,
+            .jobs = opts.jobs.as(usize),
+        )! {
             _ => return error DriverErr.IoFailed,
+        }
+        if not recorded_build_obs.is_empty() {
+            let obs_path = std.fmt.format("{}/{}.flobs", req.cache_dir, upstream_hex(project.key).as_str());
+            let obs_bytes = luna_elab.encode_observations(recorded_build_obs.as_slice());
+            native_pipeline_hydrate.publish_file_atomic(obs_path.as_str(), obs_bytes.as_slice(), false)! {
+                _ => {},
+            }
         }
     }
 
@@ -2557,6 +2936,22 @@ fn process_request(
         if state is shared? do {
             if external and not navigation.ready {
                 navigation.tree.expansions = expansions;
+            }
+            var cand_obs = Vec<luna_elab.BuildObservation>.with_capacity(recorded_build_obs.len());
+            for oi in 0usize..recorded_build_obs.len() {
+                cand_obs.push(recorded_build_obs[oi].clone_obs());
+            }
+            -- Atomic candidate publication: only complete, uncancelled successes publish.
+            if code == 0i32 and not cancellation.stopped(cancel) {
+                shared
+                    .publish_candidate(
+                        req,
+                        project.ref,
+                        sources.ref,
+                        code,
+                        diags.ref,
+                        cand_obs,
+                    );
             }
             shared
                 .store(
@@ -2569,6 +2964,7 @@ fn process_request(
                     .revision = edit,
                     .navigation = navigation,
                     .watch = watch,
+                    .build_observations = recorded_build_obs,
                 )!;
         }
     }
@@ -3678,14 +4074,15 @@ test upstream_cache_mounted_stateless_allocator_with_capacity_reserve_slow_and_d
     std.fs.remove_dir(out_dir.as_str())! {
         _ => {},
     }
-    let sr_dirs = [
-        sr_attrs.as_str(),
-        sr_builtin.as_str(),
-        sr_build.as_str(),
-        sr_meta.as_str(),
-        sr_std.as_str(),
-        sr_verif.as_str(),
-    ];
+    let sr_dirs =
+        [
+            sr_attrs.as_str(),
+            sr_builtin.as_str(),
+            sr_build.as_str(),
+            sr_meta.as_str(),
+            sr_std.as_str(),
+            sr_verif.as_str(),
+        ];
     for i in 0usize..sr_dirs.len() {
         let dir = sr_dirs[i].*;
         let f = join_paths(dir, "lib.fl");

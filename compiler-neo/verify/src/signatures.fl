@@ -22,7 +22,10 @@ struct Signature {
     proved_empty: bool = false,
     transports_elements: bool = false,
     views: Vec<TermId> = Vec<TermId>.new(),
+    view_covers_error: Vec<bool> = Vec<bool>.new(),
     returns: Vec<Place>,
+    error_returns: Vec<Place> = Vec<Place>.new(),
+    has_success_only_reach: bool = false,
     specialized_views: Vec<Tuple<Place, Place>> = Vec<Tuple<Place, Place>>.new(),
     missing: Vec<Place> = Vec<Place>.new(),
 }
@@ -571,6 +574,12 @@ impl Signature {
                 if not dup {
                     self.returns.push(expanded);
                 }
+                if
+                    self.error_returns.as_slice().contains(base.ref)
+                        and not self.error_returns.as_slice().contains(expanded.ref)
+                {
+                    self.error_returns.push(expanded);
+                }
             }
         }
     }
@@ -639,8 +648,11 @@ impl Signature {
                 let requirement = Self.declared_shape(fc, method)!.info;
                 inherited = true;
                 sig.declares_reach = requirement.declares_reach;
+                sig.has_success_only_reach = requirement.has_success_only_reach;
                 sig.returns.extend_from_slice(requirement.returns.as_slice());
+                sig.error_returns.extend_from_slice(requirement.error_returns.as_slice());
                 sig.views.extend_from_slice(requirement.views.as_slice());
+                sig.view_covers_error.extend_from_slice(requirement.view_covers_error.as_slice());
             }
         }
         let member = implementation.unwrap_or(id);
@@ -669,6 +681,7 @@ impl Signature {
         } else {
             return;
         }
+        let outer = self.view_covers_error.get(0usize).unwrap_or(false);
         let paths_opt = fc.forwarded_views(member)! {
             _ => return error VerifyErr.CfgMalformed,
         }
@@ -676,7 +689,11 @@ impl Signature {
             let roots? = selected_projections(fc, paths.as_slice())! else { return; }
             self.proved_empty.* = roots.is_empty();
             self.returns.extend_from_slice(roots.as_slice());
+            if outer {
+                self.error_returns.extend_from_slice(roots.as_slice());
+            }
             self.views.clear();
+            self.view_covers_error.clear();
             return;
         }
         let contract = fc.contract_words(member)! {
@@ -690,7 +707,11 @@ impl Signature {
             continue while f.action != .returned;
             return error VerifyErr.CfgMalformed while f.place.root != .param or f.place.ordinal != 0u32;
             self.returns.push(f.place);
+            if outer {
+                self.error_returns.push(f.place);
+            }
             self.views.clear();
+            self.view_covers_error.clear();
         }
     }
 
@@ -699,9 +720,12 @@ impl Signature {
     fn resolve_views(*self, fc: *Fcu, member: DeclId, .inherited: bool = false) -> !VerifyErr void {
         let pool = fc.pool;
         var unresolved = Vec<TermId>.new();
+        var unresolved_outer = Vec<bool>.new();
         for i in 0usize..self.views.len() {
             let call = self.views.get(i).unwrap();
+            let is_outer = self.view_covers_error.get(i).unwrap_or(false);
             unresolved.push(call);
+            unresolved_outer.push(is_outer);
             continue while pool.tag_of(call) == RawTermTag.call_view;
             let before = self.returns.len();
             let raw = pool.extra_word(call, 0usize).ok_or(VerifyErr.CfgMalformed)!;
@@ -750,7 +774,11 @@ impl Signature {
                 if not resolved_concrete {
                     if (projection(pool, call)!) is direct? do {
                         self.returns.push(direct);
+                        if is_outer {
+                            self.error_returns.push(direct);
+                        }
                         let _ = unresolved.pop();
+                        let _ = unresolved_outer.pop();
                     }
                     continue;
                 }
@@ -774,10 +802,15 @@ impl Signature {
                     let base? = return_root(pool, actual)! else { continue; }
                     let site = luna_body_ir.ExprId.new(0u32).unwrap();
                     for j in 0usize..roots.len() {
-                        self.returns.push(roots.get(j).unwrap().rebase(base, site)!);
+                        let expanded = roots.get(j).unwrap().rebase(base, site)!;
+                        self.returns.push(expanded);
+                        if is_outer {
+                            self.error_returns.push(expanded);
+                        }
                     }
                 }
                 let _ = unresolved.pop();
+                let _ = unresolved_outer.pop();
                 continue;
             }
 
@@ -788,7 +821,11 @@ impl Signature {
                 if resolved_concrete {
                     if (projection(pool, call)!) is direct? do {
                         self.returns.push(direct);
+                        if is_outer {
+                            self.error_returns.push(direct);
+                        }
                         let _ = unresolved.pop();
+                        let _ = unresolved_outer.pop();
                     }
                 }
                 continue;
@@ -824,12 +861,17 @@ impl Signature {
                         continue;
                     }
                     let site = luna_body_ir.ExprId.new(0u32).unwrap();
-                    self.returns.push(fact.place.rebase(base, site)!);
+                    let expanded = fact.place.rebase(base, site)!;
+                    self.returns.push(expanded);
+                    if is_outer {
+                        self.error_returns.push(expanded);
+                    }
                 }
             }
 
             if complete and self.returns.len() > before {
                 let _ = unresolved.pop();
+                let _ = unresolved_outer.pop();
             }
         }
 
@@ -838,8 +880,10 @@ impl Signature {
         -- evidence for inclusion only. The underlying receiver remains
         -- the conservative footprint for aliasing and invalidation.
         self.views.clear();
+        self.view_covers_error.clear();
         for i in 0usize..unresolved.len() {
             let call = unresolved.get(i).unwrap();
+            let is_outer = unresolved_outer.get(i).unwrap_or(false);
             if
                 pool.tag_of(call) == .comptime_call
                     and pool.extra_word(call, 1usize) == TermId.ty_memory_view.raw_u32()
@@ -852,10 +896,14 @@ impl Signature {
                     var path = receiver;
                     path.projection = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
                     self.returns.push(path);
+                    if is_outer {
+                        self.error_returns.push(path);
+                    }
                     continue;
                 }
             }
             self.views.push(call);
+            self.view_covers_error.push(is_outer);
         }
     }
 
@@ -967,11 +1015,12 @@ impl Signature {
             }
         }
         let root = place.ok_or(VerifyErr.CfgMalformed)!;
-        return error VerifyErr.CfgMalformed while not direct_projection(
-            shape.info.returns.get(0usize).unwrap(),
-            root,
-        )!;
+        let old = shape.info.returns.get(0usize).unwrap();
+        return error VerifyErr.CfgMalformed while not direct_projection(old, root)!;
         shape.info.returns.set(0usize, root);
+        if shape.info.error_returns.len() == 1usize and shape.info.error_returns.get(0usize).unwrap() == old {
+            shape.info.error_returns.set(0usize, root);
+        }
         shape
     }
 
@@ -1045,11 +1094,15 @@ impl Signature {
         var operations = Vec<Vec<u32>>.new();
         errors.push(0u32);
 
+        -- Proposal 0017 §5: `&r (!ρ A)` scopes `r` over both success and error
+        -- payloads, whereas `!ρ (&r A)` scopes `r` over the success value only.
+        var saw_error = false;
         var t = result;
         for _ in 0usize..128usize {
             let tag = pool.tag_of(t);
             when {
                 tag == RawTermTag.error_qualified => {
+                    saw_error = true;
                     for i in 2usize..pool.extra_slice(t).len_usize() {
                         errors.push(term(pool, t, i)!.raw_u32());
                     }
@@ -1076,17 +1129,24 @@ impl Signature {
                     and pool.extra_slice(t).len() == 3u32
                     and pool.extra_word(t, 1usize) == TermId.ty_reachability.raw_u32() => {
                     self.declares_reach.* = true;
+                    if saw_error {
+                        self.has_success_only_reach.* = true;
+                    }
                     let path = term(pool, t, 2usize)!;
                     let root = return_root(pool, path)!;
 
                     if root is p? do {
                         self.returns.push(p);
+                        if not saw_error {
+                            self.error_returns.push(p);
+                        }
                     } else if
                         pool.tag_of(path) == RawTermTag.call_view
                             or (pool.tag_of(path) == RawTermTag.comptime_call
                                 and pool.extra_word(path, 1usize) == TermId.ty_memory_view.raw_u32())
                     {
                         self.views.push(path);
+                        self.view_covers_error.push(not saw_error);
                     }
                 },
                 else => {
@@ -1582,4 +1642,182 @@ test projected_view_receiver_preserves_addresses_and_checks_sum_payloads {
     let failure = root.payload(1u32, 0u32, site).unwrap();
     std.panic.assert_eq(project_place_type(fc.ref, result_ref, success).unwrap(), text);
     std.panic.assert(project_place_type(fc.ref, result_ref, failure).is_none());
+}
+
+test proposal_0017_error_and_reachability_scoping_order {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = fc.ref.pool;
+    let p0 = pool.try_bound(0u32, 0u32, 2u32).unwrap();
+    let err_ty = TermId.ty_str;
+    let err_labels = [err_ty];
+
+    -- Case 1: `!E (&s str)` scopes `&s` over success ONLY; error_returns is empty.
+    let inner_reach = pool.intern(
+        RawTermTag.refinement,
+        0u32,
+        [TermId.ty_str.raw_u32(), TermId.ty_reachability.raw_u32(), p0.raw_u32()].as_slice(),
+    );
+    let err_outside = pool.error_result(inner_reach, err_labels.as_slice());
+    var sig_inner = Signature.empty();
+    sig_inner.read_result(pool, err_outside).unwrap();
+    std.panic.assert(sig_inner.declares_reach);
+    std.panic.assert_eq(sig_inner.returns.len(), 1usize);
+    std.panic.assert(sig_inner.error_returns.is_empty());
+
+    -- Case 2: `&s (!E str)` scopes `&s` over BOTH success and error payloads.
+    let err_inside = pool.error_result(TermId.ty_str, err_labels.as_slice());
+    let outer_reach = pool.intern(
+        RawTermTag.refinement,
+        0u32,
+        [err_inside.raw_u32(), TermId.ty_reachability.raw_u32(), p0.raw_u32()].as_slice(),
+    );
+    var sig_outer = Signature.empty();
+    sig_outer.read_result(pool, outer_reach).unwrap();
+    std.panic.assert(sig_outer.declares_reach);
+    std.panic.assert_eq(sig_outer.returns.len(), 1usize);
+    std.panic.assert_eq(sig_outer.error_returns.len(), 1usize);
+    std.panic.assert_eq(sig_outer.error_returns.get(0usize).unwrap(), Place { root: .param, ordinal: 0u32 });
+    std.panic.assert(sig_inner.has_success_only_reach);
+    std.panic.assert(not sig_outer.has_success_only_reach);
+}
+
+test outer_spec_view_and_inherited_trait_preserve_error_returns_scoping {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = fc.ref.pool;
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+    let p0 = pool.try_bound(0u32, 0u32, 2u32).unwrap();
+    let err_labels = [TermId.ty_str];
+
+    -- Spec helper `buffer(*self) -> MemoryView` forwarding `self.0.*`.
+    let spec_buf = fc.ref.decls.add(.exported = true);
+    let buf_sig_words = [TermId.ty_memory_view.raw_u32(), 1u32, pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32()).raw_u32()];
+    let buf_sig = pool.intern(RawTermTag.function, 0u32, buf_sig_words.as_slice());
+    std.panic.assert(fc.ref.decls.set_signature(spec_buf, luna_pool.TypeId.from_term(pool, buf_sig).unwrap()));
+    let buf_place = Place { root: .param, ordinal: 0u32 }.project(0u32, site).unwrap().pointee(site).unwrap();
+    var buf_words = Vec<u32>.new();
+    places.Fact { action: .returned, place: buf_place }.encode(buf_words.ref);
+    std.panic.assert(fc.ref.decls.set_contract(spec_buf, buf_words.as_slice()));
+
+    let view_call = pool.intern(
+        RawTermTag.comptime_call,
+        0u32,
+        [spec_buf.raw_u32(), TermId.ty_memory_view.raw_u32(), 0u32, 1u32, p0.raw_u32()].as_slice(),
+    );
+
+    -- Case A: `&self.buffer() !E str` expands `self.buffer()` into BOTH `returns` and `error_returns`.
+    let err_inner = pool.error_result(TermId.ty_str, err_labels.as_slice());
+    let outer_view = pool.intern(
+        RawTermTag.refinement,
+        0u32,
+        [err_inner.raw_u32(), TermId.ty_reachability.raw_u32(), view_call.raw_u32()].as_slice(),
+    );
+    let fn_outer = fc.ref.decls.add(.exported = true);
+    let fn_outer_ty = pool.intern(
+        RawTermTag.function,
+        0u32,
+        [outer_view.raw_u32(), 1u32, pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32()).raw_u32()].as_slice(),
+    );
+    std.panic.assert(fc.ref.decls.set_signature(fn_outer, luna_pool.TypeId.from_term(pool, fn_outer_ty).unwrap()));
+    let sig_outer = Signature.read(fc.ref, fn_outer).unwrap();
+    std.panic.assert(sig_outer.declares_reach);
+    std.panic.assert(not sig_outer.has_success_only_reach);
+    std.panic.assert_eq(sig_outer.returns.len(), 1usize);
+    std.panic.assert_eq(sig_outer.error_returns.len(), 1usize);
+    std.panic.assert_eq(sig_outer.error_returns.get(0usize).unwrap(), buf_place);
+
+    -- Case B: `!E (&self.buffer() str)` keeps `error_returns` empty and sets `has_success_only_reach`.
+    let inner_view = pool.intern(
+        RawTermTag.refinement,
+        0u32,
+        [TermId.ty_str.raw_u32(), TermId.ty_reachability.raw_u32(), view_call.raw_u32()].as_slice(),
+    );
+    let err_outer = pool.error_result(inner_view, err_labels.as_slice());
+    let fn_inner = fc.ref.decls.add(.exported = true);
+    let fn_inner_ty = pool.intern(
+        RawTermTag.function,
+        0u32,
+        [err_outer.raw_u32(), 1u32, pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32()).raw_u32()].as_slice(),
+    );
+    std.panic.assert(fc.ref.decls.set_signature(fn_inner, luna_pool.TypeId.from_term(pool, fn_inner_ty).unwrap()));
+    let sig_inner = Signature.read(fc.ref, fn_inner).unwrap();
+    std.panic.assert(sig_inner.declares_reach);
+    std.panic.assert(sig_inner.has_success_only_reach);
+    std.panic.assert_eq(sig_inner.returns.len(), 1usize);
+    std.panic.assert(sig_inner.error_returns.is_empty());
+
+    -- Case C: Inherited trait reachability copies both `error_returns` and `has_success_only_reach`.
+    let iface = fc.ref.decls.add(.exported = true);
+    let sym_outer = fc.ref.strings.intern("decode_outer").unwrap();
+    let sym_inner = fc.ref.strings.intern("decode_inner").unwrap();
+    let tr_outer = fc.ref.decls.add(.name = sym_outer, .exported = true);
+    let tr_inner = fc.ref.decls.add(.name = sym_inner, .exported = true);
+    std.panic.assert(fc.ref.decls.set_associated(iface, [tr_outer, tr_inner].as_slice()));
+
+    let p0_deref = pool.intern(RawTermTag.runtime_field, 0u32, [p0.raw_u32(), u32.MAX].as_slice());
+    let tr_outer_ret = pool.intern(
+        RawTermTag.refinement,
+        0u32,
+        [err_inner.raw_u32(), TermId.ty_reachability.raw_u32(), p0_deref.raw_u32()].as_slice(),
+    );
+    let tr_inner_ret = pool.error_result(
+        pool.intern(
+            RawTermTag.refinement,
+            0u32,
+            [TermId.ty_str.raw_u32(), TermId.ty_reachability.raw_u32(), p0.raw_u32()].as_slice(),
+        ),
+        err_labels.as_slice(),
+    );
+    let ptr_u8 = pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
+    std.panic.assert(
+        fc.ref.decls.set_signature(
+            tr_outer,
+            luna_pool.TypeId.from_term(pool, pool.intern(RawTermTag.function, 0u32, [tr_outer_ret.raw_u32(), 1u32, ptr_u8.raw_u32()].as_slice())).unwrap(),
+        ),
+    );
+    std.panic.assert(
+        fc.ref.decls.set_signature(
+            tr_inner,
+            luna_pool.TypeId.from_term(pool, pool.intern(RawTermTag.function, 0u32, [tr_inner_ret.raw_u32(), 1u32, TermId.ty_str.raw_u32()].as_slice())).unwrap(),
+        ),
+    );
+
+    let impl_decl = fc.ref.decls.add(.exported = true);
+    let im_outer = fc.ref.decls.add(.name = sym_outer, .exported = true);
+    let im_inner = fc.ref.decls.add(.name = sym_inner, .exported = true);
+    std.panic.assert(fc.ref.decls.set_associated(impl_decl, [im_outer, im_inner].as_slice()));
+    -- Impl methods omit `&...`, inheriting reachability from trait methods.
+    std.panic.assert(
+        fc.ref.decls.set_signature(
+            im_outer,
+            luna_pool.TypeId.from_term(pool, pool.intern(RawTermTag.function, 0u32, [err_inner.raw_u32(), 1u32, ptr_u8.raw_u32()].as_slice())).unwrap(),
+        ),
+    );
+    std.panic.assert(
+        fc.ref.decls.set_signature(
+            im_inner,
+            luna_pool.TypeId.from_term(pool, pool.intern(RawTermTag.function, 0u32, [err_inner.raw_u32(), 1u32, TermId.ty_str.raw_u32()].as_slice())).unwrap(),
+        ),
+    );
+    var idx_builder = luna_fcu.ImplIndexBuilder.new();
+    std.panic.assert(
+        idx_builder.add_for(
+            pool,
+            luna_fcu.ImplEntry { impl_decl: impl_decl, trait_decl: iface, subject: TermId.ty_str, phase: .runtime },
+        ),
+    );
+    fc.ref.impl_index.* = idx_builder.freeze();
+
+    let inh_outer = Signature.read(fc.ref, im_outer).unwrap();
+    std.panic.assert(inh_outer.declares_reach);
+    std.panic.assert(not inh_outer.has_success_only_reach);
+    std.panic.assert_eq(inh_outer.error_returns.len(), 1usize);
+    std.panic.assert_eq(
+        inh_outer.error_returns.get(0usize).unwrap(),
+        Place { root: .param, ordinal: 0u32 }.pointee(site).unwrap(),
+    );
+
+    let inh_inner = Signature.read(fc.ref, im_inner).unwrap();
+    std.panic.assert(inh_inner.declares_reach);
+    std.panic.assert(inh_inner.has_success_only_reach);
+    std.panic.assert(inh_inner.error_returns.is_empty());
 }

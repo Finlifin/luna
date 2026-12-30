@@ -18,6 +18,7 @@ use abi.{
     CallingConv,
     OsdcContextLayout,
     decode_hfa_aux,
+    tail_call_abi_matches,
 }
 use emit_mach.{EmitMachConfig, emit_mach_func_aarch64}
 use encode.CodeBuffer;
@@ -36,6 +37,7 @@ use fixup.{
     RelocKind,
     encode_macho_addend_info,
 }
+use hardware_llvm_tables.aarch64.{Cpu, Instruction, Model}
 use isa.{AtomicOrder, AtomicSize, BarrierDomain, IsaFeatureMask, LseAtomicOp, PrefetchOp}
 use isel.{
     Aarch64MachOp,
@@ -95,7 +97,18 @@ use luna_mach_ir.{
     schedule_pre_ra,
     verify_allocation,
 }
-use luna_pipeline.{AtomKind, CguAtomKey, CompactReloc, DomainId, EntryRole, HydrateGroupId}
+use luna_pipeline.{
+    AtomKind,
+    CguAtomKey,
+    CompactReloc,
+    CoreOpCosts,
+    DomainId,
+    EntryRole,
+    HydrateGroupId,
+    OpCostEntry,
+    TuningFlags,
+    TuningSnapshot,
+}
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
 use regs.{
     CondCode,
@@ -115,10 +128,23 @@ use regs.{
     try_encode_bitmask_imm,
 }
 use schedule.{
+    DEFAULT_AARCH64_MODEL,
+    aarch64_core_op_costs,
+    aarch64_llvm_inst_legal_for,
+    aarch64_llvm_pair_fuse_for_tuning,
+    aarch64_mach_op_llvm_inst,
+    aarch64_mach_op_llvm_steps,
+    aarch64_mach_op_requires_neon,
+    aarch64_mach_op_steps_legal_for,
+    aarch64_macro_fuse_for_tuning,
     aarch64_macro_fuse_hook,
     aarch64_macro_fuse_kind,
     aarch64_post_ra_desc,
+    aarch64_post_ra_desc_for,
     aarch64_pre_ra_latency,
+    aarch64_pre_ra_latency_for,
+    aarch64_tuning_snapshot_for,
+    aarch64_tuning_snapshot_for_cpu,
 }
 use std.mem.AllocErr;
 use std.prelude.*;
@@ -722,11 +748,11 @@ test abi_and_schedule_invariants {
     std.panic.assert_eq(osdc.frame_bytes % 16u32, 0u32);
     std.panic.assert_eq(osdc.syscall_nr_reg, Gpr64.x8);
 
-    -- Schedule latencies & macro-fusion hooks
+    -- Schedule latencies & macro-fusion hooks (backed by LLVM 21.1.8 `DEFAULT_AARCH64_MODEL` = Neoverse V2)
     std.panic.assert_eq(aarch64_pre_ra_latency(Aarch64MachOp.add_rr64.code()), 1u16);
     std.panic.assert_eq(aarch64_pre_ra_latency(Aarch64MachOp.mul_rr64.code()), 3u16);
     std.panic.assert_eq(aarch64_pre_ra_latency(Aarch64MachOp.ldr_m64.code()), 4u16);
-    std.panic.assert_eq(aarch64_pre_ra_latency(Aarch64MachOp.sdiv_rr64.code()), 12u16);
+    std.panic.assert_eq(aarch64_pre_ra_latency(Aarch64MachOp.sdiv_rr64.code()), 20u16);
     std
         .panic
         .assert(
@@ -5022,4 +5048,1892 @@ test audit_osdc_drop_handle_scope_tco_cc_and_mem_chain_propagation {
         std.panic.assert(saw_st_chain);
         std.panic.assert(saw_bs_chain);
     }
+}
+
+-- =============================================================================
+-- LLVM 21.1.8 AArch64 Schedule Tables, TuningSnapshot & Entry.requirements Audit
+-- =============================================================================
+fn assert_op_cost_nonzero(c: OpCostEntry) {
+    std.panic.assert(c.latency_x10 > 0u16);
+    std.panic.assert(c.rthroughput_x10 > 0u16);
+    std.panic.assert(c.uops_x10 > 0u16);
+}
+
+fn assert_all_24_core_costs_nonzero(costs: CoreOpCosts) {
+    assert_op_cost_nonzero(costs.int_alu);
+    assert_op_cost_nonzero(costs.int_mul);
+    assert_op_cost_nonzero(costs.int_div);
+    assert_op_cost_nonzero(costs.int_shift);
+    assert_op_cost_nonzero(costs.int_shift_var);
+    assert_op_cost_nonzero(costs.cmov);
+    assert_op_cost_nonzero(costs.popcnt);
+    assert_op_cost_nonzero(costs.lzcnt);
+    assert_op_cost_nonzero(costs.tzcnt);
+    assert_op_cost_nonzero(costs.pext);
+    assert_op_cost_nonzero(costs.lea_3op);
+    assert_op_cost_nonzero(costs.fp_add);
+    assert_op_cost_nonzero(costs.fp_mul);
+    assert_op_cost_nonzero(costs.fp_div);
+    assert_op_cost_nonzero(costs.fp_fma);
+    assert_op_cost_nonzero(costs.vec_alu);
+    assert_op_cost_nonzero(costs.vec_mul);
+    assert_op_cost_nonzero(costs.vec_div);
+    assert_op_cost_nonzero(costs.vec_shuffle);
+    assert_op_cost_nonzero(costs.vec_load);
+    assert_op_cost_nonzero(costs.vec_store);
+    assert_op_cost_nonzero(costs.scalar_load);
+    assert_op_cost_nonzero(costs.scalar_store);
+    assert_op_cost_nonzero(costs.branch);
+}
+
+test llvm_schedule_models_differentiate_latencies_uops_and_composites {
+    -- Real LLVM 21.1.8 model differences across Cortex-A510, Neoverse N1, Neoverse V2, and Apple Cyclone:
+    let a510_sdiv = aarch64_post_ra_desc_for(Model.cortex_a510, Aarch64MachOp.sdiv_rr64.code());
+    let n1_sdiv = aarch64_post_ra_desc_for(Model.neoverse_n1, Aarch64MachOp.sdiv_rr64.code());
+    let v2_sdiv = aarch64_post_ra_desc_for(Model.neoverse_v2, Aarch64MachOp.sdiv_rr64.code());
+    let cy_sdiv = aarch64_post_ra_desc_for(Model.cyclone, Aarch64MachOp.sdiv_rr64.code());
+    std.panic.assert_eq(a510_sdiv.latency, 16u8);
+    std.panic.assert_eq(n1_sdiv.latency, 20u8);
+    std.panic.assert_eq(v2_sdiv.latency, 20u8);
+    std.panic.assert_eq(cy_sdiv.latency, 13u8);
+    std.panic.assert(cy_sdiv.latency < a510_sdiv.latency);
+    std.panic.assert(a510_sdiv.latency < n1_sdiv.latency);
+
+    -- 128-bit Q load (`ldrq_ui`): A510=2, Cyclone=4, N1=5 (2 uops), V2=6 (1 uop)!
+    let a510_ldrq = aarch64_post_ra_desc_for(Model.cortex_a510, Aarch64MachOp.ldr_q.code());
+    let n1_ldrq = aarch64_post_ra_desc_for(Model.neoverse_n1, Aarch64MachOp.ldr_q.code());
+    let v2_ldrq = aarch64_post_ra_desc_for(Model.neoverse_v2, Aarch64MachOp.ldr_q.code());
+    let cy_ldrq = aarch64_post_ra_desc_for(Model.cyclone, Aarch64MachOp.ldr_q.code());
+    std.panic.assert_eq(a510_ldrq.latency, 2u8);
+    std.panic.assert_eq(cy_ldrq.latency, 4u8);
+    std.panic.assert_eq(n1_ldrq.latency, 5u8);
+    std.panic.assert_eq(n1_ldrq.uops, 2u8);
+    std.panic.assert_eq(v2_ldrq.latency, 6u8);
+    std.panic.assert_eq(v2_ldrq.uops, 1u8);
+
+    -- Scalar FP add (`faddd_rr`): N1/V2=2, A510=4, Cyclone=5!
+    std.panic.assert_eq(aarch64_pre_ra_latency_for(Model.neoverse_n1, Aarch64MachOp.float_bin.code()), 2u16);
+    std.panic.assert_eq(aarch64_pre_ra_latency_for(Model.neoverse_v2, Aarch64MachOp.float_bin.code()), 2u16);
+    std.panic.assert_eq(aarch64_pre_ra_latency_for(Model.cortex_a510, Aarch64MachOp.float_bin.code()), 4u16);
+    std.panic.assert_eq(aarch64_pre_ra_latency_for(Model.cyclone, Aarch64MachOp.float_bin.code()), 5u16);
+
+    -- Variant class fallback (`maddx_rrr` is `.variant` on Neoverse V2 -> resolves via `smulh_rr` = 3 vs N1 = 4, Cyclone = 5):
+    let n1_mul = aarch64_post_ra_desc_for(Model.neoverse_n1, Aarch64MachOp.mul_rr64.code());
+    let v2_mul = aarch64_post_ra_desc_for(Model.neoverse_v2, Aarch64MachOp.mul_rr64.code());
+    let cy_mul = aarch64_post_ra_desc_for(Model.cyclone, Aarch64MachOp.mul_rr64.code());
+    std.panic.assert_eq(v2_mul.latency, 3u8);
+    std.panic.assert_eq(n1_mul.latency, 4u8);
+    std.panic.assert_eq(cy_mul.latency, 5u8);
+
+    -- Composite pseudo-op `srem_rr64` = serial `sdiv + msub` (sums latencies & uops):
+    let n1_srem = aarch64_post_ra_desc_for(Model.neoverse_n1, Aarch64MachOp.srem_rr64.code());
+    let v2_srem = aarch64_post_ra_desc_for(Model.neoverse_v2, Aarch64MachOp.srem_rr64.code());
+    let cy_srem = aarch64_post_ra_desc_for(Model.cyclone, Aarch64MachOp.srem_rr64.code());
+    std.panic.assert_eq(n1_srem.latency, n1_sdiv.latency + n1_mul.latency);
+    std.panic.assert_eq(v2_srem.latency, v2_sdiv.latency + v2_mul.latency);
+    std.panic.assert_eq(cy_srem.latency, cy_sdiv.latency + cy_mul.latency);
+    std.panic.assert_eq(v2_srem.uops, 2u8);
+
+    -- Composite pseudo-op `adrp_add_sym` (`adrp + addx_ri`) & `popcnt_r64` (4 serial steps):
+    let v2_adrp = aarch64_post_ra_desc_for(Model.neoverse_v2, Aarch64MachOp.adrp_add_sym.code());
+    std.panic.assert_eq(v2_adrp.latency, 2u8);
+    std.panic.assert_eq(v2_adrp.uops, 2u8);
+    let n1_pop = aarch64_post_ra_desc_for(Model.neoverse_n1, Aarch64MachOp.popcnt_r64.code());
+    std.panic.assert(n1_pop.latency >= 10u8);
+    std.panic.assert(n1_pop.uops >= 4u8);
+
+    -- Backward-compatible default entry points match `DEFAULT_AARCH64_MODEL`:
+    std.panic.assert_eq(
+        aarch64_post_ra_desc(Aarch64MachOp.srem_rr64.code()),
+        aarch64_post_ra_desc_for(DEFAULT_AARCH64_MODEL, Aarch64MachOp.srem_rr64.code()),
+    );
+}
+
+test llvm_core_op_costs_all_24_nonzero_deterministic_and_digest_valid {
+    let models = [Model.cortex_a510, Model.neoverse_n1, Model.neoverse_v2, Model.cyclone, Model.none];
+    for i in 0usize..models.len() {
+        let m = models[i].*;
+        let c1 = aarch64_core_op_costs(m);
+        let c2 = aarch64_core_op_costs(m);
+        std.panic.assert_eq(c1, c2);
+        assert_all_24_core_costs_nonzero(c1);
+
+        let snap = aarch64_tuning_snapshot_for(m);
+        std.panic.assert(snap.tuning_digest != luna_base.Digest128.ZERO);
+        std.panic.assert_eq(snap.tuning_digest, snap.compute_digest());
+    }
+
+    -- Distinct models yield distinct `CoreOpCosts` and distinct `TuningSnapshot` digests!
+    let s_a510 = aarch64_tuning_snapshot_for_cpu(Cpu.generic);
+    let s_n1 = aarch64_tuning_snapshot_for(Model.neoverse_n1);
+    let s_v2 = aarch64_tuning_snapshot_for(Model.neoverse_v2);
+    let s_m1 = aarch64_tuning_snapshot_for_cpu(Cpu.apple_m1);
+    std.panic.assert(s_a510.costs != s_n1.costs);
+    std.panic.assert(s_n1.costs != s_v2.costs);
+    std.panic.assert(s_v2.costs != s_m1.costs);
+    std.panic.assert(s_a510.tuning_digest != s_n1.tuning_digest);
+    std.panic.assert(s_n1.tuning_digest != s_v2.tuning_digest);
+    std.panic.assert(s_v2.tuning_digest != s_m1.tuning_digest);
+
+    -- Verify specific LLVM throughput/latency differences in `CoreOpCosts`:
+    -- `fp_fma` (`fmaddd_rrr`): Cyclone=10 cycles (100 x10) vs Neoverse V2=4 cycles (40 x10)!
+    std.panic.assert_eq(s_m1.costs.fp_fma.latency_x10, 100u16);
+    std.panic.assert_eq(s_v2.costs.fp_fma.latency_x10, 40u16);
+    -- `vec_mul` (`mul_v4i32`): Neoverse N1=5 cycles (50 x10) vs Neoverse V2=4 cycles (40 x10)!
+    std.panic.assert_eq(s_n1.costs.vec_mul.latency_x10, 50u16);
+    std.panic.assert_eq(s_v2.costs.vec_mul.latency_x10, 40u16);
+    -- `vec_shuffle` (`tbl_v16i8one`): Cortex-A510=4 cycles (40 x10) vs Neoverse V2=2 cycles (20 x10)!
+    std.panic.assert_eq(s_a510.costs.vec_shuffle.latency_x10, 40u16);
+    std.panic.assert_eq(s_v2.costs.vec_shuffle.latency_x10, 20u16);
+}
+
+test tuning_macro_fusion_respects_fuse_adrp_add_and_fuse_aes {
+    let none_flags = TuningFlags.EMPTY;
+    let adrp_only = TuningFlags { fuse_adrp_add: true, fuse_aes: false };
+    let aes_only = TuningFlags { fuse_adrp_add: false, fuse_aes: true };
+    let both = TuningFlags { fuse_adrp_add: true, fuse_aes: true };
+
+    -- `adrp_add_sym + ldr_m64` / `adrp + addx_ri` driven strictly by `flags.fuse_adrp_add`:
+    std.panic.assert(
+        not aarch64_macro_fuse_for_tuning(
+            none_flags,
+            Aarch64MachOp.adrp_add_sym.code(),
+            Aarch64MachOp.ldr_m64.code(),
+        ),
+    );
+    std.panic.assert(
+        not aarch64_macro_fuse_for_tuning(
+            aes_only,
+            Aarch64MachOp.adrp_add_sym.code(),
+            Aarch64MachOp.ldr_m64.code(),
+        ),
+    );
+    std.panic.assert(
+        aarch64_macro_fuse_for_tuning(
+            adrp_only,
+            Aarch64MachOp.adrp_add_sym.code(),
+            Aarch64MachOp.ldr_m64.code(),
+        ),
+    );
+    std.panic.assert(
+        aarch64_llvm_pair_fuse_for_tuning(adrp_only, Instruction.adrp, Instruction.addx_ri),
+    );
+    std.panic.assert(
+        not aarch64_llvm_pair_fuse_for_tuning(aes_only, Instruction.adrp, Instruction.addx_ri),
+    );
+
+    -- `aese + aesmc` / `aesd + aesimc` driven strictly by `flags.fuse_aes`:
+    std.panic.assert(
+        not aarch64_macro_fuse_for_tuning(
+            none_flags,
+            Aarch64MachOp.aarch64_intr.code(),
+            Aarch64MachOp.aarch64_intr.code(),
+        ),
+    );
+    std.panic.assert(
+        not aarch64_macro_fuse_for_tuning(
+            adrp_only,
+            Aarch64MachOp.aarch64_intr.code(),
+            Aarch64MachOp.aarch64_intr.code(),
+        ),
+    );
+    std.panic.assert(
+        aarch64_macro_fuse_for_tuning(
+            aes_only,
+            Aarch64MachOp.aarch64_intr.code(),
+            Aarch64MachOp.aarch64_intr.code(),
+        ),
+    );
+    std.panic.assert(
+        aarch64_llvm_pair_fuse_for_tuning(both, Instruction.aese_rr, Instruction.aesmc_rr),
+    );
+    std.panic.assert(
+        aarch64_llvm_pair_fuse_for_tuning(aes_only, Instruction.aesd_rr, Instruction.aesimc_rr),
+    );
+    std.panic.assert(
+        not aarch64_llvm_pair_fuse_for_tuning(adrp_only, Instruction.aese_rr, Instruction.aesmc_rr),
+    );
+}
+
+test tuning_snapshot_controls_select_opt_loop_align_and_postra_sched {
+    -- A. `enable_select_opt`: pure diamond lowers to branchless `csel_cc` when true,
+    --    and to multi-block conditional branch diamond when false!
+    var (g_sel, ty) = new_test_graph(970u32);
+    let cond_p = g_sel.alloc_region_arg_val().unwrap();
+    let a_p = g_sel.alloc_region_arg_val().unwrap();
+    let b_p = g_sel.alloc_region_arg_val().unwrap();
+    let root =
+        g_sel
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p0,
+                    owner_node: null,
+                    parent: null,
+                    args: g_sel.push_extra_words([cond_p.raw_u32(), a_p.raw_u32(), b_p.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g_sel.root_region = root;
+    let t_a = g_sel.alloc_region_arg_val().unwrap();
+    let t_b = g_sel.alloc_region_arg_val().unwrap();
+    let e_a = g_sel.alloc_region_arg_val().unwrap();
+    let e_b = g_sel.alloc_region_arg_val().unwrap();
+    let then_r =
+        g_sel
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.gamma,
+                    purity_bound: PurityTier.p0,
+                    owner_node: null,
+                    parent: root,
+                    args: g_sel.push_extra_words([t_a.raw_u32(), t_b.raw_u32()].as_slice()),
+                    results: g_sel.push_extra_words([t_a.raw_u32()].as_slice()),
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    let else_r =
+        g_sel
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.gamma,
+                    purity_bound: PurityTier.p0,
+                    owner_node: null,
+                    parent: root,
+                    args: g_sel.push_extra_words([e_a.raw_u32(), e_b.raw_u32()].as_slice()),
+                    results: g_sel.push_extra_words([e_b.raw_u32()].as_slice()),
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    let g_data =
+        g_sel
+            .encode_packet(
+                [cond_p, a_p, b_p].as_slice(),
+                Slice<StateChainId>.empty(),
+                [ty].as_slice(),
+                Slice<StateChainId>.empty(),
+                [then_r.raw_u32(), else_r.raw_u32()].as_slice(),
+            );
+    let gamma_n =
+        g_sel
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.gamma_branch,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty,
+                    data: g_data,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    var rrow = g_sel.region_row(root).unwrap();
+    rrow.nodes = g_sel.push_extra_words([gamma_n.raw_u32()].as_slice());
+    rrow.results = g_sel.push_extra_words([val_of(gamma_n).raw_u32()].as_slice());
+    update_region(g_sel.ref, root, rrow);
+
+    let cfg_base = IselConfig {
+        call_conv: CallingConv.aapcs64,
+        features: IsaFeatureMask.baseline_aarch64(),
+    };
+    let t_sel_on = TuningSnapshot.generic_aarch64();
+    var t_sel_off = TuningSnapshot.generic_aarch64();
+    t_sel_off.flags.enable_select_opt = false;
+    t_sel_off = t_sel_off.finalize();
+
+    let mf_on = lower_flow_to_mach_aarch64(g_sel.ref, cfg_base, .tuning = t_sel_on).unwrap();
+    let mf_off = lower_flow_to_mach_aarch64(g_sel.ref, cfg_base, .tuning = t_sel_off).unwrap();
+    var saw_csel_on = false;
+    for i in 0usize..mf_on.inst_count() {
+        if mf_on.hot.get(i).unwrap().opcode == Aarch64MachOp.csel_cc.code() {
+            saw_csel_on = true;
+        }
+    }
+    var saw_csel_off = false;
+    for i in 0usize..mf_off.inst_count() {
+        if mf_off.hot.get(i).unwrap().opcode == Aarch64MachOp.csel_cc.code() {
+            saw_csel_off = true;
+        }
+    }
+    std.panic.assert(saw_csel_on);
+    std.panic.assert_eq(mf_on.block_count(), 1usize);
+    std.panic.assert(not saw_csel_off);
+    std.panic.assert(mf_off.block_count() >= 4usize);
+
+    -- B. `core.loop_align_bytes`: drives loop header alignment (32B vs 16B vs 0B)!
+    let sum_g = build_sum_loop_graph();
+    let reg_target = RegTargetConfig.aarch64_flurry_fast();
+    let ecfg_loop = EmitMachConfig {
+        key: test_atom_key(971u32),
+        hydrate_group: HydrateGroupId.primary,
+        target: reg_target,
+        features: IsaFeatureMask.armv8_2_lse(),
+    };
+    var mf_l32 = lower_flow_to_mach_aarch64(sum_g.ref, IselConfig {}).unwrap();
+    let _ = allocate_hybrid_3tier(mf_l32.ref, reg_target, MicroArchProfile.neoverse_v2, aarch64_post_ra_desc).unwrap();
+    let em_l32 = emit_mach_func_aarch64(mf_l32.ref, ecfg_loop, .tuning = TuningSnapshot.neoverse_v2()).unwrap();
+    std.panic.assert_eq(em_l32.product.header.section_tocs.get(0usize).unwrap().align_log2, 5u8);
+    std.panic.assert_eq(em_l32.product.header.exports.get(0usize).unwrap().align, 32u32);
+    var saw_hdr_32 = false;
+    for bi in 0usize..em_l32.product.header.bb_layout.len() {
+        let row = em_l32.product.header.bb_layout.get(bi).unwrap();
+        if builtin.math.bit_and(row.flags, luna_pipeline.BB_FLAG_LOOP_HEADER) != 0u16 {
+            std.panic.assert_eq(row.rel_offset % 32u32, 0u32);
+            saw_hdr_32 = true;
+        }
+    }
+    std.panic.assert(saw_hdr_32);
+
+    var mf_l16 = lower_flow_to_mach_aarch64(sum_g.ref, IselConfig {}).unwrap();
+    let _ = allocate_hybrid_3tier(mf_l16.ref, reg_target, MicroArchProfile.generic_aarch64, aarch64_post_ra_desc).unwrap();
+    let em_l16 = emit_mach_func_aarch64(mf_l16.ref, ecfg_loop, .tuning = TuningSnapshot.generic_aarch64()).unwrap();
+    std.panic.assert_eq(em_l16.product.header.section_tocs.get(0usize).unwrap().align_log2, 4u8);
+    var saw_hdr_16 = false;
+    for bi in 0usize..em_l16.product.header.bb_layout.len() {
+        let row = em_l16.product.header.bb_layout.get(bi).unwrap();
+        if builtin.math.bit_and(row.flags, luna_pipeline.BB_FLAG_LOOP_HEADER) != 0u16 {
+            std.panic.assert_eq(row.rel_offset % 16u32, 0u32);
+            saw_hdr_16 = true;
+        }
+    }
+    std.panic.assert(saw_hdr_16);
+
+    -- C. `use_postra_scheduler`: enables/disables Post-RA instruction scheduling in emit!
+    var mf_no_sched = build_postra_sched_test_func(972u32);
+    var mf_yes_sched = build_postra_sched_test_func(973u32);
+
+    var t_post_off = TuningSnapshot.neoverse_v2();
+    t_post_off.flags.use_postra_scheduler = false;
+    t_post_off = t_post_off.finalize();
+    let t_post_on = TuningSnapshot.neoverse_v2();
+
+    let ecfg_sched = EmitMachConfig {
+        key: test_atom_key(974u32),
+        hydrate_group: HydrateGroupId.primary,
+        target: RegTargetConfig.aarch64_aapcs64(),
+        call_conv: CallingConv.aapcs64,
+        features: IsaFeatureMask.baseline_aarch64(),
+    };
+    let _em_off = emit_mach_func_aarch64(mf_no_sched.ref, ecfg_sched, .tuning = t_post_off).unwrap();
+    let _em_on = emit_mach_func_aarch64(mf_yes_sched.ref, ecfg_sched, .tuning = t_post_on).unwrap();
+
+    let b0_id = MachBlockId.from_index(0usize).unwrap();
+    let ord_off = mf_no_sched.block_inst_slice(b0_id);
+    let ord_on = mf_yes_sched.block_inst_slice(b0_id);
+    -- Without Post-RA scheduler, `add_rr64` stays at index 0; with Post-RA scheduler, `sdiv_rr64` hoists to index 0!
+    std.panic.assert_eq(mf_no_sched.inst_row(ord_off[0usize].*).unwrap().opcode, Aarch64MachOp.add_rr64.code());
+    std.panic.assert_eq(mf_yes_sched.inst_row(ord_on[0usize].*).unwrap().opcode, Aarch64MachOp.sdiv_rr64.code());
+}
+
+fn build_postra_sched_test_func(sym: u32) -> luna_mach_ir.MachFunc {
+    var mf = luna_mach_ir.MachFunc.new(SymId.new(sym).unwrap(), .call_conv = .c_abi);
+    let x0 = luna_mach_ir.PReg.gp(0u8).unwrap();
+    let x1 = luna_mach_ir.PReg.gp(1u8).unwrap();
+    let x2 = luna_mach_ir.PReg.gp(2u8).unwrap();
+    let x3 = luna_mach_ir.PReg.gp(3u8).unwrap();
+    let x4 = luna_mach_ir.PReg.gp(4u8).unwrap();
+    var tfl = luna_mach_ir.MachInstFlags.empty();
+    tfl.is_terminator = true;
+
+    let b0 = mf.add_block(.exec_weight = 4u32).unwrap();
+    let v0 = mf.new_vreg(.gpr64).unwrap();
+    let v1 = mf.new_vreg(.gpr64).unwrap();
+    let v2 = mf.new_vreg(.gpr64).unwrap();
+    let v3 = mf.new_vreg(.gpr64).unwrap();
+    let v4 = mf.new_vreg(.gpr64).unwrap();
+    mf.assign_vreg(v0, luna_mach_ir.PhysLoc.from_reg(x0)).unwrap();
+    mf.assign_vreg(v1, luna_mach_ir.PhysLoc.from_reg(x1)).unwrap();
+    mf.assign_vreg(v2, luna_mach_ir.PhysLoc.from_reg(x2)).unwrap();
+    mf.assign_vreg(v3, luna_mach_ir.PhysLoc.from_reg(x3)).unwrap();
+    mf.assign_vreg(v4, luna_mach_ir.PhysLoc.from_reg(x4)).unwrap();
+
+    -- Short 1-cycle `add x3, x0, x1` placed BEFORE 20-cycle independent `sdiv x2, x0, x1`.
+    let i_add0 =
+        mf
+            .push_inst(
+                Aarch64MachOp.add_rr64.code(),
+                [
+                    luna_mach_ir.MachOperand.def_reg(v3, .gpr64),
+                    luna_mach_ir.MachOperand.use_reg(v0, .gpr64),
+                    luna_mach_ir.MachOperand.use_reg(v1, .gpr64),
+                ].as_slice(),
+            )
+            .unwrap();
+    let i_sdiv =
+        mf
+            .push_inst(
+                Aarch64MachOp.sdiv_rr64.code(),
+                [
+                    luna_mach_ir.MachOperand.def_reg(v2, .gpr64),
+                    luna_mach_ir.MachOperand.use_reg(v0, .gpr64),
+                    luna_mach_ir.MachOperand.use_reg(v1, .gpr64),
+                ].as_slice(),
+            )
+            .unwrap();
+    let i_add1 =
+        mf
+            .push_inst(
+                Aarch64MachOp.add_rr64.code(),
+                [
+                    luna_mach_ir.MachOperand.def_reg(v4, .gpr64),
+                    luna_mach_ir.MachOperand.use_reg(v3, .gpr64),
+                    luna_mach_ir.MachOperand.use_reg(v1, .gpr64),
+                ].as_slice(),
+            )
+            .unwrap();
+    let i_comb =
+        mf
+            .push_inst(
+                Aarch64MachOp.add_rr64.code(),
+                [
+                    luna_mach_ir.MachOperand.def_reg(v0, .gpr64),
+                    luna_mach_ir.MachOperand.use_reg(v2, .gpr64),
+                    luna_mach_ir.MachOperand.use_reg(v4, .gpr64),
+                ].as_slice(),
+            )
+            .unwrap();
+    let i_ret =
+        mf.push_inst(Aarch64MachOp.ret.code(), Slice<luna_mach_ir.MachOperand>.empty(), .flags = tfl).unwrap();
+    mf
+        .set_block_contents(
+            b0,
+            [i_add0, i_sdiv, i_add1, i_comb, i_ret].as_slice(),
+            Slice<luna_mach_ir.VReg>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<luna_mach_ir.VReg>.empty(),
+        )
+        .unwrap();
+    mf
+}
+
+test llvm_entry_requirements_legality_audit_zero_mismatches {
+    let baseline = IsaFeatureMask.baseline_aarch64();
+    let scalar_only = IsaFeatureMask {
+        neon: false,
+        lse: false,
+        crc32: false,
+        dotprod: false,
+        crypto_aes: false,
+        crypto_pmull: false,
+        rcpc: false,
+        sve: false,
+    };
+
+    -- 1. Exhaustive cross-check across EVERY valid `Aarch64MachOp` (all 124 opcodes):
+    var mapped_count = 0usize;
+    for raw in 0u16..200u16 {
+        let op? = Aarch64MachOp.from_code(raw) else { continue; }
+        mapped_count += 1usize;
+
+        -- Primary LLVM instruction exists and every step is legal under baseline ARMv8.0+NEON:
+        let _primary = aarch64_mach_op_llvm_inst(op);
+        let steps = aarch64_mach_op_llvm_steps(op);
+        std.panic.assert(steps[0usize].*.is_some());
+        std.panic.assert(aarch64_mach_op_steps_legal_for(op, baseline));
+
+        -- Scalar-only legality MUST match `not aarch64_mach_op_requires_neon(op)` with ZERO mismatches!
+        let legal_without_neon = aarch64_mach_op_steps_legal_for(op, scalar_only);
+        std.panic.assert_eq(legal_without_neon, not aarch64_mach_op_requires_neon(op));
+    }
+    std.panic.assert_eq(mapped_count, 124usize);
+
+    -- 2. Explicit optional-extension `Entry.requirements` cross-check against `IsaFeatureMask`:
+    let full = IsaFeatureMask.armv8_2_lse();
+
+    -- LSE atomics (`ldaddalx`, `casalx`): require `features.lse`
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.ldaddalx, baseline));
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.casalx, baseline));
+    std.panic.assert(aarch64_llvm_inst_legal_for(Instruction.ldaddalx, full));
+    std.panic.assert(aarch64_llvm_inst_legal_for(Instruction.casalx, full));
+
+    -- CRC32 (`crc32b_rr`, `crc32cx_rr`): require `features.crc32`
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.crc32b_rr, baseline));
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.crc32cx_rr, baseline));
+    std.panic.assert(aarch64_llvm_inst_legal_for(Instruction.crc32b_rr, full));
+    std.panic.assert(aarch64_llvm_inst_legal_for(Instruction.crc32cx_rr, full));
+
+    -- AES crypto (`aese_rr`, `aesmc_rr`, `aesd_rr`, `aesimc_rr`): require `features.crypto_aes`
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.aese_rr, baseline));
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.aesmc_rr, baseline));
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.aesd_rr, baseline));
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.aesimc_rr, baseline));
+    std.panic.assert(aarch64_llvm_inst_legal_for(Instruction.aese_rr, full));
+    std.panic.assert(aarch64_llvm_inst_legal_for(Instruction.aesmc_rr, full));
+
+    -- DotProd (`sdot_v16i8`): requires `features.dotprod`
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.sdot_v16i8, baseline));
+    std.panic.assert(aarch64_llvm_inst_legal_for(Instruction.sdot_v16i8, full));
+
+    -- SHA2 (`sha256h_rrr`): not granted by `baseline` or `armv8_2_lse` (no SHA2 gate in `IsaFeatureMask`)
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.sha256h_rrr, baseline));
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.sha256h_rrr, full));
+
+    -- SVE (`add_zpmz_d`): requires `features.sve`
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.add_zpmz_d, baseline));
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.add_zpmz_d, full));
+    var with_sve = full;
+    with_sve.sve = true;
+    std.panic.assert(aarch64_llvm_inst_legal_for(Instruction.add_zpmz_d, with_sve));
+}
+
+-- =============================================================================
+-- Review #3 (P1): Checked Multiplication Overflow (8/16/32/64-bit, Signed & Unsigned)
+-- =============================================================================
+
+fn mulhi_u64_ref(a: u64, b: u64) -> u64 {
+    let a_lo = builtin.math.bit_and(a, 0xFFFF_FFFFu64);
+    let a_hi = a.wrapping_shr(32u32);
+    let b_lo = builtin.math.bit_and(b, 0xFFFF_FFFFu64);
+    let b_hi = b.wrapping_shr(32u32);
+    let p0 = a_lo.wrapping_mul(b_lo);
+    let p1 = a_lo.wrapping_mul(b_hi);
+    let p2 = a_hi.wrapping_mul(b_lo);
+    let p3 = a_hi.wrapping_mul(b_hi);
+    let mid = p0.wrapping_shr(32u32) + builtin.math.bit_and(p1, 0xFFFF_FFFFu64) + builtin.math.bit_and(p2, 0xFFFF_FFFFu64);
+    p3 + p1.wrapping_shr(32u32) + p2.wrapping_shr(32u32) + mid.wrapping_shr(32u32)
+}
+
+fn mulhi_s64_ref(a: u64, b: u64) -> u64 {
+    var hi = mulhi_u64_ref(a, b);
+    if a'bitvec.as(i64) < 0i64 {
+        hi = hi.wrapping_sub(b);
+    }
+    if b'bitvec.as(i64) < 0i64 {
+        hi = hi.wrapping_sub(a);
+    }
+    hi
+}
+
+-- Compact AArch64 machine-code interpreter covering emitted checked/wrapping mul functions
+-- (`stp`/`ldp`/`str`/`ldr` stack slots, `add`/`sub` imm, `mov`/`orr`, `sxtb`/`sxth`/`sxtw`/
+-- `uxtb`/`uxth`/`lsr`, `mul`/`smulh`/`umulh`/`smull`/`umull`, `cmp` shifted/extended,
+-- `b.eq`, `cbz`, `brk`, `ret`, `nop`). Returns `(trapped, x0)`.
+fn exec_arm64_mul_code(code: Slice<u8>, arg0: u64, arg1: u64) -> Tuple<bool, u64> {
+    var regs = Array<u64, 32usize>.from_repeat(0u64);
+    regs[0usize].* = arg0;
+    regs[1usize].* = arg1;
+    regs[31usize].* = 1024u64; -- sp (index 31 used for sp; xzr reads return 0)
+    var stack = Array<u64, 256usize>.from_repeat(0u64);
+    var flag_z = false;
+    var pc = 0usize;
+    var steps = 0usize;
+    while pc + 4usize <= code.len() and steps < 256usize {
+        steps += 1usize;
+        let w = read_u32_le(code, pc);
+        pc += 4usize;
+
+        -- NOP
+        continue while w == 0xD503_201Fu32;
+        -- RET (x30)
+        return (false, regs[0usize].*) while w == 0xD65F_03C0u32;
+        -- BRK #imm16
+        if builtin.math.bit_and(w, 0xFFE0_001Fu32) == 0xD420_0000u32 {
+            return (true, regs[0usize].*);
+        }
+
+        let rd = builtin.math.bit_and(w, 31u32).as(usize);
+        let rn = builtin.math.bit_and(w.wrapping_shr(5u32), 31u32).as(usize);
+        let rm = builtin.math.bit_and(w.wrapping_shr(16u32), 31u32).as(usize);
+        let sf = w.wrapping_shr(31u32);
+
+        -- Data-processing 3-source: MADD/MUL, SMADDL/SMULL, UMADDL/UMULL, SMULH, UMULH
+        if builtin.math.bit_and(w, 0x7F00_0000u32) == 0x1B00_0000u32 {
+            let op31 = builtin.math.bit_and(w.wrapping_shr(21u32), 7u32);
+            let ra = builtin.math.bit_and(w.wrapping_shr(10u32), 31u32).as(usize);
+            let vn = if rn == 31usize { 0u64 } else { regs[rn].* }
+            let vm = if rm == 31usize { 0u64 } else { regs[rm].* }
+            let va = if ra == 31usize { 0u64 } else { regs[ra].* }
+            let res: u64 = op31 match {
+                0u32 => {
+                    let prod = vn.wrapping_mul(vm).wrapping_add(va);
+                    if sf == 1u32 { prod } else { builtin.math.bit_and(prod, 0xFFFF_FFFFu64) }
+                },
+                1u32 => {
+                    -- SMADDL / SMULL
+                    let sn = vn'bitvec[0..32].as(i32).as(i64);
+                    let sm = vm'bitvec[0..32].as(i32).as(i64);
+                    sn.wrapping_mul(sm)'bitvec.as(u64).wrapping_add(va)
+                },
+                2u32 => mulhi_s64_ref(vn, vm), -- SMULH
+                5u32 => {
+                    -- UMADDL / UMULL
+                    let un = builtin.math.bit_and(vn, 0xFFFF_FFFFu64);
+                    let um = builtin.math.bit_and(vm, 0xFFFF_FFFFu64);
+                    un.wrapping_mul(um).wrapping_add(va)
+                },
+                6u32 => mulhi_u64_ref(vn, vm), -- UMULH
+                _ => std.panic.panic("exec_arm64_mul_code: unsupported dp3 op"),
+            }
+            if rd != 31usize {
+                regs[rd].* = res;
+            }
+            continue;
+        }
+
+        -- SBFM (`sxtb`, `sxth`, `sxtw`, `asr`)
+        if builtin.math.bit_and(w, 0x7F80_0000u32) == 0x1300_0000u32 {
+            let immr = builtin.math.bit_and(w.wrapping_shr(16u32), 63u32);
+            let imms = builtin.math.bit_and(w.wrapping_shr(10u32), 63u32);
+            let vn = if rn == 31usize { 0u64 } else { regs[rn].* }
+            let res: u64 = when {
+                sf == 1u32 and immr == 0u32 and imms == 7u32 => vn'bitvec[0..8].as(i8).as(i64)'bitvec.as(u64),
+                sf == 1u32 and immr == 0u32 and imms == 15u32 =>
+                    vn'bitvec[0..16].as(i16).as(i64)'bitvec.as(u64),
+                sf == 1u32 and immr == 0u32 and imms == 31u32 =>
+                    vn'bitvec[0..32].as(i32).as(i64)'bitvec.as(u64),
+                else => std.panic.panic("exec_arm64_mul_code: unsupported sbfm"),
+            }
+            if rd != 31usize {
+                regs[rd].* = res;
+            }
+            continue;
+        }
+
+        -- UBFM (`uxtb`, `uxth`, `lsr`)
+        if builtin.math.bit_and(w, 0x7F80_0000u32) == 0x5300_0000u32 {
+            let immr = builtin.math.bit_and(w.wrapping_shr(16u32), 63u32);
+            let imms = builtin.math.bit_and(w.wrapping_shr(10u32), 63u32);
+            let vn = if rn == 31usize { 0u64 } else { regs[rn].* }
+            let res: u64 = when {
+                immr == 0u32 and imms == 7u32 => builtin.math.bit_and(vn, 0xFFu64),
+                immr == 0u32 and imms == 15u32 => builtin.math.bit_and(vn, 0xFFFFu64),
+                sf == 1u32 and imms == 63u32 => vn.wrapping_shr(immr),
+                else => std.panic.panic("exec_arm64_mul_code: unsupported ubfm"),
+            }
+            if rd != 31usize {
+                regs[rd].* = res;
+            }
+            continue;
+        }
+
+        -- SUBS (shifted register) / CMP shifted (`sf|1|1|01011|shift|0|Rm|imm6|Rn|Rd`)
+        if builtin.math.bit_and(w, 0x7F20_0000u32) == 0x6B00_0000u32 {
+            let sh = builtin.math.bit_and(w.wrapping_shr(22u32), 3u32);
+            let amt = builtin.math.bit_and(w.wrapping_shr(10u32), 63u32);
+            let vn = if rn == 31usize { 0u64 } else { regs[rn].* }
+            let vm = if rm == 31usize { 0u64 } else { regs[rm].* }
+            let shifted: u64 = sh match {
+                0u32 => vm.wrapping_shl(amt),
+                1u32 => vm.wrapping_shr(amt),
+                2u32 => (vm'bitvec.as(i64).wrapping_shr(amt))'bitvec.as(u64),
+                _ => std.panic.panic("exec_arm64_mul_code: bad shift"),
+            }
+            let diff = vn.wrapping_sub(shifted);
+            flag_z = if sf == 1u32 { diff == 0u64 } else { builtin.math.bit_and(diff, 0xFFFF_FFFFu64) == 0u64 }
+            if rd != 31usize {
+                regs[rd].* = if sf == 1u32 { diff } else { builtin.math.bit_and(diff, 0xFFFF_FFFFu64) }
+            }
+            continue;
+        }
+
+        -- SUBS (extended register) / CMP extended (`sf|1|1|01011|00|1|Rm|opt|imm3|Rn|Rd`)
+        if builtin.math.bit_and(w, 0x7FE0_0000u32) == 0x6B20_0000u32 {
+            let opt = builtin.math.bit_and(w.wrapping_shr(13u32), 7u32);
+            let amt = builtin.math.bit_and(w.wrapping_shr(10u32), 7u32);
+            let vn = regs[rn].*;
+            let vm = if rm == 31usize { 0u64 } else { regs[rm].* }
+            let ext_m: u64 = opt match {
+                0u32 => builtin.math.bit_and(vm, 0xFFu64),                           -- uxtb
+                1u32 => builtin.math.bit_and(vm, 0xFFFFu64),                         -- uxth
+                2u32 => builtin.math.bit_and(vm, 0xFFFF_FFFFu64),                    -- uxtw
+                3u32 => vm,                                                          -- uxtx
+                4u32 => vm'bitvec[0..8].as(i8).as(i64)'bitvec.as(u64),               -- sxtb
+                5u32 => vm'bitvec[0..16].as(i16).as(i64)'bitvec.as(u64),             -- sxth
+                6u32 => vm'bitvec[0..32].as(i32).as(i64)'bitvec.as(u64),             -- sxtw
+                _ => vm,                                                             -- sxtx
+            }
+            let diff = vn.wrapping_sub(ext_m.wrapping_shl(amt));
+            flag_z = if sf == 1u32 { diff == 0u64 } else { builtin.math.bit_and(diff, 0xFFFF_FFFFu64) == 0u64 }
+            if rd != 31usize {
+                regs[rd].* = if sf == 1u32 { diff } else { builtin.math.bit_and(diff, 0xFFFF_FFFFu64) }
+            }
+            continue;
+        }
+
+        -- B.cond (`01010100|imm19|0|cond`)
+        if builtin.math.bit_and(w, 0xFF00_0010u32) == 0x5400_0000u32 {
+            let cond = builtin.math.bit_and(w, 15u32);
+            let imm19_u = builtin.math.bit_and(w.wrapping_shr(5u32), 0x7_FFFFu32);
+            let imm19_s = if builtin.math.bit_and(imm19_u, 0x4_0000u32) != 0u32 {
+                builtin.math.bit_or(imm19_u, 0xFFF8_0000u32)'bitvec.as(i32)
+            } else {
+                imm19_u'bitvec.as(i32)
+            }
+            let taken = cond match {
+                0u32 => flag_z,       -- eq
+                1u32 => not flag_z,   -- ne
+                _ => std.panic.panic("exec_arm64_mul_code: unsupported b.cond"),
+            }
+            if taken {
+                pc = ((pc.as(i64) - 4i64) + (imm19_s.as(i64) * 4i64)).as(usize);
+            }
+            continue;
+        }
+
+        -- CBZ / CBNZ (`sf|011010|op|imm19|Rt`)
+        if builtin.math.bit_and(w, 0x7E00_0000u32) == 0x3400_0000u32 {
+            let is_nz = builtin.math.bit_and(w.wrapping_shr(24u32), 1u32) != 0u32;
+            let imm19_u = builtin.math.bit_and(w.wrapping_shr(5u32), 0x7_FFFFu32);
+            let imm19_s = if builtin.math.bit_and(imm19_u, 0x4_0000u32) != 0u32 {
+                builtin.math.bit_or(imm19_u, 0xFFF8_0000u32)'bitvec.as(i32)
+            } else {
+                imm19_u'bitvec.as(i32)
+            }
+            let raw_v = if rd == 31usize { 0u64 } else { regs[rd].* }
+            let val = if sf == 1u32 { raw_v } else { builtin.math.bit_and(raw_v, 0xFFFF_FFFFu64) }
+            let taken = if is_nz { val != 0u64 } else { val == 0u64 }
+            if taken {
+                pc = ((pc.as(i64) - 4i64) + (imm19_s.as(i64) * 4i64)).as(usize);
+            }
+            continue;
+        }
+
+        -- ORR (shifted reg) including `MOV Xd, Xm` (`ORR Xd, XZR, Xm`)
+        if builtin.math.bit_and(w, 0x7FE0_FC00u32) == 0x2A00_0000u32 {
+            let vn = if rn == 31usize { 0u64 } else { regs[rn].* }
+            let vm = if rm == 31usize { 0u64 } else { regs[rm].* }
+            let r = builtin.math.bit_or(vn, vm);
+            if rd != 31usize {
+                regs[rd].* = if sf == 1u32 { r } else { builtin.math.bit_and(r, 0xFFFF_FFFFu64) }
+            }
+            continue;
+        }
+
+        -- ADD/SUB immediate (`sf|op|0|100010|sh|imm12|Rn|Rd`) — covers `mov fp, sp` and `add/sub sp`
+        if builtin.math.bit_and(w, 0x3F80_0000u32) == 0x1100_0000u32 {
+            let is_sub = builtin.math.bit_and(w.wrapping_shr(30u32), 1u32) != 0u32;
+            let sh = builtin.math.bit_and(w.wrapping_shr(22u32), 1u32);
+            let imm12 = builtin.math.bit_and(w.wrapping_shr(10u32), 0xFFFu32).as(u64);
+            let imm = if sh != 0u32 { imm12.wrapping_shl(12u32) } else { imm12 }
+            let vn = regs[rn].*;
+            let r = if is_sub { vn.wrapping_sub(imm) } else { vn.wrapping_add(imm) }
+            regs[rd].* = if sf == 1u32 { r } else { builtin.math.bit_and(r, 0xFFFF_FFFFu64) }
+            continue;
+        }
+
+        -- STP/LDP 64-bit (frame setup/teardown)
+        if builtin.math.bit_and(w, 0x3A00_0000u32) == 0x2800_0000u32 {
+            let is_load = builtin.math.bit_and(w.wrapping_shr(22u32), 1u32) != 0u32;
+            let mode = builtin.math.bit_and(w.wrapping_shr(23u32), 3u32); -- 1=post, 2=signed, 3=pre
+            let imm7_u = builtin.math.bit_and(w.wrapping_shr(15u32), 0x7Fu32);
+            let imm7_s = if builtin.math.bit_and(imm7_u, 0x40u32) != 0u32 {
+                builtin.math.bit_or(imm7_u, 0xFFFF_FF80u32)'bitvec.as(i32)
+            } else {
+                imm7_u'bitvec.as(i32)
+            }
+            let off = (imm7_s * 8i32).as(i64);
+            let rt2 = builtin.math.bit_and(w.wrapping_shr(10u32), 31u32).as(usize);
+            var addr = regs[rn].*.as(i64);
+            if mode == 3u32 {
+                addr += off;
+                regs[rn].* = addr.as(u64);
+            } else if mode == 2u32 {
+                addr += off;
+            }
+            let idx = (addr / 8i64).as(usize);
+            if is_load {
+                if rd != 31usize {
+                    regs[rd].* = stack[idx].*;
+                }
+                if rt2 != 31usize {
+                    regs[rt2].* = stack[idx + 1usize].*;
+                }
+            } else {
+                stack[idx].* = if rd == 31usize { 0u64 } else { regs[rd].* }
+                stack[idx + 1usize].* = if rt2 == 31usize { 0u64 } else { regs[rt2].* }
+            }
+            if mode == 1u32 {
+                regs[rn].* = (regs[rn].*.as(i64) + off).as(u64);
+            }
+            continue;
+        }
+
+        -- STR / LDR unsigned 64-bit immediate (stack spill/reload)
+        if builtin.math.bit_and(w, 0xFFC0_0000u32) == 0xF900_0000u32 {
+            let imm12 = builtin.math.bit_and(w.wrapping_shr(10u32), 0xFFFu32).as(usize);
+            let idx = (regs[rn].*.as(usize) / 8usize) + imm12;
+            stack[idx].* = if rd == 31usize { 0u64 } else { regs[rd].* }
+            continue;
+        }
+        if builtin.math.bit_and(w, 0xFFC0_0000u32) == 0xF940_0000u32 {
+            let imm12 = builtin.math.bit_and(w.wrapping_shr(10u32), 0xFFFu32).as(usize);
+            let idx = (regs[rn].*.as(usize) / 8usize) + imm12;
+            if rd != 31usize {
+                regs[rd].* = stack[idx].*;
+            }
+            continue;
+        }
+
+        std.panic.panic("exec_arm64_mul_code: unexpected instruction word");
+    }
+    std.panic.panic("exec_arm64_mul_code: did not terminate")
+}
+
+fn build_mul_graph(
+    sym_id: u32,
+    int_term: TermId,
+    ovf: OverflowMode,
+    square_alias: bool,
+) -> FlowGraph {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, int_term).unwrap();
+    let pkey = PhysicalCodegenKey {
+        decl: DeclId.new(sym_id).unwrap(),
+        erased_abi_args: Digest128.ZERO,
+        env_abi_kind: .empty_env,
+        dispatch_hash: Digest128.ZERO,
+    };
+    var g = FlowGraph.new(pkey, SymId.new(sym_id).unwrap());
+    let p0 = g.try_alloc_typed_arg(ty).unwrap();
+    let p1 = g.try_alloc_typed_arg(ty).unwrap();
+    let root =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p1,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([p0.raw_u32(), p1.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root;
+    let rhs = if square_alias { p0 } else { p1 }
+    let mul_data =
+        g
+            .encode_packet(
+                [p0, rhs].as_slice(),
+                Slice<StateChainId>.empty(),
+                [ty].as_slice(),
+                Slice<StateChainId>.empty(),
+                [FlowIntBinOp.int_mul.code(), ovf.code()].as_slice(),
+            );
+    var flags = FlowNodeFlags.PURE_PACKET;
+    flags.no_trap = ovf != .checked_trap;
+    let mul_n =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.int_binary,
+                    flags: flags,
+                    region: root,
+                    result_ty: ty,
+                    data: mul_data,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    var rrow = g.region_row(root).unwrap();
+    rrow.nodes = g.push_extra_words([mul_n.raw_u32()].as_slice());
+    rrow.results = g.push_extra_words([val_of(mul_n).raw_u32()].as_slice());
+    update_region(g.ref, root, rrow);
+    g
+}
+
+fn compile_mul_tpde_and_maxopt(
+    g: *FlowGraph,
+    key_id: u32,
+    expect_muls_checked: bool,
+) -> Tuple<Vec<u8>, Vec<u8>> {
+    let tcfg = TpdeConfig {
+        key: test_atom_key(key_id),
+        hydrate_group: HydrateGroupId.primary,
+        call_conv: CallingConv.aapcs64,
+        features: IsaFeatureMask.baseline_aarch64(),
+    };
+    let tpde = compile_flow_tpde_aarch64(g, tcfg).unwrap();
+
+    let reg_target = RegTargetConfig.aarch64_aapcs64();
+    let icfg = IselConfig {
+        call_conv: CallingConv.aapcs64,
+        features: IsaFeatureMask.baseline_aarch64(),
+    };
+    var mf = lower_flow_to_mach_aarch64(g, icfg).unwrap();
+    var saw_muls_checked = false;
+    var saw_plain_mul = false;
+    for ii in 0usize..mf.inst_count() {
+        let row = mf.inst_row(luna_mach_ir.MachInstId.from_index(ii).unwrap()).unwrap();
+        if row.opcode == Aarch64MachOp.muls_checked.code() {
+            std.panic.assert(row.flags.has_side_effect);
+            std.panic.assert(row.flags.defs_flags);
+            saw_muls_checked = true;
+        }
+        if row.opcode == Aarch64MachOp.mul_rr64.code() {
+            saw_plain_mul = true;
+        }
+    }
+    std.panic.assert_eq(saw_muls_checked, expect_muls_checked);
+    std.panic.assert_eq(saw_plain_mul, not expect_muls_checked);
+
+    let _ra =
+        allocate_hybrid_3tier(
+            mf.ref,
+            reg_target,
+            MicroArchProfile.neoverse_v2,
+            aarch64_post_ra_desc,
+            .verify = true,
+        )
+            .unwrap();
+    verify_allocation(mf.ref, reg_target).unwrap();
+    let ecfg = EmitMachConfig {
+        key: test_atom_key(key_id),
+        hydrate_group: HydrateGroupId.primary,
+        target: reg_target,
+        features: IsaFeatureMask.baseline_aarch64(),
+    };
+    let em = emit_mach_func_aarch64(mf.ref, ecfg).unwrap();
+    (tpde.code, em.code)
+}
+
+fn code_has_word_matching(code: Slice<u8>, mask: u32, expected: u32) -> bool {
+    var i = 0usize;
+    while i + 4usize <= code.len() {
+        if builtin.math.bit_and(read_u32_le(code, i), mask) == expected {
+            return true;
+        }
+        i += 4usize;
+    }
+    false
+}
+
+fn test_checked_mul_encodings() -> ![AllocErr, Aarch64EncodeErr] void {
+    std.panic.assert_eq(aarch64_opcode_mnemonic(Aarch64MachOp.muls_checked.code()), "muls.chk");
+    var eb = CodeBuffer.new();
+    eb.try_smull(Gpr64.x0.as_zr(), Gpr64.x1.as_zr(), Gpr64.x2.as_zr())!;
+    eb.try_umull(Gpr64.x0.as_zr(), Gpr64.x1.as_zr(), Gpr64.x2.as_zr())!;
+    eb.try_sxtb(RegWidth.w64, Gpr64.x16.as_zr(), Gpr64.x0.as_zr())!;
+    eb.try_sxth(RegWidth.w64, Gpr64.x16.as_zr(), Gpr64.x0.as_zr())!;
+    eb.try_cmp_ext_reg(RegWidth.w64, Gpr64.x0.as_sp(), Gpr64.x0.as_zr(), ExtendKind.sxtw)!;
+    eb.try_cmp_ext_reg(RegWidth.w64, Gpr64.x0.as_sp(), Gpr64.x0.as_zr(), ExtendKind.sxtb)!;
+    eb.try_cmp_ext_reg(RegWidth.w64, Gpr64.x0.as_sp(), Gpr64.x0.as_zr(), ExtendKind.sxth)!;
+    eb.try_cmp_ext_reg(RegWidth.w64, Gpr64.x0.as_sp(), Gpr64.x0.as_zr(), ExtendKind.uxtb)!;
+    eb.try_cmp_ext_reg(RegWidth.w64, Gpr64.x0.as_sp(), Gpr64.x0.as_zr(), ExtendKind.uxth)!;
+    eb
+        .try_cmp_reg(
+            RegWidth.w64,
+            Gpr64.x17.as_zr(),
+            Gpr64.x0.as_zr(),
+            .shift = ShiftType.asr,
+            .amount = 63u8,
+        )!;
+    let res_enc = eb.finish()!;
+    let enc_b = res_enc.as_bytes();
+    std.panic.assert_eq(read_u32_le(enc_b, 0usize), 0x9B22_7C20u32);  -- smull x0, w1, w2
+    std.panic.assert_eq(read_u32_le(enc_b, 4usize), 0x9BA2_7C20u32);  -- umull x0, w1, w2
+    std.panic.assert_eq(read_u32_le(enc_b, 8usize), 0x9340_1C10u32);  -- sxtb x16, w0
+    std.panic.assert_eq(read_u32_le(enc_b, 12usize), 0x9340_3C10u32); -- sxth x16, w0
+    std.panic.assert_eq(read_u32_le(enc_b, 16usize), 0xEB20_C01Fu32); -- cmp x0, w0, sxtw
+    std.panic.assert_eq(read_u32_le(enc_b, 20usize), 0xEB20_801Fu32); -- cmp x0, w0, sxtb
+    std.panic.assert_eq(read_u32_le(enc_b, 24usize), 0xEB20_A01Fu32); -- cmp x0, w0, sxth
+    std.panic.assert_eq(read_u32_le(enc_b, 28usize), 0xEB20_001Fu32); -- cmp x0, w0, uxtb
+    std.panic.assert_eq(read_u32_le(enc_b, 32usize), 0xEB20_201Fu32); -- cmp x0, w0, uxth
+    std.panic.assert_eq(read_u32_le(enc_b, 36usize), 0xEB80_FE3Fu32); -- cmp x17, x0, asr #63
+}
+
+test checked_mul_all_widths_signed_unsigned_and_wrapping_tpde_and_maxopt {
+    -- 1. Bit-exact encoding verification against ARMv8-A / llvm-mc
+    test_checked_mul_encodings()! {
+        _ => std.panic.panic("checked mul encoding test failed")
+    };
+
+    -- 2. Signed 64-bit checked mul (`i64`)
+    do {
+        var g = build_mul_graph(1101u32, TermId.ty_i64, OverflowMode.checked_trap, false);
+        let (tpde, maxopt) = compile_mul_tpde_and_maxopt(g.ref, 1101u32, true);
+        let tracks = [tpde.as_slice(), maxopt.as_slice()];
+        for ti in 0usize..2usize {
+            let c = tracks[ti].*;
+            -- Must emit `smulh`, `cmp ... asr #63`, `b.eq #8`, `brk #1`
+            std.panic.assert(code_has_word_matching(c, 0xFFE0_FC00u32, 0x9B40_7C00u32));
+            std.panic.assert(code_has_word_matching(c, 0xFFFF_FFFFu32, 0x5400_0040u32));
+            std.panic.assert(code_has_word_matching(c, 0xFFFF_FFFFu32, 0xD420_0020u32));
+
+            let (t_max2, _) = exec_arm64_mul_code(c, i64.MAX'bitvec.as(u64), 2u64);
+            std.panic.assert(t_max2);
+            let (t_min_neg1, _) = exec_arm64_mul_code(c, i64.MIN'bitvec.as(u64), (-1i64)'bitvec.as(u64));
+            std.panic.assert(t_min_neg1);
+            let (t_min1, r_min1) = exec_arm64_mul_code(c, i64.MIN'bitvec.as(u64), 1u64);
+            std.panic.assert(not t_min1);
+            std.panic.assert_eq(r_min1, i64.MIN'bitvec.as(u64));
+            let (t_max1, r_max1) = exec_arm64_mul_code(c, i64.MAX'bitvec.as(u64), 1u64);
+            std.panic.assert(not t_max1);
+            std.panic.assert_eq(r_max1, i64.MAX'bitvec.as(u64));
+            let (t_neg, r_neg) = exec_arm64_mul_code(c, (-7i64)'bitvec.as(u64), 6u64);
+            std.panic.assert(not t_neg);
+            std.panic.assert_eq(r_neg, (-42i64)'bitvec.as(u64));
+            let (t_neg_neg, r_neg_neg) = exec_arm64_mul_code(c, (-1i64)'bitvec.as(u64), (-1i64)'bitvec.as(u64));
+            std.panic.assert(not t_neg_neg);
+            std.panic.assert_eq(r_neg_neg, 1u64);
+            let (t_zero, r_zero) = exec_arm64_mul_code(c, 0u64, i64.MIN'bitvec.as(u64));
+            std.panic.assert(not t_zero);
+            std.panic.assert_eq(r_zero, 0u64);
+        }
+    };
+
+    -- 2b. Alias-safe squaring (`x * x`, `dst == lhs == rhs`) on signed 64-bit checked mul
+    do {
+        var g = build_mul_graph(1102u32, TermId.ty_i64, OverflowMode.checked_trap, true);
+        let (tpde, maxopt) = compile_mul_tpde_and_maxopt(g.ref, 1102u32, true);
+        let tracks = [tpde.as_slice(), maxopt.as_slice()];
+        for ti in 0usize..2usize {
+            let c = tracks[ti].*;
+            let (t_ovf, _) = exec_arm64_mul_code(c, 0x1_0000_0000u64, 0u64);
+            std.panic.assert(t_ovf);
+            let (t_ok, r_ok) = exec_arm64_mul_code(c, 0x7FFF_FFFFu64, 0u64);
+            std.panic.assert(not t_ok);
+            std.panic.assert_eq(r_ok, 0x7FFF_FFFFu64 * 0x7FFF_FFFFu64);
+        }
+    };
+
+    -- 3. Unsigned 64-bit checked mul (`u64`)
+    do {
+        var g = build_mul_graph(1103u32, TermId.ty_u64, OverflowMode.checked_trap, false);
+        let (tpde, maxopt) = compile_mul_tpde_and_maxopt(g.ref, 1103u32, true);
+        let tracks = [tpde.as_slice(), maxopt.as_slice()];
+        for ti in 0usize..2usize {
+            let c = tracks[ti].*;
+            -- Must emit `umulh`, `cbz x17, #8`, `brk #1`
+            std.panic.assert(code_has_word_matching(c, 0xFFE0_FC00u32, 0x9BC0_7C00u32));
+            std.panic.assert(code_has_word_matching(c, 0xFFFF_FFFFu32, 0xB400_0051u32));
+            std.panic.assert(code_has_word_matching(c, 0xFFFF_FFFFu32, 0xD420_0020u32));
+
+            let (t_max2, _) = exec_arm64_mul_code(c, u64.MAX, 2u64);
+            std.panic.assert(t_max2);
+            let (t_2_32, _) = exec_arm64_mul_code(c, 0x1_0000_0000u64, 0x1_0000_0000u64);
+            std.panic.assert(t_2_32);
+            let (t_max1, r_max1) = exec_arm64_mul_code(c, u64.MAX, 1u64);
+            std.panic.assert(not t_max1);
+            std.panic.assert_eq(r_max1, u64.MAX);
+            let (t_edge, r_edge) = exec_arm64_mul_code(c, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64);
+            std.panic.assert(not t_edge);
+            std.panic.assert_eq(r_edge, 0xFFFF_FFFE_0000_0001u64);
+            let (t_zero, r_zero) = exec_arm64_mul_code(c, 0u64, u64.MAX);
+            std.panic.assert(not t_zero);
+            std.panic.assert_eq(r_zero, 0u64);
+        }
+    };
+
+    -- 4. Signed 32-bit checked mul (`i32`)
+    do {
+        var g = build_mul_graph(1104u32, TermId.ty_i32, OverflowMode.checked_trap, false);
+        let (tpde, maxopt) = compile_mul_tpde_and_maxopt(g.ref, 1104u32, true);
+        let tracks = [tpde.as_slice(), maxopt.as_slice()];
+        for ti in 0usize..2usize {
+            let c = tracks[ti].*;
+            -- Must emit `smull`, `cmp ..., sxtw`, `b.eq #8`, `brk #1`
+            std.panic.assert(code_has_word_matching(c, 0xFFE0_FC00u32, 0x9B20_7C00u32));
+            std.panic.assert(code_has_word_matching(c, 0xFFE0_FC1Fu32, 0xEB20_C01Fu32));
+
+            let (t_max2, _) = exec_arm64_mul_code(c, 0x7FFF_FFFFu64, 2u64);
+            std.panic.assert(t_max2);
+            let (t_min_neg1, _) = exec_arm64_mul_code(c, 0xFFFF_FFFF_8000_0000u64, (-1i64)'bitvec.as(u64));
+            std.panic.assert(t_min_neg1);
+            let (t_min1, r_min1) = exec_arm64_mul_code(c, 0xFFFF_FFFF_8000_0000u64, 1u64);
+            std.panic.assert(not t_min1);
+            std.panic.assert_eq(r_min1, 0xFFFF_FFFF_8000_0000u64);
+            let (t_ok, r_ok) = exec_arm64_mul_code(c, (-1000i64)'bitvec.as(u64), 2000u64);
+            std.panic.assert(not t_ok);
+            std.panic.assert_eq(r_ok, (-2000000i64)'bitvec.as(u64));
+            let (t_46341, _) = exec_arm64_mul_code(c, 46341u64, 46341u64);
+            std.panic.assert(t_46341);
+            let (t_46340, r_46340) = exec_arm64_mul_code(c, 46340u64, 46340u64);
+            std.panic.assert(not t_46340);
+            std.panic.assert_eq(r_46340, 2147395600u64);
+        }
+    };
+
+    -- 5. Unsigned 32-bit checked mul (`u32`)
+    do {
+        var g = build_mul_graph(1105u32, TermId.ty_u32, OverflowMode.checked_trap, false);
+        let (tpde, maxopt) = compile_mul_tpde_and_maxopt(g.ref, 1105u32, true);
+        let tracks = [tpde.as_slice(), maxopt.as_slice()];
+        for ti in 0usize..2usize {
+            let c = tracks[ti].*;
+            -- Must emit `umull`, `cbz x17, #8`, `brk #1`
+            std.panic.assert(code_has_word_matching(c, 0xFFE0_FC00u32, 0x9BA0_7C00u32));
+            std.panic.assert(code_has_word_matching(c, 0xFFFF_FFFFu32, 0xB400_0051u32));
+
+            let (t_max2, _) = exec_arm64_mul_code(c, 0xFFFF_FFFFu64, 2u64);
+            std.panic.assert(t_max2);
+            let (t_ovf, _) = exec_arm64_mul_code(c, 65536u64, 65536u64);
+            std.panic.assert(t_ovf);
+            let (t_ok, r_ok) = exec_arm64_mul_code(c, 65535u64, 65535u64);
+            std.panic.assert(not t_ok);
+            std.panic.assert_eq(r_ok, 4294836225u64);
+            let (t_max1, r_max1) = exec_arm64_mul_code(c, 0xFFFF_FFFFu64, 1u64);
+            std.panic.assert(not t_max1);
+            std.panic.assert_eq(r_max1, 0xFFFF_FFFFu64);
+        }
+    };
+
+    -- 6. Signed & unsigned 16-bit checked mul (`i16`, `u16`)
+    do {
+        var gs = build_mul_graph(1106u32, TermId.ty_i16, OverflowMode.checked_trap, false);
+        let (ts, ms) = compile_mul_tpde_and_maxopt(gs.ref, 1106u32, true);
+        let stracks = [ts.as_slice(), ms.as_slice()];
+        for ti in 0usize..2usize {
+            let c = stracks[ti].*;
+            let (t_max2, _) = exec_arm64_mul_code(c, 32767u64, 2u64);
+            std.panic.assert(t_max2);
+            let (t_min_neg1, _) = exec_arm64_mul_code(c, (-32768i64)'bitvec.as(u64), (-1i64)'bitvec.as(u64));
+            std.panic.assert(t_min_neg1);
+            let (t_min1, r_min1) = exec_arm64_mul_code(c, (-32768i64)'bitvec.as(u64), 1u64);
+            std.panic.assert(not t_min1);
+            std.panic.assert_eq(r_min1, (-32768i64)'bitvec.as(u64));
+            let (t_ok, r_ok) = exec_arm64_mul_code(c, (-128i64)'bitvec.as(u64), 256u64);
+            std.panic.assert(not t_ok);
+            std.panic.assert_eq(r_ok, (-32768i64)'bitvec.as(u64));
+            let (t_ovf, _) = exec_arm64_mul_code(c, (-128i64)'bitvec.as(u64), (-256i64)'bitvec.as(u64));
+            std.panic.assert(t_ovf);
+        }
+
+        var gu = build_mul_graph(1107u32, TermId.ty_u16, OverflowMode.checked_trap, false);
+        let (tu, mu) = compile_mul_tpde_and_maxopt(gu.ref, 1107u32, true);
+        let utracks = [tu.as_slice(), mu.as_slice()];
+        for ti in 0usize..2usize {
+            let c = utracks[ti].*;
+            let (t_max2, _) = exec_arm64_mul_code(c, 65535u64, 2u64);
+            std.panic.assert(t_max2);
+            let (t_ovf, _) = exec_arm64_mul_code(c, 256u64, 256u64);
+            std.panic.assert(t_ovf);
+            let (t_ok, r_ok) = exec_arm64_mul_code(c, 255u64, 257u64);
+            std.panic.assert(not t_ok);
+            std.panic.assert_eq(r_ok, 65535u64);
+        }
+    };
+
+    -- 7. Signed & unsigned 8-bit checked mul (`i8`, `u8`)
+    do {
+        var gs = build_mul_graph(1108u32, TermId.ty_i8, OverflowMode.checked_trap, false);
+        let (ts, ms) = compile_mul_tpde_and_maxopt(gs.ref, 1108u32, true);
+        let stracks = [ts.as_slice(), ms.as_slice()];
+        for ti in 0usize..2usize {
+            let c = stracks[ti].*;
+            let (t_max2, _) = exec_arm64_mul_code(c, 127u64, 2u64);
+            std.panic.assert(t_max2);
+            let (t_min_neg1, _) = exec_arm64_mul_code(c, (-128i64)'bitvec.as(u64), (-1i64)'bitvec.as(u64));
+            std.panic.assert(t_min_neg1);
+            let (t_min1, r_min1) = exec_arm64_mul_code(c, (-128i64)'bitvec.as(u64), 1u64);
+            std.panic.assert(not t_min1);
+            std.panic.assert_eq(r_min1, (-128i64)'bitvec.as(u64));
+            let (t_ok, r_ok) = exec_arm64_mul_code(c, 11u64, 11u64);
+            std.panic.assert(not t_ok);
+            std.panic.assert_eq(r_ok, 121u64);
+            let (t_ovf, _) = exec_arm64_mul_code(c, 12u64, 11u64);
+            std.panic.assert(t_ovf);
+        }
+
+        var gu = build_mul_graph(1109u32, TermId.ty_u8, OverflowMode.checked_trap, false);
+        let (tu, mu) = compile_mul_tpde_and_maxopt(gu.ref, 1109u32, true);
+        let utracks = [tu.as_slice(), mu.as_slice()];
+        for ti in 0usize..2usize {
+            let c = utracks[ti].*;
+            let (t_max2, _) = exec_arm64_mul_code(c, 255u64, 2u64);
+            std.panic.assert(t_max2);
+            let (t_ovf, _) = exec_arm64_mul_code(c, 16u64, 16u64);
+            std.panic.assert(t_ovf);
+            let (t_ok, r_ok) = exec_arm64_mul_code(c, 15u64, 17u64);
+            std.panic.assert(not t_ok);
+            std.panic.assert_eq(r_ok, 255u64);
+        }
+    };
+
+    -- 8. Explicit wrapping multiplication (`OverflowMode.wrapping`) stays completely unchecked!
+    do {
+        var gw = build_mul_graph(1110u32, TermId.ty_i64, OverflowMode.wrapping, false);
+        let (tw, mw) = compile_mul_tpde_and_maxopt(gw.ref, 1110u32, false);
+        let wtracks = [tw.as_slice(), mw.as_slice()];
+        for ti in 0usize..2usize {
+            let c = wtracks[ti].*;
+            -- Zero `brk #1` instructions, zero `smulh`/`umulh`
+            std.panic.assert(not code_has_word_matching(c, 0xFFFF_FFFFu32, 0xD420_0020u32));
+            std.panic.assert(not code_has_word_matching(c, 0xFFE0_FC00u32, 0x9B40_7C00u32));
+            std.panic.assert(not code_has_word_matching(c, 0xFFE0_FC00u32, 0x9BC0_7C00u32));
+            let (t_max2, r_max2) = exec_arm64_mul_code(c, i64.MAX'bitvec.as(u64), 2u64);
+            std.panic.assert(not t_max2);
+            std.panic.assert_eq(r_max2, 0xFFFF_FFFF_FFFF_FFFEu64);
+            let (t_min_neg1, r_min_neg1) =
+                exec_arm64_mul_code(c, i64.MIN'bitvec.as(u64), (-1i64)'bitvec.as(u64));
+            std.panic.assert(not t_min_neg1);
+            std.panic.assert_eq(r_min_neg1, i64.MIN'bitvec.as(u64));
+        }
+    };
+}
+
+-- =============================================================================
+-- Review #4 (P1): Mixed Calling Convention Outgoing Arg & Return Classification
+-- =============================================================================
+
+fn find_word_index_matching(code: Slice<u8>, mask: u32, expected: u32) -> ?usize {
+    var i = 0usize;
+    while i + 4usize <= code.len() {
+        if builtin.math.bit_and(read_u32_le(code, i), mask) == expected {
+            return i;
+        }
+        i += 4usize;
+    }
+    null
+}
+
+fn find_word_index_after(code: Slice<u8>, start: usize, mask: u32, expected: u32) -> ?usize {
+    var i = start;
+    while i + 4usize <= code.len() {
+        if builtin.math.bit_and(read_u32_le(code, i), mask) == expected {
+            return i;
+        }
+        i += 4usize;
+    }
+    null
+}
+
+test mixed_calling_conv_callee_abi_classification_tpde_and_maxopt {
+    -- 1. `AbiRegSpec.for_call` and `tail_call_abi_matches` invariants
+    std.panic.assert_eq(AbiRegSpec.flurry_fast().for_call(.platform).cc, CallingConv.aapcs64);
+    std.panic.assert_eq(AbiRegSpec.aapcs64().for_call(.flurry_fast).cc, CallingConv.flurry_fast);
+    std.panic.assert_eq(AbiRegSpec.darwin_aapcs64().for_call(.platform).cc, CallingConv.darwin_aapcs64);
+    std.panic.assert_eq(AbiRegSpec.flurry_fast().for_call(.cold_cc).gp_arg_count, 4u8);
+    std.panic.assert_eq(AbiRegSpec.aapcs64().for_call(.inherited).cc, CallingConv.aapcs64);
+    std.panic.assert(not tail_call_abi_matches(CallingConv.flurry_fast, FlowCallAbi.platform));
+    std.panic.assert(not tail_call_abi_matches(CallingConv.aapcs64, FlowCallAbi.flurry_fast));
+    std.panic.assert(tail_call_abi_matches(CallingConv.aapcs64, FlowCallAbi.platform));
+    std.panic.assert(tail_call_abi_matches(CallingConv.flurry_fast, FlowCallAbi.flurry_fast));
+
+    var pool = SemanticPool.new();
+    let f64_ty = TypeId.from_term(pool.ref, TermId.ty_f64).unwrap();
+    let f32_ty = TypeId.from_term(pool.ref, TermId.ty_f32).unwrap();
+    let i64_ty = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+    let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+
+    let preg_v0 = luna_mach_ir.PReg.vec_reg(0u8).unwrap().raw_u8();
+    let preg_v1 = luna_mach_ir.PReg.vec_reg(1u8).unwrap().raw_u8();
+    let preg_v2 = luna_mach_ir.PReg.vec_reg(2u8).unwrap().raw_u8();
+    let preg_x0 = luna_mach_ir.PReg.gp(0u8).unwrap().raw_u8();
+    let preg_x1 = luna_mach_ir.PReg.gp(1u8).unwrap().raw_u8();
+    let preg_x2 = luna_mach_ir.PReg.gp(2u8).unwrap().raw_u8();
+
+    -- 2. Direction 1: `flurry_fast` caller -> `aapcs64` (`.platform`) callee
+    --    Args: (p0: f64 [unused-first-style], p1: i64, p2: f32) -> f64
+    --    Caller receives (p0, p1, p2) in x0, x1, x2 (`flurry_fast`), MUST pass them to
+    --    `.platform` callee in (d0, x0, s1), read `.platform` return from d0, and return in x0!
+    for indirect_i in 0usize..2usize {
+        let is_ind = indirect_i == 1usize;
+        let sym_id = 1200u32 + indirect_i.as(u32);
+        let pkey = PhysicalCodegenKey {
+            decl: DeclId.new(sym_id).unwrap(),
+            erased_abi_args: Digest128.ZERO,
+            env_abi_kind: .empty_env,
+            dispatch_hash: Digest128.ZERO,
+        };
+        var g = FlowGraph.new(pkey, SymId.new(sym_id).unwrap());
+        let p_fn = g.try_alloc_typed_arg(u64_ty).unwrap();
+        let p0 = g.try_alloc_typed_arg(f64_ty).unwrap();
+        let p1 = g.try_alloc_typed_arg(i64_ty).unwrap();
+        let p2 = g.try_alloc_typed_arg(f32_ty).unwrap();
+        let root_args = if is_ind {
+            g.push_extra_words([p_fn.raw_u32(), p0.raw_u32(), p1.raw_u32(), p2.raw_u32()].as_slice())
+        } else {
+            g.push_extra_words([p0.raw_u32(), p1.raw_u32(), p2.raw_u32()].as_slice())
+        }
+        let root =
+            g
+                .append_region(
+                    FlowRegionRow {
+                        kind: RegionKind.fn_region,
+                        purity_bound: PurityTier.p1,
+                        owner_node: null,
+                        parent: null,
+                        args: root_args,
+                        results: ExtraSlice.EMPTY,
+                        state_in: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                        state_out: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                        nodes: ExtraSlice.EMPTY,
+                    },
+                );
+        g.root_region = root;
+        let st = [StateChainId.root_io];
+        let call_n = if is_ind {
+            let cdata =
+                g
+                    .encode_packet(
+                        [p_fn, p0, p1, p2].as_slice(),
+                        st.as_slice(),
+                        [f64_ty].as_slice(),
+                        st.as_slice(),
+                        [FLOW_RET_ABI_SCALAR].as_slice(),
+                    );
+            g
+                .append_node(
+                    FlowNodeHotRow {
+                        op: FlowOpKind.apply_indirect,
+                        flags: FlowNodeFlags.STATEFUL_PACKET.with_call_abi(FlowCallAbi.platform),
+                        region: root,
+                        result_ty: f64_ty,
+                        data: cdata,
+                    },
+                    FlowNodeColdRow {
+                        span: ItemRelSpan.SYNTHETIC,
+                        origin_inst: null,
+                        dialect_op: null,
+                        proof_tag: 0u32,
+                    },
+                    RuntimeEnvId.empty,
+                )
+        } else {
+            let cdata =
+                g
+                    .encode_packet(
+                        [p0, p1, p2].as_slice(),
+                        st.as_slice(),
+                        [f64_ty].as_slice(),
+                        st.as_slice(),
+                        [910u32, FLOW_RET_ABI_SCALAR].as_slice(),
+                    );
+            g
+                .append_node(
+                    FlowNodeHotRow {
+                        op: FlowOpKind.apply_direct,
+                        flags: FlowNodeFlags.STATEFUL_PACKET.with_call_abi(FlowCallAbi.platform),
+                        region: root,
+                        result_ty: f64_ty,
+                        data: cdata,
+                    },
+                    FlowNodeColdRow {
+                        span: ItemRelSpan.SYNTHETIC,
+                        origin_inst: null,
+                        dialect_op: null,
+                        proof_tag: 0u32,
+                    },
+                    RuntimeEnvId.empty,
+                )
+        }
+        var rrow = g.region_row(root).unwrap();
+        rrow.nodes = g.push_extra_words([call_n.raw_u32()].as_slice());
+        rrow.results = g.push_extra_words([val_of(call_n).raw_u32()].as_slice());
+        update_region(g.ref, root, rrow);
+
+        -- Track-1 TPDE (`flurry_fast` caller -> `.platform` callee)
+        let tpde =
+            compile_flow_tpde_aarch64(
+                g.ref,
+                TpdeConfig {
+                    key: test_atom_key(sym_id),
+                    hydrate_group: HydrateGroupId.primary,
+                    call_conv: CallingConv.flurry_fast,
+                    features: IsaFeatureMask.baseline_aarch64(),
+                },
+            )
+                .unwrap();
+        let tc = tpde.code.as_slice();
+        -- Locate `bl` (`0x9400_0000`) or `blr x17` (`0xD63F_0220`)
+        let call_off = if is_ind {
+            find_word_index_matching(tc, 0xFFFF_FFFFu32, 0xD63F_0220u32).unwrap()
+        } else {
+            find_word_index_matching(tc, 0xFC00_0000u32, 0x9400_0000u32).unwrap()
+        }
+        let before_call = tc.slice(0usize, call_off).unwrap();
+        let after_call = tc.slice(call_off + 4usize, tc.len()).unwrap();
+        -- Before call: MUST stage `p0` into `d0` (`fmov d0, x16` = 0x9E67_0200) and `p2` into `s1` (`fmov s1, w16` = 0x1E27_0201)
+        std.panic.assert(code_has_word_matching(before_call, 0xFFFF_FFFFu32, 0x9E67_0200u32));
+        std.panic.assert(code_has_word_matching(before_call, 0xFFFF_FFFFu32, 0x1E27_0201u32));
+        -- After call: MUST read `.platform` return from `d0` into `x0` (`fmov x0, d0` = 0x9E66_0000)
+        std.panic.assert(code_has_word_matching(after_call, 0xFFFF_FFFFu32, 0x9E66_0000u32));
+        -- And MUST NOT move back to `d0` (`flurry_fast` caller returns in `x0`!)
+        std.panic.assert(not code_has_word_matching(after_call, 0xFFFF_FFFFu32, 0x9E67_0200u32));
+
+        -- Track-2 `max-opt` ISel + RA + Emit (`flurry_fast` caller -> `.platform` callee)
+        let reg_target = RegTargetConfig.aarch64_flurry_fast();
+        var mf =
+            lower_flow_to_mach_aarch64(
+                g.ref,
+                IselConfig {
+                    call_conv: CallingConv.flurry_fast,
+                    features: IsaFeatureMask.baseline_aarch64(),
+                },
+            )
+                .unwrap();
+        let expected_call_op = if is_ind { Aarch64MachOp.blr.code() } else { Aarch64MachOp.bl_sym.code() }
+        var saw_call = false;
+        var saw_ret = false;
+        for ii in 0usize..mf.inst_count() {
+            let iid = luna_mach_ir.MachInstId.from_index(ii).unwrap();
+            let row = mf.inst_row(iid).unwrap();
+            let ops = mf.inst_operands(iid);
+            if row.opcode == expected_call_op {
+                saw_call = true;
+                -- Def MUST be `v0` (`.platform` returns `f64` in `d0`!)
+                std.panic.assert_eq(ops[0usize].*.reg_class, luna_mach_ir.RegClass.vec128);
+                std.panic.assert_eq(ops[0usize].*.aux_u8, preg_v0);
+                -- Uses MUST include `v0`, `v1`, and `x0` (integer `p1` NOT shifted to `x1`!)
+                var has_v0 = false;
+                var has_v1 = false;
+                var has_x0 = false;
+                var has_x1 = false;
+                for oi in 1usize..ops.len() {
+                    let op = ops[oi].*;
+                    if op.role == .fixed_use {
+                        if op.reg_class == .vec128 and op.aux_u8 == preg_v0 {
+                            has_v0 = true;
+                        }
+                        if op.reg_class == .vec128 and op.aux_u8 == preg_v1 {
+                            has_v1 = true;
+                        }
+                        if op.reg_class == .gpr64 and op.aux_u8 == preg_x0 {
+                            has_x0 = true;
+                        }
+                        if op.reg_class == .gpr64 and op.aux_u8 == preg_x1 {
+                            has_x1 = true;
+                        }
+                    }
+                }
+                std.panic.assert(has_v0);
+                std.panic.assert(has_v1);
+                std.panic.assert(has_x0);
+                std.panic.assert(not has_x1);
+            } else if row.opcode == Aarch64MachOp.ret.code() {
+                saw_ret = true;
+                -- `flurry_fast` caller returns in `x0` (GPR), NOT `v0`!
+                std.panic.assert_eq(ops.len(), 1usize);
+                std.panic.assert_eq(ops[0usize].*.reg_class, luna_mach_ir.RegClass.gpr64);
+                std.panic.assert_eq(ops[0usize].*.aux_u8, preg_x0);
+            }
+        }
+        std.panic.assert(saw_call);
+        std.panic.assert(saw_ret);
+        let _ra =
+            allocate_hybrid_3tier(
+                mf.ref,
+                reg_target,
+                MicroArchProfile.neoverse_v2,
+                aarch64_post_ra_desc,
+                .verify = true,
+            )
+                .unwrap();
+        verify_allocation(mf.ref, reg_target).unwrap();
+        let em =
+            emit_mach_func_aarch64(
+                mf.ref,
+                EmitMachConfig {
+                    key: test_atom_key(sym_id),
+                    hydrate_group: HydrateGroupId.primary,
+                    target: reg_target,
+                    features: IsaFeatureMask.baseline_aarch64(),
+                },
+            )
+                .unwrap();
+        std.panic.assert(em.code_bytes >= 20usize);
+    }
+
+    -- 3. Direction 2: `aapcs64` caller (with UNUSED first FP param!) -> `flurry_fast` callee
+    --    Caller entry: (unused_f: f64, used_f: f64, n: i64, f32_a: f32) -> f64
+    --    Entry MUST assign unused_f->v0, used_f->v1, n->x0, f32_a->v2.
+    --    Call to `.flurry_fast` callee(used_f, n, f32_a) -> f64 MUST pass ALL 3 args in
+    --    x0, x1, x2 (NO FP regs!), read return from x0 (NOT d0!), then convert x0 -> d0
+    --    when returning from the `aapcs64` caller!
+    for indirect_i in 0usize..2usize {
+        let is_ind = indirect_i == 1usize;
+        let sym_id = 1210u32 + indirect_i.as(u32);
+        let pkey = PhysicalCodegenKey {
+            decl: DeclId.new(sym_id).unwrap(),
+            erased_abi_args: Digest128.ZERO,
+            env_abi_kind: .empty_env,
+            dispatch_hash: Digest128.ZERO,
+        };
+        var g = FlowGraph.new(pkey, SymId.new(sym_id).unwrap());
+        let p_unused_f = g.try_alloc_typed_arg(f64_ty).unwrap();
+        let p_used_f = g.try_alloc_typed_arg(f64_ty).unwrap();
+        let p_n = g.try_alloc_typed_arg(i64_ty).unwrap();
+        let p_f32 = g.try_alloc_typed_arg(f32_ty).unwrap();
+        let p_fn = g.try_alloc_typed_arg(u64_ty).unwrap();
+        let root_args = if is_ind {
+            g
+                .push_extra_words(
+                    [
+                        p_unused_f.raw_u32(),
+                        p_used_f.raw_u32(),
+                        p_n.raw_u32(),
+                        p_f32.raw_u32(),
+                        p_fn.raw_u32(),
+                    ].as_slice(),
+                )
+        } else {
+            g
+                .push_extra_words(
+                    [p_unused_f.raw_u32(), p_used_f.raw_u32(), p_n.raw_u32(), p_f32.raw_u32()].as_slice(),
+                )
+        }
+        let root =
+            g
+                .append_region(
+                    FlowRegionRow {
+                        kind: RegionKind.fn_region,
+                        purity_bound: PurityTier.p1,
+                        owner_node: null,
+                        parent: null,
+                        args: root_args,
+                        results: ExtraSlice.EMPTY,
+                        state_in: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                        state_out: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                        nodes: ExtraSlice.EMPTY,
+                    },
+                );
+        g.root_region = root;
+        let st = [StateChainId.root_io];
+        let call_n = if is_ind {
+            let cdata =
+                g
+                    .encode_packet(
+                        [p_fn, p_used_f, p_n, p_f32].as_slice(),
+                        st.as_slice(),
+                        [f64_ty].as_slice(),
+                        st.as_slice(),
+                        [FLOW_RET_ABI_SCALAR].as_slice(),
+                    );
+            g
+                .append_node(
+                    FlowNodeHotRow {
+                        op: FlowOpKind.apply_indirect,
+                        flags: FlowNodeFlags.STATEFUL_PACKET.with_call_abi(FlowCallAbi.flurry_fast),
+                        region: root,
+                        result_ty: f64_ty,
+                        data: cdata,
+                    },
+                    FlowNodeColdRow {
+                        span: ItemRelSpan.SYNTHETIC,
+                        origin_inst: null,
+                        dialect_op: null,
+                        proof_tag: 0u32,
+                    },
+                    RuntimeEnvId.empty,
+                )
+        } else {
+            let cdata =
+                g
+                    .encode_packet(
+                        [p_used_f, p_n, p_f32].as_slice(),
+                        st.as_slice(),
+                        [f64_ty].as_slice(),
+                        st.as_slice(),
+                        [911u32, FLOW_RET_ABI_SCALAR].as_slice(),
+                    );
+            g
+                .append_node(
+                    FlowNodeHotRow {
+                        op: FlowOpKind.apply_direct,
+                        flags: FlowNodeFlags.STATEFUL_PACKET.with_call_abi(FlowCallAbi.flurry_fast),
+                        region: root,
+                        result_ty: f64_ty,
+                        data: cdata,
+                    },
+                    FlowNodeColdRow {
+                        span: ItemRelSpan.SYNTHETIC,
+                        origin_inst: null,
+                        dialect_op: null,
+                        proof_tag: 0u32,
+                    },
+                    RuntimeEnvId.empty,
+                )
+        }
+        var rrow = g.region_row(root).unwrap();
+        rrow.nodes = g.push_extra_words([call_n.raw_u32()].as_slice());
+        rrow.results = g.push_extra_words([val_of(call_n).raw_u32()].as_slice());
+        update_region(g.ref, root, rrow);
+
+        -- Track-1 TPDE (`aapcs64` caller -> `.flurry_fast` callee)
+        let tpde =
+            compile_flow_tpde_aarch64(
+                g.ref,
+                TpdeConfig {
+                    key: test_atom_key(sym_id),
+                    hydrate_group: HydrateGroupId.primary,
+                    call_conv: CallingConv.aapcs64,
+                    features: IsaFeatureMask.baseline_aarch64(),
+                },
+            )
+                .unwrap();
+        let tc = tpde.code.as_slice();
+        let call_off = if is_ind {
+            find_word_index_matching(tc, 0xFFFF_FFFFu32, 0xD63F_0220u32).unwrap()
+        } else {
+            find_word_index_matching(tc, 0xFC00_0000u32, 0x9400_0000u32).unwrap()
+        }
+        let before_call = tc.slice(0usize, call_off).unwrap();
+        let after_call = tc.slice(call_off + 4usize, tc.len()).unwrap();
+        -- Entry MUST read `p_used_f` from `d1` (`fmov x?, d1` = 0x9E66_0020 & mask 0xFFFF_FFE0)
+        -- and `p_f32` from `s2` (`fmov w?, s2` = 0x1E26_0040 & mask 0xFFFF_FFE0)!
+        std.panic.assert(code_has_word_matching(before_call, 0xFFFF_FFE0u32, 0x9E66_0020u32));
+        std.panic.assert(code_has_word_matching(before_call, 0xFFFF_FFE0u32, 0x1E26_0040u32));
+        -- Before call: MUST NOT stage any args into FP regs (`fmov d?, x16` or `fmov s?, w16`)!
+        std.panic.assert(not code_has_word_matching(before_call, 0xFFFF_FFE0u32, 0x9E67_0200u32));
+        std.panic.assert(not code_has_word_matching(before_call, 0xFFFF_FFE0u32, 0x1E27_0200u32));
+        -- After call: MUST NOT read from `d0` (`fmov x0, d0`), MUST move GPR return into `d0` (`fmov d0, x16` = 0x9E67_0200)!
+        std.panic.assert(not code_has_word_matching(after_call, 0xFFFF_FFFFu32, 0x9E66_0000u32));
+        std.panic.assert(code_has_word_matching(after_call, 0xFFFF_FFFFu32, 0x9E67_0200u32));
+
+        -- Track-2 `max-opt` ISel + RA + Emit (`aapcs64` caller -> `.flurry_fast` callee)
+        let reg_target = RegTargetConfig.aarch64_aapcs64();
+        var mf =
+            lower_flow_to_mach_aarch64(
+                g.ref,
+                IselConfig {
+                    call_conv: CallingConv.aapcs64,
+                    features: IsaFeatureMask.baseline_aarch64(),
+                },
+            )
+                .unwrap();
+        let expected_call_op = if is_ind { Aarch64MachOp.blr.code() } else { Aarch64MachOp.bl_sym.code() }
+        var saw_v0_param = false;
+        var saw_v1_param = false;
+        var saw_v2_param = false;
+        var saw_x0_param = false;
+        var saw_call = false;
+        var saw_ret = false;
+        for ii in 0usize..mf.inst_count() {
+            let iid = luna_mach_ir.MachInstId.from_index(ii).unwrap();
+            let row = mf.inst_row(iid).unwrap();
+            let ops = mf.inst_operands(iid);
+            if row.opcode == Aarch64MachOp.param_def.code() {
+                let op = ops[0usize].*;
+                if op.reg_class == .vec128 and op.aux_u8 == preg_v0 {
+                    saw_v0_param = true;
+                }
+                if op.reg_class == .vec128 and op.aux_u8 == preg_v1 {
+                    saw_v1_param = true;
+                }
+                if op.reg_class == .vec128 and op.aux_u8 == preg_v2 {
+                    saw_v2_param = true;
+                }
+                if op.reg_class == .gpr64 and op.aux_u8 == preg_x0 {
+                    saw_x0_param = true;
+                }
+            } else if row.opcode == expected_call_op {
+                saw_call = true;
+                -- Def MUST be `x0` (`flurry_fast` returns `f64` in `x0`, NOT `v0`!)
+                std.panic.assert_eq(ops[0usize].*.reg_class, luna_mach_ir.RegClass.gpr64);
+                std.panic.assert_eq(ops[0usize].*.aux_u8, preg_x0);
+                -- Uses MUST be `x0`, `x1`, `x2` (ZERO `vec128` fixed uses!)
+                var has_x0 = false;
+                var has_x1 = false;
+                var has_x2 = false;
+                var any_vec = false;
+                for oi in 1usize..ops.len() {
+                    let op = ops[oi].*;
+                    if op.role == .fixed_use {
+                        if op.reg_class == .vec128 {
+                            any_vec = true;
+                        }
+                        if op.reg_class == .gpr64 and op.aux_u8 == preg_x0 {
+                            has_x0 = true;
+                        }
+                        if op.reg_class == .gpr64 and op.aux_u8 == preg_x1 {
+                            has_x1 = true;
+                        }
+                        if op.reg_class == .gpr64 and op.aux_u8 == preg_x2 {
+                            has_x2 = true;
+                        }
+                    }
+                }
+                std.panic.assert(has_x0);
+                std.panic.assert(has_x1);
+                std.panic.assert(has_x2);
+                std.panic.assert(not any_vec);
+            } else if row.opcode == Aarch64MachOp.ret.code() {
+                saw_ret = true;
+                -- `aapcs64` caller returns `f64` in `v0` (`d0`)!
+                std.panic.assert_eq(ops.len(), 1usize);
+                std.panic.assert_eq(ops[0usize].*.reg_class, luna_mach_ir.RegClass.vec128);
+                std.panic.assert_eq(ops[0usize].*.aux_u8, preg_v0);
+            }
+        }
+        std.panic.assert(saw_v0_param);
+        std.panic.assert(saw_v1_param);
+        std.panic.assert(saw_v2_param);
+        std.panic.assert(saw_x0_param);
+        std.panic.assert(saw_call);
+        std.panic.assert(saw_ret);
+
+        let _ra =
+            allocate_hybrid_3tier(
+                mf.ref,
+                reg_target,
+                MicroArchProfile.neoverse_v2,
+                aarch64_post_ra_desc,
+                .verify = true,
+            )
+                .unwrap();
+        verify_allocation(mf.ref, reg_target).unwrap();
+        let em =
+            emit_mach_func_aarch64(
+                mf.ref,
+                EmitMachConfig {
+                    key: test_atom_key(sym_id),
+                    hydrate_group: HydrateGroupId.primary,
+                    target: reg_target,
+                    features: IsaFeatureMask.baseline_aarch64(),
+                },
+            )
+                .unwrap();
+        std.panic.assert(em.code_bytes >= 20usize);
+    }
+
+    -- 4. `flurry_fast` caller -> `cold_cc` callee with 5 GPR args:
+    --    `cold_cc` only has 4 GP arg regs (`x0..x3`), so arg 4 MUST spill to stack (16B aligned)!
+    do {
+        let sym_id = 1220u32;
+        let pkey = PhysicalCodegenKey {
+            decl: DeclId.new(sym_id).unwrap(),
+            erased_abi_args: Digest128.ZERO,
+            env_abi_kind: .empty_env,
+            dispatch_hash: Digest128.ZERO,
+        };
+        var g = FlowGraph.new(pkey, SymId.new(sym_id).unwrap());
+        let a0 = g.try_alloc_typed_arg(u64_ty).unwrap();
+        let a1 = g.try_alloc_typed_arg(u64_ty).unwrap();
+        let a2 = g.try_alloc_typed_arg(u64_ty).unwrap();
+        let a3 = g.try_alloc_typed_arg(u64_ty).unwrap();
+        let a4 = g.try_alloc_typed_arg(u64_ty).unwrap();
+        let root =
+            g
+                .append_region(
+                    FlowRegionRow {
+                        kind: RegionKind.fn_region,
+                        purity_bound: PurityTier.p1,
+                        owner_node: null,
+                        parent: null,
+                        args: g
+                            .push_extra_words(
+                                [a0.raw_u32(), a1.raw_u32(), a2.raw_u32(), a3.raw_u32(), a4.raw_u32()]
+                                    .as_slice(),
+                            ),
+                        results: ExtraSlice.EMPTY,
+                        state_in: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                        state_out: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                        nodes: ExtraSlice.EMPTY,
+                    },
+                );
+        g.root_region = root;
+        let st = [StateChainId.root_io];
+        let cdata =
+            g
+                .encode_packet(
+                    [a0, a1, a2, a3, a4].as_slice(),
+                    st.as_slice(),
+                    [u64_ty].as_slice(),
+                    st.as_slice(),
+                    [912u32, FLOW_RET_ABI_SCALAR].as_slice(),
+                );
+        let call_n =
+            g
+                .append_node(
+                    FlowNodeHotRow {
+                        op: FlowOpKind.apply_direct,
+                        flags: FlowNodeFlags.STATEFUL_PACKET.with_call_abi(FlowCallAbi.cold_cc),
+                        region: root,
+                        result_ty: u64_ty,
+                        data: cdata,
+                    },
+                    FlowNodeColdRow {
+                        span: ItemRelSpan.SYNTHETIC,
+                        origin_inst: null,
+                        dialect_op: null,
+                        proof_tag: 0u32,
+                    },
+                    RuntimeEnvId.empty,
+                );
+        var rrow = g.region_row(root).unwrap();
+        rrow.nodes = g.push_extra_words([call_n.raw_u32()].as_slice());
+        rrow.results = g.push_extra_words([val_of(call_n).raw_u32()].as_slice());
+        update_region(g.ref, root, rrow);
+
+        let tpde =
+            compile_flow_tpde_aarch64(
+                g.ref,
+                TpdeConfig {
+                    key: test_atom_key(sym_id),
+                    hydrate_group: HydrateGroupId.primary,
+                    call_conv: CallingConv.flurry_fast,
+                    features: IsaFeatureMask.baseline_aarch64(),
+                },
+            )
+                .unwrap();
+        -- Outgoing 5th arg spilled via `sub sp, sp, #16` (`0xD100_43FF`) & `add sp, sp, #16` (`0x9100_43FF`)!
+        let call_off = find_word_index_matching(tpde.code.as_slice(), 0xFC00_0000u32, 0x9400_0000u32).unwrap();
+        let after_bl = find_word_index_after(tpde.code.as_slice(), call_off + 4usize, 0xFFFF_FFFFu32, 0x9100_43FFu32);
+        std.panic.assert(after_bl.is_some());
+
+        let reg_target = RegTargetConfig.aarch64_flurry_fast();
+        var mf =
+            lower_flow_to_mach_aarch64(
+                g.ref,
+                IselConfig {
+                    call_conv: CallingConv.flurry_fast,
+                    features: IsaFeatureMask.baseline_aarch64(),
+                },
+            )
+                .unwrap();
+        var fixed_gp_uses = 0usize;
+        var stack_vreg_uses = 0usize;
+        for ii in 0usize..mf.inst_count() {
+            let iid = luna_mach_ir.MachInstId.from_index(ii).unwrap();
+            let row = mf.inst_row(iid).unwrap();
+            if row.opcode == Aarch64MachOp.bl_sym.code() {
+                let ops = mf.inst_operands(iid);
+                for oi in 2usize..ops.len() {
+                    if ops[oi].*.role == .fixed_use and ops[oi].*.reg_class == .gpr64 {
+                        std.panic.assert(ops[oi].*.aux_u8 < 4u8);
+                        fixed_gp_uses += 1usize;
+                    } else if ops[oi].*.role == .use_vreg {
+                        stack_vreg_uses += 1usize;
+                    }
+                }
+            }
+        }
+        std.panic.assert_eq(fixed_gp_uses, 4usize);
+        std.panic.assert_eq(stack_vreg_uses, 1usize);
+        let _ra =
+            allocate_hybrid_3tier(
+                mf.ref,
+                reg_target,
+                MicroArchProfile.neoverse_v2,
+                aarch64_post_ra_desc,
+                .verify = true,
+            )
+                .unwrap();
+        verify_allocation(mf.ref, reg_target).unwrap();
+        let em =
+            emit_mach_func_aarch64(
+                mf.ref,
+                EmitMachConfig {
+                    key: test_atom_key(sym_id),
+                    hydrate_group: HydrateGroupId.primary,
+                    target: reg_target,
+                    features: IsaFeatureMask.baseline_aarch64(),
+                },
+            )
+                .unwrap();
+        let em_bl = find_word_index_matching(em.code.as_slice(), 0xFC00_0000u32, 0x9400_0000u32).unwrap();
+        let em_add_sp = find_word_index_after(em.code.as_slice(), em_bl + 4usize, 0xFFFF_FFFFu32, 0x9100_43FFu32);
+        std.panic.assert(em_add_sp.is_some());
+    };
 }

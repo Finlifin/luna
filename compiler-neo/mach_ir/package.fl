@@ -16,6 +16,7 @@ pub const PACKAGE = {
     dependencies: {
         std: { namespace: "lang.flurry" },
         luna_base: { path: "../base" },
+        luna_pipeline: { path: "../pipeline" },
         soa_kit: { path: "../../packages/soa_kit" },
         index_vec: { path: "../../packages/index_vec" },
     },

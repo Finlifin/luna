@@ -1,7 +1,8 @@
 use json_output.json_quote;
 use luna_resolve.{DepSpec, NamedTarget}
-use pkg_model.{Project, copy_text, version}
+use pkg_model.{Project, copy_text, relative, version}
 use std.prelude.*;
+use task_dag;
 
 fn string(out: *String, value: *?String) {
     if copy_text(value) is v? do {
@@ -251,5 +252,330 @@ fn text(p: *Project) -> String {
             out.push_str("\n");
         }
     }
+    out
+}
+
+-- ── Proposal 0019 Stage C/D: Versioned Structured Project Query (`project_query_v1`) ──
+
+pub struct ProjectQueryOptions {
+    pub selected_member: String = String.new(),
+    pub selected_target: String = String.new(),
+    pub include_dev: bool = false,
+    pub locked: bool = false,
+    pub offline: bool = false,
+}
+
+fn query_dep_list(
+    p: *Project,
+    pkg_idx: usize,
+    deps: *Vec<DepSpec>,
+    dev: bool,
+    include_dev: bool,
+) -> String {
+    var buffer = String.new();
+    do {
+        let out = buffer.ref;
+        let pkg = p.graph.packages[pkg_idx];
+        var order = Vec<usize>.new();
+        for j in 0usize..deps.len() {
+            order.push(j);
+        }
+        order
+            .as_slice()
+            .sort_unstable_by(|a, b| pkg_model.compare(deps[a.*].alias.as_str(), deps[b.*].alias.as_str()));
+        out.push_str("[");
+        for j in 0usize..order.len() {
+            comma(out, j);
+            let d = deps[order[j].*];
+            let eff = p.effective(d);
+            let target_idx = p.target(pkg_idx, d.alias.as_str(), dev);
+            let active = if dev {
+                include_dev and pkg.selected_root.* and (target_idx.is_some() or eff.is_sysroot_std.*)
+            } else {
+                target_idx.is_some() or eff.is_sysroot_std.*
+            }
+            let origin_kind = if eff.is_sysroot_std.* {
+                "sysroot"
+            } else if target_idx is tid? do {
+                if p.umbrella.* and p.graph.packages[tid].selected_root.* {
+                    "workspace_member"
+                } else {
+                    "local_path"
+                }
+            } else if d.from_workspace.* {
+                "workspace_member"
+            } else {
+                "local_path"
+            }
+            out.push_str("{\"alias\": ");
+            json_quote(out, d.alias.as_str());
+            out.push_str(", \"package\": ");
+            json_quote(out, eff.package_name.as_str());
+            out.push_str(", \"origin_kind\": ");
+            json_quote(out, origin_kind);
+            out.push_str(", \"origin\": ");
+            if target_idx is tid? do {
+                let rel = relative(p.root.as_str(), p.graph.packages[tid].root_dir.as_str());
+                json_quote(out, rel.as_str());
+            } else if eff.is_sysroot_std.* {
+                json_quote(out, "sysroot");
+            } else {
+                string(out, eff.path);
+            }
+            std
+                .fmt
+                .format_into(
+                    out,
+                    ", \"optional\": {}, \"active\": {}, \"workspace\": {}, \"features\": ",
+                    d.optional.*,
+                    active,
+                    d.from_workspace.*,
+                );
+            list(out, eff.features);
+            out.push_str("}");
+        }
+        out.push_str("]");
+    }
+    buffer
+}
+
+fn query_selected_targets(p: *Project, opts: *ProjectQueryOptions) -> String {
+    var buffer = String.new();
+    do {
+        let out = buffer.ref;
+        out.push_str("[");
+        var emitted = 0usize;
+        let want_member = opts.selected_member.as_str();
+        let want_target = opts.selected_target.as_str();
+        for pos in 0usize..p.order.len() {
+            let i = p.order[pos].*;
+            let pkg = p.graph.packages[i];
+            let m = p.manifests[i];
+            continue while not pkg.selected_root.*;
+            continue while not want_member.is_empty() and pkg.name.as_str() != want_member;
+            if want_target.is_empty() or want_target == pkg.name.as_str() {
+                comma(out, emitted);
+                out.push_str("{\"package\": ");
+                json_quote(out, pkg.name.as_str());
+                out.push_str(", \"target\": ");
+                json_quote(out, pkg.name.as_str());
+                out.push_str(", \"kind\": \"root\", \"entry\": ");
+                json_quote(out, m.entry.as_str());
+                out.push_str("}");
+                emitted += 1usize;
+            }
+            for b in 0usize..m.bins.len() {
+                let t = m.bins[b];
+                continue while not want_target.is_empty() and t.name.as_str() != want_target;
+                comma(out, emitted);
+                out.push_str("{\"package\": ");
+                json_quote(out, pkg.name.as_str());
+                out.push_str(", \"target\": ");
+                json_quote(out, t.name.as_str());
+                out.push_str(", \"kind\": \"bin\", \"entry\": ");
+                json_quote(out, t.rel_path.as_str());
+                out.push_str("}");
+                emitted += 1usize;
+            }
+            for e in 0usize..m.examples.len() {
+                let t = m.examples[e];
+                continue while not want_target.is_empty() and t.name.as_str() != want_target;
+                comma(out, emitted);
+                out.push_str("{\"package\": ");
+                json_quote(out, pkg.name.as_str());
+                out.push_str(", \"target\": ");
+                json_quote(out, t.name.as_str());
+                out.push_str(", \"kind\": \"example\", \"entry\": ");
+                json_quote(out, t.rel_path.as_str());
+                out.push_str("}");
+                emitted += 1usize;
+            }
+        }
+        out.push_str("]");
+    }
+    buffer
+}
+
+fn task_status_name(st: task_dag.TaskStatus) -> str =
+    st match {
+        .pending => "pending",
+        .cache_hit => "cache_hit",
+        .executed_ok => "executed_ok",
+        .failed => "failed",
+        .blocked_by_upstream => "blocked_by_upstream",
+    }
+
+fn query_tasks_json(
+    dag: ?*task_dag.BuildDag,
+    exec: ?*task_dag.DagExecutionReport,
+) -> String {
+    var buffer = String.new();
+    do {
+        let out = buffer.ref;
+        out.push_str("[");
+        if dag is graph? do {
+            for i in 0usize..graph.tasks.len() {
+                comma(out, i);
+                let t = graph.tasks[i];
+                out.push_str("{\"id\": ");
+                json_quote(out, t.id.as_str());
+                out.push_str(", \"kind\": ");
+                json_quote(out, t.kind_name());
+                out.push_str(", \"owner_package\": ");
+                json_quote(out, t.owner_package.as_str());
+                out.push_str(", \"target_triple\": ");
+                json_quote(out, t.target_triple.as_str());
+                out.push_str(", \"depends_on\": ");
+                list(out, t.depends_on);
+                out.push_str(", \"declared_inputs\": ");
+                list(out, t.declared_inputs);
+                out.push_str(", \"declared_outputs\": ");
+                list(out, t.declared_outputs);
+                out.push_str(", \"status\": ");
+                if exec is rep? do {
+                    if rep.result_for(t.id.as_str()) is ridx? do {
+                        let res = rep.results[ridx];
+                        json_quote(out, task_status_name(res.status.*));
+                        out.push_str(", \"cache_key\": ");
+                        json_quote(out, res.cache_key_hex.as_str());
+                        out.push_str(", \"diagnostics\": ");
+                        list(out, res.diagnostics);
+                    } else {
+                        json_quote(out, "not_scheduled");
+                        out.push_str(", \"cache_key\": \"\", \"diagnostics\": []");
+                    }
+                } else {
+                    json_quote(out, "pending");
+                    out.push_str(", \"cache_key\": \"\", \"diagnostics\": []");
+                }
+                out.push_str("}");
+            }
+        }
+        out.push_str("]");
+    }
+    buffer
+}
+
+fn query_invalidation_json(exec: ?*task_dag.DagExecutionReport) -> String {
+    let rep? = exec else {
+        return String
+            .from_str(
+                "{\"status\": \"not_executed\", \"cache_hits\": 0, \"executed\": 0, \"failed_tasks\": [], \"blocked_tasks\": [], \"invalidated_outputs\": []}",
+            );
+    }
+    var buffer = String.new();
+    do {
+        let out = buffer.ref;
+        var hits = 0usize;
+        var executed = 0usize;
+        for i in 0usize..rep.results.len() {
+            rep.results[i].status.* match {
+                .cache_hit => hits += 1usize,
+                .executed_ok => executed += 1usize,
+                _ => {},
+            }
+        }
+        let overall = when {
+            not rep.ok.* => "failed",
+            executed > 0usize => "rebuilt",
+            else => "clean",
+        }
+        out.push_str("{\"status\": ");
+        json_quote(out, overall);
+        std.fmt.format_into(out, ", \"cache_hits\": {}, \"executed\": {}, \"failed_tasks\": ", hits, executed);
+        list(out, rep.failed_tasks);
+        out.push_str(", \"blocked_tasks\": ");
+        list(out, rep.blocked_tasks);
+        out.push_str(", \"invalidated_outputs\": ");
+        list(out, rep.invalidated_outputs);
+        out.push_str("}");
+    }
+    buffer
+}
+
+{-
+    Emit the versioned structured project query JSON (`project_query_v1`)
+    shared by CLI, editor, and resident consumers: reports target selection,
+    dependency origins/activation, dev-dependency isolation, task DAG inputs
+    and outputs, and invalidation/failure status.
+-}
+pub fn project_query_v1(
+    p: *Project,
+    opts: *ProjectQueryOptions,
+    .dag: ?*task_dag.BuildDag = null,
+    .execution: ?*task_dag.DagExecutionReport = null,
+) -> String {
+    var out = String.from_str("{\"schema\": \"project_query_v1\", \"schema_version\": 1, \"workspace\": {\"root\": ");
+    json_quote(out.ref, p.root.as_str());
+    out.push_str(", \"name\": ");
+    if p.name.is_empty() {
+        out.push_str("null");
+    } else {
+        json_quote(out.ref, p.name.as_str());
+    }
+    std.fmt.format_into(out.ref, ", \"is_umbrella\": {}, \"members\": ", p.umbrella.*);
+    out.push_str(members(p, false, true).as_str());
+    out.push_str(", \"default_members\": ");
+    out.push_str(members(p, true, true).as_str());
+    out.push_str(", \"topo_order\": ");
+    out.push_str(members(p, false, true).as_str());
+    out.push_str("}, \"selection\": {\"selected_member\": ");
+    if opts.selected_member.is_empty() {
+        out.push_str("null");
+    } else {
+        json_quote(out.ref, opts.selected_member.as_str());
+    }
+    out.push_str(", \"selected_target\": ");
+    if opts.selected_target.is_empty() {
+        out.push_str("null");
+    } else {
+        json_quote(out.ref, opts.selected_target.as_str());
+    }
+    std
+        .fmt
+        .format_into(
+            out.ref,
+            ", \"include_dev\": {}, \"locked\": {}, \"offline\": {}, \"selected_targets\": ",
+            opts.include_dev.*,
+            opts.locked.*,
+            opts.offline.*,
+        );
+    out.push_str(query_selected_targets(p, opts).as_str());
+    out.push_str("}, \"packages\": [");
+    for j in 0usize..p.order.len() {
+        comma(out.ref, j);
+        let i = p.order[j].*;
+        let pkg = p.graph.packages[i];
+        let m = p.manifests[i];
+        out.push_str("{\"name\": ");
+        json_quote(out.ref, m.name.as_str());
+        out.push_str(", \"version\": ");
+        json_quote(out.ref, version(m).as_str());
+        out.push_str(", \"root_dir\": ");
+        json_quote(out.ref, pkg.root_dir.as_str());
+        out.push_str(", \"entry\": ");
+        json_quote(out.ref, m.entry.as_str());
+        std
+            .fmt
+            .format_into(
+                out.ref,
+                ", \"selected_root\": {}, \"default_member\": {}, \"bins\": ",
+                pkg.selected_root.*,
+                pkg.default_member.*,
+            );
+        targets(out.ref, m.bins);
+        out.push_str(", \"examples\": ");
+        targets(out.ref, m.examples);
+        out.push_str(", \"dependencies\": ");
+        out.push_str(query_dep_list(p, i, m.dependencies, false, opts.include_dev.*).as_str());
+        out.push_str(", \"dev_dependencies\": ");
+        out.push_str(query_dep_list(p, i, m.dev_dependencies, true, opts.include_dev.*).as_str());
+        out.push_str("}");
+    }
+    out.push_str("], \"tasks\": ");
+    out.push_str(query_tasks_json(dag, execution).as_str());
+    out.push_str(", \"invalidation\": ");
+    out.push_str(query_invalidation_json(execution).as_str());
+    out.push_str("}\n");
     out
 }

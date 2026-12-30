@@ -32,6 +32,8 @@ use luna_pipeline.{
     SectionKind,
     SectionToc,
     SymbolVisibility,
+    TuningFlags,
+    TuningSnapshot,
 }
 use path_parallel.{LinkConfig, compute_global_link_plan, link_path_parallel, link_path_parallel_products}
 use path_streaming.{StreamingLinkConfig, link_path_streaming}
@@ -1347,4 +1349,129 @@ test ipra_avx512_zmm16_to_zmm31_preserved_across_extern_c_indirect_and_rev_topo 
     std.panic.assert_eq(res_fast.total_frame_bytes_saved, 64u64);
     std.panic.assert_eq(res_fast.applied_patches.len(), 1usize);
     std.panic.assert_eq(res_fast.applied_patches.get(0usize).unwrap().offset, 16u32);
+}
+
+test hydrate_tuning_snapshot_loop_align_and_nop_padding_p2_p3_identical {
+    var strings = StringPool.new();
+    let empty_bb = Slice<BbLayoutEntry>.empty();
+    let empty_edge = Slice<BbEdgeSummary>.empty();
+    let empty_pp = Slice<PatchPointEntry>.empty();
+    let empty_ipra = IpraFnSummary.empty();
+
+    -- `_start` (5 bytes): `call helper` (`E8 00 00 00 00`)
+    let start_code = [0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
+    let start_rel = [
+        elf64_emit
+            .make_compact_reloc(
+                0u32,
+                R_X86_64_PLT32.as(u32),
+                1u32,
+                DiskHandle.imported_at(0u32).unwrap(),
+                -4i32,
+            ),
+    ];
+    let p_start =
+        build_single_sec_cgu(
+            strings.ref,
+            901u32,
+            "_start",
+            .text_hot,
+            start_code.as_slice(),
+            ["helper"].as_slice(),
+            start_rel.as_slice(),
+            empty_ipra,
+            empty_bb,
+            empty_edge,
+            empty_pp,
+        );
+    let helper_code = [0xC3u8]; -- `ret`
+    let p_helper =
+        build_single_sec_cgu(
+            strings.ref,
+            902u32,
+            "helper",
+            .text_hot,
+            helper_code.as_slice(),
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+            empty_ipra,
+            empty_bb,
+            empty_edge,
+            empty_pp,
+        );
+
+    let buf_start = encode_flprod(p_start.ref, strings.ref).unwrap();
+    let buf_helper = encode_flprod(p_helper.ref, strings.ref).unwrap();
+    let bufs = [buf_start.as_slice(), buf_helper.as_slice()];
+
+    -- 1. Generic x86-64 (`loop_align_bytes = 16`, `max_nop_bytes = 15`):
+    --    `helper` lands at `+16`; gap `[5..16)` (11 bytes) is a single 11B canonical NOP (`66 66 2E 0F 1F 84 ...`)!
+    let cfg_gen = LinkConfig.default_exec().with_tuning(TuningSnapshot.generic_x86_64());
+    let out_gen = link_path_parallel_products([p_start.ref, p_helper.ref].as_slice(), strings.ref, cfg_gen)! {
+        _ => std.panic.panic("link gen failed"),
+    }
+    let toff_gen = out_gen.layout.text_file_off.as(usize);
+    std.panic.assert_eq(out_gen.bytes.get(toff_gen + 16usize).unwrap(), 0xC3u8);
+    std.panic.assert_eq(out_gen.bytes.get(toff_gen + 5usize).unwrap(), 0x66u8);
+    std.panic.assert_eq(out_gen.bytes.get(toff_gen + 6usize).unwrap(), 0x66u8);
+    std.panic.assert_eq(out_gen.bytes.get(toff_gen + 7usize).unwrap(), 0x2Eu8);
+    std.panic.assert_eq(out_gen.bytes.get(toff_gen + 8usize).unwrap(), 0x0Fu8);
+    std.panic.assert_eq(out_gen.bytes.get(toff_gen + 9usize).unwrap(), 0x1Fu8);
+
+    -- 2. Zen 4 (`loop_align_bytes = 32`, `max_nop_bytes = 15`):
+    --    `helper` lands at `+32`; gap `[5..32)` (27 bytes) is 15B NOP (`[5..20)`) + 12B NOP (`[20..32)`);
+    --    Path 2 and Path 3 produce 100% identical bytes and build_id!
+    let cfg_zen4 = LinkConfig.default_exec().with_tuning(TuningSnapshot.zen4());
+    let out_zen4_p2 = link_path_parallel(bufs.as_slice(), strings.ref, cfg_zen4)! {
+        _ => std.panic.panic("link zen4 p2 failed"),
+    }
+    let scfg_zen4 = StreamingLinkConfig {
+        link: cfg_zen4,
+        mem_budget_bytes: 1_048_576usize,
+        max_chunk_bytes: 524_288usize,
+        separate_debug: false,
+        debug_sidecar_path: "",
+        debuglink_filename: "",
+        dwarf_ring_buffer_bytes: 65_536usize,
+    }
+    let out_zen4_p3 = link_path_streaming(bufs.as_slice(), strings.ref, scfg_zen4)! {
+        _ => std.panic.panic("link zen4 p3 failed"),
+    }
+    std.panic.assert_eq(out_zen4_p2.build_id, out_zen4_p3.elf.build_id);
+    std.panic.assert_eq(out_zen4_p2.bytes.as_slice(), out_zen4_p3.elf.bytes.as_slice());
+
+    let toff_z4 = out_zen4_p2.layout.text_file_off.as(usize);
+    std.panic.assert_eq(out_zen4_p2.bytes.get(toff_z4 + 32usize).unwrap(), 0xC3u8);
+    -- First 15B NOP at `[5..20)`: six `0x66` prefixes + `2E 0F 1F 84 00 00 00 00 00`
+    for k in 0usize..6usize {
+        std.panic.assert_eq(out_zen4_p2.bytes.get(toff_z4 + 5usize + k).unwrap(), 0x66u8);
+    }
+    std.panic.assert_eq(out_zen4_p2.bytes.get(toff_z4 + 11usize).unwrap(), 0x2Eu8);
+    -- Second 12B NOP at `[20..32)`: three `0x66` prefixes + `2E 0F 1F 84 00 00 00 00 00`
+    for k in 0usize..3usize {
+        std.panic.assert_eq(out_zen4_p2.bytes.get(toff_z4 + 20usize + k).unwrap(), 0x66u8);
+    }
+    std.panic.assert_eq(out_zen4_p2.bytes.get(toff_z4 + 23usize).unwrap(), 0x2Eu8);
+
+    -- 3. Fallback 8B-NOP cap (`loop_align_bytes = 32`, `flags = EMPTY` -> `max_nop_bytes() = 8`):
+    --    gap `[5..32)` (27 bytes) is 8B (`[5..13)`) + 8B (`[13..21)`) + 8B (`[21..29)`) + 3B (`[29..32)`)!
+    var tun_8b = TuningSnapshot.zen4();
+    tun_8b.flags = TuningFlags.EMPTY;
+    tun_8b = tun_8b.finalize();
+    let cfg_8b = LinkConfig.default_exec().with_tuning(tun_8b);
+    let out_8b = link_path_parallel_products([p_start.ref, p_helper.ref].as_slice(), strings.ref, cfg_8b)! {
+        _ => std.panic.panic("link 8b failed"),
+    }
+    let toff_8 = out_8b.layout.text_file_off.as(usize);
+    std.panic.assert_eq(out_8b.bytes.get(toff_8 + 32usize).unwrap(), 0xC3u8);
+    -- Three 8B NOPs (`0F 1F 84 00 00 00 00 00`) at +5, +13, +21 and one 3B NOP (`0F 1F 00`) at +29
+    std.panic.assert_eq(out_8b.bytes.get(toff_8 + 5usize).unwrap(), 0x0Fu8);
+    std.panic.assert_eq(out_8b.bytes.get(toff_8 + 7usize).unwrap(), 0x84u8);
+    std.panic.assert_eq(out_8b.bytes.get(toff_8 + 13usize).unwrap(), 0x0Fu8);
+    std.panic.assert_eq(out_8b.bytes.get(toff_8 + 15usize).unwrap(), 0x84u8);
+    std.panic.assert_eq(out_8b.bytes.get(toff_8 + 21usize).unwrap(), 0x0Fu8);
+    std.panic.assert_eq(out_8b.bytes.get(toff_8 + 23usize).unwrap(), 0x84u8);
+    std.panic.assert_eq(out_8b.bytes.get(toff_8 + 29usize).unwrap(), 0x0Fu8);
+    std.panic.assert_eq(out_8b.bytes.get(toff_8 + 30usize).unwrap(), 0x1Fu8);
+    std.panic.assert_eq(out_8b.bytes.get(toff_8 + 31usize).unwrap(), 0x00u8);
 }

@@ -189,6 +189,7 @@ impl PostingView {
 
     -- Narrow large directories by binary search. Scan the remaining
     -- upper bounds four at a time and decode only the first live block.
+    ^attrs.pipeline.profile(.max_opt)
     fn lower_block(*self, target: u32) -> ?usize {
         let maxima = self.maxima.*;
         var lo = 0usize;

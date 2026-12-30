@@ -1412,7 +1412,9 @@ fn build_snap_owner(
 -- record avoids scanning the hydrated FCU or deserializing owner tables
 -- that cannot participate in an isolated patch.
 const PROJECT_RECEIPT: u32 = 0x4D484C46u32; -- FLHM
-const PROJECT_RECEIPT_VERSION: u32 = 1u32;
+
+-- v2 appends validated external `@builtin.include_str`/`include_bytes` deps inside the sealed record.
+const PROJECT_RECEIPT_VERSION: u32 = 2u32;
 
 fn isolated_project(proj: *Project) -> bool {
     proj.sysroot_count.* == 0usize and proj.packages.len() == 1usize and proj.roots.len() == 1usize
@@ -1464,7 +1466,12 @@ fn read_warning_span(cur: *Cursor, sources: *SourceMap) -> ?DiagSpan {
     DiagSpan.new(file, start, len)
 }
 
-fn append_warnings(buf: *Vec<u8>, diagnostics: *Vec<CompilerDiag>, files: usize) -> bool
+fn append_warnings(
+    buf: *Vec<u8>,
+    diagnostics: *Vec<CompilerDiag>,
+    files: usize,
+    .ext_deps: Slice<codegen_cache.ExternalInputDep> = Slice<codegen_cache.ExternalInputDep>.empty(),
+) -> bool
 where
     requires separated(buf, diagnostics),
 {
@@ -1501,6 +1508,13 @@ where
         }
         return false while buf.len() > 1048576usize;
     }
+    push_u32_le(buf, ext_deps.len().as(u32));
+    for i in 0usize..ext_deps.len() {
+        let dep = ext_deps[i];
+        push_str_le(buf, dep.path.as_str());
+        push_d128(buf, dep.digest.*);
+        return false while buf.len() > 1048576usize;
+    }
     let seal = Digest128.fast_hash_bytes(buf.as_slice());
     push_d128(buf, seal);
     true
@@ -1508,7 +1522,7 @@ where
 
 fn read_warnings(record: Slice<u8>, sources: *SourceMap) -> ?Vec<CompilerDiag> {
     var out = Vec<CompilerDiag>.new();
-    return null while record.len() < 108usize or record.len() > 1048592usize;
+    return null while record.len() < 112usize or record.len() > 1048592usize;
     let end = record.len() - 16usize;
     let body = record.slice(0usize, end)?;
     return null while not d128_eq_slice_at(record, end, Digest128.fast_hash_bytes(body));
@@ -1518,14 +1532,7 @@ fn read_warnings(record: Slice<u8>, sources: *SourceMap) -> ?Vec<CompilerDiag> {
         let span = read_warning_span(cur.ref, sources)?;
         let code = diag_codes.warning(read_u32_cur(cur.ref)?)?;
         let msg = read_str_cur(cur.ref)?;
-        var d =
-            CompilerDiag
-                .new(
-                    code,
-                    .warning,
-                    span,
-                    msg.as_str(),
-                );
+        var d = CompilerDiag.new(code, .warning, span, msg.as_str());
         let labels = read_u32_cur(cur.ref)?;
         for _ in 0u32..labels {
             let s = read_warning_span(cur.ref, sources)?;
@@ -1567,7 +1574,15 @@ fn read_warnings(record: Slice<u8>, sources: *SourceMap) -> ?Vec<CompilerDiag> {
         }
         out.push(d);
     }
+    let ext_count = read_u32_cur(cur.ref)?;
+    var ext_deps = Vec<codegen_cache.ExternalInputDep>.with_capacity(ext_count.as(usize));
+    for _ in 0u32..ext_count {
+        let path = read_str_cur(cur.ref)?;
+        let digest = read_d128_cur(cur.ref)?;
+        ext_deps.push(codegen_cache.ExternalInputDep { path: path, digest: digest });
+    }
     return null while cur.remaining() != 0usize;
+    return null while not codegen_cache.validate_external_deps(ext_deps.as_slice());
     out
 }
 
@@ -1582,6 +1597,7 @@ fn publish_project_receipt(
     .diagnostics: ?*Vec<CompilerDiag> = null,
     .files: usize = 0usize,
     .leaves: ?Digest128 = null,
+    .ext_deps: Slice<codegen_cache.ExternalInputDep> = Slice<codegen_cache.ExternalInputDep>.empty(),
 ) {
     let spath = snapshot_path(req.cache_dir, opts, req, path, abi);
     var record = Vec<u8>.with_capacity(88usize);
@@ -1595,7 +1611,7 @@ fn publish_project_receipt(
         push_d128(record.ref, digest);
     }
     if diagnostics is warnings? do {
-        return while not append_warnings(record.ref, warnings, files);
+        return while not append_warnings(record.ref, warnings, files, .ext_deps = ext_deps);
     }
     let _ = native_pipeline_hydrate
         .publish_file_atomic(spath.as_str(), record.as_slice(), false, .durability_fsync = false)! {
@@ -1672,6 +1688,7 @@ fn persist_executable(
     image_digest: Digest128,
     diagnostics: *Vec<CompilerDiag>,
     files: usize,
+    .ext_deps: Slice<codegen_cache.ExternalInputDep> = Slice<codegen_cache.ExternalInputDep>.empty(),
 ) {
     return while image_digest == Digest128.ZERO;
     let stamp? = compiler_stamp() else { return; }
@@ -1691,6 +1708,7 @@ fn persist_executable(
         image_digest,
         .diagnostics = diagnostics,
         .files = files,
+        .ext_deps = ext_deps,
     );
 }
 
@@ -1734,8 +1752,9 @@ fn persist_hotpatch_snapshot(
     req: SemanticRequest,
     opts: SessionOptions,
     output_path: str,
+    .has_external: bool = false,
 ) {
-    return while not is_eligible_hotpatch_build(cmd, req, opts, proj);
+    return while has_external or not is_eligible_hotpatch_build(cmd, req, opts, proj);
     let hp_path = std.fmt.format("{}.flpatch", output_path);
     return while not std.fs.path_exists(output_path) or not std.fs.path_exists(hp_path.as_str());
     let hp_bytes? = read_file_exact_bytes(hp_path.as_str()) else { return; }
@@ -1753,15 +1772,7 @@ fn persist_hotpatch_snapshot(
         image_digest = Digest128.fast_hash_bytes(image.as_slice());
         publish_project_receipt(proj, opts, req, output_path, abi_hash, flpatch_digest, image_digest);
         return while fc.decls.first_local() == 0u32;
-        let leaf_key? = mounted_leaf_key(
-            fc,
-            proj,
-            sources,
-            opts,
-            req,
-            output_path,
-            abi_hash,
-        ) else {
+        let leaf_key? = mounted_leaf_key(fc, proj, sources, opts, req, output_path, abi_hash) else {
             return;
         }
         config = leaf_key;
@@ -2282,12 +2293,7 @@ fn compile_dirty_file_patches(
         return false while bindings.pipeline.needs_arguments(mdecl);
 
         let compiled_opt = native_pipeline_lower
-            .compile_single_leaf_for_hotpatch<fc.ref>(
-                mini_proj.primary,
-                mdecl,
-                mini_opts,
-                bindings.ref,
-            )! {
+            .compile_single_leaf_for_hotpatch<fc.ref>(mini_proj.primary, mdecl, mini_opts, bindings.ref)! {
             _ => return false,
         }
         let compiled? = compiled_opt else { return false; }
@@ -2539,7 +2545,8 @@ where
                 or entry.file_off == 0u64
                 or entry.alloc_cap == 0u64;
             let result = native_pipeline_lower
-                .compile_single_leaf_for_hotpatch<fc>(
+                .compile_single_leaf_for_hotpatch<
+                    fc>(
                     proj.primary.*,
                     id,
                     opts,
@@ -2567,6 +2574,7 @@ where
         }
         return false while ordinal != sf.owner_count.*.as(usize);
     }
+
     -- The impl owner hashes appended below are not compiled functions.
     let lowered = pending.len() + bodies.len();
     return false while lowered == 0usize;
@@ -2987,13 +2995,7 @@ fn try_pre_read_fast_hotpatch(
     var snap? = deserialize_snapshot(snap_bytes.as_slice()) else { return false; }
     return false while not snap.single_no_sysroot or snap.files.is_empty();
 
-    let cur_env? = compute_req_env_digest(
-        cmd,
-        req,
-        opts,
-        output_path.as_str(),
-        abi_hash,
-    ) else {
+    let cur_env? = compute_req_env_digest(cmd, req, opts, output_path.as_str(), abi_hash) else {
         return false;
     }
     return false while snap.req_env_digest != cur_env;

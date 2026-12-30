@@ -52,6 +52,7 @@ impl Matrix {
         Position.new(self.rows[k].*, self.rows[k + 1usize].*, self.rows[k + 2usize].*)
     }
 
+    ^attrs.pipeline.profile(.max_opt)
     fn cost(*self, x: Position) -> f64 {
         let v = x.homogeneous();
         let all = self.rows.as_slice();

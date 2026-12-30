@@ -471,6 +471,7 @@ fn cmtt_hygienic_splice_and_full_pod_roundtrip_and_display() {
     b.set_result_reachability(&[ReachabilityEntry {
         view: e_mv,
         source: span(76, 80),
+        success_only: false,
     }]);
     b.add_entry_snapshot(caller_x, snap_x);
     b.add_default(0, e_zero);

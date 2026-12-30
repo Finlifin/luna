@@ -57,12 +57,14 @@ use path_parallel.{
     compute_global_link_plan,
     cu_base_vaddr_for,
     emit_cgu_sections_and_relocs,
+    fill_text_alignment_nops,
     plan_direct_products,
     relocate_section_slice_in_place,
     sort_indices_by_cgu_key,
     write_aarch64_veneers,
     write_aarch64_veneers_to_fd,
     write_got_entries,
+    write_text_alignment_nops_to_fd,
 }
 use product_format.{
     DecodedRegion0,
@@ -357,6 +359,7 @@ where
     let link_emit_got = cfg.link.emit_got_for_globals;
     let link_fast_debug = cfg.link.fast_debug_link;
     let link_allow_dyn = cfg.link.allow_dynamic_extern_c;
+    let link_tuning = cfg.link.tuning;
     let mem_budget_bytes = cfg.mem_budget_bytes;
     let max_chunk_bytes = cfg.max_chunk_bytes;
     let separate_debug = cfg.separate_debug;
@@ -410,6 +413,7 @@ where
         extra_search_dirs: search_views.as_slice(),
         extra_libs: libs_views.as_slice(),
         debuglink_filename: link_dbglink_copy.as_str(),
+        tuning: link_tuning,
     }
     let plan =
         compute_global_link_plan(
@@ -435,6 +439,7 @@ where
     write_elf64_dynamic_sections(image.as_slice(), plan.elf_layout, plan.dyn_data.ref).use(elf_to_hydrate)!;
     write_got_entries(image.as_slice(), plan.ref)!;
     write_aarch64_veneers(image.as_slice(), plan.ref)!;
+    fill_text_alignment_nops(image.as_slice(), plan.ref)!;
 
     let budget = StreamBudget.new(mem_budget_bytes);
     let chunk_cap = max_chunk_bytes.min(mem_budget_bytes);
@@ -723,6 +728,7 @@ where
     let link_emit_got = cfg.link.emit_got_for_globals;
     let link_fast_debug = cfg.link.fast_debug_link;
     let link_allow_dyn = cfg.link.allow_dynamic_extern_c;
+    let link_tuning = cfg.link.tuning;
     let mem_budget_bytes = cfg.mem_budget_bytes;
     let max_chunk_bytes = cfg.max_chunk_bytes;
     let separate_debug = cfg.separate_debug;
@@ -774,6 +780,7 @@ where
         extra_search_dirs: search_views.as_slice(),
         extra_libs: libs_views.as_slice(),
         debuglink_filename: link_dbglink_copy.as_str(),
+        tuning: link_tuning,
     }
     let plan = if direct {
         plan_direct_products(products, order.ref, strings, owned_link, native_icf)!
@@ -853,6 +860,24 @@ where
         let _ = unsafe { linux.close(fd) }
         let _ = linux.unlink_str(tmp_path.as_str());
         return error he;
+    }
+    write_text_alignment_nops_to_fd(fd, plan.ref) match {
+        _! => {},
+        error AllocErr.OutOfMemory => {
+            let _ = unsafe { linux.close(fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error AllocErr.OutOfMemory;
+        },
+        error AllocErr.InvalidLayout => {
+            let _ = unsafe { linux.close(fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error AllocErr.InvalidLayout;
+        },
+        error he => {
+            let _ = unsafe { linux.close(fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error he;
+        },
     }
 
     let budget = StreamBudget.new(mem_budget_bytes);
@@ -1304,6 +1329,7 @@ where
     let link_emit_got = cfg.link.emit_got_for_globals;
     let link_fast_debug = cfg.link.fast_debug_link;
     let link_allow_dyn = cfg.link.allow_dynamic_extern_c;
+    let link_tuning = cfg.link.tuning;
     let mem_budget_bytes = cfg.mem_budget_bytes;
     let max_chunk_bytes = cfg.max_chunk_bytes;
     let separate_debug = cfg.separate_debug;
@@ -1405,6 +1431,7 @@ where
         extra_search_dirs: search_views.as_slice(),
         extra_libs: libs_views.as_slice(),
         debuglink_filename: link_dbglink_copy.as_str(),
+        tuning: link_tuning,
     }
     let plan =
         compute_global_link_plan(
@@ -1472,6 +1499,24 @@ where
         let _ = unsafe { linux.close(out_fd) }
         let _ = linux.unlink_str(tmp_path.as_str());
         return error he;
+    }
+    write_text_alignment_nops_to_fd(out_fd, plan.ref) match {
+        _! => {},
+        error AllocErr.OutOfMemory => {
+            let _ = unsafe { linux.close(out_fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error AllocErr.OutOfMemory;
+        },
+        error AllocErr.InvalidLayout => {
+            let _ = unsafe { linux.close(out_fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error AllocErr.InvalidLayout;
+        },
+        error he => {
+            let _ = unsafe { linux.close(out_fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error he;
+        },
     }
 
     let budget = StreamBudget.new(mem_budget_bytes);

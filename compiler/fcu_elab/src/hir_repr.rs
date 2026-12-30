@@ -15,7 +15,7 @@ use symbol::DefId;
 /// Magic header for serialized per-file `OwnedFileHir` payloads inside `FileHirBacking::InMemory`.
 pub const OWNED_FILE_HIR_MAGIC: [u8; 4] = *b"FHIR";
 
-pub const OWNED_FILE_HIR_VERSION: u32 = 10;
+pub const OWNED_FILE_HIR_VERSION: u32 = 11;
 
 /// Dense expression index inside one [`OwnedFileHir`].
 #[repr(transparent)]
@@ -296,6 +296,33 @@ pub struct OwnedAttr {
 }
 
 #[derive(Clone, Debug)]
+pub struct OwnedWhereUseRename {
+    pub from: String,
+    pub to: String,
+    pub span: SourceSpan,
+}
+
+#[derive(Clone, Debug)]
+pub struct OwnedWhereUseBinding {
+    pub original_name: String,
+    pub final_name: String,
+    pub def_id: (u32, u32),
+    pub is_fixed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct OwnedWhereUse {
+    pub param_index: u32,
+    pub constraint_index: u32,
+    pub target_def: Option<(u32, u32)>,
+    pub path_text: String,
+    pub explicit_args: Option<Vec<OwnedArg>>,
+    pub renames: Vec<OwnedWhereUseRename>,
+    pub introduced: Vec<OwnedWhereUseBinding>,
+    pub span: SourceSpan,
+}
+
+#[derive(Clone, Debug)]
 pub struct OwnedItem {
     pub decl_id: DeclId,
     pub owner_raw: u32,
@@ -304,6 +331,7 @@ pub struct OwnedItem {
     pub is_public: bool,
     pub parent_decl: Option<DeclId>,
     pub span: SourceSpan,
+    pub where_uses: Vec<OwnedWhereUse>,
     pub kind: OwnedItemKind,
 }
 
@@ -386,6 +414,18 @@ pub enum OwnedItemKind {
         ports: Vec<(String, u32)>,
         body: OwnedBodyId,
         span: SourceSpan,
+    },
+    FunctionTemplateInstance {
+        template: OwnedExprId,
+        parameters: Vec<(String, u32)>,
+        clause_bindings: Vec<((u32, u32), (u32, u32))>,
+        modifiers: OwnedFnModifiers,
+        body: OwnedBodyId,
+        span: SourceSpan,
+    },
+    WhereTemplate {
+        clause_params: Vec<OwnedClauseParam>,
+        clause_constraints: Vec<OwnedClauseConstraint>,
     },
     Other,
 }
@@ -1113,6 +1153,11 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                 lowerer.record_def(dk);
             }
             let is_public = pkg_hir.is_public(owner);
+            let where_uses = pkg_hir
+                .owner_where_uses
+                .get(&owner)
+                .map(|wus| lowerer.lower_where_uses(wus))
+                .unwrap_or_default();
             let kind = lowerer.lower_item_kind(&item.kind);
             let item_idx = lowerer.out.items.len() as u32;
             if let Some(impl_name) = pkg_hir.impl_name(owner) {
@@ -1135,6 +1180,7 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                 is_public,
                 parent_decl,
                 span: span_to_source_span(item.span),
+                where_uses,
                 kind,
             });
         }
@@ -1189,6 +1235,48 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
         self.out.owner_to_decl.get(&owner.def_id.raw()).copied()
     }
 
+    fn lower_where_uses(&mut self, wus: &[hir::WhereUse<'hir>]) -> Vec<OwnedWhereUse> {
+        wus.iter()
+            .map(|wu| {
+                let target_def = wu.target_def.map(|d| {
+                    let dk = (d.pkg, d.index);
+                    self.record_def(dk);
+                    dk
+                });
+                let explicit_args = wu.explicit_args.map(|args| self.lower_args(args));
+                let renames = wu
+                    .renames
+                    .iter()
+                    .map(|r| OwnedWhereUseRename {
+                        from: r.from.name.to_string(),
+                        to: r.to.name.to_string(),
+                        span: span_to_source_span(r.span),
+                    })
+                    .collect();
+                let introduced = wu
+                    .introduced
+                    .iter()
+                    .map(|b| OwnedWhereUseBinding {
+                        original_name: b.original_name.to_string(),
+                        final_name: b.final_name.to_string(),
+                        def_id: (b.def_id.pkg, b.def_id.index),
+                        is_fixed: b.is_fixed,
+                    })
+                    .collect();
+                OwnedWhereUse {
+                    param_index: wu.param_index,
+                    constraint_index: wu.constraint_index,
+                    target_def,
+                    path_text: wu.path_text.clone(),
+                    explicit_args,
+                    renames,
+                    introduced,
+                    span: span_to_source_span(wu.span),
+                }
+            })
+            .collect()
+    }
+
     fn lower_item_kind(&mut self, kind: &hir::ItemKind<'hir>) -> OwnedItemKind {
         match kind {
             hir::ItemKind::Fn(sig, body_id) => {
@@ -1224,6 +1312,55 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                     span,
                 }
             }
+            hir::ItemKind::FunctionTemplateInstance {
+                template,
+                parameters,
+                clause_bindings,
+                modifiers,
+                body,
+                ..
+            } => {
+                let tpl = self.lower_expr(template);
+                let b = self.lower_body(*body);
+                let owned_params = parameters
+                    .iter()
+                    .map(|p| (p.name.name.to_string(), p.binding.local_id.raw()))
+                    .collect();
+                let owned_clauses = clause_bindings
+                    .iter()
+                    .map(|c| {
+                        (
+                            (c.formal.pkg, c.formal.index),
+                            (c.binding.pkg, c.binding.index),
+                        )
+                    })
+                    .collect();
+                let span = self.out.expr(self.out.body(b).value).span;
+                OwnedItemKind::FunctionTemplateInstance {
+                    template: tpl,
+                    parameters: owned_params,
+                    clause_bindings: owned_clauses,
+                    modifiers: OwnedFnModifiers {
+                        is_test: modifiers.is_test,
+                        is_test_template: modifiers.is_test_template,
+                        is_function_template: modifiers.is_function_template,
+                        is_inline: modifiers.is_inline,
+                        is_quote: modifiers.is_quote,
+                        is_normal_form_head: modifiers.is_normal_form_head,
+                        is_pure: modifiers.is_pure,
+                        is_comptime: modifiers.is_comptime,
+                        is_unsafe: modifiers.is_unsafe,
+                        is_spec: modifiers.is_spec,
+                        is_verified: modifiers.is_verified,
+                    },
+                    body: b,
+                    span,
+                }
+            }
+            hir::ItemKind::WhereTemplate(wt) => OwnedItemKind::WhereTemplate {
+                clause_params: self.lower_clause_params(wt.clause_params),
+                clause_constraints: self.lower_clause_constraints(wt.clause_constraints),
+            },
             hir::ItemKind::Effect(sig, mods) => OwnedItemKind::Effect(
                 self.lower_fn_sig(sig),
                 OwnedEffectModifiers {
@@ -2264,6 +2401,44 @@ pub fn hash_owned_item(file: &OwnedFileHir, item: &OwnedItem) -> ([u8; 16], [u8;
     hh.update(b"fcu-src-header-v1:");
     hh.update(item.name.as_bytes());
     hh.update(&[item.is_public as u8]);
+    for wu in &item.where_uses {
+        hh.update(b"wu:");
+        hh.update(&wu.param_index.to_le_bytes());
+        hh.update(&wu.constraint_index.to_le_bytes());
+        if let Some((p, i)) = wu.target_def {
+            hh.update(&[1]);
+            hh.update(&p.to_le_bytes());
+            hh.update(&i.to_le_bytes());
+        } else {
+            hh.update(&[0]);
+        }
+        hh.update(wu.path_text.as_bytes());
+        if let Some(args) = &wu.explicit_args {
+            hh.update(&[1]);
+            hh.update(&(args.len() as u32).to_le_bytes());
+            for a in args {
+                match a {
+                    OwnedArg::Positional(e)
+                    | OwnedArg::Implicit(e)
+                    | OwnedArg::Expand(e)
+                    | OwnedArg::PostLambda(e) => {
+                        let _ = hash_expr(&mut hh, file, *e);
+                    }
+                    OwnedArg::Named(n, e) | OwnedArg::Property(n, e) => {
+                        hh.update(n.as_bytes());
+                        let _ = hash_expr(&mut hh, file, *e);
+                    }
+                }
+            }
+        } else {
+            hh.update(&[0]);
+        }
+        for r in &wu.renames {
+            hh.update(r.from.as_bytes());
+            hh.update(b"=");
+            hh.update(r.to.as_bytes());
+        }
+    }
     let mut bh = Sha256::new();
     bh.update(b"fcu-src-body-v1:");
     let mut weight: u32 = 1;
@@ -2289,6 +2464,61 @@ pub fn hash_owned_item(file: &OwnedFileHir, item: &OwnedItem) -> ([u8; 16], [u8;
             }
             if !body.is_none() {
                 weight = hash_body(&mut bh, file, *body);
+            }
+        }
+        OwnedItemKind::FunctionTemplateInstance {
+            template,
+            parameters,
+            body,
+            ..
+        } => {
+            hh.update(b"fn_tpl_inst");
+            hash_expr(&mut hh, file, *template);
+            for (pname, pid) in parameters {
+                hh.update(pname.as_bytes());
+                hh.update(&pid.to_le_bytes());
+            }
+            if !body.is_none() {
+                weight = hash_body(&mut bh, file, *body);
+            }
+        }
+        OwnedItemKind::WhereTemplate {
+            clause_params,
+            clause_constraints,
+        } => {
+            hh.update(b"where_template");
+            hash_clause_params(&mut hh, file, clause_params);
+            for cc in clause_constraints {
+                match &cc.kind {
+                    OwnedClauseConstraintKind::Requires(e) => {
+                        hh.update(b"req");
+                        let _ = hash_expr(&mut hh, file, *e);
+                    }
+                    OwnedClauseConstraintKind::Ensures(e) => {
+                        hh.update(b"ens");
+                        let _ = hash_expr(&mut hh, file, *e);
+                    }
+                    OwnedClauseConstraintKind::Decreases(e) => {
+                        hh.update(b"dec");
+                        let _ = hash_expr(&mut hh, file, *e);
+                    }
+                    OwnedClauseConstraintKind::OutcomeUnconditional(e) => {
+                        hh.update(b"out");
+                        let _ = hash_expr(&mut hh, file, *e);
+                    }
+                    OwnedClauseConstraintKind::OutcomeCases(cases) => {
+                        hh.update(b"out_cases");
+                        for case in cases {
+                            if let Some(lbl) = &case.label {
+                                hh.update(lbl.as_bytes());
+                            }
+                            if let Some(cond) = case.condition {
+                                let _ = hash_expr(&mut hh, file, cond);
+                            }
+                            let _ = hash_expr(&mut hh, file, case.effect);
+                        }
+                    }
+                }
             }
         }
         OwnedItemKind::FnDeclaration(sig) => {
@@ -3363,6 +3593,81 @@ pub fn decode_owned_file_hir(bytes: &[u8]) -> Result<OwnedFileHir, String> {
     })
 }
 
+fn enc_where_uses(e: &mut Enc, wus: &[OwnedWhereUse]) {
+    e.u32(wus.len() as u32);
+    for wu in wus {
+        e.u32(wu.param_index);
+        e.u32(wu.constraint_index);
+        e.opt_def(wu.target_def);
+        e.str(&wu.path_text);
+        match &wu.explicit_args {
+            Some(args) => {
+                e.bool(true);
+                enc_args(e, args);
+            }
+            None => e.bool(false),
+        }
+        e.u32(wu.renames.len() as u32);
+        for r in &wu.renames {
+            e.str(&r.from);
+            e.str(&r.to);
+            e.span(r.span);
+        }
+        e.u32(wu.introduced.len() as u32);
+        for b in &wu.introduced {
+            e.str(&b.original_name);
+            e.str(&b.final_name);
+            e.u32(b.def_id.0);
+            e.u32(b.def_id.1);
+            e.bool(b.is_fixed);
+        }
+        e.span(wu.span);
+    }
+}
+
+fn dec_where_uses(d: &mut Dec<'_>) -> Result<Vec<OwnedWhereUse>, String> {
+    let n = d.u32()? as usize;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let param_index = d.u32()?;
+        let constraint_index = d.u32()?;
+        let target_def = d.opt_def()?;
+        let path_text = d.str()?;
+        let explicit_args = if d.bool()? { Some(dec_args(d)?) } else { None };
+        let rn = d.u32()? as usize;
+        let mut renames = Vec::with_capacity(rn);
+        for _ in 0..rn {
+            renames.push(OwnedWhereUseRename {
+                from: d.str()?,
+                to: d.str()?,
+                span: d.span()?,
+            });
+        }
+        let bn = d.u32()? as usize;
+        let mut introduced = Vec::with_capacity(bn);
+        for _ in 0..bn {
+            introduced.push(OwnedWhereUseBinding {
+                original_name: d.str()?,
+                final_name: d.str()?,
+                def_id: (d.u32()?, d.u32()?),
+                is_fixed: d.bool()?,
+            });
+        }
+        let span = d.span()?;
+        out.push(OwnedWhereUse {
+            param_index,
+            constraint_index,
+            target_def,
+            path_text,
+            explicit_args,
+            renames,
+            introduced,
+            span,
+        });
+    }
+    Ok(out)
+}
+
 fn enc_item(e: &mut Enc, item: &OwnedItem) {
     e.u32(item.decl_id.0);
     e.u32(item.owner_raw);
@@ -3371,6 +3676,7 @@ fn enc_item(e: &mut Enc, item: &OwnedItem) {
     e.bool(item.is_public);
     e.opt_u32(item.parent_decl.map(|d| d.0));
     e.span(item.span);
+    enc_where_uses(e, &item.where_uses);
     match &item.kind {
         OwnedItemKind::Fn(sig, body) => {
             e.u8(0);
@@ -3597,6 +3903,51 @@ fn enc_item(e: &mut Enc, item: &OwnedItem) {
             e.u32(body.0);
             e.span(*span);
         }
+        OwnedItemKind::FunctionTemplateInstance {
+            template,
+            parameters,
+            clause_bindings,
+            modifiers,
+            body,
+            span,
+        } => {
+            e.u8(22);
+            e.u32(template.0);
+            e.u32(parameters.len() as u32);
+            for (pname, ploc) in parameters {
+                e.str(pname);
+                e.u32(*ploc);
+            }
+            e.u32(clause_bindings.len() as u32);
+            for &((fp, fi), (bp, bi)) in clause_bindings {
+                e.u32(fp);
+                e.u32(fi);
+                e.u32(bp);
+                e.u32(bi);
+            }
+            let bits: u16 = (modifiers.is_test as u16)
+                | ((modifiers.is_test_template as u16) << 1)
+                | ((modifiers.is_function_template as u16) << 2)
+                | ((modifiers.is_inline as u16) << 3)
+                | ((modifiers.is_quote as u16) << 4)
+                | ((modifiers.is_normal_form_head as u16) << 5)
+                | ((modifiers.is_pure as u16) << 6)
+                | ((modifiers.is_comptime as u16) << 7)
+                | ((modifiers.is_unsafe as u16) << 8)
+                | ((modifiers.is_spec as u16) << 9)
+                | ((modifiers.is_verified as u16) << 10);
+            e.u16(bits);
+            e.u32(body.0);
+            e.span(*span);
+        }
+        OwnedItemKind::WhereTemplate {
+            clause_params,
+            clause_constraints,
+        } => {
+            e.u8(23);
+            enc_clause_params(e, clause_params);
+            enc_clause_constraints(e, clause_constraints);
+        }
         OwnedItemKind::Other => e.u8(18),
         OwnedItemKind::Derive {
             is_comptime,
@@ -3631,6 +3982,7 @@ fn dec_item(d: &mut Dec<'_>) -> Result<OwnedItem, String> {
     let is_public = d.bool()?;
     let parent_decl = d.opt_u32()?.map(DeclId);
     let span = d.span()?;
+    let where_uses = dec_where_uses(d)?;
     let tag = d.u8()?;
     let kind = match tag {
         0 => OwnedItemKind::Fn(dec_fn_sig(d)?, OwnedBodyId(d.u32()?)),
@@ -3900,6 +4252,47 @@ fn dec_item(d: &mut Dec<'_>) -> Result<OwnedItem, String> {
                 nested_items,
             })
         }
+        22 => {
+            let template = OwnedExprId(d.u32()?);
+            let pn = d.u32()? as usize;
+            let mut parameters = Vec::with_capacity(pn);
+            for _ in 0..pn {
+                parameters.push((d.str()?, d.u32()?));
+            }
+            let cn = d.u32()? as usize;
+            let mut clause_bindings = Vec::with_capacity(cn);
+            for _ in 0..cn {
+                clause_bindings.push(((d.u32()?, d.u32()?), (d.u32()?, d.u32()?)));
+            }
+            let bits = d.u16()?;
+            let modifiers = OwnedFnModifiers {
+                is_test: (bits & (1 << 0)) != 0,
+                is_test_template: (bits & (1 << 1)) != 0,
+                is_function_template: (bits & (1 << 2)) != 0,
+                is_inline: (bits & (1 << 3)) != 0,
+                is_quote: (bits & (1 << 4)) != 0,
+                is_normal_form_head: (bits & (1 << 5)) != 0,
+                is_pure: (bits & (1 << 6)) != 0,
+                is_comptime: (bits & (1 << 7)) != 0,
+                is_unsafe: (bits & (1 << 8)) != 0,
+                is_spec: (bits & (1 << 9)) != 0,
+                is_verified: (bits & (1 << 10)) != 0,
+            };
+            let body = OwnedBodyId(d.u32()?);
+            let span = d.span()?;
+            OwnedItemKind::FunctionTemplateInstance {
+                template,
+                parameters,
+                clause_bindings,
+                modifiers,
+                body,
+                span,
+            }
+        }
+        23 => OwnedItemKind::WhereTemplate {
+            clause_params: dec_clause_params(d)?,
+            clause_constraints: dec_clause_constraints(d)?,
+        },
         _ => return Err(format!("invalid item kind tag {tag}")),
     };
     Ok(OwnedItem {
@@ -3910,6 +4303,7 @@ fn dec_item(d: &mut Dec<'_>) -> Result<OwnedItem, String> {
         is_public,
         parent_decl,
         span,
+        where_uses,
         kind,
     })
 }

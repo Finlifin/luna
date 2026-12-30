@@ -57,7 +57,7 @@ def server(binary, root, stage=None, *, use_sysroot=True):
     reserve = max(4500, memory("MemTotal:") * .1)
     if memory() < reserve + 2400:
         raise RuntimeError("insufficient memory for a fresh Neo server")
-    command = [binary, "lsp", "--stdio"]
+    command = [binary, "serve", "lsp", "--stdio"]
     if use_sysroot:
         command.extend(["--sysroot", root / "library"])
     proc = subprocess.Popen(command, cwd=root,

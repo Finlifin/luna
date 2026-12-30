@@ -2,6 +2,7 @@
 
 const { spawn } = require("child_process");
 const { EventEmitter } = require("events");
+const { performance } = require("perf_hooks");
 
 const HEADER_DELIMITER = Buffer.from("\r\n\r\n", "ascii");
 
@@ -36,10 +37,19 @@ class LspClient extends EventEmitter {
     this.proc = null;
     this.nextId = 1;
     this.pending = new Map();
-    this.buffer = Buffer.alloc(0);
     this.stopping = false;
     this.serverCapabilities = null;
     this.serverInfo = null;
+    this._resetReadState();
+  }
+
+  _resetReadState() {
+    this._chunks = [];
+    this._chunkHead = 0;
+    this._chunkOffset = 0;
+    this._bufferedBytes = 0;
+    this._expectedBodyBytes = null;
+    this._lastResponseAt = 0;
   }
 
   isRunning() {
@@ -51,7 +61,7 @@ class LspClient extends EventEmitter {
       return;
     }
     this.stopping = false;
-    this.buffer = Buffer.alloc(0);
+    this._resetReadState();
 
     const child = spawn(this.command, this.args, {
       cwd: this.cwd,
@@ -175,9 +185,21 @@ class LspClient extends EventEmitter {
         reject(err);
       };
 
+      const enqueuedAt = performance.now();
+      const aheadCount = this.pending.size;
+      const entry = {
+        method,
+        enqueuedAt,
+        writtenAt: enqueuedAt,
+        aheadCount,
+        resolve: finishResolve,
+        reject: finishReject,
+      };
+
       if (token && typeof token.onCancellationRequested === "function") {
         cancelDisposable = token.onCancellationRequested(() => {
           if (this.pending.delete(id)) {
+            this._logRequestTiming(entry, id, "cancelled");
             this.sendNotification("$/cancelRequest", { id });
           }
           finishReject(createCancelledError());
@@ -187,6 +209,7 @@ class LspClient extends EventEmitter {
       if (typeof timeoutMs === "number" && timeoutMs > 0) {
         timer = setTimeout(() => {
           if (this.pending.delete(id)) {
+            this._logRequestTiming(entry, id, "timeout");
             this.sendNotification("$/cancelRequest", { id });
           }
           finishReject(createTimeoutError(method, timeoutMs));
@@ -196,17 +219,16 @@ class LspClient extends EventEmitter {
         }
       }
 
-      this.pending.set(id, {
-        method,
-        resolve: finishResolve,
-        reject: finishReject,
-      });
+      this.pending.set(id, entry);
 
       this._traceOutgoing("request", method, id, params);
       if (!this._writeMessage(payload)) {
         this.pending.delete(id);
+        this._logRequestTiming(entry, id, "write-error");
         finishReject(new Error("failed to write LSP request to luna lsp stdin"));
+        return;
       }
+      entry.writtenAt = performance.now();
     });
   }
 
@@ -296,34 +318,37 @@ class LspClient extends EventEmitter {
   }
 
   _onStdoutData(chunk) {
-    this.buffer =
-      this.buffer.length === 0 ? Buffer.from(chunk) : Buffer.concat([this.buffer, chunk]);
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (buf.length === 0) {
+      return;
+    }
+    this._chunks.push(buf);
+    this._bufferedBytes += buf.length;
 
     while (true) {
-      const headerEnd = this.buffer.indexOf(HEADER_DELIMITER);
-      if (headerEnd === -1) {
+      if (this._expectedBodyBytes === null) {
+        const headerEnd = this._findHeaderDelimiter();
+        if (headerEnd === -1) {
+          return;
+        }
+        const headerStr = this._readString(headerEnd, "ascii");
+        this._skipBytes(HEADER_DELIMITER.length);
+
+        const contentLength = parseContentLength(headerStr);
+        if (contentLength === null || contentLength < 0) {
+          this.logger(`[luna lsp protocol error] invalid LSP header: ${JSON.stringify(headerStr)}`);
+          continue;
+        }
+        this._expectedBodyBytes = contentLength;
+      }
+
+      if (this._bufferedBytes < this._expectedBodyBytes) {
         return;
       }
 
-      const headerStr = this.buffer.subarray(0, headerEnd).toString("ascii");
-      const contentLength = parseContentLength(headerStr);
-      if (contentLength === null || contentLength < 0) {
-        this.logger(`[luna lsp protocol error] invalid LSP header: ${JSON.stringify(headerStr)}`);
-        this.buffer = this.buffer.subarray(headerEnd + HEADER_DELIMITER.length);
-        continue;
-      }
-
-      const messageStart = headerEnd + HEADER_DELIMITER.length;
-      const messageEnd = messageStart + contentLength;
-      if (this.buffer.length < messageEnd) {
-        return;
-      }
-
-      const rawBody = this.buffer.subarray(messageStart, messageEnd).toString("utf8");
-      this.buffer =
-        messageEnd === this.buffer.length
-          ? Buffer.alloc(0)
-          : Buffer.from(this.buffer.subarray(messageEnd));
+      const bodyLen = this._expectedBodyBytes;
+      this._expectedBodyBytes = null;
+      const rawBody = this._readString(bodyLen, "utf8");
 
       let msg;
       try {
@@ -334,6 +359,144 @@ class LspClient extends EventEmitter {
       }
       this._dispatchMessage(msg);
     }
+  }
+
+  _findHeaderDelimiter() {
+    if (this._bufferedBytes < HEADER_DELIMITER.length) {
+      return -1;
+    }
+    const head = this._chunks[this._chunkHead];
+    const fastIdx = head.indexOf(HEADER_DELIMITER, this._chunkOffset);
+    if (fastIdx !== -1) {
+      return fastIdx - this._chunkOffset;
+    }
+
+    let state = 0;
+    let scanned = 0;
+    for (let ci = this._chunkHead; ci < this._chunks.length; ci++) {
+      const chunk = this._chunks[ci];
+      let pos = ci === this._chunkHead ? this._chunkOffset : 0;
+      const len = chunk.length;
+      while (pos < len) {
+        if (state === 0) {
+          const cr = chunk.indexOf(0x0d, pos);
+          if (cr === -1) {
+            scanned += len - pos;
+            break;
+          }
+          scanned += cr - pos + 1;
+          pos = cr + 1;
+          state = 1;
+          continue;
+        }
+        const b = chunk[pos++];
+        scanned++;
+        if (state === 1) {
+          if (b === 0x0a) state = 2;
+          else if (b === 0x0d) state = 1;
+          else state = 0;
+        } else if (state === 2) {
+          if (b === 0x0d) state = 3;
+          else state = 0;
+        } else if (state === 3) {
+          if (b === 0x0a) {
+            return scanned - HEADER_DELIMITER.length;
+          } else if (b === 0x0d) {
+            state = 1;
+          } else {
+            state = 0;
+          }
+        }
+      }
+    }
+    return -1;
+  }
+
+  _readString(byteCount, encoding) {
+    if (byteCount === 0) {
+      return "";
+    }
+    const head = this._chunks[this._chunkHead];
+    const headAvail = head.length - this._chunkOffset;
+    if (headAvail >= byteCount) {
+      const start = this._chunkOffset;
+      const end = start + byteCount;
+      const str = head.toString(encoding, start, end);
+      this._chunkOffset = end;
+      this._bufferedBytes -= byteCount;
+      if (this._chunkOffset === head.length) {
+        this._chunks[this._chunkHead] = null;
+        this._chunkHead++;
+        this._chunkOffset = 0;
+        this._compactChunksIfNeeded();
+      }
+      return str;
+    }
+
+    const assembled = Buffer.allocUnsafe(byteCount);
+    let written = 0;
+    while (written < byteCount) {
+      const cur = this._chunks[this._chunkHead];
+      const avail = cur.length - this._chunkOffset;
+      const take = Math.min(avail, byteCount - written);
+      cur.copy(assembled, written, this._chunkOffset, this._chunkOffset + take);
+      written += take;
+      this._chunkOffset += take;
+      this._bufferedBytes -= take;
+      if (this._chunkOffset === cur.length) {
+        this._chunks[this._chunkHead] = null;
+        this._chunkHead++;
+        this._chunkOffset = 0;
+      }
+    }
+    this._compactChunksIfNeeded();
+    return assembled.toString(encoding);
+  }
+
+  _skipBytes(count) {
+    let remaining = count;
+    while (remaining > 0) {
+      const cur = this._chunks[this._chunkHead];
+      const avail = cur.length - this._chunkOffset;
+      if (avail > remaining) {
+        this._chunkOffset += remaining;
+        this._bufferedBytes -= remaining;
+        return;
+      }
+      remaining -= avail;
+      this._bufferedBytes -= avail;
+      this._chunks[this._chunkHead] = null;
+      this._chunkHead++;
+      this._chunkOffset = 0;
+    }
+    this._compactChunksIfNeeded();
+  }
+
+  _compactChunksIfNeeded() {
+    if (this._chunkHead >= this._chunks.length) {
+      this._chunks.length = 0;
+      this._chunkHead = 0;
+      this._chunkOffset = 0;
+    } else if (this._chunkHead >= 64 && this._chunkHead * 2 >= this._chunks.length) {
+      this._chunks = this._chunks.slice(this._chunkHead);
+      this._chunkHead = 0;
+    }
+  }
+
+  _logRequestTiming(entry, id, status) {
+    const finishedAt = performance.now();
+    const elapsedMs = Math.max(0, finishedAt - entry.enqueuedAt);
+    const writeQueueMs = Math.max(0, (entry.writtenAt || entry.enqueuedAt) - entry.enqueuedAt);
+    const queuedMs =
+      entry.aheadCount > 0 && this._lastResponseAt > entry.enqueuedAt
+        ? Math.max(writeQueueMs, this._lastResponseAt - entry.enqueuedAt)
+        : writeQueueMs;
+    if (status === "ok" || status.startsWith("error")) {
+      this._lastResponseAt = finishedAt;
+    }
+    this.logger(
+      `[lsp] ${entry.method} #${id} queued=${queuedMs.toFixed(2)}ms elapsed=${elapsedMs.toFixed(2)}ms status=${status}`
+    );
   }
 
   _dispatchMessage(msg) {
@@ -350,11 +513,13 @@ class LspClient extends EventEmitter {
       this.pending.delete(msg.id);
       this._traceIncoming("response", entry.method, msg.id, msg.error || msg.result);
       if (msg.error) {
+        this._logRequestTiming(entry, msg.id, `error(${msg.error.code ?? "unknown"})`);
         const err = new Error(msg.error.message || "LSP request failed");
         err.code = msg.error.code;
         err.data = msg.error.data;
         entry.reject(err);
       } else {
+        this._logRequestTiming(entry, msg.id, "ok");
         entry.resolve(msg.result);
       }
       return;
@@ -427,8 +592,12 @@ function parseContentLength(headerText) {
     }
     const key = line.slice(0, colon).trim().toLowerCase();
     if (key === "content-length") {
-      const value = Number.parseInt(line.slice(colon + 1).trim(), 10);
-      return Number.isFinite(value) ? value : null;
+      const raw = line.slice(colon + 1).trim();
+      if (!/^\d+$/.test(raw)) {
+        return null;
+      }
+      const value = Number.parseInt(raw, 10);
+      return Number.isSafeInteger(value) ? value : null;
     }
   }
   return null;

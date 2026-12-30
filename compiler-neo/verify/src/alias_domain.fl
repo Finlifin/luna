@@ -1139,14 +1139,54 @@ fn impl_member_projects_quote_via_trait(
     let words? = words_opt else { return false; }
     return false while words.len() % places.Fact.WIDTH != 0usize;
     let fact_count = words.len() / places.Fact.WIDTH;
-    for j in 0usize..views.len() / 3usize {
-        let tr_raw = views.get(3usize * j + 2usize).unwrap();
-        continue while tr_raw != trait_decl.raw_u32();
-        let idx = views.get(3usize * j).unwrap().as(usize);
-        continue while idx >= fact_count;
-        let f? = places.Fact.decode(words.as_slice(), idx * places.Fact.WIDTH) else { continue; }
+    var at = 0usize;
+    for idx in 0usize..fact_count {
+        let (f, place_marked, target_marked)? =
+            places.Fact.decode_with_projection_markers(words.as_slice(), idx * places.Fact.WIDTH) else {
+                return false;
+            }
+        var place_iface: ?u32 = null;
+        var target_iface: ?u32 = null;
+        if place_marked or target_marked {
+            if place_marked {
+                return false while at + 3usize > views.len() or views.get(at) != idx.as(u32);
+                place_iface = views.get(at + 2usize);
+                at += 3usize;
+                if views.get(at) == luna_fcu.VIEW_APPLICATION {
+                    at += 3usize;
+                }
+            }
+            if target_marked {
+                return false while at + 3usize > views.len() or views.get(at) != idx.as(u32);
+                target_iface = views.get(at + 2usize);
+                at += 3usize;
+                if views.get(at) == luna_fcu.VIEW_APPLICATION {
+                    at += 3usize;
+                }
+            }
+        } else if views.get(at) == idx.as(u32) {
+            return false while at + 3usize > views.len();
+            place_iface = views.get(at + 2usize);
+            at += 3usize;
+            if views.get(at) == luna_fcu.VIEW_APPLICATION {
+                at += 3usize;
+            }
+            if f.action.supports_target_projection() and views.get(at) == idx.as(u32) {
+                return false while at + 3usize > views.len();
+                target_iface = views.get(at + 2usize);
+                at += 3usize;
+                if views.get(at) == luna_fcu.VIEW_APPLICATION {
+                    at += 3usize;
+                }
+            }
+        }
         continue while f.action == .separated;
-        return true while f.place.root == .impl_quote and f.place.ordinal == q_pos;
+        return true while place_iface == trait_decl.raw_u32()
+            and f.place.root == .impl_quote
+            and f.place.ordinal == q_pos;
+        return true while target_iface == trait_decl.raw_u32()
+            and f.target.root == .impl_quote
+            and f.target.ordinal == q_pos;
     }
     false
 }

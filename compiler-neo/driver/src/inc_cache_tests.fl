@@ -172,6 +172,7 @@ test inc_bundle_body_edit_reuses_unchanged_instances_and_handles_new_out_and_com
     -- 2. Same source, brand-new `-o` output path: exact `.flinc` hydrate hit!
     let bin2 = join_paths(out_dir.as_str(), "bin2");
     let req2 = SemanticRequest { path: app.as_str(), cache_dir: cache_dir.as_str(), output: bin2.as_str() }
+
     -- An LLVM build at the same optimization level cannot hydrate TPDE
     -- products, even when the project and the output request are identical.
     var llvm_opts = opts;
@@ -262,15 +263,8 @@ test inc_bundle_body_edit_reuses_unchanged_instances_and_handles_new_out_and_com
         let b? = inc_ctx.bundle else { std.panic.panic("missing incremental bundle"); }
         let compiled =
             native_pipeline_lower
-                .compile_incremental_dirty_units<fc.ref>(
-                    proj_edit.primary,
-                    null,
-                    .tpde,
-                    opts,
-                    bindings.ref,
-                    b.ref,
-                    plan.ref,
-                )
+                .compile_incremental_dirty_units<
+                    fc.ref>(proj_edit.primary, null, .tpde, opts, bindings.ref, b.ref, plan.ref)
                 .unwrap()
                 .unwrap();
         std.panic.assert_eq(compiled.dirty_units.len(), 1usize);
@@ -737,15 +731,8 @@ test inc_bundle_for_loop_direct_effect_main_hits_splice {
         let b? = inc_ctx.bundle else { std.panic.panic("missing incremental bundle"); }
         let compiled =
             native_pipeline_lower
-                .compile_incremental_dirty_units<fc.ref>(
-                    proj2.primary,
-                    null,
-                    .tpde,
-                    opts,
-                    bindings.ref,
-                    b.ref,
-                    plan.ref,
-                )
+                .compile_incremental_dirty_units<
+                    fc.ref>(proj2.primary, null, .tpde, opts, bindings.ref, b.ref, plan.ref)
                 .unwrap()
                 .unwrap();
         std.panic.assert(compiled.dirty_units.len() <= 3usize);
@@ -1100,7 +1087,7 @@ test tpde_cached_and_no_cache_produce_identical_elf_text {
                             d.primary.*.start,
                             d.message.as_str(),
                         )
-                        .as_str()
+                        .as_str(),
                 );
         }
         std
@@ -1229,6 +1216,7 @@ test fallback_full_build_reuses_unchanged_cgu_products_bit_exact {
         }
         std.panic.panic("fallback r1 failed exit={} msg={}", r1.exit_code, msg);
     }
+
     -- steady_c(3) = (3+10) + (3*2) = 19, + 1 = 20
     std.panic.assert_eq(run_bin_exit_code(bin1.as_str()), 20i32);
 
@@ -1320,6 +1308,7 @@ test fallback_full_build_reuses_unchanged_cgu_products_bit_exact {
     let rnc = semantic.process(.build_cmd(.native_object), req_nc, opts_nc).unwrap();
     std.panic.assert_eq(rc.exit_code, 0i32);
     std.panic.assert_eq(rnc.exit_code, 0i32);
+
     -- 19 + 7 = 26
     std.panic.assert_eq(run_bin_exit_code(bin_cached.as_str()), 26i32);
     std.panic.assert_eq(run_bin_exit_code(bin_nocache.as_str()), 26i32);
@@ -1377,6 +1366,7 @@ test fused_public_verify_and_parallel_assumptions_deterministic_across_workers {
         let res = semantic.process(.build_cmd(.native_object), req, opts).unwrap();
         std.panic.assert_eq(res.exit_code, 0i32);
         std.panic.assert(res.diagnostics.is_empty());
+
         -- 10 + 1 + 2 + 3 + 4 + 1 + 1 + 1 = 23
         std.panic.assert_eq(run_bin_exit_code(bin.as_str()), 23i32);
         let bytes = std.fs.read_str(bin.as_str()).unwrap();
@@ -1387,6 +1377,98 @@ test fused_public_verify_and_parallel_assumptions_deterministic_across_workers {
             ref_hash = h;
         }
     }
+
+    remove_tree_flat(root.as_str());
+}
+
+test external_include_invalidates_native_receipt_and_inc_bundle {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let root = std.fmt.format("/tmp/luna-ext-inc-{}-{}", std.process.id(), stamp);
+    let app = std.fmt.format("{}/app", root.as_str());
+    let src_dir = std.fmt.format("{}/src", app.as_str());
+    let cache_dir = std.fmt.format("{}/cache", root.as_str());
+    let out_dir = std.fmt.format("{}/out", root.as_str());
+    std.fs.create_dir_all(src_dir.as_str()).unwrap();
+    std.fs.create_dir_all(out_dir.as_str()).unwrap();
+
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/package.fl", app.as_str()).as_str(),
+            "pub const PACKAGE = { name: \"extinc\", version: \"1.0.0\", entry: \"src/lib.fl\" }\n",
+        )
+        .unwrap();
+    let asset_path = std.fmt.format("{}/asset.txt", src_dir.as_str());
+    let lib_path = std.fmt.format("{}/lib.fl", src_dir.as_str());
+    std.fs.write_str(asset_path.as_str(), "A").unwrap();
+    std
+        .fs
+        .write_str(
+            lib_path.as_str(),
+            "const DATA = @builtin.include_str(\"asset.txt\");\n"
+            "pub fn main() -> i32 {\n"
+            "    if DATA == \"A\" { return 41i32; }\n"
+            "    if DATA == \"B\" { return 42i32; }\n"
+            "    if DATA == \"C\" { return 43i32; }\n"
+            "    1i32\n"
+            "}\n",
+        )
+        .unwrap();
+
+    var opts = SessionOptions.default_options();
+    opts.no_sysroot = true;
+    opts.backend = BackendKind.tpde;
+    opts.opt_level = 0u8;
+
+    -- 1. Cold build writes native receipt + `.flinc` bundle with external dep ("A" -> 41).
+    let bin1 = join_paths(out_dir.as_str(), "bin1");
+    let req1 = SemanticRequest { path: app.as_str(), cache_dir: cache_dir.as_str(), output: bin1.as_str() }
+    let r1 = semantic.process(.build_cmd(.native_object), req1, opts).unwrap();
+    std.panic.assert_eq(r1.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin1.as_str()), 41i32);
+
+    -- 2. Warm exact hit on same path and on new `-o bin2` both succeed with 41.
+    let r1_warm = semantic.process(.build_cmd(.native_object), req1, opts).unwrap();
+    std.panic.assert_eq(r1_warm.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin1.as_str()), 41i32);
+
+    let bin2 = join_paths(out_dir.as_str(), "bin2");
+    let req2 = SemanticRequest { path: app.as_str(), cache_dir: cache_dir.as_str(), output: bin2.as_str() }
+    let r2 = semantic.process(.build_cmd(.native_object), req2, opts).unwrap();
+    std.panic.assert_eq(r2.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin2.as_str()), 41i32);
+
+    -- 3. Equal-length overwrite ("A" -> "B"): MUST invalidate BOTH receipt (`bin1`, `bin2`) AND `.flinc` (`bin3`)!
+    std.fs.write_str(asset_path.as_str(), "B").unwrap();
+    let r1_b = semantic.process(.build_cmd(.native_object), req1, opts).unwrap();
+    std.panic.assert_eq(r1_b.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin1.as_str()), 42i32);
+
+    let r2_b = semantic.process(.build_cmd(.native_object), req2, opts).unwrap();
+    std.panic.assert_eq(r2_b.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin2.as_str()), 42i32);
+
+    let bin3 = join_paths(out_dir.as_str(), "bin3");
+    let req3 = SemanticRequest { path: app.as_str(), cache_dir: cache_dir.as_str(), output: bin3.as_str() }
+    let r3_b = semantic.process(.build_cmd(.native_object), req3, opts).unwrap();
+    std.panic.assert_eq(r3_b.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin3.as_str()), 42i32);
+
+    -- 4. Delete external asset: MUST NOT hit receipt or `.flinc`, MUST fail cleanly!
+    std.fs.remove_file(asset_path.as_str()).unwrap();
+    let r1_del = semantic.process(.build_cmd(.native_object), req1, opts).unwrap();
+    std.panic.assert_eq(r1_del.exit_code, 1i32);
+
+    let bin4 = join_paths(out_dir.as_str(), "bin4");
+    let req4 = SemanticRequest { path: app.as_str(), cache_dir: cache_dir.as_str(), output: bin4.as_str() }
+    let r4_del = semantic.process(.build_cmd(.native_object), req4, opts).unwrap();
+    std.panic.assert_eq(r4_del.exit_code, 1i32);
+
+    -- 5. Recreate external asset ("C" -> 43): MUST rebuild cleanly!
+    std.fs.write_str(asset_path.as_str(), "C").unwrap();
+    let r1_c = semantic.process(.build_cmd(.native_object), req1, opts).unwrap();
+    std.panic.assert_eq(r1_c.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin1.as_str()), 43i32);
 
     remove_tree_flat(root.as_str());
 }

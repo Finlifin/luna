@@ -1565,6 +1565,1409 @@ pub struct Protocols {
     pub builtin_implementation_packages: BTreeSet<PackageId>,
 }
 
+/// Exact integer domain kind preserved by [`BuildFeatureValue`] across configuration
+/// evaluation, `BuildInstanceTable`, and `.flimg` observation revalidation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BuildIntKind {
+    Integer,
+    I8,
+    I16,
+    I32,
+    I64,
+    I128,
+    Isize,
+    U8,
+    U16,
+    U32,
+    U64,
+    U128,
+    Usize,
+}
+
+impl BuildIntKind {
+    pub const fn type_name(self) -> &'static str {
+        match self {
+            Self::Integer => "Integer",
+            Self::I8 => "i8",
+            Self::I16 => "i16",
+            Self::I32 => "i32",
+            Self::I64 => "i64",
+            Self::I128 => "i128",
+            Self::Isize => "isize",
+            Self::U8 => "u8",
+            Self::U16 => "u16",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+            Self::U128 => "u128",
+            Self::Usize => "usize",
+        }
+    }
+
+    pub const fn to_primitive(self) -> semantic_pool::Primitive {
+        use semantic_pool::Primitive;
+        match self {
+            Self::Integer => Primitive::Integer,
+            Self::I8 => Primitive::I8,
+            Self::I16 => Primitive::I16,
+            Self::I32 => Primitive::I32,
+            Self::I64 => Primitive::I64,
+            Self::I128 => Primitive::I128,
+            Self::Isize => Primitive::Isize,
+            Self::U8 => Primitive::U8,
+            Self::U16 => Primitive::U16,
+            Self::U32 => Primitive::U32,
+            Self::U64 => Primitive::U64,
+            Self::U128 => Primitive::U128,
+            Self::Usize => Primitive::Usize,
+        }
+    }
+
+    pub const fn from_primitive(p: semantic_pool::Primitive) -> Option<Self> {
+        use semantic_pool::Primitive;
+        match p {
+            Primitive::Integer => Some(Self::Integer),
+            Primitive::I8 => Some(Self::I8),
+            Primitive::I16 => Some(Self::I16),
+            Primitive::I32 => Some(Self::I32),
+            Primitive::I64 => Some(Self::I64),
+            Primitive::I128 => Some(Self::I128),
+            Primitive::Isize => Some(Self::Isize),
+            Primitive::U8 => Some(Self::U8),
+            Primitive::U16 => Some(Self::U16),
+            Primitive::U32 => Some(Self::U32),
+            Primitive::U64 => Some(Self::U64),
+            Primitive::U128 => Some(Self::U128),
+            Primitive::Usize => Some(Self::Usize),
+            _ => None,
+        }
+    }
+
+    pub const fn to_tag(self) -> u8 {
+        match self {
+            Self::Integer => 0,
+            Self::I8 => 1,
+            Self::I16 => 2,
+            Self::I32 => 3,
+            Self::I64 => 4,
+            Self::I128 => 5,
+            Self::Isize => 6,
+            Self::U8 => 7,
+            Self::U16 => 8,
+            Self::U32 => 9,
+            Self::U64 => 10,
+            Self::U128 => 11,
+            Self::Usize => 12,
+        }
+    }
+
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Integer),
+            1 => Some(Self::I8),
+            2 => Some(Self::I16),
+            3 => Some(Self::I32),
+            4 => Some(Self::I64),
+            5 => Some(Self::I128),
+            6 => Some(Self::Isize),
+            7 => Some(Self::U8),
+            8 => Some(Self::U16),
+            9 => Some(Self::U32),
+            10 => Some(Self::U64),
+            11 => Some(Self::U128),
+            12 => Some(Self::Usize),
+            _ => None,
+        }
+    }
+}
+
+/// Session-independent typed comptime value stored inside a package's [`BuildInstance`]
+/// (e.g., `Dependency.features` and `Package.extra`), preserving exact Flurry types.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BuildFeatureValue {
+    Unit,
+    Bool(bool),
+    Char(char),
+    Int {
+        kind: BuildIntKind,
+        value: i128,
+    },
+    Float64Bits(u64),
+    Str(String),
+    Symbol(String),
+    List {
+        elem_type: Option<String>,
+        items: Vec<BuildFeatureValue>,
+    },
+    Object(Vec<(Option<String>, BuildFeatureValue)>),
+    Optional {
+        inner_type: Option<String>,
+        value: Option<Box<BuildFeatureValue>>,
+    },
+}
+
+impl BuildFeatureValue {
+    /// Canonical Flurry type key matching [`canonical_type_key_of_term`].
+    pub fn canonical_type_key(&self) -> String {
+        match self {
+            Self::Unit => "unit".to_string(),
+            Self::Bool(_) => "bool".to_string(),
+            Self::Char(_) => "char".to_string(),
+            Self::Int { kind, .. } => kind.type_name().to_string(),
+            Self::Float64Bits(_) => "f64".to_string(),
+            Self::Str(_) => "str".to_string(),
+            Self::Symbol(_) => "Symbol".to_string(),
+            Self::List {
+                elem_type: Some(et),
+                ..
+            } => format!("List<{et}>"),
+            Self::List {
+                elem_type: None,
+                items,
+            } => {
+                if let Some(first) = items.first() {
+                    format!("List<{}>", first.canonical_type_key())
+                } else {
+                    "List".to_string()
+                }
+            }
+            Self::Object(_) => "Object".to_string(),
+            Self::Optional {
+                inner_type: Some(it),
+                ..
+            } => format!("?{it}"),
+            Self::Optional {
+                inner_type: None,
+                value: Some(v),
+            } => format!("?{}", v.canonical_type_key()),
+            Self::Optional {
+                inner_type: None,
+                value: None,
+            } => "?Any".to_string(),
+        }
+    }
+
+    pub fn hash_into(&self, h: &mut flurry_hash::Sha256) {
+        match self {
+            Self::Unit => h.update(&[0u8]),
+            Self::Bool(b) => {
+                h.update(&[1u8, u8::from(*b)]);
+            }
+            Self::Char(c) => {
+                h.update(&[2u8]);
+                h.update(&(*c as u32).to_le_bytes());
+            }
+            Self::Int { kind, value } => {
+                h.update(&[3u8, kind.to_tag()]);
+                h.update(&value.to_le_bytes());
+            }
+            Self::Float64Bits(bits) => {
+                h.update(&[4u8]);
+                h.update(&bits.to_le_bytes());
+            }
+            Self::Str(s) => {
+                h.update(&[5u8]);
+                h.update(&(s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+            }
+            Self::Symbol(s) => {
+                h.update(&[6u8]);
+                h.update(&(s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+            }
+            Self::List { elem_type, items } => {
+                h.update(&[7u8]);
+                match elem_type {
+                    Some(et) => {
+                        h.update(&[1u8]);
+                        h.update(&(et.len() as u64).to_le_bytes());
+                        h.update(et.as_bytes());
+                    }
+                    None => h.update(&[0u8]),
+                }
+                h.update(&(items.len() as u64).to_le_bytes());
+                for it in items {
+                    it.hash_into(h);
+                }
+            }
+            Self::Object(entries) => {
+                h.update(&[8u8]);
+                h.update(&(entries.len() as u64).to_le_bytes());
+                for (k, v) in entries {
+                    match k {
+                        Some(ks) => {
+                            h.update(&[1u8]);
+                            h.update(&(ks.len() as u64).to_le_bytes());
+                            h.update(ks.as_bytes());
+                        }
+                        None => h.update(&[0u8]),
+                    }
+                    v.hash_into(h);
+                }
+            }
+            Self::Optional { inner_type, value } => {
+                h.update(&[9u8]);
+                match inner_type {
+                    Some(it) => {
+                        h.update(&[1u8]);
+                        h.update(&(it.len() as u64).to_le_bytes());
+                        h.update(it.as_bytes());
+                    }
+                    None => h.update(&[0u8]),
+                }
+                match value {
+                    Some(v) => {
+                        h.update(&[1u8]);
+                        v.hash_into(h);
+                    }
+                    None => h.update(&[0u8]),
+                }
+            }
+        }
+    }
+
+    pub fn fingerprint16(&self) -> [u8; 16] {
+        let mut h = flurry_hash::Sha256::new();
+        h.update(b"flurry-build-feat-val-v1:");
+        self.hash_into(&mut h);
+        let full = h.finalize();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&full[..16]);
+        out
+    }
+
+    /// Intern this typed feature value into `pool`, returning `(exact_type_term, value_term)`.
+    pub fn intern_into_pool(
+        &self,
+        pool: &semantic_pool::SemanticPool,
+        tid: semantic_pool::ThreadId,
+        list_nf_decl: Option<DeclId>,
+    ) -> (TermId, TermId) {
+        use semantic_pool::{TermId as Tid, TermKey};
+        match self {
+            Self::Unit => (Tid::UNIT, Tid::VAL_UNIT),
+            Self::Bool(b) => (Tid::BOOL, if *b { Tid::VAL_TRUE } else { Tid::VAL_FALSE }),
+            Self::Char(c) => (Tid::CHAR, pool.intern_term(tid, &TermKey::ValChar(*c))),
+            Self::Int { kind, value } => {
+                let ty = pool.intern_term(tid, &TermKey::Primitive(kind.to_primitive()));
+                let val = if let Ok(v32) = i32::try_from(*value) {
+                    pool.intern_term(tid, &TermKey::ValIntI32(v32))
+                } else {
+                    let negative = *value < 0;
+                    let mag = value.unsigned_abs();
+                    let mut limbs = Vec::new();
+                    let mut cur = mag;
+                    while cur > 0 {
+                        limbs.push((cur & 0xFFFF_FFFF) as u32);
+                        cur >>= 32;
+                    }
+                    pool.intern_term(
+                        tid,
+                        &TermKey::ValIntBig {
+                            negative,
+                            limbs: &limbs,
+                        },
+                    )
+                };
+                (ty, val)
+            }
+            Self::Float64Bits(bits) => {
+                (Tid::F64, pool.intern_term(tid, &TermKey::ValFloat64(*bits)))
+            }
+            Self::Str(s) => {
+                let sym = pool.intern_sym(tid, s);
+                (Tid::STR, pool.intern_term(tid, &TermKey::ValString(sym)))
+            }
+            Self::Symbol(s) => {
+                let sym = pool.intern_sym(tid, s);
+                (Tid::SYMBOL, pool.intern_term(tid, &TermKey::ValSymbol(sym)))
+            }
+            Self::List { elem_type, items } => {
+                let mut elem_ty_term = elem_type
+                    .as_deref()
+                    .and_then(|et| resolve_basic_type_key_term(pool, tid, et))
+                    .unwrap_or(Tid::ANY_TYPE);
+                let mut vals = Vec::with_capacity(items.len());
+                for item in items {
+                    let (it_ty, it_val) = item.intern_into_pool(pool, tid, list_nf_decl);
+                    if elem_ty_term == Tid::ANY_TYPE && it_ty != Tid::ANY_TYPE {
+                        elem_ty_term = it_ty;
+                    }
+                    vals.push(it_val);
+                }
+                let list_ty = if let Some(head) = list_nf_decl {
+                    pool.intern_term(
+                        tid,
+                        &TermKey::NormalForm {
+                            head,
+                            sort: semantic_pool::Sort::Type,
+                            args: &[elem_ty_term],
+                        },
+                    )
+                } else {
+                    Tid::ANY_TYPE
+                };
+                let val = pool.intern_term(
+                    tid,
+                    &TermKey::ValListConcat {
+                        ty: list_ty,
+                        parts: &vals,
+                    },
+                );
+                (list_ty, val)
+            }
+            Self::Object(entries) => {
+                let mut triples = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    let sym = match k {
+                        Some(ks) => pool.intern_sym(tid, ks),
+                        None => SymId::EMPTY,
+                    };
+                    let (et, ev) = v.intern_into_pool(pool, tid, list_nf_decl);
+                    triples.push((sym, et, ev));
+                }
+                let val = pool.intern_term(tid, &TermKey::ValTypedRecord(&triples));
+                (Tid::OBJECT, val)
+            }
+            Self::Optional { inner_type, value } => {
+                let mut inner_ty_term = inner_type
+                    .as_deref()
+                    .and_then(|it| resolve_basic_type_key_term(pool, tid, it))
+                    .unwrap_or(Tid::ANY_TYPE);
+                let inner_val = value.as_ref().map(|v| {
+                    let (vt, vv) = v.intern_into_pool(pool, tid, list_nf_decl);
+                    if inner_ty_term == Tid::ANY_TYPE && vt != Tid::ANY_TYPE {
+                        inner_ty_term = vt;
+                    }
+                    vv
+                });
+                let opt_ty = pool.intern_term(tid, &TermKey::Optional(inner_ty_term));
+                let val = pool.intern_term(
+                    tid,
+                    &TermKey::ValOptional {
+                        ty: opt_ty,
+                        value: inner_val,
+                    },
+                );
+                (opt_ty, val)
+            }
+        }
+    }
+
+    /// Decode a `(type_term, value_term)` pair from `SemanticPool` into a session-independent
+    /// [`BuildFeatureValue`].
+    pub fn from_pool_term(
+        pool: &semantic_pool::SemanticPool,
+        ty: TermId,
+        val: TermId,
+        list_nf_decl: Option<DeclId>,
+    ) -> Option<Self> {
+        use semantic_pool::TermData;
+        if let Some(typed) = pool.view_typed_record(val) {
+            let mut entries = Vec::with_capacity(typed.len());
+            for (k, et, ev) in typed {
+                let key = if k == SymId::EMPTY {
+                    None
+                } else {
+                    Some(pool.sym_str(k).to_string())
+                };
+                let decoded = Self::from_pool_term(pool, et, ev, list_nf_decl)?;
+                entries.push((key, decoded));
+            }
+            return Some(Self::Object(entries));
+        }
+        match pool.view(val) {
+            TermData::ValUnit => Some(Self::Unit),
+            TermData::ValBool(b) => Some(Self::Bool(b)),
+            TermData::ValChar(c) => Some(Self::Char(c)),
+            TermData::ValInt(bi) => {
+                let kind = match pool.view(ty) {
+                    TermData::Primitive(p) => {
+                        BuildIntKind::from_primitive(p).unwrap_or(BuildIntKind::Integer)
+                    }
+                    _ => BuildIntKind::Integer,
+                };
+                let mut mag: u128 = 0;
+                for (idx, &limb) in bi.limbs.iter().enumerate() {
+                    if idx < 4 {
+                        mag |= (limb as u128) << (idx * 32);
+                    }
+                }
+                let signed = if bi.negative {
+                    -(mag as i128)
+                } else {
+                    mag as i128
+                };
+                Some(Self::Int {
+                    kind,
+                    value: signed,
+                })
+            }
+            TermData::ValFloat64(bits) => Some(Self::Float64Bits(bits)),
+            TermData::ValFloat32(bits) => {
+                Some(Self::Float64Bits((f32::from_bits(bits) as f64).to_bits()))
+            }
+            TermData::ValString(s) => Some(Self::Str(pool.sym_str(s).to_string())),
+            TermData::ValSymbol(s) => Some(Self::Symbol(pool.sym_str(s).to_string())),
+            TermData::ValRecord(pairs) => {
+                let mut entries = Vec::with_capacity(pairs.len());
+                for (k, ev) in pairs {
+                    let key = if k == SymId::EMPTY {
+                        None
+                    } else {
+                        Some(pool.sym_str(k).to_string())
+                    };
+                    let decoded = Self::from_pool_term(pool, TermId::ANY_TYPE, ev, list_nf_decl)?;
+                    entries.push((key, decoded));
+                }
+                Some(Self::Object(entries))
+            }
+            TermData::ValListConcat { ty: lty, parts } => {
+                let elem_ty_term = match pool.view(lty) {
+                    TermData::NormalForm { args, .. } if !args.is_empty() => args[0],
+                    _ => TermId::ANY_TYPE,
+                };
+                let elem_type = (elem_ty_term != TermId::ANY_TYPE)
+                    .then(|| canonical_type_key_of_term_basic(pool, elem_ty_term, list_nf_decl));
+                let mut items = Vec::with_capacity(parts.len());
+                for part in parts {
+                    items.push(Self::from_pool_term(
+                        pool,
+                        elem_ty_term,
+                        part,
+                        list_nf_decl,
+                    )?);
+                }
+                Some(Self::List { elem_type, items })
+            }
+            TermData::ValOptional { ty: oty, value } => {
+                let inner_ty_term = match pool.view(oty) {
+                    TermData::Optional(inner) => inner,
+                    _ => TermId::ANY_TYPE,
+                };
+                let inner_type = (inner_ty_term != TermId::ANY_TYPE)
+                    .then(|| canonical_type_key_of_term_basic(pool, inner_ty_term, list_nf_decl));
+                let decoded_inner = match value {
+                    Some(v) => Some(Box::new(Self::from_pool_term(
+                        pool,
+                        inner_ty_term,
+                        v,
+                        list_nf_decl,
+                    )?)),
+                    None => None,
+                };
+                Some(Self::Optional {
+                    inner_type,
+                    value: decoded_inner,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn resolve_basic_type_key_term(
+    pool: &semantic_pool::SemanticPool,
+    tid: semantic_pool::ThreadId,
+    key: &str,
+) -> Option<TermId> {
+    use semantic_pool::{Primitive, TermKey};
+    let prim = match key {
+        "unit" => Primitive::Unit,
+        "bool" => Primitive::Bool,
+        "char" => Primitive::Char,
+        "str" => Primitive::Str,
+        "Symbol" => Primitive::Symbol,
+        "Integer" => Primitive::Integer,
+        "Float" => Primitive::Float,
+        "Object" => Primitive::Object,
+        "Type" => Primitive::Type,
+        "i8" => Primitive::I8,
+        "i16" => Primitive::I16,
+        "i32" => Primitive::I32,
+        "i64" => Primitive::I64,
+        "i128" => Primitive::I128,
+        "isize" => Primitive::Isize,
+        "u8" => Primitive::U8,
+        "u16" => Primitive::U16,
+        "u32" => Primitive::U32,
+        "u64" => Primitive::U64,
+        "u128" => Primitive::U128,
+        "usize" => Primitive::Usize,
+        "f16" => Primitive::F16,
+        "bf16" => Primitive::Bf16,
+        "f32" => Primitive::F32,
+        "f64" => Primitive::F64,
+        _ => return None,
+    };
+    Some(pool.intern_term(tid, &TermKey::Primitive(prim)))
+}
+
+/// Canonical Flurry type key string for a `TermId`, matching [`BuildFeatureValue::canonical_type_key`].
+pub fn canonical_type_key_of_term_basic(
+    pool: &semantic_pool::SemanticPool,
+    ty: TermId,
+    list_nf_decl: Option<DeclId>,
+) -> String {
+    use semantic_pool::{Primitive, TermData};
+    match pool.view(ty) {
+        TermData::Primitive(p) => match p {
+            Primitive::Unit => "unit".to_string(),
+            Primitive::Void => "void".to_string(),
+            Primitive::Bool => "bool".to_string(),
+            Primitive::Char => "char".to_string(),
+            Primitive::Str => "str".to_string(),
+            Primitive::Symbol => "Symbol".to_string(),
+            Primitive::Integer => "Integer".to_string(),
+            Primitive::Float => "Float".to_string(),
+            Primitive::Object => "Object".to_string(),
+            Primitive::Type => "Type".to_string(),
+            Primitive::I8 => "i8".to_string(),
+            Primitive::I16 => "i16".to_string(),
+            Primitive::I32 => "i32".to_string(),
+            Primitive::I64 => "i64".to_string(),
+            Primitive::I128 => "i128".to_string(),
+            Primitive::Isize => "isize".to_string(),
+            Primitive::U8 => "u8".to_string(),
+            Primitive::U16 => "u16".to_string(),
+            Primitive::U32 => "u32".to_string(),
+            Primitive::U64 => "u64".to_string(),
+            Primitive::U128 => "u128".to_string(),
+            Primitive::Usize => "usize".to_string(),
+            Primitive::F16 => "f16".to_string(),
+            Primitive::Bf16 => "bf16".to_string(),
+            Primitive::F32 => "f32".to_string(),
+            Primitive::F64 => "f64".to_string(),
+            Primitive::BitVec(w) => format!("BitVec<{w}>"),
+            Primitive::SizedInt { signed, width } => {
+                format!("{}{width}", if signed { 'i' } else { 'u' })
+            }
+            other => format!("{other:?}"),
+        },
+        TermData::Optional(inner) => {
+            format!(
+                "?{}",
+                canonical_type_key_of_term_basic(pool, inner, list_nf_decl)
+            )
+        }
+        TermData::NormalForm { head, args, .. } if Some(head) == list_nf_decl => {
+            if let Some(&elem) = args.first() {
+                format!(
+                    "List<{}>",
+                    canonical_type_key_of_term_basic(pool, elem, list_nf_decl)
+                )
+            } else {
+                "List".to_string()
+            }
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+/// Immutable per-package build instance mounted into an [`crate::Fcu`] for contextual `build.*`
+/// queries (Proposal 0019 §4–§5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildInstance {
+    /// Stable cross-build semantic identity of this package (`PackageEntry::semantic_id`).
+    pub pkg_semantic_id: u64,
+    pub pkg_name: String,
+    /// Build mode symbol (e.g. `"debug"`, `"release"`).
+    pub mode: String,
+    /// Effective compilation target snapshot for this package instance.
+    pub target: crate::fcu::FcuTargetSpec,
+    /// Ordered accepted package parameters with exact Flurry types (`build.features`).
+    pub accepted_features: Vec<(Option<String>, BuildFeatureValue)>,
+    /// Direct dependency table local to this package: `alias -> provider pkg_semantic_id`.
+    pub direct_deps: std::collections::BTreeMap<String, u64>,
+}
+
+impl BuildInstance {
+    pub fn default_from_target(
+        pkg_semantic_id: u64,
+        pkg_name: impl Into<String>,
+        mode: impl Into<String>,
+        target: crate::fcu::FcuTargetSpec,
+    ) -> Self {
+        Self {
+            pkg_semantic_id,
+            pkg_name: pkg_name.into(),
+            mode: mode.into(),
+            target,
+            accepted_features: Vec::new(),
+            direct_deps: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn target_feature_get(&self, key: &str) -> Option<bool> {
+        self.target
+            .features
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| *v)
+    }
+
+    pub fn target_feature_has(&self, key: &str) -> bool {
+        self.target.features.iter().any(|(k, _)| k == key)
+    }
+
+    pub fn target_feature_keys(&self) -> Vec<String> {
+        self.target
+            .features
+            .iter()
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    pub fn target_whole_fingerprint(&self) -> [u8; 16] {
+        let mut h = flurry_hash::Sha256::new();
+        h.update(b"flurry-target-whole-v1:");
+        h.update(&(self.target.arch.len() as u32).to_le_bytes());
+        h.update(self.target.arch.as_bytes());
+        h.update(&(self.target.os.len() as u32).to_le_bytes());
+        h.update(self.target.os.as_bytes());
+        h.update(&self.target.pointer_bits.to_le_bytes());
+        h.update(&(self.target.features.len() as u32).to_le_bytes());
+        for (k, v) in &self.target.features {
+            h.update(&(k.len() as u32).to_le_bytes());
+            h.update(k.as_bytes());
+            h.update(&[u8::from(*v)]);
+        }
+        let full = h.finalize();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&full[..16]);
+        out
+    }
+
+    /// Last-write-wins typed lookup matching `MetadataFeatures.get(key, T)`.
+    pub fn feature_get_fingerprint(&self, key: &str, type_key: &str) -> Option<[u8; 16]> {
+        for (k, v) in self.accepted_features.iter().rev() {
+            if k.as_deref() == Some(key) {
+                return if type_key == "Any" || v.canonical_type_key() == type_key {
+                    Some(v.fingerprint16())
+                } else {
+                    None
+                };
+            }
+        }
+        None
+    }
+
+    pub fn feature_has(&self, key: &str) -> bool {
+        self.accepted_features
+            .iter()
+            .any(|(k, _)| k.as_deref() == Some(key))
+    }
+
+    pub fn feature_keys(&self) -> Vec<String> {
+        self.accepted_features
+            .iter()
+            .filter_map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    pub fn features_whole_fingerprint(&self) -> [u8; 16] {
+        let mut h = flurry_hash::Sha256::new();
+        h.update(b"flurry-features-whole-v1:");
+        h.update(&(self.accepted_features.len() as u32).to_le_bytes());
+        for (k, v) in &self.accepted_features {
+            match k {
+                Some(ks) => {
+                    h.update(&[1u8]);
+                    h.update(&(ks.len() as u32).to_le_bytes());
+                    h.update(ks.as_bytes());
+                }
+                None => h.update(&[0u8]),
+            }
+            v.hash_into(&mut h);
+        }
+        let full = h.finalize();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&full[..16]);
+        out
+    }
+
+    pub fn direct_dep(&self, alias: &str) -> Option<u64> {
+        self.direct_deps.get(alias).copied()
+    }
+}
+
+/// Immutable-after-mount per-`PackageId` build instance table for an [`crate::Fcu`].
+pub struct BuildInstanceTable {
+    by_pkg: RwLock<FxHashMap<PackageId, Arc<BuildInstance>>>,
+    by_semantic_id: RwLock<FxHashMap<u64, Arc<BuildInstance>>>,
+    semantic_to_pkg: RwLock<FxHashMap<u64, PackageId>>,
+    default_instance: RwLock<Arc<BuildInstance>>,
+    config_eval_mode: AtomicBool,
+    frozen: AtomicBool,
+}
+
+impl BuildInstanceTable {
+    pub fn new(default_target: crate::fcu::FcuTargetSpec) -> Self {
+        Self {
+            by_pkg: RwLock::new(FxHashMap::default()),
+            by_semantic_id: RwLock::new(FxHashMap::default()),
+            semantic_to_pkg: RwLock::new(FxHashMap::default()),
+            default_instance: RwLock::new(Arc::new(BuildInstance::default_from_target(
+                0,
+                "<default>",
+                "debug",
+                default_target,
+            ))),
+            config_eval_mode: AtomicBool::new(false),
+            frozen: AtomicBool::new(false),
+        }
+    }
+
+    pub fn set_config_eval_mode(&self, enabled: bool) {
+        self.config_eval_mode.store(enabled, Ordering::Release);
+    }
+
+    pub fn is_config_eval_mode(&self) -> bool {
+        self.config_eval_mode.load(Ordering::Acquire)
+    }
+
+    pub fn set_default_instance(&self, inst: BuildInstance) {
+        if self.frozen.load(Ordering::Acquire) {
+            return;
+        }
+        *self.default_instance.write() = Arc::new(inst);
+    }
+
+    /// Register a mounted package's [`BuildInstance`] before elaboration begins.
+    pub fn register(&self, pkg: PackageId, inst: BuildInstance) {
+        if self.frozen.load(Ordering::Acquire) {
+            return;
+        }
+        let sem = inst.pkg_semantic_id;
+        let arc = Arc::new(inst);
+        self.by_pkg.write().insert(pkg, Arc::clone(&arc));
+        self.by_semantic_id.write().insert(sem, arc);
+        self.semantic_to_pkg.write().insert(sem, pkg);
+    }
+
+    /// Register a package instance by semantic identity alone (used for pre-mount `.flimg`
+    /// candidate revalidation before session-local `PackageId`s exist).
+    pub fn register_detached(&self, inst: BuildInstance) {
+        let sem = inst.pkg_semantic_id;
+        self.by_semantic_id.write().insert(sem, Arc::new(inst));
+    }
+
+    /// Freeze this table so no subsequent mutation can occur during parallel elaboration.
+    pub fn freeze(&self) {
+        self.frozen.store(true, Ordering::Release);
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        self.frozen.load(Ordering::Acquire)
+    }
+
+    pub fn get(&self, pkg: PackageId) -> Arc<BuildInstance> {
+        self.by_pkg
+            .read()
+            .get(&pkg)
+            .cloned()
+            .unwrap_or_else(|| Arc::clone(&self.default_instance.read()))
+    }
+
+    pub fn get_by_semantic_id(&self, semantic_id: u64) -> Option<Arc<BuildInstance>> {
+        self.by_semantic_id.read().get(&semantic_id).cloned()
+    }
+
+    pub fn pkg_for_semantic_id(&self, semantic_id: u64) -> Option<PackageId> {
+        self.semantic_to_pkg.read().get(&semantic_id).copied()
+    }
+}
+
+/// Fine-grained observation of a contextual `build.*` input (Proposal 0019 §6.2).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BuildObservationKind {
+    Mode {
+        observed_mode: String,
+    },
+    TargetArch {
+        observed: String,
+    },
+    TargetOs {
+        observed: String,
+    },
+    TargetPointerBits {
+        observed: u32,
+    },
+    TargetFeatureGet {
+        key: String,
+        observed: Option<bool>,
+    },
+    TargetFeatureHas {
+        key: String,
+        present: bool,
+    },
+    TargetFeatureKeys {
+        keys: Vec<String>,
+    },
+    TargetWhole {
+        fingerprint: [u8; 16],
+    },
+    SelfFeatureGet {
+        key: String,
+        type_key: String,
+        value_fingerprint: Option<[u8; 16]>,
+    },
+    SelfFeatureHas {
+        key: String,
+        present: bool,
+    },
+    SelfFeatureKeys {
+        keys: Vec<String>,
+    },
+    SelfFeatureWhole {
+        fingerprint: [u8; 16],
+    },
+    DepAlias {
+        alias: String,
+        provider_semantic_id: Option<u64>,
+    },
+    DepFeatureGet {
+        alias: String,
+        provider_semantic_id: u64,
+        key: String,
+        type_key: String,
+        value_fingerprint: Option<[u8; 16]>,
+    },
+    DepFeatureHas {
+        alias: String,
+        provider_semantic_id: u64,
+        key: String,
+        present: bool,
+    },
+    DepFeatureKeys {
+        alias: String,
+        provider_semantic_id: u64,
+        keys: Vec<String>,
+    },
+    DepFeatureWhole {
+        alias: String,
+        provider_semantic_id: u64,
+        fingerprint: [u8; 16],
+    },
+}
+
+/// A single cross-build-stable build input observation persisted in `.flimg` and config caches.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BuildObservation {
+    /// Stable semantic identity of the defining package whose `BuildInstance` was consulted.
+    pub owner_pkg_semantic_id: u64,
+    pub kind: BuildObservationKind,
+}
+
+/// Thread-safe observation log recording fine-grained [`BuildObservation`]s per package and per unit.
+pub struct BuildObservationLog {
+    by_pkg: Mutex<FxHashMap<PackageId, Vec<BuildObservation>>>,
+    by_unit: Mutex<FxHashMap<crate::unit::AnalUnit, Vec<BuildObservation>>>,
+}
+
+impl BuildObservationLog {
+    pub fn new() -> Self {
+        Self {
+            by_pkg: Mutex::new(FxHashMap::default()),
+            by_unit: Mutex::new(FxHashMap::default()),
+        }
+    }
+
+    pub fn record(
+        &self,
+        observer_pkg: PackageId,
+        observer_unit: Option<crate::unit::AnalUnit>,
+        obs: BuildObservation,
+    ) {
+        self.by_pkg
+            .lock()
+            .entry(observer_pkg)
+            .or_default()
+            .push(obs.clone());
+        if let Some(unit) = observer_unit {
+            self.by_unit.lock().entry(unit).or_default().push(obs);
+        }
+    }
+
+    pub fn record_pkg_batch(&self, observer_pkg: PackageId, batch: &[BuildObservation]) {
+        if batch.is_empty() {
+            return;
+        }
+        self.by_pkg
+            .lock()
+            .entry(observer_pkg)
+            .or_default()
+            .extend_from_slice(batch);
+    }
+
+    pub fn observations_for_pkg(&self, pkg: PackageId) -> Vec<BuildObservation> {
+        let mut list = self.by_pkg.lock().get(&pkg).cloned().unwrap_or_default();
+        list.sort();
+        list.dedup();
+        list
+    }
+
+    pub fn observations_for_unit(&self, unit: crate::unit::AnalUnit) -> Vec<BuildObservation> {
+        let mut list = self.by_unit.lock().get(&unit).cloned().unwrap_or_default();
+        list.sort();
+        list.dedup();
+        list
+    }
+
+    pub fn all_observations(&self) -> Vec<BuildObservation> {
+        let mut list: Vec<BuildObservation> = self
+            .by_pkg
+            .lock()
+            .values()
+            .flat_map(|v| v.iter().cloned())
+            .collect();
+        list.sort();
+        list.dedup();
+        list
+    }
+}
+
+impl Default for BuildObservationLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Replay a slice of recorded [`BuildObservation`]s against the current mounted
+/// [`BuildInstanceTable`]. Returns `true` iff EVERY observation still agrees with the
+/// current mount (fail-closed on missing instances or mismatches).
+pub fn revalidate_build_observations(
+    obs: &[BuildObservation],
+    instances: &BuildInstanceTable,
+) -> bool {
+    for item in obs {
+        let Some(inst) = instances.get_by_semantic_id(item.owner_pkg_semantic_id) else {
+            return false;
+        };
+        let ok = match &item.kind {
+            BuildObservationKind::Mode { observed_mode } => &inst.mode == observed_mode,
+            BuildObservationKind::TargetArch { observed } => &inst.target.arch == observed,
+            BuildObservationKind::TargetOs { observed } => &inst.target.os == observed,
+            BuildObservationKind::TargetPointerBits { observed } => {
+                inst.target.pointer_bits == *observed
+            }
+            BuildObservationKind::TargetFeatureGet { key, observed } => {
+                inst.target_feature_get(key) == *observed
+            }
+            BuildObservationKind::TargetFeatureHas { key, present } => {
+                inst.target_feature_has(key) == *present
+            }
+            BuildObservationKind::TargetFeatureKeys { keys } => &inst.target_feature_keys() == keys,
+            BuildObservationKind::TargetWhole { fingerprint } => {
+                inst.target_whole_fingerprint() == *fingerprint
+            }
+            BuildObservationKind::SelfFeatureGet {
+                key,
+                type_key,
+                value_fingerprint,
+            } => inst.feature_get_fingerprint(key, type_key) == *value_fingerprint,
+            BuildObservationKind::SelfFeatureHas { key, present } => {
+                inst.feature_has(key) == *present
+            }
+            BuildObservationKind::SelfFeatureKeys { keys } => &inst.feature_keys() == keys,
+            BuildObservationKind::SelfFeatureWhole { fingerprint } => {
+                inst.features_whole_fingerprint() == *fingerprint
+            }
+            BuildObservationKind::DepAlias {
+                alias,
+                provider_semantic_id,
+            } => inst.direct_dep(alias) == *provider_semantic_id,
+            BuildObservationKind::DepFeatureGet {
+                alias,
+                provider_semantic_id,
+                key,
+                type_key,
+                value_fingerprint,
+            } => {
+                inst.direct_dep(alias) == Some(*provider_semantic_id)
+                    && instances
+                        .get_by_semantic_id(*provider_semantic_id)
+                        .is_some_and(|prov| {
+                            prov.feature_get_fingerprint(key, type_key) == *value_fingerprint
+                        })
+            }
+            BuildObservationKind::DepFeatureHas {
+                alias,
+                provider_semantic_id,
+                key,
+                present,
+            } => {
+                inst.direct_dep(alias) == Some(*provider_semantic_id)
+                    && instances
+                        .get_by_semantic_id(*provider_semantic_id)
+                        .is_some_and(|prov| prov.feature_has(key) == *present)
+            }
+            BuildObservationKind::DepFeatureKeys {
+                alias,
+                provider_semantic_id,
+                keys,
+            } => {
+                inst.direct_dep(alias) == Some(*provider_semantic_id)
+                    && instances
+                        .get_by_semantic_id(*provider_semantic_id)
+                        .is_some_and(|prov| &prov.feature_keys() == keys)
+            }
+            BuildObservationKind::DepFeatureWhole {
+                alias,
+                provider_semantic_id,
+                fingerprint,
+            } => {
+                inst.direct_dep(alias) == Some(*provider_semantic_id)
+                    && instances
+                        .get_by_semantic_id(*provider_semantic_id)
+                        .is_some_and(|prov| prov.features_whole_fingerprint() == *fingerprint)
+            }
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+pub const BUILD_OBS_CODEC_VERSION: u32 = 1;
+
+fn write_obs_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn read_obs_u8(bytes: &[u8], cursor: &mut usize) -> Option<u8> {
+    let b = *bytes.get(*cursor)?;
+    *cursor += 1;
+    Some(b)
+}
+
+fn read_obs_u32(bytes: &[u8], cursor: &mut usize) -> Option<u32> {
+    let end = cursor.checked_add(4)?;
+    let slice = bytes.get(*cursor..end)?;
+    *cursor = end;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_obs_u64(bytes: &[u8], cursor: &mut usize) -> Option<u64> {
+    let end = cursor.checked_add(8)?;
+    let slice = bytes.get(*cursor..end)?;
+    *cursor = end;
+    Some(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn read_obs_fp16(bytes: &[u8], cursor: &mut usize) -> Option<[u8; 16]> {
+    let end = cursor.checked_add(16)?;
+    let slice = bytes.get(*cursor..end)?;
+    *cursor = end;
+    let mut out = [0u8; 16];
+    out.copy_from_slice(slice);
+    Some(out)
+}
+
+fn read_obs_str(bytes: &[u8], cursor: &mut usize) -> Option<String> {
+    let len = read_obs_u32(bytes, cursor)? as usize;
+    let end = cursor.checked_add(len)?;
+    let slice = bytes.get(*cursor..end)?;
+    *cursor = end;
+    std::str::from_utf8(slice).ok().map(str::to_owned)
+}
+
+fn read_obs_str_vec(bytes: &[u8], cursor: &mut usize) -> Option<Vec<String>> {
+    let len = read_obs_u32(bytes, cursor)? as usize;
+    let mut out = Vec::with_capacity(len.min(1024));
+    for _ in 0..len {
+        out.push(read_obs_str(bytes, cursor)?);
+    }
+    Some(out)
+}
+
+/// Deterministic versioned binary encoder for `.flimg` Section 12 (`BuildObservationsSection`).
+pub fn encode_build_observations(obs: &[BuildObservation]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&BUILD_OBS_CODEC_VERSION.to_le_bytes());
+    buf.extend_from_slice(&(obs.len() as u32).to_le_bytes());
+    for item in obs {
+        buf.extend_from_slice(&item.owner_pkg_semantic_id.to_le_bytes());
+        match &item.kind {
+            BuildObservationKind::Mode { observed_mode } => {
+                buf.push(1);
+                write_obs_str(&mut buf, observed_mode);
+            }
+            BuildObservationKind::TargetArch { observed } => {
+                buf.push(2);
+                write_obs_str(&mut buf, observed);
+            }
+            BuildObservationKind::TargetOs { observed } => {
+                buf.push(3);
+                write_obs_str(&mut buf, observed);
+            }
+            BuildObservationKind::TargetPointerBits { observed } => {
+                buf.push(4);
+                buf.extend_from_slice(&observed.to_le_bytes());
+            }
+            BuildObservationKind::TargetFeatureGet { key, observed } => {
+                buf.push(5);
+                write_obs_str(&mut buf, key);
+                buf.push(match observed {
+                    None => 0,
+                    Some(false) => 1,
+                    Some(true) => 2,
+                });
+            }
+            BuildObservationKind::TargetFeatureHas { key, present } => {
+                buf.push(6);
+                write_obs_str(&mut buf, key);
+                buf.push(u8::from(*present));
+            }
+            BuildObservationKind::TargetFeatureKeys { keys } => {
+                buf.push(7);
+                buf.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+                for k in keys {
+                    write_obs_str(&mut buf, k);
+                }
+            }
+            BuildObservationKind::TargetWhole { fingerprint } => {
+                buf.push(8);
+                buf.extend_from_slice(fingerprint);
+            }
+            BuildObservationKind::SelfFeatureGet {
+                key,
+                type_key,
+                value_fingerprint,
+            } => {
+                buf.push(9);
+                write_obs_str(&mut buf, key);
+                write_obs_str(&mut buf, type_key);
+                match value_fingerprint {
+                    Some(fp) => {
+                        buf.push(1);
+                        buf.extend_from_slice(fp);
+                    }
+                    None => buf.push(0),
+                }
+            }
+            BuildObservationKind::SelfFeatureHas { key, present } => {
+                buf.push(10);
+                write_obs_str(&mut buf, key);
+                buf.push(u8::from(*present));
+            }
+            BuildObservationKind::SelfFeatureKeys { keys } => {
+                buf.push(11);
+                buf.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+                for k in keys {
+                    write_obs_str(&mut buf, k);
+                }
+            }
+            BuildObservationKind::SelfFeatureWhole { fingerprint } => {
+                buf.push(12);
+                buf.extend_from_slice(fingerprint);
+            }
+            BuildObservationKind::DepAlias {
+                alias,
+                provider_semantic_id,
+            } => {
+                buf.push(13);
+                write_obs_str(&mut buf, alias);
+                match provider_semantic_id {
+                    Some(id) => {
+                        buf.push(1);
+                        buf.extend_from_slice(&id.to_le_bytes());
+                    }
+                    None => buf.push(0),
+                }
+            }
+            BuildObservationKind::DepFeatureGet {
+                alias,
+                provider_semantic_id,
+                key,
+                type_key,
+                value_fingerprint,
+            } => {
+                buf.push(14);
+                write_obs_str(&mut buf, alias);
+                buf.extend_from_slice(&provider_semantic_id.to_le_bytes());
+                write_obs_str(&mut buf, key);
+                write_obs_str(&mut buf, type_key);
+                match value_fingerprint {
+                    Some(fp) => {
+                        buf.push(1);
+                        buf.extend_from_slice(fp);
+                    }
+                    None => buf.push(0),
+                }
+            }
+            BuildObservationKind::DepFeatureHas {
+                alias,
+                provider_semantic_id,
+                key,
+                present,
+            } => {
+                buf.push(15);
+                write_obs_str(&mut buf, alias);
+                buf.extend_from_slice(&provider_semantic_id.to_le_bytes());
+                write_obs_str(&mut buf, key);
+                buf.push(u8::from(*present));
+            }
+            BuildObservationKind::DepFeatureKeys {
+                alias,
+                provider_semantic_id,
+                keys,
+            } => {
+                buf.push(16);
+                write_obs_str(&mut buf, alias);
+                buf.extend_from_slice(&provider_semantic_id.to_le_bytes());
+                buf.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+                for k in keys {
+                    write_obs_str(&mut buf, k);
+                }
+            }
+            BuildObservationKind::DepFeatureWhole {
+                alias,
+                provider_semantic_id,
+                fingerprint,
+            } => {
+                buf.push(17);
+                write_obs_str(&mut buf, alias);
+                buf.extend_from_slice(&provider_semantic_id.to_le_bytes());
+                buf.extend_from_slice(fingerprint);
+            }
+        }
+    }
+    buf
+}
+
+/// Fail-closed decoder for `.flimg` Section 12 (`BuildObservationsSection`).
+pub fn decode_build_observations(bytes: &[u8]) -> Option<Vec<BuildObservation>> {
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut cursor = 0usize;
+    let ver = read_obs_u32(bytes, &mut cursor)?;
+    if ver != BUILD_OBS_CODEC_VERSION {
+        return None;
+    }
+    let count = read_obs_u32(bytes, &mut cursor)? as usize;
+    let mut out = Vec::with_capacity(count.min(4096));
+    for _ in 0..count {
+        let owner_pkg_semantic_id = read_obs_u64(bytes, &mut cursor)?;
+        let tag = read_obs_u8(bytes, &mut cursor)?;
+        let kind = match tag {
+            1 => BuildObservationKind::Mode {
+                observed_mode: read_obs_str(bytes, &mut cursor)?,
+            },
+            2 => BuildObservationKind::TargetArch {
+                observed: read_obs_str(bytes, &mut cursor)?,
+            },
+            3 => BuildObservationKind::TargetOs {
+                observed: read_obs_str(bytes, &mut cursor)?,
+            },
+            4 => BuildObservationKind::TargetPointerBits {
+                observed: read_obs_u32(bytes, &mut cursor)?,
+            },
+            5 => {
+                let key = read_obs_str(bytes, &mut cursor)?;
+                let observed = match read_obs_u8(bytes, &mut cursor)? {
+                    0 => None,
+                    1 => Some(false),
+                    2 => Some(true),
+                    _ => return None,
+                };
+                BuildObservationKind::TargetFeatureGet { key, observed }
+            }
+            6 => BuildObservationKind::TargetFeatureHas {
+                key: read_obs_str(bytes, &mut cursor)?,
+                present: read_obs_u8(bytes, &mut cursor)? != 0,
+            },
+            7 => BuildObservationKind::TargetFeatureKeys {
+                keys: read_obs_str_vec(bytes, &mut cursor)?,
+            },
+            8 => BuildObservationKind::TargetWhole {
+                fingerprint: read_obs_fp16(bytes, &mut cursor)?,
+            },
+            9 => {
+                let key = read_obs_str(bytes, &mut cursor)?;
+                let type_key = read_obs_str(bytes, &mut cursor)?;
+                let value_fingerprint = match read_obs_u8(bytes, &mut cursor)? {
+                    0 => None,
+                    1 => Some(read_obs_fp16(bytes, &mut cursor)?),
+                    _ => return None,
+                };
+                BuildObservationKind::SelfFeatureGet {
+                    key,
+                    type_key,
+                    value_fingerprint,
+                }
+            }
+            10 => BuildObservationKind::SelfFeatureHas {
+                key: read_obs_str(bytes, &mut cursor)?,
+                present: read_obs_u8(bytes, &mut cursor)? != 0,
+            },
+            11 => BuildObservationKind::SelfFeatureKeys {
+                keys: read_obs_str_vec(bytes, &mut cursor)?,
+            },
+            12 => BuildObservationKind::SelfFeatureWhole {
+                fingerprint: read_obs_fp16(bytes, &mut cursor)?,
+            },
+            13 => {
+                let alias = read_obs_str(bytes, &mut cursor)?;
+                let provider_semantic_id = match read_obs_u8(bytes, &mut cursor)? {
+                    0 => None,
+                    1 => Some(read_obs_u64(bytes, &mut cursor)?),
+                    _ => return None,
+                };
+                BuildObservationKind::DepAlias {
+                    alias,
+                    provider_semantic_id,
+                }
+            }
+            14 => {
+                let alias = read_obs_str(bytes, &mut cursor)?;
+                let provider_semantic_id = read_obs_u64(bytes, &mut cursor)?;
+                let key = read_obs_str(bytes, &mut cursor)?;
+                let type_key = read_obs_str(bytes, &mut cursor)?;
+                let value_fingerprint = match read_obs_u8(bytes, &mut cursor)? {
+                    0 => None,
+                    1 => Some(read_obs_fp16(bytes, &mut cursor)?),
+                    _ => return None,
+                };
+                BuildObservationKind::DepFeatureGet {
+                    alias,
+                    provider_semantic_id,
+                    key,
+                    type_key,
+                    value_fingerprint,
+                }
+            }
+            15 => BuildObservationKind::DepFeatureHas {
+                alias: read_obs_str(bytes, &mut cursor)?,
+                provider_semantic_id: read_obs_u64(bytes, &mut cursor)?,
+                key: read_obs_str(bytes, &mut cursor)?,
+                present: read_obs_u8(bytes, &mut cursor)? != 0,
+            },
+            16 => BuildObservationKind::DepFeatureKeys {
+                alias: read_obs_str(bytes, &mut cursor)?,
+                provider_semantic_id: read_obs_u64(bytes, &mut cursor)?,
+                keys: read_obs_str_vec(bytes, &mut cursor)?,
+            },
+            17 => BuildObservationKind::DepFeatureWhole {
+                alias: read_obs_str(bytes, &mut cursor)?,
+                provider_semantic_id: read_obs_u64(bytes, &mut cursor)?,
+                fingerprint: read_obs_fp16(bytes, &mut cursor)?,
+            },
+            _ => return None,
+        };
+        out.push(BuildObservation {
+            owner_pkg_semantic_id,
+            kind,
+        });
+    }
+    Some(out)
+}
+
 /// Concurrent tracker of `build.*` config keys read per `PackageId`.
 pub struct BuildConfigTracker {
     values: RwLock<FxHashMap<(PackageId, SymId), SymId>>,

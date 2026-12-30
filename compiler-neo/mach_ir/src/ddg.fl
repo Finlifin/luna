@@ -35,6 +35,43 @@ pub struct DdgEdge {
 
 derive Clone, Copy, Eq, Debug for DdgEdge;
 
+-- Per-instruction timing, operand-bypass (`ReadAdvance`), and dispatch-group
+-- metadata consumed by `build_block_ddg_with_bypass`.
+pub struct BypassInfo {
+    pub latency: u16,
+    pub write_id: u16 = 0u16,
+    pub read_advance_op0: i16 = 0i16,
+    pub read_advance_op1: i16 = 0i16,
+    pub read_advance_op2: i16 = 0i16,
+    pub begin_group: bool = false,
+    pub end_group: bool = false,
+}
+
+derive Clone, Copy, Eq, Debug for BypassInfo;
+
+impl BypassInfo {
+    pub pure fn read_advance_for(self, use_idx: u8) -> i16 {
+        use_idx match {
+            0u8 => self.read_advance_op0,
+            1u8 => self.read_advance_op1,
+            2u8 => self.read_advance_op2,
+            _ => 0i16,
+        }
+    }
+}
+
+-- Compute effective RAW dependence latency `max(0, prod_latency - read_advance)`.
+-- Positive `read_advance` reduces latency via operand bypass (clamped at 0);
+-- negative `read_advance` adds forwarding/domain-crossing delay (clamped at `u16.MAX`).
+pub pure fn effective_bypass_latency(prod_latency: u16, read_advance: i16) -> u16 {
+    let adjusted = prod_latency.as(i32) - read_advance.as(i32);
+    when {
+        adjusted <= 0i32 => 0u16,
+        adjusted > u16.MAX.as(i32) => u16.MAX,
+        else => adjusted.as(u16),
+    }
+}
+
 struct RawArc {
     from: u16,
     edge: DdgEdge,
@@ -519,6 +556,33 @@ fn record_stack_access(
     }
 }
 
+fn inst_latency(latencies: Slice<u16>, bypass_info: ?Slice<BypassInfo>, idx: usize) -> u16 {
+    if bypass_info is bi? do {
+        return bi[idx].*.latency;
+    }
+    latencies[idx].*
+}
+
+fn compute_raw_edge_latency(
+    latencies: Slice<u16>,
+    bypass_info: ?Slice<BypassInfo>,
+    read_advance_of: ?(fn(u16, u8, u16) -> i16),
+    prod_idx: usize,
+    cons_idx: usize,
+    cons_sched_key: u16,
+    use_idx: u8,
+) -> u16 {
+    let prod_lat = inst_latency(latencies, bypass_info, prod_idx);
+    let bi? = bypass_info else { return prod_lat; }
+    let prod_write_id = bi[prod_idx].*.write_id;
+    let adv = if read_advance_of is adv_fn? do {
+        adv_fn(cons_sched_key, use_idx, prod_write_id)
+    } else {
+        bi[cons_idx].*.read_advance_for(use_idx)
+    }
+    effective_bypass_latency(prod_lat, adv)
+}
+
 fn record_edit_move_deps(
     func: *MachFunc<.A = A, .allocator = alloc>,
     arcs: *Vec<RawArc>,
@@ -527,6 +591,7 @@ fn record_edit_move_deps(
     slot_reader_head: *Vec<u32>,
     readers: *ReaderArena,
     latencies: Slice<u16>,
+    bypass_info: ?Slice<BypassInfo>,
     ed: EditMove,
     i: usize,
 ) where A :- Allocator, quote alloc: lift *A {
@@ -534,7 +599,14 @@ fn record_edit_move_deps(
     if ed.src.as_reg() is sp? do {
         let pf = sp.flat_index();
         if preg_last_def[pf].* is pd? do {
-            push_arc(arcs, pd.as(usize), i, latencies[pd.as(usize)].*, .data_true, 1u8);
+            push_arc(
+                arcs,
+                pd.as(usize),
+                i,
+                inst_latency(latencies, bypass_info, pd.as(usize)),
+                .data_true,
+                1u8,
+            );
         }
         readers.read_preg(pf, i.as(u16));
     } else if ed.src.as_stack_slot() is src_raw? do {
@@ -554,24 +626,28 @@ fn record_edit_move_deps(
     }
 }
 
--- Build CSR DDG for a single basic block using precomputed per-instruction latencies.
--- Disjoint HO-DOSL `mem_chain` values emit ZERO memory dependence edges.
-pub fn build_block_ddg_latencies(
+fn build_block_ddg_core(
     func: *MachFunc<.A = A, .allocator = alloc>,
     block: MachBlockId,
     latencies: Slice<u16>,
+    bypass_info: ?Slice<BypassInfo>,
+    read_advance_of: ?(fn(u16, u8, u16) -> i16),
     target: RegTargetConfig,
-    .post_ra: bool = false,
+    post_ra: bool,
 ) -> !SchedErr MachDdg
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes modify(func, .heap) and read(latencies) and kill(.heap) and system(),
+    outcomes modify(func, .heap) and read(latencies, bypass_info) and kill(.heap) and system(),
 {
     let insts = func.block_inst_slice(block);
     let n = insts.len();
     return error SchedErr.BlockTooLarge while n > 65535usize;
-    return error SchedErr.InvalidDdgEdge while latencies.len() < n;
+    if bypass_info is bi? do {
+        return error SchedErr.InvalidDdgEdge while bi.len() < n;
+    } else {
+        return error SchedErr.InvalidDdgEdge while latencies.len() < n;
+    }
 
     var arcs = Vec<RawArc>.with_capacity(n * 2usize);
     let vcount = func.vreg_count();
@@ -636,7 +712,7 @@ where
         let id = insts[i].*;
         let row = func.inst_row(id).unwrap();
         let ops = func.inst_operands(id);
-        let lat = latencies[i].*;
+        let lat = inst_latency(latencies, bypass_info, i);
 
         -- 1. Barrier dependencies (calls / side effects / terminators).
         let is_barrier = row.flags.is_call or row.flags.has_side_effect;
@@ -731,6 +807,7 @@ where
                         slot_reader_head.ref,
                         readers.ref,
                         latencies,
+                        bypass_info,
                         ed,
                         i,
                     );
@@ -756,15 +833,26 @@ where
             }
         }
         let flags_pf = PReg.flags_reg().flat_index();
+        let cons_key = row.scheduling_key();
         var explicit_flags_use = false;
         var explicit_flags_def = false;
+        var use_idx = 0u8;
         for k in 0usize..ops.len() {
             let op = ops[k].*;
             if op.is_use() {
                 if op.as_vreg() is v? do {
                     if vreg_def_local.get(v.raw_u32()) is def_i? do {
                         let def_row = func.inst_row(insts[def_i.as(usize)].*).unwrap();
-                        let edge_lat = latencies[def_i.as(usize)].*;
+                        let edge_lat =
+                            compute_raw_edge_latency(
+                                latencies,
+                                bypass_info,
+                                read_advance_of,
+                                def_i.as(usize),
+                                i,
+                                cons_key,
+                                use_idx,
+                            );
                         let is_fuse =
                             def_row.flags.is_macro_fusible
                                 and row.flags.is_terminator
@@ -783,11 +871,21 @@ where
                         if preg_last_def[flags_pf].* is pd? do {
                             let def_row = func.inst_row(insts[pd.as(usize)].*).unwrap();
                             let is_fuse = def_row.flags.is_macro_fusible and row.flags.is_terminator;
+                            let edge_lat =
+                                compute_raw_edge_latency(
+                                    latencies,
+                                    bypass_info,
+                                    read_advance_of,
+                                    pd.as(usize),
+                                    i,
+                                    cons_key,
+                                    use_idx,
+                                );
                             push_arc(
                                 arcs.ref,
                                 pd.as(usize),
                                 i,
-                                if is_fuse { 0u16 } else { latencies[pd.as(usize)].* },
+                                if is_fuse { 0u16 } else { edge_lat },
                                 if is_fuse { .macro_fuse } else { .data_true },
                                 if is_fuse { 8u8 } else { 1u8 },
                             );
@@ -801,11 +899,21 @@ where
                                     explicit_flags_use = true;
                                 }
                                 if preg_last_def[pf].* is pd? do {
+                                    let edge_lat =
+                                        compute_raw_edge_latency(
+                                            latencies,
+                                            bypass_info,
+                                            read_advance_of,
+                                            pd.as(usize),
+                                            i,
+                                            cons_key,
+                                            use_idx,
+                                        );
                                     push_arc(
                                         arcs.ref,
                                         pd.as(usize),
                                         i,
-                                        latencies[pd.as(usize)].*,
+                                        edge_lat,
                                         .data_true,
                                         1u8,
                                     );
@@ -821,7 +929,20 @@ where
                         explicit_flags_use = true;
                     }
                     if preg_last_def[pf].* is pd? do {
-                        push_arc(arcs.ref, pd.as(usize), i, 1u16, .data_true, 1u8);
+                        let edge_lat = if bypass_info.is_some() {
+                            compute_raw_edge_latency(
+                                latencies,
+                                bypass_info,
+                                read_advance_of,
+                                pd.as(usize),
+                                i,
+                                cons_key,
+                                use_idx,
+                            )
+                        } else {
+                            1u16
+                        }
+                        push_arc(arcs.ref, pd.as(usize), i, edge_lat, .data_true, 1u8);
                     }
                     readers.read_preg(pf, i.as(u16));
                 } else if has_local_fixed {
@@ -832,12 +953,26 @@ where
                                 explicit_flags_use = true;
                             }
                             if preg_last_def[pf].* is pd? do {
-                                push_arc(arcs.ref, pd.as(usize), i, 1u16, .data_true, 1u8);
+                                let edge_lat = if bypass_info.is_some() {
+                                    compute_raw_edge_latency(
+                                        latencies,
+                                        bypass_info,
+                                        read_advance_of,
+                                        pd.as(usize),
+                                        i,
+                                        cons_key,
+                                        use_idx,
+                                    )
+                                } else {
+                                    1u16
+                                }
+                                push_arc(arcs.ref, pd.as(usize), i, edge_lat, .data_true, 1u8);
                             }
                             readers.read_preg(pf, i.as(u16));
                         }
                     }
                 }
+                use_idx = use_idx.saturating_add(1u8);
             }
         }
 
@@ -849,7 +984,7 @@ where
                     arcs.ref,
                     pd.as(usize),
                     i,
-                    if is_fuse { 0u16 } else { latencies[pd.as(usize)].* },
+                    if is_fuse { 0u16 } else { inst_latency(latencies, bypass_info, pd.as(usize)) },
                     if is_fuse { .macro_fuse } else { .data_true },
                     if is_fuse { 8u8 } else { 1u8 },
                 );
@@ -963,6 +1098,7 @@ where
                         slot_reader_head.ref,
                         readers.ref,
                         latencies,
+                        bypass_info,
                         ed,
                         i,
                     );
@@ -1057,7 +1193,80 @@ where
         }
     }
 
+    -- 6. Protect multi-instruction `begin_group` .. `end_group` fusion/microcode bundles
+    --    so schedulers keep the group strictly adjacent and never interleave unrelated ops.
+    if bypass_info is bi? do {
+        var gi = 0usize;
+        while gi < n {
+            if bi[gi].*.begin_group and not bi[gi].*.end_group {
+                var gj = gi + 1usize;
+                var found_end = false;
+                while gj < n {
+                    break while bi[gj].*.begin_group;
+                    if bi[gj].*.end_group {
+                        found_end = true;
+                        break;
+                    }
+                    gj += 1usize;
+                }
+                if found_end {
+                    for k in gi..gj {
+                        push_arc(arcs.ref, k, k + 1usize, 0u16, .macro_fuse, 8u8);
+                    }
+                    let cur_arcs_len = arcs.len();
+                    for ai in 0usize..cur_arcs_len {
+                        let a = arcs.get(ai).unwrap();
+                        let f = a.from.as(usize);
+                        let t = a.edge.to_local.as(usize);
+                        if f < gi and t > gi and t <= gj {
+                            push_arc(arcs.ref, f, gi, a.edge.latency, .data_true, 0u8);
+                        }
+                    }
+                    gi = gj + 1usize;
+                    continue;
+                }
+            }
+            gi += 1usize;
+        }
+    }
+
     assemble_csr(n, arcs.as_slice())
+}
+
+-- Build CSR DDG for a single basic block using precomputed per-instruction latencies.
+-- Disjoint HO-DOSL `mem_chain` values emit ZERO memory dependence edges.
+pub fn build_block_ddg_latencies(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    block: MachBlockId,
+    latencies: Slice<u16>,
+    target: RegTargetConfig,
+    .post_ra: bool = false,
+) -> !SchedErr MachDdg
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, .heap) and read(latencies) and kill(.heap) and system(),
+{
+    build_block_ddg_core(func, block, latencies, null, null, target, post_ra)
+}
+
+-- Build CSR DDG with LLVM `WriteLatency`/`write_id` + consumer `ReadAdvance(use_idx, write_id)`
+-- operand bypass edge latency calculation (`max(0, prod_lat - advance)`, including negative
+-- advances adding forwarding delay) and `begin_group`/`end_group` bundle protection.
+pub fn build_block_ddg_with_bypass(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    block: MachBlockId,
+    info: Slice<BypassInfo>,
+    target: RegTargetConfig,
+    .read_advance_of: ?(fn(u16, u8, u16) -> i16) = null,
+    .post_ra: bool = false,
+) -> !SchedErr MachDdg
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, .heap) and read(info) and kill(.heap) and system(),
+{
+    build_block_ddg_core(func, block, Slice<u16>.empty(), info, read_advance_of, target, post_ra)
 }
 
 pub fn build_block_ddg(

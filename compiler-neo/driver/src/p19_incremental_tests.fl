@@ -1,0 +1,820 @@
+{-
+    `luna_driver.p19_incremental_tests` — Proposal 0019 Stages A & B End-to-End
+    Acceptance Tests for self-hosted `compiler-neo`.
+
+    Covers:
+    - Stage A: real Flurry `package.fl` evaluation against the 5-package
+      bootstrap sysroot (`attrs`, `verification`, `builtin`, `meta`, `build`;
+      excluding `std`), `pure comptime fn`, `build.util`, `build.features`,
+      `build.package_metadata`, legacy `{ ... }` adapter parity, wrong feature
+      types, invalid relative paths, config cycles, and conflicting provider
+      arguments reporting both requesting paths.
+    - Stage B: §6.3 typesetting incremental matrix verified with `CheckStats`
+      counters (cold -> warm identical, `cache_size` algorithm edit still 256,
+      `extra.docs.theme` edit, `256 -> 512 -> 256` multi-candidate reuse,
+      adding a previously-absent key, retargeting an alias), concurrent
+      differently-configured packages in one process/FCU, defining-origin
+      preservation on aliased/re-exported `build.mode` and
+      `build.package_metadata`, and atomic publication under failure and
+      cancellation.
+-}
+use engine.DriverEngine;
+use luna_base.{BuildMode, Digest128, PackageId, TargetSpec}
+use luna_elab.{BuildInputs, BuildMount, DirectDepBinding, FeatureValueEntry, canonical_type_digest, canonical_value_digest}
+use luna_fcu.Fcu;
+use luna_pool.{RawTermTag, TermId}
+use luna_resolve.ManifestErr;
+use requests.{DriverCommand, DriverErr, SemanticRequest, SessionOptions}
+use std.path.join_paths;
+use std.prelude.*;
+
+fn copy_tree_fl(src: str, dst: str) {
+    std.fs.create_dir_all(dst).unwrap();
+    std.fs.read_dir(src) match {
+        entries! => {
+            for i in 0usize..entries.len() {
+                let name = entries[i].file_name()! {
+                    _ => continue,
+                }
+                let s_path = join_paths(src, name);
+                let d_path = join_paths(dst, name);
+                std.fs.read_to_string(s_path.as_str()) match {
+                    txt! => {
+                        std.fs.write_str(d_path.as_str(), txt.as_str()).unwrap();
+                    },
+                    error _ => copy_tree_fl(s_path.as_str(), d_path.as_str()),
+                }
+            }
+        },
+        error _ => {},
+    }
+}
+
+-- Wave 1 `library/build/info/package.fl` declares `features: MetadataFeatures`
+-- without `pub`, which fails cross-package E2271 visibility when user code
+-- accesses `build.package_metadata("layout").features` (Proposal 0019 §1).
+-- Until `library/build/info/package.fl` marks `pub features: MetadataFeatures`,
+-- stage a temp sysroot copy in `/tmp` without mutating the repo's `library/`.
+fn p19_sysroot() -> String {
+    let base: String = std.env.env_var("LUNA_SYSROOT") match {
+        val! => {
+            if not val.is_empty() and std.fs.path_exists(join_paths(val.as_str(), "builtin/lib.fl").as_str()) {
+                val
+            } else if std.fs.path_exists("library/builtin/lib.fl") {
+                project.absolute("library").unwrap()
+            } else {
+                String.from_str("library")
+            }
+        },
+        error _ =>
+            if std.fs.path_exists("library/builtin/lib.fl") {
+                project.absolute("library").unwrap()
+            } else {
+                String.from_str("library")
+            },
+    };
+    let pkg_fl = join_paths(base.as_str(), "build/info/package.fl");
+    if std.fs.read_to_string(pkg_fl.as_str()) is txt! do {
+        if txt.as_str().contains("pub features: MetadataFeatures") {
+            return base;
+        }
+        let staged = String.from_str("/tmp/luna-p19-neo-sysroot");
+        let staged_pkg = join_paths(staged.as_str(), "build/info/package.fl");
+        if not std.fs.path_exists(staged_pkg.as_str()) {
+            let pkgs = ["attrs", "verification", "builtin", "meta", "build", "std"];
+            for i in 0usize..pkgs.len() {
+                let s = join_paths(base.as_str(), pkgs[i].*);
+                let d = join_paths(staged.as_str(), pkgs[i].*);
+                copy_tree_fl(s.as_str(), d.as_str());
+            }
+            var patched = String.new();
+            for line in txt.as_str().split("\n") {
+                if line == "    features: MetadataFeatures," {
+                    patched.push_str("    pub features: MetadataFeatures,\n");
+                } else {
+                    patched.push_str(line);
+                    patched.push_str("\n");
+                }
+            }
+            std.fs.write_str(staged_pkg.as_str(), patched.as_str()).unwrap();
+        }
+        return staged;
+    }
+    base
+}
+
+fn remove_tree(dir: str) {
+    std.fs.read_dir(dir) match {
+        entries! => {
+            for i in 0usize..entries.len() {
+                let name = entries[i].file_name()! {
+                    _ => continue,
+                }
+                let p = join_paths(dir, name);
+                std.fs.remove_file(p.as_str())! {
+                    _ => remove_tree(p.as_str()),
+                }
+            }
+        },
+        error _ => {},
+    }
+    std.fs.remove_dir(dir)! {
+        _ => {},
+    }
+}
+
+fn p19_shared_cache() -> String {
+    let dir = String.from_str("/tmp/luna-p19-neo-shared-cache");
+    std.fs.create_dir_all(dir.as_str()).unwrap();
+    dir
+}
+
+fn make_temp_dir(tag: str) -> String {
+    let dir = std.fmt.format("/tmp/luna-p19-{}-{}", tag, std.process.id());
+    remove_tree(dir.as_str());
+    std.fs.create_dir_all(dir.as_str()).unwrap();
+    dir
+}
+
+fn assert_p19_ok(res: *requests.DriverResponse, label: str) {
+    if res.exit_code.* != 0i32 {
+        for i in 0usize..res.diagnostics.len() {
+            let d = res.diagnostics[i];
+            let fname = res.sources.name(d.primary.file.*).unwrap_or("<unknown>");
+            std
+                .fmt
+                .eprintln(
+                    "{}: exit={} diag[{}]=[E{}] {} ({}@{})",
+                    label,
+                    res.exit_code.*,
+                    i,
+                    d.code.*.number,
+                    d.message.as_str(),
+                    fname,
+                    d.primary.start.*,
+                );
+            for ni in 0usize..d.notes.len() {
+                std.fmt.eprintln("  note: {}", d.notes[ni].as_str());
+            }
+        }
+        std.panic.assert_eq(res.exit_code.*, 0i32);
+    }
+}
+
+fn write_text(path: str, content: str) {
+    if std.path.Path.new(path).parent() is p? do {
+        std.fs.create_dir_all(p.as_str()).unwrap();
+    }
+    std.fs.write_str(path, content).unwrap();
+}
+
+fn layout_manifest_src() -> str =
+    "use build.package.{FeatureParam, Package, PackageKind}\n"
+    "pub const PACKAGE = Package {\n"
+    "    name: \"layout\",\n"
+    "    version: \"0.1.0\",\n"
+    "    kind: PackageKind.library_pkg,\n"
+    "    feature_params: [\n"
+    "        FeatureParam.typed(.glyph_cache, u32, .required = true, .min_i64 = 64i64, .max_i64 = 4096i64),\n"
+    "    ],\n"
+    "}\n";
+
+fn editor_manifest_src(cache_body: str, theme: str, dep_path: str, extra_feat: str) -> String {
+    std
+        .fmt
+        .format(
+            "use build.package.{{Dependency, Package, PackageKind, Source}}\n"
+            "use build.util.BuildPath;\n"
+            "pure comptime fn cache_size(compact: bool) -> u32 {{\n"
+            "    BuildPath.relative(\"out/glyphs\") match {{ _! => {{}}, error _ => {{}} }}\n"
+            "    {}\n"
+            "}}\n"
+            "pub const PACKAGE = Package {{\n"
+            "    name: \"editor\",\n"
+            "    version: \"0.1.0\",\n"
+            "    kind: PackageKind.binary_app,\n"
+            "    dependencies: [\n"
+            "        Dependency {{\n"
+            "            alias: \"layout\",\n"
+            "            source: Source.path(\"{}\"),\n"
+            "            features: {{ glyph_cache: cache_size(false){} }},\n"
+            "        }},\n"
+            "    ],\n"
+            "    extra: {{ docs: {{ theme: .{} }} }},\n"
+            "}}\n",
+            cache_body,
+            dep_path,
+            extra_feat,
+            theme,
+        )
+}
+
+fn setup_typesetting_workspace(root: str, expected_cap: u32) {
+    let layout_dir = join_paths(root, "layout");
+    let editor_dir = join_paths(root, "editor");
+
+    write_text(join_paths(layout_dir.as_str(), "package.fl").as_str(), layout_manifest_src());
+    write_text(
+        join_paths(layout_dir.as_str(), "src/lib.fl").as_str(),
+        "pub mod cache;\n"
+        "pub mod geometry;\n"
+        "pub const GLYPH_CAP: u32 = cache.CAPACITY;\n"
+        "pub const EXTRA_CAP: u32 = cache.EXTRA;\n",
+    );
+    write_text(
+        join_paths(layout_dir.as_str(), "src/cache.fl").as_str(),
+        "pub const CAPACITY: u32 = build.features.get(.glyph_cache, u32) match {\n"
+        "    v? => v,\n"
+        "    null => 0u32,\n"
+        "}\n"
+        "pub const EXTRA: u32 = build.features.get(.extra_cap, u32) match {\n"
+        "    v? => v,\n"
+        "    null => 0u32,\n"
+        "}\n",
+    );
+    write_text(
+        join_paths(layout_dir.as_str(), "src/geometry.fl").as_str(),
+        "pub pure fn line_advance(px: u32) -> u32 { px + 4u32 }\n",
+    );
+
+    let ed_pkg = editor_manifest_src(
+        "if compact { 64u32 } else { 256u32 }",
+        "paper",
+        "../layout",
+        "",
+    );
+    write_text(join_paths(editor_dir.as_str(), "package.fl").as_str(), ed_pkg.as_str());
+    write_text(
+        join_paths(editor_dir.as_str(), "src/config.fl").as_str(),
+        "const layout_features = build.package_metadata(\"layout\").features;\n"
+        "pub const READ_CAP: u32 = layout_features.get(.glyph_cache, u32) match {\n"
+        "    v? => v,\n"
+        "    null => 0u32,\n"
+        "}\n"
+        "pub const HAS_GLYPH: bool = layout_features.has(.glyph_cache);\n",
+    );
+    write_text(
+        join_paths(editor_dir.as_str(), "src/ui.fl").as_str(),
+        "pub pure fn tab_width() -> u32 { 4u32 }\n",
+    );
+    let main_src = std
+        .fmt
+        .format(
+            "mod config;\n"
+            "mod ui;\n"
+            "pure comptime fn check_caps() -> u32 {{\n"
+            "    if layout.GLYPH_CAP != {}u32 or config.READ_CAP != {}u32 or not config.HAS_GLYPH {{\n"
+            "        builtin.compiler.compile_error(\"glyph_cache mismatch\");\n"
+            "    }}\n"
+            "    config.READ_CAP\n"
+            "}}\n"
+            "const VERIFIED_CAP: u32 = check_caps();\n"
+            "pub fn main() -> u32 {{\n"
+            "    layout.geometry.line_advance(VERIFIED_CAP) + ui.tab_width()\n"
+            "}}\n",
+            expected_cap,
+            expected_cap,
+        );
+    write_text(join_paths(editor_dir.as_str(), "src/main.fl").as_str(), main_src.as_str());
+}
+
+-- ── Stage A: Real Flurry Config Round-Trip, Legacy Parity & Rejections ───────
+
+test p19_stage_a_flurry_editor_layout_roundtrip {
+    let root = make_temp_dir("stage-a-rt");
+    setup_typesetting_workspace(root.as_str(), 256u32);
+    let editor_dir = join_paths(root.as_str(), "editor");
+    let sysroot = p19_sysroot();
+    let cache = p19_shared_cache();
+
+    var opts = SessionOptions.default_options();
+    opts.jobs = 4u16;
+    var eng = DriverEngine.new(opts);
+    let req = SemanticRequest {
+        path: editor_dir.as_str(),
+        sysroot: sysroot.as_str(),
+        cache_dir: cache.as_str(),
+    }
+    let res = eng.execute_semantic(.check_cmd, req).unwrap();
+    assert_p19_ok(res.ref, "stage_a_rt");
+    let stats = eng.check_stats();
+    std.panic.assert(stats.config_evals >= 2usize);
+
+    remove_tree(root.as_str());
+}
+
+test p19_stage_a_legacy_adapter_parity_and_std_excluded {
+    let sysroot = p19_sysroot();
+    let cache = p19_shared_cache();
+    var opts = SessionOptions.default_options();
+    opts.jobs = 4u16;
+
+    -- Both legacy `{ ... }` and typed `Package { ... }` evaluate via the 5-pkg
+    -- bootstrap frontend to equivalent PackageManifest fields & default entries.
+    let typed_src =
+        "use build.package.{Package, PackageKind}\n"
+        "pub const PACKAGE = Package {\n"
+        "    name: \"layout\",\n"
+        "    version: \"0.1.0\",\n"
+        "    kind: PackageKind.binary_app,\n"
+        "}\n";
+    let legacy_src =
+        "pub const PACKAGE = {\n"
+        "    name: \"layout\",\n"
+        "    version: \"0.1.0\",\n"
+        "    kind: .binary_app,\n"
+        "}\n";
+    let typed = config_eval
+        .evaluate_flurry_package_manifest(
+            typed_src,
+            "/virtual/a/package.fl",
+            sysroot.as_str(),
+            opts,
+            cache.as_str(),
+        )
+        .unwrap();
+    let legacy = config_eval
+        .evaluate_flurry_package_manifest(
+            legacy_src,
+            "/virtual/b/package.fl",
+            sysroot.as_str(),
+            opts,
+            cache.as_str(),
+        )
+        .unwrap();
+    std.panic.assert_eq(typed.name.as_str(), legacy.name.as_str());
+    std.panic.assert_eq(typed.entry.as_str(), "src/main.fl");
+    std.panic.assert_eq(legacy.entry.as_str(), "src/main.fl");
+    std.panic.assert_eq(
+        config_eval.package_compile_digest(typed.ref),
+        config_eval.package_compile_digest(legacy.ref),
+    );
+
+    -- `std` is excluded from configuration evaluation by default!
+    let uses_std =
+        "use std.prelude.*;\n"
+        "use build.package.Package;\n"
+        "pub const PACKAGE = Package { name: \"bad_std\" }\n";
+    let std_res = config_eval
+        .evaluate_flurry_package_manifest(
+            uses_std,
+            "/virtual/c/package.fl",
+            sysroot.as_str(),
+            opts,
+            cache.as_str(),
+        );
+    std.panic.assert(std_res.is_err());
+}
+
+test p19_stage_a_rejects_wrong_type_invalid_path_cycle_and_conflicts {
+    let sysroot = p19_sysroot();
+    let cache = p19_shared_cache();
+    var opts = SessionOptions.default_options();
+    opts.jobs = 4u16;
+
+    -- 1. Invalid relative entry path (`..` escape) rejected with InvalidPathEscape.
+    let escape_src =
+        "use build.package.Package;\n"
+        "pub const PACKAGE = Package { name: \"bad\", entry: \"../outside.fl\" }\n";
+    let esc_res = config_eval
+        .evaluate_flurry_package_manifest(
+            escape_src,
+            "/virtual/esc/package.fl",
+            sysroot.as_str(),
+            opts,
+            cache.as_str(),
+        );
+    std.panic.assert(esc_res matches error ManifestErr.InvalidPathEscape);
+
+    -- 2. Config cycle: observing `build.package_metadata` or `build.features` during bootstrap.
+    let cycle_src =
+        "use build.package.Package;\n"
+        "const _M = build.package_metadata(\"layout\");\n"
+        "pub const PACKAGE = Package { name: \"cyclic\" }\n";
+    var detail = String.new();
+    let cyc_res =
+        config_eval
+            .evaluate_flurry_package_manifest(
+                cycle_src,
+                "/virtual/cyc/package.fl",
+                sysroot.as_str(),
+                opts,
+                cache.as_str(),
+                .detail = detail.ref,
+            );
+    std.panic.assert(cyc_res matches error ManifestErr.ConfigCycle);
+
+    -- 3. Wrong feature type (`"256"` string instead of `u32`) rejected against provider FeatureParam.
+    let root = make_temp_dir("stage-a-neg");
+    let layout_dir = join_paths(root.as_str(), "layout");
+    let editor_dir = join_paths(root.as_str(), "editor");
+    write_text(join_paths(layout_dir.as_str(), "package.fl").as_str(), layout_manifest_src());
+    write_text(join_paths(layout_dir.as_str(), "src/lib.fl").as_str(), "pub const OK: u32 = 1u32;\n");
+    write_text(
+        join_paths(editor_dir.as_str(), "package.fl").as_str(),
+        "use build.package.{Dependency, Package, PackageKind, Source}\n"
+        "pub const PACKAGE = Package {\n"
+        "    name: \"editor\",\n"
+        "    kind: PackageKind.binary_app,\n"
+        "    dependencies: [\n"
+        "        Dependency {\n"
+        "            alias: \"layout\",\n"
+        "            source: Source.path(\"../layout\"),\n"
+        "            features: { glyph_cache: \"256\" },\n"
+        "        },\n"
+        "    ],\n"
+        "}\n",
+    );
+    write_text(join_paths(editor_dir.as_str(), "src/main.fl").as_str(), "pub fn main() -> u32 { 0u32 }\n");
+    var wrong_detail = String.new();
+    let wrong_res =
+        config_eval
+            .resolve_flurry_workspace_graph(
+                editor_dir.as_str(),
+                sysroot.as_str(),
+                opts,
+                cache.as_str(),
+                .conflict_detail = wrong_detail.ref,
+            );
+    std.panic.assert(wrong_res matches error ManifestErr.InvalidFeatureValue);
+    std.panic.assert(wrong_detail.as_str().contains("glyph_cache"));
+
+    -- 4. Conflicting provider arguments (`editor` -> 256u32 vs `renderer` -> 512u32) report BOTH paths.
+    let renderer_dir = join_paths(root.as_str(), "renderer");
+    write_text(
+        join_paths(renderer_dir.as_str(), "package.fl").as_str(),
+        "use build.package.{Dependency, Package, Source}\n"
+        "pub const PACKAGE = Package {\n"
+        "    name: \"renderer\",\n"
+        "    dependencies: [\n"
+        "        Dependency {\n"
+        "            alias: \"layout\",\n"
+        "            source: Source.path(\"../layout\"),\n"
+        "            features: { glyph_cache: 512u32 },\n"
+        "        },\n"
+        "    ],\n"
+        "}\n",
+    );
+    write_text(join_paths(renderer_dir.as_str(), "src/lib.fl").as_str(), "pub const R: u32 = 1u32;\n");
+    write_text(
+        join_paths(editor_dir.as_str(), "package.fl").as_str(),
+        "use build.package.{Dependency, Package, PackageKind, Source}\n"
+        "pub const PACKAGE = Package {\n"
+        "    name: \"editor\",\n"
+        "    kind: PackageKind.binary_app,\n"
+        "    dependencies: [\n"
+        "        Dependency {\n"
+        "            alias: \"layout\",\n"
+        "            source: Source.path(\"../layout\"),\n"
+        "            features: { glyph_cache: 256u32 },\n"
+        "        },\n"
+        "        Dependency {\n"
+        "            alias: \"renderer\",\n"
+        "            source: Source.path(\"../renderer\"),\n"
+        "        },\n"
+        "    ],\n"
+        "}\n",
+    );
+    var conflict_detail = String.new();
+    let conf_res =
+        config_eval
+            .resolve_flurry_workspace_graph(
+                editor_dir.as_str(),
+                sysroot.as_str(),
+                opts,
+                cache.as_str(),
+                .conflict_detail = conflict_detail.ref,
+            );
+    std.panic.assert(conf_res matches error ManifestErr.ConflictingFeatureArgs);
+    std.panic.assert(conflict_detail.as_str().contains("editor"));
+    std.panic.assert(conflict_detail.as_str().contains("renderer"));
+    std.panic.assert(conflict_detail.as_str().contains("glyph_cache"));
+
+    remove_tree(root.as_str());
+}
+
+-- ── Stage B: Full §6.3 Typesetting Incremental Reuse Matrix ──────────────────
+
+test p19_stage_b_typesetting_incremental_matrix {
+    let root = make_temp_dir("stage-b-matrix");
+    let cache_dir = p19_shared_cache();
+    setup_typesetting_workspace(root.as_str(), 256u32);
+
+    let editor_dir = join_paths(root.as_str(), "editor");
+    let editor_manifest = join_paths(editor_dir.as_str(), "package.fl");
+    let editor_main = join_paths(editor_dir.as_str(), "src/main.fl");
+    let sysroot = p19_sysroot();
+
+    -- Make editor/src/main.fl accept either 256 or 512 (checking layout == editor read).
+    write_text(
+        editor_main.as_str(),
+        "mod config;\n"
+        "mod ui;\n"
+        "pure comptime fn check_caps() -> u32 {\n"
+        "    if layout.GLYPH_CAP != config.READ_CAP or not config.HAS_GLYPH {\n"
+        "        builtin.compiler.compile_error(\"mismatch\");\n"
+        "    }\n"
+        "    config.READ_CAP + layout.EXTRA_CAP\n"
+        "}\n"
+        "const VERIFIED_CAP: u32 = check_caps();\n"
+        "pub fn main() -> u32 {\n"
+        "    layout.geometry.line_advance(VERIFIED_CAP) + ui.tab_width()\n"
+        "}\n",
+    );
+
+    var opts = SessionOptions.default_options();
+    opts.jobs = 4u16;
+    var eng = DriverEngine.new(opts);
+    let req = SemanticRequest {
+        path: editor_dir.as_str(),
+        sysroot: sysroot.as_str(),
+        cache_dir: cache_dir.as_str(),
+    }
+
+    -- 1. Cold build (256).
+    let r_cold = eng.execute_semantic(.check_cmd, req).unwrap();
+    assert_p19_ok(r_cold.ref, "matrix_cold");
+    let s1 = eng.check_stats();
+    std.panic.assert_eq(s1.checks, 1usize);
+    std.panic.assert(s1.config_evals >= 2usize);
+
+    -- 2. Warm identical request -> 100% cache hit, zero new checks or config evals.
+    let r_warm = eng.execute_semantic(.check_cmd, req).unwrap();
+    assert_p19_ok(r_warm.ref, "matrix_warm");
+    let s2 = eng.check_stats();
+    std.panic.assert_eq(s2.checks, s1.checks);
+    std.panic.assert_eq(s2.config_evals, s1.config_evals);
+    std.panic.assert(s2.hits > s1.hits);
+
+    -- 3. Edit `cache_size` algorithm, still returning 256 -> config re-evals + early cutoff, ZERO downstream recheck!
+    let algo_edit = editor_manifest_src(
+        "let half: u32 = 128u32; if compact { half / 2u32 } else { half * 2u32 }",
+        "paper",
+        "../layout",
+        "",
+    );
+    eng.set_overlay(editor_manifest.as_str(), algo_edit.as_str()).unwrap();
+    let r_algo = eng.execute_semantic(.check_cmd, req).unwrap();
+    assert_p19_ok(r_algo.ref, "matrix_algo");
+    let s3 = eng.check_stats();
+    std.panic.assert(s3.config_evals > s2.config_evals);
+    std.panic.assert(s3.config_cache_hits > s2.config_cache_hits);
+    std.panic.assert(s3.config_early_cutoffs > s2.config_early_cutoffs);
+    std.panic.assert_eq(s3.checks, s2.checks);
+    std.panic.assert(s3.hits > s2.hits);
+
+    -- 4. Edit ONLY `extra.docs.theme` (.paper -> .slate) -> config early cutoff, 100% app/lib unit reuse!
+    let extra_edit = editor_manifest_src(
+        "let half: u32 = 128u32; if compact { half / 2u32 } else { half * 2u32 }",
+        "slate",
+        "../layout",
+        "",
+    );
+    eng.set_overlay(editor_manifest.as_str(), extra_edit.as_str()).unwrap();
+    let r_extra = eng.execute_semantic(.check_cmd, req).unwrap();
+    assert_p19_ok(r_extra.ref, "matrix_extra");
+    let s4 = eng.check_stats();
+    std.panic.assert(s4.config_evals > s3.config_evals);
+    std.panic.assert(s4.config_early_cutoffs > s3.config_early_cutoffs);
+    std.panic.assert_eq(s4.checks, s3.checks);
+    std.panic.assert(s4.hits > s3.hits);
+
+    -- 5. Capacity 256 -> 512: invalidates glyph_cache readers and recomputes cleanly.
+    let edit_512 = editor_manifest_src("if compact { 64u32 } else { 512u32 }", "slate", "../layout", "");
+    eng.set_overlay(editor_manifest.as_str(), edit_512.as_str()).unwrap();
+    let r_512 = eng.execute_semantic(.check_cmd, req).unwrap();
+    assert_p19_ok(r_512.ref, "matrix_512");
+    let s5 = eng.check_stats();
+    std.panic.assert(s5.checks > s4.checks);
+    std.panic.assert(s5.build_obs_invalidated > s4.build_obs_invalidated);
+
+    -- 6. Capacity 512 -> 256: multi-candidate reuse hits the retained 256 candidate with ZERO recomputation!
+    eng.set_overlay(editor_manifest.as_str(), extra_edit.as_str()).unwrap();
+    let r_back_256 = eng.execute_semantic(.check_cmd, req).unwrap();
+    assert_p19_ok(r_back_256.ref, "matrix_back_256");
+    let s6 = eng.check_stats();
+    std.panic.assert_eq(s6.checks, s5.checks);
+    std.panic.assert(s6.candidate_hits > s5.candidate_hits);
+    std.panic.assert(s6.hits > s5.hits);
+
+    -- 7. Add previously-absent key (`extra_cap: 16u32`): null-absence observation invalidates and rebuilds!
+    let add_missing = editor_manifest_src(
+        "if compact { 64u32 } else { 256u32 }",
+        "slate",
+        "../layout",
+        ", extra_cap: 16u32",
+    );
+    eng.set_overlay(editor_manifest.as_str(), add_missing.as_str()).unwrap();
+    let r_added = eng.execute_semantic(.check_cmd, req).unwrap();
+    assert_p19_ok(r_added.ref, "matrix_add_missing");
+    let s7 = eng.check_stats();
+    std.panic.assert(s7.checks > s6.checks);
+
+    -- 8. Retarget `"layout"` alias to sibling `layout_v2`: `dep_alias` observation invalidates!
+    let layout_v2 = join_paths(root.as_str(), "layout_v2");
+    write_text(
+        join_paths(layout_v2.as_str(), "package.fl").as_str(),
+        "use build.package.{FeatureParam, Package, PackageKind}\n"
+        "pub const PACKAGE = Package {\n"
+        "    name: \"layout_v2\",\n"
+        "    version: \"0.2.0\",\n"
+        "    kind: PackageKind.library_pkg,\n"
+        "    feature_params: [FeatureParam.typed(.glyph_cache, u32, .required = true)],\n"
+        "}\n",
+    );
+    write_text(
+        join_paths(layout_v2.as_str(), "src/lib.fl").as_str(),
+        "pub mod geometry;\n"
+        "pub const GLYPH_CAP: u32 = build.features.get(.glyph_cache, u32) match { v? => v, null => 0u32 }\n"
+        "pub const EXTRA_CAP: u32 = 0u32;\n",
+    );
+    write_text(
+        join_paths(layout_v2.as_str(), "src/geometry.fl").as_str(),
+        "pub pure fn line_advance(px: u32) -> u32 { px + 8u32 }\n",
+    );
+    let retarget = editor_manifest_src("if compact { 64u32 } else { 256u32 }", "slate", "../layout_v2", "");
+    eng.set_overlay(editor_manifest.as_str(), retarget.as_str()).unwrap();
+    let r_retarget = eng.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(r_retarget.exit_code, 0i32);
+    let s8 = eng.check_stats();
+    std.panic.assert(s8.checks > s7.checks);
+
+    remove_tree(root.as_str());
+}
+
+-- ── Stage B: Concurrent Isolation & Defining-Origin Preservation ─────────────
+
+test p19_stage_b_concurrent_isolation_and_defining_origin {
+    let root = make_temp_dir("stage-b-origin");
+    let sub_dir = join_paths(root.as_str(), "sub");
+    let layout_dir = join_paths(root.as_str(), "layout");
+    let editor_dir = join_paths(root.as_str(), "editor");
+    let sysroot = p19_sysroot();
+
+    -- Three-package chain: editor -> layout -> sub.
+    -- `layout` saves `build.mode` and `build.package_metadata` as constants.
+    -- `editor` has NO direct dependency on `sub`!
+    write_text(
+        join_paths(sub_dir.as_str(), "package.fl").as_str(),
+        "use build.package.Package;\n"
+        "pub const PACKAGE = Package { name: \"sub\", version: \"0.1.0\" }\n",
+    );
+    write_text(
+        join_paths(sub_dir.as_str(), "src/lib.fl").as_str(),
+        "pub const SCALE: u32 = build.features.get(.scale, u32) match { v? => v, null => 0u32 }\n",
+    );
+
+    write_text(
+        join_paths(layout_dir.as_str(), "package.fl").as_str(),
+        "use build.package.{Dependency, Package, Source}\n"
+        "pub const PACKAGE = Package {\n"
+        "    name: \"layout\",\n"
+        "    version: \"0.1.0\",\n"
+        "    build_mode: .debug,\n"
+        "    dependencies: [\n"
+        "        Dependency {\n"
+        "            alias: \"sub\",\n"
+        "            source: Source.path(\"../sub\"),\n"
+        "            features: { scale: 7u32 },\n"
+        "        },\n"
+        "    ],\n"
+        "}\n",
+    );
+    write_text(
+        join_paths(layout_dir.as_str(), "src/lib.fl").as_str(),
+        "pub const LAYOUT_MODE: Symbol = build.mode;\n"
+        "pub const LAYOUT_LOOKUP: comptime fn(str) -> build.PackageMetadata = build.package_metadata;\n"
+        "pub pure comptime fn layout_sub_scale() -> u32 {\n"
+        "    LAYOUT_LOOKUP(\"sub\").features.get(.scale, u32) match { v? => v, null => 0u32 }\n"
+        "}\n"
+        "pub const OWN_GLYPH: u32 = build.features.get(.glyph_cache, u32) match { v? => v, null => 0u32 }\n",
+    );
+
+    write_text(
+        join_paths(editor_dir.as_str(), "package.fl").as_str(),
+        "use build.package.{Dependency, Package, PackageKind, Source}\n"
+        "pub const PACKAGE = Package {\n"
+        "    name: \"editor\",\n"
+        "    version: \"0.1.0\",\n"
+        "    kind: PackageKind.binary_app,\n"
+        "    dependencies: [\n"
+        "        Dependency {\n"
+        "            alias: \"layout\",\n"
+        "            source: Source.path(\"../layout\"),\n"
+        "            features: { glyph_cache: 256u32 },\n"
+        "        },\n"
+        "    ],\n"
+        "}\n",
+    );
+    write_text(
+        join_paths(editor_dir.as_str(), "src/main.fl").as_str(),
+        "const C_SAVED: u32 = layout.LAYOUT_LOOKUP(\"sub\").features.get(.scale, u32) match { v? => v, null => 0u32 };\n"
+        "const C_FN: u32 = layout.layout_sub_scale();\n"
+        "const C_ED: u32 = build.package_metadata(\"layout\").features.get(.glyph_cache, u32) match { v? => v, null => 0u32 };\n"
+        "pure comptime fn verify_origins() -> u32 {\n"
+        "    if layout.LAYOUT_MODE != .debug or build.mode != .release {\n"
+        "        builtin.compiler.compile_error(\"per-package build.mode isolation mismatch\");\n"
+        "    }\n"
+        "    if C_SAVED != 7u32 or C_FN != 7u32 or C_ED != 256u32 or layout.OWN_GLYPH != 256u32 {\n"
+        "        builtin.compiler.compile_error(\"defining origin mismatch\");\n"
+        "    }\n"
+        "    C_SAVED + C_ED\n"
+        "}\n"
+        "const CHECKED: u32 = verify_origins();\n"
+        "pub fn main() -> u32 { CHECKED }\n",
+    );
+
+    -- Run with multiple worker threads (`jobs = 4`) and release workspace mode
+    -- while `layout` declares `build_mode: .debug`, exercising concurrent isolation.
+    let cache = p19_shared_cache();
+    var opts = SessionOptions.default_options();
+    opts.jobs = 4u16;
+    opts.build_mode = .release_fast;
+    var eng = DriverEngine.new(opts);
+    let req = SemanticRequest {
+        path: editor_dir.as_str(),
+        sysroot: sysroot.as_str(),
+        cache_dir: cache.as_str(),
+    }
+    let ok = eng.execute_semantic(.check_cmd, req).unwrap();
+    assert_p19_ok(ok.ref, "stage_b_origin");
+
+    -- Negative: `editor` directly calling `build.package_metadata("sub")` MUST fail
+    -- because `sub` is a transitive dependency, not a direct dependency of `editor`.
+    let main_path = join_paths(editor_dir.as_str(), "src/main.fl");
+    eng
+        .set_overlay(
+            main_path.as_str(),
+            "const BAD = build.package_metadata(\"sub\");\npub fn main() -> u32 { 0u32 }\n",
+        )
+        .unwrap();
+    let bad = eng.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert(bad.exit_code != 0i32);
+
+    remove_tree(root.as_str());
+}
+
+-- ── Stage B: Atomic Publication Under Failure & Cancellation ─────────────────
+
+test p19_stage_b_failure_and_cancellation_never_publish_stale_success {
+    let root = make_temp_dir("stage-b-atomic");
+    setup_typesetting_workspace(root.as_str(), 256u32);
+    let editor_dir = join_paths(root.as_str(), "editor");
+    let editor_manifest = join_paths(editor_dir.as_str(), "package.fl");
+    let editor_main = join_paths(editor_dir.as_str(), "src/main.fl");
+    let sysroot = p19_sysroot();
+
+    let cache = p19_shared_cache();
+    var opts = SessionOptions.default_options();
+    opts.jobs = 4u16;
+    var eng = DriverEngine.new(opts);
+    let req = SemanticRequest {
+        path: editor_dir.as_str(),
+        sysroot: sysroot.as_str(),
+        cache_dir: cache.as_str(),
+    }
+
+    -- 1. Establish valid cached candidate for 256.
+    let first = eng.execute_semantic(.check_cmd, req).unwrap();
+    assert_p19_ok(first.ref, "stage_b_atomic_first");
+
+    -- 2. Introduce a feature validation failure -> must fail and NEVER return stale 256 success.
+    let bad_manifest =
+        "use build.package.{Dependency, Package, PackageKind, Source}\n"
+        "pub const PACKAGE = Package {\n"
+        "    name: \"editor\",\n"
+        "    kind: PackageKind.binary_app,\n"
+        "    dependencies: [\n"
+        "        Dependency {\n"
+        "            alias: \"layout\",\n"
+        "            source: Source.path(\"../layout\"),\n"
+        "            features: { glyph_cache: \"not_a_u32\" },\n"
+        "        },\n"
+        "    ],\n"
+        "}\n";
+    eng.set_overlay(editor_manifest.as_str(), bad_manifest).unwrap();
+    let fail1 = eng.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert(fail1.exit_code != 0i32);
+    -- Repeating the broken request MUST still fail (never returning stale 256).
+    let fail2 = eng.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert(fail2.exit_code != 0i32);
+
+    -- 3. Cancellation on a modified build must return Cancelled and never publish.
+    let _ = eng.clear_overlay(editor_manifest.as_str());
+    eng.set_overlay(editor_main.as_str(), "pub fn main() -> u32 { 999u32 }\n").unwrap();
+    let cancel_flag = std.sync.Arc<std.sync.AtomicBool>.new(std.sync.AtomicBool.new(true));
+    eng.ref.state.cancel.request.* = cancel_flag;
+    let cancelled = eng.execute_semantic(.check_cmd, req);
+    std.panic.assert(cancelled matches error DriverErr.Cancelled);
+    eng.ref.state.cancel.request.* = null;
+
+    -- 4. Restoring original 256 sources revalidates the previously-published 256 candidate cleanly!
+    let _ = eng.clear_overlay(editor_main.as_str());
+    let before_restore = eng.check_stats();
+    let restored = eng.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(restored.exit_code, 0i32);
+    let after_restore = eng.check_stats();
+    std.panic.assert(after_restore.hits > before_restore.hits);
+
+    remove_tree(root.as_str());
+}

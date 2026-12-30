@@ -177,6 +177,7 @@ where
             or .item_test_template
             or .item_fn_template_inst
             or .item_test_template_inst
+            or .item_where_template
             or .item_predicate
             or .item_axiom
             or .item_macro_define

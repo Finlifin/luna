@@ -252,6 +252,18 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         null
     }
 
+    fn ensure_leaf_variant_index(
+        *self,
+        decl: DeclId,
+        scope: UnitInput,
+        root: HirNodeId,
+    ) -> !ElabErr void {
+        if not self.unit.*.enum_leaf_indices.contains_key(decl) {
+            let built = infra_headers.LeafVariantIndex.build(scope, root)!;
+            let _ = self.unit.*.enum_leaf_indices.insert(decl, built);
+        }
+    }
+
     fn variant(
         *self,
         value: TypeRef,
@@ -261,24 +273,17 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let decl? = self.nominal(value.core) else { return error ElabErr.InvalidPattern; }
         let scope? = self.input.*.for_decl(decl) else { return error ElabErr.UnknownName; }
         let owner = scope.owner(decl).unwrap();
-        var variants = Vec<HirNodeId>.new();
-        infra_headers.leaves(scope, owner.node, variants.ref, 0u32)!;
-        var found: ?HirNodeId = null;
-        var index = 0u32;
-        for i in 0usize..variants.len() {
-            let id = variants.get(i).unwrap();
-            let entry = scope.hir.node(id).unwrap();
-            continue while entry.name != name or (target.is_some() and target != id);
-            return error ElabErr.Ambiguous while found.is_some();
-            index = i.as(u32);
-            found = id;
+        self.ensure_leaf_variant_index(decl, scope, owner.node)!;
+        let leaf_index = self.unit.*.enum_leaf_indices.get_ptr(decl.ref).unwrap();
+        let (index, variant)? = leaf_index.lookup(scope, name, target)! else {
+            return error ElabErr.InvalidPattern;
         }
-        let variant? = found else { return error ElabErr.InvalidPattern; }
+        let count = leaf_index.leaves.len().as(u32);
         (
             decl,
             index,
             infra_headers.variant_payload_for(fc, scope, decl, index.as(usize), variant)!,
-            variants.len().as(u32),
+            count,
         )
     }
 
@@ -550,16 +555,30 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let decl? = self.nominal(tags.core) else { return error ElabErr.InvalidPattern; }
         let scope? = self.input.*.for_decl(decl) else { return error ElabErr.UnknownName; }
         let owner = scope.owner(decl).unwrap();
-        let matched = infra_headers.resolve_variant_path(scope, owner.node, path.as_slice())!;
+        self.ensure_leaf_variant_index(decl, scope, owner.node)!;
+        let matched = self
+            .unit
+            .*
+            .enum_leaf_indices
+            .get_ptr(decl.ref)
+            .unwrap()
+            .resolve_path(scope, path.as_slice())!;
 
         var target_leaf: ?HirNodeId = null;
         if matched is found_path? do {
             found_path match {
                 .group(group_node) => {
                     return error ElabErr.InvalidPattern while kind != .symbol;
-                    var all_leaves = Vec<HirNodeId>.new();
-                    infra_headers.leaves(scope, owner.node, all_leaves.ref, 0u32)!;
-                    let count = all_leaves.len().as(u32);
+                    self.ensure_leaf_variant_index(decl, scope, owner.node)!;
+                    let count = self
+                        .unit
+                        .*
+                        .enum_leaf_indices
+                        .get_ptr(decl.ref)
+                        .unwrap()
+                        .leaves
+                        .len()
+                        .as(u32);
                     var found_domain = false;
                     for i in 0usize..domains.variants.len() {
                         let domain = domains.variants.get(i).unwrap();
@@ -610,14 +629,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     var group_pats = Vec<PatId>.new();
                     for gi in 0usize..group_leaves.len() {
                         let leaf_id = group_leaves.get(gi).unwrap();
-                        var leaf_idx: ?u32 = null;
-                        for ai in 0usize..all_leaves.len() {
-                            if all_leaves.get(ai).unwrap() == leaf_id {
-                                leaf_idx = ai.as(u32);
-                                break;
-                            }
-                        }
-                        let ordinal = leaf_idx.ok_or(ElabErr.InvalidPattern)!;
+                        let ordinal = self
+                            .unit
+                            .*
+                            .enum_leaf_indices
+                            .get_ptr(decl.ref)
+                            .unwrap()
+                            .ordinal_of(leaf_id)
+                            .ok_or(ElabErr.InvalidPattern)!;
                         let current = self.input.*.for_decl(decl).ok_or(ElabErr.UnknownName)!;
                         let payload =
                             infra_headers

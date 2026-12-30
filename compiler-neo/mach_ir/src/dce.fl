@@ -451,7 +451,7 @@ where
 
 const NO_SPILL_SLOT: u32 = u32.MAX;
 
-pure fn is_forwardable_spill_class(cls: RegClass) -> bool = cls matches .gpr64 or .vec128 or .vec256;
+pure fn is_forwardable_spill_class(cls: RegClass) -> bool = cls matches .gpr64 or .vec128 or .vec256 or .vec512;
 
 fn is_eligible_spill_slot(
     func: *MachFunc<.A = A, .allocator = alloc>,
@@ -658,10 +658,16 @@ where
         exposed.push(false);
         forwarded_slots.push(false);
     }
-    for i in 0usize..func.operands.len() {
-        let op = func.operands.get(i).unwrap();
-        if op.role == .mem_slot and op.payload.as(usize) < count {
-            exposed.set(op.payload.as(usize), true);
+    for bi in 0usize..func.block_count() {
+        let insts = func.block_inst_slice(MachBlockId.from_index(bi).unwrap());
+        for ii in 0usize..insts.len() {
+            let ops = func.inst_operands(insts[ii].*);
+            for oi in 0usize..ops.len() {
+                let op = ops[oi].*;
+                if op.role == .mem_slot and op.payload.as(usize) < count {
+                    exposed.set(op.payload.as(usize), true);
+                }
+            }
         }
     }
 
@@ -826,11 +832,18 @@ where
             }
         }
     }
-    return false while not changed;
+    var has_candidate = false;
+    for ei in 0usize..n_edits {
+        if candidate_stores.get(ei).unwrap() {
+            has_candidate = true;
+            break;
+        }
+    }
+    return false while not changed and not has_candidate;
 
-    -- Mark every stack slot still observed anywhere in the function:
-    -- remaining edit sources, edge copy sources, edge arguments, block parameters,
-    -- direct operand uses, and explicit `.mem_slot` references.
+    -- Mark every stack slot still observed anywhere in the live function:
+    -- remaining edit sources, edge copy sources, live edge arguments, block parameters,
+    -- direct live operand uses, and explicit `.mem_slot` references.
     var observed = Vec<bool>.with_capacity(count);
     for si in 0usize..count {
         observed.push(exposed.get(si).unwrap());
@@ -853,16 +866,9 @@ where
             }
         }
     }
-    for i in 0usize..func.edge_args.len() {
-        let v = func.edge_args.get(i).unwrap();
-        if func.assigned_loc(v) is loc? and loc.as_stack_slot() is si? do {
-            if si.as(usize) < count {
-                observed.set(si.as(usize), true);
-            }
-        }
-    }
     for bi in 0usize..func.block_count() {
-        let params = func.block_param_slice(MachBlockId.from_index(bi).unwrap());
+        let bid = MachBlockId.from_index(bi).unwrap();
+        let params = func.block_param_slice(bid);
         for pi in 0usize..params.len() {
             if func.assigned_loc(params[pi].*) is loc? and loc.as_stack_slot() is si? do {
                 if si.as(usize) < count {
@@ -870,13 +876,28 @@ where
                 }
             }
         }
-    }
-    for i in 0usize..func.operands.len() {
-        let op = func.operands.get(i).unwrap();
-        continue while not op.is_use();
-        if op.as_vreg() is v? and func.assigned_loc(v) is loc? and loc.as_stack_slot() is si? do {
-            if si.as(usize) < count {
-                observed.set(si.as(usize), true);
+        let succs = func.block_succ_slice(bid);
+        for si_s in 0usize..succs.len() {
+            let args = func.block_edge_args_for_succ(bid, si_s);
+            for ai in 0usize..args.len() {
+                if func.assigned_loc(args[ai].*) is loc? and loc.as_stack_slot() is si? do {
+                    if si.as(usize) < count {
+                        observed.set(si.as(usize), true);
+                    }
+                }
+            }
+        }
+        let insts = func.block_inst_slice(bid);
+        for ii in 0usize..insts.len() {
+            let ops = func.inst_operands(insts[ii].*);
+            for oi in 0usize..ops.len() {
+                let op = ops[oi].*;
+                continue while not op.is_use();
+                if op.as_vreg() is v? and func.assigned_loc(v) is loc? and loc.as_stack_slot() is si? do {
+                    if si.as(usize) < count {
+                        observed.set(si.as(usize), true);
+                    }
+                }
             }
         }
     }
@@ -885,11 +906,18 @@ where
         var ed = func.edits.get(ei).unwrap();
         let si? = ed.dst.as_stack_slot() else { continue; }
         let idx = si.as(usize);
-        continue while idx >= count or not forwarded_slots.get(idx).unwrap() or observed.get(idx).unwrap();
+        continue while idx >= count or observed.get(idx).unwrap();
+        let from_scratch = if ed.src.as_reg() is sp? do {
+            is_target_scratch_preg(sp, target)
+        } else {
+            false
+        }
+        continue while not forwarded_slots.get(idx).unwrap() and not from_scratch;
         ed.dst = ed.src;
         func.edits.set(ei, ed);
+        changed = true;
     }
-    true
+    changed
 }
 
 -- Post-RA redundant move & dead pure register-overwrite cleanup pass.
@@ -915,8 +943,12 @@ where
     let n_blocks = func.block_count();
     return total_removed while n_blocks == 0usize;
 
-    let index = index_edits(func);
+    var index = index_edits(func);
     let forwarded = forward_spill_edits(func, index.as_slice(), target);
+    if forwarded {
+        total_removed += prune_noop_edits(func);
+        index = index_edits(func);
+    }
     let vreg_uses = count_vreg_uses(func);
     let rflags_live_out = compute_rflags_live_out(func);
     var insts = Vec<MachInstId>.new();
@@ -1203,8 +1235,5 @@ where
         }
     }
 
-    if forwarded {
-        total_removed += prune_noop_edits(func);
-    }
     total_removed
 }

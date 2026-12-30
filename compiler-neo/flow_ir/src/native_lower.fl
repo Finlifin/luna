@@ -26,6 +26,7 @@ use luna_base.{DeclId, Digest128, Digest256, ExtraSlice, ItemRelSpan, StringPool
 use luna_body_ir.{IntrinsicOperation, LocalIdx, PatId, RawOp, RawPatOp}
 use luna_fcu.{Fcu, FnVerificationSummary}
 use luna_iir.{CodegenDecl, CodegenInfo, EnvAbiKind, IirInstId, IirInstView, IirUnit, PhysicalCodegenKey}
+use luna_pipeline.{IsaFeatureMask as PipelineIsaMask, TuningSnapshot}
 use luna_pool.{LayoutWorld, PoolLayoutWorld, RawTermTag, SemanticPool, TermId, TypeId, TypeRef}
 use native_rodata.RodataTable;
 use ops.{
@@ -1298,6 +1299,7 @@ struct FlowLowerer {
     slot_states: Vec<SlotState>,
     local_ssa: Vec<?FlowValId>,
     local_slots: Vec<?FlowValId>,
+    param_root_vals: Vec<FlowValId> = Vec<FlowValId>.new(),
     capture_frame: ?FlowValId = null,
     capture_layout: native_lower_calls.CaptureLayout = native_lower_calls.CaptureLayout.empty(),
     loops: Vec<ActiveLoop>,
@@ -1331,6 +1333,7 @@ struct FlowLowerer {
     bound_call: ?BoundCall = null,
     bindings_in_scope: Vec<native_lower_calls.LocalBinding> = Vec<native_lower_calls.LocalBinding>.new(),
     effect_synth: ?*EffectSynthContext,
+    simd_packet_bytes: u32 = 32u32,
 }
 
 impl FlowLowerer {
@@ -1397,7 +1400,11 @@ impl FlowLowerer {
             break;
         }
         let sz = layout_type_size_bytes(self.layouts.*, term);
-        if sz >= 32u32 { (8u32, 32u32, TermId.ty_u8) } else { (8u32, 16u32, TermId.ty_u8) }
+        when {
+            sz >= 64u32 => (8u32, 64u32, TermId.ty_u8),
+            sz >= 32u32 => (8u32, 32u32, TermId.ty_u8),
+            else => (8u32, 16u32, TermId.ty_u8),
+        }
     }
 
     fn rebuild_import_slots(*self, cap: usize) {
@@ -1819,6 +1826,7 @@ impl FlowLowerer {
             arm_terminated: false,
             effect_scopes: Vec<ActiveEffectScope>.new(),
             effect_synth: self.effect_synth.*,
+            simd_packet_bytes: self.simd_packet_bytes.*,
         }
     }
 
@@ -1852,9 +1860,11 @@ impl FlowLowerer {
             root_args.push(sv);
         }
         let param_base = root_args.len();
+        self.param_root_vals.clear();
         for i in 0usize..param_count {
             let av = self.graph.alloc_typed_arg(self.unit.*.params[i].ty.*);
             root_args.push(av);
+            self.param_root_vals.push(av);
         }
         let env_base = root_args.len();
         for i in 0usize..env_count {
@@ -1939,6 +1949,26 @@ impl FlowLowerer {
     }
 }
 
+pub pure fn simd_packet_bytes_for(
+    max_simd_bytes: u32,
+    tuning: ?TuningSnapshot,
+    isa: ?PipelineIsaMask,
+) -> u32 {
+    if max_simd_bytes >= 64u32 {
+        return 64u32;
+    }
+    if isa is mask? do {
+        if tuning is snap? do {
+            if snap.preferred_vector_bytes_for(mask) >= 64u32 {
+                return 64u32;
+            }
+        } else if mask.avx512f and mask.avx512bw {
+            return 64u32;
+        }
+    }
+    32u32
+}
+
 pub fn lower_codegen_unit(
     fc: *Fcu,
     unit: *IirUnit,
@@ -1952,6 +1982,11 @@ pub fn lower_codegen_unit(
     is_entry_or_test: bool,
     .effect_synth: ?*EffectSynthContext = null,
     .bound_call: ?BoundCall = null,
+    .max_simd_bytes: u32 = 32u32,
+    .tuning: ?TuningSnapshot = null,
+    .isa: ?PipelineIsaMask = null,
+    .effect_members: ?Slice<u32> = null,
+    .param_ordinals: Slice<u32> = Slice<u32>.empty(),
 ) -> !LoweringErr StructuredLowerOutput {
     if effect_synth is synth? do {
         synth.begin_unit(sym);
@@ -1961,7 +1996,34 @@ pub fn lower_codegen_unit(
         physical.dispatch_hash = bound.dispatch;
     }
     var graph = FlowGraph.new(physical, sym);
-    let state_plan = build_state_partition(graph.ref, unit, summary, summary_words);
+    var resolved_members = Vec<u32>.new();
+    var allow_summary_sep = false;
+    if effect_members is explicit_em? do {
+        resolved_members.extend_from_slice(explicit_em);
+        allow_summary_sep = true;
+    } else if summary is s? do {
+        let cert_opt = fc.certificate(unit.key.decl.*)! {
+            _ => null,
+        }
+        if cert_opt is cert? do {
+            if cert.summary.summary_hash == s.summary_hash {
+                resolved_members.extend_from_slice(cert.effect_members.as_slice());
+                allow_summary_sep = true;
+            }
+        } else if s.summary_hash == Digest128.ZERO {
+            allow_summary_sep = true;
+        }
+    }
+    let state_plan =
+        build_state_partition(
+            graph.ref,
+            unit,
+            summary,
+            summary_words,
+            .effect_members = resolved_members.as_slice(),
+            .param_ordinals = param_ordinals,
+            .allow_summary_separation = allow_summary_sep,
+        );
 
     var state_words = Vec<u32>.with_capacity(graph.state_chain_count());
     for s in 0usize..graph.state_chain_count() {
@@ -2048,6 +2110,7 @@ pub fn lower_codegen_unit(
         effect_scopes: Vec<ActiveEffectScope>.new(),
         effect_synth: effect_synth,
         bound_call: bound_call,
+        simd_packet_bytes: simd_packet_bytes_for(max_simd_bytes, tuning, isa),
     }
 
     lowerer.ref.lower_unit_body()!;
@@ -2349,4 +2412,300 @@ test address_deliveries_require_storage_before_the_first_cleanup {
     let (needs, _) = classify_mutated_or_escaped_locals(ir.ref);
     std.panic.assert(needs.get(20usize).unwrap());
     std.panic.assert(not needs.get(2usize).unwrap());
+}
+
+fn push_native_ho_fact(out: *Vec<u32>, action: u32, p_root: u32, p_ord: u32, t_root: u32, t_ord: u32) {
+    out.push(action);
+    out.push(p_root);
+    out.push(p_ord);
+    out.push(0u32);
+    out.push(0u32);
+    out.push(t_root);
+    out.push(t_ord);
+    out.push(0u32);
+    out.push(0u32);
+}
+
+fn packet_has_state_chain(g: *FlowGraph, nid: FlowNodeId, chain: StateChainId) -> bool {
+    let pkt? = g.decode_packet(nid) else { return false; }
+    for i in 0usize..pkt.state_in.len_usize() {
+        return true while g.packet_state_in(pkt, i) == chain;
+    }
+    false
+}
+
+test native_lower_wires_ho_dosl_state_chains_for_loads_stores_and_call_clobbers {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fn_name = fc.strings.intern("ho_dosl_wire_probe").unwrap();
+    let callee_name = fc.strings.intern("opaque_clobber").unwrap();
+    let owner = fc.decls.add(.name = fn_name, .exported = true);
+    let callee_decl = fc.decls.add(.name = callee_name, .exported = true);
+    let pool = fc.ref.pool;
+    let ty_ptr_u64 = TypeId.from_term(pool, pool.alloc_term(RawTermTag.pointer, TermId.ty_u64.raw_u32())).unwrap();
+    let ty_u64 = TypeId.from_term(pool, TermId.ty_u64).unwrap();
+    let ty_unit = TypeId.from_term(pool, TermId.ty_unit).unwrap();
+    let env = luna_pool.RuntimeEnvId.empty;
+    let key = luna_iir.MonoKey {
+        decl: owner,
+        type_args: ExtraSlice.EMPTY,
+        env_shape: luna_iir.RuntimeEnvShapeId.empty,
+    }
+    let phys = PhysicalCodegenKey {
+        decl: owner,
+        erased_abi_args: Digest128.ZERO,
+        env_abi_kind: .empty_env,
+        dispatch_hash: Digest128.ZERO,
+    }
+
+    let zero_attrs = luna_iir.PointerParamAttrs {
+        noalias: false,
+        readonly: false,
+        writeonly: false,
+        nocapture: false,
+        nonnull: false,
+        dereferenceable: false,
+        _pad: 0u2,
+    }
+
+    -- Build IIR body:
+    --   fn probe(p0_ro: *u64, p1_mut: *u64, p2_mut: *u64) -> u64 {
+    --     let v = *p0_ro;
+    --     *p1_mut = v;
+    --     *p2_mut = v;
+    --     opaque_clobber(p1_mut);
+    --     *p1_mut
+    --   }
+    var ir = IirUnit.new(key, phys, ty_u64);
+    ir.symbol = fn_name;
+    for pi in 0usize..3usize {
+        ir.locals.push(TypeRef.pure_core(ty_ptr_u64.term()));
+        ir
+            .params
+            .push(
+                luna_iir.IirParam {
+                    local: LocalIdx.from_index(pi),
+                    ty: ty_ptr_u64,
+                    env: env,
+                    ptr_attrs: zero_attrs,
+                    by_move: false,
+                    formal_ordinal: pi.as(u32),
+                },
+            );
+    }
+    let l_p0 = ir.append(luna_iir.RawIirOp.local, 0u64, ty_ptr_u64, env, ItemRelSpan.SYNTHETIC);
+    let l_p1 = ir.append(luna_iir.RawIirOp.local, 1u64, ty_ptr_u64, env, ItemRelSpan.SYNTHETIC);
+    let l_p2 = ir.append(luna_iir.RawIirOp.local, 2u64, ty_ptr_u64, env, ItemRelSpan.SYNTHETIC);
+    let rd0 =
+        ir
+            .append(
+                luna_iir.RawIirOp.read_ptr,
+                ir.encode([l_p0].as_slice(), Slice<u32>.empty()),
+                ty_u64,
+                env,
+                ItemRelSpan.SYNTHETIC,
+            );
+    let wr1 =
+        ir
+            .append(
+                luna_iir.RawIirOp.write_ptr,
+                ir.encode([l_p1, rd0].as_slice(), [0u32, 0u32].as_slice()),
+                ty_unit,
+                env,
+                ItemRelSpan.SYNTHETIC,
+            );
+    let c42 = ir.append(luna_iir.RawIirOp.lit_u64, 42u64, ty_u64, env, ItemRelSpan.SYNTHETIC);
+    let wr2 =
+        ir
+            .append(
+                luna_iir.RawIirOp.write_ptr,
+                ir.encode([l_p2, c42].as_slice(), [0u32, 0u32].as_slice()),
+                ty_unit,
+                env,
+                ItemRelSpan.SYNTHETIC,
+            );
+    let call_clob =
+        ir
+            .append(
+                luna_iir.RawIirOp.call_direct,
+                ir.encode([l_p1].as_slice(), [callee_decl.raw_u32(), 0u32].as_slice()),
+                ty_unit,
+                env,
+                ItemRelSpan.SYNTHETIC,
+            );
+    let rd1 =
+        ir
+            .append(
+                luna_iir.RawIirOp.read_ptr,
+                ir.encode([l_p1].as_slice(), Slice<u32>.empty()),
+                ty_u64,
+                env,
+                ItemRelSpan.SYNTHETIC,
+            );
+    let blk = ir.encode([wr1, wr2, call_clob, rd1].as_slice(), [1u32].as_slice());
+    ir.root = ir.append(luna_iir.RawIirOp.block, blk, ty_u64, env, ItemRelSpan.SYNTHETIC);
+
+    var syms = UnitSymTable.from_units(fc.ref, Slice<IirUnit>.empty());
+    var info = CodegenInfo {
+        strings: fc.ref.strings,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+    var layouts = PoolLayoutWorld.new(fc.ref.pool);
+    var rodata = RodataTable.new();
+
+    -- Build full pairwise whole-root separation summary:
+    --   separated(p0, p1), separated(p0, p2), separated(p1, p2)
+    --   param_contracts: p0=readonly(1u32), p1=read+write(3u32), p2=read+write(3u32)
+    var words_sep = Vec<u32>.new();
+    push_native_ho_fact(words_sep.ref, 7u32, 6u32, 0u32, 6u32, 1u32);
+    push_native_ho_fact(words_sep.ref, 7u32, 6u32, 0u32, 6u32, 2u32);
+    push_native_ho_fact(words_sep.ref, 7u32, 6u32, 1u32, 6u32, 2u32);
+    let fp_len = words_sep.len().as(u32);
+    words_sep.push(1u32);
+    words_sep.push(3u32);
+    words_sep.push(3u32);
+
+    var sum_sep = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    sum_sep.memory_effect = 2u8;
+    sum_sep.footprint = ExtraSlice.new(0u32, fp_len).unwrap();
+    sum_sep.param_contracts = ExtraSlice.new(fp_len, 3u32).unwrap();
+
+    -- Case 1: Separated params + call clobber.
+    let out_sep =
+        lower_codegen_unit(
+            fc.ref,
+            ir.ref,
+            syms.ref,
+            info.ref,
+            fn_name,
+            sum_sep,
+            words_sep.as_slice(),
+            layouts.ref,
+            rodata.ref,
+            false,
+            .effect_members = Slice<u32>.empty(),
+        )
+            .unwrap();
+    var loads = Vec<FlowNodeId>.new();
+    var stores = Vec<FlowNodeId>.new();
+    var calls = Vec<FlowNodeId>.new();
+    for i in 0usize..out_sep.graph.node_count() {
+        let nid = FlowNodeId.from_index(i).unwrap();
+        let hot = out_sep.graph.hot_row(nid).unwrap();
+        continue while hot.flags.is_dead;
+        if hot.op == .mem_load {
+            loads.push(nid);
+        } else if hot.op == .mem_store {
+            stores.push(nid);
+        } else if hot.op == .apply_direct {
+            calls.push(nid);
+        }
+    }
+    std.panic.assert_eq(loads.len(), 2usize);
+    std.panic.assert_eq(stores.len(), 2usize);
+    std.panic.assert_eq(calls.len(), 1usize);
+
+    -- `rd0` (from readonly separated `p0_ro`) MUST be detached (no state edge).
+    let ld_p0 = loads.get(0usize).unwrap();
+    std.panic.assert(not out_sep.graph.hot_row(ld_p0).unwrap().flags.has_state_edge);
+    std.panic.assert(out_sep.graph.decode_packet(ld_p0).unwrap().state_in.is_empty());
+
+    -- `wr1` (to `p1_mut`) and `wr2` (to `p2_mut`) MUST receive distinct `mem_disjoint(k >= 1)` chains!
+    let st_p1 = stores.get(0usize).unwrap();
+    let st_p2 = stores.get(1usize).unwrap();
+    let ld_p1 = loads.get(1usize).unwrap();
+    let c_p1 = out_sep.graph.packet_state_in(out_sep.graph.decode_packet(st_p1).unwrap(), 0usize).unwrap();
+    let c_p2 = out_sep.graph.packet_state_in(out_sep.graph.decode_packet(st_p2).unwrap(), 0usize).unwrap();
+    let c_ld1 = out_sep.graph.packet_state_in(out_sep.graph.decode_packet(ld_p1).unwrap(), 0usize).unwrap();
+    std.panic.assert(c_p1 != c_p2);
+    std.panic.assert_eq(c_p1, c_ld1);
+    std.panic.assert(ho_dosl.mem_accesses_separated(out_sep.graph.ref, st_p1, st_p2));
+
+    -- Call clobber (`opaque_clobber(p1_mut)` with unknown write set) MUST carry `root_io` AND
+    -- conservatively clobber both `c_p1` and `c_p2` on its explicit state edges!
+    let call_nid = calls.get(0usize).unwrap();
+    std.panic.assert(packet_has_state_chain(out_sep.graph.ref, call_nid, StateChainId.root_io));
+    std.panic.assert(packet_has_state_chain(out_sep.graph.ref, call_nid, c_p1));
+    std.panic.assert(packet_has_state_chain(out_sep.graph.ref, call_nid, c_p2));
+    std.panic.assert(not ho_dosl.mem_accesses_separated(out_sep.graph.ref, st_p1, call_nid));
+
+    -- Case 2: Unknown aliasing (no separation facts) -> ALL loads/stores stay on shared `mem_disjoint(0)`.
+    let out_unknown =
+        lower_codegen_unit(
+            fc.ref,
+            ir.ref,
+            syms.ref,
+            info.ref,
+            fn_name,
+            null,
+            Slice<u32>.empty(),
+            layouts.ref,
+            rodata.ref,
+            false,
+        )
+            .unwrap();
+    var u_loads = Vec<FlowNodeId>.new();
+    var u_stores = Vec<FlowNodeId>.new();
+    for i in 0usize..out_unknown.graph.node_count() {
+        let nid = FlowNodeId.from_index(i).unwrap();
+        let hot = out_unknown.graph.hot_row(nid).unwrap();
+        continue while hot.flags.is_dead;
+        if hot.op == .mem_load {
+            u_loads.push(nid);
+        } else if hot.op == .mem_store {
+            u_stores.push(nid);
+        }
+    }
+    std.panic.assert_eq(u_loads.len(), 2usize);
+    std.panic.assert_eq(u_stores.len(), 2usize);
+    let u_ld0 = u_loads.get(0usize).unwrap();
+    let u_st1 = u_stores.get(0usize).unwrap();
+    let u_st2 = u_stores.get(1usize).unwrap();
+    std.panic.assert(out_unknown.graph.hot_row(u_ld0).unwrap().flags.has_state_edge);
+    let uc1 = out_unknown.graph.packet_state_in(out_unknown.graph.decode_packet(u_st1).unwrap(), 0usize).unwrap();
+    let uc2 = out_unknown.graph.packet_state_in(out_unknown.graph.decode_packet(u_st2).unwrap(), 0usize).unwrap();
+    std.panic.assert_eq(uc1, uc2);
+    std.panic.assert_eq(out_unknown.graph.state_chain_kind(uc1).unwrap(), ops.StateChainKind.mem_disjoint(0u32));
+
+    -- Case 3: Overlapping / partial projection (`effect_members` marks `separated(p1, p2)` = fact 2 as projected) ->
+    --   `p1_mut` and `p2_mut` MUST fall back to conservative shared `mem_disjoint(0)` while `p0_ro` stays detached!
+    let proj_em = [2u32, 77u32];
+    let out_proj =
+        lower_codegen_unit(
+            fc.ref,
+            ir.ref,
+            syms.ref,
+            info.ref,
+            fn_name,
+            sum_sep,
+            words_sep.as_slice(),
+            layouts.ref,
+            rodata.ref,
+            false,
+            .effect_members = proj_em.as_slice(),
+        )
+            .unwrap();
+    var p_loads = Vec<FlowNodeId>.new();
+    var p_stores = Vec<FlowNodeId>.new();
+    for i in 0usize..out_proj.graph.node_count() {
+        let nid = FlowNodeId.from_index(i).unwrap();
+        let hot = out_proj.graph.hot_row(nid).unwrap();
+        continue while hot.flags.is_dead;
+        if hot.op == .mem_load {
+            p_loads.push(nid);
+        } else if hot.op == .mem_store {
+            p_stores.push(nid);
+        }
+    }
+    let p_ld0 = p_loads.get(0usize).unwrap();
+    let p_st1 = p_stores.get(0usize).unwrap();
+    let p_st2 = p_stores.get(1usize).unwrap();
+    -- p0_ro is still whole-root separated from p1 and p2 (facts 0 and 1 are unprojected).
+    std.panic.assert(not out_proj.graph.hot_row(p_ld0).unwrap().flags.has_state_edge);
+    -- p1_mut and p2_mut only had a projected separation (fact 2), so both fall back to `mem_disjoint(0)`.
+    let pc1 = out_proj.graph.packet_state_in(out_proj.graph.decode_packet(p_st1).unwrap(), 0usize).unwrap();
+    let pc2 = out_proj.graph.packet_state_in(out_proj.graph.decode_packet(p_st2).unwrap(), 0usize).unwrap();
+    std.panic.assert_eq(pc1, pc2);
+    std.panic.assert_eq(out_proj.graph.state_chain_kind(pc1).unwrap(), ops.StateChainKind.mem_disjoint(0u32));
 }

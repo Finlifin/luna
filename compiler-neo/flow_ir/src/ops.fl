@@ -1246,8 +1246,8 @@ impl FlowFloatBinOp {
     -- Only complete hardware vectors are valid. Executing a wider
     -- division could raise exceptions in otherwise unused lanes.
     pub pure fn supports_packed_shape(bits: u32, lanes: u32) -> bool {
-        (bits == 32u32 and (lanes == 4u32 or lanes == 8u32))
-            or (bits == 64u32 and (lanes == 2u32 or lanes == 4u32))
+        (bits == 32u32 and (lanes == 4u32 or lanes == 8u32 or lanes == 16u32))
+            or (bits == 64u32 and (lanes == 2u32 or lanes == 4u32 or lanes == 8u32))
     }
 
     -- Preserve the operand order and the evaluation tree.

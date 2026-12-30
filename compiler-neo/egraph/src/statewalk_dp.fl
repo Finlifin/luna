@@ -12,16 +12,96 @@
       3. **宽度与前沿预算熔断**：一旦 `active_width > max_width`（默认 `MAX_STATEWALK_WIDTH = 8`）
          或展开状态超 `max_frontier_states`，无缝回退至每个类的 `ref_node`（100% 合法基准降码！）。
 -}
-use aegraph.AeSubOp;
+use aegraph.{AeSubOp, bit_width_of_ty}
 use builtin.math.{bit_and, bit_or}
 use errors.EGraphErr;
 use ids.{EClassId, ENodeId}
 use luna_base.TargetSpec;
-use luna_flow_ir.{FlowOpKind, TargetArch}
+use luna_flow_ir.{FlowFloatBinOp, FlowFloatUnOp, FlowOpKind, SimdSubOp, TargetArch}
+use luna_pipeline.{CoreModelInfo, CoreOpCosts, OpCostEntry, TuningFlags, TuningSnapshot}
 use slotted.{ENodeRow, SlottedEGraph}
 use std.mem.{AllocErr, Allocator, DefaultAllocator, alloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
+
+const DEFAULT_X86_64_TUNING: TuningSnapshot = TuningSnapshot {
+    arch: .x86_64,
+    model_id: 1u16,
+    preferred_vec_bytes: 16u8,
+    core: CoreModelInfo {
+        issue_width: 4u16,
+        micro_op_buffer: 168u16,
+        loop_micro_op_buffer: 28u16,
+        load_latency: 5u16,
+        high_latency: 25u16,
+        mispredict_penalty: 16u16,
+        loop_align_bytes: 16u8,
+    },
+    flags: TuningFlags {
+        vzeroupper: true,
+        macrofusion: true,
+        fast_15bytenop: true,
+        idivq_to_divl: true,
+    },
+}
+
+const DEFAULT_AARCH64_TUNING: TuningSnapshot = TuningSnapshot {
+    arch: .aarch64,
+    model_id: 101u16,
+    preferred_vec_bytes: 16u8,
+    core: CoreModelInfo {
+        issue_width: 3u16,
+        micro_op_buffer: 64u16,
+        loop_micro_op_buffer: 32u16,
+        load_latency: 4u16,
+        high_latency: 25u16,
+        mispredict_penalty: 12u16,
+        loop_align_bytes: 16u8,
+    },
+    flags: TuningFlags {
+        enable_select_opt: true,
+        fuse_aes: true,
+        fuse_adrp_add: true,
+        use_postra_scheduler: true,
+    },
+}
+
+const DEFAULT_WASM32_TUNING: TuningSnapshot = TuningSnapshot {
+    arch: .wasm32,
+    model_id: 201u16,
+    preferred_vec_bytes: 16u8,
+}
+
+pure fn default_tuning_for_arch(arch: TargetArch) -> TuningSnapshot {
+    arch match {
+        .aarch64 => DEFAULT_AARCH64_TUNING,
+        .wasm32 => DEFAULT_WASM32_TUNING,
+        _ => DEFAULT_X86_64_TUNING,
+    }
+}
+
+pure fn target_arch_from_tuning(tuning: TuningSnapshot) -> TargetArch {
+    tuning.arch match {
+        .aarch64 => .aarch64,
+        .wasm32 or .wasm64 => .wasm32,
+        _ => .x86_64,
+    }
+}
+
+pure fn cost_from_entry(
+    entry: OpCostEntry,
+    reg_pressure_delta: i16,
+    code_bytes: u16,
+    .frame_delta_bytes: u16 = 0u16,
+) -> MicroArchCost {
+    MicroArchCost {
+        latency_x10: entry.latency_x10.as(u32),
+        uops_x10: entry.uops_x10.as(u32),
+        reg_pressure_delta: reg_pressure_delta,
+        code_bytes: code_bytes,
+        frame_delta_bytes: frame_delta_bytes,
+    }
+}
 
 pub const MAX_STATEWALK_WIDTH: usize = 8usize;
 
@@ -65,7 +145,10 @@ pub struct StatewalkExtractorConfig {
     pub certified_frame_headroom: ?u32,
     pub prefer_code_size: bool,
     pub arch: TargetArch = .x86_64,
+    pub tuning: TuningSnapshot = DEFAULT_X86_64_TUNING,
 }
+
+pub typealias StatewalkConfig = StatewalkExtractorConfig;
 
 derive Clone, Copy, Eq, Debug for StatewalkExtractorConfig;
 
@@ -76,6 +159,7 @@ impl StatewalkExtractorConfig {
         certified_frame_headroom: null,
         prefer_code_size: false,
         arch: .x86_64,
+        tuning: DEFAULT_X86_64_TUNING,
     }
 
     pub const AARCH64_DEFAULT: Self = Self {
@@ -84,6 +168,7 @@ impl StatewalkExtractorConfig {
         certified_frame_headroom: null,
         prefer_code_size: false,
         arch: .aarch64,
+        tuning: DEFAULT_AARCH64_TUNING,
     }
 
     pub pure fn for_arch(arch: TargetArch) -> Self {
@@ -93,10 +178,37 @@ impl StatewalkExtractorConfig {
             certified_frame_headroom: null,
             prefer_code_size: false,
             arch: arch,
+            tuning: default_tuning_for_arch(arch),
         }
     }
 
     pub pure fn for_target(target: TargetSpec) -> Self = Self.for_arch(TargetArch.from_target_spec(target));
+
+    pub pure fn for_tuning(tuning: TuningSnapshot) -> Self {
+        Self {
+            max_width: MAX_STATEWALK_WIDTH,
+            max_frontier_states: 4096u32,
+            certified_frame_headroom: null,
+            prefer_code_size: false,
+            arch: target_arch_from_tuning(tuning),
+            tuning: tuning,
+        }
+    }
+
+    pub pure fn with_tuning(self, tuning: TuningSnapshot) -> Self {
+        var next = self;
+        next.arch = target_arch_from_tuning(tuning);
+        next.tuning = tuning;
+        next
+    }
+
+    pub pure fn cost_model(self) -> MicroarchCostModel {
+        if target_arch_from_tuning(self.tuning) == self.arch {
+            MicroarchCostModel { arch: self.arch, tuning: self.tuning }
+        } else {
+            MicroarchCostModel.for_arch(self.arch)
+        }
+    }
 }
 
 pub struct ExtractionPlan
@@ -113,9 +225,10 @@ where
     pub used_reference_fallback: bool,
 }
 
--- Target-parameterized microarchitectural cost model (x86-64 variable-length vs AArch64 fixed 4B).
+-- Target- and microarchitecture-parameterized cost model driven by `luna_pipeline.TuningSnapshot`.
 pub struct MicroarchCostModel {
     pub arch: TargetArch,
+    pub tuning: TuningSnapshot = DEFAULT_X86_64_TUNING,
 }
 
 derive Clone, Copy, Eq, Debug for MicroarchCostModel;
@@ -142,15 +255,25 @@ pure fn count_aarch64_movzk_insts(imm: u64) -> u32 {
 }
 
 impl MicroarchCostModel {
-    pub const X86_64: Self = Self { arch: .x86_64 }
+    pub const X86_64: Self = Self { arch: .x86_64, tuning: DEFAULT_X86_64_TUNING }
 
-    pub const AARCH64: Self = Self { arch: .aarch64 }
+    pub const AARCH64: Self = Self { arch: .aarch64, tuning: DEFAULT_AARCH64_TUNING }
 
-    pub const WASM32: Self = Self { arch: .wasm32 }
+    pub const WASM32: Self = Self { arch: .wasm32, tuning: DEFAULT_WASM32_TUNING }
 
-    pub pure fn for_arch(arch: TargetArch) -> Self = Self { arch: arch }
+    pub pure fn for_arch(arch: TargetArch) -> Self = Self {
+        arch: arch,
+        tuning: default_tuning_for_arch(arch),
+    }
 
     pub pure fn for_target(target: TargetSpec) -> Self = Self.for_arch(TargetArch.from_target_spec(target));
+
+    pub pure fn for_tuning(tuning: TuningSnapshot) -> Self = Self {
+        arch: target_arch_from_tuning(tuning),
+        tuning: tuning,
+    }
+
+    pub pure fn with_tuning(self, tuning: TuningSnapshot) -> Self = Self.for_tuning(tuning);
 
     pub pure fn const_int_materialization_cost(self, imm: u64) -> MicroArchCost {
         self.arch match {
@@ -216,351 +339,536 @@ impl MicroarchCostModel {
         }
     }
 
+    pub pure fn mem_load_cost(self, is_vector: bool) -> MicroArchCost {
+        let entry = if is_vector { self.tuning.costs.vec_load } else { self.tuning.costs.scalar_load }
+        let code_bytes: u16 = self.arch match {
+            .aarch64 => 4u16,
+            .wasm32 => 4u16,
+            _ => if is_vector { 6u16 } else { 6u16 },
+        }
+        cost_from_entry(entry, 1i16, code_bytes)
+    }
+
+    pub pure fn mem_store_cost(self, is_vector: bool) -> MicroArchCost {
+        let entry = if is_vector { self.tuning.costs.vec_store } else { self.tuning.costs.scalar_store }
+        let code_bytes: u16 = self.arch match {
+            .aarch64 => 4u16,
+            .wasm32 => 4u16,
+            _ => 6u16,
+        }
+        cost_from_entry(entry, 1i16, code_bytes)
+    }
+
+    pub pure fn branch_cost(self) -> MicroArchCost {
+        let code_bytes: u16 = self.arch match {
+            .aarch64 => 4u16,
+            .wasm32 => 3u16,
+            _ => 5u16,
+        }
+        cost_from_entry(self.tuning.costs.branch, 0i16, code_bytes)
+    }
+
+    -- Price 2-op vs 3-op address generation (`lea [base + idx*scale + disp]` / AArch64 `add + lsl`).
+    -- On `slow_3ops_lea` CPUs (Skylake/Cannonlake), penalizes 3-op LEA so Statewalk prefers `add + shl`;
+    -- on Zen 4 (`slow_3ops_lea == false`), keeps fast 3-op LEA below `add + shl`.
+    pub pure fn lea_cost(self, is_three_op: bool) -> MicroArchCost {
+        if self.arch == .aarch64 {
+            let entry = self.tuning.costs.int_alu;
+            return if is_three_op {
+                MicroArchCost {
+                    latency_x10: entry.latency_x10.as(u32).saturating_add(10u32),
+                    uops_x10: entry.uops_x10.as(u32),
+                    reg_pressure_delta: 0i16,
+                    code_bytes: 4u16,
+                    frame_delta_bytes: 0u16,
+                }
+            } else {
+                cost_from_entry(entry, 0i16, 4u16)
+            }
+        }
+        if not is_three_op {
+            return cost_from_entry(self.tuning.costs.int_alu, 0i16, 4u16);
+        }
+        let entry = self.tuning.costs.lea_3op;
+        if self.tuning.flags.slow_3ops_lea {
+            MicroArchCost {
+                latency_x10: entry.latency_x10.as(u32).saturating_add(10u32),
+                uops_x10: entry.uops_x10.as(u32).saturating_add(10u32),
+                reg_pressure_delta: 0i16,
+                code_bytes: 5u16,
+                frame_delta_bytes: 0u16,
+            }
+        } else {
+            let lat = if entry.latency_x10 == 30u16 { 15u32 } else { entry.latency_x10.as(u32) }
+            MicroArchCost {
+                latency_x10: lat,
+                uops_x10: entry.uops_x10.as(u32),
+                reg_pressure_delta: 0i16,
+                code_bytes: 4u16,
+                frame_delta_bytes: 0u16,
+            }
+        }
+    }
+
+    -- Price integer division / remainder using `tuning.costs.int_div` and `tuning.flags.idivq_to_divl`.
+    pub pure fn div_cost(self, is_rem: bool, .is_32bit: bool = false) -> MicroArchCost {
+        let entry = self.tuning.costs.int_div;
+        if self.arch == .aarch64 {
+            let base_lat = if entry.latency_x10 == 240u16 { 120u32 } else { entry.latency_x10.as(u32) }
+            let base_uops = if entry.uops_x10 == 100u16 { 20u32 } else { entry.uops_x10.as(u32) }
+            return if is_rem {
+                MicroArchCost {
+                    latency_x10: base_lat.saturating_add(30u32),
+                    uops_x10: base_uops.saturating_add(10u32),
+                    reg_pressure_delta: 1i16,
+                    code_bytes: 8u16,
+                    frame_delta_bytes: 0u16,
+                }
+            } else {
+                MicroArchCost {
+                    latency_x10: base_lat,
+                    uops_x10: base_uops,
+                    reg_pressure_delta: 0i16,
+                    code_bytes: 4u16,
+                    frame_delta_bytes: 0u16,
+                }
+            }
+        }
+        -- Include non-pipelined reciprocal throughput (`rthroughput_x10`) in scalarized division cost
+        -- so constant magic-division/remainder sequences stay profitable over `idiv`, while
+        -- `idivq_to_divl` still gives 32-bit division a clear advantage over 64-bit `idivq`.
+        var lat = entry.latency_x10.as(u32).saturating_add(entry.rthroughput_x10.as(u32).saturating_mul(3u32));
+        var uops = entry.uops_x10.as(u32);
+        var code_bytes: u16 = if is_32bit { 4u16 } else { 5u16 }
+        if is_32bit and self.tuning.flags.idivq_to_divl {
+            lat = entry.latency_x10.as(u32).saturating_add(entry.rthroughput_x10.as(u32));
+            uops = (uops / 2u32).max(30u32);
+        }
+        if is_rem {
+            lat = lat.saturating_add(10u32);
+            uops = uops.saturating_add(5u32);
+        }
+        MicroArchCost {
+            latency_x10: lat,
+            uops_x10: uops,
+            reg_pressure_delta: 2i16,
+            code_bytes: code_bytes,
+            frame_delta_bytes: 0u16,
+        }
+    }
+
+    -- Price `sbb reg, reg` carry-to-mask idiom with `tuning.flags.sbb_dep_breaking`.
+    pub pure fn sbb_mask_cost(self) -> MicroArchCost {
+        let alu = self.tuning.costs.int_alu;
+        if self.arch == .aarch64 {
+            return cost_from_entry(alu, 0i16, 4u16);
+        }
+        if self.tuning.flags.sbb_dep_breaking {
+            cost_from_entry(alu, 0i16, 3u16)
+        } else {
+            MicroArchCost {
+                latency_x10: alu.latency_x10.as(u32).saturating_add(10u32),
+                uops_x10: alu.uops_x10.as(u32).saturating_add(10u32),
+                reg_pressure_delta: 0i16,
+                code_bytes: 5u16,
+                frame_delta_bytes: 0u16,
+            }
+        }
+    }
+
+    -- Price bit-extraction / bit-counting ops (`pext`/`pdep`, `bextr`, `popcnt`, `tzcnt`, `lzcnt`, `sbfx`, `extr`).
+    pub pure fn bitextract_cost(self, sub_op: AeSubOp) -> MicroArchCost {
+        if self.arch == .aarch64 {
+            return sub_op match {
+                .bit_pext
+                or .bit_pdep =>
+                    MicroArchCost {
+                        latency_x10: 120u32,
+                        uops_x10: 80u32,
+                        reg_pressure_delta: 2i16,
+                        code_bytes: 32u16,
+                        frame_delta_bytes: 0u16,
+                    },
+                .bit_popcnt =>
+                    MicroArchCost {
+                        latency_x10: self.tuning.costs.popcnt.latency_x10.as(u32),
+                        uops_x10: 25u32,
+                        reg_pressure_delta: 0i16,
+                        code_bytes: 12u16,
+                        frame_delta_bytes: 0u16,
+                    },
+                .bit_tzcnt =>
+                    MicroArchCost {
+                        latency_x10: 20u32,
+                        uops_x10: 20u32,
+                        reg_pressure_delta: 0i16,
+                        code_bytes: 8u16,
+                        frame_delta_bytes: 0u16,
+                    },
+                .bit_bextr
+                or .bit_sbfx
+                or .bit_extr
+                or .bit_lzcnt => cost_from_entry(self.tuning.costs.int_alu, 0i16, 4u16),
+                _ => cost_from_entry(self.tuning.costs.int_alu, 0i16, 4u16),
+            }
+        }
+        sub_op match {
+            .bit_pext
+            or .bit_pdep => {
+                let entry = self.tuning.costs.pext;
+                let press: i16 = if entry.uops_x10 >= 40u16 { 1i16 } else { 0i16 }
+                cost_from_entry(entry, press, 5u16)
+            },
+            .bit_bextr => {
+                if self.tuning.flags.fast_bextr {
+                    MicroArchCost {
+                        latency_x10: self.tuning.costs.int_alu.latency_x10.as(u32),
+                        uops_x10: self.tuning.costs.int_alu.uops_x10.as(u32),
+                        reg_pressure_delta: 0i16,
+                        code_bytes: 5u16,
+                        frame_delta_bytes: 0u16,
+                    }
+                } else {
+                    MicroArchCost {
+                        latency_x10: 20u32,
+                        uops_x10: 20u32,
+                        reg_pressure_delta: 1i16,
+                        code_bytes: 5u16,
+                        frame_delta_bytes: 0u16,
+                    }
+                }
+            },
+            .bit_popcnt => {
+                let entry = self.tuning.costs.popcnt;
+                let extra_uops: u32 = if self.tuning.flags.false_deps_popcnt { 10u32 } else { 0u32 }
+                let extra_bytes: u16 = if self.tuning.flags.false_deps_popcnt { 3u16 } else { 0u16 }
+                MicroArchCost {
+                    latency_x10: entry.latency_x10.as(u32),
+                    uops_x10: entry.uops_x10.as(u32).saturating_add(extra_uops),
+                    reg_pressure_delta: 0i16,
+                    code_bytes: 5u16 + extra_bytes,
+                    frame_delta_bytes: 0u16,
+                }
+            },
+            .bit_tzcnt => {
+                let entry = self.tuning.costs.tzcnt;
+                let extra_uops: u32 = if self.tuning.flags.false_deps_tzcnt { 10u32 } else { 0u32 }
+                let extra_bytes: u16 = if self.tuning.flags.false_deps_tzcnt { 3u16 } else { 0u16 }
+                MicroArchCost {
+                    latency_x10: entry.latency_x10.as(u32),
+                    uops_x10: entry.uops_x10.as(u32).saturating_add(extra_uops),
+                    reg_pressure_delta: 0i16,
+                    code_bytes: 5u16 + extra_bytes,
+                    frame_delta_bytes: 0u16,
+                }
+            },
+            .bit_lzcnt => {
+                let entry = self.tuning.costs.lzcnt;
+                let base_lat = entry.latency_x10.as(u32);
+                let lat = if self.tuning.flags.fast_lzcnt and base_lat > 10u32 {
+                    base_lat.saturating_sub(15u32).max(10u32)
+                } else {
+                    base_lat
+                }
+                let extra_uops: u32 = if self.tuning.flags.false_deps_lzcnt { 10u32 } else { 0u32 }
+                let extra_bytes: u16 = if self.tuning.flags.false_deps_lzcnt { 3u16 } else { 0u16 }
+                MicroArchCost {
+                    latency_x10: lat,
+                    uops_x10: entry.uops_x10.as(u32).saturating_add(extra_uops),
+                    reg_pressure_delta: 0i16,
+                    code_bytes: 5u16 + extra_bytes,
+                    frame_delta_bytes: 0u16,
+                }
+            },
+            _ => cost_from_entry(self.tuning.costs.int_alu, 0i16, 4u16),
+        }
+    }
+
+    pub pure fn unop_cost(self, sub_op: AeSubOp) -> MicroArchCost {
+        let code4: u16 = if self.arch == .aarch64 { 4u16 } else { 3u16 }
+        sub_op match {
+            .bit_popcnt or .bit_tzcnt or .bit_lzcnt => self.bitextract_cost(sub_op),
+            .bit_blsr or .bit_blsi => {
+                if self.arch == .aarch64 {
+                    MicroArchCost {
+                        latency_x10: self.tuning.costs.int_alu.latency_x10.as(u32).saturating_mul(2u32),
+                        uops_x10: self.tuning.costs.int_alu.uops_x10.as(u32).saturating_mul(2u32),
+                        reg_pressure_delta: 0i16,
+                        code_bytes: 8u16,
+                        frame_delta_bytes: 0u16,
+                    }
+                } else {
+                    cost_from_entry(self.tuning.costs.int_alu, 0i16, 4u16)
+                }
+            },
+            .int_neg or .bit_not or .bit_rbit or .scalar_conv or .ptr_field =>
+                cost_from_entry(self.tuning.costs.int_alu, 0i16, code4),
+            _ => cost_from_entry(self.tuning.costs.int_alu, 0i16, code4),
+        }
+    }
+
+    pub pure fn float_cost(self, is_unary: bool, op_code: u32, .is_fma: bool = false) -> MicroArchCost {
+        let code_bytes: u16 = if self.arch == .aarch64 { 4u16 } else { 5u16 }
+        if is_fma {
+            return cost_from_entry(self.tuning.costs.fp_fma, 0i16, code_bytes);
+        }
+        if is_unary {
+            if op_code == FlowFloatUnOp.sqrt.code() {
+                var c = cost_from_entry(self.tuning.costs.fp_div, 0i16, code_bytes);
+                if self.tuning.flags.fast_scalar_fsqrt {
+                    c.latency_x10 = c.latency_x10.saturating_sub(20u32).max(self.tuning.costs.fp_mul.latency_x10.as(u32));
+                }
+                return c;
+            }
+            return cost_from_entry(self.tuning.costs.fp_add, 0i16, code_bytes);
+        }
+        when {
+            op_code == FlowFloatBinOp.mul.code() => cost_from_entry(self.tuning.costs.fp_mul, 0i16, code_bytes),
+            op_code == FlowFloatBinOp.div.code() or op_code == FlowFloatBinOp.rem.code() =>
+                cost_from_entry(self.tuning.costs.fp_div, 0i16, code_bytes),
+            else => cost_from_entry(self.tuning.costs.fp_add, 0i16, code_bytes),
+        }
+    }
+
+    pub pure fn simd_cost(
+        self,
+        sub_op: AeSubOp,
+        .simd_code: u32 = 0u32,
+        .is_crosslane: bool = false,
+    ) -> MicroArchCost {
+        let code_bytes: u16 = if self.arch == .aarch64 { 4u16 } else { 5u16 }
+        if sub_op == .simd_byte_lut {
+            var c = cost_from_entry(self.tuning.costs.vec_shuffle, 0i16, code_bytes);
+            if is_crosslane {
+                if not self.tuning.flags.fast_variable_crosslane_shuffle and self.arch == .x86_64 {
+                    c.latency_x10 = c.latency_x10.saturating_add(20u32);
+                    c.uops_x10 = c.uops_x10.saturating_add(10u32);
+                    c.code_bytes = 6u16;
+                }
+            } else if self.tuning.flags.fast_variable_perlane_shuffle and self.arch == .x86_64 {
+                c.latency_x10 = c.latency_x10.saturating_sub(5u32).max(10u32);
+            }
+            return c;
+        }
+        if sub_op == .simd_prefix_xor {
+            return cost_from_entry(self.tuning.costs.vec_alu, 0i16, code_bytes);
+        }
+        when {
+            simd_code == SimdSubOp.mul.code()
+                or simd_code == SimdSubOp.mul_u32_to_u64.code()
+                or simd_code == SimdSubOp.float_mul.code() =>
+                cost_from_entry(self.tuning.costs.vec_mul, 0i16, code_bytes),
+            simd_code == SimdSubOp.float_div.code() =>
+                cost_from_entry(self.tuning.costs.vec_div, 0i16, code_bytes),
+            simd_code == SimdSubOp.shuf_lut.code()
+                or simd_code == SimdSubOp.interleave_lo.code()
+                or simd_code == SimdSubOp.interleave_hi.code()
+                or simd_code == SimdSubOp.extract_lane.code()
+                or simd_code == SimdSubOp.splat.code() => {
+                var c = cost_from_entry(self.tuning.costs.vec_shuffle, 0i16, code_bytes);
+                if is_crosslane {
+                    if not self.tuning.flags.fast_variable_crosslane_shuffle and self.arch == .x86_64 {
+                        c.latency_x10 = c.latency_x10.saturating_add(20u32);
+                        c.uops_x10 = c.uops_x10.saturating_add(10u32);
+                        c.code_bytes = 6u16;
+                    }
+                } else if self.tuning.flags.fast_variable_perlane_shuffle and self.arch == .x86_64 {
+                    c.latency_x10 = c.latency_x10.saturating_sub(5u32).max(10u32);
+                }
+                c
+            },
+            else => cost_from_entry(self.tuning.costs.vec_alu, 0i16, code_bytes),
+        }
+    }
+
+    pub pure fn binop_cost(
+        self,
+        sub_op: AeSubOp,
+        .is_32bit: bool = false,
+        .is_var_shift: bool = false,
+    ) -> MicroArchCost {
+        let is_arm = self.arch == .aarch64;
+        let alu_bytes: u16 = if is_arm { 4u16 } else { 3u16 }
+        sub_op match {
+            .int_sdiv or .int_udiv => self.div_cost(false, .is_32bit = is_32bit),
+            .int_srem or .int_urem => self.div_cost(true, .is_32bit = is_32bit),
+            .int_mul =>
+                cost_from_entry(
+                    self.tuning.costs.int_mul,
+                    if is_arm { 0i16 } else { 1i16 },
+                    4u16,
+                ),
+            .int_madd or .int_msub =>
+                cost_from_entry(
+                    self.tuning.costs.int_mul,
+                    if is_arm { 0i16 } else { 1i16 },
+                    if is_arm { 4u16 } else { 5u16 },
+                ),
+            .int_mulhi_u or .int_mulhi_s => {
+                let entry = self.tuning.costs.int_mul;
+                MicroArchCost {
+                    latency_x10: entry.latency_x10.as(u32).saturating_add(5u32),
+                    uops_x10: if is_arm {
+                        entry.uops_x10.as(u32)
+                    } else {
+                        entry.uops_x10.as(u32).saturating_add(5u32)
+                    },
+                    reg_pressure_delta: if is_arm { 0i16 } else { 1i16 },
+                    code_bytes: 4u16,
+                    frame_delta_bytes: 0u16,
+                }
+            },
+            .int_mulhi_u32 or .int_mulhi_s32 => {
+                let entry = self.tuning.costs.int_mul;
+                MicroArchCost {
+                    latency_x10: if is_arm {
+                        entry.latency_x10.as(u32).saturating_add(5u32)
+                    } else {
+                        entry.latency_x10.as(u32)
+                    },
+                    uops_x10: if is_arm {
+                        entry.uops_x10.as(u32)
+                    } else {
+                        entry.uops_x10.as(u32).saturating_add(5u32)
+                    },
+                    reg_pressure_delta: 0i16,
+                    code_bytes: if is_arm { 4u16 } else { 6u16 },
+                    frame_delta_bytes: 0u16,
+                }
+            },
+            .bit_shl or .bit_shr or .bit_sar => {
+                let entry = if is_var_shift {
+                    self.tuning.costs.int_shift_var
+                } else {
+                    self.tuning.costs.int_shift
+                }
+                cost_from_entry(entry, 0i16, alu_bytes)
+            },
+            .bit_rotl or .bit_rotr =>
+                cost_from_entry(self.tuning.costs.int_shift, 0i16, 4u16),
+            .cmov_select or .csinc_select or .csinv_select or .csneg_select => {
+                let cmov_bytes: u16 = if is_arm {
+                    4u16
+                } else if self.tuning.flags.sbb_dep_breaking {
+                    3u16
+                } else {
+                    4u16
+                }
+                cost_from_entry(self.tuning.costs.cmov, 0i16, cmov_bytes)
+            },
+            .bit_andn => cost_from_entry(self.tuning.costs.int_alu, 0i16, 4u16),
+            .bit_bextr
+            or .bit_sbfx
+            or .bit_extr
+            or .bit_pext
+            or .bit_pdep
+            or .bit_popcnt
+            or .bit_tzcnt
+            or .bit_lzcnt => self.bitextract_cost(sub_op),
+            .bit_blsr or .bit_blsi => self.unop_cost(sub_op),
+            .int_add
+            or .int_sub
+            or .bit_and
+            or .bit_or
+            or .bit_xor
+            or .scalar_cmp => cost_from_entry(self.tuning.costs.int_alu, 0i16, alu_bytes),
+            _ =>
+                MicroArchCost {
+                    latency_x10: 15u32,
+                    uops_x10: 15u32,
+                    reg_pressure_delta: 0i16,
+                    code_bytes: 4u16,
+                    frame_delta_bytes: 0u16,
+                },
+        }
+    }
+
     pub pure fn node_cost(self, row: ENodeRow) -> MicroArchCost {
-        self.arch match {
-            .aarch64 => aarch64_microarch_cost(row),
-            _ => default_microarch_cost(row),
+        let op_code = row.op.code();
+        if op_code == FlowOpKind.stack_slot.code() {
+            return MicroArchCost {
+                latency_x10: 0u32,
+                uops_x10: 0u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 0u16,
+                frame_delta_bytes: 0u16,
+            }
+        }
+        if op_code == FlowOpKind.const_int.code() {
+            return self.const_int_materialization_cost(row.imm);
+        }
+        if op_code == FlowOpKind.mem_load.code() {
+            return self.mem_load_cost(false);
+        }
+        if op_code == FlowOpKind.mem_store.code() {
+            return self.mem_store_cost(false);
+        }
+        if op_code == FlowOpKind.simd_mem.code() {
+            let is_store = row.is_effectful or row.imm == 1u64;
+            return if is_store { self.mem_store_cost(true) } else { self.mem_load_cost(true) }
+        }
+        if
+            op_code == FlowOpKind.gamma_branch.code()
+                or op_code == FlowOpKind.gamma_switch.code()
+                or op_code == FlowOpKind.theta_loop.code()
+                or op_code == FlowOpKind.early_exit.code()
+        {
+            return self.branch_cost();
+        }
+        if op_code == FlowOpKind.osdc_drop_node.code() {
+            return MicroArchCost {
+                latency_x10: 20u32,
+                uops_x10: 20u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 12u16,
+                frame_delta_bytes: 32u16,
+            }
+        }
+
+        let is_32bit = if bit_width_of_ty(row.ty) is w? do { w <= 32u32 } else { false }
+        row.sub_op match {
+            .ptr_elem => {
+                let scale = bit_and(row.imm, 0xFFFF_FFFFu64);
+                let disp = row.imm.wrapping_shr(32u32);
+                let is_three_op =
+                    row.extra_class.is_some()
+                        or disp != 0u64
+                        or (scale > 1u64 and row.rhs_class.is_some());
+                self.lea_cost(is_three_op)
+            },
+            .ptr_field
+            or .int_neg
+            or .bit_not
+            or .bit_rbit
+            or .scalar_conv => self.unop_cost(row.sub_op),
+            .float_unary => self.float_cost(true, row.imm.as(u32)),
+            .float_binary =>
+                self.float_cost(false, row.imm.as(u32), .is_fma = row.extra_class.is_some()),
+            .simd_byte_lut => self.simd_cost(.simd_byte_lut, .is_crosslane = row.imm > 16u64),
+            .simd_prefix_xor => self.simd_cost(.simd_prefix_xor),
+            .simd_op => {
+                let simd_code = bit_and(row.imm, 0xFFFFu64).as(u32);
+                let lane_bits = bit_and(row.imm.wrapping_shr(16u32), 0xFFFFu64).as(u32);
+                let lanes = bit_and(row.imm.wrapping_shr(32u32), 0xFFFFu64).as(u32);
+                let is_crosslane = lane_bits.saturating_mul(lanes) > 128u32;
+                self.simd_cost(.simd_op, .simd_code = simd_code, .is_crosslane = is_crosslane)
+            },
+            _ => self.binop_cost(row.sub_op, .is_32bit = is_32bit),
         }
     }
 }
 
--- AArch64 fixed-4B microarchitecture cost model:
--- - Fixed 4B instruction size (vs x86-64 variable 3..10B);
--- - `movz`/`movk` immediate materialization cost scaled by non-zero 16-bit halfwords;
--- - Cheap 1-cycle (4B) `bic`, `csel`/`csinc`/`csinv`/`csneg`, `ubfx`/`sbfx`/`extr`, `rbit`, `clz`;
--- - Cheap fused `madd`/`msub` (3-cycle, 4B single instruction);
--- - Accurate multi-instruction costs for x86-only ops (`tzcnt` = `rbit+clz` 8B, `srem`/`urem` = `div+msub` 8B).
-pure fn aarch64_microarch_cost(row: ENodeRow) -> MicroArchCost {
-    if row.op.code() == FlowOpKind.stack_slot.code() {
-        return MicroArchCost {
-            latency_x10: 0u32,
-            uops_x10: 0u32,
-            reg_pressure_delta: 0i16,
-            code_bytes: 0u16,
-            frame_delta_bytes: 0u16,
-        }
-    }
-    if row.op.code() == FlowOpKind.const_int.code() {
-        return MicroarchCostModel.AARCH64.const_int_materialization_cost(row.imm);
-    }
-    if row.op.code() == FlowOpKind.mem_load.code() or row.op.code() == FlowOpKind.mem_store.code() {
-        return MicroArchCost {
-            latency_x10: 40u32,
-            uops_x10: 10u32,
-            reg_pressure_delta: 1i16,
-            code_bytes: 4u16,
-            frame_delta_bytes: 0u16,
-        }
-    }
-    if row.op.code() == FlowOpKind.osdc_drop_node.code() {
-        return MicroArchCost {
-            latency_x10: 20u32,
-            uops_x10: 20u32,
-            reg_pressure_delta: 0i16,
-            code_bytes: 12u16,
-            frame_delta_bytes: 32u16,
-        }
-    }
-    row.sub_op match {
-        .int_sdiv
-        or .int_udiv =>
-            MicroArchCost {
-                latency_x10: 120u32,
-                uops_x10: 20u32,
-                reg_pressure_delta: 0i16,
-                code_bytes: 4u16,
-                frame_delta_bytes: 0u16,
-            },
-        -- AArch64 computes remainder via `sdiv/udiv` + `msub` (2 fixed 4B instructions = 8B).
-        .int_srem
-        or .int_urem =>
-            MicroArchCost {
-                latency_x10: 150u32,
-                uops_x10: 30u32,
-                reg_pressure_delta: 1i16,
-                code_bytes: 8u16,
-                frame_delta_bytes: 0u16,
-            },
-        .int_mul =>
-            MicroArchCost {
-                latency_x10: 30u32,
-                uops_x10: 10u32,
-                reg_pressure_delta: 0i16,
-                code_bytes: 4u16,
-                frame_delta_bytes: 0u16,
-            },
-        -- Fused `madd`/`msub`: same 3-cycle latency & 4B size as `mul`, beating separate `mul` + `add`.
-        .int_madd
-        or .int_msub =>
-            MicroArchCost {
-                latency_x10: 30u32,
-                uops_x10: 10u32,
-                reg_pressure_delta: 0i16,
-                code_bytes: 4u16,
-                frame_delta_bytes: 0u16,
-            },
-        .int_mulhi_u
-        or .int_mulhi_s
-        or .int_mulhi_u32
-        or .int_mulhi_s32 =>
-            MicroArchCost {
-                latency_x10: 35u32,
-                uops_x10: 10u32,
-                reg_pressure_delta: 0i16,
-                code_bytes: 4u16,
-                frame_delta_bytes: 0u16,
-            },
-        -- Cheap single-cycle 4B AArch64 instructions: `bic`, `csel`/`csinc`/`csinv`/`csneg`,
-        -- `ubfx`/`sbfx`/`extr`, `rbit`, `clz`, `ror`, and standard ALU ops.
-        .bit_andn
-        or .cmov_select
-        or .csinc_select
-        or .csinv_select
-        or .csneg_select
-        or .bit_bextr
-        or .bit_sbfx
-        or .bit_extr
-        or .bit_rbit
-        or .bit_lzcnt
-        or .bit_rotr
-        or .bit_rotl
-        or .bit_shl
-        or .bit_shr
-        or .bit_sar
-        or .int_add
-        or .int_sub
-        or .int_neg
-        or .bit_and
-        or .bit_or
-        or .bit_xor
-        or .bit_not
-        or .scalar_cmp
-        or .scalar_conv
-        or .ptr_field =>
-            MicroArchCost {
-                latency_x10: 10u32,
-                uops_x10: 10u32,
-                reg_pressure_delta: 0i16,
-                code_bytes: 4u16,
-                frame_delta_bytes: 0u16,
-            },
-        -- `tzcnt` = `rbit` + `clz` (2 insts = 8B); `blsr`/`blsi` = `sub/neg` + `and` (2 insts = 8B).
-        .bit_tzcnt
-        or .bit_blsr
-        or .bit_blsi =>
-            MicroArchCost {
-                latency_x10: 20u32,
-                uops_x10: 20u32,
-                reg_pressure_delta: 0i16,
-                code_bytes: 8u16,
-                frame_delta_bytes: 0u16,
-            },
-        -- NEON `cnt` + `addv` for scalar popcnt (2-3 insts).
-        .bit_popcnt =>
-            MicroArchCost {
-                latency_x10: 30u32,
-                uops_x10: 25u32,
-                reg_pressure_delta: 0i16,
-                code_bytes: 12u16,
-                frame_delta_bytes: 0u16,
-            },
-        -- `pext`/`pdep` have no baseline AArch64 scalar instruction (emulated sequence).
-        .bit_pext
-        or .bit_pdep =>
-            MicroArchCost {
-                latency_x10: 120u32,
-                uops_x10: 80u32,
-                reg_pressure_delta: 2i16,
-                code_bytes: 32u16,
-                frame_delta_bytes: 0u16,
-            },
-        -- NEON `tbl` 16B byte lookup / SIMD ops / scaled address.
-        .simd_byte_lut
-        or .simd_prefix_xor
-        or .simd_op
-        or .ptr_elem =>
-            MicroArchCost {
-                latency_x10: 20u32,
-                uops_x10: 10u32,
-                reg_pressure_delta: 0i16,
-                code_bytes: 4u16,
-                frame_delta_bytes: 0u16,
-            },
-        .float_unary
-        or .float_binary =>
-            MicroArchCost {
-                latency_x10: 30u32,
-                uops_x10: 10u32,
-                reg_pressure_delta: 0i16,
-                code_bytes: 4u16,
-                frame_delta_bytes: 0u16,
-            },
-        _ =>
-            MicroArchCost {
-                latency_x10: 15u32,
-                uops_x10: 15u32,
-                reg_pressure_delta: 0i16,
-                code_bytes: 4u16,
-                frame_delta_bytes: 0u16,
-            },
-    }
+pub pure fn microarch_cost_for_tuning(tuning: TuningSnapshot, row: ENodeRow) -> MicroArchCost {
+    MicroarchCostModel.for_tuning(tuning).node_cost(row)
 }
 
 pub pure fn microarch_cost_for_arch(arch: TargetArch, row: ENodeRow) -> MicroArchCost {
     MicroarchCostModel.for_arch(arch).node_cost(row)
 }
 
--- 默认 x86-64 微架构代价模型（区分算术、乘除、移位、SIMD、内存与展开屏障）
+-- 默认 x86-64 微架构代价模型（委托给 `MicroarchCostModel.X86_64`）
 pub pure fn default_microarch_cost(row: ENodeRow) -> MicroArchCost {
-    if row.op.code() == FlowOpKind.stack_slot.code() {
-        return MicroArchCost {
-            latency_x10: 0u32,
-            uops_x10: 0u32,
-            reg_pressure_delta: 0i16,
-            code_bytes: 0u16,
-            frame_delta_bytes: 0u16,
-        }
-    }
-    if row.op.code() == FlowOpKind.const_int.code() {
-        return MicroArchCost {
-            latency_x10: 5u32,
-            uops_x10: 5u32,
-            reg_pressure_delta: 0i16,
-            code_bytes: 5u16,
-            frame_delta_bytes: 0u16,
-        }
-    }
-    if row.op.code() == FlowOpKind.mem_load.code() or row.op.code() == FlowOpKind.mem_store.code() {
-        return MicroArchCost {
-            latency_x10: 40u32,
-            uops_x10: 15u32,
-            reg_pressure_delta: 1i16,
-            code_bytes: 6u16,
-            frame_delta_bytes: 0u16,
-        }
-    }
-    if row.op.code() == FlowOpKind.osdc_drop_node.code() {
-        return MicroArchCost {
-            latency_x10: 20u32,
-            uops_x10: 20u32,
-            reg_pressure_delta: 0i16,
-            code_bytes: 12u16,
-            frame_delta_bytes: 32u16,
-        }
-    }
-    row.sub_op match {
-        .int_sdiv
-        or .int_udiv
-        or .int_srem
-        or .int_urem =>
-            MicroArchCost {
-                latency_x10: 800u32,
-                uops_x10: 150u32,
-                reg_pressure_delta: 2i16,
-                code_bytes: 5u16,
-                frame_delta_bytes: 0u16,
-            },
-        .int_mul =>
-            MicroArchCost {
-                latency_x10: 30u32,
-                uops_x10: 10u32,
-                reg_pressure_delta: 1i16,
-                code_bytes: 4u16,
-                frame_delta_bytes: 0u16,
-            },
-        .int_mulhi_u
-        or .int_mulhi_s =>
-            MicroArchCost {
-                latency_x10: 35u32,
-                uops_x10: 15u32,
-                reg_pressure_delta: 1i16,
-                code_bytes: 4u16,
-                frame_delta_bytes: 0u16,
-            },
-        .int_mulhi_u32
-        or .int_mulhi_s32 =>
-            MicroArchCost {
-                latency_x10: 30u32,
-                uops_x10: 15u32,
-                reg_pressure_delta: 0i16,
-                code_bytes: 6u16,
-                frame_delta_bytes: 0u16,
-            },
-        .bit_rotl
-        or .bit_rotr
-        or .bit_andn
-        or .bit_blsr
-        or .bit_blsi
-        or .cmov_select =>
-            MicroArchCost {
-                latency_x10: 10u32,
-                uops_x10: 10u32,
-                reg_pressure_delta: 0i16,
-                code_bytes: 4u16,
-                frame_delta_bytes: 0u16,
-            },
-        .bit_bextr
-        or .bit_popcnt
-        or .bit_tzcnt
-        or .bit_lzcnt
-        or .bit_pext
-        or .bit_pdep =>
-            MicroArchCost {
-                latency_x10: 20u32,
-                uops_x10: 10u32,
-                reg_pressure_delta: 0i16,
-                code_bytes: 5u16,
-                frame_delta_bytes: 0u16,
-            },
-        .simd_byte_lut
-        or .simd_prefix_xor
-        or .simd_op
-        or .ptr_elem =>
-            MicroArchCost {
-                latency_x10: 15u32,
-                uops_x10: 10u32,
-                reg_pressure_delta: 0i16,
-                code_bytes: 5u16,
-                frame_delta_bytes: 0u16,
-            },
-        .float_unary
-        or .float_binary =>
-            MicroArchCost {
-                latency_x10: 30u32,
-                uops_x10: 10u32,
-                reg_pressure_delta: 0i16,
-                code_bytes: 5u16,
-                frame_delta_bytes: 0u16,
-            },
-        .bit_shl
-        or .bit_shr
-        or .bit_sar
-        or .int_add
-        or .int_sub
-        or .int_neg
-        or .bit_and
-        or .bit_or
-        or .bit_xor
-        or .bit_not
-        or .scalar_cmp
-        or .scalar_conv
-        or .ptr_field =>
-            MicroArchCost {
-                latency_x10: 10u32,
-                uops_x10: 10u32,
-                reg_pressure_delta: 0i16,
-                code_bytes: 3u16,
-                frame_delta_bytes: 0u16,
-            },
-        _ =>
-            MicroArchCost {
-                latency_x10: 15u32,
-                uops_x10: 15u32,
-                reg_pressure_delta: 0i16,
-                code_bytes: 4u16,
-                frame_delta_bytes: 0u16,
-            },
-    }
+    MicroarchCostModel.X86_64.node_cost(row)
 }
 
 pure fn consumes_state(user: ENodeRow, producer: ENodeRow) -> bool {
@@ -698,6 +1006,7 @@ where
     quote alloc: lift *A,
     outcomes modify(eg) and alloc_effect(alloc) and read(roots),
 {
+    let cost_model = cfg.cost_model();
     let n = eg.class_count();
     var chosen = Vec<?ENodeId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
     for _ in 0usize..n {
@@ -731,7 +1040,7 @@ where
         }
         chosen.set(root.index(), id);
         let row = eg.node_row(id).ok_or(EGraphErr.InvalidNodeId)!;
-        let mc = microarch_cost_for_arch(cfg.arch, row);
+        let mc = cost_model.node_cost(row);
         cost = cost.saturating_add(mc.scalarize(cfg.prefer_code_size));
         frame = frame.saturating_add(mc.frame_delta_bytes.as(u32));
         if cfg.certified_frame_headroom is limit? do {
@@ -1124,6 +1433,7 @@ where
     outcomes modify(eg) and alloc_effect(alloc) and read(roots),
 {
     return error EGraphErr.InvalidClassId while roots.is_empty();
+    let cost_model = cfg.cost_model();
     let order = WalkOrder<.A = A, .allocator = alloc>.try_build(eg, roots)!;
     var current = Frontier<.A = A, .allocator = alloc>.try_new()!;
     var next = Frontier<.A = A, .allocator = alloc>.try_new()!;
@@ -1195,7 +1505,7 @@ where
                     cur = row.next_in_class;
                     explored = explored.saturating_add(1u32);
                     continue while not can_materialize(eg, row);
-                    let mc = microarch_cost_for_arch(cfg.arch, row);
+                    let mc = cost_model.node_cost(row);
                     var trial = state;
                     trial.cost = trial.cost.saturating_add(mc.scalarize(cfg.prefer_code_size));
                     trial.frame = trial.frame.saturating_add(mc.frame_delta_bytes.as(u32));
@@ -1495,4 +1805,249 @@ test aarch64_microarch_cost_model_and_statewalk_extraction {
     std
         .panic
         .assert_eq(microarch_cost_for_arch(.aarch64, eg.node_row(bic_choice).unwrap()).code_bytes, 4u16);
+}
+
+test statewalk_tuning_snapshot_cost_model_and_candidate_flips {
+    let zen4 = TuningSnapshot.zen4();
+    let skylake = TuningSnapshot.skylake();
+
+    var slow_pext = zen4;
+    slow_pext.costs.pext = OpCostEntry { latency_x10: 180u16, rthroughput_x10: 180u16, uops_x10: 70u16 };
+    slow_pext = slow_pext.finalize();
+
+    let zen4_m = MicroarchCostModel.for_tuning(zen4);
+    let skl_m = MicroarchCostModel.for_tuning(skylake);
+    let slow_pext_m = MicroarchCostModel.for_tuning(slow_pext);
+
+    -- 1. False dependency penalties (`false_deps_popcnt` / `false_deps_tzcnt` / `false_deps_lzcnt`)
+    --    and `fast_lzcnt`: Skylake pays +1 uop (+10 uops_x10) and +3B on `popcnt`, Zen 4 pays 0.
+    let pop_zen4 = zen4_m.bitextract_cost(.bit_popcnt);
+    let pop_skl = skl_m.bitextract_cost(.bit_popcnt);
+    std.panic.assert_eq(pop_skl.uops_x10, pop_zen4.uops_x10 + 10u32);
+    std.panic.assert_eq(pop_skl.code_bytes, pop_zen4.code_bytes + 3u16);
+    std.panic.assert(pop_zen4.scalarize(false) < pop_skl.scalarize(false));
+
+    var false_dep_all = zen4;
+    false_dep_all.flags.false_deps_tzcnt = true;
+    false_dep_all.flags.false_deps_lzcnt = true;
+    let fd_m = MicroarchCostModel.for_tuning(false_dep_all);
+    std.panic.assert_eq(fd_m.bitextract_cost(.bit_tzcnt).uops_x10, zen4_m.bitextract_cost(.bit_tzcnt).uops_x10 + 10u32);
+    std.panic.assert_eq(fd_m.bitextract_cost(.bit_tzcnt).code_bytes, zen4_m.bitextract_cost(.bit_tzcnt).code_bytes + 3u16);
+    std.panic.assert_eq(fd_m.bitextract_cost(.bit_lzcnt).uops_x10, zen4_m.bitextract_cost(.bit_lzcnt).uops_x10 + 10u32);
+    std.panic.assert_eq(fd_m.bitextract_cost(.bit_lzcnt).code_bytes, zen4_m.bitextract_cost(.bit_lzcnt).code_bytes + 3u16);
+    -- Zen 4 `fast_lzcnt` strictly beats Skylake `lzcnt`.
+    std.panic.assert(zen4_m.bitextract_cost(.bit_lzcnt).latency_x10 < skl_m.bitextract_cost(.bit_lzcnt).latency_x10);
+
+    -- 2. `idivq_to_divl`, `sbb_dep_breaking`, `fast_variable_crosslane_shuffle`, and all `CoreOpCosts` lanes.
+    let div64 = zen4_m.div_cost(false, .is_32bit = false);
+    let div32 = zen4_m.div_cost(false, .is_32bit = true);
+    std.panic.assert(div32.scalarize(false) < div64.scalarize(false));
+    var no_divl = zen4;
+    no_divl.flags.idivq_to_divl = false;
+    let no_divl_m = MicroarchCostModel.for_tuning(no_divl);
+    std.panic.assert_eq(no_divl_m.div_cost(false, .is_32bit = true).latency_x10, div64.latency_x10);
+
+    std.panic.assert(zen4_m.sbb_mask_cost().scalarize(false) < skl_m.sbb_mask_cost().scalarize(false));
+    std.panic.assert(zen4_m.binop_cost(.cmov_select).code_bytes < skl_m.binop_cost(.cmov_select).code_bytes);
+
+    let xlane_skl = skl_m.simd_cost(.simd_byte_lut, .is_crosslane = true);
+    let xlane_zen4 = zen4_m.simd_cost(.simd_byte_lut, .is_crosslane = true);
+    std.panic.assert(xlane_skl.scalarize(false) < xlane_zen4.scalarize(false));
+
+    var custom = zen4;
+    custom.costs.int_alu = OpCostEntry { latency_x10: 20u16, rthroughput_x10: 5u16, uops_x10: 15u16 };
+    custom.costs.int_mul = OpCostEntry { latency_x10: 50u16, rthroughput_x10: 10u16, uops_x10: 20u16 };
+    custom.costs.int_shift = OpCostEntry { latency_x10: 25u16, rthroughput_x10: 5u16, uops_x10: 10u16 };
+    custom.costs.cmov = OpCostEntry { latency_x10: 25u16, rthroughput_x10: 10u16, uops_x10: 20u16 };
+    custom.costs.fp_add = OpCostEntry { latency_x10: 45u16, rthroughput_x10: 5u16, uops_x10: 10u16 };
+    custom.costs.fp_mul = OpCostEntry { latency_x10: 55u16, rthroughput_x10: 5u16, uops_x10: 10u16 };
+    custom.costs.fp_div = OpCostEntry { latency_x10: 190u16, rthroughput_x10: 60u16, uops_x10: 20u16 };
+    custom.costs.fp_fma = OpCostEntry { latency_x10: 60u16, rthroughput_x10: 5u16, uops_x10: 10u16 };
+    custom.costs.vec_alu = OpCostEntry { latency_x10: 22u16, rthroughput_x10: 5u16, uops_x10: 10u16 };
+    custom.costs.vec_mul = OpCostEntry { latency_x10: 52u16, rthroughput_x10: 5u16, uops_x10: 10u16 };
+    custom.costs.vec_div = OpCostEntry { latency_x10: 210u16, rthroughput_x10: 60u16, uops_x10: 20u16 };
+    custom.costs.vec_shuffle = OpCostEntry { latency_x10: 35u16, rthroughput_x10: 10u16, uops_x10: 10u16 };
+    custom.costs.vec_load = OpCostEntry { latency_x10: 90u16, rthroughput_x10: 5u16, uops_x10: 10u16 };
+    custom.costs.vec_store = OpCostEntry { latency_x10: 25u16, rthroughput_x10: 10u16, uops_x10: 20u16 };
+    custom.costs.scalar_load = OpCostEntry { latency_x10: 55u16, rthroughput_x10: 5u16, uops_x10: 10u16 };
+    custom.costs.scalar_store = OpCostEntry { latency_x10: 22u16, rthroughput_x10: 10u16, uops_x10: 10u16 };
+    custom.costs.branch = OpCostEntry { latency_x10: 18u16, rthroughput_x10: 5u16, uops_x10: 10u16 };
+    let cm = MicroarchCostModel.for_tuning(custom);
+    std.panic.assert_eq(cm.binop_cost(.int_add).latency_x10, 20u32);
+    std.panic.assert_eq(cm.binop_cost(.int_mul).latency_x10, 50u32);
+    std.panic.assert_eq(cm.binop_cost(.bit_shl).latency_x10, 25u32);
+    std.panic.assert_eq(cm.binop_cost(.cmov_select).latency_x10, 25u32);
+    std.panic.assert_eq(cm.float_cost(false, FlowFloatBinOp.add.code()).latency_x10, 45u32);
+    std.panic.assert_eq(cm.float_cost(false, FlowFloatBinOp.mul.code()).latency_x10, 55u32);
+    std.panic.assert_eq(cm.float_cost(false, FlowFloatBinOp.div.code()).latency_x10, 190u32);
+    std.panic.assert_eq(cm.float_cost(false, FlowFloatBinOp.add.code(), .is_fma = true).latency_x10, 60u32);
+    std.panic.assert_eq(cm.simd_cost(.simd_op, .simd_code = SimdSubOp.add.code()).latency_x10, 22u32);
+    std.panic.assert_eq(cm.simd_cost(.simd_op, .simd_code = SimdSubOp.mul.code()).latency_x10, 52u32);
+    std.panic.assert_eq(cm.simd_cost(.simd_op, .simd_code = SimdSubOp.float_div.code()).latency_x10, 210u32);
+    std.panic.assert_eq(cm.simd_cost(.simd_op, .simd_code = SimdSubOp.shuf_lut.code()).latency_x10, 30u32);
+    std.panic.assert_eq(cm.mem_load_cost(true).latency_x10, 90u32);
+    std.panic.assert_eq(cm.mem_store_cost(true).latency_x10, 25u32);
+    std.panic.assert_eq(cm.mem_load_cost(false).latency_x10, 55u32);
+    std.panic.assert_eq(cm.mem_store_cost(false).latency_x10, 22u32);
+    std.panic.assert_eq(cm.branch_cost().latency_x10, 18u32);
+
+    -- 3. Controlled Statewalk DP candidate flip: 3-op LEA (`ptr_elem`) vs `add + shl`
+    --    Zen 4 (`slow_3ops_lea == false`) picks `ptr_elem`; Skylake (`slow_3ops_lea == true`) flips to `add + shl`;
+    --    reverting `slow_3ops_lea` back to `false` recovers `ptr_elem`!
+    var sem_pool = luna_pool.SemanticPool.new();
+    let u64_ty = luna_pool.TypeId.from_term(sem_pool.ref, luna_pool.TermId.ty_u64).unwrap();
+    var eg = SlottedEGraph.new();
+    let zc = luna_base.Digest128.ZERO;
+    let base = eg
+        .try_add_node(.stack_slot, .none, u64_ty, null, null, null, 1u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("base"),
+    }
+    let idx = eg
+        .try_add_node(.stack_slot, .none, u64_ty, null, null, null, 2u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("idx"),
+    }
+    let sh_k = eg
+        .try_add_node(.stack_slot, .none, u64_ty, null, null, null, 3u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("sh_k"),
+    }
+    let shl_idx = eg
+        .try_add_node(.int_binary, .bit_shl, u64_ty, idx, sh_k, null, 0u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("shl_idx"),
+    }
+    let add_shl = eg
+        .try_add_node(.int_binary, .int_add, u64_ty, base, shl_idx, null, 0u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("add_shl"),
+    }
+    -- `ptr_elem(base, idx, scale=4, disp=16)`: 3-op LEA
+    let lea_imm = bit_or(4u64, 16u64.wrapping_shl(32u32));
+    let lea3 = eg
+        .try_add_node(.ptr_elem, .ptr_elem, u64_ty, base, idx, null, lea_imm, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("lea3"),
+    }
+    let _ = eg.try_union_applied(add_shl, lea3)! {
+        _ => std.panic.panic("union lea3"),
+    }
+
+    let plan_lea_zen4 = try_extract_statewalk_dp(
+        eg.ref,
+        add_shl.class_id,
+        StatewalkExtractorConfig.for_tuning(zen4),
+    )! {
+        _ => std.panic.panic("extract lea zen4"),
+    }
+    let c_lea_zen4 = plan_lea_zen4.chosen_nodes.get(eg.find(add_shl.class_id).index()).unwrap().unwrap();
+    std.panic.assert_eq(eg.node_row(c_lea_zen4).unwrap().sub_op, AeSubOp.ptr_elem);
+
+    let plan_lea_skl = try_extract_statewalk_dp(
+        eg.ref,
+        add_shl.class_id,
+        StatewalkExtractorConfig.for_tuning(skylake),
+    )! {
+        _ => std.panic.panic("extract lea skl"),
+    }
+    let c_lea_skl = plan_lea_skl.chosen_nodes.get(eg.find(add_shl.class_id).index()).unwrap().unwrap();
+    std.panic.assert_eq(eg.node_row(c_lea_skl).unwrap().sub_op, AeSubOp.int_add);
+
+    var skl_fast_lea = skylake;
+    skl_fast_lea.flags.slow_3ops_lea = false;
+    let plan_lea_reverted = try_extract_statewalk_dp(
+        eg.ref,
+        add_shl.class_id,
+        StatewalkExtractorConfig.for_tuning(skl_fast_lea),
+    )! {
+        _ => std.panic.panic("extract lea reverted"),
+    }
+    let c_lea_rev = plan_lea_reverted.chosen_nodes.get(eg.find(add_shl.class_id).index()).unwrap().unwrap();
+    std.panic.assert_eq(eg.node_row(c_lea_rev).unwrap().sub_op, AeSubOp.ptr_elem);
+
+    -- 4. Controlled Statewalk DP candidate flip: `pext` vs shift+mask+or chain
+    --    Zen 4 fast 3-cycle `pext` wins; slow microcoded `pext` flips to shift+mask;
+    --    reverting `costs.pext` recovers `bit_pext`!
+    let mask_a = eg
+        .try_add_node(.stack_slot, .none, u64_ty, null, null, null, 4u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("mask_a"),
+    }
+    let shr_v = eg
+        .try_add_node(.int_binary, .bit_shr, u64_ty, base, sh_k, null, 0u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("shr_v"),
+    }
+    let and_v = eg
+        .try_add_node(.int_binary, .bit_and, u64_ty, shr_v, mask_a, null, 0u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("and_v"),
+    }
+    let shift_mask_chain = eg
+        .try_add_node(.int_binary, .bit_or, u64_ty, and_v, idx, null, 0u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("shift_mask_chain"),
+    }
+    let pext_node = eg
+        .try_add_node(.int_binary, .bit_pext, u64_ty, base, mask_a, null, 0u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("pext_node"),
+    }
+    let _ = eg.try_union_applied(shift_mask_chain, pext_node)! {
+        _ => std.panic.panic("union pext"),
+    }
+
+    let plan_pext_zen4 = try_extract_statewalk_dp(
+        eg.ref,
+        shift_mask_chain.class_id,
+        StatewalkExtractorConfig.for_tuning(zen4),
+    )! {
+        _ => std.panic.panic("extract pext zen4"),
+    }
+    let c_pext_zen4 =
+        plan_pext_zen4.chosen_nodes.get(eg.find(shift_mask_chain.class_id).index()).unwrap().unwrap();
+    std.panic.assert_eq(eg.node_row(c_pext_zen4).unwrap().sub_op, AeSubOp.bit_pext);
+
+    let plan_pext_slow = try_extract_statewalk_dp(
+        eg.ref,
+        shift_mask_chain.class_id,
+        StatewalkExtractorConfig.for_tuning(slow_pext),
+    )! {
+        _ => std.panic.panic("extract pext slow"),
+    }
+    let c_pext_slow =
+        plan_pext_slow.chosen_nodes.get(eg.find(shift_mask_chain.class_id).index()).unwrap().unwrap();
+    std.panic.assert_eq(eg.node_row(c_pext_slow).unwrap().sub_op, AeSubOp.bit_or);
+    std.panic.assert(slow_pext_m.bitextract_cost(.bit_pext).scalarize(false) > zen4_m.bitextract_cost(.bit_pext).scalarize(false));
+
+    var pext_reverted = slow_pext;
+    pext_reverted.costs.pext = zen4.costs.pext;
+    let plan_pext_rev = try_extract_statewalk_dp(
+        eg.ref,
+        shift_mask_chain.class_id,
+        StatewalkExtractorConfig.for_tuning(pext_reverted),
+    )! {
+        _ => std.panic.panic("extract pext rev"),
+    }
+    let c_pext_rev =
+        plan_pext_rev.chosen_nodes.get(eg.find(shift_mask_chain.class_id).index()).unwrap().unwrap();
+    std.panic.assert_eq(eg.node_row(c_pext_rev).unwrap().sub_op, AeSubOp.bit_pext);
+
+    -- 5. Controlled Statewalk DP candidate flip: `bextr` (`fast_bextr`) vs `shr + and`
+    let bextr_node = eg
+        .try_add_node(.int_binary, .bit_bextr, u64_ty, base, mask_a, null, 0u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("bextr_node"),
+    }
+    let _ = eg.try_union_applied(and_v, bextr_node)! {
+        _ => std.panic.panic("union bextr"),
+    }
+    let plan_bextr_zen4 = try_extract_statewalk_dp(
+        eg.ref,
+        and_v.class_id,
+        StatewalkExtractorConfig.for_tuning(zen4),
+    )! {
+        _ => std.panic.panic("extract bextr zen4"),
+    }
+    let c_bextr_zen4 = plan_bextr_zen4.chosen_nodes.get(eg.find(and_v.class_id).index()).unwrap().unwrap();
+    std.panic.assert_eq(eg.node_row(c_bextr_zen4).unwrap().sub_op, AeSubOp.bit_bextr);
+
+    let plan_bextr_skl = try_extract_statewalk_dp(
+        eg.ref,
+        and_v.class_id,
+        StatewalkExtractorConfig.for_tuning(skylake),
+    )! {
+        _ => std.panic.panic("extract bextr skl"),
+    }
+    let c_bextr_skl = plan_bextr_skl.chosen_nodes.get(eg.find(and_v.class_id).index()).unwrap().unwrap();
+    std.panic.assert_eq(eg.node_row(c_bextr_skl).unwrap().sub_op, AeSubOp.bit_and);
 }

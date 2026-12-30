@@ -43,8 +43,8 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// Invalidate images whose effect signatures included control-supplied parameters.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4B42; // "FCU_FLKB"
+/// Invalidate images when semantic metadata layout changes (`template where` persistence).
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4B43; // "FCU_FLKC"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSMA`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
@@ -103,8 +103,15 @@ const PRES_MEMBER_DEFAULTS: u32 = 1 << 18;
 
 /// Concentrated `.BitVec'builtin` type-constructor binding marker (zero payload bytes).
 const PRES_BUILTIN_BITVEC: u32 = 1 << 19;
+
 /// An effect's control-supplied parameter is absent from the requester signature.
 const PRES_EFFECT_CATCH: u32 = 1 << 20;
+
+/// Elaborated `template where` descriptor (`WhereTemplateData`).
+const PRES_WHERE_TEMPLATE: u32 = 1 << 21;
+
+/// Expanded host clause bindings (`ExpandedHostClauses`).
+const PRES_EXPANDED_CLAUSES: u32 = 1 << 22;
 
 // ── TermSection Compact Codec Tags ──────────────────────────────────────────
 
@@ -219,6 +226,10 @@ const TTAG_VAL_FLOAT16: u8 = 53;
 const TTAG_VAL_BFLOAT16: u8 = 54;
 
 const TTAG_REFINED_CALLBACK: u8 = 55;
+
+const TTAG_COMPUTATION_LAYERED: u8 = 56;
+
+const TTAG_VAL_TYPED_RECORD: u8 = 57;
 
 struct TermFlimgEncoder<'a> {
     fcu: &'a Fcu,
@@ -467,6 +478,7 @@ impl<'a> TermFlimgEncoder<'a> {
                             .map(|&a| self.encode_term(a, depth + 1))
                             .collect();
                         encoded_effs.push(d);
+                        encoded_effs.push(eff.layer);
                         encoded_effs.push(args.len() as u32);
                         encoded_effs.extend_from_slice(&args);
                     }
@@ -474,7 +486,7 @@ impl<'a> TermFlimgEncoder<'a> {
                     self.builder.term_extra.push(res);
                     self.builder.term_extra.push(effects.len() as u32);
                     self.builder.term_extra.extend_from_slice(&encoded_effs);
-                    self.push_node(TTAG_COMPUTATION, off)
+                    self.push_node(TTAG_COMPUTATION_LAYERED, off)
                 }
                 TermData::Tuple(elems) => {
                     let encoded: Vec<u32> = elems
@@ -774,15 +786,28 @@ impl<'a> TermFlimgEncoder<'a> {
                     self.push_node(TTAG_VAL_LIST_CONCAT, off)
                 }
                 TermData::ValRecord(fields) => {
-                    let mut pairs = Vec::with_capacity(fields.len() * 2);
-                    for (sym, fv) in fields {
-                        pairs.push(self.encode_sym(sym));
-                        pairs.push(self.encode_term(fv, depth + 1));
+                    if let Some(typed) = self.fcu.pool.view_typed_record(term) {
+                        let mut triples = Vec::with_capacity(typed.len() * 3);
+                        for (sym, fty, fv) in typed {
+                            triples.push(self.encode_sym(sym));
+                            triples.push(self.encode_term(fty, depth + 1));
+                            triples.push(self.encode_term(fv, depth + 1));
+                        }
+                        let off = self.builder.term_extra.len() as u32;
+                        self.builder.term_extra.push((triples.len() / 3) as u32);
+                        self.builder.term_extra.extend_from_slice(&triples);
+                        self.push_node(TTAG_VAL_TYPED_RECORD, off)
+                    } else {
+                        let mut pairs = Vec::with_capacity(fields.len() * 2);
+                        for (sym, fv) in fields {
+                            pairs.push(self.encode_sym(sym));
+                            pairs.push(self.encode_term(fv, depth + 1));
+                        }
+                        let off = self.builder.term_extra.len() as u32;
+                        self.builder.term_extra.push((pairs.len() / 2) as u32);
+                        self.builder.term_extra.extend_from_slice(&pairs);
+                        self.push_node(TTAG_VAL_RECORD, off)
                     }
-                    let off = self.builder.term_extra.len() as u32;
-                    self.builder.term_extra.push((pairs.len() / 2) as u32);
-                    self.builder.term_extra.extend_from_slice(&pairs);
-                    self.push_node(TTAG_VAL_RECORD, off)
                 }
                 TermData::ClosureContextValue(elems) => {
                     let encoded: Vec<u32> = elems
@@ -1131,6 +1156,45 @@ fn decode_flimg_term_table(
                             result,
                         },
                     )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_COMPUTATION_LAYERED => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let result = decoded
+                        .get(extra[off] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let op_count = extra[off + 1] as usize;
+                    let mut cur = off + 2;
+                    let mut arg_vecs: Vec<(DeclId, u32, Vec<TermId>)> =
+                        Vec::with_capacity(op_count);
+                    for _ in 0..op_count {
+                        if cur + 3 > extra.len() {
+                            break;
+                        }
+                        let decl = flimg.resolve_disk_decl(extra[cur]);
+                        let layer = extra[cur + 1];
+                        let alen = extra[cur + 2] as usize;
+                        cur += 3;
+                        let mut args = Vec::with_capacity(alen);
+                        for j in 0..alen {
+                            let a = extra
+                                .get(cur + j)
+                                .and_then(|&idx| decoded.get(idx as usize).copied())
+                                .unwrap_or(TermId::ANY_TYPE);
+                            args.push(a);
+                        }
+                        cur += alen;
+                        arg_vecs.push((decl, layer, args));
+                    }
+                    let eff_refs: Vec<(EffectOpRef<'_>, u32)> = arg_vecs
+                        .iter()
+                        .map(|(decl, layer, args)| (EffectOpRef { decl: *decl, args }, *layer))
+                        .collect();
+                    pool.intern_computation_layered(ThreadId::MAIN, &eff_refs, result)
                 } else {
                     TermId::ANY_TYPE
                 }
@@ -1675,6 +1739,32 @@ fn decode_flimg_term_table(
                     TermId::ANY_TYPE
                 }
             }
+            TTAG_VAL_TYPED_RECORD => {
+                let off = d as usize;
+                if off < extra.len() {
+                    let len = extra[off] as usize;
+                    let mut fields = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let base = off + 1 + j * 3;
+                        if base + 2 >= extra.len() {
+                            break;
+                        }
+                        let sym = intern_flimg_str(str_pool, pool, sym_cache, extra[base]);
+                        let fty = decoded
+                            .get(extra[base + 1] as usize)
+                            .copied()
+                            .unwrap_or(TermId::ANY_TYPE);
+                        let fv = decoded
+                            .get(extra[base + 2] as usize)
+                            .copied()
+                            .unwrap_or(TermId::ANY_TYPE);
+                        fields.push((sym, fty, fv));
+                    }
+                    pool.intern_term(ThreadId::MAIN, &TermKey::ValTypedRecord(&fields))
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
             TTAG_CLOSURE_CTX_VAL => {
                 let off = d as usize;
                 if off < extra.len() {
@@ -2158,6 +2248,57 @@ struct RawSynthMethodRec {
     type_bindings: Vec<(u32, u32)>,
 }
 
+enum RawWhereTemplateSlot {
+    Open {
+        name_str: u32,
+        open_index: u32,
+        sort: u8,
+        domain: u32,
+        default_val: u32,
+        is_variadic: bool,
+        is_quote: bool,
+        span_lo: u32,
+        span_hi: u32,
+    },
+    Fixed {
+        name_str: u32,
+        term: u32,
+        domain: u32,
+        sort: u8,
+        is_quote: bool,
+        span_lo: u32,
+        span_hi: u32,
+    },
+}
+
+struct RawWhereTemplateRec {
+    span_lo: u32,
+    span_hi: u32,
+    slots: Vec<RawWhereTemplateSlot>,
+    capabilities: Vec<RawClause>,
+    referenced_templates: Vec<u32>,
+}
+
+enum RawExpandedClauseEntry {
+    Open {
+        name_str: u32,
+        def_id: Option<(u32, u32)>,
+        open_index: u32,
+        domain: u32,
+        sort: u8,
+        is_quote: bool,
+        is_variadic: bool,
+    },
+    Fixed {
+        name_str: u32,
+        def_id: Option<(u32, u32)>,
+        term: u32,
+        domain: u32,
+        sort: u8,
+        is_quote: bool,
+    },
+}
+
 struct RawDeclMetaRec {
     parent_disk: u32,
     module_rel: u32,
@@ -2181,6 +2322,8 @@ struct RawDeclMetaRec {
     symbol_enum_syms: Option<Vec<u32>>,
     member_default_terms: Option<Vec<u32>>,
     is_builtin_bitvec: bool,
+    where_template: Option<RawWhereTemplateRec>,
+    expanded_clauses: Option<Vec<RawExpandedClauseEntry>>,
 }
 
 fn decode_semantic_meta_blob(
@@ -2525,6 +2668,97 @@ fn decode_semantic_meta_blob(
             None
         };
         let is_builtin_bitvec = (mask & PRES_BUILTIN_BITVEC) != 0;
+        let where_template = if (mask & PRES_WHERE_TEMPLATE) != 0 {
+            let span_lo = r.get_u32()?;
+            let span_hi = r.get_u32()?;
+            let sn = r.get_u32()? as usize;
+            let mut slots = Vec::with_capacity(sn);
+            for _ in 0..sn {
+                let tag = r.get_u8()?;
+                match tag {
+                    0 => slots.push(RawWhereTemplateSlot::Open {
+                        name_str: r.get_u32()?,
+                        open_index: r.get_u32()?,
+                        sort: r.get_u8()?,
+                        domain: r.get_u32()?,
+                        default_val: r.get_u32()?,
+                        is_variadic: r.get_u8()? != 0,
+                        is_quote: r.get_u8()? != 0,
+                        span_lo: r.get_u32()?,
+                        span_hi: r.get_u32()?,
+                    }),
+                    1 => slots.push(RawWhereTemplateSlot::Fixed {
+                        name_str: r.get_u32()?,
+                        term: r.get_u32()?,
+                        domain: r.get_u32()?,
+                        sort: r.get_u8()?,
+                        is_quote: r.get_u8()? != 0,
+                        span_lo: r.get_u32()?,
+                        span_hi: r.get_u32()?,
+                    }),
+                    _ => {
+                        return Err(FlimgError::CorruptSection(
+                            "FSMA invalid where_template slot",
+                        ));
+                    }
+                }
+            }
+            let capabilities = r.get_raw_clauses()?;
+            let rn = r.get_u32()? as usize;
+            let mut referenced_templates = Vec::with_capacity(rn);
+            for _ in 0..rn {
+                referenced_templates.push(r.get_u32()?);
+            }
+            Some(RawWhereTemplateRec {
+                span_lo,
+                span_hi,
+                slots,
+                capabilities,
+                referenced_templates,
+            })
+        } else {
+            None
+        };
+        let expanded_clauses = if (mask & PRES_EXPANDED_CLAUSES) != 0 {
+            let en = r.get_u32()? as usize;
+            let mut entries = Vec::with_capacity(en);
+            for _ in 0..en {
+                let tag = r.get_u8()?;
+                let name_str = r.get_u32()?;
+                let def_id = if r.get_u8()? != 0 {
+                    Some((r.get_u32()?, r.get_u32()?))
+                } else {
+                    None
+                };
+                match tag {
+                    0 => entries.push(RawExpandedClauseEntry::Open {
+                        name_str,
+                        def_id,
+                        open_index: r.get_u32()?,
+                        domain: r.get_u32()?,
+                        sort: r.get_u8()?,
+                        is_quote: r.get_u8()? != 0,
+                        is_variadic: r.get_u8()? != 0,
+                    }),
+                    1 => entries.push(RawExpandedClauseEntry::Fixed {
+                        name_str,
+                        def_id,
+                        term: r.get_u32()?,
+                        domain: r.get_u32()?,
+                        sort: r.get_u8()?,
+                        is_quote: r.get_u8()? != 0,
+                    }),
+                    _ => {
+                        return Err(FlimgError::CorruptSection(
+                            "FSMA invalid expanded_clause entry",
+                        ));
+                    }
+                }
+            }
+            Some(entries)
+        } else {
+            None
+        };
         out.push(RawDeclMetaRec {
             parent_disk,
             module_rel,
@@ -2548,6 +2782,8 @@ fn decode_semantic_meta_blob(
             symbol_enum_syms,
             member_default_terms,
             is_builtin_bitvec,
+            where_template,
+            expanded_clauses,
         });
     }
     Ok((parents, out))
@@ -2927,6 +3163,14 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
             if catch_slot.is_some() {
                 mask |= PRES_EFFECT_CATCH;
             }
+            let where_template_opt = fcu.decls.where_templates.get(decl.0);
+            if where_template_opt.is_some() {
+                mask |= PRES_WHERE_TEMPLATE;
+            }
+            let expanded_clauses_opt = fcu.decls.expanded_clauses.get(decl.0);
+            if expanded_clauses_opt.is_some() {
+                mask |= PRES_EXPANDED_CLAUSES;
+            }
             meta_blob.put_u32(mask);
 
             if let Some(s) = sig_opt {
@@ -3174,6 +3418,116 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
                     meta_blob.put_u32(encoded);
                 }
             }
+            if let Some(wt) = where_template_opt {
+                meta_blob.put_u32(wt.span.start);
+                meta_blob.put_u32(wt.span.end);
+                meta_blob.put_u32(wt.slots.len() as u32);
+                for slot in &wt.slots {
+                    match slot {
+                        fcu::WhereTemplateSlot::Open {
+                            name,
+                            open_index,
+                            sort,
+                            domain,
+                            default_val,
+                            is_variadic,
+                            is_quote,
+                            span,
+                        } => {
+                            meta_blob.put_u8(0);
+                            meta_blob.put_u32(encoder.encode_sym(*name));
+                            meta_blob.put_u32(*open_index);
+                            meta_blob.put_u8(*sort as u8);
+                            meta_blob.put_u32(encoder.encode_term(*domain, 0));
+                            let def_enc = if *default_val == TermId::ANY_TYPE {
+                                u32::MAX
+                            } else {
+                                encoder.encode_term(*default_val, 0)
+                            };
+                            meta_blob.put_u32(def_enc);
+                            meta_blob.put_u8(*is_variadic as u8);
+                            meta_blob.put_u8(*is_quote as u8);
+                            meta_blob.put_u32(span.start);
+                            meta_blob.put_u32(span.end);
+                        }
+                        fcu::WhereTemplateSlot::Fixed {
+                            name,
+                            term,
+                            domain,
+                            sort,
+                            is_quote,
+                            span,
+                        } => {
+                            meta_blob.put_u8(1);
+                            meta_blob.put_u32(encoder.encode_sym(*name));
+                            meta_blob.put_u32(encoder.encode_term(*term, 0));
+                            meta_blob.put_u32(encoder.encode_term(*domain, 0));
+                            meta_blob.put_u8(*sort as u8);
+                            meta_blob.put_u8(*is_quote as u8);
+                            meta_blob.put_u32(span.start);
+                            meta_blob.put_u32(span.end);
+                        }
+                    }
+                }
+                meta_blob.put_clauses(&mut encoder, wt.capabilities);
+                meta_blob.put_u32(wt.referenced_templates.len() as u32);
+                for &rd in &wt.referenced_templates {
+                    meta_blob.put_u32(encoder.encode_decl_ref(rd));
+                }
+            }
+            if let Some(ec) = expanded_clauses_opt {
+                meta_blob.put_u32(ec.entries.len() as u32);
+                for entry in &ec.entries {
+                    match entry {
+                        fcu::ExpandedClauseEntry::Open {
+                            name,
+                            def_id,
+                            open_index,
+                            domain,
+                            sort,
+                            is_quote,
+                            is_variadic,
+                        } => {
+                            meta_blob.put_u8(0);
+                            meta_blob.put_u32(encoder.encode_sym(*name));
+                            if let Some((p, i)) = def_id {
+                                meta_blob.put_u8(1);
+                                meta_blob.put_u32(*p);
+                                meta_blob.put_u32(*i);
+                            } else {
+                                meta_blob.put_u8(0);
+                            }
+                            meta_blob.put_u32(*open_index);
+                            meta_blob.put_u32(encoder.encode_term(*domain, 0));
+                            meta_blob.put_u8(*sort as u8);
+                            meta_blob.put_u8(*is_quote as u8);
+                            meta_blob.put_u8(*is_variadic as u8);
+                        }
+                        fcu::ExpandedClauseEntry::Fixed {
+                            name,
+                            def_id,
+                            term,
+                            domain,
+                            sort,
+                            is_quote,
+                        } => {
+                            meta_blob.put_u8(1);
+                            meta_blob.put_u32(encoder.encode_sym(*name));
+                            if let Some((p, i)) = def_id {
+                                meta_blob.put_u8(1);
+                                meta_blob.put_u32(*p);
+                                meta_blob.put_u32(*i);
+                            } else {
+                                meta_blob.put_u8(0);
+                            }
+                            meta_blob.put_u32(encoder.encode_term(*term, 0));
+                            meta_blob.put_u32(encoder.encode_term(*domain, 0));
+                            meta_blob.put_u8(*sort as u8);
+                            meta_blob.put_u8(*is_quote as u8);
+                        }
+                    }
+                }
+            }
         }
 
         // If `include_bodies`, embed a compact `FHF2` per-file directory under
@@ -3322,6 +3676,7 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
     // global session-wide CSR dependency graphs; avoid serializing every session unit's edges
     // redundantly into every exported upstream package!
     builder.dep_snapshot = None;
+    builder.build_observations = fcu.build_observations.observations_for_pkg(pkg_id);
     builder
 }
 
@@ -3381,6 +3736,10 @@ pub fn mount_upstream_flimg(
 
     if flags.contains(PackageFlags::BUILTIN_IMPL_EXEMPT) {
         fcu.protocols.builtin_implementation_packages.insert(pkg_id);
+    }
+
+    if let Ok(obs) = flimg.build_observations() {
+        fcu.build_observations.record_pkg_batch(pkg_id, &obs);
     }
 
     let local_decl_count = flimg.header().sections[SectionId::DeclTable as usize].elem_count;
@@ -4148,6 +4507,141 @@ pub fn mount_upstream_flimg(
                         boundary,
                     },
                 );
+            }
+            if let Some(wt) = &rec.where_template {
+                let slots = wt
+                    .slots
+                    .iter()
+                    .map(|s| match s {
+                        RawWhereTemplateSlot::Open {
+                            name_str,
+                            open_index,
+                            sort,
+                            domain,
+                            default_val,
+                            is_variadic,
+                            is_quote,
+                            span_lo,
+                            span_hi,
+                        } => fcu::WhereTemplateSlot::Open {
+                            name: intern_flimg_str(str_pool, &fcu.pool, &mut sym_cache, *name_str),
+                            open_index: *open_index,
+                            sort: Sort::from_u8(*sort).unwrap_or(Sort::Type),
+                            domain: term_table
+                                .get(*domain as usize)
+                                .copied()
+                                .unwrap_or(TermId::TYPE),
+                            default_val: if *default_val == u32::MAX {
+                                TermId::ANY_TYPE
+                            } else {
+                                term_table
+                                    .get(*default_val as usize)
+                                    .copied()
+                                    .unwrap_or(TermId::ANY_TYPE)
+                            },
+                            is_variadic: *is_variadic,
+                            is_quote: *is_quote,
+                            span: fcu::SourceSpan::new(*span_lo, *span_hi),
+                        },
+                        RawWhereTemplateSlot::Fixed {
+                            name_str,
+                            term,
+                            domain,
+                            sort,
+                            is_quote,
+                            span_lo,
+                            span_hi,
+                        } => fcu::WhereTemplateSlot::Fixed {
+                            name: intern_flimg_str(str_pool, &fcu.pool, &mut sym_cache, *name_str),
+                            term: term_table
+                                .get(*term as usize)
+                                .copied()
+                                .unwrap_or(TermId::ANY_TYPE),
+                            domain: term_table
+                                .get(*domain as usize)
+                                .copied()
+                                .unwrap_or(TermId::TYPE),
+                            sort: Sort::from_u8(*sort).unwrap_or(Sort::Type),
+                            is_quote: *is_quote,
+                            span: fcu::SourceSpan::new(*span_lo, *span_hi),
+                        },
+                    })
+                    .collect();
+                let capabilities = materialize_clauses(
+                    &wt.capabilities,
+                    &flimg,
+                    str_pool,
+                    &fcu.pool,
+                    &mut sym_cache,
+                    &term_table,
+                );
+                let referenced_templates = wt
+                    .referenced_templates
+                    .iter()
+                    .map(|&d| flimg.resolve_disk_decl(d))
+                    .collect();
+                fcu.decls.where_templates.publish(
+                    decl_id.0,
+                    fcu::WhereTemplateData {
+                        decl: decl_id,
+                        file: fcu::FileId(0),
+                        span: fcu::SourceSpan::new(wt.span_lo, wt.span_hi),
+                        slots,
+                        capabilities,
+                        referenced_templates,
+                    },
+                );
+            }
+            if let Some(ec_raw) = &rec.expanded_clauses {
+                let entries = ec_raw
+                    .iter()
+                    .map(|e| match e {
+                        RawExpandedClauseEntry::Open {
+                            name_str,
+                            def_id,
+                            open_index,
+                            domain,
+                            sort,
+                            is_quote,
+                            is_variadic,
+                        } => fcu::ExpandedClauseEntry::Open {
+                            name: intern_flimg_str(str_pool, &fcu.pool, &mut sym_cache, *name_str),
+                            def_id: *def_id,
+                            open_index: *open_index,
+                            domain: term_table
+                                .get(*domain as usize)
+                                .copied()
+                                .unwrap_or(TermId::TYPE),
+                            sort: Sort::from_u8(*sort).unwrap_or(Sort::Type),
+                            is_quote: *is_quote,
+                            is_variadic: *is_variadic,
+                        },
+                        RawExpandedClauseEntry::Fixed {
+                            name_str,
+                            def_id,
+                            term,
+                            domain,
+                            sort,
+                            is_quote,
+                        } => fcu::ExpandedClauseEntry::Fixed {
+                            name: intern_flimg_str(str_pool, &fcu.pool, &mut sym_cache, *name_str),
+                            def_id: *def_id,
+                            term: term_table
+                                .get(*term as usize)
+                                .copied()
+                                .unwrap_or(TermId::ANY_TYPE),
+                            domain: term_table
+                                .get(*domain as usize)
+                                .copied()
+                                .unwrap_or(TermId::TYPE),
+                            sort: Sort::from_u8(*sort).unwrap_or(Sort::Type),
+                            is_quote: *is_quote,
+                        },
+                    })
+                    .collect();
+                fcu.decls
+                    .expanded_clauses
+                    .publish(decl_id.0, fcu::ExpandedHostClauses { entries });
             }
         }
 

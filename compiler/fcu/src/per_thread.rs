@@ -282,30 +282,6 @@ impl<'fcu> PerThread<'fcu> {
         let slot = self.fcu.units.slot(slot_idx);
         let guard = InFlightGuard::new(slot);
 
-        // Guard against pathological declaration evaluation chains (e.g. 10,000-deep `const`
-        // reference chains) overflowing the native Rust call stack.
-        const MAX_ACTIVE_UNIT_DEPTH: usize = 256;
-        let current_depth = unsafe { self.scratch.active_stack().len() };
-        if current_depth >= MAX_ACTIVE_UNIT_DEPTH {
-            let file = self
-                .fcu
-                .decls
-                .meta(crate::handles::DeclId(unit.id))
-                .map_or(crate::handles::FileId(0), |m| m.file);
-            let diag = self.fcu.diags.emit(
-                unit,
-                file,
-                crate::handles::SourceSpan::DUMMY,
-                crate::diagnostics::Severity::Error,
-                Some(2291),
-                format!(
-                    "declaration evaluation recursion depth exceeded limit ({MAX_ACTIVE_UNIT_DEPTH})"
-                ),
-            );
-            guard.commit_failed(diag);
-            return Err(ElabError::Failed(diag));
-        }
-
         // Save outer active unit & dep sink for nested calls.
         let prev_unit = self.active_unit;
         let prev_sink = self.dep_sink;
@@ -337,6 +313,23 @@ impl<'fcu> PerThread<'fcu> {
             }
         }
 
+        // Keep a wide red zone before invoking `exec.execute_unit` (especially in unoptimized
+        // debug builds where a single elaboration/verification frame can exceed 256 KiB) and
+        // grow onto a heap-backed stack segment on demand so arbitrarily deep acyclic
+        // dependency chains never overflow the OS stack and never reject valid programs
+        // depending on worker count or declaration order; true cycles remain caught by the
+        // O(1) intra-thread check and cross-thread WaitGraph.
+        const UNIT_STACK_RED_ZONE: usize = if cfg!(debug_assertions) {
+            4 * 1024 * 1024
+        } else {
+            1024 * 1024
+        };
+        const UNIT_STACK_GROW_SIZE: usize = if cfg!(debug_assertions) {
+            16 * 1024 * 1024
+        } else {
+            4 * 1024 * 1024
+        };
+
         let result = {
             let _restore = ActiveScopeRestore {
                 pt: self as *mut Self,
@@ -344,7 +337,9 @@ impl<'fcu> PerThread<'fcu> {
                 prev_sink,
                 _marker: std::marker::PhantomData,
             };
-            exec.execute_unit(self, unit)
+            stacker::maybe_grow(UNIT_STACK_RED_ZONE, UNIT_STACK_GROW_SIZE, || {
+                exec.execute_unit(self, unit)
+            })
         };
 
         self.stats.units_executed += 1;

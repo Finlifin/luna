@@ -2055,8 +2055,29 @@ pub fn eval_variant_field_type<H: ComptimeHost + ?Sized>(
         .ok_or(VmError::UnknownField(field_sym))
 }
 
-/// Evaluate `0x7D OBJECT_QUERY` on ordered heterogeneous `Object` values (encoded as `ValRecord`,
-/// where `SymId::EMPTY` marks positional entries).
+/// Extract ordered `(key, entry_type, value)` triples from a `ValTypedRecord` or legacy
+/// untyped `ValRecord`. The second return value is `true` iff the record carried exact
+/// stored entry types (`RawTag::VAL_TYPED_RECORD`).
+pub(crate) fn extract_object_entries(
+    pool: &SemanticPool,
+    tid: ThreadId,
+    rec_term: TermId,
+) -> (Option<Vec<(SymId, TermId, TermId)>>, bool) {
+    if let Some(typed) = pool.view_typed_record(rec_term) {
+        return (Some(typed.into_iter().collect()), true);
+    }
+    if let TermData::ValRecord(entries) = pool.view(rec_term) {
+        let out = entries
+            .into_iter()
+            .map(|(k, v)| (k, infer_value_type_basic(pool, tid, v), v))
+            .collect();
+        return (Some(out), false);
+    }
+    (None, false)
+}
+
+/// Evaluate `0x7D OBJECT_QUERY` on ordered heterogeneous `Object` values (encoded as `ValTypedRecord`
+/// or `ValRecord`, where `SymId::EMPTY` marks positional entries).
 pub fn eval_object_query(
     pool: &SemanticPool,
     tid: ThreadId,
@@ -2073,7 +2094,7 @@ pub fn eval_object_query(
             });
         }
     };
-    let TermData::ValRecord(entries) = pool.view(obj_term) else {
+    let (Some(entries), _) = extract_object_entries(pool, tid, obj_term) else {
         return Err(VmError::TypeMismatch {
             expected: "Object",
             detail: format!("ObjectQuery subject {:?}", pool.view(obj_term)),
@@ -2087,7 +2108,7 @@ pub fn eval_object_query(
                 pool,
                 extra_arg.ok_or(VmError::InvalidOperation("missing index".into()))?,
             )?;
-            let (name, _) = entries.get(idx).copied().ok_or(VmError::IndexOutOfBounds {
+            let (name, _, _) = entries.get(idx).copied().ok_or(VmError::IndexOutOfBounds {
                 index: idx as i128,
                 len: entries.len(),
             })?;
@@ -2110,11 +2131,11 @@ pub fn eval_object_query(
                 pool,
                 extra_arg.ok_or(VmError::InvalidOperation("missing index".into()))?,
             )?;
-            let (_, val) = entries.get(idx).copied().ok_or(VmError::IndexOutOfBounds {
+            let (_, ety, _) = entries.get(idx).copied().ok_or(VmError::IndexOutOfBounds {
                 index: idx as i128,
                 len: entries.len(),
             })?;
-            Ok(infer_value_type_basic(pool, tid, val))
+            Ok(ety)
         }
         ObjectQueryKind::Value => {
             let idx = term_to_usize(
@@ -2123,7 +2144,7 @@ pub fn eval_object_query(
             )?;
             entries
                 .get(idx)
-                .map(|&(_, v)| v)
+                .map(|&(_, _, v)| v)
                 .ok_or(VmError::IndexOutOfBounds {
                     index: idx as i128,
                     len: entries.len(),
@@ -2138,8 +2159,8 @@ pub fn eval_object_query(
             entries
                 .iter()
                 .rev()
-                .find(|&&(k, _)| k == key)
-                .map(|&(_, v)| v)
+                .find(|&&(k, _, _)| k == key)
+                .map(|&(_, _, v)| v)
                 .ok_or(VmError::UnknownField(key))
         }
     }
@@ -2163,7 +2184,7 @@ pub fn eval_object_edit(
             "empty ObjectEdit arguments".into(),
         ));
     };
-    let TermData::ValRecord(mut entries) = pool.view(obj_term) else {
+    let (Some(mut entries), _) = extract_object_entries(pool, tid, obj_term) else {
         return Err(VmError::TypeMismatch {
             expected: "Object",
             detail: format!("ObjectEdit subject {:?}", pool.view(obj_term)),
@@ -2185,7 +2206,7 @@ pub fn eval_object_edit(
                     len: entries.len(),
                 });
             }
-            Ok(pool.intern_term(tid, &TermKey::ValRecord(&entries[start..end])))
+            Ok(pool.intern_term(tid, &TermKey::ValTypedRecord(&entries[start..end])))
         }
         ObjectEditKind::Concat => {
             if args.len() != 2 {
@@ -2193,31 +2214,33 @@ pub fn eval_object_edit(
                     "ObjectEdit::Concat expects (obj1, obj2)".into(),
                 ));
             }
-            let TermData::ValRecord(rhs) = pool.view(args[1]) else {
+            let (Some(rhs), _) = extract_object_entries(pool, tid, args[1]) else {
                 return Err(VmError::TypeMismatch {
                     expected: "Object",
                     detail: "ObjectEdit::Concat rhs must be Object".into(),
                 });
             };
             entries.extend(rhs);
-            Ok(pool.intern_term(tid, &TermKey::ValRecord(&entries)))
+            Ok(pool.intern_term(tid, &TermKey::ValTypedRecord(&entries)))
         }
         ObjectEditKind::Append => {
             if args.len() == 2 {
-                entries.push((SymId::EMPTY, args[1]));
+                let ety = infer_value_type_basic(pool, tid, args[1]);
+                entries.push((SymId::EMPTY, ety, args[1]));
             } else if args.len() == 3 {
                 let key = match pool.view(args[1]) {
                     TermData::ValOptional { value: None, .. } => SymId::EMPTY,
                     TermData::ValOptional { value: Some(v), .. } => extract_sym(pool, v)?,
                     _ => extract_sym(pool, args[1])?,
                 };
-                entries.push((key, args[2]));
+                let ety = infer_value_type_basic(pool, tid, args[2]);
+                entries.push((key, ety, args[2]));
             } else {
                 return Err(VmError::InvalidOperation(
                     "ObjectEdit::Append arity mismatch".into(),
                 ));
             }
-            Ok(pool.intern_term(tid, &TermKey::ValRecord(&entries)))
+            Ok(pool.intern_term(tid, &TermKey::ValTypedRecord(&entries)))
         }
         ObjectEditKind::Replace => {
             if args.len() != 3 {
@@ -2232,8 +2255,9 @@ pub fn eval_object_edit(
                     len: entries.len(),
                 });
             }
-            entries[idx].1 = args[2];
-            Ok(pool.intern_term(tid, &TermKey::ValRecord(&entries)))
+            entries[idx].1 = infer_value_type_basic(pool, tid, args[2]);
+            entries[idx].2 = args[2];
+            Ok(pool.intern_term(tid, &TermKey::ValTypedRecord(&entries)))
         }
         ObjectEditKind::Remove => {
             if args.len() != 2 {
@@ -2249,7 +2273,7 @@ pub fn eval_object_edit(
                 });
             }
             entries.remove(idx);
-            Ok(pool.intern_term(tid, &TermKey::ValRecord(&entries)))
+            Ok(pool.intern_term(tid, &TermKey::ValTypedRecord(&entries)))
         }
     }
 }

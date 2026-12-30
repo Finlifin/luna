@@ -1,0 +1,925 @@
+{-
+    Proposal 0019 Stages C & D End-to-End Acceptance Suite for `compiler-neo/driver`:
+    - Stage C: umbrella multi-target selection, `dev_dependencies` isolation,
+      optional edges, `luna.lock` v1 -> v2 migration + structured diffs,
+      `--locked` / `--offline` policy validation, `DistributionSnapshot`
+      freeze & tamper detection, and versioned `project_query_v1` JSON.
+    - Stage D: static DAG validation (exact directed cycles, missing producers,
+      duplicate outputs, sandbox escapes, pre-parse macro preparation cycles),
+      generated `.fl` source pre-parse registration & real `compiler-neo`
+      frontend checking (valid + invalid syntax/type with provenance),
+      pre-parse macro preparation, and the Silver Calculator task DAG
+      acceptance workflow (`cc -shared` native `.so` + Flurry compile +
+      staging + Flurry-only cache reuse + native rebuild + failure blocking
+      and stale artifact removal).
+-}
+use json_output.is_json_value;
+use lockfile.{
+    DistributionSnapshot,
+    LockDiffKind,
+    LockEdgeV2,
+    LockEntryV2,
+    LockPolicy,
+    LockSourceKind,
+    LockfileV2,
+    SnapshotErrKind,
+    ToolRequirement,
+    diff_v2,
+    migrate_v1_to_v2,
+    validate_v2_policy,
+}
+use metadata.{ProjectQueryOptions, project_query_v1}
+use pkg_model.Project;
+use std.path.join_paths;
+use std.prelude.*;
+use task_dag.{
+    ArtifactKind,
+    BuildDag,
+    EnvBinding,
+    ExecutionContext,
+    TaskAction,
+    TaskDagErr,
+    TaskKind,
+    TaskSpec,
+    TaskStatus,
+    ToolStamp,
+    execute_dag,
+    validate_sandbox_relative_path,
+}
+
+fn write_file_p19(root: str, rel: str, text: str) {
+    let full = join_paths(root, rel);
+    if std.path.Path.new(full.as_str()).parent() is dir? do {
+        if not dir.is_empty() {
+            std.fs.create_dir_all(dir.as_str()).unwrap();
+        }
+    }
+    std.fs.write_str(full.as_str(), text).unwrap();
+}
+
+fn remove_tree_p19(path: str) {
+    return while not std.fs.path_exists(path);
+    let info = std.fs.symlink_metadata(path)! {
+        _ => return,
+    }
+    if info.is_dir() and not info.is_symlink() {
+        if std.fs.read_dir(path) is entries! do {
+            for i in 0usize..entries.len() {
+                let name = entries[i].file_name()! {
+                    _ => continue,
+                }
+                let child = join_paths(path, name);
+                remove_tree_p19(child.as_str());
+            }
+        }
+        let _ = std.fs.remove_dir(path);
+    } else {
+        let _ = std.fs.remove_file(path);
+    }
+}
+
+fn make_temp_root(tag: str) -> String {
+    let root = std.fmt.format("/tmp/luna-p19-{}-{}", tag, std.process.id());
+    remove_tree_p19(root.as_str());
+    std.fs.create_dir_all(root.as_str()).unwrap();
+    root
+}
+
+fn build_stage_c_umbrella(root: str) {
+    write_file_p19(
+        root,
+        "package.fl",
+        "pub const UMBRELLA = {\n"
+        "    name: \"p19_ws\",\n"
+        "    members: [\"app\", \"core\"],\n"
+        "    default_members: [\"app\"],\n"
+        "    dependencies: {\n"
+        "        core: { path: \"core\" },\n"
+        "    },\n"
+        "}\n",
+    );
+    write_file_p19(
+        root,
+        "app/package.fl",
+        "pub const PACKAGE = {\n"
+        "    name: \"app\",\n"
+        "    version: \"0.1.0\",\n"
+        "    entry: \"src/main.fl\",\n"
+        "    bins: { cli: \"src/cli.fl\", worker: \"src/worker.fl\" },\n"
+        "    examples: { demo: \"examples/demo.fl\" },\n"
+        "    dependencies: {\n"
+        "        core: { workspace: true },\n"
+        "        opt_ext: { path: \"../opt_ext\", optional: true },\n"
+        "    },\n"
+        "    dev_dependencies: {\n"
+        "        app_dev: { path: \"../app_dev\" },\n"
+        "    },\n"
+        "}\n",
+    );
+    write_file_p19(root, "app/src/main.fl", "pub fn main() -> i32 { 0i32 }\n");
+    write_file_p19(root, "app/src/cli.fl", "pub fn main() -> i32 { 1i32 }\n");
+    write_file_p19(root, "app/src/worker.fl", "pub fn main() -> i32 { 2i32 }\n");
+    write_file_p19(root, "app/examples/demo.fl", "pub fn main() -> i32 { 3i32 }\n");
+
+    write_file_p19(
+        root,
+        "core/package.fl",
+        "pub const PACKAGE = {\n"
+        "    name: \"core\",\n"
+        "    version: \"0.2.0\",\n"
+        "    entry: \"src/lib.fl\",\n"
+        "    dev_dependencies: {\n"
+        "        core_dev: { path: \"../core_dev\" },\n"
+        "    },\n"
+        "}\n",
+    );
+    write_file_p19(root, "core/src/lib.fl", "pub const CORE_VER: u32 = 2u32;\n");
+
+    write_file_p19(
+        root,
+        "opt_ext/package.fl",
+        "pub const PACKAGE = { name: \"opt_ext\", version: \"0.1.0\", entry: \"src/lib.fl\" }\n",
+    );
+    write_file_p19(root, "opt_ext/src/lib.fl", "pub const OPT_VAL: u32 = 7u32;\n");
+
+    write_file_p19(
+        root,
+        "app_dev/package.fl",
+        "pub const PACKAGE = { name: \"app_dev\", version: \"0.1.0\", entry: \"src/lib.fl\" }\n",
+    );
+    write_file_p19(root, "app_dev/src/lib.fl", "pub const DEV_FLAG: bool = true;\n");
+
+    write_file_p19(
+        root,
+        "core_dev/package.fl",
+        "pub const PACKAGE = { name: \"core_dev\", version: \"0.1.0\", entry: \"src/lib.fl\" }\n",
+    );
+    write_file_p19(root, "core_dev/src/lib.fl", "pub const CORE_DEV_ONLY: bool = true;\n");
+}
+
+test p19_stage_c_umbrella_multi_target_dev_isolation_and_optional_edges {
+    let root = make_temp_root("stage-c-umbrella");
+    build_stage_c_umbrella(root.as_str());
+
+    -- 1. Select only member `app` with `include_dev = true`:
+    --    `app_dev` MUST be resolved, while `core`'s `core_dev` MUST remain isolated!
+    let proj_app_dev = Project.load(root.as_str(), false, "app", true).unwrap();
+    var has_app_dev = false;
+    var has_core_dev = false;
+    for i in 0usize..proj_app_dev.graph.packages.len() {
+        let name = proj_app_dev.graph.packages[i].name.as_str();
+        if name == "app_dev" {
+            has_app_dev = true;
+        }
+        if name == "core_dev" {
+            has_core_dev = true;
+        }
+    }
+    std.panic.assert(has_app_dev);
+    std.panic.assert(not has_core_dev);
+
+    -- 2. Select target `cli` of `app` with `include_dev = false`:
+    let proj_no_dev = Project.load(root.as_str(), false, "app", false).unwrap();
+    let q_opts_cli = ProjectQueryOptions {
+        selected_member: String.from_str("app"),
+        selected_target: String.from_str("cli"),
+        include_dev: false,
+        locked: true,
+        offline: true,
+    }
+    let q_cli = project_query_v1(proj_no_dev.ref, q_opts_cli.ref);
+    std.panic.assert(is_json_value(q_cli.as_str()));
+    std.panic.assert(q_cli.as_str().contains("\"schema\": \"project_query_v1\""));
+    std.panic.assert(q_cli.as_str().contains("\"schema_version\": 1"));
+    std.panic.assert(q_cli.as_str().contains("\"target\": \"cli\""));
+    std.panic.assert(q_cli.as_str().contains("\"entry\": \"src/cli.fl\""));
+    -- `worker` and `demo` must not appear in `selected_targets` when `cli` is chosen.
+    std.panic.assert(not q_cli.as_str().contains("\"target\": \"worker\""));
+    std.panic.assert(not q_cli.as_str().contains("\"target\": \"demo\""));
+    -- Optional edge metadata is reported explicitly.
+    std.panic.assert(q_cli.as_str().contains("\"alias\": \"opt_ext\""));
+    std.panic.assert(q_cli.as_str().contains("\"optional\": true"));
+    -- Dev dependency is inactive when `include_dev = false`.
+    std.panic.assert(q_cli.as_str().contains("\"alias\": \"app_dev\""));
+    std.panic.assert(q_cli.as_str().contains("\"include_dev\": false"));
+    std.panic.assert(q_cli.as_str().contains("\"locked\": true, \"offline\": true"));
+
+    -- 3. Query with `include_dev = true` on `proj_app_dev`:
+    --    `app_dev` is active, `core_dev` stays inactive (isolated to non-root dependency).
+    let q_opts_dev = ProjectQueryOptions {
+        selected_member: String.from_str("app"),
+        selected_target: String.from_str("demo"),
+        include_dev: true,
+    }
+    let q_dev = project_query_v1(proj_app_dev.ref, q_opts_dev.ref);
+    std.panic.assert(is_json_value(q_dev.as_str()));
+    std.panic.assert(q_dev.as_str().contains("\"target\": \"demo\""));
+    std.panic.assert(q_dev.as_str().contains("\"kind\": \"example\""));
+    std.panic.assert(q_dev.as_str().contains("\"alias\": \"app_dev\", \"package\": \"app_dev\""));
+    std.panic.assert(q_dev.as_str().contains("\"alias\": \"core_dev\", \"package\": \"core_dev\", \"origin_kind\": \"local_path\", \"origin\": \"../core_dev\", \"optional\": false, \"active\": false"));
+
+    remove_tree_p19(root.as_str());
+}
+
+test p19_stage_c_lockfile_v1_to_v2_migration_diff_and_locked_offline {
+    let root = make_temp_root("stage-c-lock-v2");
+    build_stage_c_umbrella(root.as_str());
+
+    let proj = Project.load(root.as_str(), true, "", true).unwrap();
+    -- Generate & verify existing v1 lockfile (100% intact).
+    let (wrote_v1, _) = lockfile.run(proj.ref, false).unwrap();
+    std.panic.assert(wrote_v1);
+    let (checked_v1, _) = lockfile.run(proj.ref, true).unwrap();
+    std.panic.assert(checked_v1);
+
+    let v1_path = join_paths(root.as_str(), "luna.lock");
+    let v1_text = pkg_model.read_text(v1_path.as_str()).unwrap();
+    std.panic.assert(v1_text.as_str().contains("lock_version = 1"));
+
+    -- Migrate v1 -> v2 explicitly and inspect structured diffs.
+    let mig = migrate_v1_to_v2(v1_text.as_str(), proj.ref).unwrap();
+    std.panic.assert(mig.v1_verified_clean);
+    std.panic.assert(mig.rendered.as_str().contains("lock_version = 2"));
+    std.panic.assert(mig.rendered.as_str().contains("source_kind = \"workspace_member\""));
+    var saw_checksum_migration = false;
+    for i in 0usize..mig.diffs.len() {
+        if mig.diffs[i].kind.* == LockDiffKind.local_checksum_moved_to_snapshot {
+            saw_checksum_migration = true;
+            std.panic.assert(mig.diffs[i].before.as_str().starts_with("sha256:"));
+        }
+    }
+    std.panic.assert(saw_checksum_migration);
+
+    -- Round-trip parse v2 and verify zero drift.
+    let parsed_v2 = LockfileV2.parse(mig.rendered.as_str()).unwrap();
+    let empty_diff = diff_v2(parsed_v2.ref, mig.v2.ref);
+    std.panic.assert(empty_diff.is_empty());
+
+    -- `--locked` succeeds on matching v2, rejects missing or drifted v2.
+    let ok_locked = validate_v2_policy(
+        mig.rendered.as_str(),
+        mig.v2.ref,
+        LockPolicy { locked: true, offline: true },
+    );
+    std.panic.assert(ok_locked.ok);
+    std.panic.assert(not ok_locked.requires_network);
+
+    let missing_locked = validate_v2_policy(
+        null,
+        mig.v2.ref,
+        LockPolicy { locked: true, offline: false },
+    );
+    std.panic.assert(not missing_locked.ok);
+    std.panic.assert(missing_locked.message.as_str().contains("--locked"));
+
+    -- Bump `app` version from 0.1.0 -> 0.2.0 and check migration diff + `--locked` rejection.
+    write_file_p19(
+        root.as_str(),
+        "app/package.fl",
+        "pub const PACKAGE = {\n"
+        "    name: \"app\",\n"
+        "    version: \"0.2.0\",\n"
+        "    entry: \"src/main.fl\",\n"
+        "    bins: { cli: \"src/cli.fl\", worker: \"src/worker.fl\" },\n"
+        "    examples: { demo: \"examples/demo.fl\" },\n"
+        "    dependencies: {\n"
+        "        core: { workspace: true },\n"
+        "        opt_ext: { path: \"../opt_ext\", optional: true },\n"
+        "    },\n"
+        "    dev_dependencies: {\n"
+        "        app_dev: { path: \"../app_dev\" },\n"
+        "    },\n"
+        "}\n",
+    );
+    let proj_v2 = Project.load(root.as_str(), true, "", true).unwrap();
+    let mig_changed = migrate_v1_to_v2(v1_text.as_str(), proj_v2.ref).unwrap();
+    std.panic.assert(not mig_changed.v1_verified_clean);
+    var saw_version_change = false;
+    for i in 0usize..mig_changed.diffs.len() {
+        let d = mig_changed.diffs[i];
+        if d.kind.* == LockDiffKind.version_changed {
+            saw_version_change = true;
+            std.panic.assert_eq(d.before.as_str(), "0.1.0");
+            std.panic.assert_eq(d.after.as_str(), "0.2.0");
+        }
+    }
+    std.panic.assert(saw_version_change);
+
+    let drifted_locked = validate_v2_policy(
+        mig.rendered.as_str(),
+        mig_changed.v2.ref,
+        LockPolicy { locked: true, offline: false },
+    );
+    std.panic.assert(not drifted_locked.ok);
+    std.panic.assert(not drifted_locked.diffs.is_empty());
+
+    -- `--offline` forbids uncached external network sources, allows cached external origins.
+    var ext_lock = LockfileV2.from_project(proj_v2.ref).unwrap();
+    ext_lock
+        .entries
+        .push(
+            LockEntryV2 {
+                name: String.from_str("remote_pkg"),
+                namespace: String.from_str("org.example"),
+                version: String.from_str("1.4.2"),
+                source_kind: LockSourceKind.immutable_external,
+                origin: String.from_str("https://registry.flurry.invalid/remote_pkg-1.4.2.tar.zst"),
+                entry: String.from_str("src/lib.fl"),
+                immutable_digest: String.from_str("blake3:deadbeef"),
+                edges: Vec<LockEdgeV2>.new(),
+                dev_edges: Vec<LockEdgeV2>.new(),
+            },
+        );
+    let ext_rendered = ext_lock.ref.render();
+    let offline_blocked = validate_v2_policy(
+        ext_rendered.as_str(),
+        ext_lock.ref,
+        LockPolicy { locked: true, offline: true },
+    );
+    std.panic.assert(not offline_blocked.ok);
+    std.panic.assert(offline_blocked.requires_network);
+    std.panic.assert(offline_blocked.message.as_str().contains("offline mode forbids network access"));
+
+    let cached_list = ["https://registry.flurry.invalid/remote_pkg-1.4.2.tar.zst"];
+    let offline_cached = validate_v2_policy(
+        ext_rendered.as_str(),
+        ext_lock.ref,
+        LockPolicy { locked: true, offline: true },
+        .cached_origins = cached_list.as_slice(),
+    );
+    std.panic.assert(offline_cached.ok);
+    std.panic.assert(not offline_cached.requires_network);
+
+    remove_tree_p19(root.as_str());
+}
+
+test p19_stage_c_distribution_snapshot_freeze_verify_and_tamper_detection {
+    let root = make_temp_root("stage-c-snapshot");
+    build_stage_c_umbrella(root.as_str());
+
+    let proj = Project.load(root.as_str(), true, "", true).unwrap();
+    let lock = LockfileV2.from_project(proj.ref).unwrap();
+    let tools = [
+        ToolRequirement {
+            name: String.from_str("luna"),
+            version_stamp: String.from_str("0.1.0-neo"),
+            digest_hex: String.from_str("blake3:00112233"),
+        },
+        ToolRequirement {
+            name: String.from_str("cc"),
+            version_stamp: String.from_str("gcc-13"),
+        },
+    ];
+    let snap = DistributionSnapshot.freeze(proj.ref, lock.ref, tools.as_slice()).unwrap();
+    let rendered = snap.ref.render();
+    let parsed = DistributionSnapshot.parse(rendered.as_str()).unwrap();
+    let ok_ver = parsed.ref.verify(proj.ref, lock.ref).unwrap();
+    std.panic.assert(ok_ver.ok);
+    std.panic.assert_eq(ok_ver.kind, SnapshotErrKind.valid);
+
+    -- 1. Tamper with a local source file on disk -> detected immediately!
+    write_file_p19(root.as_str(), "core/src/lib.fl", "pub const CORE_VER: u32 = 999u32;\n");
+    let tampered_src = parsed.ref.verify(proj.ref, lock.ref).unwrap();
+    std.panic.assert(not tampered_src.ok);
+    std.panic.assert_eq(tampered_src.kind, SnapshotErrKind.source_tampered);
+
+    -- Restore source file -> verification passes again!
+    write_file_p19(root.as_str(), "core/src/lib.fl", "pub const CORE_VER: u32 = 2u32;\n");
+    let restored = parsed.ref.verify(proj.ref, lock.ref).unwrap();
+    std.panic.assert(restored.ok);
+
+    -- 2. Tamper with the snapshot document itself (alter tool version without resealing digest).
+    var forged = DistributionSnapshot.parse(rendered.as_str()).unwrap();
+    forged.tools[0usize].version_stamp.* = String.from_str("forged-tool");
+    let bad_integrity = forged.ref.verify(proj.ref, lock.ref).unwrap();
+    std.panic.assert(not bad_integrity.ok);
+    std.panic.assert_eq(bad_integrity.kind, SnapshotErrKind.snapshot_integrity_mismatch);
+
+    -- 3. Lockfile divergence -> detected by snapshot lock digest check.
+    var altered_lock = LockfileV2.from_project(proj.ref).unwrap();
+    altered_lock.entries[0usize].version.* = String.from_str("9.9.9");
+    let bad_lock = parsed.ref.verify(proj.ref, altered_lock.ref).unwrap();
+    std.panic.assert(not bad_lock.ok);
+    std.panic.assert_eq(bad_lock.kind, SnapshotErrKind.lock_digest_mismatch);
+
+    remove_tree_p19(root.as_str());
+}
+
+test p19_stage_d_static_validation_cycles_missing_duplicate_sandbox_and_macro_cycle {
+    -- 1. Directed 3-node cycle (`a -> b -> c -> a`).
+    var cyc_dag = BuildDag.new();
+    var da = Vec<String>.new();
+    da.push(String.from_str("b"));
+    var db = Vec<String>.new();
+    db.push(String.from_str("c"));
+    var dc = Vec<String>.new();
+    dc.push(String.from_str("a"));
+    cyc_dag
+        .ref
+        .add_task(TaskSpec { id: String.from_str("a"), kind: .compile_package, owner_package: String.from_str("p"), depends_on: da })
+        .unwrap();
+    cyc_dag
+        .ref
+        .add_task(TaskSpec { id: String.from_str("b"), kind: .compile_package, owner_package: String.from_str("p"), depends_on: db })
+        .unwrap();
+    cyc_dag
+        .ref
+        .add_task(TaskSpec { id: String.from_str("c"), kind: .compile_package, owner_package: String.from_str("p"), depends_on: dc })
+        .unwrap();
+    let cyc_fail = cyc_dag.ref.validate().unwrap();
+    std.panic.assert_eq(cyc_fail.err, TaskDagErr.CyclicDependency);
+    std.panic.assert(cyc_fail.detail.as_str().contains("a -> b -> c -> a"));
+
+    -- 2. Missing upstream producer.
+    var miss_dag = BuildDag.new();
+    var dm = Vec<String>.new();
+    dm.push(String.from_str("ghost_task"));
+    miss_dag
+        .ref
+        .add_task(TaskSpec { id: String.from_str("consumer"), kind: .link_artifact, owner_package: String.from_str("p"), depends_on: dm })
+        .unwrap();
+    let miss_fail = miss_dag.ref.validate().unwrap();
+    std.panic.assert_eq(miss_fail.err, TaskDagErr.MissingProducer);
+    std.panic.assert(miss_fail.detail.as_str().contains("ghost_task"));
+
+    -- 3. Duplicate declared output path across tasks (normalized `./stage/out.so` == `stage/out.so`).
+    var dup_dag = BuildDag.new();
+    var o1 = Vec<String>.new();
+    o1.push(String.from_str("stage/out.so"));
+    var o2 = Vec<String>.new();
+    o2.push(String.from_str("./stage/out.so"));
+    dup_dag
+        .ref
+        .add_task(TaskSpec { id: String.from_str("t1"), kind: .custom_script(String.from_str("cc")), owner_package: String.from_str("p"), declared_outputs: o1 })
+        .unwrap();
+    dup_dag
+        .ref
+        .add_task(TaskSpec { id: String.from_str("t2"), kind: .custom_script(String.from_str("cp")), owner_package: String.from_str("p"), declared_outputs: o2 })
+        .unwrap();
+    let dup_fail = dup_dag.ref.validate().unwrap();
+    std.panic.assert_eq(dup_fail.err, TaskDagErr.DuplicateOutputPath);
+    std.panic.assert(dup_fail.detail.as_str().contains("stage/out.so"));
+
+    -- 4. Sandbox relative path enforcement (empty, NUL, leading /, leading \, drive C:, ..).
+    std.panic.assert(validate_sandbox_relative_path("") matches error TaskDagErr.InvalidArtifactPath);
+    std.panic.assert(validate_sandbox_relative_path("a\0b.fl") matches error TaskDagErr.InvalidArtifactPath);
+    std.panic.assert(validate_sandbox_relative_path("/etc/passwd") matches error TaskDagErr.SandboxViolation);
+    std.panic.assert(validate_sandbox_relative_path("\\windows\\system32") matches error TaskDagErr.SandboxViolation);
+    std.panic.assert(validate_sandbox_relative_path("C:foo\\bar") matches error TaskDagErr.SandboxViolation);
+    std.panic.assert(validate_sandbox_relative_path("../escape.fl") matches error TaskDagErr.SandboxViolation);
+    std.panic.assert(validate_sandbox_relative_path("gen/../../escape.fl") matches error TaskDagErr.SandboxViolation);
+    std.panic.assert(validate_sandbox_relative_path("generated/config.fl") matches _!);
+
+    var esc_dag = BuildDag.new();
+    var mpath = Vec<String>.new();
+    mpath.push(String.from_str("gen"));
+    esc_dag
+        .ref
+        .add_task(
+            TaskSpec {
+                id: String.from_str("bad_gen"),
+                kind: .generate_source,
+                owner_package: String.from_str("app"),
+                action: .generate_source {
+                    module_path: mpath,
+                    out_path: String.from_str("../outside.fl"),
+                    content: String.from_str("pub const X: u32 = 1u32;\n"),
+                },
+            },
+        )
+        .unwrap();
+    let esc_fail = esc_dag.ref.validate().unwrap();
+    std.panic.assert_eq(esc_fail.err, TaskDagErr.SandboxViolation);
+
+    -- 5. Pre-parse macro preparation cycle (`consumer_pkg -> prep_macro -> helper_in_consumer -> consumer_pkg`).
+    var mcyc_dag = BuildDag.new();
+    mcyc_dag
+        .ref
+        .add_task(
+            TaskSpec {
+                id: String.from_str("compile_consumer"),
+                kind: .compile_package,
+                owner_package: String.from_str("consumer_pkg"),
+            },
+        )
+        .unwrap();
+    var mp_deps = Vec<String>.new();
+    mp_deps.push(String.from_str("compile_consumer"));
+    mcyc_dag
+        .ref
+        .add_task(
+            TaskSpec {
+                id: String.from_str("prep_macro"),
+                kind: .prepare_macro,
+                owner_package: String.from_str("macro_pkg"),
+                depends_on: mp_deps,
+                action: .prepare_macro {
+                    entry_path: String.from_str("macro_pkg/src/lib.fl"),
+                    consumer_package: String.from_str("consumer_pkg"),
+                },
+            },
+        )
+        .unwrap();
+    let mcyc_fail = mcyc_dag.ref.validate().unwrap();
+    std.panic.assert_eq(mcyc_fail.err, TaskDagErr.PreparationCycle);
+    std.panic.assert(mcyc_fail.detail.as_str().contains("consumer_pkg"));
+    std.panic.assert(mcyc_fail.detail.as_str().contains("prep_macro"));
+}
+
+fn build_gen_and_macro_dag(
+    root: str,
+    generated_content: str,
+) -> BuildDag {
+    var dag = BuildDag.new();
+
+    -- 1. Macro preparation task (scheduled ahead of consumer parsing).
+    var macro_outs = Vec<String>.new();
+    macro_outs.push(String.from_str("prep/macro_pkg.ready"));
+    dag
+        .ref
+        .add_task(
+            TaskSpec {
+                id: String.from_str("prepare_helper_macro"),
+                kind: .prepare_macro,
+                owner_package: String.from_str("helper_macro"),
+                declared_outputs: macro_outs,
+                action: .prepare_macro {
+                    entry_path: String.from_str("helper_macro/src/lib.fl"),
+                    consumer_package: String.from_str("gen_app"),
+                },
+            },
+        )
+        .unwrap();
+
+    -- 2. Generated source task producing `generated.config` inside out_root sandbox.
+    var mod_segs = Vec<String>.new();
+    mod_segs.push(String.from_str("generated"));
+    mod_segs.push(String.from_str("config"));
+    var gen_outs = Vec<String>.new();
+    gen_outs.push(String.from_str("generated/config.fl"));
+    dag
+        .ref
+        .add_task(
+            TaskSpec {
+                id: String.from_str("gen_cfg"),
+                kind: .generate_source,
+                owner_package: String.from_str("gen_app"),
+                declared_outputs: gen_outs,
+                action: .generate_source {
+                    module_path: mod_segs,
+                    out_path: String.from_str("generated/config.fl"),
+                    content: String.from_str(generated_content),
+                },
+            },
+        )
+        .unwrap();
+
+    -- 3. Consumer package compile task depending on macro prep & generated source.
+    var comp_deps = Vec<String>.new();
+    comp_deps.push(String.from_str("prepare_helper_macro"));
+    comp_deps.push(String.from_str("gen_cfg"));
+    var comp_inputs = Vec<String>.new();
+    comp_inputs.push(String.from_str("gen_app/package.fl"));
+    comp_inputs.push(String.from_str("gen_app/src/lib.fl"));
+    var comp_outs = Vec<String>.new();
+    comp_outs.push(String.from_str("bin/gen_app.stamp"));
+    dag
+        .ref
+        .add_task(
+            TaskSpec {
+                id: String.from_str("compile_gen_app"),
+                kind: .compile_package,
+                owner_package: String.from_str("gen_app"),
+                depends_on: comp_deps,
+                declared_inputs: comp_inputs,
+                declared_outputs: comp_outs,
+                action: .compile_target {
+                    package_root: String.from_str(join_paths(root, "gen_app").as_str()),
+                    entry: String.from_str("src/lib.fl"),
+                    out_artifact: String.from_str("bin/gen_app.stamp"),
+                },
+            },
+        )
+        .unwrap();
+    dag
+}
+
+test p19_stage_d_generated_source_pre_parse_and_macro_preparation {
+    let root = make_temp_root("stage-d-gen-macro");
+    let out_root = join_paths(root.as_str(), "out");
+    let cache_dir = join_paths(root.as_str(), "cache");
+
+    write_file_p19(
+        root.as_str(),
+        "helper_macro/src/lib.fl",
+        "pub pure comptime fn helper_tag() -> u32 { 42u32 }\n",
+    );
+    write_file_p19(
+        root.as_str(),
+        "gen_app/package.fl",
+        "pub const PACKAGE = { name: \"gen_app\", version: \"0.1.0\", entry: \"src/lib.fl\" }\n",
+    );
+    write_file_p19(
+        root.as_str(),
+        "gen_app/src/lib.fl",
+        "use generated.config;\n"
+        "pub fn double_capacity() -> u32 { config.CAPACITY + config.CAPACITY }\n",
+    );
+
+    var ctx = ExecutionContext {
+        workspace_root: String.from_str(root.as_str()),
+        out_root: String.from_str(out_root.as_str()),
+        cache_dir: String.from_str(cache_dir.as_str()),
+    }
+
+    -- Run 1: Valid generated Flurry module compiles through real `compiler-neo` frontend.
+    let dag_ok = build_gen_and_macro_dag(root.as_str(), "pub const CAPACITY: u32 = 256u32;\n");
+    let rep1 = execute_dag(dag_ok.ref, ctx.ref);
+    std.panic.assert(rep1.ok);
+    std.panic.assert_eq(rep1.results.len(), 3usize);
+    -- `prepare_macro` runs before `generate_source`, both before `compile_package`.
+    std.panic.assert_eq(rep1.results[0usize].id.as_str(), "prepare_helper_macro");
+    std.panic.assert_eq(rep1.results[1usize].id.as_str(), "gen_cfg");
+    std.panic.assert_eq(rep1.results[2usize].id.as_str(), "compile_gen_app");
+    std.panic.assert_eq(rep1.status_of("prepare_helper_macro").unwrap(), TaskStatus.executed_ok);
+    std.panic.assert_eq(rep1.status_of("gen_cfg").unwrap(), TaskStatus.executed_ok);
+    std.panic.assert_eq(rep1.status_of("compile_gen_app").unwrap(), TaskStatus.executed_ok);
+    -- Generated file is confined inside out_root sandbox, NOT written into source tree!
+    std.panic.assert(std.fs.path_exists(join_paths(out_root.as_str(), "generated/config.fl").as_str()));
+    std.panic.assert(not std.fs.path_exists(join_paths(root.as_str(), "gen_app/src/generated/config.fl").as_str()));
+    let mappings = rep1.generated.ref.module_path_mappings();
+    std.panic.assert_eq(mappings.len(), 1usize);
+    std.panic.assert_eq(mappings[0usize].logical_module.as_str(), "generated.config");
+    std.panic.assert_eq(mappings[0usize].producer_task.as_str(), "gen_cfg");
+
+    -- Run 2: Identical DAG hits BLAKE3 cache across all 3 tasks!
+    let rep2 = execute_dag(dag_ok.ref, ctx.ref);
+    std.panic.assert(rep2.ok);
+    std.panic.assert_eq(rep2.status_of("prepare_helper_macro").unwrap(), TaskStatus.cache_hit);
+    std.panic.assert_eq(rep2.status_of("gen_cfg").unwrap(), TaskStatus.cache_hit);
+    std.panic.assert_eq(rep2.status_of("compile_gen_app").unwrap(), TaskStatus.cache_hit);
+    std.panic.assert_eq(rep2.generated.len(), 1usize);
+
+    -- Run 3: Invalid generated Flurry type (`str` assigned to `u32`) fails real frontend WITH provenance!
+    let dag_bad_type = build_gen_and_macro_dag(root.as_str(), "pub const CAPACITY: u32 = \"wrong\";\n");
+    let rep_bad_type = execute_dag(dag_bad_type.ref, ctx.ref);
+    std.panic.assert(not rep_bad_type.ok);
+    std.panic.assert_eq(rep_bad_type.status_of("prepare_helper_macro").unwrap(), TaskStatus.cache_hit);
+    std.panic.assert_eq(rep_bad_type.status_of("gen_cfg").unwrap(), TaskStatus.executed_ok);
+    std.panic.assert_eq(rep_bad_type.status_of("compile_gen_app").unwrap(), TaskStatus.failed);
+    let comp_idx = rep_bad_type.result_for("compile_gen_app").unwrap();
+    var saw_provenance = false;
+    for i in 0usize..rep_bad_type.results[comp_idx].diagnostics.len() {
+        let msg = rep_bad_type.results[comp_idx].diagnostics[i].as_str();
+        if msg.contains("producer='gen_cfg'") and msg.contains("module='generated.config'") {
+            saw_provenance = true;
+        }
+    }
+    std.panic.assert(saw_provenance);
+    -- Stale compile stamp MUST have been invalidated on failure!
+    std.panic.assert(not std.fs.path_exists(join_paths(out_root.as_str(), "bin/gen_app.stamp").as_str()));
+
+    -- Run 4: Invalid generated Flurry syntax also fails real frontend WITH provenance!
+    let dag_bad_syn = build_gen_and_macro_dag(root.as_str(), "pub const CAPACITY: = ;\n");
+    let rep_bad_syn = execute_dag(dag_bad_syn.ref, ctx.ref);
+    std.panic.assert(not rep_bad_syn.ok);
+    std.panic.assert_eq(rep_bad_syn.status_of("compile_gen_app").unwrap(), TaskStatus.failed);
+    let syn_idx = rep_bad_syn.result_for("compile_gen_app").unwrap();
+    std.panic.assert(not rep_bad_syn.results[syn_idx].diagnostics.is_empty());
+
+    remove_tree_p19(root.as_str());
+}
+
+fn build_silver_calculator_dag(root: str, out_root: str) -> BuildDag {
+    var dag = BuildDag.new();
+    let native_c = join_paths(root, "packages/silver_window/native/window.c");
+    let native_so = join_paths(out_root, "native/libsilver_window.so");
+
+    -- Task 1: `silver_window` native shared library compiled via `cc -shared -fPIC`.
+    var cc_args = Vec<String>.new();
+    cc_args.push(String.from_str("-shared"));
+    cc_args.push(String.from_str("-fPIC"));
+    cc_args.push(String.from_str("-O2"));
+    cc_args.push(String.from_str(native_c.as_str()));
+    cc_args.push(String.from_str("-o"));
+    cc_args.push(String.from_str(native_so.as_str()));
+
+    var native_inputs = Vec<String>.new();
+    native_inputs.push(String.from_str("packages/silver_window/native/window.c"));
+    native_inputs.push(String.from_str("packages/silver_window/native/window.h"));
+    var native_outputs = Vec<String>.new();
+    native_outputs.push(String.from_str("native/libsilver_window.so"));
+    var native_expected = Vec<ArtifactKind>.new();
+    native_expected.push(ArtifactKind.shared_lib);
+    var native_tools = Vec<ToolStamp>.new();
+    native_tools
+        .push(ToolStamp { tool_name: String.from_str("cc"), stamp: String.from_str("system-cc-v1") });
+    var native_env = Vec<String>.new();
+    native_env.push(String.from_str("SILVER_BACKEND_VARIANT"));
+
+    dag
+        .ref
+        .add_task(
+            TaskSpec {
+                id: String.from_str("build_silver_window_native"),
+                kind: .custom_script(String.from_str("native_cc")),
+                owner_package: String.from_str("silver_window"),
+                target_triple: String.from_str("x86_64-unknown-linux-gnu"),
+                target_abi: String.from_str("gnu"),
+                declared_inputs: native_inputs,
+                tracked_env_vars: native_env,
+                tool_stamps: native_tools,
+                expected_outputs: native_expected,
+                declared_outputs: native_outputs,
+                action: .shell_command {
+                    program: String.from_str("cc"),
+                    args: cc_args,
+                    cwd: null,
+                    env_vars: Vec<EnvBinding>.new(),
+                },
+            },
+        )
+        .unwrap();
+
+    -- Task 2: `calculator` Flurry compilation (independent of runtime-loaded `.so`!).
+    var calc_inputs = Vec<String>.new();
+    calc_inputs.push(String.from_str("demos/silver/calculator/package.fl"));
+    calc_inputs.push(String.from_str("demos/silver/calculator/src/main.fl"));
+    var calc_outputs = Vec<String>.new();
+    calc_outputs.push(String.from_str("run/calculator.bin"));
+    dag
+        .ref
+        .add_task(
+            TaskSpec {
+                id: String.from_str("compile_calculator"),
+                kind: .compile_package,
+                owner_package: String.from_str("calculator"),
+                declared_inputs: calc_inputs,
+                declared_outputs: calc_outputs,
+                action: .compile_target {
+                    package_root: String.from_str(join_paths(root, "demos/silver/calculator").as_str()),
+                    entry: String.from_str("src/main.fl"),
+                    out_artifact: String.from_str("run/calculator.bin"),
+                },
+            },
+        )
+        .unwrap();
+
+    -- Task 3: Stage runnable directory (atomic copy of `.so`, gated on BOTH native & calculator).
+    var stage_deps = Vec<String>.new();
+    stage_deps.push(String.from_str("build_silver_window_native"));
+    stage_deps.push(String.from_str("compile_calculator"));
+    var stage_outputs = Vec<String>.new();
+    stage_outputs.push(String.from_str("run/libsilver_window.so"));
+    var stage_expected = Vec<ArtifactKind>.new();
+    stage_expected.push(ArtifactKind.shared_lib);
+    dag
+        .ref
+        .add_task(
+            TaskSpec {
+                id: String.from_str("stage_calculator_run_dir"),
+                kind: .link_artifact,
+                owner_package: String.from_str("calculator"),
+                depends_on: stage_deps,
+                expected_outputs: stage_expected,
+                declared_outputs: stage_outputs,
+                action: .copy_artifact {
+                    src: String.from_str("native/libsilver_window.so"),
+                    dst: String.from_str("run/libsilver_window.so"),
+                },
+            },
+        )
+        .unwrap();
+
+    dag
+}
+
+test p19_stage_d_silver_calculator_task_dag_acceptance {
+    let root = make_temp_root("stage-d-silver-calc");
+    let out_root = join_paths(root.as_str(), "out");
+    let cache_dir = join_paths(root.as_str(), "cache");
+    std.fs.create_dir_all(join_paths(out_root.as_str(), "native").as_str()).unwrap();
+
+    -- Write workspace + Silver Window native C sources + Calculator Flurry app.
+    write_file_p19(
+        root.as_str(),
+        "package.fl",
+        "pub const UMBRELLA = { name: \"silver_ws\", members: [\"demos/silver/calculator\"], default_members: [\"demos/silver/calculator\"] }\n",
+    );
+    write_file_p19(
+        root.as_str(),
+        "packages/silver_window/native/window.h",
+        "#ifndef SILVER_WINDOW_H\n#define SILVER_WINDOW_H\nint silver_window_abi_version(void);\n#endif\n",
+    );
+    write_file_p19(
+        root.as_str(),
+        "packages/silver_window/native/window.c",
+        "#include \"window.h\"\nint silver_window_abi_version(void) { return 101; }\n",
+    );
+    write_file_p19(
+        root.as_str(),
+        "demos/silver/calculator/package.fl",
+        "pub const PACKAGE = { name: \"calculator\", version: \"0.1.0\", entry: \"src/main.fl\" }\n",
+    );
+    write_file_p19(
+        root.as_str(),
+        "demos/silver/calculator/src/main.fl",
+        "pub fn compute(x: i32) -> i32 { x + 1i32 }\n",
+    );
+
+    var env_list = Vec<EnvBinding>.new();
+    env_list
+        .push(EnvBinding { name: String.from_str("SILVER_BACKEND_VARIANT"), value: String.from_str("wayland") });
+    var ctx = ExecutionContext {
+        workspace_root: String.from_str(root.as_str()),
+        out_root: String.from_str(out_root.as_str()),
+        cache_dir: String.from_str(cache_dir.as_str()),
+        env_overrides: env_list,
+    }
+    let dag = build_silver_calculator_dag(root.as_str(), out_root.as_str());
+    let native_so = join_paths(out_root.as_str(), "native/libsilver_window.so");
+    let staged_so = join_paths(out_root.as_str(), "run/libsilver_window.so");
+
+    -- Phase 1: Cold build -> builds `.so`, compiles Flurry calculator, stages runnable directory.
+    let cold = execute_dag(dag.ref, ctx.ref);
+    std.panic.assert(cold.ok);
+    std.panic.assert_eq(cold.status_of("build_silver_window_native").unwrap(), TaskStatus.executed_ok);
+    std.panic.assert_eq(cold.status_of("compile_calculator").unwrap(), TaskStatus.executed_ok);
+    std.panic.assert_eq(cold.status_of("stage_calculator_run_dir").unwrap(), TaskStatus.executed_ok);
+    std.panic.assert(std.fs.path_exists(native_so.as_str()));
+    std.panic.assert(std.fs.path_exists(staged_so.as_str()));
+    let so_idx_cold = cold.result_for("stage_calculator_run_dir").unwrap();
+    let so_hash_v1 = String.from_str(cold.results[so_idx_cold].artifacts[0usize].content_hash_hex.as_str());
+
+    -- Verify `project_query_v1` reports task DAG inputs/outputs and rebuilt status.
+    let proj = Project.load(root.as_str(), true, "", false).unwrap();
+    let q_opts = ProjectQueryOptions {}
+    let q_cold = project_query_v1(proj.ref, q_opts.ref, .dag = dag.ref, .execution = cold.ref);
+    std.panic.assert(is_json_value(q_cold.as_str()));
+    std.panic.assert(q_cold.as_str().contains("\"build_silver_window_native\""));
+    std.panic.assert(q_cold.as_str().contains("\"run/libsilver_window.so\""));
+    std.panic.assert(q_cold.as_str().contains("\"status\": \"rebuilt\""));
+
+    -- Phase 2: Flurry-only edit -> reuses cached `.so` (CACHE HIT!), rebuilds calculator only!
+    write_file_p19(
+        root.as_str(),
+        "demos/silver/calculator/src/main.fl",
+        "pub fn compute(x: i32) -> i32 { x + 42i32 }\n",
+    );
+    let flurry_edit = execute_dag(dag.ref, ctx.ref);
+    std.panic.assert(flurry_edit.ok);
+    std.panic.assert_eq(flurry_edit.status_of("build_silver_window_native").unwrap(), TaskStatus.cache_hit);
+    std.panic.assert_eq(flurry_edit.status_of("compile_calculator").unwrap(), TaskStatus.executed_ok);
+    let so_idx_flurry = flurry_edit.result_for("stage_calculator_run_dir").unwrap();
+    std
+        .panic
+        .assert_eq(
+            flurry_edit.results[so_idx_flurry].artifacts[0usize].content_hash_hex.as_str(),
+            so_hash_v1.as_str(),
+        );
+
+    -- Phase 3: Native `.c` edit -> rebuilds `.so`, reuses cached Flurry compile, refreshes staging!
+    write_file_p19(
+        root.as_str(),
+        "packages/silver_window/native/window.c",
+        "#include \"window.h\"\n"
+        "const char *silver_window_banner(void) { return \"silver-v2-rebuilt-payload\"; }\n"
+        "int silver_window_abi_version(void) { return 202; }\n",
+    );
+    let native_edit = execute_dag(dag.ref, ctx.ref);
+    std.panic.assert(native_edit.ok);
+    std.panic.assert_eq(native_edit.status_of("build_silver_window_native").unwrap(), TaskStatus.executed_ok);
+    std.panic.assert_eq(native_edit.status_of("compile_calculator").unwrap(), TaskStatus.cache_hit);
+    std.panic.assert_eq(native_edit.status_of("stage_calculator_run_dir").unwrap(), TaskStatus.executed_ok);
+    let so_idx_native = native_edit.result_for("stage_calculator_run_dir").unwrap();
+    let so_hash_v2 = String.from_str(native_edit.results[so_idx_native].artifacts[0usize].content_hash_hex.as_str());
+    std.panic.assert(so_hash_v2.as_str() != so_hash_v1.as_str());
+
+    -- Phase 4: Native C build failure -> blocks staging AND removes stale `.so` artifacts (NO stale fallback!).
+    write_file_p19(
+        root.as_str(),
+        "packages/silver_window/native/window.c",
+        "#include \"window.h\"\nint silver_window_abi_version(void) { syntax_error_here !!! }\n",
+    );
+    let native_fail = execute_dag(dag.ref, ctx.ref);
+    std.panic.assert(not native_fail.ok);
+    std.panic.assert_eq(native_fail.status_of("build_silver_window_native").unwrap(), TaskStatus.failed);
+    std
+        .panic
+        .assert_eq(
+            native_fail.status_of("stage_calculator_run_dir").unwrap(),
+            TaskStatus.blocked_by_upstream,
+        );
+    -- Stale outputs MUST be removed so launch can NEVER pick up a stale `.so`!
+    std.panic.assert(not std.fs.path_exists(native_so.as_str()));
+    std.panic.assert(not std.fs.path_exists(staged_so.as_str()));
+    std.panic.assert(native_fail.invalidated_outputs.len() >= 2usize);
+
+    let q_fail = project_query_v1(proj.ref, q_opts.ref, .dag = dag.ref, .execution = native_fail.ref);
+    std.panic.assert(is_json_value(q_fail.as_str()));
+    std.panic.assert(q_fail.as_str().contains("\"status\": \"failed\""));
+    std.panic.assert(q_fail.as_str().contains("\"blocked_by_upstream\""));
+    std.panic.assert(q_fail.as_str().contains("\"invalidated_outputs\""));
+
+    remove_tree_p19(root.as_str());
+}

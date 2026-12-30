@@ -128,6 +128,7 @@ pub(crate) enum ExprContext {
 
     // others
     ReachabilityAnnotation,
+    TemplateRef,
 }
 
 fn binary_operator(ast: &ast::Ast, node: NodeIndex, kind: NodeKind) -> Option<BinOp> {
@@ -675,15 +676,29 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                         return match member_res {
                             Ok(resolve::Resolution {
                                 kind: BindingKind::Definition(def_id, _),
-                            }) => Expr {
-                                hir_id: self.next_hir_id(),
-                                kind: ExprKind::ResolvedDef {
-                                    name: field.name,
-                                    has_clause_param: false,
-                                    def_id,
-                                },
-                                span,
-                            },
+                            }) => {
+                                if !matches!(ctx, ExprContext::TemplateRef)
+                                    && self.is_where_template_def(def_id)
+                                {
+                                    self.emit_malformed(
+                                        &format!(
+                                            "`template where` `{}` cannot be used as a value or type; use it in a `where use` clause",
+                                            field.name
+                                        ),
+                                        span,
+                                    );
+                                    return self.make_invalid_expr(span);
+                                }
+                                Expr {
+                                    hir_id: self.next_hir_id(),
+                                    kind: ExprKind::ResolvedDef {
+                                        name: field.name,
+                                        has_clause_param: false,
+                                        def_id,
+                                    },
+                                    span,
+                                }
+                            }
                             Ok(_) => {
                                 self.emit_malformed("static member is not a declaration", span);
                                 self.make_invalid_expr(span)
@@ -1012,20 +1027,32 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 }
                 let valid = match catches.as_slice() {
                     [] => true,
-                    [(index, _)] => *index + 1 == nodes.len(),
+                    [(index, _)] => *index == 0 || *index + 1 == nodes.len(),
                     [(first, _), (last, _)] => *first == 0 && *last + 1 == nodes.len(),
                     _ => false,
                 };
                 if !valid {
-                    self.emit_malformed("error elimination permits one trailing catch, or one leading and one trailing catch", span);
+                    self.emit_malformed(
+                        "error elimination permits at most one leading catch and at most one trailing catch",
+                        span,
+                    );
                 }
                 let mut before = None;
                 let mut after = None;
                 if catches.len() == 2 {
-                    before = Some(&self.arena.alloc_arm_slice(vec![catches.remove(0).1])[0]);
-                }
-                if let Some((_, arm)) = catches.into_iter().next() {
-                    after = Some(&self.arena.alloc_arm_slice(vec![arm])[0]);
+                    let (_, first) = catches.remove(0);
+                    let (_, last) = catches.remove(0);
+                    before = Some(&self.arena.alloc_arm_slice(vec![first])[0]);
+                    after = Some(&self.arena.alloc_arm_slice(vec![last])[0]);
+                } else if let Some((index, arm)) = catches.into_iter().next() {
+                    // A lone `catch` (no ordinary arms, `nodes.len() == 1`) or a `catch` after
+                    // ordinary arms (`index + 1 == nodes.len()`) is trailing; a `catch` placed
+                    // before ordinary arms (`index == 0 && nodes.len() > 1`) is leading.
+                    if index + 1 == nodes.len() {
+                        after = Some(&self.arena.alloc_arm_slice(vec![arm])[0]);
+                    } else {
+                        before = Some(&self.arena.alloc_arm_slice(vec![arm])[0]);
+                    }
                 }
                 Expr {
                     hir_id: self.next_hir_id(),
@@ -1509,6 +1536,18 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     span,
                 },
                 BindingKind::Definition(def_id, _scope_id) => {
+                    if !matches!(ctx, ExprContext::TemplateRef)
+                        && self.is_where_template_def(def_id)
+                    {
+                        self.emit_malformed(
+                            &format!(
+                                "`template where` `{}` cannot be used as a value or type; use it in a `where use` clause",
+                                identifier.name
+                            ),
+                            span,
+                        );
+                        return self.make_invalid_expr(span);
+                    }
                     Expr {
                         hir_id: next_hir_id,
                         kind: ExprKind::ResolvedDef {
@@ -1806,7 +1845,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                 | NodeKind::NewtypeDef
                                 | NodeKind::ConstDef
                                 | NodeKind::StaticDef
-                | NodeKind::StaticVarDef
+                                | NodeKind::StaticVarDef
                                 | NodeKind::TestDef
                                 | NodeKind::TestTemplateDef
                                 | NodeKind::TestTemplateInstance
@@ -3171,7 +3210,18 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         }
     }
 
-    fn lower_args(&mut self, ctx: ExprContext, args_multi: NodeIndex) -> &'hir [Arg<'hir>] {
+    pub(crate) fn is_where_template_def(&self, def_id: hir::common::DefId) -> bool {
+        self.resolver
+            .find_scope_for_def(def_id)
+            .and_then(|s| self.resolver.scope_tree().get(s))
+            .is_some_and(|s| s.kind == resolve::scope::ScopeKind::WhereTemplate)
+    }
+
+    pub(crate) fn lower_args(
+        &mut self,
+        ctx: ExprContext,
+        args_multi: NodeIndex,
+    ) -> &'hir [Arg<'hir>] {
         let arg_nodes = self.ast.get_multi_child_slice(args_multi).unwrap_or(&[]);
         let args: Vec<Arg<'hir>> = arg_nodes.iter().map(|&n| self.lower_arg(ctx, n)).collect();
         self.arena.alloc_arg_slice(args)

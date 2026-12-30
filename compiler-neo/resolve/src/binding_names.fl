@@ -5,6 +5,7 @@
     Merely inspecting candidates must never add negative dependencies.
 -}
 use luna_base.{ModuleId, SymId}
+use ordered_map.OrderedSet;
 use scopes.{BindingTarget, ModuleTree}
 use std.prelude.*;
 
@@ -65,12 +66,11 @@ impl BindingIndex {
         while tree.get(scope) is meta? do {
             result.extend_from_slice(self.names[scope.index()].as_slice());
             break while member.is_some();
-            var next = tree.glob_head(scope);
-            while next != u32.MAX {
-                let i = next.as(usize);
-                let source = tree.globs[i].source.*;
+            var glob_sources = OrderedSet<ModuleId>.new();
+            tree.collect_glob_sources(scope, glob_sources.ref);
+            for i in 0usize..glob_sources.len() {
+                let source = glob_sources.at(i).unwrap();
                 result.extend_from_slice(self.names[source.index()].as_slice());
-                next = tree.glob_next[i].*;
             }
             let parent? = meta.parent else {
                 result.extend_from_slice(self.fallback[scope.index()].as_slice());

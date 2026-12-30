@@ -237,6 +237,7 @@ impl Builder {
             if
                 ast.tag(child)
                     matches .clause_param?
+                    or .clause_where_use?
                     or .clause_requires?
                     or .clause_ensures?
                     or .clause_decreases?
@@ -300,6 +301,7 @@ impl Builder {
             or .item_test_template
             or .item_fn_template_inst
             or .item_test_template_inst
+            or .item_where_template
             or .item_predicate
             or .item_axiom => {},
 
@@ -311,6 +313,7 @@ impl Builder {
         let target = kind match {
             .item_impl or .item_impl_trait => BindingTarget.named_impl(id),
             .item_derive => BindingTarget.named_derive(id),
+            .item_where_template => BindingTarget.where_template(id),
             _ => BindingTarget.decl(id),
         }
 

@@ -656,13 +656,16 @@ where
             )
         }
 
-        -- Zero-copy `vec256`/`vec128` projection (e.g. `Simd<u8, N>.raw` at offset 0).
+        -- Zero-copy `vec512`/`vec256`/`vec128` projection (e.g. `Simd<u8, N>.raw` at offset 0).
         if not is_addr and byte_off == 0u32 and width_bytes >= 16u32 {
             if self.lookup_existing_val_vreg(src_v) is ev? do {
                 if self.func.vreg_class(ev) is ec? do {
-                    if ec == RegClass.vec256 or ec == RegClass.vec128 {
+                    if ec == RegClass.vec512 or ec == RegClass.vec256 or ec == RegClass.vec128 {
                         self.try_ensure_node(out_slot)!;
                         self.node_to_vreg.set(out_slot, ev);
+                        if self.lookup_vec128_hi(src_v) is hi? do {
+                            self.try_set_node_vec128_hi(out_slot, hi)!;
+                        }
                         return;
                     }
                 }
@@ -1047,11 +1050,15 @@ where
             0u16
         }
 
-        -- Direct `vec256`/`vec128` store to 16B/32B memory slot (with SIB folding + zero GPR64/YMM class collision!).
-        if width_hint == 16u32 or width_hint == 32u32 {
+        -- Direct `vec512`/`vec256`/`vec128` store to 16B/32B/64B memory slot (with SIB folding + zero class collision!).
+        if width_hint == 16u32 or width_hint == 32u32 or width_hint == 64u32 {
             if self.lookup_existing_val_vreg(val_v) is vv? do {
                 if self.func.vreg_class(vv) is vcls? do {
-                    if vcls == RegClass.vec256 or (vcls == RegClass.vec128 and width_hint == 16u32) {
+                    if
+                        (vcls == RegClass.vec512 and width_hint == 64u32)
+                            or (vcls == RegClass.vec256 and width_hint <= 32u32)
+                            or (vcls == RegClass.vec128 and width_hint == 16u32)
+                    {
                         var vf = MachInstFlags.empty();
                         vf.has_mem_write = true;
                         if self.sib_base_of(ptr_v) is sb? do {
@@ -1063,10 +1070,10 @@ where
                             {
                                 let si = self.node_sib_idx.get(ptr_slot).unwrap().unwrap();
                                 let sc = self.node_sib_scale.get(ptr_slot).unwrap();
-                                let sib_vop = if width_hint == 16u32 {
-                                    X86MachOp.vmovdqu_mx_sib
-                                } else {
-                                    X86MachOp.vmovdqu_my_sib
+                                let sib_vop = when {
+                                    width_hint == 64u32 => X86MachOp.vmovdqu8_mz_sib,
+                                    width_hint == 16u32 => X86MachOp.vmovdqu_mx_sib,
+                                    else => X86MachOp.vmovdqu_my_sib,
                                 }
                                 let vid = self
                                     .func
@@ -1098,7 +1105,11 @@ where
                         } else {
                             (self.try_get_val_vreg(ptr_v, RegClass.gpr64)!, extra_disp)
                         }
-                        let vop = if width_hint == 16u32 { X86MachOp.vmovdqu_mx } else { X86MachOp.vmovdqu_my }
+                        let vop = when {
+                            width_hint == 64u32 => X86MachOp.vmovdqu8_mz,
+                            width_hint == 16u32 => X86MachOp.vmovdqu_mx,
+                            else => X86MachOp.vmovdqu_my,
+                        }
                         let vid = self
                             .func
                             .try_push_inst(
@@ -1386,12 +1397,15 @@ where
         if k == 1usize or hot.op == .union_make {
             let v0 = graph.packet_val_in(pkt, 0usize).unwrap();
 
-            -- Zero-copy `vec256`/`vec128` wrapper struct (e.g. `Simd<u8, N> { raw: v_vec }`).
+            -- Zero-copy `vec512`/`vec256`/`vec128` wrapper struct (e.g. `Simd<u8, N> { raw: v_vec }`).
             if self.lookup_existing_val_vreg(v0) is ev? do {
                 if self.func.vreg_class(ev) is ec? do {
-                    if ec == RegClass.vec256 or ec == RegClass.vec128 {
+                    if ec == RegClass.vec512 or ec == RegClass.vec256 or ec == RegClass.vec128 {
                         self.try_ensure_node(out_slot)!;
                         self.node_to_vreg.set(out_slot, ev);
+                        if self.lookup_vec128_hi(v0) is hi? do {
+                            self.try_set_node_vec128_hi(out_slot, hi)!;
+                        }
                         return;
                     }
                 }

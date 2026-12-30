@@ -563,3 +563,56 @@ test generated_commas_and_chained_projections_reach_a_stable_layout {
     std.panic.assert(output.as_str().contains("st_nid.raw_u32(),"));
     std.panic.assert(output.as_str().contains(".as_slice()"));
 }
+
+test where_template_and_where_use_format_losslessly_and_idempotently {
+    let src =
+        "pub template where alloc_params {\n"
+        "    .A: Type = DefaultAllocator,\n"
+        "    requires A :- Allocator,\n"
+        "    quote .allocator: lift *A = DefaultAllocator.default,\n"
+        "}\n\n"
+        "pub struct Vec\n"
+        "where T, use std.mem.alloc_params\n"
+        "{\n"
+        "    raw_addr: usize,\n"
+        "}\n\n"
+        "fn fixed() -> usize where use std.mem.alloc_params<> { 0usize }\n\n"
+        "impl Vec<T, .A = A, .allocator = alloc> where T, use std.mem.alloc_binding {\n"
+        "    pub fn append(*self, other: *Vec<T, .A = B, .allocator = b>) -> void\n"
+        "    where\n"
+        "        use std.mem.alloc_binding as { A = B, alloc = b },\n"
+        "        outcomes modify(other),\n"
+        "    {\n"
+        "        ()\n"
+        "    }\n"
+        "}\n";
+    let first = formatted(src);
+    let second = formatted(first.as_str());
+    std.panic.assert_eq(first.as_str(), second.as_str());
+    std.panic.assert(first.as_str().contains("pub template where alloc_params {"));
+    std.panic.assert(first.as_str().contains("use std.mem.alloc_params<>"));
+    std.panic.assert(first.as_str().contains("use std.mem.alloc_binding as { A = B, alloc = b },"));
+}
+
+test import_reorder_round_trip_canonicalizes_all_six_alias_glob_permutations {
+    let expected =
+        "use a.f;\n"
+        "use f as x;\n"
+        "use z.*;\n\n"
+        "mod a {\n    pub fn f() -> u32 {\n        1u32\n    }\n}\n\n"
+        "mod z {\n    pub fn f() -> u32 {\n        2u32\n    }\n}\n";
+    let body = "\nmod a { pub fn f() -> u32 { 1u32 } }\nmod z { pub fn f() -> u32 { 2u32 } }\n";
+    let perms = [
+        "use z.*;\nuse f as x;\nuse a.f;\n",
+        "use z.*;\nuse a.f;\nuse f as x;\n",
+        "use f as x;\nuse z.*;\nuse a.f;\n",
+        "use f as x;\nuse a.f;\nuse z.*;\n",
+        "use a.f;\nuse z.*;\nuse f as x;\n",
+        "use a.f;\nuse f as x;\nuse z.*;\n",
+    ];
+    for i in 0usize..perms.len() {
+        let input = std.fmt.format("{}{}", perms[i].*, body);
+        let output = formatted(input.as_str());
+        std.panic.assert_eq(output.as_str(), expected);
+    }
+}

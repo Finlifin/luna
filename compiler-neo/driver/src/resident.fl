@@ -43,6 +43,12 @@ pub struct CheckStats {
     pub reused_receivers: usize = 0usize,
     pub reused_indices: usize = 0usize,
     pub watermark_rebuilds: usize = 0usize,
+    pub config_evals: usize = 0usize,
+    pub config_cache_hits: usize = 0usize,
+    pub config_early_cutoffs: usize = 0usize,
+    pub candidate_hits: usize = 0usize,
+    pub build_obs_revalidated: usize = 0usize,
+    pub build_obs_invalidated: usize = 0usize,
 }
 
 derive Copy, Clone, Eq, Debug for CheckStats;
@@ -153,7 +159,9 @@ impl Watch {
             return while not req.expression.is_empty() or req.path.is_empty();
             let now? = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).ok() else { return; }
             self.before_sec.* = now.as_secs().as(i64);
-            self.before_nsec.* = inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+            self
+                .before_nsec
+                .* = inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
                 now.subsec_nanos().as(i64)
             } else {
                 0i64
@@ -173,12 +181,7 @@ impl Watch {
         }
         self.enabled.* =
             native_hotpatch
-                .stamp_older_than(
-                    meta.ctime_sec,
-                    meta.ctime_nsec,
-                    self.before_sec.*,
-                    self.before_nsec.*,
-                );
+                .stamp_older_than(meta.ctime_sec, meta.ctime_nsec, self.before_sec.*, self.before_nsec.*);
         self.directories.push(WatchedDirectory { path: String.from_str(path), stamp: meta });
     }
 
@@ -274,6 +277,7 @@ struct Baseline {
     incomplete: Vec<DeclId>,
     failures: Vec<jobs.FailedProof>,
     hirs: Vec<luna_hir.FileHir>,
+    pre_wt: std.collections.HashMap<u32, Vec<u32>>,
     derived: Vec<derivations.Saved>,
     hits: Vec<outline.Hit>,
     sources: SourceMap,
@@ -318,6 +322,7 @@ struct Epoch {
     failures: Vec<jobs.FailedProof> = Vec<jobs.FailedProof>.new(),
     syntax: luna_resolve.SyntaxCache,
     hirs: Vec<luna_hir.FileHir>,
+    pre_wt: std.collections.HashMap<u32, Vec<u32>>,
     derived: Vec<derivations.Saved>,
     bytes: usize,
     product: Product,
@@ -327,6 +332,8 @@ struct Epoch {
     path: String,
     dir: String,
     key: Digest256,
+    candidate_key: Digest256 = Digest256.ZERO,
+    build_observations: Vec<luna_elab.BuildObservation> = Vec<luna_elab.BuildObservation>.new(),
     configuration: Digest256,
     expanded: bool,
     root: AnalUnit,
@@ -350,10 +357,11 @@ fn failed_proof_bytes(groups: *Vec<jobs.FailedProof>) -> usize {
         bytes += group.messages.capacity() * Type.size_of(CompilerDiag);
         for j in 0usize..group.messages.len() {
             let item = group.messages[j];
-            bytes += item.message.capacity()
-                + item.labels.capacity() * Type.size_of(luna_base.DiagLabel)
-                + item.suggestions.capacity() * Type.size_of(luna_base.DiagSuggestion)
-                + (item.notes.capacity() + item.helps.capacity()) * Type.size_of(String);
+            bytes +=
+                item.message.capacity()
+                    + item.labels.capacity() * Type.size_of(luna_base.DiagLabel)
+                    + item.suggestions.capacity() * Type.size_of(luna_base.DiagSuggestion)
+                    + (item.notes.capacity() + item.helps.capacity()) * Type.size_of(String);
             for k in 0usize..item.labels.len() {
                 bytes += item.labels[k].message.capacity();
             }
@@ -365,9 +373,10 @@ fn failed_proof_bytes(groups: *Vec<jobs.FailedProof>) -> usize {
             }
             for k in 0usize..item.suggestions.len() {
                 let action = item.suggestions[k];
-                bytes += action.replacement.capacity()
-                    + action.message.capacity()
-                    + action.applicability.capacity();
+                bytes +=
+                    action.replacement.capacity()
+                        + action.message.capacity()
+                        + action.applicability.capacity();
             }
         }
     }
@@ -383,9 +392,8 @@ fn baseline_bytes(fc: *Fcu, map: *SourceMap, nav: *outline.Builder, revision: *R
             + usage.decl_count * Type.size_of(luna_fcu.DeclSource)
             + usage.summary_extra_words * Type.size_of(u32)
             + nav.hits.capacity() * Type.size_of(outline.Hit)
-            + (if
-            usage.decl_count == 0usize
-        { 0usize } else { nav.lookup.body_bytes.* }) + revision.hir_bytes.*;
+            + (if usage.decl_count == 0usize { 0usize } else { nav.lookup.body_bytes.* })
+            + revision.hir_bytes.*;
     for i in 0usize..map.len() {
         let file = FileId.from_raw(i.as(u32)).unwrap();
         bytes += map.text(file).unwrap().len();
@@ -425,6 +433,7 @@ impl Epoch {
         return false while product == .checked;
         return false while need == .typed and product == .indexed;
         return true while self.code.* == 0i32 or req.recover_index;
+
         -- A strict navigation query only depends on a clean front end.
         need == .indexed and not frontend.has_errors(self.navigation.front_messages)
     }
@@ -439,12 +448,27 @@ struct Hit {
     text: String,
 }
 
+struct CandidateRecord {
+    path: String,
+    dir: String,
+    candidate_key: Digest256,
+    analysis: requests.AnalysisProgress,
+    code: i32,
+    diagnostics: Vec<CompilerDiag>,
+    sources: SourceMap,
+    expanded: bool,
+    observations: Vec<luna_elab.BuildObservation>,
+    payload: String,
+}
+
 struct Session {
     cancel: cancellation.Token = cancellation.Token {},
     editor: bool = false,
     payload_only: bool = false,
     generation: u64 = 0u64,
     epochs: Vec<Epoch>,
+    candidates: Vec<CandidateRecord> = Vec<CandidateRecord>.new(),
+    config_cache: config_eval.ConfigEvalCache = config_eval.ConfigEvalCache.new(),
     stats: CheckStats,
     watermarks: ResidentWatermarks = ResidentWatermarks.default_watermarks(),
 }
@@ -621,6 +645,7 @@ fn adopt(
     fc: *Fcu,
     rev: *Revision,
     .defer_check: bool = false,
+    .mount: ?*luna_elab.BuildMount = null,
 ) {
     if not compatible(epoch.ref, project, fc) {
         if timings.is_enabled() {
@@ -664,6 +689,7 @@ fn adopt(
                 epoch.messages.len(),
             );
         }
+
         -- Without complete verification evidence, only a clean
         -- front end can still supply HIR under the same binding guard.
         if rev.syntax_budget.* != 0usize {
@@ -681,6 +707,7 @@ fn adopt(
                 rev.previous_tree.* = nav.tree;
                 rev.previous.* = nav.hits;
                 rev.previous_hirs.* = epoch.hirs;
+                rev.previous_pre_wt.* = epoch.pre_wt;
             }
         }
         return;
@@ -692,6 +719,7 @@ fn adopt(
             and nav.ready
             and nav.clean_lowering
             and not has_external_inputs(nav.ref.tree.expansions.as_slice());
+
     -- Never pair calls from a recovered tree with a suspended baseline.
     -- Only uninterrupted checked epochs can transfer these file tables.
     let lookup = nav.lookup;
@@ -699,6 +727,7 @@ fn adopt(
     rev.previous_calls.* = calls.files;
     let members = lookup.members;
     rev.previous_receivers.* = members.receivers;
+    let build_obs = epoch.build_observations;
     let prior = Baseline {
         root: epoch.root,
         bytes: baseline_bytes,
@@ -708,6 +737,11 @@ fn adopt(
         incomplete: epoch.incomplete,
         failures: epoch.failures,
         hirs: if nav.ready and nav.clean_lowering { epoch.hirs } else { Vec<luna_hir.FileHir>.new() },
+        pre_wt: if nav.ready and nav.clean_lowering {
+            epoch.pre_wt
+        } else {
+            std.collections.HashMap<u32, Vec<u32>>.new()
+        },
         derived: epoch.derived,
         hits: nav.hits,
         sources: epoch.sources,
@@ -717,7 +751,7 @@ fn adopt(
     if pending {
         rev.prior.* = Box<Baseline>.new(prior);
     } else {
-        apply_baseline(project, map, fc, rev, prior);
+        apply_baseline(project, map, fc, rev, prior, .build_obs = build_obs.as_slice(), .mount = mount);
     }
 }
 
@@ -731,7 +765,15 @@ where
     apply_baseline(project, map, world, rev, boxed.into_inner());
 }
 
-fn apply_baseline(project: *Project, map: *SourceMap, world: *Fcu, rev: *Revision, epoch: Baseline) {
+fn apply_baseline(
+    project: *Project,
+    map: *SourceMap,
+    world: *Fcu,
+    rev: *Revision,
+    epoch: Baseline,
+    .build_obs: Slice<luna_elab.BuildObservation> = Slice<luna_elab.BuildObservation>.empty(),
+    .mount: ?*luna_elab.BuildMount = null,
+) {
     let inputs = dependencies(project.configuration.*, map, project.original_files.*);
     let _ = world.try_verify_batch(epoch.root, inputs.ref)! {
         _ => false,
@@ -739,11 +781,13 @@ fn apply_baseline(project: *Project, map: *SourceMap, world: *Fcu, rev: *Revisio
     rev.checked_inputs.* = inputs;
     rev.previous_failures.* = epoch.failures;
     rev.resume_bodies.* = epoch.stopped_at_contracts;
+    rev.had_retry.* = epoch.retry_from.is_some();
     let suffix = if epoch.contract_files.is_empty() and epoch.incomplete.is_empty() {
         epoch.retry_from.unwrap_or(usize.MAX)
     } else {
         usize.MAX
     }
+
     -- A failed proof group can contain thousands of successful
     -- bodies. Only a previously missing body can gain new edges in
     -- a file that has not otherwise been invalidated.
@@ -755,6 +799,48 @@ fn apply_baseline(project: *Project, map: *SourceMap, world: *Fcu, rev: *Revisio
     }
     rev.pending_bodies.* = epoch.incomplete;
     rev.collect(world, project.original_files.*, suffix);
+
+    -- Fine-grained BuildObservation invalidation (Proposal 0019 §6.1 & §6.3):
+    -- replay previous build observations against the current BuildMount and
+    -- dirty ONLY the files/units whose observed build inputs drifted.
+    if mount is active_mount? do {
+        if not build_obs.is_empty() {
+        let drifted = active_mount.invalidated_observations(build_obs);
+        if not drifted.is_empty() {
+            rev.build_drifted.* = true;
+        }
+        for di in 0usize..drifted.len() {
+            let obs = drifted[di];
+            var marked = false;
+            if obs.owner_decl.* is decl? do {
+                if world.decls.source(decl) is src? do {
+                    let fidx = src.file.index();
+                    if fidx < rev.changed.len() {
+                        rev.changed[fidx].* = true;
+                        marked = true;
+                    }
+                }
+            }
+            if not marked {
+                for fi in 0usize..project.original_files.* {
+                    if fi < rev.changed.len() {
+                        let fid = FileId.from_raw(fi.as(u32)).unwrap();
+                        if epoch.tree.ref is tree? do {
+                            if tree.module_for_file(fid) is mid? do {
+                                if tree.get(mid) is mmeta? do {
+                                    if mmeta.pkg == obs.owner_pkg.* {
+                                        rev.changed[fi].* = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        }
+    }
+
     -- Keep the full inverse dependency closure of real source edits.
     -- No ordinary contract job consumes another job from the same
     -- wave. A failed job alone need not invalidate a successful peer.
@@ -772,6 +858,7 @@ fn apply_baseline(project: *Project, map: *SourceMap, world: *Fcu, rev: *Revisio
         rev.previous_tree.* = tree;
         rev.previous_derived.* = epoch.derived;
         rev.previous_hirs.* = epoch.hirs;
+        rev.previous_pre_wt.* = epoch.pre_wt;
     }
 }
 
@@ -806,11 +893,105 @@ impl Session {
 
     fn summary_stats(*self) -> CheckStats {
         var stats = self.stats.*;
+        stats.config_evals = self.config_cache.evals.*;
+        stats.config_cache_hits = self.config_cache.cache_hits.*;
+        stats.config_early_cutoffs = self.config_cache.early_cutoffs.*;
         for i in 0usize..self.epochs.len() {
             stats.retained_bytes += self.epochs[i].bytes.*;
         }
         stats.retained_roots = self.epochs.len();
         stats
+    }
+
+    -- Multi-candidate observation-validated lookup (Proposal 0019 §6.1).
+    -- Matches candidates by structural `candidate_key` (decoupled from unconsumed
+    -- `extra` and per-package feature digests), then replays every recorded
+    -- `BuildObservation` against the current fresh `BuildMount`.
+    fn lookup_candidate(
+        *self,
+        req: SemanticRequest,
+        cmd: DriverCommand,
+        project: *Project,
+        mount: *luna_elab.BuildMount,
+    ) -> ?Hit {
+        return null while cmd != .check_cmd;
+        var i = self.candidates.len();
+        while i > 0usize {
+            i -= 1usize;
+            let cand = self.candidates[i];
+            continue while cand.path.as_str() != req.path
+                or cand.dir.as_str() != req.cache_dir
+                or cand.candidate_key.* != project.candidate_key.*
+                or cand.code.* != 0i32;
+            if mount.revalidate_all(cand.observations.as_slice()) {
+                self.stats.hits.* += 1usize;
+                self.stats.candidate_hits.* += 1usize;
+                self.stats.build_obs_revalidated.* += cand.observations.len();
+                var diagnostics = Vec<CompilerDiag>.new();
+                copy_diagnostics(cand.diagnostics, diagnostics.ref);
+                let restored: ?SourceMap = if cand.expanded.* { cand.sources.duplicate() } else { null }
+                return Hit {
+                    slot: i,
+                    analysis: cand.analysis.*,
+                    status: cand.code.*,
+                    text: String.from_str(cand.payload.as_str()),
+                    diagnostics: diagnostics,
+                    sources: restored,
+                }
+            }
+            self.stats.build_obs_invalidated.* += 1usize;
+        }
+        null
+    }
+
+    -- Atomic candidate publication: ONLY complete, successful checks publish.
+    -- Cancellation, validation failures, or diagnostics with errors never publish.
+    fn publish_candidate(
+        *self,
+        req: SemanticRequest,
+        project: *Project,
+        map: *SourceMap,
+        code: i32,
+        diags: *Vec<CompilerDiag>,
+        observations: Vec<luna_elab.BuildObservation>,
+    ) {
+        return while code != 0i32 or frontend.has_errors(diags);
+        var messages = Vec<CompilerDiag>.new();
+        copy_diagnostics(diags, messages.ref);
+        let expanded = map.len() != project.original_files.*;
+        let sources = if expanded or self.editor.* { map.duplicate() } else { SourceMap.new() }
+        -- Bound candidate retention per path to 8 records (FIFO eviction).
+        var count_for_path = 0usize;
+        var oldest_for_path: ?usize = null;
+        for i in 0usize..self.candidates.len() {
+            if self.candidates[i].path.as_str() == req.path {
+                count_for_path += 1usize;
+                if oldest_for_path.is_none() {
+                    oldest_for_path = i;
+                }
+            }
+        }
+        if count_for_path >= 8usize {
+            if oldest_for_path is evict? do {
+                let _ = self.candidates.remove(evict);
+            }
+        }
+        self
+            .candidates
+            .push(
+                CandidateRecord {
+                    path: String.from_str(req.path),
+                    dir: String.from_str(req.cache_dir),
+                    candidate_key: project.candidate_key.*,
+                    analysis: project.analysis.*,
+                    code: code,
+                    diagnostics: messages,
+                    sources: sources,
+                    expanded: expanded,
+                    observations: observations,
+                    payload: String.new(),
+                },
+            );
     }
 
     fn configure(*self, revision: *Revision) {
@@ -897,6 +1078,7 @@ impl Session {
             continue while not prev.accepts(req, need)
                 or prev.key.* != project.key.*
                 or not prev.inputs_current(fs);
+
             -- The content key already commits to every ordered file and
             -- configuration input. Re-hash individual files only on edits.
             return self.promote(next);
@@ -943,6 +1125,7 @@ impl Session {
             let same = prev.key.* == project.key.*;
             continue while same and not self.editor.* and prev.inputs_current(fs);
             self.stats.invalidations.* += 1usize;
+
             -- An external include can change in the same transaction as
             -- a source edit without changing any package source digest.
             if not picked and not same and prev.dir.as_str() == req.cache_dir and prev.inputs_current(fs) {
@@ -1049,9 +1232,23 @@ impl Session {
         .revision: Revision = Revision {},
         .navigation: outline.Builder = outline.Builder {},
         .watch: Watch = Watch {},
+        .build_observations: Vec<luna_elab.BuildObservation> = Vec<luna_elab.BuildObservation>.new(),
     ) -> !DriverErr void {
         let product: Product = if navigation.ready { .editor } else { .checked }
-        self.remember(req, project, map, fc, code, diags, product, navigation, revision, watch)
+        self
+            .remember(
+                req,
+                project,
+                map,
+                fc,
+                code,
+                diags,
+                product,
+                navigation,
+                revision,
+                watch,
+                .build_observations = build_observations,
+            )
     }
 
     fn remember(
@@ -1066,6 +1263,7 @@ impl Session {
         navigation: outline.Builder,
         revision: Revision,
         watch: Watch,
+        .build_observations: Vec<luna_elab.BuildObservation> = Vec<luna_elab.BuildObservation>.new(),
     ) -> !DriverErr void {
         -- Failed includes have no successful input record. Retry to
         -- observe creation, permission changes or corrected encoding.
@@ -1087,6 +1285,7 @@ impl Session {
             suspended = saved;
             paused = true;
         }
+
         -- Failed editor queries expose diagnostics and navigation only.
         -- Only a diagnostic check can retain completed phases. Every
         -- unfinished unit must be scheduled again on the next edit.
@@ -1131,9 +1330,11 @@ impl Session {
         let retained = if self.editor.* {
             baseline_bytes(fc.ref, sources.ref, navigation.ref, revision.ref)
                 + revision.incomplete.capacity() * Type.size_of(DeclId)
-                + (if
-                revision.retry_from.is_some()
-            { failed_proof_bytes(revision.ref.failures) } else { 0usize })
+                + (if revision.retry_from.is_some() {
+                    failed_proof_bytes(revision.ref.failures)
+                } else {
+                    0usize
+                })
         } else {
             0usize
         }
@@ -1149,6 +1350,7 @@ impl Session {
         } else {
             0usize
         }
+
         -- A more complete snapshot supersedes an earlier name-only index.
         if product == .editor or product == .typed {
             var next = self.epochs.len();
@@ -1184,6 +1386,7 @@ impl Session {
                     baseline_bytes: retained,
                     syntax: revision.syntax,
                     hirs: revision.hirs,
+                    pre_wt: revision.pre_wt,
                     derived: revision.derived,
                     bytes: bytes,
                     product: product,
@@ -1193,6 +1396,8 @@ impl Session {
                     path: String.from_str(req.path),
                     dir: String.from_str(req.cache_dir),
                     key: project.key.*,
+                    candidate_key: project.candidate_key.*,
+                    build_observations: build_observations,
                     configuration: project.configuration.*,
                     expanded: expanded,
                     root: root,
@@ -1369,4 +1574,136 @@ test editor_watermarks_bound_growth_independently_of_revision_age {
     let broken = live.execute_semantic(.check_cmd, request).unwrap();
     std.panic.assert_eq(broken.exit_code, 1i32);
     std.panic.assert_eq(live.check_stats().watermark_rebuilds, 2usize);
+}
+
+test resident_comment_edit_reuses_unchanged_constants_and_shifts_diagnostics {
+    var opts = requests.SessionOptions.default_options();
+    opts.no_sysroot = true;
+    opts.format = .json;
+    var live = engine.DriverEngine.new(opts);
+    live.ref.state.editor.* = true;
+
+    let root = project.absolute("compiler-neo/driver/fixtures/wave65_edit").unwrap();
+    let entry = std.path.join_paths(root.as_str(), "src/lib.fl");
+    let file_a = std.path.join_paths(root.as_str(), "src/api.fl");
+    let file_b = std.path.join_paths(root.as_str(), "src/unrelated.fl");
+    let req = SemanticRequest { path: root.as_str() }
+
+    let entry_src =
+        "pub mod api;\n"
+        "pub mod unrelated;\n"
+        "pub fn total() -> u32 { api.read() + unrelated.other() }\n";
+    let a_src =
+        "pub const TABLE_SUM: u32 = 10u32 + 20u32 + 12u32;\n"
+        "pub fn read() -> u32 { TABLE_SUM }\n";
+    let b_src =
+        "pub const OTHER_SUM: u32 = 7u32 * 6u32;\n"
+        "pub fn other() -> u32 { OTHER_SUM }\n";
+
+    live.set_overlay(entry.as_str(), entry_src).unwrap();
+    live.set_overlay(file_a.as_str(), a_src).unwrap();
+    live.set_overlay(file_b.as_str(), b_src).unwrap();
+
+    let first = live.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(first.exit_code, 0i32, .message = "first exit");
+    std.panic.assert(first.diagnostics.is_empty(), .message = "first diags");
+
+    -- Comment-only edit at line 1 of file A reuses ALL files (including file A
+    -- and untouched file B) without re-evaluating constants, while updating
+    -- declaration spans accurately.
+    let comment = "-- top comment\n";
+    let a_commented = std.fmt.format("{}{}", comment, a_src);
+    let before_comment = live.check_stats();
+    live.set_overlay(file_a.as_str(), a_commented.as_str()).unwrap();
+    let after_comment = live.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(after_comment.exit_code, 0i32, .message = "comment exit");
+    std.panic.assert(after_comment.diagnostics.is_empty(), .message = "comment diags");
+    std.panic.assert_eq(live.check_stats().reused_files, before_comment.reused_files + 3usize, .message = "comment reused_files");
+    std.panic.assert(live.check_stats().reused_bodies > before_comment.reused_bodies, .message = "comment reused_bodies");
+
+    let def_ask = SemanticRequest {
+        path: root.as_str(),
+        file: file_a.as_str(),
+        offset: a_commented.as_str().find("TABLE_SUM }").unwrap().as(usize),
+    }
+    let def_res = live.execute_semantic(.query_cmd(.def_q), def_ask).unwrap();
+    let expected_start = a_commented.as_str().find("TABLE_SUM: u32").unwrap();
+    let shifted_const_start = std.fmt.format("\"byte_start\":{},", expected_start);
+    std.panic.assert(def_res.payload.contains(shifted_const_start.as_str()), .message = "shifted def_q span");
+    std.panic.assert(def_res.payload.contains("\"line\":2,"), .message = "shifted def_q line");
+
+    -- Editing a runtime function body in file A keeps untouched file B AND
+    -- file A's unchanged `TABLE_SUM` constant cached.
+    let a_body_edit =
+        std
+            .fmt
+            .format(
+                "{}pub const TABLE_SUM: u32 = 10u32 + 20u32 + 12u32;\n"
+                "pub fn read() -> u32 {{ TABLE_SUM + 1u32 }}\n",
+                comment,
+            );
+    let before_body = live.check_stats();
+    live.set_overlay(file_a.as_str(), a_body_edit.as_str()).unwrap();
+    let body_res = live.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(body_res.exit_code, 0i32, .message = "body exit");
+    std.panic.assert(live.check_stats().reused_files > before_body.reused_files, .message = "body reused_files");
+
+    -- Introducing a real error in file A and shifting it with a comment moves
+    -- the diagnostic span accurately by the inserted bytes while still reusing
+    -- untouched file B.
+    let a_broken =
+        "pub const TABLE_SUM: u32 = 10u32 + 20u32 + 12u32;\n"
+        "pub fn read() -> u32 { false }\n";
+    live.set_overlay(file_a.as_str(), a_broken).unwrap();
+    let err1 = live.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(err1.exit_code, 1i32, .message = "err1 exit");
+    std.panic.assert_eq(err1.diagnostics.len(), 1usize, .message = "err1 len");
+    let start1 = err1.diagnostics[0usize].primary.start.*;
+
+    let shift = "-- shift\n";
+    let a_broken_shifted = std.fmt.format("{}{}", shift, a_broken);
+    let before_shift = live.check_stats();
+    live.set_overlay(file_a.as_str(), a_broken_shifted.as_str()).unwrap();
+    let err2 = live.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(err2.exit_code, 1i32, .message = "err2 exit");
+    std.panic.assert_eq(err2.diagnostics.len(), 1usize, .message = "err2 len");
+    std.panic.assert_eq(err2.diagnostics[0usize].primary.start.*, start1 + shift.len().as(u32), .message = "err2 shift");
+    std.panic.assert(live.check_stats().reused_files > before_shift.reused_files, .message = "err2 reused_files");
+
+    -- Changing the constant's value itself re-evaluates and diagnoses errors.
+    let a_bad_const =
+        "pub const TABLE_SUM: u32 = false;\n"
+        "pub fn read() -> u32 { TABLE_SUM }\n";
+    live.set_overlay(file_a.as_str(), a_bad_const).unwrap();
+    let bad_const = live.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(bad_const.exit_code, 1i32, .message = "bad_const exit");
+    std.panic.assert(not bad_const.diagnostics.is_empty(), .message = "bad_const diags");
+}
+
+test resident_large_fieldless_enum_derives_clone_copy_eq_without_arena_exhaustion {
+    let path = std.fmt.format("/tmp/neo-large-enum-derive-{}.fl", std.process.id());
+    var src = String.from_str("pub enum HugeOp {\n");
+    for i in 0usize..1500usize {
+        src.push_str(std.fmt.format("    op_{},\n", i).as_str());
+    }
+    src.push_str(
+        "}\n"
+        "derive Clone, Copy, Eq for HugeOp;\n"
+        "^attrs.layout.base_type(u16)\n"
+        "^attrs.layout.width(16)\n"
+        "^attrs.layout.discrete_tag\n"
+        "pub enum ScheduleTag {\n"
+        "    id: 1..1024,\n"
+        "}\n"
+        "derive Clone, Copy, Eq for ScheduleTag;\n"
+        "pub fn same(a: HugeOp, b: HugeOp) -> bool { a.clone() == b }\n",
+    );
+    var opts = requests.SessionOptions.default_options();
+    opts.no_cache = true;
+    var driver = engine.DriverEngine.new(opts);
+    driver.set_overlay(path.as_str(), src.as_str()).unwrap();
+    let req = SemanticRequest { path: path.as_str(), sysroot: "library" }
+    let res = driver.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(res.exit_code, 0i32);
+    std.panic.assert(res.diagnostics.is_empty());
 }

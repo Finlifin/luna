@@ -68,6 +68,7 @@ fn borrow_input_register(
     homes: *Vec<PhysLoc>,
     ordinal: usize,
     preserve: RegClass,
+    req_cls: RegClass,
 ) -> !RegAllocErr PReg
 where
     A :- Allocator,
@@ -77,7 +78,7 @@ where
 {
     let vector = preserve.bank_index() == 1usize;
     let allowed = if vector {
-        builtin.math.bit_and(target.vec_allocable_mask, target.vec_caller_saved_mask)
+        builtin.math.bit_and(target.allocable_mask_for_class(req_cls), target.vec_caller_saved_mask)
     } else {
         builtin.math.bit_and(target.gpr_allocable_mask, target.gpr_caller_saved_mask)
     }
@@ -237,7 +238,7 @@ fn reload_copy_destination(
     let dst = func.operands.get(first)?;
     return null while dst.role != .def_vreg or src.role != .use_vreg or dst.reg_class != src.reg_class;
     let cls = dst.reg_class;
-    return null while not (cls matches .gpr64 or .vec128 or .vec256);
+    return null while not (cls matches .gpr64 or .vec128 or .vec256 or .vec512);
     let v = dst.as_vreg()?;
     return null while func.vreg_class(v) != cls or func.vreg_class(src.as_vreg()?) != cls;
     let reg = func.assigned_loc(v)?.as_reg()?;
@@ -602,6 +603,7 @@ where
                                 vector_homes.ref,
                                 vector_borrowed,
                                 vector_width.unwrap(),
+                                cls,
                             )!;
                         vector_borrowed += 1usize;
                         reg
@@ -617,6 +619,7 @@ where
                                 borrow_homes.ref,
                                 borrowed,
                                 .gpr64,
+                                cls,
                             )!;
                         borrowed += 1usize;
                         reg

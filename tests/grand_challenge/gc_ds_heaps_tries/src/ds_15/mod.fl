@@ -158,6 +158,7 @@ where
     private levels: Vec<Layer, .A = A, .allocator = allocator>,
 }
 
+^attrs.pipeline.profile(.max_opt)
 fn refine(keys: Slice<u64>, lo: usize, hi: usize, key: u64, inclusive: bool) -> usize {
     let v = Simd<u64, 4>.splat(key);
     var j = lo;

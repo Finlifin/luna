@@ -637,6 +637,7 @@ impl:types Lower {
                         env: ty.env,
                         ptr_attrs: attrs,
                         by_move: true,
+                        formal_ordinal: formal_ordinal,
                     },
                 );
         }
@@ -646,92 +647,117 @@ impl:types Lower {
         -- opaque/global aliasing hazards and the parameter is proven whole-place separated
         -- from every other potentially aliasing parameter and every runtime quote env param.
         let footprint_words = summary.words(self.words.*, 0usize).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        let has_carriers = if self.carried.* is carriers? do { not carriers.is_empty() } else { false }
         let can_derive_noalias =
             not summary.flags.conservative_fallback
                 and not summary.flags.has_dynamic_call
                 and not summary.flags.has_non_direct_effect
                 and not self.out.*.behavior.has_capturing_effect.*
                 and summary.memory_effect != 4u8
-                and self.carried.*.is_none()
+                and not has_carriers
+                and self.runtime.*.is_empty()
                 and self.declared_env_start.* == 0usize;
         if can_derive_noalias and not self.out.*.params.is_empty() {
             var effect_members = Vec<u32>.new();
-            let cert_opt = self.fc.*.certificate(self.body.*.owner.*)! {
-                _ => null,
-            }
-            if cert_opt is cert? do {
-                if cert.summary.summary_hash == summary.summary_hash {
-                    effect_members.extend_from_slice(cert.effect_members.as_slice());
+            var have_projection_evidence = false;
+            if self.effect_members.* is explicit_em? do {
+                effect_members.extend_from_slice(explicit_em);
+                have_projection_evidence = true;
+            } else if self.certificate.* is explicit_cert? do {
+                if explicit_cert.summary.summary_hash.* == summary.summary_hash {
+                    effect_members.extend_from_slice(explicit_cert.effect_members.as_slice());
+                    have_projection_evidence = true;
                 }
-            }
-            let fp = decode_footprint_noalias(footprint_words, effect_members.as_slice());
-            let non_arg_blocked =
-                fp.has_non_arg_write_or_opaque or (fp.has_non_arg_access and fp.has_any_write);
-            if fp.valid and not non_arg_blocked {
-                let env_slice = self.body.*.env_params_slice();
-                var aliasing_envs = Vec<u32>.new();
-                for ei in 0usize..env_slice.len() {
-                    let entry = env_slice[ei].*;
-                    let env_core =
-                        self
-                            .out
-                            .*
-                            .locals
-                            .get(entry.local.index())
-                            .map(|t: TypeRef| t.core)
-                            .unwrap_or(entry.ty);
-                    if entry.by_pointer or not is_pointer_free_scalar(self.fc.*.pool, env_core) {
-                        aliasing_envs.push(entry.hole_index.as(u32));
+            } else {
+                let cert_opt = self.fc.*.certificate(self.body.*.owner.*)! {
+                    _ => null,
+                }
+                if cert_opt is cert? do {
+                    if cert.summary.summary_hash == summary.summary_hash {
+                        effect_members.extend_from_slice(cert.effect_members.as_slice());
+                        have_projection_evidence = true;
                     }
+                } else if summary.summary_hash == luna_base.Digest128.ZERO {
+                    have_projection_evidence = true;
                 }
-
-                let p_count = self.out.*.params.len();
-                for pi in 0usize..p_count {
-                    continue while not param_is_ptr[pi].*;
-                    let ord = param_ordinals[pi].*;
-                    let contract = param_contracts_list[pi].*;
-                    let p_key = RootKey { root: ROOT_PARAM, ordinal: ord }
-
-                    var has_other_root = false;
-                    var all_separated = true;
-                    for qi in 0usize..p_count {
-                        continue while qi == pi or not param_may_alias[qi].*;
-                        has_other_root = true;
-                        let q_key = RootKey { root: ROOT_PARAM, ordinal: param_ordinals[qi].* }
-                        if not roots_separated(fp.sep_edges.as_slice(), fp.sub_views.as_slice(), p_key, q_key) {
-                            all_separated = false;
-                            break;
+            }
+            if have_projection_evidence {
+                let fp = decode_footprint_noalias(footprint_words, effect_members.as_slice());
+                let non_arg_blocked =
+                    fp.has_non_arg_write_or_opaque or (fp.has_non_arg_access and fp.has_any_write);
+                if fp.valid and not non_arg_blocked {
+                    let env_slice = self.body.*.env_params_slice();
+                    var aliasing_envs = Vec<u32>.new();
+                    for ei in 0usize..env_slice.len() {
+                        let entry = env_slice[ei].*;
+                        let env_core =
+                            self
+                                .out
+                                .*
+                                .locals
+                                .get(entry.local.index())
+                                .map(|t: TypeRef| t.core)
+                                .unwrap_or(entry.ty);
+                        if entry.by_pointer or not is_pointer_free_scalar(self.fc.*.pool, env_core) {
+                            aliasing_envs.push(entry.hole_index.as(u32));
                         }
                     }
-                    if all_separated {
-                        for ei in 0usize..aliasing_envs.len() {
+
+                    let p_count = self.out.*.params.len();
+                    for pi in 0usize..p_count {
+                        continue while not param_is_ptr[pi].*;
+                        let ord = param_ordinals[pi].*;
+                        let contract = param_contracts_list[pi].*;
+                        let p_key = RootKey { root: ROOT_PARAM, ordinal: ord }
+
+                        var has_other_root = false;
+                        var all_separated = true;
+                        for qi in 0usize..p_count {
+                            continue while qi == pi or not param_may_alias[qi].*;
                             has_other_root = true;
-                            let e_key = RootKey { root: ROOT_ENV_PARAM, ordinal: aliasing_envs[ei].* }
+                            let q_key = RootKey { root: ROOT_PARAM, ordinal: param_ordinals[qi].* }
                             if
                                 not roots_separated(
                                     fp.sep_edges.as_slice(),
                                     fp.sub_views.as_slice(),
                                     p_key,
-                                    e_key,
+                                    q_key,
                                 )
                             {
                                 all_separated = false;
                                 break;
                             }
                         }
-                    }
+                        if all_separated {
+                            for ei in 0usize..aliasing_envs.len() {
+                                has_other_root = true;
+                                let e_key = RootKey { root: ROOT_ENV_PARAM, ordinal: aliasing_envs[ei].* }
+                                if
+                                    not roots_separated(
+                                        fp.sep_edges.as_slice(),
+                                        fp.sub_views.as_slice(),
+                                        p_key,
+                                        e_key,
+                                    )
+                                {
+                                    all_separated = false;
+                                    break;
+                                }
+                            }
+                        }
 
-                    let proven_noalias = if has_other_root {
-                        all_separated
-                    } else {
-                        not summary.flags.is_unsafe
-                            and (summary.memory_effect == 1u8 or summary.memory_effect == 2u8)
-                            and param_accessed(fp.accessed_params.as_slice(), ord)
-                    }
-                    if proven_noalias {
-                        var updated = self.out.*.params[pi].*;
-                        updated.ptr_attrs = ptr_attrs(true, contract, true);
-                        let _ = self.out.*.params.set(pi, updated);
+                        let proven_noalias = if has_other_root {
+                            all_separated
+                        } else {
+                            not summary.flags.is_unsafe
+                                and (summary.memory_effect == 1u8 or summary.memory_effect == 2u8)
+                                and param_accessed(fp.accessed_params.as_slice(), ord)
+                        }
+                        if proven_noalias {
+                            var updated = self.out.*.params[pi].*;
+                            updated.ptr_attrs = ptr_attrs(true, contract, true);
+                            let _ = self.out.*.params.set(pi, updated);
+                        }
                     }
                 }
             }
@@ -1080,4 +1106,231 @@ test noalias_derived_from_published_separated_facts_and_denied_when_incomplete {
     let fp_proj = decode_footprint_noalias(proj_words.as_slice(), members.as_slice());
     std.panic.assert(fp_proj.valid);
     std.panic.assert(fp_proj.sep_edges.is_empty());
+}
+
+test mono_queue_unblocks_sound_noalias_and_refuses_partial_projection_or_runtime_env {
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let ptr = TypeRef.pure_core(TermId.ty_ptr_u8);
+    let empty_args = Slice<TypeRef>.empty();
+    let p_meta = luna_body_ir.LocalMeta {
+        name: luna_base.SymId.empty,
+        ty: ptr,
+        is_mutable: false,
+        is_env_param: false,
+        is_comptime: false,
+        is_param: true,
+    }
+
+    -- Build a 2-pointer-param body and enqueue it through the real `MonoQueue`.
+    let d_whole = fc.decls.add();
+    var b_whole = luna_body_ir.BodyIrBuilder.new(d_whole);
+    let l0 = b_whole.push_local(p_meta).unwrap();
+    let _l1 = b_whole.push_local(p_meta).unwrap();
+    let r_whole = b_whole.local_read(l0).unwrap();
+    let body_whole = b_whole.finish(r_whole).unwrap();
+
+    var queue = mono.MonoQueue<fc.ref>.new();
+    let inst = queue.enqueue(body_whole.ref, empty_args, RuntimeEnvId.empty).unwrap();
+    -- Real `MonoQueue` returns `Some(empty_slice)` for zero-carrier instances!
+    let carriers_opt = queue.carriers(inst);
+    std.panic.assert(carriers_opt.is_some());
+    std.panic.assert(carriers_opt.unwrap().is_empty());
+
+    var words_sep = Vec<u32>.new();
+    push_test_fact(words_sep.ref, ACTION_SEPARATED, ROOT_PARAM, 0u32, ROOT_PARAM, 1u32);
+    push_test_fact(words_sep.ref, ACTION_READ, ROOT_PARAM, 0u32, 5u32, 0u32);
+    push_test_fact(words_sep.ref, ACTION_WRITE, ROOT_PARAM, 1u32, 5u32, 0u32);
+    let fp_len = words_sep.len().as(u32);
+    words_sep.push(1u32);
+    words_sep.push(3u32);
+
+    var sum_raw = FnVerificationSummary.new(ErrorRowId.EMPTY, EffectRowId.EMPTY);
+    sum_raw.memory_effect = 2u8;
+    sum_raw.footprint = luna_base.ExtraSlice.new(0u32, fp_len).unwrap();
+    sum_raw.param_contracts = luna_base.ExtraSlice.new(fp_len, 2u32).unwrap();
+    let sum_sealed = sum_raw.seal(fc.ref.pool, words_sep.as_slice()).unwrap();
+
+    -- 1. Sealed specialized summary WITHOUT explicit certificate/effect_members MUST refuse `noalias`
+    --    (never assume empty projections when no matching certificate is available).
+    let ir_missing_cert =
+        lower
+            .lower_body(
+                fc.ref,
+                body_whole.ref,
+                sum_sealed.ref,
+                words_sep.as_slice(),
+                inst.key,
+                inst.physical,
+                queue.arguments(inst.key).unwrap(),
+                .runtime = inst.runtime,
+                .carried = carriers_opt,
+            )
+            .unwrap();
+    std.panic.assert(not ir_missing_cert.params[0usize].ptr_attrs.noalias.*);
+    std.panic.assert(not ir_missing_cert.params[1usize].ptr_attrs.noalias.*);
+
+    -- 2. Whole-root separation WITH matching certificate (empty `effect_members`) through `MonoQueue`
+    --    derives `noalias: true` on both params and preserves `formal_ordinal`.
+    var cert_whole = luna_fcu.Certificate {
+        summary: sum_sealed,
+        words: words_sep.clone(),
+        effect_members: Vec<u32>.new(),
+    }
+    let ir_whole =
+        lower
+            .lower_body(
+                fc.ref,
+                body_whole.ref,
+                cert_whole.summary.ref,
+                cert_whole.words.as_slice(),
+                inst.key,
+                inst.physical,
+                queue.arguments(inst.key).unwrap(),
+                .runtime = inst.runtime,
+                .carried = carriers_opt,
+                .certificate = cert_whole.ref,
+            )
+            .unwrap();
+    std.panic.assert(ir_whole.params[0usize].ptr_attrs.noalias.*);
+    std.panic.assert(ir_whole.params[1usize].ptr_attrs.noalias.*);
+    std.panic.assert_eq(ir_whole.params[0usize].formal_ordinal.*, 0u32);
+    std.panic.assert_eq(ir_whole.params[1usize].formal_ordinal.*, 1u32);
+
+    -- 3. Partial-projection separation (`effect_members` marks fact 0 as projected) MUST refuse `noalias`
+    --    both via `.certificate` and via explicit `.effect_members`.
+    var proj_members = Vec<u32>.new();
+    proj_members.push(0u32);
+    proj_members.push(99u32);
+    var cert_proj = luna_fcu.Certificate {
+        summary: sum_sealed,
+        words: words_sep.clone(),
+        effect_members: proj_members,
+    }
+    let ir_proj_cert =
+        lower
+            .lower_body(
+                fc.ref,
+                body_whole.ref,
+                cert_proj.summary.ref,
+                cert_proj.words.as_slice(),
+                inst.key,
+                inst.physical,
+                queue.arguments(inst.key).unwrap(),
+                .runtime = inst.runtime,
+                .carried = carriers_opt,
+                .certificate = cert_proj.ref,
+            )
+            .unwrap();
+    std.panic.assert(not ir_proj_cert.params[0usize].ptr_attrs.noalias.*);
+    std.panic.assert(not ir_proj_cert.params[1usize].ptr_attrs.noalias.*);
+
+    let ir_proj_slice =
+        lower
+            .lower_body(
+                fc.ref,
+                body_whole.ref,
+                sum_sealed.ref,
+                words_sep.as_slice(),
+                inst.key,
+                inst.physical,
+                queue.arguments(inst.key).unwrap(),
+                .runtime = inst.runtime,
+                .carried = carriers_opt,
+                .effect_members = cert_proj.effect_members.as_slice(),
+            )
+            .unwrap();
+    std.panic.assert(not ir_proj_slice.params[0usize].ptr_attrs.noalias.*);
+    std.panic.assert(not ir_proj_slice.params[1usize].ptr_attrs.noalias.*);
+
+    -- 4. Non-empty runtime env / non-empty carriers through `MonoQueue` MUST strictly refuse `noalias`
+    --    even when whole-root separation is present for all params and env_params.
+    let d_env = fc.decls.add();
+    var b_env = luna_body_ir.BodyIrBuilder.new(d_env);
+    var env_meta = p_meta;
+    env_meta.is_env_param = true;
+    let el = b_env.push_local(env_meta).unwrap();
+    b_env
+        .push_env_param(RuntimeEnvParam { local: el, hole_index: 0u16, by_pointer: true, ty: ptr.core })
+        .unwrap();
+    let ep0 = b_env.push_local(p_meta).unwrap();
+    let _ep1 = b_env.push_local(p_meta).unwrap();
+    let r_env = b_env.local_read(ep0).unwrap();
+    let body_env = b_env.finish(r_env).unwrap();
+
+    var words_env = Vec<u32>.new();
+    push_test_fact(words_env.ref, ACTION_SEPARATED, ROOT_PARAM, 0u32, ROOT_PARAM, 1u32);
+    push_test_fact(words_env.ref, ACTION_SEPARATED, ROOT_PARAM, 0u32, ROOT_ENV_PARAM, 0u32);
+    push_test_fact(words_env.ref, ACTION_SEPARATED, ROOT_PARAM, 1u32, ROOT_ENV_PARAM, 0u32);
+    let fp_env = words_env.len().as(u32);
+    words_env.push(1u32);
+    words_env.push(3u32);
+    var sum_env_raw = FnVerificationSummary.new(ErrorRowId.EMPTY, EffectRowId.EMPTY);
+    sum_env_raw.memory_effect = 2u8;
+    sum_env_raw.footprint = luna_base.ExtraSlice.new(0u32, fp_env).unwrap();
+    sum_env_raw.param_contracts = luna_base.ExtraSlice.new(fp_env, 2u32).unwrap();
+    let sum_env = sum_env_raw.seal(fc.ref.pool, words_env.as_slice()).unwrap();
+
+    let atom = RuntimeAtom.local_slot(0u32);
+    let rt_env = fc.ref.pool.intern_env([atom].as_slice());
+    let inst_rt = queue.enqueue(body_env.ref, empty_args, rt_env).unwrap();
+    std.panic.assert(not inst_rt.runtime.is_empty());
+    let ir_rt_denied =
+        lower
+            .lower_body(
+                fc.ref,
+                body_env.ref,
+                sum_env.ref,
+                words_env.as_slice(),
+                inst_rt.key,
+                inst_rt.physical,
+                queue.arguments(inst_rt.key).unwrap(),
+                .runtime = inst_rt.runtime,
+                .carried = queue.carriers(inst_rt),
+                .effect_members = Slice<u32>.empty(),
+            )
+            .unwrap();
+    std.panic.assert(not ir_rt_denied.params[0usize].ptr_attrs.noalias.*);
+    std.panic.assert(not ir_rt_denied.params[1usize].ptr_attrs.noalias.*);
+
+    -- Non-empty carriers prefix on a zero-runtime generic instance MUST also refuse `noalias`.
+    let d_gen = fc.decls.add();
+    let container = fc.decls.add();
+    var b_gen = luna_body_ir.BodyIrBuilder.new(d_gen);
+    let g0 = b_gen.push_local(p_meta).unwrap();
+    let _g1 = b_gen.push_local(p_meta).unwrap();
+    let r_gen = b_gen.local_read(g0).unwrap();
+    let body_gen = b_gen.finish(r_gen).unwrap();
+    let h0 = fc.ref.pool.runtime_hole(0u16);
+    let dep_ty = fc.ref.pool.application(.nominal, container, [h0].as_slice());
+    let dep_arg = [TypeRef.with_env(dep_ty, rt_env)];
+    let carrier_list = [ptr];
+    let inst_carried =
+        queue
+            .enqueue(
+                body_gen.ref,
+                dep_arg.as_slice(),
+                RuntimeEnvId.empty,
+                .carriers = carrier_list.as_slice(),
+            )
+            .unwrap();
+    let carried_nonempty = queue.carriers(inst_carried);
+    std.panic.assert(carried_nonempty.is_some());
+    std.panic.assert(not carried_nonempty.unwrap().is_empty());
+    let ir_carried_denied =
+        lower
+            .lower_body(
+                fc.ref,
+                body_gen.ref,
+                cert_whole.summary.ref,
+                cert_whole.words.as_slice(),
+                inst_carried.key,
+                inst_carried.physical,
+                queue.arguments(inst_carried.key).unwrap(),
+                .runtime = inst_carried.runtime,
+                .carried = carried_nonempty,
+                .certificate = cert_whole.ref,
+            )
+            .unwrap();
+    std.panic.assert(not ir_carried_denied.params[0usize].ptr_attrs.noalias.*);
+    std.panic.assert(not ir_carried_denied.params[1usize].ptr_attrs.noalias.*);
 }

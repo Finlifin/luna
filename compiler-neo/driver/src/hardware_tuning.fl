@@ -1,0 +1,1465 @@
+{-
+    `luna_driver.hardware_tuning` — Proposal 0018 target CPU / microarchitectural
+    tuning resolution powered by `hardware_kit` (`LlvmProcessor`, 205 canonical LLVM
+    CPUs + aliases, separate `has_feature` vs `has_tuning` closures) and
+    `hardware_llvm_tables` (LLVM 21.1.8 typed instruction & scheduling tables).
+
+    Responsibilities:
+    1. Validate and canonicalize `--cpu` and `--tune` per target architecture,
+       rejecting unknown names, cross-architecture names, and cross-target `native`.
+    2. Compute legal `PipelineIsaMask` / `X86IsaMask` / `Aarch64IsaMask` from
+       `LlvmProcessor.has_feature(...)` closures (preserving AVX-512F + BW + VL!).
+    3. Probe host `/proc/cpuinfo` once when `native` is requested: intersect ISA flags
+       across all cores and identify homogeneous host CPU identity for tuning, falling
+       back to generic tuning while keeping proven ISA features on unknown/mixed cores.
+    4. Build and finalize a content-addressed `luna_pipeline.TuningSnapshot`
+       (`CoreModelInfo`, `TuningFlags`, `CoreOpCosts`, `preferred_vec_bytes`,
+       `model_digest`, `tuning_digest`) independent of ISA legality.
+-}
+use hardware_kit.{LLVM_VERSION, LlvmProcessor}
+use hardware_llvm_tables.aarch64 as aarch64_tbl;
+use hardware_llvm_tables.x86 as x86_tbl;
+use luna_base.{Blake3Hasher, Digest128, TargetSpec}
+use luna_mach_ir.MicroArchProfile;
+use luna_pipeline.{
+    CoreModelInfo,
+    CoreOpCosts,
+    IsaFeatureMask as PipelineIsaMask,
+    OpCostEntry,
+    TUNING_SCHEMA_VERSION,
+    TuningFlags,
+    TuningSnapshot,
+}
+use luna_target_aarch64.IsaFeatureMask as Aarch64IsaMask;
+use luna_target_x86_64.IsaFeatureMask as X86IsaMask;
+use requests.{CpuName, SessionOptions, TargetCpuProfile}
+use std.prelude.*;
+
+pub enum CpuValidation {
+    valid(str, TargetCpuProfile),
+    native_cross_target,
+    wrong_arch(str),
+    unknown,
+}
+
+derive Clone, Copy, Eq, Debug for CpuValidation;
+
+pub struct HostProbeResult {
+    pub isa: PipelineIsaMask,
+    pub profile: TargetCpuProfile,
+    pub cpu_name: str,
+    pub tune_name: str,
+    pub is_fallback: bool,
+}
+
+derive Clone, Copy, Eq, Debug for HostProbeResult;
+
+-- ============================================================================
+-- Architecture Aliases & Canonical Lookup
+-- ============================================================================
+
+pure fn normalize_x86_alias(raw: str) -> &raw str {
+    raw match {
+        "baseline" or "x86_64" or "x86-64" => "x86-64",
+        "x86-64-v2" or "x86_64_v2" or "v2" => "x86-64-v2",
+        "x86-64-v3" or "x86_64_v3" or "v3" => "x86-64-v3",
+        "x86-64-v4" or "x86_64_v4" or "v4" or "x86-64-v3-avx512f" => "x86-64-v4",
+        "zen1" => "znver1",
+        "zen2" => "znver2",
+        "zen3" => "znver3",
+        "zen4" => "znver4",
+        "zen5" => "znver5",
+        "golden-cove" or "golden_cove" => "alderlake",
+        _ => raw,
+    }
+}
+
+pure fn normalize_aarch64_alias(raw: str) -> &raw str {
+    raw match {
+        "baseline" or "generic" => "generic",
+        "armv8-a" or "armv8_a" or "armv8" => "armv8-a",
+        "armv8.2-a" or "armv8-2-a" or "armv8_2_a" => "armv8.2-a",
+        "armv8.4-a" or "armv8-4-a" or "armv8_4_a" => "armv8.4-a",
+        "neoverse_n1" => "neoverse-n1",
+        "neoverse_v2" => "neoverse-v2",
+        "apple_m1" => "apple-m1",
+        _ => raw,
+    }
+}
+
+pub pure fn is_abstract_x86_level(name: str) -> bool {
+    normalize_x86_alias(name) match {
+        "" or "generic" or "x86-64" or "x86-64-v2" or "x86-64-v3" or "x86-64-v4" => true,
+        _ => false,
+    }
+}
+
+pub pure fn is_abstract_aarch64_level(name: str) -> bool {
+    normalize_aarch64_alias(name) match {
+        "" or "generic" or "armv8-a" or "armv8.2-a" or "armv8.4-a" => true,
+        _ => false,
+    }
+}
+
+pub fn lookup_x86_processor(raw: str) -> ?LlvmProcessor {
+    LlvmProcessor.lookup("X86", normalize_x86_alias(raw))
+}
+
+pub fn lookup_aarch64_processor(raw: str) -> ?LlvmProcessor {
+    let norm = normalize_aarch64_alias(raw);
+    norm match {
+        "armv8-a" or "armv8.2-a" or "armv8.4-a" => LlvmProcessor.lookup("AArch64", "generic"),
+        _ => LlvmProcessor.lookup("AArch64", norm),
+    }
+}
+
+fn has_feat(proc: LlvmProcessor, flag: str) -> bool = proc.has_feature(flag).unwrap_or(false);
+
+fn has_tune(proc: LlvmProcessor, flag: str) -> bool = proc.has_tuning(flag).unwrap_or(false);
+
+pub fn profile_for_x86_proc(proc: LlvmProcessor) -> TargetCpuProfile {
+    let has_v3 =
+        has_feat(proc, "avx2")
+            and has_feat(proc, "fma")
+            and has_feat(proc, "bmi")
+            and has_feat(proc, "bmi2")
+            and has_feat(proc, "lzcnt")
+            and has_feat(proc, "popcnt");
+    if has_v3 and has_feat(proc, "avx512f") and has_feat(proc, "avx512bw") and has_feat(proc, "avx512vl") {
+        return .x86_64_v3_avx512f;
+    }
+    if has_v3 {
+        return .x86_64_v3;
+    }
+    .baseline
+}
+
+pub fn profile_for_aarch64_proc(proc: LlvmProcessor) -> TargetCpuProfile {
+    proc.name() match {
+        "neoverse-n1" => .neoverse_n1,
+        "neoverse-v2" => .neoverse_v2,
+        "apple-a14" => .apple_m1,
+        _ => {
+            if has_feat(proc, "sve") {
+                return .neoverse_v2;
+            }
+            if has_feat(proc, "lse") and has_feat(proc, "dotprod") and has_feat(proc, "aes") {
+                return .armv8_4_a;
+            }
+            if has_feat(proc, "lse") and has_feat(proc, "crc") {
+                return .armv8_2_a;
+            }
+            .armv8_a
+        },
+    }
+}
+
+fn check_other_arch(target: TargetSpec, raw: str) -> ?str {
+    target.arch match {
+        .x86_64 => {
+            let norm = normalize_aarch64_alias(raw);
+            if
+                (norm matches "armv8-a" or "armv8.2-a" or "armv8.4-a")
+                    or LlvmProcessor.lookup("AArch64", norm).is_some()
+            {
+                return "aarch64";
+            }
+            null
+        },
+        .aarch64 => {
+            if LlvmProcessor.lookup("X86", normalize_x86_alias(raw)).is_some() {
+                return "x86_64";
+            }
+            null
+        },
+        _ => {
+            if LlvmProcessor.lookup("X86", normalize_x86_alias(raw)).is_some() {
+                return "x86_64";
+            }
+            let norm = normalize_aarch64_alias(raw);
+            if
+                (norm matches "armv8-a" or "armv8.2-a" or "armv8.4-a")
+                    or LlvmProcessor.lookup("AArch64", norm).is_some()
+            {
+                return "aarch64";
+            }
+            null
+        },
+    }
+}
+
+pub fn validate_cpu_for_target(target: TargetSpec, raw: str) -> CpuValidation {
+    if raw == "native" {
+        if target.arch != TargetSpec.host().arch {
+            return .native_cross_target;
+        }
+        return .valid("native", .native_cpu);
+    }
+    target.arch match {
+        .x86_64 => {
+            let norm = normalize_x86_alias(raw);
+            if LlvmProcessor.lookup("X86", norm) is proc? do {
+                return .valid(proc.name(), profile_for_x86_proc(proc));
+            }
+            if check_other_arch(target, raw) is other? do {
+                return .wrong_arch(other);
+            }
+            .unknown
+        },
+        .aarch64 => {
+            let norm = normalize_aarch64_alias(raw);
+            norm match {
+                "armv8-a" => return .valid("armv8-a", .armv8_a),
+                "armv8.2-a" => return .valid("armv8.2-a", .armv8_2_a),
+                "armv8.4-a" => return .valid("armv8.4-a", .armv8_4_a),
+                _ => {},
+            }
+            if LlvmProcessor.lookup("AArch64", norm) is proc? do {
+                return .valid(proc.name(), profile_for_aarch64_proc(proc));
+            }
+            if check_other_arch(target, raw) is other? do {
+                return .wrong_arch(other);
+            }
+            .unknown
+        },
+        .wasm32 => {
+            if raw == "baseline" or raw == "generic" {
+                return .valid("generic", .baseline);
+            }
+            if check_other_arch(target, raw) is other? do {
+                return .wrong_arch(other);
+            }
+            .unknown
+        },
+        _ => {
+            if raw == "baseline" or raw == "generic" {
+                return .valid("generic", .baseline);
+            }
+            .unknown
+        },
+    }
+}
+
+pub fn validate_tune_for_target(target: TargetSpec, raw: str) -> CpuValidation {
+    validate_cpu_for_target(target, raw)
+}
+
+-- ============================================================================
+-- ISA Capability Masks Derived from `LlvmProcessor.has_feature(...)` Closure
+-- ============================================================================
+
+pub fn pipeline_features_from_x86_proc(proc: LlvmProcessor) -> PipelineIsaMask {
+    let bmi1 = has_feat(proc, "bmi");
+    PipelineIsaMask {
+        sse2: true,
+        ssse3: has_feat(proc, "ssse3"),
+        sse4_2: has_feat(proc, "sse4.2"),
+        pclmul: has_feat(proc, "pclmul"),
+        popcnt: has_feat(proc, "popcnt"),
+        lzcnt: has_feat(proc, "lzcnt"),
+        tzcnt: bmi1,
+        bmi1: bmi1,
+        bmi2: has_feat(proc, "bmi2"),
+        avx2: has_feat(proc, "avx2"),
+        fma: has_feat(proc, "fma"),
+        avx512f: has_feat(proc, "avx512f"),
+        avx512bw: has_feat(proc, "avx512bw"),
+        avx512vl: has_feat(proc, "avx512vl"),
+    }
+}
+
+pub fn x86_features_from_proc(proc: LlvmProcessor) -> X86IsaMask {
+    X86IsaMask {
+        sse2: true,
+        ssse3: has_feat(proc, "ssse3"),
+        sse41: has_feat(proc, "sse4.1"),
+        sse42: has_feat(proc, "sse4.2"),
+        popcnt: has_feat(proc, "popcnt"),
+        pclmul: has_feat(proc, "pclmul"),
+        avx: has_feat(proc, "avx"),
+        avx2: has_feat(proc, "avx2"),
+        bmi1: has_feat(proc, "bmi"),
+        bmi2: has_feat(proc, "bmi2"),
+        lzcnt: has_feat(proc, "lzcnt"),
+        fma: has_feat(proc, "fma"),
+        avx512f: has_feat(proc, "avx512f"),
+        avx512bw: has_feat(proc, "avx512bw"),
+        avx512vl: has_feat(proc, "avx512vl"),
+        reserved: 0,
+    }
+}
+
+pub pure fn x86_features_from_pipeline(isa: PipelineIsaMask) -> X86IsaMask {
+    X86IsaMask {
+        sse2: isa.sse2,
+        ssse3: isa.ssse3,
+        sse41: isa.sse4_2 or isa.avx2,
+        sse42: isa.sse4_2 or isa.avx2,
+        popcnt: isa.popcnt,
+        pclmul: isa.pclmul,
+        avx: isa.avx2 or isa.fma,
+        avx2: isa.avx2,
+        bmi1: isa.bmi1,
+        bmi2: isa.bmi2,
+        lzcnt: isa.lzcnt,
+        fma: isa.fma,
+        avx512f: isa.avx512f,
+        avx512bw: isa.avx512bw,
+        avx512vl: isa.avx512vl,
+        reserved: 0,
+    }
+}
+
+pub fn pipeline_features_from_aarch64_proc(proc: LlvmProcessor) -> PipelineIsaMask {
+    let aes = has_feat(proc, "aes");
+    PipelineIsaMask {
+        neon: true,
+        lse: has_feat(proc, "lse"),
+        aes: aes,
+        pmull: aes,
+        sha2: has_feat(proc, "sha2"),
+        sha3: has_feat(proc, "sha3"),
+        crc: has_feat(proc, "crc"),
+        dotprod: has_feat(proc, "dotprod"),
+        fp16: has_feat(proc, "fullfp16"),
+        bf16: has_feat(proc, "bf16"),
+        i8mm: has_feat(proc, "i8mm"),
+        sve: has_feat(proc, "sve"),
+        sve2: has_feat(proc, "sve2"),
+        bti: has_feat(proc, "bti"),
+        pauth: has_feat(proc, "pauth"),
+    }
+}
+
+pub fn aarch64_features_from_proc(proc: LlvmProcessor) -> Aarch64IsaMask {
+    let aes = has_feat(proc, "aes");
+    Aarch64IsaMask {
+        neon: true,
+        lse: has_feat(proc, "lse"),
+        crc32: has_feat(proc, "crc"),
+        dotprod: has_feat(proc, "dotprod"),
+        crypto_aes: aes,
+        crypto_pmull: aes,
+        rcpc: has_feat(proc, "rcpc"),
+        sve: has_feat(proc, "sve"),
+    }
+}
+
+pub pure fn aarch64_features_from_pipeline(isa: PipelineIsaMask) -> Aarch64IsaMask {
+    Aarch64IsaMask {
+        neon: isa.neon,
+        lse: isa.lse,
+        crc32: isa.crc,
+        dotprod: isa.dotprod,
+        crypto_aes: isa.aes,
+        crypto_pmull: isa.pmull,
+        rcpc: isa.lse and isa.dotprod,
+        sve: isa.sve,
+    }
+}
+
+pub pure fn default_cpu_name_for_profile(target: TargetSpec, cpu: TargetCpuProfile) -> str {
+    target.arch match {
+        .wasm32 => "generic",
+        .aarch64 =>
+            cpu match {
+                .armv8_2_a => "armv8.2-a",
+                .armv8_4_a => "armv8.4-a",
+                .neoverse_n1 => "neoverse-n1",
+                .neoverse_v2 => "neoverse-v2",
+                .apple_m1 => "apple-m1",
+                .native_cpu => "native",
+                _ => "armv8-a",
+            },
+        _ =>
+            cpu match {
+                .x86_64_v3 => "x86-64-v3",
+                .x86_64_v3_avx512f => "x86-64-v4",
+                .native_cpu => "native",
+                _ => "x86-64",
+            },
+    }
+}
+
+pub fn effective_cpu_name(opts: *SessionOptions) -> &opts str {
+    let raw = opts.cpu_name.as_str();
+    if not raw.is_empty() {
+        return raw;
+    }
+    default_cpu_name_for_profile(opts.target.*, opts.target_cpu.*)
+}
+
+-- ============================================================================
+-- Host `/proc/cpuinfo` Probing (ISA Intersection + Homogeneous CPU Identity)
+-- ============================================================================
+
+pure fn identify_x86_linux_cpu(vendor: str, family: u32, model: u32) -> ?str {
+    if vendor == "AuthenticAMD" {
+        return family match {
+            26u32 => "znver5",
+            25u32 =>
+                if (model >= 16u32 and model <= 31u32) or model >= 96u32 {
+                    "znver4"
+                } else {
+                    "znver3"
+                },
+            23u32 => if model >= 48u32 { "znver2" } else { "znver1" },
+            _ => null,
+        };
+    }
+    if vendor == "GenuineIntel" and family == 6u32 {
+        return model match {
+            173u32 or 174u32 => "graniterapids",
+            143u32 or 207u32 => "sapphirerapids",
+            197u32 or 198u32 => "arrowlake",
+            189u32 => "lunarlake",
+            170u32 or 172u32 => "meteorlake",
+            151u32 or 154u32 or 183u32 or 186u32 or 191u32 => "alderlake",
+            106u32 or 108u32 => "icelake-server",
+            125u32 or 126u32 => "icelake-client",
+            140u32 or 141u32 => "tigerlake",
+            167u32 => "rocketlake",
+            85u32 => "skylake-avx512",
+            78u32 or 94u32 or 142u32 or 158u32 or 165u32 or 166u32 => "skylake",
+            61u32 or 71u32 or 79u32 or 86u32 => "broadwell",
+            60u32 or 63u32 or 69u32 or 70u32 => "haswell",
+            58u32 or 62u32 => "ivybridge",
+            42u32 or 45u32 => "sandybridge",
+            _ => null,
+        };
+    }
+    null
+}
+
+fn parse_hex_u32(raw: str) -> ?u32 {
+    let trimmed = raw.trim();
+    let hex = if trimmed.strip_prefix("0x") is s? do {
+        s
+    } else if trimmed.strip_prefix("0X") is s? do {
+        s
+    } else {
+        trimmed
+    }
+    return null while hex.is_empty();
+    let bytes = luna_base.str_as_bytes(hex);
+    var acc: u64 = 0u64;
+    for i in 0usize..bytes.len() {
+        let b = bytes[i].*;
+        let d: u64 = when {
+            b >= 48u8 and b <= 57u8 => (b - 48u8).as(u64),
+            b >= 65u8 and b <= 70u8 => (b - 65u8 + 10u8).as(u64),
+            b >= 97u8 and b <= 102u8 => (b - 97u8 + 10u8).as(u64),
+            else => return null,
+        }
+        acc = acc * 16u64 + d;
+        return null while acc > u32.MAX.as(u64);
+    }
+    acc.as(u32)
+}
+
+pure fn identify_aarch64_linux_cpu(implementer: u32, part: u32) -> ?str {
+    -- ARM Limited (`0x41`)
+    if implementer == 0x41u32 {
+        return when {
+            part == 0xD0Cu32 => "neoverse-n1",
+            part == 0xD49u32 => "neoverse-n2",
+            part == 0xD8Eu32 => "neoverse-n3",
+            part == 0xD40u32 => "neoverse-v1",
+            part == 0xD4Fu32 => "neoverse-v2",
+            part == 0xD84u32 => "neoverse-v3",
+            part == 0xD05u32 => "cortex-a55",
+            part == 0xD0Bu32 => "cortex-a76",
+            part == 0xD0Du32 => "cortex-a77",
+            part == 0xD41u32 => "cortex-a78",
+            part == 0xD44u32 => "cortex-x1",
+            part == 0xD48u32 => "cortex-x2",
+            part == 0xD4Eu32 => "cortex-x3",
+            part == 0xD82u32 => "cortex-x4",
+            else => null,
+        };
+    }
+    null
+}
+
+-- Probe x86-64 Linux `/proc/cpuinfo`:
+-- 1. Intersect every ISA capability bit across all cores (including avx512f, avx512bw, avx512vl).
+-- 2. Track `(vendor_id, cpu family, model)` across all cores.
+-- 3. Only select a named microarchitectural tuning model if all cores share a known identity;
+--    mixed or unknown cores retain all proven intersected ISA features and fall back to `generic` tuning.
+pub fn probe_linux_x86_cpuinfo(info: str) -> HostProbeResult {
+    var rest = info;
+    var cores = 0usize;
+    var flag_lists = 0usize;
+    var common = PipelineIsaMask.X86_64_MAX_PHASE1;
+    var has_sse41 = true;
+    var has_avx = true;
+
+    var has_id = false;
+    var mixed_id = false;
+    var id_vendor = "";
+    var id_family = 0u32;
+    var id_model = 0u32;
+
+    var cur_vendor = "";
+    var cur_family: ?u32 = null;
+    var cur_model: ?u32 = null;
+    var cur_active = false;
+
+    while not rest.is_empty() {
+        let (line, next) = rest.split_once("\n").unwrap_or((rest, ""));
+        rest = next;
+        let (name_raw, val_raw)? = line.split_once(":") else { continue; }
+        let key = name_raw.trim();
+        let val = val_raw.trim();
+        if key == "processor" {
+            if cur_active {
+                if cur_vendor.is_empty() or cur_family.is_none() or cur_model.is_none() {
+                    mixed_id = true;
+                } else if not has_id {
+                    has_id = true;
+                    id_vendor = cur_vendor;
+                    id_family = cur_family.unwrap();
+                    id_model = cur_model.unwrap();
+                } else if
+                    cur_vendor != id_vendor
+                        or cur_family.unwrap() != id_family
+                        or cur_model.unwrap() != id_model
+                {
+                    mixed_id = true;
+                }
+            }
+            cores += 1usize;
+            cur_active = true;
+            cur_vendor = "";
+            cur_family = null;
+            cur_model = null;
+            continue;
+        }
+        if key == "vendor_id" {
+            cur_vendor = val;
+            continue;
+        }
+        if key == "cpu family" {
+            if u64.from_str(val) is n! do {
+                if n <= u32.MAX.as(u64) {
+                    cur_family = n.as(u32);
+                }
+            }
+            continue;
+        }
+        if key == "model" {
+            if u64.from_str(val) is n! do {
+                if n <= u32.MAX.as(u64) {
+                    cur_model = n.as(u32);
+                }
+            }
+            continue;
+        }
+        continue while key != "flags";
+        flag_lists += 1usize;
+        let padded = std.fmt.format(" {} ", val);
+        let text = padded.as_str();
+        common.sse2 = true;
+        common.ssse3 = common.ssse3 and text.contains(" ssse3 ");
+        has_sse41 = has_sse41 and text.contains(" sse4_1 ");
+        common.sse4_2 = common.sse4_2 and has_sse41 and text.contains(" sse4_2 ");
+        common.pclmul = common.pclmul and text.contains(" pclmulqdq ");
+        common.popcnt = common.popcnt and text.contains(" popcnt ");
+        let lz = text.contains(" abm ") or text.contains(" lzcnt ");
+        common.lzcnt = common.lzcnt and lz;
+        common.bmi1 = common.bmi1 and text.contains(" bmi1 ");
+        common.tzcnt = common.tzcnt and common.bmi1;
+        common.bmi2 = common.bmi2 and text.contains(" bmi2 ");
+        has_avx = has_avx and (text.contains(" avx ") or text.contains(" avx2 "));
+        common.avx2 = common.avx2 and has_avx and text.contains(" avx2 ");
+        common.fma = common.fma and text.contains(" fma ");
+        common.avx512f = common.avx512f and common.avx2 and text.contains(" avx512f ");
+        common.avx512bw = common.avx512bw and common.avx512f and text.contains(" avx512bw ");
+        common.avx512vl = common.avx512vl and common.avx512f and text.contains(" avx512vl ");
+    }
+
+    if cur_active {
+        if cur_vendor.is_empty() or cur_family.is_none() or cur_model.is_none() {
+            mixed_id = true;
+        } else if not has_id {
+            has_id = true;
+            id_vendor = cur_vendor;
+            id_family = cur_family.unwrap();
+            id_model = cur_model.unwrap();
+        } else if
+            cur_vendor != id_vendor
+                or cur_family.unwrap() != id_family
+                or cur_model.unwrap() != id_model
+        {
+            mixed_id = true;
+        }
+    }
+
+    if cores == 0usize or flag_lists != cores {
+        return HostProbeResult {
+            isa: PipelineIsaMask.X86_64_BASELINE,
+            profile: .baseline,
+            cpu_name: "x86-64",
+            tune_name: "generic",
+            is_fallback: true,
+        };
+    }
+
+    -- Derive conservative TargetCpuProfile bucket from proven intersected ISA features.
+    let has_v3 =
+        common.avx2
+            and common.fma
+            and common.bmi1
+            and common.bmi2
+            and common.popcnt
+            and common.ssse3
+            and common.sse4_2
+            and common.lzcnt;
+    let profile: TargetCpuProfile = when {
+        has_v3 and common.avx512f => .x86_64_v3_avx512f,
+        has_v3 => .x86_64_v3,
+        else => .baseline,
+    }
+
+    let identified = if has_id and not mixed_id {
+        identify_x86_linux_cpu(id_vendor, id_family, id_model)
+    } else {
+        null
+    }
+
+    let (cpu_name, tune_name, is_fallback) = if identified is id_name? do {
+        (id_name, id_name, false)
+    } else {
+        let level = when {
+            has_v3 and common.avx512f and common.avx512bw and common.avx512vl => "x86-64-v4",
+            has_v3 => "x86-64-v3",
+            else => "x86-64",
+        };
+        (level, "generic", true)
+    }
+
+    HostProbeResult {
+        isa: common,
+        profile: profile,
+        cpu_name: cpu_name,
+        tune_name: tune_name,
+        is_fallback: is_fallback,
+    }
+}
+
+pub fn probe_linux_aarch64_cpuinfo(info: str) -> HostProbeResult {
+    var rest = info;
+    var cores = 0usize;
+    var lists = 0usize;
+    var common = PipelineIsaMask.AARCH64_MAX_PHASE1;
+
+    var has_id = false;
+    var mixed_id = false;
+    var id_impl = 0u32;
+    var id_part = 0u32;
+
+    var cur_impl: ?u32 = null;
+    var cur_part: ?u32 = null;
+    var cur_active = false;
+
+    while not rest.is_empty() {
+        let (line, next) = rest.split_once("\n").unwrap_or((rest, ""));
+        rest = next;
+        let (name_raw, val_raw)? = line.split_once(":") else { continue; }
+        let key = name_raw.trim();
+        let val = val_raw.trim();
+        if key == "processor" {
+            if cur_active {
+                if cur_impl.is_none() or cur_part.is_none() {
+                    mixed_id = true;
+                } else if not has_id {
+                    has_id = true;
+                    id_impl = cur_impl.unwrap();
+                    id_part = cur_part.unwrap();
+                } else if cur_impl.unwrap() != id_impl or cur_part.unwrap() != id_part {
+                    mixed_id = true;
+                }
+            }
+            cores += 1usize;
+            cur_active = true;
+            cur_impl = null;
+            cur_part = null;
+            continue;
+        }
+        if key == "CPU implementer" {
+            cur_impl = parse_hex_u32(val);
+            continue;
+        }
+        if key == "CPU part" {
+            cur_part = parse_hex_u32(val);
+            continue;
+        }
+        continue while key != "Features";
+        lists += 1usize;
+        let padded = std.fmt.format(" {} ", val);
+        let text = padded.as_str();
+        common.neon = common.neon and text.contains(" asimd ");
+        common.lse = common.lse and text.contains(" atomics ");
+        common.aes = common.aes and text.contains(" aes ");
+        common.pmull = common.pmull and text.contains(" pmull ");
+        common.sha2 = common.sha2 and text.contains(" sha2 ");
+        common.sha3 = common.sha3 and text.contains(" sha3 ");
+        common.crc = common.crc and text.contains(" crc32 ");
+        common.dotprod = common.dotprod and text.contains(" asimddp ");
+        common.fp16 = common.fp16 and text.contains(" fphp ");
+        common.bf16 = common.bf16 and text.contains(" bf16 ");
+        common.i8mm = common.i8mm and text.contains(" i8mm ");
+        common.sve = common.sve and text.contains(" sve ");
+        common.sve2 = common.sve2 and text.contains(" sve2 ");
+        common.bti = common.bti and text.contains(" bti ");
+        common.pauth = common.pauth and text.contains(" paca ");
+    }
+
+    if cur_active {
+        if cur_impl.is_none() or cur_part.is_none() {
+            mixed_id = true;
+        } else if not has_id {
+            has_id = true;
+            id_impl = cur_impl.unwrap();
+            id_part = cur_part.unwrap();
+        } else if cur_impl.unwrap() != id_impl or cur_part.unwrap() != id_part {
+            mixed_id = true;
+        }
+    }
+
+    if cores == 0usize or lists != cores or not common.neon {
+        return HostProbeResult {
+            isa: PipelineIsaMask.AARCH64_BASELINE,
+            profile: .armv8_a,
+            cpu_name: "armv8-a",
+            tune_name: "generic",
+            is_fallback: true,
+        };
+    }
+
+    let profile: TargetCpuProfile = when {
+        PipelineIsaMask.AARCH64_NEOVERSE_V2.is_subset_of(common) => .neoverse_v2,
+        PipelineIsaMask.AARCH64_V8_4_A.is_subset_of(common) => .armv8_4_a,
+        PipelineIsaMask.AARCH64_V8_2_A.is_subset_of(common) => .armv8_2_a,
+        else => .armv8_a,
+    }
+
+    let identified = if has_id and not mixed_id {
+        identify_aarch64_linux_cpu(id_impl, id_part)
+    } else {
+        null
+    }
+
+    let (cpu_name, tune_name, is_fallback) = if identified is id_name? do {
+        (id_name, id_name, false)
+    } else {
+        let level = profile match {
+            .neoverse_v2 => "armv8.4-a",
+            .armv8_4_a => "armv8.4-a",
+            .armv8_2_a => "armv8.2-a",
+            _ => "armv8-a",
+        };
+        (level, "generic", true)
+    }
+
+    HostProbeResult {
+        isa: common,
+        profile: profile,
+        cpu_name: cpu_name,
+        tune_name: tune_name,
+        is_fallback: is_fallback,
+    }
+}
+
+-- ============================================================================
+-- `TuningSnapshot` Construction from `hardware_kit` + `hardware_llvm_tables`
+-- ============================================================================
+
+pure fn x86_model_for_name(model_name: str) -> Tuple<x86_tbl.Model, u16> {
+    model_name match {
+        "SandyBridgeModel" => (.sandy_bridge, 1u16),
+        "GenericModel" => (.generic, 2u16),
+        "GenericPostRAModel" => (.generic_post_ra, 3u16),
+        "AtomModel" => (.atom, 4u16),
+        "SLMModel" => (.slm, 5u16),
+        "BdVer2Model" => (.bd_ver2, 6u16),
+        "BtVer2Model" => (.bt_ver2, 7u16),
+        "HaswellModel" => (.haswell, 8u16),
+        "BroadwellModel" => (.broadwell, 9u16),
+        "SkylakeClientModel" => (.skylake_client, 10u16),
+        "SkylakeServerModel" => (.skylake_server, 11u16),
+        "IceLakeModel" => (.ice_lake, 12u16),
+        "AlderlakePModel" => (.alderlake_p, 13u16),
+        "SapphireRapidsModel" => (.sapphire_rapids, 14u16),
+        "LunarlakePModel" => (.lunarlake_p, 15u16),
+        "Znver1Model" => (.zen1, 16u16),
+        "Znver2Model" => (.zen2, 17u16),
+        "Znver3Model" => (.zen3, 18u16),
+        "Znver4Model" => (.zen4, 19u16),
+        _ => (.sandy_bridge, 1u16),
+    }
+}
+
+pure fn aarch64_model_for_name(model_name: str) -> Tuple<aarch64_tbl.Model, u16> {
+    let model = model_name match {
+        "CortexA510Model" => aarch64_tbl.Model.cortex_a510,
+        "A64FXModel" => aarch64_tbl.Model.a64_fx,
+        "Ampere1Model" => aarch64_tbl.Model.ampere1,
+        "Ampere1BModel" => aarch64_tbl.Model.ampere1_b,
+        "CycloneModel" => aarch64_tbl.Model.cyclone,
+        "CortexA320Model" => aarch64_tbl.Model.cortex_a320,
+        "CortexA53Model" => aarch64_tbl.Model.cortex_a53,
+        "CortexA55Model" => aarch64_tbl.Model.cortex_a55,
+        "CortexA57Model" => aarch64_tbl.Model.cortex_a57,
+        "NeoverseN1Model" => aarch64_tbl.Model.neoverse_n1,
+        "NeoverseN2Model" => aarch64_tbl.Model.neoverse_n2,
+        "NeoverseN3Model" => aarch64_tbl.Model.neoverse_n3,
+        "NeoverseV1Model" => aarch64_tbl.Model.neoverse_v1,
+        "NeoverseV2Model" => aarch64_tbl.Model.neoverse_v2,
+        "ExynosM3Model" => aarch64_tbl.Model.exynos_m3,
+        "ExynosM4Model" => aarch64_tbl.Model.exynos_m4,
+        "ExynosM5Model" => aarch64_tbl.Model.exynos_m5,
+        "FalkorModel" => aarch64_tbl.Model.falkor,
+        "KryoModel" => aarch64_tbl.Model.kryo,
+        "OryonModel" => aarch64_tbl.Model.oryon,
+        "ThunderXT8XModel" => aarch64_tbl.Model.thunder_xt8_x,
+        "ThunderX2T99Model" => aarch64_tbl.Model.thunder_x2_t99,
+        "ThunderX3T110Model" => aarch64_tbl.Model.thunder_x3_t110,
+        "TSV110Model" => aarch64_tbl.Model.tsv110,
+        "NoSchedModel" => aarch64_tbl.Model.none,
+        _ => aarch64_tbl.Model.cortex_a510,
+    };
+    (model, luna_target_aarch64.aarch64_model_id(model))
+}
+
+fn x86_op_cost(model: x86_tbl.Model, op: x86_tbl.Instruction, fallback: OpCostEntry) -> OpCostEntry {
+    let id? = op.schedule() else { return fallback; }
+    model.resolve(id) match {
+        .known(sched) => {
+            let lat = sched.max_latency().unwrap_or(fallback.latency_x10 / 10u16);
+            let rtp = sched.reciprocal_throughput();
+            OpCostEntry.from_cycles_ratio(lat, sched.micro_ops.as(u16), rtp.cycles, rtp.instructions)
+        },
+        _ => fallback,
+    }
+}
+
+fn x86_op_cost_or(
+    model: x86_tbl.Model,
+    primary: x86_tbl.Instruction,
+    secondary: x86_tbl.Instruction,
+    fallback: OpCostEntry,
+) -> OpCostEntry {
+    if primary.schedule() is id? do {
+        if model.resolve(id) is .known(sched) do {
+            let lat = sched.max_latency().unwrap_or(fallback.latency_x10 / 10u16);
+            let rtp = sched.reciprocal_throughput();
+            return OpCostEntry.from_cycles_ratio(lat, sched.micro_ops.as(u16), rtp.cycles, rtp.instructions);
+        }
+    }
+    x86_op_cost(model, secondary, fallback)
+}
+
+fn aarch64_op_cost(
+    model: aarch64_tbl.Model,
+    op: aarch64_tbl.Instruction,
+    fallback: OpCostEntry,
+) -> OpCostEntry {
+    let id? = op.schedule() else { return fallback; }
+    model.resolve(id) match {
+        .known(sched) => {
+            let lat = sched.max_latency().unwrap_or(fallback.latency_x10 / 10u16);
+            let rtp = sched.reciprocal_throughput();
+            OpCostEntry.from_cycles_ratio(lat, sched.micro_ops.as(u16), rtp.cycles, rtp.instructions)
+        },
+        _ => fallback,
+    }
+}
+
+fn x86_core_op_costs(model: x86_tbl.Model) -> CoreOpCosts {
+    let defaults = CoreOpCosts {}
+    CoreOpCosts {
+        int_alu: x86_op_cost(model, .add64_rr, defaults.int_alu),
+        int_mul: x86_op_cost(model, .imul64_rr, defaults.int_mul),
+        int_div: x86_op_cost(model, .idiv64_r, defaults.int_div),
+        int_shift: x86_op_cost(model, .shl64_ri, defaults.int_shift),
+        int_shift_var: x86_op_cost(model, .shl64_rcl, defaults.int_shift_var),
+        cmov: x86_op_cost(model, .cmov64_rr, defaults.cmov),
+        popcnt: x86_op_cost(model, .popcnt64_rr, defaults.popcnt),
+        lzcnt: x86_op_cost(model, .lzcnt64_rr, defaults.lzcnt),
+        tzcnt: x86_op_cost(model, .tzcnt64_rr, defaults.tzcnt),
+        pext: x86_op_cost(model, .pext64_rr, defaults.pext),
+        lea_3op: x86_op_cost(model, .lea64_r, defaults.lea_3op),
+        fp_add: x86_op_cost_or(model, .vaddsd_rr, .addsd_rr, defaults.fp_add),
+        fp_mul: x86_op_cost_or(model, .vmulsd_rr, .mulsd_rr, defaults.fp_mul),
+        fp_div: x86_op_cost_or(model, .vdivsd_rr, .divsd_rr, defaults.fp_div),
+        fp_fma: x86_op_cost(model, .vfmadd213sd_r, defaults.fp_fma),
+        vec_alu: x86_op_cost_or(model, .vpaddd_yrr, .paddd_rr, defaults.vec_alu),
+        vec_mul: x86_op_cost_or(model, .vpmulld_yrr, .pmulld_rr, defaults.vec_mul),
+        vec_div: x86_op_cost_or(model, .vdivps_yrr, .divps_rr, defaults.vec_div),
+        vec_shuffle: x86_op_cost_or(model, .vpshufb_yrr, .pshufb_rr, defaults.vec_shuffle),
+        vec_load: x86_op_cost_or(model, .vmovdqu_yrm, .movdqu_rm, defaults.vec_load),
+        vec_store: x86_op_cost_or(model, .vmovdqu_ymr, .movdqu_mr, defaults.vec_store),
+        scalar_load: x86_op_cost(model, .mov64_rm, defaults.scalar_load),
+        scalar_store: x86_op_cost(model, .mov64_mr, defaults.scalar_store),
+        branch: x86_op_cost(model, .jcc_1, defaults.branch),
+    }
+}
+
+fn aarch64_core_op_costs(model: aarch64_tbl.Model) -> CoreOpCosts {
+    let defaults = CoreOpCosts {}
+    CoreOpCosts {
+        int_alu: aarch64_op_cost(model, .addx_rs, defaults.int_alu),
+        int_mul: aarch64_op_cost(model, .maddx_rrr, defaults.int_mul),
+        int_div: aarch64_op_cost(model, .sdivx_r, defaults.int_div),
+        int_shift: aarch64_op_cost(model, .ubfmx_ri, defaults.int_shift),
+        int_shift_var: aarch64_op_cost(model, .lslvx_r, defaults.int_shift_var),
+        cmov: aarch64_op_cost(model, .cselx_r, defaults.cmov),
+        popcnt: aarch64_op_cost(model, .cnt_v8i8, defaults.popcnt),
+        lzcnt: aarch64_op_cost(model, .clzx_r, defaults.lzcnt),
+        tzcnt: aarch64_op_cost(model, .rbitx_r, defaults.tzcnt),
+        pext: defaults.pext,
+        lea_3op: aarch64_op_cost(model, .addx_rs, defaults.lea_3op),
+        fp_add: aarch64_op_cost(model, .faddd_rr, defaults.fp_add),
+        fp_mul: aarch64_op_cost(model, .fmuld_rr, defaults.fp_mul),
+        fp_div: aarch64_op_cost(model, .fdivd_rr, defaults.fp_div),
+        fp_fma: aarch64_op_cost(model, .fmaddd_rrr, defaults.fp_fma),
+        vec_alu: aarch64_op_cost(model, .add_v4i32, defaults.vec_alu),
+        vec_mul: aarch64_op_cost(model, .mul_v4i32, defaults.vec_mul),
+        vec_div: aarch64_op_cost(model, .fdiv_v4f32, defaults.vec_div),
+        vec_shuffle: aarch64_op_cost(model, .tbl_v16i8one, defaults.vec_shuffle),
+        vec_load: aarch64_op_cost(model, .ldrq_ui, defaults.vec_load),
+        vec_store: aarch64_op_cost(model, .strq_ui, defaults.vec_store),
+        scalar_load: aarch64_op_cost(model, .ldrx_ui, defaults.scalar_load),
+        scalar_store: aarch64_op_cost(model, .strx_ui, defaults.scalar_store),
+        branch: aarch64_op_cost(model, .b_cc, defaults.branch),
+    }
+}
+
+fn x86_tuning_flags(proc: LlvmProcessor) -> TuningFlags {
+    let false_lz_tz = has_tune(proc, "false-deps-lzcnt-tzcnt");
+    let pref_256 = has_tune(proc, "prefer-256-bit");
+    TuningFlags {
+        false_deps_popcnt: has_tune(proc, "false-deps-popcnt"),
+        false_deps_tzcnt: false_lz_tz,
+        false_deps_lzcnt: false_lz_tz,
+        slow_3ops_lea: has_tune(proc, "slow-3ops-lea"),
+        vzeroupper: has_tune(proc, "vzeroupper"),
+        macrofusion: has_tune(proc, "macrofusion"),
+        branchfusion: has_tune(proc, "branchfusion"),
+        fast_15bytenop: has_tune(proc, "fast-15bytenop"),
+        fast_11bytenop: has_tune(proc, "fast-11bytenop"),
+        prefer_256_bit: pref_256,
+        allow_light_256_bit: has_tune(proc, "allow-light-256-bit"),
+        fast_gather: has_tune(proc, "fast-gather"),
+        fast_variable_crosslane_shuffle: has_tune(proc, "fast-variable-crosslane-shuffle"),
+        fast_variable_perlane_shuffle: has_tune(proc, "fast-variable-perlane-shuffle"),
+        idivq_to_divl: has_tune(proc, "idivq-to-divl"),
+        sbb_dep_breaking: has_tune(proc, "sbb-dep-breaking"),
+        fast_bextr: has_tune(proc, "fast-bextr"),
+        fast_lzcnt: has_tune(proc, "fast-lzcnt"),
+        fast_movbe: has_tune(proc, "fast-movbe"),
+        fast_scalar_fsqrt: has_tune(proc, "fast-scalar-fsqrt"),
+        fast_vector_fsqrt: has_tune(proc, "fast-vector-fsqrt"),
+        fast_shld_rotate: has_tune(proc, "fast-shld-rotate"),
+        slow_shld: has_tune(proc, "slow-shld"),
+        prefer_512_bit: has_feat(proc, "evex512") and not pref_256,
+    }
+}
+
+fn aarch64_tuning_flags(proc: LlvmProcessor) -> TuningFlags {
+    TuningFlags {
+        fuse_adrp_add: has_tune(proc, "fuse-adrp-add"),
+        fuse_aes: has_tune(proc, "fuse-aes"),
+        enable_select_opt: has_tune(proc, "enable-select-opt"),
+        use_postra_scheduler: has_tune(proc, "use-postra-scheduler"),
+    }
+}
+
+fn compute_model_digest(backend_name: str, proc: LlvmProcessor) -> Digest128 {
+    var h = Blake3Hasher.new();
+    h.write_str("luna.driver.hardware-model.v1");
+    h.write_str(LLVM_VERSION);
+    h.write_str(backend_name);
+    h.write_str(proc.name());
+    h.write_str(proc.model());
+    h.finish_128()
+}
+
+-- Resolve which processor name governs microarchitectural tuning per Proposal 0018 §3:
+-- 1. Explicit `--tune` always takes precedence (never alters ISA legality).
+-- 2. When `--tune` is omitted:
+--    - Abstract ISA levels (`x86-64`, `x86-64-v2/v3/v4`, `armv8-a`, `armv8.2-a`, `armv8.4-a`)
+--      select the architecture's `generic` tuning model (retiring `x86-64-v3 -> zen4_5`).
+--    - Named processors (`znver5`, `skylake`, `neoverse-v2`, `apple-m1`, etc.) use their
+--      registered model.
+--    - `native` uses host-probed tuning (already resolved into `opts.tune_cpu` by `resolve_cpu`).
+pub fn effective_tune_name(opts: SessionOptions) -> Tuple<str, bool> {
+    let tune_str = opts.ref.tune_cpu.as_str();
+    if not tune_str.is_empty() {
+        if tune_str == "native" {
+            return ("generic", true);
+        }
+        opts.target.arch match {
+            .x86_64 => {
+                let norm = normalize_x86_alias(tune_str);
+                if LlvmProcessor.lookup("X86", norm) is proc? do {
+                    return (proc.name(), opts.native_tune_fallback);
+                }
+                return ("generic", true);
+            },
+            .aarch64 => {
+                let norm = normalize_aarch64_alias(tune_str);
+                if is_abstract_aarch64_level(norm) {
+                    return ("generic", opts.native_tune_fallback);
+                }
+                if LlvmProcessor.lookup("AArch64", norm) is proc? do {
+                    return (proc.name(), opts.native_tune_fallback);
+                }
+                return ("generic", true);
+            },
+            _ => return ("generic", opts.native_tune_fallback),
+        }
+    }
+    let cpu = effective_cpu_name(opts.ref);
+    opts.target.arch match {
+        .x86_64 => {
+            if cpu == "native" or is_abstract_x86_level(cpu) {
+                return ("generic", opts.native_tune_fallback or cpu == "native");
+            }
+            let norm = normalize_x86_alias(cpu);
+            if LlvmProcessor.lookup("X86", norm) is proc? do {
+                return (proc.name(), opts.native_tune_fallback);
+            }
+            ("generic", true)
+        },
+        .aarch64 => {
+            if cpu == "native" or is_abstract_aarch64_level(cpu) {
+                return ("generic", opts.native_tune_fallback or cpu == "native");
+            }
+            let norm = normalize_aarch64_alias(cpu);
+            if LlvmProcessor.lookup("AArch64", norm) is proc? do {
+                return (proc.name(), opts.native_tune_fallback);
+            }
+            ("generic", true)
+        },
+        _ => ("generic", false),
+    }
+}
+
+pub fn build_tuning_snapshot(opts: SessionOptions, effective_isa: PipelineIsaMask) -> TuningSnapshot {
+    let (tune_raw, fallback_flag) = effective_tune_name(opts);
+    opts.target.arch match {
+        .x86_64 => {
+            let norm = normalize_x86_alias(tune_raw);
+            let proc = LlvmProcessor.lookup("X86", norm)
+                .unwrap_or(LlvmProcessor.lookup("X86", "generic").unwrap());
+            let is_fb = fallback_flag or LlvmProcessor.lookup("X86", norm).is_none();
+            let (model, model_id) = x86_model_for_name(proc.model());
+            let info = model.info();
+            let core = CoreModelInfo {
+                issue_width: if info.issue_width == 0u8 { 4u16 } else { info.issue_width.as(u16) },
+                micro_op_buffer: info.micro_op_buffer,
+                loop_micro_op_buffer: info.loop_micro_op_buffer,
+                load_latency: info.load_latency.as(u16),
+                high_latency: info.high_latency.as(u16),
+                mispredict_penalty: info.mispredict_penalty.as(u16),
+                loop_align_bytes: if info.issue_width >= 6u8 { 32u8 } else { 16u8 },
+            }
+            let flags = x86_tuning_flags(proc);
+            let costs = x86_core_op_costs(model);
+            let model_digest = compute_model_digest("X86", proc);
+            var snap = TuningSnapshot {
+                schema_version: TUNING_SCHEMA_VERSION,
+                arch: .x86_64,
+                model_id: model_id,
+                preferred_vec_bytes: 16u8,
+                is_fallback: is_fb,
+                core: core,
+                flags: flags,
+                costs: costs,
+                model_digest: model_digest,
+            }
+            snap.preferred_vec_bytes = snap.preferred_vector_bytes_for(effective_isa).as(u8);
+            snap.finalize()
+        },
+        .aarch64 => {
+            let norm = normalize_aarch64_alias(tune_raw);
+            let lookup_name = norm match {
+                "armv8-a" or "armv8.2-a" or "armv8.4-a" => "generic",
+                _ => norm,
+            }
+            let proc = LlvmProcessor.lookup("AArch64", lookup_name)
+                .unwrap_or(LlvmProcessor.lookup("AArch64", "generic").unwrap());
+            let is_fb = fallback_flag or LlvmProcessor.lookup("AArch64", lookup_name).is_none();
+            let (model, model_id) = aarch64_model_for_name(proc.model());
+            let info = model.info();
+            let core = CoreModelInfo {
+                issue_width: if info.issue_width == 0u8 { 3u16 } else { info.issue_width.as(u16) },
+                micro_op_buffer: info.micro_op_buffer,
+                loop_micro_op_buffer: info.loop_micro_op_buffer,
+                load_latency: info.load_latency.as(u16),
+                high_latency: info.high_latency.as(u16),
+                mispredict_penalty: info.mispredict_penalty.as(u16),
+                loop_align_bytes: if info.issue_width >= 6u8 { 32u8 } else { 16u8 },
+            }
+            let flags = aarch64_tuning_flags(proc);
+            let costs = aarch64_core_op_costs(model);
+            let model_digest = compute_model_digest("AArch64", proc);
+            var snap = TuningSnapshot {
+                schema_version: TUNING_SCHEMA_VERSION,
+                arch: .aarch64,
+                model_id: model_id,
+                preferred_vec_bytes: 16u8,
+                is_fallback: is_fb,
+                core: core,
+                flags: flags,
+                costs: costs,
+                model_digest: model_digest,
+            }
+            snap.preferred_vec_bytes = snap.preferred_vector_bytes_for(effective_isa).as(u8);
+            snap.finalize()
+        },
+        .wasm32 => {
+            var snap = TuningSnapshot {
+                schema_version: TUNING_SCHEMA_VERSION,
+                arch: .wasm32,
+                model_id: 201u16,
+                preferred_vec_bytes: if effective_isa.wasm_simd128 { 16u8 } else { 8u8 },
+                is_fallback: false,
+            }
+            snap.finalize()
+        },
+        _ => TuningSnapshot.for_target(opts.target),
+    }
+}
+
+pub fn x86_model_for_options(opts: SessionOptions) -> x86_tbl.Model {
+    let (tune_raw, _) = effective_tune_name(opts);
+    let norm = normalize_x86_alias(tune_raw);
+    let proc = LlvmProcessor.lookup("X86", norm)
+        .unwrap_or(LlvmProcessor.lookup("X86", "generic").unwrap());
+    let (model, _) = x86_model_for_name(proc.model());
+    model
+}
+
+pub fn aarch64_model_for_options(opts: SessionOptions) -> aarch64_tbl.Model {
+    let (tune_raw, _) = effective_tune_name(opts);
+    let norm = normalize_aarch64_alias(tune_raw);
+    let lookup_name = norm match {
+        "armv8-a" or "armv8.2-a" or "armv8.4-a" => "generic",
+        _ => norm,
+    }
+    let proc = LlvmProcessor.lookup("AArch64", lookup_name)
+        .unwrap_or(LlvmProcessor.lookup("AArch64", "generic").unwrap());
+    let (model, _) = aarch64_model_for_name(proc.model());
+    model
+}
+
+pub fn microarch_for_options(opts: SessionOptions) -> MicroArchProfile {
+    let (tune_raw, _) = effective_tune_name(opts);
+    opts.target.arch match {
+        .x86_64 => {
+            let norm = normalize_x86_alias(tune_raw);
+            let proc? = LlvmProcessor.lookup("X86", norm) else { return .generic_x86_64; }
+            proc.model() match {
+                "Znver4Model" => .zen4_5,
+                "AlderlakePModel" or "SapphireRapidsModel" or "LunarlakePModel" or "IceLakeModel" => .golden_cove,
+                _ => .generic_x86_64,
+            }
+        },
+        .aarch64 => {
+            let norm = normalize_aarch64_alias(tune_raw);
+            let lookup_name = norm match {
+                "armv8-a" or "armv8.2-a" or "armv8.4-a" => "generic",
+                _ => norm,
+            }
+            let proc? = LlvmProcessor.lookup("AArch64", lookup_name) else { return .generic_aarch64; }
+            proc.model() match {
+                "NeoverseN1Model" => .neoverse_n1,
+                "NeoverseV2Model" or "NeoverseV1Model" or "NeoverseN2Model" or "NeoverseN3Model" => .neoverse_v2,
+                "CycloneModel" => .apple_m1,
+                _ => .generic_aarch64,
+            }
+        },
+        _ => .generic_x86_64,
+    }
+}
+
+-- ============================================================================
+-- Unit Tests
+-- ============================================================================
+
+test hardware_tuning_cpu_validation_and_cross_arch_rejection {
+    let x86 = TargetSpec.host_x86_64_linux();
+    let arm = TargetSpec.aarch64_linux_gnu();
+    let wasm = TargetSpec {
+        arch: .wasm32,
+        os: .unknown,
+        env: .unspecified,
+        object_format: .wasm,
+        endian: .little,
+        pointer_bits: 32u8,
+    }
+
+    -- Canonical LLVM x86 CPUs + aliases.
+    std.panic.assert(validate_cpu_for_target(x86, "znver5") matches .valid("znver5", .x86_64_v3_avx512f));
+    std.panic.assert(validate_cpu_for_target(x86, "zen5") matches .valid("znver5", .x86_64_v3_avx512f));
+    std.panic.assert(validate_cpu_for_target(x86, "zen4") matches .valid("znver4", .x86_64_v3_avx512f));
+    std.panic.assert(validate_cpu_for_target(x86, "x86-64-v4") matches .valid("x86-64-v4", .x86_64_v3_avx512f));
+    std.panic.assert(validate_cpu_for_target(x86, "x86-64-v3") matches .valid("x86-64-v3", .x86_64_v3));
+    std.panic.assert(validate_cpu_for_target(x86, "x86-64-v2") matches .valid("x86-64-v2", .baseline));
+    std.panic.assert(validate_cpu_for_target(x86, "x86-64") matches .valid("x86-64", .baseline));
+    std.panic.assert(validate_cpu_for_target(x86, "skylake") matches .valid("skylake", .x86_64_v3));
+    std.panic.assert(validate_cpu_for_target(x86, "alderlake") matches .valid("alderlake", .x86_64_v3));
+    std.panic.assert(validate_cpu_for_target(x86, "sapphirerapids") matches .valid("sapphirerapids", .x86_64_v3_avx512f));
+    std.panic.assert(validate_cpu_for_target(x86, "generic") matches .valid("generic", .baseline));
+
+    -- Canonical LLVM AArch64 CPUs + aliases.
+    std.panic.assert(validate_cpu_for_target(arm, "neoverse-n1") matches .valid("neoverse-n1", .neoverse_n1));
+    std.panic.assert(validate_cpu_for_target(arm, "neoverse-v2") matches .valid("neoverse-v2", .neoverse_v2));
+    std.panic.assert(validate_cpu_for_target(arm, "apple-m1") matches .valid("apple-a14", .apple_m1));
+    std.panic.assert(validate_cpu_for_target(arm, "apple-m4") matches .valid("apple-m4", _));
+    std.panic.assert(validate_cpu_for_target(arm, "generic") matches .valid("generic", .armv8_a));
+
+    -- Cross-architecture names and unknown names are rejected cleanly.
+    std.panic.assert(validate_cpu_for_target(x86, "neoverse-v2") matches .wrong_arch("aarch64"));
+    std.panic.assert(validate_tune_for_target(x86, "apple-m1") matches .wrong_arch("aarch64"));
+    std.panic.assert(validate_cpu_for_target(arm, "znver5") matches .wrong_arch("x86_64"));
+    std.panic.assert(validate_tune_for_target(arm, "skylake") matches .wrong_arch("x86_64"));
+    std.panic.assert(validate_cpu_for_target(x86, "does-not-exist") == .unknown);
+    std.panic.assert(validate_tune_for_target(arm, "bogus-tune") == .unknown);
+
+    -- Cross-architecture `native` is rejected per Proposal 0018 §3.
+    std.panic.assert(validate_cpu_for_target(wasm, "native") == .native_cross_target);
+    std.panic.assert(validate_tune_for_target(wasm, "native") == .native_cross_target);
+    if TargetSpec.host().arch == .x86_64 {
+        std.panic.assert(validate_cpu_for_target(x86, "native") matches .valid("native", .native_cpu));
+        std.panic.assert(validate_cpu_for_target(arm, "native") == .native_cross_target);
+        std.panic.assert(validate_tune_for_target(arm, "native") == .native_cross_target);
+    } else if TargetSpec.host().arch == .aarch64 {
+        std.panic.assert(validate_cpu_for_target(arm, "native") matches .valid("native", .native_cpu));
+        std.panic.assert(validate_cpu_for_target(x86, "native") == .native_cross_target);
+        std.panic.assert(validate_tune_for_target(x86, "native") == .native_cross_target);
+    }
+}
+
+test hardware_tuning_linux_x86_cpuinfo_probes_avx512bw_vl_and_identity {
+    let zen5_core0 =
+        "processor\t: 0\nvendor_id\t: AuthenticAMD\ncpu family\t: 26\nmodel\t\t: 68\n"
+        "flags\t\t: fpu sse2 ssse3 sse4_1 sse4_2 pclmulqdq popcnt abm bmi1 bmi2 avx avx2 fma avx512f avx512bw avx512vl\n";
+    let zen5_core1 =
+        "processor\t: 1\nvendor_id\t: AuthenticAMD\ncpu family\t: 26\nmodel\t\t: 68\n"
+        "flags\t\t: fpu sse2 ssse3 sse4_1 sse4_2 pclmulqdq popcnt abm bmi1 bmi2 avx avx2 fma avx512f avx512bw avx512vl\n";
+    let zen5_both = std.fmt.format("{}{}", zen5_core0, zen5_core1);
+    let r_zen5 = probe_linux_x86_cpuinfo(zen5_both.as_str());
+    std.panic.assert(r_zen5.isa.avx512f and r_zen5.isa.avx512bw and r_zen5.isa.avx512vl);
+    std.panic.assert_eq(r_zen5.cpu_name, "znver5");
+    std.panic.assert_eq(r_zen5.tune_name, "znver5");
+    std.panic.assert(not r_zen5.is_fallback);
+
+    -- Zen 4 detection (family 25, model 97 = Raphael).
+    let zen4_info =
+        "processor : 0\nvendor_id : AuthenticAMD\ncpu family : 25\nmodel : 97\n"
+        "flags : sse2 ssse3 sse4_1 sse4_2 pclmulqdq popcnt abm bmi1 bmi2 avx avx2 fma avx512f avx512bw avx512vl\n";
+    let r_zen4 = probe_linux_x86_cpuinfo(zen4_info);
+    std.panic.assert_eq(r_zen4.tune_name, "znver4");
+    std.panic.assert(r_zen4.isa.avx512bw and r_zen4.isa.avx512vl and not r_zen4.is_fallback);
+
+    -- Mixed cores: keep proven intersected ISA features (avx2+fma, no avx512), fall back to generic tuning!
+    let other_core =
+        "processor\t: 1\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 151\n"
+        "flags\t\t: fpu sse2 ssse3 sse4_1 sse4_2 pclmulqdq popcnt abm bmi1 bmi2 avx avx2 fma\n";
+    let mixed = std.fmt.format("{}{}", zen5_core0, other_core);
+    let r_mixed = probe_linux_x86_cpuinfo(mixed.as_str());
+    std.panic.assert(r_mixed.isa.avx2 and r_mixed.isa.fma and r_mixed.isa.bmi2);
+    std.panic.assert(not r_mixed.isa.avx512f and not r_mixed.isa.avx512bw and not r_mixed.isa.avx512vl);
+    std.panic.assert_eq(r_mixed.tune_name, "generic");
+    std.panic.assert(r_mixed.is_fallback);
+
+    -- Unknown vendor/family: keep proven ISA features (including avx512bw/vl), fall back to generic tuning!
+    let unknown_info =
+        "processor : 0\nvendor_id : FutureVendor\ncpu family : 99\nmodel : 1\n"
+        "flags : sse2 ssse3 sse4_1 sse4_2 pclmulqdq popcnt abm bmi1 bmi2 avx avx2 fma avx512f avx512bw avx512vl\n";
+    let r_unk = probe_linux_x86_cpuinfo(unknown_info);
+    std.panic.assert(r_unk.isa.avx512f and r_unk.isa.avx512bw and r_unk.isa.avx512vl);
+    std.panic.assert_eq(r_unk.tune_name, "generic");
+    std.panic.assert(r_unk.is_fallback);
+}
+
+test hardware_tuning_decouples_isa_from_tuning_snapshot {
+    let x86 = TargetSpec.host_x86_64_linux();
+
+    -- Abstract ISA level `x86-64-v3` without `--tune` uses generic tuning (not hardcoded Zen 4!).
+    var v3_default = SessionOptions.default_options();
+    v3_default.target = x86;
+    v3_default.target_cpu = .x86_64_v3;
+    v3_default.cpu_name = CpuName.from_str("x86-64-v3");
+    std.panic.assert_eq(microarch_for_options(v3_default), MicroArchProfile.generic_x86_64);
+    let isa_v3 = native_attrs.effective_isa_features_for(.max_opt, v3_default);
+    let snap_v3_default = build_tuning_snapshot(v3_default, isa_v3);
+    std.panic.assert_eq(snap_v3_default.preferred_vec_bytes, 32u8);
+
+    -- Fixed `x86-64-v3` + `--tune zen4` vs `--tune skylake`:
+    -- IDENTICAL IsaFeatureMask, DISTINCT TuningSnapshot & tuning_digest!
+    var v3_zen4 = v3_default;
+    v3_zen4.tune_cpu = CpuName.from_str("zen4");
+    var v3_skylake = v3_default;
+    v3_skylake.tune_cpu = CpuName.from_str("skylake");
+
+    let isa_zen4 = native_attrs.effective_isa_features_for(.max_opt, v3_zen4);
+    let isa_skylake = native_attrs.effective_isa_features_for(.max_opt, v3_skylake);
+    std.panic.assert_eq(isa_zen4, isa_skylake);
+    std.panic.assert(isa_zen4.avx2 and not isa_zen4.avx512f);
+
+    let snap_zen4 = build_tuning_snapshot(v3_zen4, isa_zen4);
+    let snap_skylake = build_tuning_snapshot(v3_skylake, isa_skylake);
+    std.panic.assert(snap_zen4.tuning_digest != snap_skylake.tuning_digest);
+    std.panic.assert(snap_zen4.tuning_digest != snap_v3_default.tuning_digest);
+    std.panic.assert(snap_zen4.flags.branchfusion and not snap_skylake.flags.branchfusion);
+    std.panic.assert(snap_skylake.flags.slow_3ops_lea and not snap_zen4.flags.slow_3ops_lea);
+    std.panic.assert_eq(snap_zen4.core.micro_op_buffer, 320u16);
+    std.panic.assert_eq(snap_skylake.core.micro_op_buffer, 224u16);
+    std.panic.assert_eq(snap_zen4.preferred_vec_bytes, 32u8);
+    std.panic.assert_eq(microarch_for_options(v3_zen4), MicroArchProfile.zen4_5);
+    std.panic.assert_eq(microarch_for_options(v3_skylake), MicroArchProfile.generic_x86_64);
+
+    -- Named processor `znver5` without `--tune`: gets AVX-512F+BW+VL AND Zen 4/5 tuning + 64B vec width!
+    var zen5_opts = SessionOptions.default_options();
+    zen5_opts.target = x86;
+    zen5_opts.target_cpu = .x86_64_v3_avx512f;
+    zen5_opts.cpu_name = CpuName.from_str("znver5");
+    let isa_zen5 = native_attrs.effective_isa_features_for(.max_opt, zen5_opts);
+    std.panic.assert(isa_zen5.avx512f and isa_zen5.avx512bw and isa_zen5.avx512vl);
+    let snap_zen5 = build_tuning_snapshot(zen5_opts, isa_zen5);
+    std.panic.assert_eq(snap_zen5.preferred_vec_bytes, 64u8);
+    std.panic.assert(snap_zen5.flags.prefer_512_bit);
+    std.panic.assert_eq(microarch_for_options(zen5_opts), MicroArchProfile.zen4_5);
+}
+
+fn feature_list_contains(names: *Vec<str>, needle: str) -> bool {
+    for i in 0usize..names.len() {
+        return true while names[i].* == needle;
+    }
+    false
+}
+
+-- Simulates `library/std/simd/backend.fl`'s `native_lanes(u8)` using the exact
+-- comptime feature name list passed into `luna_elab.BuildInputs.capture(...)`.
+fn simulated_comptime_native_lanes_u8(names: *Vec<str>) -> usize {
+    let has_512f = feature_list_contains(names, "avx512f");
+    let has_512bw = has_512f and feature_list_contains(names, "avx512bw");
+    let has_avx2 = feature_list_contains(names, "avx2");
+    when {
+        has_512bw => 64usize,
+        has_avx2 => 32usize,
+        else => 16usize,
+    }
+}
+
+fn verify_x86_comptime_and_backend_propagation(
+    opts: SessionOptions,
+    expect_avx512: bool,
+    expect_lanes: usize,
+) {
+    let resolved = native_attrs.resolve_cpu(opts);
+    let isa = native_attrs.effective_isa_features_for(resolved.backend, resolved);
+    let x86 = native_attrs.effective_x86_features(resolved);
+    let mask = native_attrs.target_feature_mask(resolved);
+    let names = native_attrs.effective_feature_names(isa, mask);
+
+    std.panic.assert(isa.avx2 and x86.avx2 and feature_list_contains(names.ref, "avx2"));
+    std.panic.assert_eq(isa.avx512f, expect_avx512);
+    std.panic.assert_eq(isa.avx512bw, expect_avx512);
+    std.panic.assert_eq(isa.avx512vl, expect_avx512);
+    std.panic.assert_eq(x86.avx512f, expect_avx512);
+    std.panic.assert_eq(x86.avx512bw, expect_avx512);
+    std.panic.assert_eq(x86.avx512vl, expect_avx512);
+    std.panic.assert_eq(feature_list_contains(names.ref, "avx512f"), expect_avx512);
+    std.panic.assert_eq(feature_list_contains(names.ref, "avx512bw"), expect_avx512);
+    std.panic.assert_eq(feature_list_contains(names.ref, "avx512vl"), expect_avx512);
+    std.panic.assert_eq(simulated_comptime_native_lanes_u8(names.ref), expect_lanes);
+
+    -- Verify `project.read_project` propagates identical `isa_features` and `target_features`
+    -- into `Project` and `luna_elab.BuildInputs.capture`!
+    var map = source_map.SourceMap.new();
+    var pool = luna_base.StringPool.new();
+    var diags = Vec<luna_base.CompilerDiag>.new();
+    var read_opts = resolved;
+    read_opts.no_sysroot = true;
+    read_opts.no_cache = true;
+    let proj = project
+        .read_project(
+            requests.SemanticRequest { path: "", expression: "1u32" },
+            read_opts,
+            map.ref,
+            pool.ref,
+            .diagnostics = diags.ref,
+        )
+        .unwrap();
+    std.panic.assert_eq(proj.isa_features.avx512f, expect_avx512);
+    std.panic.assert_eq(proj.isa_features.avx512bw, expect_avx512);
+    std.panic.assert_eq(proj.isa_features.avx512vl, expect_avx512);
+    let proj_x86 = proj.target_features.unwrap();
+    std.panic.assert_eq(proj_x86.avx512f, expect_avx512);
+    std.panic.assert_eq(proj_x86.avx512bw, expect_avx512);
+    std.panic.assert_eq(proj_x86.avx512vl, expect_avx512);
+    let proj_names = native_attrs.effective_feature_names(proj.isa_features, proj.target_features);
+    std.panic.assert_eq(simulated_comptime_native_lanes_u8(proj_names.ref), expect_lanes);
+
+    var fc = luna_fcu.Fcu.new(resolved.target);
+    let _snap = luna_elab
+        .BuildInputs
+        .capture(fc.ref, resolved.build_mode, .enabled = proj_names.as_slice())
+        .unwrap();
+    std.panic.assert_eq(fc.ref.strings.lookup("avx512f").is_some(), expect_avx512);
+    std.panic.assert_eq(fc.ref.strings.lookup("avx512bw").is_some(), expect_avx512);
+    std.panic.assert_eq(fc.ref.strings.lookup("avx512vl").is_some(), expect_avx512);
+}
+
+test hardware_tuning_comptime_native_lanes_znver5 {
+    var opts = SessionOptions.default_options();
+    opts.target = TargetSpec.host_x86_64_linux();
+    opts.target_cpu = .x86_64_v3_avx512f;
+    opts.cpu_name = CpuName.from_str("znver5");
+    verify_x86_comptime_and_backend_propagation(opts, true, 64usize);
+}
+
+test hardware_tuning_comptime_native_lanes_znver4 {
+    var opts = SessionOptions.default_options();
+    opts.target = TargetSpec.host_x86_64_linux();
+    opts.target_cpu = .x86_64_v3_avx512f;
+    opts.cpu_name = CpuName.from_str("znver4");
+    verify_x86_comptime_and_backend_propagation(opts, true, 64usize);
+}
+
+test hardware_tuning_comptime_native_lanes_x86_64_v4 {
+    var opts = SessionOptions.default_options();
+    opts.target = TargetSpec.host_x86_64_linux();
+    opts.target_cpu = .x86_64_v3_avx512f;
+    opts.cpu_name = CpuName.from_str("x86-64-v4");
+    verify_x86_comptime_and_backend_propagation(opts, true, 64usize);
+}
+
+test hardware_tuning_comptime_native_lanes_x86_64_v3 {
+    var opts = SessionOptions.default_options();
+    opts.target = TargetSpec.host_x86_64_linux();
+    opts.target_cpu = .x86_64_v3;
+    opts.cpu_name = CpuName.from_str("x86-64-v3");
+    verify_x86_comptime_and_backend_propagation(opts, false, 32usize);
+}
+
+test hardware_tuning_comptime_native_lanes_native_host {
+    return while TargetSpec.host().arch != .x86_64;
+    var opts = SessionOptions.default_options();
+    opts.target = TargetSpec.host();
+    opts.target_cpu = .native_cpu;
+    opts.cpu_name = CpuName.from_str("native");
+    let resolved = native_attrs.resolve_cpu(opts);
+    let isa = native_attrs.effective_isa_features_for(resolved.backend, resolved);
+    if isa.avx512f and isa.avx512bw and isa.avx512vl {
+        verify_x86_comptime_and_backend_propagation(opts, true, 64usize);
+    } else if isa.avx2 {
+        verify_x86_comptime_and_backend_propagation(opts, false, 32usize);
+    }
+}

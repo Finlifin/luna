@@ -50,12 +50,15 @@ use crate::host::fcu_codegen::{
 use crate::host::llvm_capi_builder::LlvmBuilderEngine;
 use crate::package_cache::parallel_map_ordered;
 use crate::packages::{SourcePackage, discover_sources_excluding, sysroot_package_may_depend_on};
-use crate::pkg::manifest::{ResolveOptions, resolve_graph_for_input};
 
 /// Layered sysroot package order matching `packages::sysroot_package_may_depend_on`:
 /// `attrs` <- `verification` <- `builtin` <- `meta` <- `build` <- `std`.
 const CANONICAL_SYSROOT_ORDER: [&str; 6] =
     ["attrs", "verification", "builtin", "meta", "build", "std"];
+
+/// The 5 implicit base packages mounted during `package.fl` / `umbrella.fl` configuration
+/// evaluation (Proposal 0019 §1: strictly NO `std` during configuration).
+const CONFIG_EVAL_SYSROOT_ORDER: [&str; 5] = ["attrs", "verification", "builtin", "meta", "build"];
 
 /// Exact telemetry, phase timings, `.flimg` cache stats, and memory report returned by
 /// [`check_path_fcu`].
@@ -95,6 +98,11 @@ pub struct FcuCheckReport {
     pub diagnostics: Vec<String>,
     pub vm_hwm_kib: u64,
     pub vm_rss_kib: u64,
+    // Proposal 0019 configuration evaluation & fine-grained observation telemetry
+    pub config_evaluations: usize,
+    pub config_cache_hits: usize,
+    pub config_early_cutoffs: usize,
+    pub recorded_build_observations: Vec<fcu::BuildObservation>,
 }
 
 impl FcuCheckReport {
@@ -110,6 +118,8 @@ impl FcuCheckReport {
 pub struct FlimgBuildContext {
     pub build_mode: String,
     pub package_build_modes: BTreeMap<String, String>,
+    pub package_targets: BTreeMap<String, FcuTargetSpec>,
+    pub package_features: BTreeMap<String, Vec<(Option<String>, fcu::BuildFeatureValue)>>,
     pub opt_level: OptimizationLevel,
     pub target_triple: Option<String>,
     pub target_cpu: Option<String>,
@@ -122,6 +132,8 @@ impl Default for FlimgBuildContext {
         Self {
             build_mode: "debug".to_string(),
             package_build_modes: BTreeMap::new(),
+            package_targets: BTreeMap::new(),
+            package_features: BTreeMap::new(),
             opt_level: OptimizationLevel::O0,
             target_triple: None,
             target_cpu: None,
@@ -143,6 +155,8 @@ impl FlimgBuildContext {
         Self {
             build_mode,
             package_build_modes: options.package_build_modes.clone(),
+            package_targets: options.package_targets.clone(),
+            package_features: options.package_features.clone(),
             opt_level: options.opt_level,
             target_triple: options.effective_target_triple(),
             target_cpu: options.target_cpu.clone(),
@@ -164,9 +178,24 @@ impl FlimgBuildContext {
             }
             .to_string()
         });
+        let mut package_targets = BTreeMap::new();
+        for (pkg, (arch, os, bits)) in &targets.package_targets {
+            let mut spec = FcuTargetSpec {
+                arch: FcuTargetSpec::normalize_arch(arch),
+                os: FcuTargetSpec::normalize_os(os),
+                pointer_bits: *bits,
+                features: Vec::new(),
+            };
+            if let Some(feats) = targets.package_features.get(pkg) {
+                spec.features = feats.iter().map(|(k, v)| (k.clone(), *v)).collect();
+            }
+            package_targets.insert(pkg.clone(), spec);
+        }
         Self {
             build_mode,
             package_build_modes: modes.package_modes.clone(),
+            package_targets,
+            package_features: BTreeMap::new(),
             opt_level,
             target_triple: targets.effective_llvm_triple(),
             target_cpu: targets.target_cpu.clone(),
@@ -180,6 +209,14 @@ impl FlimgBuildContext {
             .get(pkg_name)
             .map(String::as_str)
             .unwrap_or(self.build_mode.as_str())
+    }
+
+    fn effective_target_for<'a>(
+        &'a self,
+        pkg_name: &str,
+        fallback: &'a FcuTargetSpec,
+    ) -> &'a FcuTargetSpec {
+        self.package_targets.get(pkg_name).unwrap_or(fallback)
     }
 }
 
@@ -197,6 +234,8 @@ pub struct FcuBuildOptions {
     pub target_attrs: Option<String>,
     pub build_mode: Option<String>,
     pub package_build_modes: BTreeMap<String, String>,
+    pub package_targets: BTreeMap<String, FcuTargetSpec>,
+    pub package_features: BTreeMap<String, Vec<(Option<String>, fcu::BuildFeatureValue)>>,
     pub entry_fn: Option<String>,
     pub filter: Option<String>,
     pub list_only: bool,
@@ -220,6 +259,8 @@ impl Default for FcuBuildOptions {
             target_attrs: None,
             build_mode: None,
             package_build_modes: BTreeMap::new(),
+            package_targets: BTreeMap::new(),
+            package_features: BTreeMap::new(),
             entry_fn: None,
             filter: None,
             list_only: false,
@@ -483,6 +524,25 @@ struct PreparedFcuSession {
     error_count: usize,
     diagnostics: Vec<String>,
     structured_diagnostics: Vec<FcuLspDiagnostic>,
+    config_evaluations: usize,
+    config_cache_hits: usize,
+    config_early_cutoffs: usize,
+    recorded_build_observations: Vec<fcu::BuildObservation>,
+}
+
+/// Isolated 5-base-package FCU session produced for Proposal 0019 configuration evaluation
+/// (`package.fl` / `umbrella.fl`), mounting ONLY `attrs`, `verification`, `builtin`, `meta`,
+/// and `build` (strictly NO `std`!).
+pub(crate) struct ConfigEvalSession {
+    pub fcu: Fcu,
+    pub exec: FcuElabExecutor,
+    pub config_pkg_id: PackageId,
+    pub error_count: usize,
+    pub diagnostics: Vec<String>,
+}
+
+pub(crate) fn release_session_bodies(fcu: &Fcu) {
+    release_all_remaining_bodies(fcu);
 }
 
 /// Related diagnostic span extracted from FCU/frontend diagnostics for LSP.
@@ -862,6 +922,10 @@ pub fn check_path_fcu_with_context(
         diagnostics: sess.diagnostics,
         vm_hwm_kib,
         vm_rss_kib,
+        config_evaluations: sess.config_evaluations,
+        config_cache_hits: sess.config_cache_hits,
+        config_early_cutoffs: sess.config_early_cutoffs,
+        recorded_build_observations: sess.recorded_build_observations,
     })
 }
 
@@ -1000,21 +1064,34 @@ fn prepare_fcu_session_once(
         )
     })?;
 
-    // ── Phase 1: Discover package DAG, source files, and content-addressed Merkle keys ──
+    // ── Phase 1: Discover package DAG, source files, and decoupled candidate slot keys ──
     let t_disc = Instant::now();
-    let graph = discover_fcu_package_graph(entry, sysroot, include_dev_dependencies)?;
-    let pkg_sources = discover_and_hash_package_sources(&graph, effective_jobs)?;
-    let lang_items_digest = hash_language_items_conf(sysroot);
-    let pkg_merkles = compute_package_merkle_keys(
-        &graph,
-        &pkg_sources,
+    let graph = discover_fcu_package_graph(
+        entry,
+        sysroot,
+        cache_dir,
+        effective_jobs,
         target,
         build_ctx,
-        lang_items_digest.as_ref(),
+        include_dev_dependencies,
     )?;
-    // Prelude providers may refer to one another even when the explicit
-    // package edges are acyclic. Keep the whole prelude group visible to
-    // the resolver when checking one of its members directly.
+    let pkg_sources = discover_and_hash_package_sources(&graph, effective_jobs)?;
+    let pkg_file_digests: Vec<[u8; 32]> = pkg_sources.iter().map(hash_pkg_files_digest).collect();
+    let lang_items_digest = hash_language_items_conf(sysroot);
+
+    // Build immutable per-package `BuildInstanceTable` snapshot BEFORE probing candidates
+    // so every candidate `.flimg` revalidates its `BuildObservationsSection` against the
+    // exact defining-package instances for this fresh mount.
+    let res_id_to_idx: BTreeMap<u32, usize> = graph
+        .packages
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.resolution_id, i))
+        .collect();
+    let pre_mount_instances = build_graph_instance_table(&graph, &res_id_to_idx, target, build_ctx);
+    let pkg_instances_vec =
+        collect_graph_build_instances(&graph, &res_id_to_idx, target, build_ctx);
+
     let primary_idx = graph
         .sysroot_primary
         .unwrap_or_else(|| graph.packages.len().saturating_sub(1));
@@ -1023,48 +1100,81 @@ fn prepare_fcu_session_once(
         .preludes
         .iter()
         .all(|&id| (id as usize) < upstream_count);
-    let upstream_resolve_key = compute_upstream_resolve_key(&graph, &pkg_merkles, upstream_count);
-    let discover_ms = elapsed_ms(t_disc);
+    let allow_primary_flimg_cache = !include_bodies
+        && !debug_sources
+        && protocol_overrides.is_none()
+        && mode == SessionDiagnostics::Report
+        && graph.sysroot_primary.is_none();
 
-    // Check which upstream packages already have valid immutable `.flimg` images on disk.
-    // O(1) header + chunk-table validation evicts truncated, corrupt, or ABI-mismatched
-    // `.flimg` files automatically so they rebuild cleanly from source.
-    let mut upstream_flimg_paths: Vec<Option<PathBuf>> = Vec::with_capacity(upstream_count);
+    let sysroot_generation = compute_sysroot_generation_key(
+        &graph,
+        &pkg_file_digests,
+        target,
+        build_ctx,
+        lang_items_digest.as_ref(),
+    );
+
+    // Probe multi-candidate slots in topological order (`0..graph.packages.len()`),
+    // revalidating each candidate's recorded `BuildObservation`s against `pre_mount_instances`.
+    let n_pkgs = graph.packages.len();
+    let mut pkg_slot_keys: Vec<[u8; 32]> = vec![[0u8; 32]; n_pkgs];
+    let mut selected_pkg_digests: Vec<[u8; 32]> = vec![[0u8; 32]; n_pkgs];
+    let mut candidate_flimg_paths: Vec<Option<PathBuf>> = vec![None; n_pkgs];
     let mut evicted_corrupt_flimg = false;
-    for idx in 0..upstream_count {
-        let p = flimg_merkle_path(&flimg_dir, &pkg_merkles[idx]);
-        // Cached upstream HIR has absolute byte positions and no relocation
-        // table. Rebuild its source map together with the bodies for DWARF.
-        if !debug_sources && p.is_file() {
-            let valid = match fcu::MappedFlimg::open_standalone(&p) {
-                Ok(mapped) if mapped.header().compiler_abi_hash == FLIMG_COMPILER_ABI_HASH => {
-                    if verify_all_flimg_chunks {
-                        mapped.verify_all_chunks().is_ok()
-                    } else {
-                        true
+
+    for idx in 0..n_pkgs {
+        let mut all_deps_hit = true;
+        for edge in graph
+            .dependencies
+            .iter()
+            .filter(|e| e.requester == graph.packages[idx].resolution_id)
+        {
+            if let Some(&prov_idx) = res_id_to_idx.get(&edge.provider)
+                && prov_idx < idx
+                && candidate_flimg_paths[prov_idx].is_none()
+            {
+                all_deps_hit = false;
+            }
+        }
+        let slot_key = compute_single_package_slot_key(
+            idx,
+            &graph,
+            &pkg_file_digests[idx],
+            &res_id_to_idx,
+            &selected_pkg_digests,
+            &sysroot_generation,
+            target,
+            build_ctx,
+            lang_items_digest.as_ref(),
+        )?;
+        pkg_slot_keys[idx] = slot_key;
+        selected_pkg_digests[idx] = slot_key;
+
+        let can_probe = !debug_sources
+            && all_deps_hit
+            && (idx < upstream_count || (idx == primary_idx && allow_primary_flimg_cache));
+        if can_probe {
+            match probe_revalidated_flimg_candidate(
+                &flimg_dir,
+                &slot_key,
+                &pre_mount_instances,
+                verify_all_flimg_chunks,
+            ) {
+                CandidateProbeOutcome::Hit { path, merkle_key } => {
+                    candidate_flimg_paths[idx] = Some(path);
+                    selected_pkg_digests[idx] = merkle_key;
+                }
+                CandidateProbeOutcome::Miss { evicted_corrupt } => {
+                    if evicted_corrupt {
+                        evicted_corrupt_flimg = true;
                     }
                 }
-                _ => false,
-            };
-            if valid {
-                upstream_flimg_paths.push(Some(p));
-            } else {
-                let _ = fs::remove_file(&p);
-                evicted_corrupt_flimg = true;
-                upstream_flimg_paths.push(None);
             }
-        } else {
-            upstream_flimg_paths.push(None);
         }
     }
+
     // Propagate cache misses across `graph.dependencies` (including mutual sysroot edges)
     // so no mounted `.flimg` ever precedes an uncached dependency in `Fcu` ingestion.
-    let res_id_to_idx: BTreeMap<u32, usize> = graph
-        .packages
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (p.resolution_id, i))
-        .collect();
     loop {
         let mut changed = false;
         for edge in &graph.dependencies {
@@ -1074,12 +1184,9 @@ fn prepare_fcu_session_once(
             ) else {
                 continue;
             };
-            if req_idx < upstream_count
-                && prov_idx < upstream_count
-                && upstream_flimg_paths[req_idx].is_some()
-                && upstream_flimg_paths[prov_idx].is_none()
+            if candidate_flimg_paths[req_idx].is_some() && candidate_flimg_paths[prov_idx].is_none()
             {
-                upstream_flimg_paths[req_idx] = None;
+                candidate_flimg_paths[req_idx] = None;
                 changed = true;
             }
         }
@@ -1087,6 +1194,13 @@ fn prepare_fcu_session_once(
             break;
         }
     }
+
+    let upstream_flimg_paths: Vec<Option<PathBuf>> =
+        candidate_flimg_paths[..upstream_count].to_vec();
+    let primary_flimg_path: Option<PathBuf> = candidate_flimg_paths[primary_idx].clone();
+    let upstream_resolve_key =
+        compute_upstream_resolve_key(&graph, &selected_pkg_digests, upstream_count);
+    let discover_ms = elapsed_ms(t_disc);
     let all_upstream_flimg_hit = upstream_flimg_paths.iter().all(|p| p.is_some());
 
     // Check cached upstream `resolve::PackageSetBase` (`.flres`).
@@ -1407,9 +1521,9 @@ fn prepare_fcu_session_once(
 
     let mut lowered_packages: Vec<LoweredPackage> = Vec::new();
     for pkg_idx in 0..graph.packages.len() {
-        let is_upstream_hit = pkg_idx < upstream_count && upstream_flimg_paths[pkg_idx].is_some();
-        if is_upstream_hit {
-            // Skip HIR lowering completely for upstream `.flimg` hits!
+        let is_cached_hit = candidate_flimg_paths[pkg_idx].is_some();
+        if is_cached_hit {
+            // Skip HIR lowering completely for revalidated `.flimg` hits!
             continue;
         }
         let vfs_slot = pkg_idx - parse_start_idx;
@@ -1505,11 +1619,12 @@ fn prepare_fcu_session_once(
         Some(pkg_scope.owner_def.index)
     };
 
-    // First mount all upstream `.flimg` hits in topological order via zero-copy `open_and_bind_with_base`!
-    for pkg_idx in 0..upstream_count {
-        if let Some(flimg_path) = &upstream_flimg_paths[pkg_idx] {
+    // First mount all revalidated `.flimg` hits in topological order via zero-copy `open_and_bind_with_base`!
+    for pkg_idx in 0..graph.packages.len() {
+        if let Some(flimg_path) = &candidate_flimg_paths[pkg_idx] {
             let pkg = &graph.packages[pkg_idx];
-            let flags = default_package_flags(&pkg.name, false, true);
+            let is_primary = pkg_idx == primary_idx;
+            let flags = default_package_flags(&pkg.name, is_primary, !is_primary);
             let def_binding =
                 pkg_def_base_for(pkg.resolution_id).map(|def_base| (pkg.resolution_id, def_base));
             let fcu_pkg_id = match mount_upstream_flimg(
@@ -1517,7 +1632,7 @@ fn prepare_fcu_session_once(
                 &pkg.name,
                 pkg.identity,
                 flags,
-                pkg_merkles[pkg_idx],
+                selected_pkg_digests[pkg_idx],
                 flimg_path,
                 def_binding,
                 &mut ingest_report,
@@ -1530,7 +1645,7 @@ fn prepare_fcu_session_once(
                         return Err(SessionPrepError::CorruptFlimgCache);
                     }
                     return Err(SessionPrepError::Fatal(format!(
-                        "failed to mount upstream .flimg '{}' for package '{}': {e}",
+                        "failed to mount .flimg '{}' for package '{}': {e}",
                         flimg_path.display(),
                         pkg.name
                     )));
@@ -1563,7 +1678,7 @@ fn prepare_fcu_session_once(
                 name: pkg.name.clone(),
                 semantic_id: pkg.identity,
                 flags,
-                merkle_key: pkg_merkles[lp.pkg_idx],
+                merkle_key: selected_pkg_digests[lp.pkg_idx],
                 source: PackageSource::SourceFiles { files },
             });
             source_pkg_indices.push(lp.pkg_idx);
@@ -1625,6 +1740,14 @@ fn prepare_fcu_session_once(
 
     // Freeze ModuleTree for lock-free, allocation-free trait & module lookups during parallel elaboration.
     fcu.modules.freeze();
+
+    // Register immutable per-package `BuildInstance`s for this fresh mount and freeze before elaboration.
+    for (idx, inst) in pkg_instances_vec.into_iter().enumerate() {
+        if let Some(fcu_pkg_id) = pkg_idx_to_fcu_id[idx] {
+            fcu.build_instances.register(fcu_pkg_id, inst);
+        }
+    }
+    fcu.build_instances.freeze();
 
     // ── Phase 6: Demand-Driven Parallel `fcu_elab` + `fcu_verify` ──────────────────────
     // And atomic `.flimg` emission for every freshly verified upstream package!
@@ -1693,16 +1816,38 @@ fn prepare_fcu_session_once(
         }
 
         // Write immutable `.flimg` atomically via `FlimgBuilder::write_content_addressed(...)`
-        // if this upstream package verified cleanly and caching is enabled!
+        // into multi-candidate slot storage if this upstream package verified cleanly!
         if !rep.has_errors() && !is_ephemeral_nocache {
             let t_w = Instant::now();
+            // Recompute slot key using actual published upstream candidate digests.
+            let slot_key = compute_single_package_slot_key(
+                pkg_idx,
+                &graph,
+                &pkg_file_digests[pkg_idx],
+                &res_id_to_idx,
+                &selected_pkg_digests,
+                &sysroot_generation,
+                target,
+                build_ctx,
+                lang_items_digest.as_ref(),
+            )?;
+            pkg_slot_keys[pkg_idx] = slot_key;
+            let obs = fcu.build_observations.observations_for_pkg(fcu_pkg_id);
+            let obs_digest = Sha256::digest(&fcu::encode_build_observations(&obs));
+            let mut merkle_h = Sha256::new();
+            merkle_h.update(b"flurry-flimg-cand-v5:");
+            merkle_h.update(&slot_key);
+            merkle_h.update(&obs_digest);
+            let cand_merkle = merkle_h.finalize();
+            selected_pkg_digests[pkg_idx] = cand_merkle;
+
             let mut builder = {
                 let _t = crate::timings::phase("fcu.flimg_export");
                 let pkg_def_base = pkg_def_base_for(graph.packages[pkg_idx].resolution_id);
                 export_package_to_flimg_with_exec(
                     &fcu,
                     fcu_pkg_id,
-                    pkg_merkles[pkg_idx],
+                    cand_merkle,
                     &decl_to_def,
                     pkg_def_base,
                     true,
@@ -1720,9 +1865,9 @@ fn prepare_fcu_session_once(
                         )
                     })?
             };
-            let merkle_path = flimg_merkle_path(&flimg_dir, &pkg_merkles[pkg_idx]);
-            link_or_copy_atomic(&obj_path, &merkle_path)?;
-            written_flimg_paths.push(merkle_path);
+            let slot_cand_path = flimg_slot_candidate_path(&flimg_dir, &slot_key, &obs_digest);
+            link_or_copy_atomic(&obj_path, &slot_cand_path)?;
+            written_flimg_paths.push(slot_cand_path);
             flimg_write_ms += elapsed_ms(t_w);
         }
     }
@@ -1766,17 +1911,77 @@ fn prepare_fcu_session_once(
         }
     }
 
-    // 6b. Elaborate & verify the primary package!
+    // 6b. Elaborate & verify the primary package (skipping recomputation on a revalidated `.flimg` hit!).
     let primary_fcu_id = pkg_idx_to_fcu_id[primary_idx]
         .ok_or_else(|| "primary package missing from FCU".to_string())?;
-    let primary_roots = collect_package_check_roots(&fcu, primary_fcu_id);
-    total_roots_scheduled += primary_roots.len();
-    let primary_report =
-        elaborate_and_check_fcu_with_executor(&fcu, &exec, &primary_roots, effective_jobs);
-    for st in &primary_report.thread_stats {
-        total_units_executed += st.units_executed;
-        total_fast_hits += st.units_hit_fast;
+    if primary_flimg_path.is_none() {
+        let primary_roots = collect_package_check_roots(&fcu, primary_fcu_id);
+        total_roots_scheduled += primary_roots.len();
+        let primary_report =
+            elaborate_and_check_fcu_with_executor(&fcu, &exec, &primary_roots, effective_jobs);
+        for st in &primary_report.thread_stats {
+            total_units_executed += st.units_executed;
+            total_fast_hits += st.units_hit_fast;
+        }
+
+        // Atomically publish verified primary package candidate into multi-candidate slot storage
+        // ONLY on zero errors so failure or cancellation never publishes stale success!
+        let primary_ok = !primary_report.has_errors()
+            && fcu
+                .diags
+                .sorted_diagnostics()
+                .iter()
+                .all(|d| d.severity != fcu::Severity::Error);
+        if primary_ok
+            && !is_ephemeral_nocache
+            && !debug_sources
+            && protocol_overrides.is_none()
+            && graph.sysroot_primary.is_none()
+        {
+            let t_w = Instant::now();
+            let slot_key = compute_single_package_slot_key(
+                primary_idx,
+                &graph,
+                &pkg_file_digests[primary_idx],
+                &res_id_to_idx,
+                &selected_pkg_digests,
+                &sysroot_generation,
+                target,
+                build_ctx,
+                lang_items_digest.as_ref(),
+            )?;
+            let obs = fcu.build_observations.observations_for_pkg(primary_fcu_id);
+            let obs_digest = Sha256::digest(&fcu::encode_build_observations(&obs));
+            let mut merkle_h = Sha256::new();
+            merkle_h.update(b"flurry-flimg-cand-v5:");
+            merkle_h.update(&slot_key);
+            merkle_h.update(&obs_digest);
+            let cand_merkle = merkle_h.finalize();
+
+            let mut builder = {
+                let _t = crate::timings::phase("fcu.flimg_export");
+                let pkg_def_base = pkg_def_base_for(graph.packages[primary_idx].resolution_id);
+                export_package_to_flimg_with_exec(
+                    &fcu,
+                    primary_fcu_id,
+                    cand_merkle,
+                    &decl_to_def,
+                    pkg_def_base,
+                    true,
+                    Some(&exec),
+                )
+            };
+            if let Ok((obj_path, _)) = builder.write_content_addressed(&flimg_objects_dir) {
+                let slot_cand_path = flimg_slot_candidate_path(&flimg_dir, &slot_key, &obs_digest);
+                if link_or_copy_atomic(&obj_path, &slot_cand_path).is_ok() {
+                    written_flimg_paths.push(slot_cand_path);
+                }
+            }
+            flimg_write_ms += elapsed_ms(t_w);
+        }
     }
+
+    let recorded_build_observations = fcu.build_observations.all_observations();
 
     let primary_summaries_published = count_package_summaries(&fcu, primary_fcu_id);
     let elab_and_verify_ms = (elapsed_ms(t_elab) - flimg_write_ms).max(0.0);
@@ -1840,6 +2045,10 @@ fn prepare_fcu_session_once(
         error_count,
         diagnostics,
         structured_diagnostics,
+        config_evaluations: graph.config_evaluations,
+        config_cache_hits: graph.config_cache_hits,
+        config_early_cutoffs: graph.config_early_cutoffs,
+        recorded_build_observations,
     })
 }
 
@@ -3263,6 +3472,148 @@ fn resolve_trait_method_target(
     Some((trait_method_decl, type_args.to_vec()))
 }
 
+#[derive(Clone, Copy)]
+enum CachedTermDepth {
+    Exact(u32),
+    AtLeast(u32),
+}
+
+fn term_nesting_depth(
+    pool: &semantic_pool::SemanticPool,
+    term: TermId,
+    limit: u32,
+    cache: &mut fcu_iir::FxHashMap<TermId, CachedTermDepth>,
+) -> u32 {
+    if limit == 0 {
+        return 1;
+    }
+    let cap = limit + 1;
+    if let Some(&cached) = cache.get(&term) {
+        match cached {
+            CachedTermDepth::Exact(d) => return d.min(cap),
+            CachedTermDepth::AtLeast(lb) if lb >= cap => return cap,
+            CachedTermDepth::AtLeast(_) => {}
+        }
+    }
+    use semantic_pool::TermData;
+    let depth = match pool.view(term) {
+        TermData::Pointer(inner)
+        | TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::PureFunction(inner)
+        | TermData::UnsafeFunction(inner)
+        | TermData::ComptimeFunction(inner)
+        | TermData::AbiFunction { inner, .. }
+        | TermData::NormalFormFunction { inner, .. }
+        | TermData::RefinedCallback { base: inner, .. }
+        | TermData::Computation { result: inner, .. } => {
+            1 + term_nesting_depth(pool, inner, limit - 1, cache)
+        }
+        TermData::Nominal { args, .. }
+        | TermData::NormalForm { args, .. }
+        | TermData::TraitObject { args, .. } => {
+            let mut best = 0;
+            for a in args {
+                best = best.max(term_nesting_depth(pool, a, limit - 1, cache));
+                if best >= limit {
+                    break;
+                }
+            }
+            1 + best
+        }
+        TermData::RefinedTrait { base, args, .. } => {
+            let mut best = term_nesting_depth(pool, base, limit - 1, cache);
+            if best < limit {
+                for a in args {
+                    best = best.max(term_nesting_depth(pool, a, limit - 1, cache));
+                    if best >= limit {
+                        break;
+                    }
+                }
+            }
+            1 + best
+        }
+        TermData::Tuple(elems)
+        | TermData::ValTuple(elems)
+        | TermData::ClosureContextValue(elems) => {
+            let mut best = 0;
+            for a in elems {
+                best = best.max(term_nesting_depth(pool, a, limit - 1, cache));
+                if best >= limit {
+                    break;
+                }
+            }
+            1 + best
+        }
+        TermData::Record(fields) => {
+            let mut best = 0;
+            for (_, ft) in fields {
+                best = best.max(term_nesting_depth(pool, ft, limit - 1, cache));
+                if best >= limit {
+                    break;
+                }
+            }
+            1 + best
+        }
+        TermData::Function { params, result } => {
+            let mut best = term_nesting_depth(pool, result, limit - 1, cache);
+            if best < limit {
+                for p in params {
+                    best = best.max(term_nesting_depth(pool, p.ty, limit - 1, cache));
+                    if best >= limit {
+                        break;
+                    }
+                }
+            }
+            1 + best
+        }
+        TermData::Closure {
+            environment,
+            signature,
+        } => {
+            let mut best = term_nesting_depth(pool, signature, limit - 1, cache);
+            if best < limit {
+                for e in environment {
+                    best = best.max(term_nesting_depth(pool, e, limit - 1, cache));
+                    if best >= limit {
+                        break;
+                    }
+                }
+            }
+            1 + best
+        }
+        TermData::ContextualClosure { context, signature } => {
+            let d1 = term_nesting_depth(pool, context, limit - 1, cache);
+            let d2 = if d1 >= limit {
+                d1
+            } else {
+                term_nesting_depth(pool, signature, limit - 1, cache)
+            };
+            1 + d1.max(d2)
+        }
+        TermData::ErrorResult { errors, result } => {
+            let mut best = term_nesting_depth(pool, result, limit - 1, cache);
+            if best < limit {
+                for e in errors {
+                    best = best.max(term_nesting_depth(pool, e, limit - 1, cache));
+                    if best >= limit {
+                        break;
+                    }
+                }
+            }
+            1 + best
+        }
+        _ => 1,
+    };
+    let entry = if depth <= limit {
+        CachedTermDepth::Exact(depth)
+    } else {
+        CachedTermDepth::AtLeast(cap)
+    };
+    cache.insert(term, entry);
+    depth
+}
+
 fn lower_reachable_mono_units(
     fcu: &Fcu,
     exec: &FcuElabExecutor,
@@ -3281,115 +3632,13 @@ fn lower_reachable_mono_units(
 
     let mut units: Vec<IirUnit> = Vec::new();
     let mut synth_counter: u32 = 0;
-    let mut synthesized_drops: BTreeSet<(u64, RuntimeEnvShapeId)> = BTreeSet::new();
+    let mut drop_cursor: usize = 0;
     let mut drop_glue_count = 0usize;
     let mut per_decl_mono_counts: BTreeMap<DeclId, usize> = BTreeMap::new();
+    let mut depth_cache: fcu_iir::FxHashMap<TermId, CachedTermDepth> =
+        fcu_iir::FxHashMap::default();
     const MAX_MONO_TYPE_DEPTH: u32 = 48;
     const MAX_MONO_PER_DECL: usize = 65536;
-
-    fn term_nesting_depth(pool: &semantic_pool::SemanticPool, term: TermId, limit: u32) -> u32 {
-        if limit == 0 {
-            return 1;
-        }
-        use semantic_pool::TermData;
-        match pool.view(term) {
-            TermData::Pointer(inner)
-            | TermData::Optional(inner)
-            | TermData::Lift(inner)
-            | TermData::PureFunction(inner)
-            | TermData::UnsafeFunction(inner)
-            | TermData::ComptimeFunction(inner)
-            | TermData::AbiFunction { inner, .. }
-            | TermData::NormalFormFunction { inner, .. }
-            | TermData::RefinedCallback { base: inner, .. }
-            | TermData::Computation { result: inner, .. } => {
-                1 + term_nesting_depth(pool, inner, limit - 1)
-            }
-            TermData::Nominal { args, .. }
-            | TermData::NormalForm { args, .. }
-            | TermData::TraitObject { args, .. } => {
-                let mut best = 0;
-                for a in args {
-                    best = best.max(term_nesting_depth(pool, a, limit - 1));
-                    if best >= limit {
-                        break;
-                    }
-                }
-                1 + best
-            }
-            TermData::RefinedTrait { base, args, .. } => {
-                let mut best = term_nesting_depth(pool, base, limit - 1);
-                for a in args {
-                    best = best.max(term_nesting_depth(pool, a, limit - 1));
-                    if best >= limit {
-                        break;
-                    }
-                }
-                1 + best
-            }
-            TermData::Tuple(elems)
-            | TermData::ValTuple(elems)
-            | TermData::ClosureContextValue(elems) => {
-                let mut best = 0;
-                for a in elems {
-                    best = best.max(term_nesting_depth(pool, a, limit - 1));
-                    if best >= limit {
-                        break;
-                    }
-                }
-                1 + best
-            }
-            TermData::Record(fields) => {
-                let mut best = 0;
-                for (_, ft) in fields {
-                    best = best.max(term_nesting_depth(pool, ft, limit - 1));
-                    if best >= limit {
-                        break;
-                    }
-                }
-                1 + best
-            }
-            TermData::Function { params, result } => {
-                let mut best = term_nesting_depth(pool, result, limit - 1);
-                for p in params {
-                    best = best.max(term_nesting_depth(pool, p.ty, limit - 1));
-                    if best >= limit {
-                        break;
-                    }
-                }
-                1 + best
-            }
-            TermData::Closure {
-                environment,
-                signature,
-            } => {
-                let mut best = term_nesting_depth(pool, signature, limit - 1);
-                for e in environment {
-                    best = best.max(term_nesting_depth(pool, e, limit - 1));
-                    if best >= limit {
-                        break;
-                    }
-                }
-                1 + best
-            }
-            TermData::ContextualClosure { context, signature } => {
-                let d1 = term_nesting_depth(pool, context, limit - 1);
-                let d2 = term_nesting_depth(pool, signature, limit - 1);
-                1 + d1.max(d2)
-            }
-            TermData::ErrorResult { errors, result } => {
-                let mut best = term_nesting_depth(pool, result, limit - 1);
-                for e in errors {
-                    best = best.max(term_nesting_depth(pool, e, limit - 1));
-                    if best >= limit {
-                        break;
-                    }
-                }
-                1 + best
-            }
-            _ => 1,
-        }
-    }
 
     let mono_jobs = fcu.num_threads().clamp(1, fcu::MAX_THREADS);
 
@@ -3653,7 +3902,9 @@ fn lower_reachable_mono_units(
 
             let max_arg_depth = orig_type_args
                 .iter()
-                .map(|&t| term_nesting_depth(&fcu.pool, t, MAX_MONO_TYPE_DEPTH + 1))
+                .map(|&t| {
+                    term_nesting_depth(&fcu.pool, t, MAX_MONO_TYPE_DEPTH + 1, &mut depth_cache)
+                })
                 .max()
                 .unwrap_or(0);
             if max_arg_depth > MAX_MONO_TYPE_DEPTH {
@@ -3749,14 +4000,13 @@ fn lower_reachable_mono_units(
             }
         }
 
-        // Drain newly discovered `DropGlueRoot`s and synthesize their FL3 drop glue units
-        // (which may enqueue `Drop.drop` callees and nested field `DropGlueRoot`s!).
-        let pending_drops: Vec<DropGlueRoot> = worklist.drop_glues().to_vec();
-        for root in pending_drops {
-            let th = fcu.pool.stable_hash(root.ty);
-            if !synthesized_drops.insert((th, root.env_shape)) {
-                continue;
-            }
+        // Drain ONLY newly discovered `DropGlueRoot`s since the previous wave (via an
+        // incremental cursor over `worklist.drop_glues()`, which is already structurally
+        // deduplicated and append-only).
+        let drop_end = worklist.drop_glues().len();
+        while drop_cursor < drop_end {
+            let root = worklist.drop_glues()[drop_cursor];
+            drop_cursor += 1;
             progressed = true;
             let synth_decl = DeclId(u32::MAX - 16 - synth_counter);
             synth_counter += 1;
@@ -5870,34 +6120,33 @@ struct FcuPackageGraph {
     preludes: Vec<u32>,
     sysroot_count: usize,
     sysroot_primary: Option<usize>,
+    package_features: BTreeMap<u32, Vec<(Option<String>, fcu::BuildFeatureValue)>>,
+    package_build_modes: BTreeMap<u32, String>,
+    config_evaluations: usize,
+    config_cache_hits: usize,
+    config_early_cutoffs: usize,
 }
 
 fn discover_fcu_package_graph(
     entry: &Path,
     sysroot: &Path,
+    cache_dir: &Path,
+    jobs: usize,
+    target: &FcuTargetSpec,
+    build_ctx: &FlimgBuildContext,
     include_dev_dependencies: bool,
 ) -> Result<FcuPackageGraph, String> {
-    let manifest_graph = resolve_graph_for_input(
-        entry,
-        &ResolveOptions {
-            include_dev_dependencies,
-            ..ResolveOptions::default()
-        },
-    )?;
-
     let mut packages: Vec<SourcePackage> = Vec::new();
     let mut name_to_new_id: BTreeMap<String, u32> = BTreeMap::new();
     let mut preludes: Vec<u32> = Vec::new();
 
-    // A direct check of a sysroot entry uses that package as the primary.
-    // Compare full paths to distinguish unrelated user files named lib.fl.
-    let bare_entry = if manifest_graph.is_none() && entry.is_file() {
+    // Check if `entry` is a direct check of a sysroot package entry first.
+    let canon_entry = if entry.is_file() {
         fs::canonicalize(entry).ok()
     } else {
         None
     };
     let mut sysroot_primary = None;
-    // 1. Add the sysroot packages in canonical layered order.
     for name in CANONICAL_SYSROOT_ORDER {
         let dir = sysroot.join(name);
         if !dir.exists() && dir.symlink_metadata().is_err() && name != "builtin" {
@@ -5910,7 +6159,7 @@ fn discover_fcu_package_graph(
                 lib_entry.display()
             ));
         }
-        if bare_entry.as_ref().is_some_and(|path| {
+        if canon_entry.as_ref().is_some_and(|path| {
             lib_entry == *path || fs::canonicalize(&lib_entry).as_ref().ok() == Some(path)
         }) {
             sysroot_primary = Some(packages.len());
@@ -5931,71 +6180,35 @@ fn discover_fcu_package_graph(
     let sysroot_count = packages.len();
     let builtin_res_id = name_to_new_id.get("builtin").copied();
 
-    // 2. Add user / workspace packages in deterministic topological order, primary LAST.
     let mut raw_user_edges: Vec<(u32, String, u32)> = Vec::new();
     let mut versions = BTreeMap::new();
-    if let Some(mg) = manifest_graph {
-        for n in &mg.nodes {
-            if let Some(version) = &n.manifest.version {
-                versions.insert(n.manifest.name.clone(), version.to_string());
-            }
-        }
-        // Topological sort of non-primary user packages, primary always last.
-        let mut old_to_pkg: BTreeMap<u32, SourcePackage> = BTreeMap::new();
-        for p in mg.packages {
-            old_to_pkg.insert(p.resolution_id, p);
-        }
-        let mut deps_of: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        let mut rdeps_of: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        for &(req, _, prov) in &mg.dependencies {
-            if old_to_pkg.contains_key(&req) && old_to_pkg.contains_key(&prov) && req != prov {
-                deps_of.entry(req).or_default().push(prov);
-                rdeps_of.entry(prov).or_default().push(req);
-            }
-        }
-        let non_primary_ids: Vec<u32> = old_to_pkg
-            .keys()
-            .copied()
-            .filter(|&id| id != mg.primary)
-            .collect();
-        let mut indegree: BTreeMap<u32, usize> = BTreeMap::new();
-        for &id in &non_primary_ids {
-            let mut d = deps_of.get(&id).cloned().unwrap_or_default();
-            d.retain(|p| *p != mg.primary);
-            d.sort_unstable();
-            d.dedup();
-            indegree.insert(id, d.len());
-        }
-        let mut ordered_old: Vec<u32> = Vec::with_capacity(old_to_pkg.len());
-        let mut visited: BTreeSet<u32> = BTreeSet::new();
-        loop {
-            let mut ready: Vec<(String, u32)> = indegree
-                .iter()
-                .filter(|&(&id, &deg)| deg == 0 && !visited.contains(&id))
-                .map(|(&id, _)| (old_to_pkg[&id].name.clone(), id))
-                .collect();
-            if ready.is_empty() {
-                break;
-            }
-            ready.sort();
-            let (_, next_id) = ready[0];
-            visited.insert(next_id);
-            ordered_old.push(next_id);
-            if let Some(dependents) = rdeps_of.get(&next_id) {
-                for &dep_id in dependents {
-                    if let Some(deg) = indegree.get_mut(&dep_id) {
-                        *deg = deg.saturating_sub(1);
-                    }
-                }
-            }
-        }
-        // Append any remaining non-primary packages deterministically (if any cycle existed).
-        for &id in &non_primary_ids {
-            if visited.insert(id) {
-                ordered_old.push(id);
-            }
-        }
-        ordered_old.push(mg.primary);
+    let mut package_features: BTreeMap<u32, Vec<(Option<String>, fcu::BuildFeatureValue)>> =
+        BTreeMap::new();
+    let mut package_build_modes: BTreeMap<u32, String> = BTreeMap::new();
+    let mut config_evaluations = 0usize;
+    let mut config_cache_hits = 0usize;
+    let mut config_early_cutoffs = 0usize;
+
+    // 2. Evaluate real Flurry configuration graph (`package.fl` / `umbrella.fl`) when present!
+    let evaluated_graph = if sysroot_primary.is_none() {
+        let cfg_opts = crate::pkg::config_eval::ConfigEvalOptions {
+            sysroot: sysroot.to_path_buf(),
+            cache_dir: cache_dir.to_path_buf(),
+            jobs,
+            requested_target: target.clone(),
+            requested_mode: build_ctx.build_mode.clone(),
+            include_dev_dependencies,
+            target_selection: pkg_manifest::manifest::TargetSelection::Default,
+        };
+        crate::pkg::config_eval::evaluate_project_config_for_input(entry, &cfg_opts)?
+    } else {
+        None
+    };
+
+    if let Some(eg) = evaluated_graph {
+        config_evaluations = eg.config_evaluations;
+        config_cache_hits = eg.config_cache_hits;
+        config_early_cutoffs = eg.config_early_cutoffs;
 
         let explicit_entry_file = entry.is_file()
             && entry.extension().and_then(|e| e.to_str()) == Some("fl")
@@ -6010,31 +6223,57 @@ fn discover_fcu_package_graph(
         };
 
         let mut old_to_new: BTreeMap<u32, u32> = BTreeMap::new();
-        for old_id in ordered_old {
-            let Some(mut pkg) = old_to_pkg.remove(&old_id) else {
-                continue;
-            };
-            if let Some(&existing_sys) = name_to_new_id.get(&pkg.name) {
-                old_to_new.insert(old_id, existing_sys);
-                continue;
+        for node in &eg.nodes {
+            if let Some(ref version) = node.config.version {
+                versions.insert(node.config.name.clone(), version.clone());
             }
-            if old_id == mg.primary
-                && let Some(ref explicit_path) = explicit_entry_path
-            {
-                pkg.entry = explicit_path.clone();
+            if let Some(&existing_sys) = name_to_new_id.get(&node.config.name) {
+                old_to_new.insert(node.resolution_id, existing_sys);
+                continue;
             }
             let new_id = packages.len() as u32;
-            pkg.resolution_id = new_id;
-            pkg.identity = fcu_elab::ingest::stable_pkg_semantic_id(&pkg.name);
-            name_to_new_id.insert(pkg.name.clone(), new_id);
-            old_to_new.insert(old_id, new_id);
-            packages.push(pkg);
-        }
-        for (req, alias, prov) in mg.dependencies {
-            if let (Some(&new_req), Some(&new_prov)) = (old_to_new.get(&req), old_to_new.get(&prov))
+            let entry_path = if node.resolution_id == eg.primary_resolution_id
+                && let Some(ref explicit_path) = explicit_entry_path
             {
-                if new_req != new_prov {
-                    raw_user_edges.push((new_req, alias, new_prov));
+                explicit_path.clone()
+            } else {
+                node.entry_path.clone()
+            };
+            packages.push(SourcePackage {
+                resolution_id: new_id,
+                identity: node.pkg_semantic_id,
+                name: node.config.name.clone(),
+                entry: entry_path,
+            });
+            name_to_new_id.insert(node.config.name.clone(), new_id);
+            old_to_new.insert(node.resolution_id, new_id);
+            if !node.accepted_features.is_empty() {
+                package_features.insert(new_id, node.accepted_features.clone());
+            }
+            if let Some(ref bm) = node.config.build_mode {
+                package_build_modes.insert(new_id, bm.clone());
+            }
+        }
+        for node in &eg.nodes {
+            let Some(&new_req) = old_to_new.get(&node.resolution_id) else {
+                continue;
+            };
+            for (alias, dep_target) in &node.direct_deps {
+                match dep_target {
+                    crate::pkg::config_eval::ResolvedDepTarget::LocalNode(prov_old) => {
+                        if let Some(&new_prov) = old_to_new.get(prov_old)
+                            && new_req != new_prov
+                        {
+                            raw_user_edges.push((new_req, alias.clone(), new_prov));
+                        }
+                    }
+                    crate::pkg::config_eval::ResolvedDepTarget::Sysroot(sys_name) => {
+                        if let Some(&new_prov) = name_to_new_id.get(sys_name)
+                            && new_req != new_prov
+                        {
+                            raw_user_edges.push((new_req, alias.clone(), new_prov));
+                        }
+                    }
                 }
             }
         }
@@ -6095,6 +6334,11 @@ fn discover_fcu_package_graph(
         preludes,
         sysroot_count,
         sysroot_primary,
+        package_features,
+        package_build_modes,
+        config_evaluations,
+        config_cache_hits,
+        config_early_cutoffs,
     })
 }
 
@@ -6180,6 +6424,11 @@ fn discover_and_hash_package_sources(
                 directories = discovered_dirs;
                 for rel in discovered_files {
                     if rel == entry_rel {
+                        continue;
+                    }
+                    if (entry_rel == Path::new("lib.fl") && rel == Path::new("main.fl"))
+                        || (entry_rel == Path::new("main.fl") && rel == Path::new("lib.fl"))
+                    {
                         continue;
                     }
                     let full_path = directory.join(&rel);
@@ -6284,6 +6533,977 @@ fn hash_build_context(
     }
 }
 
+fn collect_graph_build_instances(
+    graph: &FcuPackageGraph,
+    res_id_to_idx: &BTreeMap<u32, usize>,
+    target: &FcuTargetSpec,
+    build_ctx: &FlimgBuildContext,
+) -> Vec<fcu::BuildInstance> {
+    let mut out = Vec::with_capacity(graph.packages.len());
+    for pkg in &graph.packages {
+        let mode = if let Some(explicit) = build_ctx.package_build_modes.get(&pkg.name) {
+            explicit.clone()
+        } else if let Some(manifest_mode) = graph.package_build_modes.get(&pkg.resolution_id) {
+            manifest_mode.clone()
+        } else {
+            build_ctx.build_mode.clone()
+        };
+        let pkg_target = build_ctx.effective_target_for(&pkg.name, target).clone();
+        let mut accepted_features = graph
+            .package_features
+            .get(&pkg.resolution_id)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(extra_feats) = build_ctx.package_features.get(&pkg.name) {
+            accepted_features.extend(extra_feats.iter().cloned());
+        }
+        let mut direct_deps = BTreeMap::new();
+        for edge in graph
+            .dependencies
+            .iter()
+            .filter(|e| e.requester == pkg.resolution_id)
+        {
+            if let Some(&prov_idx) = res_id_to_idx.get(&edge.provider) {
+                direct_deps.insert(edge.alias.clone(), graph.packages[prov_idx].identity);
+            }
+        }
+        out.push(fcu::BuildInstance {
+            pkg_semantic_id: pkg.identity,
+            pkg_name: pkg.name.clone(),
+            mode,
+            target: pkg_target,
+            accepted_features,
+            direct_deps,
+        });
+    }
+    out
+}
+
+fn build_graph_instance_table(
+    graph: &FcuPackageGraph,
+    res_id_to_idx: &BTreeMap<u32, usize>,
+    target: &FcuTargetSpec,
+    build_ctx: &FlimgBuildContext,
+) -> fcu::BuildInstanceTable {
+    let tbl = fcu::BuildInstanceTable::new(target.clone());
+    for inst in collect_graph_build_instances(graph, res_id_to_idx, target, build_ctx) {
+        tbl.register_detached(inst);
+    }
+    tbl
+}
+
+fn hash_pkg_files_digest(src: &PackageSources) -> [u8; 32] {
+    let mut h = Sha256::new();
+    hash_pkg_files(&mut h, src);
+    h.finalize()
+}
+
+fn compute_sysroot_generation_key(
+    graph: &FcuPackageGraph,
+    pkg_file_digests: &[[u8; 32]],
+    target: &FcuTargetSpec,
+    build_ctx: &FlimgBuildContext,
+    lang_items_digest: Option<&[u8; 32]>,
+) -> [u8; 32] {
+    let mut generation = Sha256::new();
+    generation.update(b"flurry-fcu-sysroot-generation-v2:");
+    generation.update(&fcu::FLIMG_FORMAT_VERSION.to_le_bytes());
+    generation.update(&(graph.sysroot_count as u32).to_le_bytes());
+    for (pkg, file_digest) in graph
+        .packages
+        .iter()
+        .zip(pkg_file_digests)
+        .take(graph.sysroot_count)
+    {
+        hash_len_prefixed_bytes(&mut generation, pkg.name.as_bytes());
+        generation.update(&pkg.identity.to_le_bytes());
+        hash_build_context(
+            &mut generation,
+            target,
+            build_ctx,
+            Some(build_ctx.effective_mode_for(&pkg.name)),
+            lang_items_digest,
+        );
+        generation.update(file_digest);
+    }
+    generation.finalize()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_single_package_slot_key(
+    idx: usize,
+    graph: &FcuPackageGraph,
+    file_digest: &[u8; 32],
+    res_id_to_idx: &BTreeMap<u32, usize>,
+    selected_pkg_digests: &[[u8; 32]],
+    sysroot_generation: &[u8; 32],
+    target: &FcuTargetSpec,
+    build_ctx: &FlimgBuildContext,
+    lang_items_digest: Option<&[u8; 32]>,
+) -> Result<[u8; 32], String> {
+    let pkg = &graph.packages[idx];
+    let pkg_target = build_ctx.effective_target_for(&pkg.name, target);
+    let mut h = Sha256::new();
+    h.update(b"flurry-fcu-pkg-slot-v5:");
+    h.update(&fcu::FLIMG_FORMAT_VERSION.to_le_bytes());
+    if idx < graph.sysroot_count {
+        h.update(sysroot_generation);
+        hash_build_context(
+            &mut h,
+            pkg_target,
+            build_ctx,
+            Some(build_ctx.effective_mode_for(&pkg.name)),
+            lang_items_digest,
+        );
+    } else {
+        // Proposal 0019 §6.1: Decouple user-package candidate slot keys from `extra`,
+        // `accepted_features`, `build_mode`, and unconsumed target ISA switches!
+        // Those inputs are revalidated via `BuildObservationsSection` per candidate.
+        h.update(&FLIMG_COMPILER_ABI_HASH.to_le_bytes());
+        h.update(&pkg_target.pointer_bits.to_le_bytes());
+        hash_len_prefixed_bytes(&mut h, pkg_target.arch.as_bytes());
+        hash_len_prefixed_bytes(&mut h, pkg_target.os.as_bytes());
+        h.update(&[opt_level_tag(build_ctx.opt_level)]);
+        h.update(&[
+            debug_level_tag(build_ctx.debug.level),
+            u8::from(build_ctx.debug.separate),
+        ]);
+        if let Some(digest) = lang_items_digest {
+            h.update(&[1u8]);
+            h.update(digest);
+        } else {
+            h.update(&[0u8]);
+        }
+    }
+
+    hash_len_prefixed_bytes(&mut h, pkg.name.as_bytes());
+    h.update(&pkg.identity.to_le_bytes());
+    if let Some(version) = graph.versions.get(&pkg.name) {
+        h.update(&[1u8]);
+        hash_len_prefixed_bytes(&mut h, version.as_bytes());
+    } else {
+        h.update(&[0u8]);
+    }
+    h.update(file_digest);
+
+    let mut dep_entries: Vec<(&str, [u8; 32])> = Vec::new();
+    for e in graph
+        .dependencies
+        .iter()
+        .filter(|e| e.requester == pkg.resolution_id)
+    {
+        let Some(&prov_idx) = res_id_to_idx.get(&e.provider) else {
+            return Err(format!(
+                "internal error: package '{}' depends on unknown provider id {}",
+                pkg.name, e.provider
+            ));
+        };
+        if prov_idx >= idx {
+            return Err(format!(
+                "internal error: non-topological dependency edge from '{}' (idx {}) to '{}' (idx {})",
+                pkg.name, idx, graph.packages[prov_idx].name, prov_idx
+            ));
+        }
+        dep_entries.push((e.alias.as_str(), selected_pkg_digests[prov_idx]));
+    }
+    dep_entries.sort_by_key(|(alias, _)| *alias);
+    h.update(&(dep_entries.len() as u32).to_le_bytes());
+    for (alias, dep_key) in dep_entries {
+        hash_len_prefixed_bytes(&mut h, alias.as_bytes());
+        h.update(&dep_key);
+    }
+    Ok(h.finalize())
+}
+
+fn flimg_slot_dir(flimg_dir: &Path, slot_key: &[u8; 32]) -> PathBuf {
+    flimg_dir
+        .join("slots")
+        .join(flurry_hash::hex_encode(slot_key))
+}
+
+fn flimg_slot_candidate_path(
+    flimg_dir: &Path,
+    slot_key: &[u8; 32],
+    obs_digest: &[u8; 32],
+) -> PathBuf {
+    flimg_slot_dir(flimg_dir, slot_key)
+        .join(format!("{}.flimg", flurry_hash::hex_encode(obs_digest)))
+}
+
+enum CandidateProbeOutcome {
+    Hit { path: PathBuf, merkle_key: [u8; 32] },
+    Miss { evicted_corrupt: bool },
+}
+
+fn probe_revalidated_flimg_candidate(
+    flimg_dir: &Path,
+    slot_key: &[u8; 32],
+    instances: &fcu::BuildInstanceTable,
+    verify_all_chunks: bool,
+) -> CandidateProbeOutcome {
+    let slot_dir = flimg_slot_dir(flimg_dir, slot_key);
+    let Ok(rd) = fs::read_dir(&slot_dir) else {
+        return CandidateProbeOutcome::Miss {
+            evicted_corrupt: false,
+        };
+    };
+    let mut cand_paths: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("flimg"))
+        .collect();
+    cand_paths.sort();
+
+    let mut evicted_corrupt = false;
+    for path in cand_paths {
+        match fcu::MappedFlimg::open_standalone(&path) {
+            Ok(mapped)
+                if mapped.header().format_version == fcu::FLIMG_FORMAT_VERSION
+                    && mapped.header().compiler_abi_hash == FLIMG_COMPILER_ABI_HASH =>
+            {
+                if verify_all_chunks && mapped.verify_all_chunks().is_err() {
+                    let _ = fs::remove_file(&path);
+                    evicted_corrupt = true;
+                    continue;
+                }
+                match mapped.build_observations() {
+                    Ok(obs) => {
+                        if fcu::revalidate_build_observations(&obs, instances) {
+                            let merkle_key = mapped.header().pkg_merkle_key;
+                            return CandidateProbeOutcome::Hit { path, merkle_key };
+                        }
+                    }
+                    Err(_) => {
+                        let _ = fs::remove_file(&path);
+                        evicted_corrupt = true;
+                    }
+                }
+            }
+            _ => {
+                let _ = fs::remove_file(&path);
+                evicted_corrupt = true;
+            }
+        }
+    }
+    CandidateProbeOutcome::Miss { evicted_corrupt }
+}
+
+/// Bootstrap an isolated 5-base-package `Fcu` (`attrs`, `verification`, `builtin`, `meta`, `build`;
+/// strictly NO `std`!) to evaluate a `package.fl` or `umbrella.fl` configuration through the real
+/// Stage-0 frontend and `comptime_vm` (Proposal 0019 §§1–3).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_config_eval_session(
+    manifest_path: &Path,
+    config_files: Vec<(PathBuf, PathBuf, String)>,
+    sysroot: &Path,
+    cache_dir: &Path,
+    jobs: usize,
+    requested_target: &FcuTargetSpec,
+    req_instance: fcu::BuildInstance,
+) -> Result<ConfigEvalSession, String> {
+    let effective_jobs = jobs.clamp(1, fcu::MAX_THREADS);
+    if !crate::pkg::sysroot::is_valid_minimal_sysroot_dir(sysroot) {
+        return Err(format!(
+            "invalid sysroot '{}': expected a directory containing builtin/",
+            sysroot.display()
+        ));
+    }
+
+    let flimg_dir = cache_dir.join("flimg");
+    let flimg_objects_dir = flimg_dir.join("objects");
+    fs::create_dir_all(&flimg_objects_dir).map_err(|e| {
+        format!(
+            "cannot create flimg cache directory '{}': {e}",
+            flimg_objects_dir.display()
+        )
+    })?;
+
+    // 1. Build 5-base-package + `__flurry_config` graph (NO `std`!).
+    let mut packages: Vec<SourcePackage> = Vec::with_capacity(6);
+    let mut preludes: Vec<u32> = Vec::with_capacity(5);
+    let mut name_to_id: BTreeMap<String, u32> = BTreeMap::new();
+    for name in CONFIG_EVAL_SYSROOT_ORDER {
+        let dir = sysroot.join(name);
+        if !dir.exists() && dir.symlink_metadata().is_err() && name != "builtin" {
+            continue;
+        }
+        let lib_entry = dir.join("lib.fl");
+        if !lib_entry.is_file() {
+            return Err(format!(
+                "sysroot package '{name}' requires '{}'",
+                lib_entry.display()
+            ));
+        }
+        let res_id = packages.len() as u32;
+        packages.push(SourcePackage {
+            resolution_id: res_id,
+            identity: fcu_elab::ingest::stable_pkg_semantic_id(name),
+            name: name.to_string(),
+            entry: lib_entry,
+        });
+        name_to_id.insert(name.to_string(), res_id);
+        preludes.push(res_id);
+    }
+    let sysroot_count = packages.len();
+    let builtin_res_id = name_to_id.get("builtin").copied();
+    let config_res_id = packages.len() as u32;
+    let config_pkg_sem_id = req_instance.pkg_semantic_id;
+    packages.push(SourcePackage {
+        resolution_id: config_res_id,
+        identity: config_pkg_sem_id,
+        name: "__flurry_config".to_string(),
+        entry: manifest_path.to_path_buf(),
+    });
+
+    let mut dependencies: Vec<resolve::DependencyEdge> = Vec::new();
+    for requester in &packages {
+        for provider in &packages[..sysroot_count] {
+            if requester.resolution_id != provider.resolution_id
+                && (requester.resolution_id == config_res_id
+                    || sysroot_package_may_depend_on(&requester.name, &provider.name))
+            {
+                dependencies.push(resolve::DependencyEdge {
+                    requester: requester.resolution_id,
+                    alias: provider.name.clone(),
+                    provider: provider.resolution_id,
+                });
+            }
+        }
+    }
+
+    let graph = FcuPackageGraph {
+        versions: BTreeMap::new(),
+        packages,
+        dependencies,
+        builtin_res_id,
+        preludes,
+        sysroot_count,
+        sysroot_primary: None,
+        package_features: BTreeMap::new(),
+        package_build_modes: BTreeMap::new(),
+        config_evaluations: 0,
+        config_cache_hits: 0,
+        config_early_cutoffs: 0,
+    };
+
+    // Discover sources for the 5 base packages, and inject ONLY the explicit config files
+    // for `__flurry_config` (keeping `src/` completely out of configuration evaluation!).
+    let mut pkg_sources: Vec<PackageSources> = Vec::with_capacity(graph.packages.len());
+    for pkg in &graph.packages[..sysroot_count] {
+        pkg_sources.push(discover_single_package_sources(pkg)?);
+    }
+    let cfg_dir = manifest_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let cfg_files: Vec<FileSourceRec> = config_files
+        .into_iter()
+        .map(|(rel_path, full_path, text)| {
+            let sha256 = Sha256::digest(text.as_bytes());
+            FileSourceRec {
+                rel_path,
+                full_path,
+                text,
+                sha256,
+            }
+        })
+        .collect();
+    pkg_sources.push(PackageSources {
+        directory: cfg_dir,
+        files: cfg_files,
+        directories: Vec::new(),
+    });
+
+    let pkg_file_digests: Vec<[u8; 32]> = pkg_sources.iter().map(hash_pkg_files_digest).collect();
+    let lang_items_digest = hash_language_items_conf(sysroot);
+    let build_ctx = FlimgBuildContext {
+        build_mode: req_instance.mode.clone(),
+        ..FlimgBuildContext::default()
+    };
+    let res_id_to_idx: BTreeMap<u32, usize> = graph
+        .packages
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.resolution_id, i))
+        .collect();
+    let pre_mount_instances = fcu::BuildInstanceTable::new(requested_target.clone());
+    for pkg in &graph.packages[..sysroot_count] {
+        pre_mount_instances.register_detached(fcu::BuildInstance::default_from_target(
+            pkg.identity,
+            pkg.name.clone(),
+            req_instance.mode.clone(),
+            requested_target.clone(),
+        ));
+    }
+    pre_mount_instances.register_detached(req_instance.clone());
+
+    let sysroot_generation = compute_sysroot_generation_key(
+        &graph,
+        &pkg_file_digests,
+        requested_target,
+        &build_ctx,
+        lang_items_digest.as_ref(),
+    );
+
+    let mut selected_pkg_digests: Vec<[u8; 32]> = vec![[0u8; 32]; graph.packages.len()];
+    let mut upstream_flimg_paths: Vec<Option<PathBuf>> = vec![None; sysroot_count];
+    for idx in 0..sysroot_count {
+        let mut deps_ok = true;
+        for edge in graph
+            .dependencies
+            .iter()
+            .filter(|e| e.requester == graph.packages[idx].resolution_id)
+        {
+            if let Some(&prov_idx) = res_id_to_idx.get(&edge.provider)
+                && prov_idx < idx
+                && upstream_flimg_paths[prov_idx].is_none()
+            {
+                deps_ok = false;
+            }
+        }
+        let slot_key = compute_single_package_slot_key(
+            idx,
+            &graph,
+            &pkg_file_digests[idx],
+            &res_id_to_idx,
+            &selected_pkg_digests,
+            &sysroot_generation,
+            requested_target,
+            &build_ctx,
+            lang_items_digest.as_ref(),
+        )?;
+        selected_pkg_digests[idx] = slot_key;
+        if deps_ok {
+            if let CandidateProbeOutcome::Hit { path, merkle_key } =
+                probe_revalidated_flimg_candidate(
+                    &flimg_dir,
+                    &slot_key,
+                    &pre_mount_instances,
+                    false,
+                )
+            {
+                upstream_flimg_paths[idx] = Some(path);
+                selected_pkg_digests[idx] = merkle_key;
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for edge in &graph.dependencies {
+            let (Some(&req_idx), Some(&prov_idx)) = (
+                res_id_to_idx.get(&edge.requester),
+                res_id_to_idx.get(&edge.provider),
+            ) else {
+                continue;
+            };
+            if req_idx < sysroot_count
+                && prov_idx < sysroot_count
+                && upstream_flimg_paths[req_idx].is_some()
+                && upstream_flimg_paths[prov_idx].is_none()
+            {
+                upstream_flimg_paths[req_idx] = None;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let all_upstream_flimg_hit = upstream_flimg_paths.iter().all(|p| p.is_some());
+    let upstream_resolve_key =
+        compute_upstream_resolve_key(&graph, &selected_pkg_digests, sysroot_count);
+    let flres_path = flimg_dir.join(format!(
+        "{}.flres",
+        flurry_hash::hex_encode(&upstream_resolve_key)
+    ));
+    let cached_resolve_base = if all_upstream_flimg_hit && flres_path.is_file() {
+        fs::read(&flres_path)
+            .ok()
+            .and_then(|bytes| resolve::decode_package_set_base(&bytes).ok())
+            .filter(|base| base.upstream_ids.len() == sysroot_count)
+    } else {
+        None
+    };
+    let warm_resolve_hit = cached_resolve_base.is_some();
+
+    let source_map =
+        rustc_span::source_map::SourceMap::new(rustc_span::source_map::FilePathMapping::empty());
+    let _ = source_map.new_source_file(rustc_span::FileName::Custom("dummy".into()), " ".into());
+    let diag_ctx = diagnostic::DiagnosticContext::new_silent(&source_map);
+
+    let parse_start_idx = if warm_resolve_hit { sysroot_count } else { 0 };
+    let mut vfs_inputs: Vec<(u32, vfs::Vfs)> =
+        Vec::with_capacity(graph.packages.len() - parse_start_idx);
+    let mut upstream_source_end_pos = 0u32;
+
+    for (pkg_idx, src_info) in pkg_sources.into_iter().enumerate() {
+        if pkg_idx < parse_start_idx {
+            continue;
+        }
+        let pkg = &graph.packages[pkg_idx];
+        let mut vfs = vfs::Vfs::new(&pkg.name, src_info.directory);
+        for (file_i, file_rec) in src_info.files.into_iter().enumerate() {
+            let sf = source_map.new_source_file(
+                rustc_span::FileName::Real(rustc_span::RealFileName::LocalPath(file_rec.full_path)),
+                file_rec.text,
+            );
+            let fid = vfs.add_file(file_rec.rel_path, sf);
+            if file_i == 0 {
+                vfs.selected_root = Some(fid);
+            }
+        }
+        vfs.source_directories = src_info.directories;
+        if pkg_idx < sysroot_count {
+            upstream_source_end_pos = source_map.files().last().map_or(0, |f| {
+                f.start_pos
+                    .0
+                    .saturating_add(f.src.as_deref().map_or(0, |s| s.len() as u32))
+            });
+        }
+        vfs_inputs.push((pkg.resolution_id, vfs));
+    }
+
+    for (_, vfs) in &mut vfs_inputs {
+        let fids: Vec<vfs::FileId> = vfs.files().map(|(fid, _)| fid).collect();
+        for fid in fids {
+            let sf = vfs.file(fid).source_file.clone();
+            let mut budget = macro_expander::MacroBudget::default();
+            let (expanded, lex_errors) =
+                macro_expander::expand_source_file(&source_map, &sf, &mut budget).map_err(|e| {
+                    e.emit(&diag_ctx, sf.start_pos);
+                    format!(
+                        "macro expansion failed in '{}': {}",
+                        manifest_path.display(),
+                        diag_ctx
+                            .diagnostics()
+                            .iter()
+                            .map(|d| diag_ctx.render_to_string(d))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    )
+                })?;
+            for err in &lex_errors {
+                err.emit(&diag_ctx, sf.start_pos);
+            }
+            if diag_ctx.has_errors() {
+                let msgs: Vec<String> = diag_ctx
+                    .diagnostics()
+                    .iter()
+                    .map(|d| diag_ctx.render_to_string(d))
+                    .collect();
+                return Err(format!(
+                    "failed to lex configuration '{}':\n{}",
+                    manifest_path.display(),
+                    msgs.join("\n")
+                ));
+            }
+            let mut parser = parse::parser::Parser::new(
+                &source_map,
+                expanded.tokens,
+                expanded.symbols,
+                expanded.start_pos,
+            );
+            let ok = parser.parse(&diag_ctx);
+            if !ok || diag_ctx.has_errors() {
+                let msgs: Vec<String> = diag_ctx
+                    .diagnostics()
+                    .iter()
+                    .map(|d| diag_ctx.render_to_string(d))
+                    .collect();
+                return Err(format!(
+                    "failed to parse configuration '{}':\n{}",
+                    manifest_path.display(),
+                    msgs.join("\n")
+                ));
+            }
+            let ast = parser.finalize();
+            vfs.set_ast(fid, ast);
+        }
+    }
+
+    let mut vfs_refs: Vec<(u32, &mut vfs::Vfs)> =
+        vfs_inputs.iter_mut().map(|(id, v)| (*id, v)).collect();
+    let resolved = if let Some(base) = cached_resolve_base {
+        resolve::extend_package_set_with_downstream(
+            base,
+            &source_map,
+            &diag_ctx,
+            &mut vfs_refs,
+            &graph.dependencies,
+            graph.builtin_res_id,
+            &graph.preludes,
+        )
+        .map_err(|e| {
+            e.emit(&diag_ctx, rustc_span::BytePos(0));
+            format!(
+                "failed to resolve configuration '{}'",
+                manifest_path.display()
+            )
+        })?
+    } else {
+        let upstream_edges: Vec<resolve::DependencyEdge> = graph
+            .dependencies
+            .iter()
+            .filter(|e| e.requester < sysroot_count as u32 && e.provider < sysroot_count as u32)
+            .cloned()
+            .collect();
+        let base = resolve::build_package_set_base(
+            &source_map,
+            &diag_ctx,
+            &mut vfs_refs[..sysroot_count],
+            &upstream_edges,
+            graph.builtin_res_id,
+            &graph.preludes,
+            upstream_source_end_pos,
+        )
+        .map_err(|e| {
+            e.emit(&diag_ctx, rustc_span::BytePos(0));
+            format!(
+                "failed to resolve base sysroot for configuration '{}'",
+                manifest_path.display()
+            )
+        })?;
+        if base.tree.errors.is_empty() && !diag_ctx.has_errors() {
+            let encoded = resolve::encode_package_set_base_for_downstream(&base);
+            let _ = write_bytes_atomic(&flres_path, &encoded);
+        }
+        resolve::extend_package_set_with_downstream(
+            base,
+            &source_map,
+            &diag_ctx,
+            &mut vfs_refs[sysroot_count..],
+            &graph.dependencies,
+            graph.builtin_res_id,
+            &graph.preludes,
+        )
+        .map_err(|e| {
+            e.emit(&diag_ctx, rustc_span::BytePos(0));
+            format!(
+                "failed to resolve configuration '{}'",
+                manifest_path.display()
+            )
+        })?
+    };
+
+    if diag_ctx.has_errors() {
+        let msgs: Vec<String> = diag_ctx
+            .diagnostics()
+            .iter()
+            .map(|d| diag_ctx.render_to_string(d))
+            .collect();
+        return Err(format!(
+            "failed to resolve configuration '{}':\n{}",
+            manifest_path.display(),
+            msgs.join("\n")
+        ));
+    }
+
+    let mut fcu = Fcu::with_config(FcuConfig {
+        num_threads: effective_jobs,
+        track_deps: true,
+        target_pointer_bits: requested_target.pointer_bits,
+        target_arch: requested_target.arch.clone(),
+        target_os: requested_target.os.clone(),
+        target_features: requested_target.features.clone(),
+        ..FcuConfig::default()
+    });
+    fcu.build_instances.set_config_eval_mode(true);
+
+    let mut ingest_report = IngestReport::default();
+    let mut pkg_idx_to_fcu_id: Vec<Option<PackageId>> = vec![None; graph.packages.len()];
+
+    let pkg_def_base_for = |res_id: u32| -> Option<u32> {
+        let pkg_scope_id = *resolved.package_scopes.get(&res_id)?;
+        let pkg_scope = resolved.tree.scope_tree.get(pkg_scope_id)?;
+        if let Some(root_id) = pkg_scope.parent
+            && let Some(root_scope) = resolved.tree.scope_tree.get(root_id)
+        {
+            return Some(root_scope.owner_def.index);
+        }
+        Some(pkg_scope.owner_def.index)
+    };
+
+    for pkg_idx in 0..sysroot_count {
+        if let Some(flimg_path) = &upstream_flimg_paths[pkg_idx] {
+            let pkg = &graph.packages[pkg_idx];
+            let flags = default_package_flags(&pkg.name, false, true);
+            let def_binding =
+                pkg_def_base_for(pkg.resolution_id).map(|def_base| (pkg.resolution_id, def_base));
+            let fcu_pkg_id = mount_upstream_flimg(
+                &mut fcu,
+                &pkg.name,
+                pkg.identity,
+                flags,
+                selected_pkg_digests[pkg_idx],
+                flimg_path,
+                def_binding,
+                &mut ingest_report,
+            )
+            .map_err(|e| {
+                format!(
+                    "failed to mount base sysroot '{}' for config eval: {e}",
+                    pkg.name
+                )
+            })?;
+            pkg_idx_to_fcu_id[pkg_idx] = Some(fcu_pkg_id);
+        }
+    }
+
+    struct CfgLoweredFile {
+        file_path: String,
+        module_path: Vec<String>,
+        is_pkg_root: bool,
+        hir_box: hir::HirPackageBox,
+    }
+    let mut lowered_pkgs: Vec<(usize, Vec<CfgLoweredFile>)> = Vec::new();
+    for pkg_idx in 0..graph.packages.len() {
+        if pkg_idx < sysroot_count && upstream_flimg_paths[pkg_idx].is_some() {
+            continue;
+        }
+        let vfs_slot = pkg_idx - parse_start_idx;
+        let (res_id, vfs) = &vfs_inputs[vfs_slot];
+        let file_offset = resolved.file_offsets[res_id];
+        let selected_root = vfs.selected_root;
+        let mut file_entries: Vec<(vfs::FileId, PathBuf)> = vfs
+            .files()
+            .map(|(fid, e)| (fid, e.rel_path.clone()))
+            .collect();
+        file_entries.sort_by(|a, b| a.1.cmp(&b.1));
+        let mut files = Vec::new();
+        for (local_fid, rel_path) in file_entries {
+            let global_fid = vfs::FileId::from_raw(local_fid.raw() + file_offset);
+            let Some(&file_scope) = resolved.tree.file_scopes.get(&global_fid) else {
+                continue;
+            };
+            let ast = vfs
+                .get_ast(local_fid)
+                .ok_or_else(|| format!("AST unavailable for '{}'", rel_path.display()))?;
+            let is_pkg_root = selected_root == Some(local_fid);
+            let module_path = derive_module_path(&rel_path, is_pkg_root);
+            let file_path = rel_path.to_string_lossy().replace('\\', "/");
+            let hir_box = hir::HirPackageBox::new(|arena| {
+                let mut hir_pkg = hir::Package::new();
+                let mut resolver = resolve::Resolver::new(&resolved.tree);
+                ast_lowering::lower_to_hir(
+                    ast,
+                    global_fid,
+                    arena,
+                    &source_map,
+                    &diag_ctx,
+                    &mut hir_pkg,
+                    &mut resolver,
+                    file_scope,
+                );
+                hir_pkg
+            });
+            files.push(CfgLoweredFile {
+                file_path,
+                module_path,
+                is_pkg_root,
+                hir_box,
+            });
+        }
+        if diag_ctx.has_errors() {
+            let msgs: Vec<String> = diag_ctx
+                .diagnostics()
+                .iter()
+                .map(|d| diag_ctx.render_to_string(d))
+                .collect();
+            return Err(format!(
+                "HIR lowering failed for configuration '{}':\n{}",
+                manifest_path.display(),
+                msgs.join("\n")
+            ));
+        }
+        lowered_pkgs.push((pkg_idx, files));
+    }
+
+    {
+        let mut source_inputs = Vec::with_capacity(lowered_pkgs.len());
+        let mut source_indices = Vec::with_capacity(lowered_pkgs.len());
+        for (pkg_idx, files) in &lowered_pkgs {
+            let pkg = &graph.packages[*pkg_idx];
+            let is_primary = *pkg_idx == sysroot_count;
+            let flags = default_package_flags(&pkg.name, is_primary, !is_primary);
+            let hir_files: Vec<HirFileInput<'_, '_>> = files
+                .iter()
+                .map(|lf| HirFileInput {
+                    file_path: lf.file_path.clone(),
+                    module_path: lf.module_path.clone(),
+                    is_pkg_root: lf.is_pkg_root,
+                    hir: lf.hir_box.package(),
+                })
+                .collect();
+            source_inputs.push(PackageInput {
+                name: pkg.name.clone(),
+                semantic_id: pkg.identity,
+                flags,
+                merkle_key: selected_pkg_digests[*pkg_idx],
+                source: PackageSource::SourceFiles { files: hir_files },
+            });
+            source_indices.push(*pkg_idx);
+        }
+        let before = ingest_report.packages.len();
+        ingest_packages_into(&mut fcu, source_inputs, &mut ingest_report);
+        for (offset, pkg_idx) in source_indices.into_iter().enumerate() {
+            pkg_idx_to_fcu_id[pkg_idx] = Some(ingest_report.packages[before + offset]);
+        }
+    }
+    drop(lowered_pkgs);
+
+    let mut decl_to_def: HashMap<DeclId, (u32, u32)> = HashMap::new();
+    for (&def_id, &decl_id) in &ingest_report.def_to_decl {
+        decl_to_def.insert(decl_id, def_id);
+    }
+
+    fcu.modules.freeze();
+    for pkg_idx in 0..sysroot_count {
+        if let Some(fcu_pkg_id) = pkg_idx_to_fcu_id[pkg_idx] {
+            let pkg = &graph.packages[pkg_idx];
+            fcu.build_instances.register(
+                fcu_pkg_id,
+                fcu::BuildInstance::default_from_target(
+                    pkg.identity,
+                    pkg.name.clone(),
+                    req_instance.mode.clone(),
+                    requested_target.clone(),
+                ),
+            );
+        }
+    }
+    let config_pkg_id = pkg_idx_to_fcu_id[sysroot_count]
+        .ok_or_else(|| "configuration package missing from FCU".to_string())?;
+    fcu.build_instances.register(config_pkg_id, req_instance);
+    fcu.build_instances.freeze();
+
+    let exec = FcuElabExecutor::new(false);
+    for (&(_pkg_id, ref name), &decl_id) in &ingest_report.name_to_decl {
+        match name.as_str() {
+            "Tuple" => {
+                exec.register_normal_form_role(decl_id, semantic_pool::NormalFormRole::Tuple)
+            }
+            "List" => exec.register_normal_form_role(decl_id, semantic_pool::NormalFormRole::List),
+            "Array" => {
+                exec.register_normal_form_role(decl_id, semantic_pool::NormalFormRole::Array)
+            }
+            "MaybeUninitStorage" => exec.register_normal_form_role(
+                decl_id,
+                semantic_pool::NormalFormRole::MaybeUninitStorage,
+            ),
+            "ManuallyDropStorage" => exec.register_normal_form_role(
+                decl_id,
+                semantic_pool::NormalFormRole::ManuallyDropStorage,
+            ),
+            "SimdStorage" => {
+                exec.register_normal_form_role(decl_id, semantic_pool::NormalFormRole::SimdVector)
+            }
+            "Pointer" => {
+                exec.register_normal_form_role(decl_id, semantic_pool::NormalFormRole::Pointer)
+            }
+            "Optional" => {
+                exec.register_normal_form_role(decl_id, semantic_pool::NormalFormRole::Optional)
+            }
+            "ErrorQualified" => exec
+                .register_normal_form_role(decl_id, semantic_pool::NormalFormRole::ErrorQualified),
+            _ => {}
+        }
+    }
+
+    let is_ephemeral_nocache = cache_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("luna-nocache-"));
+
+    // Elaborate & cache any uncached base sysroot packages (attrs/verification/builtin/meta/build).
+    for pkg_idx in 0..sysroot_count {
+        if upstream_flimg_paths[pkg_idx].is_some() {
+            continue;
+        }
+        let Some(fcu_pkg_id) = pkg_idx_to_fcu_id[pkg_idx] else {
+            continue;
+        };
+        let roots = collect_package_check_roots(&fcu, fcu_pkg_id);
+        let rep = elaborate_and_check_fcu_with_executor(&fcu, &exec, &roots, effective_jobs);
+        if !rep.has_errors() && !is_ephemeral_nocache {
+            let slot_key = compute_single_package_slot_key(
+                pkg_idx,
+                &graph,
+                &pkg_file_digests[pkg_idx],
+                &res_id_to_idx,
+                &selected_pkg_digests,
+                &sysroot_generation,
+                requested_target,
+                &build_ctx,
+                lang_items_digest.as_ref(),
+            )?;
+            let obs = fcu.build_observations.observations_for_pkg(fcu_pkg_id);
+            let obs_digest = Sha256::digest(&fcu::encode_build_observations(&obs));
+            let mut merkle_h = Sha256::new();
+            merkle_h.update(b"flurry-flimg-cand-v5:");
+            merkle_h.update(&slot_key);
+            merkle_h.update(&obs_digest);
+            let cand_merkle = merkle_h.finalize();
+            selected_pkg_digests[pkg_idx] = cand_merkle;
+            let pkg_def_base = pkg_def_base_for(graph.packages[pkg_idx].resolution_id);
+            let mut builder = export_package_to_flimg_with_exec(
+                &fcu,
+                fcu_pkg_id,
+                cand_merkle,
+                &decl_to_def,
+                pkg_def_base,
+                true,
+                Some(&exec),
+            );
+            if let Ok((obj_path, _)) = builder.write_content_addressed(&flimg_objects_dir) {
+                let slot_cand_path = flimg_slot_candidate_path(&flimg_dir, &slot_key, &obs_digest);
+                let _ = link_or_copy_atomic(&obj_path, &slot_cand_path);
+            }
+        }
+    }
+
+    // Elaborate & verify the configuration package (`package.fl` / `umbrella.fl`).
+    let cfg_roots = collect_package_check_roots(&fcu, config_pkg_id);
+    let _ = elaborate_and_check_fcu_with_executor(&fcu, &exec, &cfg_roots, effective_jobs);
+
+    let sorted_diags = fcu.diags.sorted_diagnostics();
+    let error_count = sorted_diags
+        .iter()
+        .filter(|d| d.severity == fcu::Severity::Error)
+        .count();
+    let diagnostics: Vec<String> = sorted_diags
+        .iter()
+        .map(|d| render_fcu_diagnostic(&fcu, &source_map, &diag_ctx, d))
+        .collect();
+
+    Ok(ConfigEvalSession {
+        fcu,
+        exec,
+        config_pkg_id,
+        error_count,
+        diagnostics,
+    })
+}
+
+fn discover_single_package_sources(pkg: &SourcePackage) -> Result<PackageSources, String> {
+    let dummy_graph = FcuPackageGraph {
+        versions: BTreeMap::new(),
+        packages: vec![pkg.clone()],
+        dependencies: Vec::new(),
+        builtin_res_id: None,
+        preludes: Vec::new(),
+        sysroot_count: 1,
+        sysroot_primary: None,
+        package_features: BTreeMap::new(),
+        package_build_modes: BTreeMap::new(),
+        config_evaluations: 0,
+        config_cache_hits: 0,
+        config_early_cutoffs: 0,
+    };
+    let mut all = discover_and_hash_package_sources(&dummy_graph, 1)?;
+    Ok(all.remove(0))
+}
+
+#[allow(dead_code)]
 fn compute_package_merkle_keys(
     graph: &FcuPackageGraph,
     sources: &[PackageSources],
@@ -6427,6 +7647,7 @@ fn compute_upstream_resolve_key(
     h.finalize()
 }
 
+#[allow(dead_code)]
 fn flimg_merkle_path(flimg_dir: &Path, merkle: &[u8; 32]) -> PathBuf {
     flimg_dir.join(format!("{}.flimg", flurry_hash::hex_encode(merkle)))
 }
@@ -6845,4 +8066,34 @@ fn scripts_exclusion(package_entry: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod depth_cache_tests {
+    use super::*;
+
+    #[test]
+    fn memoized_term_nesting_depth_handles_shared_dag_and_deep_chain() {
+        let pool = semantic_pool::SemanticPool::new();
+        let mut cache = fcu_iir::FxHashMap::default();
+
+        // Build a 32-level binary tuple DAG: T_0 = i32, T_{k+1} = (T_k, T_k).
+        // Without memoization this has 2^32 paths; with memoization it completes in 33 nodes.
+        let mut dag = TermId::I32;
+        for _ in 0..32 {
+            dag = pool.intern_term(ThreadId::MAIN, &semantic_pool::TermKey::Tuple(&[dag, dag]));
+        }
+        assert_eq!(term_nesting_depth(&pool, dag, 49, &mut cache), 33);
+        // Smaller budget query reuses cached Exact depth clamped to limit + 1.
+        assert_eq!(term_nesting_depth(&pool, dag, 10, &mut cache), 11);
+
+        // Deep chain exceeding budget returns limit + 1 = 50 and upgrades cleanly if queried deeper.
+        let mut chain = TermId::I32;
+        for _ in 0..60 {
+            chain = pool.intern_term(ThreadId::MAIN, &semantic_pool::TermKey::Pointer(chain));
+        }
+        assert_eq!(term_nesting_depth(&pool, chain, 20, &mut cache), 21);
+        assert_eq!(term_nesting_depth(&pool, chain, 49, &mut cache), 50);
+        assert_eq!(term_nesting_depth(&pool, chain, 70, &mut cache), 61);
+    }
 }

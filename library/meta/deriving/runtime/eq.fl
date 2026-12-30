@@ -1,4 +1,4 @@
-use bindings.{NewtypeRepresentation, enum_encoding}
+use bindings.{NewtypeRepresentation, enum_encoding, enum_variant_field_types}
 use builtin.mem.{ManuallyDrop, ptr_addr, raw_read_unaligned, read as mem_read}
 use builtin.{Eq, Type, bool, usize}
 use compilation;
@@ -108,13 +108,16 @@ where
                 inline if enum_encoding(Self) == 2u8 {
                     unsafe { mem_read(self) }'bitvec == unsafe { mem_read(other) }'bitvec
                 } else {
-                    const variants = Self.variants();
                     let lv = enums.enum_variant_index(self);
                     let rv = enums.enum_variant_index(other);
                     if lv != rv {
                         return false;
                     }
-                    inline if not enums.fieldless(Self) {
+                    inline if enums.fieldless(Self) {
+                        const count: usize = enum_variant_field_types(Self).len().as(usize);
+                        lv < count
+                    } else {
+                        const variants = Self.variants();
                         inline for vi in 0..variants.len() {
                             const v = variants.get(vi) match {
                                 x? => x,
@@ -146,11 +149,11 @@ where
                                 }
                             }
                         }
-                    }
 
-                    -- A valid tag with no payload is equal by the tag alone.
-                    const count: usize = variants.len().as(usize);
-                    lv < count
+                        -- A valid tag with no payload is equal by the tag alone.
+                        const count: usize = variants.len().as(usize);
+                        lv < count
+                    }
                 }
             }
         }

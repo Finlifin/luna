@@ -445,6 +445,9 @@ impl:origins Analysis {
                 -- The result is the selected arm value. Preserve its
                 -- record selectors just as at a conditional join.
                 graph.transfer(.register(arm.body), .register(id), id, .forward_record = true)!;
+                if self.enforce_error_reach.* {
+                    self.copy_error_origins(.register(arm.body), .register(id));
+                }
             } else {
                 graph.reset(.register(arm.body));
                 self.bind(graph, arm.pattern, source, 0usize)!;
@@ -468,12 +471,49 @@ impl:origins Analysis {
         }
     }
 
+    fn bind_continuation_scope(
+        *self,
+        graph: *DependencyGraph,
+        pat: PatId,
+        handle_id: ExprId,
+        depth: usize,
+    ) -> !VerifyErr void {
+        return while depth >= 256usize;
+        let body = self.body.*;
+        let node = pattern_tree.Node.read(body, pat)!;
+        if node.op == .binding {
+            if node.local is loc? do {
+                if loc.index() < body.locals_slice().len() {
+                    let lty = body.locals_slice()[loc.index()].ty.core.*;
+                    if lty == TermId.ty_continuation {
+                        graph.depend(.local(loc), Place { root: .temporary, ordinal: handle_id.raw_u32() });
+                    }
+                }
+            }
+        }
+        if node.op matches .binding or .observe {
+            if node.direct is inner_raw? do {
+                if inner_raw.as(usize) < node.id.index() {
+                    if PatId.new(inner_raw) is inner? do {
+                        self.bind_continuation_scope(graph, inner, handle_id, depth + 1usize)!;
+                    }
+                }
+            }
+            return;
+        }
+        for i in 0usize..node.children {
+            let child = node.child(body, i)!;
+            self.bind_continuation_scope(graph, child, handle_id, depth + 1usize)!;
+        }
+    }
+
     fn effects(
         *self,
         graph: *DependencyGraph,
         handlers: ExtraSlice,
         source: ExprId,
         target: ?ExprId,
+        .handle_scope: ?ExprId = null,
     ) -> !VerifyErr void {
         let concrete_target_view = if target is id? do {
             let ret_ty = self.body.*.ty_of(id).ok_or(VerifyErr.CfgMalformed)!;
@@ -502,6 +542,9 @@ impl:origins Analysis {
                 } else {
                     let pat = PatId.new(self.body.*.extra_slice()[pos].*).ok_or(VerifyErr.CfgMalformed)!;
                     self.bind(graph, pat, source, 0usize)!;
+                    if handle_scope is hid? do {
+                        self.bind_continuation_scope(graph, pat, hid, 0usize)!;
+                    }
                 }
                 pos += 3usize;
             }
@@ -540,7 +583,7 @@ impl:origins Analysis {
                 self.errors(graph, handlers, id, null)!;
             },
             .effect_op(.handle { computation, handlers, ... })
-                if id == computation => self.effects(graph, handlers, id, null)!,
+                if id == computation => self.effects(graph, handlers, id, null, .handle_scope = parent)!,
             _ => {},
         }
     }
@@ -556,6 +599,7 @@ impl:origins Analysis {
         .result_view: bool = false,
         .observe: bool = false,
         .environment: bool = false,
+        .callback_external_connect: bool = false,
     ) -> !VerifyErr void {
         let t = self.body.*.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
         return while not carries_view(self.fc.*, t, 0u32, .ptc = self.ptc.*);
@@ -635,6 +679,7 @@ impl:origins Analysis {
                         id,
                         .projected = projected,
                         .fc = self.fc.*,
+                        .callback_external_connect = callback_external_connect,
                     )!;
             }
 

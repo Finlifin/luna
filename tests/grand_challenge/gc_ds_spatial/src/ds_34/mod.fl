@@ -236,6 +236,7 @@ fn coords(entries: Slice<Entry>, key: usize) -> Four {
     Four.from_array(v)
 }
 
+^attrs.pipeline.profile(.max_opt)
 fn growth(entries: Slice<Entry>, b: Box2) -> Array<f32, 4> {
     let x0 = coords(entries, 0usize);
     let x1 = coords(entries, 1usize);
@@ -246,6 +247,7 @@ fn growth(entries: Slice<Entry>, b: Box2) -> Array<f32, 4> {
     dx.mul(dy).sub(x1.sub(x0).mul(y1.sub(y0))).to_array()
 }
 
+^attrs.pipeline.profile(.max_opt)
 fn intersects(entries: Slice<Entry>, b: Box2) -> BitVec<64> {
     let a = coords(entries, 0usize).le(Four.splat(b.x1.as(f32)));
     let c = coords(entries, 1usize).ge(Four.splat(b.x0.as(f32)));

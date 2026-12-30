@@ -1,12 +1,12 @@
-# Closure Environment Qualification
+# Closure Modal Types
 
 **Languages:** English · [简体中文](../../../i18n/zh-CN/docs/type/qualified-types/closure-type.md)
 
 ## Introduction
 
-A value sometimes requires an external environment before it can be used or invoked. Flurry's **closure environment qualification** (`%c T`) records that required environment directly in the type, allowing a value to cross lexical scope boundaries while explicitly declaring where its dependencies come from.
+A value sometimes requires an external environment before it can be used or invoked. Flurry's **closure modal type** (`%c T`) records that required environment directly in the type, allowing a value to cross lexical scope boundaries while explicitly declaring where its dependencies come from (see [Proposal 0017 §4](../../proposal/0017-modal-types.md)).
 
-This mechanism is inspired by **Contextual Modal Type Theory (CMTT)**: rather than hiding captured state inside an opaque, anonymous compiler-generated struct, the type system tracks explicit context bindings alongside the subject type. Function closures are the most familiar example, yet the same `%c T` qualifier applies uniformly to non-function values—such as runtime-dependent handles or trait objects—that require external runtime objects to operate.
+This mechanism is inspired by **Contextual Modal Type Theory (CMTT)**: rather than hiding captured state inside an opaque, anonymous compiler-generated struct, the type system tracks explicit context bindings alongside the subject type. Function closures are the most familiar example, yet the same `%c T` modality applies uniformly to non-function values—such as runtime-dependent handles or trait objects—that require external runtime objects to operate.
 
 ## Syntax
 
@@ -29,9 +29,9 @@ In `%c T`:
 
 ### Subject Types and Canonical Context Normalization
 
-1. **General subject applicability**: `%c T` may qualify both function types and general non-function types.
-2. **At most one normalized closure context**: A canonicalized subject carries at most a single `Closure` context qualifier. When multiple environments must be combined, their contexts are composed explicitly rather than stacking duplicate `%c1 %c2 T` qualifiers as an implicit row union.
-3. **Empty context elimination**: Qualifying a type with an empty environment is equal to the unqualified subject type:
+1. **General subject applicability**: `%c T` may wrap both function types and general non-function types.
+2. **At most one normalized closure context**: A canonicalized subject carries at most a single closure modality. When multiple environments must be combined, their contexts are composed explicitly rather than stacking duplicate `%c1 %c2 T` prefixes as an implicit row union.
+3. **Empty context elimination**: Wrapping a type with an empty environment is equal to the plain subject type:
    - `%{ } T == T`
    - For functions, a closure that captures no environment integrates directly with the corresponding plain `fn(...) -> ...` type.
    - Empty-context elimination holds equally for non-function subjects.
@@ -40,7 +40,7 @@ In `%c T`:
 ### Capture, Resource Semantics, and `impl` Eligibility
 
 - **Value capture by default**: Closures capture referenced bindings by value—copying `Copy` values and moving non-`Copy` values. Rules for independent field capture, post-call moved state, and cleanup are defined in [Lambdas](../../functions/lambdas.md) and [Closure Environments](../../functions/closure-environments.md).
-- **No user `impl` on closure-qualified types**: Closure-qualified types are **not** eligible as the subject of user-defined `impl` blocks. Blanket generic `impl` blocks cannot bypass this eligibility restriction. Calling a closure and other core operations are provided by built-in language rules.
+- **No user `impl` on closure modal types**: Closure modal types are **not** eligible as the subject of user-defined `impl` blocks. Blanket generic `impl` blocks cannot bypass this eligibility restriction. Calling a closure and other core operations are provided by built-in language rules.
 - **Ordered context, not an unordered row**: A closure context records ordered bindings and their inter-binding dependencies—it is **not** an `error` or `effect` row. Type equivalence preserves valid dependency-respecting declaration order and never automatically equates arbitrary permutations of environment bindings.
 
 ### Structural Equivalence vs. Nominal Closure Identity
@@ -58,7 +58,7 @@ Flurry defines closure type equivalence structurally over the subject type and c
 
 ### Stage Boundary with Quoted Code
 
-Closure environment qualification (`%c T`) and contextual code quotation in CMTT govern distinct semantic objects:
+Closure modal types (`%c T`) and contextual code quotation in CMTT govern distinct semantic objects:
 
 - α-equivalence on closure contexts does **not** authorize arbitrary staging substitutions on quoted code.
 - A quoted code descriptor is never silently treated as an already-executed runtime closure value.
@@ -185,11 +185,11 @@ Two additional boundaries frequently arise when working with `%c T`:
 ```flurry
 trait Marker {}
 
--- Rejected: closure-qualified types cannot be the subject of user impl blocks
+-- Rejected: closure modal types cannot be the subject of user impl blocks
 impl Marker for %{offset: u32} fn(u32) -> u32 {}
 ```
 
-Neither a concrete `impl` nor a blanket `impl Marker for T where T {}` grants user-defined `impl` eligibility to closure-qualified types; closure invocation and built-in capabilities are supplied solely by language rules.
+Neither a concrete `impl` nor a blanket `impl Marker for T where T {}` grants user-defined `impl` eligibility to closure modal types; closure invocation and built-in capabilities are supplied solely by language rules.
 
 ### Non-Function Environment Qualification
 
@@ -211,7 +211,7 @@ Flurry compares closures structurally by subject type and ordered context depend
 
 ## Compiler Implementation Guidance
 
-Type equivalence on closure-qualified types operates on **positional binding correspondence** rather than raw source identifiers:
+Type equivalence on closure modal types operates on **positional binding correspondence** rather than raw source identifiers:
 
 1. Compare the subject kinds and outer structural type constructors.
 2. Pair context bindings strictly in declaration order.

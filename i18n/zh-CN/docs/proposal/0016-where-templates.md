@@ -2,7 +2,7 @@
 
 **语言**　[English](../../../../docs/proposal/0016-where-templates.md) · 简体中文
 
-**讨论稿 v0.1 · 2026-12-29**　本文提议扩展签名模板，尚未获批。示例中的子句模板及其标准库导出均为拟议接口。本文不改变现行语法或库接口。
+**已采纳 · 已在 Stage-0（`compiler/`）与 `compiler-neo/` 实现 · 2026-12-29**　本提案已采纳。`template where`、`where use` 特化与同时改名、第 4 节通用分配器类型推导规则，以及标准库 `std.mem.{alloc_params, alloc_binding}` 导出均已在 Stage-0 编译器（`compiler/`）、自举编译器（`compiler-neo/`）与 `library/std/mem/` 中落地实现。
 
 [函数模板](../../../../docs/functions/templates.md)能让两个函数共享整个签名。如果 `Vec`、`String` 和一个读文件的函数只想共享选择分配器的三个子句，能否也写一次？
 

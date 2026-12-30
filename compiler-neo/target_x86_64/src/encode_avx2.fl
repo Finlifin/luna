@@ -3,16 +3,22 @@
     vector encoders attached to `CodeBuffer` via `impl:avx2`.
 -}
 use encode.CodeBuffer;
+use errors.X86EncodeErr;
+use fixup.{FixupKind, LabelId}
 use isa.{
     Avx512BwCap,
     Disp8Scale,
     EncodedMem,
     EvexInst,
     EvexLen,
+    EvexP0,
+    EvexP1,
+    EvexP2,
     InstImm,
     LegacyInst,
     LegacyPrefix,
     MergeOnlyMask,
+    ModRmByte,
     OpcodeBytes,
     PclmulCtrl,
     Perm2i128Ctrl,
@@ -1625,6 +1631,227 @@ where
         self.vmovdqu8_zm(dst, src, mask)
     }
 
+    -- Intel SDM: `EVEX.512.F2.0F.W0 7F /r` (`VMOVDQU8 m512 {k1}, zmm`); accepts `MergeOnlyMask` (z=1 is #UD).
+    fn try_vmovdqu8_mz(*self, dst: MemAddr, src: ZmmReg, mask: MergeOnlyMask) -> !AllocErr void {
+        let mem = encode_mem_operand_scaled(src.low3(), dst, Disp8Scale.n64);
+        self
+            .try_emit_evex_unchecked(
+                EvexInst {
+                    map: VexMap.map_0f,
+                    pp: VexPp.pf2,
+                    len: EvexLen.l512,
+                    r_bit3: src.bit3(),
+                    r_bit4: src.bit4(),
+                    mask: mask.to_write_mask(),
+                    opcode: 0x7Fu8,
+                    payload: mem,
+                },
+            )
+    }
+
+    pub fn vmovdqu8_mz(*self, dst: MemAddr, src: ZmmReg, mask: MergeOnlyMask) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vmovdqu8_mz(dst, src, mask))
+    }
+
+    pub fn vmovdqu8_mz_gated(
+        *self,
+        _cap: Avx512BwCap,
+        dst: MemAddr,
+        src: ZmmReg,
+        mask: MergeOnlyMask,
+    ) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.vmovdqu8_mz(dst, src, mask)
+    }
+
+    -- Intel SDM: `EVEX.512.F2.0F.W0 6F /r` (`VMOVDQU8 zmm1 {k1}{z}, zmm2`).
+    fn try_vmovdqu8_zz(*self, dst: ZmmReg, src: ZmmReg, mask: WriteMask) -> !AllocErr void {
+        self
+            .try_emit_evex_unchecked(
+                EvexInst {
+                    map: VexMap.map_0f,
+                    pp: VexPp.pf2,
+                    len: EvexLen.l512,
+                    r_bit3: dst.bit3(),
+                    r_bit4: dst.bit4(),
+                    mask: mask,
+                    opcode: 0x6Fu8,
+                    payload: EncodedMem.reg_reg(dst.low3(), src.low3(), src.bit3(), .rex_x = src.bit4()),
+                },
+            )
+    }
+
+    pub fn vmovdqu8_zz(*self, dst: ZmmReg, src: ZmmReg, mask: WriteMask) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vmovdqu8_zz(dst, src, mask))
+    }
+
+    -- Intel SDM: `EVEX.512.66.0F.W1 6F /r` (`VMOVDQA64 zmm, m512`, disp8*64).
+    fn try_vmovdqa64_zm(*self, dst: ZmmReg, src: MemAddr, mask: WriteMask) -> !AllocErr void {
+        let mem = encode_mem_operand_scaled(dst.low3(), src, Disp8Scale.n64);
+        self
+            .try_emit_evex_unchecked(
+                EvexInst {
+                    map: VexMap.map_0f,
+                    pp: VexPp.p66,
+                    len: EvexLen.l512,
+                    w: 1,
+                    r_bit3: dst.bit3(),
+                    r_bit4: dst.bit4(),
+                    mask: mask,
+                    opcode: 0x6Fu8,
+                    payload: mem,
+                },
+            )
+    }
+
+    pub fn vmovdqa64_zm(*self, dst: ZmmReg, src: MemAddr, mask: WriteMask) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vmovdqa64_zm(dst, src, mask))
+    }
+
+    -- Intel SDM: `EVEX.512.66.0F.W1 7F /r` (`VMOVDQA64 m512 {k1}, zmm`, disp8*64, MergeOnlyMask).
+    fn try_vmovdqa64_mz(*self, dst: MemAddr, src: ZmmReg, mask: MergeOnlyMask) -> !AllocErr void {
+        let mem = encode_mem_operand_scaled(src.low3(), dst, Disp8Scale.n64);
+        self
+            .try_emit_evex_unchecked(
+                EvexInst {
+                    map: VexMap.map_0f,
+                    pp: VexPp.p66,
+                    len: EvexLen.l512,
+                    w: 1,
+                    r_bit3: src.bit3(),
+                    r_bit4: src.bit4(),
+                    mask: mask.to_write_mask(),
+                    opcode: 0x7Fu8,
+                    payload: mem,
+                },
+            )
+    }
+
+    pub fn vmovdqa64_mz(*self, dst: MemAddr, src: ZmmReg, mask: MergeOnlyMask) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vmovdqa64_mz(dst, src, mask))
+    }
+
+    -- Intel SDM: `EVEX.512.66.0F38.W0 7A/7B/7C` & `W1 7C` (`VPBROADCAST{B,W,D,Q} zmm, r32/r64`).
+    fn try_vpbroadcast_zr(
+        *self,
+        opcode: u8,
+        w: BitVec<1>,
+        dst: ZmmReg,
+        src: Gpr64,
+        mask: WriteMask,
+    ) -> !AllocErr void {
+        self
+            .try_emit_evex_unchecked(
+                EvexInst {
+                    map: VexMap.map_0f38,
+                    pp: VexPp.p66,
+                    len: EvexLen.l512,
+                    w: w,
+                    r_bit3: dst.bit3(),
+                    r_bit4: dst.bit4(),
+                    mask: mask,
+                    opcode: opcode,
+                    payload: EncodedMem.reg_reg(dst.low3(), src.low3(), src.hi1()),
+                },
+            )
+    }
+
+    fn try_vpbroadcastb_zr(*self, dst: ZmmReg, src: Gpr64, mask: WriteMask) -> !AllocErr void =
+        self.try_vpbroadcast_zr(0x7Au8, 0, dst, src, mask);
+
+    pub fn vpbroadcastb_zr(*self, dst: ZmmReg, src: Gpr64, mask: WriteMask) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vpbroadcastb_zr(dst, src, mask))
+    }
+
+    fn try_vpbroadcastw_zr(*self, dst: ZmmReg, src: Gpr64, mask: WriteMask) -> !AllocErr void =
+        self.try_vpbroadcast_zr(0x7Bu8, 0, dst, src, mask);
+
+    pub fn vpbroadcastw_zr(*self, dst: ZmmReg, src: Gpr64, mask: WriteMask) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vpbroadcastw_zr(dst, src, mask))
+    }
+
+    fn try_vpbroadcastd_zr(*self, dst: ZmmReg, src: Gpr64, mask: WriteMask) -> !AllocErr void =
+        self.try_vpbroadcast_zr(0x7Cu8, 0, dst, src, mask);
+
+    pub fn vpbroadcastd_zr(*self, dst: ZmmReg, src: Gpr64, mask: WriteMask) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vpbroadcastd_zr(dst, src, mask))
+    }
+
+    fn try_vpbroadcastq_zr(*self, dst: ZmmReg, src: Gpr64, mask: WriteMask) -> !AllocErr void =
+        self.try_vpbroadcast_zr(0x7Cu8, 1, dst, src, mask);
+
+    pub fn vpbroadcastq_zr(*self, dst: ZmmReg, src: Gpr64, mask: WriteMask) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vpbroadcastq_zr(dst, src, mask))
+    }
+
+    -- Intel SDM: `EVEX.512.66.0F38.W0 78/79/58` & `W1 59` (`VPBROADCAST{B,W,D,Q} zmm, [rip + rel32]`).
+    -- Rematerializes constant-splat 512-bit vectors directly into any ZMM0..ZMM31 with zero GPR clobber.
+    fn try_vpbroadcast_z_rip_rel32(
+        *self,
+        elem_bytes: u8,
+        dst: ZmmReg,
+        label: LabelId,
+    ) -> ![AllocErr, X86EncodeErr] void {
+        let (opcode, w): Tuple<u8, BitVec<1>> = elem_bytes match {
+            1u8 => (0x78u8, 0),
+            2u8 => (0x79u8, 0),
+            4u8 => (0x58u8, 0),
+            _ => (0x59u8, 1),
+        }
+        let p0 = EvexP0 {
+            mm: VexMap.map_0f38.bits2(),
+            zero_bits: 0b00,
+            r_prime_inv: not dst.bit4(),
+            b_inv: 1,
+            x_inv: 1,
+            r_inv: not dst.bit3(),
+        }
+        let p1 = EvexP1 { pp: VexPp.p66.bits2(), one_bit: 1, vvvv_inv: 0b1111, w: w }
+        let p2 = EvexP2 {
+            aaa: 0b000,
+            v_prime_inv: 1,
+            broadcast: 0,
+            l_bits: EvexLen.l512.evex_ll(),
+            z_mask: 0,
+        }
+        self.try_emit_u8(0x62u8)!;
+        self.try_emit_u8(p0.to_u8())!;
+        self.try_emit_u8(p1.to_u8())!;
+        self.try_emit_u8(p2.to_u8())!;
+        self.try_emit_u8(opcode)!;
+        self.try_emit_u8(ModRmByte.mem(0b00, dst.low3(), 0b101).to_u8())!;
+        let patch = self.cur_offset_u32()!;
+        self.try_emit_i32(0i32)!;
+        let next = self.cur_offset_u32()!;
+        self.fixups.try_add_fixup(label, patch, next, FixupKind.rel32)!;
+    }
+
     fn try_avx512_zzz(
         *self,
         map: VexMap,
@@ -1633,14 +1860,18 @@ where
         src1: ZmmReg,
         src2: ZmmReg,
         mask: WriteMask,
+        .w: BitVec<1> = 0,
+        .pp: VexPp = VexPp.p66,
+        .imm: InstImm = InstImm.none,
     ) -> !AllocErr void {
         -- In EVEX reg-reg form, rm[3] -> B and rm[4] -> X.
         self
             .try_emit_evex_unchecked(
                 EvexInst {
                     map: map,
-                    pp: VexPp.p66,
+                    pp: pp,
                     len: EvexLen.l512,
+                    w: w,
                     r_bit3: dst.bit3(),
                     r_bit4: dst.bit4(),
                     vvvv: src1.low4(),
@@ -1648,9 +1879,155 @@ where
                     mask: mask,
                     opcode: opcode,
                     payload: EncodedMem.reg_reg(dst.low3(), src2.low3(), src2.bit3(), .rex_x = src2.bit4()),
+                    imm: imm,
                 },
             )
     }
+
+    -- Intel SDM: `EVEX.512.66.0F.W1 {DB,EB,EF,DF} /r` (`VP{AND,OR,XOR,ANDN}Q zmm, zmm, zmm`).
+    fn try_vpandq_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f, 0xDBu8, dst, s1, s2, mask, .w = 1);
+
+    pub fn vpandq_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vpandq_zzz(dst, s1, s2, mask))
+    }
+
+    fn try_vporq_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f, 0xEBu8, dst, s1, s2, mask, .w = 1);
+
+    pub fn vporq_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vporq_zzz(dst, s1, s2, mask))
+    }
+
+    fn try_vpxorq_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f, 0xEFu8, dst, s1, s2, mask, .w = 1);
+
+    pub fn vpxorq_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vpxorq_zzz(dst, s1, s2, mask))
+    }
+
+    fn try_vpandnq_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f, 0xDFu8, dst, s1, s2, mask, .w = 1);
+
+    pub fn vpandnq_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vpandnq_zzz(dst, s1, s2, mask))
+    }
+
+    -- Intel SDM: 512-bit integer arithmetic / min / max / mul / shuffle / blend / ternlog.
+    fn try_vpaddb_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f, 0xFCu8, dst, s1, s2, mask);
+
+    pub fn vpaddb_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vpaddb_zzz(dst, s1, s2, mask))
+    }
+
+    fn try_vpaddw_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f, 0xFDu8, dst, s1, s2, mask);
+
+    fn try_vpaddd_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f, 0xFEu8, dst, s1, s2, mask);
+
+    fn try_vpaddq_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f, 0xD4u8, dst, s1, s2, mask, .w = 1);
+
+    fn try_vpsubb_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f, 0xF8u8, dst, s1, s2, mask);
+
+    pub fn vpsubb_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vpsubb_zzz(dst, s1, s2, mask))
+    }
+
+    fn try_vpsubw_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f, 0xF9u8, dst, s1, s2, mask);
+
+    fn try_vpsubd_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f, 0xFAu8, dst, s1, s2, mask);
+
+    fn try_vpsubq_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f, 0xFBu8, dst, s1, s2, mask, .w = 1);
+
+    fn try_vpminub_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f, 0xDAu8, dst, s1, s2, mask);
+
+    pub fn vpminub_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vpminub_zzz(dst, s1, s2, mask))
+    }
+
+    fn try_vpmaxub_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f, 0xDEu8, dst, s1, s2, mask);
+
+    pub fn vpmaxub_zzz(
+        *self,
+        dst: ZmmReg,
+        src1: ZmmReg,
+        src2: ZmmReg,
+        mask: WriteMask,
+    ) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vpmaxub_zzz(dst, src1, src2, mask))
+    }
+
+    fn try_vpminsb_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f38, 0x38u8, dst, s1, s2, mask);
+
+    fn try_vpmaxsb_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f38, 0x3Cu8, dst, s1, s2, mask);
+
+    fn try_vpminuw_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f38, 0x3Au8, dst, s1, s2, mask);
+
+    fn try_vpmaxuw_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f38, 0x3Eu8, dst, s1, s2, mask);
+
+    fn try_vpminsw_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f, 0xEAu8, dst, s1, s2, mask);
+
+    fn try_vpmaxsw_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f, 0xEEu8, dst, s1, s2, mask);
+
+    fn try_vpminud_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f38, 0x3Bu8, dst, s1, s2, mask);
+
+    fn try_vpmaxud_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f38, 0x3Fu8, dst, s1, s2, mask);
+
+    fn try_vpminsd_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f38, 0x39u8, dst, s1, s2, mask);
+
+    fn try_vpmaxsd_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f38, 0x3Du8, dst, s1, s2, mask);
+
+    fn try_vpmulld_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f38, 0x40u8, dst, s1, s2, mask);
+
+    fn try_vpmuludq_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f, 0xF4u8, dst, s1, s2, mask, .w = 1);
+
+    fn try_vpshufb_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f38, 0x00u8, dst, s1, s2, mask);
 
     pub fn vpshufb_zzz(
         *self,
@@ -1662,7 +2039,7 @@ where
     where
         outcomes self.emit_outcomes(alloc),
     {
-        deliver_alloc<alloc>(self.try_avx512_zzz(VexMap.map_0f38, 0x00u8, dst, src1, src2, mask))
+        deliver_alloc<alloc>(self.try_vpshufb_zzz(dst, src1, src2, mask))
     }
 
     pub fn vpshufb_zzz_gated(
@@ -1679,26 +2056,110 @@ where
         self.vpshufb_zzz(dst, src1, src2, mask)
     }
 
-    pub fn vpmaxub_zzz(
+    -- Intel SDM: `EVEX.512.66.0F38.W0 66 /r` (`VPBLENDMB zmm1 {k1}{z}, zmm2, zmm3`).
+    fn try_vpblendmb_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f38, 0x66u8, dst, s1, s2, mask);
+
+    pub fn vpblendmb_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vpblendmb_zzz(dst, s1, s2, mask))
+    }
+
+    fn try_vpblendmw_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f38, 0x66u8, dst, s1, s2, mask, .w = 1);
+
+    fn try_vpblendmd_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f38, 0x64u8, dst, s1, s2, mask);
+
+    fn try_vpblendmq_zzz(*self, dst: ZmmReg, s1: ZmmReg, s2: ZmmReg, mask: WriteMask) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f38, 0x64u8, dst, s1, s2, mask, .w = 1);
+
+    -- Intel SDM: `EVEX.512.66.0F3A.W0 25 /r ib` (`VPTERNLOGD zmm1, zmm2, zmm3, imm8`).
+    fn try_vpternlogd_zzzi(
         *self,
         dst: ZmmReg,
-        src1: ZmmReg,
-        src2: ZmmReg,
+        s1: ZmmReg,
+        s2: ZmmReg,
+        imm8: u8,
+        mask: WriteMask,
+    ) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f3a, 0x25u8, dst, s1, s2, mask, .imm = InstImm.imm8(imm8));
+
+    pub fn vpternlogd_zzzi(
+        *self,
+        dst: ZmmReg,
+        s1: ZmmReg,
+        s2: ZmmReg,
+        imm8: u8,
         mask: WriteMask,
     ) -> !DecideAllocErr(alloc) void
     where
         outcomes self.emit_outcomes(alloc),
     {
-        deliver_alloc<alloc>(self.try_avx512_zzz(VexMap.map_0f, 0xDEu8, dst, src1, src2, mask))
+        deliver_alloc<alloc>(self.try_vpternlogd_zzzi(dst, s1, s2, imm8, mask))
     }
 
-    -- Intel SDM Vol.2 `VPCMPEQB k, zmm, zmm`: accepts `MergeOnlyMask` so `EVEX.z = 1` (#UD) is unrepresentable!
-    fn try_vpcmpeqb_kzz(
+    -- Intel SDM: `EVEX.512.66.0F3A.W1 43 /r ib` (`VSHUFI64X2 zmm1, zmm2, zmm3, imm8`).
+    fn try_vshufi64x2_zzzi(
         *self,
-        dst: KMaskReg,
-        src1: ZmmReg,
-        src2: ZmmReg,
-        mask: MergeOnlyMask,
+        dst: ZmmReg,
+        s1: ZmmReg,
+        s2: ZmmReg,
+        imm8: u8,
+        mask: WriteMask,
+    ) -> !AllocErr void =
+        self.try_avx512_zzz(VexMap.map_0f3a, 0x43u8, dst, s1, s2, mask, .w = 1, .imm = InstImm.imm8(imm8));
+
+    -- Intel SDM: `EVEX.512.66.0F3A.W1 3B /r ib` (`VEXTRACTI64X4 ymm1, zmm2, imm8`).
+    fn try_vextracti64x4_yzi(*self, dst: YmmReg, src: ZmmReg, lane: u1) -> !AllocErr void {
+        self
+            .try_emit_evex_unchecked(
+                EvexInst {
+                    map: VexMap.map_0f3a,
+                    pp: VexPp.p66,
+                    len: EvexLen.l512,
+                    w: 1,
+                    r_bit3: src.bit3(),
+                    r_bit4: src.bit4(),
+                    opcode: 0x3Bu8,
+                    payload: EncodedMem.reg_reg(src.low3(), dst.low3(), dst.bit3()),
+                    imm: InstImm.imm8(lane.as(u8)),
+                },
+            )
+    }
+
+    -- Intel SDM: 512-bit packed float arithmetic (`V{ADD,SUB,MUL,DIV}{PS,PD} zmm, zmm, zmm`).
+    fn try_packed_float_zzz(
+        *self,
+        opcode: u8,
+        double: bool,
+        dst: ZmmReg,
+        s1: ZmmReg,
+        s2: ZmmReg,
+    ) -> !AllocErr void =
+        self
+            .try_avx512_zzz(
+                VexMap.map_0f,
+                opcode,
+                dst,
+                s1,
+                s2,
+                WriteMask.none,
+                .w = if double { 1 } else { 0 },
+                .pp = if double { VexPp.p66 } else { VexPp.none },
+            );
+
+    -- Intel SDM: 512-bit immediate shifts (`EVEX.512.66.0F.W0 72 /{2,4,6} ib`, `W1 73 /{2,6} ib`).
+    fn try_avx512_shift_zzi(
+        *self,
+        opcode: u8,
+        ext: BitVec<3>,
+        w: BitVec<1>,
+        dst: ZmmReg,
+        src: ZmmReg,
+        imm8: u8,
     ) -> !AllocErr void {
         self
             .try_emit_evex_unchecked(
@@ -1706,14 +2167,67 @@ where
                     map: VexMap.map_0f,
                     pp: VexPp.p66,
                     len: EvexLen.l512,
-                    vvvv: src1.low4(),
-                    v_bit4: src1.bit4(),
-                    mask: mask.to_write_mask(),
-                    opcode: 0x74u8,
-                    payload: EncodedMem.reg_reg(dst.low3(), src2.low3(), src2.bit3(), .rex_x = src2.bit4()),
+                    w: w,
+                    vvvv: dst.low4(),
+                    v_bit4: dst.bit4(),
+                    opcode: opcode,
+                    payload: EncodedMem.reg_reg(ext, src.low3(), src.bit3(), .rex_x = src.bit4()),
+                    imm: InstImm.imm8(imm8),
                 },
             )
     }
+
+    fn try_vpsrld_zzi(*self, dst: ZmmReg, src: ZmmReg, imm8: u8) -> !AllocErr void =
+        self.try_avx512_shift_zzi(0x72u8, 2, 0, dst, src, imm8);
+
+    fn try_vpslld_zzi(*self, dst: ZmmReg, src: ZmmReg, imm8: u8) -> !AllocErr void =
+        self.try_avx512_shift_zzi(0x72u8, 6, 0, dst, src, imm8);
+
+    fn try_vpsrad_zzi(*self, dst: ZmmReg, src: ZmmReg, imm8: u8) -> !AllocErr void =
+        self.try_avx512_shift_zzi(0x72u8, 4, 0, dst, src, imm8);
+
+    fn try_vpsrlq_zzi(*self, dst: ZmmReg, src: ZmmReg, imm8: u8) -> !AllocErr void =
+        self.try_avx512_shift_zzi(0x73u8, 2, 1, dst, src, imm8);
+
+    fn try_vpsllq_zzi(*self, dst: ZmmReg, src: ZmmReg, imm8: u8) -> !AllocErr void =
+        self.try_avx512_shift_zzi(0x73u8, 6, 1, dst, src, imm8);
+
+    -- Intel SDM Vol.2 `VPCMP* k, zmm, zmm`: accepts `MergeOnlyMask` so `EVEX.z = 1` (#UD) is unrepresentable!
+    fn try_avx512_kzz(
+        *self,
+        map: VexMap,
+        opcode: u8,
+        dst: KMaskReg,
+        src1: ZmmReg,
+        src2: ZmmReg,
+        mask: MergeOnlyMask,
+        .w: BitVec<1> = 0,
+        .imm: InstImm = InstImm.none,
+    ) -> !AllocErr void {
+        self
+            .try_emit_evex_unchecked(
+                EvexInst {
+                    map: map,
+                    pp: VexPp.p66,
+                    len: EvexLen.l512,
+                    w: w,
+                    vvvv: src1.low4(),
+                    v_bit4: src1.bit4(),
+                    mask: mask.to_write_mask(),
+                    opcode: opcode,
+                    payload: EncodedMem.reg_reg(dst.low3(), src2.low3(), src2.bit3(), .rex_x = src2.bit4()),
+                    imm: imm,
+                },
+            )
+    }
+
+    fn try_vpcmpeqb_kzz(
+        *self,
+        dst: KMaskReg,
+        src1: ZmmReg,
+        src2: ZmmReg,
+        mask: MergeOnlyMask,
+    ) -> !AllocErr void = self.try_avx512_kzz(VexMap.map_0f, 0x74u8, dst, src1, src2, mask);
 
     pub fn vpcmpeqb_kzz(
         *self,
@@ -1740,6 +2254,157 @@ where
         outcomes self.emit_outcomes(alloc),
     {
         self.vpcmpeqb_kzz(dst, src1, src2, mask)
+    }
+
+    -- Intel SDM: `EVEX.512.66.0F.W0 64 /r` (`VPCMPGTB k1 {k2}, zmm2, zmm3`, MergeOnlyMask).
+    fn try_vpcmpgtb_kzz(
+        *self,
+        dst: KMaskReg,
+        src1: ZmmReg,
+        src2: ZmmReg,
+        mask: MergeOnlyMask,
+    ) -> !AllocErr void = self.try_avx512_kzz(VexMap.map_0f, 0x64u8, dst, src1, src2, mask);
+
+    pub fn vpcmpgtb_kzz(
+        *self,
+        dst: KMaskReg,
+        src1: ZmmReg,
+        src2: ZmmReg,
+        mask: MergeOnlyMask,
+    ) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vpcmpgtb_kzz(dst, src1, src2, mask))
+    }
+
+    -- Intel SDM: `EVEX.512.66.0F3A.W0 3E /r ib` (`VPCMPUB k1 {k2}, zmm2, zmm3, imm8`, MergeOnlyMask).
+    fn try_vpcmpub_kzzi(
+        *self,
+        dst: KMaskReg,
+        src1: ZmmReg,
+        src2: ZmmReg,
+        imm8: u8,
+        mask: MergeOnlyMask,
+    ) -> !AllocErr void =
+        self.try_avx512_kzz(VexMap.map_0f3a, 0x3Eu8, dst, src1, src2, mask, .imm = InstImm.imm8(imm8));
+
+    pub fn vpcmpub_kzzi(
+        *self,
+        dst: KMaskReg,
+        src1: ZmmReg,
+        src2: ZmmReg,
+        imm8: u8,
+        mask: MergeOnlyMask,
+    ) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vpcmpub_kzzi(dst, src1, src2, imm8, mask))
+    }
+
+    -- Intel SDM: `EVEX.512.66.0F3A.W0 3F /r ib` (`VPCMPB k1 {k2}, zmm2, zmm3, imm8`, MergeOnlyMask).
+    fn try_vpcmpb_kzzi(
+        *self,
+        dst: KMaskReg,
+        src1: ZmmReg,
+        src2: ZmmReg,
+        imm8: u8,
+        mask: MergeOnlyMask,
+    ) -> !AllocErr void =
+        self.try_avx512_kzz(VexMap.map_0f3a, 0x3Fu8, dst, src1, src2, mask, .imm = InstImm.imm8(imm8));
+
+    pub fn vpcmpb_kzzi(
+        *self,
+        dst: KMaskReg,
+        src1: ZmmReg,
+        src2: ZmmReg,
+        imm8: u8,
+        mask: MergeOnlyMask,
+    ) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vpcmpb_kzzi(dst, src1, src2, imm8, mask))
+    }
+
+    fn try_vpcmpeqw_kzz(*self, dst: KMaskReg, s1: ZmmReg, s2: ZmmReg, mask: MergeOnlyMask) -> !AllocErr void =
+        self.try_avx512_kzz(VexMap.map_0f, 0x75u8, dst, s1, s2, mask);
+
+    fn try_vpcmpgtw_kzz(*self, dst: KMaskReg, s1: ZmmReg, s2: ZmmReg, mask: MergeOnlyMask) -> !AllocErr void =
+        self.try_avx512_kzz(VexMap.map_0f, 0x65u8, dst, s1, s2, mask);
+
+    fn try_vpcmpeqd_kzz(*self, dst: KMaskReg, s1: ZmmReg, s2: ZmmReg, mask: MergeOnlyMask) -> !AllocErr void =
+        self.try_avx512_kzz(VexMap.map_0f, 0x76u8, dst, s1, s2, mask);
+
+    fn try_vpcmpgtd_kzz(*self, dst: KMaskReg, s1: ZmmReg, s2: ZmmReg, mask: MergeOnlyMask) -> !AllocErr void =
+        self.try_avx512_kzz(VexMap.map_0f, 0x66u8, dst, s1, s2, mask);
+
+    fn try_vpcmpeqq_kzz(*self, dst: KMaskReg, s1: ZmmReg, s2: ZmmReg, mask: MergeOnlyMask) -> !AllocErr void =
+        self.try_avx512_kzz(VexMap.map_0f38, 0x29u8, dst, s1, s2, mask, .w = 1);
+
+    fn try_vpcmpgtq_kzz(*self, dst: KMaskReg, s1: ZmmReg, s2: ZmmReg, mask: MergeOnlyMask) -> !AllocErr void =
+        self.try_avx512_kzz(VexMap.map_0f38, 0x37u8, dst, s1, s2, mask, .w = 1);
+
+    -- Intel SDM: `EVEX.512.F3.0F38.W0 29 /r` (`VPMOVB2M k1, zmm1`).
+    fn try_vpmovb2m_kz(*self, dst: KMaskReg, src: ZmmReg) -> !AllocErr void {
+        self
+            .try_emit_evex_unchecked(
+                EvexInst {
+                    map: VexMap.map_0f38,
+                    pp: VexPp.pf3,
+                    len: EvexLen.l512,
+                    opcode: 0x29u8,
+                    payload: EncodedMem.reg_reg(dst.low3(), src.low3(), src.bit3(), .rex_x = src.bit4()),
+                },
+            )
+    }
+
+    pub fn vpmovb2m_kz(*self, dst: KMaskReg, src: ZmmReg) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vpmovb2m_kz(dst, src))
+    }
+
+    -- Intel SDM: `EVEX.512.F3.0F38.W0 28 /r` (`VPMOVM2B zmm1, k1`).
+    fn try_vpmovm2b_zk(*self, dst: ZmmReg, src: KMaskReg) -> !AllocErr void {
+        self
+            .try_emit_evex_unchecked(
+                EvexInst {
+                    map: VexMap.map_0f38,
+                    pp: VexPp.pf3,
+                    len: EvexLen.l512,
+                    r_bit3: dst.bit3(),
+                    r_bit4: dst.bit4(),
+                    opcode: 0x28u8,
+                    payload: EncodedMem.reg_reg(dst.low3(), src.low3(), 0),
+                },
+            )
+    }
+
+    pub fn vpmovm2b_zk(*self, dst: ZmmReg, src: KMaskReg) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_vpmovm2b_zk(dst, src))
+    }
+
+    -- Intel SDM: `EVEX.512.F3.0F38.W1 28 /r` (`VPMOVM2W zmm1, k1`, AVX512BW).
+    fn try_vpmovm2w_zk(*self, dst: ZmmReg, src: KMaskReg) -> !AllocErr void {
+        self
+            .try_emit_evex_unchecked(
+                EvexInst {
+                    map: VexMap.map_0f38,
+                    pp: VexPp.pf3,
+                    len: EvexLen.l512,
+                    w: 1,
+                    r_bit3: dst.bit3(),
+                    r_bit4: dst.bit4(),
+                    opcode: 0x28u8,
+                    payload: EncodedMem.reg_reg(dst.low3(), src.low3(), 0),
+                },
+            )
     }
 
     fn try_kmovq_rk(*self, dst: Gpr64, src: KMaskReg) -> !AllocErr void {
@@ -1783,6 +2448,152 @@ where
         outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_kmovq_kr(dst, src))
+    }
+
+    -- Intel SDM: `VEX.L0.0F.W1 90 /r` (`KMOVQ k1, k2`).
+    fn try_kmovq_kk(*self, dst: KMaskReg, src: KMaskReg) -> !AllocErr void {
+        self
+            .try_emit_vex_unchecked(
+                VexInst {
+                    map: VexMap.map_0f,
+                    pp: VexPp.none,
+                    len: VexLen.l128,
+                    w: 1,
+                    opcode: 0x90u8,
+                    payload: EncodedMem.reg_reg(dst.low3(), src.low3(), 0),
+                },
+            )
+    }
+
+    pub fn kmovq_kk(*self, dst: KMaskReg, src: KMaskReg) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_kmovq_kk(dst, src))
+    }
+
+    -- Intel SDM: `VEX.L0.0F.W1 90 /r` (`KMOVQ k1, m64`).
+    fn try_kmovq_km(*self, dst: KMaskReg, src: MemAddr) -> !AllocErr void {
+        let mem = encode_mem_operand(dst.low3(), src);
+        self
+            .try_emit_vex_unchecked(
+                VexInst {
+                    map: VexMap.map_0f,
+                    pp: VexPp.none,
+                    len: VexLen.l128,
+                    w: 1,
+                    opcode: 0x90u8,
+                    payload: mem,
+                },
+            )
+    }
+
+    pub fn kmovq_km(*self, dst: KMaskReg, src: MemAddr) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_kmovq_km(dst, src))
+    }
+
+    -- Intel SDM: `VEX.L0.0F.W1 91 /r` (`KMOVQ m64, k1`).
+    fn try_kmovq_mk(*self, dst: MemAddr, src: KMaskReg) -> !AllocErr void {
+        let mem = encode_mem_operand(src.low3(), dst);
+        self
+            .try_emit_vex_unchecked(
+                VexInst {
+                    map: VexMap.map_0f,
+                    pp: VexPp.none,
+                    len: VexLen.l128,
+                    w: 1,
+                    opcode: 0x91u8,
+                    payload: mem,
+                },
+            )
+    }
+
+    pub fn kmovq_mk(*self, dst: MemAddr, src: KMaskReg) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_kmovq_mk(dst, src))
+    }
+
+    -- Intel SDM: `VEX.L1.0F.W1 {41,42,45,47} /r` (`K{AND,ANDN,OR,XOR}Q k1, k2, k3`, AVX512BW).
+    fn try_kmask_kkk(*self, opcode: u8, dst: KMaskReg, s1: KMaskReg, s2: KMaskReg) -> !AllocErr void {
+        self
+            .try_emit_vex_unchecked(
+                VexInst {
+                    map: VexMap.map_0f,
+                    pp: VexPp.none,
+                    len: VexLen.l256,
+                    w: 1,
+                    vvvv: s1.raw_u8()'bitvec[0..4],
+                    opcode: opcode,
+                    payload: EncodedMem.reg_reg(dst.low3(), s2.low3(), 0),
+                },
+            )
+    }
+
+    fn try_korq_kkk(*self, dst: KMaskReg, s1: KMaskReg, s2: KMaskReg) -> !AllocErr void =
+        self.try_kmask_kkk(0x45u8, dst, s1, s2);
+
+    pub fn korq_kkk(*self, dst: KMaskReg, s1: KMaskReg, s2: KMaskReg) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_korq_kkk(dst, s1, s2))
+    }
+
+    fn try_kandq_kkk(*self, dst: KMaskReg, s1: KMaskReg, s2: KMaskReg) -> !AllocErr void =
+        self.try_kmask_kkk(0x41u8, dst, s1, s2);
+
+    pub fn kandq_kkk(*self, dst: KMaskReg, s1: KMaskReg, s2: KMaskReg) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_kandq_kkk(dst, s1, s2))
+    }
+
+    fn try_kxorq_kkk(*self, dst: KMaskReg, s1: KMaskReg, s2: KMaskReg) -> !AllocErr void =
+        self.try_kmask_kkk(0x47u8, dst, s1, s2);
+
+    pub fn kxorq_kkk(*self, dst: KMaskReg, s1: KMaskReg, s2: KMaskReg) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_kxorq_kkk(dst, s1, s2))
+    }
+
+    fn try_kandnq_kkk(*self, dst: KMaskReg, s1: KMaskReg, s2: KMaskReg) -> !AllocErr void =
+        self.try_kmask_kkk(0x42u8, dst, s1, s2);
+
+    pub fn kandnq_kkk(*self, dst: KMaskReg, s1: KMaskReg, s2: KMaskReg) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_kandnq_kkk(dst, s1, s2))
+    }
+
+    -- Intel SDM: `VEX.L0.0F.W1 44 /r` (`KNOTQ k1, k2`, AVX512BW).
+    fn try_knotq_kk(*self, dst: KMaskReg, src: KMaskReg) -> !AllocErr void {
+        self
+            .try_emit_vex_unchecked(
+                VexInst {
+                    map: VexMap.map_0f,
+                    pp: VexPp.none,
+                    len: VexLen.l128,
+                    w: 1,
+                    opcode: 0x44u8,
+                    payload: EncodedMem.reg_reg(dst.low3(), src.low3(), 0),
+                },
+            )
+    }
+
+    pub fn knotq_kk(*self, dst: KMaskReg, src: KMaskReg) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        deliver_alloc<alloc>(self.try_knotq_kk(dst, src))
     }
 
     fn try_kortestq_kk(*self, lhs: KMaskReg, rhs: KMaskReg) -> !AllocErr void {

@@ -666,6 +666,13 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.is_symbol_chain(head)
     }
 
+    fn numeric_literal_target(*self, t: TypeRef) -> !ElabErr bool {
+        return true while int_info(fc, t.core).is_some()
+            or is_float(t.core)
+            or self.bit_vector(t);
+        self.scalar_operation(t, "+", false)!.is_some()
+    }
+
     fn operator(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
         let a = self.child(n, 0usize)!;
         if tag == .binary {
@@ -699,7 +706,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             if infer_left and not infer_right {
                 let right = self.check(b, null)!;
                 let t = self.value_operand(self.value_type(right)).ok_or(ElabErr.InvalidType)!;
-                let numeric = int_info(fc, t.core).is_some() or is_float(t.core) or self.bit_vector(t);
+                let numeric = self.numeric_literal_target(t)!;
                 let left = self.check(a, if shorthand_left or numeric { t } else { null })!;
 
                 return self.apply_binary(n, left, right, .operands = operands);
@@ -725,11 +732,11 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let short_circuit = conjunction or sign == "or";
             let left = self.check(a, left_hint)!;
             let t = self.value_operand(self.value_type(left)).ok_or(ElabErr.InvalidType)!;
+            let numeric_right = if infer_right { self.numeric_literal_target(t)! } else { false }
             let hint: ?TypeRef = when {
                 concat and self.kind(b) == .list_expr and self.list_element(t).is_some() => t,
                 shorthand_right or (self.kind(b) matches .null_val or .symbol) => t,
-                infer_right
-                    and (self.bit_vector(t) or int_info(fc, t.core).is_some() or is_float(t.core)) => t,
+                numeric_right => t,
                 else => null,
             }
 
@@ -2167,4 +2174,71 @@ test newtype_repr_visibility_allows_pub_repr_and_rejects_private_cross_module {
     let _ = expr_tests.program(same_mod_ok, code.ref)! {
         err => std.panic.panic("same-module private newtype cast rejected {} {}", code, err'tag_name),
     }
+}
+
+test binary_operators_propagate_ptc_scalar_disjunction_types_to_literals {
+    var code = 0u16;
+    let gcd_src =
+        "pub pure fn gcd(a: T, b: T) -> T "
+        "where T, requires T == u8 or T == u16 or T == u32 or T == u64 { "
+        "var x = a; var y = b; while y != 0 { let rem = x % y; x = y; y = rem; } x + 1 }";
+    let gcd_body = expr_tests.program(gcd_src, code.ref)! {
+        err => std.panic.panic("gcd disjunction failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(gcd_body.ref, RawOp.int_ne));
+    std.panic.assert(expr_tests.contains(gcd_body.ref, RawOp.int_add));
+
+    let left_lit =
+        "fn check(a: T) -> bool where T, requires T == i8 or T == i64 { 0 < a and -1 <= a }";
+    let left_body = expr_tests.program(left_lit, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(left_body.ref, RawOp.int_lt));
+    std.panic.assert(expr_tests.contains(left_body.ref, RawOp.int_le));
+
+    let signed_unsigned =
+        "fn mid(a: T) -> T where T, requires T == u8 or T == i8 { if a < 0 { a + 1 } else { a / 2 } }";
+    let _ = expr_tests.program(signed_unsigned, code.ref).unwrap();
+
+    let lerp_rt =
+        "pub pure fn lerp(a: T, b: T, t: T) -> T where T, requires T == f32 or T == f64 { "
+        "return a while t == 0.0; "
+        "if a < 0.0 and 0.0 < b { (1.0 - t) * a + t * b } else { a + t * (b - a) } }";
+    let lerp_body = expr_tests.program(lerp_rt, code.ref)! {
+        err => std.panic.panic("runtime lerp disjunction failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(lerp_body.ref, RawOp.scalar_eq));
+    std.panic.assert(expr_tests.contains(lerp_body.ref, RawOp.scalar_lt));
+
+    let lerp_ct =
+        "pub pure comptime fn lerp(a: T, t: T) -> bool where T, requires T == f32 or T == f64 { "
+        "t == 0.0 or a < 1.0 }";
+    let _ = expr_tests.program(lerp_ct, code.ref)! {
+        err => std.panic.panic("comptime lerp disjunction failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: out-of-range integer literal in binary op rejects with E2238.
+    code = 0u16;
+    let bad_range = "fn bad(x: T) -> bool where T, requires T == u8 or T == u64 { x == 256 }";
+    std.panic.assert(expr_tests.program(bad_range, code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2238.number);
+
+    code = 0u16;
+    let bad_neg = "fn bad(x: T) -> bool where T, requires T == u8 or T == i16 { x == -1 }";
+    std.panic.assert(expr_tests.program(bad_neg, code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2238.number);
+
+    -- Negative: float literal against integer disjunction rejects.
+    code = 0u16;
+    let bad_fp = "fn bad(x: T) -> bool where T, requires T == u8 or T == u64 { x == 0.0 }";
+    std.panic.assert(expr_tests.program(bad_fp, code.ref) matches error ElabErr.TypeMismatch);
+
+    -- Negative: non-scalar disjunction or unconstrained T rejects with E2269.
+    code = 0u16;
+    let bad_mix = "fn bad(x: T) -> bool where T, requires T == u32 or T == bool { x == 0 }";
+    std.panic.assert(expr_tests.program(bad_mix, code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2269.number);
+
+    code = 0u16;
+    let bad_open = "fn bad(x: T) -> bool where T { x == 0 }";
+    std.panic.assert(expr_tests.program(bad_open, code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2269.number);
 }

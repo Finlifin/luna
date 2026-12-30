@@ -825,6 +825,9 @@ type Fields<'a> = Cow<'a, [ComptimeVal]>;
 // Object freezing spells positional keys as `_0`, `_1`, ... . Compare
 // those keys without interning symbols in the evaluation path.
 fn record_key(pool: &SemanticPool, index: usize, name: SymId) -> Option<SymId> {
+    if name == SymId::EMPTY {
+        return None;
+    }
     let text = pool.sym_str(name);
     if text.starts_with('_') && text == format!("_{index}") {
         None
@@ -897,7 +900,7 @@ fn aggregate_parts<'a>(
             ),
             Cow::Borrowed(fields),
         ),
-        ArenaObj::Object { names, fields } => (
+        ArenaObj::Object { names, fields, .. } => (
             Record(
                 (0..fields.len())
                     .map(|i| {
@@ -1358,7 +1361,7 @@ pub fn eval_named_field_read_val(
                 .rposition(|&k| k == name)
                 .and_then(|idx| fields.get(idx).copied())
                 .ok_or(VmError::UnknownField(name)),
-            ArenaObj::Object { names, fields } => names
+            ArenaObj::Object { names, fields, .. } => names
                 .iter()
                 .rposition(|&k| k == Some(name))
                 .and_then(|idx| fields.get(idx).copied())

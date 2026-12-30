@@ -21,12 +21,15 @@ where
             }
             true
         } else {
-            const variants = Self.variants();
             let lv = enums.comptime_enum_variant_index(self);
             let rv = enums.comptime_enum_variant_index(other);
             if lv != rv {
                 return false;
             }
+            if enums.fieldless(Self) {
+                return true;
+            }
+            const variants = Self.variants();
             let lvals = enums.comptime_enum_variant_field_values(self);
             let rvals = enums.comptime_enum_variant_field_values(other);
             for vi in 0..variants.len() {

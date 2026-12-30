@@ -25,7 +25,6 @@ where
             }
             .equal
         } else {
-            const variants = Self.variants();
             let lv = enums.enum_variant_index(self);
             let rv = enums.enum_variant_index(other);
             if lv < rv {
@@ -34,38 +33,41 @@ where
             if lv > rv {
                 return .greater;
             }
-            inline for vi in 0..variants.len() {
-                const v = variants.get(vi) match {
-                    x? => x,
-                    null => compilation.err("variant index out of bounds"),
-                }
-                const vfields = v.fields();
-                inline if vfields.len() > 0 {
-                    if lv == v.index() {
-                        inline for fi in 0..vfields.len() {
-                            const vf = vfields.get(fi) match {
-                                x? => x,
-                                null => compilation.err("variant field index out of bounds"),
-                            }
-                            let lopt = vf.ptr(self);
-                            let ropt = vf.ptr(other);
-                            lopt match {
-                                lp? =>
-                                    ropt match {
-                                        rp? => {
-                                            let ord = lp.as(Ord).cmp(rp);
-                                            ord match {
-                                                .less => return .less,
-                                                .greater => return .greater,
-                                                .equal => {},
-                                            }
+            inline if not enums.fieldless(Self) {
+                const variants = Self.variants();
+                inline for vi in 0..variants.len() {
+                    const v = variants.get(vi) match {
+                        x? => x,
+                        null => compilation.err("variant index out of bounds"),
+                    }
+                    const vfields = v.fields();
+                    inline if vfields.len() > 0 {
+                        if lv == v.index() {
+                            inline for fi in 0..vfields.len() {
+                                const vf = vfields.get(fi) match {
+                                    x? => x,
+                                    null => compilation.err("variant field index out of bounds"),
+                                }
+                                let lopt = vf.ptr(self);
+                                let ropt = vf.ptr(other);
+                                lopt match {
+                                    lp? =>
+                                        ropt match {
+                                            rp? => {
+                                                let ord = lp.as(Ord).cmp(rp);
+                                                ord match {
+                                                    .less => return .less,
+                                                    .greater => return .greater,
+                                                    .equal => {},
+                                                }
+                                            },
+                                            null => {},
                                         },
-                                        null => {},
-                                    },
-                                null => {},
+                                    null => {},
+                                }
                             }
+                            return .equal;
                         }
-                        return .equal;
                     }
                 }
             }

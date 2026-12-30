@@ -722,7 +722,10 @@ pub fn main() {
     // from a previous assignment of the same report field.
     let fresh = independent
         .replace("    var report = Report { labels: labels.as_slice() }", "")
-        .replace("    write(report, writer.ref);\n    var many", "    var many")
+        .replace(
+            "    write(report, writer.ref);\n    var many",
+            "    var many",
+        )
         .replace(
             "report.labels = many.as_slice();",
             "let report = Report { labels: many.as_slice() }",
@@ -903,8 +906,14 @@ where T, requires separated(pair.left.buffer(), out)
     let (errors, diagnostics) = check_case(&dir, "field", source);
     assert_eq!(errors, 0, "{diagnostics}");
     for (name, invalid) in [
-        ("sibling", source.replace("pair.left.get_ref", "pair.right.get_ref")),
-        ("descriptor", source.replace("pair.left.buffer()", "pair.left")),
+        (
+            "sibling",
+            source.replace("pair.left.get_ref", "pair.right.get_ref"),
+        ),
+        (
+            "descriptor",
+            source.replace("pair.left.buffer()", "pair.left"),
+        ),
         (
             "loaded",
             source
@@ -1421,7 +1430,10 @@ fn build() -> Unit {
     assert_eq!(errors, 0, "{diagnostics}");
     for (label, value) in [
         ("pointer", "state.unit"),
-        ("nested", "let wrap = Wrap { payload: state } wrap.payload.unit"),
+        (
+            "nested",
+            "let wrap = Wrap { payload: state } wrap.payload.unit",
+        ),
     ] {
         let src = source.replace("state.other", value);
         let (errors, diagnostics) = check_case(&dir, label, &src);
@@ -1591,6 +1603,104 @@ where
         let (errors, diagnostics) = check_case(&dir, name, &source);
         assert!(
             errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn inline_slot_reborrows_distinguish_the_storage_from_its_content() {
+    let dir = fresh_temp_dir("inline-slot-reborrows");
+    let setup = r#"use meta;
+use builtin.mem.MaybeUninit;
+use std.prelude.*;
+
+pub struct Payload {
+    target: *u8,
+    count: usize,
+}
+
+pub struct Holder {
+    item: Payload,
+}
+
+impl Holder {
+    pub fn slot(*self) -> &self.item'refcell *Payload
+    where
+        outcomes empty_effect(),
+    {
+        self.item
+    }
+}
+
+"#;
+    let local = r#"pub fn local_access(value: Payload) -> usize
+where
+    outcomes system(),
+{
+    var holder = Holder { item: value }
+    let ptr = holder.slot();
+    ptr.count.* = 9usize;
+    ptr.count.*
+}
+
+pub fn raw_count(value: Payload) -> usize
+where
+    outcomes system(),
+{
+    var wrapped = MaybeUninit<Payload>.new(value);
+    let pointer = unsafe { wrapped.ref.as_ptr() }
+    let field = meta.structs.field_ptr(pointer, .count);
+    unsafe { builtin.mem.read(field) }
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "slot", &format!("{setup}{local}"));
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, code, body) in [
+        (
+            "indirect",
+            "E7301",
+            r#"pub fn indirect(value: Payload) -> u8
+where
+    outcomes system(),
+{
+    var holder = Holder { item: value }
+    let ptr = holder.slot();
+    let target = ptr.target.*;
+    target.*
+}
+"#,
+        ),
+        (
+            "raw_load",
+            "E7301",
+            r#"pub fn raw_load(value: Payload) -> u8
+where
+    outcomes system(),
+{
+    var wrapped = MaybeUninit<Payload>.new(value);
+    let pointer = unsafe { wrapped.ref.as_ptr() }
+    let field = meta.structs.field_ptr(pointer, .target);
+    let target = unsafe { builtin.mem.read(field) }
+    target.*
+}
+"#,
+        ),
+        (
+            "escape",
+            "E7306",
+            r#"pub fn escape() -> *u8 {
+    let local = 4u8;
+    var holder = Holder { item: Payload { target: local.ref, count: 1usize } }
+    let ptr = holder.slot();
+    ptr.target.*
+}
+"#,
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &format!("{setup}{body}"));
+        assert!(
+            errors > 0 && diagnostics.contains(code),
             "{name}: {diagnostics}"
         );
     }

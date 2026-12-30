@@ -8,6 +8,7 @@ use std.sync.{AtomicOrdering, AtomicUsize, Send}
 
 fn part(x: Slice<u32>, i: usize, n: usize) -> &x Slice<u32> = x.slice(i, i + n).unwrap();
 
+^attrs.pipeline.profile(.max_opt)
 fn transfer(src: Slice<u32>, dst: Slice<u32>) {
     var j = 0usize;
     while j + 4usize <= src.len() {
@@ -67,6 +68,7 @@ fn descend(data: Slice<u32>, step: usize) {
 }
 
 -- Each quadrant is an origin in a row-major matrix with stride 2m.
+^attrs.pipeline.profile(.max_opt)
 fn operand(src: Slice<u32>, out: Slice<u32>, m: usize, a: usize, b: ?usize, subtract: bool) {
     let n = m * 2usize;
     let start = a / 2usize * m * n + a % 2usize * m;

@@ -374,7 +374,8 @@ where
                 let mode_raw = graph.packet_aux(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
                 let _mode? = SimdMemMode.decode(mode_raw) else { return error FlowErr.MalformedPacket; }
                 let width_bytes = graph.packet_aux(pkt, 1usize).ok_or(FlowErr.MalformedPacket)!;
-                return error FlowErr.MalformedPacket while width_bytes != 16u32 and width_bytes != 32u32;
+                return error FlowErr.MalformedPacket
+                    while width_bytes != 16u32 and width_bytes != 32u32 and width_bytes != 64u32;
             }
             if hot.op.code() == FlowOpKind.region_out.code() {
                 return error FlowErr.MalformedPacket while hot.flags.has_state_edge;

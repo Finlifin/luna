@@ -53,6 +53,8 @@ use luna_pipeline.{
     SectionKind,
     SectionToc,
     SymbolVisibility,
+    TuningFlags,
+    TuningSnapshot,
 }
 use regs.{Gpr64, MemAddr}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
@@ -78,6 +80,7 @@ pub struct TpdeConfig {
     pub features: IsaFeatureMask = IsaFeatureMask.baseline_x86_64(),
     pub sysv_param_abi: SysVParamAbiMap = SysVParamAbiMap.empty(),
     pub sysv_ret_pair: ?SysVPairLayout = null,
+    pub tuning: ?TuningSnapshot = null,
 }
 
 derive Clone, Copy, Eq, Debug for TpdeConfig;
@@ -330,8 +333,16 @@ where
     let root_rid? = graph.root_region.* else { return error X86CodegenErr.MalformedFlowGraph; }
 
     let abi = AbiRegSpec.for_cc(config.call_conv);
+    let tuning_flags = if config.tuning is snap? do {
+        snap.flags
+    } else {
+        TuningFlags { vzeroupper: true, macrofusion: true, fast_15bytenop: config.features.avx2 }
+    }
     let init_cap = (graph.node_count() * 8usize).max(128usize);
     var code = CodeBuffer<.A = A, .allocator = alloc>.try_with_capacity(init_cap)!;
+    let nop_cap = tuning_flags.max_nop_bytes();
+    code.long_nops = nop_cap >= 10u8;
+    code.max_nop_bytes = nop_cap;
     code.avx512f = config.features.avx512f;
     let epilogue_label = map_tpde_enc(code.try_alloc_label())!;
 
@@ -340,6 +351,7 @@ where
         regs: TpdeRegFile.new(abi),
         abi: abi,
         features: config.features,
+        tuning: tuning_flags,
         sysv_ret_pair: config.sysv_ret_pair,
         vals: TpdeValueTable<.A = A, .allocator = alloc>.new(graph.node_count()),
         frame: TpdeFrameAllocator<.A = A, .allocator = alloc>.new(FrameArch.x86_64_sysv),
@@ -467,7 +479,7 @@ where
     }
 
     map_tpde_enc_err(ctx.code.bind_label(ctx.epilogue_label))!;
-    if ctx.used_avx2 and config.call_conv == .sysv64 {
+    if ctx.used_avx2 and config.call_conv == .sysv64 and tuning_flags.vzeroupper {
         ctx.code.try_vzeroupper()!;
     }
     if save_bytes > 0u32 {

@@ -56,15 +56,40 @@ where
     }
     var query = requirements.TraitQuery<fc> { pt: pt, u: u, input: input, caller: caller, site: site }
     query.check_trait(subject, goal.iface, Slice<TypeRef>.empty(), goal.phase)! {
-        .TypeMismatch
-            if goal.phase == .runtime_phase and u.overlay.lookup(.resource(.once)) == goal.iface => {
-            -- Simple bounds may resume before the call checker has frozen
-            -- all inputs. Use the same transfer diagnostic on that path.
-            let linear = luna_resolution.requires_exact_use(pt, subject, u.overlay, u.inf, u.ptc)! {
-                .BudgetExceeded => return .rejected(.BudgetExhausted),
-                _ => return .rejected(.UnresolvedMandatoryObligation),
+        .TypeMismatch => {
+            let cases = requirements.by_cases<fc>(input, u, 0u32)! {
+                e => return .rejected(e),
             }
-            return .rejected(if linear { ElabErr.LinearTransfer } else { ElabErr.TypeMismatch });
+            let proved = cases.ref.prove_all()# {
+                requirements.prove_case(fact) =>
+                    fact.begin<fc>(u, input).check(u) do || -> !ElabErr bool {
+                        var branch = requirements.TraitQuery<fc> {
+                            pt: pt,
+                            u: u,
+                            input: input,
+                            caller: caller,
+                            site: site,
+                        }
+                        branch.check_trait(subject, goal.iface, Slice<TypeRef>.empty(), goal.phase)! {
+                            .TypeMismatch => return false,
+                            e => return error e,
+                        }
+                        true
+                    },
+            }
+            if proved is true! do {
+                return GoalStep.completed;
+            }
+            if goal.phase == .runtime_phase and u.overlay.lookup(.resource(.once)) == goal.iface {
+                -- Simple bounds may resume before the call checker has frozen
+                -- all inputs. Use the same transfer diagnostic on that path.
+                let linear = luna_resolution.requires_exact_use(pt, subject, u.overlay, u.inf, u.ptc)! {
+                    .BudgetExceeded => return .rejected(.BudgetExhausted),
+                    _ => return .rejected(.UnresolvedMandatoryObligation),
+                }
+                return .rejected(if linear { ElabErr.LinearTransfer } else { ElabErr.TypeMismatch });
+            }
+            return .rejected(ElabErr.TypeMismatch);
         },
         e => return .rejected(e),
     }
@@ -964,6 +989,60 @@ test call_arguments_and_results_normalize_associated_type_projections {
     std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.TypeMismatch);
 }
 
+test defaulted_trait_clause_bounds_discharge_with_caller_evidence {
+    var code = 0u16;
+    let runtime_matching =
+        "pub trait Eq where .Rhs: Type = Self { fn eq(*self, other: *Rhs) -> bool; } "
+        "struct Span where T { ptr: *T } "
+        "fn prefix(values: Span<T>) -> bool where T :- Eq { T.as(Eq).eq(values.ptr, values.ptr) } "
+        "fn align(left: Span<T>, right: Span<T>, distance: bool) -> bool where T :- Eq { "
+        "distance and prefix(left) and prefix(right) } "
+        "fn find(values: Span<T>, pattern: Span<T>) -> bool where T :- Eq { "
+        "align(values, pattern, true) }";
+    let rt_body = expr_tests.program(runtime_matching, code.ref)! {
+        err => std.panic.panic("runtime Eq forwarding failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(rt_body.ref, luna_body_ir.RawOp.call_simple));
+
+    let comptime_matching =
+        "pub pure comptime trait ComptimeEq where .Rhs: Type = Self { "
+        "comptime fn eq(self, other: Rhs) -> bool; } "
+        "struct Boxed where T { item: T } "
+        "comptime fn prefix(values: Boxed<T>) -> bool where T :- ComptimeEq { "
+        "values.item.as(ComptimeEq).eq(values.item) } "
+        "comptime fn align(left: Boxed<T>, right: Boxed<T>, distance: bool) -> bool "
+        "where T :- ComptimeEq { distance and prefix(left) and prefix(right) } "
+        "comptime fn find(values: Boxed<T>, pattern: Boxed<T>) -> bool "
+        "where T :- ComptimeEq { align(values, pattern, false) }";
+    let _ = expr_tests.program(comptime_matching, code.ref)! {
+        err => std.panic.panic("comptime ComptimeEq forwarding failed {} {}", code, err'tag_name),
+    }
+
+    -- Positive: 0-arg trait bound proven across a PTC disjunction also resumes cleanly.
+    let disj_trait =
+        "trait Tag {} impl Tag for u8 {} impl Tag for u16 {} "
+        "fn use_tag(x: U) where U :- Tag {} "
+        "fn run(x: T) where T, requires T == u8 or T == u16 { use_tag(x); }";
+    let _ = expr_tests.program(disj_trait, code.ref)! {
+        err => std.panic.panic("disjunction trait bound failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: missing Eq bound or missing impl still rejects with TypeMismatch.
+    let missing_bound =
+        "pub trait Eq where .Rhs: Type = Self { fn eq(*self, other: *Rhs) -> bool; } "
+        "struct Span where T { ptr: *T } "
+        "fn prefix(values: Span<T>) -> bool where T :- Eq { true } "
+        "fn bad(values: Span<T>) -> bool where T { prefix(values) }";
+    std.panic.assert(expr_tests.program(missing_bound, code.ref) matches error ElabErr.TypeMismatch);
+
+    let missing_impl =
+        "pub trait Eq where .Rhs: Type = Self { fn eq(*self, other: *Rhs) -> bool; } "
+        "struct NoEq {} struct Span where T { ptr: *T } "
+        "fn prefix(values: Span<T>) -> bool where T :- Eq { true } "
+        "fn bad(values: Span<NoEq>) -> bool { prefix(values) }";
+    std.panic.assert(expr_tests.program(missing_impl, code.ref) matches error ElabErr.TypeMismatch);
+}
+
 struct BoundSchedule where quote fc: *Fcu, OwnerPhase: Type {
     state: *Expressions<fc, OwnerPhase>,
     binder: *Binder,
@@ -986,19 +1065,22 @@ impl BoundSchedule<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let .meta(m) = pending.inf.term(open).unwrap() else { return; }
         return while pending.inf.solution(m).is_some();
 
-        -- Compound and parameterized predicates are discharged as a whole
-        -- once their complete substitution is available.
+        -- Compound and parameterized predicates (including traits with
+        -- defaulted clause parameters such as `Eq where .Rhs = Self`) are
+        -- discharged as a whole once their complete substitution is available.
         return while not self.binder.*.input.hir.*.node(request).unwrap().children.is_empty();
 
         var args = Vec<TermId>.new();
-        let iface = infra_impls.trait_head(self.binder.*, request, args.ref)!;
+        let iface = infra_impls.trait_head(self.binder.*, request, args.ref, .subject = subject)!;
+        return while not args.is_empty();
         let u = self.state.*.unit.*;
         let pt = self.state.*.pt.*;
-        let phase: StagePhase = if self.binder.*.owner.modifiers.is_comptime.* {
+        let owner_phase: StagePhase = if self.binder.*.owner.modifiers.is_comptime.* {
             .comptime_phase
         } else {
             .runtime_phase
         }
+        let phase = infra_contracts.trait_phase(fc, iface, owner_phase);
 
         let query = Bound { subject: open, iface: iface, phase: phase }
         let answer =

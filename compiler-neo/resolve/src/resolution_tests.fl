@@ -1610,3 +1610,402 @@ test private_nominal_leaf_reports_access_error_during_recovery {
     std.panic.assert_eq(diags.len(), 1usize);
     std.panic.assert_eq(diags[0usize].code.*, diag_codes.E4012);
 }
+
+test where_template_visibility_reexports_flres_and_impl_use_rejection {
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
+    let dep = PackageId.new(0u16).unwrap();
+    let app = PackageId.new(1u16).unwrap();
+    let dep_file =
+        sources
+            .add(
+                "dep/lib.fl",
+                "mod inner { pub template where alloc_params { T } private template where secret { T } } "
+                "pub use inner.alloc_params as public_params;",
+            );
+    let app_file =
+        sources
+            .add(
+                "app/lib.fl",
+                "use dep.public_params; struct Vec where use public_params { x: T, }",
+            );
+    var consumer = PackageSources.new(app, sym(strings.ref, "app"), app_file);
+    consumer.add_dependency(sym(strings.ref, "dep"), dep);
+    let inputs = [PackageSources.new(dep, sym(strings.ref, "dep"), dep_file), consumer];
+    var resolved = build(inputs.as_slice(), sources.ref, strings.ref).unwrap();
+    let app_root = resolved.tree.package_root(app).unwrap();
+    let bound = resolved.tree.lookup(app_root, sym(strings.ref, "public_params")).unwrap().unwrap();
+    std.panic.assert(bound matches .where_template(_));
+
+    -- Round-trip `.flres` preserves `BindingTarget.where_template`.
+    let meta = scopes.FlresMeta {
+        abi_hash: luna_base.Digest128.ZERO,
+        upstream_key: luna_base.Digest256.blake3_str("where_template_flres"),
+        flimg_merkle: luna_base.Digest256.blake3_str("where_template_img"),
+        standalone: false,
+        sysroot_count: 0u32,
+        upstream_decl_end: resolved.next_decl_raw,
+        protocols: Vec<scopes.FlresProtocolEntry>.new(),
+        deferred_sources: Vec<scopes.FlresDeferredSource>.new(),
+        package_names: Vec<SymId>.new(),
+        module_paths: Vec<SymId>.new(),
+    }
+    let bytes = scopes.encode_flres(resolved.ref, meta.ref, sources.ref, strings.ref).unwrap();
+    var pool2 = StringPool.new();
+    var map2 = SourceMap.new();
+    var cached = scopes.decode_flres(bytes.as_slice(), map2.ref, pool2.ref).unwrap();
+    let decoded_bound = cached.base.tree.lookup(app_root, sym(pool2.ref, "public_params")).unwrap().unwrap();
+    std.panic.assert_eq(decoded_bound, bound);
+
+    -- `impl use` must reject a `template where`.
+    let bad_mount = diagnostics_for("template where p { T } struct S { impl use p; }");
+    std.panic.assert(not bad_mount.is_empty());
+    std.panic.assert_eq(bad_mount[0usize].code.*, diag_codes.E4003);
+    std.panic.assert(bad_mount[0usize].message.contains("template where"));
+}
+
+test explicit_alias_and_glob_order_invariance_all_six_permutations {
+    let perms = [
+        "use z.*;\nuse f as x;\nuse a.f;\n",
+        "use z.*;\nuse a.f;\nuse f as x;\n",
+        "use f as x;\nuse z.*;\nuse a.f;\n",
+        "use f as x;\nuse a.f;\nuse z.*;\n",
+        "use a.f;\nuse z.*;\nuse f as x;\n",
+        "use a.f;\nuse f as x;\nuse z.*;\n",
+    ];
+    let defs = "mod a { pub fn f() -> u32 { 1u32 } }\nmod z { pub fn f() -> u32 { 2u32 } }\n";
+
+    var canonical_target: ?BindingTarget = null;
+    var canonical_entry: ?scopes.ExportEntry = null;
+    for i in 0usize..perms.len() {
+        var sources = SourceMap.new();
+        var strings = StringPool.new();
+        let pkg = PackageId.new(0u16).unwrap();
+        let code = std.fmt.format("{}{}", perms[i].*, defs);
+        let file = sources.add("lib.fl", code.as_str());
+        let inputs = [PackageSources.new(pkg, sym(strings.ref, "app"), file)];
+        var diags = Vec<CompilerDiag>.new();
+        let built = build_package_set_base(inputs.as_slice(), sources.ref, strings.ref)# {
+            emit_diag(d) => record_diag(diags.ref, d),
+        }
+        let base = built.unwrap();
+        std.panic.assert(diags.is_empty());
+
+        let root = base.tree.package_root(pkg).unwrap();
+        let mod_a = child(base.ref.tree, root, sym(strings.ref, "a"));
+        let mod_z = child(base.ref.tree, root, sym(strings.ref, "z"));
+        let f_sym = sym(strings.ref, "f");
+        let x_sym = sym(strings.ref, "x");
+        let a_f = base.tree.local(mod_a, f_sym).unwrap();
+        let z_f = base.tree.local(mod_z, f_sym).unwrap();
+        let bound_f = base.tree.local(root, f_sym).unwrap();
+        let bound_x = base.tree.local(root, x_sym).unwrap();
+
+        std.panic.assert_eq(bound_f.target, a_f.target);
+        std.panic.assert_eq(bound_x.target, a_f.target);
+        std.panic.assert(bound_x.target != z_f.target);
+        std.panic.assert_eq(bound_x.decl_vis, Visibility.public);
+        std.panic.assert_eq(bound_x.entry_vis, Visibility.package);
+        std.panic.assert_eq(bound_x.entry_scope, base.tree.scope_id(root).unwrap());
+        let .decl(decl_id) = bound_x.target else { std.panic.panic("expected decl target"); }
+        let (origin_mod, origin_name) = base.tree.canonical_decl(decl_id).unwrap();
+        std.panic.assert_eq(origin_mod, mod_a);
+        std.panic.assert_eq(origin_name, f_sym);
+
+        if canonical_target is expected? do {
+            std.panic.assert_eq(bound_x.target, expected);
+            std.panic.assert_eq(bound_x, canonical_entry.unwrap());
+        } else {
+            canonical_target = bound_x.target;
+            canonical_entry = bound_x;
+        }
+    }
+
+    -- Visibility/re-export permission invariance: `a.f` is package-private while `z.f` is `pub`.
+    -- `pub use f as x;` MUST be rejected with `PrivateReexport` in all 6 permutations.
+    let reexport_perms = [
+        "use z.*;\npub use f as x;\nuse a.f;\n",
+        "use z.*;\nuse a.f;\npub use f as x;\n",
+        "pub use f as x;\nuse z.*;\nuse a.f;\n",
+        "pub use f as x;\nuse a.f;\nuse z.*;\n",
+        "use a.f;\nuse z.*;\npub use f as x;\n",
+        "use a.f;\npub use f as x;\nuse z.*;\n",
+    ];
+    let priv_defs = "mod a { fn f() -> u32 { 1u32 } }\nmod z { pub fn f() -> u32 { 2u32 } }\n";
+    for i in 0usize..reexport_perms.len() {
+        var sources = SourceMap.new();
+        var strings = StringPool.new();
+        let pkg = PackageId.new(0u16).unwrap();
+        let code = std.fmt.format("{}{}", reexport_perms[i].*, priv_defs);
+        let file = sources.add("lib.fl", code.as_str());
+        let inputs = [PackageSources.new(pkg, sym(strings.ref, "app"), file)];
+        var diags = Vec<CompilerDiag>.new();
+        let res = build_package_set_base(inputs.as_slice(), sources.ref, strings.ref)# {
+            emit_diag(d) => record_diag(diags.ref, d),
+        }
+        std.panic.assert(res matches error ResolveErr.PrivateReexport);
+        std.panic.assert_eq(diags.len(), 1usize);
+        std.panic.assert_eq(diags[0usize].code.*, diag_codes.E4012);
+    }
+
+    -- Competing globs without an explicit disambiguator must report AmbiguousName in all 6 orders.
+    let ambig_perms = [
+        "use a.*;\nuse z.*;\nuse f as x;\n",
+        "use a.*;\nuse f as x;\nuse z.*;\n",
+        "use z.*;\nuse a.*;\nuse f as x;\n",
+        "use z.*;\nuse f as x;\nuse a.*;\n",
+        "use f as x;\nuse a.*;\nuse z.*;\n",
+        "use f as x;\nuse z.*;\nuse a.*;\n",
+    ];
+    for i in 0usize..ambig_perms.len() {
+        var sources = SourceMap.new();
+        var strings = StringPool.new();
+        let pkg = PackageId.new(0u16).unwrap();
+        let code = std.fmt.format("{}{}", defs, ambig_perms[i].*);
+        let file = sources.add("lib.fl", code.as_str());
+        let inputs = [PackageSources.new(pkg, sym(strings.ref, "app"), file)];
+        var diags = Vec<CompilerDiag>.new();
+        let res = build_package_set_base(inputs.as_slice(), sources.ref, strings.ref)# {
+            emit_diag(d) => record_diag(diags.ref, d),
+        }
+        std.panic.assert(res matches error ResolveErr.AmbiguousName);
+        std.panic.assert_eq(diags.len(), 1usize);
+        std.panic.assert_eq(diags[0usize].code.*, diag_codes.E4013);
+        std.panic.assert_eq(diags[0usize].labels.len(), 3usize);
+    }
+
+    -- Inner glob beats outer explicit declaration regardless of import order.
+    for order in ["use f as x; use ..z.*;", "use ..z.*; use f as x;"] {
+        var sources = SourceMap.new();
+        var strings = StringPool.new();
+        let pkg = PackageId.new(0u16).unwrap();
+        let code =
+            std.fmt.format(
+                "mod z {{ pub fn f() -> u32 {{ 2u32 }} }} mod outer {{ pub fn f() -> u32 {{ 1u32 }} mod inner {{ {} }} }}",
+                order,
+            );
+        let file = sources.add("lib.fl", code.as_str());
+        let inputs = [PackageSources.new(pkg, sym(strings.ref, "app"), file)];
+        let base = build(inputs.as_slice(), sources.ref, strings.ref).unwrap();
+        let root = base.tree.package_root(pkg).unwrap();
+        let mod_z = child(base.ref.tree, root, sym(strings.ref, "z"));
+        let outer = child(base.ref.tree, root, sym(strings.ref, "outer"));
+        let inner = child(base.ref.tree, outer, sym(strings.ref, "inner"));
+        std
+            .panic
+            .assert_eq(
+                base.tree.local(inner, sym(strings.ref, "x")).unwrap().target,
+                base.tree.local(mod_z, sym(strings.ref, "f")).unwrap().target,
+            );
+    }
+
+    -- Glob prefix sourced from an explicit alias through another glob must still settle
+    -- before non-blocking aliases commit (no premature binding to `a.f`).
+    for order in [
+        "use .a.*; use m as mm; use mm.*; use f as x;",
+        "use f as x; use mm.*; use m as mm; use .a.*;",
+    ] {
+        var sources = SourceMap.new();
+        var strings = StringPool.new();
+        let pkg = PackageId.new(0u16).unwrap();
+        let ambig_src =
+            std.fmt.format(
+                "mod a {{ pub mod m {{ pub fn f() {{}} }} pub fn f() {{}} }} mod user {{ {} }}",
+                order,
+            );
+        let f1 = sources.add("ambig.fl", ambig_src.as_str());
+        let res = build([PackageSources.new(pkg, sym(strings.ref, "app"), f1)].as_slice(), sources.ref, strings.ref);
+        std.panic.assert(res matches error ResolveErr.AmbiguousName);
+
+        let ok_src =
+            std.fmt.format(
+                "mod a {{ pub mod m {{ pub fn f() {{}} }} }} mod user {{ {} }}",
+                order,
+            );
+        let f2 = sources.add("ok.fl", ok_src.as_str());
+        let base = build([PackageSources.new(pkg, sym(strings.ref, "app"), f2)].as_slice(), sources.ref, strings.ref).unwrap();
+        let root = base.tree.package_root(pkg).unwrap();
+        let mod_a = child(base.ref.tree, root, sym(strings.ref, "a"));
+        let mod_m = child(base.ref.tree, mod_a, sym(strings.ref, "m"));
+        let user = child(base.ref.tree, root, sym(strings.ref, "user"));
+        std
+            .panic
+            .assert_eq(
+                base.tree.local(user, sym(strings.ref, "x")).unwrap().target,
+                base.tree.local(mod_m, sym(strings.ref, "f")).unwrap().target,
+            );
+    }
+}
+
+test multi_hop_wildcard_propagation_visibility_shadowing_and_cycles {
+    -- 2-hop and 3-hop package-internal wildcard propagation (`c -> b -> a -> user`).
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
+    let pkg = PackageId.new(0u16).unwrap();
+    let code =
+        "mod c { pub const x = 1u32; const pkg_only = 2u32; private const secret = 3u32; }\n"
+        "mod b { use .c.*; }\n"
+        "mod a { use .b.*; }\n"
+        "mod user { use .a.*; use x as aliased_x; use pkg_only as aliased_pkg; }\n"
+        "mod priv_b { private use .c.*; }\n"
+        "mod priv_a { use .priv_b.*; }\n"
+        "mod shadow_b { use .c.*; private const x = 9u32; }\n"
+        "mod shadow_a { use .shadow_b.*; }\n"
+        "mod source { pub struct Packet {} }\n"
+        "mod left { use .source.Packet; use .right.*; }\n"
+        "mod right { use .left.*; use Packet as P; }\n"
+        "mod empty_a { use .empty_b.*; }\n"
+        "mod empty_b { use .empty_a.*; }\n"
+        "mod d1 { use .c.*; }\n"
+        "mod d2 { use .c.*; }\n"
+        "mod diamond_2hop { use .d1.*; use .d2.*; }\n";
+    let file = sources.add("lib.fl", code);
+    let inputs = [PackageSources.new(pkg, sym(strings.ref, "app"), file)];
+    var base = build(inputs.as_slice(), sources.ref, strings.ref).unwrap();
+
+    let root = base.tree.package_root(pkg).unwrap();
+    let mod_c = child(base.ref.tree, root, sym(strings.ref, "c"));
+    let mod_a = child(base.ref.tree, root, sym(strings.ref, "a"));
+    let user = child(base.ref.tree, root, sym(strings.ref, "user"));
+    let priv_b = child(base.ref.tree, root, sym(strings.ref, "priv_b"));
+    let priv_a = child(base.ref.tree, root, sym(strings.ref, "priv_a"));
+    let shadow_a = child(base.ref.tree, root, sym(strings.ref, "shadow_a"));
+    let source_mod = child(base.ref.tree, root, sym(strings.ref, "source"));
+    let right = child(base.ref.tree, root, sym(strings.ref, "right"));
+    let empty_a = child(base.ref.tree, root, sym(strings.ref, "empty_a"));
+    let diamond = child(base.ref.tree, root, sym(strings.ref, "diamond_2hop"));
+
+    let x = sym(strings.ref, "x");
+    let pkg_only = sym(strings.ref, "pkg_only");
+    let secret = sym(strings.ref, "secret");
+    let packet = sym(strings.ref, "Packet");
+
+    let c_x = base.tree.local(mod_c, x).unwrap().target;
+    let c_pkg = base.tree.local(mod_c, pkg_only).unwrap().target;
+    let source_pkt = base.tree.local(source_mod, packet).unwrap().target;
+
+    -- 2-hop (`a`) and 3-hop (`user`) glob lookups preserve canonical origins.
+    std.panic.assert_eq(base.tree.lookup(mod_a, x).unwrap().unwrap(), c_x);
+    std.panic.assert_eq(base.tree.lookup(user, x).unwrap().unwrap(), c_x);
+    std.panic.assert_eq(base.tree.local(user, sym(strings.ref, "aliased_x")).unwrap().target, c_x);
+    std.panic.assert_eq(base.tree.lookup(mod_a, pkg_only).unwrap().unwrap(), c_pkg);
+    std.panic.assert_eq(base.tree.local(user, sym(strings.ref, "aliased_pkg")).unwrap().target, c_pkg);
+    std.panic.assert(base.tree.lookup(mod_a, secret).unwrap().is_none());
+    std.panic.assert(base.tree.lookup(user, secret).unwrap().is_none());
+
+    -- `private use .c.*;` is visible inside `priv_b` but must not propagate to sibling `priv_a`.
+    std.panic.assert_eq(base.tree.lookup(priv_b, x).unwrap().unwrap(), c_x);
+    std.panic.assert(base.tree.lookup(priv_a, x).unwrap().is_none());
+
+    -- Private declaration in `shadow_b` shadows `c.x` so `c.x` cannot leak through `shadow_b` to `shadow_a`.
+    std.panic.assert(base.tree.lookup(shadow_a, x).unwrap().is_none());
+
+    -- Grounded mutual glob cycle and empty mutual glob cycle both terminate cleanly.
+    std.panic.assert_eq(base.tree.lookup(right, packet).unwrap().unwrap(), source_pkt);
+    std.panic.assert_eq(base.tree.local(right, sym(strings.ref, "P")).unwrap().target, source_pkt);
+    std.panic.assert(base.tree.lookup(empty_a, packet).unwrap().is_none());
+
+    -- 2-hop diamond converges cleanly on the single canonical origin `c.x`.
+    std.panic.assert_eq(base.tree.lookup(diamond, x).unwrap().unwrap(), c_x);
+
+    -- `.flres` round-trip preserves `Glob.vis` and multi-hop behavior.
+    let meta = scopes.FlresMeta {
+        abi_hash: luna_base.Digest128.ZERO,
+        upstream_key: luna_base.Digest256.blake3_str("multi_hop_globs"),
+        flimg_merkle: luna_base.Digest256.blake3_str("multi_hop_globs_img"),
+        standalone: false,
+        sysroot_count: 0u32,
+        upstream_decl_end: base.next_decl_raw,
+        protocols: Vec<scopes.FlresProtocolEntry>.new(),
+        deferred_sources: Vec<scopes.FlresDeferredSource>.new(),
+        package_names: Vec<SymId>.new(),
+        module_paths: Vec<SymId>.new(),
+    }
+    let bytes = scopes.encode_flres(base.ref, meta.ref, sources.ref, strings.ref).unwrap();
+    var pool2 = StringPool.new();
+    var map2 = SourceMap.new();
+    var cached = scopes.decode_flres(bytes.as_slice(), map2.ref, pool2.ref).unwrap();
+    let x2 = sym(pool2.ref, "x");
+    std.panic.assert_eq(cached.base.tree.lookup(mod_a, x2).unwrap().unwrap(), c_x);
+    std.panic.assert_eq(cached.base.tree.lookup(user, x2).unwrap().unwrap(), c_x);
+    std.panic.assert(cached.base.tree.lookup(priv_a, x2).unwrap().is_none());
+    std.panic.assert(cached.base.tree.lookup(shadow_a, x2).unwrap().is_none());
+
+    -- Cross-package boundary: `dep.b`'s package-internal `use .c.*;` never leaks to `app`.
+    var xmap = SourceMap.new();
+    var xpool = StringPool.new();
+    let dep_pkg = PackageId.new(0u16).unwrap();
+    let app_pkg = PackageId.new(1u16).unwrap();
+    let dep_file = xmap.add("dep/lib.fl", "mod c { pub const x = 1u32; } pub mod b { use .c.*; pub const direct = 2u32; }");
+    let app_file = xmap.add("app/lib.fl", "use dep.b.*;");
+    var consumer = PackageSources.new(app_pkg, sym(xpool.ref, "app"), app_file);
+    consumer.add_dependency(sym(xpool.ref, "dep"), dep_pkg);
+    var xbuilt = build(
+        [PackageSources.new(dep_pkg, sym(xpool.ref, "dep"), dep_file), consumer].as_slice(),
+        xmap.ref,
+        xpool.ref,
+    ).unwrap();
+    let app_root = xbuilt.tree.package_root(app_pkg).unwrap();
+    std.panic.assert(xbuilt.tree.lookup(app_root, sym(xpool.ref, "direct")).unwrap().is_some());
+    std.panic.assert(xbuilt.tree.lookup(app_root, sym(xpool.ref, "x")).unwrap().is_none());
+
+    -- 2-hop glob ambiguity reports `E4013` with both candidate labels.
+    let conflict_diags = diagnostics_for(
+        "mod c1 { pub const x = 1u32; } mod c2 { pub const x = 2u32; } "
+        "mod b1 { use .c1.*; } mod b2 { use .c2.*; } mod a { use .b1.*; use .b2.*; use x as y; }",
+    );
+    std.panic.assert_eq(conflict_diags.len(), 1usize);
+    std.panic.assert_eq(conflict_diags[0usize].code.*, diag_codes.E4013);
+    std.panic.assert_eq(conflict_diags[0usize].labels.len(), 3usize);
+
+    -- `pub use ...*;` remains strictly forbidden (`E4015`).
+    let pub_glob_diags = diagnostics_for("mod c { pub const x = 1u32; } mod b { pub use .c.*; }");
+    std.panic.assert_eq(pub_glob_diags.len(), 1usize);
+    std.panic.assert_eq(pub_glob_diags[0usize].code.*, diag_codes.E4015);
+}
+
+test reverse_order_long_import_chain_converges_and_preserves_diag_order {
+    -- Build a 120-module reverse-order qualified chain AND a 120-step reverse-order lexical chain.
+    let depth = 120usize;
+    var src = String.new();
+    var i = depth;
+    while i > 0usize {
+        let prev = i - 1usize;
+        src.push_str(std.fmt.format("mod m_{} {{ pub use .m_{}.v; }}\n", i, prev).as_str());
+        i -= 1usize;
+    }
+    src.push_str("mod m_0 { pub const v = 42u32; }\n");
+
+    var j = depth;
+    while j > 0usize {
+        let prev = j - 1usize;
+        src.push_str(std.fmt.format("use x_{} as x_{};\n", prev, j).as_str());
+        j -= 1usize;
+    }
+    src.push_str(std.fmt.format("use m_{}.v as x_0;\n", depth).as_str());
+
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
+    let pkg = PackageId.new(0u16).unwrap();
+    let file = sources.add("chain.fl", src.as_str());
+    let inputs = [PackageSources.new(pkg, sym(strings.ref, "chain"), file)];
+    var diags = Vec<CompilerDiag>.new();
+    let built = build_package_set_base(inputs.as_slice(), sources.ref, strings.ref)# {
+        emit_diag(d) => record_diag(diags.ref, d),
+    }
+    let base = built.unwrap();
+    std.panic.assert(diags.is_empty());
+
+    let root = base.tree.package_root(pkg).unwrap();
+    let m0 = child(base.ref.tree, root, sym(strings.ref, "m_0"));
+    let origin = base.tree.local(m0, sym(strings.ref, "v")).unwrap().target;
+    let final_alias = base.tree.local(root, sym(strings.ref, "x_120")).unwrap().target;
+    std.panic.assert_eq(final_alias, origin);
+
+    -- Source-order diagnostics are preserved even with dependency-indexed wakeups.
+    let ordered_diags = diagnostics_for("use missing_first;\nuse missing_second;\n");
+    std.panic.assert_eq(ordered_diags.len(), 2usize);
+    std.panic.assert_eq(ordered_diags[0usize].code.*, diag_codes.E4008);
+    std.panic.assert_eq(ordered_diags[1usize].code.*, diag_codes.E4008);
+    std.panic.assert(ordered_diags[0usize].primary.start.* < ordered_diags[1usize].primary.start.*);
+}

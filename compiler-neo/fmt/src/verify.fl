@@ -134,6 +134,8 @@ fn hash_ast_node(
             or .expr_resume
             or .param_node
             or .clause_param
+            or .clause_where_use
+            or .aux_where_rename
     {
         hash_shell(tree, id, hash);
     }

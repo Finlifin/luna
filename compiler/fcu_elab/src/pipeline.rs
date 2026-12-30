@@ -92,6 +92,7 @@ pub fn elaborate_and_check_fcu_with_executor(
     // nominal header, trait/impl header, fn signature, layout, and associated recipe is
     // published and immutable BEFORE `body_wave` (`FnBody` / `FnVerify`) starts —
     // guaranteeing 100% 1T-vs-NT determinism and zero cooperative-stealing false cycles!
+    let mut wave_where_templates: Vec<WeightedUnit> = Vec::new();
     let mut wave_type_headers: Vec<WeightedUnit> = Vec::new();
     let mut wave_nominal_and_fn_sigs: Vec<WeightedUnit> = Vec::new();
     let mut wave_layouts: Vec<WeightedUnit> = Vec::new();
@@ -106,13 +107,13 @@ pub fn elaborate_and_check_fcu_with_executor(
             | fcu::AnalUnitKind::ImplHeader
             | fcu::AnalUnitKind::ImplBucket => wave_type_headers.push(wu),
             fcu::AnalUnitKind::DeclSig => {
-                let is_fn_like = fcu.decls.meta(DeclId(unit.id)).is_some_and(|m| {
-                    matches!(
-                        m.kind,
-                        DeclKind::Function | DeclKind::Method | DeclKind::OpenFn | DeclKind::Test
-                    )
-                });
-                if is_fn_like {
+                let kind = fcu.decls.meta(DeclId(unit.id)).map(|m| m.kind);
+                if kind == Some(DeclKind::WhereTemplate) {
+                    wave_where_templates.push(wu);
+                } else if matches!(
+                    kind,
+                    Some(DeclKind::Function | DeclKind::Method | DeclKind::OpenFn | DeclKind::Test)
+                ) {
                     wave_nominal_and_fn_sigs.push(wu);
                 } else {
                     wave_type_headers.push(wu);
@@ -204,6 +205,7 @@ pub fn elaborate_and_check_fcu_with_executor(
         }
     };
 
+    drive_wave(wave_where_templates);
     drive_wave(wave_type_headers);
     drive_wave(wave_nominal_and_fn_sigs);
     drive_wave(wave_layouts);
@@ -273,7 +275,12 @@ pub fn elaborate_and_check_fcu_with_executor(
         }
         for inst_id in instances {
             let unit = AnalUnit::fn_verify(VerifyKey::Instance(inst_id));
-            wave.push(WeightedUnit::new(unit, estimate_unit_weight(fcu, unit)));
+            let weight = exec
+                .open_instance_body(inst_id)
+                .and_then(|h| fcu.body_store.get(h))
+                .map(|b| (b.node_count() as u32).max(1))
+                .unwrap_or_else(|| estimate_unit_weight(fcu, unit));
+            wave.push(WeightedUnit::new(unit, weight));
         }
         drive_wave(wave);
     }
@@ -349,6 +356,9 @@ pub fn collect_package_check_roots(fcu: &Fcu, target_pkg: PackageId) -> Vec<Anal
             DeclKind::CodeGenerator => {
                 roots.push(AnalUnit::decl_sig(decl));
             }
+            DeclKind::WhereTemplate => {
+                roots.push(AnalUnit::decl_sig(decl));
+            }
             _ => {}
         }
     }
@@ -419,11 +429,7 @@ pub fn collect_published_summaries(fcu: &Fcu) -> Vec<(DeclId, FnVerificationSumm
     out
 }
 
-fn estimate_unit_weight(fcu: &Fcu, unit: AnalUnit) -> u32 {
-    let decl = match unit.kind {
-        fcu::AnalUnitKind::FnBody | fcu::AnalUnitKind::FnVerify => DeclId(unit.id),
-        _ => return 1,
-    };
+fn estimate_decl_hir_weight(fcu: &Fcu, decl: DeclId) -> u32 {
     let Some(meta) = fcu.decls.meta(decl) else {
         return 1;
     };
@@ -436,6 +442,30 @@ fn estimate_unit_weight(fcu: &Fcu, unit: AnalUnit) -> u32 {
             .map_or(1, |it| it.body_weight.max(1)),
         FileHirBacking::MappedFlimg { .. } => 1,
     }
+}
+
+fn estimate_unit_weight(fcu: &Fcu, unit: AnalUnit) -> u32 {
+    let decl = match unit.kind {
+        fcu::AnalUnitKind::FnBody => DeclId(unit.id),
+        fcu::AnalUnitKind::OpenInstance => {
+            let Some(key) = fcu.open_instances.key(fcu::OpenInstanceId(unit.id)) else {
+                return 1;
+            };
+            key.owner
+        }
+        fcu::AnalUnitKind::FnVerify => match VerifyKey::from_anal_unit(unit) {
+            Some(VerifyKey::Decl(decl)) => decl,
+            Some(VerifyKey::Instance(inst_id)) => {
+                let Some(key) = fcu.open_instances.key(inst_id) else {
+                    return 1;
+                };
+                key.owner
+            }
+            Some(VerifyKey::DropGlue(_)) | None => return 1,
+        },
+        _ => return 1,
+    };
+    estimate_decl_hir_weight(fcu, decl)
 }
 
 /// Elaborate concrete `CodeGenerator` (`derive fn`) method specializations actually
@@ -3558,4 +3588,105 @@ fn impl_runtime_ensures_implies_trait(
     hypotheses.extend(collect_runtime_contract_atoms(tm_file, tm_sig, false));
     let var_count = im_sig.params.len().max(tm_sig.params.len()) + 1;
     atoms_imply_atoms(&hypotheses, &tm_ensures, var_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fcu::{
+        ContractBoundary, DeclFlags, DeclMeta, ExtraSlice, FileHir, FileHirBacking, FileHirItem,
+        FileId, ModuleId, OpenInstanceKey, OptDeclId, SourceSpan, StableDefHash128, TermId,
+    };
+
+    #[test]
+    fn estimate_unit_weight_resolves_fn_verify_instance_to_owner_decl_not_raw_decl_id() {
+        let fcu = Fcu::new(1);
+        let path_sym = fcu.pool.intern_sym(ThreadId::MAIN, "test.fl");
+        let file_id = fcu.hir.add_file(std::sync::Arc::new(FileHir {
+            file_id: FileId(0),
+            pkg: PackageId(0),
+            module: ModuleId(0),
+            path: path_sym,
+            backing: FileHirBacking::InMemory {
+                items: vec![
+                    FileHirItem {
+                        decl_id: DeclId(0),
+                        header_hash: [0u8; 16],
+                        body_hash: [0u8; 16],
+                        span: SourceSpan::DUMMY,
+                        body_weight: 3,
+                    },
+                    FileHirItem {
+                        decl_id: DeclId(1),
+                        header_hash: [1u8; 16],
+                        body_hash: [1u8; 16],
+                        span: SourceSpan::DUMMY,
+                        body_weight: 250,
+                    },
+                ]
+                .into_boxed_slice(),
+                raw_payload: Box::new([]),
+            },
+        }));
+        let s0 = fcu.pool.intern_sym(ThreadId::MAIN, "tiny");
+        let s1 = fcu.pool.intern_sym(ThreadId::MAIN, "heavy_open");
+        let d0 = fcu.decls.alloc_static_decl(DeclMeta {
+            pkg: PackageId(0),
+            kind: DeclKind::Function,
+            boundary: ContractBoundary::Public,
+            file: file_id,
+            module: ModuleId(0),
+            flags: DeclFlags::empty(),
+            hir_item: 0,
+            name: s0,
+            parent: OptDeclId::NONE,
+            stable_hash: StableDefHash128([0u8; 16]),
+        });
+        let d1 = fcu.decls.alloc_static_decl(DeclMeta {
+            pkg: PackageId(0),
+            kind: DeclKind::OpenFn,
+            boundary: ContractBoundary::Public,
+            file: file_id,
+            module: ModuleId(0),
+            flags: DeclFlags::empty(),
+            hir_item: 1,
+            name: s1,
+            parent: OptDeclId::NONE,
+            stable_hash: StableDefHash128([1u8; 16]),
+        });
+        assert_eq!(d0, DeclId(0));
+        assert_eq!(d1, DeclId(1));
+
+        // OpenInstanceId(0) belongs to DeclId(1) (weight 250), NOT DeclId(0) (weight 3)!
+        let inst_id = fcu.open_instances.get_or_intern(OpenInstanceKey {
+            owner: d1,
+            decl_inputs: ExtraSlice::EMPTY,
+            ordinary_inputs: ExtraSlice::EMPTY,
+            signature: TermId::VOID,
+            hole_domains: ExtraSlice::EMPTY,
+        });
+        assert_eq!(inst_id.0, 0);
+
+        assert_eq!(
+            estimate_unit_weight(&fcu, AnalUnit::fn_verify(VerifyKey::Decl(d0))),
+            3
+        );
+        assert_eq!(
+            estimate_unit_weight(&fcu, AnalUnit::fn_verify(VerifyKey::Decl(d1))),
+            250
+        );
+        assert_eq!(
+            estimate_unit_weight(&fcu, AnalUnit::fn_verify(VerifyKey::Instance(inst_id))),
+            250,
+            "FnVerify(Instance) must resolve weight via OpenInstanceKey::owner, not raw DeclId(inst_id.0)"
+        );
+        assert_eq!(
+            estimate_unit_weight(&fcu, AnalUnit::open_instance(inst_id)),
+            250
+        );
+        assert_eq!(
+            estimate_unit_weight(&fcu, AnalUnit::fn_verify(VerifyKey::DropGlue(TermId::I32))),
+            1
+        );
+    }
 }

@@ -339,6 +339,7 @@ pub enum DeclKind {
     SyntheticEnum = 22,
     SyntheticStruct = 23,
     Union = 24,
+    WhereTemplate = 25,
 }
 
 /// Shared classification vocabulary for proposition solving and VM calls.
@@ -436,6 +437,7 @@ impl DeclKind {
             22 => Some(Self::SyntheticEnum),
             23 => Some(Self::SyntheticStruct),
             24 => Some(Self::Union),
+            25 => Some(Self::WhereTemplate),
             _ => None,
         }
     }
@@ -689,6 +691,9 @@ pub enum SignatureGuarantee<'a> {
     /// a trait capability and a member of that trait, so this record
     /// needs no process-local DeclId. Arguments are direct parameter slots.
     BoundTraitEffect(u32, u32, &'a [u32]),
+    /// Parameter `param_slot` is a callable whose own return type explicitly
+    /// declares reachability on its parameter `cb_param_slot`.
+    CallbackParamReach(u32, u32),
 }
 
 impl<'a> SignatureGuarantee<'a> {
@@ -725,6 +730,7 @@ impl<'a> SignatureGuarantee<'a> {
                 out.extend([47, capability, member, slots.len() as u32]);
                 out.extend_from_slice(slots);
             }
+            Self::CallbackParamReach(param, cb_param) => out.extend([48, param, cb_param]),
             Self::TraitEffectArgs(member, slots) => {
                 out.extend([46, member, slots.len() as u32]);
                 out.extend_from_slice(slots);
@@ -834,6 +840,7 @@ impl<'a> SignatureGuarantee<'a> {
                             let n = *words.split_off_first()? as usize;
                             Self::BoundTraitEffect(slot, member, words.split_off(..n)?)
                         }
+                        48 => Self::CallbackParamReach(slot, *words.split_off_first()?),
                         46 => {
                             let n = *words.split_off_first()? as usize;
                             Self::TraitEffectArgs(slot, words.split_off(..n)?)
@@ -1033,6 +1040,68 @@ pub struct SynthMethodData {
     pub scope_module: ModuleId,
 }
 
+/// One slot in an elaborated `template where` definition (`Proposal 0016`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WhereTemplateSlot {
+    Open {
+        name: SymId,
+        open_index: u32,
+        sort: semantic_pool::Sort,
+        domain: TermId,
+        default_val: TermId,
+        is_variadic: bool,
+        is_quote: bool,
+        span: SourceSpan,
+    },
+    Fixed {
+        name: SymId,
+        term: TermId,
+        domain: TermId,
+        sort: semantic_pool::Sort,
+        is_quote: bool,
+        span: SourceSpan,
+    },
+}
+
+/// Elaborated semantic descriptor of a `template where` declaration (persisted in `.flimg`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhereTemplateData {
+    pub decl: DeclId,
+    pub file: FileId,
+    pub span: SourceSpan,
+    pub slots: Vec<WhereTemplateSlot>,
+    pub capabilities: ExtraSlice,
+    pub referenced_templates: Vec<DeclId>,
+}
+
+/// One expanded clause binding in a host declaration's lexical scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExpandedClauseEntry {
+    Open {
+        name: SymId,
+        def_id: Option<(u32, u32)>,
+        open_index: u32,
+        domain: TermId,
+        sort: semantic_pool::Sort,
+        is_quote: bool,
+        is_variadic: bool,
+    },
+    Fixed {
+        name: SymId,
+        def_id: Option<(u32, u32)>,
+        term: TermId,
+        domain: TermId,
+        sort: semantic_pool::Sort,
+        is_quote: bool,
+    },
+}
+
+/// Expanded host clause bindings (open params + fixed specialized bindings).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExpandedHostClauses {
+    pub entries: Vec<ExpandedClauseEntry>,
+}
+
 /// Dense SoA declaration catalog indexed by `DeclId(u32)` (`02-fcu-and-concurrency.md` §2.2.2).
 pub struct DenseDeclTable {
     next_decl: AtomicU32,
@@ -1069,6 +1138,10 @@ pub struct DenseDeclTable {
     pub verify_summaries: ChunkedOnceSlab<FnSummaryId>,
     pub contracts: ChunkedOnceSlab<ContractData>,
     pub cold_diag: ChunkedOnceSlab<ColdDeclDiag>,
+    /// Elaborated `template where` descriptors (`Proposal 0016`).
+    pub where_templates: ChunkedOnceSlab<WhereTemplateData>,
+    /// Expanded host clause bindings (open params + fixed specialized bindings).
+    pub expanded_clauses: ChunkedOnceSlab<ExpandedHostClauses>,
     /// Synthesized method bodies published at comptime (`meta.ImplBuilder.publish`).
     pub synth_methods: RwLock<FxHashMap<DeclId, SynthMethodData>>,
     /// Explicit physical C link symbol names overriding `DeclMeta.name` (e.g. `.link_name`).
@@ -1109,6 +1182,8 @@ impl DenseDeclTable {
             verify_summaries: ChunkedOnceSlab::new(),
             contracts: ChunkedOnceSlab::new(),
             cold_diag: ChunkedOnceSlab::new(),
+            where_templates: ChunkedOnceSlab::new(),
+            expanded_clauses: ChunkedOnceSlab::new(),
             synth_methods: RwLock::new(FxHashMap::default()),
             external_link_names: RwLock::new(FxHashMap::default()),
             target_features: RwLock::new(FxHashMap::default()),
@@ -1409,4 +1484,14 @@ fn trait_effect_arguments_preserve_parameter_order_and_arity() {
             .is_none()
     );
     assert!(SignatureGuarantee::decode(&[46, 4, 2, 0]).next().is_none());
+
+    let cb_facts = [CallbackParamReach(0, 0), CallbackParamReach(2, 1)];
+    let mut cb_words = Vec::new();
+    for fact in cb_facts {
+        fact.encode(&mut cb_words);
+    }
+    assert_eq!(
+        SignatureGuarantee::decode(&cb_words).collect::<Vec<_>>(),
+        cb_facts
+    );
 }

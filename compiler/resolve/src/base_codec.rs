@@ -25,7 +25,8 @@ use crate::scope::{Scope, ScopeKind, ScopeTree};
 const MAGIC: [u8; 4] = *b"FLRB";
 
 const VERSION: u32 = 1;
-const VERSION_COMPACT: u32 = 2;
+
+const VERSION_COMPACT: u32 = 3;
 
 const MAX_COLLECTION_LEN: usize = 16 * 1024 * 1024;
 
@@ -327,6 +328,7 @@ impl Writer {
             ScopeKind::ImplBlock => 7,
             ScopeKind::TraitBody => 8,
             ScopeKind::Root => 9,
+            ScopeKind::WhereTemplate => 10,
         };
         self.write_u8(kind_tag);
         match scope.parent {
@@ -391,6 +393,18 @@ impl Writer {
             }
             None => self.write_bool(false),
         }
+        match &scope.where_template_exports {
+            Some(exps) => {
+                self.write_bool(true);
+                self.write_u32(exps.len() as u32);
+                for e in exps {
+                    self.write_sym(e.name);
+                    self.write_span(e.span);
+                    self.write_bool(e.is_fixed);
+                }
+            }
+            None => self.write_bool(false),
+        }
     }
 
     fn write_scope_v2(&mut self, scope: &Scope, keep_scope: &[bool]) {
@@ -406,6 +420,7 @@ impl Writer {
         let has_fn_params = scope.function_parameters.is_some();
         let has_fn_ctx = scope.function_body_context.is_some();
         let has_trait_parents = !is_fn_body && scope.trait_parent_paths.is_some();
+        let has_where_exports = scope.where_template_exports.is_some();
         let kept_children: Vec<ScopeId> = if is_fn_body {
             Vec::new()
         } else {
@@ -464,6 +479,9 @@ impl Writer {
         if has_children {
             flags |= 1 << 14;
         }
+        if has_where_exports {
+            flags |= 1 << 15;
+        }
 
         self.write_u32(scope.id.raw());
         let kind_tag = match scope.kind {
@@ -477,6 +495,7 @@ impl Writer {
             ScopeKind::ImplBlock => 7,
             ScopeKind::TraitBody => 8,
             ScopeKind::Root => 9,
+            ScopeKind::WhereTemplate => 10,
         };
         self.write_u8(kind_tag);
         self.write_u16(flags);
@@ -588,6 +607,14 @@ impl Writer {
             self.write_u32(kept_children.len() as u32);
             for child in kept_children {
                 self.write_u32(child.raw());
+            }
+        }
+        if let Some(exps) = &scope.where_template_exports {
+            self.write_u32(exps.len() as u32);
+            for e in exps {
+                self.write_sym(e.name);
+                self.write_span(e.span);
+                self.write_bool(e.is_fixed);
             }
         }
     }
@@ -894,6 +921,7 @@ impl<'a> Reader<'a> {
             7 => ScopeKind::ImplBlock,
             8 => ScopeKind::TraitBody,
             9 => ScopeKind::Root,
+            10 => ScopeKind::WhereTemplate,
             tag => return Err(BaseCodecError::InvalidTag("ScopeKind", tag)),
         };
         let parent = if self.read_bool()? {
@@ -958,6 +986,20 @@ impl<'a> Reader<'a> {
         } else {
             None
         };
+        let where_template_exports = if self.read_bool()? {
+            let len = self.read_len("where_template_exports")?;
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                out.push(crate::scope::WhereTemplateExport {
+                    name: self.read_sym()?,
+                    span: self.read_span()?,
+                    is_fixed: self.read_bool()?,
+                });
+            }
+            Some(out)
+        } else {
+            None
+        };
         Ok(Scope {
             id,
             kind,
@@ -975,6 +1017,10 @@ impl<'a> Reader<'a> {
             trait_parent_paths,
             children,
             block_site,
+            where_template_exports,
+            pending_where_uses: Vec::new(),
+            where_clause_order: Vec::new(),
+            resolved_where_uses: Vec::new(),
         })
     }
 
@@ -1000,6 +1046,7 @@ impl<'a> Reader<'a> {
             7 => ScopeKind::ImplBlock,
             8 => ScopeKind::TraitBody,
             9 => ScopeKind::Root,
+            10 => ScopeKind::WhereTemplate,
             tag => return Err(BaseCodecError::InvalidTag("ScopeKind", tag)),
         };
         let flags = self.read_u16()?;
@@ -1146,6 +1193,20 @@ impl<'a> Reader<'a> {
         } else {
             Vec::new()
         };
+        let where_template_exports = if (flags & (1 << 15)) != 0 {
+            let len = self.read_len("where_template_exports")?;
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                out.push(crate::scope::WhereTemplateExport {
+                    name: self.read_sym()?,
+                    span: self.read_span()?,
+                    is_fixed: self.read_bool()?,
+                });
+            }
+            Some(out)
+        } else {
+            None
+        };
 
         Ok(Scope {
             id,
@@ -1164,6 +1225,10 @@ impl<'a> Reader<'a> {
             trait_parent_paths,
             children,
             block_site: None,
+            where_template_exports,
+            pending_where_uses: Vec::new(),
+            where_clause_order: Vec::new(),
+            resolved_where_uses: Vec::new(),
         })
     }
 }

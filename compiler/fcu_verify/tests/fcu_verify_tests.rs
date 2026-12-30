@@ -689,6 +689,7 @@ fn reachability_public_enforcement_local_escape_and_enum_layout_invalidation() {
     b.set_result_reachability(&[ReachabilityEntry {
         view: reach_view,
         source: SPAN,
+        success_only: false,
     }]);
     let ret = b.emit_local(p0, tr(ptr_i32), SPAN);
     attach_body(&fcu, pub_ok, b.finish(ret));
@@ -1838,6 +1839,7 @@ fn issue_0020_error_payload_reachability_and_escape_checks() {
     b.set_result_reachability(&[ReachabilityEntry {
         view: reach_view,
         source: SPAN,
+        success_only: false,
     }]);
     let p0_e = b.emit_local(p0, tr(ptr_i32), SPAN);
     let err_v = b.emit_variant(ptr_err_decl, 0, &[p0_e], tr(ptr_err_ty), SPAN);

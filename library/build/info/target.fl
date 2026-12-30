@@ -22,10 +22,10 @@ comptime impl ComptimeEq for Endianness {
     values describe compilation, not the machine running the compiler.
 -}
 pub struct Target {
-    arch: Symbol,
-    os: Symbol,
-    pointer_bits: Integer,
-    features: TargetFeatures,
+    pub arch: Symbol,
+    pub os: Symbol,
+    pub pointer_bits: Integer,
+    pub features: TargetFeatures,
 }
 
 impl Target {

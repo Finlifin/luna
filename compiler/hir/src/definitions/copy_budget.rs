@@ -91,6 +91,7 @@ pub(super) fn charge_package(package: &Package<'_>, fuel: &mut usize) -> Result<
         package_root_modules,
         pattern_fn_arm_modules,
         statement_labels,
+        owner_where_uses: _,
         upstream_owner_end: _,
     } = package;
     charge(fuel, pattern_fn_arms.len())?;

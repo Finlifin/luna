@@ -1,12 +1,12 @@
-# Error-Qualified Types
+# Error Modal Types
 
 **Languages:** English · [简体中文](../../../i18n/zh-CN/docs/type/qualified-types/error-type.md)
 
 ## Introduction
 
-An **error-qualified type** (`!E T`) describes a computation that delivers either a normal success value of type `T` or one of the error branches listed in the error row `E`. Flurry encodes error branches directly in the type system rather than relying on unchecked exceptions: the compiler statically verifies that every failure path is either handled or explicitly propagated, with zero hidden control-flow unwinding.
+An **error modal type** (`!E T`) describes a computation that delivers either a normal success value of type `T` or one of the error branches listed in the error row `E`. Flurry encodes error branches directly in the type system rather than relying on unchecked exceptions: the compiler statically verifies that every failure path is either handled or explicitly propagated, with zero hidden control-flow unwinding.
 
-Handling errors can transform, recover from, or re-emit error branches, while guaranteeing that every unhandled error preserves both its exact type identity and its payload. Flurry has no standard-library `Result` wrapper enum—error qualification `!E T` is a native language type construct with dedicated row semantics and representation planning.
+Handling errors can transform, recover from, or re-emit error branches, while guaranteeing that every unhandled error preserves both its exact type identity and its payload. Flurry has no standard-library `Result` wrapper enum—the error modal type `!E T` is a native language type construct with dedicated row semantics and representation planning (see [Proposal 0017](../../proposal/0017-modal-types.md)).
 
 ## Syntax
 
@@ -29,12 +29,12 @@ propagate_error -> expr!
 ### Unique Error Rows and Normalization
 
 1. **Unique label identity**: An error row is a set of **unique** labels, where each label is a complete error type instance (including any generic arguments).
-2. **Idempotent merging**: Stacking error qualifiers merges their error branches into a single unique error row—duplicate occurrences of the exact same error identity collapse rather than forming nested handler layers (`!E (!E T) == !E T`).
-3. **Empty error row elimination**: `![ ] T == T`. When all error branches have been eliminated, the type simplifies directly to the unqualified success type `T`.
+2. **Idempotent merging**: Stacking error modalities merges their error branches into a single unique error row—duplicate occurrences of the exact same error identity collapse rather than forming nested handler layers (`!E (!E T) == !E T`).
+3. **Empty error row elimination**: `![ ] T == T`. When all error branches have been eliminated, the type simplifies directly to the plain success type `T`.
 
 ### Success Injection vs. Error-Row Embedding
 
-Two distinct semantic operations can introduce a value into an error-qualified type `!E2 T`, and the compiler must never conflate them:
+Two distinct semantic operations can introduce a value into an error modal type `!E2 T`, and the compiler must never conflate them:
 
 | Operation | Input | Target | Requirement |
 |---|---|---|---|
@@ -56,8 +56,8 @@ When an error handler `expr! { ... }` handles one or more error labels from inpu
 
 Error elimination `expr! { ... }` supports both **leading (pre-)** and **trailing (post-) `catch` arms**:
 
-- Both pre-`catch` and post-`catch` execute **exclusively on the error path** (never on a success value) and receive the complete error-qualified value.
-- When a post-`catch` arm is present, normal error arms that finish executing proceed into the post-`catch` path.
+- Both pre-`catch` and post-`catch` execute **exclusively on the error path** (never on a success value) and receive the complete error modal value.
+- When a post-`catch` arm is present, normal error arms that finish executing proceed into the post-`catch` path, and the trailing `catch` delivers the elimination result (unless an explicit exit cuts the sequence short).
 - Complete execution ordering, retry patterns, and interaction rules are specified in [Error Handling](../../algebraic-effect-and-delimited-continuation/error-handling.md).
 
 ### Separation from Algebraic Effects and Continuations
@@ -221,7 +221,7 @@ Flurry's `!E T` combines row-polymorphic unique error sets with typed payloads d
 
 ## Compiler Implementation Guidance
 
-Checking and lowering error-qualified expressions follows a six-step pipeline:
+Checking and lowering error modal expressions follows a six-step pipeline:
 
 1. **Normalize unique error rows**: Deduplicate identical labels and discharge `lacks` preconditions for strict row extensions (see [Error Rows and Effect Rows](../rows.md)).
 2. **Validate injection or embedding evidence**: Distinguish success injection (`T -> !E T`) from error-row embedding (`!E1 T -> !E2 T` with `RowSubset` proof).

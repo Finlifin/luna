@@ -33,8 +33,9 @@ pub use semantic_pool::{
 pub use decl_table::{
     AliasDefData, AssociatedRecipeData, ChunkedBodyRefSlab, ChunkedOnceSlab, ColdDeclDiag,
     ConstValData, ContractData, DeclAttrBits, DeclFlags, DeclKind, DeclMeta, DeclSigData,
-    DenseDeclTable, GeneratorData, ImplHeaderData, ImplPhase, NominalHeaderData, NominalLayoutData,
-    OnceSlot, OpenDefData, StaticData, SynthDeclKey, SynthMethodData, TraitHeaderData,
+    DenseDeclTable, ExpandedClauseEntry, ExpandedHostClauses, GeneratorData, ImplHeaderData,
+    ImplPhase, NominalHeaderData, NominalLayoutData, OnceSlot, OpenDefData, StaticData,
+    SynthDeclKey, SynthMethodData, TraitHeaderData, WhereTemplateData, WhereTemplateSlot,
 };
 pub use dep_graph::{
     AtomicBitMap2, CSR_HIGH_BIT_INLINE, CSR_INLINE_MASK, CsrDepSnapshot, CsrDepSnapshotHeader,
@@ -69,11 +70,14 @@ pub use summary::{
     PurityTier, SafetyLevel, StackBoundKind, SummaryInput, SummaryStore, VerifyFlags,
 };
 pub use tables::{
-    BodyStore, BuildConfigTracker, ColdMetaStore, ComptimeMemoKey, ComptimeMemoTable,
-    ExpansionRecord, FileHir, FileHirBacking, FileHirItem, FrozenImplIndex, FrozenInherentIndex,
-    FrozenSwissTable, GeneratedHirChunk, GlobalRuntimeOrigin, GlobalRuntimeOrigins, HirStore,
-    ImplBucketKey, InherentBucketKey, ModuleEntry, ModuleTree, OpenInstanceTable, PackageEntry,
-    PackageFlags, PackageTable, Protocols, RefinementPool, SourceFileLineIndex,
+    BUILD_OBS_CODEC_VERSION, BodyStore, BuildConfigTracker, BuildFeatureValue, BuildInstance,
+    BuildInstanceTable, BuildIntKind, BuildObservation, BuildObservationKind, BuildObservationLog,
+    ColdMetaStore, ComptimeMemoKey, ComptimeMemoTable, ExpansionRecord, FileHir, FileHirBacking,
+    FileHirItem, FrozenImplIndex, FrozenInherentIndex, FrozenSwissTable, GeneratedHirChunk,
+    GlobalRuntimeOrigin, GlobalRuntimeOrigins, HirStore, ImplBucketKey, InherentBucketKey,
+    ModuleEntry, ModuleTree, OpenInstanceTable, PackageEntry, PackageFlags, PackageTable,
+    Protocols, RefinementPool, SourceFileLineIndex, canonical_type_key_of_term_basic,
+    decode_build_observations, encode_build_observations, revalidate_build_observations,
 };
 pub use unit::{AnalUnit, AnalUnitKind, ElabError, ElabResult, VerifyKey};
 pub use wait_graph::{WaitDecision, WaitEdge, WaitGraph, rotate_cycle_to_min};

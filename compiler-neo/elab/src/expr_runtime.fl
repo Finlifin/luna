@@ -147,7 +147,12 @@ impl Clauses {
 }
 
 impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
-    fn local_type(*self, id: HirNodeId, .pattern_owner: bool = false) -> !ElabErr TypeRef {
+    fn local_type(
+        *self,
+        id: HirNodeId,
+        .pattern_owner: bool = false,
+        .callable_params: Slice<sigs.CallableParam> = Slice<sigs.CallableParam>.empty(),
+    ) -> !ElabErr TypeRef {
         let body = self.unit.*.body.body;
         var atoms = Vec<RuntimeAtom>.new();
         var scope = RuntimeScope {
@@ -205,6 +210,12 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         binder.evidence = self.unit.*;
         if self.input.default_owner.*.is_some() {
             binder.scope_start = self.scope_start.*;
+        }
+        if not callable_params.is_empty() {
+            binder.frames = 1u32;
+            for i in 0usize..callable_params.len() {
+                binder.params.push(callable_params[i].*);
+            }
         }
 
         let args = self.field_arguments()!;
@@ -780,6 +791,72 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         env
     }
 
+    -- Probe the independently known carrier type of an explicit `quote` argument
+    -- without emitting `BodyIr` or mutating `RuntimeDelivery` (Proposal 0016 §4).
+    fn probe_explicit_quote_carrier(*self, source: HirNodeId) -> ?TypeRef {
+        let n = self.node(source);
+        let form = self.kind(source);
+        let owner_id = if form == .refer or form == .projection {
+            self.child(n, 0usize)! {
+                _ => return null,
+            }
+        } else {
+            source
+        }
+        let owner = self.node(owner_id);
+        let selected = self.kind(owner_id) matches .resolved_def or .projection;
+        let local_name: ?SymId = if selected { null } else { owner.name }
+        if local_name is key? do {
+            if self.local(key) is local? do {
+                let info = self.unit.*.body.body.locals_slice()[local.index()].*;
+                return null while info.is_comptime or (info.is_mutable and form != .refer);
+                return form match {
+                    .refer => {
+                        return null while info.is_env_param;
+                        let ptr =
+                            fc
+                                .pool
+                                .alloc_term(
+                                    RawTermTag.pointer,
+                                    info.ty.core.raw_u32(),
+                                    .local = self.pt.*.pool_local,
+                                );
+                        TypeRef.with_env(ptr, info.ty.env)
+                    },
+                    .projection => {
+                        let fld = self.field(info.ty, n.name?)! {
+                            _ => return null,
+                        }
+                        fld.t
+                    },
+                    _ => info.ty,
+                };
+            }
+        }
+        if self.kind(source) == .resolved_clause_param {
+            if n.name is key? do {
+                var cur =
+                    sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)! {
+                    _ => return null,
+                }
+                let dom = cur.ref.clause_domain(key)! {
+                    _ => return null,
+                }
+                return TypeRef.pure_core(dom);
+            }
+        }
+        let core = self.type_at(source)! {
+            _ => return null,
+        }
+        var b = sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)! {
+            _ => return null,
+        }
+        let carrier = (b.ref.global_carrier(core)! {
+            _ => return null,
+        })?;
+        TypeRef.pure_core(carrier)
+    }
+
     fn call_parameters(
         *self,
         d: DeclId,
@@ -845,6 +922,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
 
         var atoms = Vec<RuntimeAtom>.new();
+        var non_quote_slot = 0usize;
         for i in 0usize..items.len() {
             let id = items.get(i).unwrap();
             let file = self.input.*.for_decl(d).ok_or(ElabErr.InvalidDeclaration)!;
@@ -884,7 +962,60 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
             let meta = self.unit.*.inf.fresh_meta(sort, node.span);
             let t = self.unit.*.inf.try_intern_term(.meta(meta)).unwrap();
-            if value is src? do {
+
+            -- Proposal 0016 §4: before falling back to a default for an omitted
+            -- type clause parameter `A`, inspect later explicitly supplied
+            -- arguments whose formal domain is `*A` (or `lift *A`) and solve
+            -- `A = B` from their independently known pointer type `*B`.
+            var inferred_from_later: ?TypeRef = null;
+            if defaulted and sort == .ty {
+                for j in i + 1usize..items.len() {
+                    let arg_src? = given.get(j).unwrap() else { continue; }
+                    let item_j = items.get(j).unwrap();
+                    let j_node = file.hir.node(item_j).unwrap();
+                    continue while not has(j_node.flags, 1u16);
+                    let dom_j = binder.ref.parameter(item_j)!;
+                    let inner_j = if fc.pool.tag_of(dom_j) == RawTermTag.lift_op {
+                        TermId.from_raw(fc.pool.data_of(dom_j)).ok_or(ElabErr.InvalidType)!
+                    } else {
+                        dom_j
+                    }
+                    continue while fc.pool.tag_of(inner_j) != RawTermTag.pointer;
+                    let formal_pt = TermId.from_raw(fc.pool.data_of(inner_j)).ok_or(ElabErr.InvalidType)!;
+                    continue while fc.pool.tag_of(formal_pt) != RawTermTag.bound;
+                    let (bd, bi, bs) = fc.pool.bound_parts(formal_pt);
+                    continue while bd != 0u32 or bi != non_quote_slot.as(u32) or bs != 0u32;
+
+                    let raw_carrier? = self.probe_explicit_quote_carrier(arg_src) else { continue; }
+                    var peeled = raw_carrier;
+                    for _ in 0usize..128usize {
+                        break while fc.pool.tag_of(peeled.core) != RawTermTag.refinement
+                            or fc.pool.extra_slice(peeled.core).len() != 3u32
+                            or fc.pool.extra_word(peeled.core, 1usize) != TermId.ty_reachability.raw_u32();
+                        let base =
+                            TermId.from_raw(fc.pool.extra_word(peeled.core, 0usize).unwrap()).unwrap();
+                        peeled = TypeRef.with_env(base, peeled.env);
+                    }
+                    continue while fc.pool.tag_of(peeled.core) != RawTermTag.pointer;
+                    let candidate_core =
+                        TermId.from_raw(fc.pool.data_of(peeled.core)).ok_or(ElabErr.InvalidType)!;
+                    let candidate = TypeRef.with_env(candidate_core, peeled.env);
+                    if inferred_from_later is prev? do {
+                        return error ElabErr.TypeMismatch while prev != candidate;
+                    } else {
+                        inferred_from_later = candidate;
+                    }
+                }
+            }
+            non_quote_slot += 1usize;
+
+            if inferred_from_later is solved_ty? do {
+                let actual = self.unit.*.inf.try_intern_term(.frozen(solved_ty)).unwrap();
+                let ok = self.unit.*.inf.unify_in(fc.pool, t, actual)! {
+                    _ => return error ElabErr.InvalidType,
+                }
+                return error ElabErr.InvalidType while not ok;
+            } else if value is src? do {
                 let actual = if defaulted {
                     -- Defaults refer to the callee's preceding slots. Use
                     -- their live metas so that argument inference may still

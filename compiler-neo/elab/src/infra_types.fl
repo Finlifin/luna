@@ -1105,8 +1105,104 @@ impl:types Binder {
             },
 
             .ty_closure => {
-                let ctx = self.resolve(self.child(id, 0usize)!)!;
-                let sig = self.resolve(self.child(id, 1usize)!)!;
+                let ctx_id = self.child(id, 0usize)!;
+                let sig_id = self.child(id, 1usize)!;
+                let ctx_node = self.input.*.hir.node(ctx_id).unwrap();
+                let is_obj = if ctx_node.element is .expr(ce) do {
+                    self.input.*.hir.expr_tag(ce) == .object_expr
+                } else {
+                    false
+                }
+                if is_obj {
+                    let count = ctx_node.children.len_usize();
+                    if count == 0usize {
+                        return self.resolve(sig_id);
+                    }
+                    let mark = self.params.len();
+                    self.frames.* += 1u32;
+                    var fields = Vec<u32>.with_capacity(count + 1usize);
+                    fields.push(count.as(u32));
+                    for i in 0usize..count {
+                        let p_id = self.child(ctx_id, i)!;
+                        let p_node = self.input.*.hir.node(p_id).unwrap();
+                        if not (p_node.element matches .clause(.parameter)) {
+                            self.frames.* -= 1u32;
+                            self.params.truncate(mark);
+                            return error ElabErr.InvalidType;
+                        }
+                        let param_ty = self.parameter(p_id)! {
+                            err => {
+                                self.frames.* -= 1u32;
+                                self.params.truncate(mark);
+                                return error err;
+                            },
+                        }
+                        let sort = when {
+                            param_ty == TermId.ty_type => 0u32,
+                            p_node.parameter_flags().is_comptime => 1u32,
+                            else => 2u32,
+                        }
+                        if p_node.name is pname? do {
+                            self
+                                .params
+                                .push(
+                                    sigs.CallableParam {
+                                        name: pname,
+                                        frame: self.frames.*,
+                                        index: i.as(u32),
+                                        sort: sort,
+                                    },
+                                );
+                        }
+                        fields.push(param_ty.raw_u32());
+                    }
+                    let sig = self.resolve(sig_id);
+                    self.frames.* -= 1u32;
+                    self.params.truncate(mark);
+                    let resolved_sig = sig!;
+                    let pool = self.fc.*.pool;
+                    var lowered_fields = Vec<u32>.with_capacity(fields.len());
+                    lowered_fields.push(count.as(u32));
+                    var can_lower = true;
+                    for i in 1usize..fields.len() {
+                        let ft = TermId.from_raw(fields.get(i).unwrap()).unwrap();
+                        if (pool.try_lower_under_binders(ft, 1u32, .local = self.pool_local.*).unwrap()) is low? do {
+                            lowered_fields.push(low.raw_u32());
+                        } else {
+                            can_lower = false;
+                            break;
+                        }
+                    }
+                    let final_sig = if can_lower {
+                        pool.try_lower_under_binders(resolved_sig, 1u32, .local = self.pool_local.*).unwrap()
+                    } else {
+                        null
+                    }
+                    let (ctx_words, subject_term) = if final_sig is ls? do {
+                        (lowered_fields, ls)
+                    } else {
+                        (fields, resolved_sig)
+                    }
+                    let ctx_val =
+                        pool
+                            .intern(
+                                RawTermTag.closure_context_value,
+                                0u32,
+                                ctx_words.as_slice(),
+                                .local = self.pool_local.*,
+                            );
+                    let words = [ctx_val.raw_u32(), subject_term.raw_u32()];
+                    return pool
+                        .intern(
+                            RawTermTag.contextual_closure,
+                            0u32,
+                            words.as_slice(),
+                            .local = self.pool_local.*,
+                        );
+                }
+                let ctx = self.resolve(ctx_id)!;
+                let sig = self.resolve(sig_id)!;
+                return sig while ctx == TermId.val_empty_closure_ctx;
                 let words = [ctx.raw_u32(), sig.raw_u32()];
                 self
                     .fc
@@ -1208,6 +1304,7 @@ impl:types Binder {
                 self.intrinsic(symbol.name.ok_or(ElabErr.InvalidType)!)
             },
 
+            .unit_val => TermId.val_unit,
             .lit or .lit_conv => self.scalar(node, false),
             .str_concat =>
                 self
@@ -1231,9 +1328,34 @@ impl:types Binder {
                 let rhs_id = self.child(id, 1usize)!;
                 let lv = self.resolve(lhs_id)!;
                 let rv = self.resolve(rhs_id)!;
-                let list_ty = self.list_domain_of(lhs_id, lv)! match {
-                    d? => d,
-                    null => self.list_domain_of(rhs_id, rv)!.unwrap_or(self.default_type_list_domain()),
+                let ld = self.list_domain_of(lhs_id, lv)!;
+                let rd = self.list_domain_of(rhs_id, rv)!;
+                let list_ty = (ld, rd) match {
+                    (a?, b?) => {
+                        return error ElabErr.TypeMismatch while a != b;
+                        a
+                    },
+                    (a?, null) => {
+                        return error ElabErr.TypeMismatch while not self.is_list_compatible_operand(
+                            rhs_id,
+                            rv,
+                        )!;
+                        a
+                    },
+                    (null, b?) => {
+                        return error ElabErr.TypeMismatch while not self.is_list_compatible_operand(
+                            lhs_id,
+                            lv,
+                        )!;
+                        b
+                    },
+                    (null, null) => {
+                        return error ElabErr.TypeMismatch while not self.is_list_compatible_operand(
+                            lhs_id,
+                            lv,
+                        )! or not self.is_list_compatible_operand(rhs_id, rv)!;
+                        TermId.ty_any
+                    },
                 }
                 let pair = [lv, rv];
                 self.fc.*.pool.list_concat(list_ty, pair.as_slice(), .local = self.pool_local.*)
@@ -1328,26 +1450,50 @@ impl:types Binder {
         outer.lexical_associate(name)
     }
 
-    fn default_type_list_domain(*self) -> TermId {
-        let fc = self.fc.*;
-        if ingest.builtin_binding(fc, self.input.*, "List") is list_decl? do {
-            let nf = [list_decl.raw_u32(), 1u32, TermId.ty_type.raw_u32()];
-            return fc
-                .pool
-                .intern(RawTermTag.normal_form_type, 0u32, nf.as_slice(), .local = self.pool_local.*);
-        }
-        TermId.ty_any
-    }
-
     fn is_list_domain(*self, domain: TermId) -> bool {
         let fc = self.fc.*;
         let pool = fc.pool;
         return false while pool.tag_of(domain) != RawTermTag.normal_form_type
             or pool.extra_word(domain, 1usize) != 1u32;
-        if ingest.builtin_binding(fc, self.input.*, "List") is list_decl? do {
-            return pool.extra_word(domain, 0usize) == list_decl.raw_u32();
+        let head? = DeclId.new(pool.extra_word(domain, 0usize).unwrap()) else { return false; }
+        if ingest.compiler_symbol(self.input.*, head) is sym? do {
+            return fc.strings.get(sym) == "List";
         }
-        true
+        if ingest.builtin_binding(fc, self.input.*, "List") is list_decl? do {
+            return head == list_decl;
+        }
+        false
+    }
+
+    fn list_element_type(*self, domain: TermId) -> ?TermId {
+        return null while not self.is_list_domain(domain);
+        TermId.from_raw(self.fc.*.pool.extra_word(domain, 2usize)?)
+    }
+
+    fn is_list_compatible_operand(*self, id: HirNodeId, term: TermId) -> !ElabErr bool {
+        let pool = self.fc.*.pool;
+        return false while pool.sort(term) != .comptime_val;
+        let tag = pool.tag_of(term);
+        return true while tag == RawTermTag.val_list_concat;
+        if tag == RawTermTag.comptime_call {
+            let ret = TermId.from_raw(pool.extra_word(term, 1usize).unwrap()).unwrap();
+            return ret == TermId.ty_any or self.is_list_domain(ret);
+        }
+        if
+            tag
+                matches .bound
+                or .bound_large
+                or .rigid_value
+                or .associated_value
+                or .normal_form_value
+                or .normal_argument
+        {
+            if self.value_domain(id, term)! is dom? do {
+                return dom == TermId.ty_any or self.is_list_domain(dom);
+            }
+            return true;
+        }
+        false
     }
 
     fn list_domain_of(*self, id: HirNodeId, term: TermId) -> !ElabErr ?TermId {
@@ -1358,7 +1504,7 @@ impl:types Binder {
                 or (tag == RawTermTag.val_nominal and pool.extra_word(term, 1usize) == u32.MAX)
         {
             let ty = TermId.from_raw(pool.extra_word(term, 0usize).unwrap()).unwrap();
-            return ty while ty != TermId.ty_any;
+            return ty while ty != TermId.ty_any and self.is_list_domain(ty);
         }
         if self.value_domain(id, term)! is dom? do {
             return dom while self.is_list_domain(dom);
@@ -1404,15 +1550,36 @@ impl:types Binder {
                 let edge = self.child(owner, i)!;
                 let param = hir.node(edge).unwrap();
                 continue while not (param.element matches .clause(.parameter)) or param.name != name;
-                return self.parameter(edge)!;
+                return self.formal_domain(edge, param)!;
             }
             return null;
         }
         if etag == .resolved_clause_param or etag == .path {
-            let dom = self.clause_domain(name)! {
-                _ => return null,
+            if self.clause_domain(name) is dom! do {
+                return dom;
             }
-            return dom;
+        }
+        if etag matches .resolved_def or .path or .projection {
+            if reference(fc, self.input.*, id, name) is decl? do {
+                if sigs.published_sig(fc, decl) is sig? do {
+                    if self.input.*.for_decl(decl) is scope? do {
+                        if scope.owner(decl) is own? do {
+                            return sig while own.item_tag == .const_def;
+                        }
+                    } else if fc.const_value(decl) is _?! do {
+                        return sig;
+                    }
+                } else if self.input.*.for_decl(decl) is scope? do {
+                    if scope.owner(decl) is own? do {
+                        if own.item_tag == .const_def {
+                            var target = self.nested(decl)!;
+                            if target.expression(own.node, 0usize) is ann? do {
+                                return target.resolve(ann)!;
+                            }
+                        }
+                    }
+                }
+            }
         }
         null
     }
@@ -1426,8 +1593,8 @@ impl:types Binder {
             let edge = self.child(owner, i)!;
             let n = hir.node(edge).unwrap();
             continue while not (n.element matches .clause(.clause_parameter)) or n.name != name;
-            let domain = self.parameter(edge)!;
-            return domain while not infra_binders.has(n.flags, 1u16);
+            let domain = self.formal_domain(edge, n)!;
+            return domain while not n.parameter_flags().is_quote;
             let pool = self.fc.*.pool;
             return domain while pool.tag_of(domain) != RawTermTag.lift_op;
             return TermId.from_raw(pool.data_of(domain)).ok_or(ElabErr.InvalidType);
@@ -1456,7 +1623,7 @@ impl:types Binder {
             let child = hir.node(hir.child(owner, i).unwrap()).unwrap();
             continue while not (child.element matches .clause(.clause_parameter));
 
-            if not self.nominal_slots() and infra_binders.has(child.flags, 1u16) {
+            if not self.nominal_slots() and child.parameter_flags().is_quote {
                 if child.name == name {
                     if not (self.owner.item_tag.* matches .impl_def or .impl_trait_def) {
                         if self.origins.* is scope? do {
@@ -1589,7 +1756,7 @@ impl:types Binder {
         for i in 0usize..root.children.len_usize() {
             let child = scope.hir.node(scope.hir.child(entry.node, i).unwrap()).unwrap();
             continue while not (child.element matches .clause(.clause_parameter));
-            return false while not infra_binders.has(child.flags, 128u16) or child.children.len() < 2u32;
+            return false while not child.parameter_flags().is_optional or child.children.len() < 2u32;
             found = true;
         }
         found
@@ -1778,23 +1945,8 @@ impl:types Binder {
 
         if effects {
             return inner while operations == 0u32;
-
-            -- Flatten stacked `#a #b T` into a single canonical effect row
-            -- so ambient slot lookup, body return checking, and IIR verification
-            -- all observe the complete operation list and inner return type.
-            var base = inner;
-            while fc.pool.tag_of(base) == RawTermTag.effect_qualified {
-                let inner_ops = fc.pool.extra_word(base, 1usize).unwrap();
-                let end = fc.pool.extra_slice(base).len_usize();
-                for k in 2usize..end {
-                    words.push(fc.pool.extra_word(base, k).unwrap());
-                }
-                operations += inner_ops;
-                base = TermId.from_raw(fc.pool.extra_word(base, 0usize).unwrap()).unwrap();
-            }
-            words[0usize].* = base.raw_u32();
-            words[1usize].* = operations;
-            fc.pool.intern(RawTermTag.effect_qualified, 0u32, words.as_slice(), .local = self.pool_local.*)
+            let ops_words = words.as_slice().slice(2usize, words.len()).unwrap();
+            fc.pool.effect_layer(inner, ops_words, operations, .local = self.pool_local.*)
         } else {
             fc.pool.error_result(inner, fields.as_slice(), .local = self.pool_local.*)
         }

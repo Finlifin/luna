@@ -33,17 +33,19 @@ use elf64_emit.{
 use errors.{HydrateErr, elf_to_hydrate, macho_to_hydrate, product_to_hydrate}
 use ids.{GlobalSecId, GlobalSymId}
 use ipra.AppliedIpraPatch;
-use link_plan_collect.{CollectedLinkGraph, LinkConfig, collect_link_graph}
+use link_plan_collect.{CollectedLinkGraph, LinkConfig, collect_link_graph, tuned_loop_align_bytes}
 use link_plan_layout.{AArch64VeneerSite, PlacedSection, compute_hot_text_order}
-use link_plan_reloc.fill_canonical_nops;
+use link_plan_reloc.fill_canonical_nops_for_tuning;
 use luna_base.{Digest256, StringPool, SymId, str_as_bytes}
 use luna_pipeline.{
+    BB_FLAG_LOOP_HEADER,
     CguAtomKey,
     CguProduct,
     CguProductHeader,
     CompactReloc,
     FLPROD_FLAG_HAS_TLS_CFFI,
     SectionKind,
+    TuningSnapshot,
 }
 use macho64_emit.{
     ARM64_RELOC_BRANCH26,
@@ -99,6 +101,7 @@ use macho64_emit.{
     verify_zero_flurry_tls_macho64,
     write_macho64_skeleton,
 }
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use product_format.{
     DecodedRegion0,
     decode_flprod_full,
@@ -108,6 +111,7 @@ use product_format.{
 }
 use std.mem.AllocErr;
 use std.prelude.*;
+use std.sync.Send;
 use symtab.{GlobalSymbolTable, GotSlotId, PltSlotId, RANK_SHARED, RANK_UNDEF, RANK_WEAK}
 
 pub struct LinkedMachO64Output {
@@ -179,6 +183,7 @@ fn sort_cgu_indices(keys: Slice<CguAtomKey>) -> !AllocErr Vec<usize> {
 struct MachO64LinkPlan {
     arch: MachOArch,
     elf_arch: ElfArch,
+    tuning: TuningSnapshot,
     layout: MachO64ImageLayout,
     placed_sections: Vec<PlacedSection>,
     sec_buckets: Vec<MachOSecBucket>,
@@ -350,11 +355,13 @@ fn compute_macho64_link_plan(
     relocations: Slice<Slice<CompactReloc>>,
     .island_after_sec: ?usize = null,
     .island_slot_count: usize = 0usize,
+    .jobs: usize = 1usize,
 ) -> ![AllocErr, HydrateErr] MachO64LinkPlan {
     var darwin_cfg = config;
     darwin_cfg.os = TargetOs.darwin;
     darwin_cfg.is_pie = true;
-    let collected = collect_link_graph(headers, strings, darwin_cfg, .relocations = relocations)!;
+    let collected =
+        collect_link_graph(headers, strings, darwin_cfg, .relocations = relocations, .jobs = jobs)!;
 
     let elf_arch = darwin_cfg.arch;
     let macho_arch = MachOArch.from_elf_arch(elf_arch);
@@ -438,7 +445,8 @@ fn compute_macho64_link_plan(
     let island_bytes = island_slot_count.as(u64) * MACHO_ARM64_ISLAND_BYTES;
     var island_rel_off: u64 = 0u64;
     var island_placed = false;
-    let min_text_al: u64 = if elf_arch == .aarch64 { 4u64 } else { 16u64 }
+    let base_text_al: u64 = if elf_arch == .aarch64 { 4u64 } else { 16u64 }
+    let hot_text_al = tuned_loop_align_bytes(darwin_cfg.tuning, base_text_al);
     let run_ext_tsp = darwin_cfg.enable_ext_tsp and not darwin_cfg.fast_debug_link;
 
     -- Pass 1a: `text_hot` (Ext-TSP hot call-chain clustering when enabled)
@@ -455,7 +463,7 @@ fn compute_macho64_link_plan(
         for hi in 0usize..hot_order.len() {
             let gidx = hot_order.get(hi).unwrap();
             let p = placed.get(gidx).unwrap();
-            let al = sec_align_bytes(headers, p, min_text_al);
+            let al = sec_align_bytes(headers, p, hot_text_al);
             text_cur = align_up(text_cur, al);
             sec_rel_off.set(gidx, text_cur);
             text_cur += p.byte_len.as(u64);
@@ -475,7 +483,7 @@ fn compute_macho64_link_plan(
             let p = placed.get(gidx).unwrap();
             continue while not p.alive or p.leader_sec.index() != gidx;
             continue while not (p.kind matches .text_hot);
-            let al = sec_align_bytes(headers, p, min_text_al);
+            let al = sec_align_bytes(headers, p, hot_text_al);
             text_cur = align_up(text_cur, al);
             sec_rel_off.set(gidx, text_cur);
             text_cur += p.byte_len.as(u64);
@@ -492,12 +500,22 @@ fn compute_macho64_link_plan(
         }
     }
 
-    -- Pass 1b: `text_normal`
+    -- Pass 1b: `text_normal` (honor `tuning.core.loop_align_bytes` on loop-bearing functions)
     for gidx in 0usize..total_secs {
         let p = placed.get(gidx).unwrap();
         continue while not p.alive or p.leader_sec.index() != gidx;
         continue while not (p.kind matches .text_normal);
-        let al = sec_align_bytes(headers, p, min_text_al);
+        var has_loop = false;
+        let hdr = headers[p.cgu_idx].*;
+        for bi in 0usize..hdr.bb_layout.len() {
+            let bb = hdr.bb_layout.get(bi).unwrap();
+            if bb.section_idx == p.local_sec_idx and builtin.math.bit_and(bb.flags, BB_FLAG_LOOP_HEADER) != 0u16 {
+                has_loop = true;
+                break;
+            }
+        }
+        let norm_min_al = if has_loop { hot_text_al } else { base_text_al }
+        let al = sec_align_bytes(headers, p, norm_min_al);
         text_cur = align_up(text_cur, al);
         sec_rel_off.set(gidx, text_cur);
         text_cur += p.byte_len.as(u64);
@@ -1160,6 +1178,7 @@ fn compute_macho64_link_plan(
     MachO64LinkPlan {
         arch: macho_arch,
         elf_arch: elf_arch,
+        tuning: darwin_cfg.tuning,
         layout: layout,
         placed_sections: placed,
         sec_buckets: sec_buckets,
@@ -1499,7 +1518,44 @@ fn relocate_macho64_section_slice(
             }
             return error HydrateErr.RelocationOverflow while ap_start < rel_end and raw_start < ap_end;
         }
-        fill_canonical_nops(elf_arch, sec_buf, ap_start, ap_len)!;
+        fill_canonical_nops_for_tuning(elf_arch, sec_buf, ap_start, ap_len, plan.tuning.*)!;
+    }
+}
+
+fn fill_macho64_text_alignment_nops(
+    out_image: Slice<u8>,
+    plan: *MachO64LinkPlan,
+) -> ![AllocErr, HydrateErr] void {
+    var spans = Vec<Tuple<u64, u64>>.new();
+    for i in 0usize..plan.placed_sections.len() {
+        let p = plan.placed_sections.get(i).unwrap();
+        continue while not p.alive or p.leader_sec.index() != i or p.byte_len == 0u32;
+        continue while not ((p.kind matches .text_hot) or (p.kind matches .text_normal));
+        spans.try_push((p.file_off, p.file_off + p.byte_len.as(u64)))!;
+    }
+    if plan.island_slab_bytes.* > 0u64 {
+        let io = plan.island_slab_file_off.*;
+        spans.try_push((io, io + plan.island_slab_bytes.*))!;
+    }
+    return while spans.len() < 2usize;
+    spans
+        .as_slice()
+        .sort_unstable_by(
+            |a, b| {
+                let (sa, _) = a.*;
+                let (sb, _) = b.*;
+                sa.cmp(sb.ref)
+            },
+        );
+    let arch = plan.elf_arch.*;
+    let tuning = plan.tuning.*;
+    for i in 0usize..(spans.len() - 1usize) {
+        let (_, prev_end) = spans.get(i).unwrap();
+        let (next_start, _) = spans.get(i + 1usize).unwrap();
+        continue while next_start <= prev_end;
+        let gap = (next_start - prev_end).as(usize);
+        continue while arch == .aarch64 and (gap % 4usize) != 0usize;
+        fill_canonical_nops_for_tuning(arch, out_image, prev_end.as(usize), gap, tuning)!;
     }
 }
 
@@ -1544,11 +1600,163 @@ fn emit_macho64_cgu_sections(
     }
 }
 
+-- Only live ICF leaders with file storage may write. Verify pairwise
+-- disjoint intervals before giving parallel workers access to the image.
+fn check_macho64_disjoint(plan: *MachO64LinkPlan, size: usize) -> ![AllocErr, HydrateErr] void {
+    var spans = Vec<PlacedSection>.try_with_capacity(plan.placed_sections.len())!;
+    for i in 0usize..plan.placed_sections.len() {
+        let p = plan.placed_sections.get(i).unwrap();
+        continue while not p.alive or p.leader_sec.index() != i or p.kind matches .bss_zero;
+        continue while p.byte_len == 0u32;
+        spans.try_push(p)!;
+    }
+    spans.as_slice().sort_unstable_by(|a, b| a.file_off.*.cmp(b.file_off));
+    var end = 0u64;
+    for i in 0usize..spans.len() {
+        let p = spans.get(i).unwrap();
+        return error HydrateErr.CorruptProductFormat while p.file_off < end;
+        end = p.file_off.checked_add(p.byte_len.as(u64)).ok_or(HydrateErr.RelocationOverflow)!;
+        return error HydrateErr.RelocationOverflow while end > size.as(u64);
+    }
+}
+
+struct MachOWrite {
+    index: usize,
+    is_flurry: bool,
+    sections: Vec<*Vec<u8>>,
+    relocs: Slice<CompactReloc>,
+    weight: u32,
+    failure: ?HydrateErr = null,
+}
+
+impl MachOWrite {
+    fn emit(*self, image: Slice<u8>, plan: *MachO64LinkPlan) -> !HydrateErr void {
+        emit_macho64_cgu_sections(
+            image,
+            plan,
+            self.index.*,
+            self.is_flurry.*,
+            self.sections.as_slice(),
+            self.relocs.*,
+        )
+    }
+}
+
+struct MachOBatch {
+    image: Slice<u8>,
+    plan: *MachO64LinkPlan,
+    work: Slice<MachOWrite>,
+}
+
+struct MachOWriter {
+    batch: *MachOBatch,
+    index: usize,
+}
+
+-- One job per sorted CGU with immutable products and frozen plan; each job
+-- mutates only its own failure cell and its proven-disjoint section slices.
+unsafe impl Send for MachOWriter {}
+
+impl Task for MachOWriter {
+    fn run(self, worker: usize) -> Control {
+        let _ = worker;
+        let work = self.batch.work.*[self.index];
+        work.emit(self.batch.image.*, self.batch.plan.*)! {
+            e => work.failure.* = e,
+        }
+        Control.proceed
+    }
+}
+
+fn write_macho64_batch(batch: *MachOBatch, workers: usize) -> ![AllocErr, HydrateErr] void {
+    let work = batch.work.*;
+    var pool = ThreadPool<MachOWriter>.try_new(workers)! {
+        _ => {
+            for i in 0usize..work.len() {
+                work[i].emit(batch.image.*, batch.plan.*)!;
+            }
+            return;
+        },
+    }
+    var group = TaskGroup<MachOWriter>.new();
+    var weights = Vec<u32>.try_with_capacity(work.len())!;
+    for i in 0usize..work.len() {
+        group.try_push(MachOWriter { batch: batch, index: i })!;
+        weights.try_push(work[i].weight.*)!;
+    }
+    let stats = pool.try_run_lpt(group, weights.as_slice())! {
+        AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+        AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+        _ => return error HydrateErr.IoFailed,
+    }
+    return error HydrateErr.IoFailed while stats.completed() != work.len();
+    for i in 0usize..work.len() {
+        if work[i].failure.* is err? do {
+            return error err;
+        }
+    }
+}
+
+fn write_macho64_products(
+    products: Slice<*CguProduct>,
+    order: Slice<usize>,
+    image: Slice<u8>,
+    plan: *MachO64LinkPlan,
+    jobs: usize,
+) -> ![AllocErr, HydrateErr] void
+where
+    outcomes modify(image) and read(products, products'reach, order, plan, plan'reach) and io_effect(),
+{
+    let n = products.len();
+    let workers = jobs.min(n);
+    var writes = Vec<MachOWrite>.new();
+    if workers > 1usize {
+        check_macho64_disjoint(plan, image.len())!;
+        writes.try_reserve(n)!;
+    }
+    for sorted_i in 0usize..n {
+        let orig_i = order.get(sorted_i).unwrap();
+        let prod = products[orig_i].*;
+        let is_flurry = builtin.math.bit_and(prod.header.wire.flags.*, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
+        prod.payload match {
+            .native_sections { sections, relocs, debug_bytes: _ } => {
+                return error HydrateErr.CorruptProductFormat while sections.len()
+                    != prod.header.section_tocs.len();
+                var sec_ptrs = Vec<*Vec<u8>>.try_with_capacity(sections.len())!;
+                var cost = relocs.len();
+                for s in 0usize..sections.len() {
+                    let sec? = sections.get_ref(s) else { return error HydrateErr.CorruptProductFormat; }
+                    sec_ptrs.try_push(sec.bytes)!;
+                    cost = cost.saturating_add(sec.bytes.len() / 64usize);
+                }
+                var write = MachOWrite {
+                    index: sorted_i,
+                    is_flurry: is_flurry,
+                    sections: sec_ptrs,
+                    relocs: relocs.as_slice(),
+                    weight: cost.max(1usize).min(u32.MAX.as(usize)).as(u32),
+                }
+                if workers > 1usize {
+                    writes.try_push(write)!;
+                } else {
+                    write.ref.emit(image, plan)!;
+                }
+            },
+            _ => {},
+        }
+    }
+    if not writes.is_empty() {
+        var batch = MachOBatch { image: image, plan: plan, work: writes.as_slice() }
+        write_macho64_batch(batch.ref, workers.min(writes.len()))!;
+    }
+}
+
 -- ── Public Mach-O 64 Hydration Entry Points (Path 2, Path 3, MH_OBJECT) ─────
 pub fn link_macho64_parallel_products(
     products: Slice<*CguProduct>,
     strings: *StringPool,
     config: LinkConfig,
+    .jobs: usize = 1usize,
 ) -> ![AllocErr, HydrateErr] LinkedMachO64Output
 where
     outcomes strings.intern_io_outcomes() and read(products, products'reach, config'reach),
@@ -1570,7 +1778,8 @@ where
     for i in 0usize..normalized.len() {
         relocations.try_push(normalized.get_ref(i).unwrap().as_slice())!;
     }
-    var plan = compute_macho64_link_plan(hdr_ptrs.as_slice(), strings, config, relocations.as_slice())!;
+    var plan =
+        compute_macho64_link_plan(hdr_ptrs.as_slice(), strings, config, relocations.as_slice(), .jobs = jobs)!;
     if plan.elf_arch == .aarch64 {
         var first_caller: ?usize = null;
         var unique_targets = Vec<u64>.new();
@@ -1594,6 +1803,7 @@ where
                     relocations.as_slice(),
                     .island_after_sec = first_caller,
                     .island_slot_count = unique_targets.len(),
+                    .jobs = jobs,
                 )!;
             for sorted_i in 0usize..n {
                 let prod = products[order.get(sorted_i).unwrap()].*;
@@ -1629,29 +1839,9 @@ where
         .use(macho_to_hydrate)!;
     emit_macho64_got_and_stubs(image.as_slice(), plan.ref)!;
     emit_macho64_arm64_islands(image.as_slice(), plan.ref)!;
+    fill_macho64_text_alignment_nops(image.as_slice(), plan.ref)!;
 
-    for sorted_i in 0usize..n {
-        let orig_i = order.get(sorted_i).unwrap();
-        let prod = products[orig_i].*;
-        let is_flurry = builtin.math.bit_and(prod.header.wire.flags.*, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
-        prod.payload match {
-            .native_sections { sections, relocs, debug_bytes: _ } => {
-                var sec_ptrs = Vec<*Vec<u8>>.try_with_capacity(sections.len())!;
-                for s in 0usize..sections.len() {
-                    sec_ptrs.try_push(sections.get_ref(s).unwrap().bytes)!;
-                }
-                emit_macho64_cgu_sections(
-                    image.as_slice(),
-                    plan.ref,
-                    sorted_i,
-                    is_flurry,
-                    sec_ptrs.as_slice(),
-                    relocs.as_slice(),
-                )!;
-            },
-            _ => {},
-        }
-    }
+    write_macho64_products(products, order.as_slice(), image.as_slice(), plan.ref, jobs)!;
     emit_macho64_data_rebases(image.as_slice(), plan.ref)!;
 
     let (
@@ -1679,6 +1869,7 @@ pub fn link_macho64_parallel(
     flprod_buffers: Slice<Slice<u8>>,
     strings: *StringPool,
     config: LinkConfig,
+    .jobs: usize = 1usize,
 ) -> ![AllocErr, HydrateErr] LinkedMachO64Output
 where
     requires separated(strings.meta_view(), flprod_buffers'reach),
@@ -1693,7 +1884,7 @@ where
     for i in 0usize..n {
         prod_ptrs.try_push(products.get_ref(i).unwrap())!;
     }
-    link_macho64_parallel_products(prod_ptrs.as_slice(), strings, config)
+    link_macho64_parallel_products(prod_ptrs.as_slice(), strings, config, .jobs = jobs)
 }
 
 {-
@@ -1820,6 +2011,7 @@ where
         .use(macho_to_hydrate)!;
     emit_macho64_got_and_stubs(image.as_slice(), plan.ref)!;
     emit_macho64_arm64_islands(image.as_slice(), plan.ref)!;
+    fill_macho64_text_alignment_nops(image.as_slice(), plan.ref)!;
 
     for sorted_i in 0usize..n {
         let orig_i = order.get(sorted_i).unwrap();

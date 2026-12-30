@@ -1,0 +1,2151 @@
+{-
+    Tests for:
+    1. Byte-exact EVEX 512-bit AVX-512BW/F & VEX opmask encodings (verified against binutils `as`/`objdump`);
+    2. End-to-end 64-byte `u8x64` ISel + RA + `emit_mach` AND Track-1 `tpde` under `x86-64-v4` (EVEX `0x62` emitted)
+       vs `x86-64-v3` (safe 2x256-bit AVX2 fallback, ZERO EVEX bytes);
+    3. 64-byte `RegClass.vec512` stack spill & reload via `vmovdqu8` + `disp8*64`;
+    4. LLVM 21.1.8 scheduling model queries (`zen4` vs `skylake_client` vs `sandy_bridge`) + `x86_core_op_costs`;
+    5. `TuningFlags` toggles (`false_deps_popcnt`, `slow_3ops_lea`, `vzeroupper`, `fast_15bytenop`/`fast_11bytenop`);
+    6. Automated `Entry.requirements` vs `IsaFeatureMask` legality cross-check across ALL `X86MachOp`s.
+-}
+use abi.CallingConv;
+use emit_mach.{EmitMachConfig, emit_mach_func_x86}
+use encode.CodeBuffer;
+use hardware_llvm_tables.x86.{Instruction, Model}
+use isa.{IsaFeatureMask, MergeOnlyMask, WriteMask}
+use isel.{IselConfig, X86MachOp, lower_flow_to_mach_x86, mark_immediate_remats}
+use mask_logic.try_fold_byte_masks;
+use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, PurityTier, SymId}
+use luna_flow_ir.{
+    FlowGraph,
+    FlowIntBinOp,
+    FlowNodeColdRow,
+    FlowNodeFlags,
+    FlowNodeHotRow,
+    FlowOpKind,
+    FlowRegionRow,
+    FlowValId,
+    RegionKind,
+    SimdSubOp,
+    StateChainId,
+}
+use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
+use luna_mach_ir.{
+    MachFunc,
+    MachInstFlags,
+    MachInstId,
+    MachOperand,
+    PReg,
+    PhysLoc,
+    RegClass,
+    RegTargetConfig,
+    SpillSlotDesc,
+    SpillSlotKind,
+    allocate_chordal,
+    elide_redundant_post_ra_moves,
+    eliminate_dead_mach_insts,
+    propagate_ssa_mach_copies,
+    verify_allocation,
+}
+use luna_pipeline.{
+    AtomKind,
+    CguAtomKey,
+    DomainId,
+    EntryRole,
+    HydrateGroupId,
+    ProductPayload,
+    TuningFlags,
+    TuningSnapshot,
+}
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
+use regs.{ActiveMaskReg, Gpr64, KMaskReg, MemAddr, ZmmReg}
+use schedule.{
+    llvm_predicate_satisfied_by,
+    verify_x86_mach_op_legality,
+    x86_core_op_costs,
+    x86_mach_op_llvm_inst,
+    x86_post_ra_desc_for,
+    x86_pre_ra_latency_for,
+}
+use simd_swizzle_sse2_tests.{host_is_x86_64_linux, run_x86_64_fn_3ptrs}
+use std.prelude.*;
+use tpde.{TpdeConfig, compile_flow_tpde}
+
+fn assert_code_bytes(buf: CodeBuffer, expected: Slice<u8>) {
+    let resolved = buf.finish().unwrap();
+    let got = resolved.as_bytes();
+    std.panic.assert_eq(got.len(), expected.len());
+    for i in 0usize..expected.len() {
+        std.panic.assert_eq(got[i].*, expected[i].*);
+    }
+}
+
+fn make_hw_test_key() -> CguAtomKey {
+    CguAtomKey {
+        domain: DomainId.HOST_NATIVE,
+        role: EntryRole.normal_fn,
+        kind: AtomKind.fn_unit,
+        augment_hash: Digest128.ZERO,
+        physical: PhysicalCodegenKey {
+            decl: DeclId.new(42u32).unwrap(),
+            erased_abi_args: Digest128.ZERO,
+            env_abi_kind: EnvAbiKind.empty_env,
+            dispatch_hash: Digest128.ZERO,
+        },
+    }
+}
+
+fn contains_byte_seq(haystack: Slice<u8>, needle: Slice<u8>) -> bool {
+    return true while needle.is_empty();
+    return false while haystack.len() < needle.len();
+    for i in 0usize..(haystack.len() - needle.len() + 1usize) {
+        var ok = true;
+        for j in 0usize..needle.len() {
+            if haystack[i + j].* != needle[j].* {
+                ok = false;
+                break;
+            }
+        }
+        return true while ok;
+    }
+    false
+}
+
+fn count_mach_op(func: *MachFunc, op: X86MachOp) -> usize {
+    var count = 0usize;
+    for bi in 0usize..func.block_count() {
+        let bid = luna_mach_ir.MachBlockId.from_index(bi).unwrap();
+        let insts = func.block_inst_slice(bid);
+        for ii in 0usize..insts.len() {
+            if func.inst_row(insts[ii].*) is row? do {
+                if row.opcode == op.code() {
+                    count += 1usize;
+                }
+            }
+        }
+    }
+    count
+}
+
+-- =============================================================================
+-- 1. Byte-Exact AVX-512BW/F & Opmask Encoder Tests (GNU as / objdump verified)
+-- =============================================================================
+
+test avx512bw_evex_512bit_load_store_move_disp8_x64 {
+    let z0 = ZmmReg.from_u8(0u8).unwrap();
+    let z1 = ZmmReg.from_u8(1u8).unwrap();
+    let z2 = ZmmReg.from_u8(2u8).unwrap();
+    let z16 = ZmmReg.from_u8(16u8).unwrap();
+    let z17 = ZmmReg.from_u8(17u8).unwrap();
+    let z20 = ZmmReg.from_u8(20u8).unwrap();
+
+    -- `vmovdqu8 zmm16, [rdi + 64]` -> disp8*64 compressed to `0x01`: `62 e1 7f 48 6f 47 01`
+    var b0 = CodeBuffer.new();
+    b0.vmovdqu8_zm(z16, MemAddr.disp(Gpr64.rdi, 64i32), WriteMask.none);
+    assert_code_bytes(b0, [0x62u8, 0xE1u8, 0x7Fu8, 0x48u8, 0x6Fu8, 0x47u8, 0x01u8].as_slice());
+
+    -- `vmovdqu8 [rdi + 64]{k3}, zmm16` (`MergeOnlyMask` makes `z=1` #UD unrepresentable): `62 e1 7f 4b 7f 47 01`
+    var b1 = CodeBuffer.new();
+    b1.vmovdqu8_mz(MemAddr.disp(Gpr64.rdi, 64i32), z16, MergeOnlyMask.merge(ActiveMaskReg.k3));
+    assert_code_bytes(b1, [0x62u8, 0xE1u8, 0x7Fu8, 0x4Bu8, 0x7Fu8, 0x47u8, 0x01u8].as_slice());
+
+    -- `vmovdqu8 zmm1, zmm2`: `62 f1 7f 48 6f ca`
+    var b2 = CodeBuffer.new();
+    b2.vmovdqu8_zz(z1, z2, WriteMask.none);
+    assert_code_bytes(b2, [0x62u8, 0xF1u8, 0x7Fu8, 0x48u8, 0x6Fu8, 0xCAu8].as_slice());
+
+    -- `vmovdqu8 zmm17{k2}{z}, zmm20`: `62 a1 7f ca 6f cc`
+    var b3 = CodeBuffer.new();
+    b3.vmovdqu8_zz(z17, z20, WriteMask.zero(ActiveMaskReg.k2));
+    assert_code_bytes(b3, [0x62u8, 0xA1u8, 0x7Fu8, 0xCAu8, 0x6Fu8, 0xCCu8].as_slice());
+
+    -- `vmovdqa64 zmm0, [rdi + 64]` & store: `62 f1 fd 48 6f 47 01`, `62 f1 fd 48 7f 47 01`
+    var b4 = CodeBuffer.new();
+    b4.vmovdqa64_zm(z0, MemAddr.disp(Gpr64.rdi, 64i32), WriteMask.none);
+    b4.vmovdqa64_mz(MemAddr.disp(Gpr64.rdi, 64i32), z0, MergeOnlyMask.none);
+    assert_code_bytes(
+        b4,
+        [
+            0x62u8, 0xF1u8, 0xFDu8, 0x48u8, 0x6Fu8, 0x47u8, 0x01u8,
+            0x62u8, 0xF1u8, 0xFDu8, 0x48u8, 0x7Fu8, 0x47u8, 0x01u8,
+        ].as_slice(),
+    );
+}
+
+test avx512bw_evex_broadcast_cmp_mask_alu_blend_bytes {
+    let z0 = ZmmReg.from_u8(0u8).unwrap();
+    let z1 = ZmmReg.from_u8(1u8).unwrap();
+    let z2 = ZmmReg.from_u8(2u8).unwrap();
+    let z3 = ZmmReg.from_u8(3u8).unwrap();
+    let z16 = ZmmReg.from_u8(16u8).unwrap();
+    let z17 = ZmmReg.from_u8(17u8).unwrap();
+    let z18 = ZmmReg.from_u8(18u8).unwrap();
+    let z20 = ZmmReg.from_u8(20u8).unwrap();
+
+    -- `vpbroadcastb zmm0, eax` -> `62 f2 7d 48 7a c0`; `vpbroadcastb zmm16, r8d` -> `62 c2 7d 48 7a c0`
+    var b_bc = CodeBuffer.new();
+    b_bc.vpbroadcastb_zr(z0, Gpr64.rax, WriteMask.none);
+    b_bc.vpbroadcastb_zr(z16, Gpr64.r8, WriteMask.none);
+    b_bc.vpbroadcastw_zr(z1, Gpr64.rdx, WriteMask.none);
+    b_bc.vpbroadcastd_zr(z2, Gpr64.rcx, WriteMask.none);
+    b_bc.vpbroadcastq_zr(z3, Gpr64.rsi, WriteMask.none);
+    assert_code_bytes(
+        b_bc,
+        [
+            0x62u8, 0xF2u8, 0x7Du8, 0x48u8, 0x7Au8, 0xC0u8,
+            0x62u8, 0xC2u8, 0x7Du8, 0x48u8, 0x7Au8, 0xC0u8,
+            0x62u8, 0xF2u8, 0x7Du8, 0x48u8, 0x7Bu8, 0xCAu8,
+            0x62u8, 0xF2u8, 0x7Du8, 0x48u8, 0x7Cu8, 0xD1u8,
+            0x62u8, 0xF2u8, 0xFDu8, 0x48u8, 0x7Cu8, 0xDEu8,
+        ].as_slice(),
+    );
+
+    -- `vpcmpgtb k2{k5}, zmm1, zmm20` -> `62 b1 75 4d 64 d4`; `vpcmpub k1, zmm0, zmm1, 1` -> `62 f3 7d 48 3e c9 01`
+    var b_cmp = CodeBuffer.new();
+    b_cmp.vpcmpgtb_kzz(KMaskReg.k2, z1, z20, MergeOnlyMask.merge(ActiveMaskReg.k5));
+    b_cmp.vpcmpub_kzzi(KMaskReg.k1, z0, z1, 1u8, MergeOnlyMask.none);
+    b_cmp.vpcmpb_kzzi(KMaskReg.k1, z0, z1, 2u8, MergeOnlyMask.none);
+    assert_code_bytes(
+        b_cmp,
+        [
+            0x62u8, 0xB1u8, 0x75u8, 0x4Du8, 0x64u8, 0xD4u8,
+            0x62u8, 0xF3u8, 0x7Du8, 0x48u8, 0x3Eu8, 0xC9u8, 0x01u8,
+            0x62u8, 0xF3u8, 0x7Du8, 0x48u8, 0x3Fu8, 0xC9u8, 0x02u8,
+        ].as_slice(),
+    );
+
+    -- `vpmovb2m k1, zmm0` + `vpmovb2m k2, zmm20` + `vpmovm2b zmm0, k1` + `vpmovm2b zmm20, k2`
+    var b_m2 = CodeBuffer.new();
+    b_m2.vpmovb2m_kz(KMaskReg.k1, z0);
+    b_m2.vpmovb2m_kz(KMaskReg.k2, z20);
+    b_m2.vpmovm2b_zk(z0, KMaskReg.k1);
+    b_m2.vpmovm2b_zk(z20, KMaskReg.k2);
+    assert_code_bytes(
+        b_m2,
+        [
+            0x62u8, 0xF2u8, 0x7Eu8, 0x48u8, 0x29u8, 0xC8u8,
+            0x62u8, 0xB2u8, 0x7Eu8, 0x48u8, 0x29u8, 0xD4u8,
+            0x62u8, 0xF2u8, 0x7Eu8, 0x48u8, 0x28u8, 0xC1u8,
+            0x62u8, 0xE2u8, 0x7Eu8, 0x48u8, 0x28u8, 0xE2u8,
+        ].as_slice(),
+    );
+
+    -- Opmask VEX ops: `kmovq k1, k2`, `kmovq k1, [rdi+8]`, `kmovq [rdi+8], k1`, `korq/kandq/kxorq/kandnq`, `knotq`
+    var b_k = CodeBuffer.new();
+    b_k.kmovq_kk(KMaskReg.k1, KMaskReg.k2);
+    b_k.kmovq_km(KMaskReg.k1, MemAddr.disp(Gpr64.rdi, 8i32));
+    b_k.kmovq_mk(MemAddr.disp(Gpr64.rdi, 8i32), KMaskReg.k1);
+    b_k.korq_kkk(KMaskReg.k1, KMaskReg.k2, KMaskReg.k3);
+    b_k.kandq_kkk(KMaskReg.k1, KMaskReg.k2, KMaskReg.k3);
+    b_k.kxorq_kkk(KMaskReg.k1, KMaskReg.k2, KMaskReg.k3);
+    b_k.kandnq_kkk(KMaskReg.k1, KMaskReg.k2, KMaskReg.k3);
+    b_k.knotq_kk(KMaskReg.k1, KMaskReg.k2);
+    assert_code_bytes(
+        b_k,
+        [
+            0xC4u8, 0xE1u8, 0xF8u8, 0x90u8, 0xCAu8,
+            0xC4u8, 0xE1u8, 0xF8u8, 0x90u8, 0x4Fu8, 0x08u8,
+            0xC4u8, 0xE1u8, 0xF8u8, 0x91u8, 0x4Fu8, 0x08u8,
+            0xC4u8, 0xE1u8, 0xECu8, 0x45u8, 0xCBu8,
+            0xC4u8, 0xE1u8, 0xECu8, 0x41u8, 0xCBu8,
+            0xC4u8, 0xE1u8, 0xECu8, 0x47u8, 0xCBu8,
+            0xC4u8, 0xE1u8, 0xECu8, 0x42u8, 0xCBu8,
+            0xC4u8, 0xE1u8, 0xF8u8, 0x44u8, 0xCAu8,
+        ].as_slice(),
+    );
+
+    -- 512-bit bitwise/arith/blend/ternlog:
+    var b_alu = CodeBuffer.new();
+    b_alu.vpandq_zzz(z0, z1, z2, WriteMask.none);
+    b_alu.vporq_zzz(z0, z1, z2, WriteMask.none);
+    b_alu.vpxorq_zzz(z0, z1, z2, WriteMask.none);
+    b_alu.vpandnq_zzz(z0, z1, z2, WriteMask.none);
+    b_alu.vpaddb_zzz(z0, z1, z2, WriteMask.none);
+    b_alu.vpsubb_zzz(z0, z1, z2, WriteMask.none);
+    b_alu.vpminub_zzz(z0, z1, z2, WriteMask.none);
+    b_alu.vpblendmb_zzz(z0, z1, z2, WriteMask.merge(ActiveMaskReg.k1));
+    b_alu.vpblendmb_zzz(z16, z17, z18, WriteMask.zero(ActiveMaskReg.k3));
+    b_alu.vpternlogd_zzzi(z0, z0, z0, 0xFFu8, WriteMask.none);
+    assert_code_bytes(
+        b_alu,
+        [
+            0x62u8, 0xF1u8, 0xF5u8, 0x48u8, 0xDBu8, 0xC2u8,
+            0x62u8, 0xF1u8, 0xF5u8, 0x48u8, 0xEBu8, 0xC2u8,
+            0x62u8, 0xF1u8, 0xF5u8, 0x48u8, 0xEFu8, 0xC2u8,
+            0x62u8, 0xF1u8, 0xF5u8, 0x48u8, 0xDFu8, 0xC2u8,
+            0x62u8, 0xF1u8, 0x75u8, 0x48u8, 0xFCu8, 0xC2u8,
+            0x62u8, 0xF1u8, 0x75u8, 0x48u8, 0xF8u8, 0xC2u8,
+            0x62u8, 0xF1u8, 0x75u8, 0x48u8, 0xDAu8, 0xC2u8,
+            0x62u8, 0xF2u8, 0x75u8, 0x49u8, 0x66u8, 0xC2u8,
+            0x62u8, 0xA2u8, 0x75u8, 0xC3u8, 0x66u8, 0xC2u8,
+            0x62u8, 0xF3u8, 0x7Du8, 0x48u8, 0x25u8, 0xC0u8, 0xFFu8,
+        ].as_slice(),
+    );
+}
+
+-- =============================================================================
+-- 2. End-to-End 64B `u8x64` AVX-512BW (EVEX `0x62`) vs `x86-64-v3` Fallback
+-- =============================================================================
+
+fn build_u8x64_json_scan_graph() -> FlowGraph {
+    var pool = SemanticPool.new();
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    let none_s = Slice<StateChainId>.empty();
+    let out_u64 = [ty_u64];
+
+    var g = FlowGraph.new(make_hw_test_key().physical, SymId.new(1u32).unwrap());
+    let ptr_in = g.alloc_region_arg_val().unwrap();
+    let ptr_out = g.alloc_region_arg_val().unwrap();
+    let root =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p4,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([ptr_in.raw_u32(), ptr_out.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root;
+
+    -- 1. `v = u8x64.loadu(ptr_in)` (`simd_mem` mode=0, width=64, disp=0)
+    let ld_pkt =
+        g
+            .encode_packet(
+                [ptr_in].as_slice(),
+                none_s,
+                out_u64.as_slice(),
+                none_s,
+                [0u32, 64u32, 0u32].as_slice(),
+            );
+    let ld_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_mem,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: ld_pkt,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_val = FlowValId.out_at(ld_id.raw_u32()).unwrap();
+
+    -- 2. `c_quote = const 0x22`, `q_splat = u8x64.splat(0x22)`
+    let c_q_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: 0x22u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let c_q = FlowValId.out_at(c_q_id.raw_u32()).unwrap();
+    let splat_pkt =
+        g
+            .encode_packet(
+                [c_q].as_slice(),
+                none_s,
+                out_u64.as_slice(),
+                none_s,
+                [SimdSubOp.splat.code(), 8u32, 64u32, 0u32].as_slice(),
+            );
+    let splat_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: splat_pkt,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let q_vec = FlowValId.out_at(splat_id.raw_u32()).unwrap();
+
+    -- 3. `m_eq = v.eq(q_vec).to_bitmask()` (`cmpeq_mask` -> `vpcmpeqb k, zmm, zmm` + `kmovq`)
+    let eq_pkt =
+        g
+            .encode_packet(
+                [v_val, q_vec].as_slice(),
+                none_s,
+                out_u64.as_slice(),
+                none_s,
+                [SimdSubOp.cmpeq_mask.code(), 8u32, 64u32, 0u32].as_slice(),
+            );
+    let eq_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: eq_pkt,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let m_eq = FlowValId.out_at(eq_id.raw_u32()).unwrap();
+
+    -- 4. `m_gt = v.gt_s(q_vec).to_bitmask()` (`cmpgt_s_mask` -> `vpcmpgtb k, zmm, zmm` + `kmovq`)
+    let gt_pkt =
+        g
+            .encode_packet(
+                [v_val, q_vec].as_slice(),
+                none_s,
+                out_u64.as_slice(),
+                none_s,
+                [SimdSubOp.cmpgt_s_mask.code(), 8u32, 64u32, 0u32].as_slice(),
+            );
+    let gt_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: gt_pkt,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let m_gt = FlowValId.out_at(gt_id.raw_u32()).unwrap();
+
+    -- 5. `shuf = v.swizzle_dyn(q_vec)` (`shuf_lut` -> `vshufi64x2` + `vpshufb zmm`)
+    let shuf_pkt =
+        g
+            .encode_packet(
+                [v_val, q_vec].as_slice(),
+                none_s,
+                out_u64.as_slice(),
+                none_s,
+                [SimdSubOp.shuf_lut.code(), 8u32, 64u32, 0u32].as_slice(),
+            );
+    let shuf_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: shuf_pkt,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let shuf_v = FlowValId.out_at(shuf_id.raw_u32()).unwrap();
+
+    -- 6. `blended = select(shuf, v, q_vec)` (`select` -> `vpmovb2m` + `vpblendmb`)
+    let blend_pkt =
+        g
+            .encode_packet(
+                [shuf_v, v_val, q_vec].as_slice(),
+                none_s,
+                out_u64.as_slice(),
+                none_s,
+                [SimdSubOp.select.code(), 8u32, 64u32, 0u32].as_slice(),
+            );
+    let blend_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: blend_pkt,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let blend_v = FlowValId.out_at(blend_id.raw_u32()).unwrap();
+
+    -- 7. `u8x64.storeu(ptr_out, blended)` (`simd_mem` mode=2, width=64)
+    let st_pkt =
+        g
+            .encode_packet(
+                [ptr_out, blend_v].as_slice(),
+                none_s,
+                out_u64.as_slice(),
+                none_s,
+                [2u32, 64u32, 0u32].as_slice(),
+            );
+    let st_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_mem,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: st_pkt,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+
+    -- 8. `ret = m_eq | m_gt`
+    let or_pkt =
+        g
+            .encode_packet(
+                [m_eq, m_gt].as_slice(),
+                none_s,
+                out_u64.as_slice(),
+                none_s,
+                [FlowIntBinOp.bit_or.code()].as_slice(),
+            );
+    let or_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: or_pkt,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let ret_val = FlowValId.out_at(or_id.raw_u32()).unwrap();
+    let ret_pkt =
+        g
+            .encode_packet(
+                [ret_val].as_slice(),
+                none_s,
+                Slice<TypeId>.empty(),
+                none_s,
+                Slice<u32>.empty(),
+            );
+    let ret_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: ret_pkt,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+
+    var rrow = g.region_row(root).unwrap();
+    rrow.nodes =
+        g
+            .push_extra_words(
+                [
+                    ld_id.raw_u32(),
+                    c_q_id.raw_u32(),
+                    splat_id.raw_u32(),
+                    eq_id.raw_u32(),
+                    gt_id.raw_u32(),
+                    shuf_id.raw_u32(),
+                    blend_id.raw_u32(),
+                    st_id.raw_u32(),
+                    or_id.raw_u32(),
+                    ret_id.raw_u32(),
+                ].as_slice(),
+            );
+    rrow.results = g.push_extra_words([ret_val.raw_u32()].as_slice());
+    g.try_update_region_row(root, rrow)! {
+        _ => std.panic.panic("update root failed"),
+    }
+    g
+}
+
+test end_to_end_u8x64_avx512bw_emits_evex_and_v3_falls_back_to_avx2 {
+    let g = build_u8x64_json_scan_graph();
+
+    -- A. Track-2 `max-opt` under `x86-64-v4` (AVX-512F + AVX-512BW):
+    var mfunc_v4 = lower_flow_to_mach_x86(
+        g.ref,
+        IselConfig {
+            features: IsaFeatureMask.x86_64_v4(),
+            tuning: TuningSnapshot.zen4(),
+            certified_max_frame: 4096u32,
+        },
+    )! {
+        _ => std.panic.panic("avx512bw isel failed"),
+    }
+    std.panic.assert(count_mach_op(mfunc_v4.ref, X86MachOp.vmovdqu8_zm) >= 1usize);
+    std.panic.assert(count_mach_op(mfunc_v4.ref, X86MachOp.vpbroadcastb_zr) >= 1usize);
+    std.panic.assert(count_mach_op(mfunc_v4.ref, X86MachOp.vpcmpeqb_kzz) >= 1usize);
+    std.panic.assert(count_mach_op(mfunc_v4.ref, X86MachOp.vpcmpgtb_kzz) >= 1usize);
+    std.panic.assert(count_mach_op(mfunc_v4.ref, X86MachOp.kmovq_rk) >= 2usize);
+    std.panic.assert(count_mach_op(mfunc_v4.ref, X86MachOp.vpshufb_zzz) >= 1usize);
+    std.panic.assert(count_mach_op(mfunc_v4.ref, X86MachOp.vpblendmb_zzzk) >= 1usize);
+    std.panic.assert(count_mach_op(mfunc_v4.ref, X86MachOp.vmovdqu8_mz) >= 1usize);
+
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let _ = allocate_chordal(mfunc_v4.ref, target).unwrap();
+    verify_allocation(mfunc_v4.ref, target).unwrap();
+    let out_v4 = emit_mach_func_x86(
+        mfunc_v4.ref,
+        EmitMachConfig {
+            key: make_hw_test_key(),
+            hydrate_group: HydrateGroupId.primary,
+            target: target,
+            features: IsaFeatureMask.x86_64_v4(),
+            tuning: TuningSnapshot.zen4(),
+        },
+    )! {
+        _ => std.panic.panic("avx512bw emit_mach failed"),
+    }
+    if out_v4.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        let bytes = sections.get_ref(0usize).unwrap().bytes.as_slice();
+        -- Verify genuine `0x62` EVEX prefixes are emitted!
+        std.panic.assert(contains_byte_seq(bytes, [0x62u8].as_slice()));
+    } else {
+        std.panic.panic("expected native_sections");
+    }
+
+    -- B. Track-1 `tpde` under `x86-64-v4` (AVX-512F + AVX-512BW):
+    let tpde_v4 = compile_flow_tpde(
+        g.ref,
+        TpdeConfig {
+            key: make_hw_test_key(),
+            hydrate_group: HydrateGroupId.primary,
+            call_conv: CallingConv.sysv64,
+            features: IsaFeatureMask.x86_64_v4(),
+            tuning: TuningSnapshot.zen4(),
+        },
+    )! {
+        _ => std.panic.panic("avx512bw tpde failed"),
+    }
+    if tpde_v4.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        let bytes = sections.get_ref(0usize).unwrap().bytes.as_slice();
+        std.panic.assert(contains_byte_seq(bytes, [0x62u8].as_slice()));
+    } else {
+        std.panic.panic("expected native_sections");
+    }
+
+    -- C. Track-2 `max-opt` under `x86-64-v3` (AVX2 ONLY, NO AVX-512BW):
+    var mfunc_v3 = lower_flow_to_mach_x86(
+        g.ref,
+        IselConfig {
+            features: IsaFeatureMask.x86_64_v3(),
+            certified_max_frame: 4096u32,
+        },
+    )! {
+        _ => std.panic.panic("x86-64-v3 64B fallback isel failed"),
+    }
+    std.panic.assert_eq(count_mach_op(mfunc_v3.ref, X86MachOp.vmovdqu8_zm), 0usize);
+    std.panic.assert_eq(count_mach_op(mfunc_v3.ref, X86MachOp.vpcmpeqb_kzz), 0usize);
+    std.panic.assert(count_mach_op(mfunc_v3.ref, X86MachOp.vmovdqu_ym) >= 2usize);
+    std.panic.assert(count_mach_op(mfunc_v3.ref, X86MachOp.vpmovmskb_ry) >= 4usize);
+    let _ = allocate_chordal(mfunc_v3.ref, target).unwrap();
+    verify_allocation(mfunc_v3.ref, target).unwrap();
+    let out_v3 = emit_mach_func_x86(
+        mfunc_v3.ref,
+        EmitMachConfig {
+            key: make_hw_test_key(),
+            hydrate_group: HydrateGroupId.primary,
+            target: target,
+            features: IsaFeatureMask.x86_64_v3(),
+        },
+    )! {
+        _ => std.panic.panic("x86-64-v3 emit_mach failed"),
+    }
+    if out_v3.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        let bytes = sections.get_ref(0usize).unwrap().bytes.as_slice();
+        -- Must NOT contain EVEX `0x62` `vmovdqu8` / `vpcmpeqb` prefixes!
+        std.panic.assert(not contains_byte_seq(bytes, [0x62u8, 0xF1u8].as_slice()));
+        std.panic.assert(not contains_byte_seq(bytes, [0x62u8, 0xF2u8].as_slice()));
+    } else {
+        std.panic.panic("expected native_sections");
+    }
+}
+
+fn host_supports_cpu_flag(flag: str) -> bool {
+    return false while not host_is_x86_64_linux();
+    let cpu = std.fs.read_to_string("/proc/cpuinfo")! {
+        _ => return false,
+    }
+    cpu.contains(flag)
+}
+
+fn build_u8x64_oracle_graph() -> FlowGraph {
+    var pool = SemanticPool.new();
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    let none_s = Slice<StateChainId>.empty();
+    let out_u64 = [ty_u64];
+
+    -- `fn(buf_in: *u8, idx_in: *u8, buf_out: *u8) -> u64` (SysV64: rdi, rsi, rdx)
+    var g = FlowGraph.new(make_hw_test_key().physical, SymId.new(43u32).unwrap());
+    let ptr_in = g.alloc_region_arg_val().unwrap();
+    let ptr_idx = g.alloc_region_arg_val().unwrap();
+    let ptr_out = g.alloc_region_arg_val().unwrap();
+    let root =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p4,
+                    owner_node: null,
+                    parent: null,
+                    args:
+                        g
+                            .push_extra_words(
+                                [ptr_in.raw_u32(), ptr_idx.raw_u32(), ptr_out.raw_u32()].as_slice(),
+                            ),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root;
+
+    let ld_v =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_mem,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g.encode_packet([ptr_in].as_slice(), none_s, out_u64.as_slice(), none_s, [0u32, 64u32, 0u32].as_slice()),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_val = FlowValId.out_at(ld_v.raw_u32()).unwrap();
+
+    let ld_idx =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_mem,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g.encode_packet([ptr_idx].as_slice(), none_s, out_u64.as_slice(), none_s, [0u32, 64u32, 0u32].as_slice()),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let idx_val = FlowValId.out_at(ld_idx.raw_u32()).unwrap();
+
+    let c_q =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: 0x22u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let c_ctrl =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: 0x20u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let q_splat =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data:
+                        g
+                            .encode_packet(
+                                [FlowValId.out_at(c_q.raw_u32()).unwrap()].as_slice(),
+                                none_s,
+                                out_u64.as_slice(),
+                                none_s,
+                                [SimdSubOp.splat.code(), 8u32, 64u32, 0u32].as_slice(),
+                            ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let q_vec = FlowValId.out_at(q_splat.raw_u32()).unwrap();
+
+    let ctrl_splat =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data:
+                        g
+                            .encode_packet(
+                                [FlowValId.out_at(c_ctrl.raw_u32()).unwrap()].as_slice(),
+                                none_s,
+                                out_u64.as_slice(),
+                                none_s,
+                                [SimdSubOp.splat.code(), 8u32, 64u32, 0u32].as_slice(),
+                            ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let ctrl_vec = FlowValId.out_at(ctrl_splat.raw_u32()).unwrap();
+
+    -- Bitmasks: quotes (`== 0x22`) | control chars (`< 0x20` unsigned!)
+    let m_eq_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data:
+                        g
+                            .encode_packet(
+                                [v_val, q_vec].as_slice(),
+                                none_s,
+                                out_u64.as_slice(),
+                                none_s,
+                                [SimdSubOp.cmpeq_mask.code(), 8u32, 64u32, 0u32].as_slice(),
+                            ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let m_lt_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data:
+                        g
+                            .encode_packet(
+                                [v_val, ctrl_vec].as_slice(),
+                                none_s,
+                                out_u64.as_slice(),
+                                none_s,
+                                [SimdSubOp.cmplt_u_mask.code(), 8u32, 64u32, 0u32].as_slice(),
+                            ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    -- Vector ops: `shuf = swizzle_dyn(v, idx)`, `eq_v = cmpeq(v, q_vec)`, `out = select(eq_v, idx, shuf)`
+    let shuf_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data:
+                        g
+                            .encode_packet(
+                                [v_val, idx_val].as_slice(),
+                                none_s,
+                                out_u64.as_slice(),
+                                none_s,
+                                [SimdSubOp.shuf_lut.code(), 8u32, 64u32, 0u32].as_slice(),
+                            ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let eq_vec_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data:
+                        g
+                            .encode_packet(
+                                [v_val, q_vec].as_slice(),
+                                none_s,
+                                out_u64.as_slice(),
+                                none_s,
+                                [SimdSubOp.cmpeq.code(), 8u32, 64u32, 0u32].as_slice(),
+                            ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let sel_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data:
+                        g
+                            .encode_packet(
+                                [
+                                    FlowValId.out_at(eq_vec_id.raw_u32()).unwrap(),
+                                    idx_val,
+                                    FlowValId.out_at(shuf_id.raw_u32()).unwrap(),
+                                ].as_slice(),
+                                none_s,
+                                out_u64.as_slice(),
+                                none_s,
+                                [SimdSubOp.select.code(), 8u32, 64u32, 0u32].as_slice(),
+                            ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let st_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_mem,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data:
+                        g
+                            .encode_packet(
+                                [ptr_out, FlowValId.out_at(sel_id.raw_u32()).unwrap()].as_slice(),
+                                none_s,
+                                out_u64.as_slice(),
+                                none_s,
+                                [2u32, 64u32, 0u32].as_slice(),
+                            ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let or_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data:
+                        g
+                            .encode_packet(
+                                [
+                                    FlowValId.out_at(m_eq_id.raw_u32()).unwrap(),
+                                    FlowValId.out_at(m_lt_id.raw_u32()).unwrap(),
+                                ].as_slice(),
+                                none_s,
+                                out_u64.as_slice(),
+                                none_s,
+                                [FlowIntBinOp.bit_or.code()].as_slice(),
+                            ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let ret_val = FlowValId.out_at(or_id.raw_u32()).unwrap();
+    let ret_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g.encode_packet([ret_val].as_slice(), none_s, Slice<TypeId>.empty(), none_s, Slice<u32>.empty()),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+
+    var rrow = g.region_row(root).unwrap();
+    rrow.nodes =
+        g
+            .push_extra_words(
+                [
+                    ld_v.raw_u32(),
+                    ld_idx.raw_u32(),
+                    c_q.raw_u32(),
+                    c_ctrl.raw_u32(),
+                    q_splat.raw_u32(),
+                    ctrl_splat.raw_u32(),
+                    m_eq_id.raw_u32(),
+                    m_lt_id.raw_u32(),
+                    shuf_id.raw_u32(),
+                    eq_vec_id.raw_u32(),
+                    sel_id.raw_u32(),
+                    st_id.raw_u32(),
+                    or_id.raw_u32(),
+                    ret_id.raw_u32(),
+                ].as_slice(),
+            );
+    rrow.results = g.push_extra_words([ret_val.raw_u32()].as_slice());
+    g.try_update_region_row(root, rrow)! {
+        _ => std.panic.panic("update oracle root failed"),
+    }
+    g
+}
+
+test end_to_end_u8x64_avx512bw_and_v3_native_oracle_execution {
+    let g = build_u8x64_oracle_graph();
+
+    -- Build 64B JSON-like test input + 64B cross-lane swizzle indices (including OOB >= 64).
+    var buf_in = Vec<u8>.new();
+    var buf_idx = Vec<u8>.new();
+    for i in 0usize..64usize {
+        let ch: u8 = when {
+            i == 0usize or i == 17usize or i == 31usize or i == 32usize or i == 63usize => 0x22u8, -- '"'
+            i == 3usize or i == 19usize or i == 45usize or i == 62usize => (i % 31usize).as(u8), -- < 0x20 ctrl
+            i == 7usize or i == 40usize => 0xFFu8, -- high-bit UTF-8 (>= 0x80)
+            else => (0x30usize + (i % 48usize)).as(u8),
+        }
+        buf_in.push(ch);
+        let ix: u8 =
+            if i % 9usize == 0usize {
+                70u8
+            } else {
+                builtin.math.bit_xor(63usize - i, 0x15usize).as(u8)
+            }
+        buf_idx.push(ix);
+    }
+
+    -- Compute scalar oracle for both 64-bit mask and 64-byte output vector:
+    var expected_mask = 0u64;
+    var expected_out = Vec<u8>.new();
+    for i in 0usize..64usize {
+        let v = buf_in.get(i).unwrap();
+        let ix = buf_idx.get(i).unwrap();
+        if v == 0x22u8 or v < 0x20u8 {
+            expected_mask = builtin.math.bit_or(expected_mask, 1u64.wrapping_shl(i.as(u32)));
+        }
+        let shuf_b = if ix < 64u8 { buf_in.get(ix.as(usize)).unwrap() } else { 0u8 }
+        expected_out.push(if v == 0x22u8 { ix } else { shuf_b });
+    }
+
+    -- Execute AVX-512BW (x86-64-v4) Track-2 `max-opt` AND Track-1 `tpde` on real silicon!
+    if host_supports_cpu_flag(" avx512bw ") {
+        let target = RegTargetConfig.x86_64_sysv();
+        var mf4 = lower_flow_to_mach_x86(
+            g.ref,
+            IselConfig {
+                call_conv: CallingConv.sysv64,
+                features: IsaFeatureMask.x86_64_v4(),
+                tuning: TuningSnapshot.zen4(),
+                certified_max_frame: 4096u32,
+            },
+        )! {
+            _ => std.panic.panic("v4 oracle isel failed"),
+        }
+        let _ = allocate_chordal(mf4.ref, target).unwrap();
+        verify_allocation(mf4.ref, target).unwrap();
+        let out4 = emit_mach_func_x86(
+            mf4.ref,
+            EmitMachConfig {
+                key: make_hw_test_key(),
+                hydrate_group: HydrateGroupId.primary,
+                target: target,
+                features: IsaFeatureMask.x86_64_v4(),
+                tuning: TuningSnapshot.zen4(),
+            },
+        )! {
+            _ => std.panic.panic("v4 oracle emit failed"),
+        }
+        if out4.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+            let code = sections.get_ref(0usize).unwrap().bytes.as_slice();
+            std.panic.assert(contains_byte_seq(code, [0x62u8].as_slice()));
+            let (got_out, got_mask) =
+                run_x86_64_fn_3ptrs("avx512_opt", code, buf_in.as_slice(), buf_idx.as_slice(), 64usize);
+            std.panic.assert_eq(got_mask, expected_mask);
+            for i in 0usize..64usize {
+                std.panic.assert_eq(got_out.get(i).unwrap(), expected_out.get(i).unwrap());
+            }
+        } else {
+            std.panic.panic("expected native_sections");
+        }
+
+        let tpde4 = compile_flow_tpde(
+            g.ref,
+            TpdeConfig {
+                key: make_hw_test_key(),
+                hydrate_group: HydrateGroupId.primary,
+                call_conv: CallingConv.sysv64,
+                features: IsaFeatureMask.x86_64_v4(),
+                tuning: TuningSnapshot.zen4(),
+            },
+        )! {
+            _ => std.panic.panic("v4 oracle tpde failed"),
+        }
+        if tpde4.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+            let code = sections.get_ref(0usize).unwrap().bytes.as_slice();
+            std.panic.assert(contains_byte_seq(code, [0x62u8].as_slice()));
+            let (got_out, got_mask) =
+                run_x86_64_fn_3ptrs("avx512_tpde", code, buf_in.as_slice(), buf_idx.as_slice(), 64usize);
+            std.panic.assert_eq(got_mask, expected_mask);
+            for i in 0usize..64usize {
+                std.panic.assert_eq(got_out.get(i).unwrap(), expected_out.get(i).unwrap());
+            }
+        } else {
+            std.panic.panic("expected native_sections");
+        }
+    }
+
+    -- Execute x86-64-v3 (2x256-bit AVX2 fallback) Track-2 `max-opt` AND Track-1 `tpde` on real silicon!
+    if host_supports_cpu_flag(" avx2 ") {
+        let target = RegTargetConfig.x86_64_sysv();
+        var mf3 = lower_flow_to_mach_x86(
+            g.ref,
+            IselConfig {
+                call_conv: CallingConv.sysv64,
+                features: IsaFeatureMask.x86_64_v3(),
+                certified_max_frame: 4096u32,
+            },
+        )! {
+            _ => std.panic.panic("v3 oracle isel failed"),
+        }
+        let _ = allocate_chordal(mf3.ref, target).unwrap();
+        verify_allocation(mf3.ref, target).unwrap();
+        let out3 = emit_mach_func_x86(
+            mf3.ref,
+            EmitMachConfig {
+                key: make_hw_test_key(),
+                hydrate_group: HydrateGroupId.primary,
+                target: target,
+                features: IsaFeatureMask.x86_64_v3(),
+            },
+        )! {
+            _ => std.panic.panic("v3 oracle emit failed"),
+        }
+        if out3.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+            let code = sections.get_ref(0usize).unwrap().bytes.as_slice();
+            let (got_out, got_mask) =
+                run_x86_64_fn_3ptrs("avx2_512_opt", code, buf_in.as_slice(), buf_idx.as_slice(), 64usize);
+            std.panic.assert_eq(got_mask, expected_mask);
+            for i in 0usize..64usize {
+                std.panic.assert_eq(got_out.get(i).unwrap(), expected_out.get(i).unwrap());
+            }
+        } else {
+            std.panic.panic("expected native_sections");
+        }
+
+        let tpde3 = compile_flow_tpde(
+            g.ref,
+            TpdeConfig {
+                key: make_hw_test_key(),
+                hydrate_group: HydrateGroupId.primary,
+                call_conv: CallingConv.sysv64,
+                features: IsaFeatureMask.x86_64_v3(),
+            },
+        )! {
+            _ => std.panic.panic("v3 oracle tpde failed"),
+        }
+        if tpde3.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+            let code = sections.get_ref(0usize).unwrap().bytes.as_slice();
+            let (got_out, got_mask) =
+                run_x86_64_fn_3ptrs("avx2_512_tpde", code, buf_in.as_slice(), buf_idx.as_slice(), 64usize);
+            std.panic.assert_eq(got_mask, expected_mask);
+            for i in 0usize..64usize {
+                std.panic.assert_eq(got_out.get(i).unwrap(), expected_out.get(i).unwrap());
+            }
+        } else {
+            std.panic.panic("expected native_sections");
+        }
+    }
+}
+
+test vec512_stack_spill_reload_emits_evex_vmovdqu8 {
+    var f = MachFunc.new(SymId.empty);
+    let b0 = f.add_block().unwrap();
+    let slot = f
+        .add_spill_slot(
+            SpillSlotDesc { size_bytes: 64u32, align_bytes: 64u32, kind: SpillSlotKind.spill },
+        )
+        .unwrap();
+    let vz = f.new_vreg(RegClass.vec512).unwrap();
+    let i0 = f.push_inst(X86MachOp.vpxor_zero_z.code(), [MachOperand.def_reg(vz, RegClass.vec512)].as_slice()).unwrap();
+    var rf = MachInstFlags.empty();
+    rf.is_terminator = true;
+    let i1 = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = rf).unwrap();
+    f
+        .set_block_contents(
+            b0,
+            [i0, i1].as_slice(),
+            Slice<luna_mach_ir.VReg>.empty(),
+            Slice<luna_mach_ir.MachBlockId>.empty(),
+            Slice<luna_mach_ir.MachBlockId>.empty(),
+            Slice<luna_mach_ir.VReg>.empty(),
+        )
+        .unwrap();
+    let z0 = PReg.vec_reg(0u8).unwrap();
+    let z1 = PReg.vec_reg(1u8).unwrap();
+    f.assign_vreg(vz, PhysLoc.from_reg(z0)).unwrap();
+    -- Record explicit 64B spill (`zmm0 -> slot`) and reload (`slot -> zmm1`) edits!
+    f
+        .record_edit(
+            luna_mach_ir.EditMove {
+                block: b0,
+                pos_in_block: 0u32,
+                before_inst: false,
+                src: PhysLoc.from_reg(z0),
+                dst: PhysLoc.from_stack(slot.raw_u32()).unwrap(),
+                reg_class: RegClass.vec512,
+            },
+        );
+    f
+        .record_edit(
+            luna_mach_ir.EditMove {
+                block: b0,
+                pos_in_block: 1u32,
+                before_inst: true,
+                src: PhysLoc.from_stack(slot.raw_u32()).unwrap(),
+                dst: PhysLoc.from_reg(z1),
+                reg_class: RegClass.vec512,
+            },
+        );
+    let out = emit_mach_func_x86(
+        f.ref,
+        EmitMachConfig {
+            key: make_hw_test_key(),
+            hydrate_group: HydrateGroupId.primary,
+            features: IsaFeatureMask.x86_64_v4(),
+        },
+    )! {
+        _ => std.panic.panic("vec512 spill/reload emit failed"),
+    }
+    std.panic.assert(out.layout.total_frame_bytes >= 64u32);
+    if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        let bytes = sections.get_ref(0usize).unwrap().bytes.as_slice();
+        -- Must contain EVEX `vmovdqu8` store (`62 f1 7f 48 7f`) and reload (`62 f1 7f 48 6f`)!
+        std.panic.assert(contains_byte_seq(bytes, [0x62u8, 0xF1u8, 0x7Fu8, 0x48u8, 0x7Fu8].as_slice()));
+        std.panic.assert(contains_byte_seq(bytes, [0x62u8, 0xF1u8, 0x7Fu8, 0x48u8, 0x6Fu8].as_slice()));
+    } else {
+        std.panic.panic("expected native_sections");
+    }
+}
+
+-- =============================================================================
+-- 3. LLVM Schedule Model Comparison & TuningFlags Toggle Tests
+-- =============================================================================
+
+test llvm_schedule_models_differ_across_zen4_skylake_sandybridge {
+    -- `lea_sib` (3-op LEA): 1 cycle on Zen 4 vs 3 cycles on Skylake & Sandy Bridge!
+    std.panic.assert_eq(x86_post_ra_desc_for(Model.zen4, X86MachOp.lea_sib.code()).latency, 1u8);
+    std.panic.assert_eq(x86_post_ra_desc_for(Model.skylake_client, X86MachOp.lea_sib.code()).latency, 3u8);
+    std.panic.assert_eq(x86_post_ra_desc_for(Model.sandy_bridge, X86MachOp.lea_sib.code()).latency, 3u8);
+
+    -- Verify `x86_core_op_costs` populates non-zero costs directly from LLVM scheduling tables:
+    let c_zen4 = x86_core_op_costs(Model.zen4);
+    let c_skl = x86_core_op_costs(Model.skylake_client);
+    let c_snb = x86_core_op_costs(Model.sandy_bridge);
+    std.panic.assert_eq(c_zen4.lea_3op.latency_x10, 10u16);
+    std.panic.assert_eq(c_skl.lea_3op.latency_x10, 30u16);
+    std.panic.assert_eq(c_snb.lea_3op.latency_x10, 30u16);
+    std.panic.assert(c_zen4.int_mul.latency_x10 >= 20u16);
+    std.panic.assert(c_zen4.fp_div.latency_x10 >= 100u16);
+    std.panic.assert(c_skl.fp_div.latency_x10 >= 100u16);
+    std.panic.assert(c_snb.fp_div.latency_x10 >= 100u16);
+    std.panic.assert(x86_pre_ra_latency_for(Model.zen4, X86MachOp.vmovdqu8_zm.code()) >= 4u16);
+    std.panic.assert(x86_pre_ra_latency_for(Model.skylake_server, X86MachOp.vpshufb_zzz.code()) >= 1u16);
+}
+
+test tuning_false_deps_popcnt_toggle_emits_xor_only_when_enabled {
+    var f = MachFunc.new(SymId.empty);
+    let b0 = f.add_block().unwrap();
+    let v_src = f.new_vreg(RegClass.gpr64).unwrap();
+    let v_dst = f.new_vreg(RegClass.gpr64).unwrap();
+    var pf = MachInstFlags.empty();
+    pf.defs_flags = true;
+    let i0 = f
+        .push_inst(
+            X86MachOp.popcnt_rr64.code(),
+            [
+                MachOperand.def_reg(v_dst, RegClass.gpr64),
+                MachOperand.use_reg(v_src, RegClass.gpr64),
+            ].as_slice(),
+            .flags = pf,
+        )
+        .unwrap();
+    var rf = MachInstFlags.empty();
+    rf.is_terminator = true;
+    let i1 = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = rf).unwrap();
+    f
+        .set_block_contents(
+            b0,
+            [i0, i1].as_slice(),
+            Slice<luna_mach_ir.VReg>.empty(),
+            Slice<luna_mach_ir.MachBlockId>.empty(),
+            Slice<luna_mach_ir.MachBlockId>.empty(),
+            Slice<luna_mach_ir.VReg>.empty(),
+        )
+        .unwrap();
+    -- Assign `dst = rax`, `src = rdi` (`dst != src`) so `xor eax, eax` (`31 C0`) is emitted iff `false_deps_popcnt` is true!
+    f.assign_vreg(v_src, PhysLoc.from_reg(PReg.gp(7u8).unwrap())).unwrap();
+    f.assign_vreg(v_dst, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
+
+    -- Skylake (`false_deps_popcnt = true`): MUST emit `xor eax, eax` (`31 C0`) before `popcnt rax, rdi` (`F3 48 0F B8 C7`)!
+    let out_skl = emit_mach_func_x86(
+        f.ref,
+        EmitMachConfig {
+            key: make_hw_test_key(),
+            hydrate_group: HydrateGroupId.primary,
+            features: IsaFeatureMask.x86_64_v3(),
+            tuning: TuningSnapshot.skylake(),
+        },
+    )! {
+        _ => std.panic.panic("skylake popcnt emit failed"),
+    }
+    if out_skl.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        let bytes = sections.get_ref(0usize).unwrap().bytes.as_slice();
+        std.panic.assert(
+            contains_byte_seq(bytes, [0x31u8, 0xC0u8, 0xF3u8, 0x48u8, 0x0Fu8, 0xB8u8, 0xC7u8].as_slice()),
+        );
+    } else {
+        std.panic.panic("expected native_sections");
+    }
+
+    -- Zen 4 (`false_deps_popcnt = false`): MUST NOT emit `xor eax, eax` before `popcnt rax, rdi`!
+    let out_zen4 = emit_mach_func_x86(
+        f.ref,
+        EmitMachConfig {
+            key: make_hw_test_key(),
+            hydrate_group: HydrateGroupId.primary,
+            features: IsaFeatureMask.x86_64_v3(),
+            tuning: TuningSnapshot.zen4(),
+        },
+    )! {
+        _ => std.panic.panic("zen4 popcnt emit failed"),
+    }
+    if out_zen4.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        let bytes = sections.get_ref(0usize).unwrap().bytes.as_slice();
+        std.panic.assert(not contains_byte_seq(bytes, [0x31u8, 0xC0u8].as_slice()));
+        std.panic.assert(contains_byte_seq(bytes, [0xF3u8, 0x48u8, 0x0Fu8, 0xB8u8, 0xC7u8].as_slice()));
+    } else {
+        std.panic.panic("expected native_sections");
+    }
+}
+
+test tuning_vzeroupper_and_max_nop_bytes_gating {
+    -- 1. `vzeroupper` gate: wide AVX2 def + `ret` emits `C5 F8 77` ONLY when `flags.vzeroupper == true`!
+    var f = MachFunc.new(SymId.empty);
+    let b0 = f.add_block().unwrap();
+    let vy = f.new_vreg(RegClass.vec256).unwrap();
+    let i0 = f
+        .push_inst(
+            X86MachOp.vpcmpeqd_ones_y.code(),
+            [MachOperand.def_reg(vy, RegClass.vec256)].as_slice(),
+        )
+        .unwrap();
+    var rf = MachInstFlags.empty();
+    rf.is_terminator = true;
+    let i1 = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = rf).unwrap();
+    f
+        .set_block_contents(
+            b0,
+            [i0, i1].as_slice(),
+            Slice<luna_mach_ir.VReg>.empty(),
+            Slice<luna_mach_ir.MachBlockId>.empty(),
+            Slice<luna_mach_ir.MachBlockId>.empty(),
+            Slice<luna_mach_ir.VReg>.empty(),
+        )
+        .unwrap();
+    f.assign_vreg(vy, PhysLoc.from_reg(PReg.vec_reg(0u8).unwrap())).unwrap();
+
+    let snap_on = TuningSnapshot { flags: TuningFlags { vzeroupper: true } }.finalize();
+    let snap_off = TuningSnapshot { flags: TuningFlags { vzeroupper: false } }.finalize();
+    let out_on = emit_mach_func_x86(
+        f.ref,
+        EmitMachConfig {
+            key: make_hw_test_key(),
+            hydrate_group: HydrateGroupId.primary,
+            features: IsaFeatureMask.x86_64_v3(),
+            tuning: snap_on,
+        },
+    )! {
+        _ => std.panic.panic("vzeroupper on emit failed"),
+    }
+    let out_off = emit_mach_func_x86(
+        f.ref,
+        EmitMachConfig {
+            key: make_hw_test_key(),
+            hydrate_group: HydrateGroupId.primary,
+            features: IsaFeatureMask.x86_64_v3(),
+            tuning: snap_off,
+        },
+    )! {
+        _ => std.panic.panic("vzeroupper off emit failed"),
+    }
+    if out_on.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        std.panic.assert(
+            contains_byte_seq(sections.get_ref(0usize).unwrap().bytes.as_slice(), [0xC5u8, 0xF8u8, 0x77u8].as_slice()),
+        );
+    } else {
+        std.panic.panic("expected native_sections");
+    }
+    if out_off.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        std.panic.assert(
+            not contains_byte_seq(sections.get_ref(0usize).unwrap().bytes.as_slice(), [0xC5u8, 0xF8u8, 0x77u8].as_slice()),
+        );
+    } else {
+        std.panic.panic("expected native_sections");
+    }
+
+    -- 2. `fast_15bytenop` vs `fast_11bytenop` vs default 8B NOP cap:
+    var b15 = CodeBuffer.new();
+    b15.max_nop_bytes = TuningFlags { fast_15bytenop: true }.max_nop_bytes();
+    b15.emit_nop_pad(15usize);
+    let r15 = b15.finish().unwrap();
+    std.panic.assert_eq(r15.len(), 15usize);
+    -- Single 15B NOP has 6 leading `0x66` prefixes followed by `0x2E 0x0F 0x1F 0x84`.
+    std.panic.assert_eq(r15.as_bytes()[5usize].*, 0x66u8);
+    std.panic.assert_eq(r15.as_bytes()[6usize].*, 0x2Eu8);
+
+    var b11 = CodeBuffer.new();
+    b11.max_nop_bytes = TuningFlags { fast_11bytenop: true }.max_nop_bytes();
+    b11.emit_nop_pad(15usize);
+    let r11 = b11.finish().unwrap();
+    std.panic.assert_eq(r11.len(), 15usize);
+    -- Split into 11B NOP (2x `0x66` + `0x2E ...`) + 4B NOP (`0x0F 0x1F 0x40 0x00`)!
+    std.panic.assert_eq(r11.as_bytes()[1usize].*, 0x66u8);
+    std.panic.assert_eq(r11.as_bytes()[2usize].*, 0x2Eu8);
+    std.panic.assert_eq(r11.as_bytes()[11usize].*, 0x0Fu8);
+    std.panic.assert_eq(r11.as_bytes()[12usize].*, 0x1Fu8);
+    std.panic.assert_eq(r11.as_bytes()[13usize].*, 0x40u8);
+}
+
+test tuning_slow_3ops_lea_splits_on_skylake_and_keeps_on_zen4 {
+    var pool = SemanticPool.new();
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    let none_s = Slice<StateChainId>.empty();
+    let out_u64 = [ty_u64];
+
+    -- Build `base + (idx * 8) + 24` -> 3-operand LEA candidate `[base + idx*8 + 24]`!
+    var g = FlowGraph.new(make_hw_test_key().physical, SymId.new(2u32).unwrap());
+    let base_v = g.alloc_region_arg_val().unwrap();
+    let idx_v = g.alloc_region_arg_val().unwrap();
+    let root =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p4,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([base_v.raw_u32(), idx_v.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root;
+
+    let c8_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: 8u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let c24_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: 24u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let mul_pkt =
+        g
+            .encode_packet(
+                [idx_v, FlowValId.out_at(c8_id.raw_u32()).unwrap()].as_slice(),
+                none_s,
+                out_u64.as_slice(),
+                none_s,
+                [FlowIntBinOp.int_mul.code()].as_slice(),
+            );
+    let mul_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: mul_pkt,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let add1_pkt =
+        g
+            .encode_packet(
+                [base_v, FlowValId.out_at(mul_id.raw_u32()).unwrap()].as_slice(),
+                none_s,
+                out_u64.as_slice(),
+                none_s,
+                [FlowIntBinOp.int_add.code()].as_slice(),
+            );
+    let add1_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: add1_pkt,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let add2_pkt =
+        g
+            .encode_packet(
+                [
+                    FlowValId.out_at(add1_id.raw_u32()).unwrap(),
+                    FlowValId.out_at(c24_id.raw_u32()).unwrap(),
+                ].as_slice(),
+                none_s,
+                out_u64.as_slice(),
+                none_s,
+                [FlowIntBinOp.int_add.code()].as_slice(),
+            );
+    let add2_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: add2_pkt,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let ret_val = FlowValId.out_at(add2_id.raw_u32()).unwrap();
+    let ret_pkt =
+        g
+            .encode_packet(
+                [ret_val].as_slice(),
+                none_s,
+                Slice<TypeId>.empty(),
+                none_s,
+                Slice<u32>.empty(),
+            );
+    let ret_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: ret_pkt,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var rrow = g.region_row(root).unwrap();
+    rrow.nodes =
+        g
+            .push_extra_words(
+                [
+                    c8_id.raw_u32(),
+                    c24_id.raw_u32(),
+                    mul_id.raw_u32(),
+                    add1_id.raw_u32(),
+                    add2_id.raw_u32(),
+                    ret_id.raw_u32(),
+                ].as_slice(),
+            );
+    rrow.results = g.push_extra_words([ret_val.raw_u32()].as_slice());
+    g.try_update_region_row(root, rrow)! {
+        _ => std.panic.panic("update root failed"),
+    }
+
+    -- Zen 4 (`slow_3ops_lea = false`): single 3-op `lea_sib` with non-zero disp, 0 `lea_disp`!
+    let f_zen4 = lower_flow_to_mach_x86(
+        g.ref,
+        IselConfig { features: IsaFeatureMask.x86_64_v3(), tuning: TuningSnapshot.zen4() },
+    )! {
+        _ => std.panic.panic("zen4 lea isel failed"),
+    }
+    std.panic.assert_eq(count_mach_op(f_zen4.ref, X86MachOp.lea_sib), 1usize);
+    std.panic.assert_eq(count_mach_op(f_zen4.ref, X86MachOp.lea_disp), 0usize);
+
+    -- Skylake (`slow_3ops_lea = true`): splits 3-op LEA into 2-op `lea_sib(..., 0)` + `lea_disp(..., 24)`!
+    let f_skl = lower_flow_to_mach_x86(
+        g.ref,
+        IselConfig { features: IsaFeatureMask.x86_64_v3(), tuning: TuningSnapshot.skylake() },
+    )! {
+        _ => std.panic.panic("skylake lea isel failed"),
+    }
+    std.panic.assert_eq(count_mach_op(f_skl.ref, X86MachOp.lea_sib), 1usize);
+    std.panic.assert_eq(count_mach_op(f_skl.ref, X86MachOp.lea_disp), 1usize);
+}
+
+-- =============================================================================
+-- 4. Automated LLVM `Entry.requirements` vs `IsaFeatureMask` Legality Cross-Check
+-- =============================================================================
+
+test all_x86_mach_ops_pass_llvm_requirements_legality_cross_check {
+    var checked = 0usize;
+    for raw in 0u16..=360u16 {
+        let op? = X86MachOp.from_code(raw) else { continue; }
+        -- Every `X86MachOp` MUST have an explicit LLVM `Instruction` mapping:
+        std.panic.assert(x86_mach_op_llvm_inst(op).is_some());
+        -- Every LLVM `Entry.requirements` predicate MUST be satisfied by `x86_mach_op_required_features(op)`:
+        std.panic.assert(verify_x86_mach_op_legality(op));
+        checked += 1usize;
+    }
+    std.panic.assert_eq(checked, 361usize);
+
+    -- Negative sanity check: AVX-512DQ instruction (`vpmovm2d_zrk`) requires `.has_dqi`,
+    -- which is NOT in `IsaFeatureMask.x86_64_v4()` and MUST be rejected by the legality checker!
+    let v4 = IsaFeatureMask.x86_64_v4();
+    let dq_preds = Instruction.vpmovm2d_zrk.predicates();
+    var all_ok = true;
+    for i in 0usize..dq_preds.len() {
+        let p? = dq_preds[i].* else { break; }
+        if not llvm_predicate_satisfied_by(p, v4) {
+            all_ok = false;
+            break;
+        }
+    }
+    std.panic.assert(not all_ok);
+}
+
+test avx512_json_scan_zero_and_neg1_korq_fusion_zmm_remat_and_jit {
+    -- End-to-end 64-lane JSON string-scan kernel:
+    --   m = ((v == '"') & u64.MAX) | ((v == '\\') & u64.MAX) | ((v <= 0x1f) & u64.MAX)
+    -- Proves:
+    -- 1. Zero `and_ri32` / `and_ri32_w32` (Defect 2 eliminated!).
+    -- 2. `korq_kkk == 2`, `kmovq_rk == 1`, `or_rr64 == 0` (Defect 3 fused!).
+    -- 3. `mark_immediate_remats(.recipes = true)` marks all 3 `vpbroadcastb_zr` constants!
+    -- 4. Native AVX-512BW JIT execution on host silicon matches exact scalar oracle,
+    --    including post-call RIP-relative `vpbroadcastb zmm, [rip + rel32]` rematerialization!
+    var pool = SemanticPool.new();
+    let ty_ptr = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let ty_u8 = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    let ty_v64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    var g = FlowGraph.new(make_hw_test_key().physical, SymId.empty);
+    let p_in = g.alloc_region_arg_val().unwrap();
+    let p_idx = g.alloc_region_arg_val().unwrap();
+    let p_out = g.alloc_region_arg_val().unwrap();
+    let root =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p1,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([p_in.raw_u32(), p_idx.raw_u32(), p_out.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root;
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    let none_v = Slice<FlowValId>.empty();
+    let none_s = Slice<StateChainId>.empty();
+    let out_u64 = [ty_u64];
+    let out_v64 = [ty_v64];
+
+    let ld_v =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.mem_load,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_v64,
+                    data: g.encode_packet([p_in].as_slice(), none_s, out_v64.as_slice(), none_s, [0u32, 64u32].as_slice()),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let c_q =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root,
+                    result_ty: ty_u8,
+                    data: 0x22u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let c_bs =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root,
+                    result_ty: ty_u8,
+                    data: 0x5Cu64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let c_ctrl =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root,
+                    result_ty: ty_u8,
+                    data: 0x1Fu64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let c_all1 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: 0xFFFF_FFFF_FFFF_FFFFu64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let q_splat =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_v64,
+                    data: g.encode_packet([FlowValId.out_at(c_q.raw_u32()).unwrap()].as_slice(), none_s, out_v64.as_slice(), none_s, [SimdSubOp.splat.code(), 8u32, 64u32, 0u32].as_slice()),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let bs_splat =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_v64,
+                    data: g.encode_packet([FlowValId.out_at(c_bs.raw_u32()).unwrap()].as_slice(), none_s, out_v64.as_slice(), none_s, [SimdSubOp.splat.code(), 8u32, 64u32, 0u32].as_slice()),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let ctrl_splat =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_v64,
+                    data: g.encode_packet([FlowValId.out_at(c_ctrl.raw_u32()).unwrap()].as_slice(), none_s, out_v64.as_slice(), none_s, [SimdSubOp.splat.code(), 8u32, 64u32, 0u32].as_slice()),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let m_q =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g.encode_packet([FlowValId.out_at(ld_v.raw_u32()).unwrap(), FlowValId.out_at(q_splat.raw_u32()).unwrap()].as_slice(), none_s, out_u64.as_slice(), none_s, [SimdSubOp.cmpeq_mask.code(), 8u32, 64u32, 0u32].as_slice()),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let m_bs =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g.encode_packet([FlowValId.out_at(ld_v.raw_u32()).unwrap(), FlowValId.out_at(bs_splat.raw_u32()).unwrap()].as_slice(), none_s, out_u64.as_slice(), none_s, [SimdSubOp.cmpeq_mask.code(), 8u32, 64u32, 0u32].as_slice()),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let m_ctrl =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g.encode_packet([FlowValId.out_at(ld_v.raw_u32()).unwrap(), FlowValId.out_at(ctrl_splat.raw_u32()).unwrap()].as_slice(), none_s, out_u64.as_slice(), none_s, [SimdSubOp.cmple_u_mask.code(), 8u32, 64u32, 0u32].as_slice()),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    -- Emulate `Mask<64>.from_bitmask(raw)` (`raw & u64.MAX`) on all 3 masks!
+    let a_q =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g.encode_packet([FlowValId.out_at(m_q.raw_u32()).unwrap(), FlowValId.out_at(c_all1.raw_u32()).unwrap()].as_slice(), none_s, out_u64.as_slice(), none_s, [FlowIntBinOp.bit_and.code()].as_slice()),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let a_bs =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g.encode_packet([FlowValId.out_at(m_bs.raw_u32()).unwrap(), FlowValId.out_at(c_all1.raw_u32()).unwrap()].as_slice(), none_s, out_u64.as_slice(), none_s, [FlowIntBinOp.bit_and.code()].as_slice()),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let a_ctrl =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g.encode_packet([FlowValId.out_at(m_ctrl.raw_u32()).unwrap(), FlowValId.out_at(c_all1.raw_u32()).unwrap()].as_slice(), none_s, out_u64.as_slice(), none_s, [FlowIntBinOp.bit_and.code()].as_slice()),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let or1 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g.encode_packet([FlowValId.out_at(a_q.raw_u32()).unwrap(), FlowValId.out_at(a_bs.raw_u32()).unwrap()].as_slice(), none_s, out_u64.as_slice(), none_s, [FlowIntBinOp.bit_or.code()].as_slice()),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let or2 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g.encode_packet([FlowValId.out_at(or1.raw_u32()).unwrap(), FlowValId.out_at(a_ctrl.raw_u32()).unwrap()].as_slice(), none_s, out_u64.as_slice(), none_s, [FlowIntBinOp.bit_or.code()].as_slice()),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let st_v =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.mem_store,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_ptr,
+                    data: g.encode_packet([p_out, FlowValId.out_at(ld_v.raw_u32()).unwrap()].as_slice(), none_s, Slice<TypeId>.empty(), none_s, [0u32, 64u32].as_slice()),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let ret_val = FlowValId.out_at(or2.raw_u32()).unwrap();
+    let ret_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g.encode_packet([ret_val].as_slice(), none_s, Slice<TypeId>.empty(), none_s, Slice<u32>.empty()),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var rrow = g.region_row(root).unwrap();
+    rrow.nodes =
+        g
+            .push_extra_words(
+                [
+                    ld_v.raw_u32(),
+                    c_q.raw_u32(),
+                    c_bs.raw_u32(),
+                    c_ctrl.raw_u32(),
+                    c_all1.raw_u32(),
+                    q_splat.raw_u32(),
+                    bs_splat.raw_u32(),
+                    ctrl_splat.raw_u32(),
+                    m_q.raw_u32(),
+                    m_bs.raw_u32(),
+                    m_ctrl.raw_u32(),
+                    a_q.raw_u32(),
+                    a_bs.raw_u32(),
+                    a_ctrl.raw_u32(),
+                    or1.raw_u32(),
+                    or2.raw_u32(),
+                    st_v.raw_u32(),
+                    ret_id.raw_u32(),
+                ].as_slice(),
+            );
+    rrow.results = g.push_extra_words([ret_val.raw_u32()].as_slice());
+    g.try_update_region_row(root, rrow)! {
+        _ => std.panic.panic("json scan graph update failed"),
+    }
+
+    var mf = lower_flow_to_mach_x86(
+        g.ref,
+        IselConfig {
+            call_conv: CallingConv.sysv64,
+            features: IsaFeatureMask.x86_64_v4(),
+            tuning: TuningSnapshot.zen4(),
+            certified_max_frame: 4096u32,
+        },
+    )! {
+        _ => std.panic.panic("json scan isel failed"),
+    }
+    let _ = propagate_ssa_mach_copies(mf.ref).unwrap();
+    let folded = try_fold_byte_masks(mf.ref)! {
+        _ => std.panic.panic("json scan mask fold failed"),
+    }
+    std.panic.assert(folded);
+    let _ = eliminate_dead_mach_insts(mf.ref);
+    mark_immediate_remats(mf.ref, .recipes = true);
+
+    -- Defect 2: ZERO `and_ri32` / `and_ri32_w32`!
+    std.panic.assert_eq(count_mach_op(mf.ref, X86MachOp.and_ri32), 0usize);
+    std.panic.assert_eq(count_mach_op(mf.ref, X86MachOp.and_ri32_w32), 0usize);
+    -- Defect 3: 2x `korq_kkk`, 1x `kmovq_rk`, 0x `or_rr64`!
+    std.panic.assert_eq(count_mach_op(mf.ref, X86MachOp.korq_kkk), 2usize);
+    std.panic.assert_eq(count_mach_op(mf.ref, X86MachOp.kmovq_rk), 1usize);
+    std.panic.assert_eq(count_mach_op(mf.ref, X86MachOp.or_rr64), 0usize);
+
+    -- All 3 `vpbroadcastb_zr` constants carry remat recipes!
+    var vec_remat_count = 0usize;
+    for vi in 0usize..mf.vreg_count() {
+        if mf.vreg_classes[vi].* == .vec512 and mf.vreg_remat_const[vi].*.is_some() {
+            vec_remat_count += 1usize;
+        }
+    }
+    std.panic.assert_eq(vec_remat_count, 3usize);
+
+    let target = RegTargetConfig.x86_64_sysv_avx512();
+    let _ = allocate_chordal(mf.ref, target).unwrap();
+    verify_allocation(mf.ref, target).unwrap();
+    let _ = elide_redundant_post_ra_moves(mf.ref, target);
+    verify_allocation(mf.ref, target).unwrap();
+
+    -- Verify ZMM16..ZMM31 are actively used!
+    var used_upper_zmm = false;
+    for vi in 0usize..mf.vreg_count() {
+        if mf.vreg_classes[vi].* == .vec512 {
+            if mf.vreg_assigned[vi].* is loc? and loc.as_reg() is pr? do {
+                if pr.hw_index() >= 16u8 {
+                    used_upper_zmm = true;
+                }
+            }
+        }
+    }
+    if not used_upper_zmm {
+        std.panic.panic("expected ZMM16..ZMM31 to be used");
+    }
+
+    let out = emit_mach_func_x86(
+        mf.ref,
+        EmitMachConfig {
+            key: make_hw_test_key(),
+            hydrate_group: HydrateGroupId.primary,
+            target: target,
+            features: IsaFeatureMask.x86_64_v4(),
+            tuning: TuningSnapshot.zen4(),
+        },
+    )! {
+        _ => std.panic.panic("json scan emit failed"),
+    }
+
+    -- Execute on native AVX-512BW host silicon if available!
+    if host_supports_cpu_flag(" avx512bw ") {
+        var buf_in = Vec<u8>.new();
+        var buf_dummy = Vec<u8>.new();
+        var expected = 0u64;
+        for i in 0usize..64usize {
+            let ch: u8 = when {
+                i == 1usize or i == 33usize or i == 63usize => 0x22u8, -- '"'
+                i == 14usize or i == 50usize => 0x5Cu8,                -- '\\'
+                i == 0usize or i == 19usize or i == 42usize => 0x0Au8, -- '\n' <= 0x1f
+                else => (0x41usize + (i % 26usize)).as(u8),
+            }
+            buf_in.push(ch);
+            buf_dummy.push(0u8);
+            if ch == 0x22u8 or ch == 0x5Cu8 or ch <= 0x1Fu8 {
+                expected = builtin.math.bit_or(expected, 1u64.wrapping_shl(i.as(u32)));
+            }
+        }
+        if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+            let code = sections.get_ref(0usize).unwrap().bytes.as_slice();
+            let (got_out, got_mask) =
+                run_x86_64_fn_3ptrs("avx512_json_scan", code, buf_in.as_slice(), buf_dummy.as_slice(), 64usize);
+            std.panic.assert_eq(got_mask, expected);
+            for i in 0usize..64usize {
+                std.panic.assert_eq(got_out[i].*, buf_in[i].*);
+            }
+        } else {
+            std.panic.panic("expected native_sections");
+        }
+    }
+
+    -- Also verify forced `vpbroadcastb zmm, [rip + rel32]` rematerialization executes accurately on AVX-512BW silicon!
+    var mf_remat = lower_flow_to_mach_x86(
+        g.ref,
+        IselConfig {
+            call_conv: CallingConv.sysv64,
+            features: IsaFeatureMask.x86_64_v4(),
+            tuning: TuningSnapshot.zen4(),
+            certified_max_frame: 4096u32,
+        },
+    )! {
+        _ => std.panic.panic("json scan remat isel failed"),
+    }
+    let _ = propagate_ssa_mach_copies(mf_remat.ref).unwrap();
+    let _ = try_fold_byte_masks(mf_remat.ref)! {
+        _ => std.panic.panic("json scan remat mask fold failed"),
+    }
+    let _ = eliminate_dead_mach_insts(mf_remat.ref);
+    mark_immediate_remats(mf_remat.ref, .recipes = true);
+    var tight_target = RegTargetConfig.x86_64_sysv_avx512();
+    tight_target.vec_allocable_mask = 0x0001_0000u32; -- Only 1 allocable ZMM (`zmm16`), forcing remat!
+    let ra_remat = allocate_chordal(mf_remat.ref, tight_target).unwrap();
+    std.panic.assert(ra_remat.remat_vregs >= 3u32);
+    std.panic.assert_eq(ra_remat.frame.spill_bytes, 0u32);
+    verify_allocation(mf_remat.ref, tight_target).unwrap();
+    let out_remat = emit_mach_func_x86(
+        mf_remat.ref,
+        EmitMachConfig {
+            key: make_hw_test_key(),
+            hydrate_group: HydrateGroupId.primary,
+            target: tight_target,
+            features: IsaFeatureMask.x86_64_v4(),
+            tuning: TuningSnapshot.zen4(),
+        },
+    )! {
+        _ => std.panic.panic("json scan remat emit failed"),
+    }
+    if host_supports_cpu_flag(" avx512bw ") {
+        var buf_in = Vec<u8>.new();
+        var buf_dummy = Vec<u8>.new();
+        var expected = 0u64;
+        for i in 0usize..64usize {
+            let ch: u8 = when {
+                i == 2usize or i == 61usize => 0x22u8,
+                i == 17usize => 0x5Cu8,
+                i == 5usize or i == 39usize => 0x1Fu8,
+                else => 0x61u8,
+            }
+            buf_in.push(ch);
+            buf_dummy.push(0u8);
+            if ch == 0x22u8 or ch == 0x5Cu8 or ch <= 0x1Fu8 {
+                expected = builtin.math.bit_or(expected, 1u64.wrapping_shl(i.as(u32)));
+            }
+        }
+        if out_remat.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+            let code = sections.get_ref(0usize).unwrap().bytes.as_slice();
+            let (_, got_mask) =
+                run_x86_64_fn_3ptrs("avx512_json_remat", code, buf_in.as_slice(), buf_dummy.as_slice(), 64usize);
+            std.panic.assert_eq(got_mask, expected);
+        } else {
+            std.panic.panic("expected native_sections");
+        }
+    }
+}

@@ -53,6 +53,7 @@ struct Group {
 struct Locations {
     paths: HashMap<String, usize> = HashMap<String, usize>.new(),
     groups: Vec<Group> = Vec<Group>.new(),
+    index: rpc_text.TextIndexCache = rpc_text.TextIndexCache.new(),
 }
 
 impl Locations {
@@ -96,23 +97,25 @@ impl Locations {
                 let _ = self.paths.insert(key, index);
                 self.groups.push(Group { file: String.from_str(hit.file) });
             }
-            let group = self.groups[index];
             let span = builtin.math.bit_or(hit.start.as(u64).wrapping_shl(32u32), hit.len.as(u64));
-            continue while not group.seen.insert(span);
-            let out = group.rows;
+            continue while not self.groups[index].seen.insert(span);
+            let start = self.index.byte_to_utf16(engine, hit.file, hit.start).ok_or(RpcErr.Internal)!;
+            let end =
+                self.index.byte_to_utf16(engine, hit.file, hit.start + hit.len).ok_or(RpcErr.Internal)!;
+            let out = self.groups[index].rows;
             if not out.is_empty() {
                 out.push_str(",");
             }
             if rename {
                 out.push_str("{\"range\":");
-                lsp.item_range(engine, items, i, out)!;
+                rpc_text.range(out, start, end);
                 out.push_str(",\"newText\":");
                 json_quote(out, replacement);
             } else {
                 out.push_str("{\"uri\":");
                 json_quote(out, lsp.client_uri(hit.file, aliases).as_str());
                 out.push_str(",\"range\":");
-                lsp.item_range(engine, items, i, out)!;
+                rpc_text.range(out, start, end);
             }
             out.push_str("}");
         }

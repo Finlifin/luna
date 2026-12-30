@@ -204,11 +204,34 @@ pub fn elaborate_open_instance(
         fcu::ContractBoundary::TraitMethod => ContractBoundary::TraitMethod,
     });
 
-    let (fn_sig, body_id) = match &item.kind {
-        OwnedItemKind::Fn(sig, b) | OwnedItemKind::Case(sig, b) => (sig, *b),
-        OwnedItemKind::FnDeclaration(_) => return Ok(BodyIrHandle::NONE.0),
-        _ => return Err(ElabError::MissingData(unit)),
-    };
+    let mut _open_tmpl_file_holder: Option<std::sync::Arc<crate::hir_repr::OwnedFileHir>> = None;
+    let (fn_sig, body_id): (&crate::hir_repr::OwnedFnSig, crate::hir_repr::OwnedBodyId) =
+        match &item.kind {
+            OwnedItemKind::Fn(sig, b) | OwnedItemKind::Case(sig, b) => (sig, *b),
+            OwnedItemKind::FunctionTemplateInstance { template, body, .. } => {
+                let head_expr = match &file.expr(*template).kind {
+                    crate::hir_repr::OwnedExprKind::NFApplication(h, _) => *h,
+                    _ => *template,
+                };
+                let Some(tmpl_decl) = crate::sigs::resolve_expr_to_decl(pt, &file, head_expr)
+                else {
+                    return Err(ElabError::MissingData(unit));
+                };
+                let Some((tf, _)) = exec.load_decl_hir(pt.fcu, tmpl_decl) else {
+                    return Err(ElabError::MissingData(unit));
+                };
+                _open_tmpl_file_holder = Some(tf);
+                let tf_ref = _open_tmpl_file_holder.as_ref().unwrap();
+                let tidx = tf_ref.decl_to_item.get(&tmpl_decl).copied().unwrap_or(0) as usize;
+                let s = match &tf_ref.items[tidx].kind {
+                    OwnedItemKind::Fn(s, _) | OwnedItemKind::FnDeclaration(s) => s,
+                    _ => return Err(ElabError::MissingData(unit)),
+                };
+                (s, *body)
+            }
+            OwnedItemKind::FnDeclaration(_) => return Ok(BodyIrHandle::NONE.0),
+            _ => return Err(ElabError::MissingData(unit)),
+        };
 
     let phase = if fn_sig.modifiers.is_normal_form_head {
         FunctionPhase::NormalForm
@@ -268,8 +291,8 @@ pub fn elaborate_open_instance(
 
     // Collect enclosing declaration parameters first (matching
     // `elaborate_decl_sig` order: `[parent_clauses..., fn_clauses...]`), then bind from `decl_inputs`.
-    let parent_item = meta
-        .and_then(|m| m.parent.get())
+    let parent_decl_opt = meta.and_then(|m| m.parent.get());
+    let parent_item = parent_decl_opt
         .and_then(|p| file.decl_to_item.get(&p))
         .map(|&pidx| &file.items[pidx as usize]);
     let parent_clauses = parent_item
@@ -278,45 +301,75 @@ pub fn elaborate_open_instance(
 
     let parent_is_deriver = parent_item
         .is_some_and(|pi| matches!(pi.kind, OwnedItemKind::Deriver { .. }))
-        || meta
-            .and_then(|m| m.parent.get())
+        || parent_decl_opt
             .and_then(|p| elab.pt.fcu.decls.meta(p))
             .is_some_and(|pm| pm.kind == fcu::DeclKind::CodeGenerator);
     let parent_is_trait = parent_item.is_some_and(|pi| matches!(pi.kind, OwnedItemKind::Trait(_)))
-        || meta
-            .and_then(|m| m.parent.get())
+        || parent_decl_opt
             .and_then(|p| elab.pt.fcu.decls.meta(p))
             .is_some_and(|pm| pm.kind == fcu::DeclKind::Trait);
+    let (parent_open, parent_fixed) = if let Some(pdecl) = parent_decl_opt {
+        crate::sigs::collect_effective_clauses_for_decl(
+            elab.pt.fcu,
+            pdecl,
+            parent_clauses,
+            &type_param_decls,
+            usize::from(parent_is_deriver),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let (fn_open, fn_fixed) = crate::sigs::collect_effective_clauses_for_decl(
+        elab.pt.fcu,
+        owner,
+        &fn_sig.clause_params,
+        &type_param_decls,
+        usize::from(parent_is_deriver) + parent_open.len(),
+    );
     let trait_has_prepended_self =
-        parent_is_trait && decl_inputs.len() > parent_clauses.len() + fn_sig.clause_params.len();
+        parent_is_trait && decl_inputs.len() > parent_open.len() + fn_open.len();
     let has_prepended_self = parent_is_deriver || trait_has_prepended_self;
     let self_offset = usize::from(has_prepended_self);
+    let mut open_cap_inputs: SmallVec<[TermId; 8]> = SmallVec::new();
     if has_prepended_self {
         let self_term = decl_inputs.first().copied().unwrap_or(TermId::ANY_TYPE);
         let self_sym = elab.intern_sym("Self");
         elab.clause_scope
             .push((self_sym, None, self_term, TermId::TYPE));
+        open_cap_inputs.push(self_term);
     }
 
-    for (raw_idx, cp) in parent_clauses
-        .iter()
-        .chain(fn_sig.clause_params.iter())
-        .enumerate()
-    {
+    for (raw_idx, oc) in parent_open.iter().chain(fn_open.iter()).enumerate() {
         let idx = self_offset + raw_idx;
         let pd = type_param_decls
             .get(idx)
             .copied()
             .unwrap_or(fcu_tyres::ParamDecl::ty());
         let bound_term = decl_inputs.get(idx).copied().unwrap_or(TermId::ANY_TYPE);
-        let sym = elab.intern_sym(&cp.name);
+        let sym = elab.intern_sym(&oc.name);
         let inst_dom = if decl_inputs.is_empty() {
             pd.domain
         } else {
             subst_term(elab.pool(), elab.tid(), pd.domain, 0, &decl_inputs)
         };
         elab.clause_scope
-            .push((sym, cp.def_id, bound_term, inst_dom));
+            .push((sym, oc.def_id, bound_term, inst_dom));
+        open_cap_inputs.push(bound_term);
+    }
+    for fc in parent_fixed.iter().chain(fn_fixed.iter()) {
+        let inst_term = if decl_inputs.is_empty() {
+            fc.term
+        } else {
+            subst_term(elab.pool(), elab.tid(), fc.term, 0, &decl_inputs)
+        };
+        let inst_dom = if decl_inputs.is_empty() {
+            fc.domain
+        } else {
+            subst_term(elab.pool(), elab.tid(), fc.domain, 0, &decl_inputs)
+        };
+        let sym = elab.intern_sym(&fc.name);
+        elab.clause_scope
+            .push((sym, fc.def_id, inst_term, inst_dom));
     }
 
     // Canonical open-instance runtime environment matching the `ENV_PARAM` slots allocated
@@ -324,11 +377,22 @@ pub fn elaborate_open_instance(
     // Use unit-local `RuntimeAtom::local(owner, slot)` (matching `executor.rs`) rather than
     // `RuntimeAtom::bound(0, hole_idx)` so nested callee `InferTerm::Instantiate` substitutions
     // never capture the caller's own env atoms as callee de Bruijn `Bound` clause arguments.
-    let explicit_param_count = if body_id.is_none() {
-        0usize
-    } else {
-        file.body(body_id).params.len()
-    };
+    let open_body_params: SmallVec<[(&str, u32); 8]> =
+        if let OwnedItemKind::FunctionTemplateInstance { parameters, .. } = &item.kind {
+            parameters
+                .iter()
+                .map(|(n, lid)| (n.as_str(), *lid))
+                .collect()
+        } else if body_id.is_none() {
+            SmallVec::new()
+        } else {
+            file.body(body_id)
+                .params
+                .iter()
+                .map(|bp| (bp.name.as_str(), bp.local_id))
+                .collect()
+        };
+    let explicit_param_count = open_body_params.len();
     let open_env_atoms: SmallVec<[RuntimeAtom; 4]> = (0..hole_domains.len())
         .map(|hole_idx| RuntimeAtom::local(owner.0, (explicit_param_count + hole_idx) as u32))
         .collect();
@@ -347,12 +411,11 @@ pub fn elaborate_open_instance(
         subst_term(elab.pool(), elab.tid(), sig_ret, 1, &decl_inputs)
     };
     // Allocate explicit function parameters first (matching BodyIr convention `[0..param_count)`).
+    let mut dep_param_rigids: SmallVec<[TermId; 8]> = SmallVec::new();
+    let mut has_dep_rigid = false;
     if !body_id.is_none() {
-        let owned_body = file.body(body_id);
-        let mut dep_param_rigids: SmallVec<[TermId; 8]> =
-            SmallVec::with_capacity(owned_body.params.len());
-        let mut has_dep_rigid = false;
-        for (i, bp) in owned_body.params.iter().enumerate() {
+        dep_param_rigids.reserve(open_body_params.len());
+        for (i, &(bp_name, bp_local_id)) in open_body_params.iter().enumerate() {
             let pty = sig_params.get(i).copied().unwrap_or(TermId::ANY_TYPE);
             let mut pty_subst = if decl_inputs.is_empty() {
                 pty
@@ -369,7 +432,7 @@ pub fn elaborate_open_instance(
                 pty_subst = subst_term(elab.pool(), elab.tid(), pty_subst, 0, &dep_param_rigids);
             }
             let pty_subst = crate::sigs::normalize_deferred_error_result(exec, elab.pt, pty_subst);
-            let name_sym = elab.intern_sym(&bp.name);
+            let name_sym = elab.intern_sym(bp_name);
             let is_ct_param = fn_sig.params.get(i).is_some_and(|fp| fp.ty.is_comptime());
             let param_env = if crate::exprs::term_contains_hole(elab.pool(), pty_subst, 0) {
                 open_env
@@ -379,7 +442,7 @@ pub fn elaborate_open_instance(
             let loc = elab.alloc_param(
                 TypeRef::new(pty_subst, param_env),
                 false,
-                bp.local_id,
+                bp_local_id,
                 OptSymId::some(name_sym),
             );
             if is_ct_param {
@@ -447,7 +510,10 @@ pub fn elaborate_open_instance(
     // and `elab.capabilities` with `requires T :- Trait` / `requires A :- Trait` bounds
     // (covering both `where` clause params and regular `comptime` params via `clause_scope`).
     if !sig_data.capabilities.is_empty() {
-        let cap_inputs: SmallVec<[TermId; 8]> = elab.clause_scope.iter().map(|c| c.2).collect();
+        let mut cap_inputs: SmallVec<[TermId; 8]> = open_cap_inputs;
+        if has_dep_rigid {
+            cap_inputs.extend_from_slice(&dep_param_rigids);
+        }
         let caps = fcu_tyres::decode_clauses(elab.pool(), sig_data.capabilities);
         for cap in caps {
             match cap {

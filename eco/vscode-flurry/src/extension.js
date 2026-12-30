@@ -1,8 +1,9 @@
 "use strict";
 
-const { spawn } = require("child_process");
+const { spawn, spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
+const { performance } = require("perf_hooks");
 const vscode = require("vscode");
 const { LspClient, ERR_CANCELLED, ERR_TIMED_OUT } = require("./lsp_client");
 
@@ -65,11 +66,15 @@ let crashTimestamps = [];
 /** @type {string} */
 let activeServerLabel = "luna";
 /** @type {string} */
+let activeServerFlavor = "stage0";
+/** @type {string} */
 let activeServerBinary = "";
 /** @type {string | null} */
 let activeServerSysroot = null;
 /** @type {boolean} */
 let legacyAnarWarned = false;
+/** @type {Map<string, { flavor: string, version: string | null, probed: boolean }>} */
+const cliProbeCache = new Map();
 
 function syncWorkspace(method, params) {
   workspaceRevision++;
@@ -319,13 +324,16 @@ async function startLanguageServer(context, notifyUser) {
 
   const extraArgs = cfg.get("anar.extraArgs", []);
   const ignoreResolve = cfg.get("diagnostics.ignoreNameResolutionErrors", false);
-  const args = serverArguments(sysrootPath, extraArgs, ignoreResolve);
+  const cliInfo = probeCliInfo(binaryPath);
+  const args = serverArguments(sysrootPath, extraArgs, ignoreResolve, cliInfo.flavor);
 
   const workspaceFolders = vscode.workspace.workspaceFolders || [];
   const cwd =
     workspaceFolders.length > 0 ? workspaceFolders[0].uri.fsPath : context.extensionPath;
 
-  logLine(`[info] Starting luna lsp: ${binaryPath} ${args.join(" ")}`);
+  logLine(
+    `[startup] binary=${binaryPath} flavor=${cliInfo.flavor} version=${cliInfo.version || "unknown"} args=${JSON.stringify(args)}`
+  );
   updateStatusBar("$(sync~spin) Flurry: starting", `Starting ${binaryPath}`);
 
   const subscriptions = watcherRegistrations(vscode, (uri, type) => {
@@ -397,6 +405,7 @@ async function startLanguageServer(context, notifyUser) {
   activeClient = client;
 
   try {
+    const initStart = performance.now();
     const rootUri = workspaceFolders.length > 0 ? workspaceFolders[0].uri.toString() : null;
     const initResult = await client.initialize({
       processId: process.pid,
@@ -441,8 +450,13 @@ async function startLanguageServer(context, notifyUser) {
         ? ` v${initResult.serverInfo.version}`
         : "";
     activeServerLabel = `${serverName}${version}`;
+    activeServerFlavor = cliInfo.flavor;
     activeServerBinary = binaryPath;
     activeServerSysroot = sysrootPath;
+    const initElapsedMs = Math.max(0, performance.now() - initStart);
+    logLine(
+      `[startup] initialized server=${activeServerLabel} flavor=${activeServerFlavor} elapsed=${initElapsedMs.toFixed(2)}ms`
+    );
     refreshRunningStatusBar();
 
     if (notifyUser) {
@@ -467,7 +481,7 @@ function refreshRunningStatusBar() {
     .get("diagnostics.ignoreNameResolutionErrors", false);
   const suffix = ignoreResolve ? " (E4xxx ignored)" : "";
   const tooltipLines = [
-    `${activeServerLabel} (${activeServerBinary})`,
+    `${activeServerLabel} [${activeServerFlavor}] (${activeServerBinary})`,
     activeServerSysroot ? `sysroot: ${activeServerSysroot}` : null,
     ignoreResolve ? "Name-resolution diagnostics (E4xxx): ignored" : null,
   ].filter(Boolean);
@@ -557,11 +571,12 @@ function formatViaCli(binaryPath, doc, token, timeoutMs, current) {
     const sourceText = doc.getText();
     const filePath = doc.uri.fsPath;
     const cwd = path.dirname(filePath);
-    const child = spawn(
-      binaryPath,
-      ["fmt", "--emit", "stdout", "--stdin-filepath", filePath, "-"],
-      { cwd, stdio: ["pipe", "pipe", "pipe"] }
-    );
+    const cliInfo = probeCliInfo(binaryPath);
+    const fmtArgs =
+      cliInfo.flavor === "neo"
+        ? ["fmt", "--stdout", "--stdin-filepath", filePath, "-"]
+        : ["fmt", "--emit", "stdout", "--stdin-filepath", filePath, "-"];
+    const child = spawn(binaryPath, fmtArgs, { cwd, stdio: ["pipe", "pipe", "pipe"] });
 
     const outChunks = [];
     let settled = false;
@@ -682,17 +697,8 @@ async function requestRename(doc, pos, token, newName) {
     const range = fromLspRange(result.range);
     return { range, placeholder: result.placeholder || doc.getText(range) };
   }
-  if (!result?.changes) return null;
-  const edit = new vscode.WorkspaceEdit();
-  for (const [uriStr, edits] of Object.entries(result.changes)) {
-    const uri = vscode.Uri.parse(uriStr);
-    if (Array.isArray(edits)) {
-      for (const change of edits) {
-        edit.replace(uri, fromLspRange(change.range), change.newText);
-      }
-    }
-  }
-  return edit;
+  if (!result || (!result.changes && !result.documentChanges)) return null;
+  return fromLspWorkspaceEdit(result) || null;
 }
 
 async function safeLspRequest(method, params, token, fallback, timeoutMs) {
@@ -753,6 +759,30 @@ function registerFeatureProviders(initResult) {
       },
     }),
 
+    vscode.languages.registerTypeDefinitionProvider(DOCUMENT_SELECTOR, {
+      async provideTypeDefinition(doc, pos, token) {
+        const res = await safeLspRequest(
+          "textDocument/typeDefinition",
+          toTextDocumentPosition(doc, pos),
+          token,
+          null
+        );
+        return fromLspLocations(res);
+      },
+    }),
+
+    vscode.languages.registerImplementationProvider(DOCUMENT_SELECTOR, {
+      async provideImplementation(doc, pos, token) {
+        const res = await safeLspRequest(
+          "textDocument/implementation",
+          toTextDocumentPosition(doc, pos),
+          token,
+          null
+        );
+        return fromLspLocations(res);
+      },
+    }),
+
     vscode.languages.registerReferenceProvider(DOCUMENT_SELECTOR, {
       async provideReferences(doc, pos, context, token) {
         const res = await safeLspRequest(
@@ -799,14 +829,7 @@ function registerFeatureProviders(initResult) {
           token,
           null
         );
-        if (!res || !res.contents) {
-          return null;
-        }
-        const md = new vscode.MarkdownString(
-          typeof res.contents === "string" ? res.contents : res.contents.value || ""
-        );
-        md.isTrusted = false;
-        return new vscode.Hover(md, res.range ? fromLspRange(res.range) : undefined);
+        return fromLspHover(res);
       },
     }),
 
@@ -850,13 +873,15 @@ function registerFeatureProviders(initResult) {
           help.signatures = res.signatures.map((sig) => {
             const info = new vscode.SignatureInformation(
               sig.label,
-              sig.documentation
-                ? new vscode.MarkdownString(sig.documentation.value || sig.documentation)
-                : undefined
+              fromLspMarkupOrString(sig.documentation)
             );
             if (Array.isArray(sig.parameters)) {
               info.parameters = sig.parameters.map(
-                (p) => new vscode.ParameterInformation(p.label, p.documentation)
+                (p) =>
+                  new vscode.ParameterInformation(
+                    p.label,
+                    fromLspMarkupOrString(p.documentation)
+                  )
               );
             }
             return info;
@@ -865,6 +890,7 @@ function registerFeatureProviders(initResult) {
         },
       },
       "(",
+      "<",
       ","
     ),
 
@@ -936,6 +962,134 @@ function registerFeatureProviders(initResult) {
       },
     }),
 
+    vscode.languages.registerInlayHintsProvider(DOCUMENT_SELECTOR, {
+      async provideInlayHints(doc, range, token) {
+        const res = await safeLspRequest(
+          "textDocument/inlayHint",
+          {
+            textDocument: { uri: doc.uri.toString() },
+            range: toLspRange(range),
+          },
+          token,
+          []
+        );
+        if (!Array.isArray(res)) {
+          return [];
+        }
+        return res.map(fromLspInlayHint).filter(Boolean);
+      },
+    }),
+
+    vscode.languages.registerCodeActionsProvider(
+      DOCUMENT_SELECTOR,
+      {
+        async provideCodeActions(doc, range, context, token) {
+          const version = doc.version;
+          const lspContext = {
+            diagnostics: Array.isArray(context && context.diagnostics)
+              ? context.diagnostics.map((d) => ({
+                  range: toLspRange(d.range),
+                  message: d.message || "",
+                  ...(d.code !== undefined
+                    ? { code: typeof d.code === "object" && d.code !== null ? d.code.value : d.code }
+                    : {}),
+                  ...(d.source ? { source: d.source } : {}),
+                  ...(typeof d.severity === "number"
+                    ? { severity: toLspDiagnosticSeverity(d.severity) }
+                    : {}),
+                }))
+              : [],
+          };
+          if (context && context.only && typeof context.only.value === "string") {
+            lspContext.only = [context.only.value];
+          }
+          const res = await safeLspRequest(
+            "textDocument/codeAction",
+            {
+              textDocument: {
+                uri: doc.uri.toString(),
+                ...(Number.isInteger(version) ? { version } : {}),
+              },
+              range: toLspRange(range),
+              context: lspContext,
+            },
+            token,
+            []
+          );
+          if (!Array.isArray(res) || (Number.isInteger(version) && !currentDocument(doc, version))) {
+            return [];
+          }
+          return res.map(fromLspCodeAction).filter(Boolean);
+        },
+      },
+      vscode.CodeActionKind
+        ? {
+            providedCodeActionKinds: [
+              vscode.CodeActionKind.QuickFix,
+              vscode.CodeActionKind.Refactor,
+              vscode.CodeActionKind.Source,
+            ].filter(Boolean),
+          }
+        : undefined
+    ),
+
+    vscode.languages.registerSelectionRangeProvider(DOCUMENT_SELECTOR, {
+      async provideSelectionRanges(doc, positions, token) {
+        const res = await safeLspRequest(
+          "textDocument/selectionRange",
+          {
+            textDocument: { uri: doc.uri.toString() },
+            positions: (positions || []).map(toLspPosition),
+          },
+          token,
+          []
+        );
+        if (!Array.isArray(res)) {
+          return [];
+        }
+        return res.map(fromLspSelectionRange).filter(Boolean);
+      },
+    }),
+
+    vscode.languages.registerCallHierarchyProvider(DOCUMENT_SELECTOR, {
+      async prepareCallHierarchy(doc, pos, token) {
+        const res = await safeLspRequest(
+          "textDocument/prepareCallHierarchy",
+          toTextDocumentPosition(doc, pos),
+          token,
+          null
+        );
+        if (!Array.isArray(res)) {
+          return res ? fromLspCallHierarchyItem(res) : null;
+        }
+        return res.map(fromLspCallHierarchyItem).filter(Boolean);
+      },
+      async provideCallHierarchyIncomingCalls(item, token) {
+        const res = await safeLspRequest(
+          "callHierarchy/incomingCalls",
+          { item: toLspCallHierarchyItem(item) },
+          token,
+          []
+        );
+        if (!Array.isArray(res)) {
+          return [];
+        }
+        return res.map(fromLspCallHierarchyIncomingCall).filter(Boolean);
+      },
+      async provideCallHierarchyOutgoingCalls(item, token) {
+        const res = await safeLspRequest(
+          "callHierarchy/outgoingCalls",
+          { item: toLspCallHierarchyItem(item) },
+          token,
+          []
+        );
+        if (!Array.isArray(res)) {
+          return [];
+        }
+        return res.map(fromLspCallHierarchyOutgoingCall).filter(Boolean);
+      },
+    }),
+
     vscode.languages.registerDocumentSemanticTokensProvider(
       DOCUMENT_SELECTOR,
       {
@@ -949,12 +1103,38 @@ function registerFeatureProviders(initResult) {
           if (!res || !Array.isArray(res.data)) {
             return null;
           }
-          return new vscode.SemanticTokens(new Uint32Array(res.data));
+          return new vscode.SemanticTokens(new Uint32Array(res.data), res.resultId);
         },
       },
       legend
     )
   );
+
+  if (caps.semanticTokensProvider && caps.semanticTokensProvider.range) {
+    serverFeatureDisposables.push(
+      vscode.languages.registerDocumentRangeSemanticTokensProvider(
+        DOCUMENT_SELECTOR,
+        {
+          async provideDocumentRangeSemanticTokens(doc, range, token) {
+            const res = await safeLspRequest(
+              "textDocument/semanticTokens/range",
+              {
+                textDocument: { uri: doc.uri.toString() },
+                range: toLspRange(range),
+              },
+              token,
+              null
+            );
+            if (!res || !Array.isArray(res.data)) {
+              return null;
+            }
+            return new vscode.SemanticTokens(new Uint32Array(res.data), res.resultId);
+          },
+        },
+        legend
+      )
+    );
+  }
 }
 
 function disposeFeatureProviders() {
@@ -1011,22 +1191,7 @@ function applyDiagnosticsForUri(uriStr, rawList) {
     .get("diagnostics.ignoreNameResolutionErrors", false);
   const filtered = filterLspDiagnostics(rawList, ignoreResolve);
   const uri = vscode.Uri.parse(uriStr);
-  const converted = filtered.map((d) => {
-    const severity =
-      d.severity === 1
-        ? vscode.DiagnosticSeverity.Error
-        : d.severity === 2
-          ? vscode.DiagnosticSeverity.Warning
-          : d.severity === 3
-            ? vscode.DiagnosticSeverity.Information
-            : vscode.DiagnosticSeverity.Hint;
-    const diag = new vscode.Diagnostic(fromLspRange(d.range), d.message || "", severity);
-    diag.source = d.source || "luna";
-    if (d.code !== undefined) {
-      diag.code = d.code;
-    }
-    return diag;
-  });
+  const converted = filtered.map(fromLspDiagnostic);
   diagnosticCollection.set(uri, converted);
 }
 
@@ -1050,14 +1215,108 @@ function handlePublishDiagnostics(params) {
   applyDiagnosticsForUri(params.uri, rawList);
 }
 
+/**
+ * Probe whether a `luna` executable uses the Neo CLI (`serve lsp --stdio`) or Stage-0 CLI (`lsp --stdio`),
+ * and capture its `--version` line for startup diagnostics.
+ * Results are cached per `(binaryPath, mtimeMs)` unless `options.noCache` or a custom `spawnSyncFn` is provided.
+ *
+ * @param {string} binaryPath
+ * @param {{ flavor?: string, version?: string | null, spawnSyncFn?: typeof spawnSync, timeoutMs?: number, noCache?: boolean }} [options]
+ * @returns {{ flavor: "neo" | "stage0", version: string | null, probed: boolean }}
+ */
+function probeCliInfo(binaryPath, options = {}) {
+  if (options && (options.flavor === "neo" || options.flavor === "stage0")) {
+    return {
+      flavor: options.flavor,
+      version: options.version || null,
+      probed: false,
+    };
+  }
+  if (!binaryPath || typeof binaryPath !== "string") {
+    return { flavor: "stage0", version: null, probed: false };
+  }
+
+  const useCache = !options.noCache && !options.spawnSyncFn;
+  const mtime = useCache ? executableMtimeMs(binaryPath) : null;
+  const cacheKey = useCache && mtime !== null ? `${binaryPath}\0${mtime}` : null;
+  if (cacheKey && cliProbeCache.has(cacheKey)) {
+    return cliProbeCache.get(cacheKey);
+  }
+
+  const runner = options.spawnSyncFn || spawnSync;
+  if (typeof runner !== "function") {
+    return { flavor: "stage0", version: null, probed: false };
+  }
+
+  const timeoutMs =
+    typeof options.timeoutMs === "number" && options.timeoutMs > 0 ? options.timeoutMs : 1500;
+  const runProbe = (probeArgs, probeTimeout) => {
+    try {
+      return runner(binaryPath, probeArgs, {
+        timeout: probeTimeout,
+        encoding: "utf8",
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      return { status: null, stdout: "", stderr: "", error: err };
+    }
+  };
+
+  let flavor = "stage0";
+  const serveHelp = runProbe(["serve", "--help"], timeoutMs);
+  const serveText = `${serveHelp && serveHelp.stdout ? serveHelp.stdout : ""}\n${
+    serveHelp && serveHelp.stderr ? serveHelp.stderr : ""
+  }`;
+  if (serveHelp && !serveHelp.error && serveHelp.status === 0 && /\blsp\b/.test(serveText)) {
+    flavor = "neo";
+  } else if (serveHelp && !serveHelp.error) {
+    const rootHelp = runProbe(["--help"], timeoutMs);
+    if (rootHelp && !rootHelp.error && rootHelp.status === 0) {
+      const rootText = `${rootHelp.stdout || ""}\n${rootHelp.stderr || ""}`;
+      if (/^\s*serve\b/m.test(rootText) && !/^\s*lsp\b/m.test(rootText)) {
+        flavor = "neo";
+      }
+    }
+  }
+
+  let version = null;
+  const verRes = runProbe(["--version"], Math.min(timeoutMs, 1000));
+  if (verRes && !verRes.error && verRes.status === 0) {
+    const combined = `${verRes.stdout || ""}\n${verRes.stderr || ""}`;
+    const firstLine = combined
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0);
+    if (firstLine) {
+      version = firstLine;
+    }
+  }
+
+  const info = { flavor, version, probed: true };
+  if (cacheKey) {
+    cliProbeCache.set(cacheKey, info);
+  }
+  return info;
+}
+
 /** Build the single CLI's LSP subcommand without invoking a shell. */
-function serverArguments(sysrootPath, extraArgs, ignoreNameResolutionErrors = false) {
-  const args = ["lsp", "--stdio"];
+function serverArguments(
+  sysrootPath,
+  extraArgs,
+  ignoreNameResolutionErrors = false,
+  flavor = "stage0"
+) {
+  const args = flavor === "neo" ? ["serve", "lsp", "--stdio"] : ["lsp", "--stdio"];
   if (sysrootPath) {
     args.push("--sysroot", sysrootPath);
   }
   if (ignoreNameResolutionErrors) {
-    args.push("--ignore-resolve-errors");
+    if (flavor === "neo") {
+      args.push("-Z", "lsp-ignore-resolve-errors");
+    } else {
+      args.push("--ignore-resolve-errors");
+    }
   }
   if (Array.isArray(extraArgs)) {
     for (const arg of extraArgs) {
@@ -1067,6 +1326,28 @@ function serverArguments(sysrootPath, extraArgs, ignoreNameResolutionErrors = fa
     }
   }
   return args;
+}
+
+/**
+ * Resolve LSP launch arguments by probing `binaryPath` for Neo (`serve lsp --stdio`) vs
+ * Stage-0 (`lsp --stdio`).
+ *
+ * @param {string} binaryPath
+ * @param {string | null} sysrootPath
+ * @param {string[]} [extraArgs]
+ * @param {boolean} [ignoreNameResolutionErrors]
+ * @param {object} [options]
+ * @returns {string[]}
+ */
+function resolveServerArguments(
+  binaryPath,
+  sysrootPath,
+  extraArgs = [],
+  ignoreNameResolutionErrors = false,
+  options = {}
+) {
+  const info = probeCliInfo(binaryPath, options);
+  return serverArguments(sysrootPath, extraArgs, ignoreNameResolutionErrors, info.flavor);
 }
 
 /**
@@ -1277,6 +1558,9 @@ function buildClientCapabilities() {
     workspace: {
       workspaceFolders: true,
       configuration: true,
+      workspaceEdit: {
+        documentChanges: true,
+      },
       didChangeConfiguration: { dynamicRegistration: false },
       didChangeWatchedFiles: { dynamicRegistration: true, relativePatternSupport: true },
     },
@@ -1294,19 +1578,53 @@ function buildClientCapabilities() {
       signatureHelp: {
         signatureInformation: {
           documentationFormat: ["markdown", "plaintext"],
+          parameterInformation: {
+            labelOffsetSupport: true,
+          },
         },
       },
       definition: { linkSupport: false },
       declaration: { linkSupport: false },
+      typeDefinition: { linkSupport: false },
+      implementation: { linkSupport: false },
       references: {},
       documentHighlight: {},
       documentSymbol: { hierarchicalDocumentSymbolSupport: true },
+      codeAction: {
+        dynamicRegistration: false,
+        codeActionLiteralSupport: {
+          codeActionKind: {
+            valueSet: [
+              "",
+              "quickfix",
+              "refactor",
+              "refactor.extract",
+              "refactor.inline",
+              "refactor.rewrite",
+              "source",
+              "source.organizeImports",
+              "source.fixAll",
+            ],
+          },
+        },
+        isPreferredSupport: true,
+        disabledSupport: true,
+      },
+      inlayHint: {
+        dynamicRegistration: false,
+      },
+      selectionRange: {
+        dynamicRegistration: false,
+      },
+      callHierarchy: {
+        dynamicRegistration: false,
+      },
       formatting: {},
       rename: { prepareSupport: true },
       foldingRange: {},
       publishDiagnostics: { relatedInformation: true },
       semanticTokens: {
-        requests: { full: true },
+        requests: { full: true, range: true },
         tokenTypes: DEFAULT_TOKEN_TYPES,
         tokenModifiers: DEFAULT_TOKEN_MODIFIERS,
         formats: ["relative"],
@@ -1343,6 +1661,384 @@ function fromLspPosition(pos) {
 
 function fromLspRange(range) {
   return new vscode.Range(fromLspPosition(range.start), fromLspPosition(range.end));
+}
+
+function fromLspMarkupOrString(raw) {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (typeof raw === "string") {
+    return raw;
+  }
+  if (typeof raw === "object") {
+    if (typeof raw.language === "string") {
+      const md = new vscode.MarkdownString();
+      if (typeof md.appendCodeblock === "function") {
+        md.appendCodeblock(raw.value || "", raw.language);
+      } else {
+        md.value = `\`\`\`${raw.language}\n${raw.value || ""}\n\`\`\``;
+      }
+      md.isTrusted = false;
+      return md;
+    }
+    if (typeof raw.value === "string") {
+      if (raw.kind === "plaintext") {
+        return raw.value;
+      }
+      const md = new vscode.MarkdownString(raw.value);
+      md.isTrusted = false;
+      return md;
+    }
+  }
+  return undefined;
+}
+
+function fromLspHover(res) {
+  if (!res || res.contents === undefined || res.contents === null) {
+    return null;
+  }
+  const toHoverMarkdown = (item) => {
+    if (typeof item === "string") {
+      const md = new vscode.MarkdownString(item);
+      md.isTrusted = false;
+      return md;
+    }
+    if (item && typeof item === "object") {
+      if (typeof item.language === "string") {
+        const md = new vscode.MarkdownString();
+        if (typeof md.appendCodeblock === "function") {
+          md.appendCodeblock(item.value || "", item.language);
+        } else {
+          md.value = `\`\`\`${item.language}\n${item.value || ""}\n\`\`\``;
+        }
+        md.isTrusted = false;
+        return md;
+      }
+      const md = new vscode.MarkdownString(item.value || "");
+      md.isTrusted = false;
+      return md;
+    }
+    return null;
+  };
+
+  let contents;
+  if (Array.isArray(res.contents)) {
+    contents = res.contents.map(toHoverMarkdown).filter(Boolean);
+    if (contents.length === 0) {
+      return null;
+    }
+  } else {
+    contents = toHoverMarkdown(res.contents);
+    if (!contents) {
+      return null;
+    }
+  }
+  return new vscode.Hover(contents, res.range ? fromLspRange(res.range) : undefined);
+}
+
+function fromLspCommand(raw) {
+  if (!raw || typeof raw.command !== "string") {
+    return undefined;
+  }
+  return {
+    title: raw.title || "",
+    command: raw.command,
+    ...(Array.isArray(raw.arguments) ? { arguments: raw.arguments } : {}),
+  };
+}
+
+function fromLspInlayHint(raw) {
+  if (!raw || !raw.position || raw.label === undefined || raw.label === null) {
+    return null;
+  }
+  let label;
+  if (typeof raw.label === "string") {
+    label = raw.label;
+  } else if (Array.isArray(raw.label)) {
+    if (typeof vscode.InlayHintLabelPart === "function") {
+      label = raw.label.map((part) => {
+        const lp = new vscode.InlayHintLabelPart(part && typeof part.value === "string" ? part.value : "");
+        if (part && part.tooltip !== undefined && part.tooltip !== null) {
+          lp.tooltip = fromLspMarkupOrString(part.tooltip);
+        }
+        if (part && part.location && part.location.uri && part.location.range) {
+          lp.location = new vscode.Location(
+            vscode.Uri.parse(part.location.uri),
+            fromLspRange(part.location.range)
+          );
+        }
+        if (part && part.command) {
+          lp.command = fromLspCommand(part.command);
+        }
+        return lp;
+      });
+    } else {
+      label = raw.label.map((part) => (part && typeof part.value === "string" ? part.value : "")).join("");
+    }
+  } else {
+    return null;
+  }
+
+  const kind =
+    raw.kind === 1 && vscode.InlayHintKind
+      ? vscode.InlayHintKind.Type
+      : raw.kind === 2 && vscode.InlayHintKind
+        ? vscode.InlayHintKind.Parameter
+        : undefined;
+  const hint = new vscode.InlayHint(fromLspPosition(raw.position), label, kind);
+  if (typeof raw.paddingLeft === "boolean") {
+    hint.paddingLeft = raw.paddingLeft;
+  }
+  if (typeof raw.paddingRight === "boolean") {
+    hint.paddingRight = raw.paddingRight;
+  }
+  if (raw.tooltip !== undefined && raw.tooltip !== null) {
+    hint.tooltip = fromLspMarkupOrString(raw.tooltip);
+  }
+  if (Array.isArray(raw.textEdits)) {
+    hint.textEdits = raw.textEdits
+      .filter((e) => e && e.range)
+      .map((e) => vscode.TextEdit.replace(fromLspRange(e.range), e.newText || ""));
+  }
+  return hint;
+}
+
+function fromLspCodeActionKind(kindStr) {
+  if (!kindStr || typeof kindStr !== "string" || !vscode.CodeActionKind) {
+    return undefined;
+  }
+  if (kindStr === "quickfix" && vscode.CodeActionKind.QuickFix) {
+    return vscode.CodeActionKind.QuickFix;
+  }
+  if (kindStr === "refactor" && vscode.CodeActionKind.Refactor) {
+    return vscode.CodeActionKind.Refactor;
+  }
+  if (kindStr === "refactor.extract" && vscode.CodeActionKind.RefactorExtract) {
+    return vscode.CodeActionKind.RefactorExtract;
+  }
+  if (kindStr === "refactor.inline" && vscode.CodeActionKind.RefactorInline) {
+    return vscode.CodeActionKind.RefactorInline;
+  }
+  if (kindStr === "refactor.rewrite" && vscode.CodeActionKind.RefactorRewrite) {
+    return vscode.CodeActionKind.RefactorRewrite;
+  }
+  if (kindStr === "source" && vscode.CodeActionKind.Source) {
+    return vscode.CodeActionKind.Source;
+  }
+  if (kindStr === "source.organizeImports" && vscode.CodeActionKind.SourceOrganizeImports) {
+    return vscode.CodeActionKind.SourceOrganizeImports;
+  }
+  if (kindStr === "source.fixAll" && vscode.CodeActionKind.SourceFixAll) {
+    return vscode.CodeActionKind.SourceFixAll;
+  }
+  if (vscode.CodeActionKind.Empty && typeof vscode.CodeActionKind.Empty.append === "function") {
+    return vscode.CodeActionKind.Empty.append(kindStr);
+  }
+  return new vscode.CodeActionKind(kindStr);
+}
+
+function fromLspWorkspaceEdit(rawEdit) {
+  if (!rawEdit || typeof rawEdit !== "object") {
+    return undefined;
+  }
+  const edit = new vscode.WorkspaceEdit();
+  let hasEdits = false;
+  if (Array.isArray(rawEdit.documentChanges)) {
+    for (const change of rawEdit.documentChanges) {
+      if (!change || typeof change !== "object") {
+        continue;
+      }
+      if (change.kind === "create" && change.uri && typeof edit.createFile === "function") {
+        edit.createFile(vscode.Uri.parse(change.uri), change.options);
+        hasEdits = true;
+      } else if (
+        change.kind === "rename" &&
+        change.oldUri &&
+        change.newUri &&
+        typeof edit.renameFile === "function"
+      ) {
+        edit.renameFile(vscode.Uri.parse(change.oldUri), vscode.Uri.parse(change.newUri), change.options);
+        hasEdits = true;
+      } else if (change.kind === "delete" && change.uri && typeof edit.deleteFile === "function") {
+        edit.deleteFile(vscode.Uri.parse(change.uri), change.options);
+        hasEdits = true;
+      } else if (
+        change.textDocument &&
+        typeof change.textDocument.uri === "string" &&
+        Array.isArray(change.edits)
+      ) {
+        const uri = vscode.Uri.parse(change.textDocument.uri);
+        for (const textEdit of change.edits) {
+          if (textEdit && textEdit.range) {
+            edit.replace(uri, fromLspRange(textEdit.range), textEdit.newText || "");
+            hasEdits = true;
+          }
+        }
+      }
+    }
+  } else if (rawEdit.changes && typeof rawEdit.changes === "object") {
+    for (const [uriStr, edits] of Object.entries(rawEdit.changes)) {
+      const uri = vscode.Uri.parse(uriStr);
+      if (Array.isArray(edits)) {
+        for (const change of edits) {
+          if (change && change.range) {
+            edit.replace(uri, fromLspRange(change.range), change.newText || "");
+            hasEdits = true;
+          }
+        }
+      }
+    }
+  }
+  return hasEdits ? edit : undefined;
+}
+
+function fromLspDiagnostic(d) {
+  const severity =
+    d.severity === 1
+      ? vscode.DiagnosticSeverity.Error
+      : d.severity === 2
+        ? vscode.DiagnosticSeverity.Warning
+        : d.severity === 3
+          ? vscode.DiagnosticSeverity.Information
+          : vscode.DiagnosticSeverity.Hint;
+  const diag = new vscode.Diagnostic(fromLspRange(d.range), d.message || "", severity);
+  diag.source = d.source || "luna";
+  if (d.code !== undefined) {
+    diag.code = d.code;
+  }
+  return diag;
+}
+
+function toLspDiagnosticSeverity(vsSeverity) {
+  if (vscode.DiagnosticSeverity) {
+    if (vsSeverity === vscode.DiagnosticSeverity.Error) return 1;
+    if (vsSeverity === vscode.DiagnosticSeverity.Warning) return 2;
+    if (vsSeverity === vscode.DiagnosticSeverity.Information) return 3;
+    if (vsSeverity === vscode.DiagnosticSeverity.Hint) return 4;
+  }
+  return vsSeverity + 1;
+}
+
+function fromLspCodeAction(raw) {
+  if (!raw || typeof raw.title !== "string") {
+    return null;
+  }
+  if (typeof raw.command === "string") {
+    const action = new vscode.CodeAction(raw.title);
+    action.command = fromLspCommand(raw);
+    return action;
+  }
+  const kind = fromLspCodeActionKind(raw.kind);
+  const action = new vscode.CodeAction(raw.title, kind);
+  if (raw.edit) {
+    action.edit = fromLspWorkspaceEdit(raw.edit);
+  }
+  if (typeof raw.isPreferred === "boolean") {
+    action.isPreferred = raw.isPreferred;
+  }
+  if (raw.command && typeof raw.command === "object") {
+    action.command = fromLspCommand(raw.command);
+  }
+  if (raw.disabled && typeof raw.disabled.reason === "string") {
+    action.disabled = { reason: raw.disabled.reason };
+  }
+  if (Array.isArray(raw.diagnostics)) {
+    action.diagnostics = raw.diagnostics.filter((d) => d && d.range).map(fromLspDiagnostic);
+  }
+  return action;
+}
+
+function fromLspSelectionRange(raw) {
+  if (!raw || !raw.range) {
+    return null;
+  }
+  const chain = [];
+  let cur = raw;
+  const seen = new Set();
+  while (cur && cur.range && !seen.has(cur)) {
+    seen.add(cur);
+    chain.push(cur.range);
+    cur = cur.parent;
+  }
+  let result = undefined;
+  for (let i = chain.length - 1; i >= 0; i--) {
+    result = new vscode.SelectionRange(fromLspRange(chain[i]), result);
+  }
+  return result;
+}
+
+function fromLspCallHierarchyItem(raw) {
+  if (!raw || !raw.uri || !raw.range) {
+    return null;
+  }
+  const range = fromLspRange(raw.range);
+  const selRange = raw.selectionRange ? fromLspRange(raw.selectionRange) : range;
+  const item = new vscode.CallHierarchyItem(
+    fromLspSymbolKind(raw.kind),
+    raw.name || "",
+    raw.detail || "",
+    vscode.Uri.parse(raw.uri),
+    range,
+    selRange
+  );
+  if (Array.isArray(raw.tags)) {
+    item.tags = raw.tags;
+  }
+  if (raw.data !== undefined) {
+    item._lspData = raw.data;
+  }
+  return item;
+}
+
+function toLspCallHierarchyItem(item) {
+  const lspItem = {
+    name: item.name,
+    kind: toLspSymbolKind(item.kind),
+    uri: item.uri.toString(),
+    range: toLspRange(item.range),
+    selectionRange: toLspRange(item.selectionRange || item.range),
+  };
+  if (item.detail) {
+    lspItem.detail = item.detail;
+  }
+  if (Array.isArray(item.tags) && item.tags.length > 0) {
+    lspItem.tags = item.tags;
+  }
+  if (item._lspData !== undefined) {
+    lspItem.data = item._lspData;
+  }
+  return lspItem;
+}
+
+function fromLspCallHierarchyIncomingCall(raw) {
+  if (!raw || !raw.from) {
+    return null;
+  }
+  const from = fromLspCallHierarchyItem(raw.from);
+  if (!from) {
+    return null;
+  }
+  const fromRanges = Array.isArray(raw.fromRanges) ? raw.fromRanges.map(fromLspRange) : [];
+  return new vscode.CallHierarchyIncomingCall(from, fromRanges);
+}
+
+function fromLspCallHierarchyOutgoingCall(raw) {
+  if (!raw || !raw.to) {
+    return null;
+  }
+  const to = fromLspCallHierarchyItem(raw.to);
+  if (!to) {
+    return null;
+  }
+  const fromRanges = Array.isArray(raw.fromRanges) ? raw.fromRanges.map(fromLspRange) : [];
+  return new vscode.CallHierarchyOutgoingCall(to, fromRanges);
+}
+
+function toLspSymbolKind(vsKind) {
+  if (typeof vsKind === "number" && vsKind >= 0 && vsKind <= 25) {
+    return vsKind + 1;
+  }
+  return 13;
 }
 
 function fromLspLocations(res) {
@@ -1443,8 +2139,21 @@ module.exports = {
   deactivate,
   isLegacyAnarBinary,
   resolveLunaBinary,
+  probeCliInfo,
   serverArguments,
+  resolveServerArguments,
+  buildClientCapabilities,
   resolveSysroot,
   isNameResolutionDiagnostic,
   filterLspDiagnostics,
+  fromLspHover,
+  fromLspLocations,
+  fromLspInlayHint,
+  fromLspCodeAction,
+  fromLspWorkspaceEdit,
+  fromLspSelectionRange,
+  fromLspCallHierarchyItem,
+  toLspCallHierarchyItem,
+  fromLspCallHierarchyIncomingCall,
+  fromLspCallHierarchyOutgoingCall,
 };

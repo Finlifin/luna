@@ -295,36 +295,50 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     }
 
     fn operations(*self, row: TypeRef) -> !ElabErr Vec<Operation> {
-        let base = self.value_operand(row).ok_or(ElabErr.InvalidType)!;
-        return error ElabErr.InvalidType while fc.pool.tag_of(base.core) != RawTermTag.effect_qualified;
-        let count = fc.pool.extra_word(base.core, 1usize).unwrap().as(usize);
+        var current = self.value_operand(row).ok_or(ElabErr.InvalidType)!;
+        return error ElabErr.InvalidType while fc.pool.tag_of(current.core) != RawTermTag.effect_qualified;
         var entries = Vec<Operation>.new();
-        var at = 2usize;
+        for _ in 0usize..128usize {
+            break while fc.pool.tag_of(current.core) != RawTermTag.effect_qualified;
+            let count = fc.pool.extra_word(current.core, 1usize).unwrap().as(usize);
+            let layer_start = entries.len();
+            var at = 2usize;
 
-        for i in 0usize..count {
-            let op? = DeclId.new(fc.pool.extra_word(base.core, at).unwrap()) else {
-                return error ElabErr.InvalidType;
+            for _ in 0usize..count {
+                let op? = DeclId.new(fc.pool.extra_word(current.core, at).unwrap()) else {
+                    return error ElabErr.InvalidType;
+                }
+
+                let size = fc.pool.extra_word(current.core, at + 1usize).unwrap().as(usize);
+                var args = Vec<TermId>.new();
+                for j in 0usize..size {
+                    args
+                        .push(
+                            TermId
+                                .from_raw(fc.pool.extra_word(current.core, at + 2usize + j).unwrap())
+                                .ok_or(ElabErr.InvalidType)!,
+                        );
+                }
+
+                let entry = self.operation(op, args.as_slice())!;
+                -- Within a single layer (`#[ask<T>, ask<U>] A`), EUF-equal operations
+                -- share the nearest entry. Across distinct nested layers (`#ask<T> #ask<U> A`),
+                -- every layer retains its own slot.
+                var dup_in_layer = false;
+                for j in layer_start..entries.len() {
+                    let prior = entries.get(j).unwrap();
+                    if self.same_operation(prior, entry) {
+                        dup_in_layer = true;
+                        break;
+                    }
+                }
+                if not dup_in_layer {
+                    entries.push(entry);
+                }
+                at += 2usize + size;
             }
-
-            let size = fc.pool.extra_word(base.core, at + 1usize).unwrap().as(usize);
-            var args = Vec<TermId>.new();
-            for j in 0usize..size {
-                args
-                    .push(
-                        TermId
-                            .from_raw(fc.pool.extra_word(base.core, at + 2usize + j).unwrap())
-                            .ok_or(ElabErr.InvalidType)!,
-                    );
-            }
-
-            let entry = self.operation(op, args.as_slice())!;
-            for j in 0usize..entries.len() {
-                let prior = entries.get(j).unwrap();
-                return error ElabErr.InvalidType while self.same_operation(prior, entry);
-            }
-
-            entries.push(entry);
-            at += 2usize + size;
+            let next = TermId.from_raw(fc.pool.extra_word(current.core, 0usize).unwrap()).unwrap();
+            current = self.component(current, next);
         }
         entries
     }
@@ -495,7 +509,14 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             for i in 0usize..entries.len() {
                 let entry = entries.get(i).unwrap();
                 continue while entry.id != d;
-                return error ElabErr.Ambiguous while found.is_some();
+                if found is prev? do {
+                    -- Repeated identical layers (e.g. `#check #check A`) route
+                    -- to the nearest matching layer rather than rejecting as
+                    -- ambiguous; distinct instantiations (`#[ask<T>, ask<U>]`)
+                    -- remain ambiguous when type arguments are omitted.
+                    continue while prev.key == entry.key;
+                    return error ElabErr.Ambiguous;
+                }
                 found = entry;
             }
 
@@ -1920,15 +1941,25 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         var steps = Vec<ExprId>.new();
         var scope: ?AsyncScope = null;
+        var handled_layers = Vec<Operation>.new();
         for i in 0usize..slots.len() {
             let op = slots.get(i).unwrap();
             let id = op.id;
+            var already_handled = false;
+            for h in 0usize..handled_layers.len() {
+                if self.same_operation(handled_layers.get(h).unwrap(), op) {
+                    already_handled = true;
+                    break;
+                }
+            }
             var arms = Vec<HirNodeId>.new();
 
-            for j in 1usize..n.children.len_usize() {
-                let arm = self.child(n, j)!;
-                if (self.arm_matches_operation(self.node(arm), op)!) {
-                    arms.push(arm);
+            if not already_handled {
+                for j in 1usize..n.children.len_usize() {
+                    let arm = self.child(n, j)!;
+                    if (self.arm_matches_operation(self.node(arm), op)!) {
+                        arms.push(arm);
+                    }
                 }
             }
 
@@ -1938,6 +1969,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 forwarded.push(.word(op.key));
                 continue;
             }
+            handled_layers.push(op);
 
             count += 1u32;
             matches_count += arms.len();
@@ -2800,4 +2832,39 @@ test effect_handler_rejects_uncovered_and_ill_typed_guards {
         "effect ask(x: bool) -> u32; "
         "fn run(x: bool) -> u32 { ask(x)# { ask(true) => 1u32, ask(false) => 2u32, } }";
     let _ = expr_tests.program(covered, code.ref).unwrap();
+}
+
+test proposal_0017_effect_layering_and_direct_arm_error_separation {
+    var code = 0u16;
+    -- Repeated effect layers (#check #check u32) require two handlers; handling
+    -- only the inner layer forwards the outer #check layer.
+    let two_layers =
+        "effect check() -> bool; "
+        "fn inner() -> #check #check u32 { let ok = check()#; if ok { 1u32 } else { 2u32 } } "
+        "fn one_handler() -> #check u32 { inner()# { check() => true, } } "
+        "fn run() -> u32 { one_handler()# { check() => false, } }";
+    let _ = expr_tests.program(two_layers, code.ref).unwrap();
+
+    let missing_second =
+        "effect check() -> bool; "
+        "fn inner() -> #check #check u32 { let ok = check()#; if ok { 1u32 } else { 2u32 } } "
+        "fn run() -> u32 { inner()# { check() => true, } }";
+    std.panic.assert(expr_tests.program(missing_second, code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2243.number);
+
+    -- Proposal 0017 §6.1: direct arm checks against operation result Y, not
+    -- the enclosing function's error row !ReadErr.
+    let direct_ok =
+        "enum ReadErr { Bad, } "
+        "effect check_err() -> !ReadErr bool; "
+        "fn work() -> #check_err !ReadErr u32 { let ok = check_err()#!; if ok { 1u32 } else { 2u32 } } "
+        "fn run() -> !ReadErr u32 { work()# { check_err() => error ReadErr.Bad, } }";
+    let _ = expr_tests.program(direct_ok, code.ref).unwrap();
+
+    let direct_bad =
+        "enum ReadErr { Bad, } "
+        "effect check_plain() -> bool; "
+        "fn work() -> #check_plain u32 { let ok = check_plain()#; if ok { 1u32 } else { 2u32 } } "
+        "fn run() -> !ReadErr u32 { work()# { check_plain() => error ReadErr.Bad, } }";
+    std.panic.assert(expr_tests.program(direct_bad, code.ref).is_err());
 }

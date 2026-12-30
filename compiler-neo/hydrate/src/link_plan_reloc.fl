@@ -26,8 +26,10 @@ use elf64_emit.{
     write_u64_le_at,
 }
 use errors.{HydrateErr, elf_to_hydrate}
+use link_plan_collect.tuned_loop_align_bytes;
 use link_plan_layout.GlobalLinkPlan;
-use luna_pipeline.CompactReloc;
+use luna_pipeline.{CompactReloc, TuningFlags, TuningSnapshot}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 {-
@@ -84,90 +86,294 @@ pub fn fill_aarch64_canonical_nops(buf: Slice<u8>, off: usize, len: usize) -> !H
     }
 }
 
-pub fn fill_canonical_nops(arch: ElfArch, buf: Slice<u8>, off: usize, len: usize) -> !HydrateErr void {
+pub pure fn alignment_padding_bytes(offset: usize, align_bytes: usize) -> usize {
+    return 0usize while align_bytes <= 1usize;
+    let rem = offset % align_bytes;
+    if rem == 0usize { 0usize } else { align_bytes - rem }
+}
+
+pub fn fill_canonical_nops(
+    arch: ElfArch,
+    buf: Slice<u8>,
+    off: usize,
+    len: usize,
+    .max_nop_bytes: u8 = 15u8,
+) -> !HydrateErr void {
     arch match {
-        .x86_64 => fill_x86_64_canonical_nops(buf, off, len),
+        .x86_64 => fill_x86_64_canonical_nops_capped(buf, off, len, max_nop_bytes),
         .aarch64 => fill_aarch64_canonical_nops(buf, off, len),
     }
 }
 
+pub fn fill_canonical_nops_for_tuning(
+    arch: ElfArch,
+    buf: Slice<u8>,
+    off: usize,
+    len: usize,
+    tuning: TuningSnapshot,
+) -> !HydrateErr void {
+    fill_canonical_nops(arch, buf, off, len, .max_nop_bytes = tuning.flags.max_nop_bytes())
+}
+
 {-
-    Write Intel-SDM canonical multi-byte x86-64 NOP padding across `buf[off .. off + len)`.
-    Used by IPRA `PatchPointEntry` elision (identical across Path 2 and Path 3!).
+    Write Intel/AMD canonical multi-byte x86-64 NOP padding across `buf[off .. off + len)`,
+    never emitting a single instruction longer than `max_nop_bytes` (clamped to `[1, 15]`).
+    Supports full 1..=15 byte encodings (`fast_15bytenop` = 15B, `fast_11bytenop` = 11B, fallback = 8B).
 -}
-pub fn fill_x86_64_canonical_nops(buf: Slice<u8>, off: usize, len: usize) -> !HydrateErr void {
+pub fn fill_x86_64_canonical_nops_capped(
+    buf: Slice<u8>,
+    off: usize,
+    len: usize,
+    max_nop_bytes: u8,
+) -> !HydrateErr void {
     let end? = off.checked_add(len) else { return error HydrateErr.RelocationOverflow; }
     return error HydrateErr.RelocationOverflow while end > buf.len();
+    let cap = if max_nop_bytes == 0u8 {
+        1usize
+    } else if max_nop_bytes > 15u8 {
+        15usize
+    } else {
+        max_nop_bytes.as(usize)
+    }
     var pos = off;
     var rem = len;
     while rem > 0usize {
+        let step = rem.min(cap);
         when {
-            rem >= 9usize => {
+            step >= 10usize => {
+                -- Extend the 9-byte CS-prefixed NOP (`2E 0F 1F 84 00 00 00 00 00`) with
+                -- `(step - 9)` operand-size `0x66` prefixes (LLVM/Intel/AMD canonical 10..15B NOP).
+                let pfx = step - 9usize;
+                for i in 0usize..pfx {
+                    buf[pos + i].* = 0x66u8;
+                }
+                let tail = [0x2Eu8, 0x0Fu8, 0x1Fu8, 0x84u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
+                for i in 0usize..9usize {
+                    buf[pos + pfx + i].* = tail[i].*;
+                }
+            },
+            step == 9usize => {
                 let n9 = [0x66u8, 0x0Fu8, 0x1Fu8, 0x84u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
                 for i in 0usize..9usize {
                     buf[pos + i].* = n9[i].*;
                 }
-                pos += 9usize;
-                rem -= 9usize;
             },
-            rem == 8usize => {
+            step == 8usize => {
                 let n8 = [0x0Fu8, 0x1Fu8, 0x84u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
                 for i in 0usize..8usize {
                     buf[pos + i].* = n8[i].*;
                 }
-                pos += 8usize;
-                rem = 0usize;
             },
-            rem == 7usize => {
+            step == 7usize => {
                 let n7 = [0x0Fu8, 0x1Fu8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
                 for i in 0usize..7usize {
                     buf[pos + i].* = n7[i].*;
                 }
-                pos += 7usize;
-                rem = 0usize;
             },
-            rem == 6usize => {
+            step == 6usize => {
                 let n6 = [0x66u8, 0x0Fu8, 0x1Fu8, 0x44u8, 0x00u8, 0x00u8];
                 for i in 0usize..6usize {
                     buf[pos + i].* = n6[i].*;
                 }
-                pos += 6usize;
-                rem = 0usize;
             },
-            rem == 5usize => {
+            step == 5usize => {
                 let n5 = [0x0Fu8, 0x1Fu8, 0x44u8, 0x00u8, 0x00u8];
                 for i in 0usize..5usize {
                     buf[pos + i].* = n5[i].*;
                 }
-                pos += 5usize;
-                rem = 0usize;
             },
-            rem == 4usize => {
+            step == 4usize => {
                 let n4 = [0x0Fu8, 0x1Fu8, 0x40u8, 0x00u8];
                 for i in 0usize..4usize {
                     buf[pos + i].* = n4[i].*;
                 }
-                pos += 4usize;
-                rem = 0usize;
             },
-            rem == 3usize => {
+            step == 3usize => {
                 buf[pos].* = 0x0Fu8;
                 buf[pos + 1usize].* = 0x1Fu8;
                 buf[pos + 2usize].* = 0x00u8;
-                pos += 3usize;
-                rem = 0usize;
             },
-            rem == 2usize => {
+            step == 2usize => {
                 buf[pos].* = 0x66u8;
                 buf[pos + 1usize].* = 0x90u8;
-                pos += 2usize;
-                rem = 0usize;
             },
             else => {
                 buf[pos].* = 0x90u8;
-                pos += 1usize;
-                rem = 0usize;
             },
+        }
+        pos += step;
+        rem -= step;
+    }
+}
+
+pub fn fill_x86_64_canonical_nops_for_tuning(
+    buf: Slice<u8>,
+    off: usize,
+    len: usize,
+    tuning: TuningSnapshot,
+) -> !HydrateErr void {
+    fill_x86_64_canonical_nops_capped(buf, off, len, tuning.flags.max_nop_bytes())
+}
+
+{-
+    Write Intel-SDM canonical multi-byte x86-64 NOP padding across `buf[off .. off + len)`.
+    Defaults to 15-byte max NOP width (backward-compatible); pass `.max_nop_bytes` or use
+    `fill_x86_64_canonical_nops_for_tuning` to honor CPU tuning caps.
+-}
+pub fn fill_x86_64_canonical_nops(
+    buf: Slice<u8>,
+    off: usize,
+    len: usize,
+    .max_nop_bytes: u8 = 15u8,
+) -> !HydrateErr void {
+    fill_x86_64_canonical_nops_capped(buf, off, len, max_nop_bytes)
+}
+
+{-
+    Pad `buf` starting at `off` up to the active CPU's `tuning.core.loop_align_bytes`
+    boundary using tuned canonical NOPs (honoring `tuning.flags.max_nop_bytes()` on x86-64
+    and 4-byte `nop` on AArch64). Returns the number of padding bytes written.
+-}
+pub fn emit_loop_align_nop_padding(
+    arch: ElfArch,
+    buf: Slice<u8>,
+    off: usize,
+    tuning: TuningSnapshot,
+) -> !HydrateErr usize {
+    let min_al: u64 = if arch == .aarch64 { 4u64 } else { 16u64 }
+    let align_bytes = tuned_loop_align_bytes(tuning, min_al).as(usize);
+    let pad = alignment_padding_bytes(off, align_bytes);
+    return 0usize while pad == 0usize;
+    fill_canonical_nops_for_tuning(arch, buf, off, pad, tuning)!;
+    pad
+}
+
+fn sift_down_spans(spans: *Vec<Tuple<u64, u64>>, start: usize, end: usize) {
+    var root = start;
+    while true {
+        let left = root * 2usize + 1usize;
+        break while left >= end;
+        var largest = root;
+        let (rl, _) = spans.get(largest).unwrap();
+        let (ll, _) = spans.get(left).unwrap();
+        if ll > rl {
+            largest = left;
+        }
+        let right = left + 1usize;
+        if right < end {
+            let (cl, _) = spans.get(largest).unwrap();
+            let (rr, _) = spans.get(right).unwrap();
+            if rr > cl {
+                largest = right;
+            }
+        }
+        break while largest == root;
+        let tmp = spans.get(root).unwrap();
+        spans.set(root, spans.get(largest).unwrap());
+        spans.set(largest, tmp);
+        root = largest;
+    }
+}
+
+fn sort_spans_by_start(spans: *Vec<Tuple<u64, u64>>) {
+    let n = spans.len();
+    return while n < 2usize;
+    var i = n / 2usize;
+    while i > 0usize {
+        i -= 1usize;
+        sift_down_spans(spans, i, n);
+    }
+    var end = n;
+    while end > 1usize {
+        end -= 1usize;
+        let tmp = spans.get(0usize).unwrap();
+        spans.set(0usize, spans.get(end).unwrap());
+        spans.set(end, tmp);
+        sift_down_spans(spans, 0usize, end);
+    }
+}
+
+fn collect_hot_normal_text_spans(plan: *GlobalLinkPlan) -> !AllocErr Vec<Tuple<u64, u64>>
+where
+    outcomes read(plan, plan'reach) and heap_effect(),
+{
+    var spans = Vec<Tuple<u64, u64>>.new();
+    for i in 0usize..plan.placed_sections.len() {
+        let p = plan.placed_sections.get(i).unwrap();
+        continue while not p.alive or p.leader_sec.index() != i or p.byte_len == 0u32;
+        continue while not ((p.kind matches .text_hot) or (p.kind matches .text_normal));
+        spans.try_push((p.file_off, p.file_off + p.byte_len.as(u64)))!;
+    }
+    if plan.veneer_slab_bytes.* > 0u64 {
+        let vo = plan.veneer_slab_file_off.*;
+        spans.try_push((vo, vo + plan.veneer_slab_bytes.*))!;
+    }
+    sort_spans_by_start(spans.ref);
+    spans
+}
+
+{-
+    Fill inter-section alignment gaps inside hot/normal `.text` with tuned canonical multi-byte
+    NOPs (honoring `plan.tuning.flags.max_nop_bytes()`), guaranteeing identical bytes between
+    Path 2 (in-memory) and Path 3 (streaming).
+-}
+pub fn fill_text_alignment_nops(out_image: Slice<u8>, plan: *GlobalLinkPlan) -> ![AllocErr, HydrateErr] void
+where
+    outcomes modify(out_image) and read(plan, plan'reach) and heap_effect(),
+{
+    let spans = collect_hot_normal_text_spans(plan)!;
+    return while spans.len() < 2usize;
+    let arch = plan.arch.*;
+    let tuning = plan.tuning.*;
+    for i in 0usize..(spans.len() - 1usize) {
+        let (_, prev_end) = spans.get(i).unwrap();
+        let (next_start, _) = spans.get(i + 1usize).unwrap();
+        continue while next_start <= prev_end;
+        let gap = (next_start - prev_end).as(usize);
+        continue while arch == .aarch64 and (gap % 4usize) != 0usize;
+        fill_canonical_nops_for_tuning(arch, out_image, prev_end.as(usize), gap, tuning)!;
+    }
+}
+
+{-
+    Stream inter-section `.text` alignment NOP padding directly to an open ELF64 fd (Path 3),
+    remaining 100% bit-for-bit identical to `fill_text_alignment_nops`.
+-}
+pub fn write_text_alignment_nops_to_fd(fd: i32, plan: *GlobalLinkPlan) -> ![AllocErr, HydrateErr] void
+where
+    outcomes read(plan, plan'reach) and heap_effect() and system(),
+{
+    let spans = collect_hot_normal_text_spans(plan)!;
+    return while spans.len() < 2usize;
+    let arch = plan.arch.*;
+    let tuning = plan.tuning.*;
+    let cap_u8 = tuning.flags.max_nop_bytes();
+    let step_unit = arch match {
+        .aarch64 => 64usize,
+        .x86_64 => {
+            let cap: usize = when {
+                cap_u8 == 0u8 => 1usize,
+                cap_u8 > 15u8 => 15usize,
+                else => cap_u8.as(usize),
+            };
+            (64usize / cap) * cap
+        },
+    }
+    var chunk = Array<u8, 64usize>.from_repeat(0u8);
+    for i in 0usize..(spans.len() - 1usize) {
+        let (_, prev_end) = spans.get(i).unwrap();
+        let (next_start, _) = spans.get(i + 1usize).unwrap();
+        continue while next_start <= prev_end;
+        var cur = prev_end;
+        var rem = (next_start - prev_end).as(usize);
+        continue while arch == .aarch64 and (rem % 4usize) != 0usize;
+        while rem > 0usize {
+            let take = rem.min(step_unit);
+            fill_canonical_nops_for_tuning(arch, chunk.as_slice(), 0usize, take, tuning)!;
+            let slice = chunk.as_slice().slice(0usize, take).unwrap();
+            pwrite_all_at(fd, cur, slice).use(elf_to_hydrate)!;
+            cur += take.as(u64);
+            rem -= take;
         }
     }
 }
@@ -292,7 +498,7 @@ where
                 }
                 return error HydrateErr.RelocationOverflow while ap_start < rel_end and rel_start < ap_end;
             }
-            fill_canonical_nops(arch, sec_buf, ap_start, ap_len)!;
+            fill_canonical_nops_for_tuning(arch, sec_buf, ap_start, ap_len, plan.tuning.*)!;
         }
     }
 }
@@ -350,5 +556,139 @@ where
 
     for r_i in 0usize..relocs.len() {
         verify_zero_flurry_tls_for_arch(plan.arch.*, is_flurry_cgu, "", compact_reloc_kind(relocs[r_i].*))!;
+    }
+}
+
+-- Decode one canonical x86-64 multi-byte NOP starting at `buf[pos .. end)`.
+-- Returns its exact byte length (`1..=15`) or `null` if the bytes are not a valid canonical NOP.
+fn decode_x86_64_canonical_nop(buf: Slice<u8>, pos: usize, end: usize) -> ?usize {
+    return null while pos >= end;
+    let b0 = buf[pos].*;
+    if b0 == 0x90u8 {
+        return 1usize;
+    }
+    if b0 == 0x66u8 and pos + 1usize < end and buf[pos + 1usize].* == 0x90u8 {
+        return 2usize;
+    }
+    var pfx: usize = 0usize;
+    while pos + pfx < end and buf[pos + pfx].* == 0x66u8 and pfx < 6usize {
+        pfx += 1usize;
+    }
+    let cur = pos + pfx;
+    return null while cur >= end;
+    -- 10..=15 byte canonical NOP: `66{1..6} 2E 0F 1F 84 00 00 00 00 00`
+    if buf[cur].* == 0x2Eu8 {
+        return null while pfx < 1usize or pfx > 6usize or cur + 9usize > end;
+        let expected = [0x2Eu8, 0x0Fu8, 0x1Fu8, 0x84u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
+        for i in 0usize..9usize {
+            return null while buf[cur + i].* != expected[i].*;
+        }
+        return pfx + 9usize;
+    }
+    -- 3..=9 byte `0F 1F ...` canonical NOPs
+    return null while cur + 3usize > end or buf[cur].* != 0x0Fu8 or buf[cur + 1usize].* != 0x1Fu8;
+    let modrm = buf[cur + 2usize].*;
+    when {
+        modrm == 0x00u8 and pfx == 0usize => 3usize,
+        modrm == 0x40u8 and pfx == 0usize and cur + 4usize <= end and buf[cur + 3usize].* == 0x00u8 => 4usize,
+        modrm == 0x44u8
+            and pfx <= 1usize
+            and cur + 5usize <= end
+            and buf[cur + 3usize].* == 0x00u8
+            and buf[cur + 4usize].* == 0x00u8 => pfx + 5usize,
+        modrm == 0x80u8
+            and pfx == 0usize
+            and cur + 7usize <= end
+            and buf[cur + 3usize].* == 0x00u8
+            and buf[cur + 4usize].* == 0x00u8
+            and buf[cur + 5usize].* == 0x00u8
+            and buf[cur + 6usize].* == 0x00u8 => 7usize,
+        modrm == 0x84u8
+            and pfx <= 1usize
+            and cur + 8usize <= end
+            and buf[cur + 3usize].* == 0x00u8
+            and buf[cur + 4usize].* == 0x00u8
+            and buf[cur + 5usize].* == 0x00u8
+            and buf[cur + 6usize].* == 0x00u8
+            and buf[cur + 7usize].* == 0x00u8 => pfx + 8usize,
+        else => null,
+    }
+}
+
+test x86_64_tuned_multibyte_nop_caps_and_loop_alignment {
+    let caps = [15u8, 11u8, 8u8];
+    let tunings = [
+        TuningSnapshot.zen4(),
+        TuningSnapshot { arch: .x86_64, flags: TuningFlags { fast_11bytenop: true } }.finalize(),
+        TuningSnapshot { arch: .x86_64, flags: TuningFlags.EMPTY }.finalize(),
+    ];
+    for ci in 0usize..3usize {
+        let cap = caps[ci].*;
+        let tuning = tunings[ci].*;
+        std.panic.assert_eq(tuning.flags.max_nop_bytes(), cap);
+
+        for len in 1usize..33usize {
+            var buf = Array<u8, 40usize>.from_repeat(0xCCu8);
+            fill_x86_64_canonical_nops_for_tuning(buf.as_slice(), 4usize, len, tuning)! {
+                _ => std.panic.panic("fill_x86_64_canonical_nops_for_tuning failed"),
+            }
+            -- Guard sentinel bytes outside `[4 .. 4 + len)` remain untouched.
+            for g in 0usize..4usize {
+                std.panic.assert_eq(buf[g].*, 0xCCu8);
+            }
+            for g in (4usize + len)..40usize {
+                std.panic.assert_eq(buf[g].*, 0xCCu8);
+            }
+            -- Decode every emitted NOP instruction and verify none exceeds `cap` bytes!
+            var pos = 4usize;
+            let end = 4usize + len;
+            var insn_count: usize = 0usize;
+            var max_seen: usize = 0usize;
+            while pos < end {
+                let step = decode_x86_64_canonical_nop(buf.as_slice(), pos, end).unwrap();
+                std.panic.assert(step >= 1usize and step <= cap.as(usize));
+                if step > max_seen {
+                    max_seen = step;
+                }
+                pos += step;
+                insn_count += 1usize;
+            }
+            std.panic.assert_eq(pos, end);
+            let expected_insns = (len + cap.as(usize) - 1usize) / cap.as(usize);
+            std.panic.assert_eq(insn_count, expected_insns);
+            if len <= cap.as(usize) {
+                std.panic.assert_eq(insn_count, 1usize);
+                std.panic.assert_eq(max_seen, len);
+            } else {
+                std.panic.assert_eq(max_seen, cap.as(usize));
+            }
+        }
+    }
+
+    -- Verify `emit_loop_align_nop_padding` obeys `tuning.core.loop_align_bytes`
+    -- (16B on generic x86-64 vs 32B on Zen 4 / Skylake; 16B vs 32B on AArch64 Neoverse V2).
+    var pad_buf = Array<u8, 64usize>.from_repeat(0xCCu8);
+    let pad_gen = emit_loop_align_nop_padding(.x86_64, pad_buf.as_slice(), 5usize, TuningSnapshot.generic_x86_64())! {
+        _ => std.panic.panic("pad_gen"),
+    }
+    std.panic.assert_eq(pad_gen, 11usize); -- 5 + 11 == 16
+    std.panic.assert_eq(decode_x86_64_canonical_nop(pad_buf.as_slice(), 5usize, 16usize).unwrap(), 11usize);
+
+    var pad_zen4_buf = Array<u8, 64usize>.from_repeat(0xCCu8);
+    let pad_zen4 = emit_loop_align_nop_padding(.x86_64, pad_zen4_buf.as_slice(), 5usize, TuningSnapshot.zen4())! {
+        _ => std.panic.panic("pad_zen4"),
+    }
+    std.panic.assert_eq(pad_zen4, 27usize); -- 5 + 27 == 32 (15B + 12B canonical NOPs)
+    std.panic.assert_eq(decode_x86_64_canonical_nop(pad_zen4_buf.as_slice(), 5usize, 32usize).unwrap(), 15usize);
+    std.panic.assert_eq(decode_x86_64_canonical_nop(pad_zen4_buf.as_slice(), 20usize, 32usize).unwrap(), 12usize);
+
+    var pad_arm_buf = Array<u8, 64usize>.from_repeat(0u8);
+    let pad_arm = emit_loop_align_nop_padding(.aarch64, pad_arm_buf.as_slice(), 8usize, TuningSnapshot.neoverse_v2())! {
+        _ => std.panic.panic("pad_arm"),
+    }
+    std.panic.assert_eq(pad_arm, 24usize); -- 8 + 24 == 32 (6x AArch64 4B NOP)
+    for k in 0usize..6usize {
+        let word = elf64_emit.read_u32_le_at(pad_arm_buf.as_slice(), 8usize + k * 4usize).unwrap();
+        std.panic.assert_eq(word, AARCH64_NOP_INSN);
     }
 }

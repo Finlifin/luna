@@ -95,6 +95,7 @@ pure fn mont4(a: Simd<u64, 4>, b: Simd<u64, 4>, p: Simd<u64, 4>, neg: Simd<u64, 
 
 -- Process four adjacent butterflies per iteration. Consecutive batches
 -- of twiddle factors differ by a lane-wise multiplication by root^4.
+^attrs.pipeline.profile(.max_opt)
 fn butterflies(data: Slice<u64>, field: *Field, half: usize, root: u64) {
     let p = field.p.*;
     let neg = field.neg.*;

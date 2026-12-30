@@ -1,0 +1,1911 @@
+{-
+    `luna_driver.task_dag` — Proposal 0019 Stage D Task DAG, Generated Source
+    Registry, BLAKE3 Content-Addressed Task Cache, and Atomic Artifact Delivery.
+
+    Mirrors `build.tasks.{BuildDag, TaskSpec, TaskKind, TaskAction, Artifact,
+    InvalidationDep, TaskStatus}` and `build.generated.{GeneratedRegistry,
+    GeneratedEntry, GeneratedKind}` for runtime execution inside `luna_driver`.
+
+    Core invariants:
+    - Static validation runs strictly BEFORE scheduling: detects missing
+      upstream producers, exact directed task cycles (`a -> b -> a`),
+      duplicate declared output paths, sandbox escapes (`..`, absolute paths,
+      Windows drive prefixes, NUL bytes), and pre-parse macro preparation
+      cycles (`consumer -> task -> consumer`).
+    - `prepare_macro` and `generate_source` tasks always execute before
+      consumer parsing and mount generated `.fl` modules pre-parse with full
+      producer provenance.
+    - Deterministic BLAKE3 cache keys cover declared input file contents,
+      tracked env vars, tool version stamps, target triple/ABI, action
+      definition, and upstream digests.
+    - Strict failure propagation: any failed task marks all transitive
+      downstream tasks `blocked_by_upstream` and removes any stale staged
+      outputs for failed and blocked edges — never falling back to stale files.
+-}
+use crypto_hash.{Blake3, blake3, to_hex}
+use engine.DriverEngine;
+use luna_base.str_as_bytes;
+use pkg_model.compare;
+use requests.{SemanticRequest, SessionOptions}
+use std.path.{Path, join_paths}
+use std.prelude.*;
+use std.process.Command;
+use std.sync.atomics.{AtomicU64, static_atomic_u64}
+
+static atomic_tmp_seq: AtomicU64 = static_atomic_u64(0u64);
+
+pub enum TaskDagErr {
+    EmptyTaskId,
+    DuplicateTaskId,
+    UnknownTaskId,
+    SelfDependency,
+    CyclicDependency,
+    MissingProducer,
+    DuplicateOutputPath,
+    InvalidArtifactPath,
+    SandboxViolation,
+    EmptyModulePath,
+    PreparationCycle,
+    TaskFailed,
+    IoFailed,
+    InvalidCacheRecord,
+}
+
+derive Clone, Copy, Eq, Debug for TaskDagErr;
+
+pub struct ValidationFailure {
+    pub err: TaskDagErr,
+    pub detail: String,
+}
+
+pub enum TaskKind {
+    prepare_macro,
+    generate_source,
+    compile_package,
+    link_artifact,
+    custom_script(String),
+}
+
+pub enum TaskStatus {
+    pending,
+    cache_hit,
+    executed_ok,
+    failed,
+    blocked_by_upstream,
+}
+
+derive Clone, Copy, Eq, Debug for TaskStatus;
+
+pub enum ArtifactKind {
+    executable,
+    static_lib,
+    shared_lib,
+    object_file,
+    ir_bitcode,
+    ptx_kernel,
+    spirv_module,
+    wgsl_source,
+    generated_source,
+    metadata_bundle,
+}
+
+derive Clone, Copy, Eq, Debug for ArtifactKind;
+
+pub enum GeneratedKind {
+    flurry_source,
+    config_module,
+    binary_asset,
+    linker_script,
+}
+
+derive Clone, Copy, Eq, Debug for GeneratedKind;
+
+pub struct EnvBinding {
+    pub name: String,
+    pub value: String,
+}
+
+pub struct ToolStamp {
+    pub tool_name: String,
+    pub stamp: String,
+}
+
+pub enum InvalidationDep {
+    file_content_hash { path: String, digest_hex: String },
+    env_var_value { name: String, observed: ?String },
+    target_feature_flag { package_id: String, feature: String, observed: ?bool },
+    package_mode_flag { package_id: String, mode: String },
+    tool_version_stamp { tool_name: String, stamp: String },
+}
+
+pub struct Artifact {
+    pub name: String,
+    pub kind: ArtifactKind,
+    pub output_path: String,
+    pub content_hash_hex: String,
+    pub size_bytes: u64,
+}
+
+pub enum TaskAction {
+    none,
+    shell_command {
+        program: String,
+        args: Vec<String>,
+        cwd: ?String,
+        env_vars: Vec<EnvBinding>,
+    },
+    copy_artifact {
+        src: String,
+        dst: String,
+    },
+    generate_source {
+        module_path: Vec<String>,
+        out_path: String,
+        content: String,
+    },
+    prepare_macro {
+        entry_path: String,
+        consumer_package: String,
+    },
+    compile_target {
+        package_root: String,
+        entry: String,
+        out_artifact: ?String,
+    },
+}
+
+pub struct TaskSpec {
+    pub id: String,
+    pub kind: TaskKind,
+    pub owner_package: String,
+    pub target_triple: String = String.from_str("x86_64-unknown-linux-gnu"),
+    pub target_abi: String = String.from_str("gnu"),
+    pub depends_on: Vec<String> = Vec<String>.new(),
+    pub declared_inputs: Vec<String> = Vec<String>.new(),
+    pub tracked_env_vars: Vec<String> = Vec<String>.new(),
+    pub tool_stamps: Vec<ToolStamp> = Vec<ToolStamp>.new(),
+    pub expected_outputs: Vec<ArtifactKind> = Vec<ArtifactKind>.new(),
+    pub declared_outputs: Vec<String> = Vec<String>.new(),
+    pub action: TaskAction = TaskAction.none,
+}
+
+impl TaskSpec {
+    pub fn kind_name(*self) -> &self str {
+        self.kind match {
+            .prepare_macro => "prepare_macro",
+            .generate_source => "generate_source",
+            .compile_package => "compile_package",
+            .link_artifact => "link_artifact",
+            .custom_script(label) => label.as_str(),
+        }
+    }
+
+    fn phase_rank(*self) -> u8 {
+        self.kind match {
+            .prepare_macro => 0u8,
+            .generate_source => 1u8,
+            .custom_script(_) => 2u8,
+            .compile_package => 3u8,
+            .link_artifact => 4u8,
+        }
+    }
+}
+
+pub struct GeneratedEntry {
+    pub producer_task: String,
+    pub target_id: String,
+    pub owner_package: String,
+    pub logical_module_path: Vec<String>,
+    pub relative_out_path: String,
+    pub absolute_out_path: String,
+    pub kind: GeneratedKind,
+    pub content_digest_hex: String,
+    pub content_text: ?String,
+}
+
+pub struct GeneratedModuleMapping {
+    pub logical_module: String,
+    pub owner_package: String,
+    pub producer_task: String,
+    pub relative_out_path: String,
+    pub absolute_out_path: String,
+    pub mount_relative_path: String,
+    pub content_digest_hex: String,
+}
+
+pub struct GeneratedRegistry {
+    pub entries: Vec<GeneratedEntry>,
+}
+
+impl GeneratedRegistry {
+    pub fn new() -> Self {
+        Self { entries: Vec<GeneratedEntry>.new() }
+    }
+
+    pub fn len(*self) -> usize = self.entries.len();
+
+    pub fn is_empty(*self) -> bool = self.entries.is_empty();
+
+    pub fn find_by_path(*self, relative_path: str) -> ?usize {
+        let norm = normalize_rel_path(relative_path);
+        for i in 0usize..self.entries.len() {
+            return i while normalize_rel_path(self.entries[i].relative_out_path.as_str()).as_str()
+                == norm.as_str();
+        }
+        null
+    }
+
+    pub fn register(*self, entry: GeneratedEntry) -> !TaskDagErr void
+    where
+        outcomes modify(self) and kill(self.entries.buffer()) and heap_effect(),
+    {
+        let _ = validate_sandbox_relative_path(entry.relative_out_path.as_str())!;
+        if entry.kind matches .flurry_source or .config_module {
+            return error TaskDagErr.EmptyModulePath while entry.logical_module_path.is_empty();
+        }
+        return error TaskDagErr.DuplicateOutputPath
+            while self.find_by_path(entry.relative_out_path.as_str()).is_some();
+        self.entries.push(entry);
+    }
+
+    pub fn module_path_mappings(*self) -> Vec<GeneratedModuleMapping> {
+        var out = Vec<GeneratedModuleMapping>.new();
+        for i in 0usize..self.entries.len() {
+            let e = self.entries[i];
+            continue while e.logical_module_path.is_empty();
+            var logical = String.new();
+            var mount_rel = String.new();
+            for j in 0usize..e.logical_module_path.len() {
+                if j > 0usize {
+                    logical.push_str(".");
+                    mount_rel.push_str("/");
+                }
+                logical.push_str(e.logical_module_path[j].as_str());
+                mount_rel.push_str(e.logical_module_path[j].as_str());
+            }
+            mount_rel.push_str(".fl");
+            out
+                .push(
+                    GeneratedModuleMapping {
+                        logical_module: logical,
+                        owner_package: String.from_str(e.owner_package.as_str()),
+                        producer_task: String.from_str(e.producer_task.as_str()),
+                        relative_out_path: String.from_str(e.relative_out_path.as_str()),
+                        absolute_out_path: String.from_str(e.absolute_out_path.as_str()),
+                        mount_relative_path: mount_rel,
+                        content_digest_hex: String.from_str(e.content_digest_hex.as_str()),
+                    },
+                );
+        }
+        out
+    }
+}
+
+{-
+    Enforce sandbox relative path safety for declared outputs and generated
+    sources. Rejects empty paths, NUL bytes, leading `/` or `\`, Windows drive
+    prefixes (`C:`), and parent traversal (`..`).
+-}
+pub fn validate_sandbox_relative_path(path: str) -> !TaskDagErr void {
+    let bytes = str_as_bytes(path);
+    let len = bytes.len();
+    return error TaskDagErr.InvalidArtifactPath while len == 0usize;
+
+    let b0 = bytes[0usize].*;
+    return error TaskDagErr.SandboxViolation while b0 == 47u8 or b0 == 92u8;
+
+    if len >= 2usize and bytes[1usize].* == 58u8 {
+        return error TaskDagErr.SandboxViolation;
+    }
+
+    var seg_start: usize = 0usize;
+    for i in 0usize..(len + 1usize) {
+        let is_sep = if i == len {
+            true
+        } else {
+            let b = bytes[i].*;
+            return error TaskDagErr.InvalidArtifactPath while b == 0u8;
+            b == 47u8 or b == 92u8
+        }
+        if is_sep {
+            let seg_len = i - seg_start;
+            if seg_len == 2usize and bytes[seg_start].* == 46u8 and bytes[seg_start + 1usize].* == 46u8 {
+                return error TaskDagErr.SandboxViolation;
+            }
+            seg_start = i + 1usize;
+        }
+    }
+}
+
+fn normalize_rel_path(path: str) -> String {
+    var out = String.new();
+    var seg_start: usize = 0usize;
+    let bytes = str_as_bytes(path);
+    let len = bytes.len();
+    for i in 0usize..(len + 1usize) {
+        let is_sep = if i == len {
+            true
+        } else {
+            bytes[i].* == 47u8 or bytes[i].* == 92u8
+        }
+        if is_sep {
+            if i > seg_start {
+                let seg = path.slice(seg_start.as(u64), i.as(u64)).unwrap();
+                if seg != "." {
+                    if not out.is_empty() {
+                        out.push_str("/");
+                    }
+                    out.push_str(seg);
+                }
+            }
+            seg_start = i + 1usize;
+        }
+    }
+    out
+}
+
+fn collect_task_output_paths(task: *TaskSpec) -> Vec<String> {
+    var out = Vec<String>.new();
+    for i in 0usize..task.declared_outputs.len() {
+        out.push(String.from_str(task.declared_outputs[i].as_str()));
+    }
+    task.action match {
+        .copy_artifact { src: _, dst } => {
+            if not contains_normalized(out.ref, dst.as_str()) {
+                out.push(String.from_str(dst.as_str()));
+            }
+        },
+        .generate_source { module_path: _, out_path, content: _ } => {
+            if not contains_normalized(out.ref, out_path.as_str()) {
+                out.push(String.from_str(out_path.as_str()));
+            }
+        },
+        .compile_target { package_root: _, entry: _, out_artifact } => {
+            if out_artifact is art? do {
+                if not contains_normalized(out.ref, art.as_str()) {
+                    out.push(String.from_str(art.as_str()));
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+fn contains_normalized(paths: *Vec<String>, target: str) -> bool {
+    let norm = normalize_rel_path(target);
+    for i in 0usize..paths.len() {
+        return true while normalize_rel_path(paths[i].as_str()).as_str() == norm.as_str();
+    }
+    false
+}
+
+pub struct BuildDag {
+    pub tasks: Vec<TaskSpec>,
+}
+
+impl BuildDag {
+    pub fn new() -> Self {
+        Self { tasks: Vec<TaskSpec>.new() }
+    }
+
+    pub fn len(*self) -> usize = self.tasks.len();
+
+    pub fn is_empty(*self) -> bool = self.tasks.is_empty();
+
+    pub fn index_of(*self, id: str) -> ?usize {
+        for i in 0usize..self.tasks.len() {
+            return i while self.tasks[i].id.as_str() == id;
+        }
+        null
+    }
+
+    pub fn add_task(*self, task_spec: TaskSpec) -> !TaskDagErr void
+    where
+        outcomes modify(self) and kill(self.tasks.buffer()) and heap_effect(),
+    {
+        return error TaskDagErr.EmptyTaskId while task_spec.id.is_empty();
+        return error TaskDagErr.DuplicateTaskId while self.index_of(task_spec.id.as_str()).is_some();
+        self.tasks.push(task_spec);
+    }
+
+    pub fn add_edge(*self, downstream: str, upstream: str) -> !TaskDagErr void
+    where
+        outcomes modify(self) and kill(self.tasks'reach) and read(downstream, upstream) and heap_effect(),
+    {
+        let down_idx? = self.index_of(downstream) else { return error TaskDagErr.UnknownTaskId; }
+        let _? = self.index_of(upstream) else { return error TaskDagErr.UnknownTaskId; }
+        let deps = self.tasks[down_idx].depends_on;
+        for i in 0usize..deps.len() {
+            return while deps[i].as_str() == upstream;
+        }
+        deps.push(String.from_str(upstream));
+    }
+
+    {-
+        Full static validation BEFORE scheduling:
+        1. Non-empty / unique task IDs.
+        2. Missing upstream task producers.
+        3. Exact directed cycle path detection (`a -> b -> a`).
+        4. Sandbox relative path safety for declared outputs and generated sources.
+        5. Duplicate declared output paths across tasks.
+        6. Pre-parse macro preparation cycle rejection (`consumer -> task -> consumer`).
+    -}
+    pub fn validate(*self) -> ?ValidationFailure {
+        let n = self.tasks.len();
+
+        -- 1. Unique, non-empty IDs and missing upstream producer checks.
+        for i in 0usize..n {
+            let t = self.tasks[i];
+            if t.id.is_empty() {
+                return ValidationFailure {
+                    err: .EmptyTaskId,
+                    detail: String.from_str("task at index has empty id"),
+                };
+            }
+            for j in (i + 1usize)..n {
+                if self.tasks[j].id.as_str() == t.id.as_str() {
+                    return ValidationFailure {
+                        err: .DuplicateTaskId,
+                        detail: std.fmt.format("duplicate task id '{}'", t.id.as_str()),
+                    };
+                }
+            }
+            for d in 0usize..t.depends_on.len() {
+                let dep_id = t.depends_on[d].as_str();
+                if self.index_of(dep_id).is_none() {
+                    return ValidationFailure {
+                        err: .MissingProducer,
+                        detail: std
+                            .fmt
+                            .format(
+                                "task '{}' depends on missing upstream producer '{}'",
+                                t.id.as_str(),
+                                dep_id,
+                            ),
+                    };
+                }
+            }
+        }
+
+        -- 2. Exact directed cycle detection (DFS 3-color + stack).
+        -- Directed edge `u -> v` means task `u` depends on upstream `v`.
+        if self.detect_cycle() is cycle_path? do {
+            return ValidationFailure {
+                err: .CyclicDependency,
+                detail: std.fmt.format("cyclic task dependency: {}", cycle_path.as_str()),
+            };
+        }
+
+        -- 3. Sandbox relative path safety & duplicate declared output paths across tasks.
+        var seen_norms = Vec<String>.new();
+        var seen_owners = Vec<String>.new();
+        for i in 0usize..n {
+            let t = self.tasks[i];
+            -- Validate generate_source module path segments.
+            if t.action is .generate_source { module_path, out_path: _, content: _ } do {
+                if module_path.is_empty() {
+                    return ValidationFailure {
+                        err: .EmptyModulePath,
+                        detail: std
+                            .fmt
+                            .format("generate_source task '{}' has empty module_path", t.id.as_str()),
+                    };
+                }
+                for m in 0usize..module_path.len() {
+                    if module_path[m].is_empty() {
+                        return ValidationFailure {
+                            err: .EmptyModulePath,
+                            detail: std
+                                .fmt
+                                .format(
+                                    "generate_source task '{}' has empty module segment",
+                                    t.id.as_str(),
+                                ),
+                        };
+                    }
+                }
+            }
+
+            let outputs = collect_task_output_paths(t);
+            for k in 0usize..outputs.len() {
+                let raw = outputs[k].as_str();
+                if validate_sandbox_relative_path(raw) is error err do {
+                    return ValidationFailure {
+                        err: err,
+                        detail: std
+                            .fmt
+                            .format(
+                                "task '{}' declares unsafe output path '{}' outside build sandbox",
+                                t.id.as_str(),
+                                raw,
+                            ),
+                    };
+                }
+                let norm = normalize_rel_path(raw);
+                for prev in 0usize..seen_norms.len() {
+                    if seen_norms[prev].as_str() == norm.as_str() {
+                        return ValidationFailure {
+                            err: .DuplicateOutputPath,
+                            detail: std
+                                .fmt
+                                .format(
+                                    "duplicate declared output path '{}' between tasks '{}' and '{}'",
+                                    norm.as_str(),
+                                    seen_owners[prev].as_str(),
+                                    t.id.as_str(),
+                                ),
+                        };
+                    }
+                }
+                seen_norms.push(norm);
+                seen_owners.push(String.from_str(t.id.as_str()));
+            }
+        }
+
+        -- 4. Macro preparation cycle check (`consumer -> task -> consumer`):
+        -- A `prepare_macro` task targeting `consumer_package` must run strictly
+        -- before consumer parsing and cannot transitively depend on any task
+        -- owned by `consumer_package` (or compiling `consumer_package`).
+        for i in 0usize..n {
+            var consumer_owned: ?String = null;
+            if self.tasks[i].action is .prepare_macro { entry_path: _, consumer_package } do {
+                if not consumer_package.is_empty() {
+                    consumer_owned = String.from_str(consumer_package.as_str());
+                }
+            }
+            let consumer? = consumer_owned else { continue; }
+            if self.find_upstream_owner_path(i, consumer.as_str()) is path? do {
+                return ValidationFailure {
+                    err: .PreparationCycle,
+                    detail: std
+                        .fmt
+                        .format(
+                            "macro preparation cycle: {} -> {}",
+                            consumer.as_str(),
+                            path.as_str(),
+                        ),
+                };
+            }
+        }
+
+        null
+    }
+
+    fn detect_cycle(*self) -> ?String {
+        let n = self.tasks.len();
+        -- 0 = unvisited, 1 = visiting (on stack), 2 = finished
+        var state = Vec<u8>.new();
+        for _ in 0usize..n {
+            state.push(0u8);
+        }
+        var stack = Vec<usize>.new();
+        for start in 0usize..n {
+            continue while state[start].* != 0u8;
+            if self.dfs_cycle(start, state.ref, stack.ref) is found? do {
+                return found;
+            }
+        }
+        null
+    }
+
+    fn dfs_cycle(*self, u: usize, state: *Vec<u8>, stack: *Vec<usize>) -> ?String {
+        state[u].* = 1u8;
+        stack.push(u);
+        let deps = self.tasks[u].depends_on;
+        for i in 0usize..deps.len() {
+            let v? = self.index_of(deps[i].as_str()) else { continue; }
+            if state[v].* == 1u8 {
+                var pos = 0usize;
+                while pos < stack.len() and stack[pos].* != v {
+                    pos += 1usize;
+                }
+                var out = String.new();
+                for k in pos..stack.len() {
+                    if k > pos {
+                        out.push_str(" -> ");
+                    }
+                    out.push_str(self.tasks[stack[k].*].id.as_str());
+                }
+                out.push_str(" -> ");
+                out.push_str(self.tasks[v].id.as_str());
+                return out;
+            }
+            if state[v].* == 0u8 {
+                if self.dfs_cycle(v, state, stack) is found? do {
+                    return found;
+                }
+            }
+        }
+        let _ = stack.pop();
+        state[u].* = 2u8;
+        null
+    }
+
+    fn find_upstream_owner_path(*self, start: usize, target_owner: str) -> ?String {
+        let n = self.tasks.len();
+        var visited = Vec<bool>.new();
+        for _ in 0usize..n {
+            visited.push(false);
+        }
+        var trail = Vec<usize>.new();
+        self.dfs_owner_path(start, target_owner, visited.ref, trail.ref, true)
+    }
+
+    fn dfs_owner_path(
+        *self,
+        u: usize,
+        target_owner: str,
+        visited: *Vec<bool>,
+        trail: *Vec<usize>,
+        is_start: bool,
+    ) -> ?String {
+        visited[u].* = true;
+        trail.push(u);
+        if not is_start and self.tasks[u].owner_package.as_str() == target_owner {
+            var out = String.new();
+            for i in 0usize..trail.len() {
+                if i > 0usize {
+                    out.push_str(" -> ");
+                }
+                out.push_str(self.tasks[trail[i].*].id.as_str());
+            }
+            out.push_str(" -> ");
+            out.push_str(target_owner);
+            return out;
+        }
+        let deps = self.tasks[u].depends_on;
+        for i in 0usize..deps.len() {
+            let v? = self.index_of(deps[i].as_str()) else { continue; }
+            continue while visited[v].*;
+            if self.dfs_owner_path(v, target_owner, visited, trail, false) is found? do {
+                return found;
+            }
+        }
+        let _ = trail.pop();
+        null
+    }
+
+    {-
+        Deterministic upstream-first topological order.
+        Ready tasks tie-break by phase rank (`prepare_macro` < `generate_source`
+        < `custom_script` < `compile_package` < `link_artifact`), then by
+        lexicographical task ID.
+    -}
+    pub fn topological_order(*self) -> !TaskDagErr Vec<usize> {
+        if self.validate() is fail? do {
+            return error fail.err;
+        }
+        let n = self.tasks.len();
+        var indegree = Vec<usize>.new();
+        var emitted = Vec<bool>.new();
+        for i in 0usize..n {
+            var unique = Vec<usize>.new();
+            let deps = self.tasks[i].depends_on;
+            for j in 0usize..deps.len() {
+                let dep_idx = self.index_of(deps[j].as_str()).unwrap();
+                var already = false;
+                for k in 0usize..unique.len() {
+                    if unique[k].* == dep_idx {
+                        already = true;
+                        break;
+                    }
+                }
+                if not already {
+                    unique.push(dep_idx);
+                }
+            }
+            indegree.push(unique.len());
+            emitted.push(false);
+        }
+
+        var order = Vec<usize>.new();
+        for _ in 0usize..n {
+            var picked: ?usize = null;
+            for cand in 0usize..n {
+                continue while emitted[cand].* or indegree[cand].* != 0usize;
+                if picked is cur? do {
+                    let cand_rank = self.tasks[cand].phase_rank();
+                    let cur_rank = self.tasks[cur].phase_rank();
+                    let better = when {
+                        cand_rank != cur_rank => cand_rank < cur_rank,
+                        else => compare(self.tasks[cand].id.as_str(), self.tasks[cur].id.as_str()) == .less,
+                    }
+                    if better {
+                        picked = cand;
+                    }
+                } else {
+                    picked = cand;
+                }
+            }
+            let next_idx? = picked else { return error TaskDagErr.CyclicDependency; }
+            emitted[next_idx].* = true;
+            order.push(next_idx);
+            let ready_id = self.tasks[next_idx].id.as_str();
+            for k in 0usize..n {
+                continue while emitted[k].*;
+                var matched = false;
+                let deps = self.tasks[k].depends_on;
+                for d in 0usize..deps.len() {
+                    if deps[d].as_str() == ready_id {
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched and indegree[k].* > 0usize {
+                    indegree[k].* -= 1usize;
+                }
+            }
+        }
+        order
+    }
+
+    pub fn required_closure(*self, selected: *Vec<String>) -> !TaskDagErr Vec<usize> {
+        let full = self.topological_order()!;
+        return full while selected.is_empty();
+        let n = self.tasks.len();
+        var needed = Vec<bool>.new();
+        for _ in 0usize..n {
+            needed.push(false);
+        }
+        var work = Vec<usize>.new();
+        for i in 0usize..selected.len() {
+            let idx? = self.index_of(selected[i].as_str()) else { return error TaskDagErr.UnknownTaskId; }
+            if not needed[idx].* {
+                needed[idx].* = true;
+                work.push(idx);
+            }
+        }
+        var head = 0usize;
+        while head < work.len() {
+            let cur = work[head].*;
+            head += 1usize;
+            let deps = self.tasks[cur].depends_on;
+            for d in 0usize..deps.len() {
+                let dep_idx = self.index_of(deps[d].as_str()).unwrap();
+                if not needed[dep_idx].* {
+                    needed[dep_idx].* = true;
+                    work.push(dep_idx);
+                }
+            }
+        }
+        var out = Vec<usize>.new();
+        for i in 0usize..full.len() {
+            let idx = full[i].*;
+            if needed[idx].* {
+                out.push(idx);
+            }
+        }
+        out
+    }
+}
+
+pub struct ExecutionContext {
+    pub workspace_root: String,
+    pub out_root: String,
+    pub cache_dir: String,
+    pub sysroot: String = String.new(),
+    pub env_overrides: Vec<EnvBinding> = Vec<EnvBinding>.new(),
+    pub selected_targets: Vec<String> = Vec<String>.new(),
+}
+
+pub struct TaskResult {
+    pub id: String,
+    pub status: TaskStatus,
+    pub cache_key_hex: String,
+    pub invalidation_deps: Vec<InvalidationDep>,
+    pub artifacts: Vec<Artifact>,
+    pub stdout_text: String,
+    pub stderr_text: String,
+    pub diagnostics: Vec<String>,
+}
+
+impl TaskResult {
+    pub fn is_ok(*self) -> bool = self.status.* matches .cache_hit or .executed_ok;
+}
+
+pub struct DagExecutionReport {
+    pub ok: bool,
+    pub validation_error: ?ValidationFailure,
+    pub results: Vec<TaskResult>,
+    pub generated: GeneratedRegistry,
+    pub failed_tasks: Vec<String>,
+    pub blocked_tasks: Vec<String>,
+    pub invalidated_outputs: Vec<String>,
+}
+
+impl DagExecutionReport {
+    pub fn result_for(*self, id: str) -> ?usize {
+        for i in 0usize..self.results.len() {
+            return i while self.results[i].id.as_str() == id;
+        }
+        null
+    }
+
+    pub fn status_of(*self, id: str) -> ?TaskStatus {
+        let idx? = self.result_for(id) else { return null; }
+        self.results[idx].status.*
+    }
+}
+
+fn ensure_parent_dir(path: str) -> !TaskDagErr void {
+    if Path.new(path).parent() is dir? do {
+        if not dir.is_empty() {
+            std.fs.create_dir_all(dir.as_str())! {
+                _ => return error TaskDagErr.IoFailed,
+            }
+        }
+    }
+}
+
+{- Atomic file publication via sibling temporary file + POSIX rename. -}
+pub fn atomic_write_bytes(dst: str, data: Slice<u8>) -> !TaskDagErr void {
+    ensure_parent_dir(dst)!;
+    let dir = Path.new(dst).parent().unwrap_or(Path.new(".")).as_str();
+    let seq = atomic_tmp_seq.fetch_add(1u64, .relaxed);
+    let tmp_name = std.fmt.format(".luna-stage-{}-{}.tmp", std.process.id(), seq);
+    let tmp_path = join_paths(dir, tmp_name.as_str());
+    if std.fs.write_slice(tmp_path.as_str(), data) is error _ do {
+        let _ = std.fs.remove_file(tmp_path.as_str());
+        return error TaskDagErr.IoFailed;
+    }
+    if std.fs.rename(tmp_path.as_str(), dst) is error _ do {
+        let _ = std.fs.remove_file(tmp_path.as_str());
+        return error TaskDagErr.IoFailed;
+    }
+}
+
+fn resolve_input_path(ctx: *ExecutionContext, raw: str) -> String {
+    if Path.new(raw).is_absolute() {
+        return String.from_str(raw);
+    }
+    let in_out = join_paths(ctx.out_root.as_str(), raw);
+    if std.fs.path_exists(in_out.as_str()) {
+        return in_out.into_string();
+    }
+    join_paths(ctx.workspace_root.as_str(), raw).into_string()
+}
+
+fn lookup_env(ctx: *ExecutionContext, name: str) -> ?String {
+    for i in 0usize..ctx.env_overrides.len() {
+        if ctx.env_overrides[i].name.as_str() == name {
+            return String.from_str(ctx.env_overrides[i].value.as_str());
+        }
+    }
+    std.env.env_var(name) match {
+        val! => val,
+        error _ => null,
+    }
+}
+
+fn hash_str_field(h: *Blake3, tag: str, value: str) {
+    h.update_str(tag);
+    let bytes = str_as_bytes(value);
+    let len_le = bytes.len().as(u64).to_le_bytes();
+    h.update(len_le.as_slice());
+    h.update(bytes);
+}
+
+fn blake3_hex_bytes(data: Slice<u8>) -> String {
+    let digest = blake3(data);
+    to_hex(digest.as_slice())
+}
+
+fn blake3_hex_file(path: str) -> !TaskDagErr Tuple<String, u64> {
+    let bytes = std.fs.read_str(path)! {
+        _ => return error TaskDagErr.IoFailed,
+    }
+    let digest = blake3_hex_bytes(bytes.as_slice());
+    (digest, bytes.len().as(u64))
+}
+
+struct UpstreamKey {
+    id: String,
+    key: String,
+}
+
+fn compute_task_cache_key(
+    task: *TaskSpec,
+    ctx: *ExecutionContext,
+    upstream_keys: *Vec<UpstreamKey>,
+    deps_out: *Vec<InvalidationDep>,
+) -> !TaskDagErr String {
+    var h = Blake3.new();
+    h.update_str("luna-task-cache-v1\0");
+    hash_str_field(h.ref, "id\0", task.id.as_str());
+    hash_str_field(h.ref, "kind\0", task.kind_name());
+    hash_str_field(h.ref, "owner\0", task.owner_package.as_str());
+    hash_str_field(h.ref, "triple\0", task.target_triple.as_str());
+    hash_str_field(h.ref, "abi\0", task.target_abi.as_str());
+
+    -- Hash action payload deterministically.
+    task.action match {
+        .none => hash_str_field(h.ref, "act\0", "none"),
+        .shell_command { program, args, cwd, env_vars } => {
+            hash_str_field(h.ref, "act\0", "shell");
+            hash_str_field(h.ref, "prog\0", program.as_str());
+            for i in 0usize..args.len() {
+                hash_str_field(h.ref, "arg\0", args[i].as_str());
+            }
+            if cwd is c? do {
+                hash_str_field(h.ref, "cwd\0", c.as_str());
+            }
+            for i in 0usize..env_vars.len() {
+                hash_str_field(h.ref, "aenv_k\0", env_vars[i].name.as_str());
+                hash_str_field(h.ref, "aenv_v\0", env_vars[i].value.as_str());
+            }
+        },
+        .copy_artifact { src, dst } => {
+            hash_str_field(h.ref, "act\0", "copy");
+            hash_str_field(h.ref, "src\0", src.as_str());
+            hash_str_field(h.ref, "dst\0", dst.as_str());
+            let resolved_src = resolve_input_path(ctx, src.as_str());
+            let (digest, _) = blake3_hex_file(resolved_src.as_str())!;
+            hash_str_field(h.ref, "copy_src_b3\0", digest.as_str());
+            deps_out
+                .push(
+                    InvalidationDep.file_content_hash {
+                        path: String.from_str(src.as_str()),
+                        digest_hex: digest,
+                    },
+                );
+        },
+        .generate_source { module_path, out_path, content } => {
+            hash_str_field(h.ref, "act\0", "gen_src");
+            for i in 0usize..module_path.len() {
+                hash_str_field(h.ref, "mod\0", module_path[i].as_str());
+            }
+            hash_str_field(h.ref, "out\0", out_path.as_str());
+            hash_str_field(h.ref, "content\0", content.as_str());
+        },
+        .prepare_macro { entry_path, consumer_package } => {
+            hash_str_field(h.ref, "act\0", "prep_macro");
+            hash_str_field(h.ref, "entry\0", entry_path.as_str());
+            hash_str_field(h.ref, "consumer\0", consumer_package.as_str());
+            let resolved_entry = resolve_input_path(ctx, entry_path.as_str());
+            let (digest, _) = blake3_hex_file(resolved_entry.as_str())!;
+            hash_str_field(h.ref, "macro_entry_b3\0", digest.as_str());
+            deps_out
+                .push(
+                    InvalidationDep.file_content_hash {
+                        path: String.from_str(entry_path.as_str()),
+                        digest_hex: digest,
+                    },
+                );
+        },
+        .compile_target { package_root, entry, out_artifact } => {
+            hash_str_field(h.ref, "act\0", "compile");
+            hash_str_field(h.ref, "pkg_root\0", package_root.as_str());
+            hash_str_field(h.ref, "entry\0", entry.as_str());
+            if out_artifact is out_a? do {
+                hash_str_field(h.ref, "out_art\0", out_a.as_str());
+            }
+        },
+    }
+
+    -- Hash declared outputs.
+    let outputs = collect_task_output_paths(task);
+    for i in 0usize..outputs.len() {
+        hash_str_field(h.ref, "decl_out\0", outputs[i].as_str());
+    }
+
+    -- Hash declared input file contents.
+    for i in 0usize..task.declared_inputs.len() {
+        let rel = task.declared_inputs[i].as_str();
+        let resolved = resolve_input_path(ctx, rel);
+        let (digest, _) = blake3_hex_file(resolved.as_str())!;
+        hash_str_field(h.ref, "input_path\0", rel);
+        hash_str_field(h.ref, "input_b3\0", digest.as_str());
+        deps_out
+            .push(
+                InvalidationDep.file_content_hash {
+                    path: String.from_str(rel),
+                    digest_hex: digest,
+                },
+            );
+    }
+
+    -- Hash tracked environment variables.
+    for i in 0usize..task.tracked_env_vars.len() {
+        let name = task.tracked_env_vars[i].as_str();
+        let val = lookup_env(ctx, name);
+        hash_str_field(h.ref, "env_name\0", name);
+        if val is v? do {
+            hash_str_field(h.ref, "env_present\0", "1");
+            hash_str_field(h.ref, "env_val\0", v.as_str());
+            deps_out
+                .push(
+                    InvalidationDep.env_var_value {
+                        name: String.from_str(name),
+                        observed: String.from_str(v.as_str()),
+                    },
+                );
+        } else {
+            hash_str_field(h.ref, "env_present\0", "0");
+            deps_out.push(InvalidationDep.env_var_value { name: String.from_str(name), observed: null });
+        }
+    }
+
+    -- Hash tool version stamps.
+    for i in 0usize..task.tool_stamps.len() {
+        let st = task.tool_stamps[i];
+        hash_str_field(h.ref, "tool_name\0", st.tool_name.as_str());
+        hash_str_field(h.ref, "tool_stamp\0", st.stamp.as_str());
+        deps_out
+            .push(
+                InvalidationDep.tool_version_stamp {
+                    tool_name: String.from_str(st.tool_name.as_str()),
+                    stamp: String.from_str(st.stamp.as_str()),
+                },
+            );
+    }
+
+    -- Hash upstream task cache keys (transitively propagating upstream changes).
+    for i in 0usize..task.depends_on.len() {
+        let dep_id = task.depends_on[i].as_str();
+        hash_str_field(h.ref, "up_id\0", dep_id);
+        for j in 0usize..upstream_keys.len() {
+            let entry = upstream_keys[j];
+            if entry.id.as_str() == dep_id {
+                hash_str_field(h.ref, "up_key\0", entry.key.as_str());
+                break;
+            }
+        }
+    }
+
+    let digest = h.ref.finalize();
+    to_hex(digest.as_slice())
+}
+
+fn cache_receipt_path(ctx: *ExecutionContext, key_hex: str) -> String {
+    let dir = join_paths(ctx.cache_dir.as_str(), "tasks");
+    let fname = std.fmt.format("{}.trec", key_hex);
+    join_paths(dir.as_str(), fname.as_str()).into_string()
+}
+
+fn write_cache_receipt(ctx: *ExecutionContext, key_hex: str, artifacts: *Vec<Artifact>) -> !TaskDagErr void {
+    return while ctx.cache_dir.is_empty();
+    var out = std.fmt.format("task_cache_v1\nkey={}\n", key_hex);
+    for i in 0usize..artifacts.len() {
+        let a = artifacts[i];
+        std
+            .fmt
+            .format_into(
+                out.ref,
+                "art={}|{}|{}\n",
+                a.output_path.as_str(),
+                a.content_hash_hex.as_str(),
+                a.size_bytes.*,
+            );
+    }
+    let path = cache_receipt_path(ctx, key_hex);
+    atomic_write_bytes(path.as_str(), str_as_bytes(out.as_str()))
+}
+
+fn check_cache_hit(
+    ctx: *ExecutionContext,
+    task: *TaskSpec,
+    key_hex: str,
+    artifacts_out: *Vec<Artifact>,
+) -> bool {
+    return false while ctx.cache_dir.is_empty();
+    let path = cache_receipt_path(ctx, key_hex);
+    let raw = std.fs.read_str(path.as_str())! {
+        _ => return false,
+    }
+    let text = String.from_utf8(raw.as_slice())! {
+        _ => return false,
+    }
+    var verified_key = false;
+    var parsed_arts = Vec<Artifact>.new();
+    let default_kind = if task.expected_outputs.is_empty() {
+        ArtifactKind.metadata_bundle
+    } else {
+        task.expected_outputs[0usize].*
+    }
+    for line in text.as_str().split("\n") {
+        continue while line.is_empty() or line == "task_cache_v1";
+        if line.starts_with("key=") {
+            let stored = line.slice(4u64, line.byte_length()).unwrap();
+            return false while stored != key_hex;
+            verified_key = true;
+            continue;
+        }
+        if line.starts_with("art=") {
+            let body = line.slice(4u64, line.byte_length()).unwrap();
+            let (rel_path, rest)? = body.split_once("|") else { return false; }
+            let (expected_hash, _size_str)? = rest.split_once("|") else { return false; }
+            let abs = join_paths(ctx.out_root.as_str(), rel_path);
+            let (actual_hash, actual_size) = blake3_hex_file(abs.as_str())! {
+                _ => return false,
+            }
+            return false while actual_hash.as_str() != expected_hash;
+            parsed_arts
+                .push(
+                    Artifact {
+                        name: String.from_str(rel_path),
+                        kind: default_kind,
+                        output_path: String.from_str(rel_path),
+                        content_hash_hex: actual_hash,
+                        size_bytes: actual_size,
+                    },
+                );
+        }
+    }
+    return false while not verified_key;
+    -- Ensure every declared output path is accounted for and valid on disk.
+    let declared = collect_task_output_paths(task);
+    for i in 0usize..declared.len() {
+        let abs = join_paths(ctx.out_root.as_str(), declared[i].as_str());
+        return false while not std.fs.path_exists(abs.as_str());
+    }
+    for i in 0usize..parsed_arts.len() {
+        let a = parsed_arts[i];
+        artifacts_out
+            .push(
+                Artifact {
+                    name: String.from_str(a.name.as_str()),
+                    kind: a.kind.*,
+                    output_path: String.from_str(a.output_path.as_str()),
+                    content_hash_hex: String.from_str(a.content_hash_hex.as_str()),
+                    size_bytes: a.size_bytes.*,
+                },
+            );
+    }
+    true
+}
+
+fn invalidate_task_outputs(
+    task: *TaskSpec,
+    ctx: *ExecutionContext,
+    invalidated: *Vec<String>,
+) {
+    let outputs = collect_task_output_paths(task);
+    for i in 0usize..outputs.len() {
+        let rel = outputs[i].as_str();
+        let abs = join_paths(ctx.out_root.as_str(), rel);
+        if std.fs.path_exists(abs.as_str()) {
+            let _ = std.fs.remove_file(abs.as_str());
+            invalidated.push(String.from_str(rel));
+        }
+    }
+}
+
+fn record_generated_entry(
+    task: *TaskSpec,
+    ctx: *ExecutionContext,
+    module_path: *Vec<String>,
+    out_path: str,
+    content: str,
+    generated: *GeneratedRegistry,
+) -> !TaskDagErr Artifact {
+    let abs = join_paths(ctx.out_root.as_str(), out_path);
+    let data = str_as_bytes(content);
+    let digest = blake3_hex_bytes(data);
+    var mod_copy = Vec<String>.new();
+    for i in 0usize..module_path.len() {
+        mod_copy.push(String.from_str(module_path[i].as_str()));
+    }
+    generated
+        .register(
+            GeneratedEntry {
+                producer_task: String.from_str(task.id.as_str()),
+                target_id: String.from_str(task.target_triple.as_str()),
+                owner_package: String.from_str(task.owner_package.as_str()),
+                logical_module_path: mod_copy,
+                relative_out_path: String.from_str(out_path),
+                absolute_out_path: String.from_str(abs.as_str()),
+                kind: .flurry_source,
+                content_digest_hex: String.from_str(digest.as_str()),
+                content_text: String.from_str(content),
+            },
+        )!;
+    Artifact {
+        name: String.from_str(out_path),
+        kind: .generated_source,
+        output_path: String.from_str(out_path),
+        content_hash_hex: digest,
+        size_bytes: data.len().as(u64),
+    }
+}
+
+{-
+    Mount all generated Flurry modules owned by `owner_package` into a
+    `DriverEngine`'s VFS overlays under `<src_dir>/<module_path>.fl` BEFORE
+    parsing the consumer package. Returns the mounted module mappings so
+    diagnostics can be annotated with producer task provenance.
+-}
+pub fn mount_generated_for_package(
+    engine: *DriverEngine,
+    generated: *GeneratedRegistry,
+    owner_package: str,
+    src_dir: str,
+) -> !TaskDagErr Vec<GeneratedModuleMapping>
+where
+    outcomes
+        modify(engine)
+            and kill(engine.fs)
+            and read(generated'reach, owner_package, src_dir)
+            and io_effect()
+            and heap_effect(),
+{
+    let mappings = generated.module_path_mappings();
+    var mounted = Vec<GeneratedModuleMapping>.new();
+    for i in 0usize..generated.entries.len() {
+        let entry = generated.entries[i];
+        continue while entry.owner_package.as_str() != owner_package;
+        let text? = entry.content_text else { continue; }
+        for j in 0usize..mappings.len() {
+            let m = mappings[j];
+            continue while m.relative_out_path.as_str() != entry.relative_out_path.as_str();
+            let mount_abs = join_paths(src_dir, m.mount_relative_path.as_str());
+            engine.set_overlay(mount_abs.as_str(), text.as_str())! {
+                _ => return error TaskDagErr.IoFailed,
+            }
+            mounted
+                .push(
+                    GeneratedModuleMapping {
+                        logical_module: String.from_str(m.logical_module.as_str()),
+                        owner_package: String.from_str(m.owner_package.as_str()),
+                        producer_task: String.from_str(m.producer_task.as_str()),
+                        relative_out_path: String.from_str(m.relative_out_path.as_str()),
+                        absolute_out_path: String.from_str(m.absolute_out_path.as_str()),
+                        mount_relative_path: String.from_str(m.mount_relative_path.as_str()),
+                        content_digest_hex: String.from_str(m.content_digest_hex.as_str()),
+                    },
+                );
+            break;
+        }
+    }
+    mounted
+}
+
+fn format_provenance_diag(
+    mapping: *GeneratedModuleMapping,
+    diag_msg: str,
+) -> String {
+    std
+        .fmt
+        .format(
+            "generated source error [producer='{}' module='{}' out='{}' blake3='{}']: {}",
+            mapping.producer_task.as_str(),
+            mapping.logical_module.as_str(),
+            mapping.relative_out_path.as_str(),
+            mapping.content_digest_hex.as_str(),
+            diag_msg,
+        )
+}
+
+struct ActionOutcome {
+    ok: bool = false,
+    stdout_text: String = String.new(),
+    stderr_text: String = String.new(),
+    diagnostics: Vec<String> = Vec<String>.new(),
+    artifacts: Vec<Artifact> = Vec<Artifact>.new(),
+}
+
+fn run_single_action(
+    task: *TaskSpec,
+    ctx: *ExecutionContext,
+    generated: *GeneratedRegistry,
+) -> ActionOutcome {
+    var out = ActionOutcome {}
+    task.action match {
+        .none => {
+            out.ok = true;
+            out
+        },
+        .shell_command { program, args, cwd, env_vars } => {
+            var cmd = Command.new(program.as_str());
+            for i in 0usize..args.len() {
+                let _ = cmd.arg(args[i].as_str());
+            }
+            if cwd is dir? do {
+                let resolved_dir = if Path.new(dir.as_str()).is_absolute() {
+                    String.from_str(dir.as_str())
+                } else {
+                    join_paths(ctx.workspace_root.as_str(), dir.as_str()).into_string()
+                }
+                let _ = cmd.current_dir(resolved_dir.as_str());
+            } else if not ctx.workspace_root.is_empty() {
+                let _ = cmd.current_dir(ctx.workspace_root.as_str());
+            }
+            for i in 0usize..env_vars.len() {
+                let _ = cmd.env(env_vars[i].name.as_str(), env_vars[i].value.as_str());
+            }
+            let output = cmd.output()! {
+                _ => {
+                    out
+                        .diagnostics
+                        .push(
+                            std
+                                .fmt
+                                .format(
+                                    "task '{}' failed to spawn program '{}'",
+                                    task.id.as_str(),
+                                    program.as_str(),
+                                ),
+                        );
+                    return out;
+                },
+            }
+            if String.from_utf8(output.stdout.as_slice()) is s! do {
+                out.stdout_text.push_str(s.as_str());
+            }
+            if String.from_utf8(output.stderr.as_slice()) is s! do {
+                out.stderr_text.push_str(s.as_str());
+            }
+            if not output.status.success() {
+                out
+                    .diagnostics
+                    .push(
+                        std
+                            .fmt
+                            .format(
+                                "task '{}' shell command '{}' exited with non-zero status: {}",
+                                task.id.as_str(),
+                                program.as_str(),
+                                out.stderr_text.as_str(),
+                            ),
+                    );
+                return out;
+            }
+            let kind = if task.expected_outputs.is_empty() {
+                ArtifactKind.metadata_bundle
+            } else {
+                task.expected_outputs[0usize].*
+            }
+            for i in 0usize..task.declared_outputs.len() {
+                let rel = task.declared_outputs[i].as_str();
+                let abs = join_paths(ctx.out_root.as_str(), rel);
+                let (digest, size) = blake3_hex_file(abs.as_str())! {
+                    _ => {
+                        out
+                            .diagnostics
+                            .push(
+                                std
+                                    .fmt
+                                    .format(
+                                        "task '{}' did not produce declared output '{}'",
+                                        task.id.as_str(),
+                                        rel,
+                                    ),
+                            );
+                        return out;
+                    },
+                }
+                out
+                    .artifacts
+                    .push(
+                        Artifact {
+                            name: String.from_str(rel),
+                            kind: kind,
+                            output_path: String.from_str(rel),
+                            content_hash_hex: digest,
+                            size_bytes: size,
+                        },
+                    );
+            }
+            out.ok = true;
+            out
+        },
+        .copy_artifact { src, dst } => {
+            let resolved_src = resolve_input_path(ctx, src.as_str());
+            let data = std.fs.read_str(resolved_src.as_str())! {
+                _ => {
+                    out
+                        .diagnostics
+                        .push(
+                            std
+                                .fmt
+                                .format(
+                                    "task '{}' failed to read copy source '{}'",
+                                    task.id.as_str(),
+                                    resolved_src.as_str(),
+                                ),
+                        );
+                    return out;
+                },
+            }
+            let abs_dst = join_paths(ctx.out_root.as_str(), dst.as_str());
+            if atomic_write_bytes(abs_dst.as_str(), data.as_slice()) is error _ do {
+                out
+                    .diagnostics
+                    .push(
+                        std
+                            .fmt
+                            .format(
+                                "task '{}' failed atomic copy to '{}'",
+                                task.id.as_str(),
+                                dst.as_str(),
+                            ),
+                    );
+                return out;
+            }
+            let digest = blake3_hex_bytes(data.as_slice());
+            let kind = if task.expected_outputs.is_empty() {
+                ArtifactKind.shared_lib
+            } else {
+                task.expected_outputs[0usize].*
+            }
+            out
+                .artifacts
+                .push(
+                    Artifact {
+                        name: String.from_str(dst.as_str()),
+                        kind: kind,
+                        output_path: String.from_str(dst.as_str()),
+                        content_hash_hex: digest,
+                        size_bytes: data.len().as(u64),
+                    },
+                );
+            out.ok = true;
+            out
+        },
+        .generate_source { module_path, out_path, content } => {
+            let abs = join_paths(ctx.out_root.as_str(), out_path.as_str());
+            if atomic_write_bytes(abs.as_str(), str_as_bytes(content.as_str())) is error _ do {
+                out
+                    .diagnostics
+                    .push(
+                        std
+                            .fmt
+                            .format(
+                                "task '{}' failed writing generated source '{}'",
+                                task.id.as_str(),
+                                out_path.as_str(),
+                            ),
+                    );
+                return out;
+            }
+            let art = record_generated_entry(
+                task,
+                ctx,
+                module_path,
+                out_path.as_str(),
+                content.as_str(),
+                generated,
+            )! {
+                _ => {
+                    out
+                        .diagnostics
+                        .push(
+                            std
+                                .fmt
+                                .format(
+                                    "task '{}' failed registering generated source '{}'",
+                                    task.id.as_str(),
+                                    out_path.as_str(),
+                                ),
+                        );
+                    return out;
+                },
+            }
+            out.artifacts.push(art);
+            out.ok = true;
+            out
+        },
+        .prepare_macro { entry_path, consumer_package: _ } => {
+            let resolved_entry = resolve_input_path(ctx, entry_path.as_str());
+            let (digest, size) = blake3_hex_file(resolved_entry.as_str())! {
+                _ => {
+                    out
+                        .diagnostics
+                        .push(
+                            std
+                                .fmt
+                                .format(
+                                    "prepare_macro task '{}' missing macro source '{}'",
+                                    task.id.as_str(),
+                                    resolved_entry.as_str(),
+                                ),
+                        );
+                    return out;
+                },
+            }
+            -- Validate the macro source with compiler-neo's real frontend before consumer parsing.
+            if resolved_entry.as_str().ends_with(".fl") {
+                var opts = SessionOptions.default_options();
+                opts.no_sysroot = ctx.sysroot.is_empty();
+                var engine = DriverEngine.new(opts);
+                let req = SemanticRequest {
+                    path: resolved_entry.as_str(),
+                    sysroot: ctx.sysroot.as_str(),
+                    cache_dir: ctx.cache_dir.as_str(),
+                }
+                let resp = engine.execute_semantic(.check_cmd, req)! {
+                    _ => {
+                        out
+                            .diagnostics
+                            .push(
+                                std
+                                    .fmt
+                                    .format(
+                                        "prepare_macro task '{}' driver error checking '{}'",
+                                        task.id.as_str(),
+                                        resolved_entry.as_str(),
+                                    ),
+                            );
+                        return out;
+                    },
+                }
+                if resp.exit_code != 0i32 or not resp.diagnostics.is_empty() {
+                    for i in 0usize..resp.diagnostics.len() {
+                        out
+                            .diagnostics
+                            .push(
+                                std
+                                    .fmt
+                                    .format(
+                                        "prepare_macro '{}' failed: {}",
+                                        task.id.as_str(),
+                                        resp.diagnostics[i].message.as_str(),
+                                    ),
+                            );
+                    }
+                    if out.diagnostics.is_empty() {
+                        out.diagnostics.push(String.from_str(resp.payload.as_str()));
+                    }
+                    return out;
+                }
+            }
+            -- Optionally stamp any declared macro preparation marker inside out_root.
+            for i in 0usize..task.declared_outputs.len() {
+                let rel = task.declared_outputs[i].as_str();
+                let abs = join_paths(ctx.out_root.as_str(), rel);
+                let marker = std.fmt.format("macro_ready:{}:{}\n", task.id.as_str(), digest.as_str());
+                let _ = atomic_write_bytes(abs.as_str(), str_as_bytes(marker.as_str()));
+                out
+                    .artifacts
+                    .push(
+                        Artifact {
+                            name: String.from_str(rel),
+                            kind: .metadata_bundle,
+                            output_path: String.from_str(rel),
+                            content_hash_hex: blake3_hex_bytes(str_as_bytes(marker.as_str())),
+                            size_bytes: marker.len().as(u64),
+                        },
+                    );
+            }
+            if out.artifacts.is_empty() {
+                out
+                    .artifacts
+                    .push(
+                        Artifact {
+                            name: String.from_str(entry_path.as_str()),
+                            kind: .metadata_bundle,
+                            output_path: String.from_str(entry_path.as_str()),
+                            content_hash_hex: digest,
+                            size_bytes: size,
+                        },
+                    );
+            }
+            out.ok = true;
+            out
+        },
+        .compile_target { package_root, entry, out_artifact } => {
+            let resolved_root = if Path.new(package_root.as_str()).is_absolute() {
+                String.from_str(package_root.as_str())
+            } else {
+                join_paths(ctx.workspace_root.as_str(), package_root.as_str()).into_string()
+            }
+            let entry_abs = if entry.is_empty() {
+                String.from_str(resolved_root.as_str())
+            } else {
+                join_paths(resolved_root.as_str(), entry.as_str()).into_string()
+            }
+            let src_dir = Path.new(entry_abs.as_str()).parent().unwrap_or(Path.new(resolved_root.as_str())).as_str();
+            var opts = SessionOptions.default_options();
+            opts.no_sysroot = ctx.sysroot.is_empty();
+            var engine = DriverEngine.new(opts);
+            let mounted = mount_generated_for_package(
+                engine.ref,
+                generated,
+                task.owner_package.as_str(),
+                src_dir,
+            )! {
+                _ => {
+                    out
+                        .diagnostics
+                        .push(
+                            std
+                                .fmt
+                                .format(
+                                    "compile_target '{}' failed mounting generated sources",
+                                    task.id.as_str(),
+                                ),
+                        );
+                    return out;
+                },
+            }
+            let req = SemanticRequest {
+                path: resolved_root.as_str(),
+                sysroot: ctx.sysroot.as_str(),
+                cache_dir: ctx.cache_dir.as_str(),
+            }
+            let resp = engine.execute_semantic(.check_cmd, req)! {
+                _ => {
+                    out
+                        .diagnostics
+                        .push(
+                            std
+                                .fmt
+                                .format(
+                                    "compile_target '{}' failed running compiler-neo frontend on '{}'",
+                                    task.id.as_str(),
+                                    resolved_root.as_str(),
+                                ),
+                        );
+                    return out;
+                },
+            }
+            if resp.exit_code != 0i32 or not resp.diagnostics.is_empty() {
+                for i in 0usize..resp.diagnostics.len() {
+                    let diag = resp.diagnostics[i];
+                    let file_path = resp.sources.name(diag.primary.file.*).unwrap_or("");
+                    var attributed = false;
+                    for m_idx in 0usize..mounted.len() {
+                        let m = mounted[m_idx];
+                        if file_path.ends_with(m.mount_relative_path.as_str()) {
+                            out.diagnostics.push(format_provenance_diag(m, diag.message.as_str()));
+                            attributed = true;
+                            break;
+                        }
+                    }
+                    if not attributed {
+                        out
+                            .diagnostics
+                            .push(
+                                std
+                                    .fmt
+                                    .format(
+                                        "compile_target '{}' diagnostic ({}): {}",
+                                        task.id.as_str(),
+                                        file_path,
+                                        diag.message.as_str(),
+                                    ),
+                            );
+                    }
+                }
+                if out.diagnostics.is_empty() {
+                    out.diagnostics.push(String.from_str(resp.payload.as_str()));
+                }
+                return out;
+            }
+            if out_artifact is out_rel? do {
+                let abs_out = join_paths(ctx.out_root.as_str(), out_rel.as_str());
+                let stamp = std.fmt.format("compiled:{}:{}\n", task.owner_package.as_str(), entry.as_str());
+                if atomic_write_bytes(abs_out.as_str(), str_as_bytes(stamp.as_str())) is error _ do {
+                    out
+                        .diagnostics
+                        .push(
+                            std
+                                .fmt
+                                .format(
+                                    "compile_target '{}' failed writing artifact '{}'",
+                                    task.id.as_str(),
+                                    out_rel.as_str(),
+                                ),
+                        );
+                    return out;
+                }
+                out
+                    .artifacts
+                    .push(
+                        Artifact {
+                            name: String.from_str(out_rel.as_str()),
+                            kind: .executable,
+                            output_path: String.from_str(out_rel.as_str()),
+                            content_hash_hex: blake3_hex_bytes(str_as_bytes(stamp.as_str())),
+                            size_bytes: stamp.len().as(u64),
+                        },
+                    );
+            }
+            out.ok = true;
+            out
+        },
+    }
+}
+
+{-
+    Validate, schedule, cache-check, and execute a `BuildDag` with strict
+    upstream-to-downstream failure propagation and zero stale artifact fallback.
+-}
+pub fn execute_dag(dag: *BuildDag, ctx: *ExecutionContext) -> DagExecutionReport {
+    var report = DagExecutionReport {
+        ok: false,
+        validation_error: null,
+        results: Vec<TaskResult>.new(),
+        generated: GeneratedRegistry.new(),
+        failed_tasks: Vec<String>.new(),
+        blocked_tasks: Vec<String>.new(),
+        invalidated_outputs: Vec<String>.new(),
+    }
+
+    if dag.validate() is fail? do {
+        report.validation_error = fail;
+        return report;
+    }
+
+    let schedule = dag.required_closure(ctx.selected_targets)! {
+        err => {
+            report.validation_error = ValidationFailure {
+                err: err,
+                detail: String.from_str("failed to compute required task closure"),
+            };
+            return report;
+        },
+    }
+
+    var failed_ids = Vec<String>.new();
+    var upstream_keys = Vec<UpstreamKey>.new();
+
+    for step in 0usize..schedule.len() {
+        let idx = schedule[step].*;
+        let task = dag.tasks[idx];
+
+        -- Check whether any upstream dependency failed or was blocked.
+        var blocking_idx: ?usize = null;
+        for d in 0usize..task.depends_on.len() {
+            let dep_id = task.depends_on[d].as_str();
+            for f in 0usize..failed_ids.len() {
+                if failed_ids[f].as_str() == dep_id {
+                    blocking_idx = f;
+                    break;
+                }
+            }
+            break while blocking_idx.is_some();
+        }
+
+        if blocking_idx is bidx? do {
+            let blocker = failed_ids[bidx].as_str();
+            invalidate_task_outputs(task, ctx, report.invalidated_outputs.ref);
+            var diags = Vec<String>.new();
+            diags
+                .push(
+                    std
+                        .fmt
+                        .format(
+                            "task '{}' blocked by failed upstream task '{}'",
+                            task.id.as_str(),
+                            blocker,
+                        ),
+                );
+            failed_ids.push(String.from_str(task.id.as_str()));
+            report.blocked_tasks.push(String.from_str(task.id.as_str()));
+            report
+                .results
+                .push(
+                    TaskResult {
+                        id: String.from_str(task.id.as_str()),
+                        status: .blocked_by_upstream,
+                        cache_key_hex: String.new(),
+                        invalidation_deps: Vec<InvalidationDep>.new(),
+                        artifacts: Vec<Artifact>.new(),
+                        stdout_text: String.new(),
+                        stderr_text: String.new(),
+                        diagnostics: diags,
+                    },
+                );
+            continue;
+        }
+
+        var inv_deps = Vec<InvalidationDep>.new();
+        let cache_key = compute_task_cache_key(task, ctx, upstream_keys.ref, inv_deps.ref)! {
+            _ => {
+                invalidate_task_outputs(task, ctx, report.invalidated_outputs.ref);
+                failed_ids.push(String.from_str(task.id.as_str()));
+                report.failed_tasks.push(String.from_str(task.id.as_str()));
+                var diags = Vec<String>.new();
+                diags
+                    .push(
+                        std
+                            .fmt
+                            .format(
+                                "task '{}' failed hashing declared inputs (missing or unreadable file)",
+                                task.id.as_str(),
+                            ),
+                    );
+                report
+                    .results
+                    .push(
+                        TaskResult {
+                            id: String.from_str(task.id.as_str()),
+                            status: .failed,
+                            cache_key_hex: String.new(),
+                            invalidation_deps: inv_deps,
+                            artifacts: Vec<Artifact>.new(),
+                            stdout_text: String.new(),
+                            stderr_text: String.new(),
+                            diagnostics: diags,
+                        },
+                    );
+                continue;
+            },
+        }
+
+        var artifacts = Vec<Artifact>.new();
+        if check_cache_hit(ctx, task, cache_key.as_str(), artifacts.ref) {
+            -- On cache hit for generate_source, re-register generated module mapping.
+            if task.action is .generate_source { module_path, out_path, content } do {
+                let _ = record_generated_entry(
+                    task,
+                    ctx,
+                    module_path,
+                    out_path.as_str(),
+                    content.as_str(),
+                    report.generated.ref,
+                );
+            }
+            upstream_keys
+                .push(
+                    UpstreamKey {
+                        id: String.from_str(task.id.as_str()),
+                        key: String.from_str(cache_key.as_str()),
+                    },
+                );
+            report
+                .results
+                .push(
+                    TaskResult {
+                        id: String.from_str(task.id.as_str()),
+                        status: .cache_hit,
+                        cache_key_hex: cache_key,
+                        invalidation_deps: inv_deps,
+                        artifacts: artifacts,
+                        stdout_text: String.new(),
+                        stderr_text: String.new(),
+                        diagnostics: Vec<String>.new(),
+                    },
+                );
+            continue;
+        }
+
+        let outcome = run_single_action(task, ctx, report.generated.ref);
+        if outcome.ok {
+            let _ = write_cache_receipt(ctx, cache_key.as_str(), outcome.artifacts.ref);
+            upstream_keys
+                .push(
+                    UpstreamKey {
+                        id: String.from_str(task.id.as_str()),
+                        key: String.from_str(cache_key.as_str()),
+                    },
+                );
+            report
+                .results
+                .push(
+                    TaskResult {
+                        id: String.from_str(task.id.as_str()),
+                        status: .executed_ok,
+                        cache_key_hex: cache_key,
+                        invalidation_deps: inv_deps,
+                        artifacts: outcome.artifacts,
+                        stdout_text: outcome.stdout_text,
+                        stderr_text: outcome.stderr_text,
+                        diagnostics: outcome.diagnostics,
+                    },
+                );
+        } else {
+            invalidate_task_outputs(task, ctx, report.invalidated_outputs.ref);
+            failed_ids.push(String.from_str(task.id.as_str()));
+            report.failed_tasks.push(String.from_str(task.id.as_str()));
+            report
+                .results
+                .push(
+                    TaskResult {
+                        id: String.from_str(task.id.as_str()),
+                        status: .failed,
+                        cache_key_hex: cache_key,
+                        invalidation_deps: inv_deps,
+                        artifacts: Vec<Artifact>.new(),
+                        stdout_text: outcome.stdout_text,
+                        stderr_text: outcome.stderr_text,
+                        diagnostics: outcome.diagnostics,
+                    },
+                );
+        }
+    }
+
+    report.ok = report.failed_tasks.is_empty() and report.blocked_tasks.is_empty();
+    report
+}

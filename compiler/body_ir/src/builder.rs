@@ -352,8 +352,9 @@ impl BodyIrBuilder {
             self.extra.push(e.view.0);
             self.extra.push(e.source.start);
             self.extra.push(e.source.end);
+            self.extra.push(u32::from(e.success_only));
         }
-        self.contracts.result_reachability = SmallRange::new(start, (entries.len() * 3) as u32);
+        self.contracts.result_reachability = SmallRange::new(start, (entries.len() * 4) as u32);
     }
 
     /// Keep entry loads in the executable tree so the ordinary memory,

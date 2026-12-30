@@ -71,6 +71,7 @@ pub enum ArenaObj {
     },
     Object {
         names: Vec<Option<SymId>>,
+        types: Vec<TermId>,
         fields: Vec<ComptimeVal>,
     },
     Optional {
@@ -138,12 +139,16 @@ impl ArenaObj {
             Self::BigInt { limbs, .. } => base.saturating_add(limbs.len().saturating_mul(4)),
             Self::DecimalFloat(_) => base.saturating_add(32),
             Self::Str { len, .. } => base.saturating_add(*len as usize),
-            Self::List { elems, .. } | Self::Tuple { elems } => {
-                base.saturating_add(elems.len().saturating_mul(std::mem::size_of::<ComptimeVal>()))
-            }
-            Self::Struct { fields, .. } | Self::Enum { fields, .. } => {
-                base.saturating_add(fields.len().saturating_mul(std::mem::size_of::<ComptimeVal>()))
-            }
+            Self::List { elems, .. } | Self::Tuple { elems } => base.saturating_add(
+                elems
+                    .len()
+                    .saturating_mul(std::mem::size_of::<ComptimeVal>()),
+            ),
+            Self::Struct { fields, .. } | Self::Enum { fields, .. } => base.saturating_add(
+                fields
+                    .len()
+                    .saturating_mul(std::mem::size_of::<ComptimeVal>()),
+            ),
             Self::AnonRecord { fields, .. } => base.saturating_add(
                 fields
                     .len()
@@ -247,7 +252,9 @@ impl ComptimeArena {
     #[inline]
     pub fn set_max_bytes(&mut self, max_bytes: usize) {
         self.max_bytes = max_bytes;
-        self.gc_threshold = self.gc_threshold.min(initial_gc_threshold(max_bytes).max(max_bytes / 2));
+        self.gc_threshold = self
+            .gc_threshold
+            .min(initial_gc_threshold(max_bytes).max(max_bytes / 2));
     }
 
     #[inline]
@@ -520,13 +527,18 @@ impl ComptimeArena {
                 }
                 self.alloc_enum(ty, decl, variant, fields)?
             }
-            Some(ArenaObj::Object { names, fields }) => {
+            Some(ArenaObj::Object {
+                names,
+                types,
+                fields,
+            }) => {
                 let names = names.clone();
+                let types = types.clone();
                 let fields = fields.clone();
                 for &f in &fields {
                     self.mark_shared(f);
                 }
-                self.alloc_object(names, fields)?
+                self.alloc_typed_object(names, types, fields)?
             }
             other => {
                 return Err(VmError::TypeMismatch {
@@ -825,14 +837,107 @@ impl ComptimeArena {
         names: Vec<Option<SymId>>,
         fields: Vec<ComptimeVal>,
     ) -> VmResult<ComptimeVal> {
+        let types = vec![TermId::ANY_TYPE; fields.len()];
+        self.alloc_typed_object(names, types, fields)
+    }
+
+    pub fn alloc_typed_object(
+        &mut self,
+        names: Vec<Option<SymId>>,
+        types: Vec<TermId>,
+        fields: Vec<ComptimeVal>,
+    ) -> VmResult<ComptimeVal> {
         let extra = fields
             .len()
-            .saturating_mul(std::mem::size_of::<ComptimeVal>() + 8);
+            .saturating_mul(std::mem::size_of::<ComptimeVal>() + 12);
         self.push_obj(
             ArenaObjKind::Object,
-            ArenaObj::Object { names, fields },
+            ArenaObj::Object {
+                names,
+                types,
+                fields,
+            },
             extra,
         )
+    }
+
+    /// Infer the exact Flurry `TermId` type of a live [`ComptimeVal`], preserving
+    /// narrow integer (`u8`..`u32`, `i8`..`i32`), boxed 64/128-bit integer, `Integer`,
+    /// float, string, symbol, nominal, list, optional, error, and object domains.
+    pub fn infer_val_type(&self, pool: &SemanticPool, tid: ThreadId, val: ComptimeVal) -> TermId {
+        if val.is_unit() {
+            return TermId::UNIT;
+        }
+        if val.as_bool().is_some() {
+            return TermId::BOOL;
+        }
+        if val.as_char().is_some() {
+            return TermId::CHAR;
+        }
+        if let Some((nk, _)) = val.as_narrow() {
+            return match nk {
+                NarrowKind::U8 => TermId::U8,
+                NarrowKind::U16 => TermId::U16,
+                NarrowKind::U32 => TermId::U32,
+                NarrowKind::I8 => TermId::I8,
+                NarrowKind::I16 => TermId::I16,
+                NarrowKind::I32 => TermId::I32,
+                NarrowKind::F32 => TermId::F32,
+                NarrowKind::F16 => TermId::F16,
+                NarrowKind::Bf16 => TermId::BF16,
+            };
+        }
+        if val.as_i64_small().is_some() {
+            return TermId::I64;
+        }
+        if val.as_u64_small().is_some() {
+            return TermId::U64;
+        }
+        if val.as_usize_small().is_some() {
+            return TermId::USIZE;
+        }
+        if val.as_isize_small().is_some() {
+            return TermId::ISIZE;
+        }
+        if val.as_f64_bits_inline().is_some() {
+            return TermId::F64;
+        }
+        if let Some(t) = val.as_term() {
+            return crate::reflection::infer_value_type_basic(pool, tid, t);
+        }
+        if let Some(obj) = self.get(val) {
+            return match obj {
+                ArenaObj::BoxedI64(_) => TermId::I64,
+                ArenaObj::BoxedU64(_) => TermId::U64,
+                ArenaObj::BoxedIsize(_) => TermId::ISIZE,
+                ArenaObj::BoxedUsize(_) => TermId::USIZE,
+                ArenaObj::BoxedI128(_) => TermId::I128,
+                ArenaObj::BoxedU128(_) => TermId::U128,
+                ArenaObj::BoxedF64(_) => TermId::F64,
+                ArenaObj::BigInt { .. } => TermId::INTEGER,
+                ArenaObj::DecimalFloat(_) => TermId::FLOAT,
+                ArenaObj::Str { .. } => TermId::STR,
+                ArenaObj::List { ty, .. }
+                | ArenaObj::Struct { ty, .. }
+                | ArenaObj::Enum { ty, .. }
+                | ArenaObj::Optional { ty, .. }
+                | ArenaObj::ErrorResult { ty, .. } => *ty,
+                ArenaObj::Tuple { elems } => {
+                    let tys: SmallVec<[TermId; 4]> = elems
+                        .iter()
+                        .map(|&e| self.infer_val_type(pool, tid, e))
+                        .collect();
+                    pool.intern_term(tid, &TermKey::Tuple(&tys))
+                }
+                ArenaObj::Object { .. } | ArenaObj::AnonRecord { .. } => TermId::OBJECT,
+                ArenaObj::BitVec { width, .. } => pool.intern_term(
+                    tid,
+                    &TermKey::Primitive(semantic_pool::Primitive::BitVec(*width)),
+                ),
+                ArenaObj::Closure { .. } | ArenaObj::Sentinel => TermId::ANY_TYPE,
+            };
+        }
+        TermId::ANY_TYPE
     }
 
     pub fn alloc_optional(
@@ -1227,17 +1332,23 @@ impl ComptimeArena {
                     },
                 ))
             }
-            ArenaObj::Object { names, fields } => {
-                let mut pairs = Vec::with_capacity(fields.len());
+            ArenaObj::Object {
+                names,
+                types,
+                fields,
+            } => {
+                let mut triples = Vec::with_capacity(fields.len());
                 for (i, &f) in fields.iter().enumerate() {
-                    let sym = names
-                        .get(i)
-                        .and_then(|n| *n)
-                        .unwrap_or_else(|| pool.intern_sym(tid, &format!("_{i}")));
+                    let sym = names.get(i).and_then(|n| *n).unwrap_or(SymId::EMPTY);
                     let ft = self.freeze_val_to_term(pool, tid, f, allow_abstract)?;
-                    pairs.push((sym, ft));
+                    let ety = types
+                        .get(i)
+                        .copied()
+                        .filter(|&t| t != TermId::ANY_TYPE)
+                        .unwrap_or_else(|| self.infer_val_type(pool, tid, f));
+                    triples.push((sym, ety, ft));
                 }
-                Ok(pool.intern_term(tid, &TermKey::ValRecord(&pairs)))
+                Ok(pool.intern_term(tid, &TermKey::ValTypedRecord(&triples)))
             }
             ArenaObj::Optional { ty, inner } => {
                 let value = match inner {

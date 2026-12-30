@@ -15,6 +15,7 @@
 //! whenever `LLVMIsMultithreaded() != 0`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use body_ir::{EffectAbi, FloatOp, IntegerOp, UnaryConvOp};
 use fcu::{DeclAttrBits, DeclFlags, DeclId, Fcu, TermId};
@@ -637,20 +638,18 @@ fn lower_c_abi_signature(
 }
 
 /// Maps per-caller `callee_idx` slots and cross-CGU `external_decls` to their exact
-/// physical mangled symbols, calling conventions, and LLVM signatures.
+/// Frozen program-wide unit symbol & ABI index shared across parallel CGU workers
+/// (`O(U)` built once instead of `O(M * U)` per missed CGU).
 #[derive(Clone, Debug, Default)]
-pub struct CguSymbolResolver {
-    /// `caller_symbol -> Vec<ResolvedCalleeSpec>` indexed by `callee_idx`.
-    caller_callees: FxHashMap<String, Vec<ResolvedCalleeSpec>>,
-    /// `symbol -> ResolvedCalleeSpec` for all known units & external declarations.
+pub struct SharedUnitSymbolIndex {
+    mono_to_unit: FxHashMap<(DeclId, Vec<u64>, fcu_iir::RuntimeEnvShapeId), usize>,
     by_symbol: FxHashMap<String, ResolvedCalleeSpec>,
-    /// Target baseline feature set from `Fcu::target_features` (DR-0017).
     baseline_features: Vec<(String, bool)>,
 }
 
-impl CguSymbolResolver {
-    /// Construct a resolver for `cgu` from `fcu` and the complete `all_units` slice.
-    pub fn build(fcu: &Fcu, cgu: &CguDescriptor, all_units: &[IirUnit]) -> Self {
+impl SharedUnitSymbolIndex {
+    /// Build the frozen read-only symbol index once over `all_units`.
+    pub fn build(fcu: &Fcu, all_units: &[IirUnit]) -> Self {
         let mut mono_to_unit: FxHashMap<(DeclId, Vec<u64>, fcu_iir::RuntimeEnvShapeId), usize> =
             FxHashMap::with_capacity_and_hasher(all_units.len(), Default::default());
         let mut by_symbol: FxHashMap<String, ResolvedCalleeSpec> =
@@ -691,17 +690,55 @@ impl CguSymbolResolver {
                 });
         }
 
+        Self {
+            mono_to_unit,
+            by_symbol,
+            baseline_features: fcu.target_features.clone(),
+        }
+    }
+}
+
+/// physical mangled symbols, calling conventions, and LLVM signatures.
+#[derive(Clone, Debug, Default)]
+pub struct CguSymbolResolver {
+    /// Frozen program-wide unit symbol index shared across CGU workers.
+    shared: Arc<SharedUnitSymbolIndex>,
+    /// `caller_symbol -> Vec<ResolvedCalleeSpec>` indexed by `callee_idx`.
+    caller_callees: FxHashMap<String, Vec<ResolvedCalleeSpec>>,
+    /// External declarations outside `all_units` referenced by this CGU.
+    extra_by_symbol: FxHashMap<String, ResolvedCalleeSpec>,
+}
+
+impl CguSymbolResolver {
+    /// Construct a resolver for `cgu` from `fcu` and the complete `all_units` slice.
+    pub fn build(fcu: &Fcu, cgu: &CguDescriptor, all_units: &[IirUnit]) -> Self {
+        let shared = Arc::new(SharedUnitSymbolIndex::build(fcu, all_units));
+        Self::build_with_shared(fcu, cgu, all_units, shared)
+    }
+
+    /// Construct a per-CGU resolver reusing a shared frozen [`SharedUnitSymbolIndex`]
+    /// (only iterates units belonging to `cgu`).
+    pub fn build_with_shared(
+        fcu: &Fcu,
+        cgu: &CguDescriptor,
+        all_units: &[IirUnit],
+        shared: Arc<SharedUnitSymbolIndex>,
+    ) -> Self {
         let mut caller_callees: FxHashMap<String, Vec<ResolvedCalleeSpec>> =
-            FxHashMap::with_capacity_and_hasher(cgu.unit_indices.len(), Default::default());
+            FxHashMap::with_capacity_and_hasher(
+                cgu.unit_indices.len() + cgu.inline_imports.len(),
+                Default::default(),
+            );
+        let mut extra_by_symbol: FxHashMap<String, ResolvedCalleeSpec> = FxHashMap::default();
 
         for &u_idx in cgu.unit_indices.iter().chain(&cgu.inline_imports) {
             let u = &all_units[u_idx];
             let mut resolved = Vec::with_capacity(u.callees.len());
             for &callee_key in &u.callees {
                 let lookup = mono_lookup_key(fcu, callee_key);
-                if let Some(&target_idx) = mono_to_unit.get(&lookup) {
+                if let Some(&target_idx) = shared.mono_to_unit.get(&lookup) {
                     let target = &all_units[target_idx];
-                    if let Some(spec) = by_symbol.get(&target.symbol) {
+                    if let Some(spec) = shared.by_symbol.get(&target.symbol) {
                         resolved.push(spec.clone());
                         continue;
                     }
@@ -709,18 +746,20 @@ impl CguSymbolResolver {
                 // External declaration outside `all_units` (e.g. libc `puts`/`write` or
                 // runtime symbol): resolve name and calling convention from `fcu.decls`.
                 let spec = resolve_external_decl_spec(fcu, callee_key);
-                by_symbol
-                    .entry(spec.symbol.clone())
-                    .or_insert_with(|| spec.clone());
+                if !shared.by_symbol.contains_key(&spec.symbol) {
+                    extra_by_symbol
+                        .entry(spec.symbol.clone())
+                        .or_insert_with(|| spec.clone());
+                }
                 resolved.push(spec);
             }
             caller_callees.insert(u.symbol.clone(), resolved);
         }
 
         Self {
+            shared,
             caller_callees,
-            by_symbol,
-            baseline_features: fcu.target_features.clone(),
+            extra_by_symbol,
         }
     }
 
@@ -735,7 +774,14 @@ impl CguSymbolResolver {
     }
 
     fn resolve_symbol(&self, symbol: &str) -> Option<&ResolvedCalleeSpec> {
-        self.by_symbol.get(symbol)
+        self.shared
+            .by_symbol
+            .get(symbol)
+            .or_else(|| self.extra_by_symbol.get(symbol))
+    }
+
+    fn baseline_features(&self) -> &[(String, bool)] {
+        &self.shared.baseline_features
     }
 }
 
@@ -2988,6 +3034,23 @@ mod imp {
         ) -> Self {
             let mut sink = Self::new(engine, options);
             sink.resolver = Some(CguSymbolResolver::build(fcu, cgu, all_units));
+            sink
+        }
+
+        /// Variant of [`Self::for_cgu`] sharing a prebuilt frozen [`SharedUnitSymbolIndex`]
+        /// across parallel CGU workers.
+        pub fn for_cgu_shared(
+            engine: &'static LlvmBuilderEngine,
+            options: LlvmBuilderOptions,
+            fcu: &Fcu,
+            cgu: &CguDescriptor,
+            all_units: &[IirUnit],
+            shared: Arc<SharedUnitSymbolIndex>,
+        ) -> Self {
+            let mut sink = Self::new(engine, options);
+            sink.resolver = Some(CguSymbolResolver::build_with_shared(
+                fcu, cgu, all_units, shared,
+            ));
             sink
         }
 
@@ -6182,7 +6245,7 @@ mod imp {
                 let mut baseline = self
                     .resolver
                     .as_ref()
-                    .map(|r| r.baseline_features.clone())
+                    .map(|r| r.baseline_features().to_vec())
                     .unwrap_or_default();
                 if let Some(global_attrs) = self.options.attrs.as_deref() {
                     baseline.extend(fcu_iir::parse_target_feature_overrides(global_attrs));
@@ -10418,6 +10481,17 @@ mod imp {
             _fcu: &Fcu,
             _cgu: &CguDescriptor,
             _all_units: &[IirUnit],
+        ) -> Self {
+            Self
+        }
+
+        pub fn for_cgu_shared(
+            _engine: &'static LlvmBuilderEngine,
+            _options: LlvmBuilderOptions,
+            _fcu: &Fcu,
+            _cgu: &CguDescriptor,
+            _all_units: &[IirUnit],
+            _shared: Arc<SharedUnitSymbolIndex>,
         ) -> Self {
             Self
         }

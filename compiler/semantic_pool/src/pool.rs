@@ -713,6 +713,7 @@ impl SemanticPool {
             | RawTag::VAL_SYMBOL
             | RawTag::VAL_TUPLE
             | RawTag::VAL_RECORD
+            | RawTag::VAL_TYPED_RECORD
             | RawTag::VAL_NOMINAL
             | RawTag::VAL_LIST_CONCAT
             | RawTag::VAL_OPT_NONE
@@ -807,6 +808,26 @@ impl SemanticPool {
         } else {
             self.local_by_lane(lane).extra_slice_local(data, len)
         }
+    }
+
+    /// Decode a typed `Object` (`RawTag::VAL_TYPED_RECORD`) into exact `(key, entry_type, value)`
+    /// triples, preserving mounted-lane symbol and term remapping. Returns `None` for non-typed
+    /// records or other term kinds.
+    pub fn view_typed_record(&self, id: TermId) -> Option<SmallVec<[(SymId, TermId, TermId); 4]>> {
+        let lane = id.lane();
+        let (tag, data) = self.term_header(id);
+        if tag != RawTag::VAL_TYPED_RECORD {
+            return None;
+        }
+        let rt = |raw: u32| self.resolve_child_term(lane, raw);
+        let rs = |raw: u32| self.resolve_child_sym(lane, raw);
+        let len = self.read_term_extra_word(id, data, 0);
+        let w = self.read_term_extra_exact(id, data, 1 + len * 3);
+        let mut fields = SmallVec::with_capacity(len as usize);
+        for i in 0..len as usize {
+            fields.push((rs(w[1 + i * 3]), rt(w[2 + i * 3]), rt(w[3 + i * 3])));
+        }
+        Some(fields)
     }
 
     /// Decode any `TermId` (dynamic or mounted) into a lossless structured [`TermData`].
@@ -946,16 +967,18 @@ impl SemanticPool {
                 let mut cursor = 2u32;
                 for _ in 0..op_count {
                     let op_decl = rd(self.read_term_extra_word(id, data, cursor));
-                    let arg_len = self.read_term_extra_word(id, data, cursor + 1);
+                    let layer = self.read_term_extra_word(id, data, cursor + 1);
+                    let arg_len = self.read_term_extra_word(id, data, cursor + 2);
                     let mut args = SmallVec::with_capacity(arg_len as usize);
                     for j in 0..arg_len {
-                        args.push(rt(self.read_term_extra_word(id, data, cursor + 2 + j)));
+                        args.push(rt(self.read_term_extra_word(id, data, cursor + 3 + j)));
                     }
                     effects.push(EffectOp {
                         decl: op_decl,
                         args,
+                        layer,
                     });
-                    cursor += 2 + arg_len;
+                    cursor += 3 + arg_len;
                 }
                 TermData::Computation { effects, result }
             }
@@ -1188,6 +1211,15 @@ impl SemanticPool {
                 }
                 TermData::ValRecord(fields)
             }
+            RawTag::VAL_TYPED_RECORD => {
+                let len = self.read_term_extra_word(id, data, 0);
+                let w = self.read_term_extra_exact(id, data, 1 + len * 3);
+                let mut fields = SmallVec::with_capacity(len as usize);
+                for i in 0..len as usize {
+                    fields.push((rs(w[1 + i * 3]), rt(w[3 + i * 3])));
+                }
+                TermData::ValRecord(fields)
+            }
             RawTag::VAL_NOMINAL => {
                 let len = self.read_term_extra_word(id, data, 2);
                 let w = self.read_term_extra_exact(id, data, 3 + len);
@@ -1338,7 +1370,7 @@ impl SemanticPool {
                 return ord;
             }
         }
-        CmpOrdering::Equal
+        a.layer.cmp(&b.layer)
     }
 
     /// Conservative, sound structural distinctness check between two interned terms.
@@ -1595,10 +1627,43 @@ impl SemanticPool {
                 let closed_r2 =
                     head_of(&self.view(r2)).is_some_and(|h| h != ClosedHead::Computation);
                 if closed_r1 && closed_r2 {
-                    if self.terms_provably_distinct_depth(r1, r2, depth + 1)
-                        || ef1.len() != ef2.len()
-                    {
+                    if self.terms_provably_distinct_depth(r1, r2, depth + 1) {
                         return true;
+                    }
+                    // Compute sound `[min, max]` post-substitution multiplicity bounds per `DeclId`.
+                    let decl_bounds = |ops: &[EffectOp], decl: DeclId| -> (usize, usize) {
+                        let matching: SmallVec<[&EffectOp; 8]> =
+                            ops.iter().filter(|o| o.decl == decl).collect();
+                        let max_mult = matching.len();
+                        if max_mult == 0 {
+                            return (0, 0);
+                        }
+                        let mut seen_layers: SmallVec<[u32; 8]> = SmallVec::new();
+                        let mut min_mult = 0usize;
+                        for op in &matching {
+                            if !seen_layers.contains(&op.layer) {
+                                seen_layers.push(op.layer);
+                                let at_layer: SmallVec<[&EffectOp; 4]> = matching
+                                    .iter()
+                                    .copied()
+                                    .filter(|o| o.layer == op.layer)
+                                    .collect();
+                                let all_distinct = at_layer.iter().enumerate().all(|(i, a)| {
+                                    at_layer[i + 1..].iter().all(|b| {
+                                        self.effect_ops_provably_distinct_depth(a, b, depth + 1)
+                                    })
+                                });
+                                min_mult += if all_distinct { at_layer.len() } else { 1 };
+                            }
+                        }
+                        (min_mult, max_mult)
+                    };
+                    for op in ef1.iter().chain(ef2.iter()) {
+                        let (min1, max1) = decl_bounds(&ef1, op.decl);
+                        let (min2, max2) = decl_bounds(&ef2, op.decl);
+                        if min1 > max2 || min2 > max1 {
+                            return true;
+                        }
                     }
                     let absent_l = ef1.iter().any(|x| {
                         ef2.iter()
@@ -1957,10 +2022,34 @@ impl SemanticPool {
         }
     }
 
-    /// Rebuild a computation after argument substitution. A source label's
-    /// nth occurrence names layer n. Independent labels that become equal
-    /// share their corresponding layers, including under partial substitution.
-    /// Explicit repeats of one label therefore retain their full depth.
+    /// Intern a computation with explicit per-operation layer tags (preserving `#ask<T> #ask<U> A`
+    /// distinct from `#[ask<T>, ask<U>] A` across substitution and serialization).
+    pub fn intern_computation_layered(
+        &self,
+        tid: ThreadId,
+        effects: &[(crate::term::EffectOpRef<'_>, u32)],
+        result: TermId,
+    ) -> TermId {
+        let mut ops: SmallVec<[EffectOp; 8]> = SmallVec::with_capacity(effects.len());
+        for &(op, layer) in effects {
+            ops.push(EffectOp {
+                decl: op.decl,
+                args: SmallVec::from_slice(op.args),
+                layer,
+            });
+        }
+        self.intern_computation_ops_canonical(tid, ops, result)
+    }
+
+    /// Rebuild a computation after argument substitution.
+    ///
+    /// Per Proposal 0017 §3:
+    /// - Independent single-layer demands (`#[ask<T>, ask<U>] A`, both at `layer = 0`) share
+    ///   the nearest entry when `U = T` (`#[ask<T>] A`).
+    /// - Explicitly stacked layers (`#ask<T> #ask<U> A`, at `layer = 0` and `layer = 1`)
+    ///   retain two layers even after `U = T` (`#ask<T> #ask<T> A`).
+    /// - When two stacked ops become provably distinct (`T = i32, U = bool`), layer compression
+    ///   restores the independent op to `layer = 0`.
     pub fn instantiate_effect_row(
         &self,
         tid: ThreadId,
@@ -1969,28 +2058,22 @@ impl SemanticPool {
         result: TermId,
     ) -> TermId {
         assert_eq!(source.len(), mapped.len());
-        let mut joined: SmallVec<[crate::term::EffectOpRef<'_>; 4]> = SmallVec::new();
+        let mut joined: SmallVec<[EffectOp; 8]> = SmallVec::with_capacity(mapped.len());
         for (idx, op) in mapped.iter().enumerate() {
             debug_assert_eq!(op.decl, source[idx].decl);
-            let layer = source[..idx]
+            let layer = source[idx].layer;
+            if !joined
                 .iter()
-                .filter(|&old| old == &source[idx])
-                .count();
-            let label = crate::term::EffectOpRef {
-                decl: op.decl,
-                args: &op.args,
-            };
-            if joined.iter().filter(|&&prev| prev == label).count() == layer {
-                joined.push(label);
+                .any(|prev| prev.decl == op.decl && prev.args == op.args && prev.layer == layer)
+            {
+                joined.push(EffectOp {
+                    decl: op.decl,
+                    args: op.args.clone(),
+                    layer,
+                });
             }
         }
-        self.intern_term(
-            tid,
-            &TermKey::Computation {
-                effects: &joined,
-                result,
-            },
-        )
+        self.intern_computation_ops_canonical(tid, joined, result)
     }
 
     #[inline]
@@ -2016,34 +2099,63 @@ impl SemanticPool {
         (self.callback_guarantees(term) & required) == required
     }
 
-    /// Canonicalize an algebraic effect `Computation` row per `docs/type/rows.md` and
-    /// `docs/type/qualified-types/effect-type.md`:
-    /// - Flatten adjacent `Computation` prefixes (stopping at any non-`Computation` result).
+    /// Canonicalize an algebraic effect `Computation` row per `docs/type/rows.md`,
+    /// `docs/type/qualified-types/effect-type.md`, and Proposal 0017 §3:
     /// - Eliminate empty effect qualifiers (`#[] T == T`).
+    /// - Flatten adjacent `Computation` prefixes (`#ε (#δ A) ≡ #(ε · δ) A`) while preserving
+    ///   explicit layer separation across non-provably-distinct labels (`#ask<T> #ask<U> A`
+    ///   keeps `layer = 0, 1`, whereas single-layer `#[ask<T>, ask<U>] A` keeps `layer = 0, 0`).
     /// - Compute the unique lexicographically smallest topological sort of the dependence DAG
-    ///   (provably distinct operations commute; identical operations preserve multiplicity and
-    ///   relative order without deduplication; operations not provably distinct preserve their
-    ///   relative order constraints).
+    ///   (provably distinct operations commute; non-distinct operations preserve relative order).
     fn intern_computation_canonical(
         &self,
         tid: ThreadId,
         effects: &[crate::term::EffectOpRef<'_>],
-        mut result: TermId,
+        result: TermId,
     ) -> TermId {
-        let mut flat: SmallVec<[EffectOp; 8]> = SmallVec::with_capacity(effects.len());
+        let mut outer: SmallVec<[EffectOp; 8]> = SmallVec::with_capacity(effects.len());
         for op in effects {
-            flat.push(EffectOp {
+            let mut layer = 0u32;
+            while outer.iter().any(|prev| {
+                prev.decl == op.decl && prev.args.as_slice() == op.args && prev.layer == layer
+            }) {
+                layer += 1;
+            }
+            outer.push(EffectOp {
                 decl: op.decl,
                 args: SmallVec::from_slice(op.args),
+                layer,
             });
         }
+        self.intern_computation_ops_canonical(tid, outer, result)
+    }
+
+    fn intern_computation_ops_canonical(
+        &self,
+        tid: ThreadId,
+        mut flat: SmallVec<[EffectOp; 8]>,
+        mut result: TermId,
+    ) -> TermId {
         while self.raw_tag(result) == RawTag::COMPUTATION {
             if let TermData::Computation {
                 effects: inner_effects,
                 result: inner_res,
             } = self.view(result)
             {
-                flat.extend(inner_effects);
+                let prefix_len = flat.len();
+                for inner_op in inner_effects {
+                    let shift = flat[..prefix_len]
+                        .iter()
+                        .filter(|o| !self.effect_ops_provably_distinct(o, &inner_op))
+                        .map(|o| o.layer + 1)
+                        .max()
+                        .unwrap_or(0);
+                    flat.push(EffectOp {
+                        decl: inner_op.decl,
+                        args: inner_op.args,
+                        layer: inner_op.layer + shift,
+                    });
+                }
                 result = inner_res;
             } else {
                 break;
@@ -2051,6 +2163,25 @@ impl SemanticPool {
         }
         if flat.is_empty() {
             return result;
+        }
+
+        // Compress layer indices relative to earlier non-provably-distinct ops so that
+        // ops which became provably distinct after substitution normalize back to `layer = 0`.
+        let raw_layers: SmallVec<[u32; 8]> = flat.iter().map(|op| op.layer).collect();
+        for i in 0..flat.len() {
+            if raw_layers[i] == 0 {
+                flat[i].layer = 0;
+                continue;
+            }
+            let mut compressed = 0u32;
+            for j in 0..i {
+                if raw_layers[j] < raw_layers[i]
+                    && !self.effect_ops_provably_distinct(&flat[j], &flat[i])
+                {
+                    compressed = compressed.max(flat[j].layer + 1);
+                }
+            }
+            flat[i].layer = compressed;
         }
 
         let ordered: SmallVec<[EffectOp; 8]> = if flat.len() <= 1 {
@@ -2093,7 +2224,7 @@ impl SemanticPool {
             order.into_iter().map(|i| flat[i].clone()).collect()
         };
 
-        let mut extra: SmallVec<[u32; 16]> = SmallVec::with_capacity(2 + ordered.len() * 2);
+        let mut extra: SmallVec<[u32; 16]> = SmallVec::with_capacity(2 + ordered.len() * 3);
         let mut h = StableHasher::new(domains::TERM);
         h.write_u8(RawTag::COMPUTATION.0);
         h.write_u64(self.stable_hash(result));
@@ -2102,8 +2233,10 @@ impl SemanticPool {
         extra.push(ordered.len() as u32);
         for op in &ordered {
             extra.push(op.decl.0);
+            extra.push(op.layer);
             extra.push(op.args.len() as u32);
             h.write_u32(op.decl.0);
+            h.write_u32(op.layer);
             h.write_u32(op.args.len() as u32);
             for &a in &op.args {
                 extra.push(a.0);
@@ -2693,6 +2826,20 @@ impl SemanticPool {
                 }
                 (RawTag::VAL_RECORD, 0)
             }
+            TermKey::ValTypedRecord(fields) => {
+                h.write_u8(RawTag::VAL_TYPED_RECORD.0);
+                h.write_u32(fields.len() as u32);
+                extra.push(fields.len() as u32);
+                for &(name, entry_ty, val) in fields {
+                    extra.push(name.0);
+                    extra.push(entry_ty.0);
+                    extra.push(val.0);
+                    h.write_u64(self.sym_hash(name));
+                    h.write_u64(self.stable_hash(entry_ty));
+                    h.write_u64(self.stable_hash(val));
+                }
+                (RawTag::VAL_TYPED_RECORD, 0)
+            }
             TermKey::ValNominal {
                 ty,
                 variant,
@@ -2914,6 +3061,7 @@ impl SemanticPool {
             RawTag::VAL_STORE_HANDLE => 4,
             RawTag::CLOSURE_CONTEXT_VALUE | RawTag::TUPLE | RawTag::VAL_TUPLE => 1 + w(0),
             RawTag::RECORD | RawTag::VAL_RECORD => 1 + w(0) * 2,
+            RawTag::VAL_TYPED_RECORD => 1 + w(0) * 3,
             RawTag::NOMINAL
             | RawTag::TRAIT_OBJ
             | RawTag::NORMAL_FORM_TYPE
@@ -2941,8 +3089,8 @@ impl SemanticPool {
                 let op_count = w(1);
                 let mut cur = 2u32;
                 for _ in 0..op_count {
-                    let arg_len = w(cur + 1);
-                    cur += 2 + arg_len;
+                    let arg_len = w(cur + 2);
+                    cur += 3 + arg_len;
                 }
                 cur
             }
@@ -3124,6 +3272,7 @@ impl SemanticPool {
                 extra.push(effects.len() as u32);
                 for op in effects {
                     extra.push(op.decl.0);
+                    extra.push(op.layer);
                     extra.push(op.args.len() as u32);
                     for &a in &op.args {
                         extra.push(a.0);
@@ -3515,20 +3664,19 @@ impl SemanticPool {
                 },
             ),
             TermData::Computation { effects, result } => {
-                let refs: SmallVec<[crate::term::EffectOpRef<'_>; 4]> = effects
+                let refs: SmallVec<[(crate::term::EffectOpRef<'_>, u32); 4]> = effects
                     .iter()
-                    .map(|op| crate::term::EffectOpRef {
-                        decl: op.decl,
-                        args: &op.args,
+                    .map(|op| {
+                        (
+                            crate::term::EffectOpRef {
+                                decl: op.decl,
+                                args: &op.args,
+                            },
+                            op.layer,
+                        )
                     })
                     .collect();
-                self.intern_term(
-                    tid,
-                    &TermKey::Computation {
-                        effects: &refs,
-                        result: *result,
-                    },
-                )
+                self.intern_computation_layered(tid, &refs, *result)
             }
             TermData::ContextualClosure { context, signature } => self.intern_term(
                 tid,

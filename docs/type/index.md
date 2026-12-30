@@ -36,7 +36,7 @@ In addition to these prefix constructors and nominal type definitions, Flurry us
 - **Type factories** are written as `pure comptime fn` calls (`PairOf(u32)`).
 - **Normal-form heads** are written with angle-bracket applications (`Tuple<u32, bool>`, `Array<u8, 16>`).
 - **Data declarations** (`struct`, `enum`, `union`) introduce nominal types with optional `where` clauses for type, value, and `quote` runtime-dependent parameters.
-- **Qualified types** compose directly on the left of a value type, such as `!IoErr ?u32` or `#Log !DecodeErr Frame`.
+- **Modal and optional types** compose directly on the left of a value type, such as `!IoErr ?u32` or `#Log !DecodeErr Frame`. The four modal types—error (`!ρ A`), effect (`#ε A`), closure (`%c A`), and reachability (`&r A`)—are formalized in [Proposal 0017](../proposal/0017-modal-types.md); optional types (`?T`) independently express layered presence.
 
 ## Formal Definition
 
@@ -58,8 +58,8 @@ The type system specification is organized by the specific engineering and seman
 | Why do some calls automatically take addresses, dereference, or convert receivers? | [Receiver Adaptation and Implicit Conversions](receiver-adaptation.md) |
 | How are implementation parameters recovered and runtime dependencies delivered? | [Substitution and Dependency Delivery](substitution-inference.md), [Traits Overview](../traits/index.md) |
 | How are concrete data representations defined? | [`struct`](user-defined-types/structs.md), [`enum`](user-defined-types/enums.md), [`union`](user-defined-types/unions.md), [`newtype` and `typealias`](user-defined-types/newtype-and-typealias.md) |
-| How do absence, failure, and algebraic effects enter types? | [Optional Types](qualified-types/optional-type.md), [Error Types](qualified-types/error-type.md), [Effect Types](qualified-types/effect-type.md), [Error and Effect Rows](rows.md), [Handler Type Contracts](handlers.md) |
-| How are values carrying runtime object dependencies typed and passed? | [Runtime-Dependent Types](runtime-dependent-type.md), [Closure Types](qualified-types/closure-type.md) |
+| How do absence, failure, and algebraic effects enter types? | [Optional Types](qualified-types/optional-type.md), [Error Modal Types](qualified-types/error-type.md), [Effect Modal Types](qualified-types/effect-type.md), [Error and Effect Rows](rows.md), [Handler Type Contracts](handlers.md) |
+| How are values carrying runtime object dependencies typed and passed? | [Runtime-Dependent Types](runtime-dependent-type.md), [Closure Modal Types](qualified-types/closure-type.md) |
 
 For end-to-end worked demonstrations, see the [ADD/SUB Fixed-Width Enum](user-defined-types/fixed-width-enum-example.md) tutorial (deriving disjointness and exhaustiveness from concrete bit tables) and [Static-Shaped Tensors](../comptime/static-shaped-tensors.md) (parameterized compile-time shape computation).
 
@@ -176,9 +176,9 @@ fn invalid_call(t: Second) {
 }
 ```
 
-### Rejected Example: Ignoring Error Qualification
+### Rejected Example: Ignoring an Error Modal Type
 
-Error-qualified types (`!E T`) are distinct from their bare value types (`T`). A function returning `!DecodeErr u32` cannot be used as a plain `u32` without explicitly handling or propagating the error row:
+Error modal types (`!E T`) are distinct from their bare value types (`T`). A function returning `!DecodeErr u32` cannot be used as a plain `u32` without explicitly handling or propagating the error row:
 
 ```flurry
 enum DecodeErr {

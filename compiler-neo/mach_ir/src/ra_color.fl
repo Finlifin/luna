@@ -652,7 +652,7 @@ where
                     continue while constraints.get(av.index()).unwrap().spill_protected;
                     continue while has_any_split_for_vreg(loop_splits, av);
                     let acls = func.vreg_class(av).unwrap_or(.gpr64);
-                    continue while not (acls matches .gpr32 or .gpr64 or .vec128 or .vec256);
+                    continue while not (acls matches .gpr32 or .gpr64 or .vec128 or .vec256 or .vec512);
                     if func.assigned_loc(av) is aloc? do {
                         if aloc.as_reg() is ap? do {
                             continue while ap.bank_bits().as(usize) != bk;
@@ -754,10 +754,10 @@ where
     EvictOutcome { reg: null, spilled_delta: 0u32, remat_delta: 0u32 }
 }
 
--- If preserving a value at one call costs less than a store plus
--- reloads at its uses, keep it in a free volatile register elsewhere.
--- Restrict this fallback to untied, unconstrained values. The normal
--- color, including a callee-saved register, always takes priority.
+-- If preserving a value at calls costs less than a store plus reloads
+-- at its uses (or rematerializing inside a hot loop), keep it in a free
+-- volatile register elsewhere. The normal color, including a callee-saved
+-- register, always takes priority.
 fn pick_split_reg(
     rule: VRegConstraint,
     cls: RegClass,
@@ -768,24 +768,34 @@ fn pick_split_reg(
     fallback: ?PReg,
     avoid: u32,
     .cold_over_callee: bool = false,
+    .can_remat: bool = false,
 ) -> ?PReg {
     return null while rule.fixed.is_some()
-        or rule.spill_protected
+        or rule.has_fixed_tie
         or rule.call_weight == 0u64
         or rule.call_weight == u64.MAX
-        or not (cls matches .gpr32 or .gpr64 or .vec128 or .vec256);
+        or not (cls matches .gpr32 or .gpr64 or .vec128 or .vec256 or .vec512);
     let bank = cls.bank_index();
 
     -- The allocator charges double for both vector stores and loads.
     -- When preferring a caller-saved split around ONLY cold calls over burning a callee-saved
     -- register on the hot path, require `rule.only_cold_calls` and `weight >= rule.call_weight`.
+    -- For rematerializable constants, call-splitting needs zero pre-call saves and zero stack
+    -- slots (only post-call remat), so keep them in registers whenever use weight exceeds
+    -- call remat cost (undoing the 4x remat weight discount applied in `compute_vreg_spill_weights`).
     let transfers = if bank == 1usize { 4u64 } else { 2u64 }
     if cold_over_callee {
-        return null while not rule.only_cold_calls or rule.call_weight > 4u64 or weight < rule.call_weight;
+        return null while not rule.only_cold_calls or rule.call_count > 4u16 or weight < rule.call_weight;
+    } else if can_remat {
+        let raw_w = weight.saturating_mul(4u64);
+        let remat_mult = if bank == 1usize { 4u64 } else { 2u64 }
+        return null while raw_w <= rule.call_weight.saturating_mul(remat_mult);
     } else {
-        return null while weight <= rule.call_weight * transfers;
+        let mult = if rule.call_count > 1u16 { transfers + 1u64 } else { transfers }
+        return null while weight <= rule.call_weight.saturating_mul(mult);
     }
-    let mask = builtin.math.bit_and(target.allocable_mask(bank), target.caller_saved_mask(bank));
+    let mask = builtin.math.bit_and(target.allocable_mask_for_class(cls), target.caller_saved_mask(bank));
+    let pref_mask = if cls == .vec512 and target.has_avx512_zmm32() { 0xFFFF_0000u32 } else { 0u32 }
     pick_free_preg_with_avoid(
         bank,
         mask,
@@ -794,6 +804,7 @@ fn pick_split_reg(
         fallback,
         avoid,
         .caller_saved_mask = mask,
+        .prefer_mask = pref_mask,
     )
 }
 
@@ -911,7 +922,9 @@ where
             let cls = func.vreg_class(pv).unwrap_or(.gpr64);
             let bk = cls.bank_index();
             let fixed = constraints.get(pv.index()).unwrap().fixed;
-            let alloc_mask = target.allocable_mask(bk);
+            let alloc_mask = target.allocable_mask_for_class(cls);
+            let pv_pref_mask =
+                if cls == .vec512 and target.has_avx512_zmm32() { 0xFFFF_0000u32 } else { 0u32 }
             let pv_split_forbid =
                 loop_split_forbid_mask(loop_splits.ref, loop_map.ref, func, live, bi, pv, bk);
             let pv_clobber_forbid =
@@ -923,8 +936,8 @@ where
                 allow_splits
                     and not func.blocks[bi].is_cold.*
                     and pv_rule.only_cold_calls
-                    and pv_rule.call_weight > 0u64
-                    and pv_rule.call_weight <= 4u64;
+                    and pv_rule.call_count > 0u16
+                    and pv_rule.call_count <= 4u16;
             let hint_forbid = if pv_cold_split {
                 builtin
                     .math
@@ -1008,6 +1021,7 @@ where
                             fallback_pref,
                             pv_avoid,
                             .caller_saved_mask = target.caller_saved_mask(bk),
+                            .prefer_mask = pv_pref_mask,
                         );
                 }
                 if chosen_reg.is_none() and func.vreg_remat_const[pv.index()].*.is_none() {
@@ -1331,7 +1345,9 @@ where
                             builtin.math.bit_or(dv_split_forbid, sibling_mask),
                         );
                 let forbid = builtin.math.bit_or(live_forbid, dv_clobber_forbid);
-                let alloc_mask = target.allocable_mask(bk);
+                let alloc_mask = target.allocable_mask_for_class(cls);
+                let dv_pref_mask =
+                    if cls == .vec512 and target.has_avx512_zmm32() { 0xFFFF_0000u32 } else { 0u32 }
 
                 if tied_loc is tl? do {
                     if tl.is_remat() {
@@ -1412,6 +1428,24 @@ where
                             != 0u32;
                         if builtin.math.bit_and(dv_clobber_forbid, tbit) == 0u32 {
                             chosen = tr;
+                        } else if allow_splits {
+                            let dv_rule = constraints[dv.index()].*;
+                            let hard_forbid =
+                                builtin
+                                    .math
+                                    .bit_or(
+                                        dv_rule.split_forbidden,
+                                        builtin.math.bit_or(dv_split_forbid, sibling_mask),
+                                    );
+                            if
+                                not dv_rule.has_fixed_tie
+                                    and dv_rule.call_weight > 0u64
+                                    and dv_rule.call_weight < u64.MAX
+                                    and builtin.math.bit_and(hard_forbid, tbit) == 0u32
+                                    and builtin.math.bit_and(target.caller_saved_mask(bk), tbit) != 0u32
+                            {
+                                chosen = tr;
+                            }
                         }
                     }
                 } else {
@@ -1420,8 +1454,8 @@ where
                         allow_splits
                             and not func.blocks[bi].is_cold.*
                             and dv_rule.only_cold_calls
-                            and dv_rule.call_weight > 0u64
-                            and dv_rule.call_weight <= 4u64;
+                            and dv_rule.call_count > 0u16
+                            and dv_rule.call_count <= 4u16;
                     let hint_forbid = if dv_cold_split {
                         builtin
                             .math
@@ -1472,9 +1506,10 @@ where
                                 fb_pref,
                                 dv_avoid,
                                 .caller_saved_mask = target.caller_saved_mask(bk),
+                                .prefer_mask = dv_pref_mask,
                             );
                     }
-                    if chosen.is_none() and not dv_can_remat {
+                    if chosen.is_none() {
                         chosen =
                             pick_split_reg(
                                 dv_rule,
@@ -1485,6 +1520,7 @@ where
                                 eff_pref,
                                 fb_pref,
                                 dv_avoid,
+                                .can_remat = dv_can_remat,
                             );
                     }
                     if chosen.is_none() and not dv_can_remat {
@@ -1564,6 +1600,27 @@ where
         continue while not loop_splits.is_empty()
             and is_vreg_split_at(loop_splits.ref, loop_map.ref, bid.index(), av);
         let acls = func.vreg_class(av).unwrap_or(.gpr64);
+        if constraints[av.index()].*.can_rematerialize() {
+            if func.vreg_remat_const.get(av.index()).unwrap() is cid? do {
+                if PhysLoc.from_remat_token(cid) is rloc? do {
+                    func
+                        .try_record_edit(
+                            EditMove {
+                                block: bid,
+                                pos_in_block: save.pos,
+                                before_inst: false,
+                                src: rloc,
+                                dst: aloc,
+                                reg_class: acls,
+                            },
+                        )! {
+                        _ => return error RegAllocErr.NoAllocatableRegister,
+                    }
+                    remat_count += 1u32;
+                    continue;
+                }
+            }
+        }
         let gpos = live.block_start_pos.get(bid.index()).unwrap() + save.pos;
         let slot = func
             .try_add_spill_slot(

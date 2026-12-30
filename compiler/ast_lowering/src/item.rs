@@ -214,6 +214,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 self.lower_impl_trait_def(node, ImplementationPhase::Runtime, false)
             }
             NodeKind::TypealiasDef | NodeKind::NewtypeDef => self.lower_named_type(node),
+            NodeKind::WhereTemplateDef => self.lower_where_template_def(node),
             NodeKind::ModuleDef => self.lower_module_def(node),
             NodeKind::ModStatement => {
                 // External module visibility declaration (`[pub|private] mod foo;`) is resolved
@@ -690,7 +691,14 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             ) {
                 Ok(res) => match res.kind {
                     resolve::BindingKind::Definition(def_id, _) => {
-                        targets.push((def_id, target_span));
+                        if self.is_where_template_def(def_id) {
+                            self.emit_malformed(
+                                "`impl use` requires a named `impl:name` or `derive:name`, not a `template where`",
+                                target_span,
+                            );
+                        } else {
+                            targets.push((def_id, target_span));
+                        }
                     }
                     _ => {
                         self.emit_malformed(
@@ -769,10 +777,20 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         let previous_owner = self.current_owner;
         self.current_owner = owner_id;
         self.ensure_owner_counter();
-        let template = self.lower_expr(ExprContext::Type, children[1]);
+        let template = self.lower_expr(ExprContext::TemplateRef, children[1]);
         let mut head = &template;
         while let ExprKind::NFApplication(callee, _) = &head.kind {
             head = callee;
+        }
+        if let ExprKind::ResolvedDef { def_id, .. } = head.kind
+            && self.is_where_template_def(def_id)
+        {
+            self.emit_malformed(
+                "`test ... use` requires a `template test` declaration, not a `template where`",
+                span,
+            );
+            self.current_owner = previous_owner;
+            return self.make_error_item(span);
         }
         let names = match head.kind {
             ExprKind::ResolvedDef { def_id, .. } => self
@@ -3003,6 +3021,68 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             } else {
                 ItemKind::TypeAlias(type_expr_ref, parameters, constraints)
             },
+            span,
+        };
+        let item_ref = self.arena.alloc_item(item);
+        self.package.insert_owner(
+            owner_id,
+            OwnerInfo {
+                node: OwnerNode::Item(item_ref),
+                nodes: OwnerNodes::new(),
+            },
+        );
+
+        self.file_scope = previous_scope;
+        self.current_owner = prev_owner;
+        owner_id
+    }
+
+    fn lower_where_template_def(&mut self, node: NodeIndex) -> OwnerId {
+        let Some((NodeKind::WhereTemplateDef, span, children)) = self.ast.get_node(node) else {
+            let fallback_span = self.ast.get_span(node).unwrap_or_default();
+            self.emit_malformed(
+                &format!("invalid where template node index {node}"),
+                fallback_span,
+            );
+            return self.make_error_item(fallback_span);
+        };
+        let id_node = children[0];
+        let items_multi = children[1];
+
+        let owner_id = self.package.alloc_owner_id();
+        let prev_owner = self.current_owner;
+        self.current_owner = owner_id;
+        self.ensure_owner_counter();
+
+        let ident = self.node_to_ident(id_node);
+        let previous_scope = self.file_scope;
+        if let Ok(binding) = self.resolve_declared(ident) {
+            if let resolve::BindingKind::Definition(definition, _) = binding.kind {
+                self.package.bind_definition(definition, owner_id);
+                if let Some(scope) = self.resolver.find_scope_for_def(definition) {
+                    self.file_scope = scope;
+                }
+            }
+        }
+
+        let item_nodes = self
+            .ast
+            .get_multi_child_slice(items_multi)
+            .unwrap_or(&[])
+            .to_vec();
+        let lowered = self.lower_clauses(&item_nodes);
+        let clause_params = self.arena.alloc_clause_param_slice(lowered.params);
+        let clause_constraints = self.arena.alloc_clause_slice(lowered.constraints);
+        let where_uses = self.arena.alloc_where_use_slice(lowered.where_uses);
+
+        let item = Item {
+            owner_id,
+            ident,
+            kind: ItemKind::WhereTemplate(hir::WhereTemplateDef {
+                clause_params,
+                clause_constraints,
+                where_uses,
+            }),
             span,
         };
         let item_ref = self.arena.alloc_item(item);

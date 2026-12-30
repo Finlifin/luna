@@ -1,12 +1,28 @@
 -- Read real FCU slots. An innermost expression wins over the block or
 -- call surrounding the cursor. Declarations retain their signature.
 use luna_base.{DeclId, SymId}
-use luna_body_ir.{BodyExprView, ExprId, RawOp}
+use luna_body_ir.{BodyExprView, BodyIr, ExprId, RawOp}
 use luna_fcu.Fcu;
-use luna_pool.{RawTermTag, TermId, TypeRef}
+use luna_pool.{RawTermTag, RuntimeEnvId, TermId, TypeRef}
 use requests.DriverErr;
 use source_map.FileId;
 use std.prelude.*;
+
+struct InferredSite {
+    ty: TypeRef,
+    declared_ty: ?TypeRef = null,
+    span_start: u32 = 0u32,
+    span_len: u32 = 0u32,
+    owner: ?DeclId = null,
+    runtime_origins: ?String = null,
+}
+
+fn decl_name(fc: *Fcu, head: DeclId) -> !DriverErr &fc str {
+    let meta = fc.metadata(head)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    fc.strings.get(meta.name).unwrap_or("")
+}
 
 fn child(fc: *Fcu, core: TermId, index: usize, out: *String, depth: usize) -> !DriverErr void {
     let value = fc.pool.extra_word(core, index).ok_or(DriverErr.CompilationFailed)!;
@@ -17,6 +33,7 @@ fn child(fc: *Fcu, core: TermId, index: usize, out: *String, depth: usize) -> !D
 fn describe(fc: *Fcu, core: TermId, out: *String, depth: usize) -> !DriverErr void {
     return error DriverErr.CompilationFailed while depth > 128usize;
     let pool = fc.pool;
+    return error DriverErr.CompilationFailed while not pool.contains(core);
     let tag = pool.tag_of(core);
     let word = pool.data_of(core);
     let prefix = tag match {
@@ -38,6 +55,81 @@ fn describe(fc: *Fcu, core: TermId, out: *String, depth: usize) -> !DriverErr vo
         return describe_signature(fc, core, out, depth);
     }
 
+    if tag == RawTermTag.primitive_bitvec {
+        std.fmt.format_into(out, "BitVec<{}>", word);
+        return;
+    }
+
+    if tag == RawTermTag.primitive_application {
+        if pool.primitive_family(core) is family? do {
+            let open = family match {
+                .bitvec => "BitVec<",
+                .signed_integer => "i<",
+                .unsigned_integer => "u<",
+            }
+            out.push_str(open);
+            child(fc, core, 1usize, out, depth)!;
+            out.push_str(">");
+            return;
+        }
+    }
+
+    if tag == RawTermTag.trait_object_nullary {
+        let head = DeclId.new(word).ok_or(DriverErr.CompilationFailed)!;
+        out.push_str("dyn ");
+        out.push_str(decl_name(fc, head)!);
+        return;
+    }
+
+    if tag == RawTermTag.trait_object {
+        let head = DeclId.new(pool.extra_word(core, 0usize).ok_or(DriverErr.CompilationFailed)!)
+            .ok_or(DriverErr.CompilationFailed)!;
+        out.push_str("dyn ");
+        out.push_str(decl_name(fc, head)!);
+        if pool.extra_slice(core).len_usize() > 2usize {
+            out.push_str("<");
+            for i in 2usize..pool.extra_slice(core).len_usize() {
+                if i != 2usize {
+                    out.push_str(", ");
+                }
+                child(fc, core, i, out, depth)!;
+            }
+            out.push_str(">");
+        }
+        return;
+    }
+
+    if tag == RawTermTag.refinement {
+        return child(fc, core, 0usize, out, depth);
+    }
+
+    if tag matches .error_row or .effect_row {
+        let has_items = describe_row(fc, core, out, depth)!;
+        if not has_items {
+            out.push_str("[]");
+        }
+        return;
+    }
+
+    if tag == RawTermTag.record {
+        let count = pool.extra_word(core, 0usize).unwrap_or(0u32).as(usize);
+        out.push_str("{ ");
+        for i in 0usize..count {
+            if i != 0usize {
+                out.push_str(", ");
+            }
+            if pool.extra_word(core, i * 2usize + 1usize) is raw_sym? do {
+                if SymId.new(raw_sym) is sym? do {
+                    out.push_str(fc.strings.get(sym).unwrap_or("_"));
+                    out.push_str(": ");
+                }
+            }
+            child(fc, core, i * 2usize + 2usize, out, depth)!;
+        }
+        out.push_str(" }");
+        return;
+    }
+
     if tag matches .nominal or .nominal_nullary or .normal_form_type {
         let raw = if tag == RawTermTag.nominal_nullary {
             word
@@ -46,8 +138,7 @@ fn describe(fc: *Fcu, core: TermId, out: *String, depth: usize) -> !DriverErr vo
         }
 
         let head = DeclId.new(raw).ok_or(DriverErr.CompilationFailed)!;
-        let meta = fc.decls.metadata(head).ok_or(DriverErr.CompilationFailed)!;
-        out.push_str(fc.strings.get(meta.name).unwrap_or(""));
+        out.push_str(decl_name(fc, head)!);
         return while tag == RawTermTag.nominal_nullary;
         out.push_str("<");
 
@@ -64,13 +155,191 @@ fn describe(fc: *Fcu, core: TermId, out: *String, depth: usize) -> !DriverErr vo
     presentation.render(fc, core, out, depth)
 }
 
+fn describe_row(fc: *Fcu, row: TermId, out: *String, depth: usize) -> !DriverErr bool {
+    return error DriverErr.CompilationFailed while depth > 128usize;
+    let pool = fc.pool;
+    return false while not pool.contains(row);
+    let tag = pool.tag_of(row);
+    return false while not (tag matches .error_row or .effect_row);
+    let extra = pool.extra_slice(row);
+    return false while extra.len_usize() <= 1usize;
+    let count = pool.extra_word(row, 0usize).unwrap_or(0u32).as(usize).min(extra.len_usize() - 1usize);
+    return false while count == 0usize;
+    out.push_str("[");
+    for i in 0usize..count {
+        if i > 0usize {
+            out.push_str(", ");
+        }
+        child(fc, row, 1usize + i, out, depth)!;
+    }
+    out.push_str("]");
+    true
+}
+
+fn describe_value(fc: *Fcu, value: TermId, out: *String, depth: usize) -> !DriverErr void {
+    return error DriverErr.CompilationFailed while depth > 64usize;
+    let pool = fc.pool;
+    return error DriverErr.CompilationFailed while not pool.contains(value);
+    if pool.sort(value) == luna_pool.Sort.ty {
+        return describe(fc, value, out, depth);
+    }
+    let tag = pool.tag_of(value);
+    let data = pool.data_of(value);
+    tag match {
+        .val_char => {
+            if char.from_u32(data) is ch? do {
+                out.push_char('\'');
+                out.push_char(ch);
+                out.push_char('\'');
+                return;
+            }
+        },
+        .val_opt_none => {
+            out.push_str("null");
+            return;
+        },
+        .val_opt_some => {
+            let inner = TermId.from_raw(data).ok_or(DriverErr.CompilationFailed)!;
+            return describe_value(fc, inner, out, depth + 1usize);
+        },
+        .val_bitvec => {
+            let width = pool.extra_word(value, 0usize).unwrap_or(0u32);
+            if width <= 64u32 and pool.extra_slice(value).len_usize() >= 2usize {
+                let lo = pool.extra_word(value, 1usize).unwrap_or(0u32).as(u64);
+                let hi = if width > 32u32 { pool.extra_word(value, 2usize).unwrap_or(0u32).as(u64) } else { 0u64 }
+                let bits = hi.wrapping_shl(32u32) + lo;
+                std.fmt.format_into(out, "{} (BitVec<{}>)", bits, width);
+                return;
+            }
+            std.fmt.format_into(out, "BitVec<{}>", width);
+            return;
+        },
+        .val_symbol => {
+            let sym = SymId.new(data).ok_or(DriverErr.CompilationFailed)!;
+            out.push_char('.');
+            out.push_str(fc.strings.get(sym).unwrap_or(""));
+            return;
+        },
+        .val_nominal => {
+            if pool.extra_word(value, 0usize) is raw_ty? do {
+                if TermId.from_raw(raw_ty) is ty? do {
+                    describe(fc, ty, out, depth + 1usize)!;
+                    let extra = pool.extra_slice(value).len_usize();
+                    if extra > 3usize {
+                        out.push_str(" { ");
+                        let count = (extra - 3usize).min(8usize);
+                        for i in 0usize..count {
+                            if i > 0usize {
+                                out.push_str(", ");
+                            }
+                            let f = TermId.from_raw(pool.extra_word(value, 3usize + i).unwrap())
+                                .ok_or(DriverErr.CompilationFailed)!;
+                            describe_value(fc, f, out, depth + 1usize)!;
+                        }
+                        if extra - 3usize > count {
+                            out.push_str(", ...");
+                        }
+                        out.push_str(" }");
+                    }
+                    return;
+                }
+            }
+        },
+        .error_row or .effect_row => {
+            let has_items = describe_row(fc, value, out, depth)!;
+            if not has_items {
+                out.push_str("[]");
+            }
+            return;
+        },
+        _ => {},
+    }
+    presentation.render(fc, value, out, depth)
+}
+
+fn describe_runtime_env(fc: *Fcu, env: RuntimeEnvId, body: ?*BodyIr) -> ?String {
+    return null while env.is_empty();
+    let count = fc.pool.env_len(env);
+    return null while count == 0usize;
+    var out = String.new();
+    for i in 0usize..count {
+        if i > 0usize {
+            out.push_str(", ");
+        }
+        let atom? = fc.pool.env_atom(env, i) else {
+            out.push_str("_");
+            continue;
+        }
+        atom.kind match {
+            .local_slot => {
+                var resolved = false;
+                if body is b? do {
+                    let idx = atom.payload_a.as(usize);
+                    if b.locals_slice().get(idx) is slot? do {
+                        if fc.strings.get(slot.name) is name? do {
+                            if not name.is_empty() {
+                                out.push_str(name);
+                                resolved = true;
+                            }
+                        }
+                    }
+                }
+                if not resolved {
+                    std.fmt.format_into(out.ref, "local#{}", atom.payload_a);
+                }
+            },
+            .global_val => {
+                if DeclId.new(atom.payload_a) is d? do {
+                    if fc.metadata(d) is meta! do {
+                        out.push_str(fc.strings.get(meta.name).unwrap_or("global"));
+                        continue;
+                    }
+                }
+                out.push_str("global");
+            },
+            .global_addr => {
+                if DeclId.new(atom.payload_a) is d? do {
+                    if fc.metadata(d) is meta! do {
+                        out.push_str(fc.strings.get(meta.name).unwrap_or("global"));
+                        out.push_str(".ref");
+                        continue;
+                    }
+                }
+                out.push_str("global.ref");
+            },
+            .rigid_param => {
+                std.fmt.format_into(out.ref, "quote#{}", atom.payload_b);
+            },
+            .field_proj => {
+                var base = String.new();
+                if body is b? do {
+                    let idx = atom.payload_a.as(usize);
+                    if b.locals_slice().get(idx) is slot? do {
+                        if fc.strings.get(slot.name) is name? do {
+                            if not name.is_empty() {
+                                base.push_str(name);
+                            }
+                        }
+                    }
+                }
+                if base.is_empty() {
+                    std.fmt.format_into(base.ref, "local#{}", atom.payload_a);
+                }
+                std.fmt.format_into(out.ref, "{}.field#{}", base.as_str(), atom.payload_b);
+            },
+            _ => out.push_str("runtime"),
+        }
+    }
+    return null while out.is_empty();
+    out
+}
+
 fn describe_effect(fc: *Fcu, core: TermId, index: usize, out: *String, depth: usize) -> !DriverErr usize {
     let pool = fc.pool;
     var position = index;
     let raw = pool.extra_word(core, position).ok_or(DriverErr.CompilationFailed)!;
     let decl = DeclId.new(raw).ok_or(DriverErr.CompilationFailed)!;
-    let item = fc.decls.metadata(decl).ok_or(DriverErr.CompilationFailed)!;
-    out.push_str(fc.strings.get(item.name).unwrap_or(""));
+    out.push_str(decl_name(fc, decl)!);
 
     let args = pool.extra_word(core, position + 1usize).ok_or(DriverErr.CompilationFailed)!.as(usize);
     position += 2usize;
@@ -124,15 +393,18 @@ fn describe_signature(fc: *Fcu, core: TermId, out: *String, depth: usize) -> !Dr
     return child(fc, core, 0usize, out, depth);
 }
 
-fn infer_type(
+fn infer_site(
     fc: *Fcu,
     file: FileId,
     pos: usize,
     binding: ?SymId,
     lookup: *outline.Lookup,
-) -> ?TypeRef {
+) -> ?InferredSite {
     var size = usize.MAX;
-    var best: ?TypeRef = null;
+    var best_start = 0u32;
+    var named_local_ty: ?TypeRef = null;
+    var best: ?InferredSite = null;
+    var found = false;
     let owners? = lookup.owners.get_ref(file.index()) else { return null; }
     for i in 0usize..owners.len() {
         let id = owners.get(i).unwrap();
@@ -157,25 +429,112 @@ fn infer_type(
                 let .local_write(.bind { local, ... }) = view else { continue; }
                 let slot? = body.locals_slice().get(local.index()) else { continue; }
                 continue while slot.name != name or n.as(usize) >= size;
-                best = slot.ty;
+                let origins = describe_runtime_env(fc, slot.ty.env, body);
+                best = InferredSite {
+                    ty: slot.ty,
+                    declared_ty: null,
+                    span_start: start,
+                    span_len: n,
+                    owner: id,
+                    runtime_origins: origins,
+                }
+                best_start = start;
+                named_local_ty = null;
+                found = true;
+                size = n.as(usize);
             } else {
-                continue while n.as(usize) >= size;
-                best = body.ty_of(expr);
+                let n_sz = n.as(usize);
+                continue while n_sz > size;
+                let same_span = found and n_sz == size and start == best_start;
+                continue while n_sz == size and not same_span;
+                let expr_ty? = body.ty_of(expr) else { continue; }
+                let op? = body.op_of(expr) else { continue; }
+
+                if not same_span {
+                    named_local_ty = null;
+                }
+                if op == RawOp.local {
+                    let view = BodyExprView<.body = body> { id: expr }
+                    if view is .local_read(local) do {
+                        if body.locals_slice().get(local.index()) is slot? do {
+                            if slot.name != SymId.empty {
+                                named_local_ty = slot.ty;
+                            }
+                        }
+                    }
+                }
+
+                -- Preserve the underlying local type when a widening wrapper
+                -- (e.g. `optional_present` or `error_convert`) shares the same
+                -- span, while taking the narrowed result of `unwrap_narrowed`'s
+                -- `match_op` wrapper so occurrence typing is reflected on hover.
+                if same_span and not (op matches .match_op or .local) {
+                    continue;
+                }
+                -- Inside `unwrap_narrowed`, skip anonymous synthetic payload reads
+                -- (`SymId.empty`) and wait for the outer `match_op` with the narrowed type.
+                if same_span and op == RawOp.local {
+                    let view = BodyExprView<.body = body> { id: expr }
+                    if view is .local_read(local) do {
+                        if body.locals_slice().get(local.index()) is slot? do {
+                            continue while slot.name == SymId.empty;
+                        }
+                    }
+                }
+
+                var declared: ?TypeRef = null;
+                if named_local_ty is orig? do {
+                    if orig != expr_ty {
+                        declared = orig;
+                    }
+                }
+                let origins = describe_runtime_env(fc, expr_ty.env, body);
+                best = InferredSite {
+                    ty: expr_ty,
+                    declared_ty: declared,
+                    span_start: start,
+                    span_len: n,
+                    owner: id,
+                    runtime_origins: origins,
+                }
+                best_start = start;
+                found = true;
+                size = n_sz;
             }
-            size = n.as(usize);
         }
 
         if binding is name? do {
-            continue while best.is_some();
+            continue while found;
             let slots = body.locals_slice();
             for j in 0usize..slots.len() {
                 continue while not slots[j].is_param.* or slots[j].name.* != name;
-                best = slots[j].ty.*;
+                let slot_ty = slots[j].ty.*;
+                let origins = describe_runtime_env(fc, slot_ty.env, body);
+                best = InferredSite {
+                    ty: slot_ty,
+                    declared_ty: null,
+                    span_start: pos.as(u32),
+                    span_len: 0u32,
+                    owner: id,
+                    runtime_origins: origins,
+                }
+                found = true;
                 break;
             }
         }
     }
     best
+}
+
+fn infer_type(
+    fc: *Fcu,
+    file: FileId,
+    pos: usize,
+    binding: ?SymId,
+    lookup: *outline.Lookup,
+) -> ?TypeRef {
+    let site = infer_site(fc, file, pos, binding, lookup)?;
+    site.ty
 }
 
 fn infer(

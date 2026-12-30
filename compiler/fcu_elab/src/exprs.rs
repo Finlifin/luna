@@ -2045,7 +2045,7 @@ fn elaborate_expr_guarded(
                     elab.modal.insert(UnitModalFlags::IN_SPEC);
                     let mut target_irs: SmallVec<[ExprId; 4]> =
                         SmallVec::with_capacity(reach_targets.len());
-                    for (t_id, _) in reach_targets {
+                    for (t_id, _, _) in reach_targets {
                         if let Ok((t_ir, _)) = elaborate_expr(exec, elab, file, t_id, None) {
                             target_irs.push(t_ir);
                         }
@@ -15121,16 +15121,18 @@ fn elaborate_call_expr(
                             }
                         }
                         if all_static
-                            && let Ok(term) = crate::sigs::resolve_decl_as_type_with_raw_args(
-                                exec,
-                                elab.pt,
-                                decl,
-                                &raw_args,
-                                true,
-                                scope.self_ty,
-                                elab.file,
-                                span,
-                            )
+                            && let Ok(term) =
+                                crate::sigs::resolve_decl_as_type_with_raw_args_in_scope(
+                                    exec,
+                                    elab.pt,
+                                    decl,
+                                    &raw_args,
+                                    true,
+                                    scope.self_ty,
+                                    Some(&scope),
+                                    elab.file,
+                                    span,
+                                )
                             && term != TermId::ANY_TYPE
                         {
                             let e =
@@ -15208,13 +15210,14 @@ fn elaborate_call_expr(
                         }
                     }
                 }
-                let term = crate::sigs::resolve_decl_as_type_with_raw_args(
+                let term = crate::sigs::resolve_decl_as_type_with_raw_args_in_scope(
                     exec,
                     elab.pt,
                     decl,
                     &raw_args,
                     true,
                     scope.self_ty,
+                    Some(&scope),
                     elab.file,
                     span,
                 )?;
@@ -18503,6 +18506,88 @@ fn finish_decl_call_with_carried_env(
         }
     }
 
+    // Proposal 0016 §4: Before filling defaults, infer omitted earlier type parameters from any
+    // explicitly supplied later quote/runtime argument whose carrier type is independently known
+    // (e.g. `*B` against formal domain `lift *A`), rejecting conflicts with explicit/fixed types.
+    if !explicit_runtime_deps.is_empty() && !clause_metas.is_empty() {
+        let mut explicit_slots: SmallVec<[Option<TermId>; 8]> =
+            SmallVec::with_capacity(clause_metas.len());
+        for (i, &m_id) in clause_metas.iter().enumerate() {
+            let solved = if type_param_decls[i].sort == Sort::Runtime {
+                None
+            } else {
+                freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), m_id)
+                    .ok()
+                    .map(|t| t.core)
+                    .filter(|&c| {
+                        c != TermId::ANY_TYPE
+                            && !crate::sigs::term_contains_any_marker(elab.pool(), c, 0)
+                    })
+            };
+            explicit_slots.push(solved);
+        }
+        let mut inferred_slots: SmallVec<[Option<TermId>; 8]> =
+            smallvec::smallvec![None; clause_metas.len()];
+        for &(ci, _, env_ty, _) in &explicit_runtime_deps {
+            if ci >= type_param_decls.len() || env_ty.core == TermId::ANY_TYPE {
+                continue;
+            }
+            if let Err((conflict_idx, existing, actual)) =
+                crate::sigs::match_domain_for_clause_inference(
+                    elab.pool(),
+                    type_param_decls[ci].domain,
+                    env_ty.core,
+                    &explicit_slots,
+                    &mut inferred_slots,
+                    0,
+                )
+            {
+                if elab.undo.in_speculative_probe() {
+                    return Err(ElabError::TransitiveFail);
+                }
+                let param_name = type_param_decls[conflict_idx]
+                    .name
+                    .get()
+                    .map(|s| format!(".{}", elab.pool().sym_str(s)))
+                    .unwrap_or_else(|| format!("#{conflict_idx}"));
+                let src_name = type_param_decls[ci]
+                    .name
+                    .get()
+                    .map(|s| format!(".{}", elab.pool().sym_str(s)))
+                    .unwrap_or_else(|| format!("#{ci}"));
+                let exp_s = crate::type_display::format_term(elab.pt.fcu, existing);
+                let act_s = crate::type_display::format_term(elab.pt.fcu, actual);
+                return Err(ElabError::Failed(elab.emit_error(
+                    span,
+                    Some(2202),
+                    format!(
+                        "conflicting type for parameter `{param_name}`: expected `{exp_s}`, but argument `{src_name}` requires `{act_s}`"
+                    ),
+                )));
+            }
+        }
+        for (j, inf_opt) in inferred_slots.into_iter().enumerate() {
+            if let Some(inf_ty) = inf_opt {
+                let target_inf = elab.inf.frozen(TypeRef::from_closed(inf_ty));
+                let pool = elab.pool();
+                let tid = elab.tid();
+                let mut world = FcuPtcWorld::new(elab.pt.fcu);
+                let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, tid);
+                let mut budget = TyBudget::default();
+                let _ = unify_with_ptc(
+                    &mut elab.inf,
+                    pool,
+                    tid,
+                    clause_metas[j],
+                    target_inf,
+                    &mut ptc_adapter,
+                    UnifyOptions::default(),
+                    &mut budget,
+                );
+            }
+        }
+    }
+
     // Freeze solved clause arguments, filling in declared optional defaults (e.g.
     // `.A: Type = DefaultAllocator`, `quote .allocator: lift *A = DefaultAllocator.default`)
     // whenever a clause parameter was left unspecified at the call site.
@@ -18739,6 +18824,53 @@ fn finish_decl_call_with_carried_env(
                         crate::sigs::normalize_deferred_error_result(exec, elab.pt, def_core);
                     TypeRef::from_closed(def_core)
                 } else {
+                    let domain =
+                        subst_term(elab.pool(), elab.tid(), pd.domain, 0, &frozen_core_inputs);
+                    let carrier = fcu::runtime_env::quote_carrier(elab.pt.fcu, domain);
+                    let inner = match elab.pool().view(carrier) {
+                        TermData::Pointer(p) => p,
+                        _ => carrier,
+                    };
+                    let is_default_alloc_domain = inner == TermId::ANY_TYPE
+                        || matches!(
+                            elab.pool().view(inner),
+                            TermData::Nominal { decl: d, .. }
+                                if elab.pt.fcu.protocols.default_allocator_decl == Some(d)
+                                    || elab.pt.fcu.decls.meta(d).is_some_and(|m| {
+                                        elab.pool().sym_str(m.name) == "SystemAllocator"
+                                            && elab
+                                                .pt
+                                                .fcu
+                                                .protocols
+                                                .builtin_implementation_packages
+                                                .contains(&m.pkg)
+                                    })
+                        );
+                    if !is_default_alloc_domain {
+                        if elab.undo.in_speculative_probe() {
+                            return Err(ElabError::TransitiveFail);
+                        }
+                        let param_name = pd
+                            .name
+                            .get()
+                            .map(|s| elab.pool().sym_str(s).to_string())
+                            .unwrap_or_else(|| format!("quote#{idx}"));
+                        let fn_name = elab
+                            .pt
+                            .fcu
+                            .decls
+                            .meta(decl)
+                            .map(|m| elab.pool().sym_str(m.name).to_string())
+                            .unwrap_or_else(|| format!("decl#{}", decl.0));
+                        let diag = elab.emit_error(
+                            span,
+                            Some(2267),
+                            format!(
+                                "missing required quote binding `{param_name}` in call to `{fn_name}`"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
                     let gid = elab
                         .pt
                         .fcu
@@ -18822,6 +18954,52 @@ fn finish_decl_call_with_carried_env(
                     crate::sigs::normalize_deferred_error_result(exec, elab.pt, def_core);
                 TypeRef::from_closed(def_core)
             } else {
+                let domain = subst_term(elab.pool(), elab.tid(), pd.domain, 0, &frozen_core_inputs);
+                let carrier = fcu::runtime_env::quote_carrier(elab.pt.fcu, domain);
+                let inner = match elab.pool().view(carrier) {
+                    TermData::Pointer(p) => p,
+                    _ => carrier,
+                };
+                let is_default_alloc_domain = inner == TermId::ANY_TYPE
+                    || matches!(
+                        elab.pool().view(inner),
+                        TermData::Nominal { decl: d, .. }
+                            if elab.pt.fcu.protocols.default_allocator_decl == Some(d)
+                                || elab.pt.fcu.decls.meta(d).is_some_and(|m| {
+                                    elab.pool().sym_str(m.name) == "SystemAllocator"
+                                        && elab
+                                            .pt
+                                            .fcu
+                                            .protocols
+                                            .builtin_implementation_packages
+                                            .contains(&m.pkg)
+                                })
+                    );
+                if !is_default_alloc_domain {
+                    if elab.undo.in_speculative_probe() {
+                        return Err(ElabError::TransitiveFail);
+                    }
+                    let param_name = pd
+                        .name
+                        .get()
+                        .map(|s| elab.pool().sym_str(s).to_string())
+                        .unwrap_or_else(|| format!("quote#{idx}"));
+                    let fn_name = elab
+                        .pt
+                        .fcu
+                        .decls
+                        .meta(decl)
+                        .map(|m| elab.pool().sym_str(m.name).to_string())
+                        .unwrap_or_else(|| format!("decl#{}", decl.0));
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2267),
+                        format!(
+                            "missing required quote binding `{param_name}` in call to `{fn_name}`"
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
                 let gid = elab
                     .pt
                     .fcu
@@ -18852,7 +19030,13 @@ fn finish_decl_call_with_carried_env(
                     &frozen_core_inputs,
                 );
                 let def_core =
-                    crate::sigs::normalize_deferred_error_result(exec, elab.pt, def_core);
+                    if matches!(elab.pool().view(def_core), TermData::ComptimeCall { .. }) {
+                        crate::sigs::eval_deferred_default_term(
+                            exec, elab.pt, def_core, elab.file, span,
+                        )?
+                    } else {
+                        crate::sigs::normalize_deferred_error_result(exec, elab.pt, def_core)
+                    };
                 TypeRef::from_closed(def_core)
             } else {
                 TypeRef::from_closed(TermId::ANY_TYPE)
@@ -18866,6 +19050,18 @@ fn finish_decl_call_with_carried_env(
             crate::sigs::validate_term_matches_domain(
                 elab.pt, elab.file, span, elab.unit, tr.core, domain,
             )?;
+        } else if pd.sort == Sort::Runtime
+            && !elab.undo.in_speculative_probe()
+            && matches!(elab.pool().view(tr.core), TermData::RuntimeGlobal(_))
+        {
+            let domain = subst_term(elab.pool(), elab.tid(), pd.domain, 0, &frozen_core_inputs);
+            let pname = pd
+                .name
+                .get()
+                .map(|s| elab.pool().sym_str(s).to_string())
+                .unwrap_or_else(|| format!("#{idx}"));
+            crate::sigs::check_global_quote(exec, elab.pt, tr.core, domain, &pname)
+                .map_err(|msg| ElabError::Failed(elab.emit_error(span, Some(2202), msg)))?;
         }
         frozen_decl_inputs.push(tr);
         frozen_core_inputs.push(tr.core);
@@ -19545,7 +19741,9 @@ fn finish_decl_call_with_carried_env(
         if let Ok(cv) = elab.pt.ensure_const_val(decl, exec) {
             if let TermData::ValFunction { args: fn_args, .. } = elab.pool().view(cv.val) {
                 if let Some(&arg0) = fn_args.first() {
-                    if let TermData::ValSymbol(bsym) = elab.pool().view(arg0) {
+                    if let TermData::ValSymbol(bsym) = elab.pool().view(arg0)
+                        && elab.pool().sym_str(bsym) != "build_package_metadata"
+                    {
                         let simple_args: SmallVec<[ExprId; 8]> =
                             pre_args.iter().map(|&(e, _)| e).collect();
                         let eff_ret = if final_ret.core == TermId::ANY_TYPE {
@@ -21400,6 +21598,17 @@ fn runtime_env_for_type_inputs(
                 },
             );
             scope.runtime_inputs.push((file.file_id, id, term));
+            let (_, address) = quote_path(file, id);
+            let loc_ty = elab.locals.slots[loc.index()].ty.core;
+            if loc_ty != TermId::ANY_TYPE {
+                let known_ty = if address {
+                    elab.pool()
+                        .intern_term(elab.tid(), &TermKey::Pointer(loc_ty))
+                } else {
+                    loc_ty
+                };
+                scope.runtime_input_tys.push((term, known_ty));
+            }
         }
     }
     if !explicit
@@ -21615,6 +21824,12 @@ fn collect_type_expr_runtime_args(
             | OwnedExprKind::EffectQualifiedType(a, b) => {
                 pending.push((*b, false));
                 pending.push((*a, false));
+                continue;
+            }
+            OwnedExprKind::TyClosureEnvironment(bindings) => {
+                for (_, ty) in bindings.iter().rev() {
+                    pending.push((*ty, false));
+                }
                 continue;
             }
             OwnedExprKind::TyFn { params, .. } => {
@@ -22617,18 +22832,32 @@ fn elaborate_closure_expr(
                                     elab.pool().view(exp_cap_ty),
                                     TermData::Bound { .. } | TermData::Rigid { .. }
                                 )
-                                && cap_ty != exp_cap_ty
                             {
-                                let exp_s = elab.format_term(exp_cap_ty);
-                                let got_s = elab.format_term(cap_ty);
-                                let diag = elab.emit_error(
-                                    span,
-                                    Some(2202),
-                                    format!(
-                                        "closure capture #{idx} type mismatch: expected `{exp_s}`, found `{got_s}`"
-                                    ),
-                                );
-                                return Err(ElabError::Failed(diag));
+                                let cap_tr = if term_contains_hole(elab.pool(), cap_ty, 0) {
+                                    TypeRef::new(cap_ty, merged_clos_env)
+                                } else {
+                                    TypeRef::from_closed(cap_ty)
+                                };
+                                let exp_cap_tr = if term_contains_hole(elab.pool(), exp_cap_ty, 0) {
+                                    TypeRef::new(exp_cap_ty, exp_raw.env)
+                                } else {
+                                    TypeRef::from_closed(exp_cap_ty)
+                                };
+                                let env_mismatch = exp_cap_tr.env
+                                    != semantic_pool::RuntimeEnvId::EMPTY
+                                    && cap_tr.env != exp_cap_tr.env;
+                                if cap_tr.core != exp_cap_tr.core || env_mismatch {
+                                    let exp_s = elab.format_type_ref(exp_cap_tr);
+                                    let got_s = elab.format_type_ref(cap_tr);
+                                    let diag = elab.emit_error(
+                                        span,
+                                        Some(2202),
+                                        format!(
+                                            "closure capture #{idx} type mismatch: expected `{exp_s}`, found `{got_s}`"
+                                        ),
+                                    );
+                                    return Err(ElabError::Failed(diag));
+                                }
                             }
                         }
                     }
@@ -23311,9 +23540,56 @@ fn elaborate_decl_ref_with_subject(
                     }
                 }
             }
+            let mut emitted_val = cv.val;
+            if let TermData::ValFunction {
+                decl: fn_decl,
+                args: fn_args,
+            } = elab.pool().view(cv.val)
+                && let Some(&first_arg) = fn_args.first()
+                && let TermData::ValSymbol(bsym) = elab.pool().view(first_arg)
+            {
+                let bname = elab.pool().sym_str(bsym).to_string();
+                if bname == "build_mode" && !elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
+                    let inst = elab.pt.fcu.build_instances.get(elab.pkg);
+                    elab.pt.fcu.build_observations.record(
+                        elab.pkg,
+                        Some(elab.unit),
+                        fcu::BuildObservation {
+                            owner_pkg_semantic_id: inst.pkg_semantic_id,
+                            kind: fcu::BuildObservationKind::Mode {
+                                observed_mode: inst.mode.clone(),
+                            },
+                        },
+                    );
+                    let msym = elab.pool().intern_sym(elab.tid(), &inst.mode);
+                    emitted_val = elab
+                        .pool()
+                        .intern_term(elab.tid(), &TermKey::ValSymbol(msym));
+                } else if bname == "build_package_metadata" && fn_args.len() == 1 {
+                    let inst = elab.pt.fcu.build_instances.get(elab.pkg);
+                    let sem_limbs = [
+                        (inst.pkg_semantic_id & 0xFFFF_FFFF) as u32,
+                        (inst.pkg_semantic_id >> 32) as u32,
+                    ];
+                    let sem_term = elab.pool().intern_term(
+                        elab.tid(),
+                        &TermKey::ValIntBig {
+                            negative: false,
+                            limbs: &sem_limbs,
+                        },
+                    );
+                    emitted_val = elab.pool().intern_term(
+                        elab.tid(),
+                        &TermKey::ValFunction {
+                            decl: fn_decl,
+                            args: &[first_arg, sem_term],
+                        },
+                    );
+                }
+            }
             let e = elab
                 .body
-                .emit_comptime_value(TypeRef::from_closed(cv.val), ty, range);
+                .emit_comptime_value(TypeRef::from_closed(emitted_val), ty, range);
             if let Some(exp) = expected {
                 unify_expected(elab, ty, exp, span)?;
             }
@@ -33634,18 +33910,31 @@ fn unify_expected_inner(
                             elab.pool().view(exp_cap_ty),
                             TermData::Bound { .. } | TermData::Rigid { .. }
                         )
-                        && cap_ty != exp_cap_ty
                     {
-                        let exp_s = elab.format_term(exp_cap_ty);
-                        let got_s = elab.format_term(cap_ty);
-                        let diag = elab.emit_error(
-                            span,
-                            Some(2202),
-                            format!(
-                                "closure capture #{idx} type mismatch: expected `{exp_s}`, found `{got_s}`"
-                            ),
-                        );
-                        return Err(ElabError::Failed(diag));
+                        let cap_tr = if term_contains_hole(elab.pool(), cap_ty, 0) {
+                            TypeRef::new(cap_ty, found.env)
+                        } else {
+                            TypeRef::from_closed(cap_ty)
+                        };
+                        let exp_cap_tr = if term_contains_hole(elab.pool(), exp_cap_ty, 0) {
+                            TypeRef::new(exp_cap_ty, expected.env)
+                        } else {
+                            TypeRef::from_closed(exp_cap_ty)
+                        };
+                        let env_mismatch = exp_cap_tr.env != semantic_pool::RuntimeEnvId::EMPTY
+                            && cap_tr.env != exp_cap_tr.env;
+                        if cap_tr.core != exp_cap_tr.core || env_mismatch {
+                            let exp_s = elab.format_type_ref(exp_cap_tr);
+                            let got_s = elab.format_type_ref(cap_tr);
+                            let diag = elab.emit_error(
+                                span,
+                                Some(2202),
+                                format!(
+                                    "closure capture #{idx} type mismatch: expected `{exp_s}`, found `{got_s}`"
+                                ),
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
                     }
                 }
             }
@@ -33662,13 +33951,17 @@ fn unify_expected_inner(
                     TermData::PureFunction(inner) | TermData::UnsafeFunction(inner) => inner,
                     _ => fnd_sig,
                 };
-                return unify_expected_inner(
-                    elab,
-                    TypeRef::new(fnd_inner, found.env),
-                    TypeRef::new(exp_inner, expected.env),
-                    span,
-                    false,
-                );
+                let fnd_sig_tr = if term_contains_hole(elab.pool(), fnd_inner, 0) {
+                    TypeRef::new(fnd_inner, found.env)
+                } else {
+                    TypeRef::from_closed(fnd_inner)
+                };
+                let exp_sig_tr = if term_contains_hole(elab.pool(), exp_inner, 0) {
+                    TypeRef::new(exp_inner, expected.env)
+                } else {
+                    TypeRef::from_closed(exp_inner)
+                };
+                return unify_expected_inner(elab, fnd_sig_tr, exp_sig_tr, span, false);
             }
         }
         (
@@ -33721,18 +34014,31 @@ fn unify_expected_inner(
                             elab.pool().view(exp_cap_ty),
                             TermData::Bound { .. } | TermData::Rigid { .. }
                         )
-                        && cap_ty != exp_cap_ty
                     {
-                        let exp_s = elab.format_term(exp_cap_ty);
-                        let got_s = elab.format_term(cap_ty);
-                        let diag = elab.emit_error(
-                            span,
-                            Some(2202),
-                            format!(
-                                "closure capture #{idx} type mismatch: expected `{exp_s}`, found `{got_s}`"
-                            ),
-                        );
-                        return Err(ElabError::Failed(diag));
+                        let cap_tr = if term_contains_hole(elab.pool(), cap_ty, 0) {
+                            TypeRef::new(cap_ty, found.env)
+                        } else {
+                            TypeRef::from_closed(cap_ty)
+                        };
+                        let exp_cap_tr = if term_contains_hole(elab.pool(), exp_cap_ty, 0) {
+                            TypeRef::new(exp_cap_ty, expected.env)
+                        } else {
+                            TypeRef::from_closed(exp_cap_ty)
+                        };
+                        let env_mismatch = exp_cap_tr.env != semantic_pool::RuntimeEnvId::EMPTY
+                            && cap_tr.env != exp_cap_tr.env;
+                        if cap_tr.core != exp_cap_tr.core || env_mismatch {
+                            let exp_s = elab.format_type_ref(exp_cap_tr);
+                            let got_s = elab.format_type_ref(cap_tr);
+                            let diag = elab.emit_error(
+                                span,
+                                Some(2202),
+                                format!(
+                                    "closure capture #{idx} type mismatch: expected `{exp_s}`, found `{got_s}`"
+                                ),
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
                     }
                 }
             }

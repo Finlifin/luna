@@ -14,8 +14,11 @@ derive Clone, Copy for Direction;
 impl Direction {
     pub fn new(x: f32, y: f32, z: f32) -> Self = Self { x: x, y: y, z: z }
     fn pack(self) -> Simd<f32, 4> = Simd<f32, 4>.from_array([self.x, self.y, self.z, 0.0f32]);
+
+    ^attrs.pipeline.profile(.max_opt)
     pub fn dot(self, v: Self) -> f32 = self.pack().dot(v.pack());
 
+    ^attrs.pipeline.profile(.max_opt)
     pub fn cross(self, v: Self) -> Self {
         let i = Simd<u8, 4>.from_array([1, 2, 0, 3]);
         let j = Simd<u8, 4>.from_array([2, 0, 1, 3]);

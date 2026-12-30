@@ -8,16 +8,19 @@ use crate::fcu_driver::{
     test_path_fcu_with_timeout,
 };
 use crate::host::OptimizationLevel;
-use crate::pkg::lockfile;
+use crate::pkg::lockfile::{self, LockPolicy, LockSourceKind};
 use crate::pkg::manifest::{
-    IMPLICIT_BUILTIN_PACKAGES, LoadedManifest, LoadedUmbrella, PackageManifest, ResolveOptions,
-    ResolvedGraph, TargetSelection, canonical_or_absolute, discover_umbrella,
+    DependencySpec, IMPLICIT_BUILTIN_PACKAGES, LoadedManifest, LoadedUmbrella, PackageManifest,
+    ResolveOptions, ResolvedGraph, TargetSelection, canonical_or_absolute, discover_umbrella,
     find_nearest_manifest, inspect_manifest_edit_spans, load_umbrella_from_manifest,
     parse_manifest_file, parse_manifest_str, parse_package_manifest, relative_posix_path,
     resolve_graph_for_input, resolve_graph_for_manifest, resolve_workspace_dep,
 };
 use crate::pkg::semver::VersionReq;
 use crate::pkg::sysroot::{SysrootContext, resolve_sysroot};
+use crate::pkg::task_runner::{self, DagExecutionReport, TaskDag, TaskExecutionConfig};
+use anar::json::JsonValue;
+use flurry_hash::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -1501,7 +1504,7 @@ impl WorkspaceRequest {
     pub fn execute(&self) -> Result<(), String> {
         let anchor = self.path.clone().unwrap_or_else(|| PathBuf::from("."));
         if self.locked {
-            lockfile::verify_lockfile(&anchor)?;
+            lockfile::verify_lockfile_any(&anchor)?;
         }
 
         let selection = select_packages(&anchor, self.workspace, self.member.as_deref())?;
@@ -2232,7 +2235,7 @@ impl RunRequest {
 
         let anchor = self.path.clone().unwrap_or_else(|| PathBuf::from("."));
         if self.locked {
-            lockfile::verify_lockfile(&anchor)?;
+            lockfile::verify_lockfile_any(&anchor)?;
         }
 
         let selection = select_packages(&anchor, false, self.member.as_deref())?;
@@ -2496,6 +2499,1358 @@ fn quote_flurry_str(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+// ---------- Lockfile v2 / Migration / Policy Operations ----------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockPolicyOptions {
+    pub path: Option<PathBuf>,
+    pub check: bool,
+    pub version: u32,
+    pub migrate_v1_to_v2: bool,
+    pub policy: LockPolicy,
+}
+
+impl Default for LockPolicyOptions {
+    fn default() -> Self {
+        Self {
+            path: None,
+            check: false,
+            version: lockfile::LOCK_VERSION_V2,
+            migrate_v1_to_v2: false,
+            policy: LockPolicy::default(),
+        }
+    }
+}
+
+/// Policy-aware lockfile generation, verification, and explicit v1 -> v2 migration.
+///
+/// Respects `--locked` (forbids implicit rewrites) and `--offline` (forbids
+/// network fetches), and supports combining both flags cleanly.
+pub fn run_lock_with_policy(opts: &LockPolicyOptions) -> Result<String, String> {
+    let target = opts.path.clone().unwrap_or_else(|| PathBuf::from("."));
+    if opts.migrate_v1_to_v2 {
+        let (lock_path, _) = lockfile::generate(&target)?;
+        let v1 = lockfile::Lockfile::read(&lock_path)?;
+        let (v2, diffs) = lockfile::migrate_v1_to_v2(&v1, &target)?;
+        let mut out = String::new();
+        out.push_str(&format!(
+            "Migration plan for '{}' (v1 -> v2, {} change{}):\n",
+            lock_path.display(),
+            diffs.len(),
+            if diffs.len() == 1 { "" } else { "s" }
+        ));
+        for diff in &diffs {
+            out.push_str(&format!("  - {diff}\n"));
+        }
+        if !opts.check {
+            opts.policy.ensure_lock_write_allowed(&lock_path)?;
+            v2.write(&lock_path)?;
+            out.push_str(&format!(
+                "Migrated '{}' to luna.lock v2 ({} package{})\n",
+                lock_path.display(),
+                v2.packages.len(),
+                if v2.packages.len() == 1 { "" } else { "s" }
+            ));
+        }
+        return Ok(out);
+    }
+
+    if opts.check {
+        let verified = opts
+            .policy
+            .verify_workspace_with_cache(&target, |_, _| false)?;
+        if let Some((lock_path, ver, count)) = verified {
+            if !opts.policy.locked {
+                let (verified_path, verified_ver, verified_count) =
+                    lockfile::verify_lockfile_any(&target)?;
+                return Ok(format!(
+                    "Lockfile '{}' (v{verified_ver}) is up to date ({verified_count} package{})\n",
+                    verified_path.display(),
+                    if verified_count == 1 { "" } else { "s" }
+                ));
+            }
+            return Ok(format!(
+                "Lockfile '{}' (v{ver}) is up to date ({count} package{})\n",
+                lock_path.display(),
+                if count == 1 { "" } else { "s" }
+            ));
+        }
+        let (lock_path, ver, count) = lockfile::verify_lockfile_any(&target)?;
+        return Ok(format!(
+            "Lockfile '{}' (v{ver}) is up to date ({count} package{})\n",
+            lock_path.display(),
+            if count == 1 { "" } else { "s" }
+        ));
+    }
+
+    match opts.version {
+        lockfile::LOCK_VERSION => {
+            let (lock_path, lock) = lockfile::generate(&target)?;
+            opts.policy.ensure_lock_write_allowed(&lock_path)?;
+            let count = lock.packages.len();
+            lock.write(&lock_path)?;
+            Ok(format!(
+                "Wrote '{}' (v1, {count} package{})\n",
+                lock_path.display(),
+                if count == 1 { "" } else { "s" }
+            ))
+        }
+        lockfile::LOCK_VERSION_V2 => {
+            let (lock_path, lock) = lockfile::generate_v2(&target)?;
+            opts.policy.ensure_lock_write_allowed(&lock_path)?;
+            let count = lock.packages.len();
+            lock.write(&lock_path)?;
+            Ok(format!(
+                "Wrote '{}' (v2, {count} package{})\n",
+                lock_path.display(),
+                if count == 1 { "" } else { "s" }
+            ))
+        }
+        other => Err(format!(
+            "unsupported lockfile version {other} (supported: 1, 2)"
+        )),
+    }
+}
+
+// ---------- Versioned Project Resolution & Structured JSON Query (project_query_v1) ----------
+
+pub const PROJECT_QUERY_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone)]
+pub struct ProjectQueryOptions {
+    pub path: PathBuf,
+    pub member: Option<String>,
+    pub target: TargetSelection,
+    pub include_dev_dependencies: bool,
+    pub enabled_features: Vec<String>,
+    pub no_default_features: bool,
+    pub lock_policy: LockPolicy,
+    /// When true, returns `Err(...)` if any path/feature conflict is detected.
+    /// When false, populates `ProjectQueryResult.conflicts` for structured inspection.
+    pub strict_conflicts: bool,
+    pub task_dag: Option<TaskDag>,
+}
+
+impl ProjectQueryOptions {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            member: None,
+            target: TargetSelection::Default,
+            include_dev_dependencies: false,
+            enabled_features: Vec::new(),
+            no_default_features: false,
+            lock_policy: LockPolicy::default(),
+            strict_conflicts: false,
+            task_dag: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DependencyActivation {
+    Required,
+    ActiveOptional { enabled_by: String },
+    InactiveOptional,
+    PrimaryDevActive,
+    PrimaryDevSkipped,
+    TransitiveDevIsolated,
+}
+
+impl DependencyActivation {
+    pub const fn status_str(&self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::ActiveOptional { .. } => "active_optional",
+            Self::InactiveOptional => "inactive_optional",
+            Self::PrimaryDevActive => "primary_dev_active",
+            Self::PrimaryDevSkipped => "primary_dev_skipped",
+            Self::TransitiveDevIsolated => "transitive_dev_isolated",
+        }
+    }
+
+    pub fn reason(&self) -> String {
+        match self {
+            Self::Required => "required runtime dependency".to_owned(),
+            Self::ActiveOptional { enabled_by } => {
+                format!("optional dependency activated by feature '{enabled_by}'")
+            }
+            Self::InactiveOptional => "optional dependency not enabled by active features".to_owned(),
+            Self::PrimaryDevActive => {
+                "primary package dev_dependency active for test/example target".to_owned()
+            }
+            Self::PrimaryDevSkipped => {
+                "primary package dev_dependency inactive for non-test/example target".to_owned()
+            }
+            Self::TransitiveDevIsolated => {
+                "transitive dev_dependency isolated (dev_dependencies apply only to primary package)"
+                    .to_owned()
+            }
+        }
+    }
+
+    pub const fn is_active(&self) -> bool {
+        matches!(
+            self,
+            Self::Required | Self::ActiveOptional { .. } | Self::PrimaryDevActive
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDepQuery {
+    pub alias: String,
+    pub package: String,
+    pub namespace: Option<String>,
+    pub source_kind: LockSourceKind,
+    pub origin: String,
+    pub resolved_path: Option<PathBuf>,
+    pub is_dev: bool,
+    pub optional: bool,
+    pub activated: bool,
+    pub activation: DependencyActivation,
+    pub version_req: Option<String>,
+    pub requested_features: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPackageQuery {
+    pub name: String,
+    pub namespace: Option<String>,
+    pub version: String,
+    pub source_kind: LockSourceKind,
+    pub origin: String,
+    pub root_dir: PathBuf,
+    pub manifest_path: PathBuf,
+    pub entry: PathBuf,
+    pub is_primary: bool,
+    pub active_features: Vec<String>,
+    pub dependencies: Vec<ResolvedDepQuery>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencyConflict {
+    pub kind: String,
+    pub package: String,
+    pub path_a: String,
+    pub detail_a: String,
+    pub path_b: String,
+    pub detail_b: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskNodeQuery {
+    pub id: String,
+    pub kind: String,
+    pub owner_package: String,
+    pub target_triple: String,
+    pub depends_on: Vec<String>,
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+    pub action_kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TaskDagQuerySummary {
+    pub nodes: Vec<TaskNodeQuery>,
+    pub topo_order: Vec<String>,
+    pub validation_ok: bool,
+    pub validation_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidationSummary {
+    pub tracked_manifests: Vec<String>,
+    pub tracked_source_roots: Vec<String>,
+    pub tracked_task_inputs: Vec<String>,
+    pub tracked_env_vars: Vec<String>,
+    pub tracked_tools: Vec<String>,
+    pub fingerprint_sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectQueryResult {
+    pub schema_version: u32,
+    pub workspace_root: PathBuf,
+    pub workspace_name: Option<String>,
+    pub is_umbrella: bool,
+    pub workspace_members: Vec<String>,
+    pub default_members: Vec<String>,
+    pub selected_member: String,
+    pub selected_target_kind: String,
+    pub selected_target_name: String,
+    pub selected_entry: PathBuf,
+    pub include_dev_dependencies: bool,
+    pub available_bins: BTreeMap<String, PathBuf>,
+    pub available_examples: BTreeMap<String, PathBuf>,
+    pub lock_policy: LockPolicy,
+    pub lockfile_present: bool,
+    pub lockfile_version: Option<u32>,
+    pub packages: Vec<ResolvedPackageQuery>,
+    pub topo_order: Vec<String>,
+    pub conflicts: Vec<DependencyConflict>,
+    pub task_summary: TaskDagQuerySummary,
+    pub invalidation_summary: InvalidationSummary,
+}
+
+impl ProjectQueryResult {
+    pub fn to_json(&self) -> JsonValue {
+        let bins_obj: Vec<(String, JsonValue)> = self
+            .available_bins
+            .iter()
+            .map(|(k, v)| (k.clone(), JsonValue::from(v.display().to_string())))
+            .collect();
+        let examples_obj: Vec<(String, JsonValue)> = self
+            .available_examples
+            .iter()
+            .map(|(k, v)| (k.clone(), JsonValue::from(v.display().to_string())))
+            .collect();
+
+        let packages_json = self.packages.iter().map(|pkg| {
+            let deps_json = pkg.dependencies.iter().map(|d| {
+                JsonValue::object([
+                    ("alias", JsonValue::from(d.alias.as_str())),
+                    ("package", JsonValue::from(d.package.as_str())),
+                    ("namespace", JsonValue::from(d.namespace.as_deref())),
+                    ("source_kind", JsonValue::from(d.source_kind.as_str())),
+                    ("origin", JsonValue::from(d.origin.as_str())),
+                    (
+                        "resolved_path",
+                        JsonValue::from(d.resolved_path.as_ref().map(|p| p.display().to_string())),
+                    ),
+                    ("is_dev", JsonValue::from(d.is_dev)),
+                    ("optional", JsonValue::from(d.optional)),
+                    ("activated", JsonValue::from(d.activated)),
+                    (
+                        "activation_status",
+                        JsonValue::from(d.activation.status_str()),
+                    ),
+                    ("activation_reason", JsonValue::from(d.activation.reason())),
+                    ("version_req", JsonValue::from(d.version_req.as_deref())),
+                    (
+                        "requested_features",
+                        JsonValue::array(
+                            d.requested_features
+                                .iter()
+                                .map(|f| JsonValue::from(f.as_str())),
+                        ),
+                    ),
+                ])
+            });
+            JsonValue::object([
+                ("name", JsonValue::from(pkg.name.as_str())),
+                ("namespace", JsonValue::from(pkg.namespace.as_deref())),
+                ("version", JsonValue::from(pkg.version.as_str())),
+                ("source_kind", JsonValue::from(pkg.source_kind.as_str())),
+                ("origin", JsonValue::from(pkg.origin.as_str())),
+                (
+                    "root_dir",
+                    JsonValue::from(pkg.root_dir.display().to_string()),
+                ),
+                (
+                    "manifest_path",
+                    JsonValue::from(pkg.manifest_path.display().to_string()),
+                ),
+                ("entry", JsonValue::from(pkg.entry.display().to_string())),
+                ("is_primary", JsonValue::from(pkg.is_primary)),
+                (
+                    "active_features",
+                    JsonValue::array(
+                        pkg.active_features
+                            .iter()
+                            .map(|f| JsonValue::from(f.as_str())),
+                    ),
+                ),
+                ("dependencies", JsonValue::array(deps_json)),
+            ])
+        });
+
+        let conflicts_json = self.conflicts.iter().map(|c| {
+            JsonValue::object([
+                ("kind", JsonValue::from(c.kind.as_str())),
+                ("package", JsonValue::from(c.package.as_str())),
+                ("path_a", JsonValue::from(c.path_a.as_str())),
+                ("detail_a", JsonValue::from(c.detail_a.as_str())),
+                ("path_b", JsonValue::from(c.path_b.as_str())),
+                ("detail_b", JsonValue::from(c.detail_b.as_str())),
+                ("message", JsonValue::from(c.message.as_str())),
+            ])
+        });
+
+        let task_nodes_json = self.task_summary.nodes.iter().map(|t| {
+            JsonValue::object([
+                ("id", JsonValue::from(t.id.as_str())),
+                ("kind", JsonValue::from(t.kind.as_str())),
+                ("owner_package", JsonValue::from(t.owner_package.as_str())),
+                ("target_triple", JsonValue::from(t.target_triple.as_str())),
+                (
+                    "depends_on",
+                    JsonValue::array(t.depends_on.iter().map(|d| JsonValue::from(d.as_str()))),
+                ),
+                (
+                    "inputs",
+                    JsonValue::array(t.inputs.iter().map(|i| JsonValue::from(i.as_str()))),
+                ),
+                (
+                    "outputs",
+                    JsonValue::array(t.outputs.iter().map(|o| JsonValue::from(o.as_str()))),
+                ),
+                ("action_kind", JsonValue::from(t.action_kind.as_str())),
+            ])
+        });
+
+        JsonValue::object([
+            ("schema_version", JsonValue::from(self.schema_version)),
+            ("query_kind", JsonValue::from("project_query_v1")),
+            (
+                "workspace",
+                JsonValue::object([
+                    (
+                        "root",
+                        JsonValue::from(self.workspace_root.display().to_string()),
+                    ),
+                    ("name", JsonValue::from(self.workspace_name.as_deref())),
+                    ("is_umbrella", JsonValue::from(self.is_umbrella)),
+                    (
+                        "members",
+                        JsonValue::array(
+                            self.workspace_members
+                                .iter()
+                                .map(|m| JsonValue::from(m.as_str())),
+                        ),
+                    ),
+                    (
+                        "default_members",
+                        JsonValue::array(
+                            self.default_members
+                                .iter()
+                                .map(|m| JsonValue::from(m.as_str())),
+                        ),
+                    ),
+                ]),
+            ),
+            (
+                "selection",
+                JsonValue::object([
+                    ("member", JsonValue::from(self.selected_member.as_str())),
+                    (
+                        "target_kind",
+                        JsonValue::from(self.selected_target_kind.as_str()),
+                    ),
+                    (
+                        "target_name",
+                        JsonValue::from(self.selected_target_name.as_str()),
+                    ),
+                    (
+                        "entry",
+                        JsonValue::from(self.selected_entry.display().to_string()),
+                    ),
+                    (
+                        "include_dev_dependencies",
+                        JsonValue::from(self.include_dev_dependencies),
+                    ),
+                    (
+                        "available_targets",
+                        JsonValue::object([
+                            ("bins", JsonValue::Object(bins_obj)),
+                            ("examples", JsonValue::Object(examples_obj)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "lock_policy",
+                JsonValue::object([
+                    ("locked", JsonValue::from(self.lock_policy.locked)),
+                    ("offline", JsonValue::from(self.lock_policy.offline)),
+                    ("lockfile_present", JsonValue::from(self.lockfile_present)),
+                    ("lockfile_version", JsonValue::from(self.lockfile_version)),
+                ]),
+            ),
+            ("packages", JsonValue::array(packages_json)),
+            (
+                "topo_order",
+                JsonValue::array(self.topo_order.iter().map(|n| JsonValue::from(n.as_str()))),
+            ),
+            ("conflicts", JsonValue::array(conflicts_json)),
+            (
+                "tasks",
+                JsonValue::object([
+                    ("nodes", JsonValue::array(task_nodes_json)),
+                    (
+                        "topo_order",
+                        JsonValue::array(
+                            self.task_summary
+                                .topo_order
+                                .iter()
+                                .map(|t| JsonValue::from(t.as_str())),
+                        ),
+                    ),
+                    (
+                        "validation_ok",
+                        JsonValue::from(self.task_summary.validation_ok),
+                    ),
+                    (
+                        "validation_error",
+                        JsonValue::from(self.task_summary.validation_error.as_deref()),
+                    ),
+                ]),
+            ),
+            (
+                "invalidation_summary",
+                JsonValue::object([
+                    (
+                        "tracked_manifests",
+                        JsonValue::array(
+                            self.invalidation_summary
+                                .tracked_manifests
+                                .iter()
+                                .map(|s| JsonValue::from(s.as_str())),
+                        ),
+                    ),
+                    (
+                        "tracked_source_roots",
+                        JsonValue::array(
+                            self.invalidation_summary
+                                .tracked_source_roots
+                                .iter()
+                                .map(|s| JsonValue::from(s.as_str())),
+                        ),
+                    ),
+                    (
+                        "tracked_task_inputs",
+                        JsonValue::array(
+                            self.invalidation_summary
+                                .tracked_task_inputs
+                                .iter()
+                                .map(|s| JsonValue::from(s.as_str())),
+                        ),
+                    ),
+                    (
+                        "tracked_env_vars",
+                        JsonValue::array(
+                            self.invalidation_summary
+                                .tracked_env_vars
+                                .iter()
+                                .map(|s| JsonValue::from(s.as_str())),
+                        ),
+                    ),
+                    (
+                        "tracked_tools",
+                        JsonValue::array(
+                            self.invalidation_summary
+                                .tracked_tools
+                                .iter()
+                                .map(|s| JsonValue::from(s.as_str())),
+                        ),
+                    ),
+                    (
+                        "fingerprint_sha256",
+                        JsonValue::from(self.invalidation_summary.fingerprint_sha256.as_str()),
+                    ),
+                ]),
+            ),
+        ])
+    }
+
+    pub fn to_json_string(&self) -> String {
+        self.to_json().to_json_string()
+    }
+}
+
+/// Execute versioned project resolution & query (`project_query_v1`), enforcing:
+/// - umbrella multi-target selection
+/// - strict `dev_dependencies` isolation (primary package tests/examples ONLY, never transitive)
+/// - optional edge activation driven by active features
+/// - conflicting-path / conflicting-feature diagnostics
+/// - `--locked` / `--offline` policy checks
+/// - task DAG node/input/output summary and invalidation fingerprint
+pub fn query_project_v1(opts: &ProjectQueryOptions) -> Result<ProjectQueryResult, String> {
+    let lock_info = opts
+        .lock_policy
+        .verify_workspace_with_cache(&opts.path, |_, _| false)?;
+    let (lockfile_present, lockfile_version) = match lock_info {
+        Some((_, ver, _)) => (true, Some(ver)),
+        None => (false, None),
+    };
+
+    let selection = select_packages(&opts.path, false, opts.member.as_deref())?;
+    let primary_pkg = if selection.packages.len() == 1 {
+        selection.packages[0].clone()
+    } else if selection.packages.is_empty() {
+        return Err("workspace has no member packages to query".into());
+    } else {
+        // When querying a multi-member umbrella without `-p`, pick the first default member
+        // or require `-p <member>` if a specific target (`--bin`/`--example`) was requested.
+        if opts.target != TargetSelection::Default {
+            let names = selection
+                .packages
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "umbrella workspace has multiple members ({names}); select one with `member` for target {:?}",
+                opts.target
+            ));
+        }
+        selection.packages[0].clone()
+    };
+
+    let umbrella = selection.umbrella.as_ref();
+    let (workspace_root, workspace_name, is_umbrella, workspace_members, default_members) =
+        if let Some(umb) = umbrella {
+            let members: Vec<String> = umb.members.iter().map(|m| m.name.clone()).collect();
+            let defaults: Vec<String> = umb
+                .default_member_indices
+                .iter()
+                .map(|&i| umb.members[i].name.clone())
+                .collect();
+            (
+                umb.root_dir.clone(),
+                umb.name.clone(),
+                true,
+                members,
+                defaults,
+            )
+        } else {
+            (
+                primary_pkg.root_dir.clone(),
+                Some(primary_pkg.name.clone()),
+                false,
+                vec![primary_pkg.name.clone()],
+                Vec::new(),
+            )
+        };
+
+    let (selected_entry, selected_target_name) = primary_pkg.resolve_target(&opts.target)?;
+    let selected_target_kind = match &opts.target {
+        TargetSelection::Default => "default",
+        TargetSelection::DefaultBinary => "default_binary",
+        TargetSelection::Bin(_) => "bin",
+        TargetSelection::Example(_) => "example",
+    }
+    .to_owned();
+
+    let include_dev =
+        opts.include_dev_dependencies || matches!(opts.target, TargetSelection::Example(_));
+
+    // Available named targets (bins + examples) on the selected package.
+    let mut available_bins = primary_pkg.bins.clone();
+    if let Some(bin_rel) = &primary_pkg.bin {
+        available_bins
+            .entry(primary_pkg.name.clone())
+            .or_insert_with(|| bin_rel.clone());
+    } else if primary_pkg.root_dir.join("src/main.fl").is_file() {
+        available_bins
+            .entry(primary_pkg.name.clone())
+            .or_insert_with(|| PathBuf::from("src/main.fl"));
+    }
+    let available_examples = primary_pkg.examples.clone();
+
+    // Feature-aware traversal with dev-dep isolation, optional edge activation,
+    // cycle detection, and conflicting-path / conflicting-feature tracking.
+    let mut visited_order: Vec<PathBuf> = Vec::new();
+    let mut pkg_map: BTreeMap<PathBuf, ResolvedPackageQuery> = BTreeMap::new();
+    let mut visiting_stack: Vec<(PathBuf, String)> = Vec::new();
+    let mut providers_by_name: BTreeMap<String, Vec<(PathBuf, String, String)>> = BTreeMap::new();
+    let mut requests_by_dir: BTreeMap<PathBuf, Vec<(Vec<String>, String)>> = BTreeMap::new();
+    let mut conflicts: Vec<DependencyConflict> = Vec::new();
+
+    let primary_features = compute_active_features(
+        &primary_pkg,
+        !opts.no_default_features,
+        &opts.enabled_features,
+    );
+
+    let mut ctx = QueryResolveCtx {
+        workspace_root: &workspace_root,
+        umbrella,
+        include_dev_for_primary: include_dev,
+        visited_order: &mut visited_order,
+        pkg_map: &mut pkg_map,
+        visiting_stack: &mut visiting_stack,
+        providers_by_name: &mut providers_by_name,
+        requests_by_dir: &mut requests_by_dir,
+    };
+
+    resolve_query_package_recursive(
+        &primary_pkg,
+        &selected_entry,
+        true,
+        &primary_features,
+        &[primary_pkg.name.clone()],
+        &mut ctx,
+    )?;
+
+    // Detect conflicting-path & conflicting-feature diagnostics across the active closure.
+    for (pkg_name, instances) in &providers_by_name {
+        let mut distinct_dirs: BTreeMap<&PathBuf, (&str, &str)> = BTreeMap::new();
+        for (dir, ver, chain) in instances {
+            distinct_dirs
+                .entry(dir)
+                .or_insert((ver.as_str(), chain.as_str()));
+        }
+        if distinct_dirs.len() > 1 {
+            let entries: Vec<(&PathBuf, (&str, &str))> = distinct_dirs.into_iter().collect();
+            for i in 0..entries.len() {
+                for j in (i + 1)..entries.len() {
+                    let (dir_a, (ver_a, chain_a)) = entries[i];
+                    let (dir_b, (ver_b, chain_b)) = entries[j];
+                    let msg = format!(
+                        "conflicting paths for package '{pkg_name}': {chain_a} resolves to '{}' (v{ver_a}), while {chain_b} resolves to '{}' (v{ver_b})",
+                        dir_a.display(),
+                        dir_b.display()
+                    );
+                    conflicts.push(DependencyConflict {
+                        kind: "conflicting_path".to_owned(),
+                        package: pkg_name.clone(),
+                        path_a: chain_a.to_owned(),
+                        detail_a: format!("{} (v{ver_a})", dir_a.display()),
+                        path_b: chain_b.to_owned(),
+                        detail_b: format!("{} (v{ver_b})", dir_b.display()),
+                        message: msg,
+                    });
+                }
+            }
+        }
+    }
+
+    for (dir, reqs) in &requests_by_dir {
+        if reqs.len() < 2 {
+            continue;
+        }
+        let pkg_name = pkg_map
+            .get(dir)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| dir.display().to_string());
+        let first = &reqs[0];
+        for other in &reqs[1..] {
+            if first.0 != other.0 {
+                let fa = format!("[{}]", first.0.join(", "));
+                let fb = format!("[{}]", other.0.join(", "));
+                let msg = format!(
+                    "conflicting feature requests for '{pkg_name}' ({}): {} requested features {fa}, while {} requested features {fb}",
+                    dir.display(),
+                    first.1,
+                    other.1
+                );
+                conflicts.push(DependencyConflict {
+                    kind: "conflicting_features".to_owned(),
+                    package: pkg_name.clone(),
+                    path_a: first.1.clone(),
+                    detail_a: fa,
+                    path_b: other.1.clone(),
+                    detail_b: fb,
+                    message: msg,
+                });
+            }
+        }
+    }
+
+    if opts.strict_conflicts && !conflicts.is_empty() {
+        let mut msg = format!(
+            "project resolution failed with {} dependency conflict{}:\n",
+            conflicts.len(),
+            if conflicts.len() == 1 { "" } else { "s" }
+        );
+        for c in &conflicts {
+            msg.push_str(&format!("  - {}\n", c.message));
+        }
+        return Err(msg);
+    }
+
+    let topo_order: Vec<String> = visited_order
+        .iter()
+        .filter_map(|d| pkg_map.get(d).map(|p| p.name.clone()))
+        .collect();
+    let mut packages: Vec<ResolvedPackageQuery> = pkg_map.into_values().collect();
+    packages.sort_by(|a, b| {
+        b.is_primary
+            .cmp(&a.is_primary)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.origin.cmp(&b.origin))
+    });
+
+    // Summarize task DAG & invalidation evidence.
+    let task_summary = summarize_task_dag(opts.task_dag.as_ref());
+    let invalidation_summary = compute_invalidation_summary(
+        &workspace_root,
+        &packages,
+        opts.task_dag.as_ref(),
+        &selected_target_name,
+    );
+
+    Ok(ProjectQueryResult {
+        schema_version: PROJECT_QUERY_SCHEMA_VERSION,
+        workspace_root,
+        workspace_name,
+        is_umbrella,
+        workspace_members,
+        default_members,
+        selected_member: primary_pkg.name,
+        selected_target_kind,
+        selected_target_name,
+        selected_entry,
+        include_dev_dependencies: include_dev,
+        available_bins,
+        available_examples,
+        lock_policy: opts.lock_policy,
+        lockfile_present,
+        lockfile_version,
+        packages,
+        topo_order,
+        conflicts,
+        task_summary,
+        invalidation_summary,
+    })
+}
+
+struct QueryResolveCtx<'a> {
+    workspace_root: &'a Path,
+    umbrella: Option<&'a LoadedUmbrella>,
+    include_dev_for_primary: bool,
+    visited_order: &'a mut Vec<PathBuf>,
+    pkg_map: &'a mut BTreeMap<PathBuf, ResolvedPackageQuery>,
+    visiting_stack: &'a mut Vec<(PathBuf, String)>,
+    providers_by_name: &'a mut BTreeMap<String, Vec<(PathBuf, String, String)>>,
+    requests_by_dir: &'a mut BTreeMap<PathBuf, Vec<(Vec<String>, String)>>,
+}
+
+fn compute_active_features(
+    pkg: &PackageManifest,
+    use_defaults: bool,
+    requested: &[String],
+) -> BTreeSet<String> {
+    let mut active = BTreeSet::new();
+    let mut queue: Vec<String> = Vec::new();
+    if use_defaults {
+        for f in &pkg.default_features {
+            if active.insert(f.clone()) {
+                queue.push(f.clone());
+            }
+        }
+    }
+    for f in requested {
+        if active.insert(f.clone()) {
+            queue.push(f.clone());
+        }
+    }
+    while let Some(feat) = queue.pop() {
+        if let Some(implies) = pkg.features.get(&feat) {
+            for target in implies {
+                if active.insert(target.clone()) {
+                    queue.push(target.clone());
+                }
+                if let Some(dep_alias) = target.strip_prefix("dep:")
+                    && active.insert(dep_alias.to_owned())
+                {
+                    queue.push(dep_alias.to_owned());
+                }
+            }
+        }
+    }
+    active
+}
+
+fn optional_dep_enabled_by(
+    pkg: &PackageManifest,
+    active_features: &BTreeSet<String>,
+    alias: &str,
+) -> Option<String> {
+    let dep_key = format!("dep:{alias}");
+    if active_features.contains(&dep_key) {
+        // Prefer naming the higher-level feature that activated `dep:<alias>`, if any.
+        for (fname, items) in &pkg.features {
+            if active_features.contains(fname)
+                && (items.iter().any(|x| x == &dep_key || x == alias))
+            {
+                return Some(fname.clone());
+            }
+        }
+        return Some(dep_key);
+    }
+    if active_features.contains(alias) {
+        return Some(alias.to_owned());
+    }
+    None
+}
+
+fn resolve_local_dep_dir_for_query(
+    manifest_dir: &Path,
+    dep: &DependencySpec,
+    umbrella: Option<&LoadedUmbrella>,
+) -> Result<PathBuf, String> {
+    if let Some(rel) = &dep.path {
+        let candidate = if rel.is_absolute() {
+            rel.clone()
+        } else {
+            manifest_dir.join(rel)
+        };
+        if candidate.is_dir() {
+            return Ok(candidate);
+        }
+        return Err(format!(
+            "cannot locate dependency '{}' directory (checked '{}')",
+            dep.alias,
+            candidate.display()
+        ));
+    }
+    let target_name = dep.package_name();
+    if let Some(umb) = umbrella
+        && let Some(member) = umb.find_member(target_name)
+    {
+        return Ok(member.root_dir.clone());
+    }
+    if let Some(parent) = manifest_dir.parent() {
+        let sibling = parent.join(target_name);
+        if sibling.is_dir() {
+            return Ok(sibling);
+        }
+    }
+    Err(format!(
+        "cannot locate dependency '{}' directory for '{}'",
+        dep.alias, target_name
+    ))
+}
+
+fn resolve_query_package_recursive(
+    pkg: &PackageManifest,
+    selected_entry: &Path,
+    is_primary: bool,
+    active_features: &BTreeSet<String>,
+    chain: &[String],
+    ctx: &mut QueryResolveCtx<'_>,
+) -> Result<(), String> {
+    let canon_dir = canonical_or_absolute(&pkg.root_dir);
+    let chain_str = chain.join(" -> ");
+    ctx.providers_by_name
+        .entry(pkg.name.clone())
+        .or_default()
+        .push((canon_dir.clone(), pkg.version_display(), chain_str));
+
+    if let Some(pos) = ctx.visiting_stack.iter().position(|(p, _)| *p == canon_dir) {
+        let cycle = ctx.visiting_stack[pos..]
+            .iter()
+            .map(|(_, n)| n.as_str())
+            .chain(std::iter::once(pkg.name.as_str()))
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        return Err(format!("cyclic package dependency detected: {cycle}"));
+    }
+
+    if ctx.pkg_map.contains_key(&canon_dir) {
+        return Ok(());
+    }
+
+    ctx.visiting_stack
+        .push((canon_dir.clone(), pkg.name.clone()));
+    let mut dep_queries = Vec::new();
+
+    // 1. Runtime dependencies (with optional edge activation!)
+    for raw_dep in pkg.dependencies.values() {
+        let dep = resolve_workspace_dep(raw_dep, ctx.umbrella)?;
+        let activation = if dep.optional {
+            match optional_dep_enabled_by(pkg, active_features, &dep.alias) {
+                Some(by) => DependencyActivation::ActiveOptional { enabled_by: by },
+                None => DependencyActivation::InactiveOptional,
+            }
+        } else {
+            DependencyActivation::Required
+        };
+
+        let activated = activation.is_active();
+        if dep.is_sysroot_std {
+            dep_queries.push(ResolvedDepQuery {
+                alias: dep.alias.clone(),
+                package: "std".to_owned(),
+                namespace: dep.namespace.clone().or_else(|| Some("lang.flurry".into())),
+                source_kind: LockSourceKind::Sysroot,
+                origin: "sysroot:std".to_owned(),
+                resolved_path: None,
+                is_dev: false,
+                optional: dep.optional,
+                activated,
+                activation,
+                version_req: dep.version_raw.clone(),
+                requested_features: dep.features.clone(),
+            });
+            continue;
+        }
+
+        if !activated {
+            let origin = dep
+                .path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| dep.package_name().to_owned());
+            dep_queries.push(ResolvedDepQuery {
+                alias: dep.alias.clone(),
+                package: dep.package_name().to_owned(),
+                namespace: dep.namespace.clone(),
+                source_kind: LockSourceKind::LocalPath,
+                origin,
+                resolved_path: None,
+                is_dev: false,
+                optional: dep.optional,
+                activated: false,
+                activation,
+                version_req: dep.version_raw.clone(),
+                requested_features: dep.features.clone(),
+            });
+            continue;
+        }
+
+        let dep_dir = resolve_local_dep_dir_for_query(&pkg.root_dir, &dep, ctx.umbrella)?;
+        let dep_canon = canonical_or_absolute(&dep_dir);
+        let dep_manifest_path = dep_canon.join("package.fl");
+        let dep_manifest = parse_package_manifest(&dep_manifest_path)?;
+        validate_dep_version_for_query(pkg, &dep, &dep_manifest)?;
+
+        let mut next_chain = chain.to_vec();
+        next_chain.push(format!("{}({})", dep.alias, dep_manifest.name));
+        let mut sorted_req_feats = dep.features.clone();
+        sorted_req_feats.sort();
+        ctx.requests_by_dir
+            .entry(dep_canon.clone())
+            .or_default()
+            .push((sorted_req_feats, next_chain.join(" -> ")));
+
+        let dep_features = compute_active_features(
+            &dep_manifest,
+            dep.default_features.unwrap_or(true),
+            &dep.features,
+        );
+        let dep_entry = dep_manifest.entry_path();
+        resolve_query_package_recursive(
+            &dep_manifest,
+            &dep_entry,
+            false,
+            &dep_features,
+            &next_chain,
+            ctx,
+        )?;
+
+        let source_kind = if ctx
+            .umbrella
+            .is_some_and(|u| u.find_member_by_dir(&dep_canon).is_some())
+        {
+            LockSourceKind::WorkspaceMember
+        } else {
+            LockSourceKind::LocalPath
+        };
+        let origin = relative_posix_path(ctx.workspace_root, &dep_canon);
+        dep_queries.push(ResolvedDepQuery {
+            alias: dep.alias.clone(),
+            package: dep_manifest.name.clone(),
+            namespace: dep_manifest.namespace.clone(),
+            source_kind,
+            origin,
+            resolved_path: Some(dep_canon),
+            is_dev: false,
+            optional: dep.optional,
+            activated: true,
+            activation,
+            version_req: dep.version_raw.clone(),
+            requested_features: dep.features.clone(),
+        });
+    }
+
+    // 2. Development dependencies (STRICTLY isolated to primary package ONLY!)
+    for raw_dep in pkg.dev_dependencies.values() {
+        let dep = resolve_workspace_dep(raw_dep, ctx.umbrella)?;
+        let activation = if !is_primary {
+            DependencyActivation::TransitiveDevIsolated
+        } else if !ctx.include_dev_for_primary {
+            DependencyActivation::PrimaryDevSkipped
+        } else if dep.optional {
+            match optional_dep_enabled_by(pkg, active_features, &dep.alias) {
+                Some(by) => DependencyActivation::ActiveOptional { enabled_by: by },
+                None => DependencyActivation::InactiveOptional,
+            }
+        } else {
+            DependencyActivation::PrimaryDevActive
+        };
+        let activated = activation.is_active();
+
+        if dep.is_sysroot_std {
+            dep_queries.push(ResolvedDepQuery {
+                alias: dep.alias.clone(),
+                package: "std".to_owned(),
+                namespace: dep.namespace.clone().or_else(|| Some("lang.flurry".into())),
+                source_kind: LockSourceKind::Sysroot,
+                origin: "sysroot:std".to_owned(),
+                resolved_path: None,
+                is_dev: true,
+                optional: dep.optional,
+                activated,
+                activation,
+                version_req: dep.version_raw.clone(),
+                requested_features: dep.features.clone(),
+            });
+            continue;
+        }
+
+        if !activated {
+            let origin = dep
+                .path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| dep.package_name().to_owned());
+            dep_queries.push(ResolvedDepQuery {
+                alias: dep.alias.clone(),
+                package: dep.package_name().to_owned(),
+                namespace: dep.namespace.clone(),
+                source_kind: LockSourceKind::LocalPath,
+                origin,
+                resolved_path: None,
+                is_dev: true,
+                optional: dep.optional,
+                activated: false,
+                activation,
+                version_req: dep.version_raw.clone(),
+                requested_features: dep.features.clone(),
+            });
+            continue;
+        }
+
+        let dep_dir = resolve_local_dep_dir_for_query(&pkg.root_dir, &dep, ctx.umbrella)?;
+        let dep_canon = canonical_or_absolute(&dep_dir);
+        let dep_manifest_path = dep_canon.join("package.fl");
+        let dep_manifest = parse_package_manifest(&dep_manifest_path)?;
+        validate_dep_version_for_query(pkg, &dep, &dep_manifest)?;
+
+        let mut next_chain = chain.to_vec();
+        next_chain.push(format!("{}[dev]({})", dep.alias, dep_manifest.name));
+        let dep_features = compute_active_features(
+            &dep_manifest,
+            dep.default_features.unwrap_or(true),
+            &dep.features,
+        );
+        let dep_entry = dep_manifest.entry_path();
+        resolve_query_package_recursive(
+            &dep_manifest,
+            &dep_entry,
+            false,
+            &dep_features,
+            &next_chain,
+            ctx,
+        )?;
+
+        let source_kind = if ctx
+            .umbrella
+            .is_some_and(|u| u.find_member_by_dir(&dep_canon).is_some())
+        {
+            LockSourceKind::WorkspaceMember
+        } else {
+            LockSourceKind::LocalPath
+        };
+        let origin = relative_posix_path(ctx.workspace_root, &dep_canon);
+        dep_queries.push(ResolvedDepQuery {
+            alias: dep.alias.clone(),
+            package: dep_manifest.name.clone(),
+            namespace: dep_manifest.namespace.clone(),
+            source_kind,
+            origin,
+            resolved_path: Some(dep_canon),
+            is_dev: true,
+            optional: dep.optional,
+            activated: true,
+            activation,
+            version_req: dep.version_raw.clone(),
+            requested_features: dep.features.clone(),
+        });
+    }
+
+    let source_kind = if ctx
+        .umbrella
+        .is_some_and(|u| u.find_member_by_dir(&canon_dir).is_some())
+    {
+        LockSourceKind::WorkspaceMember
+    } else {
+        LockSourceKind::LocalPath
+    };
+    let origin = relative_posix_path(ctx.workspace_root, &canon_dir);
+
+    ctx.pkg_map.insert(
+        canon_dir.clone(),
+        ResolvedPackageQuery {
+            name: pkg.name.clone(),
+            namespace: pkg.namespace.clone(),
+            version: pkg.version_display(),
+            source_kind,
+            origin,
+            root_dir: canon_dir.clone(),
+            manifest_path: pkg.manifest_path.clone(),
+            entry: selected_entry.to_path_buf(),
+            is_primary,
+            active_features: active_features.iter().cloned().collect(),
+            dependencies: dep_queries,
+        },
+    );
+    ctx.visiting_stack.pop();
+    ctx.visited_order.push(canon_dir);
+    Ok(())
+}
+
+fn validate_dep_version_for_query(
+    requester: &PackageManifest,
+    dep: &DependencySpec,
+    target: &PackageManifest,
+) -> Result<(), String> {
+    if let Some(expected_pkg) = &dep.package
+        && &target.name != expected_pkg
+    {
+        return Err(format!(
+            "dependency '{}' of package '{}' expected package '{}', but found '{}' at '{}'",
+            dep.alias,
+            requester.name,
+            expected_pkg,
+            target.name,
+            target.manifest_path.display()
+        ));
+    }
+    if let (Some(req), Some(actual)) = (&dep.version, &target.version)
+        && !req.matches(actual)
+    {
+        return Err(format!(
+            "dependency '{}' of package '{}' requires version '{}', but found '{}' version '{}' at '{}'",
+            dep.alias,
+            requester.name,
+            req,
+            target.name,
+            actual,
+            target.manifest_path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn summarize_task_dag(dag: Option<&TaskDag>) -> TaskDagQuerySummary {
+    let Some(dag) = dag else {
+        return TaskDagQuerySummary {
+            nodes: Vec::new(),
+            topo_order: Vec::new(),
+            validation_ok: true,
+            validation_error: None,
+        };
+    };
+    let nodes: Vec<TaskNodeQuery> = dag
+        .tasks
+        .iter()
+        .map(|t| TaskNodeQuery {
+            id: t.id.0.clone(),
+            kind: t.kind.kind_name(),
+            owner_package: t.owner_package.clone(),
+            target_triple: t.target_triple.clone(),
+            depends_on: t.depends_on.iter().map(|d| d.0.clone()).collect(),
+            inputs: t.declared_inputs.clone(),
+            outputs: t.all_output_paths(),
+            action_kind: t.action.action_kind_name().to_owned(),
+        })
+        .collect();
+    match dag.validate() {
+        Ok(order) => TaskDagQuerySummary {
+            nodes,
+            topo_order: order.into_iter().map(|id| id.0).collect(),
+            validation_ok: true,
+            validation_error: None,
+        },
+        Err(err) => TaskDagQuerySummary {
+            nodes,
+            topo_order: Vec::new(),
+            validation_ok: false,
+            validation_error: Some(err.to_string()),
+        },
+    }
+}
+
+fn compute_invalidation_summary(
+    workspace_root: &Path,
+    packages: &[ResolvedPackageQuery],
+    dag: Option<&TaskDag>,
+    selected_target_name: &str,
+) -> InvalidationSummary {
+    let mut manifests = BTreeSet::new();
+    let mut source_roots = BTreeSet::new();
+    let mut task_inputs = BTreeSet::new();
+    let mut env_vars = BTreeSet::new();
+    let mut tools = BTreeSet::new();
+
+    for pkg in packages {
+        manifests.insert(relative_posix_path(workspace_root, &pkg.manifest_path));
+        source_roots.insert(relative_posix_path(workspace_root, &pkg.root_dir));
+    }
+    if let Some(d) = dag {
+        for task in &d.tasks {
+            for inp in &task.declared_inputs {
+                task_inputs.insert(inp.clone());
+            }
+            for env in &task.tracked_env_vars {
+                env_vars.insert(env.clone());
+            }
+            for (tool, stamp) in &task.tool_stamps {
+                tools.insert(format!("{tool}={stamp}"));
+            }
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"luna-project-query-v1\0");
+    hasher.update_str(selected_target_name);
+    for pkg in packages {
+        hasher.update_str(&pkg.name);
+        hasher.update_str(&pkg.version);
+        hasher.update_str(&pkg.origin);
+        for f in &pkg.active_features {
+            hasher.update_str(f);
+        }
+    }
+    for m in &manifests {
+        hasher.update_str(m);
+    }
+    for ti in &task_inputs {
+        hasher.update_str(ti);
+    }
+    for ev in &env_vars {
+        hasher.update_str(ev);
+    }
+    for tl in &tools {
+        hasher.update_str(tl);
+    }
+    let digest = hasher.finalize();
+    let hex = {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut s = String::with_capacity(64);
+        for b in digest {
+            s.push(HEX[(b >> 4) as usize] as char);
+            s.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        s
+    };
+
+    InvalidationSummary {
+        tracked_manifests: manifests.into_iter().collect(),
+        tracked_source_roots: source_roots.into_iter().collect(),
+        tracked_task_inputs: task_inputs.into_iter().collect(),
+        tracked_env_vars: env_vars.into_iter().collect(),
+        tracked_tools: tools.into_iter().collect(),
+        fingerprint_sha256: format!("sha256:{hex}"),
+    }
+}
+
+/// Enforce lock/offline policy for `workspace_path` and execute `dag` via [`task_runner`].
+pub fn execute_project_tasks(
+    workspace_path: &Path,
+    lock_policy: LockPolicy,
+    dag: &TaskDag,
+    cfg: &TaskExecutionConfig,
+) -> Result<DagExecutionReport, String> {
+    lock_policy.verify_workspace_with_cache(workspace_path, |_, _| false)?;
+    task_runner::execute_task_dag(dag, cfg).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

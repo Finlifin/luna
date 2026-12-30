@@ -30,7 +30,7 @@ use std::fmt;
 pub const BODY_POD_MAGIC: [u8; 4] = *b"BDIR";
 
 /// Current `BodyIr` Pod format version.
-pub const BODY_POD_VERSION: u32 = 3;
+pub const BODY_POD_VERSION: u32 = 4;
 
 /// Error returned when validating or zero-copy slicing a serialized `BodyIr` Pod blob.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

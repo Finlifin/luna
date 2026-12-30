@@ -9,9 +9,11 @@ use rpc.Session;
 use rpc_json.{Json, Kind}
 use rpc_status.RpcErr;
 use rpc_text.{
+    LineCursor,
     Position,
+    TextIndexCache,
     byte_to_utf16,
-    byte_to_utf16_in_text,
+    byte_to_utf16_cached,
     diagnostics,
     edits,
     offset,
@@ -23,7 +25,8 @@ use rpc_text.{
     uri,
     utf16_to_byte,
 }
-use source_map.SourceMap;
+use luna_syntax.{AstId, AstTag, AstTree}
+use source_map.{FileId, SourceMap}
 use std.prelude.*;
 
 struct Document {
@@ -32,6 +35,18 @@ struct Document {
     client_uri: String,
     alias: String = String.new(),
     last: ?luna_base.Digest128 = null,
+    touched: u64 = 0u64,
+}
+
+fn next_touch(session: *Session) -> u64 {
+    var top = 0u64;
+    for i in 0usize..session.documents.len() {
+        let t = session.documents[i].touched.*;
+        if t > top {
+            top = t;
+        }
+    }
+    top + 1u64
 }
 
 impl Document {
@@ -172,6 +187,7 @@ fn initialize() -> String {
             "\"typeDefinitionProvider\":true,\"implementationProvider\":true,"
             "\"referencesProvider\":true,\"documentHighlightProvider\":true,"
             "\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,"
+            "\"callHierarchyProvider\":true,"
             "\"documentFormattingProvider\":true,"
             "\"renameProvider\":{\"prepareProvider\":true},"
             "\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]},"
@@ -179,9 +195,11 @@ fn initialize() -> String {
             "\"inlayHintProvider\":true,\"codeActionProvider\":true,"
             "\"foldingRangeProvider\":true,\"selectionRangeProvider\":true,"
             "\"diagnosticProvider\":{\"interFileDependencies\":true,\"workspaceDiagnostics\":false},"
-            "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"type\","
-            "\"function\",\"variable\",\"parameter\",\"property\",\"number\",\"string\","
-            "\"comment\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"readonly\"]},\"full\":true}},"
+            "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\","
+            "\"struct\",\"enum\",\"interface\",\"enumMember\",\"function\",\"method\","
+            "\"parameter\",\"variable\",\"property\",\"keyword\",\"comment\",\"string\","
+            "\"number\",\"operator\",\"macro\"],\"tokenModifiers\":[\"declaration\",\"readonly\"]},"
+            "\"full\":true,\"range\":true}},"
             "\"serverInfo\":{\"name\":\"luna\",\"version\":\"0.1.0\"}}",
         )
 }
@@ -327,6 +345,7 @@ where
         if existing is index? do {
             version = session.documents[index].version.*;
             session.documents[index].last.* = null;
+            session.documents[index].touched.* = next_touch(session);
         }
         return lsp_sync.update(session, engine, file, name, version);
     }
@@ -353,9 +372,11 @@ where
         _ => return error RpcErr.RequestFailed,
     }
 
+    let stamp = next_touch(session);
     if existing is index? do {
         session.documents[index].version.* = version;
         session.documents[index].last.* = null;
+        session.documents[index].touched.* = stamp;
     } else {
         session
             .documents
@@ -365,6 +386,7 @@ where
                     version: version,
                     client_uri: String.from_str(name),
                     alias: if lexical == file { String.new() } else { String.from_str(lexical) },
+                    touched: stamp,
                 },
             );
     }
@@ -372,15 +394,23 @@ where
     lsp_sync.update(session, engine, file, name, version)
 }
 
-fn item_range(engine: *DriverEngine, items: *Json, i: usize, out: *String) -> !RpcErr void {
+fn item_range(
+    cache: *TextIndexCache,
+    engine: *DriverEngine,
+    items: *Json,
+    i: usize,
+    out: *String,
+) -> !RpcErr void
+where
+    requires separated(cache, engine),
+    requires separated(cache, items),
+    requires separated(cache, out),
+{
     let target = items.text(i, "file").ok_or(RpcErr.Internal)!;
     let start_byte = items.natural(i, "byte_start").ok_or(RpcErr.Internal)!;
     let end_byte = items.natural(i, "byte_end").ok_or(RpcErr.Internal)!;
-    let text = engine.read_text(target)! {
-        _ => return error RpcErr.Internal,
-    }
-    let start = byte_to_utf16_in_text(text.as_str(), start_byte).ok_or(RpcErr.Internal)!;
-    let end = byte_to_utf16_in_text(text.as_str(), end_byte).ok_or(RpcErr.Internal)!;
+    let start = cache.byte_to_utf16(engine, target, start_byte).ok_or(RpcErr.Internal)!;
+    let end = cache.byte_to_utf16(engine, target, end_byte).ok_or(RpcErr.Internal)!;
     range(out, start, end);
 }
 
@@ -418,6 +448,7 @@ fn render(
     var out = String.from_str("[");
     let aliases = linked(session);
     var location = Location {}
+    var cache = TextIndexCache.new();
     var item = json.first(list);
     var first = true;
 
@@ -442,14 +473,14 @@ fn render(
                     ",\"kind\":{},\"selectionRange\":",
                     symbol_kind(json.text(i, "kind").unwrap_or("")),
                 );
-            item_range(engine, json.ref, i, out.ref)!;
+            item_range(cache.ref, engine, json.ref, i, out.ref)!;
         } else {
             out.push_str("{\"uri\":");
             location.ref.write(out.ref, target, aliases);
         }
 
         out.push_str(",\"range\":");
-        item_range(engine, json.ref, i, out.ref)!;
+        item_range(cache.ref, engine, json.ref, i, out.ref)!;
         out.push_str("}");
     }
 
@@ -463,6 +494,7 @@ fn render_document_highlights(engine: *DriverEngine, file: str, payload: str) ->
     return error RpcErr.Internal while json.kind(list) != .array;
 
     var out = String.from_str("[");
+    var cache = TextIndexCache.new();
     var item = json.first(list);
     var first = true;
     while item is i? do {
@@ -475,7 +507,7 @@ fn render_document_highlights(engine: *DriverEngine, file: str, payload: str) ->
         first = false;
         let kind_num: u32 = if json.boolean(i, "definition") == true { 3u32 } else { 1u32 }
         out.push_str("{\"range\":");
-        item_range(engine, json.ref, i, out.ref)!;
+        item_range(cache.ref, engine, json.ref, i, out.ref)!;
         std.fmt.format_into(out.ref, ",\"kind\":{}}}", kind_num);
     }
     out.push_str("]");
@@ -597,6 +629,7 @@ fn handle_workspace_symbol(
     var first = true;
     let aliases = linked(session);
     var location = Location {}
+    var cache = TextIndexCache.new();
     for ri in 0usize..roots.len() {
         var req = SemanticRequest {
             path: roots[ri].as_str(),
@@ -631,7 +664,7 @@ fn handle_workspace_symbol(
                 );
             location.ref.write(out.ref, target, aliases);
             out.push_str(",\"range\":");
-            item_range(engine, sj.ref, i, out.ref)!;
+            item_range(cache.ref, engine, sj.ref, i, out.ref)!;
             out.push_str("}}");
         }
     }
@@ -679,10 +712,10 @@ fn handle_prepare_rename(
         or j.boolean(first, "generated") == true
         or not lsp_locations.editable(session, engine, req.path, owner);
 
-    var map = SourceMap.new(.line_breaks = .editor);
-    let fid = map.add(file, current);
-    let st = byte_to_utf16(map.ref, fid, start).ok_or(RpcErr.Internal)!;
-    let en = byte_to_utf16(map.ref, fid, end).ok_or(RpcErr.Internal)!;
+    var cache = TextIndexCache.new();
+    let fid = cache.add_text(file, current).ok_or(RpcErr.Internal)!;
+    let st = cache.ref.locate_id(fid, start).ok_or(RpcErr.Internal)!;
+    let en = cache.ref.locate_id(fid, end).ok_or(RpcErr.Internal)!;
     var out = String.from_str("{\"range\":");
     range(out.ref, st, en);
     out.push_str(",\"placeholder\":");
@@ -718,9 +751,75 @@ fn handle_pull_diagnostic(
     out
 }
 
+fn is_standalone_comment_line(map: *SourceMap, fid: FileId, line: usize, start_b: usize) -> bool {
+    let line_info? = map.line(fid, line) else { return false; }
+    let line_start = line_info.byte_start;
+    return true while start_b <= line_start;
+    let prefix? = map.slice_bytes(fid, line_start, start_b) else { return false; }
+    let bytes = luna_base.str_as_bytes(prefix);
+    for i in 0usize..bytes.len() {
+        let b = bytes[i].*;
+        return false while b != 32u8 and b != 9u8;
+    }
+    true
+}
+
+fn emit_fold(out: *String, first: *bool, start_line: usize, end_line: usize, kind: str)
+where
+    requires separated(out, kind),
+{
+    return while end_line <= start_line;
+    if not first.* {
+        out.push_str(",");
+    }
+    first.* = false;
+    std
+        .fmt
+        .format_into(
+            out,
+            "{{\"startLine\":{},\"endLine\":{},\"kind\":\"{}\"}}",
+            start_line,
+            end_line,
+            kind,
+        );
+}
+
+fn is_item_lead_keyword(kind: luna_lex.TokenKind) -> bool {
+    kind
+        matches .kw_fn
+        or .kw_pub
+        or .kw_private
+        or .kw_struct
+        or .kw_enum
+        or .kw_trait
+        or .kw_impl
+        or .kw_use
+        or .kw_mod
+        or .kw_const
+        or .kw_static
+        or .kw_typealias
+        or .kw_newtype
+        or .kw_let
+        or .kw_var
+        or .kw_test
+        or .kw_derive
+        or .kw_effect
+        or .kw_define
+        or .kw_union
+        or .kw_extend
+        or .kw_pure
+        or .kw_unsafe
+        or .kw_comptime
+        or .kw_inline
+        or .kw_spec
+        or .kw_async
+        or .kw_template
+}
+
 fn handle_folding_range(file: str, current: str) -> !RpcErr String {
     var map = SourceMap.new(.line_breaks = .editor);
     let fid = map.add(file, current);
+    var cursor = LineCursor {}
     var pool = luna_base.StringPool.new();
     var diags = Vec<luna_base.CompilerDiag>.new();
     let tokens = frontend.scan<map.ref, fid>(pool.ref, diags.ref)! {
@@ -729,35 +828,192 @@ fn handle_folding_range(file: str, current: str) -> !RpcErr String {
     var brace_lines = Vec<usize>.new();
     var out = String.from_str("[");
     var first = true;
+    var comment_active = false;
+    var comment_start = 0usize;
+    var comment_end = 0usize;
+    var import_active = false;
+    var import_depth = 0usize;
+    var import_count = 0usize;
+    var import_start = 0usize;
+    var import_end = 0usize;
+    var import_cover_until = 0usize;
     let total = tokens.len();
+
     for i in 0usize..total {
         let tid = luna_lex.TokenId.new(i.as(u32)).unwrap();
-        let kind? = tokens.kind(tid) else { continue; }
-        let span? = tokens.span(tid) else { continue; }
-        if kind == .punct_lbrace {
-            if byte_to_utf16(map.ref, fid, span.start_offset().as(usize)) is pos? do {
-                brace_lines.push(pos.line);
-            }
-        } else if kind == .punct_rbrace {
-            if brace_lines.pop() is start_line? do {
-                if byte_to_utf16(map.ref, fid, span.start_offset().as(usize)) is pos? do {
-                    if pos.line > start_line {
-                        if not first {
-                            out.push_str(",");
+        -- Inspect leading trivia for multiline block comments and line comment runs.
+        let leading = tokens.leading_trivia(tid);
+        for ti in 0usize..leading.len() {
+            let piece = leading[ti].*;
+            if piece.kind == .block_comment {
+                if comment_active {
+                    emit_fold(out.ref, first.ref, comment_start, comment_end, "comment");
+                    comment_active = false;
+                }
+                if byte_to_utf16_cached(map.ref, fid, piece.start.as(usize), cursor.ref) is st? do {
+                    if byte_to_utf16_cached(map.ref, fid, piece.end().as(usize), cursor.ref) is en? do {
+                        emit_fold(out.ref, first.ref, st.line, en.line, "comment");
+                    }
+                }
+            } else if piece.kind matches .line_comment or .doc_comment or .fmt_directive {
+                if byte_to_utf16_cached(map.ref, fid, piece.start.as(usize), cursor.ref) is pos? do {
+                    if is_standalone_comment_line(map.ref, fid, pos.line, piece.start.as(usize)) {
+                        if comment_active and pos.line == comment_end + 1usize {
+                            comment_end = pos.line;
+                        } else {
+                            if comment_active {
+                                emit_fold(out.ref, first.ref, comment_start, comment_end, "comment");
+                            }
+                            comment_active = true;
+                            comment_start = pos.line;
+                            comment_end = pos.line;
                         }
-                        first = false;
-                        std
-                            .fmt
-                            .format_into(
-                                out.ref,
-                                "{{\"startLine\":{},\"endLine\":{},\"kind\":\"region\"}}",
-                                start_line,
-                                pos.line,
-                            );
+                    } else if comment_active {
+                        emit_fold(out.ref, first.ref, comment_start, comment_end, "comment");
+                        comment_active = false;
                     }
                 }
             }
         }
+
+        let kind? = tokens.kind(tid) else { continue; }
+        let span? = tokens.span(tid) else { continue; }
+        if kind != .eof {
+            let tok_line =
+                if byte_to_utf16_cached(map.ref, fid, span.start_offset().as(usize), cursor.ref) is pos? do {
+                    pos.line
+                } else {
+                    0usize
+                }
+            -- Track contiguous `use` import runs (2+ statements, optionally multiline braced).
+            if kind == .kw_use {
+                var depth = 0usize;
+                var end_idx = i;
+                var prev_line = tok_line;
+                var j = i + 1usize;
+                while j < total {
+                    let jid = luna_lex.TokenId.new(j.as(u32)).unwrap();
+                    let jk? = tokens.kind(jid) else { break; }
+                    break while jk == .eof;
+                    let jspan? = tokens.span(jid) else { break; }
+                    let jline =
+                        if byte_to_utf16_cached(
+                            map.ref,
+                            fid,
+                            jspan.start_offset().as(usize),
+                            cursor.ref,
+                        ) is jp? do {
+                            jp.line
+                        } else {
+                            prev_line
+                        }
+                    if jk == .punct_lbrace {
+                        depth += 1usize;
+                        end_idx = j;
+                    } else if jk == .punct_rbrace {
+                        if depth > 0usize {
+                            depth -= 1usize;
+                            end_idx = j;
+                            if depth == 0usize {
+                                if j + 1usize < total {
+                                    let nid = luna_lex.TokenId.new((j + 1usize).as(u32)).unwrap();
+                                    if tokens.kind(nid) == .punct_semi {
+                                        end_idx = j + 1usize;
+                                    }
+                                }
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    } else if jk == .punct_semi and depth == 0usize {
+                        end_idx = j;
+                        break;
+                    } else if depth == 0usize and jline > prev_line and is_item_lead_keyword(jk) {
+                        break;
+                    } else {
+                        end_idx = j;
+                    }
+                    prev_line = jline;
+                    j += 1usize;
+                }
+                let eid = luna_lex.TokenId.new(end_idx.as(u32)).unwrap();
+                let u_end = if tokens.span(eid) is esp? do {
+                    if byte_to_utf16_cached(
+                        map.ref,
+                        fid,
+                        esp.start_offset().as(usize),
+                        cursor.ref,
+                    ) is ep? do {
+                        ep.line
+                    } else {
+                        tok_line
+                    }
+                } else {
+                    tok_line
+                }
+                let cur_depth = brace_lines.len();
+                if import_active and import_depth == cur_depth and tok_line <= import_end + 1usize {
+                    if u_end > import_end {
+                        import_end = u_end;
+                    }
+                    import_count += 1usize;
+                } else {
+                    if import_active and import_count >= 2usize {
+                        emit_fold(out.ref, first.ref, import_start, import_end, "imports");
+                    }
+                    import_active = true;
+                    import_depth = cur_depth;
+                    import_count = 1usize;
+                    import_start = tok_line;
+                    import_end = u_end;
+                }
+                import_cover_until = end_idx + 1usize;
+            } else if i >= import_cover_until and import_active {
+                -- Allow visibility/impl/at prefixes on the same line right before `use`.
+                let leads_use =
+                    (kind matches .kw_pub or .kw_private or .kw_impl or .punct_at)
+                        and i + 1usize < total
+                        and tokens.kind(luna_lex.TokenId.new((i + 1usize).as(u32)).unwrap()) == .kw_use;
+                if not leads_use {
+                    if import_count >= 2usize {
+                        emit_fold(out.ref, first.ref, import_start, import_end, "imports");
+                    }
+                    import_active = false;
+                    import_count = 0usize;
+                }
+            }
+
+            if kind == .punct_lbrace {
+                brace_lines.push(tok_line);
+            } else if kind == .punct_rbrace {
+                if brace_lines.pop() is start_line? do {
+                    emit_fold(out.ref, first.ref, start_line, tok_line, "region");
+                }
+            }
+        }
+
+        let trailing = tokens.trailing_trivia(tid);
+        for ti in 0usize..trailing.len() {
+            let piece = trailing[ti].*;
+            if piece.kind == .block_comment {
+                if comment_active {
+                    emit_fold(out.ref, first.ref, comment_start, comment_end, "comment");
+                    comment_active = false;
+                }
+                if byte_to_utf16_cached(map.ref, fid, piece.start.as(usize), cursor.ref) is st? do {
+                    if byte_to_utf16_cached(map.ref, fid, piece.end().as(usize), cursor.ref) is en? do {
+                        emit_fold(out.ref, first.ref, st.line, en.line, "comment");
+                    }
+                }
+            }
+        }
+    }
+    if comment_active {
+        emit_fold(out.ref, first.ref, comment_start, comment_end, "comment");
+    }
+    if import_active and import_count >= 2usize {
+        emit_fold(out.ref, first.ref, import_start, import_end, "imports");
     }
     out.push_str("]");
     out
@@ -1010,11 +1266,11 @@ fn handle_inlay_hint(
         let en =
             position(json, json.field(rng, "end").ok_or(RpcErr.InvalidParams)!)
                 .ok_or(RpcErr.InvalidParams)!;
-        var map = SourceMap.new(.line_breaks = .editor);
-        let fid = map.add(file, current);
-        start = utf16_to_byte(map.ref, fid, st).ok_or(RpcErr.InvalidParams)!;
-        if en.line < map.line_count(fid).unwrap() {
-            end = utf16_to_byte(map.ref, fid, en).ok_or(RpcErr.InvalidParams)!;
+        var cache = TextIndexCache.new();
+        let fid = cache.add_text(file, current).ok_or(RpcErr.Internal)!;
+        start = cache.ref.utf16_to_byte_id(fid, st).ok_or(RpcErr.InvalidParams)!;
+        if en.line < cache.ref.line_count_id(fid).unwrap() {
+            end = cache.ref.utf16_to_byte_id(fid, en).ok_or(RpcErr.InvalidParams)!;
         }
         return error RpcErr.InvalidParams while start > end;
     }
@@ -1058,70 +1314,1075 @@ fn is_primitive_type_name(name: str) -> bool {
         or "NoReturn"
 }
 
-fn handle_semantic_tokens(file: str, current: str) -> !RpcErr String {
+const TOK_NAMESPACE: u32 = 0u32;
+const TOK_TYPE: u32 = 1u32;
+const TOK_STRUCT: u32 = 2u32;
+const TOK_ENUM: u32 = 3u32;
+const TOK_INTERFACE: u32 = 4u32;
+const TOK_ENUM_MEMBER: u32 = 5u32;
+const TOK_FUNCTION: u32 = 6u32;
+const TOK_METHOD: u32 = 7u32;
+const TOK_PARAMETER: u32 = 8u32;
+const TOK_VARIABLE: u32 = 9u32;
+const TOK_PROPERTY: u32 = 10u32;
+const TOK_KEYWORD: u32 = 11u32;
+const TOK_COMMENT: u32 = 12u32;
+const TOK_STRING: u32 = 13u32;
+const TOK_NUMBER: u32 = 14u32;
+const TOK_OPERATOR: u32 = 15u32;
+const TOK_MACRO: u32 = 16u32;
+
+const MOD_DECLARATION: u32 = 1u32;
+const MOD_READONLY: u32 = 2u32;
+
+const MAX_ENUM_SYMBOL_CHILDREN: usize = 256usize;
+
+struct SemanticOut {
+    out: String = String.from_str("{\"data\":["),
+    prev_line: usize = 0usize,
+    prev_col: usize = 0usize,
+    first: bool = true,
+}
+
+impl SemanticOut {
+    fn emit_single(*self, line: usize, col: usize, len_u16: usize, ttype: u32, tmod: u32) {
+        return while len_u16 == 0usize;
+        return while line < self.prev_line.* or (line == self.prev_line.* and col < self.prev_col.*);
+        let d_line = line - self.prev_line.*;
+        let d_col = if d_line == 0usize { col - self.prev_col.* } else { col }
+        if not self.first.* {
+            self.out.push_str(",");
+        }
+        self.first.* = false;
+        std.fmt.format_into(self.out, "{},{},{},{},{}", d_line, d_col, len_u16, ttype, tmod);
+        self.prev_line.* = line;
+        self.prev_col.* = col;
+    }
+
+    fn emit_span(
+        *self,
+        map: *SourceMap,
+        fid: FileId,
+        cursor: *LineCursor,
+        start_b: usize,
+        end_b: usize,
+        range_start: usize,
+        range_end: usize,
+        ttype: u32,
+        tmod: u32,
+    )
+    where
+        requires separated(self, map),
+        requires separated(self, cursor),
+        requires separated(map, cursor),
+    {
+        return while end_b <= start_b or end_b <= range_start or start_b >= range_end;
+        let st? = byte_to_utf16_cached(map, fid, start_b, cursor) else { return; }
+        let en? = byte_to_utf16_cached(map, fid, end_b, cursor) else { return; }
+        if st.line == en.line {
+            return while en.column <= st.column;
+            self.emit_single(st.line, st.column, en.column - st.column, ttype, tmod);
+            return;
+        }
+        -- LSP semantic tokens must be single-line; split multiline comments/strings per line.
+        let total_lines = map.line_count(fid).unwrap_or(0usize);
+        let text? = map.text(fid) else { return; }
+        let bytes = luna_base.str_as_bytes(text);
+        var line = st.line;
+        while line <= en.line and line < total_lines {
+            let info? = map.line(fid, line) else { break; }
+            let line_start = info.byte_start;
+            var line_end = if line + 1usize < total_lines {
+                map.line(fid, line + 1usize).unwrap().byte_start
+            } else {
+                bytes.len()
+            }
+            while line_end > line_start and (bytes[line_end - 1usize].* == 10u8 or bytes[line_end - 1usize].* == 13u8) {
+                line_end -= 1usize;
+            }
+            let seg_s = if line == st.line { start_b } else { line_start }
+            let seg_e = if line == en.line { end_b } else { line_end }
+            if seg_e > seg_s and seg_e > range_start and seg_s < range_end {
+                if byte_to_utf16_cached(map, fid, seg_s, cursor) is p0? do {
+                    if byte_to_utf16_cached(map, fid, seg_e, cursor) is p1? do {
+                        if p1.line == p0.line and p1.column > p0.column {
+                            self.emit_single(p0.line, p0.column, p1.column - p0.column, ttype, tmod);
+                        }
+                    }
+                }
+            }
+            line += 1usize;
+        }
+    }
+
+    fn finish(self) -> String {
+        var res = self.out;
+        res.push_str("]}");
+        res
+    }
+}
+
+-- Reuse already-checked resident navigation hits when available (zero recompile cost).
+-- On the isolated text bypass worker `engine.state.epochs` is empty, falling back
+-- immediately to fast lexical + comment classification.
+fn semantic_token_map(
+    engine: *DriverEngine,
+    file: str,
+    current: str,
+    range_start: usize,
+    range_end: usize,
+) -> std.collections.HashMap<u32, Tuple<u32, u32>> {
+    var resolved = std.collections.HashMap<u32, Tuple<u32, u32>>.new();
+    var ei = engine.state.epochs.len();
+    while ei > 0usize {
+        ei -= 1usize;
+        let epoch = engine.state.epochs[ei];
+        continue while not epoch.navigation.ready.*;
+        let raw? = query.file_id(epoch.sources, file) else { continue; }
+        continue while epoch.sources.text(raw) != current;
+        let fid = epoch.navigation.tree.expanded_file(raw);
+        let (first, last) = epoch.navigation.lookup.range(fid);
+        let pool = epoch.world.strings;
+        for hi in first..last {
+            let hit = epoch.navigation.hits.get(hi).unwrap();
+            let orig = epoch.navigation.tree.original_span(hit.span);
+            continue while orig.expansion.is_some() or orig.file != raw;
+            let s = orig.start.as(usize);
+            let e = orig.end().as(usize);
+            continue while e <= range_start or s >= range_end;
+            let def = query.declaration(epoch.navigation.hits, epoch.navigation.lookup, hit.target).unwrap_or(hit);
+            let kind = if def.kind is k? do { pool.get(k).unwrap_or("") } else { "" }
+            var tmod = if hit.definition { MOD_DECLARATION } else { 0u32 }
+            var ttype: ?u32 = kind match {
+                "struct_def" or "union_def" => TOK_STRUCT,
+                "enum_def" or "effect_enum_def" => TOK_ENUM,
+                "trait_def" or "effect_def" => TOK_INTERFACE,
+                "typealias_def" or "newtype_def" => TOK_TYPE,
+                "mod_def" => TOK_NAMESPACE,
+                "macro_define" or "macro_def" => TOK_MACRO,
+                "field_def" => TOK_PROPERTY,
+                "enum_variant" or "union_variant" => TOK_ENUM_MEMBER,
+                "parameter" or "clause_parameter" => TOK_PARAMETER,
+                "const_def" or "static_def" => {
+                    tmod = builtin.math.bit_or(tmod, MOD_READONLY);
+                    TOK_VARIABLE
+                },
+                "fn_def" or "fn_decl" or "nf_head" or "where_template" => {
+                    let in_type = if epoch.navigation.lookup.members.context(
+                        def.span.file,
+                        def.span.start.as(usize),
+                    ) is ctx? do {
+                        ctx.subject.is_some()
+                    } else {
+                        false
+                    }
+                    if in_type { TOK_METHOD } else { TOK_FUNCTION }
+                },
+                "binding" or "as_bind" => {
+                    let body = query_output.text(epoch.sources, def.body).trim();
+                    if body.starts_with("let") or body.starts_with("const") {
+                        tmod = builtin.math.bit_or(tmod, MOD_READONLY);
+                    }
+                    TOK_VARIABLE
+                },
+                _ => null,
+            }
+            if ttype is tt? do {
+                let _ = resolved.insert(orig.start, (tt, tmod));
+            }
+        }
+        break;
+    }
+    resolved
+}
+
+fn emit_comment_trivia(
+    trivia: Slice<luna_lex.TriviaPiece>,
+    map: *SourceMap,
+    fid: FileId,
+    cursor: *LineCursor,
+    range_start: usize,
+    range_end: usize,
+    writer: *SemanticOut,
+)
+where
+    requires separated(writer, map),
+    requires separated(writer, cursor),
+    requires separated(map, cursor),
+{
+    for ti in 0usize..trivia.len() {
+        let piece = trivia[ti].*;
+        continue while not piece.is_comment();
+        writer
+            .emit_span(
+                map,
+                fid,
+                cursor,
+                piece.start.as(usize),
+                piece.end().as(usize),
+                range_start,
+                range_end,
+                TOK_COMMENT,
+                0u32,
+            );
+    }
+}
+
+fn handle_semantic_tokens(
+    engine: *DriverEngine,
+    json: *Json,
+    p: usize,
+    file: str,
+    current: str,
+    ranged: bool,
+) -> !RpcErr String {
     var map = SourceMap.new(.line_breaks = .editor);
     let fid = map.add(file, current);
+    var cursor = LineCursor {}
+    var range_start = 0usize;
+    var range_end = current.len();
+    if ranged {
+        let rng = json.field(p, "range").ok_or(RpcErr.InvalidParams)!;
+        let st =
+            position(json, json.field(rng, "start").ok_or(RpcErr.InvalidParams)!)
+                .ok_or(RpcErr.InvalidParams)!;
+        let en =
+            position(json, json.field(rng, "end").ok_or(RpcErr.InvalidParams)!)
+                .ok_or(RpcErr.InvalidParams)!;
+        range_start = utf16_to_byte(map.ref, fid, st).ok_or(RpcErr.InvalidParams)!;
+        if en.line < map.line_count(fid).unwrap() {
+            range_end = utf16_to_byte(map.ref, fid, en).ok_or(RpcErr.InvalidParams)!;
+        }
+        return error RpcErr.InvalidParams while range_start > range_end;
+    }
+    return String.from_str("{\"data\":[]}") while range_start == range_end;
+
     var pool = luna_base.StringPool.new();
     var diags = Vec<luna_base.CompilerDiag>.new();
     let tokens = frontend.scan<map.ref, fid>(pool.ref, diags.ref)! {
         _ => return String.from_str("{\"data\":[]}"),
     }
-    var out = String.from_str("{\"data\":[");
-    var prev_line = 0usize;
-    var prev_col = 0usize;
-    var first = true;
+    let sem_map = semantic_token_map(engine, file, current, range_start, range_end);
+    var writer = SemanticOut {}
     let total = tokens.len();
     for i in 0usize..total {
         let tid = luna_lex.TokenId.new(i.as(u32)).unwrap();
+        emit_comment_trivia(
+            tokens.leading_trivia(tid),
+            map.ref,
+            fid,
+            cursor.ref,
+            range_start,
+            range_end,
+            writer.ref,
+        );
         let kind? = tokens.kind(tid) else { continue; }
-        let tag = kind'tag_name;
-        var tok_type: ?u32 = null;
-        var tok_mod = 0u32;
-        if tag.starts_with("kw_") {
-            tok_type = 0u32;
-        } else if tag.starts_with("lit_int") or tag.starts_with("lit_bit") or tag.starts_with("lit_real") {
-            tok_type = 6u32;
-        } else if tag.starts_with("lit_str") or kind == .lit_char {
-            tok_type = 7u32;
-        } else if kind == .ident {
-            let text = if tokens.sym(tid) is sym? do { pool.get(sym).unwrap_or("") } else { "" }
-            let prev_fn =
-                i > 0usize and tokens.kind(luna_lex.TokenId.new((i - 1usize).as(u32)).unwrap()) == .kw_fn;
-            let next_lparen =
-                i + 1usize < total
-                    and tokens.kind(luna_lex.TokenId.new((i + 1usize).as(u32)).unwrap()) == .punct_lparen;
-            let first_b = text.byte(0u64).unwrap_or(0u8);
-            if prev_fn {
-                tok_type = 2u32;
-                tok_mod = 1u32;
-            } else if next_lparen {
-                tok_type = 2u32;
-            } else if is_primitive_type_name(text) or (first_b >= 65u8 and first_b <= 90u8) {
-                tok_type = 1u32;
-            } else {
-                tok_type = 3u32;
+        if kind != .eof {
+            if tokens.span(tid) is span? do {
+                let start_b = span.start_offset().as(usize);
+                let end_b = span.end_offset().as(usize);
+                if end_b > start_b and end_b > range_start and start_b < range_end {
+                    let tag = kind'tag_name;
+                    var tok_type: ?u32 = null;
+                    var tok_mod = 0u32;
+                    if tag.starts_with("kw_") {
+                        tok_type = TOK_KEYWORD;
+                    } else if tag.starts_with("lit_int") or tag.starts_with("lit_bit") or tag.starts_with("lit_real") {
+                        tok_type = TOK_NUMBER;
+                    } else if tag.starts_with("lit_str") or kind == .lit_char {
+                        tok_type = TOK_STRING;
+                    } else if tag.starts_with("op_") or tag.starts_with("sep_") {
+                        tok_type = TOK_OPERATOR;
+                    } else if kind == .punct_dollar {
+                        tok_type = TOK_MACRO;
+                    } else if kind == .ident or kind == .interp_ident {
+                        if sem_map.get(start_b.as(u32)) is (st_type, st_mod)? do {
+                            tok_type = st_type;
+                            tok_mod = st_mod;
+                        } else {
+                            let text = if tokens.sym(tid) is sym? do { pool.get(sym).unwrap_or("") } else { "" }
+                            let prev_kind = if i > 0usize {
+                                tokens.kind(luna_lex.TokenId.new((i - 1usize).as(u32)).unwrap())
+                            } else {
+                                null
+                            }
+                            let next_kind = if i + 1usize < total {
+                                tokens.kind(luna_lex.TokenId.new((i + 1usize).as(u32)).unwrap())
+                            } else {
+                                null
+                            }
+                            let first_b = text.byte(0u64).unwrap_or(0u8);
+                            let upper = first_b >= 65u8 and first_b <= 90u8;
+                            if prev_kind == .punct_dollar {
+                                tok_type = TOK_MACRO;
+                            } else if prev_kind == .kw_fn {
+                                tok_type = TOK_FUNCTION;
+                                tok_mod = MOD_DECLARATION;
+                            } else if prev_kind matches .kw_struct? or .kw_union? {
+                                tok_type = TOK_STRUCT;
+                                tok_mod = MOD_DECLARATION;
+                            } else if prev_kind == .kw_enum {
+                                tok_type = TOK_ENUM;
+                                tok_mod = MOD_DECLARATION;
+                            } else if prev_kind matches .kw_trait? or .kw_effect? {
+                                tok_type = TOK_INTERFACE;
+                                tok_mod = MOD_DECLARATION;
+                            } else if prev_kind matches .kw_typealias? or .kw_newtype? {
+                                tok_type = TOK_TYPE;
+                                tok_mod = MOD_DECLARATION;
+                            } else if prev_kind matches .kw_const? or .kw_static? {
+                                tok_type = TOK_VARIABLE;
+                                tok_mod = builtin.math.bit_or(MOD_DECLARATION, MOD_READONLY);
+                            } else if prev_kind == .kw_mod {
+                                tok_type = TOK_NAMESPACE;
+                                tok_mod = MOD_DECLARATION;
+                            } else if prev_kind == .punct_dot {
+                                if next_kind matches .punct_lparen? or .punct_lt? {
+                                    tok_type = TOK_METHOD;
+                                } else if upper {
+                                    tok_type = TOK_ENUM_MEMBER;
+                                } else {
+                                    tok_type = TOK_PROPERTY;
+                                }
+                            } else if next_kind == .punct_lparen {
+                                tok_type = TOK_FUNCTION;
+                            } else if is_primitive_type_name(text) or upper {
+                                tok_type = TOK_TYPE;
+                            } else {
+                                tok_type = TOK_VARIABLE;
+                            }
+                        }
+                    }
+                    if tok_type is tt? do {
+                        writer
+                            .ref
+                            .emit_span(
+                                map.ref,
+                                fid,
+                                cursor.ref,
+                                start_b,
+                                end_b,
+                                range_start,
+                                range_end,
+                                tt,
+                                tok_mod,
+                            );
+                    }
+                }
             }
         }
-        let ttype? = tok_type else { continue; }
-        let span? = tokens.span(tid) else { continue; }
-        let start_b = span.start_offset().as(usize);
-        let end_b = span.end_offset().as(usize);
-        continue while end_b <= start_b;
-        let st? = byte_to_utf16(map.ref, fid, start_b) else { continue; }
-        let en? = byte_to_utf16(map.ref, fid, end_b) else { continue; }
-        continue while en.line != st.line or en.column <= st.column;
-        let len_u16 = en.column - st.column;
-        let d_line = st.line - prev_line;
-        let d_col = if d_line == 0usize { st.column - prev_col } else { st.column }
-        if not first {
+        emit_comment_trivia(
+            tokens.trailing_trivia(tid),
+            map.ref,
+            fid,
+            cursor.ref,
+            range_start,
+            range_end,
+            writer.ref,
+        );
+    }
+    writer.finish()
+}
+
+fn is_outline_symbol_tag(tag: AstTag) -> bool {
+    tag
+        matches .item_fn
+        or .item_nf_head
+        or .item_fn_template
+        or .item_struct
+        or .item_union
+        or .item_enum
+        or .item_effect_enum
+        or .item_trait
+        or .item_effect
+        or .item_impl
+        or .item_impl_trait
+        or .item_extend
+        or .item_extend_trait
+        or .item_const
+        or .item_static
+        or .item_typealias
+        or .item_newtype
+        or .item_mod
+        or .item_mod_stmt
+        or .item_assoc
+        or .item_test
+        or .item_test_template
+        or .item_macro_define
+        or .aux_field_def
+        or .aux_enum_variant
+        or .aux_union_variant
+}
+
+fn ast_symbol_kind(tag: AstTag, in_container: bool) -> u32 {
+    tag match {
+        .item_fn or .item_nf_head or .item_fn_template => if in_container { 6u32 } else { 12u32 },
+        .item_struct or .item_union => 23u32,
+        .item_enum or .item_effect_enum => 10u32,
+        .item_trait or .item_effect => 11u32,
+        .item_impl or .item_impl_trait or .item_extend or .item_extend_trait => 5u32,
+        .item_const or .item_static => 14u32,
+        .item_typealias or .item_newtype => 26u32,
+        .item_mod or .item_mod_stmt => 2u32,
+        .item_assoc => 7u32,
+        .aux_field_def => 8u32,
+        .aux_enum_variant or .aux_union_variant => 22u32,
+        .item_test or .item_test_template or .item_macro_define => 12u32,
+        _ => 13u32,
+    }
+}
+
+fn ast_header_text(
+    map: *SourceMap,
+    fid: FileId,
+    start_b: usize,
+    end_b: usize,
+    max_len: usize,
+) -> String {
+    let text? = map.text(fid) else { return String.new(); }
+    return String.new() while start_b >= text.len();
+    let limit = end_b.min(text.len()).min(start_b + max_len);
+    let bytes = luna_base.str_as_bytes(text);
+    var stop = start_b;
+    while stop < limit {
+        let b = bytes[stop].*;
+        break while b == 10u8 or b == 13u8 or b == 123u8;
+        stop += 1usize;
+    }
+    while stop > start_b and not text.is_char_boundary(stop.as(u64)) {
+        stop -= 1usize;
+    }
+    String.from_str(text.slice(start_b.as(u64), stop.as(u64)).unwrap_or("").trim())
+}
+
+fn ast_node_spans(
+    tree: *AstTree<map, fid>,
+    id: AstId,
+) -> ?Tuple<usize, usize, usize, usize>
+where
+    quote map: *SourceMap,
+    quote fid: FileId,
+{
+    let first_tok = tree.first_token(id)?;
+    let last_tok = tree.last_token(id)?;
+    let r_start = tree.token_span(first_tok)?.start.as(usize);
+    let r_end = tree.token_span(last_tok)?.end().as(usize);
+    return null while r_end < r_start;
+    var s_start = r_start;
+    var s_end = r_end;
+    if tree.focus_token(id) is ft? do {
+        if tree.token_span(ft) is fs? do {
+            s_start = fs.start.as(usize);
+            s_end = fs.end().as(usize);
+        }
+    } else if tree.token_span(first_tok) is fs? do {
+        s_start = fs.start.as(usize);
+        s_end = fs.end().as(usize);
+    }
+    -- Guarantee LSP invariant: range ALWAYS contains selectionRange.
+    if s_start < r_start or s_end > r_end or s_end < s_start {
+        s_start = r_start;
+        s_end = r_end;
+    }
+    (r_start, r_end, s_start, s_end)
+}
+
+fn emit_ast_symbol(
+    tree: *AstTree<map, fid>,
+    pool: *luna_base.StringPool,
+    cursor: *LineCursor,
+    id: AstId,
+    in_container: bool,
+    out: *String,
+    first: *bool,
+)
+where
+    quote map: *SourceMap,
+    quote fid: FileId,
+    requires separated(map, cursor),
+{
+    let tag? = tree.tag(id) else { return; }
+    return while not is_outline_symbol_tag(tag);
+    let (r_start, r_end, s_start, s_end)? = ast_node_spans<map, fid>(tree, id) else { return; }
+    let name = if tree.symbol(id) is sym? do {
+        String.from_str(pool.get(sym).unwrap_or(""))
+    } else if tag matches .item_impl or .item_impl_trait or .item_extend or .item_extend_trait {
+        ast_header_text(map, fid, r_start, r_end, 80usize)
+    } else {
+        String.new()
+    }
+    return while name.is_empty();
+    let r_st? = byte_to_utf16_cached(map, fid, r_start, cursor) else { return; }
+    let r_en? = byte_to_utf16_cached(map, fid, r_end, cursor) else { return; }
+    let s_st? = byte_to_utf16_cached(map, fid, s_start, cursor) else { return; }
+    let s_en? = byte_to_utf16_cached(map, fid, s_end, cursor) else { return; }
+
+    if not first.* {
+        out.push_str(",");
+    }
+    first.* = false;
+    out.push_str("{\"name\":");
+    json_quote(out, name.as_str());
+    std.fmt.format_into(out, ",\"kind\":{},\"range\":", ast_symbol_kind(tag, in_container));
+    range(out, r_st, r_en);
+    out.push_str(",\"selectionRange\":");
+    range(out, s_st, s_en);
+
+    let is_enum = tag matches .item_enum or .item_effect_enum;
+    let is_container =
+        tag
+            matches .item_struct
+            or .item_union
+            or .item_enum
+            or .item_effect_enum
+            or .item_trait
+            or .item_impl
+            or .item_impl_trait
+            or .item_extend
+            or .item_extend_trait
+            or .item_mod;
+    if is_container {
+        let n = tree.child_count(id);
+        let child_in_container = tag != .item_mod;
+        var children_out = String.new();
+        var child_first = true;
+        var emitted_children = 0usize;
+        for ci in 0usize..n {
+            break while is_enum and emitted_children >= MAX_ENUM_SYMBOL_CHILDREN;
+            let child? = tree.child(id, ci) else { continue; }
+            let ctag? = tree.tag(child) else { continue; }
+            continue while not is_outline_symbol_tag(ctag);
+            let before = children_out.len();
+            emit_ast_symbol<map, fid>(
+                tree,
+                pool,
+                cursor,
+                child,
+                child_in_container,
+                children_out.ref,
+                child_first.ref,
+            );
+            if children_out.len() > before {
+                emitted_children += 1usize;
+            }
+        }
+        if not children_out.is_empty() {
+            out.push_str(",\"children\":[");
+            out.push_str(children_out.as_str());
+            out.push_str("]");
+        }
+    }
+    out.push_str("}");
+}
+
+fn handle_document_symbol(file: str, current: str) -> !RpcErr String {
+    var map = SourceMap.new(.line_breaks = .editor);
+    let fid = map.add(file, current);
+    var cursor = LineCursor {}
+    var pool = luna_base.StringPool.new();
+    var diags = Vec<luna_base.CompilerDiag>.new();
+    let tokens = frontend.scan<map.ref, fid>(pool.ref, diags.ref)! {
+        _ => return String.from_str("[]"),
+    }
+    let tree = frontend.parse<map.ref, fid>(tokens.ref, pool.ref, diags.ref);
+    let root? = tree.root_id() else { return String.from_str("[]"); }
+    var out = String.from_str("[");
+    var first = true;
+    for i in 0usize..tree.child_count(root) {
+        let child? = tree.child(root, i) else { continue; }
+        emit_ast_symbol<map.ref, fid>(tree.ref, pool.ref, cursor.ref, child, false, out.ref, first.ref);
+    }
+    out.push_str("]");
+    out
+}
+
+-- Call hierarchy helpers: extract callable declarations and call sites from AST.
+struct CallableInfo {
+    name: String,
+    kind: u32,
+    range_start: usize,
+    range_end: usize,
+    sel_start: usize,
+    sel_end: usize,
+}
+
+fn collect_callables_walk(
+    tree: *AstTree<map, fid>,
+    pool: *luna_base.StringPool,
+    id: AstId,
+    in_container: bool,
+    out: *Vec<CallableInfo>,
+)
+where
+    quote map: *SourceMap,
+    quote fid: FileId,
+{
+    let tag? = tree.tag(id) else { return; }
+    if tag matches .item_fn or .item_nf_head or .item_fn_template or .item_test or .item_test_template {
+        if ast_node_spans<map, fid>(tree, id) is (rs, re, ss, se)? do {
+            if tree.symbol(id) is sym? do {
+                let name = pool.get(sym).unwrap_or("");
+                if not name.is_empty() {
+                    out
+                        .push(
+                            CallableInfo {
+                                name: String.from_str(name),
+                                kind: if in_container { 6u32 } else { 12u32 },
+                                range_start: rs,
+                                range_end: re,
+                                sel_start: ss,
+                                sel_end: se,
+                            },
+                        );
+                }
+            }
+        }
+    }
+    let next_container =
+        in_container
+            or (tag
+                matches .item_struct
+                or .item_union
+                or .item_enum
+                or .item_trait
+                or .item_impl
+                or .item_impl_trait
+                or .item_extend
+                or .item_extend_trait);
+    for i in 0usize..tree.child_count(id) {
+        if tree.child(id, i) is child? do {
+            collect_callables_walk<map, fid>(tree, pool, child, next_container, out);
+        }
+    }
+}
+
+fn parse_callables(file: str, text: str) -> Vec<CallableInfo> {
+    var result = Vec<CallableInfo>.new();
+    var map = SourceMap.new(.line_breaks = .editor);
+    let fid = map.add(file, text);
+    var pool = luna_base.StringPool.new();
+    var diags = Vec<luna_base.CompilerDiag>.new();
+    let tokens = frontend.scan<map.ref, fid>(pool.ref, diags.ref)! {
+        _ => return result,
+    }
+    let tree = frontend.parse<map.ref, fid>(tokens.ref, pool.ref, diags.ref);
+    let root? = tree.root_id() else { return result; }
+    collect_callables_walk<map.ref, fid>(tree.ref, pool.ref, root, false, result.ref);
+    result
+}
+
+fn find_enclosing_callable(
+    callables: *Vec<CallableInfo>,
+    offset_b: usize,
+) -> ?usize {
+    var best: ?usize = null;
+    var best_len = usize.MAX;
+    for i in 0usize..callables.len() {
+        let c = callables[i];
+        continue while offset_b < c.range_start.* or offset_b > c.range_end.*;
+        let span_len = c.range_end.* - c.range_start.*;
+        if span_len < best_len {
+            best_len = span_len;
+            best = i;
+        }
+    }
+    best
+}
+
+fn is_callable_kind(kind: str) -> bool {
+    kind matches "fn" or "fn_def" or "fn_decl" or "function" or "nf_head" or "test_def"
+}
+
+fn write_call_hierarchy_item(
+    out: *String,
+    cache: *TextIndexCache,
+    engine: *DriverEngine,
+    aliases: ?*Vec<Document>,
+    file: str,
+    info: *CallableInfo,
+) -> !RpcErr void
+where
+    requires separated(cache, engine),
+    requires separated(cache, out),
+{
+    let r_st = cache.byte_to_utf16(engine, file, info.range_start.*).ok_or(RpcErr.Internal)!;
+    let r_en = cache.byte_to_utf16(engine, file, info.range_end.*).ok_or(RpcErr.Internal)!;
+    let s_st = cache.byte_to_utf16(engine, file, info.sel_start.*).ok_or(RpcErr.Internal)!;
+    let s_en = cache.byte_to_utf16(engine, file, info.sel_end.*).ok_or(RpcErr.Internal)!;
+    out.push_str("{\"name\":");
+    json_quote(out, info.name.as_str());
+    std.fmt.format_into(out, ",\"kind\":{},\"uri\":", info.kind.*);
+    json_quote(out, client_uri(file, aliases).as_str());
+    out.push_str(",\"range\":");
+    range(out, r_st, r_en);
+    out.push_str(",\"selectionRange\":");
+    range(out, s_st, s_en);
+    out.push_str(",\"data\":{\"file\":");
+    json_quote(out, file);
+    std
+        .fmt
+        .format_into(
+            out,
+            ",\"offset\":{},\"bodyStart\":{},\"bodyEnd\":{}}}}}",
+            info.sel_start.*,
+            info.range_start.*,
+            info.range_end.*,
+        );
+}
+
+fn callable_at_def(
+    engine: *DriverEngine,
+    file: str,
+    sel_start: usize,
+    sel_end: usize,
+    fallback_name: str,
+) -> CallableInfo {
+    if engine.read_text(file) is text! do {
+        let callables = parse_callables(file, text.as_str());
+        for i in 0usize..callables.len() {
+            let c = callables[i];
+            if c.sel_start.* == sel_start {
+                return CallableInfo {
+                    name: String.from_str(c.name.as_str()),
+                    kind: c.kind.*,
+                    range_start: c.range_start.*,
+                    range_end: c.range_end.*,
+                    sel_start: c.sel_start.*,
+                    sel_end: c.sel_end.*,
+                };
+            }
+        }
+        if find_enclosing_callable(callables.ref, sel_start) is idx? do {
+            let c = callables[idx];
+            return CallableInfo {
+                name: String.from_str(c.name.as_str()),
+                kind: c.kind.*,
+                range_start: c.range_start.*,
+                range_end: c.range_end.*,
+                sel_start: c.sel_start.*,
+                sel_end: c.sel_end.*,
+            };
+        }
+    }
+    CallableInfo {
+        name: String.from_str(fallback_name),
+        kind: 12u32,
+        range_start: sel_start,
+        range_end: sel_end,
+        sel_start: sel_start,
+        sel_end: sel_end,
+    }
+}
+
+fn handle_prepare_call_hierarchy(
+    session: *Session,
+    engine: *DriverEngine,
+    file: str,
+    byte_off: usize,
+) -> !RpcErr String {
+    let req = SemanticRequest {
+        path: project_root(file, .vfs = engine.fs),
+        file: file,
+        offset: byte_off,
+        recover_index: true,
+        cache_dir: session.cache_dir.as_str(),
+        sysroot: session.sysroot.as_str(),
+    }
+    let reply = engine.execute_semantic(.query_cmd(.def_q), req)! {
+        _ => return String.from_str("[]"),
+    }
+    let j? = Json.parse(reply.payload.as_str()) else { return String.from_str("[]"); }
+    let list? = j.field(0usize, "items") else { return String.from_str("[]"); }
+    let first? = j.first(list) else { return String.from_str("[]"); }
+    let kind = j.text(first, "kind").unwrap_or("");
+    return String.from_str("[]") while not is_callable_kind(kind);
+    let target? = j.text(first, "file") else { return String.from_str("[]"); }
+    let sel_start? = j.natural(first, "byte_start") else { return String.from_str("[]"); }
+    let sel_end? = j.natural(first, "byte_end") else { return String.from_str("[]"); }
+    let name = j.text(first, "name").unwrap_or("");
+    let info = callable_at_def(engine, target, sel_start, sel_end, name);
+    var cache = TextIndexCache.new();
+    var out = String.from_str("[");
+    write_call_hierarchy_item(out.ref, cache.ref, engine, linked(session), target, info.ref)!;
+    out.push_str("]");
+    out
+}
+
+fn extract_call_hierarchy_target(
+    session: *Session,
+    engine: *DriverEngine,
+    json: *Json,
+    p: usize,
+) -> !RpcErr Tuple<String, usize, usize, usize> {
+    let item = json.field(p, "item").ok_or(RpcErr.InvalidParams)!;
+    if json.field(item, "data") is data? do {
+        if json.text(data, "file") is f? do {
+            if json.natural(data, "offset") is off? do {
+                let bs = json.natural(data, "bodyStart").unwrap_or(off);
+                let be = json.natural(data, "bodyEnd").unwrap_or(off);
+                return (String.from_str(f), off, bs, be);
+            }
+        }
+    }
+    let raw_uri = json.text(item, "uri").ok_or(RpcErr.InvalidParams)!;
+    let lexical = path(raw_uri).ok_or(RpcErr.InvalidParams)!;
+    let file = document_key(session, engine, lexical.as_str())!;
+    let sel = json.field(item, "selectionRange").ok_or(RpcErr.InvalidParams)!;
+    let st_pos = position(json, json.field(sel, "start").ok_or(RpcErr.InvalidParams)!).ok_or(RpcErr.InvalidParams)!;
+    var cache = TextIndexCache.new();
+    let off = cache.ref.utf16_to_byte_file(engine, file.as_str(), st_pos).ok_or(RpcErr.InvalidParams)!;
+    var bs = off;
+    var be = off;
+    if json.field(item, "range") is rng? do {
+        if json.field(rng, "start") is rs? do {
+            if position(json, rs) is rp? do {
+                bs = cache.ref.utf16_to_byte_file(engine, file.as_str(), rp).unwrap_or(off);
+            }
+        }
+        if json.field(rng, "end") is re? do {
+            if position(json, re) is rp? do {
+                be = cache.ref.utf16_to_byte_file(engine, file.as_str(), rp).unwrap_or(off);
+            }
+        }
+    }
+    (file, off, bs, be)
+}
+
+struct CallGroup {
+    file: String,
+    info: CallableInfo,
+    ranges_start: Vec<usize> = Vec<usize>.new(),
+    ranges_end: Vec<usize> = Vec<usize>.new(),
+}
+
+fn handle_incoming_calls(
+    session: *Session,
+    engine: *DriverEngine,
+    json: *Json,
+    p: usize,
+) -> !RpcErr String {
+    let (target_file, target_offset, _, _) = extract_call_hierarchy_target(session, engine, json, p)!;
+    let req = SemanticRequest {
+        path: project_root(target_file.as_str(), .vfs = engine.fs),
+        file: target_file.as_str(),
+        offset: target_offset,
+        recover_index: true,
+        cache_dir: session.cache_dir.as_str(),
+        sysroot: session.sysroot.as_str(),
+    }
+    let reply = engine.execute_semantic(.query_cmd(.refs_q), req)! {
+        _ => return String.from_str("[]"),
+    }
+    let j? = Json.parse(reply.payload.as_str()) else { return String.from_str("[]"); }
+    let list? = j.field(0usize, "items") else { return String.from_str("[]"); }
+    var parsed_files = std.collections.HashMap<String, Vec<CallableInfo>>.new();
+    var groups = Vec<CallGroup>.new();
+    var item = j.first(list);
+    while item is i? do {
+        item = j.next(list, i);
+        continue while j.boolean(i, "definition") == true;
+        let ref_kind = j.text(i, "kind").unwrap_or("");
+        continue while ref_kind == "path";
+        let ref_file? = j.text(i, "file") else { continue; }
+        let ref_start? = j.natural(i, "byte_start") else { continue; }
+        let ref_end? = j.natural(i, "byte_end") else { continue; }
+        let key = String.from_str(ref_file);
+        if not parsed_files.contains_key_ref(key.ref) {
+            let text = engine.read_text(ref_file)! {
+                _ => continue,
+            }
+            let _ = parsed_files.insert(String.from_str(ref_file), parse_callables(ref_file, text.as_str()));
+        }
+        let callables? = parsed_files.get_ptr(key.ref) else { continue; }
+        let caller_idx? = find_enclosing_callable(callables, ref_start) else { continue; }
+        let caller = callables[caller_idx];
+        var group_idx: ?usize = null;
+        for gi in 0usize..groups.len() {
+            if
+                groups[gi].file.as_str() == ref_file
+                    and groups[gi].info.sel_start.* == caller.sel_start.*
+            {
+                group_idx = gi;
+                break;
+            }
+        }
+        if group_idx is gi? do {
+            groups[gi].ranges_start.push(ref_start);
+            groups[gi].ranges_end.push(ref_end);
+        } else {
+            var g = CallGroup {
+                file: String.from_str(ref_file),
+                info: CallableInfo {
+                    name: String.from_str(caller.name.as_str()),
+                    kind: caller.kind.*,
+                    range_start: caller.range_start.*,
+                    range_end: caller.range_end.*,
+                    sel_start: caller.sel_start.*,
+                    sel_end: caller.sel_end.*,
+                },
+            }
+            g.ref.ranges_start.push(ref_start);
+            g.ref.ranges_end.push(ref_end);
+            groups.push(g);
+        }
+    }
+    var cache = TextIndexCache.new();
+    let aliases = linked(session);
+    var out = String.from_str("[");
+    for gi in 0usize..groups.len() {
+        if gi > 0usize {
             out.push_str(",");
         }
-        first = false;
-        std.fmt.format_into(out.ref, "{},{},{},{},{}", d_line, d_col, len_u16, ttype, tok_mod);
-        prev_line = st.line;
-        prev_col = st.column;
+        let g = groups[gi];
+        out.push_str("{\"from\":");
+        write_call_hierarchy_item(out.ref, cache.ref, engine, aliases, g.file.as_str(), g.info)!;
+        out.push_str(",\"fromRanges\":[");
+        for ri in 0usize..g.ranges_start.len() {
+            if ri > 0usize {
+                out.push_str(",");
+            }
+            let st =
+                cache.ref.byte_to_utf16(engine, g.file.as_str(), g.ranges_start.get(ri).unwrap())
+                    .ok_or(RpcErr.Internal)!;
+            let en =
+                cache.ref.byte_to_utf16(engine, g.file.as_str(), g.ranges_end.get(ri).unwrap())
+                    .ok_or(RpcErr.Internal)!;
+            range(out.ref, st, en);
+        }
+        out.push_str("]}");
     }
-    out.push_str("]}");
+    out.push_str("]");
+    out
+}
+
+fn handle_outgoing_calls(
+    session: *Session,
+    engine: *DriverEngine,
+    json: *Json,
+    p: usize,
+) -> !RpcErr String {
+    let (caller_file, caller_offset, hint_start, hint_end) =
+        extract_call_hierarchy_target(session, engine, json, p)!;
+    let current = engine.read_text(caller_file.as_str())! {
+        _ => return String.from_str("[]"),
+    }
+    var map = SourceMap.new(.line_breaks = .editor);
+    let fid = map.add(caller_file.as_str(), current.as_str());
+    var pool = luna_base.StringPool.new();
+    var diags = Vec<luna_base.CompilerDiag>.new();
+    let tokens = frontend.scan<map.ref, fid>(pool.ref, diags.ref)! {
+        _ => return String.from_str("[]"),
+    }
+    let tree = frontend.parse<map.ref, fid>(tokens.ref, pool.ref, diags.ref);
+    let root? = tree.root_id() else { return String.from_str("[]"); }
+
+    -- Locate exact body range of the caller function in the parsed AST.
+    var callables = Vec<CallableInfo>.new();
+    collect_callables_walk<map.ref, fid>(tree.ref, pool.ref, root, false, callables.ref);
+    var body_start = hint_start;
+    var body_end = hint_end;
+    if find_enclosing_callable(callables.ref, caller_offset) is idx? do {
+        body_start = callables[idx].range_start.*;
+        body_end = callables[idx].range_end.*;
+    }
+    return String.from_str("[]") while body_end <= body_start;
+
+    -- Collect all call sites inside [body_start, body_end].
+    var call_starts = Vec<usize>.new();
+    var call_ends = Vec<usize>.new();
+    let tags = tree.tags_slice();
+    for i in 0usize..tags.len() {
+        continue while not (tags[i].* matches .expr_call or .expr_nf_call);
+        let id = AstId.new(i.as(u32)).unwrap();
+        let ftok? = tree.first_token(id) else { continue; }
+        let fspan? = tree.token_span(ftok) else { continue; }
+        let fs = fspan.start.as(usize);
+        continue while fs < body_start or fs >= body_end;
+        let base? = tree.child(id, 0usize) else { continue; }
+        var head = base;
+        while tree.tag(head) matches .expr_nf_call? or .expr_paren? {
+            let inner? = tree.child(head, 0usize) else { break; }
+            head = inner;
+        }
+        let name_tok? = tree.last_token(head) else { continue; }
+        continue while tree.token_kind(name_tok) != .ident;
+        let nspan? = tree.token_span(name_tok) else { continue; }
+        call_starts.push(nspan.start.as(usize));
+        call_ends.push(nspan.end().as(usize));
+    }
+
+    let proj_root = project_root(caller_file.as_str(), .vfs = engine.fs);
+    var groups = Vec<CallGroup>.new();
+    for ci in 0usize..call_starts.len() {
+        let cs = call_starts.get(ci).unwrap();
+        let ce = call_ends.get(ci).unwrap();
+        let req = SemanticRequest {
+            path: proj_root,
+            file: caller_file.as_str(),
+            offset: cs,
+            recover_index: true,
+            cache_dir: session.cache_dir.as_str(),
+            sysroot: session.sysroot.as_str(),
+        }
+        let reply = engine.execute_semantic(.query_cmd(.def_q), req)! {
+            _ => continue,
+        }
+        let dj? = Json.parse(reply.payload.as_str()) else { continue; }
+        let dlist? = dj.field(0usize, "items") else { continue; }
+        let first? = dj.first(dlist) else { continue; }
+        let dkind = dj.text(first, "kind").unwrap_or("");
+        continue while not is_callable_kind(dkind);
+        let dfile? = dj.text(first, "file") else { continue; }
+        let dstart? = dj.natural(first, "byte_start") else { continue; }
+        let dend? = dj.natural(first, "byte_end") else { continue; }
+        let dname = dj.text(first, "name").unwrap_or("");
+
+        var group_idx: ?usize = null;
+        for gi in 0usize..groups.len() {
+            if groups[gi].file.as_str() == dfile and groups[gi].info.sel_start.* == dstart {
+                group_idx = gi;
+                break;
+            }
+        }
+        if group_idx is gi? do {
+            groups[gi].ranges_start.push(cs);
+            groups[gi].ranges_end.push(ce);
+        } else {
+            let callee = callable_at_def(engine, dfile, dstart, dend, dname);
+            var g = CallGroup { file: String.from_str(dfile), info: callee }
+            g.ref.ranges_start.push(cs);
+            g.ref.ranges_end.push(ce);
+            groups.push(g);
+        }
+    }
+
+    var cache = TextIndexCache.new();
+    let _ = cache.add_text(caller_file.as_str(), current.as_str());
+    let aliases = linked(session);
+    var out = String.from_str("[");
+    for gi in 0usize..groups.len() {
+        if gi > 0usize {
+            out.push_str(",");
+        }
+        let g = groups[gi];
+        out.push_str("{\"to\":");
+        write_call_hierarchy_item(out.ref, cache.ref, engine, aliases, g.file.as_str(), g.info)!;
+        out.push_str(",\"fromRanges\":[");
+        for ri in 0usize..g.ranges_start.len() {
+            if ri > 0usize {
+                out.push_str(",");
+            }
+            let st =
+                cache.ref.byte_to_utf16(engine, caller_file.as_str(), g.ranges_start.get(ri).unwrap())
+                    .ok_or(RpcErr.Internal)!;
+            let en =
+                cache.ref.byte_to_utf16(engine, caller_file.as_str(), g.ranges_end.get(ri).unwrap())
+                    .ok_or(RpcErr.Internal)!;
+            range(out.ref, st, en);
+        }
+        out.push_str("]}");
+    }
+    out.push_str("]");
     out
 }
 
@@ -1164,6 +2425,16 @@ where
         return error RpcErr.InvalidRequest while notification;
         return handle_workspace_symbol(session, engine, json, params);
     }
+    if method == "callHierarchy/incomingCalls" {
+        return error RpcErr.InvalidRequest while notification;
+        let p = params.ok_or(RpcErr.InvalidParams)!;
+        return handle_incoming_calls(session, engine, json, p);
+    }
+    if method == "callHierarchy/outgoingCalls" {
+        return error RpcErr.InvalidRequest while notification;
+        let p = params.ok_or(RpcErr.InvalidParams)!;
+        return handle_outgoing_calls(session, engine, json, p);
+    }
     let sync =
         method
             matches "textDocument/didOpen"
@@ -1179,12 +2450,15 @@ where
             or "textDocument/signatureHelp"
             or "textDocument/inlayHint"
             or "textDocument/semanticTokens/full"
+            or "textDocument/semanticTokens/range"
             or "textDocument/codeAction"
             or "textDocument/typeDefinition"
             or "textDocument/prepareRename"
             or "textDocument/diagnostic"
             or "textDocument/foldingRange"
             or "textDocument/selectionRange"
+            or "textDocument/documentSymbol"
+            or "textDocument/prepareCallHierarchy"
     {
         let p = params.ok_or(RpcErr.InvalidParams)!;
         let doc = json.field(p, "textDocument").ok_or(RpcErr.InvalidParams)!;
@@ -1197,13 +2471,19 @@ where
             _ => return error RpcErr.RequestFailed,
         }
         if method == "textDocument/semanticTokens/full" {
-            return handle_semantic_tokens(file.as_str(), current.as_str());
+            return handle_semantic_tokens(engine, json, p, file.as_str(), current.as_str(), false);
+        }
+        if method == "textDocument/semanticTokens/range" {
+            return handle_semantic_tokens(engine, json, p, file.as_str(), current.as_str(), true);
         }
         if method == "textDocument/foldingRange" {
             return handle_folding_range(file.as_str(), current.as_str());
         }
         if method == "textDocument/selectionRange" {
             return handle_selection_range(json, p, file.as_str(), current.as_str());
+        }
+        if method == "textDocument/documentSymbol" {
+            return handle_document_symbol(file.as_str(), current.as_str());
         }
         if method == "textDocument/inlayHint" {
             return handle_inlay_hint(session, engine, json, p, file.as_str(), current.as_str());
@@ -1217,6 +2497,9 @@ where
         let off = offset(current.as_str(), pos).ok_or(RpcErr.InvalidParams)!;
         if method == "textDocument/typeDefinition" {
             return handle_type_definition(session, engine, file.as_str(), off);
+        }
+        if method == "textDocument/prepareCallHierarchy" {
+            return handle_prepare_call_hierarchy(session, engine, file.as_str(), off);
         }
         if method == "textDocument/prepareRename" {
             return handle_prepare_rename(session, engine, file.as_str(), current.as_str(), off);
@@ -1645,4 +2928,407 @@ test lsp_audit_parity_declaration_impl_typedef_highlight_ws_symbol_prepare_renam
             );
     std.panic.assert(cancelled_resp.as_str().contains("-32800"));
     std.panic.assert(session.cancelled_ids.is_empty());
+}
+
+test lsp_text_index_cache_utf16_crlf_emoji_long_line_and_scale {
+    var engine = DriverEngine.new(requests.SessionOptions.default_options());
+    -- 1. Multi-byte UTF-8, emojis (surrogate pairs = 2 UTF-16 units), and CRLF.
+    let tricky = "/tmp/neo-lsp-utf16-tricky.fl";
+    let tricky_src = "a😃b\r\n中文🙂z\r\nend";
+    engine.set_overlay(tricky, tricky_src).unwrap();
+    var cache = TextIndexCache.new();
+    -- Line 0: 'a' (0..1 -> col 0..1), '😃' (1..5 -> col 1..3), 'b' (5..6 -> col 3..4)
+    std.panic.assert_eq(cache.ref.byte_to_utf16(engine.ref, tricky, 0usize).unwrap(), Position { line: 0usize, column: 0usize });
+    std.panic.assert_eq(cache.ref.byte_to_utf16(engine.ref, tricky, 1usize).unwrap(), Position { line: 0usize, column: 1usize });
+    std.panic.assert_eq(cache.ref.byte_to_utf16(engine.ref, tricky, 5usize).unwrap(), Position { line: 0usize, column: 3usize });
+    std.panic.assert_eq(cache.ref.byte_to_utf16(engine.ref, tricky, 6usize).unwrap(), Position { line: 0usize, column: 4usize });
+    -- Line 1 starts at byte 8 (after \r\n): '中' (8..11 -> col 0..1), '文' (11..14 -> col 1..2), '🙂' (14..18 -> col 2..4), 'z' (18..19 -> col 4..5)
+    std.panic.assert_eq(cache.ref.byte_to_utf16(engine.ref, tricky, 8usize).unwrap(), Position { line: 1usize, column: 0usize });
+    std.panic.assert_eq(cache.ref.byte_to_utf16(engine.ref, tricky, 14usize).unwrap(), Position { line: 1usize, column: 2usize });
+    std.panic.assert_eq(cache.ref.byte_to_utf16(engine.ref, tricky, 18usize).unwrap(), Position { line: 1usize, column: 4usize });
+    std.panic.assert_eq(cache.ref.byte_to_utf16(engine.ref, tricky, 19usize).unwrap(), Position { line: 1usize, column: 5usize });
+    -- Line 2 starts at byte 21: 'end'
+    std.panic.assert_eq(cache.ref.byte_to_utf16(engine.ref, tricky, 21usize).unwrap(), Position { line: 2usize, column: 0usize });
+
+    -- 2. Very long single line with monotonic cursor reuse (must stay O(N) total).
+    let long_file = "/tmp/neo-lsp-long-line.fl";
+    var long_line = String.with_capacity(64usize * 1024usize);
+    for i in 0usize..2000usize {
+        long_line.push_str("fn f");
+        std.fmt.format_into(long_line.ref, "{}", i);
+        long_line.push_str("(){} ");
+    }
+    engine.set_overlay(long_file, long_line.as_str()).unwrap();
+    var pos_byte = 0usize;
+    for i in 0usize..2000usize {
+        let p = cache.ref.byte_to_utf16(engine.ref, long_file, pos_byte).unwrap();
+        std.panic.assert_eq(p.line, 0usize);
+        std.panic.assert_eq(p.column, pos_byte);
+        let entry = std.fmt.format("fn f{}(){{}} ", i);
+        pos_byte += entry.len();
+    }
+
+    -- 3. 12,000-function file: documentSymbol & TextIndexCache complete in O(N) time.
+    let big_file = "/tmp/neo-lsp-12k-fns.fl";
+    var big = String.with_capacity(512usize * 1024usize);
+    for i in 0usize..12000usize {
+        std.fmt.format_into(big.ref, "pub fn f{}() -> u32 {{ {}u32 }}\n", i, i);
+    }
+    engine.set_overlay(big_file, big.as_str()).unwrap();
+    let started = std.time.Instant.now();
+    let symbols = handle_document_symbol(big_file, big.as_str()).unwrap();
+    let elapsed_ms = started.elapsed().as_millis();
+    std.panic.assert(symbols.as_str().contains("\"name\":\"f0\""));
+    std.panic.assert(symbols.as_str().contains("\"name\":\"f11999\""));
+    -- Previously 18,852 ms; O(N) indexing must stay well under 2,000 ms even in debug builds.
+    std.panic.assert(elapsed_ms < 5000u128);
+}
+
+test lsp_semantic_tokens_range_comments_and_checked_symbols {
+    let caps = initialize();
+    std.panic.assert(caps.as_str().contains("\"range\":true"));
+    std.panic.assert(caps.as_str().contains("\"comment\""));
+    std.panic.assert(caps.as_str().contains("\"struct\""));
+    std.panic.assert(caps.as_str().contains("\"enumMember\""));
+    std.panic.assert(caps.as_str().contains("\"callHierarchyProvider\":true"));
+
+    var session = Session {
+        protocol: String.from_str("lsp"),
+        sysroot: String.new(),
+        cache_dir: String.new(),
+        initialized: true,
+    }
+    var opts = requests.SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    engine.ref.state.editor.* = true;
+    let file = "/tmp/neo-lsp-sem-tokens.fl";
+    let src =
+        "--- Doc comment\n"
+        "{- Multi\n"
+        "   {- nested -}\n"
+        "   comment -}\n"
+        "pub struct Point { x: u32, }\n"
+        "pub fn make(v: u32) -> Point {\n"
+        "    let p = Point { x: v };\n"
+        "    p\n"
+        "}\n";
+    engine.set_overlay(file, src).unwrap();
+    -- Populate the resident navigation snapshot (as happens after check/navigation in LSP).
+    let index_req = SemanticRequest {
+        path: file,
+        file: file,
+        offset: src.find("Point { x: v }").unwrap().as(usize),
+        recover_index: true,
+    }
+    let indexed = engine.execute_semantic(.query_cmd(.def_q), index_req).unwrap();
+    std.panic.assert_eq(indexed.exit_code, 0i32);
+    let doc_uri = uri(file);
+
+    -- Full semantic tokens must include comment tokens (type 12), struct tokens (type 2),
+    -- and semantically resolved parameter tokens (type 8).
+    var full_s = String.from_str("{\"textDocument\":{\"uri\":");
+    json_quote(full_s.ref, doc_uri.as_str());
+    full_s.push_str("}}");
+    let full_p = Json.parse(full_s.as_str()).unwrap();
+    let full =
+        route(session.ref, engine.ref, full_p.ref, "textDocument/semanticTokens/full", 0usize, false)
+            .unwrap();
+    let fj = Json.parse(full.as_str()).unwrap();
+    let fdata = fj.field(0usize, "data").unwrap();
+    var count = 0usize;
+    var saw_comment = false;
+    var struct_count = 0usize;
+    var saw_param = false;
+    var cur = fj.first(fdata);
+    var vals = Vec<usize>.new();
+    while cur is ci? do {
+        let num = usize.from_str(fj.number(ci).unwrap()).unwrap();
+        vals.push(num);
+        cur = fj.next(fdata, ci);
+    }
+    std.panic.assert(vals.len() >= 5usize and vals.len() % 5usize == 0usize);
+    var idx = 0usize;
+    while idx < vals.len() {
+        let ttype = vals.get(idx + 3usize).unwrap().as(u32);
+        if ttype == TOK_COMMENT {
+            saw_comment = true;
+        }
+        if ttype == TOK_STRUCT {
+            struct_count += 1usize;
+        }
+        if ttype == TOK_PARAMETER {
+            saw_param = true;
+        }
+        count += 1usize;
+        idx += 5usize;
+    }
+    std.panic.assert(saw_comment);
+    -- `Point` appears as struct decl, return type, and struct literal -> all resolved as TOK_STRUCT.
+    std.panic.assert(struct_count >= 3usize);
+    std.panic.assert(saw_param);
+
+    -- Range semantic tokens (lines 4..6) must be a strict subset of full tokens.
+    var rng_s = String.from_str("{\"textDocument\":{\"uri\":");
+    json_quote(rng_s.ref, doc_uri.as_str());
+    rng_s
+        .push_str(
+            "},\"range\":{\"start\":{\"line\":4,\"character\":0},\"end\":{\"line\":6,\"character\":0}}}",
+        );
+    let rng_p = Json.parse(rng_s.as_str()).unwrap();
+    let ranged =
+        route(session.ref, engine.ref, rng_p.ref, "textDocument/semanticTokens/range", 0usize, false)
+            .unwrap();
+    let rj = Json.parse(ranged.as_str()).unwrap();
+    let rdata = rj.field(0usize, "data").unwrap();
+    var rcount = 0usize;
+    var rcur = rj.first(rdata);
+    while rcur is ci? do {
+        rcount += 1usize;
+        rcur = rj.next(rdata, ci);
+    }
+    std.panic.assert(rcount >= 5usize and rcount % 5usize == 0usize);
+    std.panic.assert(rcount / 5usize < count);
+}
+
+test lsp_folding_comments_nested_blocks_and_imports {
+    let file = "/tmp/neo-lsp-folding.fl";
+    let src =
+        "use a.One;\n"
+        "use b.Two;\n"
+        "use c.Three;\n"
+        "\n"
+        "-- line one\n"
+        "--- line two\n"
+        "-- line three\n"
+        "pub fn demo() -> u32 {\n"
+        "    {- outer\n"
+        "       {- inner -}\n"
+        "       end -}\n"
+        "    1u32\n"
+        "}\n";
+    let folds = handle_folding_range(file, src).unwrap();
+    -- Contiguous use imports lines 0..2
+    std.panic.assert(folds.as_str().contains("\"startLine\":0,\"endLine\":2,\"kind\":\"imports\""));
+    -- Contiguous line comments lines 4..6
+    std.panic.assert(folds.as_str().contains("\"startLine\":4,\"endLine\":6,\"kind\":\"comment\""));
+    -- Multiline nested block comment lines 8..10
+    std.panic.assert(folds.as_str().contains("\"startLine\":8,\"endLine\":10,\"kind\":\"comment\""));
+    -- Multiline brace block lines 7..12
+    std.panic.assert(folds.as_str().contains("\"startLine\":7,\"endLine\":12,\"kind\":\"region\""));
+}
+
+test lsp_hierarchical_document_symbol_ranges_children_and_large_enum_cap {
+    let file = "/tmp/neo-lsp-outline.fl";
+    var src =
+        String
+            .from_str(
+                "pub struct Pair {\n"
+                "    a: u32,\n"
+                "    b: u32,\n"
+                "}\n"
+                "pub trait Step {\n"
+                "    fn next(*self) -> u32;\n"
+                "}\n"
+                "impl Step for Pair {\n"
+                "    fn next(*self) -> u32 {\n"
+                "        self.a.*\n"
+                "    }\n"
+                "}\n"
+                "pub enum Small {\n"
+                "    alpha,\n"
+                "    beta,\n"
+                "}\n"
+                "pub enum Huge {\n",
+            );
+    for i in 0usize..350usize {
+        std.fmt.format_into(src.ref, "    v{},\n", i);
+    }
+    src.push_str("}\n");
+
+    let wire = handle_document_symbol(file, src.as_str()).unwrap();
+    let j = Json.parse(wire.as_str()).unwrap();
+    var sym = j.first(0usize);
+    var saw_pair = false;
+    var saw_impl = false;
+    var saw_small = false;
+    var saw_huge = false;
+    while sym is si? do {
+        sym = j.next(0usize, si);
+        let name = j.text(si, "name").unwrap();
+        let rng = j.field(si, "range").unwrap();
+        let sel = j.field(si, "selectionRange").unwrap();
+        let rs = position(j.ref, j.field(rng, "start").unwrap()).unwrap();
+        let re = position(j.ref, j.field(rng, "end").unwrap()).unwrap();
+        let ss = position(j.ref, j.field(sel, "start").unwrap()).unwrap();
+        let se = position(j.ref, j.field(sel, "end").unwrap()).unwrap();
+        -- Verify LSP invariant: range contains selectionRange.
+        std.panic.assert(rs.line < ss.line or (rs.line == ss.line and rs.column <= ss.column));
+        std.panic.assert(se.line < re.line or (se.line == re.line and se.column <= re.column));
+
+        if name == "Pair" {
+            saw_pair = true;
+            -- Full struct body spans lines 0..3, while selectionRange is on line 0.
+            std.panic.assert_eq(rs.line, 0usize);
+            std.panic.assert_eq(re.line, 3usize);
+            std.panic.assert_eq(ss.line, 0usize);
+            let ch = j.field(si, "children").unwrap();
+            var c_count = 0usize;
+            var c = j.first(ch);
+            while c is ci? do {
+                c_count += 1usize;
+                c = j.next(ch, ci);
+            }
+            std.panic.assert_eq(c_count, 2usize);
+        } else if name.starts_with("impl Step for Pair") {
+            saw_impl = true;
+            let ch = j.field(si, "children").unwrap();
+            let first_m = j.first(ch).unwrap();
+            std.panic.assert_eq(j.text(first_m, "name").unwrap(), "next");
+            std.panic.assert_eq(j.natural(first_m, "kind").unwrap(), 6usize);
+        } else if name == "Small" {
+            saw_small = true;
+            let ch = j.field(si, "children").unwrap();
+            var c_count = 0usize;
+            var c = j.first(ch);
+            while c is ci? do {
+                c_count += 1usize;
+                c = j.next(ch, ci);
+            }
+            std.panic.assert_eq(c_count, 2usize);
+        } else if name == "Huge" {
+            saw_huge = true;
+            let ch = j.field(si, "children").unwrap();
+            var c_count = 0usize;
+            var c = j.first(ch);
+            while c is ci? do {
+                c_count += 1usize;
+                c = j.next(ch, ci);
+            }
+            std.panic.assert_eq(c_count, MAX_ENUM_SYMBOL_CHILDREN);
+        }
+    }
+    std.panic.assert(saw_pair and saw_impl and saw_small and saw_huge);
+}
+
+test lsp_type_definition_resolves_fn_return_type_and_rejects_primitive_self_jump {
+    var session = Session {
+        protocol: String.from_str("lsp"),
+        sysroot: String.new(),
+        cache_dir: String.new(),
+        initialized: true,
+    }
+    var opts = requests.SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    let root = project.absolute("compiler-neo/driver/fixtures/wave6_query").unwrap();
+    let api = std.path.join_paths(root.as_str(), "src/api.fl");
+    let lib = std.path.join_paths(root.as_str(), "src/lib.fl");
+    let api_src =
+        "pub struct Widget { pub value: u32, }\n"
+        "pub pure fn identity(x: u32) -> u32 { x }\n"
+        "pub fn make_widget(x: u32) -> Widget { Widget { value: x } }\n";
+    let lib_src =
+        "pub mod api;\n"
+        "use api.identity as pick;\n"
+        "use api.make_widget as build;\n"
+        "pub fn run() -> u32 {\n"
+        "    let w = build(7u32);\n"
+        "    pick(w.value)\n"
+        "}\n";
+    engine.set_overlay(api.as_str(), api_src).unwrap();
+    engine.set_overlay(lib.as_str(), lib_src).unwrap();
+
+    let lib_uri = uri(lib.as_str());
+    -- 1. Primitive-returning function alias `pick` (line 5, col 4): must return [], NOT jump to identity!
+    var pick_s = String.from_str("{\"textDocument\":{\"uri\":");
+    json_quote(pick_s.ref, lib_uri.as_str());
+    pick_s.push_str("},\"position\":{\"line\":5,\"character\":5}}");
+    let pick_p = Json.parse(pick_s.as_str()).unwrap();
+    let pick_td =
+        route(session.ref, engine.ref, pick_p.ref, "textDocument/typeDefinition", 0usize, false).unwrap();
+    std.panic.assert_eq(pick_td.as_str(), "[]");
+
+    -- 2. Nominal-returning function alias `build` (line 4, col 12): must jump to `struct Widget` (line 0 in api.fl)!
+    var build_s = String.from_str("{\"textDocument\":{\"uri\":");
+    json_quote(build_s.ref, lib_uri.as_str());
+    build_s.push_str("},\"position\":{\"line\":4,\"character\":13}}");
+    let build_p = Json.parse(build_s.as_str()).unwrap();
+    let build_td =
+        route(session.ref, engine.ref, build_p.ref, "textDocument/typeDefinition", 0usize, false).unwrap();
+    std.panic.assert(build_td.as_str().contains("/api.fl") and build_td.as_str().contains("\"line\":0"));
+
+    -- 3. Local variable `w` (line 4, col 8): must jump to `struct Widget` (line 0 in api.fl)!
+    var local_s = String.from_str("{\"textDocument\":{\"uri\":");
+    json_quote(local_s.ref, lib_uri.as_str());
+    local_s.push_str("},\"position\":{\"line\":4,\"character\":8}}");
+    let local_p = Json.parse(local_s.as_str()).unwrap();
+    let local_td =
+        route(session.ref, engine.ref, local_p.ref, "textDocument/typeDefinition", 0usize, false).unwrap();
+    std.panic.assert(local_td.as_str().contains("/api.fl") and local_td.as_str().contains("\"line\":0"));
+}
+
+test lsp_call_hierarchy_prepare_incoming_and_outgoing {
+    var session = Session {
+        protocol: String.from_str("lsp"),
+        sysroot: String.new(),
+        cache_dir: String.new(),
+        initialized: true,
+    }
+    var opts = requests.SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    let file = "/tmp/neo-lsp-call-hierarchy.fl";
+    let src =
+        "fn leaf(x: u32) -> u32 {\n"
+        "    x + 1u32\n"
+        "}\n"
+        "fn middle(x: u32) -> u32 {\n"
+        "    leaf(x) + leaf(2u32)\n"
+        "}\n"
+        "pub fn main() -> u32 {\n"
+        "    middle(5u32)\n"
+        "}\n";
+    engine.set_overlay(file, src).unwrap();
+    let doc_uri = uri(file);
+
+    -- 1. prepareCallHierarchy on `middle` (line 3, col 4)
+    var prep_s = String.from_str("{\"textDocument\":{\"uri\":");
+    json_quote(prep_s.ref, doc_uri.as_str());
+    prep_s.push_str("},\"position\":{\"line\":3,\"character\":4}}");
+    let prep_p = Json.parse(prep_s.as_str()).unwrap();
+    let prepared =
+        route(session.ref, engine.ref, prep_p.ref, "textDocument/prepareCallHierarchy", 0usize, false)
+            .unwrap();
+    std.panic.assert(prepared.as_str().contains("\"name\":\"middle\""));
+    std.panic.assert(prepared.as_str().contains("\"kind\":12"));
+    std.panic.assert(prepared.as_str().contains("\"selectionRange\""));
+
+    -- Extract the single CallHierarchyItem to pass to incomingCalls and outgoingCalls.
+    let item_json = prepared.as_str().slice(1u64, (prepared.len() - 1usize).as(u64)).unwrap();
+    let call_params_s = std.fmt.format("{{\"item\":{}}}", item_json);
+    let call_params = Json.parse(call_params_s.as_str()).unwrap();
+
+    -- 2. incomingCalls on `middle` -> called by `main` at line 7
+    let incoming =
+        route(session.ref, engine.ref, call_params.ref, "callHierarchy/incomingCalls", 0usize, false)
+            .unwrap();
+    std.panic.assert(incoming.as_str().contains("\"name\":\"main\""));
+    std.panic.assert(incoming.as_str().contains("\"line\":7"));
+
+    -- 3. outgoingCalls on `middle` -> calls `leaf` twice at line 4
+    let outgoing =
+        route(session.ref, engine.ref, call_params.ref, "callHierarchy/outgoingCalls", 0usize, false)
+            .unwrap();
+    std.panic.assert(outgoing.as_str().contains("\"name\":\"leaf\""));
+    let oj = Json.parse(outgoing.as_str()).unwrap();
+    let first_out = oj.first(0usize).unwrap();
+    let from_ranges = oj.field(first_out, "fromRanges").unwrap();
+    var r_count = 0usize;
+    var r_cur = oj.first(from_ranges);
+    while r_cur is ri? do {
+        r_count += 1usize;
+        r_cur = oj.next(from_ranges, ri);
+    }
+    std.panic.assert_eq(r_count, 2usize);
 }

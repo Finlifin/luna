@@ -223,6 +223,7 @@ pub fn pick_free_preg_with_avoid(
     fallback_pref: ?PReg,
     avoid_mask: u32,
     .caller_saved_mask: u32 = 0u32,
+    .prefer_mask: u32 = 0u32,
 ) -> ?PReg {
     let free = builtin.math.bit_and(alloc_mask, builtin.math.bit_xor(used_mask, u32.MAX));
     return null while free == 0u32;
@@ -249,7 +250,13 @@ pub fn pick_free_preg_with_avoid(
     } else {
         0u32
     }
-    let chosen_mask = if caller_free != 0u32 { caller_free } else { base_mask }
+    let cand_mask = if caller_free != 0u32 { caller_free } else { base_mask }
+    let pref_free = if prefer_mask != 0u32 {
+        builtin.math.bit_and(cand_mask, prefer_mask)
+    } else {
+        0u32
+    }
+    let chosen_mask = if pref_free != 0u32 { pref_free } else { cand_mask }
     let lowest = chosen_mask.trailing_zeros().as(u8);
     RegTargetConfig.preg_for_bit(bank, lowest)
 }

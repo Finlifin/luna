@@ -21,6 +21,7 @@ impl Complex {
     fn scale(self, x: f64) -> Self = Self { real: self.real * x, imag: self.imag * x }
     fn cis(angle: f64) -> Self = Self { real: math.cos(angle), imag: math.sin(angle) }
 
+    ^attrs.pipeline.profile(.max_opt)
     fn mul(self, rhs: Self) -> Self {
         let a: Array<f64, 2> = [self.real, self.imag];
         let b: Array<f64, 2> = [-self.imag, self.real];

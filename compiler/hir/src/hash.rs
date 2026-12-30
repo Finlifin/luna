@@ -307,6 +307,7 @@ fn classify_transparency_with_parents(
         | ItemKind::Newtype(..)
         | ItemKind::Use(_)
         | ItemKind::ImplUse(_)
+        | ItemKind::WhereTemplate(_)
         | ItemKind::Static(..)
         | ItemKind::Invalid => BodyTransparency::Opaque,
     }
@@ -378,6 +379,27 @@ fn compute_owner_hash(
     header.usize(def_attrs.len());
     for attr in def_attrs.drain(..) {
         header.hash_deferred_attr(attr);
+    }
+
+    if let Some(wus) = package.owner_where_uses.get(&owner) {
+        header.tag(b"where-uses");
+        header.u64(wus.len() as u64);
+        for wu in *wus {
+            header.u64(u64::from(wu.param_index));
+            header.u64(u64::from(wu.constraint_index));
+            header.opt(wu.target_def, |h, d| h.def_id(d));
+            header.opt(wu.explicit_args, |h, args| {
+                h.u64(args.len() as u64);
+                for a in args {
+                    h.hash_arg(a);
+                }
+            });
+            header.u64(wu.renames.len() as u64);
+            for r in wu.renames {
+                header.str(r.from.name.as_str());
+                header.str(r.to.name.as_str());
+            }
+        }
     }
 
     match &item.kind {
@@ -594,6 +616,29 @@ fn compute_owner_hash(
             }
             body.tag(b"body:empty");
         }
+        ItemKind::WhereTemplate(wt) => {
+            header.tag(b"kind:where-template");
+            header.hash_clause_params(wt.clause_params);
+            header.hash_clause_constraints(wt.clause_constraints);
+            header.u64(wt.where_uses.len() as u64);
+            for wu in wt.where_uses {
+                header.u64(u64::from(wu.param_index));
+                header.u64(u64::from(wu.constraint_index));
+                header.opt(wu.target_def, |h, d| h.def_id(d));
+                header.opt(wu.explicit_args, |h, args| {
+                    h.u64(args.len() as u64);
+                    for a in args {
+                        h.hash_arg(a);
+                    }
+                });
+                header.u64(wu.renames.len() as u64);
+                for r in wu.renames {
+                    header.str(r.from.name.as_str());
+                    header.str(r.to.name.as_str());
+                }
+            }
+            body.tag(b"body:empty");
+        }
         ItemKind::Const(ty, val) => {
             header.tag(b"kind:const");
             header.hash_expr(ty);
@@ -733,6 +778,7 @@ fn def_kind_tag(kind: DefKind) -> u8 {
         DefKind::Invalid => 20,
         DefKind::ImplUse => 21,
         DefKind::Union => 22,
+        DefKind::WhereTemplate => 23,
     }
 }
 

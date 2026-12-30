@@ -753,7 +753,7 @@ where
             LinkConfig.default_debug()
         } else {
             LinkConfig.default_exec()
-        }).with_arch(elf_arch).with_os(hydrate_os);
+        }).with_arch(elf_arch).with_os(hydrate_os).with_tuning(target_backend.resolve_tuning_snapshot(opts));
     link_cfg.extra_search_dirs = extra_dirs.as_slice();
     link_cfg.extra_libs = extra_libs.as_slice();
     if is_darwin {

@@ -37,8 +37,49 @@ pub enum ScopeKind {
     ImplBlock,
     /// A trait definition body.
     TraitBody,
+    /// A `template where` reusable clause sequence definition.
+    WhereTemplate,
     /// The synthetic "root" scope that parents all packages.
     Root,
+}
+
+/// Exported clause binding descriptor of a `template where` definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhereTemplateExport {
+    pub name: Symbol,
+    pub span: rustc_span::Span,
+    pub is_fixed: bool,
+}
+
+/// Unresolved `where use path clause_args? renaming?` collected during AST scanning.
+#[derive(Debug, Clone)]
+pub struct PendingWhereUse {
+    pub site: AstNodeRef,
+    pub anchor: symbol::PathAnchor,
+    pub path_segments: Vec<Symbol>,
+    pub has_explicit_args: bool,
+    pub renames: Vec<(Symbol, Symbol, rustc_span::Span)>,
+    pub span: rustc_span::Span,
+}
+
+/// Ordered source slot in a `where` clause list or `template where` body.
+#[derive(Debug, Clone)]
+pub enum WhereClauseSlot {
+    Direct {
+        name: Symbol,
+        def_id: DefId,
+        span: rustc_span::Span,
+    },
+    Use(usize),
+}
+
+/// Resolved `where use` site with fresh host clause-param `DefId`s allocated per use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedWhereUse {
+    pub site: AstNodeRef,
+    pub target_def: DefId,
+    /// `(original_template_name, host_final_name, fresh_def_id, is_fixed)`
+    pub introduced: Vec<(Symbol, Symbol, DefId, bool)>,
 }
 
 /// A node in the scope tree.
@@ -80,6 +121,14 @@ pub struct Scope {
     pub children: Vec<ScopeId>,
     /// Source block represented by this lexical scope.
     pub block_site: Option<crate::ids::AstNodeRef>,
+    /// Exported clause parameter names for a `ScopeKind::WhereTemplate` scope.
+    pub where_template_exports: Option<Vec<WhereTemplateExport>>,
+    /// Pending `where use` entries collected during scanning (drained during finish).
+    pub pending_where_uses: Vec<PendingWhereUse>,
+    /// Source order of direct clause params and `where use` entries (drained during finish).
+    pub where_clause_order: Vec<WhereClauseSlot>,
+    /// Resolved `where use` sites and their allocated fresh clause-parameter `DefId`s.
+    pub resolved_where_uses: Vec<ResolvedWhereUse>,
 }
 
 impl Scope {
@@ -109,6 +158,10 @@ impl Scope {
             trait_parent_paths: None,
             children: Vec::new(),
             block_site: None,
+            where_template_exports: None,
+            pending_where_uses: Vec::new(),
+            where_clause_order: Vec::new(),
+            resolved_where_uses: Vec::new(),
         }
     }
 

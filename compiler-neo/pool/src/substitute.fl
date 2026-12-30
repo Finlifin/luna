@@ -226,6 +226,16 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
             }
             return pool.try_error_result(result, errors.as_slice(), .local = self.local.*);
         }
+        -- Substitution can collapse identical single-layer operations
+        -- (`#[ask<T>, ask<U>] A` -> `#[ask<T>] A` when `U = T`) or prove two
+        -- stacked layers distinct (`#ask<T> #ask<U> A` with `T = u32, U = bool`),
+        -- while keeping `#ask<T> #ask<U> A` two-layered when `U = T`.
+        if tag == RawTermTag.effect_qualified and n >= 2usize {
+            let result = TermId.from_raw(buf[0usize].*).unwrap();
+            let op_count = buf[1usize].*;
+            let ops_slice = buf.slice(2usize, n).unwrap();
+            return pool.try_effect_layer(result, ops_slice, op_count, .local = self.local.*);
+        }
         if tag == RawTermTag.val_list_concat and n >= 2usize {
             let list_ty = TermId.from_raw(buf[0usize].*).unwrap();
             let part_n = n - 2usize;

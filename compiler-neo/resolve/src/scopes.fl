@@ -30,7 +30,7 @@ use luna_base.{
 }
 use luna_lex.TokenId;
 use macros.MacroErr;
-use ordered_map.OrderedMap;
+use ordered_map.{OrderedMap, OrderedSet}
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use preludes.Provider;
 use source_map.{FileId, SourceMap}
@@ -85,6 +85,7 @@ pub enum BindingTarget {
     named_impl(DeclId),
     named_derive(DeclId),
     macro_def(DeclId),
+    where_template(DeclId),
 }
 
 derive Clone, Copy, Eq, Hash, Debug for BindingTarget;
@@ -311,6 +312,7 @@ derive Clone, Copy, Eq for Slot;
 struct Glob {
     module: ModuleId,
     source: ModuleId,
+    vis: Visibility = .package,
 }
 
 derive Clone, Copy, Eq for Glob;
@@ -547,7 +549,9 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         let key = ExportSlotKey { module: module, name: name }
         if self.slots.get(key) is old? do {
             return error ResolveErr.DuplicateName while old.entry.target != slot.entry.target;
-            return while old.entry.entry_vis <= slot.entry.entry_vis;
+            let keep_old =
+                (not old.recovered or slot.recovered) and old.entry.entry_vis <= slot.entry.entry_vis;
+            return while keep_old;
         }
         self.store_slot(key, slot)!;
     }
@@ -634,10 +638,65 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         var cur = self.glob_head(scope);
         while cur != u32.MAX {
             let idx = cur.as(usize);
-            return while self.globs[idx].source.* == source;
+            if self.globs[idx].source.* == source {
+                if vis < self.globs[idx].vis.* {
+                    self.globs[idx].vis.* = vis;
+                }
+                return;
+            }
             cur = self.glob_next[idx].*;
         }
-        self.push_glob_indexed(Glob { module: scope, source: source })!
+        self.push_glob_indexed(Glob { module: scope, source: source, vis: vis })!
+    }
+
+    fn merge_glob_candidate(result: *?Slot, candidate: Slot) -> !ResolveErr void {
+        if result.* is other? do {
+            return error ResolveErr.AmbiguousName while other.entry.target != candidate.entry.target;
+            if (other.recovered and not candidate.recovered)
+                or (other.recovered == candidate.recovered
+                    and candidate.entry.entry_vis < other.entry.entry_vis)
+            {
+                result.* = candidate;
+            }
+            return;
+        }
+        result.* = candidate;
+    }
+
+    fn collect_glob_sources(*self, scope: ModuleId, out: *OrderedSet<ModuleId>)
+    where
+        requires separated(self, out),
+    {
+        return while self.glob_head(scope) == u32.MAX;
+        var visited = HashMap<u32, u8>.new();
+        let _ = visited.insert(scope.raw_u32(), 2u8);
+        var queue = Vec<Tuple<ModuleId, ModuleId>>.new();
+        var cur = self.glob_head(scope);
+        while cur != u32.MAX {
+            let idx = cur.as(usize);
+            let edge = self.globs[idx].*;
+            cur = self.glob_next[idx].*;
+            continue while edge.source == scope;
+            queue.push((scope, edge.source));
+        }
+        var head = 0usize;
+        while head < queue.len() {
+            let (prev, target) = queue[head].*;
+            head += 1usize;
+            let level: u8 = if self.descendant(prev, target) { 2u8 } else { 1u8 }
+            let seen = visited.get(target.raw_u32()).unwrap_or(0u8);
+            continue while level <= seen;
+            let _ = visited.insert(target.raw_u32(), level);
+            let _ = out.insert(target);
+            var edge_idx = self.glob_head(target);
+            while edge_idx != u32.MAX {
+                let idx = edge_idx.as(usize);
+                let edge = self.globs[idx].*;
+                edge_idx = self.glob_next[idx].*;
+                continue while not self.accessible(prev, target, edge.vis);
+                queue.push((target, edge.source));
+            }
+        }
     }
 
     fn watch_absence(
@@ -669,32 +728,89 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         if watch is deps? do {
             Self.watch_absence(deps, caller, scope, name)!;
         }
-        var result: ?Slot = null;
         var cur = self.glob_head(scope);
+        return null while cur == u32.MAX;
+
+        var result: ?Slot = null;
+        var queue = Vec<Tuple<ModuleId, ModuleId>, .A = A, .allocator = alloc>.new();
         while cur != u32.MAX {
             let idx = cur.as(usize);
             let edge = self.globs[idx].*;
             cur = self.glob_next[idx].*;
+            continue while edge.source == scope;
 
             let key = ExportSlotKey { module: edge.source, name: name }
-            let candidate = self.slots.get(key);
-            let visible = candidate match {
-                entry? => self.visible(scope, edge.source, entry),
-                null => false,
-            }
-            if not visible {
-                if watch is deps? do {
+            if self.slots.get(key) is entry? do {
+                if self.visible(scope, edge.source, entry) {
+                    Self.merge_glob_candidate(result.ref, entry)!;
+                } else if watch is deps? do {
                     Self.watch_absence(deps, caller, edge.source, name)!;
+                }
+                -- An explicit slot in `edge.source` shadows its own globs.
+                continue;
+            }
+
+            if watch is deps? do {
+                Self.watch_absence(deps, caller, edge.source, name)!;
+            }
+            var sub = self.glob_head(edge.source);
+            while sub != u32.MAX {
+                let sidx = sub.as(usize);
+                let next_edge = self.globs[sidx].*;
+                sub = self.glob_next[sidx].*;
+                continue while not self.accessible(scope, edge.source, next_edge.vis);
+                queue.try_push((edge.source, next_edge.source))!;
+            }
+        }
+        return result while queue.is_empty();
+
+        -- Multi-hop glob propagation with cycle safety and 2-level privilege
+        -- tracking (1 = package-only, 2 = descendant/private).
+        var visited = HashMap<u32, u8, .A = A, .allocator = alloc>.new();
+        let _ = visited.try_insert(scope.raw_u32(), 2u8)!;
+        var mark = self.glob_head(scope);
+        while mark != u32.MAX {
+            let idx = mark.as(usize);
+            let src = self.globs[idx].source.*;
+            mark = self.glob_next[idx].*;
+            continue while src == scope;
+            let lvl: u8 = if self.descendant(scope, src) { 2u8 } else { 1u8 }
+            if lvl > visited.get(src.raw_u32()).unwrap_or(0u8) {
+                let _ = visited.try_insert(src.raw_u32(), lvl)!;
+            }
+        }
+
+        var head = 0usize;
+        while head < queue.len() {
+            let (prev, target) = queue[head].*;
+            head += 1usize;
+            let level: u8 = if self.descendant(prev, target) { 2u8 } else { 1u8 }
+            continue while level <= visited.get(target.raw_u32()).unwrap_or(0u8);
+            let _ = visited.try_insert(target.raw_u32(), level)!;
+
+            let key = ExportSlotKey { module: target, name: name }
+            if self.slots.get(key) is entry? do {
+                if self.visible(prev, target, entry)
+                    and self.accessible(scope, entry.owner, entry.entry.decl_vis)
+                {
+                    Self.merge_glob_candidate(result.ref, entry)!;
+                } else if watch is deps? do {
+                    Self.watch_absence(deps, caller, target, name)!;
                 }
                 continue;
             }
 
-            let slot = candidate.unwrap();
-            if result is other? do {
-                return error ResolveErr.AmbiguousName while other.entry.target != slot.entry.target;
+            if watch is deps? do {
+                Self.watch_absence(deps, caller, target, name)!;
             }
-
-            result = slot;
+            var edge_idx = self.glob_head(target);
+            while edge_idx != u32.MAX {
+                let idx = edge_idx.as(usize);
+                let edge = self.globs[idx].*;
+                edge_idx = self.glob_next[idx].*;
+                continue while not self.accessible(prev, target, edge.vis);
+                queue.try_push((target, edge.source))!;
+            }
         }
         result
     }
@@ -771,7 +887,7 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
     }
 }
 
-pub const FLRES_FORMAT_VERSION: u32 = 10u32;
+pub const FLRES_FORMAT_VERSION: u32 = 11u32;
 
 pub enum FlresErr {
     InvalidMagic,
@@ -1420,6 +1536,10 @@ pub fn encode_flres(
                 body.put_u8(5u8);
                 body.put_u32(d.raw_u32());
             },
+            .where_template(d) => {
+                body.put_u8(6u8);
+                body.put_u32(d.raw_u32());
+            },
         }
         body.put_vis(slot.entry.decl_vis);
         body.put_vis(slot.entry.entry_vis);
@@ -1454,6 +1574,7 @@ pub fn encode_flres(
         let g = tree.globs.get(i).unwrap();
         body.put_u32(g.module.raw_u32());
         body.put_u32(g.source.raw_u32());
+        body.put_vis(g.vis);
     }
 
     body.put_u32(tree.files.len().as(u32));
@@ -1897,6 +2018,7 @@ where
             3u8 => .named_impl(DeclId.new(raw_target).ok_or(FlresErr.InvalidRecord)!),
             4u8 => .named_derive(DeclId.new(raw_target).ok_or(FlresErr.InvalidRecord)!),
             5u8 => .macro_def(DeclId.new(raw_target).ok_or(FlresErr.InvalidRecord)!),
+            6u8 => .where_template(DeclId.new(raw_target).ok_or(FlresErr.InvalidRecord)!),
             _ => return error FlresErr.InvalidRecord,
         }
         let decl_vis = r.read_vis()!;
@@ -1970,8 +2092,10 @@ where
     for _ in 0usize..glob_count {
         let module = r.read_module()!;
         let source = r.read_module()!;
+        let vis = r.read_vis()!;
+        return error FlresErr.InvalidRecord while vis == Visibility.public;
         deliver_alloc<DefaultAllocator.default>(
-            tree.ref.push_glob_indexed(Glob { module: module, source: source }),
+            tree.ref.push_glob_indexed(Glob { module: module, source: source, vis: vis }),
         );
     }
 

@@ -1,0 +1,947 @@
+{-
+    `luna_mach_ir.hw_sched_vec512_tests` — Targeted tests for:
+    1. Multi-cycle `uops > issue_width` dispatch splitting (Zen 4 10-uop `sdiv` -> 6+4 over 2 cycles).
+    2. 48-resource multi-cycle `[acquire .. release)` contention & atomic rollback on partial conflict.
+    3. 64-cycle search window exhaustion returning `null` and falling back cleanly to baseline order.
+    4. `TuningSnapshot`-driven `MicroArchProfile.from_tuning` and reservation table configuration.
+    5. `ReadAdvance` operand bypass (positive reduction, zero clamp, negative forwarding penalty)
+       and `begin_group`/`end_group` bundle protection in `build_block_ddg_with_bypass`.
+    6. First-class `RegClass.vec512` (64B ZMM0..ZMM31) RA, 64B aligned frame spill/reload,
+       `vec512`/`vec256`/`vec128` bank aliasing, `.parmov_scratch` 64B swap, 32B truncation
+       rejection, and `RegClass.kmask` (`k1..k5` + `k6/k7` scratch) RA.
+-}
+use dce.elide_redundant_post_ra_moves;
+use ddg.{BypassInfo, build_block_ddg_with_bypass, effective_bypass_latency}
+use errors.VerifyAllocErr;
+use frame.compute_frame_layout;
+use ids.{MachBlockId, MachInstId, PReg, PhysLoc, VReg}
+use ir.{EditMove, MachFunc, MachInstFlags, MachOperand, RegClass, RegTargetConfig, SpillSlotDesc}
+use luna_base.SymId;
+use luna_pipeline.TuningSnapshot;
+use ra_chordal.{allocate_chordal, lower_all_edge_copies, materialize_spills_and_remats}
+use ra_verify.verify_allocation;
+use sched.{
+    MAX_SCHED_RESOURCES,
+    MicroArchProfile,
+    MultiCycleReservationTable,
+    MultiCycleSchedDesc,
+    ReservationTable,
+    ResourceUseSlot,
+    SchedInstDesc,
+    schedule_post_ra,
+    schedule_post_ra_multi_cycle,
+}
+use std.prelude.*;
+
+fn make_sdiv_desc() -> MultiCycleSchedDesc {
+    var resources = Array<ResourceUseSlot, 8usize>.from_repeat(ResourceUseSlot.empty());
+    resources[0usize].* = ResourceUseSlot.new(1u8, 1u8, 0u8, 12u8);
+    MultiCycleSchedDesc {
+        latency: 24u16,
+        uops: 10u16,
+        begin_group: false,
+        end_group: false,
+        retire_ooo: true,
+        write_id: 100u16,
+        read_advance_op0: 0i16,
+        read_advance_op1: 0i16,
+        read_advance_op2: 0i16,
+        resource_count: 1u8,
+        resources: resources,
+        fallback_port_mask: 0x0002u16'bitvec,
+    }
+}
+
+fn make_alu_mc_desc(uops: u16, lat: u16) -> MultiCycleSchedDesc {
+    var resources = Array<ResourceUseSlot, 8usize>.from_repeat(ResourceUseSlot.empty());
+    resources[0usize].* = ResourceUseSlot.single_cycle(0u8);
+    MultiCycleSchedDesc {
+        latency: lat,
+        uops: uops,
+        begin_group: false,
+        end_group: false,
+        retire_ooo: true,
+        write_id: 1u16,
+        read_advance_op0: 0i16,
+        read_advance_op1: 0i16,
+        read_advance_op2: 0i16,
+        resource_count: 1u8,
+        resources: resources,
+        fallback_port_mask: 0x000Fu16'bitvec,
+    }
+}
+
+fn zen4_sdiv_desc_of(op: u16) -> MultiCycleSchedDesc {
+    op match {
+        50u16 => make_sdiv_desc(),
+        _ => make_alu_mc_desc(1u16, 1u16),
+    }
+}
+
+fn infeasible_desc_of(op: u16) -> MultiCycleSchedDesc {
+    if op == 77u16 {
+        var resources = Array<ResourceUseSlot, 8usize>.from_repeat(ResourceUseSlot.empty());
+
+        -- Demands 2 units of cap-1 resource unit 5 -> statically impossible to fit in any cycle.
+        resources[0usize].* = ResourceUseSlot.new(5u8, 2u8, 0u8, 2u8);
+        return MultiCycleSchedDesc {
+            latency: 4u16,
+            uops: 1u16,
+            begin_group: false,
+            end_group: false,
+            retire_ooo: true,
+            write_id: 77u16,
+            read_advance_op0: 0i16,
+            read_advance_op1: 0i16,
+            read_advance_op2: 0i16,
+            resource_count: 1u8,
+            resources: resources,
+            fallback_port_mask: 0u16'bitvec,
+        }
+    }
+    make_alu_mc_desc(1u16, 1u16)
+}
+
+fn fma_bypass_oracle(cons_key: u16, use_idx: u8, prod_write_id: u16) -> i16 {
+    when {
+        -- Load-op bypass into FMA op0: +1 cycle advance.
+        cons_key == 20u16 and use_idx == 0u8 and prod_write_id == 10u16 => 1i16,
+        -- FMA accumulator forwarding into FMA op1: +2 cycles advance.
+        cons_key == 20u16 and use_idx == 1u8 and prod_write_id == 20u16 => 2i16,
+        -- FP->Int domain crossing into op 30: -2 cycles penalty (adds delay).
+        cons_key == 30u16 and use_idx == 0u8 and prod_write_id == 20u16 => -2i16,
+        -- Over-bypass test: +10 advance on a 2-cycle op clamps to 0.
+        cons_key == 40u16 and use_idx == 0u8 => 10i16,
+        else => 0i16,
+    }
+}
+
+fn bundle_desc_of(op: u16) -> MultiCycleSchedDesc {
+    var d = make_alu_mc_desc(1u16, 1u16);
+    if op == 10u16 {
+        d.begin_group = true;
+        d.end_group = false;
+    } else if op == 11u16 {
+        d.begin_group = false;
+        d.end_group = true;
+    } else if op == 12u16 {
+        d.latency = 4u16;
+    }
+    d
+}
+
+fn set_single_block(f: *MachFunc, blk: MachBlockId, insts: Slice<MachInstId>) {
+    f
+        .set_block_contents(
+            blk,
+            insts,
+            Slice<VReg>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+}
+
+test sdiv_10_uops_on_zen4_reserves_6_plus_4_across_2_cycles {
+    let zen4 = TuningSnapshot.zen4();
+    std.panic.assert_eq(MicroArchProfile.from_tuning(zen4), MicroArchProfile.zen4_5);
+    std.panic.assert_eq(MicroArchProfile.from_tuning(TuningSnapshot.generic_x86_64()), .generic_x86_64);
+    std.panic.assert_eq(MicroArchProfile.from_tuning(TuningSnapshot.skylake()), .golden_cove);
+    std.panic.assert_eq(MicroArchProfile.from_tuning(TuningSnapshot.generic_aarch64()), .generic_aarch64);
+    std.panic.assert_eq(MicroArchProfile.from_tuning(TuningSnapshot.neoverse_v2()), .neoverse_v2);
+    std.panic.assert_eq(MicroArchProfile.from_tuning(TuningSnapshot.apple_m1()), .apple_m1);
+
+    let caps = [4u8, 1u8, 2u8, 2u8];
+    var mc = MultiCycleReservationTable.for_tuning(zen4, .resource_units = caps.as_slice());
+    std.panic.assert_eq(mc.issue_width, 6u8);
+    std.panic.assert_eq(mc.loop_align_bytes, 32u8);
+    std.panic.assert_eq(mc.micro_op_buffer, 320u16);
+    std.panic.assert(mc.macrofusion);
+
+    -- Proposal 0018 §6 regression: 10-uop `sdiv` on 6-wide Zen 4 MUST fit at cycle 0 (6 + 4 uops),
+    -- NEVER silently sliding to cycle 64!
+    let sdiv = make_sdiv_desc();
+    std.panic.assert_eq(mc.earliest_issue_checked(0u32, sdiv).unwrap(), 0u32);
+    std.panic.assert(mc.try_reserve_desc(0u32, sdiv));
+    std.panic.assert_eq(mc.used_uops(0u32), 6u8);
+    std.panic.assert_eq(mc.used_uops(1u32), 4u8);
+    std.panic.assert_eq(mc.used_uops(2u32), 0u8);
+
+    -- Cycle 1 still has 2 dispatch slots left: a 2-uop ALU op fits at cycle 1, a 3-uop op waits for cycle 2.
+    std.panic.assert_eq(mc.earliest_issue_checked(0u32, make_alu_mc_desc(2u16, 1u16)).unwrap(), 1u32);
+    std.panic.assert_eq(mc.earliest_issue_checked(0u32, make_alu_mc_desc(3u16, 1u16)).unwrap(), 2u32);
+
+    -- Legacy `ReservationTable.for_tuning` ALSO splits 10 uops as 6+4 across 2 cycles.
+    var legacy = ReservationTable.for_tuning(zen4);
+    std.panic.assert_eq(legacy.issue_width, 6u8);
+    std.panic.assert_eq(legacy.earliest_issue_checked(0u32, 10u16, 0x0002u16'bitvec).unwrap(), 0u32);
+    std.panic.assert(legacy.try_reserve_uops(0u32, 10u16, 0x0002u16'bitvec));
+    std.panic.assert_eq(legacy.uop_used[0usize].*, 6u8);
+    std.panic.assert_eq(legacy.uop_used[1usize].*, 4u8);
+
+    -- Standalone `begin_group + end_group` sdiv starts on an empty cycle and seals its final cycle.
+    var mc_grp = MultiCycleReservationTable.for_tuning(zen4, .resource_units = caps.as_slice());
+    std.panic.assert(mc_grp.try_reserve_desc(0u32, make_alu_mc_desc(1u16, 1u16)));
+    var exclusive_sdiv = sdiv;
+    exclusive_sdiv.begin_group = true;
+    exclusive_sdiv.end_group = true;
+    std.panic.assert_eq(mc_grp.earliest_issue_checked(0u32, exclusive_sdiv).unwrap(), 1u32);
+    std.panic.assert(mc_grp.try_reserve_desc(1u32, exclusive_sdiv));
+    std.panic.assert_eq(mc_grp.used_uops(1u32), 6u8);
+    std.panic.assert_eq(mc_grp.used_uops(2u32), 6u8);
+
+    -- End-to-end Post-RA scheduling of a loop-header block containing 10-uop `sdiv` + ALU ops.
+    var f = MachFunc.new(SymId.empty);
+    let target = RegTargetConfig.x86_64_sysv();
+    let b0 = f.add_block(.is_loop_header = true).unwrap();
+    let v0 = f.new_vreg(.gpr64).unwrap();
+    let v1 = f.new_vreg(.gpr64).unwrap();
+    let v2 = f.new_vreg(.gpr64).unwrap();
+    let i0 = f.push_inst(50u16, [MachOperand.def_reg(v0, .gpr64)].as_slice()).unwrap();
+    let i1 = f.push_inst(1u16, [MachOperand.def_reg(v1, .gpr64)].as_slice()).unwrap();
+    let i2 =
+        f
+            .push_inst(1u16, [MachOperand.def_reg(v2, .gpr64), MachOperand.use_reg(v0, .gpr64)].as_slice())
+            .unwrap();
+    set_single_block(f.ref, b0, [i0, i1, i2].as_slice());
+    f.assign_vreg(v0, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
+    f.assign_vreg(v1, PhysLoc.from_reg(PReg.gp(1u8).unwrap())).unwrap();
+    f.assign_vreg(v2, PhysLoc.from_reg(PReg.gp(2u8).unwrap())).unwrap();
+
+    let res =
+        schedule_post_ra_multi_cycle(
+            f.ref,
+            b0,
+            zen4,
+            zen4_sdiv_desc_of,
+            target,
+            .resource_units = caps.as_slice(),
+        )
+            .unwrap();
+    std.panic.assert(not res.fell_back_to_baseline);
+    std.panic.assert_eq(res.loop_align_bytes, 32u8);
+
+    -- `sdiv` issues at cycle 0 (lat 24), `i2` issues at cycle 24 (lat 1) -> makespan 25 (NOT 89!).
+    std.panic.assert_eq(res.makespan, 25u32);
+}
+
+test multi_cycle_resource_contention_and_atomic_rollback {
+    var caps = Array<u8, 48usize>.from_repeat(1u8);
+    caps[0usize].* = 4u8;
+    caps[1usize].* = 1u8;
+    caps[2usize].* = 2u8;
+    caps[47usize].* = 1u8;
+
+    var t = MultiCycleReservationTable.new(6u8, caps.as_slice());
+    std.panic.assert_eq(t.resource_count, MAX_SCHED_RESOURCES.as(u8));
+
+    -- Op A occupies unit 0 [0..1), unit 1 [1..4), and 48th resource unit 47 [2..5).
+    var res_a = Array<ResourceUseSlot, 8usize>.from_repeat(ResourceUseSlot.empty());
+    res_a[0usize].* = ResourceUseSlot.new(0u8, 1u8, 0u8, 1u8);
+    res_a[1usize].* = ResourceUseSlot.new(1u8, 1u8, 1u8, 4u8);
+    res_a[2usize].* = ResourceUseSlot.new(47u8, 1u8, 2u8, 5u8);
+    let op_a = MultiCycleSchedDesc {
+        latency: 5u16,
+        uops: 2u16,
+        begin_group: false,
+        end_group: false,
+        retire_ooo: true,
+        write_id: 1u16,
+        read_advance_op0: 0i16,
+        read_advance_op1: 0i16,
+        read_advance_op2: 0i16,
+        resource_count: 3u8,
+        resources: res_a,
+        fallback_port_mask: 0u16'bitvec,
+    }
+    std.panic.assert(t.try_reserve_desc(0u32, op_a));
+    std.panic.assert_eq(t.remaining_capacity(0u32, 0u8), 3u8);
+    std.panic.assert_eq(t.remaining_capacity(0u32, 1u8), 1u8);
+    std.panic.assert_eq(t.remaining_capacity(1u32, 1u8), 0u8);
+    std.panic.assert_eq(t.remaining_capacity(3u32, 1u8), 0u8);
+    std.panic.assert_eq(t.remaining_capacity(4u32, 1u8), 1u8);
+    std.panic.assert_eq(t.remaining_capacity(1u32, 47u8), 1u8);
+    std.panic.assert_eq(t.remaining_capacity(2u32, 47u8), 0u8);
+    std.panic.assert_eq(t.remaining_capacity(4u32, 47u8), 0u8);
+    std.panic.assert_eq(t.remaining_capacity(5u32, 47u8), 1u8);
+
+    -- Op B needs unit 0 [0..1) (free), unit 2 [0..2) (free), and unit 1 [2..3) (CONFLICTS at cycle 2!).
+    var res_b = Array<ResourceUseSlot, 8usize>.from_repeat(ResourceUseSlot.empty());
+    res_b[0usize].* = ResourceUseSlot.new(0u8, 1u8, 0u8, 1u8);
+    res_b[1usize].* = ResourceUseSlot.new(2u8, 1u8, 0u8, 2u8);
+    res_b[2usize].* = ResourceUseSlot.new(1u8, 1u8, 2u8, 3u8);
+    let op_b = MultiCycleSchedDesc {
+        latency: 3u16,
+        uops: 1u16,
+        begin_group: false,
+        end_group: false,
+        retire_ooo: true,
+        write_id: 2u16,
+        read_advance_op0: 0i16,
+        read_advance_op1: 0i16,
+        read_advance_op2: 0i16,
+        resource_count: 3u8,
+        resources: res_b,
+        fallback_port_mask: 0u16'bitvec,
+    }
+
+    -- Attempting to reserve op_b at cycle 0 MUST fail atomically with ZERO partial state mutation!
+    std.panic.assert(not t.try_reserve_desc(0u32, op_b));
+    std.panic.assert_eq(t.used_uops(0u32), 2u8);
+    std.panic.assert_eq(t.remaining_capacity(0u32, 0u8), 3u8);
+    std.panic.assert_eq(t.remaining_capacity(0u32, 2u8), 2u8);
+    std.panic.assert_eq(t.remaining_capacity(1u32, 2u8), 2u8);
+
+    -- Earliest feasible cycle for op_b is cycle 2 (where unit 1 [4..5) is free!).
+    std.panic.assert_eq(t.earliest_issue_checked(0u32, op_b).unwrap(), 2u32);
+    std.panic.assert(t.try_reserve_desc(2u32, op_b));
+    std.panic.assert_eq(t.remaining_capacity(4u32, 1u8), 0u8);
+
+    -- Self-overlapping slots on the same cap-1 unit within a single descriptor are rejected atomically.
+    var res_self = Array<ResourceUseSlot, 8usize>.from_repeat(ResourceUseSlot.empty());
+    res_self[0usize].* = ResourceUseSlot.new(1u8, 1u8, 0u8, 2u8);
+    res_self[1usize].* = ResourceUseSlot.new(1u8, 1u8, 1u8, 3u8);
+    let self_conflict = MultiCycleSchedDesc {
+        latency: 3u16,
+        uops: 1u16,
+        begin_group: false,
+        end_group: false,
+        retire_ooo: true,
+        write_id: 3u16,
+        read_advance_op0: 0i16,
+        read_advance_op1: 0i16,
+        read_advance_op2: 0i16,
+        resource_count: 2u8,
+        resources: res_self,
+        fallback_port_mask: 0u16'bitvec,
+    }
+    std.panic.assert(not t.try_reserve_desc(10u32, self_conflict));
+}
+
+test window_exhaustion_returns_null_and_falls_back_to_baseline_order {
+    var caps = Array<u8, 8usize>.from_repeat(1u8);
+    caps[0usize].* = 4u8;
+    var t = MultiCycleReservationTable.new(6u8, caps.as_slice());
+
+    -- Saturate unit 5 (cap=1) across the ENTIRE 64-cycle window [0..64).
+    var block64_res = Array<ResourceUseSlot, 8usize>.from_repeat(ResourceUseSlot.empty());
+    block64_res[0usize].* = ResourceUseSlot.new(5u8, 1u8, 0u8, 64u8);
+    let blocker = MultiCycleSchedDesc {
+        latency: 64u16,
+        uops: 1u16,
+        begin_group: false,
+        end_group: false,
+        retire_ooo: true,
+        write_id: 1u16,
+        read_advance_op0: 0i16,
+        read_advance_op1: 0i16,
+        read_advance_op2: 0i16,
+        resource_count: 1u8,
+        resources: block64_res,
+        fallback_port_mask: 0u16'bitvec,
+    }
+    std.panic.assert(t.try_reserve_desc(0u32, blocker));
+
+    var need5_res = Array<ResourceUseSlot, 8usize>.from_repeat(ResourceUseSlot.empty());
+    need5_res[0usize].* = ResourceUseSlot.single_cycle(5u8);
+    let need5 = MultiCycleSchedDesc {
+        latency: 1u16,
+        uops: 1u16,
+        begin_group: false,
+        end_group: false,
+        retire_ooo: true,
+        write_id: 2u16,
+        read_advance_op0: 0i16,
+        read_advance_op1: 0i16,
+        read_advance_op2: 0i16,
+        resource_count: 1u8,
+        resources: need5_res,
+        fallback_port_mask: 0u16'bitvec,
+    }
+
+    -- Window exhausted across cycles 0..63 -> MUST return null, NEVER 64!
+    std.panic.assert(t.earliest_issue_checked(0u32, need5).is_none());
+
+    -- Post-RA scheduler abandons reordering and retains exact baseline order on exhaustion.
+    var f = MachFunc.new(SymId.empty);
+    let target = RegTargetConfig.x86_64_sysv();
+    let b0 = f.add_block(.is_loop_header = true).unwrap();
+    let v0 = f.new_vreg(.gpr64).unwrap();
+    let v1 = f.new_vreg(.gpr64).unwrap();
+    let v2 = f.new_vreg(.gpr64).unwrap();
+    let i0 = f.push_inst(1u16, [MachOperand.def_reg(v0, .gpr64)].as_slice()).unwrap();
+    let i1 = f.push_inst(77u16, [MachOperand.def_reg(v1, .gpr64)].as_slice()).unwrap();
+    let i2 =
+        f
+            .push_inst(1u16, [MachOperand.def_reg(v2, .gpr64), MachOperand.use_reg(v0, .gpr64)].as_slice())
+            .unwrap();
+    set_single_block(f.ref, b0, [i0, i1, i2].as_slice());
+    f.assign_vreg(v0, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
+    f.assign_vreg(v1, PhysLoc.from_reg(PReg.gp(1u8).unwrap())).unwrap();
+    f.assign_vreg(v2, PhysLoc.from_reg(PReg.gp(2u8).unwrap())).unwrap();
+
+    let res =
+        schedule_post_ra_multi_cycle(
+            f.ref,
+            b0,
+            TuningSnapshot.zen4(),
+            infeasible_desc_of,
+            target,
+            .resource_units = caps.as_slice(),
+        )
+            .unwrap();
+    std.panic.assert(res.fell_back_to_baseline);
+    std.panic.assert_eq(res.order.len(), 3usize);
+    std.panic.assert_eq(res.order.get(0usize).unwrap(), i0);
+    std.panic.assert_eq(res.order.get(1usize).unwrap(), i1);
+    std.panic.assert_eq(res.order.get(2usize).unwrap(), i2);
+    std.panic.assert_eq(res.loop_align_bytes, 32u8);
+}
+
+test ddg_read_advance_bypass_and_begin_end_group_bundles {
+    std.panic.assert_eq(effective_bypass_latency(5u16, 1i16), 4u16);
+    std.panic.assert_eq(effective_bypass_latency(4u16, 2i16), 2u16);
+    std.panic.assert_eq(effective_bypass_latency(4u16, 10i16), 0u16);
+    std.panic.assert_eq(effective_bypass_latency(4u16, -2i16), 6u16);
+
+    -- Build: i0 (load lat=5, wid=10) -> i1 (fma lat=4, wid=20) -> i2 (fma lat=4, wid=20)
+    -- -> i3 (extract lat=2, wid=30, neg advance=-2) and i4 (over-bypass clamp=0).
+    var f = MachFunc.new(SymId.empty);
+    let target = RegTargetConfig.x86_64_sysv();
+    let b0 = f.add_block().unwrap();
+    let v_acc = f.new_vreg(.vec256).unwrap();
+    let v0 = f.new_vreg(.vec256).unwrap();
+    let v1 = f.new_vreg(.vec256).unwrap();
+    let v2 = f.new_vreg(.vec256).unwrap();
+    let v3 = f.new_vreg(.gpr64).unwrap();
+    let v4 = f.new_vreg(.gpr64).unwrap();
+
+    let i0 = f.push_inst(10u16, [MachOperand.def_reg(v0, .vec256)].as_slice()).unwrap();
+    let i1 =
+        f
+            .push_inst(
+                20u16,
+                [
+                    MachOperand.def_reg(v1, .vec256),
+                    MachOperand.use_reg(v0, .vec256),
+                    MachOperand.use_reg(v_acc, .vec256),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let i2 =
+        f
+            .push_inst(
+                20u16,
+                [
+                    MachOperand.def_reg(v2, .vec256),
+                    MachOperand.use_reg(v0, .vec256),
+                    MachOperand.use_reg(v1, .vec256),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let i3 =
+        f
+            .push_inst(
+                30u16,
+                [MachOperand.def_reg(v3, .gpr64), MachOperand.use_reg(v2, .vec256)].as_slice(),
+            )
+            .unwrap();
+    let i4 =
+        f
+            .push_inst(40u16, [MachOperand.def_reg(v4, .gpr64), MachOperand.use_reg(v3, .gpr64)].as_slice())
+            .unwrap();
+    set_single_block(f.ref, b0, [i0, i1, i2, i3, i4].as_slice());
+
+    f.assign_vreg(v_acc, PhysLoc.from_reg(PReg.vec_reg(0u8).unwrap())).unwrap();
+    f.assign_vreg(v0, PhysLoc.from_reg(PReg.vec_reg(1u8).unwrap())).unwrap();
+    f.assign_vreg(v1, PhysLoc.from_reg(PReg.vec_reg(2u8).unwrap())).unwrap();
+    f.assign_vreg(v2, PhysLoc.from_reg(PReg.vec_reg(3u8).unwrap())).unwrap();
+    f.assign_vreg(v3, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
+    f.assign_vreg(v4, PhysLoc.from_reg(PReg.gp(1u8).unwrap())).unwrap();
+
+    let info =
+        [
+            BypassInfo { latency: 5u16, write_id: 10u16 },
+            BypassInfo { latency: 4u16, write_id: 20u16 },
+            BypassInfo { latency: 4u16, write_id: 20u16 },
+            BypassInfo { latency: 2u16, write_id: 30u16 },
+            BypassInfo { latency: 1u16, write_id: 40u16 },
+        ];
+    let ddg =
+        build_block_ddg_with_bypass(
+            f.ref,
+            b0,
+            info.as_slice(),
+            target,
+            .read_advance_of = fma_bypass_oracle,
+            .post_ra = true,
+        )
+            .unwrap();
+
+    -- Verify exact edge latencies with bypasses in Post-RA mode (both SSA and PReg paths agree!).
+    var lat_0_1 = 99u16;
+    let out0 = ddg.outgoing(0usize);
+    for j in 0usize..out0.len() {
+        if out0[j].*.to_local == 1u16 {
+            lat_0_1 = out0[j].*.latency;
+        }
+    }
+    std.panic.assert_eq(lat_0_1, 4u16);
+
+    var lat_1_2 = 99u16;
+    let out1 = ddg.outgoing(1usize);
+    for j in 0usize..out1.len() {
+        if out1[j].*.to_local == 2u16 {
+            lat_1_2 = out1[j].*.latency;
+        }
+    }
+    std.panic.assert_eq(lat_1_2, 2u16);
+
+    var lat_2_3 = 99u16;
+    let out2 = ddg.outgoing(2usize);
+    for j in 0usize..out2.len() {
+        if out2[j].*.to_local == 3u16 {
+            lat_2_3 = out2[j].*.latency;
+        }
+    }
+    std.panic.assert_eq(lat_2_3, 6u16);
+
+    var lat_3_4 = 99u16;
+    let out3 = ddg.outgoing(3usize);
+    for j in 0usize..out3.len() {
+        if out3[j].*.to_local == 4u16 {
+            lat_3_4 = out3[j].*.latency;
+        }
+    }
+    std.panic.assert_eq(lat_3_4, 0u16);
+
+    -- Verify `begin_group` .. `end_group` bundle protection keeps fused instructions adjacent.
+    var fb = MachFunc.new(SymId.empty);
+    let bb = fb.add_block().unwrap();
+    let bv0 = fb.new_vreg(.gpr64).unwrap();
+    let bv1 = fb.new_vreg(.gpr64).unwrap();
+    let bv2 = fb.new_vreg(.gpr64).unwrap();
+    let bi0 = fb.push_inst(10u16, [MachOperand.def_reg(bv0, .gpr64)].as_slice()).unwrap();
+    let bi1 =
+        fb
+            .push_inst(
+                11u16,
+                [MachOperand.def_reg(bv1, .gpr64), MachOperand.use_reg(bv0, .gpr64)].as_slice(),
+            )
+            .unwrap();
+    let bi2 = fb.push_inst(12u16, [MachOperand.def_reg(bv2, .gpr64)].as_slice()).unwrap();
+    set_single_block(fb.ref, bb, [bi0, bi1, bi2].as_slice());
+    fb.assign_vreg(bv0, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
+    fb.assign_vreg(bv1, PhysLoc.from_reg(PReg.gp(1u8).unwrap())).unwrap();
+    fb.assign_vreg(bv2, PhysLoc.from_reg(PReg.gp(2u8).unwrap())).unwrap();
+
+    let sched_res =
+        schedule_post_ra_multi_cycle(fb.ref, bb, TuningSnapshot.zen4(), bundle_desc_of, target).unwrap();
+    std.panic.assert(not sched_res.fell_back_to_baseline);
+    std.panic.assert(sched_res.fused_pairs >= 1u32);
+
+    -- `bi0` and `bi1` must remain adjacent in the scheduled order.
+    var pos0 = 99usize;
+    var pos1 = 99usize;
+    for idx in 0usize..sched_res.order.len() {
+        let id = sched_res.order.get(idx).unwrap();
+        if id == bi0 {
+            pos0 = idx;
+        } else if id == bi1 {
+            pos1 = idx;
+        }
+    }
+    std.panic.assert_eq(pos0 + 1usize, pos1);
+}
+
+test vec512_zmm32_allocation_64b_aligned_spill_aliasing_and_verifier {
+    let avx512 = RegTargetConfig.x86_64_sysv_avx512();
+    let sysv = RegTargetConfig.x86_64_sysv();
+    std.panic.assert(avx512.has_avx512_zmm32());
+    std.panic.assert(not sysv.has_avx512_zmm32());
+    std.panic.assert_eq(avx512.reg_count(1usize), 32u8);
+    std.panic.assert_eq(sysv.reg_count(1usize), 16u8);
+    std.panic.assert_eq(avx512.allocable_count(1usize), 30usize);
+    std.panic.assert_eq(avx512.allocable_mask(2usize), 0x3Eu32);
+
+    -- Part A: 34 simultaneously live `RegClass.vec512` VRegs -> uses ZMM0..ZMM13, ZMM16..ZMM31,
+    -- and spills >= 4 values into 64B-sized, 64B-aligned stack slots.
+    var f = MachFunc.new(SymId.empty);
+    let b0 = f.add_block().unwrap();
+    var vecs = Vec<VReg>.new();
+    var insts = Vec<MachInstId>.new();
+    for _ in 0usize..34usize {
+        let v = f.new_vreg(.vec512).unwrap();
+        vecs.push(v);
+        insts.push(f.push_inst(100u16, [MachOperand.def_reg(v, .vec512)].as_slice()).unwrap());
+    }
+
+    -- Consume all 34 values in pairs so all 34 interfere simultaneously.
+    var acc = vecs.get(0usize).unwrap();
+    for i in 1usize..34usize {
+        let next_acc = f.new_vreg(.vec512).unwrap();
+        insts
+            .push(
+                f
+                    .push_inst(
+                        101u16,
+                        [
+                            MachOperand.def_reg(next_acc, .vec512),
+                            MachOperand.use_reg(acc, .vec512),
+                            MachOperand.use_reg(vecs.get(i).unwrap(), .vec512),
+                        ]
+                            .as_slice(),
+                    )
+                    .unwrap(),
+            );
+        acc = next_acc;
+    }
+    insts.push(f.push_inst(102u16, [MachOperand.use_reg(acc, .vec512)].as_slice()).unwrap());
+    set_single_block(f.ref, b0, insts.as_slice());
+
+    let ra = allocate_chordal(f.ref, avx512).unwrap();
+    std.panic.assert(ra.spilled_vregs >= 4u32);
+    std.panic.assert_eq(ra.frame.frame_alignment, 64u32);
+    std.panic.assert(ra.frame.realign_bytes > 0u32);
+
+    var saw_upper_zmm = false;
+    for i in 0usize..34usize {
+        if f.assigned_loc(vecs.get(i).unwrap()) is loc? do {
+            if loc.as_reg() is pr? do {
+                if pr.hw_index() >= 16u8 {
+                    saw_upper_zmm = true;
+                }
+            }
+        }
+    }
+    std.panic.assert(saw_upper_zmm);
+
+    var saw_64b_slot = false;
+    for si in 0usize..f.spill_slot_count() {
+        let sl = f.spill_slots.get(si).unwrap();
+        if sl.kind == .spill {
+            std.panic.assert_eq(sl.size_bytes, 64u32);
+            std.panic.assert_eq(sl.align_bytes, 64u32);
+            std.panic.assert_eq(sl.rbp_offset % 64i32, 0i32);
+            saw_64b_slot = true;
+        }
+    }
+    std.panic.assert(saw_64b_slot);
+    verify_allocation(f.ref, avx512).unwrap();
+
+    -- Post-RA DCE/spill-forwarding supports `.vec512` and preserves verifier soundness.
+    let _ = elide_redundant_post_ra_moves(f.ref, avx512);
+    verify_allocation(f.ref, avx512).unwrap();
+
+    -- Part B: Mixed `vec512` / `vec256` / `vec128` aliasing on shared bank 1 under tight regs.
+    var tight = avx512;
+    tight.vec_allocable_mask = 0x0000_0007u32; -- Only zmm0, zmm1, zmm2 allocable (zmm14/15 scratch).
+    var fm = MachFunc.new(SymId.empty);
+    let mb0 = fm.add_block().unwrap();
+    let z512 = fm.new_vreg(.vec512).unwrap();
+    let y256 = fm.new_vreg(.vec256).unwrap();
+    let x128 = fm.new_vreg(.vec128).unwrap();
+    let z_extra = fm.new_vreg(.vec512).unwrap();
+    let mi0 = fm.push_inst(200u16, [MachOperand.def_reg(z512, .vec512)].as_slice()).unwrap();
+    let mi1 = fm.push_inst(201u16, [MachOperand.def_reg(y256, .vec256)].as_slice()).unwrap();
+    let mi2 = fm.push_inst(202u16, [MachOperand.def_reg(x128, .vec128)].as_slice()).unwrap();
+    let mi3 = fm.push_inst(203u16, [MachOperand.def_reg(z_extra, .vec512)].as_slice()).unwrap();
+    let mi4 =
+        fm
+            .push_inst(
+                204u16,
+                [
+                    MachOperand.use_reg(z512, .vec512),
+                    MachOperand.use_reg(y256, .vec256),
+                    MachOperand.use_reg(x128, .vec128),
+                    MachOperand.use_reg(z_extra, .vec512),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    set_single_block(fm.ref, mb0, [mi0, mi1, mi2, mi3, mi4].as_slice());
+
+    let _ = allocate_chordal(fm.ref, tight).unwrap();
+
+    -- Interfering `vec512`, `vec256`, `vec128` VRegs in registers must hold distinct physical vector regs.
+    let lz = fm.assigned_loc(z512).unwrap();
+    let ly = fm.assigned_loc(y256).unwrap();
+    let lx = fm.assigned_loc(x128).unwrap();
+    if lz.as_reg() is rz? and ly.as_reg() is ry? do {
+        std.panic.assert(rz != ry);
+    }
+    if lz.as_reg() is rz? and lx.as_reg() is rx? do {
+        std.panic.assert(rz != rx);
+    }
+    if ly.as_reg() is ry? and lx.as_reg() is rx? do {
+        std.panic.assert(ry != rx);
+    }
+    verify_allocation(fm.ref, tight).unwrap();
+
+    -- Part C: Zero-scratch `vec512` parallel-move swap creates a 64B-aligned `.parmov_scratch` slot.
+    var fs = MachFunc.new(SymId.empty);
+    let sb0 = fs.add_block().unwrap();
+    let sb1 = fs.add_block().unwrap();
+    let sa = fs.new_vreg(.vec512).unwrap();
+    let sb = fs.new_vreg(.vec512).unwrap();
+    let pa = fs.new_vreg(.vec512).unwrap();
+    let pb = fs.new_vreg(.vec512).unwrap();
+    let si0 = fs.push_inst(1u16, [MachOperand.def_reg(sa, .vec512)].as_slice()).unwrap();
+    let si1 = fs.push_inst(1u16, [MachOperand.def_reg(sb, .vec512)].as_slice()).unwrap();
+    let si2 =
+        fs
+            .push_inst(
+                2u16,
+                [MachOperand.use_reg(pa, .vec512), MachOperand.use_reg(pb, .vec512)].as_slice(),
+            )
+            .unwrap();
+    fs
+        .set_block_contents(
+            sb0,
+            [si0, si1].as_slice(),
+            Slice<VReg>.empty(),
+            [sb1].as_slice(),
+            Slice<MachBlockId>.empty(),
+            [sa, sb].as_slice(),
+        )
+        .unwrap();
+    fs
+        .set_block_contents(
+            sb1,
+            [si2].as_slice(),
+            [pa, pb].as_slice(),
+            Slice<MachBlockId>.empty(),
+            [sb0].as_slice(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+    fs.assign_vreg(sa, PhysLoc.from_reg(PReg.vec_reg(0u8).unwrap())).unwrap();
+    fs.assign_vreg(sb, PhysLoc.from_reg(PReg.vec_reg(1u8).unwrap())).unwrap();
+    fs.assign_vreg(pa, PhysLoc.from_reg(PReg.vec_reg(1u8).unwrap())).unwrap();
+    fs.assign_vreg(pb, PhysLoc.from_reg(PReg.vec_reg(0u8).unwrap())).unwrap();
+
+    var no_vec_sc = avx512;
+    no_vec_sc.vec_scratch = null;
+    no_vec_sc.vec_scratch2 = null;
+    let moved = lower_all_edge_copies(fs.ref, no_vec_sc).unwrap();
+    std.panic.assert_eq(moved, 3u32);
+    let swap_slot = fs.spill_slots.get(0usize).unwrap();
+    std.panic.assert_eq(swap_slot.size_bytes, 64u32);
+    std.panic.assert_eq(swap_slot.align_bytes, 64u32);
+    let swap_layout = compute_frame_layout(fs.ref, no_vec_sc).unwrap();
+    std.panic.assert_eq(swap_layout.frame_alignment, 64u32);
+    verify_allocation(fs.ref, no_vec_sc).unwrap();
+
+    -- Part D: Verifier rejects a 32B-truncated spill slot assigned to a 64B `vec512` VReg.
+    var fb = MachFunc.new(SymId.empty);
+    let bb0 = fb.add_block().unwrap();
+    let bv = fb.new_vreg(.vec512).unwrap();
+    let bi = fb.push_inst(1u16, [MachOperand.def_reg(bv, .vec512)].as_slice()).unwrap();
+    set_single_block(fb.ref, bb0, [bi].as_slice());
+    let bad_slot =
+        fb.add_spill_slot(SpillSlotDesc { size_bytes: 32u32, align_bytes: 32u32, kind: .spill }).unwrap();
+    fb.assign_vreg(bv, PhysLoc.from_stack(bad_slot.raw_u32()).unwrap()).unwrap();
+    verify_allocation(fb.ref, avx512) match {
+        error VerifyAllocErr.InvalidAssignment { vreg: _ } => {},
+        _ => std.panic.panic("expected InvalidAssignment for 32B-truncated vec512 spill slot"),
+    }
+
+    -- Part E: `RegClass.kmask` (`k1..k5` allocable, `k6/k7` scratch) spilling & verifier pass.
+    var fk = MachFunc.new(SymId.empty);
+    let kb0 = fk.add_block().unwrap();
+    var ks = Vec<VReg>.new();
+    var k_insts = Vec<MachInstId>.new();
+    for _ in 0usize..7usize {
+        let kv = fk.new_vreg(.kmask).unwrap();
+        ks.push(kv);
+        k_insts.push(fk.push_inst(300u16, [MachOperand.def_reg(kv, .kmask)].as_slice()).unwrap());
+    }
+    var k_acc = ks.get(0usize).unwrap();
+    for i in 1usize..7usize {
+        let next_k = fk.new_vreg(.kmask).unwrap();
+        k_insts
+            .push(
+                fk
+                    .push_inst(
+                        301u16,
+                        [
+                            MachOperand.def_reg(next_k, .kmask),
+                            MachOperand.use_reg(k_acc, .kmask),
+                            MachOperand.use_reg(ks.get(i).unwrap(), .kmask),
+                        ]
+                            .as_slice(),
+                    )
+                    .unwrap(),
+            );
+        k_acc = next_k;
+    }
+    k_insts.push(fk.push_inst(302u16, [MachOperand.use_reg(k_acc, .kmask)].as_slice()).unwrap());
+    set_single_block(fk.ref, kb0, k_insts.as_slice());
+    let k_ra = allocate_chordal(fk.ref, avx512).unwrap();
+    std.panic.assert(k_ra.spilled_vregs >= 2u32);
+    verify_allocation(fk.ref, avx512).unwrap();
+}
+
+fn legacy_huge_uop_desc_of(op: u16) -> SchedInstDesc {
+    if op == 99u16 {
+        -- 255 uops on 3-wide neoverse_n1 requires 85 dispatch cycles (> 64-cycle window).
+        return SchedInstDesc { latency: 4u8, uops: 255u8, port_mask: 0x000Fu16'bitvec }
+    }
+    SchedInstDesc.arm64_alu()
+}
+
+test vec512_copy_reload_spill_forwarding_and_loop_split {
+    let avx512 = RegTargetConfig.x86_64_sysv_avx512();
+
+    -- 1. Direct `.vec512` copy-destination reload (`ra_spill.reload_copy_destination`)
+    --    loads directly into the copy's destination ZMM register without touching scratch.
+    var fc = MachFunc.new(SymId.empty);
+    let cb0 = fc.add_block().unwrap();
+    let v_spilled = fc.new_vreg(.vec512).unwrap();
+    let v_dst = fc.new_vreg(.vec512).unwrap();
+    var copy_flags = MachInstFlags.empty();
+    copy_flags.is_copy = true;
+    let ci0 = fc.push_inst(10u16, [MachOperand.def_reg(v_spilled, .vec512)].as_slice()).unwrap();
+    let ci1 =
+        fc
+            .push_inst(
+                11u16,
+                [MachOperand.def_reg(v_dst, .vec512), MachOperand.use_reg(v_spilled, .vec512)].as_slice(),
+                .flags = copy_flags,
+            )
+            .unwrap();
+    let ci2 = fc.push_inst(12u16, [MachOperand.use_reg(v_dst, .vec512)].as_slice()).unwrap();
+    set_single_block(fc.ref, cb0, [ci0, ci1, ci2].as_slice());
+    let slot =
+        fc.add_spill_slot(SpillSlotDesc { size_bytes: 64u32, align_bytes: 64u32, kind: .spill }).unwrap();
+    fc.assign_vreg(v_spilled, PhysLoc.from_stack(slot.raw_u32()).unwrap()).unwrap();
+    fc.assign_vreg(v_dst, PhysLoc.from_reg(PReg.vec_reg(20u8).unwrap())).unwrap();
+    let mat = materialize_spills_and_remats(fc.ref, avx512).unwrap();
+    std.panic.assert(mat >= 2u32);
+
+    -- The pre-edit for the copy instruction should reload directly into `zmm20`, NOT scratch.
+    var reloaded_into_zmm20 = false;
+    for ei in 0usize..fc.edits.len() {
+        let ed = fc.edits.get(ei).unwrap();
+        if
+            ed.pos_in_block == 1u32
+                and ed.before_inst
+                and ed.dst == PhysLoc.from_reg(PReg.vec_reg(20u8).unwrap())
+        {
+            reloaded_into_zmm20 = true;
+        }
+    }
+    std.panic.assert(reloaded_into_zmm20);
+    verify_allocation(fc.ref, avx512).unwrap();
+
+    -- 2. `.vec512` spill-edit forwarding (`dce.elide_redundant_post_ra_moves`) forwards a
+    --    64B stack reload directly from a live ZMM register holding the same spill slot.
+    var fd = MachFunc.new(SymId.empty);
+    let db0 = fd.add_block().unwrap();
+    let d0 = fd.new_vreg(.vec512).unwrap();
+    let d1 = fd.new_vreg(.vec512).unwrap();
+    let di0 = fd.push_inst(20u16, [MachOperand.def_reg(d0, .vec512)].as_slice()).unwrap();
+    let di1 = fd.push_inst(21u16, [MachOperand.use_reg(d1, .vec512)].as_slice()).unwrap();
+    set_single_block(fd.ref, db0, [di0, di1].as_slice());
+    let dslot =
+        fd.add_spill_slot(SpillSlotDesc { size_bytes: 64u32, align_bytes: 64u32, kind: .spill }).unwrap();
+    let sloc = PhysLoc.from_stack(dslot.raw_u32()).unwrap();
+    let z0 = PhysLoc.from_reg(PReg.vec_reg(0u8).unwrap());
+    let z1 = PhysLoc.from_reg(PReg.vec_reg(1u8).unwrap());
+    fd.assign_vreg(d0, z0).unwrap();
+    fd.assign_vreg(d1, z1).unwrap();
+    fd.set_vreg_orig_alias(d1, d0);
+    fd
+        .record_edit(
+            EditMove {
+                block: db0,
+                pos_in_block: 0u32,
+                before_inst: false,
+                src: z0,
+                dst: sloc,
+                reg_class: .vec512,
+            },
+        );
+    fd
+        .record_edit(
+            EditMove {
+                block: db0,
+                pos_in_block: 1u32,
+                before_inst: true,
+                src: sloc,
+                dst: z1,
+                reg_class: .vec512,
+            },
+        );
+    let _ = elide_redundant_post_ra_moves(fd.ref, avx512);
+    var saw_reg_forward = false;
+    for ei in 0usize..fd.edits.len() {
+        let ed = fd.edits.get(ei).unwrap();
+        if ed.pos_in_block == 1u32 and ed.before_inst and ed.src == z0 and ed.dst == z1 {
+            saw_reg_forward = true;
+        }
+    }
+    std.panic.assert(saw_reg_forward);
+    verify_allocation(fd.ref, avx512).unwrap();
+}
+
+test tuning_snapshot_flags_inline_bypass_and_legacy_exhaustion_fallback {
+    let v2 = TuningSnapshot.neoverse_v2();
+    let m1 = TuningSnapshot.apple_m1();
+    let tv2 = MultiCycleReservationTable.for_tuning(v2);
+    let tm1 = ReservationTable.for_tuning(m1);
+    std.panic.assert_eq(tv2.issue_width, 6u8);
+    std.panic.assert_eq(tv2.loop_align_bytes, 32u8);
+    std.panic.assert_eq(tv2.micro_op_buffer, 320u16);
+    std.panic.assert(tv2.fuse_adrp_add and tv2.fuse_aes);
+    std.panic.assert_eq(tm1.issue_width, 8u8);
+    std.panic.assert_eq(tm1.loop_align_bytes, 32u8);
+    std.panic.assert_eq(tm1.micro_op_buffer, 512u16);
+    std.panic.assert(tm1.fuse_adrp_add and tm1.fuse_aes);
+
+    -- Verify `MultiCycleSchedDesc.from_legacy` and inline `read_advance_op0..2` without callback.
+    var d_prod = MultiCycleSchedDesc.from_legacy(SchedInstDesc.default_alu());
+    d_prod.latency = 6u16;
+    var d_cons = MultiCycleSchedDesc.default_alu();
+    d_cons.read_advance_op0 = 2i16;
+    var f = MachFunc.new(SymId.empty);
+    let b0 = f.add_block().unwrap();
+    let v0 = f.new_vreg(.gpr64).unwrap();
+    let v1 = f.new_vreg(.gpr64).unwrap();
+    let i0 = f.push_inst(1u16, [MachOperand.def_reg(v0, .gpr64)].as_slice()).unwrap();
+    let i1 =
+        f
+            .push_inst(2u16, [MachOperand.def_reg(v1, .gpr64), MachOperand.use_reg(v0, .gpr64)].as_slice())
+            .unwrap();
+    set_single_block(f.ref, b0, [i0, i1].as_slice());
+    let info = [d_prod.to_bypass_info(), d_cons.to_bypass_info()];
+    let ddg =
+        build_block_ddg_with_bypass(f.ref, b0, info.as_slice(), RegTargetConfig.x86_64_sysv()).unwrap();
+    std.panic.assert_eq(ddg.outgoing(0usize)[0usize].*.latency, 4u16);
+
+    -- Verify legacy `schedule_post_ra` falls back to baseline order when 64-cycle window exhausts.
+    var fl = MachFunc.new(SymId.empty);
+    let lb0 = fl.add_block(.is_loop_header = true).unwrap();
+    let lv0 = fl.new_vreg(.gpr64).unwrap();
+    let lv1 = fl.new_vreg(.gpr64).unwrap();
+    let li0 = fl.push_inst(1u16, [MachOperand.def_reg(lv0, .gpr64)].as_slice()).unwrap();
+    let li1 = fl.push_inst(99u16, [MachOperand.def_reg(lv1, .gpr64)].as_slice()).unwrap();
+    set_single_block(fl.ref, lb0, [li0, li1].as_slice());
+    fl.assign_vreg(lv0, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
+    fl.assign_vreg(lv1, PhysLoc.from_reg(PReg.gp(1u8).unwrap())).unwrap();
+    let lres =
+        schedule_post_ra(
+            fl.ref,
+            lb0,
+            .neoverse_n1,
+            legacy_huge_uop_desc_of,
+            RegTargetConfig.aarch64_aapcs64(),
+        )
+            .unwrap();
+    std.panic.assert(lres.fell_back_to_baseline);
+    std.panic.assert_eq(lres.order.get(0usize).unwrap(), li0);
+    std.panic.assert_eq(lres.order.get(1usize).unwrap(), li1);
+}

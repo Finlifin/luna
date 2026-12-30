@@ -23,9 +23,12 @@ where
             }
             acc
         } else {
-            const variants = Self.variants();
             let v_idx = enums.comptime_enum_variant_index(self);
             acc = v_idx.as(ComptimeHash).hash(acc);
+            if enums.fieldless(Self) {
+                return acc;
+            }
+            const variants = Self.variants();
             let fvals = enums.comptime_enum_variant_field_values(self);
             for vi in 0..variants.len() {
                 const v = variants[vi];

@@ -55,7 +55,9 @@ fn scalar(pool: *SemanticPool, result: TermId) -> bool {
                 item = inner;
             },
             .primitive_bitvec => return true,
-            .primitive => return item != TermId.ty_str and item != TermId.ty_memory_view,
+            .primitive => return item != TermId.ty_str
+                and item != TermId.ty_memory_view
+                and item != TermId.ty_continuation,
             _ => return false,
         }
     }
@@ -131,9 +133,11 @@ fn dependency_free(
             let children = fields(fc, core)! {
                 _ => return false,
             }
-            return false while children.len() > remaining - pending.len();
             for i in 0usize..children.len() {
-                pending.push(TypeRef.with_env(children.get(i).unwrap(), member.env));
+                let child = children.get(i).unwrap();
+                continue while member.env.is_empty() and scalar(fc.pool, child);
+                return false while pending.len() >= remaining;
+                pending.push(TypeRef.with_env(child, member.env));
             }
             continue;
         }
@@ -197,8 +201,12 @@ fn dependency_free(
             )! {
             _ => return false,
         }
-        return false while all.len() > remaining - pending.len();
-        pending.extend_from_slice(all.as_slice());
+        for i in 0usize..all.len() {
+            let child = all.get(i).unwrap();
+            continue while child.env.is_empty() and scalar(fc.pool, child.core);
+            return false while pending.len() >= remaining;
+            pending.push(child);
+        }
     }
     true
 }

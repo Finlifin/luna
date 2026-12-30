@@ -12,9 +12,9 @@
     - Every `Linear` `TpdeRegLock` guard is unlocked/released on all error paths.
 -}
 use errors.X86CodegenErr;
-use isa.{Perm2i128Ctrl, Perm2i128Lane}
+use isa.{MergeOnlyMask, Perm2i128Ctrl, Perm2i128Lane, WriteMask}
 use luna_flow_ir.{FlowFloatBinOp, FlowGraph, FlowNodeId, FlowPacket, FlowValId}
-use regs.{CondCode, Gpr64, IndexReg, MemAddr, Scale, YmmReg}
+use regs.{ActiveMaskReg, CondCode, Gpr64, IndexReg, KMaskReg, MemAddr, Scale, XmmReg, YmmReg, ZmmReg}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 use tpde_regcache.{TpdeCtx, map_tpde_enc, map_tpde_enc_err}
@@ -29,8 +29,13 @@ pure fn simd_lane_bytes(lane_bits: u32) -> u32 {
 }
 
 pure fn simd_effective_lanes(lanes_aux: u32, lane_b: u32) -> u32 {
-    let max_lanes = 32u32 / lane_b;
-    if lanes_aux == 0u32 or lanes_aux > max_lanes { max_lanes } else { lanes_aux }
+    let default_lanes = 32u32 / lane_b;
+    let max_lanes = 64u32 / lane_b;
+    when {
+        lanes_aux == 0u32 => default_lanes,
+        lanes_aux > max_lanes => max_lanes,
+        else => lanes_aux,
+    }
 }
 
 pure fn simd_caller_scratch_mask() -> BitVec<16> {
@@ -861,6 +866,678 @@ where
         }
     }
 
+    fn try_emit_simd_op_avx512(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        pkt: FlowPacket,
+        sub: u32,
+        lane_bits: u32,
+        lanes_aux: u32,
+        imm_u32: u32,
+        v0: FlowValId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        -- Track-1 TPDE native 512-bit AVX-512F/BW lowering over 64B stack home slots!
+        let lb = simd_lane_bytes(lane_bits);
+        let eff_lanes = simd_effective_lanes(lanes_aux, lb);
+        if sub == 28u32 or sub == 29u32 or (sub >= 42u32 and sub <= 45u32) {
+            let mode = sub match {
+                28u32 => 0u32,
+                29u32 => 1u32,
+                42u32 => 2u32,
+                43u32 => 3u32,
+                44u32 => 4u32,
+                _ => 5u32,
+            }
+            self.try_emit_simd_reduce(v0, mode, lane_bits, lanes_aux, out_slot)!;
+            return;
+        }
+        self.vec_used.* = (self.vec_used.*'bitvec or 0x001Fu16'bitvec).as(u16);
+        self.used_avx2.* = true;
+        let z0 = ZmmReg.from_u8(0u8).unwrap();
+        let z1 = ZmmReg.from_u8(1u8).unwrap();
+        let z2 = ZmmReg.from_u8(2u8).unwrap();
+        let z3 = ZmmReg.from_u8(3u8).unwrap();
+        let z4 = ZmmReg.from_u8(4u8).unwrap();
+        let k1 = KMaskReg.k1;
+        let ak1 = ActiveMaskReg.k1;
+        when {
+            sub == 0u32 => {
+                let v0_slot = self.val_slot_of(v0);
+                self.try_ensure_slot(v0_slot)!;
+                let dst_off = self.ensure_vec_home_off_bytes(out_slot, 64u32)!;
+                if self.vals.const_u64_of(v0_slot) is c0? do {
+                    if c0 == 0u64 {
+                        self.code.try_vpxorq_zzz(z0, z0, z0, WriteMask.none)!;
+                        self.code.try_vmovdqu8_mz(MemAddr.disp(Gpr64.rbp, dst_off), z0, MergeOnlyMask.none)!;
+                        self.last_written_slot.* = out_slot;
+                        return;
+                    }
+                }
+                let s_guard = self.try_load_val(v0_slot)!;
+                let rb = when {
+                    lane_bits >= 64u32 => self.code.try_vpbroadcastq_zr(z0, s_guard.reg, WriteMask.none),
+                    lane_bits >= 32u32 => self.code.try_vpbroadcastd_zr(z0, s_guard.reg, WriteMask.none),
+                    lane_bits >= 16u32 => self.code.try_vpbroadcastw_zr(z0, s_guard.reg, WriteMask.none),
+                    else => self.code.try_vpbroadcastb_zr(z0, s_guard.reg, WriteMask.none),
+                }
+                if rb is error e do {
+                    self.release_use(s_guard);
+                    return error e;
+                }
+                let rs = self.code.try_vmovdqu8_mz(MemAddr.disp(Gpr64.rbp, dst_off), z0, MergeOnlyMask.none);
+                self.release_use(s_guard);
+                rs!;
+            },
+            sub == 13u32 => {
+                self.try_load_vec_to_zmm(self.val_slot_of(v0), z0)!;
+                self.code.try_vpmovb2m_kz(k1, z0)!;
+                let dst_reg = self.try_acquire_reg()!;
+                let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
+                let rm = self.code.try_kmovq_rk(dst_reg, k1);
+                self.regs.unlock_reg(d_guard);
+                rm!;
+                self.bind_slot_reg(out_slot, dst_reg, true, false);
+            },
+            sub == 16u32 => {
+                let lane = builtin.math.bit_and(imm_u32, 63u32).as(u8);
+                self.try_load_vec_to_zmm(self.val_slot_of(v0), z0)!;
+                let y1 = YmmReg.from_u8(1u8).unwrap();
+                let half: u1 = if lane >= 32u8 { 1u1 } else { 0u1 }
+                let sub_lane = if lane >= 32u8 { lane - 32u8 } else { lane }
+                self.code.try_vextracti64x4_yzi(y1, z0, half)!;
+                let dst_reg = self.try_acquire_reg()!;
+                let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
+                let r1 = if sub_lane >= 16u8 {
+                    let rx = self.code.try_vextracti128_xyi(y1.as_xmm(), y1, 1u1);
+                    if rx is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        return error e;
+                    }
+                    self.code.try_vpextrb_rxi(dst_reg, y1.as_xmm(), (sub_lane - 16u8)'bitvec[0..4].as(u4))
+                } else {
+                    self.code.try_vpextrb_rxi(dst_reg, y1.as_xmm(), sub_lane'bitvec[0..4].as(u4))
+                }
+                self.regs.unlock_reg(d_guard);
+                r1!;
+                self.bind_slot_reg(out_slot, dst_reg, true, false);
+            },
+            sub == 14u32 => {
+                self.try_load_vec_to_zmm(self.val_slot_of(v0), z0)!;
+                let dst_off = self.ensure_vec_home_off_bytes(out_slot, 64u32)!;
+                self.code.try_vpsrld_zzi(z0, z0, 4u8)!;
+                self.code.try_mov_ri32(Gpr64.r11, 0x0Fu32)!;
+                self.code.try_vpbroadcastb_zr(z1, Gpr64.r11, WriteMask.none)!;
+                self.code.try_vpandq_zzz(z0, z0, z1, WriteMask.none)!;
+                self.code.try_vmovdqu8_mz(MemAddr.disp(Gpr64.rbp, dst_off), z0, MergeOnlyMask.none)!;
+            },
+            sub == 17u32 => {
+                self.try_load_vec_to_zmm(self.val_slot_of(v0), z0)!;
+                let dst_off = self.ensure_vec_home_off_bytes(out_slot, 64u32)!;
+                self.code.try_vpternlogd_zzzi(z0, z0, z0, 0x55u8, WriteMask.none)!;
+                self.code.try_vmovdqu8_mz(MemAddr.disp(Gpr64.rbp, dst_off), z0, MergeOnlyMask.none)!;
+            },
+            sub == 15u32 or sub == 30u32 => {
+                let tv? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let fv? = graph.packet_val_in(pkt, 2usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                if sub == 30u32 {
+                    self.try_materialize_slot_into(self.val_slot_of(v0), Gpr64.r11)!;
+                    self.code.try_kmovq_kr(k1, Gpr64.r11)!;
+                } else {
+                    self.try_load_vec_to_zmm(self.val_slot_of(v0), z2)!;
+                    self.code.try_vpmovb2m_kz(k1, z2)!;
+                }
+                self.try_load_vec_to_zmm(self.val_slot_of(tv), z1)!;
+                self.try_load_vec_to_zmm(self.val_slot_of(fv), z0)!;
+                let dst_off = self.ensure_vec_home_off_bytes(out_slot, 64u32)!;
+                let wm = WriteMask.merge(ak1);
+                if sub == 15u32 or lane_bits <= 8u32 {
+                    self.code.try_vpblendmb_zzz(z2, z0, z1, wm)!;
+                } else if lane_bits <= 16u32 {
+                    self.code.try_vpblendmw_zzz(z2, z0, z1, wm)!;
+                } else if lane_bits <= 32u32 {
+                    self.code.try_vpblendmd_zzz(z2, z0, z1, wm)!;
+                } else {
+                    self.code.try_vpblendmq_zzz(z2, z0, z1, wm)!;
+                }
+                self.code.try_vmovdqu8_mz(MemAddr.disp(Gpr64.rbp, dst_off), z2, MergeOnlyMask.none)!;
+            },
+            sub >= 18u32 and sub <= 27u32 => {
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                self.try_load_vec_to_zmm(self.val_slot_of(v0), z0)!;
+                self.try_load_vec_to_zmm(self.val_slot_of(v1), z1)!;
+                sub match {
+                    18u32 => self.code.try_vpcmpeqb_kzz(k1, z0, z1, MergeOnlyMask.none)!,
+                    19u32 => self.code.try_vpcmpub_kzzi(k1, z0, z1, 4u8, MergeOnlyMask.none)!,
+                    20u32 => self.code.try_vpcmpub_kzzi(k1, z0, z1, 1u8, MergeOnlyMask.none)!,
+                    21u32 => self.code.try_vpcmpub_kzzi(k1, z0, z1, 2u8, MergeOnlyMask.none)!,
+                    22u32 => self.code.try_vpcmpub_kzzi(k1, z0, z1, 6u8, MergeOnlyMask.none)!,
+                    23u32 => self.code.try_vpcmpub_kzzi(k1, z0, z1, 5u8, MergeOnlyMask.none)!,
+                    24u32 => self.code.try_vpcmpgtb_kzz(k1, z1, z0, MergeOnlyMask.none)!,
+                    25u32 => self.code.try_vpcmpb_kzzi(k1, z0, z1, 2u8, MergeOnlyMask.none)!,
+                    26u32 => self.code.try_vpcmpgtb_kzz(k1, z0, z1, MergeOnlyMask.none)!,
+                    _ => self.code.try_vpcmpb_kzzi(k1, z0, z1, 5u8, MergeOnlyMask.none)!,
+                }
+                let dst_reg = self.try_acquire_reg()!;
+                let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
+                let rm = self.code.try_kmovq_rk(dst_reg, k1);
+                self.regs.unlock_reg(d_guard);
+                rm!;
+                self.bind_slot_reg(out_slot, dst_reg, true, false);
+            },
+            sub == 12u32 => {
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                self.try_load_vec_to_zmm(self.val_slot_of(v0), z0)!;
+                self.try_load_vec_to_zmm(self.val_slot_of(v1), z1)!;
+                let dst_off = self.ensure_vec_home_off_bytes(out_slot, 64u32)!;
+                self.code.try_mov_ri32(Gpr64.r11, 16u32)!;
+                self.code.try_vpbroadcastb_zr(z4, Gpr64.r11, WriteMask.none)!;
+                let q_imms = [0x00u8, 0x55u8, 0xAAu8, 0xFFu8];
+                self.code.try_vpxorq_zzz(z2, z2, z2, WriteMask.none)!;
+                for qi in 0usize..4usize {
+                    self.code.try_vshufi64x2_zzzi(z3, z0, z0, q_imms[qi].*, WriteMask.none)!;
+                    self.code.try_vpcmpub_kzzi(k1, z1, z4, 5u8, MergeOnlyMask.none)!;
+                    self.code.try_vpmovm2b_zk(z3, k1)!;
+                    -- Save clamped index into `z3` temporarily, reload q_tbl:
+                    self.code.try_vporq_zzz(z3, z1, z3, WriteMask.none)!;
+                    let z5 = ZmmReg.from_u8(5u8).unwrap();
+                    self.vec_used.* = (self.vec_used.*'bitvec or 0x0020u16'bitvec).as(u16);
+                    self.code.try_vshufi64x2_zzzi(z5, z0, z0, q_imms[qi].*, WriteMask.none)!;
+                    self.code.try_vpshufb_zzz(z3, z5, z3, WriteMask.none)!;
+                    self.code.try_vporq_zzz(z2, z2, z3, WriteMask.none)!;
+                    if qi < 3usize {
+                        self.code.try_vpsubb_zzz(z1, z1, z4, WriteMask.none)!;
+                    }
+                }
+                self.code.try_vmovdqu8_mz(MemAddr.disp(Gpr64.rbp, dst_off), z2, MergeOnlyMask.none)!;
+            },
+            sub >= 1u32 and sub <= 3u32 => {
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                self.try_load_vec_to_zmm(self.val_slot_of(v0), z0)!;
+                self.try_load_vec_to_zmm(self.val_slot_of(v1), z1)!;
+                let dst_off = self.ensure_vec_home_off_bytes(out_slot, 64u32)!;
+                sub match {
+                    1u32 =>
+                        when {
+                            lane_bits >= 64u32 => self.code.try_vpcmpeqq_kzz(k1, z0, z1, MergeOnlyMask.none)!,
+                            lane_bits >= 32u32 => self.code.try_vpcmpeqd_kzz(k1, z0, z1, MergeOnlyMask.none)!,
+                            lane_bits >= 16u32 => self.code.try_vpcmpeqw_kzz(k1, z0, z1, MergeOnlyMask.none)!,
+                            else => self.code.try_vpcmpeqb_kzz(k1, z0, z1, MergeOnlyMask.none)!,
+                        },
+                    2u32 =>
+                        when {
+                            lane_bits >= 64u32 => self.code.try_vpcmpgtq_kzz(k1, z0, z1, MergeOnlyMask.none)!,
+                            lane_bits >= 32u32 => self.code.try_vpcmpgtd_kzz(k1, z0, z1, MergeOnlyMask.none)!,
+                            lane_bits >= 16u32 => self.code.try_vpcmpgtw_kzz(k1, z0, z1, MergeOnlyMask.none)!,
+                            else => self.code.try_vpcmpgtb_kzz(k1, z0, z1, MergeOnlyMask.none)!,
+                        },
+                    _ => self.code.try_vpcmpub_kzzi(k1, z0, z1, 1u8, MergeOnlyMask.none)!,
+                }
+                when {
+                    lane_bits <= 8u32 => self.code.try_vpmovm2b_zk(z2, k1)!,
+                    lane_bits <= 16u32 => self.code.try_vpmovm2w_zk(z2, k1)!,
+                    else => {
+                        self.code.try_vpxorq_zzz(z0, z0, z0, WriteMask.none)!;
+                        self.code.try_vpternlogd_zzzi(z1, z1, z1, 0xFFu8, WriteMask.none)!;
+                        if lane_bits >= 64u32 {
+                            self.code.try_vpblendmq_zzz(z2, z0, z1, WriteMask.merge(ak1))!;
+                        } else {
+                            self.code.try_vpblendmd_zzz(z2, z0, z1, WriteMask.merge(ak1))!;
+                        }
+                    },
+                }
+                self.code.try_vmovdqu8_mz(MemAddr.disp(Gpr64.rbp, dst_off), z2, MergeOnlyMask.none)!;
+            },
+            sub >= 4u32 and sub <= 11u32 or sub == 40u32 or sub == 41u32 => {
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                self.try_load_vec_to_zmm(self.val_slot_of(v0), z0)!;
+                self.try_load_vec_to_zmm(self.val_slot_of(v1), z1)!;
+                let dst_off = self.ensure_vec_home_off_bytes(out_slot, 64u32)!;
+                sub match {
+                    4u32 => self.code.try_vpandq_zzz(z2, z0, z1, WriteMask.none)!,
+                    5u32 => self.code.try_vporq_zzz(z2, z0, z1, WriteMask.none)!,
+                    6u32 => self.code.try_vpxorq_zzz(z2, z0, z1, WriteMask.none)!,
+                    7u32 => self.code.try_vpandnq_zzz(z2, z0, z1, WriteMask.none)!,
+                    8u32 =>
+                        when {
+                            lane_bits >= 64u32 => self.code.try_vpaddq_zzz(z2, z0, z1, WriteMask.none)!,
+                            lane_bits >= 32u32 => self.code.try_vpaddd_zzz(z2, z0, z1, WriteMask.none)!,
+                            lane_bits >= 16u32 => self.code.try_vpaddw_zzz(z2, z0, z1, WriteMask.none)!,
+                            else => self.code.try_vpaddb_zzz(z2, z0, z1, WriteMask.none)!,
+                        },
+                    9u32 =>
+                        when {
+                            lane_bits >= 64u32 => self.code.try_vpsubq_zzz(z2, z0, z1, WriteMask.none)!,
+                            lane_bits >= 32u32 => self.code.try_vpsubd_zzz(z2, z0, z1, WriteMask.none)!,
+                            lane_bits >= 16u32 => self.code.try_vpsubw_zzz(z2, z0, z1, WriteMask.none)!,
+                            else => self.code.try_vpsubb_zzz(z2, z0, z1, WriteMask.none)!,
+                        },
+                    10u32 =>
+                        when {
+                            lane_bits >= 32u32 => self.code.try_vpminud_zzz(z2, z0, z1, WriteMask.none)!,
+                            lane_bits >= 16u32 => self.code.try_vpminuw_zzz(z2, z0, z1, WriteMask.none)!,
+                            else => self.code.try_vpminub_zzz(z2, z0, z1, WriteMask.none)!,
+                        },
+                    11u32 =>
+                        when {
+                            lane_bits >= 32u32 => self.code.try_vpmaxud_zzz(z2, z0, z1, WriteMask.none)!,
+                            lane_bits >= 16u32 => self.code.try_vpmaxuw_zzz(z2, z0, z1, WriteMask.none)!,
+                            else => self.code.try_vpmaxub_zzz(z2, z0, z1, WriteMask.none)!,
+                        },
+                    40u32 =>
+                        when {
+                            lane_bits >= 32u32 => self.code.try_vpminsd_zzz(z2, z0, z1, WriteMask.none)!,
+                            lane_bits >= 16u32 => self.code.try_vpminsw_zzz(z2, z0, z1, WriteMask.none)!,
+                            else => self.code.try_vpminsb_zzz(z2, z0, z1, WriteMask.none)!,
+                        },
+                    _ =>
+                        when {
+                            lane_bits >= 32u32 => self.code.try_vpmaxsd_zzz(z2, z0, z1, WriteMask.none)!,
+                            lane_bits >= 16u32 => self.code.try_vpmaxsw_zzz(z2, z0, z1, WriteMask.none)!,
+                            else => self.code.try_vpmaxsb_zzz(z2, z0, z1, WriteMask.none)!,
+                        },
+                }
+                self.code.try_vmovdqu8_mz(MemAddr.disp(Gpr64.rbp, dst_off), z2, MergeOnlyMask.none)!;
+            },
+            sub >= 51u32 and sub <= 54u32 => {
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                self.try_load_vec_to_zmm(self.val_slot_of(v0), z0)!;
+                self.try_load_vec_to_zmm(self.val_slot_of(v1), z1)!;
+                let dst_off = self.ensure_vec_home_off_bytes(out_slot, 64u32)!;
+                let double = lane_bits == 64u32;
+                let opcode = sub match {
+                    51u32 => 0x58u8,
+                    52u32 => 0x5Cu8,
+                    53u32 => 0x59u8,
+                    _ => 0x5Eu8,
+                }
+                self.code.try_packed_float_zzz(opcode, double, z2, z0, z1)!;
+                self.code.try_vmovdqu8_mz(MemAddr.disp(Gpr64.rbp, dst_off), z2, MergeOnlyMask.none)!;
+            },
+            else => return error X86CodegenErr.UnsupportedFlowOp,
+        }
+        self.last_written_slot.* = out_slot;
+    }
+
+    fn try_emit_simd_op_avx2_512(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        pkt: FlowPacket,
+        sub: u32,
+        lane_bits: u32,
+        lanes_aux: u32,
+        v0: FlowValId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        -- Safe 2x256-bit AVX2 fallback for 64B vectors on x86-64-v3 (ZERO EVEX bytes!).
+        self.vec_used.* = (self.vec_used.*'bitvec or 0x000Fu16'bitvec).as(u16);
+        self.used_avx2.* = true;
+        let y0 = YmmReg.from_u8(0u8).unwrap();
+        let y1 = YmmReg.from_u8(1u8).unwrap();
+        let y2 = YmmReg.from_u8(2u8).unwrap();
+        when {
+            sub == 0u32 => {
+                let s_guard = self.try_load_val(self.val_slot_of(v0))!;
+                let dst_off = self.ensure_vec_home_off_bytes(out_slot, 64u32) match {
+                    o! => o,
+                    error e => {
+                        self.release_use(s_guard);
+                        return error e;
+                    },
+                }
+                let r0 = self.code.try_vmovq_xr(y0.as_xmm(), s_guard.reg);
+                if r0 is error e do {
+                    self.release_use(s_guard);
+                    return error e;
+                }
+                let r1 = when {
+                    lane_bits >= 64u32 => self.code.try_vpbroadcastq_yx(y0, y0.as_xmm()),
+                    lane_bits >= 32u32 => self.code.try_vpbroadcastd_yx(y0, y0.as_xmm()),
+                    lane_bits >= 16u32 => self.code.try_vpbroadcastw_yx(y0, y0.as_xmm()),
+                    else => self.code.try_vpbroadcastb_yx(y0, y0.as_xmm()),
+                }
+                if r1 is error e do {
+                    self.release_use(s_guard);
+                    return error e;
+                }
+                let r2 = self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y0);
+                if r2 is error e do {
+                    self.release_use(s_guard);
+                    return error e;
+                }
+                let r3 = self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off + 32i32), y0);
+                self.release_use(s_guard);
+                r3!;
+            },
+            sub == 13u32 => {
+                self.try_load_vec_half_to_ymm(self.val_slot_of(v0), y0, 0i32)!;
+                self.try_load_vec_half_to_ymm(self.val_slot_of(v0), y1, 32i32)!;
+                let dst_reg = self.try_acquire_reg()!;
+                let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
+                let r0 = self.code.try_vpmovmskb_ry(dst_reg, y0);
+                if r0 is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    return error e;
+                }
+                let r1 = self.code.try_vpmovmskb_ry(Gpr64.r11, y1);
+                if r1 is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    return error e;
+                }
+                let r2 = self.code.try_shl_ri8(Gpr64.r11, 32u6);
+                if r2 is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    return error e;
+                }
+                let r3 = self.code.try_or_rr64(dst_reg, Gpr64.r11);
+                self.regs.unlock_reg(d_guard);
+                r3!;
+                self.regs.mark_used(Gpr64.r11);
+                self.bind_slot_reg(out_slot, dst_reg, true, false);
+            },
+            sub >= 18u32 and sub <= 27u32 => {
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let invert = sub matches 19u32 or 20u32 or 22u32 or 25u32 or 27u32;
+                let dst_reg = self.try_acquire_reg()!;
+                let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
+                for half in 0i32..2i32 {
+                    let off = half * 32i32;
+                    let r_l0 = self.try_load_vec_half_to_ymm(self.val_slot_of(v0), y0, off);
+                    if r_l0 is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        return error e;
+                    }
+                    let r_l1 = self.try_load_vec_half_to_ymm(self.val_slot_of(v1), y1, off);
+                    if r_l1 is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        return error e;
+                    }
+                    if sub == 18u32 or sub == 19u32 {
+                        let rc = self.code.try_vpcmpeqb_yyy(y2, y0, y1);
+                        if rc is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            return error e;
+                        }
+                    } else if sub == 20u32 or sub == 23u32 {
+                        let r_min = self.code.try_vpminub_yyy(y2, y0, y1);
+                        if r_min is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            return error e;
+                        }
+                        let r_eq = self.code.try_vpcmpeqb_yyy(y2, y2, y1);
+                        if r_eq is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            return error e;
+                        }
+                    } else if sub == 21u32 or sub == 22u32 {
+                        let r_min = self.code.try_vpminub_yyy(y2, y0, y1);
+                        if r_min is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            return error e;
+                        }
+                        let r_eq = self.code.try_vpcmpeqb_yyy(y2, y2, y0);
+                        if r_eq is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            return error e;
+                        }
+                    } else if sub == 24u32 or sub == 27u32 {
+                        let rc = self.code.try_vpcmpgtb_yyy(y2, y1, y0);
+                        if rc is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            return error e;
+                        }
+                    } else {
+                        let rc = self.code.try_vpcmpgtb_yyy(y2, y0, y1);
+                        if rc is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            return error e;
+                        }
+                    }
+                    if half == 0i32 {
+                        let rm0 = self.code.try_vpmovmskb_ry(dst_reg, y2);
+                        if rm0 is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            return error e;
+                        }
+                    } else {
+                        let rm1 = self.code.try_vpmovmskb_ry(Gpr64.r11, y2);
+                        if rm1 is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            return error e;
+                        }
+                        let rs = self.code.try_shl_ri8(Gpr64.r11, 32u6);
+                        if rs is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            return error e;
+                        }
+                        let ro = self.code.try_or_rr64(dst_reg, Gpr64.r11);
+                        if ro is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            return error e;
+                        }
+                    }
+                }
+                if invert {
+                    let rn = self.code.try_not_r64(dst_reg);
+                    if rn is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        return error e;
+                    }
+                }
+                self.regs.unlock_reg(d_guard);
+                self.regs.mark_used(Gpr64.r11);
+                self.bind_slot_reg(out_slot, dst_reg, true, false);
+            },
+            sub >= 1u32 and sub <= 3u32 => {
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let dst_off = self.ensure_vec_home_off_bytes(out_slot, 64u32)!;
+                let y3 = YmmReg.from_u8(3u8).unwrap();
+                if sub == 3u32 {
+                    self.code.try_vpcmpeqd_yyy(y3, y3, y3)!;
+                }
+                for half in 0i32..2i32 {
+                    let off = half * 32i32;
+                    self.try_load_vec_half_to_ymm(self.val_slot_of(v0), y0, off)!;
+                    self.try_load_vec_half_to_ymm(self.val_slot_of(v1), y1, off)!;
+                    if sub == 1u32 {
+                        when {
+                            lane_bits >= 64u32 => self.code.try_vpcmpeqq_yyy(y2, y0, y1)!,
+                            lane_bits >= 32u32 => self.code.try_vpcmpeqd_yyy(y2, y0, y1)!,
+                            lane_bits >= 16u32 => self.code.try_vpcmpeqw_yyy(y2, y0, y1)!,
+                            else => self.code.try_vpcmpeqb_yyy(y2, y0, y1)!,
+                        }
+                    } else if sub == 2u32 {
+                        when {
+                            lane_bits >= 64u32 => self.code.try_vpcmpgtq_yyy(y2, y0, y1)!,
+                            lane_bits >= 32u32 => self.code.try_vpcmpgtd_yyy(y2, y0, y1)!,
+                            lane_bits >= 16u32 => self.code.try_vpcmpgtw_yyy(y2, y0, y1)!,
+                            else => self.code.try_vpcmpgtb_yyy(y2, y0, y1)!,
+                        }
+                    } else {
+                        when {
+                            lane_bits >= 32u32 => {
+                                self.code.try_vpminud_yyy(y2, y0, y1)!;
+                                self.code.try_vpcmpeqd_yyy(y2, y2, y1)!;
+                            },
+                            lane_bits >= 16u32 => {
+                                self.code.try_vpminuw_yyy(y2, y0, y1)!;
+                                self.code.try_vpcmpeqw_yyy(y2, y2, y1)!;
+                            },
+                            else => {
+                                self.code.try_vpminub_yyy(y2, y0, y1)!;
+                                self.code.try_vpcmpeqb_yyy(y2, y2, y1)!;
+                            },
+                        }
+                        self.code.try_vpxor_yyy(y2, y2, y3)!;
+                    }
+                    self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off + off), y2)!;
+                }
+            },
+            sub == 12u32 => {
+                -- Branchless 64-byte `u8x64` cross-lane swizzle using pure YMM scratch registers (`y0..y6`).
+                if lane_bits > 8u32 {
+                    return error X86CodegenErr.UnsupportedFlowOp;
+                }
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let dst_off = self.ensure_vec_home_off_bytes(out_slot, 64u32)!;
+                let y3 = YmmReg.from_u8(3u8).unwrap();
+                let y4 = YmmReg.from_u8(4u8).unwrap();
+                let y5 = YmmReg.from_u8(5u8).unwrap();
+                let y6 = YmmReg.from_u8(6u8).unwrap();
+                let y7 = YmmReg.from_u8(7u8).unwrap();
+                -- Broadcast byte 16 into `y5`:
+                self.code.try_mov_ri32(Gpr64.r11, 16u32)!;
+                self.code.try_vmovq_xr(y5.as_xmm(), Gpr64.r11)!;
+                self.code.try_vpbroadcastb_yx(y5, y5.as_xmm())!;
+                self.regs.mark_used(Gpr64.r11);
+                let dup_lo = Perm2i128Ctrl.make(Perm2i128Lane.src1_lo, Perm2i128Lane.src1_lo);
+                let dup_hi = Perm2i128Ctrl.make(Perm2i128Lane.src1_hi, Perm2i128Lane.src1_hi);
+                for half in 0i32..2i32 {
+                    let off = half * 32i32;
+                    -- `y0` = current shifted indices for this 32B output half; `y6` = accumulator.
+                    self.try_load_vec_half_to_ymm(self.val_slot_of(v1), y0, off)!;
+                    for q in 0i32..4i32 {
+                        let tbl_half_off = if q < 2i32 { 0i32 } else { 32i32 }
+                        self.try_load_vec_half_to_ymm(self.val_slot_of(v0), y1, tbl_half_off)!;
+                        let ctrl = if q == 0i32 or q == 2i32 { dup_lo } else { dup_hi }
+                        self.code.try_vperm2i128_yyyi(y1, y1, y1, ctrl)!;
+                        -- `oob = (cur_idx >= 16)` unsigned <=> `min_u(cur_idx, 16) == 16`:
+                        self.code.try_vpminub_yyy(y2, y0, y5)!;
+                        self.code.try_vpcmpeqb_yyy(y2, y2, y5)!;
+                        self.code.try_vpor_yyy(y3, y0, y2)!;
+                        self.code.try_vpshufb_yyy(y4, y1, y3)!;
+                        if q == 0i32 {
+                            self.code.try_vpor_yyy(y6, y4, y4)!;
+                        } else {
+                            self.code.try_vpor_yyy(y6, y6, y4)!;
+                        }
+                        if q < 3i32 {
+                            self.code.try_vpsubb_yyy(y7, y0, y5)!;
+                            self.code.try_vpor_yyy(y0, y7, y7)!;
+                        }
+                    }
+                    self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off + off), y6)!;
+                }
+            },
+            sub == 15u32 => {
+                let tv? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let fv? = graph.packet_val_in(pkt, 2usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let dst_off = self.ensure_vec_home_off_bytes(out_slot, 64u32)!;
+                let y3 = YmmReg.from_u8(3u8).unwrap();
+                for half in 0i32..2i32 {
+                    let off = half * 32i32;
+                    self.try_load_vec_half_to_ymm(self.val_slot_of(v0), y0, off)!;
+                    self.try_load_vec_half_to_ymm(self.val_slot_of(tv), y1, off)!;
+                    self.try_load_vec_half_to_ymm(self.val_slot_of(fv), y2, off)!;
+                    self.code.try_vpblendvb_yyyy(y3, y2, y1, y0)!;
+                    self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off + off), y3)!;
+                }
+            },
+            sub == 17u32 => {
+                let dst_off = self.ensure_vec_home_off_bytes(out_slot, 64u32)!;
+                self.code.try_vpcmpeqd_yyy(y1, y1, y1)!;
+                for half in 0i32..2i32 {
+                    let off = half * 32i32;
+                    self.try_load_vec_half_to_ymm(self.val_slot_of(v0), y0, off)!;
+                    self.code.try_vpxor_yyy(y2, y0, y1)!;
+                    self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off + off), y2)!;
+                }
+            },
+            sub >= 4u32 and sub <= 11u32 or sub == 40u32 or sub == 41u32 => {
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let dst_off = self.ensure_vec_home_off_bytes(out_slot, 64u32)!;
+                for half in 0i32..2i32 {
+                    let off = half * 32i32;
+                    self.try_load_vec_half_to_ymm(self.val_slot_of(v0), y0, off)!;
+                    self.try_load_vec_half_to_ymm(self.val_slot_of(v1), y1, off)!;
+                    sub match {
+                        4u32 => self.code.try_vpand_yyy(y2, y0, y1)!,
+                        5u32 => self.code.try_vpor_yyy(y2, y0, y1)!,
+                        6u32 => self.code.try_vpxor_yyy(y2, y0, y1)!,
+                        7u32 => self.code.try_vpandn_yyy(y2, y0, y1)!,
+                        8u32 =>
+                            when {
+                                lane_bits >= 64u32 => self.code.try_vpaddq_yyy(y2, y0, y1)!,
+                                lane_bits >= 32u32 => self.code.try_vpaddd_yyy(y2, y0, y1)!,
+                                lane_bits >= 16u32 => self.code.try_vpaddw_yyy(y2, y0, y1)!,
+                                else => self.code.try_vpaddb_yyy(y2, y0, y1)!,
+                            },
+                        9u32 =>
+                            when {
+                                lane_bits >= 64u32 => self.code.try_vpsubq_yyy(y2, y0, y1)!,
+                                lane_bits >= 32u32 => self.code.try_vpsubd_yyy(y2, y0, y1)!,
+                                lane_bits >= 16u32 => self.code.try_vpsubw_yyy(y2, y0, y1)!,
+                                else => self.code.try_vpsubb_yyy(y2, y0, y1)!,
+                            },
+                        10u32 =>
+                            when {
+                                lane_bits >= 32u32 => self.code.try_vpminud_yyy(y2, y0, y1)!,
+                                lane_bits >= 16u32 => self.code.try_vpminuw_yyy(y2, y0, y1)!,
+                                else => self.code.try_vpminub_yyy(y2, y0, y1)!,
+                            },
+                        11u32 =>
+                            when {
+                                lane_bits >= 32u32 => self.code.try_vpmaxud_yyy(y2, y0, y1)!,
+                                lane_bits >= 16u32 => self.code.try_vpmaxuw_yyy(y2, y0, y1)!,
+                                else => self.code.try_vpmaxub_yyy(y2, y0, y1)!,
+                            },
+                        40u32 =>
+                            when {
+                                lane_bits >= 32u32 => self.code.try_vpminsd_yyy(y2, y0, y1)!,
+                                lane_bits >= 16u32 => self.code.try_vpminsw_yyy(y2, y0, y1)!,
+                                else => self.code.try_vpminsb_yyy(y2, y0, y1)!,
+                            },
+                        _ =>
+                            when {
+                                lane_bits >= 32u32 => self.code.try_vpmaxsd_yyy(y2, y0, y1)!,
+                                lane_bits >= 16u32 => self.code.try_vpmaxsw_yyy(y2, y0, y1)!,
+                                else => self.code.try_vpmaxsb_yyy(y2, y0, y1)!,
+                            },
+                    }
+                    self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off + off), y2)!;
+                }
+            },
+            else => return error X86CodegenErr.UnsupportedFlowOp,
+        }
+        self.last_written_slot.* = out_slot;
+    }
+
     fn try_emit_simd_op(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -872,7 +1549,7 @@ where
         requires FA :- Allocator,
         quote fa: lift *FA,
     {
-        -- Track-1 AVX2 + baseline scalar SIMD op backed by 32B stack home slots.
+        -- Track-1 AVX-512BW / AVX2 / baseline scalar SIMD op backed by stack home slots.
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
         let sub = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
         let lane_bits = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
@@ -881,6 +1558,16 @@ where
         let packet_bytes = packet_lane * simd_effective_lanes(lanes_aux, packet_lane);
         let imm_u32 = graph.packet_aux(pkt, 3usize).unwrap_or(0u32);
         let v0? = graph.packet_val_in(pkt, 0usize) else { return error X86CodegenErr.MalformedFlowGraph; }
+        if packet_bytes > 32u32 {
+            if self.has_avx512bw() {
+                self.try_emit_simd_op_avx512(graph, pkt, sub, lane_bits, lanes_aux, imm_u32, v0, out_slot)!;
+                return;
+            }
+            if self.features.avx2.* {
+                self.try_emit_simd_op_avx2_512(graph, pkt, sub, lane_bits, lanes_aux, v0, out_slot)!;
+                return;
+            }
+        }
         if not self.features.avx2.* {
             self.try_emit_simd_op_baseline(graph, pkt, sub, lane_bits, lanes_aux, imm_u32, v0, out_slot)!;
             return;
@@ -1686,6 +2373,42 @@ where
             let vec_v? = graph.packet_val_in(pkt, 2usize) else {
                 return error X86CodegenErr.MalformedFlowGraph;
             }
+            if width_b > 32u32 and self.has_avx512bw() and simd_lane_bytes(lane_bits) == 1u32 {
+                self.vec_used.* = (self.vec_used.*'bitvec or 0x0001u16'bitvec).as(u16);
+                self.used_avx2.* = true;
+                let z0 = ZmmReg.from_u8(0u8).unwrap();
+                let k1 = KMaskReg.k1;
+                let ak1 = ActiveMaskReg.k1;
+                self.try_materialize_slot_into(self.val_slot_of(mask_v), Gpr64.r11)!;
+                self.code.try_kmovq_kr(k1, Gpr64.r11)!;
+                self.try_load_vec_to_zmm(self.val_slot_of(vec_v), z0)!;
+                let p_guard = self.try_load_val(self.val_slot_of(ptr_v))!;
+                let addr = MemAddr.disp(p_guard.reg, disp);
+                if mode == 4u32 {
+                    let dst_off = self.ensure_vec_home_off_bytes(out_slot, 64u32) match {
+                        o! => o,
+                        error e => {
+                            self.release_use(p_guard);
+                            return error e;
+                        },
+                    }
+                    let r_ld = self.code.try_vmovdqu8_zm(z0, addr, WriteMask.merge(ak1));
+                    if r_ld is error e do {
+                        self.release_use(p_guard);
+                        return error e;
+                    }
+                    let r_st =
+                        self.code.try_vmovdqu8_mz(MemAddr.disp(Gpr64.rbp, dst_off), z0, MergeOnlyMask.none);
+                    self.release_use(p_guard);
+                    r_st!;
+                    self.last_written_slot.* = out_slot;
+                } else {
+                    let r_st = self.code.try_vmovdqu8_mz(addr, z0, MergeOnlyMask.merge(ak1));
+                    self.release_use(p_guard);
+                    r_st!;
+                }
+                return;
+            }
             self
                 .try_emit_simd_masked_mem(
                     ptr_v,
@@ -1697,6 +2420,58 @@ where
                     lane_bits,
                     out_slot,
                 )!;
+            return;
+        }
+
+        if width_b > 32u32 and self.has_avx512bw() {
+            self.vec_used.* = (self.vec_used.*'bitvec or 0x0001u16'bitvec).as(u16);
+            self.used_avx2.* = true;
+            let z0 = ZmmReg.from_u8(0u8).unwrap();
+            let p_guard = self.try_load_val(self.val_slot_of(ptr_v))!;
+            let addr = MemAddr.disp(p_guard.reg, disp);
+            if mode == 0u32 or mode == 1u32 {
+                let dst_off = self.ensure_vec_home_off_bytes(out_slot, 64u32) match {
+                    o! => o,
+                    error e => {
+                        self.release_use(p_guard);
+                        return error e;
+                    },
+                }
+                let ld_res = if mode == 1u32 {
+                    self.code.try_vmovdqa64_zm(z0, addr, WriteMask.none)
+                } else {
+                    self.code.try_vmovdqu8_zm(z0, addr, WriteMask.none)
+                }
+                if ld_res is error e do {
+                    self.release_use(p_guard);
+                    return error e;
+                }
+                let st_home =
+                    self.code.try_vmovdqu8_mz(MemAddr.disp(Gpr64.rbp, dst_off), z0, MergeOnlyMask.none);
+                self.release_use(p_guard);
+                st_home!;
+                self.last_written_slot.* = out_slot;
+            } else if mode == 2u32 or mode == 3u32 {
+                let vec_v? = graph.packet_val_in(pkt, 1usize) else {
+                    self.release_use(p_guard);
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let lh = self.try_load_vec_to_zmm(self.val_slot_of(vec_v), z0);
+                if lh is error e do {
+                    self.release_use(p_guard);
+                    return error e;
+                }
+                let st_res = if mode == 3u32 {
+                    self.code.try_vmovdqa64_mz(addr, z0, MergeOnlyMask.none)
+                } else {
+                    self.code.try_vmovdqu8_mz(addr, z0, MergeOnlyMask.none)
+                }
+                self.release_use(p_guard);
+                st_res!;
+            } else {
+                self.release_use(p_guard);
+                return error X86CodegenErr.UnsupportedFlowOp;
+            }
             return;
         }
 
@@ -1821,6 +2596,66 @@ where
         self.used_avx2.* = true;
         let y0 = YmmReg.from_u8(0u8).unwrap();
         let p_guard = self.try_load_val(self.val_slot_of(ptr_v))!;
+        if width_b > 32u32 {
+            -- 2x256-bit AVX2 fallback for 64B load/store when AVX-512BW is not enabled.
+            if mode == 0u32 or mode == 1u32 {
+                let dst_off = self.ensure_vec_home_off_bytes(out_slot, 64u32) match {
+                    o! => o,
+                    error e => {
+                        self.release_use(p_guard);
+                        return error e;
+                    },
+                }
+                for half in 0i32..2i32 {
+                    let off = half * 32i32;
+                    let a_h = MemAddr.disp(p_guard.reg, disp + off);
+                    let r_ld = if mode == 1u32 {
+                        self.code.try_vmovdqa_ym(y0, a_h)
+                    } else {
+                        self.code.try_vmovdqu_ym(y0, a_h)
+                    }
+                    if r_ld is error e do {
+                        self.release_use(p_guard);
+                        return error e;
+                    }
+                    let r_st = self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off + off), y0);
+                    if r_st is error e do {
+                        self.release_use(p_guard);
+                        return error e;
+                    }
+                }
+                self.release_use(p_guard);
+                self.last_written_slot.* = out_slot;
+            } else if mode == 2u32 or mode == 3u32 {
+                let vec_v? = graph.packet_val_in(pkt, 1usize) else {
+                    self.release_use(p_guard);
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                for half in 0i32..2i32 {
+                    let off = half * 32i32;
+                    let r_lh = self.try_load_vec_half_to_ymm(self.val_slot_of(vec_v), y0, off);
+                    if r_lh is error e do {
+                        self.release_use(p_guard);
+                        return error e;
+                    }
+                    let a_h = MemAddr.disp(p_guard.reg, disp + off);
+                    let r_st = if mode == 3u32 {
+                        self.code.try_vmovdqa_my(a_h, y0)
+                    } else {
+                        self.code.try_vmovdqu_my(a_h, y0)
+                    }
+                    if r_st is error e do {
+                        self.release_use(p_guard);
+                        return error e;
+                    }
+                }
+                self.release_use(p_guard);
+            } else {
+                self.release_use(p_guard);
+                return error X86CodegenErr.UnsupportedFlowOp;
+            }
+            return;
+        }
         let addr = MemAddr.disp(p_guard.reg, disp);
         if mode == 0u32 or mode == 1u32 {
             let dst_off = self.ensure_vec_home_off(out_slot) match {

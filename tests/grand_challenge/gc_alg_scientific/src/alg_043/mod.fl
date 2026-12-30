@@ -32,6 +32,7 @@ fn store(out: DenseView, i: usize, j: usize, sum: Lane, scale: f64) {
 
 -- The packed right panel supplies eight consecutive columns. The
 -- corresponding four left entries are reused for both vectors.
+^attrs.pipeline.profile(.max_opt)
 fn kernel(a: Slice<f64>, b: Slice<f64>, len: usize, out: DenseView, i: usize, j: usize, scale: f64) {
     var p0 = Lane.zero();
     var p1 = Lane.zero();

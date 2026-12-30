@@ -508,6 +508,218 @@ fn map_request(
     req
 }
 
+-- Extract a compact single-line signature header without copying giant bodies
+-- (e.g., 21,920-variant enums) for location-only queries.
+fn compact_header(map: *SourceMap, span: DiagSpan) -> &map.buffer() str {
+    let input? = map.text(span.file) else { return ""; }
+    let start = span.start.as(usize);
+    return "" while start >= input.len();
+    let limit = (start + span.len.as(usize)).min(input.len());
+    let max_end = (start + 256usize).min(limit);
+    let bytes = luna_base.str_as_bytes(input);
+    var end = start;
+    while end < max_end {
+        let b = bytes[end].*;
+        break while b == 10u8 or b == 13u8 or b == 123u8;
+        end += 1usize;
+    }
+    while end > start and not input.is_char_boundary(end.as(u64)) {
+        end -= 1usize;
+    }
+    input.slice(start.as(u64), end.as(u64)).unwrap_or("").trim()
+}
+
+fn unwrap_nominal(
+    fc: *Fcu,
+    start: luna_pool.TermId,
+    .follow_fn_return: bool = true,
+) -> ?luna_base.DeclId {
+    var term = start;
+    var steps = 0usize;
+    while fc.pool.contains(term) and steps < 64usize {
+        steps += 1usize;
+        fc.pool.tag_of(term) match {
+            .trait_object_nullary => return luna_base.DeclId.new(fc.pool.data_of(term)),
+            .trait_object => return luna_base.DeclId.new(fc.pool.extra_word(term, 0usize)?),
+            .pointer
+            or .optional
+            or .lift_op
+            or .pure_function
+            or .unsafe_function
+            or .comptime_function => {
+                term = luna_pool.TermId.from_raw(fc.pool.data_of(term))?;
+            },
+            .function if follow_fn_return => {
+                term = luna_pool.TermId.from_raw(fc.pool.extra_word(term, 0usize)?)?;
+            },
+            .error_qualified or .effect_qualified => {
+                term = luna_pool.TermId.from_raw(fc.pool.extra_word(term, 0usize)?)?;
+            },
+            _ => return luna_resolution.nominal_head(fc, term),
+        }
+    }
+    null
+}
+
+fn is_nominal_decl_kind(kind: str) -> bool {
+    kind
+        matches "struct_def"
+        or "enum_def"
+        or "trait_def"
+        or "union_def"
+        or "newtype_def"
+        or "effect_def"
+        or "effect_enum_def"
+}
+
+fn render_type_definition(
+    req: SemanticRequest,
+    map: *SourceMap,
+    fc: *Fcu,
+    hits: *Vec<Hit>,
+    file: FileId,
+    tree: *luna_resolve.ModuleTree,
+    lookup: *outline.Lookup,
+    out: *String,
+    infer_types: bool,
+) -> !DriverErr void {
+    out.push_str("[");
+    let hit = locate(hits, lookup, fc.strings, req, file)!;
+    let pos = req.offset.ok_or(DriverErr.InvalidRequest)!;
+    var target: ?Hit = null;
+    if hit is row? do {
+        let def_opt = declaration(hits, lookup, row.target);
+        var binding: ?SymId = null;
+        if row.definition and (row.target matches .lexical(_, _)) {
+            binding = row.spelling;
+        }
+        var is_callable = false;
+        var is_nominal = false;
+        var is_alias = false;
+        var decl_id: ?luna_base.DeclId = null;
+        if def_opt is def? do {
+            let kind = if def.kind is k? do { fc.strings.get(k).unwrap_or("") } else { "" }
+            if def.target is .declared(d) do {
+                decl_id = d;
+                if
+                    lookup.calls.declarations.contains_key(d)
+                        or (kind matches "fn_def" or "fn_decl" or "nf_head" or "where_template")
+                {
+                    is_callable = true;
+                } else if is_nominal_decl_kind(kind) {
+                    is_nominal = true;
+                } else if kind == "typealias_def" {
+                    is_alias = true;
+                }
+            }
+        }
+        if is_nominal {
+            target = def_opt;
+        } else if is_alias {
+            if decl_id is d? do {
+                if fc.decls.signature(d) is sig? do {
+                    if unwrap_nominal(fc, sig.term(), .follow_fn_return = false) is underlying? do {
+                        target = declaration(hits, lookup, .declared(underlying));
+                    }
+                }
+            }
+            if target.is_none() {
+                target = def_opt;
+            }
+        } else if is_callable {
+            -- On a function or function alias, jump to its nominal return type
+            -- (or return [] for primitive return types), never back to the function itself.
+            var checked_sig = false;
+            if decl_id is d? do {
+                if fc.decls.signature(d) is sig? do {
+                    checked_sig = true;
+                    if unwrap_nominal(fc, sig.term(), .follow_fn_return = true) is ret_decl? do {
+                        target = declaration(hits, lookup, .declared(ret_decl));
+                    }
+                } else if lookup.members.returns.get(d) is ret_decl? do {
+                    if declaration(hits, lookup, .declared(ret_decl)) is ret_hit? do {
+                        let rk = if ret_hit.kind is k? do { fc.strings.get(k).unwrap_or("") } else { "" }
+                        if is_nominal_decl_kind(rk) {
+                            target = ret_hit;
+                        }
+                    }
+                }
+            }
+            if not checked_sig and target.is_none() and infer_types {
+                if query_type.infer_type(fc, file, pos, null, lookup) is ty? do {
+                    if unwrap_nominal(fc, ty.core, .follow_fn_return = true) is ret_decl? do {
+                        target = declaration(hits, lookup, .declared(ret_decl));
+                    }
+                }
+            }
+        } else {
+            -- Local variable, parameter, field, or constant: resolve its nominal type.
+            var inferred_ok = false;
+            if infer_types {
+                if query_type.infer_type(fc, file, pos, binding, lookup) is ty? do {
+                    inferred_ok = true;
+                    if unwrap_nominal(fc, ty.core, .follow_fn_return = true) is nominal_decl? do {
+                        target = declaration(hits, lookup, .declared(nominal_decl));
+                    }
+                }
+            }
+            if not inferred_ok and target.is_none() {
+                if decl_id is d? do {
+                    if fc.decls.signature(d) is sig? do {
+                        inferred_ok = true;
+                        if unwrap_nominal(fc, sig.term(), .follow_fn_return = true) is nominal_decl? do {
+                            target = declaration(hits, lookup, .declared(nominal_decl));
+                        }
+                    }
+                }
+            }
+            if not inferred_ok and target.is_none() {
+                if def_opt is def? do {
+                    if def.target matches .lexical(_, _) {
+                        if tree.module_for_file(file) is owner? do {
+                            var caller = owner;
+                            if lookup.members.context(file, row.span.start.as(usize)) is context? do {
+                                caller = context.module;
+                            }
+                            if lookup.members.local_type(tree, caller, def) is nominal_decl? do {
+                                if declaration(hits, lookup, .declared(nominal_decl)) is nom_hit? do {
+                                    let nk = if nom_hit.kind is k? do { fc.strings.get(k).unwrap_or("") } else { "" }
+                                    if is_nominal_decl_kind(nk) {
+                                        target = nom_hit;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if infer_types {
+        if query_type.infer_type(fc, file, pos, null, lookup) is ty? do {
+            if unwrap_nominal(fc, ty.core, .follow_fn_return = true) is nominal_decl? do {
+                target = declaration(hits, lookup, .declared(nominal_decl));
+            }
+        }
+    }
+    if target is resolved? do {
+        let span = tree.original_span(resolved.span);
+        if map.name(span.file) is path? do {
+            var positions = rpc_text.EditorPositions {}
+            if positions.ref.locate(map, span.file, span.start.as(usize)) is start? do {
+                if positions.ref.locate(map, span.file, span.end().as(usize)) is end? do {
+                    let uri = rpc_text.uri(path);
+                    out.push_str("{\"uri\":");
+                    json_output.json_quote(out, uri.as_str());
+                    out.push_str(",\"range\":");
+                    rpc_text.range(out, start, end);
+                    out.push_str("}");
+                }
+            }
+        }
+    }
+    out.push_str("]");
+}
+
 fn render(
     cmd: DriverCommand,
     input: SemanticRequest,
@@ -524,6 +736,20 @@ fn render(
 ) -> !DriverErr void {
     let req = map_request(input, file, tree)!;
     if req.editor is editor? do {
+        if editor matches .type_definition {
+            cancellation.checkpoint(cancel)!;
+            return render_type_definition(
+                req,
+                map,
+                fc,
+                hits,
+                file.ok_or(DriverErr.InvalidRequest)!,
+                tree,
+                lookup,
+                out,
+                infer_types,
+            );
+        }
         return editor_queries
             .render(
                 editor,
@@ -637,13 +863,23 @@ fn render(
             declaration(hits, lookup, row.target).unwrap_or(row)
         }
 
-        var detail = String.from_str(query_output.text(map, def.body));
-        if not ty.is_empty() {
-            detail = String.from_str(ty.as_str());
-        }
-
-        if cmd == .rename_cmd {
-            detail = String.from_str(req.replacement);
+        let detail = if cmd == .rename_cmd {
+            req.replacement
+        } else if not ty.is_empty() {
+            ty.as_str()
+        } else if
+            cmd
+                matches .query_cmd(.def_q)
+                or .query_cmd(.refs_q)
+                or .query_cmd(.impls_q)
+                or .outline_cmd
+                or .query_cmd(.symbol_q)
+        {
+            compact_header(map, def.body)
+        } else if def.body.len <= 256u32 {
+            query_output.text(map, def.body)
+        } else {
+            compact_header(map, def.body)
         }
 
         var shown = row;
@@ -651,7 +887,7 @@ fn render(
             shown.span = tree.original_span(row.span);
             shown.generated = shown.span.expansion.is_some();
         }
-        query_output.show(map, pool, shown, detail.as_str(), opts.format, out)!;
+        query_output.show(map, pool, shown, detail, opts.format, out)!;
     }
     if opts.format == .json {
         out.push_str("]}");

@@ -583,11 +583,21 @@ fn expand_term(fcu: &Fcu, term: TermId, work: &mut Work) {
             work.push(Part::Term(inner));
         }
         TermData::ValRecord(fields) => {
-            work.push(Part::Byte(44));
-            work.push(Part::Word(fields.len() as u32));
-            for (s, t) in fields {
-                work.push(Part::Symbol(s));
-                work.push(Part::Term(t));
+            if let Some(typed) = pool.view_typed_record(term) {
+                work.push(Part::Byte(54));
+                work.push(Part::Word(typed.len() as u32));
+                for (s, ty, t) in typed {
+                    work.push(Part::Symbol(s));
+                    work.push(Part::Term(ty));
+                    work.push(Part::Term(t));
+                }
+            } else {
+                work.push(Part::Byte(44));
+                work.push(Part::Word(fields.len() as u32));
+                for (s, t) in fields {
+                    work.push(Part::Symbol(s));
+                    work.push(Part::Term(t));
+                }
             }
         }
         TermData::ValError { ty, label, value } => {

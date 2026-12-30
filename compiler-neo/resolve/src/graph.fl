@@ -29,6 +29,7 @@ struct Request {
     requirement: ?SymId,
     inherited: bool,
     dev: bool,
+    feature_slot: ?usize = null,
 }
 
 derive Clone, Copy for Request;
@@ -37,9 +38,15 @@ struct Edge {
     alias: SymId,
     to: usize,
     dev: bool,
+    feature_slot: ?usize = null,
 }
 
 derive Clone, Copy for Edge;
+
+struct ProviderBinding {
+    requester_path: String,
+    entries: Vec<manifest.TypedFeatureEntry>,
+}
 
 struct Node {
     name: SymId,
@@ -55,6 +62,11 @@ struct Node {
     selected_root: bool = false,
     default_member: bool = false,
     id: ?PackageId,
+    build_mode: ?luna_base.BuildMode = null,
+    feature_params: Vec<manifest.FeatureParamSpec> = Vec<manifest.FeatureParamSpec>.new(),
+    accepted_features: Vec<manifest.TypedFeatureEntry> = Vec<manifest.TypedFeatureEntry>.new(),
+    provider_bindings: Vec<ProviderBinding> = Vec<ProviderBinding>.new(),
+    extra_digest: luna_base.Digest128 = luna_base.Digest128.ZERO,
 }
 
 impl Node {
@@ -91,6 +103,8 @@ struct Graph {
     vfs: ?*Vfs = null,
     inputs: ?*GraphInputs = null,
     issue: ?*manifest.ManifestIssue = null,
+    conflict_note: String = String.new(),
+    request_features: Vec<Vec<manifest.TypedFeatureEntry>> = Vec<Vec<manifest.TypedFeatureEntry>>.new(),
 }
 
 impl Graph {
@@ -133,13 +147,36 @@ impl Graph {
     }
 
     fn request(*self, dep: DepSpec, dev: bool) -> !ManifestErr Request {
+        let alias = self.intern(dep.ref.alias.as_str())!;
+        let name = self.intern(dep.ref.package_name.as_str())!;
+        var slot: ?usize = null;
+        if not dep.ref.typed_features.is_empty() {
+            slot = self.request_features.len();
+            self.request_features.push(dep.typed_features);
+        } else if not dep.ref.features.is_empty() {
+            -- Preserve legacy string feature lists as typed `bool = true` entries.
+            var legacy = Vec<manifest.TypedFeatureEntry>.with_capacity(dep.ref.features.len());
+            for i in 0usize..dep.ref.features.len() {
+                var e = manifest.TypedFeatureEntry {
+                    key: String.from_str(dep.ref.features[i].as_str()),
+                    kind: .bool_val,
+                    type_name: String.from_str("bool"),
+                    bool_value: true,
+                }
+                let _ = e.ref.compute_digest();
+                legacy.push(e);
+            }
+            slot = self.request_features.len();
+            self.request_features.push(legacy);
+        }
         Request {
-            alias: self.intern(dep.ref.alias.as_str())!,
-            name: self.intern(dep.ref.package_name.as_str())!,
+            alias: alias,
+            name: name,
             path: self.take_text(dep.path)!,
             requirement: self.take_text(dep.version_req)!,
             inherited: dep.from_workspace,
             dev: dev,
+            feature_slot: slot,
         }
     }
 
@@ -154,25 +191,39 @@ impl Graph {
     fn load_sysroot(*self, dir: str) -> !ManifestErr void {
         let names = ["attrs", "verification", "builtin", "meta", "build", "std"];
         for i in 0usize..names.len() {
-            let path = join_paths(dir, names[i].*);
-            let root = canonical(path.as_str(), .inputs = self.inputs.*)! {
-                _ => return error ManifestErr.MissingSysroot,
-            }
-            let entry = join_paths(root.as_str(), "lib.fl");
-            return error ManifestErr.MissingSysroot while not paths
-                .path_present(self.vfs.*, entry.as_str(), self.inputs.*);
-            var node =
-                Node
-                    .new(
-                        self.intern(names[i].*)!,
-                        self.intern(root.as_str())!,
-                        self.intern(entry.as_str())!,
-                    );
-            node.sysroot = true;
-            node.selected = true;
-            let _ = self.insert(node)!;
+            let pkg_name = names[i].*;
+            self.load_sysroot_entry(dir, pkg_name)!;
         }
         self.sysroot_count.* = self.nodes.len();
+    }
+
+    fn load_sysroot_5(*self, dir: str) -> !ManifestErr void {
+        let names = ["attrs", "verification", "builtin", "meta", "build"];
+        for i in 0usize..names.len() {
+            let pkg_name = names[i].*;
+            self.load_sysroot_entry(dir, pkg_name)!;
+        }
+        self.sysroot_count.* = self.nodes.len();
+    }
+
+    fn load_sysroot_entry(*self, dir: str, pkg_name: str) -> !ManifestErr void {
+        let path = join_paths(dir, pkg_name);
+        let root = canonical(path.as_str(), .inputs = self.inputs.*)! {
+            _ => return error ManifestErr.MissingSysroot,
+        }
+        let entry = join_paths(root.as_str(), "lib.fl");
+        return error ManifestErr.MissingSysroot while not paths
+            .path_present(self.vfs.*, entry.as_str(), self.inputs.*);
+        var node =
+            Node
+                .new(
+                    self.intern(pkg_name)!,
+                    self.intern(root.as_str())!,
+                    self.intern(entry.as_str())!,
+                );
+        node.sysroot = true;
+        node.selected = true;
+        let _ = self.insert(node)!;
     }
 
     fn load(*self, path: str) -> !ManifestErr usize {
@@ -205,6 +256,9 @@ impl Graph {
         node.namespace = self.take_text(pkg.namespace)!;
         node.version = self.take_text(pkg.version)!;
         node.implicit_prelude = pkg.implicit_prelude;
+        node.build_mode = pkg.build_mode;
+        node.extra_digest = manifest.digest_feature_entries(pkg.extra_entries.as_slice());
+        node.feature_params = pkg.feature_params;
         for dep in pkg.dependencies {
             node.requests.push(self.request(dep, false)!);
         }
@@ -283,6 +337,105 @@ impl Graph {
         self.pending.push(idx);
     }
 
+    fn record_provider_features(
+        *self,
+        requester_idx: usize,
+        alias: SymId,
+        target_idx: usize,
+        feature_slot: ?usize,
+    ) -> !ManifestErr void {
+        var req_entries = Vec<manifest.TypedFeatureEntry>.new();
+        if feature_slot is slot? do {
+            let src = self.request_features[slot];
+            for i in 0usize..src.len() {
+                req_entries.push(src[i].clone_entry());
+            }
+        }
+        let requester_name = String.from_str(self.text(self.nodes[requester_idx].name.*));
+        let provider_name = String.from_str(self.text(self.nodes[target_idx].name.*));
+        let alias_text = String.from_str(self.text(alias));
+        let req_path =
+            std
+                .fmt
+                .format("{} --({})--> {}", requester_name.as_str(), alias_text.as_str(), provider_name.as_str());
+
+        -- Validate against provider's declared `FeatureParam` contracts.
+        var contract_detail = String.new();
+        manifest
+            .validate_feature_contracts(
+                self.nodes[target_idx].feature_params.as_slice(),
+                req_entries.as_slice(),
+                .detail = contract_detail.ref,
+            )! {
+            e => {
+                self.conflict_note.* = contract_detail;
+                return error e;
+            },
+        }
+
+        -- Check compatibility with any previous requester of this provider.
+        -- Until multi-instance coexistence rules are settled (§9 #2), reject
+        -- conflicting provider arguments and report BOTH requesting paths.
+        if not self.nodes[target_idx].provider_bindings.is_empty() {
+            let prev = self.nodes[target_idx].provider_bindings[0usize];
+            for i in 0usize..req_entries.len() {
+                let incoming = req_entries[i];
+                for j in 0usize..prev.entries.len() {
+                    let existing = prev.entries[j];
+                    continue while existing.key.as_str() != incoming.key.as_str();
+                    if not existing.value_eq(incoming) {
+                        self.conflict_note.* = std
+                            .fmt
+                            .format(
+                                "conflicting feature `.{}` for provider `{}` between `{}` and `{}`",
+                                incoming.key.as_str(),
+                                provider_name.as_str(),
+                                prev.requester_path.as_str(),
+                                req_path.as_str(),
+                            );
+                        return error ManifestErr.ConflictingFeatureArgs;
+                    }
+                }
+            }
+        }
+
+        -- Merge non-conflicting accepted features into the provider node.
+        for i in 0usize..req_entries.len() {
+            let incoming = req_entries[i];
+            var found = false;
+            for j in 0usize..self.nodes[target_idx].accepted_features.len() {
+                if self.nodes[target_idx].accepted_features[j].key.as_str() == incoming.key.as_str() {
+                    if not self.nodes[target_idx].accepted_features[j].value_eq(incoming) {
+                        let prev_path = if not self.nodes[target_idx].provider_bindings.is_empty() {
+                            self.nodes[target_idx].provider_bindings[0usize].requester_path.as_str()
+                        } else {
+                            provider_name.as_str()
+                        }
+                        self.conflict_note.* = std
+                            .fmt
+                            .format(
+                                "conflicting feature `.{}` for provider `{}` between `{}` and `{}`",
+                                incoming.key.as_str(),
+                                provider_name.as_str(),
+                                prev_path,
+                                req_path.as_str(),
+                            );
+                        return error ManifestErr.ConflictingFeatureArgs;
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if not found {
+                self.nodes[target_idx].accepted_features.push(incoming.clone_entry());
+            }
+        }
+        self
+            .nodes[target_idx]
+            .provider_bindings
+            .push(ProviderBinding { requester_path: req_path, entries: req_entries });
+    }
+
     fn connect(*self, primary: usize, dev: bool) -> !ManifestErr void {
         self.nodes[primary].selected_root.* = true;
         self.select_node(primary);
@@ -294,8 +447,19 @@ impl Graph {
                 let request = self.nodes[idx].requests[i].*;
                 continue while request.dev and (not self.nodes[idx].selected_root.* or not dev);
                 let target? = self.resolve(dir, request)! else { continue; }
+                self.record_provider_features(idx, request.alias, target, request.feature_slot)!;
                 self.select_node(target);
-                self.nodes[idx].edges.push(Edge { alias: request.alias, to: target, dev: request.dev });
+                self
+                    .nodes[idx]
+                    .edges
+                    .push(
+                        Edge {
+                            alias: request.alias,
+                            to: target,
+                            dev: request.dev,
+                            feature_slot: request.feature_slot,
+                        },
+                    );
             }
         }
     }
@@ -444,6 +608,31 @@ impl Graph {
         hash.finish_128()
     }
 
+    fn package_config_digest(*self, src: *Node) -> luna_base.Digest128 {
+        var hash = luna_base.Blake3Hasher.new();
+        hash.write_str("luna.pkg-config.v1");
+        let name = self.text(src.name.*);
+        hash.write_u64(name.len().as(u64));
+        hash.write_str(name);
+        let entry = self.text(src.entry.*);
+        hash.write_u64(entry.len().as(u64));
+        hash.write_str(entry);
+        hash.write_u32(src.implicit_prelude.*.select(1u32, 0u32));
+        hash.write_u64(src.edges.len().as(u64));
+        for j in 0usize..src.edges.len() {
+            let edge = src.edges[j].*;
+            let alias = self.text(edge.alias);
+            hash.write_u64(alias.len().as(u64));
+            hash.write_str(alias);
+            let target_id = self.nodes[edge.to].id.*.unwrap();
+            hash.write_u32(target_id.raw_u16().as(u32));
+            hash.write_u32(edge.dev.select(1u32, 0u32));
+        }
+        var feat_digest = manifest.digest_feature_entries(src.accepted_features.as_slice()).bytes;
+        hash.write_bytes(feat_digest.as_slice());
+        hash.finish_128()
+    }
+
     fn freeze(
         *self,
         primary: usize,
@@ -467,6 +656,15 @@ impl Graph {
                 aliases.try_push(String<.A = A, .allocator = alloc>.try_from_str(self.text(edge.alias))!)!;
             }
 
+            var accepted = Vec<manifest.TypedFeatureEntry>.with_capacity(src.accepted_features.len());
+            for j in 0usize..src.accepted_features.len() {
+                accepted.push(src.accepted_features[j].clone_entry());
+            }
+            var params = Vec<manifest.FeatureParamSpec>.with_capacity(src.feature_params.len());
+            for j in 0usize..src.feature_params.len() {
+                params.push(src.feature_params[j].clone_spec());
+            }
+
             packages
                 .try_push(
                     ResolvedPackage<.A = A, .allocator = alloc> {
@@ -484,6 +682,11 @@ impl Graph {
                         auto_prelude: src.implicit_prelude.*,
                         dep_ids: ids,
                         dep_aliases: aliases,
+                        build_mode: src.build_mode.*,
+                        accepted_features: accepted,
+                        feature_params: params,
+                        config_digest: self.package_config_digest(src),
+                        extra_digest: src.extra_digest.*,
                     },
                 )!;
         }

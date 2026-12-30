@@ -172,6 +172,7 @@ pub enum HirItemTag {
     macro_def = 33,
     macro_use = 34,
     macro_call = 35,
+    where_template = 36,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for HirItemTag;
@@ -396,6 +397,14 @@ pub struct LocalUse {
 
 derive Clone, Copy for LocalUse;
 
+pub struct WhereUseEdge {
+    pub owner: HirItemId,
+    pub target: DeclId,
+    pub span: ItemRelSpan,
+}
+
+derive Clone, Copy, Eq, Debug for WhereUseEdge;
+
 pub struct FileHir
 where
     .A: Type = DefaultAllocator,
@@ -422,6 +431,7 @@ where
     unresolved: Vec<Tuple<HirNodeId, ModuleId>, .A = A, .allocator = allocator>,
 
     local_uses: Vec<LocalUse, .A = A, .allocator = allocator>,
+    where_uses: Vec<WhereUseEdge, .A = A, .allocator = allocator>,
 
     -- Cold attribute lists attached to non-owner member clauses (`.field`,
     -- `.union_variant`, `.enum_variant`, `.parameter`, `.clause_parameter`)
@@ -452,6 +462,16 @@ where
     pub fn local_uses_slice(*self) -> &self.local_uses.buffer() Slice<LocalUse> =
         self.local_uses.as_slice();
 
+    pub fn where_uses_slice(*self) -> &self.where_uses.buffer() Slice<WhereUseEdge> =
+        self.where_uses.as_slice();
+
+    pub fn record_where_use(*self, owner: HirItemId, target: DeclId, span: ItemRelSpan) -> !AllocErr void
+    where
+        outcomes realloc_effect(self, self.where_uses.buffer(), alloc),
+    {
+        self.where_uses.try_push(WhereUseEdge { owner: owner, target: target, span: span })
+    }
+
     -- The owner is about to freeze this snapshot. Compaction can move
     -- every column, so callers must release all outstanding slices first.
     pub fn try_compact(*self) -> !AllocErr void
@@ -464,6 +484,7 @@ where
                 and kill(self.spellings.buffer())
                 and kill(self.unresolved.buffer())
                 and kill(self.local_uses.buffer())
+                and kill(self.where_uses.buffer())
                 and kill(self.member_attrs.buffer())
                 and kill(self.origins.buffer())
                 and kill(self.views.buffer())
@@ -477,6 +498,7 @@ where
         self.spellings.try_shrink_to_fit()!;
         self.unresolved.try_shrink_to_fit()!;
         self.local_uses.try_shrink_to_fit()!;
+        self.where_uses.try_shrink_to_fit()!;
         self.member_attrs.try_shrink_to_fit()!;
         self.origins.try_shrink_to_fit()!;
         self.nodes.try_shrink_to_fit()!;
@@ -497,6 +519,7 @@ where
             + self.spellings.capacity() * Type.size_of(Tuple<ModuleId, SymId>)
             + self.unresolved.capacity() * Type.size_of(Tuple<HirNodeId, ModuleId>)
             + self.local_uses.capacity() * Type.size_of(LocalUse)
+            + self.where_uses.capacity() * Type.size_of(WhereUseEdge)
             + self.member_attrs.capacity() * Type.size_of(Tuple<HirNodeId, ExtraSlice>)
             + self.origins.capacity() * Type.size_of(Tuple<usize, u32>)
             + self.nodes.allocated_bytes()
@@ -528,6 +551,7 @@ where
             spellings: Vec<Tuple<ModuleId, SymId>, .A = A, .allocator = alloc>.new(),
             unresolved: Vec<Tuple<HirNodeId, ModuleId>, .A = A, .allocator = alloc>.new(),
             local_uses: Vec<LocalUse, .A = A, .allocator = alloc>.new(),
+            where_uses: Vec<WhereUseEdge, .A = A, .allocator = alloc>.new(),
             member_attrs: Vec<Tuple<HirNodeId, ExtraSlice>, .A = A, .allocator = alloc>.new(),
             origins: Vec<Tuple<usize, u32>, .A = A, .allocator = alloc>.new(),
             nodes: SoaVec<Link, .A = A, .allocator = alloc>.new(),
@@ -665,6 +689,126 @@ where
         outcomes realloc_effect(self, union_view(self.exprs.buffer(), self.expr_spans.buffer()), alloc),
     {
         deliver_alloc<alloc>(self.try_push_expr(tag, data, span))
+    }
+
+    pub fn try_push_pat(*self, tag: HirPatTag, data: u64, span: ItemRelSpan) -> !AllocErr HirPatId
+    where
+        outcomes realloc_effect(self, union_view(self.pats.buffer(), self.pat_spans.buffer()), alloc),
+    {
+        let idx = self.pats.len();
+        let id? = HirPatId.from_index(idx) else { return error AllocErr.OutOfMemory; }
+        self.pats.try_push(HirPatRow { tag: tag, data: data })!;
+        self.pat_spans.try_push(span)! {
+            _ as e => {
+                self.pats.truncate(idx);
+                return error e;
+            },
+        }
+        id
+    }
+
+    pub fn try_push_extra_words(*self, words: Slice<u32>) -> !AllocErr ExtraSlice
+    where
+        requires separated(self.extra.buffer(), words),
+        outcomes realloc_effect(self, self.extra.buffer(), alloc) and read(words),
+    {
+        let start = self.extra.len();
+        return error AllocErr.OutOfMemory while words.len() > u32.MAX.as(usize) - start;
+        self.extra.try_reserve(words.len())!;
+        for i in 0usize..words.len() {
+            self.extra.try_push(words[i].*)!;
+        }
+        ExtraSlice.new(start.as(u32), words.len().as(u32)).unwrap()
+    }
+
+    pub fn try_add_node(*self, node: HirNode) -> !AllocErr HirNodeId
+    where
+        outcomes
+            realloc_effect(
+                self,
+                union_view(self.nodes.buffer(), self.views.buffer(), self.other_spans.buffer()),
+                alloc,
+            ),
+    {
+        let id? = HirNodeId.from_index(self.nodes.len()) else { return error AllocErr.OutOfMemory; }
+        self.push_link(node)!;
+        id
+    }
+
+    pub fn set_root(*self, root: HirNodeId) {
+        self.root.* = root;
+    }
+
+    pub fn set_owner_node(*self, item: HirItemId, node: HirNodeId, body: ?HirNodeId) {
+        self.owners[item.index()].node.* = node;
+        self.owners[item.index()].body.* = body;
+    }
+
+    pub fn set_owner_tag_and_modifiers(*self, item: HirItemId, tag: HirItemTag, mods: FnModifiers) {
+        self.owners[item.index()].item_tag.* = tag;
+        self.owners[item.index()].modifiers.* = mods;
+    }
+
+    pub fn set_owner_hashes(*self, item: HirItemId, header: Digest128, body: Digest128) {
+        self.owners[item.index()].header_hash.* = header;
+        self.owners[item.index()].body_hash.* = body;
+    }
+
+    pub fn set_expr_binding(*self, node: HirNodeId, tag: HirExprTag, data: u64, name: ?SymId) {
+        let .expr(e)? = self.element(node) else { return; }
+        self.exprs.col_set(.tag, e.index(), tag);
+        self.exprs.col_set(.data, e.index(), data);
+        self.nodes.col_set(.name, node.index(), name);
+    }
+
+    pub fn set_node_children(*self, node: HirNodeId, children: ExtraSlice) {
+        self.nodes.col_set(.children, node.index(), children);
+        if self.element(node) is .expr(e)? do {
+            let tag = self.expr_tag(e).unwrap();
+            let has_range =
+                not (tag
+                    matches .path
+                    or .resolved_def
+                    or .resolved_module
+                    or .resolved_param
+                    or .resolved_clause_param
+                    or .resolved_label
+                    or .resolved_local
+                    or .take_view);
+            if has_range {
+                let packed = (children.len()'bitvec ++ children.start()'bitvec).as(u64);
+                self.exprs.col_set(.data, e.index(), packed);
+            }
+        } else if self.element(node) is .pattern(p)? do {
+            let packed = (children.len()'bitvec ++ children.start()'bitvec).as(u64);
+            self.pats.col_set(.data, p.index(), packed);
+        }
+    }
+
+    pub fn set_origin_for_new_nodes(*self, start_node: usize, byte_origin: u32) -> !AllocErr void
+    where
+        outcomes realloc_effect(self, self.origins.buffer(), alloc),
+    {
+        self.origins.try_push((start_node, byte_origin))
+    }
+
+    pub fn origin_for_node(*self, id: HirNodeId) -> u32 {
+        var lo = 0usize;
+        var hi = self.origins.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize;
+            let (first, _) = self.origins.get(mid).unwrap();
+            if first <= id.index() {
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo > 0usize and self.root.* != id {
+            let (_, offset) = self.origins.get(lo - 1usize).unwrap();
+            return offset;
+        }
+        0u32
     }
 }
 

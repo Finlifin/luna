@@ -129,3 +129,61 @@ Rust 包编译请求可通过 `Request::metadata` 安装输入，完整请求缓
 `TargetFeatures.{is_enabled, is_disabled, keys}` 以及
 `MetadataFeatures.{has, keys}`。它们直接基于调用方已取得的目标或元数据快照计算，
 保持原有包归属与特征观察语义。
+
+## 提案 0019 工程配置接口（`build.package`、`build.features` 与 `build.tasks`）
+
+### 面向包作者的声明式包与工作区类型（`build.package`）
+
+除解析后的包图模型（`PackageId`、`PackageManifest`、`PackageGraph`）外，
+`build.package` 另提供面向 `package.fl` 作者的请求描述类型与旧清单适配入口：
+
+- `Package`：声明单个包的名称、版本、命名空间、`kind: PackageKind`（默认
+  `library_pkg`，在省略 `entry` 时决定默认入口 `src/lib.fl` 或
+  `src/main.fl`）、`entry`、具名目标列表 `targets: List<NamedTarget>`、
+  `examples: List<NamedTarget>`、依赖表 `dependencies` / `dev_dependencies`、
+  提供者参数契约 `feature_params: List<FeatureParam>`、任务图
+  `tasks: BuildDag` 与工具扩展对象 `extra: Object`。
+- `Dependency` 与载荷枚举 `Source`：使用 `Source.path(str)`（相对清单的本地
+  路径）、`Source.member(str)`（umbrella 成员引用）、`Source.sysroot(Symbol)`
+  （仅允许显式声明 `std`，拒绝五个隐式内置包）与
+  `Source.locked { locator, digest }` 明确区分依赖来源；支持 `optional`、
+  `version` 与保留值类型身份的 `features: Object`。
+- `NamedTarget`：声明具名二进制、库或示例目标（`name`、`entry`、`kind`），
+  在校验期检查安全相对路径与名称唯一性。
+- `FeatureParam` 与 `validate_feature_contracts`：声明提供者接受的包参数类型、
+  必填标志、整数范围（`min_i64` / `max_i64`）与允许的符号集合
+  （`allowed_symbols`），在配置规范化阶段校验请求方传入的 `features`。
+- `Umbrella`：声明工作区协调根（`name`、`members`、`exclude`、
+  `default_members`、`dependencies` 与 `extra`）。
+- 版本化旧清单适配器 `from_legacy_package_v1(obj: Object) -> !PackageErr Package`
+  与 `from_legacy_umbrella_v1(obj: Object) -> !PackageErr Umbrella`：在普通
+  Flurry 求值之后将旧版 `PACKAGE` / `UMBRELLA` 对象无损转换到具名类型，
+  保留旧版特征列表、默认特征集与可选依赖边语义，拒绝 `tier` 字段、重复键、
+  未知字段、互斥新旧写法以及有损转换。
+
+### 当前实例已接受参数视图（`build.features`）
+
+`build.features`（经 `build.prelude` 导出，类型为 `MetadataFeatures`）绑定到
+读取表达式所属定义的构建实例，用于包自身读取在配置阶段被接受的包参数：
+
+```flurry
+const capacity = build.features.get(.glyph_cache, u32);
+```
+
+该视图与 `build.package_metadata(alias).features` 共享相同的类型保留查询语义
+（缺失或域不匹配返回 `null`），并与机器 ISA 开关 `build.target.features`
+严格分离。
+
+### 任务动作与产物静态校验（`build.tasks`）
+
+`TaskSpec` 现包含声明式输出路径 `declared_outputs: List<str>` 与可执行动作
+`action: TaskAction`：
+
+- `TaskAction` 支持 `none`、`shell_command { program, args, cwd }`、
+  `copy_artifact { src, dst }`、
+  `generate_source { module_path, out_path, content }`、
+  `prepare_macro { entry_path }` 与 `compile_target`。
+- `BuildDag.validate_artifacts()` 在调度前统一执行静态校验：验证任务拓扑无环、
+  上游生产者存在、所有 `declared_outputs` 为输出沙箱内的安全相对路径（拒绝空路径、
+  NUL 字节、绝对前缀 `/` 或 `\`、Windows 盘符前缀与 `..` 穿越），并拒绝跨任务的
+  重复输出路径。

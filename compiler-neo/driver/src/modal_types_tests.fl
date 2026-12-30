@@ -1,0 +1,733 @@
+{-
+    End-to-end conformance tests for Proposal 0017 (A Calculus of Modal Types
+    for Flurry): covers all 5 §8 obligations, trailing `catch` compile &
+    runtime semantics (§2), effect layering & resumption (§3), concrete
+    closure contexts (§4), reachability & `!ρ (&r A)` vs `&r (!ρ A)` scoping
+    (§5), all 6 pairwise interactions (§6), and the complete §7 derivation.
+-}
+use engine.DriverEngine;
+use requests.{SemanticRequest, SessionOptions}
+use std.prelude.*;
+
+const FAST_SYSROOT: str = "compiler-neo/driver/fixtures/wave5/sysroot";
+
+fn run_native_source(name: str, source: str, expected: i32, .sysroot: str = "") {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let path = std.fmt.format("/tmp/luna-p17-run-{}-{}-{}.fl", name, std.process.id(), stamp);
+    std.fs.write_str(path.as_str(), source).unwrap();
+    var options = SessionOptions.default_options();
+    options.no_cache = true;
+    options.jobs = 1u16;
+    options.opt_level = 0u8;
+    var engine = DriverEngine.new(options);
+    let req = SemanticRequest { path: path.as_str(), sysroot: sysroot }
+    let reply = engine.execute_semantic(.run_cmd, req).unwrap();
+    let _ = std.fs.remove_file(path.as_str());
+    if not reply.diagnostics.is_empty() or reply.exit_code != expected {
+        var msg = std.fmt.format(
+            "p17 native test '{}' failed: exit={} expected={} diags={}",
+            name,
+            reply.exit_code,
+            expected,
+            reply.diagnostics.len(),
+        );
+        for i in 0usize..reply.diagnostics.len() {
+            let d = reply.diagnostics[i];
+            msg = std.fmt.format("{} [E{}: {}]", msg.as_str(), d.code.*.number, d.message.as_str());
+        }
+        std.panic.panic("{}", msg.as_str());
+    }
+}
+
+fn run_native_trace(name: str, source: str, expected: i32, trace: str, .sysroot: str = "") {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let path = std.fmt.format("/tmp/luna-p17-tr-{}-{}-{}.fl", name, std.process.id(), stamp);
+    std.fs.write_str(path.as_str(), source).unwrap();
+    var options = SessionOptions.default_options();
+    options.no_cache = true;
+    options.jobs = 1u16;
+    options.opt_level = 0u8;
+    var engine = DriverEngine.new(options);
+    let parent = std.env.temp_dir();
+    let scratch = linker.Scratch.create(parent.as_str()).unwrap();
+    let bin = std.path.join_paths(scratch.path.as_str(), "trace");
+    let req = SemanticRequest { path: path.as_str(), sysroot: sysroot, output: bin.as_str() }
+    let reply = engine.execute_semantic(.build_cmd(.native_object), req).unwrap();
+    let _ = std.fs.remove_file(path.as_str());
+    if not reply.diagnostics.is_empty() or reply.exit_code != 0i32 {
+        var msg = std.fmt.format(
+            "p17 trace build '{}' failed: exit={} diags={}",
+            name,
+            reply.exit_code,
+            reply.diagnostics.len(),
+        );
+        for i in 0usize..reply.diagnostics.len() {
+            let d = reply.diagnostics[i];
+            msg = std.fmt.format("{} [E{}: {}]", msg.as_str(), d.code.*.number, d.message.as_str());
+        }
+        std.panic.panic("{}", msg.as_str());
+    }
+    var command = std.process.Command.new(bin.as_str());
+    let result = command.output().unwrap();
+    std.panic.assert_eq(result.status.code().unwrap(), expected);
+    std.panic.assert_eq(result.stdout_str().unwrap(), trace);
+    std.panic.assert(result.stderr_bytes().is_empty());
+}
+
+fn check_accepts(name: str, source: str, .sysroot: str = "") {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let path = std.fmt.format("/tmp/luna-p17-ok-{}-{}-{}.fl", name, std.process.id(), stamp);
+    std.fs.write_str(path.as_str(), source).unwrap();
+    var options = SessionOptions.default_options();
+    options.no_cache = true;
+    var engine = DriverEngine.new(options);
+    let req = SemanticRequest { path: path.as_str(), sysroot: sysroot }
+    let reply = engine.execute_semantic(.check_cmd, req).unwrap();
+    let _ = std.fs.remove_file(path.as_str());
+    if reply.exit_code != 0i32 or not reply.diagnostics.is_empty() {
+        var msg = std.fmt.format(
+            "p17 check_accepts '{}' failed: exit={} diags={}",
+            name,
+            reply.exit_code,
+            reply.diagnostics.len(),
+        );
+        for i in 0usize..reply.diagnostics.len() {
+            let d = reply.diagnostics[i];
+            msg = std.fmt.format("{} [E{}: {}]", msg.as_str(), d.code.*.number, d.message.as_str());
+        }
+        std.panic.panic("{}", msg.as_str());
+    }
+}
+
+fn check_rejects(name: str, source: str, expected_code: ?u16, .sysroot: str = "") {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let path = std.fmt.format("/tmp/luna-p17-bad-{}-{}-{}.fl", name, std.process.id(), stamp);
+    std.fs.write_str(path.as_str(), source).unwrap();
+    var options = SessionOptions.default_options();
+    options.no_cache = true;
+    var engine = DriverEngine.new(options);
+    let req = SemanticRequest { path: path.as_str(), sysroot: sysroot }
+    let reply = engine.execute_semantic(.check_cmd, req).unwrap();
+    let _ = std.fs.remove_file(path.as_str());
+    if reply.exit_code != 1i32 {
+        var msg = std.fmt.format(
+            "p17 check_rejects '{}' unexpectedly passed (exit={}, diags={})",
+            name,
+            reply.exit_code,
+            reply.diagnostics.len(),
+        );
+        for i in 0usize..reply.diagnostics.len() {
+            let d = reply.diagnostics[i];
+            msg = std.fmt.format("{} [E{}: {}]", msg.as_str(), d.code.*.number, d.message.as_str());
+        }
+        std.panic.panic("{}", msg.as_str());
+    }
+    std.panic.assert(not reply.diagnostics.is_empty());
+    if expected_code is code? do {
+        var found = false;
+        for i in 0usize..reply.diagnostics.len() {
+            if reply.diagnostics[i].code.*.number == code {
+                found = true;
+                break;
+            }
+        }
+        if not found {
+            std.panic.panic(
+                "p17 check_rejects '{}': expected E{}, got E{} ({})",
+                name,
+                code,
+                reply.diagnostics[0usize].code.*.number,
+                reply.diagnostics[0usize].message.as_str(),
+            );
+        }
+    }
+}
+
+test proposal_0017_trailing_catch_runtime_and_affine_semantics {
+    -- Runtime E2E:
+    -- 1. Hit: leading -> arm -> trailing (returns trailing result).
+    -- 2. Miss: leading -> trailing (skips arm, returns trailing result).
+    -- 3. Lone `catch`: acts as trailing on error, skipped on success.
+    -- 4. Success: skips leading, arm, and trailing.
+    -- 5. Early `return` in arm cuts sequence short (skips trailing).
+    -- 6. Early `break` in arm cuts sequence short (skips trailing).
+    let runtime_src =
+        "enum ReadErr { Eof, Timeout, Denied, }\n"
+        "fn fail_with(kind: i32) -> !ReadErr i32 {\n"
+        "    if kind == 0i32 { 7i32 }\n"
+        "    else if kind == 1i32 { error ReadErr.Eof }\n"
+        "    else { error ReadErr.Timeout }\n"
+        "}\n"
+        "fn test_hit() -> i32 {\n"
+        "    var acc: i32 = 0i32;\n"
+        "    let r = fail_with(1i32)! {\n"
+        "        catch _ => { acc = acc * 10i32 + 1i32; },\n"
+        "        ReadErr.Eof => { acc = acc * 10i32 + 2i32; },\n"
+        "        catch _ => { acc = acc * 10i32 + 3i32; acc },\n"
+        "    };\n"
+        "    if r == 123i32 and acc == 123i32 { 1i32 } else { 0i32 }\n"
+        "}\n"
+        "fn test_miss() -> i32 {\n"
+        "    var acc: i32 = 0i32;\n"
+        "    let r = fail_with(2i32)! {\n"
+        "        catch _ => { acc = acc * 10i32 + 1i32; },\n"
+        "        ReadErr.Eof => { acc = acc * 10i32 + 2i32; },\n"
+        "        catch _ => { acc = acc * 10i32 + 3i32; acc },\n"
+        "    };\n"
+        "    if r == 13i32 and acc == 13i32 { 1i32 } else { 0i32 }\n"
+        "}\n"
+        "fn test_success_skips_all() -> i32 {\n"
+        "    var acc: i32 = 0i32;\n"
+        "    let r = fail_with(0i32)! {\n"
+        "        catch _ => { acc = acc + 1i32; },\n"
+        "        ReadErr.Eof => { acc = acc + 10i32; },\n"
+        "        catch _ => { acc = acc + 100i32; acc },\n"
+        "    };\n"
+        "    if r == 7i32 and acc == 0i32 { 1i32 } else { 0i32 }\n"
+        "}\n"
+        "fn test_lone_catch() -> i32 {\n"
+        "    let a = fail_with(1i32)! { catch _ => 99i32, };\n"
+        "    let b = fail_with(0i32)! { catch _ => 99i32, };\n"
+        "    if a == 99i32 and b == 7i32 { 1i32 } else { 0i32 }\n"
+        "}\n"
+        "fn test_early_return_cuts_sequence(out_flag: *i32) -> i32 {\n"
+        "    let _ = fail_with(1i32)! {\n"
+        "        catch _ => { out_flag.* = out_flag.* + 1i32; },\n"
+        "        ReadErr.Eof => { out_flag.* = out_flag.* + 10i32; return 55i32; },\n"
+        "        catch _ => { out_flag.* = out_flag.* + 100i32; 0i32 },\n"
+        "    };\n"
+        "    0i32\n"
+        "}\n"
+        "fn test_early_break_cuts_sequence() -> i32 {\n"
+        "    var acc: i32 = 0i32;\n"
+        "    var i: i32 = 0i32;\n"
+        "    while i < 1i32 {\n"
+        "        i = i + 1i32;\n"
+        "        let _ = fail_with(1i32)! {\n"
+        "            catch _ => { acc = acc + 1i32; },\n"
+        "            ReadErr.Eof => { acc = acc + 10i32; break; },\n"
+        "            catch _ => { acc = acc + 100i32; 0i32 },\n"
+        "        };\n"
+        "    }\n"
+        "    if acc == 11i32 { 1i32 } else { 0i32 }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var flag: i32 = 0i32;\n"
+        "    let er = test_early_return_cuts_sequence(flag.ref);\n"
+        "    let ok_er = if er == 55i32 and flag == 11i32 { 1i32 } else { 0i32 };\n"
+        "    test_hit() + test_miss() + test_success_skips_all() + test_lone_catch() + ok_er + test_early_break_cuts_sequence()\n"
+        "}\n";
+    run_native_source("trailing_catch", runtime_src, 6i32);
+
+    -- Static verify checks: affine (Once, non-Copy) error payload double consumption.
+    let affine_defs =
+        "struct Token { id: u32, }\n"
+        "enum TokErr { Owned(Token), Other, }\n"
+        "fn make_err() -> !TokErr u32 { error TokErr.Owned(Token { id: 1u32 }) }\n"
+        "fn sink(t: Token) -> u32 { t.id }\n";
+
+    -- Rejected: arm consumes affine payload and falls through into trailing `catch e` that consumes again.
+    let double_arm_post = std.fmt.format(
+        "{}pub fn bad() -> u32 {{\n"
+        "    make_err()! {{\n"
+        "        TokErr.Owned(t) => {{ let _ = sink(t); }},\n"
+        "        catch e => {{ let _ = e; 0u32 }},\n"
+        "    }}\n"
+        "}}\n",
+        affine_defs,
+    );
+    check_rejects("affine_arm_post", double_arm_post.as_str(), 7402u16);
+
+    -- Rejected: leading `catch e` consumes affine error and arm consumes again.
+    let double_pre_arm = std.fmt.format(
+        "{}pub fn bad() -> u32 {{\n"
+        "    make_err()! {{\n"
+        "        catch e => {{ let _ = e; }},\n"
+        "        TokErr.Owned(t) => sink(t),\n"
+        "        TokErr.Other => 0u32,\n"
+        "    }}\n"
+        "}}\n",
+        affine_defs,
+    );
+    check_rejects("affine_pre_arm", double_pre_arm.as_str(), 7402u16);
+
+    -- Accepted: arm consumes affine payload AND exits early with `return`, so `catch e` is only reached on miss.
+    let early_exit_ok = std.fmt.format(
+        "{}pub fn good() -> u32 {{\n"
+        "    make_err()! {{\n"
+        "        TokErr.Owned(t) => return sink(t),\n"
+        "        catch e => {{ let _ = e; 0u32 }},\n"
+        "    }}\n"
+        "}}\n",
+        affine_defs,
+    );
+    check_accepts("affine_early_return_ok", early_exit_ok.as_str());
+}
+
+test proposal_0017_effect_layering_and_resumption_conformance {
+    -- Runtime E2E:
+    -- 1. Repeated effect layers `#check #check i32` discharge cleanly through 2 handlers.
+    -- 2. Deep handler re-installation: resumed body's second request hits the inner handler again.
+    -- 3. Abandonment: handler drops continuation without resuming and runs Drop cleanup once.
+    let runtime_src =
+        "use builtin.Drop;\n"
+        "^attrs.abi(.c)\n"
+        "fn putchar(c: i32) -> i32;\n"
+        "struct Guard { digit: i32, }\n"
+        "impl Drop for Guard {\n"
+        "    fn drop(*self) {\n"
+        "        let _ = putchar(self.*.digit);\n"
+        "    }\n"
+        "}\n"
+        "effect check() -> bool;\n"
+        "effect tick(n: i32, catch k: Continuation) -> i32;\n"
+        "fn layered() -> #check #check i32 {\n"
+        "    let ok = check()#;\n"
+        "    if ok { 10i32 } else { 20i32 }\n"
+        "}\n"
+        "fn peel_one() -> #check i32 {\n"
+        "    layered()# { check() => true, }\n"
+        "}\n"
+        "fn two_ticks() -> #tick i32 {\n"
+        "    let _g = Guard { digit: 49i32 };\n"
+        "    let a = tick(3i32)#;\n"
+        "    let b = tick(4i32)#;\n"
+        "    a + b\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let v1 = peel_one()# { check() => false, };\n"
+        "    var count: i32 = 0i32;\n"
+        "    let v2 = two_ticks()# {\n"
+        "        tick(n, k) => {\n"
+        "            count = count + 1i32;\n"
+        "            resume n * 2i32;\n"
+        "        },\n"
+        "    };\n"
+        "    let v3 = two_ticks()# {\n"
+        "        tick(_, _) => 5i32,\n"
+        "    };\n"
+        "    -- v1=10, count=2, v2=14, v3=5 => total = 31; stdout trace = '11' (resumed drop + abandoned drop).\n"
+        "    v1 + count + v2 + v3\n"
+        "}\n";
+    run_native_trace("effect_layering_and_resumption", runtime_src, 31i32, "11", .sysroot = FAST_SYSROOT);
+
+    -- Static rejection: consuming one-shot continuation `k` twice (moving `k`
+    -- then attempting `resume`) fails at resource judgment (E7402).
+    let double_resume =
+        "effect ask(x: i32, catch k: Continuation) -> i32;\n"
+        "fn work() -> #ask i32 { ask(1i32)# }\n"
+        "pub fn bad() -> i32 {\n"
+        "    work()# {\n"
+        "        ask(x, k) => {\n"
+        "            let _taken = k;\n"
+        "            resume x;\n"
+        "        },\n"
+        "    }\n"
+        "}\n";
+    check_rejects("double_resume", double_resume, 7402u16, .sysroot = FAST_SYSROOT);
+
+    -- Static rejection: handling only 1 layer of `#check #check i32` cannot return plain `i32`.
+    let missing_layer =
+        "effect check() -> bool;\n"
+        "fn layered() -> #check #check i32 { let ok = check()#; if ok { 1i32 } else { 2i32 } }\n"
+        "pub fn bad() -> i32 { layered()# { check() => true, } }\n";
+    check_rejects("missing_second_effect_layer", missing_layer, 2243u16);
+}
+
+test proposal_0017_closure_identity_and_resource_conformance {
+    -- Runtime E2E: %{} A == A, alpha-renaming of local closure bindings, and
+    -- reverse-order cleanup on scope exit.
+    let runtime_src =
+        "use builtin.Drop;\n"
+        "^attrs.abi(.c)\n"
+        "fn putchar(c: i32) -> i32;\n"
+        "struct Rec { id: i32, digit: i32, }\n"
+        "impl Drop for Rec {\n"
+        "    fn drop(*self) {\n"
+        "        let _ = putchar(self.*.digit);\n"
+        "    }\n"
+        "}\n"
+        "fn take_plain(f: fn(i32) -> i32) -> i32 { f(5i32) }\n"
+        "fn take_empty(f: %{} fn(i32) -> i32) -> i32 { take_plain(f) }\n"
+        "fn accept_alpha(f: %{flag: bool, n: i32} fn(i32) -> i32) -> i32 { f(10i32) }\n"
+        "fn forward_alpha(g: %{enabled: bool, bias: i32} fn(i32) -> i32) -> i32 { accept_alpha(g) }\n"
+        "fn run_cleanup() -> i32 {\n"
+        "    let r1 = Rec { id: 1i32, digit: 49i32 };\n"
+        "    let r2 = Rec { id: 2i32, digit: 50i32 };\n"
+        "    let cb = || r1.id + r2.id;\n"
+        "    cb()\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let a = take_empty(|x: i32| -> i32 { x + 2i32 });\n"
+        "    let flag = true;\n"
+        "    let bias = 3i32;\n"
+        "    let cb: %{enabled: bool, bias: i32} fn(i32) -> i32 = |x: i32| if flag { x + bias } else { bias };\n"
+        "    let b = forward_alpha(cb);\n"
+        "    let c = run_cleanup();\n"
+        "    -- a=7, b=13, c=3 => total = 23; stdout trace = '21' (reverse-order cleanup: r2 before r1).\n"
+        "    a + b + c\n"
+        "}\n";
+    run_native_trace("closure_empty_alpha_cleanup", runtime_src, 23i32, "21", .sysroot = FAST_SYSROOT);
+
+    -- Static rejection: swapping pinned external identity fails at identity judgment.
+    let pinned_swap =
+        "struct Ctx { n: u32, }\n"
+        "struct Handle where quote c: *Ctx { v: u32, }\n"
+        "fn take_h(f: %cl fn(*Handle<c>) -> u32, h: *Handle<c>) -> u32 "
+        "where quote c: *Ctx, cl: Type.vars.Closure { f(h) }\n"
+        "pub fn bad() -> u32 {\n"
+        "    let c1 = Ctx { n: 1u32 };\n"
+        "    let c2 = Ctx { n: 2u32 };\n"
+        "    let h = Handle<c1.ref> { v: 7u32 };\n"
+        "    take_h<c1.ref>(|p: *Handle<c2.ref>| -> u32 { p.v.* }, h.ref)\n"
+        "}\n";
+    check_rejects("pinned_identity_swap", pinned_swap, 2202u16);
+
+    -- Static rejection: reusing a moved captured field inside a closure fails at resource judgment.
+    let moved_capture =
+        "struct Boxed { id: u32, }\n"
+        "fn consume(b: Boxed) -> u32 { b.id }\n"
+        "fn call_once(f: %c fn() -> u32) -> u32 where c: Type.vars.Closure { f() }\n"
+        "pub fn bad() -> u32 {\n"
+        "    let tok = Boxed { id: 9u32 };\n"
+        "    call_once(|| { let a = consume(tok); let b = consume(tok); a + b })\n"
+        "}\n";
+    check_rejects("moved_captured_field", moved_capture, 7402u16);
+}
+
+test proposal_0017_reachability_and_error_scoping_conformance {
+    -- `!ViewErr &s str` scopes `&s` over success ONLY; returning a view in
+    -- the error payload must be rejected, while `&s !ViewErr str` accepts it.
+    let defs = "enum ViewErr { Bad(str), }\n";
+
+    let bad_err_payload = std.fmt.format(
+        "{}pub fn bad(s: str) -> !ViewErr &s str {{ error ViewErr.Bad(s) }}\n",
+        defs,
+    );
+    check_rejects("err_inside_reach_rejects_err_view", bad_err_payload.as_str(), 7304u16);
+
+    let good_outer_reach = std.fmt.format(
+        "{}pub fn good(s: str) -> &s !ViewErr str {{ error ViewErr.Bad(s) }}\n",
+        defs,
+    );
+    check_accepts("reach_outside_err_accepts_err_view", good_outer_reach.as_str());
+
+    let good_success_only = std.fmt.format(
+        "{}pub fn good(s: str, flag: bool) -> !ViewErr &s str {{\n"
+        "    if flag {{ s }} else {{ error ViewErr.Bad(\"static\") }}\n"
+        "}}\n",
+        defs,
+    );
+    check_accepts("err_inside_reach_accepts_success_and_static_err", good_success_only.as_str());
+
+    -- Returning a view of local storage after scope cleanup must be rejected.
+    let escaping_ptr =
+        "pub fn bad() -> *u32 {\n"
+        "    let x = 42u32;\n"
+        "    x.ref\n"
+        "}\n";
+    check_rejects("escaping_local_ptr", escaping_ptr, 7306u16);
+
+    -- `&(a, b) T` equivalence with `&a &b T`.
+    let multi_reach =
+        "pub fn pick(a: str, b: str, flag: bool) -> &(a, b) str {\n"
+        "    if flag { a } else { b }\n"
+        "}\n"
+        "pub fn pick_nested(a: str, b: str, flag: bool) -> &a &b str {\n"
+        "    pick(a, b, flag)\n"
+        "}\n";
+    check_accepts("nested_reach_equivalence", multi_reach);
+}
+
+test proposal_0017_pairwise_interactions_and_section_7_derivation {
+    -- Pairwise `!` & `#` (§6.1): direct arm checks against operation result `Y`,
+    -- NOT the enclosing `!ReadErr` row.
+    let direct_ok =
+        "enum ReadErr { Bad, }\n"
+        "effect check_err() -> !ReadErr bool;\n"
+        "fn work() -> #check_err !ReadErr u32 { let ok = check_err()#!; if ok { 1u32 } else { 2u32 } }\n"
+        "pub fn run() -> !ReadErr u32 { work()# { check_err() => error ReadErr.Bad, } }\n";
+    check_accepts("pairwise_err_eff_direct_ok", direct_ok);
+
+    let direct_bad =
+        "enum ReadErr { Bad, }\n"
+        "effect check_plain() -> bool;\n"
+        "fn work() -> #check_plain u32 { let ok = check_plain()#; if ok { 1u32 } else { 2u32 } }\n"
+        "pub fn run() -> !ReadErr u32 { work()# { check_plain() => error ReadErr.Bad, } }\n";
+    check_rejects("pairwise_err_eff_direct_bad", direct_bad, null);
+
+    -- Pairwise `%` & `&` (§6.6): killing storage captured as a view by a closure
+    -- before calling the closure is rejected.
+    let closure_view_killed =
+        "struct Buf { val: u32, }\n"
+        "pub fn kill_buf(b: *Buf) where outcomes kill(b) {}\n"
+        "fn invoke(f: %c fn() -> u32) -> u32 where c: Type.vars.Closure { f() }\n"
+        "pub fn bad() -> u32 {\n"
+        "    let b = Buf { val: 7u32 };\n"
+        "    let p = b.ref;\n"
+        "    let cb = || p.val.*;\n"
+        "    kill_buf(b.ref);\n"
+        "    invoke(cb)\n"
+        "}\n";
+    check_rejects("pairwise_closure_reach_killed", closure_view_killed, 7302u16);
+
+    -- Complete Proposal 0017 Section 7 Derivation (Runtime E2E):
+    -- Exact callback type: `%{enabled: bool} fn(s: str) -> #check !ReadErr &s str`
+    let sec7_runtime =
+        "effect check(s: str) -> bool;\n"
+        "enum ReadErr { Rejected, Disabled, Retry, }\n"
+        "fn invoke_cb(cb: %{enabled: bool} fn(s: str) -> #check !ReadErr &s str, input: str) "
+        "-> #check !ReadErr &input str {\n"
+        "    cb(input)\n"
+        "}\n"
+        "fn run_case(input: str, enabled: bool, allow: bool, reqs: *i32) -> i32 {\n"
+        "    let cb: %{enabled: bool} fn(s: str) -> #check !ReadErr &s str =\n"
+        "        |s: str| -> #check !ReadErr &s str {\n"
+        "            let ok = check(s)#;\n"
+        "            if ok {\n"
+        "                if enabled { s } else { error ReadErr.Disabled }\n"
+        "            } else {\n"
+        "                error ReadErr.Rejected\n"
+        "            }\n"
+        "        };\n"
+        "    let res: !ReadErr &input str = invoke_cb(cb, input)# {\n"
+        "        check(_) => {\n"
+        "            reqs.* = reqs.* + 1i32;\n"
+        "            allow\n"
+        "        },\n"
+        "    };\n"
+        "    let _out = res! {\n"
+        "        ReadErr.Rejected => return 10i32,\n"
+        "        ReadErr.Disabled => return 20i32,\n"
+        "        ReadErr.Retry => return 30i32,\n"
+        "    };\n"
+        "    1i32\n"
+        "}\n"
+        "fn reraise_case(input: str, enabled: bool) -> #check !ReadErr &input str {\n"
+        "    let cb: %{enabled: bool} fn(s: str) -> #check !ReadErr &s str =\n"
+        "        |s: str| -> #check !ReadErr &s str {\n"
+        "            let ok = check(s)#;\n"
+        "            if ok { if enabled { s } else { error ReadErr.Disabled } }\n"
+        "            else { error ReadErr.Rejected }\n"
+        "        };\n"
+        "    invoke_cb(cb, input)#! {\n"
+        "        ReadErr.Rejected => error ReadErr.Retry,\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var r1: i32 = 0i32;\n"
+        "    let a = run_case(\"hello\", true, true, r1.ref);\n"
+        "    var r2: i32 = 0i32;\n"
+        "    let b = run_case(\"hello\", false, true, r2.ref);\n"
+        "    var r3: i32 = 0i32;\n"
+        "    let c = run_case(\"hello\", true, false, r3.ref);\n"
+        "    let d_res = reraise_case(\"hello\", true)# { check(_) => false, };\n"
+        "    let ok_d = d_res! {\n"
+        "        ReadErr.Retry => return a + r1 + b + r2 + c + r3 + 1i32,\n"
+        "        catch _ => return 99i32,\n"
+        "    };\n"
+        "    let _ = ok_d;\n"
+        "    0i32\n"
+        "}\n";
+    run_native_source("section_7_derivation", sec7_runtime, 35i32);
+
+    -- Section 7 negative: freed-buffer rejection when view returned from the
+    -- exact Section 7 callback is used after its owning buffer is killed.
+    let sec7_freed_buf =
+        "struct Buf { text: str, }\n"
+        "pub fn free_buf(b: *Buf) where outcomes kill(b) {}\n"
+        "pub fn read_buf(b: *Buf) -> &b str where outcomes read(b) { b.text.* }\n"
+        "pub fn observe_str(s: str) -> u32 where outcomes read(s'reach) { 1u32 }\n"
+        "effect check(s: str) -> bool;\n"
+        "enum ReadErr { Rejected, }\n"
+        "fn invoke_cb(cb: %{enabled: bool} fn(s: str) -> #check !ReadErr &s str, input: str) "
+        "-> #check !ReadErr &input str { cb(input) }\n"
+        "fn bad(b: *Buf, enabled: bool) -> u32 {\n"
+        "    let cb: %{enabled: bool} fn(s: str) -> #check !ReadErr &s str =\n"
+        "        |s: str| -> #check !ReadErr &s str {\n"
+        "            let ok = check(s)#;\n"
+        "            if ok and enabled { s } else { error ReadErr.Rejected }\n"
+        "        };\n"
+        "    let view = invoke_cb(cb, read_buf(b))# { check(_) => true, }! { _ => return 0u32, };\n"
+        "    free_buf(b);\n"
+        "    observe_str(view)\n"
+        "}\n";
+    check_rejects("section_7_freed_buffer", sec7_freed_buf, 7302u16);
+
+    -- Section 7 negative: unavailable / mismatched closure environment rejected.
+    let sec7_bad_env =
+        "effect check(s: str) -> bool;\n"
+        "enum ReadErr { Rejected, Disabled, }\n"
+        "fn invoke_cb(cb: %{enabled: bool} fn(s: str) -> #check !ReadErr &s str, input: str) "
+        "-> #check !ReadErr &input str { cb(input) }\n"
+        "pub fn bad(input: str) -> #check !ReadErr &input str {\n"
+        "    let wrong: fn(s: str) -> #check !ReadErr &s str =\n"
+        "        |s: str| -> #check !ReadErr &s str {\n"
+        "            let ok = check(s)#;\n"
+        "            if ok { s } else { error ReadErr.Rejected }\n"
+        "        };\n"
+        "    invoke_cb(wrong, input)\n"
+        "}\n";
+    check_rejects("section_7_unavailable_env", sec7_bad_env, 2202u16);
+
+    -- Audit boundary: leading `catch e` consuming affine error rejects subsequent arm reading Copy field.
+    let pre_catch_copy_field =
+        "struct Res { id: i32, }\n"
+        "enum MixedErr { WithCopy(Res, i32), }\n"
+        "fn fail_mixed() -> !MixedErr i32 { error MixedErr.WithCopy(Res { id: 1i32 }, 2i32) }\n"
+        "pub fn bad() -> i32 {\n"
+        "    fail_mixed()! {\n"
+        "        catch e => { let _ = e; },\n"
+        "        MixedErr.WithCopy(_, n) => n,\n"
+        "    }\n"
+        "}\n";
+    check_rejects("pre_catch_consume_blocks_copy_field_arm", pre_catch_copy_field, 7402u16);
+
+    -- §8.4 missing `quote` acquisition path rejection.
+    let missing_quote =
+        "struct Arena { tag: u32, }\n"
+        "fn alloc_id() -> u32 where quote arena: lift *Arena { arena.*.tag }\n"
+        "pub fn bad() -> u32 { alloc_id() }\n";
+    check_rejects("missing_quote_acquisition_path", missing_quote, null);
+
+    -- §6 Pairwise `!` & `%`: failure path of `%c fn() -> !Err i32` still cleans up captured resources.
+    let err_and_closure =
+        "use builtin.Drop;\n"
+        "^attrs.abi(.c)\n"
+        "fn putchar(c: i32) -> i32;\n"
+        "enum FailErr { Boom, }\n"
+        "struct Guard { ch: i32, }\n"
+        "impl Drop for Guard {\n"
+        "    fn drop(*self) { let _ = putchar(self.*.ch); }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let res = do {\n"
+        "        let g = Guard { ch: 65i32 };\n"
+        "        let cb = || -> !FailErr i32 { let _ = g.ch; error FailErr.Boom };\n"
+        "        cb()! { FailErr.Boom => 13i32, }\n"
+        "    };\n"
+        "    res\n"
+        "}\n";
+    run_native_trace("pairwise_err_and_closure_cleanup", err_and_closure, 13i32, "A", .sysroot = FAST_SYSROOT);
+
+    -- §6 Pairwise `#` & `%`: same-label inner handler does not hijack callback's outer route.
+    let eff_and_closure =
+        "effect ask() -> i32;\n"
+        "fn with_inner_ask(cb: %c fn() -> #ask i32) -> #ask i32 where c: Type.vars.Closure {\n"
+        "    let inner_val = do { ask()# }# { ask() => 100i32, };\n"
+        "    inner_val + cb()#\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let base = 5i32;\n"
+        "    let cb: %{base: i32} fn() -> #ask i32 = || -> #ask i32 { ask()# + base };\n"
+        "    let total = with_inner_ask(cb)# { ask() => 7i32, };\n"
+        "    if total == 112i32 { 0i32 } else { 1i32 }\n"
+        "}\n";
+    run_native_source("pairwise_eff_and_closure_lexical_route", eff_and_closure, 0i32);
+
+    -- §6 Pairwise `!` & `&`: forwarding `&s !ViewErr str` into `!ViewErr &s str` rejected (`E7304`).
+    let forwarded_err_payload_bad =
+        "enum ViewErr { Bad(str), }\n"
+        "pub fn make_err(s: str) -> &s !ViewErr str { error ViewErr.Bad(s) }\n"
+        "pub fn bad(s: str) -> !ViewErr &s str {\n"
+        "    let v = make_err(s)!;\n"
+        "    v\n"
+        "}\n";
+    check_rejects("pairwise_err_and_reach_forwarded_payload_rejected", forwarded_err_payload_bad, 7304u16);
+}
+
+test proposal_0017_owner_move_and_continuation_conformance {
+    -- §8.5 owner move preserves view of surviving heap buffer vs freeing/reallocating moved owner,
+    -- plus §6 `#` & `&` unused continuation escape rejection.
+    let buf_owner_run_defs =
+        "struct BufOwner { ptr: *i32, len: usize, }\n"
+        "impl BufOwner {\n"
+        "    pub spec fn buffer(*self) -> MemoryView { self.ptr.*'refcell }\n"
+        "    pub fn as_ptr(*self) -> &self.buffer() *i32 where outcomes read(self'refcell) {\n"
+        "        self.ptr.*\n"
+        "    }\n"
+        "}\n"
+        "impl Drop for BufOwner {\n"
+        "    fn drop(*self) where outcomes read(self'refcell) and write(self'refcell) and kill(self.buffer()) {}\n"
+        "}\n";
+
+    let buf_owner_check_defs =
+        "struct BufOwner { ptr: *i32, len: usize, }\n"
+        "fn raw_kill_buf(v: *BufOwner) where outcomes read(v'refcell) and write(v'refcell) and kill(v.buffer());\n"
+        "fn make_buf() -> BufOwner where outcomes system();\n"
+        "impl BufOwner {\n"
+        "    pub spec fn buffer(*self) -> MemoryView { self.ptr.*'refcell }\n"
+        "    pub fn as_ptr(*self) -> &self.buffer() *i32 where outcomes read(self'refcell);\n"
+        "    pub fn grow(*self) where outcomes read(self'refcell) and write(self'refcell) and kill(self.buffer()) {\n"
+        "        raw_kill_buf(self);\n"
+        "    }\n"
+        "}\n"
+        "impl Drop for BufOwner {\n"
+        "    fn drop(*self) where outcomes read(self'refcell) and write(self'refcell) and kill(self.buffer()) {\n"
+        "        raw_kill_buf(self);\n"
+        "    }\n"
+        "}\n"
+        "pub fn free_owner(v: *BufOwner) where outcomes read(v'refcell) and write(v'refcell) and kill(v.buffer()) {\n"
+        "    raw_kill_buf(v);\n"
+        "}\n";
+
+    let owner_move_ok = std.fmt.format(
+        "{}pub fn main() -> i32 {{\n"
+        "    var backing: i32 = 11i32;\n"
+        "    let v = BufOwner {{ ptr: backing.ref, len: 2usize }};\n"
+        "    let p: *i32 = v.as_ptr();\n"
+        "    let moved_v = v;\n"
+        "    if p.* == 11i32 and moved_v.len == 2usize {{ 0i32 }} else {{ 1i32 }}\n"
+        "}}\n",
+        buf_owner_run_defs,
+    );
+    run_native_source("owner_move_keeps_buffer_view", owner_move_ok.as_str(), 0i32, .sysroot = FAST_SYSROOT);
+
+    let owner_move_realloc_bad = std.fmt.format(
+        "{}pub fn bad() -> i32 {{\n"
+        "    let v = make_buf();\n"
+        "    let p: *i32 = v.as_ptr();\n"
+        "    var moved_v = v;\n"
+        "    moved_v.grow();\n"
+        "    p.*\n"
+        "}}\n",
+        buf_owner_check_defs,
+    );
+    check_rejects("owner_move_realloc_invalidates_view", owner_move_realloc_bad.as_str(), 7302u16, .sysroot = FAST_SYSROOT);
+
+    let owner_move_free_bad = std.fmt.format(
+        "{}pub fn bad() -> i32 {{\n"
+        "    let v = make_buf();\n"
+        "    let p: *i32 = v.as_ptr();\n"
+        "    var moved_v = v;\n"
+        "    free_owner(moved_v.ref);\n"
+        "    p.*\n"
+        "}}\n",
+        buf_owner_check_defs,
+    );
+    check_rejects("owner_move_free_invalidates_view", owner_move_free_bad.as_str(), 7302u16, .sysroot = FAST_SYSROOT);
+
+    let owner_move_drop_bad = std.fmt.format(
+        "{}pub fn bad() -> i32 {{\n"
+        "    let v = make_buf();\n"
+        "    let p: *i32 = v.as_ptr();\n"
+        "    do {{\n"
+        "        let _moved_v = v;\n"
+        "    }};\n"
+        "    p.*\n"
+        "}}\n",
+        buf_owner_check_defs,
+    );
+    check_rejects("owner_move_drop_invalidates_view", owner_move_drop_bad.as_str(), 7302u16, .sysroot = FAST_SYSROOT);
+
+    let eff_and_reach_bad =
+        "effect pause(catch k: Continuation) -> i32;\n"
+        "pub fn bad() -> ?Continuation {\n"
+        "    var saved: ?Continuation = null;\n"
+        "    let _ = do { pause()# }# {\n"
+        "        pause(k) => { saved = k; 0i32 },\n"
+        "    };\n"
+        "    saved\n"
+        "}\n";
+    check_rejects("pairwise_eff_and_reach_continuation_escape", eff_and_reach_bad, null, .sysroot = FAST_SYSROOT);
+}

@@ -6,7 +6,7 @@
 
 `?T` represents a value of type `T` that is either **present** or **absent** (`null`). Each layer of `?` adds one distinct, observable level of absence. Preserving every layer without automatic flattening prevents subtle semantic collisions: for instance, in a patch/update API, "no change submitted" (`null: ??u32`) and "explicitly clear the existing setting" (`(null: ?u32)` wrapped in an outer present layer) are fundamentally different states that would become indistinguishable if `??T` silently collapsed into `?T`.
 
-Flurry has no standard-library `Option<T>` enum; `?T` is a native qualified type with explicit layered injection, matching, and representation contracts.
+Flurry has no standard-library `Option<T>` enum; `?T` is a native optional type with explicit layered injection, matching, and representation contracts, independent of the four modal types (`!`, `#`, `%`, `&`; see [Proposal 0017 §8](../../proposal/0017-modal-types.md)).
 
 ## Syntax
 

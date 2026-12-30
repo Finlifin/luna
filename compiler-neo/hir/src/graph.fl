@@ -58,6 +58,9 @@ pub enum HirClauseTag {
     buffer_dollar = 20,
     buffer_interp = 21,
     derivation_guard = 22,
+    where_use = 23,
+    where_rename = 24,
+    where_fixed = 25,
 }
 
 derive Clone, Copy, Eq, Debug for HirClauseTag;
@@ -92,6 +95,11 @@ pub struct HirNode {
 }
 
 derive Clone, Copy, Eq, Debug for HirNode;
+
+impl HirNode {
+    pub pure fn parameter_flags(self) -> lower_clause.ParameterFlags =
+        lower_clause.ParameterFlags.from_u16(self.flags);
+}
 
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)

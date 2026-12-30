@@ -4,7 +4,7 @@
     guards protect both column growth and publication of related ranges.
 -}
 use body_store.StoredBody;
-use decl_table.{DeclMeta, DeclSource}
+use decl_table.{DeclMeta, DeclSource, WhereTemplatePayload}
 use luna_base.{DeclId, DiagSpan, ExtraSlice, SymId, Visibility}
 use luna_body_ir.{BodyIr, BodyIrBudget}
 use luna_hir.{FileHir, HirOwnerRecord}
@@ -90,6 +90,14 @@ impl BodySlotId {
     pure fn index(self) -> usize = self'bitvec.as(usize);
 }
 
+enum BodyInstallPlan {
+    reject,
+    resident,
+    archive(u32),
+}
+
+derive Clone, Copy, Eq for BodyInstallPlan;
+
 struct DeclColumns {
     base: u32,
     decl_keys: ?luna_pool.DeclKeys = null,
@@ -114,11 +122,14 @@ struct DeclColumns {
 
     -- Persisted alongside declarations so mounted summaries keep trait-projected views.
     effect_members: Vec<ExtraSlice>,
+    where_templates: Vec<?ExtraSlice>,
+    where_template_words: Vec<u32>,
     contracts: Vec<?Contract>,
     contract_extra: Vec<u32>,
     layouts: Vec<?TypeLayout>,
     offsets: Vec<u64>,
     body_indices: Vec<?BodySlotId>,
+    body_revisions: Vec<u32>,
     bodies: Vec<?StoredBody>,
     reusable_body_slots: Vec<BodySlotId>,
     upstream_body_indices: Vec<?BodySlotId>,
@@ -148,11 +159,14 @@ impl DeclColumns {
             summaries: Vec<?FnVerificationSummary>.new(),
             verified_ranges: Vec<?ExtraSlice>.new(),
             effect_members: Vec<ExtraSlice>.new(),
+            where_templates: Vec<?ExtraSlice>.new(),
+            where_template_words: Vec<u32>.new(),
             contracts: Vec<?Contract>.new(),
             contract_extra: Vec<u32>.new(),
             layouts: Vec<?TypeLayout>.new(),
             offsets: Vec<u64>.new(),
             body_indices: Vec<?BodySlotId>.new(),
+            body_revisions: Vec<u32>.new(),
             bodies: Vec<?StoredBody>.new(),
             reusable_body_slots: Vec<BodySlotId>.new(),
             upstream_body_indices: Vec<?BodySlotId>.new(),
@@ -200,9 +214,11 @@ impl DeclColumns {
             self.summaries.buffer(),
             self.verified_ranges.buffer(),
             self.effect_members.buffer(),
+            self.where_templates.buffer(),
             self.contracts.buffer(),
             self.layouts.buffer(),
             self.body_indices.buffer(),
+            self.body_revisions.buffer(),
         )
     }
 
@@ -253,9 +269,11 @@ impl DeclColumns {
         self.summaries.try_reserve(1usize)!;
         self.verified_ranges.try_reserve(1usize)!;
         self.effect_members.try_reserve(1usize)!;
+        self.where_templates.try_reserve(1usize)!;
         self.contracts.try_reserve(1usize)!;
         self.layouts.try_reserve(1usize)!;
         self.body_indices.try_reserve(1usize)!;
+        self.body_revisions.try_reserve(1usize)!;
         if self.decl_keys is keys? do {
             let symbols? = self.symbols else { return error AllocErr.InvalidLayout; }
             let namespace = self.module_keys.get(module.as(usize)).unwrap_or(luna_base.Digest128.ZERO);
@@ -283,9 +301,11 @@ impl DeclColumns {
         self.summaries.push(null);
         self.verified_ranges.push(null);
         self.effect_members.push(ExtraSlice.EMPTY);
+        self.where_templates.push(null);
         self.contracts.push(null);
         self.layouts.push(null);
         self.body_indices.push(null);
+        self.body_revisions.push(0u32);
         id
     }
 
@@ -370,6 +390,7 @@ impl DeclColumns {
             self.meta[index].is_struct.* = owner.item_tag == .struct_def;
             self.meta[index].is_spec.* = owner.modifiers.is_spec;
             self.meta[index].is_final.* = owner.modifiers.is_final;
+            self.meta[index].is_where_template.* = owner.item_tag == .where_template;
             if owner.item_tag == .static_def {
                 self.meta[index].is_static.* = true;
                 self.meta[index].is_mutable_static.* = owner.modifiers.is_mutable;
@@ -418,6 +439,67 @@ impl DeclColumns {
         let i? = self.local_index(id) else { return false; }
         self.signatures[i].* = core;
         true
+    }
+
+    fn set_where_template(
+        *self,
+        id: DeclId,
+        symbols: Slice<SymId>,
+        decls: Slice<DeclId>,
+        words: Slice<u32>,
+    ) -> bool {
+        let i? = self.local_index(id) else { return false; }
+        var copied_syms = Vec<u32>.with_capacity(symbols.len());
+        for k in 0usize..symbols.len() {
+            copied_syms.push(symbols[k].*.raw_u32());
+        }
+        var copied_decls = Vec<u32>.with_capacity(decls.len());
+        for k in 0usize..decls.len() {
+            copied_decls.push(decls[k].*.raw_u32());
+        }
+        var copied_words = Vec<u32>.with_capacity(words.len());
+        copied_words.extend_from_slice(words);
+        let start = self.where_template_words.len();
+        let total = 3usize + copied_syms.len() + copied_decls.len() + copied_words.len();
+        return false while total > u32.MAX.as(usize) - start;
+        self.where_template_words.reserve(total);
+        self.where_template_words.push(copied_syms.len().as(u32));
+        self.where_template_words.push(copied_decls.len().as(u32));
+        self.where_template_words.push(copied_words.len().as(u32));
+        self.where_template_words.extend_from_slice(copied_syms.as_slice());
+        self.where_template_words.extend_from_slice(copied_decls.as_slice());
+        self.where_template_words.extend_from_slice(copied_words.as_slice());
+        self.where_templates[i].* = ExtraSlice.new(start.as(u32), total.as(u32)).unwrap();
+        self.meta[i].is_where_template.* = true;
+        true
+    }
+
+    fn where_template_payload(*self, id: DeclId) -> ?WhereTemplatePayload {
+        let i? = self.local_index(id) else { return null; }
+        let range = self.where_templates.get(i)??;
+        return null while range.len_usize() < 3usize;
+        let base = range.start_usize();
+        let n_syms = self.where_template_words.get(base)?.as(usize);
+        let n_decls = self.where_template_words.get(base + 1usize)?.as(usize);
+        let n_words = self.where_template_words.get(base + 2usize)?.as(usize);
+        return null while 3usize + n_syms + n_decls + n_words != range.len_usize();
+        var symbols = Vec<SymId>.with_capacity(n_syms);
+        var decls = Vec<DeclId>.with_capacity(n_decls);
+        var words = Vec<u32>.with_capacity(n_words);
+        var pos = base + 3usize;
+        for _ in 0usize..n_syms {
+            symbols.push(SymId.new(self.where_template_words.get(pos)?)?);
+            pos += 1usize;
+        }
+        for _ in 0usize..n_decls {
+            decls.push(DeclId.new(self.where_template_words.get(pos)?)?);
+            pos += 1usize;
+        }
+        for _ in 0usize..n_words {
+            words.push(self.where_template_words.get(pos)?);
+            pos += 1usize;
+        }
+        WhereTemplatePayload { symbols: symbols, decls: decls, words: words }
     }
 
     fn set_fields(
@@ -648,8 +730,92 @@ impl DeclColumns {
         self.release_charge(self.resident_size(slot));
         self.bodies[slot.index()].* = null;
         self.body_indices[i].* = null;
+        self.body_revisions[i].* = self.body_revisions[i].*.wrapping_add(1u32);
         self.reusable_body_slots.push(slot);
         true
+    }
+
+    fn prepare_body_install(
+        *self,
+        id: DeclId,
+        owner: DeclId,
+        size: usize,
+        replace: bool,
+    ) -> !AllocErr BodyInstallPlan
+    where
+        outcomes self.mutate_io(self.body_buffers()),
+    {
+        let i? = self.local_index(id) else { return BodyInstallPlan.reject; }
+        return BodyInstallPlan.reject while owner != id;
+        let existing = self.body_indices.get(i).unwrap();
+        return BodyInstallPlan.reject while existing.is_some() and not replace;
+        let prior = if existing is old? do { self.resident_size(old) } else { 0usize }
+        let cap = self.budget.capacity();
+        if size <= cap and self.budget.in_flight_bytes() - prior > cap - size {
+            let _ = self.evict_upstream_bodies()!;
+        }
+        if existing.is_none() and self.reusable_body_slots.is_empty() {
+            return error AllocErr.OutOfMemory while BodySlotId.from_index(self.bodies.len()).is_none();
+            self.bodies.try_reserve(1usize)!;
+        }
+        let keep = size <= cap and self.budget.in_flight_bytes() - prior <= cap - size;
+        if keep {
+            BodyInstallPlan.resident
+        } else {
+            BodyInstallPlan.archive(self.body_revisions.get(i).unwrap())
+        }
+    }
+
+    fn commit_prepared_body(
+        *self,
+        id: DeclId,
+        entry: StoredBody,
+        charge: usize,
+        transparent: bool,
+        replace: bool,
+        expected_rev: ?u32,
+    ) -> !AllocErr Tuple<bool, ?StoredBody>
+    where
+        outcomes self.mutate_io(self.body_buffers()) and modify(entry'cell) and connect(entry'cell, self),
+    {
+        let i? = self.local_index(id) else { return (false, entry); }
+        if expected_rev is rev? do {
+            return (false, entry) while self.body_revisions.get(i).unwrap() != rev;
+        }
+        let existing = self.body_indices.get(i).unwrap();
+        return (false, entry) while existing.is_some() and not replace;
+        let prior = if existing is old? do { self.resident_size(old) } else { 0usize }
+        if charge > 0usize {
+            let cap = self.budget.capacity();
+            return (false, entry) while charge > cap or self.budget.in_flight_bytes() - prior > cap - charge;
+        }
+        if existing.is_none() and self.reusable_body_slots.is_empty() {
+            return error AllocErr.OutOfMemory while BodySlotId.from_index(self.bodies.len()).is_none();
+            self.bodies.try_reserve(1usize)!;
+        }
+        self.release_charge(prior);
+        if charge > 0usize {
+            let admitted = self.budget.acquire(charge);
+            std.panic.assert(admitted);
+        }
+        var deferred: ?StoredBody = null;
+        let slot = if existing is old? do {
+            -- Return the replaced entry so callers can drop/unmap it after unlocking.
+            deferred = self.bodies[old.index()].take();
+            self.bodies[old.index()].* = entry;
+            old
+        } else if self.reusable_body_slots.pop() is free? do {
+            self.bodies[free.index()].* = entry;
+            free
+        } else {
+            let next = BodySlotId.from_index(self.bodies.len()).unwrap();
+            self.bodies.push(entry);
+            next
+        }
+        self.body_indices[i].* = slot;
+        self.body_revisions[i].* = self.body_revisions[i].*.wrapping_add(1u32);
+        self.meta[i].transparent.* = transparent;
+        (true, deferred)
     }
 
     fn set_body(
@@ -662,49 +828,21 @@ impl DeclColumns {
     where
         outcomes self.mutate_io(self.body_buffers()) and modify(body'cell) and connect(body'cell, self),
     {
-        let i? = self.local_index(id) else { return false; }
-        return false while body.owner != id;
-        let existing = self.body_indices.get(i).unwrap();
-        return false while existing.is_some() and not replace;
-        let prior = if existing is old? do { self.resident_size(old) } else { 0usize }
         let size = body_store.footprint(body.ref);
-        let cap = self.budget.capacity();
-        if size <= cap and self.budget.in_flight_bytes() - prior > cap - size {
-            let _ = self.evict_upstream_bodies()!;
+        let plan = self.prepare_body_install(id, body.owner, size, replace)!;
+        plan match {
+            .reject => false,
+            .resident => {
+                let entry = StoredBody.resident(FrozenArc<BodyIr>.try_new(body)!);
+                let (ok, _) = self.commit_prepared_body(id, entry, size, transparent, replace, null)!;
+                ok
+            },
+            .archive(rev) => {
+                let archived? = StoredBody.archive(body.ref) else { return false; }
+                let (ok, _) = self.commit_prepared_body(id, archived, 0usize, transparent, replace, rev)!;
+                ok
+            },
         }
-        if existing.is_none() and self.reusable_body_slots.is_empty() {
-            return error AllocErr.OutOfMemory while BodySlotId.from_index(self.bodies.len()).is_none();
-            self.bodies.try_reserve(1usize)!;
-        }
-
-        -- Do not publish or withdraw the old charge before all fallible
-        -- work has completed. Readers already holding a FrozenArc remain valid.
-        let keep = size <= cap and self.budget.in_flight_bytes() - prior <= cap - size;
-        let entry = if keep {
-            StoredBody.resident(FrozenArc<BodyIr>.try_new(body)!)
-        } else {
-            let archived? = StoredBody.archive(body.ref) else { return false; }
-            archived
-        }
-        self.release_charge(prior);
-        if keep {
-            let admitted = self.budget.acquire(size);
-            std.panic.assert(admitted);
-        }
-        let slot = if existing is old? do {
-            self.bodies[old.index()].* = entry;
-            old
-        } else if self.reusable_body_slots.pop() is free? do {
-            self.bodies[free.index()].* = entry;
-            free
-        } else {
-            let next = BodySlotId.from_index(self.bodies.len()).unwrap();
-            self.bodies.push(entry);
-            next
-        }
-        self.body_indices[i].* = slot;
-        self.meta[i].transparent.* = transparent;
-        true
     }
 
     fn upstream_body_slot(*self, id: DeclId) -> ?BodySlotId {

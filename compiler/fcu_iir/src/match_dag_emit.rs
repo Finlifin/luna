@@ -2038,13 +2038,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
 
                 if let Some(pe) = self.dag_fixed_pattern_enum(decl) {
-                    let raw_sw = if crate::llvm_emit::is_overaligned_scalar_enum(
-                        self.fcu, decl, sw_ty,
-                    ) {
-                        self.sink.build_extract_value(sw_val, 0, "dag_pe_w")
-                    } else {
-                        sw_val
-                    };
+                    let raw_sw =
+                        if crate::llvm_emit::is_overaligned_scalar_enum(self.fcu, decl, sw_ty) {
+                            self.sink.build_extract_value(sw_val, 0, "dag_pe_w")
+                        } else {
+                            sw_val
+                        };
                     self.emit_dag_pattern_enum_switch(ctx, &pe, raw_sw, &cases, def_bb);
                     return Ok(());
                 }

@@ -95,7 +95,8 @@ where
             or .item_enum
             or .item_trait
             or .item_typealias
-            or .item_const if ast.symbol(node).is_none() => {
+            or .item_const
+            or .item_where_template if ast.symbol(node).is_none() => {
                 self.complain(node, "declaration is missing its name", .code = diag_codes.E5009)!;
             },
 

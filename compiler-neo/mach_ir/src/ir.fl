@@ -374,6 +374,45 @@ impl RegTargetConfig {
 
     pub pure fn x86_64_flurry_fast() -> Self = Self.x86_64_sysv();
 
+    -- x86_64 SysV AMD64 with AVX-512 EVEX 32-register ZMM bank:
+    -- 12 allocable GPRs (excl. rsp/rbp/r10/r11), 30 allocable ZMMs (ZMM0..ZMM13 + ZMM16..ZMM31),
+    -- reserving ZMM14 & ZMM15 as scratch so both VEX (SSE/AVX2) and EVEX (AVX-512) reloads work.
+    -- All 32 ZMM registers and k0..k7 opmask registers are caller-saved under SysV AMD64.
+    pub pure fn x86_64_sysv_avx512() -> Self {
+        Self {
+            gpr_allocable_mask: 0xF3CFu32,
+            gpr_callee_saved_mask: 0xF008u32,
+            gpr_caller_saved_mask: 0x0FC7u32,
+            vec_allocable_mask: 0xFFFF_3FFFu32,
+            vec_callee_saved_mask: 0x0000_0000u32,
+            vec_caller_saved_mask: 0xFFFF_FFFFu32,
+            gpr_scratch: PReg.gp(11u8),
+            gpr_scratch2: PReg.gp(10u8),
+            vec_scratch: PReg.vec_reg(15u8),
+            vec_scratch2: PReg.vec_reg(14u8),
+            issue_width: 6u8,
+            arch: .x86_64,
+        }
+    }
+
+    pub pure fn x86_64_flurry_fast_avx512() -> Self = Self.x86_64_sysv_avx512();
+
+    -- True when an x86-64 target exposes the AVX-512 upper vector bank (ZMM16..ZMM31).
+    pub pure fn has_avx512_zmm32(self) -> bool {
+        return false while self.arch != .x86_64;
+        let any_mask =
+            builtin
+                .math
+                .bit_or(
+                    builtin.math.bit_or(self.vec_allocable_mask, self.vec_caller_saved_mask),
+                    self.vec_callee_saved_mask,
+                );
+        let upper = builtin.math.bit_and(any_mask, 0xFFFF_0000u32) != 0u32;
+        let s0_hi = if self.vec_scratch is s? do { s.hw_index() >= 16u8 } else { false }
+        let s1_hi = if self.vec_scratch2 is s? do { s.hw_index() >= 16u8 } else { false }
+        upper or s0_hi or s1_hi
+    }
+
     -- Standard ARM64 AAPCS64:
     -- - 26 allocable GPRs: x0..x15 (caller-saved) + x19..x28 (callee-saved).
     --   Excludes x16/x17 (IP0/IP1 reserved scratch), x18 (Darwin/conservative platform reg),
@@ -409,19 +448,33 @@ impl RegTargetConfig {
 
     pub pure fn reg_count(self, bank: usize) -> u8 {
         when {
-            bank == 0usize or bank == 1usize => if self.arch == .aarch64 { 32u8 } else { 16u8 },
+            bank == 0usize => if self.arch == .aarch64 { 32u8 } else { 16u8 },
+            bank == 1usize => if self.arch == .aarch64 or self.has_avx512_zmm32() { 32u8 } else { 16u8 },
             bank == 2usize => if self.arch == .aarch64 { 0u8 } else { 8u8 },
             else => 1u8,
         }
     }
 
+    -- AVX-512 opmask bank (bank 2): k0 is hardwired unmasked in EVEX, k1..k5 are allocable
+    -- (`0x3E`), and k6/k7 are reserved spill/parmov scratch matching `ra_spill.pick_bank_scratch`.
     pub pure fn allocable_mask(self, bank: usize) -> u32 {
         when {
             bank == 0usize => self.gpr_allocable_mask,
             bank == 1usize => self.vec_allocable_mask,
-            bank == 2usize => if self.arch == .aarch64 { 0u32 } else { 0xFEu32 },
+            bank == 2usize => if self.arch == .aarch64 { 0u32 } else { 0x3Eu32 },
             else => 1u32,
         }
+    }
+
+    -- Architectural per-class allocable mask: on x86-64 AVX-512, 512-bit EVEX (`vec512`)
+    -- can address all 30 allocable ZMMs (`zmm0..zmm13`, `zmm16..zmm31`), while VEX-encoded
+    -- `vec128`/`vec256` remain constrained to the low 16 registers (`xmm0..xmm15`/`ymm0..ymm15`).
+    pub pure fn allocable_mask_for_class(self, cls: RegClass) -> u32 {
+        let base = self.allocable_mask(cls.bank_index());
+        if self.arch == .x86_64 and (cls == .vec128 or cls == .vec256) {
+            return builtin.math.bit_and(base, 0x0000_FFFFu32);
+        }
+        base
     }
 
     pub pure fn allocable_count(self, bank: usize) -> usize {

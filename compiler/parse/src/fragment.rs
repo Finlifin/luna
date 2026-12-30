@@ -92,6 +92,7 @@ fn is_definition_only_node_kind(kind: NodeKind) -> bool {
             | NodeKind::ModStatement
             | NodeKind::TestDef
             | NodeKind::TestTemplateDef
+            | NodeKind::WhereTemplateDef
             | NodeKind::FunctionTemplateDef
             | NodeKind::FunctionTemplateInstance
             | NodeKind::FunctionTemplateInstanceWithParams

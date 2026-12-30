@@ -43,6 +43,7 @@ impl Force {
 
     fn unit() -> Self = Self { x: 1.0, y: 0.0, z: 0.0 }
 
+    ^attrs.pipeline.profile(.max_opt)
     fn gravity(self, mass: f64) -> Self {
         let v = Simd<f64, 4>.from_array([self.x, self.y, self.z, 0.0]);
         let r2 = v.mul(v).reduce_sum();

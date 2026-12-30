@@ -1,11 +1,144 @@
 use luna_base.{DeclId, FnModifiers, SymId}
-use luna_hir.{HirNode, HirNodeId}
+use luna_hir.{HirNode, HirNodeId, ParameterFlags}
 use luna_pool.{RawTermTag, TermId, TypeRef}
 use sigs.{Binder, reference}
 use std.prelude.*;
 use unit_elab.{ElabErr, fcu_elab_view}
 
 fn has(flags: u16, mask: u16) -> bool = builtin.math.bit_and(flags, mask) != 0u16;
+
+-- Source and spread provenance for a resolved argument. Retains enough
+-- information for literal suffix checking and open-value domain lookup
+-- without changing the canonical term stored in the pool.
+struct ArgMeta {
+    source: ?HirNodeId = null,
+    known_ty: ?TermId = null,
+    from_tuple_spread: bool = false,
+}
+
+derive Copy, Clone for ArgMeta;
+
+fn meta_at(metas: Slice<ArgMeta>, i: usize) -> ArgMeta = metas.get(i).unwrap_or(ArgMeta {});
+
+struct MountedFormal {
+    name: ?SymId = null,
+    domain: TermId,
+    is_quote: bool = false,
+    is_collector: bool = false,
+}
+
+derive Copy, Clone for MountedFormal;
+
+fn peel_refinements(pool: *luna_pool.SemanticPool, term: TermId) -> TermId {
+    var cur = term;
+    for _ in 0usize..32usize {
+        break while pool.tag_of(cur) != RawTermTag.refinement;
+        let raw? = pool.extra_word(cur, 0usize) else { break; }
+        let next? = TermId.from_raw(raw) else { break; }
+        cur = next;
+    }
+    cur
+}
+
+fn int_term_fits(pool: *luna_pool.SemanticPool, term: TermId, width: u32, signed: bool) -> bool {
+    let tag = pool.tag_of(term);
+    if tag == RawTermTag.val_int {
+        let raw = pool.data_of(term)'bitvec.as(i32);
+        let negative = raw < 0i32;
+        let magnitude = raw.as(i128).unsigned_abs();
+        return literals.fits_integer(magnitude, negative, width, signed);
+    }
+    if tag == RawTermTag.val_int_big {
+        let header = pool.extra_word(term, 0usize).unwrap_or(0u32);
+        let negative = header >= 0x8000_0000u32;
+        let count = (header % 0x8000_0000u32).as(usize);
+        return false while negative and not signed;
+        if count <= 4usize {
+            var mag = 0u128;
+            for i in 0usize..count {
+                let limb = pool.extra_word(term, 1usize + i).unwrap_or(0u32).as(u128);
+                mag += limb.wrapping_shl((i * 32usize).as(u32));
+            }
+            return literals.fits_integer(mag, negative, width, signed);
+        }
+        let top = pool.extra_word(term, count).unwrap_or(0u32);
+        let mag_bits = (count - 1usize).as(u32) * 32u32 + (32u32 - top.leading_zeros());
+        let avail = width - signed.select(1u32, 0u32);
+        return true while mag_bits <= avail;
+        return false while not negative or mag_bits > avail + 1u32;
+        for i in 0usize..count - 1usize {
+            return false while pool.extra_word(term, 1usize + i).unwrap_or(0u32) != 0u32;
+        }
+        return top == 1u32.wrapping_shl(avail % 32u32);
+    }
+    false
+}
+
+fn function_param_sort(pool: *luna_pool.SemanticPool, core: TermId, index: usize) -> u32 {
+    let arity = pool.extra_word(core, 1usize).unwrap_or(0u32).as(usize);
+    return 1u32 while index >= arity;
+    let word = pool.extra_word(core, 2usize + arity + index / 16usize).unwrap_or(0u32);
+    let shift = ((index % 16usize) * 2usize).as(u32);
+    builtin.math.bit_and(word.wrapping_shr(shift), 3u32)
+}
+
+fn mounted_param_names(fc: *luna_fcu.Fcu, decl: DeclId, expected_arity: usize) -> Vec<SymId> {
+    var names = Vec<SymId>.new();
+    let loaded = fc.body_or_load(decl)! {
+        _ => return names,
+    }
+    let guard? = loaded else { return names; }
+    let locals = guard.view().locals_slice();
+    for i in 0usize..locals.len() {
+        let local = locals[i].*;
+        continue while not local.is_param or local.is_env_param;
+        names.push(local.name);
+    }
+    if names.len() != expected_arity {
+        names.truncate(0usize);
+    }
+    names
+}
+
+fn collect_open_clause_sorts(
+    pool: *luna_pool.SemanticPool,
+    term: TermId,
+    depth: u32,
+    out: *Vec<?u32>,
+    limit: u32,
+) {
+    return while limit == 0u32 or not pool.contains(term);
+    let tag = pool.tag_of(term);
+    if tag matches .bound or .bound_large {
+        let (level, index, sort) = pool.bound_parts(term);
+        return while level != depth;
+        let idx = index.as(usize);
+        return while idx >= 256usize;
+        while out.len() <= idx {
+            out.push(null);
+        }
+        if out.get(idx).unwrap().is_none() {
+            out.set(idx, sort);
+        }
+        return;
+    }
+    if luna_pool.data_is_term(tag) {
+        if TermId.from_raw(pool.data_of(term)) is child? do {
+            collect_open_clause_sorts(pool, child, depth, out, limit - 1u32);
+        }
+        return;
+    }
+    let next_depth = depth + tag.opens_binder().select(1u32, 0u32);
+    let n = pool.extra_slice(term).len_usize();
+    for i in 0usize..n {
+        continue while not pool.extra_is_term(term, i);
+        if pool.extra_word(term, i) is raw? do {
+            if TermId.from_raw(raw) is child? do {
+                collect_open_clause_sorts(pool, child, next_depth, out, limit - 1u32);
+            }
+        }
+    }
+}
 
 -- Address syntax and storage identity are deliberately independent.
 -- A static and its address denote one storage declaration but have
@@ -47,13 +180,14 @@ where
     for i in 0usize..root.children.len_usize() {
         let id = caller.ref.child(owner.node, i)!;
         let node = hir.node(id).ok_or(ElabErr.InvalidDeclaration)!;
+        let pflags = node.parameter_flags();
         node.element match {
-            .clause(.clause_parameter) if not has(node.flags, 1u16) => {
-                return null while not has(node.flags, 256u16)
-                    and (not has(node.flags, 128u16) or node.children.len() < 2u32);
+            .clause(.clause_parameter) if not pflags.is_quote => {
+                return null while not pflags.is_variadic
+                    and (not pflags.is_optional or node.children.len() < 2u32);
                 clauses = true;
             },
-            .clause(.parameter) if has(node.flags, 2u16) => {
+            .clause(.parameter) if pflags.is_comptime => {
                 return null while node.children.len() < 2u32;
                 defaults.push(caller.ref.child(id, 1usize)!);
             },
@@ -111,11 +245,22 @@ impl:binders Binder {
             and (node.element matches .clause(.parameter));
         return error ElabErr.InvalidType while node.name.is_some();
         let inner = self.receiver()!;
-        if has(node.flags, 512u16) {
+        if node.parameter_flags().by_pointer {
             self.fc.*.pool.alloc_term(RawTermTag.pointer, inner.raw_u32(), .local = self.pool_local.*)
         } else {
             inner
         }
+    }
+
+    fn formal_domain(*self, id: HirNodeId, node: HirNode) -> !ElabErr TermId {
+        let pflags = node.parameter_flags();
+        if node.element matches .clause(.clause_parameter) {
+            return TermId.ty_type while pflags.trait_bound or node.children.is_empty();
+        }
+        if (node.element matches .clause(.parameter)) and node.children.is_empty() and node.name.is_some() {
+            return TermId.ty_type;
+        }
+        self.parameter(id)
     }
 
     -- Only a C declaration or C function type has an ellipsis.
@@ -132,7 +277,7 @@ impl:binders Binder {
             continue while not (node.element matches .clause(.parameter));
             -- Only the final formal can be the C ellipsis. A typed
             -- collector before it still occupies a fixed ABI slot.
-            tail = if has(node.flags, 256u16) { edge } else { null }
+            tail = if node.parameter_flags().is_variadic { edge } else { null }
         }
         tail
     }
@@ -173,9 +318,10 @@ impl:binders Binder {
             }
             let index = words.len() - 2usize;
 
+            let pflags = node.parameter_flags();
             -- The declaration records every candidate. Which collector
             -- receives properties depends on the instantiated domains.
-            let collected = has(node.flags, 256u16);
+            let collected = pflags.is_variadic;
             if collected {
                 return error ElabErr.InvalidDeclaration while nf and not collectors.is_empty();
                 let block = index / 32usize;
@@ -195,7 +341,7 @@ impl:binders Binder {
             }
             let sort = when {
                 term == TermId.ty_type => 0u32,
-                has(node.flags, 2u16) or flags.is_comptime or nf => 1u32,
+                pflags.is_comptime or flags.is_comptime or nf => 1u32,
                 else => 2u32,
             }
 
@@ -266,18 +412,121 @@ impl:binders Binder {
         sig
     }
 
-    fn expand(*self, value: TermId, out: *Vec<TermId>) -> !ElabErr void {
-        let pool = self.fc.*.pool;
+    fn expand(
+        *self,
+        value: TermId,
+        out: *Vec<TermId>,
+        .out_meta: ?*Vec<ArgMeta> = null,
+        .out_addrs: ?*Vec<AddressArgument> = null,
+        .capture_addresses: bool = false,
+        .depth: u32 = 0u32,
+    ) -> !ElabErr void
+    where
+        requires separated(
+            union_view(out, out_meta'reach, out_addrs'reach),
+            unit_elab.fcu_elab_view(self.fc.*),
+        ),
+    {
+        return error ElabErr.BudgetExhausted while depth >= 64u32;
+        let fc = self.fc.*;
+        let pool = fc.pool;
         let tag = pool.tag_of(value);
-        return error ElabErr.InvalidType while tag != RawTermTag.val_nominal
-            and tag != RawTermTag.val_list_concat;
-        let start = (tag == RawTermTag.val_nominal).select(3usize, 2usize);
-        for i in start..pool.extra_slice(value).len_usize() {
-            let child = TermId.from_raw(pool.extra_word(value, i).unwrap()).unwrap();
-            if tag == RawTermTag.val_list_concat {
-                self.expand(child, out)!;
-            } else {
+        if tag == RawTermTag.val_nominal {
+            return error ElabErr.InvalidType while pool.extra_word(value, 1usize) != u32.MAX;
+            let carrier_ty = TermId.from_raw(pool.extra_word(value, 0usize).unwrap()).unwrap();
+            var elem_uniform: ?TermId = null;
+            var elem_fields = Vec<TermId>.new();
+            var is_tuple = false;
+            if self.list_element_type(carrier_ty) is elem? do {
+                elem_uniform = elem;
+            } else if pool.tag_of(carrier_ty) == RawTermTag.normal_form_type {
+                if DeclId.new(pool.extra_word(carrier_ty, 0usize).unwrap()) is head? do {
+                    if ingest.compiler_symbol(self.input.*, head) is sym? do {
+                        let bname = fc.strings.get(sym).unwrap_or("");
+                        if bname == "Tuple" and pool.extra_word(carrier_ty, 1usize) == 1u32 {
+                            is_tuple = true;
+                            if TermId.from_raw(pool.extra_word(carrier_ty, 2usize).unwrap()) is pack_arg? do {
+                                if pool.product_items(pack_arg) is items! do {
+                                    elem_fields.extend_from_slice(items.as_slice());
+                                }
+                            }
+                        } else if bname == "Array" and pool.extra_word(carrier_ty, 1usize) == 2u32 {
+                            elem_uniform = TermId.from_raw(pool.extra_word(carrier_ty, 2usize).unwrap());
+                        }
+                    }
+                }
+            }
+            let len = pool.extra_slice(value).len_usize();
+            for i in 3usize..len {
+                let child = TermId.from_raw(pool.extra_word(value, i).unwrap()).unwrap();
+                let idx = i - 3usize;
+                let known_ty = if elem_uniform is u? do { u } else { elem_fields.get(idx) }
+                if capture_addresses {
+                    if out_addrs is addrs? do {
+                        if self.global_carrier(child)! is carrier? do {
+                            addrs
+                                .push(
+                                    AddressArgument {
+                                        named: false,
+                                        position: out.len(),
+                                        carrier: carrier,
+                                    },
+                                );
+                        }
+                    }
+                }
                 out.push(child);
+                if out_meta is metas? do {
+                    metas.push(ArgMeta { known_ty: known_ty, from_tuple_spread: is_tuple });
+                }
+            }
+            return;
+        }
+        return error ElabErr.InvalidType while tag != RawTermTag.val_list_concat;
+        let list_ty = TermId.from_raw(pool.extra_word(value, 0usize).unwrap()).unwrap();
+        let elem_ty: ?TermId = if list_ty != TermId.ty_any {
+            self.list_element_type(list_ty)
+        } else {
+            null
+        }
+        let len = pool.extra_slice(value).len_usize();
+        for i in 2usize..len {
+            let child = TermId.from_raw(pool.extra_word(value, i).unwrap()).unwrap();
+            let ctag = pool.tag_of(child);
+            let nested_part =
+                (ctag == RawTermTag.val_list_concat
+                    or (ctag == RawTermTag.val_nominal and pool.extra_word(child, 1usize) == u32.MAX))
+                    and (pool.extra_word(child, 0usize) == list_ty.raw_u32()
+                        or pool.extra_word(child, 0usize) == TermId.ty_any.raw_u32());
+            if nested_part {
+                self
+                    .expand(
+                        child,
+                        out,
+                        .out_meta = out_meta,
+                        .out_addrs = out_addrs,
+                        .capture_addresses = capture_addresses,
+                        .depth = depth + 1u32,
+                    )!;
+            } else {
+                if capture_addresses {
+                    if out_addrs is addrs? do {
+                        if self.global_carrier(child)! is carrier? do {
+                            addrs
+                                .push(
+                                    AddressArgument {
+                                        named: false,
+                                        position: out.len(),
+                                        carrier: carrier,
+                                    },
+                                );
+                        }
+                    }
+                }
+                out.push(child);
+                if out_meta is metas? do {
+                    metas.push(ArgMeta { known_ty: elem_ty });
+                }
             }
         }
     }
@@ -312,9 +561,14 @@ impl:binders Binder {
         names: *Vec<SymId>,
         named: *Vec<TermId>,
         .capture_addresses: bool = false,
+        .pos_meta: ?*Vec<ArgMeta> = null,
+        .named_meta: ?*Vec<ArgMeta> = null,
     ) -> !ElabErr Vec<AddressArgument>
     where
-        requires separated(union_view(args, names, named), unit_elab.fcu_elab_view(self.fc.*)),
+        requires separated(
+            union_view(args, names, named, pos_meta'reach, named_meta'reach),
+            unit_elab.fcu_elab_view(self.fc.*),
+        ),
     {
         var out = Vec<AddressArgument>.new();
         let input = self.input.*;
@@ -324,7 +578,49 @@ impl:binders Binder {
             let arg = self.input.*.hir.node(edge).unwrap();
 
             if arg.element matches .clause(.expand_argument) {
-                self.expand(self.resolve(edge)!, args)!;
+                let inner = self.child(edge, 0usize)!;
+                let inner_node = self.input.*.hir.node(inner).unwrap();
+                let syntactic_kind: ?luna_hir.HirExprTag = if inner_node.element is .expr(e) do {
+                    self.input.*.hir.expr_tag(e)
+                } else {
+                    null
+                }
+                if syntactic_kind == .unit_val {
+                    continue;
+                }
+                if syntactic_kind == .tuple_expr or syntactic_kind == .list_expr {
+                    let is_tuple = syntactic_kind == .tuple_expr;
+                    for k in 0usize..inner_node.children.len_usize() {
+                        let elem_id = self.child(inner, k)!;
+                        let elem_val = self.resolve(elem_id)!;
+                        if capture_addresses {
+                            if self.global_carrier(elem_val)! is carrier? do {
+                                out
+                                    .push(
+                                        AddressArgument {
+                                            named: false,
+                                            position: args.len(),
+                                            carrier: carrier,
+                                        },
+                                    );
+                            }
+                        }
+                        args.push(elem_val);
+                        if pos_meta is metas? do {
+                            metas.push(ArgMeta { source: elem_id, from_tuple_spread: is_tuple });
+                        }
+                    }
+                    continue;
+                }
+                let spread_val = self.resolve(inner)!;
+                self
+                    .expand(
+                        spread_val,
+                        args,
+                        .out_meta = pos_meta,
+                        .out_addrs = out.ref,
+                        .capture_addresses = capture_addresses,
+                    )!;
                 continue;
             }
 
@@ -348,8 +644,14 @@ impl:binders Binder {
             if keyword {
                 names.push(arg.name.ok_or(ElabErr.InvalidCall)!);
                 named.push(value);
+                if named_meta is metas? do {
+                    metas.push(ArgMeta { source: source });
+                }
             } else {
                 args.push(value);
+                if pos_meta is metas? do {
+                    metas.push(ArgMeta { source: source });
+                }
             }
         }
         out
@@ -361,7 +663,19 @@ impl:binders Binder {
         var args = Vec<TermId>.new();
         var names = Vec<SymId>.new();
         var named = Vec<TermId>.new();
-        let addresses = self.actuals(id, args.ref, names.ref, named.ref, .capture_addresses = true)!;
+        var pos_meta = Vec<ArgMeta>.new();
+        var named_meta = Vec<ArgMeta>.new();
+        let addresses =
+            self
+                .actuals(
+                    id,
+                    args.ref,
+                    names.ref,
+                    named.ref,
+                    .capture_addresses = true,
+                    .pos_meta = pos_meta.ref,
+                    .named_meta = named_meta.ref,
+                )!;
 
         if head.view is view? do {
             if view.kind == .builtin_sym {
@@ -397,7 +711,313 @@ impl:binders Binder {
                 names.as_slice(),
                 named.as_slice(),
                 .addresses = addresses.as_slice(),
+                .pos_meta = pos_meta.as_slice(),
+                .named_meta = named_meta.as_slice(),
             )
+    }
+
+    fn domains_match(*self, actual_ty: TermId, expected_ty: TermId) -> bool {
+        return true while actual_ty == expected_ty
+            or expected_ty == TermId.ty_any
+            or actual_ty == TermId.ty_any;
+        let pool = self.fc.*.pool;
+        let a = peel_refinements(pool, actual_ty);
+        let e = peel_refinements(pool, expected_ty);
+        return true while a == e or pool.forgets_purity(a, e);
+        if self.evidence.* is unit? do {
+            if unit.ptc.prove(.ty_eq(a, e), .pool = pool) matches .proved(_) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn literal_suffix_info(*self, src: HirNodeId) -> !ElabErr Tuple<bool, ?TermId> {
+        let fc = self.fc.*;
+        let hir = self.input.hir.*;
+        let node? = hir.node(src) else { return (false, null); }
+        let .expr(e) = node.element else { return (false, null); }
+        let tag = hir.expr_tag(e).unwrap();
+        let lit_node: HirNode = if tag matches .lit or .lit_conv {
+            node
+        } else if tag == .unary and fc.strings.get(node.token.unwrap_or(SymId.empty)) == "-" {
+            let child_id? = hir.child(src, 0usize) else { return (false, null); }
+            let child = hir.node(child_id).unwrap();
+            let .expr(ce) = child.element else { return (false, null); }
+            return (false, null) while not (hir.expr_tag(ce).unwrap() matches .lit or .lit_conv);
+            child
+        } else {
+            return (false, null);
+        }
+        if lit_node.name is suffix? do {
+            let ty =
+                infra_scopes
+                    .integer_or_primitive(fc, fc.strings.get(suffix).unwrap())
+                    .ok_or(ElabErr.InvalidType)!;
+            return (true, ty);
+        }
+        (true, null)
+    }
+
+    fn flatten_untyped_list(*self, term: TermId, out: *Vec<TermId>, depth: u32) -> !ElabErr void
+    where
+        requires separated(out, unit_elab.fcu_elab_view(self.fc.*)),
+    {
+        return error ElabErr.BudgetExhausted while depth >= 64u32;
+        let pool = self.fc.*.pool;
+        if pool.tag_of(term) == RawTermTag.val_list_concat and pool.extra_word(term, 0usize) == TermId.ty_any.raw_u32() {
+            let len = pool.extra_slice(term).len_usize();
+            for i in 2usize..len {
+                let child = TermId.from_raw(pool.extra_word(term, i).unwrap()).unwrap();
+                self.flatten_untyped_list(child, out, depth + 1u32)!;
+            }
+            return;
+        }
+        out.push(term);
+    }
+
+    fn validate_argument(
+        *self,
+        actual: TermId,
+        expected: TermId,
+        meta: ArgMeta,
+        .formal_scope: ?*Binder = null,
+        .substitutions: Slice<TypeRef> = Slice<TypeRef>.empty(),
+        .receiver: ?Tuple<DeclId, TypeRef> = null,
+        .depth: u32 = 0u32,
+    ) -> !ElabErr TermId {
+        return error ElabErr.BudgetExhausted while depth >= 64u32;
+        let fc = self.fc.*;
+        let pool = fc.pool;
+        let base_expected = peel_refinements(pool, expected);
+        let sort = pool.sort(actual);
+
+        if base_expected == TermId.ty_any {
+            return error ElabErr.TypeMismatch while sort == .runtime_val;
+            return actual;
+        }
+        if base_expected == TermId.ty_type {
+            return error ElabErr.TypeMismatch while sort != .ty;
+            return actual;
+        }
+        return error ElabErr.TypeMismatch while sort != .comptime_val;
+
+        let tag = pool.tag_of(actual);
+        let src_binder = formal_scope.unwrap_or(self);
+
+        if tag == RawTermTag.val_list_concat and pool.extra_word(actual, 0usize) == TermId.ty_any.raw_u32() {
+            var elems = Vec<TermId>.new();
+            self.flatten_untyped_list(actual, elems.ref, 0u32)!;
+
+            var child_sources = Vec<?HirNodeId>.new();
+            if meta.source is src? do {
+                if src_binder.input.hir.*.node(src) is snode? do {
+                    if snode.element is .expr(se) do {
+                        if src_binder.input.hir.*.expr_tag(se) == .list_expr
+                            and snode.children.len_usize() == elems.len()
+                        {
+                            for k in 0usize..elems.len() {
+                                child_sources.push(src_binder.input.hir.*.child(src, k));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if self.list_element_type(base_expected) is elem_ty? do {
+                var owned_subst = Vec<TypeRef>.new();
+                owned_subst.extend_from_slice(substitutions);
+                var validated = Vec<TermId>.with_capacity(elems.len());
+                for k in 0usize..elems.len() {
+                    let child_meta = ArgMeta { source: child_sources.get(k).unwrap_or(null) }
+                    let item =
+                        self
+                            .validate_argument(
+                                elems.get(k).unwrap(),
+                                elem_ty,
+                                child_meta,
+                                .formal_scope = formal_scope,
+                                .substitutions = owned_subst.as_slice(),
+                                .receiver = receiver,
+                                .depth = depth + 1u32,
+                            )!;
+                    validated.push(item);
+                }
+                return pool.list_concat(base_expected, validated.as_slice(), .local = self.pool_local.*);
+            }
+            if base_expected == TermId.ty_error_row or base_expected == TermId.ty_effect_row {
+                for k in 0usize..elems.len() {
+                    return error ElabErr.TypeMismatch while pool.sort(elems.get(k).unwrap()) != .ty;
+                }
+                return actual;
+            }
+            return error ElabErr.TypeMismatch;
+        }
+
+        if tag == RawTermTag.val_list_concat or tag == RawTermTag.val_nominal {
+            let actual_ty = TermId.from_raw(pool.extra_word(actual, 0usize).unwrap()).unwrap();
+            return error ElabErr.TypeMismatch while not self.domains_match(actual_ty, base_expected);
+            return actual;
+        }
+
+        if tag == RawTermTag.val_int or tag == RawTermTag.val_int_big {
+            if meta.known_ty is kt? do {
+                return error ElabErr.TypeMismatch while not self.domains_match(kt, base_expected);
+                return actual;
+            }
+            if meta.source is src? do {
+                let (is_lit, suffix_ty) = src_binder.literal_suffix_info(src)!;
+                if is_lit {
+                    if suffix_ty is st? do {
+                        return error ElabErr.TypeMismatch while not self.domains_match(st, base_expected);
+                        return actual;
+                    }
+                    return actual while base_expected == TermId.ty_integer;
+                    let (width, signed)? = literals.int_info(fc, base_expected) else {
+                        return error ElabErr.TypeMismatch;
+                    }
+                    return error ElabErr.TypeMismatch while not int_term_fits(pool, actual, width, signed);
+                    return actual;
+                }
+                if src_binder.value_domain(src, actual)! is raw_dom? do {
+                    let dom = if formal_scope.is_some() {
+                        pool
+                            .try_instantiate(
+                                TypeRef.pure_core(raw_dom),
+                                substitutions,
+                                .receiver = receiver,
+                                .local = self.pool_local.*,
+                            )! {
+                            _ => return error ElabErr.InvalidType,
+                        }
+                            .core
+                    } else {
+                        raw_dom
+                    }
+                    if dom == TermId.ty_integer {
+                        return actual while base_expected == TermId.ty_integer;
+                        let (width, signed)? = literals.int_info(fc, base_expected) else {
+                            return error ElabErr.TypeMismatch;
+                        }
+                        return error ElabErr.TypeMismatch while not int_term_fits(pool, actual, width, signed);
+                        return actual;
+                    }
+                    return error ElabErr.TypeMismatch while not self.domains_match(dom, base_expected);
+                    return actual;
+                }
+            }
+            return actual while base_expected == TermId.ty_integer;
+            let (width, signed)? = literals.int_info(fc, base_expected) else {
+                return error ElabErr.TypeMismatch;
+            }
+            return error ElabErr.TypeMismatch while not int_term_fits(pool, actual, width, signed);
+            return actual;
+        }
+
+        tag match {
+            .val_bool => return error ElabErr.TypeMismatch while not self.domains_match(TermId.ty_bool, base_expected),
+            .val_char => return error ElabErr.TypeMismatch while not self.domains_match(TermId.ty_char, base_expected),
+            .val_str => return error ElabErr.TypeMismatch while not self.domains_match(TermId.ty_str, base_expected),
+            .val_symbol => return error ElabErr.TypeMismatch while not self.domains_match(TermId.ty_symbol, base_expected),
+            .val_unit =>
+                return error ElabErr.TypeMismatch while not self.domains_match(TermId.ty_unit, base_expected)
+                    and not self.domains_match(TermId.ty_void, base_expected),
+            .val_f16 => return error ElabErr.TypeMismatch while not self.domains_match(TermId.ty_f16, base_expected),
+            .val_bf16 => return error ElabErr.TypeMismatch while not self.domains_match(TermId.ty_bf16, base_expected),
+            .val_f32 => return error ElabErr.TypeMismatch while not self.domains_match(TermId.ty_f32, base_expected),
+            .val_f64 => return error ElabErr.TypeMismatch while not self.domains_match(TermId.ty_f64, base_expected),
+            .val_decimal => return error ElabErr.TypeMismatch while not literals.is_float(base_expected),
+            .val_bitvec => {
+                let width = pool.extra_word(actual, 0usize).unwrap_or(0u32);
+                return error ElabErr.TypeMismatch while pool.tag_of(base_expected) != RawTermTag.primitive_bitvec
+                    or pool.data_of(base_expected) != width;
+            },
+            .error_row => return error ElabErr.TypeMismatch while not self.domains_match(TermId.ty_error_row, base_expected),
+            .effect_row => return error ElabErr.TypeMismatch while not self.domains_match(TermId.ty_effect_row, base_expected),
+            .closure_context_value =>
+                return error ElabErr.TypeMismatch while not self.domains_match(TermId.ty_closure_context, base_expected),
+            .val_record =>
+                return error ElabErr.TypeMismatch while base_expected != TermId.ty_object
+                    and pool.tag_of(base_expected) != RawTermTag.record,
+            .val_opt_none => {
+                let inner = TermId.from_raw(pool.data_of(actual)).ok_or(ElabErr.InvalidType)!;
+                return error ElabErr.TypeMismatch while pool.tag_of(base_expected) != RawTermTag.optional;
+                if inner != TermId.ty_any {
+                    let want_inner = TermId.from_raw(pool.data_of(base_expected)).ok_or(ElabErr.InvalidType)!;
+                    return error ElabErr.TypeMismatch while not self.domains_match(inner, want_inner);
+                }
+            },
+            .val_opt_some or .val_err_success or .val_err_label => {
+                let actual_ty = TermId.from_raw(pool.extra_word(actual, 0usize).unwrap()).unwrap();
+                return error ElabErr.TypeMismatch while not self.domains_match(actual_ty, base_expected);
+            },
+            .comptime_call => {
+                let ret_ty = TermId.from_raw(pool.extra_word(actual, 1usize).unwrap()).unwrap();
+                if ret_ty != TermId.ty_any {
+                    return error ElabErr.TypeMismatch while not self.domains_match(ret_ty, base_expected);
+                }
+            },
+            .val_fn_nullary => {
+                if DeclId.new(pool.data_of(actual)) is fn_decl? do {
+                    if sigs.published_sig(fc, fn_decl) is sig? do {
+                        return error ElabErr.TypeMismatch while not self.domains_match(sig, base_expected);
+                    } else {
+                        return error ElabErr.TypeMismatch while pool.tag_of(base_expected) == RawTermTag.primitive
+                            or pool.tag_of(base_expected) == RawTermTag.nominal
+                            or pool.tag_of(base_expected) == RawTermTag.nominal_nullary;
+                    }
+                }
+            },
+            .val_fn => {
+                if DeclId.new(pool.extra_word(actual, 0usize).unwrap()) is fn_decl? do {
+                    if sigs.published_sig(fc, fn_decl) is sig? do {
+                        let argc = pool.extra_word(actual, 1usize).unwrap().as(usize);
+                        var fn_args = Vec<TypeRef>.with_capacity(argc);
+                        for k in 0usize..argc {
+                            let a = TermId.from_raw(pool.extra_word(actual, 2usize + k).unwrap()).unwrap();
+                            fn_args.push(TypeRef.pure_core(a));
+                        }
+                        let inst = pool
+                            .try_instantiate(
+                                TypeRef.pure_core(sig),
+                                fn_args.as_slice(),
+                                .local = self.pool_local.*,
+                            )! {
+                            _ => return error ElabErr.InvalidType,
+                        }
+                        return error ElabErr.TypeMismatch while not self.domains_match(inst.core, base_expected);
+                    } else {
+                        return error ElabErr.TypeMismatch while pool.tag_of(base_expected) == RawTermTag.primitive
+                            or pool.tag_of(base_expected) == RawTermTag.nominal
+                            or pool.tag_of(base_expected) == RawTermTag.nominal_nullary;
+                    }
+                }
+            },
+            _ => {
+                if meta.known_ty is kt? do {
+                    return error ElabErr.TypeMismatch while not self.domains_match(kt, base_expected);
+                } else if meta.source is src? do {
+                    if src_binder.value_domain(src, actual)! is raw_dom? do {
+                        let dom = if formal_scope.is_some() {
+                            pool
+                                .try_instantiate(
+                                    TypeRef.pure_core(raw_dom),
+                                    substitutions,
+                                    .receiver = receiver,
+                                    .local = self.pool_local.*,
+                                )! {
+                                _ => return error ElabErr.InvalidType,
+                            }
+                                .core
+                        } else {
+                            raw_dom
+                        }
+                        return error ElabErr.TypeMismatch while not self.domains_match(dom, base_expected);
+                    }
+                }
+            },
+        }
+        actual
     }
 
     -- Both source declarations and mounted signatures bind a collector
@@ -407,10 +1027,13 @@ impl:binders Binder {
         collection: TermId,
         substitutions: Slice<TypeRef>,
         args: Slice<TermId>,
+        .item_metas: Slice<ArgMeta> = Slice<ArgMeta>.empty(),
         .receiver: ?Tuple<DeclId, TypeRef> = null,
     ) -> !ElabErr TermId {
         var owned_args = Vec<TermId>.new();
         owned_args.extend_from_slice(args);
+        var owned_metas = Vec<ArgMeta>.new();
+        owned_metas.extend_from_slice(item_metas);
         let pool = self.fc.*.pool;
         let domain = pool
             .try_instantiate(
@@ -422,6 +1045,20 @@ impl:binders Binder {
             _ => return error ElabErr.InvalidType,
         }
         return error ElabErr.InvalidType while domain.has_runtime_env();
+
+        if self.list_element_type(domain.core) is elem_ty? do {
+            for i in 0usize..owned_args.len() {
+                let checked =
+                    self
+                        .validate_argument(
+                            owned_args.get(i).unwrap(),
+                            elem_ty,
+                            meta_at(owned_metas.as_slice(), i),
+                        )!;
+                owned_args.set(i, checked);
+            }
+        }
+
         let pending = if self.invocations.*.is_some() { self.invocations.* } else { self.collectors.* }
         if pending is calls? do {
             if ingest.builtin_trait(self.fc.*, self.input.*, "VariadicCollector") is iface? do {
@@ -459,28 +1096,110 @@ impl:binders Binder {
         end
     }
 
-    fn bind_mounted_collector(
+    fn bind_mounted_formals(
         *self,
-        signature: TermId,
-        slot: usize,
+        formals: Slice<MountedFormal>,
         owned_args: Vec<TermId>,
+        names: Vec<SymId>,
+        owned_named: Vec<TermId>,
+        pos_meta: Slice<ArgMeta>,
+        named_meta: Slice<ArgMeta>,
+        addresses: Slice<AddressArgument>,
         values: *Vec<TypeRef>,
-    ) -> !ElabErr void {
-        let pool = self.fc.*.pool;
-        let core = pool.function_core(signature).ok_or(ElabErr.InvalidDeclaration)!;
-        let arity = pool.extra_word(core, 1usize).ok_or(ElabErr.InvalidDeclaration)!.as(usize);
-        return error ElabErr.InvalidDeclaration while slot >= arity;
-        let end = self.collector_end(owned_args.len(), slot, arity - slot - 1usize)!;
-        for i in 0usize..slot {
-            values.push(TypeRef.pure_core(owned_args.as_slice()[i].*));
+        substitutions: *Vec<TypeRef>,
+        .nominal: bool = false,
+    ) -> !ElabErr void
+    where
+        requires separated(union_view(values, substitutions), unit_elab.fcu_elab_view(self.fc.*)),
+    {
+        var at = 0usize;
+        var used = 0usize;
+        return error ElabErr.InvalidCall while names.len() != owned_named.len();
+        let fc = self.fc.*;
+
+        for i in 0usize..formals.len() {
+            let formal = formals[i].*;
+            var chosen: ?TermId = null;
+            var chosen_meta = ArgMeta {};
+            var address: ?TermId = null;
+
+            if formal.name is fname? do {
+                for j in 0usize..names.len() {
+                    continue while fname != names[j].*;
+                    return error ElabErr.InvalidCall while chosen.is_some();
+                    chosen = owned_named.as_slice()[j].*;
+                    chosen_meta = meta_at(named_meta, j);
+                    address = address_at(addresses, true, j);
+                    used += 1usize;
+                }
+            }
+
+            if chosen.is_none() {
+                if formal.is_collector {
+                    var suffix = 0usize;
+                    for j in i + 1usize..formals.len() {
+                        let tail = formals[j].*;
+                        return error ElabErr.InvalidDeclaration while tail.is_collector;
+                        var supplied = false;
+                        if tail.name is tname? do {
+                            for k in 0usize..names.len() {
+                                supplied = supplied or tname == names[k].*;
+                            }
+                        }
+                        if not supplied {
+                            suffix += 1usize;
+                        }
+                    }
+                    let end = self.collector_end(owned_args.len(), at, suffix)!;
+                    let items = owned_args.as_slice().slice(at, end).ok_or(ElabErr.InvalidCall)!;
+                    let item_metas = if end <= pos_meta.len() {
+                        pos_meta.slice(at, end).unwrap()
+                    } else {
+                        Slice<ArgMeta>.empty()
+                    }
+                    at = end;
+                    chosen =
+                        self
+                            .collected_argument(
+                                formal.domain,
+                                substitutions.as_slice(),
+                                items,
+                                .item_metas = item_metas,
+                            )!;
+                } else if at < owned_args.len() {
+                    address = address_at(addresses, false, at);
+                    chosen_meta = meta_at(pos_meta, at);
+                    chosen = owned_args.as_slice()[at].*;
+                    at += 1usize;
+                } else {
+                    return error ElabErr.InvalidCall;
+                }
+            }
+
+            var actual = chosen.unwrap();
+            if formal.is_quote {
+                return error ElabErr.InvalidType while fc.pool.sort(actual) != .runtime_val;
+            } else {
+                return error ElabErr.TypeMismatch while address.is_some();
+                let expected_ref =
+                    fc
+                        .pool
+                        .try_instantiate(
+                            TypeRef.pure_core(formal.domain),
+                            substitutions.as_slice(),
+                            .local = self.pool_local.*,
+                        )! {
+                    _ => return error ElabErr.InvalidType,
+                }
+                actual = self.validate_argument(actual, expected_ref.core, chosen_meta)!;
+            }
+
+            if not formal.is_quote or nominal {
+                substitutions.push(TypeRef.pure_core(actual));
+            }
+            values.push(TypeRef.pure_core(actual));
         }
-        let raw = pool.extra_word(core, 2usize + slot).ok_or(ElabErr.InvalidDeclaration)!;
-        let formal = TermId.from_raw(raw).ok_or(ElabErr.InvalidDeclaration)!;
-        let items = owned_args.as_slice().slice(slot, end).ok_or(ElabErr.InvalidCall)!;
-        values.push(TypeRef.pure_core(self.collected_argument(formal, values.as_slice(), items)!));
-        for i in end..owned_args.len() {
-            values.push(TypeRef.pure_core(owned_args.as_slice()[i].*));
-        }
+        return error ElabErr.InvalidCall while used != names.len() or at != owned_args.len();
     }
 
     -- Clause application is the same operation on a callable head and
@@ -498,12 +1217,14 @@ impl:binders Binder {
         .subject: ?TermId = null,
         .runtime_inputs: bool = false,
         .addresses: Slice<AddressArgument> = Slice<AddressArgument>.empty(),
+        .pos_meta: Slice<ArgMeta> = Slice<ArgMeta>.empty(),
+        .named_meta: Slice<ArgMeta> = Slice<ArgMeta>.empty(),
     ) -> !ElabErr void
     where
         requires separated(union_view(values, substitutions), binder.obligations'reach),
         outcomes
             modify(self, binder, values, substitutions)
-                and read(args, names, named, addresses)
+                and read(args, names, named, addresses, pos_meta, named_meta)
                 and kill(fcu_elab_view(self.fc.*))
                 and io_effect(),
     {
@@ -515,6 +1236,10 @@ impl:binders Binder {
         owned_names.extend_from_slice(names);
         var owned_named = Vec<TermId>.new();
         owned_named.extend_from_slice(named);
+        var owned_pos_meta = Vec<ArgMeta>.new();
+        owned_pos_meta.extend_from_slice(pos_meta);
+        var owned_named_meta = Vec<ArgMeta>.new();
+        owned_named_meta.extend_from_slice(named_meta);
         var actuals = Vec<TypeRef>.new();
         var bound = Vec<TypeRef>.new();
         bound.extend_from_slice(substitutions.as_slice());
@@ -533,6 +1258,8 @@ impl:binders Binder {
                 .subject = subject,
                 .runtime_inputs = runtime_inputs,
                 .addresses = addresses,
+                .pos_meta = owned_pos_meta.as_slice(),
+                .named_meta = owned_named_meta.as_slice(),
             )!;
         values.append(actuals.ref);
         for i in start..bound.len() {
@@ -547,6 +1274,8 @@ impl:binders Binder {
         names: Slice<SymId>,
         named: Slice<TermId>,
         .addresses: Slice<AddressArgument> = Slice<AddressArgument>.empty(),
+        .pos_meta: Slice<ArgMeta> = Slice<ArgMeta>.empty(),
+        .named_meta: Slice<ArgMeta> = Slice<ArgMeta>.empty(),
     ) -> !ElabErr TermId {
         let input = self.input.*;
         let fc = self.fc.*;
@@ -562,6 +1291,10 @@ impl:binders Binder {
         supplied.extend_from_slice(named);
         var carriers = Vec<AddressArgument>.new();
         carriers.extend_from_slice(addresses);
+        var owned_pos_meta = Vec<ArgMeta>.new();
+        owned_pos_meta.extend_from_slice(pos_meta);
+        var owned_named_meta = Vec<ArgMeta>.new();
+        owned_named_meta.extend_from_slice(named_meta);
         var values = Vec<TypeRef>.new();
         var substitutions = Vec<TypeRef>.new();
         var tag = RawTermTag.normal_form_type;
@@ -608,6 +1341,8 @@ impl:binders Binder {
                         values.ref,
                         substitutions.ref,
                         .addresses = carriers.as_slice(),
+                        .pos_meta = owned_pos_meta.as_slice(),
+                        .named_meta = owned_named_meta.as_slice(),
                     )!;
             }
             if self.obligations.* is pending? do {
@@ -642,8 +1377,6 @@ impl:binders Binder {
                 return alias.resolve(entry.body.ok_or(ElabErr.InvalidType)!);
             }
         } else {
-            return error ElabErr.InvalidCall while not keys.is_empty();
-
             let header = self.named(decl)!;
             let head_tag = fc.pool.tag_of(header);
             if head_tag == RawTermTag.nominal or head_tag == RawTermTag.nominal_nullary {
@@ -657,25 +1390,105 @@ impl:binders Binder {
             -- when named() returned an evaluated function handle.
             let signature = sigs.published_sig(fc, decl).unwrap_or(header);
             let nf = fc.pool.tag_of(signature) == RawTermTag.nf_function;
-            var collector: ?usize = null;
             if nf {
                 let core = fc.pool.function_core(signature).ok_or(ElabErr.InvalidDeclaration)!;
-                let arity = fc.pool.extra_word(core, 1usize).unwrap().as(usize);
+                let arity = fc.pool.extra_word(core, 1usize).ok_or(ElabErr.InvalidDeclaration)!.as(usize);
+                let param_names = mounted_param_names(fc, decl, arity);
+                var formals = Vec<MountedFormal>.with_capacity(arity);
+                var seen_collector = false;
                 for i in 0usize..arity {
-                    continue while not fc.pool.is_collector(core, i);
-                    return error ElabErr.InvalidDeclaration while collector.is_some();
-                    collector = i;
+                    let is_col = fc.pool.is_collector(core, i);
+                    return error ElabErr.InvalidDeclaration while is_col and seen_collector;
+                    seen_collector = seen_collector or is_col;
+                    let raw = fc.pool.extra_word(core, 2usize + i).ok_or(ElabErr.InvalidDeclaration)!;
+                    let domain = TermId.from_raw(raw).ok_or(ElabErr.InvalidDeclaration)!;
+                    let name: ?SymId = if param_names.get(i) is sym? do {
+                        if sym != SymId.empty { sym } else { null }
+                    } else {
+                        null
+                    }
+                    formals
+                        .push(
+                            MountedFormal {
+                                name: name,
+                                domain: domain,
+                                is_quote: function_param_sort(fc.pool, core, i) == 2u32,
+                                is_collector: is_col,
+                            },
+                        );
                 }
-            }
-            if collector is slot? do {
-                self.bind_mounted_collector(signature, slot, positional, values.ref)!;
-            } else {
-                if not nf and fc.pool.function_core(signature).is_some() {
-                    tag = RawTermTag.val_fn;
+                self
+                    .bind_mounted_formals(
+                        formals.as_slice(),
+                        positional,
+                        keys,
+                        supplied,
+                        owned_pos_meta.as_slice(),
+                        owned_named_meta.as_slice(),
+                        carriers.as_slice(),
+                        values.ref,
+                        substitutions.ref,
+                    )!;
+            } else if tag == RawTermTag.nominal {
+                let arity = if head_tag == RawTermTag.nominal_nullary {
+                    0usize
+                } else {
+                    fc.pool.extra_word(header, 1usize).ok_or(ElabErr.InvalidDeclaration)!.as(usize)
                 }
+                var formals = Vec<MountedFormal>.with_capacity(arity);
+                for i in 0usize..arity {
+                    let raw = fc.pool.extra_word(header, 2usize + i).ok_or(ElabErr.InvalidDeclaration)!;
+                    let slot_term = TermId.from_raw(raw).ok_or(ElabErr.InvalidDeclaration)!;
+                    let sort = fc.pool.sort(slot_term);
+                    let domain = if sort == .ty { TermId.ty_type } else { TermId.ty_any }
+                    formals
+                        .push(
+                            MountedFormal {
+                                domain: domain,
+                                is_quote: sort == .runtime_val,
+                            },
+                        );
+                }
+                self
+                    .bind_mounted_formals(
+                        formals.as_slice(),
+                        positional,
+                        keys,
+                        supplied,
+                        owned_pos_meta.as_slice(),
+                        owned_named_meta.as_slice(),
+                        carriers.as_slice(),
+                        values.ref,
+                        substitutions.ref,
+                        .nominal = true,
+                    )!;
+            } else if fc.pool.function_core(signature).is_some() {
+                return error ElabErr.InvalidCall while not keys.is_empty();
+                tag = RawTermTag.val_fn;
+                var clause_sorts = Vec<?u32>.new();
+                collect_open_clause_sorts(fc.pool, signature, 0u32, clause_sorts.ref, 128u32);
+                return error ElabErr.InvalidCall while positional.len() < clause_sorts.len();
                 for i in 0usize..positional.len() {
-                    values.push(TypeRef.pure_core(positional.get(i).unwrap()));
+                    var arg = positional.get(i).unwrap();
+                    let addr = address_at(carriers.as_slice(), false, i);
+                    let meta = meta_at(owned_pos_meta.as_slice(), i);
+                    if clause_sorts.get(i).unwrap_or(null) is sort_code? do {
+                        if sort_code == 2u32 {
+                            return error ElabErr.InvalidType while fc.pool.sort(arg) != .runtime_val;
+                        } else if sort_code == 0u32 {
+                            return error ElabErr.TypeMismatch while addr.is_some();
+                            arg = self.validate_argument(arg, TermId.ty_type, meta)!;
+                        } else {
+                            return error ElabErr.TypeMismatch while addr.is_some();
+                            return error ElabErr.TypeMismatch while fc.pool.sort(arg) != .comptime_val;
+                        }
+                    } else {
+                        return error ElabErr.TypeMismatch while addr.is_some();
+                    }
+                    values.push(TypeRef.pure_core(arg));
                 }
+            } else {
+                return error ElabErr.InvalidCall while not keys.is_empty() or not positional.is_empty();
             }
         }
 
@@ -744,6 +1557,97 @@ struct ArgumentBinding {
 }
 
 impl ArgumentBinding {
+    -- Proposal 0016 Section 4: when a later explicitly supplied argument has an
+    -- independently known pointer type `*B` and its formal domain is `*A` (or
+    -- `lift *A`), infer the omitted type parameter `A` before filling defaults.
+    -- Conflicting evidence across multiple later arguments is rejected.
+    fn infer_omitted_type_from_later_explicit(
+        *self,
+        formal_owner: HirNodeId,
+        current_child: usize,
+        target_slot: usize,
+        include_params: bool,
+        runtime_inputs: bool,
+        names: Slice<SymId>,
+        owned_named: Slice<TermId>,
+        addresses: Slice<AddressArgument>,
+    ) -> !ElabErr ?TermId {
+        let fc = self.caller.*.fc.*;
+        let h = self.formal.*.input.*.hir;
+        let member = h.node(formal_owner).unwrap();
+        var local_names = Vec<SymId>.new();
+        local_names.extend_from_slice(names);
+        var local_named = Vec<TermId>.new();
+        local_named.extend_from_slice(owned_named);
+        var local_addrs = Vec<AddressArgument>.new();
+        local_addrs.extend_from_slice(addresses);
+        var inferred: ?TermId = null;
+
+        for k in current_child + 1usize..member.children.len_usize() {
+            let edge_k = h.child(formal_owner, k).unwrap();
+            let param_k = h.node(edge_k).unwrap();
+            let relevant_k = param_k.element match {
+                .clause(.clause_parameter) => not runtime_inputs or not param_k.parameter_flags().is_quote,
+                .clause(.parameter) => include_params,
+                _ => false,
+            }
+            continue while not relevant_k;
+
+            -- Only consider explicitly supplied named arguments (e.g. `.allocator = arena.ref`).
+            var found_idx: ?usize = null;
+            for j in 0usize..local_names.len() {
+                if param_k.name == local_names.get(j).unwrap() {
+                    found_idx = j;
+                    break;
+                }
+            }
+            let j? = found_idx else { continue; }
+            let actual = local_named.get(j).unwrap();
+            let addr = address_at(local_addrs.as_slice(), true, j);
+
+            -- Inspect formal domain: peel `lift_op`, expect `*A` where `A == bound(0, target_slot, 0)`.
+            let formal_dom = self.formal.*.parameter(edge_k)!;
+            let raw_dom = if fc.pool.tag_of(formal_dom) == RawTermTag.lift_op {
+                TermId.from_raw(fc.pool.data_of(formal_dom)).ok_or(ElabErr.InvalidType)!
+            } else {
+                formal_dom
+            }
+            continue while fc.pool.tag_of(raw_dom) != RawTermTag.pointer;
+            let pointee_formal = TermId.from_raw(fc.pool.data_of(raw_dom)).ok_or(ElabErr.InvalidType)!;
+            continue while fc.pool.tag_of(pointee_formal) != RawTermTag.bound;
+            let (b_depth, b_index, b_sort) = fc.pool.bound_parts(pointee_formal);
+            continue while b_depth != 0u32 or b_index != target_slot.as(u32) or b_sort != 0u32;
+
+            -- Obtain the independently known carrier type `*B` of the explicit argument.
+            var carrier_ref: ?TypeRef = if addr is a? do { TypeRef.pure_core(a) } else { null }
+            if carrier_ref.is_none() {
+                if self.caller.*.runtime_scope.* is live? do {
+                    if fc.pool.tag_of(actual) == RawTermTag.hole {
+                        let ordinal = fc.pool.data_of(actual)'bitvec[0..16].as(usize);
+                        carrier_ref = live.carriers.get(ordinal);
+                    }
+                }
+            }
+            let raw_carrier? = carrier_ref else { continue; }
+            var peeled = raw_carrier;
+            for _ in 0usize..128usize {
+                break while fc.pool.tag_of(peeled.core) != RawTermTag.refinement
+                    or fc.pool.extra_slice(peeled.core).len() != 3u32
+                    or fc.pool.extra_word(peeled.core, 1usize) != TermId.ty_reachability.raw_u32();
+                let base = TermId.from_raw(fc.pool.extra_word(peeled.core, 0usize).unwrap()).unwrap();
+                peeled = TypeRef.with_env(base, peeled.env);
+            }
+            continue while fc.pool.tag_of(peeled.core) != RawTermTag.pointer;
+            let candidate = TermId.from_raw(fc.pool.data_of(peeled.core)).ok_or(ElabErr.InvalidType)!;
+            if inferred is prev? do {
+                return error ElabErr.TypeMismatch while prev != candidate;
+            } else {
+                inferred = candidate;
+            }
+        }
+        inferred
+    }
+
     fn bind_owned_arguments(
         *self,
         formal_owner: HirNodeId,
@@ -756,6 +1660,8 @@ impl ArgumentBinding {
         .subject: ?TermId = null,
         .runtime_inputs: bool = false,
         .addresses: Slice<AddressArgument> = Slice<AddressArgument>.empty(),
+        .pos_meta: Slice<ArgMeta> = Slice<ArgMeta>.empty(),
+        .named_meta: Slice<ArgMeta> = Slice<ArgMeta>.empty(),
     ) -> !ElabErr void
     where
         requires separated(union_view(values, substitutions), self.formal.*.obligations'reach),
@@ -776,27 +1682,55 @@ impl ArgumentBinding {
         for i in 0usize..member.children.len_usize() {
             let edge = self.formal.*.input.*.hir.child(formal_owner, i).unwrap();
             let parameter = self.formal.*.input.*.hir.node(edge).unwrap();
+            let pflags = parameter.parameter_flags();
             let relevant = parameter.element match {
-                .clause(.clause_parameter) => not runtime_inputs or not has(parameter.flags, 1u16),
+                .clause(.clause_parameter) => not runtime_inputs or not pflags.is_quote,
                 .clause(.parameter) => include_params,
                 _ => false,
             }
 
             continue while not relevant;
             var chosen: ?TermId = null;
+            var chosen_meta = ArgMeta {};
+            var used_default = false;
             var address: ?TermId = null;
 
             for j in 0usize..names.len() {
                 continue while parameter.name != names[j].*;
                 return error ElabErr.InvalidCall while chosen.is_some();
                 chosen = owned_named.as_slice()[j].*;
+                chosen_meta = meta_at(named_meta, j);
                 address = address_at(addresses, true, j);
                 used += 1usize;
             }
 
             if chosen.is_none() {
+                if
+                    not pflags.is_quote
+                        and not pflags.is_variadic
+                        and self.formal.*.domain_sort(edge, parameter) == 0u32
+                {
+                    if
+                        self
+                            .infer_omitted_type_from_later_explicit(
+                                formal_owner,
+                                i,
+                                substitutions.len(),
+                                include_params,
+                                runtime_inputs,
+                                names.as_slice(),
+                                owned_named.as_slice(),
+                                addresses,
+                            )! is inferred? do
+                    {
+                        chosen = inferred;
+                    }
+                }
+            }
+
+            if chosen.is_none() {
                 chosen = when {
-                    has(parameter.flags, 256u16) => {
+                    pflags.is_variadic => {
                         var suffix = 0usize;
                         for j in i + 1usize..member.children.len_usize() {
                             let tail =
@@ -808,14 +1742,14 @@ impl ArgumentBinding {
                                     .hir
                                     .node(self.formal.*.input.*.hir.child(formal_owner, j).unwrap())
                                     .unwrap();
+                            let tflags = tail.parameter_flags();
                             let positional = tail.element match {
-                                .clause(.clause_parameter) =>
-                                    not runtime_inputs or not has(tail.flags, 1u16),
+                                .clause(.clause_parameter) => not runtime_inputs or not tflags.is_quote,
                                 .clause(.parameter) => include_params,
                                 _ => false,
                             }
-                            continue while not positional or has(tail.flags, 128u16);
-                            return error ElabErr.InvalidDeclaration while has(tail.flags, 256u16);
+                            continue while not positional or tflags.is_optional;
+                            return error ElabErr.InvalidDeclaration while tflags.is_variadic;
                             var supplied = false;
                             for k in 0usize..names.len() {
                                 supplied = supplied or tail.name == names[k].*;
@@ -827,6 +1761,11 @@ impl ArgumentBinding {
                         let end = self.caller.*.collector_end(owned_args.len(), at, suffix)!;
                         let domain = self.formal.*.parameter(edge)!;
                         let items = owned_args.as_slice().slice(at, end).ok_or(ElabErr.InvalidCall)!;
+                        let item_metas = if end <= pos_meta.len() {
+                            pos_meta.slice(at, end).unwrap()
+                        } else {
+                            Slice<ArgMeta>.empty()
+                        }
                         at = end;
                         self
                             .caller
@@ -835,19 +1774,23 @@ impl ArgumentBinding {
                                 domain,
                                 substitutions.as_slice(),
                                 items,
+                                .item_metas = item_metas,
                                 .receiver = receiver,
                             )!
                     },
-                    not has(parameter.flags, 128u16) and at < owned_args.len() => {
+                    not pflags.is_optional and at < owned_args.len() => {
                         address = address_at(addresses, false, at);
+                        chosen_meta = meta_at(pos_meta, at);
                         at += 1usize;
                         owned_args.as_slice()[at - 1usize].*
                     },
 
-                    has(parameter.flags, 128u16) and parameter.children.len() >= 2u32 => {
+                    pflags.is_optional and parameter.children.len() >= 2u32 => {
                         let default_node = self.formal.*.input.*.hir.child(edge, 1usize).unwrap();
                         let value = self.formal.*.resolve(default_node)!;
                         address = self.formal.*.global_carrier(value)!;
+                        chosen_meta = ArgMeta { source: default_node };
+                        used_default = true;
                         self
                             .caller
                             .*
@@ -867,9 +1810,9 @@ impl ArgumentBinding {
                 }
             }
 
-            let actual = chosen.unwrap();
+            var actual = chosen.unwrap();
             let fc = self.caller.*.fc.*;
-            if has(parameter.flags, 1u16) {
+            if pflags.is_quote {
                 return error ElabErr.InvalidType while fc.pool.sort(actual) != .runtime_val;
 
                 var address_ref: ?TypeRef = if address is a? do { TypeRef.pure_core(a) } else { null }
@@ -942,8 +1885,32 @@ impl ArgumentBinding {
                 }
             } else {
                 return error ElabErr.TypeMismatch while address.is_some();
+                let raw_domain = self.formal.*.formal_domain(edge, parameter)!;
+                let expected_ref =
+                    fc
+                        .pool
+                        .try_instantiate(
+                            TypeRef.pure_core(raw_domain),
+                            substitutions.as_slice(),
+                            .receiver = receiver,
+                            .local = self.caller.*.pool_local.*,
+                        )! {
+                    _ => return error ElabErr.InvalidType,
+                }
+                actual =
+                    self
+                        .caller
+                        .*
+                        .validate_argument(
+                            actual,
+                            expected_ref.core,
+                            chosen_meta,
+                            .formal_scope = if used_default { self.formal.* } else { null },
+                            .substitutions = substitutions.as_slice(),
+                            .receiver = receiver,
+                        )!;
             }
-            if not has(parameter.flags, 1u16) or self.formal.*.nominal_slots() {
+            if not pflags.is_quote or self.formal.*.nominal_slots() {
                 substitutions.push(TypeRef.pure_core(actual));
             }
 

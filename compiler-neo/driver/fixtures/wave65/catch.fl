@@ -10,9 +10,12 @@ fn read(code: u32) -> !ReadErr u32 {
 }
 
 fn recover(code: u32) -> u32 {
+    var bonus = 0u32;
     read(code)! {
-        ReadErr.Missing => 7u32,
-        catch _ => 9u32,
+        ReadErr.Missing => {
+            bonus = 7u32;
+        },
+        catch _ => 9u32 + bonus,
     }
 }
 
@@ -37,10 +40,10 @@ pub fn main() -> u32 {
     }
     let propagated = partial(2u32)! {
         ReadErr.Broken(code) => code,
-        catch _ => 0u32,
+        _ => 0u32,
     }
     when {
-        recover(0u32) != 7u32 => 1u32,
+        recover(0u32) != 16u32 => 1u32,
         recover(2u32) != 9u32 => 2u32,
         recover(13u32) != 13u32 => 3u32,
         intercept(0u32) != 17u32 => 4u32,

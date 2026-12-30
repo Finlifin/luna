@@ -1,7 +1,21 @@
 {-
     `luna_elab` — 原生代数效应 Elaboration 引擎显式导出入口。
 -}
-pub use build_inputs.BuildInputs;
+pub use build_inputs.{
+    BuildInputs,
+    BuildMount,
+    BuildObservation,
+    BuildObservationKind,
+    BuildObservationLog,
+    DirectDepBinding,
+    FeatureValueEntry,
+    PackageBuildInstance,
+    canonical_type_digest,
+    canonical_value_digest,
+    decode_observations,
+    encode_observations,
+    intern_feature_record,
+}
 pub use candidate.{CandidateOutcome, TrialTx, probe_candidate}
 pub use env.{ElabEnv, ThreadView}
 pub use freeze.{
@@ -60,3 +74,6 @@ pub use spec_views.{
     view_decision,
 }
 pub use synth_methods.{SynthImplDraft, SynthMethod}
+pub use requirements.validate_determined_requirements;
+pub use where_templates.{expand_where_templates, publish_where_templates}
+use where_template_tests;

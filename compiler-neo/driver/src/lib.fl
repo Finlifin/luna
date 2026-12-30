@@ -4,6 +4,12 @@
 pub use diagnostics.{DiagnosticView, diagnostic_report, emit_diag_json, selected_report}
 pub use engine.{DriverEngine, LockDriftKind}
 pub use frontend.FormatMode;
+pub use hardware_tuning.{
+    CpuValidation,
+    HostProbeResult,
+    validate_cpu_for_target,
+    validate_tune_for_target,
+}
 pub use json_output.{diagnostic_details, is_json_value, json_quote, write_envelope_header}
 pub use luna_iir.ArtifactKind;
 pub use native_attrs.feature_bit_for_name;
@@ -14,6 +20,7 @@ pub use requests.{
     AnalysisProgress,
     BackendKind,
     BodyBarrier,
+    CpuName,
     DriverCommand,
     DriverErr,
     DriverResponse,
@@ -45,9 +52,11 @@ pub use target_backend.{
     isa_mnemonic_for_target,
     layout_spec_for_target,
     mach_isa_mnemonic_fn,
+    microarch_for_options,
     microarch_for_target,
     native_codegen_supported,
     parse_target_spec,
+    resolve_tuning_snapshot,
     rt_arch_for_target,
     rt_os_for_target,
     select_track,
@@ -55,12 +64,15 @@ pub use target_backend.{
 }
 
 use cancellation;
+use hardware_tuning;
+use editor_docs;
 use editor_members;
 use editor_queries;
 use editor_signatures;
 use hir_units;
 use inc_cache_tests;
 use layer_tests;
+use modal_types_tests;
 use lsp_sync;
 use lsp_transport;
 use lsp_watch;
@@ -72,7 +84,9 @@ use project;
 use aarch64_e2e_tests;
 use acceptance;
 use codegen_cache;
+use config_eval;
 use darwin_e2e_tests;
+use p19_incremental_tests;
 use native_attrs;
 use native_finite;
 use native_hotpatch;
@@ -92,5 +106,7 @@ use native_rt_compile;
 use native_tests;
 use negative_tests;
 use overlay_tests;
+use p19_tasks_lock_tests;
 use semantic;
+use task_dag;
 use timings;

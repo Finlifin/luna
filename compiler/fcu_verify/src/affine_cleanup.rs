@@ -607,6 +607,44 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         format!("local #{}", local.0)
     }
 
+    fn callee_returns_allocation_only(&mut self, callee_decl: Option<fcu::DeclId>) -> bool {
+        let Some(cd) = callee_decl else {
+            return false;
+        };
+        let Some(sig) = self.provider.resolve_decl_sig(self.pt, cd) else {
+            return false;
+        };
+        if sig.result_guarantees.is_empty() {
+            return false;
+        }
+        let words = self.pt.fcu.pool.extra_slice(sig.result_guarantees);
+        let mut alloc_targets: SmallVec<[(u32, &[u32]); 4]> = SmallVec::new();
+        for g in fcu::decl_table::SignatureGuarantee::decode(words) {
+            if let fcu::decl_table::SignatureGuarantee::ReachAllocation(slot, path) = g {
+                alloc_targets.push((slot, path));
+            }
+        }
+        if alloc_targets.is_empty() {
+            return false;
+        }
+        for g in fcu::decl_table::SignatureGuarantee::decode(words) {
+            match g {
+                fcu::decl_table::SignatureGuarantee::Reach(slot, path) => {
+                    if !alloc_targets.iter().any(|&(s, p)| s == slot && p == path) {
+                        return false;
+                    }
+                }
+                fcu::decl_table::SignatureGuarantee::ReachSlot(..)
+                | fcu::decl_table::SignatureGuarantee::ReachDeref(..)
+                | fcu::decl_table::SignatureGuarantee::ReachView(..)
+                | fcu::decl_table::SignatureGuarantee::ReachEnv(..)
+                | fcu::decl_table::SignatureGuarantee::CallViewParam(..) => return false,
+                _ => {}
+            }
+        }
+        true
+    }
+
     fn note_local_moved(&mut self, local: LocalIdx) {
         for frame in &mut self.closure_capture_frames {
             if frame.non_copy_captures.contains(&local) {
@@ -2148,11 +2186,22 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 // If matching directly on an affine local (`x match { .equal => ..., _ => x }`),
                 // discriminant-only / wildcard arms inspect the tag without moving `x` out;
                 // only arms whose pattern actually binds a payload consume `x`!
+                let arms: Vec<_> = ExprView::match_arms(arms_raw).collect();
+                let unconditional_wild_match = arms.first().is_some_and(|arm| {
+                    arm.guard.is_none() && matches!(self.body.pat_view(arm.pattern), PatView::Wild)
+                });
                 let direct_affine_local = match self.body.expr_view(value) {
                     ExprView::Local(l)
                         if !self.local_is_copy.get(l.index()).copied().unwrap_or(true) =>
                     {
-                        self.check_local_readable(state, l, None, value);
+                        let synthetic_error_scrutinee =
+                            self.body.locals.get(l.index()).is_some_and(|slot| {
+                                slot.name.is_none()
+                                    && !slot.flags.contains(body_ir::LocalFlags::PARAM)
+                            });
+                        if !(unconditional_wild_match && synthetic_error_scrutinee) {
+                            self.check_local_readable(state, l, None, value);
+                        }
                         Some(l)
                     }
                     _ => {
@@ -2165,7 +2214,6 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 if state.diverged {
                     return None;
                 }
-                let arms: Vec<_> = ExprView::match_arms(arms_raw).collect();
                 if arms.is_empty() {
                     return None;
                 }
@@ -3247,7 +3295,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     state.diverged = true;
                     return None;
                 }
-                let returns_ptr = type_is_pointer(self.pt.fcu, self.body.ty(expr).core);
+                let returns_ptr = type_is_pointer(self.pt.fcu, self.body.ty(expr).core)
+                    && !self.callee_returns_allocation_only(callee_decl);
                 if returns_ptr {
                     let mut temps = temp_borrows.into_iter();
                     let propagated = temps.next();
@@ -3417,7 +3466,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     state.diverged = true;
                     return None;
                 }
-                let returns_ptr = type_is_pointer(self.pt.fcu, self.body.ty(expr).core);
+                let returns_ptr = type_is_pointer(self.pt.fcu, self.body.ty(expr).core)
+                    && !self.callee_returns_allocation_only(callee_decl);
                 if returns_ptr {
                     let mut temps = temp_borrows.into_iter();
                     let propagated = temps.next();

@@ -13,6 +13,7 @@ use std.prelude.*;
 struct Revision {
     prior: ?std.mem.Box<resident.Baseline> = null,
     source_count: usize = 0usize,
+
     -- The physical input map and configuration do not change between
     -- invalidation and publication. Never carry observations into an epoch.
     checked_inputs: ?Vec<luna_fcu.Observation> = null,
@@ -21,6 +22,7 @@ struct Revision {
     syntax_budget: usize = 0usize,
     previous_tree: ?luna_resolve.ModuleTree = null,
     previous_sources: ?source_map.SourceMap = null,
+    saved_sources: ?source_map.SourceMap = null,
     identical: Vec<bool> = Vec<bool>.new(),
     generated: Vec<usize> = Vec<usize>.new(),
     hirs: Vec<FileHir> = Vec<FileHir>.new(),
@@ -30,6 +32,7 @@ struct Revision {
     derived: Vec<derivations.Saved> = Vec<derivations.Saved>.new(),
     hir_budget: usize = 0usize,
     hir_bytes: usize = 0usize,
+
     -- An interrupted or rejected input snapshot must never become the
     -- output of this revision. Transfer it to the lowering pass once.
     previous_hirs: ?Vec<FileHir> = null,
@@ -39,7 +42,13 @@ struct Revision {
     reused_syntax: usize = 0usize,
     replayed_tokens: usize = 0usize,
     reused_hirs: usize = 0usize,
+    reused_hir_files: Vec<bool> = Vec<bool>.new(),
+    previous_pre_wt: std.collections.HashMap<u32, Vec<u32>> = std.collections.HashMap<u32, Vec<u32>>.new(),
+    pre_wt: std.collections.HashMap<u32, Vec<u32>> = std.collections.HashMap<u32, Vec<u32>>.new(),
     changed: Vec<bool> = Vec<bool>.new(),
+    span_shifted: Vec<bool> = Vec<bool>.new(),
+    build_drifted: bool = false,
+    had_retry: bool = false,
     previous: Vec<outline.Hit> = Vec<outline.Hit>.new(),
     awaiting_body: Vec<DeclId> = Vec<DeclId>.new(),
     additional: Vec<bool> = Vec<bool>.new(),
@@ -49,10 +58,9 @@ struct Revision {
     reused_bodies: usize = 0usize,
     previous_calls: std
         .collections
-        .HashMap<usize, editor_signatures.Calls> = std
-        .collections
-        .HashMap<usize, editor_signatures.Calls>
-        .new(),
+        .HashMap<
+            usize,
+            editor_signatures.Calls> = std.collections.HashMap<usize, editor_signatures.Calls>.new(),
     reused_calls: usize = 0usize,
     previous_receivers: ?std.collections.HashMap<usize, editor_members.Receivers> = null,
     reused_receivers: usize = 0usize,
@@ -60,11 +68,13 @@ struct Revision {
     warm_revisions: usize = 0usize,
     initial_capacity: ?luna_fcu.CapacityTelemetry = null,
     incremental: bool = false,
+
     -- Distinct input and output flags. A repaired contract wave can
     -- subsequently fail in body checking with a different retry point.
     resume_bodies: bool = false,
     stopped_at_contracts: bool = false,
     contract_files: Vec<usize> = Vec<usize>.new(),
+
     -- Input and output are separate. A new attempt may repair, add
     -- or suppress a failure in a different verification group.
     previous_failures: Vec<jobs.FailedProof> = Vec<jobs.FailedProof>.new(),
@@ -94,6 +104,29 @@ fn reject(reason: str, index: usize) -> bool {
         eprintln("[resident] rebuild={} index={}", reason, index);
     }
     false
+}
+
+fn decl_bytes_identical(
+    old_map: *source_map.SourceMap,
+    new_map: *source_map.SourceMap,
+    old_span: ?luna_base.DiagSpan,
+    new_span: ?luna_base.DiagSpan,
+) -> bool {
+    let a? = old_span else { return false; }
+    let b? = new_span else { return false; }
+    return false while a.expansion != b.expansion or a.len != b.len;
+    let len = a.len.as(usize);
+    let a_start = a.start.as(usize);
+    let b_start = b.start.as(usize);
+    let old_text? = old_map.text(a.file) else { return false; }
+    let new_text? = new_map.text(b.file) else { return false; }
+    let old_bytes = luna_base.str_as_bytes(old_text);
+    let new_bytes = luna_base.str_as_bytes(new_text);
+    return false while a_start + len > old_bytes.len() or b_start + len > new_bytes.len();
+    for k in 0usize..len {
+        return false while old_bytes[a_start + k].* != new_bytes[b_start + k].*;
+    }
+    true
 }
 
 -- Frozen structure products are local to a generating declaration.
@@ -127,6 +160,7 @@ fn synth_prefix(fc: *Fcu, base: usize) -> ?usize {
                 key.site_seq,
             );
         }
+
         -- Alias evaluation finishes before any callers can observe
         -- its generated type. A body-owned site might itself be pending.
         return null while source.owner.item_tag != .typealias_def
@@ -226,10 +260,7 @@ derive Clone, Copy for ValueSite;
 struct MemberIndex {
     heads: std
         .collections
-        .HashMap<luna_base.SymId, usize> = std
-        .collections
-        .HashMap<luna_base.SymId, usize>
-        .new(),
+        .HashMap<luna_base.SymId, usize> = std.collections.HashMap<luna_base.SymId, usize>.new(),
     sites: Vec<ValueSite> = Vec<ValueSite>.new(),
 }
 
@@ -240,6 +271,7 @@ impl MemberIndex {
         for i in 0usize..owners.len() {
             let owner = owners[i].*;
             continue while owner.lexical_parent.is_none();
+
             -- A batch check can discard ordinary bodies as soon as it
             -- publishes proofs. Recover private method candidates from
             -- HIR there, without retaining body storage for CLI checks.
@@ -372,11 +404,12 @@ impl Revision {
         self.source_count.* = count;
         let mapped = self.map_expansions(tree, map.len());
         let old? = previous else { return Vec<FileHir>.new(); }
-        let comparable = if previous_map is before? do {
-            if before.ref.is_empty() {
+        var old_sources = previous_map;
+        let comparable = if old_sources.ref is before? do {
+            if before.is_empty() {
                 tree.expansions.is_empty()
             } else {
-                self.matching_sources(before.ref, map)
+                self.matching_sources(before, map)
             }
         } else {
             tree.expansions.is_empty()
@@ -392,11 +425,13 @@ impl Revision {
         }
         self.binding_prefix.* = prefix.unwrap();
         self.reuse_index.* = true;
+        self.saved_sources.* = old_sources;
         let saved? = self.previous_hirs else { return Vec<FileHir>.new(); }
         if saved.is_empty() or saved.len() > count {
             self.previous_hirs.* = null;
             return Vec<FileHir>.new();
         }
+
         -- Carry the over-approximation of absent lookups made while
         -- lowering reused files. New lookups can only add dependencies.
         for i in 0usize..old.negative_deps.len() {
@@ -425,16 +460,50 @@ impl Revision {
             self.reused_syntax.* += 1usize;
         }
         let cached? = prior else { return null; }
+
         -- A syntax hit can come from a more recent invalid edit.
         -- HIR belongs to the last checked source snapshot.
         let equal = self.identical.get(physical).unwrap_or(unchanged);
         return null while relink or not equal or cached.file != file or cached.module != module;
+
+        -- Files with `where use` edges were expanded in-place against upstream
+        -- `template where` definitions; re-lower them whenever any file changed
+        -- so updated template defaults, labels, or constraints re-expand cleanly.
+        if not cached.where_uses_slice().is_empty() {
+            for k in 0usize..self.identical.len() {
+                return null while not self.identical[k].*;
+            }
+        }
         self.reused_hirs.* += 1usize;
+        while self.reused_hir_files.len() <= physical {
+            self.reused_hir_files.push(false);
+        }
+        self.reused_hir_files[physical].* = true;
         cached
+    }
+
+    fn was_hir_reused(*self, file: source_map.FileId) -> bool {
+        let physical = self.physical(file);
+        self.reused_hir_files.get(physical).unwrap_or(false)
+    }
+
+    fn save_pre_wt(*self, file: source_map.FileId, words: Vec<u32>) {
+        let key = self.physical(file).as(u32);
+        let _ = self.pre_wt.insert(key, words);
+    }
+
+    fn carry_pre_wt(*self, file: source_map.FileId) -> ?Vec<u32> {
+        let key = self.physical(file).as(u32);
+        let saved? = self.previous_pre_wt.remove(key) else { return null; }
+        var copy = Vec<u32>.with_capacity(saved.len());
+        copy.extend_from_slice(saved.as_slice());
+        let _ = self.pre_wt.insert(key, saved);
+        copy
     }
 
     fn retain_hirs(*self, files: Vec<FileHir>, count: usize) {
         return while self.hir_budget.* == 0usize or count > files.len();
+
         -- Keep a dense prefix (including upstream packages) even if the
         -- whole workspace does not fit. Only use leftover space for
         -- derived inputs when the entire physical prefix fits.
@@ -445,15 +514,19 @@ impl Revision {
         let (saved, bytes) = self.compact_prefix(files, prefix, self.hir_budget.*);
         return while saved.is_empty();
         self.hir_bytes.* = bytes;
+
         -- Store in consumption order so the next attempt can pop each
         -- physical file without invalidating the whole input buffer.
         saved.ref.reverse();
         self.hirs.* = saved;
     }
 
-    fn compact_prefix(*self, input: Vec<FileHir>, count: usize, budget: usize) -> Tuple<
-        Vec<FileHir>,
-        usize> {
+    fn compact_prefix(
+        *self,
+        input: Vec<FileHir>,
+        count: usize,
+        budget: usize,
+    ) -> Tuple<Vec<FileHir>, usize> {
         var files = input;
         var bytes = 0usize;
         var retained = 0usize;
@@ -474,6 +547,7 @@ impl Revision {
             bytes += used;
         }
         files.truncate(retained);
+
         -- The vector also held temporary derivations. Truncation removes
         -- remaining HIRs but reserves all their inline slots until we shrink.
         files.ref.try_shrink_to_fit()! {
@@ -509,7 +583,10 @@ impl Revision {
     }
 
     fn retraced(*self, index: usize) -> bool =
-        not self.incremental.* or self.changed[index].* or self.additional.get(index).unwrap_or(false);
+        not self.incremental.*
+            or self.changed[index].*
+            or self.span_shifted.get(index).unwrap_or(false)
+            or self.additional.get(index).unwrap_or(false);
 
     fn trace(
         *self,
@@ -519,6 +596,7 @@ impl Revision {
         .discard: bool = false,
     ) -> !requests.DriverErr void {
         cancellation.checkpoint(cancel)!;
+
         -- Dependencies are between physical files, not HIR inputs. A single
         -- file can own many appended implementations from derive applications.
         let count = self.source_count.*;
@@ -529,7 +607,7 @@ impl Revision {
         let resumed = self.resume_bodies.* and not self.stopped_at_contracts.*;
         for i in 0usize..count {
             files.push(FileReads { file: i, count: count });
-            additional.push(resumed);
+            additional.push(resumed or self.span_shifted.get(i).unwrap_or(false));
         }
         for i in 0usize..inputs.len() {
             cancellation.checkpoint(cancel)!;
@@ -540,6 +618,7 @@ impl Revision {
                 owners.push(file);
             }
         }
+
         -- A repaired wave can publish the first body for an unedited
         -- source. Replace its dependency edges without clearing products.
         if self.incremental.* {
@@ -619,6 +698,7 @@ impl Revision {
                 }
             }
         }
+
         -- FCU access may flush pending publications and relocate the
         -- graph. Finish reading borrowed source views before that phase.
         for file in 0usize..files.len() {
@@ -674,7 +754,10 @@ impl Revision {
                 let prior? = fc.decls.source(id) else { return reject("owner-source", i); }
                 let old = prior.owner;
                 let new = owners[j].*;
-                return reject("owner-identity", i) while prior.pkg != file.pkg.*
+                return reject(
+                    "owner-identity",
+                    i,
+                ) while prior.pkg != file.pkg.*
                     or prior.file != file.file.*
                     or old.module != new.module
                     or old.decl_id != new.decl_id
@@ -690,20 +773,25 @@ impl Revision {
                 if not dirty {
                     -- This also verifies that a generated product has not
                     -- moved between applications, slots or source locations.
-                    return reject("stable-owner", i) while old != new
-                        or prior.declaration != file.diag_span(new.node);
+                    return reject(
+                        "stable-owner",
+                        i,
+                    ) while old != new or prior.declaration != file.diag_span(new.node);
                     continue;
                 }
                 let relink = file.pkg.*.index() >= self.binding_prefix.*;
                 let renamed = old.name != new.name;
-                return reject("owner-name", i) while renamed
-                    and (not relink or new.lexical_parent.is_some());
+                return reject(
+                    "owner-name",
+                    i,
+                ) while renamed and (not relink or new.lexical_parent.is_some());
                 if renamed {
                     renames.push((id, new.name));
                 }
                 let different =
                     renamed or old.header_hash != new.header_hash or old.body_hash != new.body_hash;
                 continue while not different;
+
                 -- A strategy or application changed its expansion. Rebuild
                 -- the impl index and all implicit consumers in this case.
                 return reject("derived-owner", i) while i >= count;
@@ -722,6 +810,7 @@ impl Revision {
                         and renamed
                         and new.visibility == luna_base.Visibility.public
                         and old.body_hash == new.body_hash;
+
                 -- A renamed target changes the canonical hash of a caller,
                 -- even for a method of an unrelated generic container.
                 -- Parent bodies here are only aggregates of member hashes.
@@ -733,18 +822,23 @@ impl Revision {
                     relinked_body
                         and new.visibility == luna_base.Visibility.public
                         and own_method(file, new);
+
                 -- A changed impl, generator, type, or initializer may affect
                 -- implicit lookups outside the direct file reference graph.
-                return reject("implicit-input", i) while new.item_tag != .fn_def
+                return reject(
+                    "implicit-input",
+                    i,
+                ) while new.item_tag != .fn_def
                     or (new.lexical_parent.is_some() and not method)
                     or new.modifiers.is_comptime
                     or new.modifiers.is_spec
                     or new.modifiers.is_transparent_body()
                     or new.modifiers.is_open
-                    or (new.is_transparent_body and not generic_rename and not method
-                    -- take_hir invalidates the entire suffix. No retained
-                    -- upstream package can import this caller, and the
-                    -- synthesis checks below still cover implicit reads.
+                    or (new.is_transparent_body
+                        and not generic_rename
+                        and not method -- take_hir invalidates the entire suffix. No retained
+                         -- upstream package can import this caller, and the
+                         -- synthesis checks below still cover implicit reads.
                         and not (relinked_body and explicit_generic(file, new)));
             }
         }
@@ -759,19 +853,90 @@ impl Revision {
         for i in 0usize..files.len() {
             continue while files[i].pkg.*.index() >= prefix;
             let origin = self.physical(files[i].file.*);
-            return reject("synth-input", i) while self.changed[origin].*
-                or not self.identical.get(origin).unwrap_or(false);
+            return reject(
+                "synth-input",
+                i,
+            ) while self.changed[origin].* or not self.identical.get(origin).unwrap_or(false);
         }
         true
     }
 
-    fn prepare(*self, fc: *Fcu, files: *Vec<FileHir>, count: usize) {
+    fn all_dirty_trivia_only(
+        *self,
+        fc: *Fcu,
+        files: *Vec<FileHir>,
+        renames: Slice<Tuple<DeclId, luna_base.SymId>>,
+        old_sources: ?*source_map.SourceMap,
+        new_sources: ?*source_map.SourceMap,
+    ) -> bool {
+        return false while self.resume_bodies.*
+            or self.build_drifted.*
+            or self.had_retry.*
+            or not self.contract_files.is_empty()
+            or not self.pending_bodies.is_empty()
+            or not self.generated.is_empty()
+            or not renames.is_empty();
+        let prev_map? = old_sources else { return false; }
+        let cur_map? = new_sources else { return false; }
+
+        var any_dirty = false;
+        var cursor = 0usize;
+        for i in 0usize..files.len() {
+            let file = files[i];
+            let owners = file.owners_slice();
+            if not self.changed[i].* {
+                cursor += owners.len();
+                continue;
+            }
+            any_dirty = true;
+            return false while file.pkg.*.index() >= self.binding_prefix.*;
+            let origin = self.physical(file.file.*);
+            let text_equal = self.identical.get(origin).unwrap_or(false);
+            for j in 0usize..owners.len() {
+                let id? = DeclId.from_index(cursor) else { return false; }
+                cursor += 1usize;
+                let prior? = fc.decls.source(id) else { return false; }
+                let old = prior.owner;
+                let new = owners[j].*;
+                return false while old.name != new.name
+                    or old.header_hash != new.header_hash
+                    or old.body_hash != new.body_hash;
+                if
+                    not text_equal
+                        and (new.item_tag
+                            matches .fn_def
+                            or .fn_decl
+                            or .test_def
+                            or .case_def
+                            or .predicate_def)
+                        and fc.decls.has_cached_body(id)
+                {
+                    return false while not decl_bytes_identical(
+                        prev_map,
+                        cur_map,
+                        prior.declaration,
+                        file.diag_span(new.node),
+                    );
+                }
+            }
+        }
+        any_dirty
+    }
+
+    fn prepare(
+        *self,
+        fc: *Fcu,
+        files: *Vec<FileHir>,
+        count: usize,
+        .sources: ?*source_map.SourceMap = null,
+    ) {
         self.source_count.* = count;
+        let old_sources = self.saved_sources.take();
         return while self.changed.is_empty();
         var renames = Vec<Tuple<DeclId, luna_base.SymId>>.new();
-        self.incremental.* = self.can_refresh(fc, files, renames.ref) and unsafe {
-            fc.relink_names(renames.as_slice())
-        };
+        self
+            .incremental
+            .* = self.can_refresh(fc, files, renames.ref) and unsafe { fc.relink_names(renames.as_slice()) }
         if self.incremental.* {
             -- Jobs consume an input-indexed mask. Each generated HIR
             -- inherits the dirty bit of the file containing its application.
@@ -780,6 +945,19 @@ impl Revision {
                 let dirty = self.changed[file].*;
                 self.changed.push(dirty);
             }
+
+            let prev_opt: ?*source_map.SourceMap = if old_sources.ref is prev? do { prev } else { null }
+            if self.all_dirty_trivia_only(fc, files, renames.as_slice(), prev_opt, sources) {
+                self.span_shifted.clear();
+                for i in 0usize..files.len() {
+                    let was_dirty = self.changed[i].*;
+                    self.span_shifted.push(was_dirty);
+                    if was_dirty {
+                        self.changed[i].* = false;
+                    }
+                }
+            }
+
             -- The previous synchronous analysis has joined all workers.
             unsafe {
                 fc.decls.reclaim_headers();
@@ -797,6 +975,7 @@ impl Revision {
         outcomes modify(self, file) and fc.decls_outcomes() and kill(fc.deps.state_view()) and io_effect(),
     {
         let dirty = self.changed[i].*;
+        let shifted = self.span_shifted.get(i).unwrap_or(false);
         if not dirty and i < self.source_count.* {
             self.reused_files.* += 1usize;
         }
@@ -805,33 +984,76 @@ impl Revision {
         var sources = Vec<DeclSource>.new();
         for j in 0usize..range.len_usize() {
             let id = input.decl(j).unwrap();
-
             if not dirty {
                 if fc.decls.summary(id).is_some() {
                     self.reused_bodies.* += 1usize;
                 }
-                continue;
+                continue while not shifted;
             }
 
             let owner = file.owners_slice()[j].*;
-            let start = file.diag_span(owner.node).unwrap().start;
+            let decl_span = file.diag_span(owner.node);
+            let start = decl_span.unwrap().start;
             let rel = file.node(owner.node).unwrap().span;
             let origin = if rel.is_expansion() { start } else { start - rel.rel_start() }
             let source = DeclSource {
-                declaration: file.diag_span(owner.node),
+                declaration: decl_span,
                 pkg: file.pkg.*,
                 byte_origin: origin,
                 file: file.file.*,
                 owner: owner,
             }
-
             sources.push(source);
         }
+
+        if not dirty {
+            return true while not shifted;
+            for j in 0usize..sources.len() {
+                return false while j > u32.MAX.as(usize);
+                let raw? = range.start().checked_add(j.as(u32)) else { return false; }
+                let id? = DeclId.new(raw) else { return false; }
+                let source = sources.get(j).unwrap();
+                let prior? = fc.decls.source(id) else { return false; }
+                continue while prior.declaration == source.declaration
+                    and prior.byte_origin == source.byte_origin
+                    and prior.owner == source.owner;
+                var refreshed = source;
+                refreshed.trait_impl = prior.trait_impl;
+                return false while not fc.decls.set_source(id, refreshed);
+            }
+            return true;
+        }
+
+        let can_keep_consts = not self.build_drifted.* and file.pkg.*.index() < self.binding_prefix.*;
         for j in 0usize..sources.len() {
             return false while j > u32.MAX.as(usize);
             let raw? = range.start().checked_add(j.as(u32)) else { return false; }
             let id? = DeclId.new(raw) else { return false; }
-            return false while not fc.refresh_source(id, sources.get(j).unwrap(), .reuse_body_slot = true);
+            let source = sources.get(j).unwrap();
+            let owner = source.owner;
+
+            if can_keep_consts and (owner.item_tag matches .const_def or .static_def) {
+                if fc.decls.source(id) is prior? do {
+                    let same_const =
+                        prior.owner.name == owner.name
+                            and prior.owner.header_hash == owner.header_hash
+                            and prior.owner.body_hash == owner.body_hash;
+                    let cached_const =
+                        fc.units.status(luna_fcu.AnalUnit.of(.const_val, id.raw_u32())) == .done
+                            and fc.decls.signature(id).is_some()
+                            and (fc.const_value(id)! {
+                                _ => null,
+                            })
+                                .is_some();
+                    if same_const and cached_const {
+                        var kept = source;
+                        kept.trait_impl = prior.trait_impl;
+                        return false while not fc.decls.set_source(id, kept);
+                        continue;
+                    }
+                }
+            }
+            return false while not fc.refresh_source(id, source, .reuse_body_slot = true);
         }
         true
     }

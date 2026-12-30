@@ -909,7 +909,100 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.emit(n, RawOp.read_ptr, addr.raw_u32().as(u64), ty(sig))
     }
 
+    fn contextual_build_symbol(*self, d: DeclId) -> ?SymId {
+        if self.input.*.for_decl(d) is source? do {
+            if ingest.compiler_symbol(source, d) is sym? do {
+                return sym;
+            }
+        }
+        if fc.metadata(d) is meta! do {
+            return meta.builtin_callable;
+        }
+        null
+    }
+
+    fn is_captured_const_fn(*self, d: DeclId) -> bool {
+        if self.contextual_build_symbol(d) is bsym? do {
+            return true while fc.strings.get(bsym) == "build_package_metadata";
+        }
+        if fc.const_value(d) is saved! do {
+            if saved is value? do {
+                return fc.pool.tag_of(value.term()) == RawTermTag.val_fn;
+            }
+        }
+        if self.input.*.for_decl(d) is source? do {
+            if source.owner(d) is item? do {
+                return true while item.item_tag == .const_def and ingest.compiler_symbol(source, d).is_none();
+            }
+        }
+        false
+    }
+
     fn constant_value(*self, n: HirNode, d: DeclId, sig: TermId) -> !ElabErr ?ExprId {
+        -- Always intercept contextual `build.*` bindings BEFORE consulting
+        -- `fc.const_value(d)`, so a mounted sysroot image NEVER leaks baked
+        -- values into differently configured user packages.
+        if self.contextual_build_symbol(d) is bsym? do {
+            if fc.strings.get(bsym) is key? do {
+                if
+                    key == "build_mode"
+                        or key == "build_target"
+                        or key == "build_features"
+                        or key == "build_package_metadata"
+                {
+                    let defining_pkg = self.input.hir.*.pkg.*;
+                    if key == "build_package_metadata" {
+                        let callable = if self.input.build_mount.* is mount? do {
+                            mount.package_metadata_callable(fc, defining_pkg, d)!
+                        } else {
+                            let pkg_term =
+                                fc.pool.alloc_term(RawTermTag.val_int, defining_pkg.raw_u16().as(u32));
+                            fc.pool.application(RawTermTag.val_fn, d, [pkg_term].as_slice())
+                        }
+                        return self.emit(n, RawOp.comptime_value, callable.raw_u32().as(u64), ty(sig));
+                    }
+                    let track_fine =
+                        self.input.build_mount.*.is_some()
+                            and (self.phase() == .comptime_phase or self.staging.*);
+                    let term = if self.input.build_mount.* is mount? do {
+                        mount
+                            .value_for_pkg(
+                                fc,
+                                defining_pkg,
+                                self.source_owner(),
+                                key,
+                                sig,
+                                .record_whole = not track_fine,
+                            )!
+                    } else if self.input.build_inputs.* is snapshot? do {
+                        snapshot.value(fc, key, sig)!
+                    } else {
+                        return error ElabErr.InvalidDeclaration;
+                    }
+                    if track_fine {
+                        let kind_tag: u32 = key match {
+                            "build_mode" => 0u32,
+                            "build_target" => 1u32,
+                            _ => 2u32,
+                        }
+                        let sentinel = 0xB1D0_0000u32 + kind_tag;
+                        let sym_expr = self.emit(n, RawOp.lit_sym, bsym.raw_u32().as(u64), ty(TermId.ty_symbol));
+                        let packet = [
+                            luna_body_ir.BodyOperand.word(1u32),
+                            .word(sentinel),
+                            .word(1u32),
+                            .symbol(bsym),
+                            .word(sentinel),
+                            .word(defining_pkg.raw_u16().as(u32)),
+                            .term(term),
+                        ];
+                        return self.packet(n, RawOp.build_metadata, .expr(sym_expr), packet.as_slice(), ty(sig))!;
+                    }
+                    return self.emit(n, RawOp.comptime_value, term.raw_u32().as(u64), ty(sig));
+                }
+            }
+        }
+
         let saved = fc.const_value(d)! {
             _ => return error ElabErr.InvalidDeclaration,
         }
@@ -923,16 +1016,6 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let item = source.owner(d).unwrap();
             if item.item_tag == .const_def {
                 let compiler_sym = ingest.compiler_symbol(source, d);
-                if compiler_sym is sym? do {
-                    if fc.strings.get(sym) is key? do {
-                        if key == "build_mode" or key == "build_target" {
-                            if self.input.build_inputs.* is snapshot? do {
-                                let term = snapshot.value(fc, key, sig)!;
-                                return self.emit(n, RawOp.comptime_value, term.raw_u32().as(u64), ty(sig));
-                            }
-                        }
-                    }
-                }
                 if compiler_sym.is_none() and item.body.is_some() {
                     return error ElabErr.BudgetExhausted while d == self.source_owner()
                         or self.const_eval_depth.* >= 32u32;
@@ -1254,11 +1337,15 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             if self.runtime_static(id, n, d, sig, want)! is value? do {
                 return value;
             }
+            if self.is_captured_const_fn(d) {
+                if self.constant_value(n, d, sig)! is value? do {
+                    return value;
+                }
+            }
             if sigs.function_core(fc, sig).is_some() {
                 self.check_callable_value(id, d)!;
                 return self.emit(n, RawOp.function, d.raw_u32().as(u64), ty(sig));
             }
-
             if self.constant_value(n, d, sig)! is value? do {
                 return value;
             }

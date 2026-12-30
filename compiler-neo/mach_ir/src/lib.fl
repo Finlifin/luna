@@ -9,7 +9,17 @@ pub use dce.{
     eliminate_dead_mach_insts,
     rflags_live_before,
 }
-pub use ddg.{DdgEdge, DepKind, MachDdg, apply_cc22_reductions, build_block_ddg, build_block_ddg_latencies}
+pub use ddg.{
+    BypassInfo,
+    DdgEdge,
+    DepKind,
+    MachDdg,
+    apply_cc22_reductions,
+    build_block_ddg,
+    build_block_ddg_latencies,
+    build_block_ddg_with_bypass,
+    effective_bypass_latency,
+}
 pub use display.{DdgDisplay, MachFuncDisplay}
 pub use edit_index.{edit_range, try_index_edits}
 pub use errors.{MachErr, RegAllocErr, SchedErr, VerifyAllocErr}
@@ -93,15 +103,21 @@ pub use sched.{
     ARM64_PIPE_STORE,
     Arm64MacroFuseKind,
     Arm64ReservationTable,
+    MAX_SCHED_RESOURCES,
     MicroArchProfile,
+    MultiCycleReservationTable,
+    MultiCycleSchedDesc,
     PostRaSchedResult,
     PreRaSchedResult,
     ReservationTable,
+    ResourceUseSlot,
+    SCHED_WINDOW_CYCLES,
     SchedInstDesc,
     X64ReservationTable,
     apply_post_ra_schedule,
     arm64_macro_fuse_predicate,
     schedule_post_ra,
+    schedule_post_ra_multi_cycle,
     schedule_pre_ra,
 }
 pub use tpde_core.{
@@ -133,4 +149,5 @@ pub use tpde_core.{
 pub use tx.{MachMark, MachTx}
 pub use views.{MachInstSummary, MachInstView, MachInstViewPayload, MachInstViewTag}
 
+use hw_sched_vec512_tests;
 use tests;

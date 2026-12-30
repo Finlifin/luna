@@ -213,6 +213,7 @@ fn partition(items: Slice<Aabb>, order: Slice<usize>, range: Run, cut: Cut) -> u
 
 -- Ray-parallel axes get an explicit inside mask. Do not multiply
 -- zero offsets by infinity for rays on slab boundaries.
+^attrs.pipeline.profile(.max_opt)
 fn mask(planes: Slice<f32>, ray: Ray3) -> BitVec<64>
 where
     N: usize,

@@ -33,6 +33,7 @@ impl Page {
     fn blank() -> Self = Self { start: 0usize, count: 0usize, last: 0u64, parent: 0usize, left: 0usize, right: 0usize, span: 0usize }
 }
 
+^attrs.pipeline.profile(.max_opt)
 fn transfer(src: Slice<u64>, a: usize, dst: Slice<u64>, b: usize, n: usize) {
     var j = 0usize;
     while j + 4usize <= n {

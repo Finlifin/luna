@@ -942,11 +942,8 @@ test p13_wave5_loop_inversion_single_latch_and_zero_iter_correctness {
             .execute_semantic(.dump_cmd(.flow_ir), SemanticRequest { path: src_path.as_str() })
             .unwrap();
     std.panic.assert_eq(flow.exit_code, 0i32);
-    let (_, after_ss_flow) = flow
-        .payload
-        .as_str()
-        .split_once("(flow-graph (symbol \"sum_steps\")")
-        .unwrap();
+    let (_, after_ss_flow) =
+        flow.payload.as_str().split_once("(flow-graph (symbol \"sum_steps\")").unwrap();
     let ss_flow = if after_ss_flow.split_once("(flow-graph ") is pair? do {
         let (head, _) = pair;
         head
@@ -1496,10 +1493,7 @@ test p13_hotpatch_rejects_private_and_package_summary_drift {
     -- 2. Edit package-visible `fn inspect_pkg` in `mod_b.fl` to write through `p`:
     --    cross-module caller `run_pkg` in `main.fl` relies on its private summary, so
     --    isolated hotpatch MUST reject `.package` visibility and full compilation must fail!
-    std
-        .fs
-        .write_str(mod_b_path.as_str(), "fn inspect_pkg(p: *u32) -> u32 { p.* = 1u32; p.* }\n")
-        .unwrap();
+    std.fs.write_str(mod_b_path.as_str(), "fn inspect_pkg(p: *u32) -> u32 { p.* = 1u32; p.* }\n").unwrap();
     std.panic.assert(not matches_disk_build(req, opts));
     let bad_pkg = engine.execute_semantic(.build_cmd(.native_object), req).unwrap();
     std.panic.assert(bad_pkg.exit_code != 0i32);
@@ -1879,7 +1873,8 @@ test native_opt_private_returns_args {
             ("second", "(return-abi gprs (bytes 32))", 1usize),
             ("relay", "(return-abi gprs (bytes 32))", 2usize),
             ("main", "(return-abi gprs", 2usize),
-        ].as_slice(),
+        ]
+            .as_slice(),
     );
 }
 
@@ -1910,7 +1905,8 @@ test native_opt_private_returns_partial_word {
             ("short", "(return-abi gprs (bytes 19))", 1usize),
             ("relay", "(return-abi gprs (bytes 19))", 1usize),
             ("relay", "(return-abi sret)", 1usize),
-        ].as_slice(),
+        ]
+            .as_slice(),
     );
 }
 
@@ -1992,7 +1988,8 @@ test native_opt_private_returns_error_cleanup {
         [
             ("relay", "(return-abi gprs (bytes 32))", 1usize),
             ("recover", "(return-abi gprs (bytes 32))", 1usize),
-        ].as_slice(),
+        ]
+            .as_slice(),
     );
 }
 
@@ -2025,7 +2022,8 @@ test native_opt_private_returns_escape {
             ("apply", "(op apply_indirect)", 1usize),
             ("visible", "(return-abi sret)", 1usize),
             ("main", "(return-abi gprs", 0usize),
-        ].as_slice(),
+        ]
+            .as_slice(),
     );
 }
 
@@ -6117,4 +6115,222 @@ test native_escaped_continuation_cancellation_drops_each_suspended_frame_once {
         "    }\n"
         "}\n";
     assert_native_tpde_and_max_opt_exit("cancel-unwind", source, 42i32, .sysroot = "library");
+}
+
+test pass_dag_aligns_with_opt_profile_under_max_opt {
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+
+    let dbg_dag = native_pipeline_lower.build_track_pass_dag(fc.ref, .max_opt, .profile = .debug).unwrap();
+    var dbg_txt = String.new();
+    let dbg_disp = luna_pipeline.PassDagDisplay { dag: dbg_dag.ref, strings: fc.ref.strings }
+    std.fmt.format_into(dbg_txt.ref, "{}", dbg_disp);
+    std.panic.assert(not dbg_txt.as_str().contains("flow_cross_cgu_inline"));
+    std.panic.assert(not dbg_txt.as_str().contains("flow_egraph_statewalk"));
+    std.panic.assert(not dbg_txt.as_str().contains("flow_spl_lospre_pre"));
+    std.panic.assert(dbg_txt.as_str().contains("x86_64_isel"));
+
+    let o1_dag = native_pipeline_lower.build_track_pass_dag(fc.ref, .max_opt, .profile = .o1).unwrap();
+    var o1_txt = String.new();
+    let o1_disp = luna_pipeline.PassDagDisplay { dag: o1_dag.ref, strings: fc.ref.strings }
+    std.fmt.format_into(o1_txt.ref, "{}", o1_disp);
+    std.panic.assert(o1_txt.as_str().contains("flow_aegraph"));
+    std.panic.assert(not o1_txt.as_str().contains("flow_spl_lospre_pre"));
+    std.panic.assert(not o1_txt.as_str().contains("flow_private_returns"));
+
+    let max_dag =
+        native_pipeline_lower.build_track_pass_dag(fc.ref, .max_opt, .profile = .max_opt).unwrap();
+    var max_txt = String.new();
+    let max_disp = luna_pipeline.PassDagDisplay { dag: max_dag.ref, strings: fc.ref.strings }
+    std.fmt.format_into(max_txt.ref, "{}", max_disp);
+    std.panic.assert(max_txt.as_str().contains("flow_cross_cgu_inline"));
+    std.panic.assert(max_txt.as_str().contains("flow_egraph_statewalk"));
+    std.panic.assert(max_txt.as_str().contains("flow_spl_lospre_pre"));
+    std.panic.assert(max_txt.as_str().contains("flow_private_returns"));
+}
+
+test effect_helper_inlining_tracks_callee_was_inlined_and_deps {
+    let source =
+        "effect yield_val(x: i32) -> i32;\n"
+        "fn arm_leaf_bonus(x: i32) -> i32 { x + 7i32 }\n"
+        "fn never_spliced(x: i32) -> i32 {\n"
+        "    return 0i32 while x <= 0i32;\n"
+        "    never_spliced(x - 1i32) + 1i32\n"
+        "}\n"
+        "fn producer(n: i32) -> #yield_val i32 {\n"
+        "    let a = yield_val(n)#;\n"
+        "    never_spliced(a)\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    producer(34i32)# { yield_val(v) => arm_leaf_bonus(v), }\n"
+        "}\n";
+    let src_path = std.fmt.format("/tmp/luna-eff-dep-{}.fl", std.process.id());
+    std.fs.write_str(src_path.as_str(), source).unwrap();
+
+    var opts = SessionOptions.default_options();
+    opts.no_sysroot = true;
+    opts.no_cache = true;
+    opts.backend = BackendKind.max_opt;
+    opts.opt_level = 3u8;
+    opts.jobs = 1u16;
+    let req = SemanticRequest { path: src_path.as_str() }
+
+    var fc = luna_fcu.Fcu.new(opts.target);
+    var sources = SourceMap.new();
+    var diags = Vec<CompilerDiag>.new();
+    var bindings = codegen.Bindings {}
+    var exps = Vec<luna_resolve.ExpansionRecord>.new();
+    let proj = project.read_project(req, opts, sources.ref, fc.ref.strings).unwrap();
+    let sel =
+        semantic
+            .compile(
+                fc.ref,
+                proj.ref,
+                sources.ref,
+                diags.ref,
+                opts.jobs,
+                req.fuel,
+                "",
+                false,
+                bindings.ref,
+                exps.ref,
+                .keep_sources = true,
+            )
+            .unwrap();
+    let main_decl = native_build.find_main(fc.ref, proj.primary).unwrap();
+    var atom_set = luna_pipeline.AtomicCguSet.new();
+    let session =
+        native_pipeline_lower
+            .lower_all_units<
+                fc.ref>(proj.primary, sel, main_decl, .max_opt, opts, bindings.ref, atom_set.ref)
+            .unwrap();
+
+    var found_bonus = false;
+    var bonus_inlined = false;
+    var found_never = false;
+    var never_inlined = false;
+    for i in 0usize..session.lowered.len() {
+        let item = session.lowered[i];
+        let name = fc.ref.strings.get(item.sym.*).unwrap_or("");
+        if name.contains("arm_leaf_bonus") {
+            found_bonus = true;
+            bonus_inlined = item.was_inlined.*;
+        }
+        if name.contains("never_spliced") {
+            found_never = true;
+            never_inlined = item.was_inlined.*;
+        }
+    }
+    std.fs.remove_file(src_path.as_str()).unwrap();
+    std.panic.assert(found_bonus);
+    std.panic.assert(bonus_inlined);
+    std.panic.assert(found_never);
+    std.panic.assert(not never_inlined);
+    std.panic.assert(not session.synth_deps.is_empty());
+    var any_synth_inlined = false;
+    for si in 0usize..session.synth_deps.len() {
+        if not session.synth_deps[si].inlined_callees.is_empty() {
+            any_synth_inlined = true;
+            break;
+        }
+    }
+    std.panic.assert(any_synth_inlined);
+}
+
+test parallel_instances_and_flow_midend_deterministic_across_workers {
+    let source =
+        "trait Weight { fn weight(*self) -> i32; }\n"
+        "struct Alpha { v: i32 }\n"
+        "struct Beta { v: i32 }\n"
+        "struct Gamma { v: i32 }\n"
+        "struct Delta { v: i32 }\n"
+        "impl Weight for Alpha { fn weight(*self) -> i32 { self.v.* + 1i32 } }\n"
+        "impl Weight for Beta { fn weight(*self) -> i32 { self.v.* + 2i32 } }\n"
+        "impl Weight for Gamma { fn weight(*self) -> i32 { self.v.* + 3i32 } }\n"
+        "impl Weight for Delta { fn weight(*self) -> i32 { self.v.* + 4i32 } }\n"
+        "fn eval_weight(x: *T) -> i32 where T, requires T :- Weight { T.as(Weight).weight(x) }\n"
+        "fn scaled(x: i32) -> i32 where K: i32 {\n"
+        "    inline if K > 1i32 { x * K } else { x + 1i32 }\n"
+        "}\n"
+        "fn leaf_a(x: i32) -> i32 { x + 2i32 }\n"
+        "fn leaf_b(x: i32) -> i32 { x * 2i32 }\n"
+        "fn branch_1(x: i32) -> i32 { leaf_a(x) + leaf_b(x) }\n"
+        "fn branch_2(x: i32) -> i32 { leaf_b(x) + leaf_a(x) }\n"
+        "fn branch_3(x: i32) -> i32 { leaf_a(x + 1i32) }\n"
+        "fn branch_4(x: i32) -> i32 { leaf_b(x + 1i32) }\n"
+        "pub fn main() -> i32 {\n"
+        "    let a = Alpha { v: 1i32 }\n"
+        "    let b = Beta { v: 2i32 }\n"
+        "    let g = Gamma { v: 3i32 }\n"
+        "    let d = Delta { v: 4i32 }\n"
+        "    let w = eval_weight<Alpha>(a.ref) + eval_weight<Beta>(b.ref)\n"
+        "        + eval_weight<Gamma>(g.ref) + eval_weight<Delta>(d.ref);\n"
+        "    let s = scaled<2i32>(3i32) + scaled<1i32>(3i32);\n"
+        "    let f = branch_1(1i32) + branch_2(1i32) + branch_3(1i32) + branch_4(1i32);\n"
+        "    -- w = 2+4+6+8 = 20; s = 6+4 = 10; f = 5+5+4+4 = 18 -> 20 + 10 + 18 - 6 = 42\n"
+        "    w + s + f - 6i32\n"
+        "}\n";
+    let src_path = std.fmt.format("/tmp/luna-par-det-{}.fl", std.process.id());
+    std.fs.write_str(src_path.as_str(), source).unwrap();
+
+    var opts1 = SessionOptions.default_options();
+    opts1.no_sysroot = true;
+    opts1.no_cache = true;
+    opts1.backend = BackendKind.max_opt;
+    opts1.opt_level = 3u8;
+    opts1.jobs = 1u16;
+
+    var opts8 = opts1;
+    opts8.jobs = 8u16;
+
+    let req = SemanticRequest { path: src_path.as_str() }
+    let iir1 = semantic.process(.dump_cmd(.iir), req, opts1).unwrap();
+    let iir8 = semantic.process(.dump_cmd(.iir), req, opts8).unwrap();
+    std.panic.assert_eq(iir1.exit_code, 0i32);
+    std.panic.assert_eq(iir8.exit_code, 0i32);
+    std.panic.assert_eq(iir1.payload.as_str(), iir8.payload.as_str());
+
+    let flow1 = semantic.process(.dump_cmd(.flow_ir), req, opts1).unwrap();
+    let flow8 = semantic.process(.dump_cmd(.flow_ir), req, opts8).unwrap();
+    std.panic.assert_eq(flow1.exit_code, 0i32);
+    std.panic.assert_eq(flow8.exit_code, 0i32);
+    std.panic.assert_eq(flow1.payload.as_str(), flow8.payload.as_str());
+
+    let run1 = semantic.process(.run_cmd, req, opts1).unwrap();
+    let run8 = semantic.process(.run_cmd, req, opts8).unwrap();
+    std.fs.remove_file(src_path.as_str()).unwrap();
+    std.panic.assert_eq(run1.exit_code, 42i32);
+    std.panic.assert_eq(run8.exit_code, 42i32);
+}
+
+test native_test_runner_parallel_test_threads_deterministic_order {
+    let source =
+        "test t_alpha { let x = 1i32 + 1i32; let _ = x; }\n"
+        "test t_beta { let x = 2i32 + 2i32; let _ = x; }\n"
+        "test t_gamma { let x = 3i32 + 3i32; let _ = x; }\n"
+        "test t_delta { let x = 4i32 + 4i32; let _ = x; }\n";
+    let src_path = std.fmt.format("/tmp/luna-native-tthreads-{}.fl", std.process.id());
+    std.fs.write_str(src_path.as_str(), source).unwrap();
+
+    var opts = SessionOptions.default_options();
+    opts.no_sysroot = true;
+    opts.no_cache = true;
+    opts.backend = BackendKind.tpde;
+    opts.opt_level = 0u8;
+    opts.jobs = 4u16;
+
+    let req1 = SemanticRequest { path: src_path.as_str(), test_threads: 1u16 }
+    let req4 = SemanticRequest { path: src_path.as_str(), test_threads: 4u16 }
+    let r1 = semantic.process(.test_cmd, req1, opts).unwrap();
+    let r4 = semantic.process(.test_cmd, req4, opts).unwrap();
+    std.fs.remove_file(src_path.as_str()).unwrap();
+
+    std.panic.assert_eq(r1.exit_code, 0i32);
+    std.panic.assert_eq(r4.exit_code, 0i32);
+    let p4 = r4.payload.as_str();
+    let idx_a = p4.find("test t_alpha ... ok").unwrap();
+    let idx_b = p4.find("test t_beta ... ok").unwrap();
+    let idx_g = p4.find("test t_gamma ... ok").unwrap();
+    let idx_d = p4.find("test t_delta ... ok").unwrap();
+    std.panic.assert(idx_a < idx_b and idx_b < idx_g and idx_g < idx_d);
+    std.panic.assert(p4.contains("4 passed; 0 failed; 0 filtered out"));
 }

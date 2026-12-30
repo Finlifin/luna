@@ -159,6 +159,7 @@ fn needs_only_text(method: str) -> bool {
     method
         matches "textDocument/formatting"
         or "textDocument/semanticTokens/full"
+        or "textDocument/semanticTokens/range"
         or "textDocument/foldingRange"
         or "textDocument/selectionRange"
 }
@@ -362,6 +363,10 @@ fn operation(packet: *Json) -> str {
     method match {
         "textDocument/hover" => "hover",
         "textDocument/definition" => "definition",
+        "textDocument/typeDefinition" => "typeDefinition",
+        "textDocument/implementation" => "implementation",
+        "textDocument/references" => "references",
+        "textDocument/documentHighlight" => "documentHighlight",
         "textDocument/completion" => "completion",
         "textDocument/inlayHint" => "inlayHint",
         "textDocument/diagnostic" => "diagnostic",
@@ -370,6 +375,10 @@ fn operation(packet: *Json) -> str {
         "textDocument/foldingRange" => "foldingRange",
         "textDocument/selectionRange" => "selectionRange",
         "textDocument/semanticTokens/full" => "semanticTokens",
+        "textDocument/semanticTokens/range" => "semanticTokensRange",
+        "textDocument/prepareCallHierarchy" => "prepareCallHierarchy",
+        "callHierarchy/incomingCalls" => "incomingCalls",
+        "callHierarchy/outgoingCalls" => "outgoingCalls",
         "workspace/symbol" => "workspaceSymbol",
         _ => "other",
     }
@@ -378,13 +387,16 @@ fn operation(packet: *Json) -> str {
 {-
     During an idle check the driver only queues notifications. Lend the
     input cursor and stdout to one text worker until the check finishes.
-    It may consume only the contiguous prefix of requests for the applied
-    snapshot. The first barrier and its queue charge go back to the driver.
-    Neither a VFS borrow nor a pointer into the resident world crosses
-    threads. The reader remains free to observe edits and cancellation.
+    It may consume only requests for the applied snapshot, deferring any
+    read-only semantic requests at that same revision in FIFO order while
+    letting subsequent text-only requests at the same revision execute
+    immediately. The first revision-changing barrier stops the worker and
+    returns all unserved frames (with their queue charges intact) to the
+    driver. Neither a VFS borrow nor a pointer into the resident world
+    crosses threads. The reader remains free to observe edits and cancellation.
 -}
-const TEXT_LIMIT: usize = 256usize * 1024usize;
-const SNAPSHOT_LIMIT: usize = 2usize * 1024usize * 1024usize;
+const TEXT_LIMIT: usize = 16usize * 1024usize * 1024usize;
+const SNAPSHOT_LIMIT: usize = 32usize * 1024usize * 1024usize;
 
 struct OpenText {
     file: String,
@@ -406,23 +418,49 @@ struct TextWork {
 derive Send for TextWork;
 
 struct TextEnd {
-    head: ?Event = null,
+    deferred: Vec<Event> = Vec<Event>.new(),
     failed: bool = false,
 }
 
 derive Send for TextEnd;
 
-fn capture(session: *Session, engine: *DriverEngine) -> Vec<OpenText> {
+fn capture_with_limits(
+    session: *Session,
+    engine: *DriverEngine,
+    text_limit: usize,
+    snapshot_limit: usize,
+) -> Vec<OpenText> {
     var texts = Vec<OpenText>.new();
     return texts while not session.initialized.* or session.shutdown.* or engine.options.locked.*;
-    var remaining = SNAPSHOT_LIMIT;
-    for i in 0usize..session.documents.len() {
+    -- Prioritize the most recently opened/edited documents so active large
+    -- files always claim snapshot budget first while bounding total memory.
+    let doc_count = session.documents.len();
+    var order = Vec<usize>.with_capacity(doc_count);
+    for i in 0usize..doc_count {
+        order.push(i);
+    }
+    order
+        .as_slice()
+        .sort_unstable_by(
+            |a, b| {
+                let ta = session.documents[a.*].touched.*;
+                let tb = session.documents[b.*].touched.*;
+                if ta != tb {
+                    tb.cmp(ta.ref)
+                } else {
+                    b.cmp(a)
+                }
+            },
+        );
+    var remaining = snapshot_limit;
+    for oi in 0usize..order.len() {
         break while texts.len() >= 64usize;
-        let file = session.documents[i].file.as_str();
-        let client = session.documents[i].client_path();
+        let idx = order.get(oi).unwrap();
+        let file = session.documents[idx].file.as_str();
+        let client = session.documents[idx].client_path();
         continue while client.len() > remaining;
         let bytes? = engine.fs.overlay_size(file) else { continue; }
-        continue while bytes > TEXT_LIMIT or bytes > remaining - client.len();
+        continue while bytes > text_limit or bytes > remaining - client.len();
         let text = engine.read_text(file)! {
             _ => continue,
         }
@@ -433,10 +471,19 @@ fn capture(session: *Session, engine: *DriverEngine) -> Vec<OpenText> {
     texts
 }
 
+fn capture(session: *Session, engine: *DriverEngine) -> Vec<OpenText> =
+    capture_with_limits(session, engine, TEXT_LIMIT, SNAPSHOT_LIMIT);
+
 fn text_request(frame: *Frame, applied: u64) -> bool {
     frame.revision.* == applied
         and (frame.signal matches _?)
         and needs_only_text(frame.packet.text(0usize, "method").unwrap_or(""))
+}
+
+fn can_defer_in_text_worker(frame: *Frame, applied: u64) -> bool {
+    frame.revision.* == applied
+        and (frame.signal matches _?)
+        and not text_request(frame, applied)
 }
 
 fn eligible(frame: *Frame, applied: u64, engine: *DriverEngine) -> bool {
@@ -464,26 +511,54 @@ fn text_loop(work: TextWork) -> TextEnd {
             _ => continue,
         }
     }
+    var deferred = Vec<Event>.new();
     while not work.done.as_ref().load(.acquire) {
         let event = work.rx.recv_timeout(Duration.from_millis(2u64))! {
             .Timeout => continue,
-            _ => return TextEnd { head: Event.failed },
+            _ => {
+                deferred.push(Event.failed);
+                return TextEnd { deferred: deferred };
+            },
         }
         let frame = event match {
             .message(f) => f,
-            .eof => return TextEnd { head: Event.eof },
-            .failed => return TextEnd { head: Event.failed },
-            .truncated => return TextEnd { head: Event.truncated },
-            .malformed => return TextEnd { head: Event.malformed },
-            .idle => return TextEnd {},
+            .eof => {
+                deferred.push(Event.eof);
+                return TextEnd { deferred: deferred };
+            },
+            .failed => {
+                deferred.push(Event.failed);
+                return TextEnd { deferred: deferred };
+            },
+            .truncated => {
+                deferred.push(Event.truncated);
+                return TextEnd { deferred: deferred };
+            },
+            .malformed => {
+                deferred.push(Event.malformed);
+                return TextEnd { deferred: deferred };
+            },
+            .idle => return TextEnd { deferred: deferred },
         }
-        if work.done.as_ref().load(.acquire) or not eligible(frame.ref, work.applied, engine.ref) {
-            -- Only an unserved text request at the queue head may
-            -- interrupt the first retry. Never look past a barrier.
+        if work.done.as_ref().load(.acquire) {
+            deferred.push(Event.message(frame));
+            return TextEnd { deferred: deferred };
+        }
+        if not eligible(frame.ref, work.applied, engine.ref) {
+            if can_defer_in_text_worker(frame.ref, work.applied) {
+                -- Read-only semantic requests at the same revision do not
+                -- mutate buffers; hold them in FIFO order so subsequent
+                -- same-revision text-only requests bypass them immediately.
+                deferred.push(Event.message(frame));
+                continue;
+            }
+            -- Only an unserved text request at the current revision may
+            -- interrupt the first retry. Never look past a revision barrier.
             if text_request(frame.ref, work.applied) {
                 work.fallback.as_ref().store(true, .release);
             }
-            return TextEnd { head: Event.message(frame) };
+            deferred.push(Event.message(frame));
+            return TextEnd { deferred: deferred };
         }
         let _ = work.release.send(frame.charge);
         let queue_us = timings.PhaseTimings.elapsed_us(frame.queued);
@@ -494,11 +569,11 @@ fn text_loop(work: TextWork) -> TextEnd {
                 -- The writer has failed. Abort the ongoing check before
                 -- returning the write failure to the serving thread.
                 let _ = work.inbox.revision.as_ref().fetch_add(1u64, .acq_rel);
-                return TextEnd { failed: true };
+                return TextEnd { deferred: deferred, failed: true };
             },
         }
     }
-    TextEnd {}
+    TextEnd { deferred: deferred }
 }
 
 fn report(frame: *Frame, applied: u64, inbox: *Inbox, queue_us: u64) {
@@ -525,13 +600,16 @@ where
     let worker = std.sync.thread.spawn_with(reader, read_loop)! {
         _ => return 1i32,
     }
+    if timings.is_enabled() {
+        eprintln("[lsp] startup monotonic_us={}", timings.monotonic_us());
+    }
     session.workspace.deferred.* = true;
     var retry = Retry { started: Instant.now() }
     var applied = 0u64;
-    var held: ?Event = null;
+    var held = Vec<Event>.new();
     while not session.finished.* {
-        let event = if held.take() is head? do {
-            head
+        let event = if not held.is_empty() {
+            held.remove(0usize).unwrap()
         } else {
             next(rx.ref, session.workspace.pending.*, retry.started)
         }
@@ -595,7 +673,7 @@ where
                         _ => return 1i32,
                     }
                     return 1i32 while outcome.failed;
-                    held = outcome.head;
+                    held = outcome.deferred;
                 }
                 send_updates(session)! {
                     _ => return 1i32,
@@ -655,7 +733,7 @@ test editor_text_worker_accepts_only_current_open_overlays {
     std.panic.assert_eq(snapshot.len(), 1usize);
     std.panic.assert_eq(snapshot[0usize].text.as_str(), "pub fn  ready() {}");
     let inbox = Inbox.new();
-    for method in ["formatting", "semanticTokens/full", "foldingRange", "selectionRange"] {
+    for method in ["formatting", "semanticTokens/full", "semanticTokens/range", "foldingRange", "selectionRange"] {
         let packet =
             std
                 .fmt
@@ -692,8 +770,8 @@ test editor_text_worker_accepts_only_current_open_overlays {
 }
 
 test editor_text_worker_hands_off_the_barrier_without_retiring_it {
-    let (tx, rx) = mpmc_channel<Event>(2usize);
-    let (release, retired) = mpsc_sync_channel<usize>(2usize);
+    let (tx, rx) = mpmc_channel<Event>(4usize);
+    let (release, retired) = mpsc_sync_channel<usize>(4usize);
     let inbox = Inbox.new();
     let frame = Frame {
         packet: Json.parse("{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"textDocument/hover\"}").unwrap(),
@@ -701,7 +779,20 @@ test editor_text_worker_hands_off_the_barrier_without_retiring_it {
         queued: null,
         revision: 8u64,
     }
+    let mutation_frame = Frame {
+        packet: Json
+            .parse(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\","
+                "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/a.fl\",\"version\":2},"
+                "\"contentChanges\":[]}}",
+            )
+            .unwrap(),
+        signal: null,
+        queued: null,
+        revision: 9u64,
+    }
     tx.send(.message(frame)).unwrap();
+    tx.send(.message(mutation_frame)).unwrap();
     tx.send(.eof).unwrap();
     let fallback = Arc<AtomicBool>.new(AtomicBool.new(false));
     let outcome =
@@ -718,11 +809,71 @@ test editor_text_worker_hands_off_the_barrier_without_retiring_it {
         );
     std.panic.assert(not outcome.failed);
     std.panic.assert(not fallback.as_ref().load(.acquire));
-    let .message(held) = outcome.head.unwrap() else { std.panic.panic("missing request"); }
-    std.panic.assert_eq(request_id(held.packet.ref, 0usize).as_str(), "17");
+    -- Semantic request at revision 8 was deferred in FIFO order, and the
+    -- revision-9 mutation stopped the text worker without touching EOF.
+    std.panic.assert_eq(outcome.deferred.len(), 2usize);
+    let .message(held0) = outcome.deferred.remove(0usize).unwrap() else {
+        std.panic.panic("missing deferred semantic request");
+    }
+    std.panic.assert_eq(request_id(held0.packet.ref, 0usize).as_str(), "17");
+    let .message(held1) = outcome.deferred.remove(0usize).unwrap() else {
+        std.panic.panic("missing revision barrier");
+    }
+    std.panic.assert_eq(held1.revision, 9u64);
     release.send(99usize).unwrap();
     std.panic.assert_eq(retired.recv().unwrap(), 99usize);
     std.panic.assert(rx.recv().unwrap() matches .eof);
+}
+
+test editor_capture_admits_large_files_and_prioritizes_active_document {
+    var engine = DriverEngine.new(requests.SessionOptions.default_options());
+    var session = Session {
+        protocol: String.from_str("lsp"),
+        sysroot: String.new(),
+        cache_dir: String.new(),
+        initialized: true,
+        workspace: lsp_sync.Workspace { deferred: true },
+    }
+    -- Build a > 256 KiB file (> old 256 KiB cliff) and verify capture includes it.
+    var large = String.with_capacity(340usize * 1024usize);
+    large.push_str("pub enum Big {\n");
+    for i in 0usize..30000usize {
+        std.fmt.format_into(large.ref, "    v{},\n", i);
+    }
+    large.push_str("}\n");
+    std.panic.assert(large.len() > 262144usize);
+    let file_a = "/tmp/luna-large-a.fl";
+    let file_b = "/tmp/luna-large-b.fl";
+    engine.set_overlay(file_a, large.as_str()).unwrap();
+    engine.set_overlay(file_b, large.as_str()).unwrap();
+    session
+        .documents
+        .push(
+            lsp.Document {
+                file: String.from_str(file_a),
+                version: 1i64,
+                client_uri: rpc_text.uri(file_a),
+                touched: 1u64,
+            },
+        );
+    session
+        .documents
+        .push(
+            lsp.Document {
+                file: String.from_str(file_b),
+                version: 2i64,
+                client_uri: rpc_text.uri(file_b),
+                touched: 5u64,
+            },
+        );
+    let full = capture(session.ref, engine.ref);
+    std.panic.assert_eq(full.len(), 2usize);
+    std.panic.assert_eq(full[0usize].file.as_str(), file_b);
+    -- When snapshot budget only fits one file, the most recently touched wins.
+    let single_budget = large.len() + file_b.len() + 32usize;
+    let prioritized = capture_with_limits(session.ref, engine.ref, TEXT_LIMIT, single_budget);
+    std.panic.assert_eq(prioritized.len(), 1usize);
+    std.panic.assert_eq(prioritized[0usize].file.as_str(), file_b);
 }
 
 test editor_read_ahead_limits_large_and_dense_packets {

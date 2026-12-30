@@ -76,6 +76,7 @@ pub struct EffectOpEntry {
     pub op: DeclId,
     pub args_start: usize,
     pub args_len: usize,
+    pub layer: u32 = 0u32,
 }
 
 derive Clone, Copy for EffectOpEntry;
@@ -85,6 +86,7 @@ pub struct EffectRowSummary {
     pub op_args: Vec<usize>,
     pub tail_root: usize,
     pub tail_closed: bool,
+    pub layer_count: u32 = 0u32,
 }
 
 pub struct SubsetGraph {
@@ -297,31 +299,46 @@ fn extract_error_row(pool: *SemanticPool, g: *TheoryGraph, start: usize) -> ?Err
 
 -- Extract effect operations from either `RawTermTag.effect_row` (explicit effect row)
 -- or nested `RawTermTag.effect_qualified` (`#[Op(args)] T`) modulo EUF.
+-- Preserves explicit layer indices across nested `effect_qualified` wrappers while
+-- deduplicating EUF-equal operations within the same single layer.
 fn extract_effect_row(pool: *SemanticPool, g: *TheoryGraph, start: usize) -> ?EffectRowSummary {
     var ops = Vec<EffectOpEntry>.new();
     var op_args = Vec<usize>.new();
+    var cur_node = start;
     var cur = g.find(start);
     var visited = Vec<usize>.new();
     var closed_row_val = false;
+    var layer = 0u32;
 
     while true {
         return null while not g.tick();
-        break while vec_contains_usize(visited.ref, cur);
-        visited.push(cur);
+        break while vec_contains_usize(visited.ref, cur_node);
+        visited.push(cur_node);
 
         var found_qual: ?usize = null;
         var found_row: ?usize = null;
-        for i in 0usize..g.nodes.len() {
-            continue while g.find(i) != cur;
-            let t = g.nodes.get(i).unwrap().core;
-            continue while not pool.contains(t);
-            let tag = pool.tag_of(t);
-            if tag == RawTermTag.effect_qualified {
-                found_qual = i;
-                break;
+        let cur_t = g.nodes.get(cur_node).unwrap().core;
+        if pool.contains(cur_t) {
+            let cur_tag = pool.tag_of(cur_t);
+            if cur_tag == RawTermTag.effect_qualified {
+                found_qual = cur_node;
+            } else if cur_tag == RawTermTag.effect_row {
+                found_row = cur_node;
             }
-            if tag == RawTermTag.effect_row and found_row.is_none() {
-                found_row = i;
+        }
+        if found_qual.is_none() and found_row.is_none() {
+            for i in 0usize..g.nodes.len() {
+                continue while g.find(i) != cur;
+                let t = g.nodes.get(i).unwrap().core;
+                continue while not pool.contains(t);
+                let tag = pool.tag_of(t);
+                if tag == RawTermTag.effect_qualified {
+                    found_qual = i;
+                    break;
+                }
+                if tag == RawTermTag.effect_row and found_row.is_none() {
+                    found_row = i;
+                }
             }
         }
 
@@ -330,6 +347,7 @@ fn extract_effect_row(pool: *SemanticPool, g: *TheoryGraph, start: usize) -> ?Ef
             let n = pool.extra_slice(tr.core).len_usize();
             break while n < 2usize;
             let op_count = pool.extra_word(tr.core, 1usize).unwrap().as(usize);
+            let layer_start = ops.len();
             var pos = 2usize;
             for _ in 0usize..op_count {
                 break while pos + 2usize > n;
@@ -344,12 +362,50 @@ fn extract_effect_row(pool: *SemanticPool, g: *TheoryGraph, start: usize) -> ?Ef
                         let arg_node = g.intern_type_ref(pool, TypeRef.with_env(arg_t, tr.env))?;
                         op_args.push(g.find(arg_node));
                     }
-                    ops.push(EffectOpEntry { op: op_decl, args_start: astart, args_len: argc });
+                    -- Within a single layer (`#[ask<T>, ask<U>] A`), EUF-equal entries
+                    -- share the nearest handler layer and deduplicate.
+                    var dup_in_layer = false;
+                    for prev in layer_start..ops.len() {
+                        let pe = ops.get(prev).unwrap();
+                        if
+                            effect_ops_equal(
+                                g,
+                                pe.op,
+                                op_args.as_slice(),
+                                pe.args_start,
+                                pe.args_len,
+                                op_decl,
+                                op_args.as_slice(),
+                                astart,
+                                argc,
+                            )
+                        {
+                            dup_in_layer = true;
+                            break;
+                        }
+                    }
+                    if dup_in_layer {
+                        op_args.truncate(astart);
+                    } else {
+                        ops
+                            .push(
+                                EffectOpEntry {
+                                    op: op_decl,
+                                    args_start: astart,
+                                    args_len: argc,
+                                    layer: layer,
+                                },
+                            );
+                    }
                 }
                 pos += argc;
             }
+            if ops.len() > layer_start {
+                layer += 1u32;
+            }
             let res_t = TermId.from_raw(pool.extra_word(tr.core, 0usize).unwrap()).unwrap();
             let res_node = g.intern_type_ref(pool, TypeRef.with_env(res_t, tr.env))?;
+            cur_node = res_node;
             cur = g.find(res_node);
             continue;
         }
@@ -357,6 +413,7 @@ fn extract_effect_row(pool: *SemanticPool, g: *TheoryGraph, start: usize) -> ?Ef
         if found_row is r_idx? do {
             let tr = g.nodes.get(r_idx).unwrap();
             let n = pool.extra_slice(tr.core).len_usize();
+            let layer_start = ops.len();
             -- Explicit empty effect row `TermId.val_empty_effect_row` (`n == 0`) or `[count, elem...]`.
             if n >= 1usize {
                 for j in 1usize..n {
@@ -370,6 +427,7 @@ fn extract_effect_row(pool: *SemanticPool, g: *TheoryGraph, start: usize) -> ?Ef
                                         op: op_decl,
                                         args_start: op_args.len(),
                                         args_len: 0usize,
+                                        layer: layer,
                                     },
                                 );
                         }
@@ -395,12 +453,16 @@ fn extract_effect_row(pool: *SemanticPool, g: *TheoryGraph, start: usize) -> ?Ef
                                             op: op_decl,
                                             args_start: astart,
                                             args_len: en - 2usize,
+                                            layer: layer,
                                         },
                                     );
                             }
                         }
                     }
                 }
+            }
+            if ops.len() > layer_start {
+                layer += 1u32;
             }
             closed_row_val = true;
             break;
@@ -409,7 +471,149 @@ fn extract_effect_row(pool: *SemanticPool, g: *TheoryGraph, start: usize) -> ?Ef
     }
 
     let tail_closed = closed_row_val or is_closed_non_effect_class(pool, g, cur);
-    EffectRowSummary { ops: ops, op_args: op_args, tail_root: cur, tail_closed: tail_closed }
+    EffectRowSummary {
+        ops: ops,
+        op_args: op_args,
+        tail_root: cur,
+        tail_closed: tail_closed,
+        layer_count: layer,
+    }
+}
+
+-- Two layered effect rows are provably equivalent modulo EUF iff they have
+-- a 1-to-1 matching of EUF-equal operations where every layer reordering or
+-- layer-boundary merge/split involves only provably distinct operations.
+fn effect_layers_equivalent(
+    pool: *SemanticPool,
+    g: *TheoryGraph,
+    sa: *EffectRowSummary,
+    sb: *EffectRowSummary,
+) -> bool {
+    let n = sa.ops.len();
+    return false while n != sb.ops.len();
+    var used = Vec<bool>.with_capacity(n);
+    var match_b = Vec<usize>.with_capacity(n);
+    for _ in 0usize..n {
+        used.push(false);
+    }
+    for i in 0usize..n {
+        let ea = sa.ops.get(i).unwrap();
+        var picked: ?usize = null;
+        for j in 0usize..n {
+            continue while used.get(j).unwrap();
+            let eb = sb.ops.get(j).unwrap();
+            if
+                effect_ops_equal(
+                    g,
+                    ea.op,
+                    sa.op_args.as_slice(),
+                    ea.args_start,
+                    ea.args_len,
+                    eb.op,
+                    sb.op_args.as_slice(),
+                    eb.args_start,
+                    eb.args_len,
+                )
+            {
+                picked = j;
+                used.set(j, true);
+                break;
+            }
+        }
+        let j? = picked else { return false; }
+        match_b.push(j);
+    }
+    for i1 in 0usize..n {
+        let e1 = sa.ops.get(i1).unwrap();
+        let j1 = match_b.get(i1).unwrap();
+        let b1 = sb.ops.get(j1).unwrap();
+        for i2 in (i1 + 1usize)..n {
+            let e2 = sa.ops.get(i2).unwrap();
+            let j2 = match_b.get(i2).unwrap();
+            let b2 = sb.ops.get(j2).unwrap();
+            let same_layer_a = e1.layer == e2.layer;
+            let same_layer_b = b1.layer == b2.layer;
+            let inverted = j1 > j2;
+            -- Reordering within the same single layer on both sides is always valid;
+            -- any cross-layer inversion or single-vs-stacked boundary change requires
+            -- provable distinctness of the two operations.
+            if (same_layer_a != same_layer_b) or (inverted and not (same_layer_a and same_layer_b)) {
+                return false while not effect_ops_provably_distinct(
+                    pool,
+                    g,
+                    e1.op,
+                    sa.op_args.as_slice(),
+                    e1.args_start,
+                    e1.args_len,
+                    e2.op,
+                    sa.op_args.as_slice(),
+                    e2.args_start,
+                    e2.args_len,
+                );
+            }
+        }
+    }
+    true
+}
+
+fn effect_layers_conflict(
+    pool: *SemanticPool,
+    g: *TheoryGraph,
+    sa: *EffectRowSummary,
+    sb: *EffectRowSummary,
+) -> bool {
+    -- Every non-empty layer in `sa` contributes at least 1 op-layer that cannot
+    -- collapse with any other layer, so `sa.layer_count <= sb.ops.len()` is necessary.
+    return true while sa.layer_count.*.as(usize) > sb.ops.len()
+        or sb.layer_count.*.as(usize) > sa.ops.len();
+    for i in 0usize..sa.ops.len() {
+        let ea = sa.ops.get(i).unwrap();
+        var min_a = 0u32;
+        var last_layer: ?u32 = null;
+        for k in 0usize..sa.ops.len() {
+            let ek = sa.ops.get(k).unwrap();
+            if
+                effect_ops_equal(
+                    g,
+                    ea.op,
+                    sa.op_args.as_slice(),
+                    ea.args_start,
+                    ea.args_len,
+                    ek.op,
+                    sa.op_args.as_slice(),
+                    ek.args_start,
+                    ek.args_len,
+                )
+            {
+                if last_layer != ek.layer {
+                    min_a += 1u32;
+                    last_layer = ek.layer;
+                }
+            }
+        }
+        var max_b = 0u32;
+        for j in 0usize..sb.ops.len() {
+            let eb = sb.ops.get(j).unwrap();
+            if
+                not effect_ops_provably_distinct(
+                    pool,
+                    g,
+                    ea.op,
+                    sa.op_args.as_slice(),
+                    ea.args_start,
+                    ea.args_len,
+                    eb.op,
+                    sb.op_args.as_slice(),
+                    eb.args_start,
+                    eb.args_len,
+                )
+            {
+                max_b += 1u32;
+            }
+        }
+        return true while min_a > max_b;
+    }
+    false
 }
 
 fn error_label_provably_absent(
@@ -822,6 +1026,50 @@ fn check_rows(
 
     err_graph_out.* = SubsetGraph { nodes: err_nodes, reach: err_reach }
 
+    -- ── Part A2: Layered EffectQualified EUF equivalence & conflict ──────────
+    -- Preserves single-layer sharing (`#[ask<T>, ask<U>] A` under `T == U`)
+    -- vs explicit layering (`#ask<T> #ask<U> A` retains 2 layers under `T == U`),
+    -- and commutes cross-layer labels ONLY when provably distinct in `g`.
+    var eff_qual_nodes = Vec<usize>.new();
+    for i in 0usize..g.nodes.len() {
+        let t = g.nodes.get(i).unwrap().core;
+        if pool.contains(t) and pool.tag_of(t) == RawTermTag.effect_qualified {
+            eff_qual_nodes.push(i);
+        }
+    }
+    if eff_qual_nodes.len() >= 2usize {
+        var eq_sums = Vec<EffectRowSummary>.with_capacity(eff_qual_nodes.len());
+        for i in 0usize..eff_qual_nodes.len() {
+            let sum? = extract_effect_row(pool, g, eff_qual_nodes.get(i).unwrap()) else {
+                return .budget_exhausted;
+            }
+            eq_sums.push(sum);
+        }
+        for i in 0usize..eq_sums.len() {
+            let na = eff_qual_nodes.get(i).unwrap();
+            for j in (i + 1usize)..eq_sums.len() {
+                return .budget_exhausted while not g.tick();
+                let nb = eff_qual_nodes.get(j).unwrap();
+                let same_env = g.nodes.get(na).unwrap().env == g.nodes.get(nb).unwrap().env;
+                let sa = eq_sums.get_ref(i).unwrap();
+                let sb = eq_sums.get_ref(j).unwrap();
+                let same_tail = g.same(sa.tail_root.*, sb.tail_root.*);
+                if same_env and same_tail and effect_layers_equivalent(pool, g, sa, sb) {
+                    if not g.same(na, nb) {
+                        implied_unions.push((na, nb));
+                    }
+                } else if g.same(na, nb) and sa.tail_closed.* and sb.tail_closed.* {
+                    return .conflict while g.are_provably_distinct(pool, sa.tail_root.*, sb.tail_root.*);
+                    if not same_tail {
+                        implied_unions.push((sa.tail_root.*, sb.tail_root.*));
+                    }
+                    return .conflict while effect_layers_conflict(pool, g, sa, sb)
+                        or effect_layers_conflict(pool, g, sb, sa);
+                }
+            }
+        }
+    }
+
     -- ── Part C: Effect Row Subset / Disjoint / Contains (STRICTLY SEPARATE!) ─
     var eff_nodes = Vec<usize>.new();
     for i in 0usize..constraints.effect_subsets.len() {
@@ -878,25 +1126,32 @@ fn check_rows(
             return .budget_exhausted while not g.tick();
             let sb = eff_sums.get_ref(b).unwrap();
             continue while not sa.tail_closed.* and not g.same(sa.tail_root.*, sb.tail_root.*);
+            var used_b = Vec<bool>.with_capacity(sb.ops.len());
+            for _ in 0usize..sb.ops.len() {
+                used_b.push(false);
+            }
             var subset = true;
             for oa in 0usize..sa.ops.len() {
                 let ea = sa.ops.get(oa).unwrap();
                 var found = false;
                 for ob in 0usize..sb.ops.len() {
+                    continue while used_b.get(ob).unwrap();
                     let eb = sb.ops.get(ob).unwrap();
                     if
-                        effect_ops_equal(
-                            g,
-                            ea.op,
-                            sa.op_args.as_slice(),
-                            ea.args_start,
-                            ea.args_len,
-                            eb.op,
-                            sb.op_args.as_slice(),
-                            eb.args_start,
-                            eb.args_len,
-                        )
+                        ea.layer <= eb.layer
+                            and effect_ops_equal(
+                                g,
+                                ea.op,
+                                sa.op_args.as_slice(),
+                                ea.args_start,
+                                ea.args_len,
+                                eb.op,
+                                sb.op_args.as_slice(),
+                                eb.args_start,
+                                eb.args_len,
+                            )
                     {
+                        used_b.set(ob, true);
                         found = true;
                         break;
                     }
@@ -935,7 +1190,26 @@ fn check_rows(
             if sb.tail_closed.* {
                 for oa in 0usize..sa.ops.len() {
                     let ea = sa.ops.get(oa).unwrap();
-                    var absent = true;
+                    var required_layers = 0usize;
+                    for oak in 0usize..sa.ops.len() {
+                        let eak = sa.ops.get(oak).unwrap();
+                        if
+                            effect_ops_equal(
+                                g,
+                                ea.op,
+                                sa.op_args.as_slice(),
+                                ea.args_start,
+                                ea.args_len,
+                                eak.op,
+                                sa.op_args.as_slice(),
+                                eak.args_start,
+                                eak.args_len,
+                            )
+                        {
+                            required_layers += 1usize;
+                        }
+                    }
+                    var compatible_in_b = 0usize;
                     for ob in 0usize..sb.ops.len() {
                         let eb = sb.ops.get(ob).unwrap();
                         if
@@ -952,11 +1226,10 @@ fn check_rows(
                                 eb.args_len,
                             )
                         {
-                            absent = false;
-                            break;
+                            compatible_in_b += 1usize;
                         }
                     }
-                    return .conflict while absent;
+                    return .conflict while compatible_in_b == 0usize or required_layers > compatible_in_b;
                 }
             }
         } else {

@@ -77,7 +77,7 @@ Row relations follow the exact algebraic separation above:
 
 Note that **closure environments** (`%env`) carry runtime value dependencies rather than error/effect labels and do **not** enter row algebra.
 
-### 5. Composition and Qualifier Normalization
+### 5. Composition and Modal Normalization
 
 When composing sub-computations:
 
@@ -85,14 +85,14 @@ When composing sub-computations:
 - Open polymorphic row schemes adapt to a shared environment through instantiation and unification.
 - Fixed closed rows or independent rigid row parameters require an explicit, justified **embedding**—the compiler never forces two distinct closed rows to be equal.
 
-Nested type qualifiers normalize according to kind:
+Nested modal prefixes normalize according to kind (see [Proposal 0017](../proposal/0017-modal-types.md)):
 
-| Qualifier Combination | Normalization Rule |
+| Modal Combination | Normalization Rule |
 |---|---|
-| Same-kind **effect** prefixes (`#E1 #E2 T`) | Concatenate explicit handler layers in order; sequential demands within a body merge by layer sharing |
+| Same-kind **effect** prefixes (`#E1 #E2 T`) | Concatenate explicit handler layers in order (`#ask<T> #ask<U> T` retains two layers even after `U = T`); sequential demands within a body merge by layer sharing (`#[ask<T>, ask<U>] T` shares one layer when `U = T`) |
 | Same-kind **error** prefixes (`!E1 !E2 T`) | Merge unique error branches (`![E] ![E] T == ![E] T`) |
-| Empty qualifier (`![] T`, `#[] T`) | Eliminates to `T` |
-| Cross-kind qualifiers (`#E !Err T` vs. `!Err #E T`) | **Never** automatically commute under row normalization; their interaction carries distinct control-flow semantics |
+| Empty modal prefix (`![] T`, `#[] T`) | Eliminates to `T` |
+| Cross-kind modal prefixes (`#E !Err T` vs. `!Err #E T`) | **Never** automatically commute under row normalization; their interaction carries distinct control-flow semantics |
 
 ## Common Examples
 
@@ -212,9 +212,9 @@ effect ask() -> T where T;
 -- When T = u32 and U = u32, both single-layer demands fall onto the SAME
 -- nearest `ask<u32>` handler layer -> equivalent to #[ask<u32>] u32.
 
--- Signature B: two explicitly stacked effect qualifiers
---   #ask<T> #ask<T> u32
--- Even after substituting T = u32, this explicitly requires TWO nested
+-- Signature B: two explicitly stacked effect modal prefixes
+--   #ask<T> #ask<U> u32
+-- Even after substituting U = T = u32, this explicitly requires TWO nested
 -- `ask<u32>` handler layers -> #ask<u32> #ask<u32> u32.
 ```
 
@@ -439,7 +439,7 @@ By contrast, unifying two **distinct** assignable metavariables yields a valid s
 
 ### Why Closure Environments Stay Outside Row Algebra
 
-A closure qualification (`%{x: u32} fn() -> u32`) captures **runtime value bindings and resource ownership** rather than an extensible set of failure outcomes or dynamically routed effect operations. Keeping closure payloads outside row algebra avoids conflating affine capture environments (governed by reachability, `Once`, and `Drop`) with row unification (`Expose`, `Lacks`, `Split`).
+A closure modal type (`%{x: u32} fn() -> u32`) captures **runtime value bindings and resource ownership** rather than an extensible set of failure outcomes or dynamically routed effect operations. Keeping closure payloads outside row algebra avoids conflating affine capture environments (governed by reachability, `Once`, and `Drop`) with row unification (`Expose`, `Lacks`, `Split`).
 
 ### Rejected Examples: Common Row Mistakes
 

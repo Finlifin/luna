@@ -45,9 +45,22 @@ use errors.{HydrateErr, elf_to_hydrate}
 use ids.{GlobalSecId, GlobalSymId}
 use ipra.AppliedIpraPatch;
 use layout_ext_tsp.{LayoutBlock, LayoutEdge, compute_function_ext_tsp_order}
-use link_plan_collect.{CollectedLinkGraph, LinkConfig, PieBaseRelocSite}
+use link_plan_collect.{
+    CollectedLinkGraph,
+    DEFAULT_X86_64_TUNING,
+    LinkConfig,
+    PieBaseRelocSite,
+    tuned_loop_align_bytes,
+}
 use luna_base.{Blake3Hasher, Digest256, StringPool, SymId, str_as_bytes}
-use luna_pipeline.{BB_FLAG_COLD, CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI, SectionKind}
+use luna_pipeline.{
+    BB_FLAG_COLD,
+    BB_FLAG_LOOP_HEADER,
+    CguProductHeader,
+    FLPROD_FLAG_HAS_TLS_CFFI,
+    SectionKind,
+    TuningSnapshot,
+}
 use std.mem.AllocErr;
 use std.prelude.*;
 use symtab.{GlobalSymbolTable, GotSlotId, PltSlotId, RANK_SHARED, RANK_UNDEF, RANK_WEAK}
@@ -81,6 +94,7 @@ derive Clone, Copy, Eq, Debug for AArch64VeneerSite;
 -}
 pub struct GlobalLinkPlan {
     pub arch: ElfArch = ElfArch.x86_64,
+    pub tuning: TuningSnapshot = DEFAULT_X86_64_TUNING,
     pub base_vaddr: u64,
     pub elf_layout: Elf64ImageLayout,
     pub placed_sections: Vec<PlacedSection>,
@@ -128,6 +142,17 @@ impl GlobalLinkPlan {
 fn section_align_bytes(headers: Slice<*CguProductHeader>, p: PlacedSection, min_align: u64) -> u64 {
     let toc = headers[p.cgu_idx].*.section_tocs.get(p.local_sec_idx.as(usize)).unwrap();
     builtin.math.wrapping_shl(1u64, toc.align_log2.as(u32)).max(min_align)
+}
+
+fn section_has_loop_header(headers: Slice<*CguProductHeader>, p: PlacedSection) -> bool {
+    let h = headers[p.cgu_idx].*;
+    for bi in 0usize..h.bb_layout.len() {
+        let bb = h.bb_layout.get(bi).unwrap();
+        if bb.section_idx == p.local_sec_idx and builtin.math.bit_and(bb.flags, BB_FLAG_LOOP_HEADER) != 0u16 {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn compute_hot_text_order(
@@ -297,6 +322,7 @@ fn assign_relative_section_offsets(
     veneer_after_sec: ?usize,
     veneer_bytes: u64,
     sec_relro_promoted: Slice<bool>,
+    tuning: TuningSnapshot,
 ) -> !AllocErr RelativeSectionOffsets
 where
     outcomes
@@ -310,6 +336,7 @@ where
     var bss_cursor: u64 = 0u64;
     var veneer_rel_off: u64 = 0u64;
     var veneer_placed = false;
+    let hot_text_align = tuned_loop_align_bytes(tuning, 16u64);
 
     var sec_rel_off = Vec<u64>.try_with_capacity(total_secs)!;
     for _ in 0usize..total_secs {
@@ -323,7 +350,7 @@ where
         for hi in 0usize..hot_order.len() {
             let gidx = hot_order.get(hi).unwrap();
             let p = placed[gidx].*;
-            let al = section_align_bytes(headers, p, 16u64);
+            let al = section_align_bytes(headers, p, hot_text_align);
             text_cursor = align_up(text_cursor, al);
             sec_rel_off.set(gidx, text_cursor);
             text_cursor += p.byte_len.as(u64);
@@ -343,7 +370,7 @@ where
             let p = placed[gidx].*;
             continue while not p.alive or p.leader_sec.index() != gidx;
             continue while not (p.kind matches .text_hot);
-            let al = section_align_bytes(headers, p, 16u64);
+            let al = section_align_bytes(headers, p, hot_text_align);
             text_cursor = align_up(text_cursor, al);
             sec_rel_off.set(gidx, text_cursor);
             text_cursor += p.byte_len.as(u64);
@@ -360,12 +387,13 @@ where
         }
     }
 
-    -- Pass 2: text_normal
+    -- Pass 2: text_normal (honor `tuning.core.loop_align_bytes` on loop-bearing functions)
     for gidx in 0usize..total_secs {
         let p = placed[gidx].*;
         continue while not p.alive or p.leader_sec.index() != gidx;
         continue while not (p.kind matches .text_normal);
-        let al = section_align_bytes(headers, p, 16u64);
+        let norm_min_al = if section_has_loop_header(headers, p) { hot_text_align } else { 16u64 }
+        let al = section_align_bytes(headers, p, norm_min_al);
         text_cursor = align_up(text_cursor, al);
         sec_rel_off.set(gidx, text_cursor);
         text_cursor += p.byte_len.as(u64);
@@ -742,6 +770,7 @@ where
             veneer_after_sec,
             veneer_bytes,
             sec_relro_promoted.as_slice(),
+            config.tuning,
         )!;
     var data_cursor = rels.data_size;
 
@@ -1279,6 +1308,7 @@ where
 
     GlobalLinkPlan {
         arch: config.arch,
+        tuning: config.tuning,
         base_vaddr: config.base_vaddr,
         elf_layout: elf_layout,
         placed_sections: placed,

@@ -1,0 +1,143 @@
+import Flurry.Neo.ABI.Returns
+
+-- Generated from the two AbiRegSpec implementations by extract_registers.py.
+namespace Flurry.Neo.ABI
+
+def extracted : Conv → RegSpec
+  | .sysv64 => {
+      gpArgs := [7, 6, 2, 1, 8, 9],
+      gpRets := [0, 2],
+      fpArgs := 8,
+      fpRets := 2,
+      gpAlloc := 0xffcf,
+      gpPreserved := 0xf028,
+      gpClobbered := 0xfc7,
+      fpPreserved := 0x0,
+      fpClobbered := 0xffff,
+      fpSaveBytes := 0,
+      ipra := false,
+      redZone := 128,
+      stackAlignment := 16,
+      packedSubword := false,
+      unnamedOnStack := false }
+  | .x86Fast => {
+      gpArgs := [7, 6, 2, 1, 8, 9, 10, 0],
+      gpRets := [0, 2, 1, 6],
+      fpArgs := 8,
+      fpRets := 4,
+      gpAlloc := 0xffcf,
+      gpPreserved := 0xf028,
+      gpClobbered := 0xfc7,
+      fpPreserved := 0x0,
+      fpClobbered := 0xffff,
+      fpSaveBytes := 0,
+      ipra := true,
+      redZone := 0,
+      stackAlignment := 16,
+      packedSubword := false,
+      unnamedOnStack := false }
+  | .x86Cold => {
+      gpArgs := [7, 6, 2],
+      gpRets := [],
+      fpArgs := 0,
+      fpRets := 0,
+      gpAlloc := 0xffcf,
+      gpPreserved := 0xf7ef,
+      gpClobbered := 0x800,
+      fpPreserved := 0x0,
+      fpClobbered := 0x0,
+      fpSaveBytes := 0,
+      ipra := true,
+      redZone := 0,
+      stackAlignment := 16,
+      packedSubword := false,
+      unnamedOnStack := false }
+  | .aapcs64 => {
+      gpArgs := [0, 1, 2, 3, 4, 5, 6, 7],
+      gpRets := [0, 1],
+      fpArgs := 8,
+      fpRets := 4,
+      gpAlloc := 0x1ff8ffff,
+      gpPreserved := 0x1ff80000,
+      gpClobbered := 0x3ffff,
+      fpPreserved := 0xff00,
+      fpClobbered := 0xffff00ff,
+      fpSaveBytes := 8,
+      ipra := false,
+      redZone := 0,
+      stackAlignment := 16,
+      packedSubword := false,
+      unnamedOnStack := false }
+  | .darwin => {
+      gpArgs := [0, 1, 2, 3, 4, 5, 6, 7],
+      gpRets := [0, 1],
+      fpArgs := 8,
+      fpRets := 4,
+      gpAlloc := 0x1ff8ffff,
+      gpPreserved := 0x1ff80000,
+      gpClobbered := 0x3ffff,
+      fpPreserved := 0xff00,
+      fpClobbered := 0xffff00ff,
+      fpSaveBytes := 8,
+      ipra := false,
+      redZone := 128,
+      stackAlignment := 16,
+      packedSubword := true,
+      unnamedOnStack := true }
+  | .armFast => {
+      gpArgs := [0, 1, 2, 3, 4, 5, 6, 7],
+      gpRets := [0, 1, 2, 3],
+      fpArgs := 8,
+      fpRets := 4,
+      gpAlloc := 0x1ff8ffff,
+      gpPreserved := 0x1ff80000,
+      gpClobbered := 0x3ffff,
+      fpPreserved := 0xff00,
+      fpClobbered := 0xffff00ff,
+      fpSaveBytes := 8,
+      ipra := true,
+      redZone := 0,
+      stackAlignment := 16,
+      packedSubword := false,
+      unnamedOnStack := false }
+  | .armCold => {
+      gpArgs := [0, 1, 2, 3],
+      gpRets := [],
+      fpArgs := 0,
+      fpRets := 0,
+      gpAlloc := 0x1ff8ffff,
+      gpPreserved := 0x1ff8ffff,
+      gpClobbered := 0x30000,
+      fpPreserved := 0x3fffffff,
+      fpClobbered := 0x0,
+      fpSaveBytes := 8,
+      ipra := true,
+      redZone := 0,
+      stackAlignment := 16,
+      packedSubword := false,
+      unnamedOnStack := false }
+  | .armOsdc => {
+      gpArgs := [0, 1, 2, 3, 4, 5, 6, 7],
+      gpRets := [0, 1, 2, 3],
+      fpArgs := 8,
+      fpRets := 4,
+      gpAlloc := 0x1ff8ffff,
+      gpPreserved := 0x1ff80000,
+      gpClobbered := 0x3ffff,
+      fpPreserved := 0xff00,
+      fpClobbered := 0xffff00ff,
+      fpSaveBytes := 8,
+      ipra := true,
+      redZone := 0,
+      stackAlignment := 16,
+      packedSubword := false,
+      unnamedOnStack := false }
+
+theorem agrees_with_register_tables (cc : Conv) :
+    cc.regs = extracted cc := by cases cc <;> rfl
+
+theorem agrees_with_private_width (cc : Conv) (n : Nat) :
+    privateResultWords cc n =
+      (if cc.fast ∧ 16 < n ∧ n ≤ 32 then some ((n + 7) / 8) else none) := rfl
+
+end Flurry.Neo.ABI

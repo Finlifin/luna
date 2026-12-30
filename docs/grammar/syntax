@@ -207,10 +207,10 @@ named_arg -> .id = expr
 
 
 type -> optional_type
-    | error_qualified_type
-    | effect_qualified_type
-    | reachability_qualified_type
-    | closure_qualified_type
+    | error_modal_type
+    | effect_modal_type
+    | reachability_modal_type
+    | closure_modal_type
     | trait_object_type
     | pointer_type
     | fn_type
@@ -221,11 +221,11 @@ type -> optional_type
     | contextual_pattern_type
 
 optional_type -> ?expr
-error_qualified_type -> !expr expr
-effect_qualified_type -> #expr expr
+error_modal_type -> !expr expr
+effect_modal_type -> #expr expr
 -- error/effect 行复用表达式及其各自类型契约。
-reachability_qualified_type -> &expr expr
-closure_qualified_type -> %closure_context expr
+reachability_modal_type -> &expr expr
+closure_modal_type -> %closure_context expr
 trait_object_type -> dyn expr
 pointer_type -> *expr
 fn_type -> pure? comptime? inline? (unsafe | spec | verified)? fn(parameter_type*) (-> expr)?
@@ -311,7 +311,11 @@ case_param -> case pattern
 -- lambda 只接收 anchored_parameter；parameter 的递归前缀不表示任意组合均合法。
 
 clauses -> where clause*
-clause -> decl_clause | verification_clause | outcome_clause
+clause -> decl_clause | verification_clause | outcome_clause | where_use
+where_use -> use path clause_args? where_use_renaming?
+where_use_renaming -> as "{" where_use_rename ("," where_use_rename)* ","? "}"
+where_use_rename -> id "=" id
+where_template_item -> decl_clause | requires_clause | where_use
 decl_clause -> type_decl_clause
     | trait_bound_decl_clause
     | type_bound_decl_clause
@@ -373,6 +377,7 @@ quote_function -> quote fn id(parameter*) (-> result)? clauses? (block | (= expr
 template_definition -> template function
     | template quote_function
     | template test id clauses block
+    | template where id "{" where_template_item ("," where_template_item)* ","? "}"
 -- template 的 function 必须是非 comptime 函数；保留实例所用修饰的原有要求。
 template_instance -> pure? inline? (unsafe | spec | verified | atomic)? fn id use expr block
     | quote fn id use expr block

@@ -48,9 +48,9 @@ use luna_target_aarch64.{
     IsaFeatureMask as Aarch64IsaMask,
     IselConfig as Aarch64IselConfig,
     TpdeConfig as Aarch64TpdeConfig,
-    aarch64_macro_fuse_hook,
-    aarch64_post_ra_desc,
-    aarch64_pre_ra_latency,
+    aarch64_macro_fuse_hook_for_tuning,
+    aarch64_post_ra_desc_fn,
+    aarch64_pre_ra_latency_fn,
     compile_flow_tpde_aarch64,
     emit_mach_func_aarch64,
     lower_flow_to_mach_aarch64,
@@ -70,8 +70,8 @@ use luna_target_x86_64.{
     try_sink_frame_addresses,
     try_sink_guarded_arithmetic,
     try_thread_boolean_joins,
-    x86_post_ra_desc,
-    x86_pre_ra_latency,
+    x86_post_ra_desc_fn,
+    x86_pre_ra_latency_fn,
 }
 use native_attrs.{
     effective_aarch64_features,
@@ -91,7 +91,7 @@ use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use requests.{BackendKind, DriverErr, SessionOptions, TargetCpuProfile}
 use std.prelude.*;
 use std.sync.Send;
-use target_backend.{microarch_for_target, pull_rt_cgus_for_target}
+use target_backend.{microarch_for_options, microarch_for_target, pull_rt_cgus_for_target}
 
 fn x86_calling_conv_for(unit: *IirUnit) -> CallingConv {
     unit.link_attrs.call_conv.* match {
@@ -214,6 +214,23 @@ fn fail_mach_stage(fc_opt: ?*Fcu, decl: luna_base.DeclId, stage: str, detail: st
     DriverErr.CompilationFailed
 }
 
+pure fn x86_reg_target_for(
+    cc: CallingConv,
+    feats: luna_target_x86_64.IsaFeatureMask,
+) -> RegTargetConfig {
+    if feats.avx512f {
+        if cc == .sysv64 {
+            RegTargetConfig.x86_64_sysv_avx512()
+        } else {
+            RegTargetConfig.x86_64_flurry_fast_avx512()
+        }
+    } else if cc == .sysv64 {
+        RegTargetConfig.x86_64_sysv()
+    } else {
+        RegTargetConfig.x86_64_flurry_fast()
+    }
+}
+
 fn compile_flow_to_allocated_mach_x86(
     unit: *IirUnit,
     flow: *FlowGraph,
@@ -224,10 +241,16 @@ fn compile_flow_to_allocated_mach_x86(
     let decl = unit.key.decl.*;
     let cc = x86_calling_conv_for(unit);
     let profile = plan.profile.*.unwrap_or(profile_for_options(.max_opt, opts));
+    let x86_feats = effective_x86_features(opts);
+    let tuning = target_backend.resolve_tuning_snapshot(opts);
+    let x86_model = hardware_tuning.x86_model_for_options(opts);
+    let pre_lat_fn = x86_pre_ra_latency_fn(x86_model);
+    let post_desc_fn = x86_post_ra_desc_fn(x86_model);
     let isel_cfg = IselConfig {
         call_conv: cc,
-        features: effective_x86_features(opts),
+        features: x86_feats,
         certified_max_frame: plan.max_frame_bytes.*,
+        tuning: tuning,
     }
     var mfunc = lower_flow_to_mach_x86(flow, isel_cfg)! {
         e => {
@@ -236,11 +259,7 @@ fn compile_flow_to_allocated_mach_x86(
         },
     }
 
-    let reg_target = if cc == .sysv64 {
-        RegTargetConfig.x86_64_sysv()
-    } else {
-        RegTargetConfig.x86_64_flurry_fast()
-    }
+    let reg_target = x86_reg_target_for(cc, x86_feats);
 
     -- Pre-RA SSA copy propagation + trivial block-param cleanup + DCE + CC '22 DDG scheduling.
     let _cprop = propagate_ssa_mach_copies(mfunc.ref)! {
@@ -271,7 +290,7 @@ fn compile_flow_to_allocated_mach_x86(
         for bi in 0usize..mfunc.block_count() {
             let bid = MachBlockId.from_index(bi).unwrap();
             continue while mfunc.block_inst_slice(bid).len() <= 1usize;
-            let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, x86_pre_ra_latency)! {
+            let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, pre_lat_fn)! {
                 e => {
                     let dmsg = std.fmt.format("schedule_pre_ra failed: {}", e'tag_name);
                     return error fail_mach_stage(fc, decl, "max-opt pre_ra_sched", dmsg.as_str());
@@ -288,7 +307,7 @@ fn compile_flow_to_allocated_mach_x86(
 
     -- Both allocators return materialized operands. The hybrid allocator
     -- verifies its final solution internally, including any Unison edits.
-    let uarch = microarch_for_target(opts.target, opts.target_cpu);
+    let uarch = microarch_for_options(opts);
     let verify_ra = timings.verify_ra_enabled();
     let default_ra = if profile_enables_full_ra_sched(profile) {
         luna_pipeline.JointRaSchedMode.auto_select
@@ -317,7 +336,7 @@ fn compile_flow_to_allocated_mach_x86(
             mfunc.ref,
             reg_target,
             uarch,
-            x86_post_ra_desc,
+            post_desc_fn,
             .spl_cfg = SplDpConfig {},
             .auto_select = ra_mode == .auto_select,
             .verify = true,
@@ -343,7 +362,7 @@ fn compile_flow_to_allocated_mach_x86(
         for bi in 0usize..mfunc.block_count() {
             let bid = MachBlockId.from_index(bi).unwrap();
             continue while mfunc.block_inst_slice(bid).len() <= 1usize;
-            let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc, reg_target)! {
+            let post = schedule_post_ra(mfunc.ref, bid, uarch, post_desc_fn, reg_target)! {
                 e => {
                     let dmsg = std.fmt.format("schedule_post_ra failed: {}", e'tag_name);
                     return error fail_mach_stage(fc, decl, "max-opt post_ra_sched", dmsg.as_str());
@@ -411,6 +430,7 @@ fn compile_leaf_tpde_x86(
     opts: SessionOptions,
 ) -> ?CguProduct {
     let x86_feats = effective_x86_features(opts);
+    let tuning = target_backend.resolve_tuning_snapshot(opts);
     let tcfg = TpdeConfig {
         key: atom_key,
         hydrate_group: plan.hydrate_group.*,
@@ -419,6 +439,7 @@ fn compile_leaf_tpde_x86(
         interface_hash: unit.abi_sig_hash.*,
         is_address_taken: false,
         features: x86_feats,
+        tuning: tuning,
     }
     let out = compile_flow_tpde(flow, tcfg)! {
         _ => return null,
@@ -448,6 +469,7 @@ fn emit_user_x86(
             or link.call_conv != .flurry_fast
             or item.plan.is_naked.*
             or not item.plan.multiversion.is_empty();
+    let tuning = target_backend.resolve_tuning_snapshot(opts);
     if backend == .tpde or needs_baseline_vector_emitter(item.flow, x86_feats) {
         let tcfg = TpdeConfig {
             key: item.atom_key.*,
@@ -457,6 +479,7 @@ fn emit_user_x86(
             interface_hash: u.abi_sig_hash.*,
             is_address_taken: pinned,
             features: x86_feats,
+            tuning: tuning,
         }
         let out = compile_flow_tpde(item.flow, tcfg)! {
             e => {
@@ -472,11 +495,7 @@ fn emit_user_x86(
     }
 
     let mfunc = compile_flow_to_allocated_mach_x86(u, item.flow, item.plan, opts, .fc = fc)!;
-    let reg_target = if cc == .sysv64 {
-        RegTargetConfig.x86_64_sysv()
-    } else {
-        RegTargetConfig.x86_64_flurry_fast()
-    }
+    let reg_target = x86_reg_target_for(cc, x86_feats);
     let ecfg = EmitMachConfig {
         key: item.atom_key.*,
         hydrate_group: item.plan.hydrate_group.*,
@@ -484,6 +503,7 @@ fn emit_user_x86(
         features: x86_feats,
         interface_hash: u.abi_sig_hash.*,
         is_address_taken: pinned,
+        tuning: tuning,
     }
     let out = emit_mach_func_x86(mfunc.ref, ecfg)! {
         e => {
@@ -600,6 +620,10 @@ fn compile_x86_synth_unit(
     let raw_decl = su.graph.physical_key.*.decl;
     let decl = if fc.decls.source(raw_decl).is_some() { raw_decl } else { diag_decl }
     let sname = fc.strings.get(su.sym.*).unwrap_or("<synth>");
+    let tuning = target_backend.resolve_tuning_snapshot(opts);
+    let x86_model = hardware_tuning.x86_model_for_options(opts);
+    let pre_lat_fn = x86_pre_ra_latency_fn(x86_model);
+    let post_desc_fn = x86_post_ra_desc_fn(x86_model);
     if backend == .tpde or needs_baseline_vector_emitter(su.graph, x86_feats) {
         let tcfg = TpdeConfig {
             key: key,
@@ -609,6 +633,7 @@ fn compile_x86_synth_unit(
             interface_hash: Digest128.ZERO,
             is_address_taken: true,
             features: x86_feats,
+            tuning: tuning,
         }
         let out = compile_flow_tpde(su.graph, tcfg)! {
             e => {
@@ -630,18 +655,14 @@ fn compile_x86_synth_unit(
         )!;
         return (prod, PulledRtSummary { sym: su.sym.*, frame_bytes: out.frame_bytes });
     }
-    let isel_cfg = IselConfig { call_conv: cc, features: x86_feats, certified_max_frame: null }
+    let isel_cfg = IselConfig { call_conv: cc, features: x86_feats, certified_max_frame: null, tuning: tuning }
     var mfunc = lower_flow_to_mach_x86(su.graph, isel_cfg)! {
         e => {
             let dmsg = std.fmt.format("{}: {}", sname, e'tag_name);
             return error codegen.failure(fc, decl, "synth isel", dmsg.as_str());
         },
     }
-    let reg_target = if su.is_rt_helper.* {
-        RegTargetConfig.x86_64_sysv()
-    } else {
-        RegTargetConfig.x86_64_flurry_fast()
-    }
+    let reg_target = x86_reg_target_for(cc, x86_feats);
     let _cprop = propagate_ssa_mach_copies(mfunc.ref)! {
         _ => return error codegen.failure(fc, decl, "synth copy_prop", sname),
     }
@@ -668,7 +689,7 @@ fn compile_x86_synth_unit(
         for bi in 0usize..mfunc.block_count() {
             let bid = MachBlockId.from_index(bi).unwrap();
             continue while mfunc.block_inst_slice(bid).len() <= 1usize;
-            let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, x86_pre_ra_latency)! {
+            let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, pre_lat_fn)! {
                 _ => return error codegen.failure(fc, decl, "synth pre_ra_sched", sname),
             }
             apply_block_order(mfunc.ref, bid, pre.order.as_slice(), scratch.ref)! {
@@ -676,14 +697,14 @@ fn compile_x86_synth_unit(
             }
         }
     }
-    let uarch = microarch_for_target(opts.target, opts.target_cpu);
+    let uarch = microarch_for_options(opts);
     let verify_ra = timings.verify_ra_enabled();
     if profile_enables_full_ra_sched(profile) {
         let _hyb = allocate_hybrid_3tier(
             mfunc.ref,
             reg_target,
             uarch,
-            x86_post_ra_desc,
+            post_desc_fn,
             .spl_cfg = SplDpConfig {},
             .auto_select = true,
             .verify = true,
@@ -696,7 +717,7 @@ fn compile_x86_synth_unit(
         for bi in 0usize..mfunc.block_count() {
             let bid = MachBlockId.from_index(bi).unwrap();
             continue while mfunc.block_inst_slice(bid).len() <= 1usize;
-            let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc, reg_target)! {
+            let post = schedule_post_ra(mfunc.ref, bid, uarch, post_desc_fn, reg_target)! {
                 _ => return error codegen.failure(fc, decl, "synth post_ra_sched", sname),
             }
             apply_post_ra_schedule(mfunc.ref, bid, post.ref);
@@ -722,6 +743,7 @@ fn compile_x86_synth_unit(
         features: x86_feats,
         interface_hash: Digest128.ZERO,
         is_address_taken: true,
+        tuning: tuning,
     }
     let out = emit_mach_func_x86(mfunc.ref, ecfg)! {
         _ => return error codegen.failure(fc, decl, "synth emit_mach", sname),
@@ -764,10 +786,16 @@ fn compile_flow_to_allocated_mach_aarch64(
     let decl = unit.key.decl.*;
     let cc = aarch64_calling_conv_for(unit, opts.target);
     let profile = plan.profile.*.unwrap_or(profile_for_options(.max_opt, opts));
+    let tuning = target_backend.resolve_tuning_snapshot(opts);
+    let arm_model = hardware_tuning.aarch64_model_for_options(opts);
+    let pre_lat_fn = aarch64_pre_ra_latency_fn(arm_model);
+    let post_desc_fn = aarch64_post_ra_desc_fn(arm_model);
+    let fuse_hook = aarch64_macro_fuse_hook_for_tuning(tuning.flags);
     let isel_cfg = Aarch64IselConfig {
         call_conv: cc,
         features: effective_aarch64_features(opts),
         certified_max_frame: plan.max_frame_bytes.*,
+        tuning: tuning,
     }
     var mfunc = lower_flow_to_mach_aarch64(flow, isel_cfg)! {
         e => {
@@ -796,7 +824,7 @@ fn compile_flow_to_allocated_mach_aarch64(
         for bi in 0usize..mfunc.block_count() {
             let bid = MachBlockId.from_index(bi).unwrap();
             continue while mfunc.block_inst_slice(bid).len() <= 1usize;
-            let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, aarch64_pre_ra_latency)! {
+            let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, pre_lat_fn)! {
                 e => {
                     let dmsg = std.fmt.format("schedule_pre_ra failed: {}", e'tag_name);
                     return error fail_mach_stage(fc, decl, "AArch64 max-opt pre_ra_sched", dmsg.as_str());
@@ -811,7 +839,7 @@ fn compile_flow_to_allocated_mach_aarch64(
         }
     }
 
-    let uarch = microarch_for_target(opts.target, opts.target_cpu);
+    let uarch = microarch_for_options(opts);
     let verify_ra = timings.verify_ra_enabled();
     let default_ra = if profile_enables_full_ra_sched(profile) {
         luna_pipeline.JointRaSchedMode.auto_select
@@ -840,7 +868,7 @@ fn compile_flow_to_allocated_mach_aarch64(
             mfunc.ref,
             reg_target,
             uarch,
-            aarch64_post_ra_desc,
+            post_desc_fn,
             .spl_cfg = SplDpConfig {},
             .auto_select = ra_mode == .auto_select,
             .verify = true,
@@ -869,9 +897,9 @@ fn compile_flow_to_allocated_mach_aarch64(
                 mfunc.ref,
                 bid,
                 uarch,
-                aarch64_post_ra_desc,
+                post_desc_fn,
                 reg_target,
-                .macro_fuse_hook = aarch64_macro_fuse_hook,
+                .macro_fuse_hook = fuse_hook,
             )! {
                 e => {
                     let dmsg = std.fmt.format("schedule_post_ra failed: {}", e'tag_name);
@@ -960,6 +988,7 @@ fn emit_user_aarch64(
         }
     }
 
+    let tuning = target_backend.resolve_tuning_snapshot(opts);
     let mfunc = compile_flow_to_allocated_mach_aarch64(u, item.flow, item.plan, opts, .fc = fc)!;
     let reg_target = if cc == .aapcs64 or cc == .darwin_aapcs64 {
         RegTargetConfig.aarch64_aapcs64()
@@ -973,6 +1002,7 @@ fn emit_user_aarch64(
         features: aarch64_feats,
         interface_hash: u.abi_sig_hash.*,
         is_address_taken: pinned,
+        tuning: tuning,
     }
     let out = emit_mach_func_aarch64(mfunc.ref, ecfg)! {
         e => {
@@ -1053,7 +1083,12 @@ fn compile_aarch64_synth_unit(
         )!;
         return (prod, PulledRtSummary { sym: su.sym.*, frame_bytes: out.frame_bytes });
     }
-    let isel_cfg = Aarch64IselConfig { call_conv: cc, features: aarch64_feats, certified_max_frame: null }
+    let tuning = target_backend.resolve_tuning_snapshot(opts);
+    let arm_model = hardware_tuning.aarch64_model_for_options(opts);
+    let pre_lat_fn = aarch64_pre_ra_latency_fn(arm_model);
+    let post_desc_fn = aarch64_post_ra_desc_fn(arm_model);
+    let fuse_hook = aarch64_macro_fuse_hook_for_tuning(tuning.flags);
+    let isel_cfg = Aarch64IselConfig { call_conv: cc, features: aarch64_feats, certified_max_frame: null, tuning: tuning }
     var mfunc = lower_flow_to_mach_aarch64(su.graph, isel_cfg)! {
         e => {
             let dmsg = std.fmt.format("{}: {}", sname, e'tag_name);
@@ -1076,7 +1111,7 @@ fn compile_aarch64_synth_unit(
         for bi in 0usize..mfunc.block_count() {
             let bid = MachBlockId.from_index(bi).unwrap();
             continue while mfunc.block_inst_slice(bid).len() <= 1usize;
-            let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, aarch64_pre_ra_latency)! {
+            let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, pre_lat_fn)! {
                 _ => return error codegen.failure(fc, decl, "AArch64 synth pre_ra_sched", sname),
             }
             apply_block_order(mfunc.ref, bid, pre.order.as_slice(), scratch.ref)! {
@@ -1084,14 +1119,14 @@ fn compile_aarch64_synth_unit(
             }
         }
     }
-    let uarch = microarch_for_target(opts.target, opts.target_cpu);
+    let uarch = microarch_for_options(opts);
     let verify_ra = timings.verify_ra_enabled();
     if profile_enables_full_ra_sched(profile) {
         let _hyb = allocate_hybrid_3tier(
             mfunc.ref,
             reg_target,
             uarch,
-            aarch64_post_ra_desc,
+            post_desc_fn,
             .spl_cfg = SplDpConfig {},
             .auto_select = true,
             .verify = true,
@@ -1108,9 +1143,9 @@ fn compile_aarch64_synth_unit(
                 mfunc.ref,
                 bid,
                 uarch,
-                aarch64_post_ra_desc,
+                post_desc_fn,
                 reg_target,
-                .macro_fuse_hook = aarch64_macro_fuse_hook,
+                .macro_fuse_hook = fuse_hook,
             )! {
                 _ => return error codegen.failure(fc, decl, "AArch64 synth post_ra_sched", sname),
             }
@@ -1137,6 +1172,7 @@ fn compile_aarch64_synth_unit(
         features: aarch64_feats,
         interface_hash: Digest128.ZERO,
         is_address_taken: true,
+        tuning: tuning,
     }
     let out = emit_mach_func_aarch64(mfunc.ref, ecfg)! {
         _ => return error codegen.failure(fc, decl, "AArch64 synth emit_mach", sname),

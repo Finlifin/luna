@@ -263,23 +263,106 @@ impl Query {
     }
 }
 
-fn closed(pool: *SemanticPool, term: TermId, depth: usize) -> bool {
-    return false while depth > 128usize or not pool.contains(term);
-    let tag = pool.tag_of(term);
-    return false while (tag matches .val_store_handle or .comptime_call or .normal_argument)
-        or (tag matches .hole or .bound or .bound_large or .rigid_type or .rigid_value or .rigid_runtime);
-    if luna_pool.data_is_term(tag) {
-        return closed(pool, TermId.from_raw(pool.data_of(term)).unwrap(), depth + 1usize);
+const MAX_CLOSED_DEPTH: usize = 128usize;
+
+-- Memoize subtree closedness by storing each certified non-leaf term's
+-- exact height (0..=128). Re-visiting a shared DAG node checks
+-- `depth + height <= MAX_CLOSED_DEPTH` in O(1), so a shallow visit never
+-- falsely certifies a deeper path and shared DAGs stay linear.
+struct ClosedChecker {
+    pool: *SemanticPool,
+    local_terms: Array<u32, 8usize> = Array<u32, 8usize>.from_repeat(0u32),
+    local_heights: Array<u8, 8usize> = Array<u8, 8usize>.from_repeat(0u8),
+    used: usize = 0usize,
+    seen: HashMap<u32, u8>,
+    visits: usize = 0usize,
+}
+
+impl ClosedChecker {
+    fn new(pool: *SemanticPool) -> Self = Self { pool: pool, seen: HashMap<u32, u8>.new() }
+
+    fn lookup(*self, raw: u32) -> ?u8 {
+        for i in 0usize..self.used.* {
+            return self.local_heights[i].* while self.local_terms[i].* == raw;
+        }
+        return self.seen.get(raw) while self.used.* == 8usize;
+        null
     }
-    for j in 0usize..pool.extra_slice(term).len_usize() {
-        continue while not pool.extra_is_term(term, j);
-        return false while not closed(
-            pool,
-            TermId.from_raw(pool.extra_word(term, j).unwrap()).unwrap(),
-            depth + 1usize,
-        );
+
+    fn record(*self, raw: u32, height: u8) {
+        if self.used.* < 8usize {
+            let slot = self.used.*;
+            self.local_terms[slot].* = raw;
+            self.local_heights[slot].* = height;
+            self.used.* = slot + 1usize;
+        } else {
+            let _ = self.seen.insert(raw, height);
+        }
     }
-    true
+
+    fn check_height(*self, term: TermId, depth: usize) -> ?u8 {
+        self.visits.* += 1usize;
+        return null while depth > MAX_CLOSED_DEPTH;
+        let raw = term.raw_u32();
+        if self.lookup(raw) is cached? do {
+            return null while depth + cached.as(usize) > MAX_CLOSED_DEPTH;
+            return cached;
+        }
+
+        let pool = self.pool.*;
+        return null while not pool.contains(term);
+        let tag = pool.tag_of(term);
+        return null while (tag matches .val_store_handle or .comptime_call or .normal_argument)
+            or (tag
+                matches .hole
+                or .bound
+                or .bound_large
+                or .rigid_type
+                or .rigid_value
+                or .rigid_runtime);
+
+        if luna_pool.data_is_term(tag) {
+            let child = TermId.from_raw(pool.data_of(term))?;
+            let child_height = self.check_height(child, depth + 1usize)?;
+            let height = child_height + 1u8;
+            self.record(raw, height);
+            return height;
+        }
+
+        let extra_len = pool.extra_slice(term).len_usize();
+        return 0u8 while extra_len == 0usize;
+
+        var has_child = false;
+        var max_child: u8 = 0u8;
+        for j in 0usize..extra_len {
+            continue while not pool.extra_is_term(term, j);
+            let child = TermId.from_raw(pool.extra_word(term, j)?)?;
+            let child_height = self.check_height(child, depth + 1usize)?;
+            if not has_child or child_height > max_child {
+                max_child = child_height;
+            }
+            has_child = true;
+        }
+        return 0u8 while not has_child;
+
+        let height = max_child + 1u8;
+        self.record(raw, height);
+        height
+    }
+
+    fn check_root(*self, term: TermId) -> bool = self.check_height(term, 0usize).is_some();
+}
+
+fn closed_with_visits(pool: *SemanticPool, term: TermId, visits: *usize) -> bool {
+    var checker = ClosedChecker.new(pool);
+    let ok = checker.ref.check_root(term);
+    visits.* = checker.visits;
+    ok
+}
+
+fn closed(pool: *SemanticPool, term: TermId) -> bool {
+    var checker = ClosedChecker.new(pool);
+    checker.ref.check_root(term)
 }
 
 pub fn eval_memoized(
@@ -346,8 +429,14 @@ fn compute(
     -- must never enter or read the uninstantiated declaration memo table.
     var eligible = instance.is_none() and not flags.has_runtime_envs and not ty.has_runtime_env();
 
-    for i in 0usize..args.len() {
-        eligible = eligible and closed(pool, args[i].*, 0usize);
+    if eligible and not args.is_empty() {
+        var checker = ClosedChecker.new(pool);
+        for i in 0usize..args.len() {
+            if not checker.ref.check_root(args[i].*) {
+                eligible = false;
+                break;
+            }
+        }
     }
 
     let session = pool.session_id();
@@ -416,7 +505,7 @@ fn compute(
     observed.extend_from_slice(vm.observed.as_slice());
 
     let term = vm.finish(output, result_type, cache)!;
-    if eligible and replayable and closed(pool, term, 0usize) {
+    if eligible and replayable and closed(pool, term) {
         let published = Query {
             session: session,
             decl: decl,

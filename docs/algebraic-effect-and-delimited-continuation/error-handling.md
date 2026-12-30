@@ -4,7 +4,7 @@
 
 ## Overview
 
-Error handling in Flurry operates on results that have already been produced by a computation: an error-qualified value either carries a normal success payload or carries one of the error values listed in its error row. Unlike algebraic effects, producing an error does not ask an enclosing handler to supply a value and resume inside the failing function; it returns a tagged error result along the ordinary call stack.
+Error handling in Flurry operates on results that have already been produced by a computation: an error modal value (`!E T`) either carries a normal success payload or carries one of the error values listed in its error row. Unlike algebraic effects, producing an error does not ask an enclosing handler to supply a value and resume inside the failing function; it returns a tagged error result along the ordinary call stack.
 
 At any consumer site, postfix `!` propagates unhandled errors to the enclosing error-returning boundary, while postfix `! { ... }` eliminates errors locally by matching payloads and supplying replacement values or control transfers. When several error cases share common logging, metrics, cleanup, or retry logic, leading and trailing `catch` arms organize that shared work cleanly around the specific payload arms.
 
@@ -27,22 +27,23 @@ Error types are declared with ordinary `enum` definitions (never an `error` keyw
 
 ### Independent Result ABI
 
-An error-qualified type `!E T` (single error type) or `![E1, E2] T` (multi-member error row) encodes a tagged representation distinguishing success (`T`) from any error member in the row, together with the corresponding payload.
+An error modal type `!E T` (single error type) or `![E1, E2] T` (multi-member error row) encodes a tagged representation distinguishing success (`T`) from any error member in the row, together with the corresponding payload.
 
 Key ABI and semantic properties:
 
-- **Not an effect request**: Evaluating `error expr` constructs an error-qualified value directly. It does not invoke an effect handler, does not inspect the effect evidence chain, and does not capture a continuation of the code following the failure site.
+- **Not an effect request**: Evaluating `error expr` constructs an error modal value directly. It does not invoke an effect handler, does not inspect the effect evidence chain, and does not capture a continuation of the code following the failure site.
 - **Propagation semantics**: Postfix `expr!` evaluates `expr` once. On the success path, it unwraps and yields the inner value `T`. On the error path, it exits the current legal error-returning boundary (delivering the error into the enclosing return row via row embedding) and runs all local scope cleanups in reverse initialization order.
-- **Row representation and residual errors**: Exact tagged layouts, error-row union/embedding rules, and residual error computation are specified in [Error-Qualified Types](../type/qualified-types/error-type.md) and [Rows](../type/rows.md).
+- **Row representation and residual errors**: Exact tagged layouts, error-row union/embedding rules, and residual error computation are specified in [Error Modal Types](../type/qualified-types/error-type.md) and [Rows](../type/rows.md).
 
 ### Ordinary Error Elimination (`expr! { ... }`)
 
-An error elimination block evaluates the target expression `expr` once and inspects the resulting error-qualified value:
+An error elimination block evaluates the target expression `expr` once and inspects the resulting error modal value:
 
 | Input state | Evaluation behavior | Output contribution |
 |---|---|---|
 | Success (`T`) | Skips all leading `catch`, ordinary arms, and trailing `catch` | Delivers `T` directly as the value of the elimination expression |
-| Error matching an ordinary arm | Runs leading `catch` (if present), then executes the first matching ordinary arm | Arm result becomes the value of the elimination expression (unless the arm exits via `return`, `break`, `continue`, etc.) |
+| Error matching an ordinary arm, no trailing `catch` | Runs leading `catch` (if present), then executes the first matching ordinary arm | Arm result becomes the value of the elimination expression (unless the arm exits via `return`, `break`, `continue`, etc.) |
+| Error matching an ordinary arm, trailing `catch` present | Runs leading `catch` (if present), executes the first matching ordinary arm (for its side effects unless it performs an explicit exit), then continues into trailing `catch` | Trailing `catch` result becomes the value of the elimination expression (unless an earlier step or trailing `catch` exits via `return`, `break`, `continue`, etc.) |
 | Error not matching any ordinary arm, trailing `catch` present | Runs leading `catch` (if present), tests ordinary arms (all miss), then executes trailing `catch` | Trailing `catch` result becomes the value of the elimination expression (or executes its explicit control transfer) |
 | Error not matching any ordinary arm, no trailing `catch` | Runs leading `catch` (if present), tests ordinary arms (all miss), then propagates the uncovered residual error | Requires a legal enclosing error-returning boundary that accepts the uncovered error type(s) |
 
@@ -57,13 +58,16 @@ An error elimination block may contain at most **one** leading `catch` arm and a
 
 - **Positioning**: A `catch` arm placed *before* all ordinary arms is the **leading `catch`** (pre-hook). A `catch` arm placed *after* all ordinary arms is the **trailing `catch`** (fallback/post-hook).
 - **Sole `catch` rule**: If an elimination block contains no ordinary arms at all, a single `catch` arm is classified as a **trailing `catch`**. Placing a `catch` arm *between* ordinary arms, or placing two leading or two trailing `catch` arms, is a static error.
-- **Bound value**: Unlike ordinary arms (which match stripped error payloads), both leading and trailing `catch` arms bind the **original complete error-qualified value** (`!E T`), and they execute **only** when the input is an error (never on the success path).
+- **Bound value**: Unlike ordinary arms (which match stripped error payloads), both leading and trailing `catch` arms bind the **original complete error modal value** (`!E T`), and they execute **only** when the input is an error (never on the success path).
 
-Exact step-by-step execution order on the error path:
+Exact step-by-step execution order on the error path (matching [Error Modal Types](../type/qualified-types/error-type.md) and [Proposal 0017 §2](../proposal/0017-modal-types.md)):
 
 1. **Leading `catch` runs first** (if present). Its body may observe the complete error value (for example, logging or counting failures) or perform an explicit non-local exit (`return`, `break`, `continue`). If it executes an explicit exit, control transfers immediately with that exit's value and no ordinary arm or trailing `catch` runs.
-2. **Ordinary arms are tested in source order**. The first arm whose pattern and optional guard succeed executes, delivers its result as the result of the elimination expression, and finishes elimination—the trailing `catch` does **not** run. If an ordinary arm performs an explicit exit, that exit takes effect immediately.
-3. **Trailing `catch` runs only on total miss** (if present). When every ordinary arm fails to match, control enters the trailing `catch` with the original error-qualified value. Its value becomes the elimination result, or its explicit control transfer (`return`, `continue`, `break`) exits as written.
+2. **Ordinary arms are tested in source order**. The first arm whose pattern and optional guard succeed executes:
+   - If an ordinary arm performs an explicit exit (`return`, `break`, `continue`), that exit cuts the sequence short immediately and trailing `catch` does not run.
+   - If **no** trailing `catch` is present, the matching arm's value becomes the result of the elimination expression.
+   - If a **trailing `catch` is present**, the matching ordinary arm runs for its effects and does **not** return directly; once it completes normally, control continues into the trailing `catch`.
+3. **Trailing `catch` runs after both hit and miss** (if present). Whether a matching ordinary arm completed normally or every ordinary arm missed, control enters the trailing `catch` with the original error modal value. Its value becomes the elimination result (or its explicit control transfer `return`/`continue`/`break` exits as written).
 4. **Residual propagation when trailing `catch` is absent**: Any error type not exhaustively covered by the ordinary arms propagates to the enclosing boundary, which must statically permit those residual error types.
 
 ### Error Elimination Control Flow Diagram
@@ -77,9 +81,12 @@ flowchart TD
     Pre -->|"No"| Arms["Test ordinary arms in source order"]
     RunPre -->|"Explicit exit"| Exit["Non-local return / break / continue"]
     RunPre -->|"Normal finish"| Arms
-    Arms -->|"First arm matches"| ArmBody["Execute matching arm -> deliver result"]
+    Arms -->|"First arm matches"| ArmBody["Execute matching arm"]
+    ArmBody -->|"Explicit exit"| Exit
+    ArmBody -->|"Normal finish, no trailing catch"| ArmOut["Deliver arm result"]
+    ArmBody -->|"Normal finish, trailing catch present"| RunPost["Execute trailing catch (receives full !E T) -> deliver result"]
     Arms -->|"All arms miss"| Post{"Trailing catch present?"}
-    Post -->|"Yes"| RunPost["Execute trailing catch (receives full !E T)"]
+    Post -->|"Yes"| RunPost
     Post -->|"No"| Prop["Propagate uncovered residual error row"]
 ```
 
@@ -125,7 +132,7 @@ test handle_two_errors {
 
 This prints `1`. Handling `ParseErr.Invalid` supplies `1u32` as the value of the elimination expression; it does not re-execute `load_number` or resume after the `return error ParseErr.Invalid;` statement.
 
-### Shared Observation with Leading `catch` and Fallback with Trailing `catch`
+### Shared Observation with Leading `catch` and Post-Hook / Fallback with Trailing `catch`
 
 ```flurry
 test leading_and_trailing_catch {
@@ -133,7 +140,6 @@ test leading_and_trailing_catch {
         catch _ => println("before"),
         InputErr.Missing => {
             println("missing");
-            3u32
         },
         catch _ => 9u32,
     };
@@ -143,7 +149,7 @@ test leading_and_trailing_catch {
 
 Trace of all three cases:
 
-1. `load_number(false, true)` returns `error InputErr.Missing`: prints `before`, then `missing`, then `3`. The trailing `catch` does not run because `InputErr.Missing` matched.
+1. `load_number(false, true)` returns `error InputErr.Missing`: prints `before`, then `missing`, then continues into the trailing `catch` and prints `9`. (If the `InputErr.Missing` arm wanted to short-circuit and bypass the trailing `catch`, it would execute an explicit `return` / `break` / `continue`.)
 2. `load_number(true, false)` returns `error ParseErr.Invalid`: prints `before`, misses `InputErr.Missing`, runs the trailing `catch`, and prints `9`.
 3. `load_number(true, true)` returns `42u32`: neither `catch` nor any ordinary arm executes; prints `42`.
 
@@ -318,8 +324,8 @@ Error elimination lowers to straightforward, zero-capture value branching:
 1. **Single evaluation**: Evaluate the scrutinee expression `expr` exactly once and store the resulting tagged value together with its ownership state.
 2. **Success fast path**: Inspect the tag. If the result is success (`T`), extract and deliver `T`, skipping all `catch` and ordinary error arms.
 3. **Leading `catch` execution**: On the error path, if a leading `catch` exists, execute it with a view/binding of the original error-qualified value. Respect any explicit exit (`return`/`break`/`continue`) immediately.
-4. **Sequential payload matching**: Test ordinary arms in source order against the error payload. On the first match, execute the arm body and deliver its result (or execute its explicit exit), bypassing any trailing `catch`.
-5. **Trailing `catch` or residual propagation**: Route only the miss edges of all ordinary arms into the trailing `catch` entry (if present), supplying the original error-qualified value. If no trailing `catch` exists, route uncovered error variants to the enclosing return boundary via row embedding.
+4. **Sequential payload matching**: Test ordinary arms in source order against the error payload. On the first match, execute the arm body. If it performs an explicit exit, take that exit immediately. Otherwise, if no trailing `catch` exists, deliver the arm's result; if a trailing `catch` exists, discard the ordinary arm's value and fall through to the trailing `catch`.
+5. **Trailing `catch` or residual propagation**: When a trailing `catch` exists, route both normal completion of matching ordinary arms and the miss edge into the trailing `catch` entry, supplying the original error modal value (subject to affine consumption checks so no `Once` payload is consumed twice). If no trailing `catch` exists, route uncovered error variants to the enclosing return boundary via row embedding.
 6. **Exact per-edge cleanup**: Along every exit edge, run destructors only for values still live and unmoved on that edge; never duplicate the entire error value across phases to avoid ownership tracking.
 
 ## Compiler Implementation Guide

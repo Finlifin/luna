@@ -179,6 +179,14 @@ where
     -- Contract terms refer to the impl substitution directly. Body
     -- terms keep the enclosing method frame until specialization.
     pub contract_end: usize = 0usize,
+    pub enum_leaf_indices: std
+        .collections
+        .HashMap<
+            DeclId,
+            infra_headers.LeafVariantIndex> = std
+        .collections
+        .HashMap<DeclId, infra_headers.LeafVariantIndex>
+        .new(),
     pub body: BodyIrBuilder<.A = A, .allocator = allocator>,
 }
 

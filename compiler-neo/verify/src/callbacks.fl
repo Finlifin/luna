@@ -144,7 +144,14 @@ fn interface(fc: *Fcu, target: DeclId) -> !VerifyErr Vec<Requirement> {
         _ => return error VerifyErr.CfgMalformed,
     }
     if encoded is words? do {
-        draft.ref.decode(words.as_slice(), .spec_projection = true)!;
+        let views = fc.effect_views(target)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        if views is list? do {
+            draft.ref.decode(words.as_slice(), .spec_projection = true, .views = list.ref)!;
+        } else {
+            draft.ref.decode(words.as_slice(), .spec_projection = true)!;
+        }
     }
     draft.required_callbacks
 }

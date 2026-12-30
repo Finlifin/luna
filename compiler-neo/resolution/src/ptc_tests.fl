@@ -1399,3 +1399,74 @@ test batch_queries_preserve_checkpoint_scope_and_independent_budgets {
     std.panic.assert(next[0usize].* matches .unknown(.unprovable));
     std.panic.assert(solver.prove(.ty_eq(x, y), .pool = pool.ref) matches .unknown(.unprovable));
 }
+
+test proposal_0017_effect_layering_commutation_and_retraction {
+    var pool = SemanticPool.new();
+    var solver = PtcSolver.new();
+    let p = pool.ref;
+
+    let check_op = DeclId.new(310u32).unwrap();
+    let ask_op = DeclId.new(311u32).unwrap();
+    let t_ty = p.alloc_term(RawTermTag.rigid_type, 10u32);
+    let u_ty = p.alloc_term(RawTermTag.rigid_type, 11u32);
+
+    -- Known labels: error idempotence vs repeated effect layers (`#check #check A != #check A`).
+    let err_a = p.alloc_term(RawTermTag.nominal_nullary, 320u32);
+    let one_err = p.error_result(TermId.ty_u32, [err_a].as_slice());
+    let two_err = p.error_result(one_err, [err_a].as_slice());
+    std.panic.assert(solver.prove(.ty_eq(one_err, two_err), .pool = p) matches .proved(_));
+
+    let one_check = p.effect_result(TermId.ty_u32, check_op, Slice<TermId>.empty());
+    let two_check = p.effect_result(one_check, check_op, Slice<TermId>.empty());
+    std.panic.assert(solver.prove(.ty_eq(one_check, two_check), .pool = p) matches .refuted(_));
+    std.panic.assert(solver.prove(.ty_neq(one_check, two_check), .pool = p) matches .proved(_));
+
+    -- Unknown labels `ask<T>` and `ask<U>`:
+    let single_tu =
+        p
+            .effect_layer(
+                TermId.ty_str,
+                [ask_op.raw_u32(), 1u32, t_ty.raw_u32(), ask_op.raw_u32(), 1u32, u_ty.raw_u32()].as_slice(),
+                2u32,
+            );
+    let one_ask_t = p.effect_result(TermId.ty_str, ask_op, [t_ty].as_slice());
+    let one_ask_u = p.effect_result(TermId.ty_str, ask_op, [u_ty].as_slice());
+    let stacked_tu = p.effect_result(one_ask_u, ask_op, [t_ty].as_slice());
+    let stacked_ut = p.effect_result(one_ask_t, ask_op, [u_ty].as_slice());
+    let stacked_tt = p.effect_result(one_ask_t, ask_op, [t_ty].as_slice());
+
+    -- Without assuming `T != U`, `#ask<T> #ask<U> A` MUST NOT commute to `#ask<U> #ask<T> A`
+    -- and MUST NOT collapse to `#[ask<T>, ask<U>] A`.
+    std
+        .panic
+        .assert_eq(solver.prove(.ty_eq(stacked_tu, stacked_ut), .pool = p), PtcOutcome.unknown(.unprovable));
+    std
+        .panic
+        .assert_eq(solver.prove(.ty_eq(stacked_tu, single_tu), .pool = p), PtcOutcome.unknown(.unprovable));
+
+    -- Assuming `T != U` justifies commuting `#ask<T> #ask<U> A == #ask<U> #ask<T> A == #[ask<T>, ask<U>] A`.
+    let mark_neq = solver.checkpoint();
+    solver.assume(.ty_neq(t_ty, u_ty));
+    std.panic.assert(solver.prove(.ty_eq(stacked_tu, stacked_ut), .pool = p) matches .proved(_));
+    std.panic.assert(solver.prove(.ty_eq(stacked_tu, single_tu), .pool = p) matches .proved(_));
+
+    -- Retracting `T != U` MUST retract the permutations that relied on it!
+    solver.rollback(mark_neq);
+    std
+        .panic
+        .assert_eq(solver.prove(.ty_eq(stacked_tu, stacked_ut), .pool = p), PtcOutcome.unknown(.unprovable));
+    std
+        .panic
+        .assert_eq(solver.prove(.ty_eq(stacked_tu, single_tu), .pool = p), PtcOutcome.unknown(.unprovable));
+
+    -- Assuming `T == U`:
+    --   `#[ask<T>, ask<U>] A` shares the nearest entry (`== #[ask<T>] A`),
+    --   whereas `#ask<T> #ask<U> A` RETAINS two layers (`!= #[ask<T>] A`, `== #ask<T> #ask<T> A`)!
+    let mark_eq = solver.checkpoint();
+    solver.assume(.ty_eq(t_ty, u_ty));
+    std.panic.assert(solver.prove(.ty_eq(single_tu, one_ask_t), .pool = p) matches .proved(_));
+    std.panic.assert(solver.prove(.ty_eq(stacked_tu, stacked_tt), .pool = p) matches .proved(_));
+    std.panic.assert(solver.prove(.ty_eq(stacked_tu, one_ask_t), .pool = p) matches .refuted(_));
+    std.panic.assert(solver.prove(.ty_eq(stacked_tu, single_tu), .pool = p) matches .refuted(_));
+    solver.rollback(mark_eq);
+}

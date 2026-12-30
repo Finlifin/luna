@@ -333,7 +333,9 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
 
     fn collect_tier0_gc(*self) -> usize {
         let machine? = self.vm.* else { return 0usize; }
-        return 0usize while machine.tier0_active.* != 1u32 or machine.tier1_active.* != 0u32;
+        return 0usize while machine.tier0_active.* != 1u32
+            or machine.tier1_active.* != 0u32
+            or machine.gc_inhibit.* != 0u32;
         let before = machine.arena.live_bytes.*;
         var extra = Vec<ComptimeVal>.new();
         if self.frame.closure.* is c? do {
@@ -365,6 +367,24 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
         if inst.op == 40u8 or inst.op == 41u8 or inst.op == 155u8 {
             let closure = machine.is_closure(self.frame.*, inst)!;
             var argv = machine.arguments(self.frame.*, tail)!;
+            let gc_mark = machine.gc_extra_roots.len();
+            let has_frame_closure = self.frame.closure.*.is_some();
+            let has_result = self.result.*.is_some();
+            let has_call_closure = closure.is_some();
+            if has_frame_closure {
+                machine.gc_extra_roots.push(self.frame.closure.*.unwrap());
+            }
+            if has_result {
+                machine.gc_extra_roots.push(self.result.*.unwrap());
+            }
+            if has_call_closure {
+                machine.gc_extra_roots.push(closure.unwrap());
+            }
+            let argv_root_base = machine.gc_extra_roots.len();
+            for k in 0usize..argv.len() {
+                machine.gc_extra_roots.push(argv[k].*);
+            }
+
             let call_res: !ComptimeErr ComptimeVal = if closure is value? do {
                 self.invoke_closure(machine, value, argv.ref)#
             } else {
@@ -388,7 +408,20 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
                                 error ComptimeErr.InvalidBody
                             }
                         } else {
-                            machine.external(target, argv.as_slice(), .instance = bound)#
+                            let res_ty_res = machine.resolve_operand(self.frame.*, inst.ty, 0u32)#;
+                            if res_ty_res is res_ty! do {
+                                machine
+                                    .external(
+                                        target,
+                                        argv.as_slice(),
+                                        .instance = bound,
+                                        .result_ty = res_ty,
+                                    )#
+                            } else if res_ty_res is error err do {
+                                error err
+                            } else {
+                                error ComptimeErr.InvalidBody
+                            }
                         }
                     } else if bound_res is error err do {
                         error err
@@ -401,6 +434,23 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
                     error ComptimeErr.InvalidBody
                 }
             }
+
+            var restore_cursor = gc_mark;
+            if has_frame_closure {
+                self.frame.closure.* = machine.gc_extra_roots[restore_cursor].*;
+                restore_cursor += 1usize;
+            }
+            if has_result {
+                self.result.* = machine.gc_extra_roots[restore_cursor].*;
+                restore_cursor += 1usize;
+            }
+            if has_call_closure {
+                restore_cursor += 1usize;
+            }
+            for k in 0usize..argv.len() {
+                argv[k].* = machine.gc_extra_roots[argv_root_base + k].*;
+            }
+            machine.gc_extra_roots.truncate(gc_mark);
 
             if call_res is error err do {
                 var idx = argv.len();

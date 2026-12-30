@@ -257,6 +257,7 @@ impl Ans<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
         deliver_domain_alloc<alloc>(AnsErr, self.try_decode(input, length, mode))
     }
 
+    ^attrs.pipeline.profile(.max_opt)
     pub fn try_decode(*self, input: Slice<u8>, length: usize, mode: Coder) -> ![AllocErr, AnsErr] Vec<u8, .A = A, .allocator = alloc> {
         return error AnsErr.TooLong while length > 536870911usize;
         return error AnsErr.Malformed while input.len() < HEAD or input[12usize].* != 0u8 or input[13usize].* != 0u8;

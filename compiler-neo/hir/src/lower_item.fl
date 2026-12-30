@@ -42,6 +42,7 @@ pure fn item_kind(tag: AstTag, body: bool) -> ?HirItemTag {
         .item_test_template => .test_template,
         .item_fn_template_inst => .fn_template_inst,
         .item_test_template_inst => .test_template_inst,
+        .item_where_template => .where_template,
         .item_predicate => .predicate_def,
         .item_axiom => .axiom_def,
         .item_macro_define => .macro_def,
@@ -186,6 +187,7 @@ where
             or .case_def =>
                 flags.is_transparent_body() or frame.generic or self.infers_signature(frame.node),
             .fn_decl => flags.is_transparent_body() or frame.generic,
+            .where_template => true,
             _ => body.is_some(),
         }
 

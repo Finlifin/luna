@@ -695,27 +695,188 @@ impl Parser<'_> {
     }
 
     /// Parse a single clause in a `where` block.
-    /// clause -> decl_clause | verification_clause | outcome_clause
+    /// clause -> decl_clause | verification_clause | outcome_clause | where_use
     pub fn try_clause(&mut self) -> ParseResult {
         self.try_clause_with_delimiter(false)
     }
 
     fn try_clause_with_delimiter(&mut self, delimited: bool) -> ParseResult {
-        self.try_clause_with_options(delimited, true)
+        self.try_clause_with_options(delimited, true, true)
     }
 
     fn try_normal_form_param(&mut self) -> ParseResult {
-        self.try_clause_with_options(true, false)
+        self.try_clause_with_options(true, false, false)
+    }
+
+    /// Parse a single item inside `template where id { ... }`.
+    /// item -> decl_clause | requires_clause | where_use
+    fn try_where_template_item(&mut self) -> ParseResult {
+        self.scoped(|p| {
+            match p.peek_next_token().kind {
+                TokenKind::Ensures | TokenKind::Decreases | TokenKind::Outcomes => {
+                    let kw = p.peek_next_token().kind;
+                    return Err(ParseError::invalid_syntax(
+                        format!(
+                            "`{}` clauses are not allowed inside `template where`; only declaration clauses, `requires`, and nested `use` are permitted",
+                            kw.lexme().trim()
+                        ),
+                        kw,
+                        p.next_token_span(),
+                    ));
+                }
+                _ => {}
+            }
+            p.try_clause_with_options(true, true, true)
+        })
+    }
+
+    /// Parse a dotted module path for `where use` without consuming `as` or glob/multi tails.
+    fn try_where_use_path(&mut self) -> ParseResult {
+        self.scoped(|p| {
+            let mut leading_dots = 0usize;
+            while p.eat_token(TokenKind::Dot) {
+                leading_dots += 1;
+            }
+            let mut current = p.try_id()?;
+            if current == 0 {
+                if leading_dots > 0 {
+                    return Err(ParseError::invalid_syntax(
+                        "expected an identifier in `where use` path after `.`".to_string(),
+                        p.peek_next_token().kind,
+                        p.next_token_span(),
+                    ));
+                }
+                return Ok(0);
+            }
+            for _ in 0..leading_dots {
+                current = NodeBuilder::new(NodeKind::SuperPath, p.current_span())
+                    .add_single_child(current)
+                    .build(&mut p.ast);
+            }
+            while p.eat_token(TokenKind::Dot) {
+                let member = p.try_id()?;
+                if member == 0 {
+                    return Err(ParseError::invalid_syntax(
+                        "expected an identifier after `.` in `where use` path".to_string(),
+                        p.peek_next_token().kind,
+                        p.next_token_span(),
+                    ));
+                }
+                current = NodeBuilder::new(NodeKind::ProjectionPath, p.current_span())
+                    .add_single_child(current)
+                    .add_single_child(member)
+                    .build(&mut p.ast);
+            }
+            Ok(current)
+        })
+    }
+
+    /// Parse `from = to` inside `where use ... as { ... }`.
+    fn try_where_use_rename(&mut self) -> ParseResult {
+        self.scoped(|p| {
+            let from_id = p.try_id()?;
+            if from_id == 0 {
+                return Ok(0);
+            }
+            if !p.eat_token(TokenKind::Eq) {
+                return Err(ParseError::unexpected_token(
+                    TokenKind::Eq,
+                    p.peek_next_token().kind,
+                    p.next_token_span(),
+                ));
+            }
+            let to_id = p.try_id()?;
+            if to_id == 0 {
+                return Err(ParseError::invalid_syntax(
+                    "expected a target identifier after `=` in `as { ... }` renaming".to_string(),
+                    p.peek_next_token().kind,
+                    p.next_token_span(),
+                ));
+            }
+            Ok(NodeBuilder::new(NodeKind::WhereUseRename, p.current_span())
+                .add_single_child(from_id)
+                .add_single_child(to_id)
+                .build(&mut p.ast))
+        })
+    }
+
+    /// Parse `use path clause_args? renaming?` inside a `where` clause or `template where`.
+    fn try_where_use(&mut self) -> ParseResult {
+        self.scoped_with_expected_prefix(TokenKind::Use.as_ref(), |p| {
+            p.eat_tokens(1); // consume `use`
+            let path = p.try_where_use_path()?;
+            if path == 0 {
+                return Err(ParseError::invalid_syntax(
+                    "expected a `template where` path after `use`".to_string(),
+                    p.peek_next_token().kind,
+                    p.next_token_span(),
+                ));
+            }
+
+            // Preserve the presence of explicit angle brackets (`use p` vs `use p<>`).
+            let args_node = if p.peek(TokenKind::Lt.as_ref()) {
+                p.scoped(|p| {
+                    let args = p.try_multi_with_bracket(
+                        &[
+                            Rule::comma("optional argument", |p| p.try_optional_arg()),
+                            Rule::comma("extend argument", |p| p.try_extend_arg()),
+                            Rule::comma("clause argument", |p| p.try_expr()),
+                        ],
+                        (TokenKind::Lt, TokenKind::Gt),
+                    )?;
+                    Ok(NodeBuilder::new(NodeKind::WhereUseArgs, p.current_span())
+                        .add_multiple_children(args)
+                        .build(&mut p.ast))
+                })?
+            } else {
+                0
+            };
+
+            let renames = if p.eat_token(TokenKind::As) {
+                if !p.peek(TokenKind::LBrace.as_ref()) {
+                    return Err(ParseError::unexpected_token(
+                        TokenKind::LBrace,
+                        p.peek_next_token().kind,
+                        p.next_token_span(),
+                    ));
+                }
+                let list = p.try_multi_with_bracket(
+                    &[Rule::comma("renaming entry", |p| p.try_where_use_rename())],
+                    (TokenKind::LBrace, TokenKind::RBrace),
+                )?;
+                if list.is_empty() {
+                    return Err(ParseError::invalid_syntax(
+                        "expected at least one `old = new` renaming entry inside `as { ... }`"
+                            .to_string(),
+                        p.peek_next_token().kind,
+                        p.next_token_span(),
+                    ));
+                }
+                list
+            } else {
+                Vec::new()
+            };
+
+            Ok(NodeBuilder::new(NodeKind::WhereUse, p.current_span())
+                .add_single_child(path)
+                .add_single_child(args_node)
+                .add_multiple_children(renames)
+                .build(&mut p.ast))
+        })
     }
 
     fn try_clause_with_options(
         &mut self,
         delimited: bool,
         allow_contract_clauses: bool,
+        allow_where_use: bool,
     ) -> ParseResult {
         self.scoped(|p| {
             if delimited && let Some(err) = p.check_param_heuristics() {
                 return Err(err);
+            }
+            if allow_where_use && p.peek(TokenKind::Use.as_ref()) {
+                return p.try_where_use();
             }
             // Verification and outcome clauses belong in `where` clauses, not `<...>` NF params.
             match p.peek_next_token().kind {
@@ -745,7 +906,7 @@ impl Parser<'_> {
             // quote decl_clause
             if p.peek(TokenKind::KwQuote.as_ref()) {
                 return p.parse_wrapper_param(NodeKind::QuoteDeclClause, |p| {
-                    p.try_clause_with_options(delimited, allow_contract_clauses)
+                    p.try_clause_with_options(delimited, allow_contract_clauses, false)
                 });
             }
 
@@ -799,7 +960,10 @@ impl Parser<'_> {
                 .with_secondary_label(where_span, "`where` starts here"));
             }
             if let Some(&last_clause) = clauses.last()
-                && p.ast.get_node_kind(last_clause) != Some(NodeKind::Outcomes)
+                && !matches!(
+                    p.ast.get_node_kind(last_clause),
+                    Some(NodeKind::Outcomes | NodeKind::WhereUse)
+                )
                 && let Some(last_ty) = p.ast.get_children(last_clause).last().copied()
                 && last_ty != 0
                 && let Some(err) = p.check_non_block_extended_call_conflict(
@@ -2231,10 +2395,12 @@ impl Parser<'_> {
                 ));
             }
 
-            let params = p.try_multi_with_bracket(
+            let mut params = p.try_multi_with_bracket(
                 &[Rule::comma("type parameter", |p| p.try_type_param())],
                 (TokenKind::Lt, TokenKind::Gt),
             )?;
+            let pre_clauses = p.try_clauses()?;
+            params.extend(pre_clauses);
 
             if !p.eat_token(TokenKind::Eq) {
                 return Err(ParseError::unexpected_token(
@@ -2256,6 +2422,8 @@ impl Parser<'_> {
             {
                 return Err(err);
             }
+            let post_clauses = p.try_clauses()?;
+            params.extend(post_clauses);
 
             Ok(NodeBuilder::new(NodeKind::TypealiasDef, p.current_span())
                 .add_single_child(id)
@@ -2265,7 +2433,7 @@ impl Parser<'_> {
         })
     }
 
-    // newtype id ( <param*> )? = type_expr
+    // newtype id ( <param*> )? clauses? = pub? type_expr clauses?
     pub fn try_newtype(&mut self) -> ParseResult {
         self.scoped_with_expected_prefix(TokenKind::Newtype.as_ref(), |p| {
             p.eat_tokens(1);
@@ -2278,10 +2446,12 @@ impl Parser<'_> {
                 ));
             }
 
-            let params = p.try_multi_with_bracket(
+            let mut params = p.try_multi_with_bracket(
                 &[Rule::comma("type parameter", |p| p.try_type_param())],
                 (TokenKind::Lt, TokenKind::Gt),
             )?;
+            let pre_clauses = p.try_clauses()?;
+            params.extend(pre_clauses);
 
             if !p.eat_token(TokenKind::Eq) {
                 return Err(ParseError::unexpected_token(
@@ -2310,6 +2480,8 @@ impl Parser<'_> {
             {
                 return Err(err);
             }
+            let post_clauses = p.try_clauses()?;
+            params.extend(post_clauses);
             let repr_node = if let Some(ps) = pub_span {
                 let expr_span = p.ast.get_span(type_expr).unwrap_or(ps);
                 NodeBuilder::new(NodeKind::Pub, ps.to(expr_span))
@@ -2327,10 +2499,48 @@ impl Parser<'_> {
         })
     }
 
+    // template where id { item, ... }
     // template test id clauses block
+    // template fn ...
     pub fn try_test_template(&mut self) -> ParseResult {
         self.scoped_with_expected_prefix(TokenKind::Template.as_ref(), |p| {
             p.eat_tokens(1);
+            if p.eat_token(TokenKind::Where) {
+                let id = p.try_id()?;
+                if id == 0 {
+                    return Err(ParseError::invalid_syntax(
+                        "`template where` requires a name".into(),
+                        p.peek_next_token().kind,
+                        p.next_token_span(),
+                    ));
+                }
+                if !p.peek(TokenKind::LBrace.as_ref()) {
+                    return Err(ParseError::unexpected_token(
+                        TokenKind::LBrace,
+                        p.peek_next_token().kind,
+                        p.next_token_span(),
+                    ));
+                }
+                let items = p.try_multi_with_bracket(
+                    &[Rule::comma("where template clause", |p| {
+                        p.try_where_template_item()
+                    })],
+                    (TokenKind::LBrace, TokenKind::RBrace),
+                )?;
+                if items.is_empty() {
+                    return Err(ParseError::invalid_syntax(
+                        "`template where` requires at least one clause item".into(),
+                        p.peek_next_token().kind,
+                        p.next_token_span(),
+                    ));
+                }
+                return Ok(
+                    NodeBuilder::new(NodeKind::WhereTemplateDef, p.current_span())
+                        .add_single_child(id)
+                        .add_multiple_children(items)
+                        .build(&mut p.ast),
+                );
+            }
             if !p.eat_token(TokenKind::Test) {
                 let declaration = p.try_statement_or_definition()?;
                 let mut inner = declaration;

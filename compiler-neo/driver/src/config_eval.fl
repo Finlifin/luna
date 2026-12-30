@@ -1,0 +1,2748 @@
+{-
+    `luna_driver.config_eval` — Proposal 0019 Real Flurry Configuration Evaluator
+    and Configuration Evaluation Cache.
+
+    Evaluates `package.fl` and `umbrella.fl` through the real `compiler-neo`
+    frontend (`luna_syntax` -> `luna_hir` -> `luna_elab` -> `luna_comptime`)
+    against the 5-package bootstrap sysroot (`attrs`, `verification`, `builtin`,
+    `meta`, `build`; strictly excluding `std` by default).
+
+    Design invariants:
+    - Both author-facing typed `build.package.{Package, Dependency, Source,
+      FeatureParam, Umbrella}` and legacy `PACKAGE` / `UMBRELLA` `{ ... }`
+      objects are evaluated through one frontend and extracted directly from
+      typed `SemanticPool` `TermId`s (never via debug-string rendering).
+    - Configuration runs under `BuildMount.for_config_phase(...)`: `build.mode`
+      and `build.target` are read-only, while observing unresolved
+      `build.features` or `build.package_metadata(...)` reports `ConfigCycle`.
+    - `ConfigEvalCache` tracks `GraphInputs` + source digest + requested target
+      and separates `normalized_compile_digest` from `extra_digest`, enabling
+      early cutoff when a helper function body or `extra` field changes without
+      altering normalized compilation inputs.
+-}
+use frontend.has_errors;
+use jobs.analyze;
+use luna_base.{
+    Blake3Hasher,
+    BuildMode,
+    CompilerDiag,
+    DeclId,
+    Digest128,
+    Digest256,
+    ExtraSlice,
+    ModuleId,
+    PackageId,
+    SymId,
+    TargetSpec,
+    str_as_bytes,
+}
+use luna_elab.{BuildInputs, BuildMount, UnitInput, ingest_file}
+use luna_fcu.{Fcu, compiler_abi_hash}
+use luna_pool.{RawTermTag, SemanticPool, TermId}
+use luna_resolve.{
+    DepSourceKind,
+    DepSpec,
+    FeatureParamSpec,
+    GraphInputs,
+    ManifestErr,
+    ManifestGraphBuilder,
+    ManifestIssue,
+    ManifestPackageKind,
+    NamedTarget,
+    PackageManifest,
+    PackageSources,
+    TypedFeatureEntry,
+    TypedFeatureKind,
+    UmbrellaManifest,
+    WorkspaceGraph,
+    digest_feature_entries,
+    is_implicit_prelude_sysroot_pkg,
+}
+use requests.SessionOptions;
+use semver_kit.{VersionRef, VersionReq}
+use source_map.{FileId, SourceMap}
+use std.path.{Path, join_paths}
+use std.prelude.*;
+use vfs_kit.Vfs;
+
+-- ── Heuristic for Detecting Non-Legacy Flurry Configuration Syntax ───────────
+
+pub pure fn needs_flurry_config_eval(source: str) -> bool {
+    source.contains("use ")
+        or source.contains("fn ")
+        or source.contains("Package ")
+        or source.contains("Package{")
+        or source.contains("Umbrella ")
+        or source.contains("Umbrella{")
+        or source.contains("Dependency ")
+        or source.contains("Dependency{")
+        or source.contains("Source.")
+        or source.contains("PackageKind.")
+        or source.contains("FeatureParam")
+        or source.contains("build.")
+        or source.contains("if ")
+        or source.contains("match ")
+        or source.contains("when ")
+}
+
+-- ── Safe Relative Path Check (aligned with build.package) ────────────────────
+
+fn is_safe_package_relative_path(path: str) -> bool {
+    return false while path.is_empty();
+    return false while path.starts_with("/") or path.starts_with("\\") or path.contains("\0");
+    let bytes = str_as_bytes(path);
+    return false while bytes.len() >= 2usize and bytes[1usize].* == 58u8;
+    for part in path.split("/") {
+        return false while part == "..";
+        for sub in part.split("\\") {
+            return false while sub == "..";
+        }
+    }
+    true
+}
+
+-- ── Normalized Compilation & Extra Digests ───────────────────────────────────
+
+fn feed_str(h: *Blake3Hasher, s: str) {
+    h.write_u64(s.len().as(u64));
+    h.write_str(s);
+}
+
+fn feed_opt_str(h: *Blake3Hasher, opt: *?String) {
+    if opt is s? do {
+        h.write_u32(1u32);
+        feed_str(h, s.as_str());
+    } else {
+        h.write_u32(0u32);
+    }
+}
+
+fn feed_dep_spec(h: *Blake3Hasher, dep: *DepSpec) {
+    feed_str(h, dep.alias.as_str());
+    feed_str(h, dep.package_name.as_str());
+    feed_opt_str(h, dep.namespace);
+    feed_opt_str(h, dep.version_req);
+    feed_opt_str(h, dep.path);
+    h.write_u32(dep.from_workspace.*.select(1u32, 0u32));
+    h.write_u32(dep.is_sysroot_std.*.select(1u32, 0u32));
+    h.write_u32(dep.optional.*.select(1u32, 0u32));
+    h.write_u32(dep.default_features.*.select(1u32, 0u32));
+    h.write_u64(dep.features.len().as(u64));
+    for i in 0usize..dep.features.len() {
+        feed_str(h, dep.features[i].as_str());
+    }
+    var tf = digest_feature_entries(dep.typed_features.as_slice()).bytes;
+    h.write_bytes(tf.as_slice());
+}
+
+fn hash_str_256(s: str) -> Digest256 {
+    var h = Blake3Hasher.new();
+    h.write_str(s);
+    h.finish_256()
+}
+
+-- Normalized digest of a PackageManifest EXCLUDING `extra` and helper code.
+pub fn package_compile_digest(pkg: *PackageManifest) -> Digest256 {
+    var h = Blake3Hasher.new();
+    h.write_str("luna.config-pkg-compile.v1");
+    feed_str(h.ref, pkg.name.as_str());
+    feed_opt_str(h.ref, pkg.namespace);
+    feed_opt_str(h.ref, pkg.version);
+    feed_str(h.ref, pkg.entry.as_str());
+    h.write_u32(pkg.implicit_prelude.*.select(1u32, 0u32));
+    if pkg.kind.* is k? do {
+        h.write_u32(1u32);
+        feed_str(h.ref, k'tag_name);
+    } else {
+        h.write_u32(0u32);
+    }
+    if pkg.build_mode.* is bm? do {
+        h.write_u32(1u32);
+        feed_str(h.ref, bm'tag_name);
+    } else {
+        h.write_u32(0u32);
+    }
+    h.write_u32(pkg.opt_level.*.unwrap_or(255u8).as(u32));
+    h.write_u64(pkg.bins.len().as(u64));
+    for i in 0usize..pkg.bins.len() {
+        feed_str(h.ref, pkg.bins[i].name.as_str());
+        feed_str(h.ref, pkg.bins[i].rel_path.as_str());
+    }
+    h.write_u64(pkg.examples.len().as(u64));
+    for i in 0usize..pkg.examples.len() {
+        feed_str(h.ref, pkg.examples[i].name.as_str());
+        feed_str(h.ref, pkg.examples[i].rel_path.as_str());
+    }
+    h.write_u64(pkg.dependencies.len().as(u64));
+    for i in 0usize..pkg.dependencies.len() {
+        feed_dep_spec(h.ref, pkg.dependencies[i]);
+    }
+    h.write_u64(pkg.dev_dependencies.len().as(u64));
+    for i in 0usize..pkg.dev_dependencies.len() {
+        feed_dep_spec(h.ref, pkg.dev_dependencies[i]);
+    }
+    h.write_u64(pkg.feature_params.len().as(u64));
+    for i in 0usize..pkg.feature_params.len() {
+        let fp = pkg.feature_params[i];
+        feed_str(h.ref, fp.name.as_str());
+        feed_str(h.ref, fp.value_type.as_str());
+        h.write_u32(fp.required.*.select(1u32, 0u32));
+        h.write_u64(fp.min_i64.*.unwrap_or(i64.MIN)'bitvec.as(u64));
+        h.write_u64(fp.max_i64.*.unwrap_or(i64.MAX)'bitvec.as(u64));
+        h.write_u64(fp.allowed_symbols.len().as(u64));
+        for k in 0usize..fp.allowed_symbols.len() {
+            feed_str(h.ref, fp.allowed_symbols[k].as_str());
+        }
+    }
+    h.finish_256()
+}
+
+pub fn umbrella_compile_digest(ws: *UmbrellaManifest) -> Digest256 {
+    var h = Blake3Hasher.new();
+    h.write_str("luna.config-ws-compile.v1");
+    feed_str(h.ref, ws.name.as_str());
+    h.write_u64(ws.members.len().as(u64));
+    for i in 0usize..ws.members.len() {
+        feed_str(h.ref, ws.members[i].as_str());
+    }
+    h.write_u64(ws.exclude.len().as(u64));
+    for i in 0usize..ws.exclude.len() {
+        feed_str(h.ref, ws.exclude[i].as_str());
+    }
+    h.write_u64(ws.default_members.len().as(u64));
+    for i in 0usize..ws.default_members.len() {
+        feed_str(h.ref, ws.default_members[i].as_str());
+    }
+    h.write_u64(ws.shared_dependencies.len().as(u64));
+    for i in 0usize..ws.shared_dependencies.len() {
+        feed_dep_spec(h.ref, ws.shared_dependencies[i]);
+    }
+    h.finish_256()
+}
+
+fn clone_opt_string(opt: *?String) -> ?String {
+    if opt is s? do { String.from_str(s.as_str()) } else { null }
+}
+
+fn clone_string_vec(src: *Vec<String>) -> Vec<String> {
+    var out = Vec<String>.with_capacity(src.len());
+    for i in 0usize..src.len() {
+        out.push(String.from_str(src[i].as_str()));
+    }
+    out
+}
+
+fn clone_named_targets(src: *Vec<NamedTarget>) -> Vec<NamedTarget> {
+    var out = Vec<NamedTarget>.with_capacity(src.len());
+    for i in 0usize..src.len() {
+        out
+            .push(
+                NamedTarget {
+                    name: String.from_str(src[i].name.as_str()),
+                    rel_path: String.from_str(src[i].rel_path.as_str()),
+                },
+            );
+    }
+    out
+}
+
+fn clone_dep_spec(src: *DepSpec) -> DepSpec {
+    var typed = Vec<TypedFeatureEntry>.with_capacity(src.typed_features.len());
+    for i in 0usize..src.typed_features.len() {
+        typed.push(src.typed_features[i].clone_entry());
+    }
+    DepSpec {
+        alias: String.from_str(src.alias.as_str()),
+        package_name: String.from_str(src.package_name.as_str()),
+        namespace: clone_opt_string(src.namespace),
+        version_req: clone_opt_string(src.version_req),
+        path: clone_opt_string(src.path),
+        from_workspace: src.from_workspace.*,
+        is_sysroot_std: src.is_sysroot_std.*,
+        optional: src.optional.*,
+        default_features: src.default_features.*,
+        features: clone_string_vec(src.features),
+        typed_features: typed,
+        source_kind: src.source_kind.*,
+    }
+}
+
+fn clone_dep_vec(src: *Vec<DepSpec>) -> Vec<DepSpec> {
+    var out = Vec<DepSpec>.with_capacity(src.len());
+    for i in 0usize..src.len() {
+        out.push(clone_dep_spec(src[i]));
+    }
+    out
+}
+
+pub fn clone_package_manifest(src: *PackageManifest) -> PackageManifest {
+    var params = Vec<FeatureParamSpec>.with_capacity(src.feature_params.len());
+    for i in 0usize..src.feature_params.len() {
+        params.push(src.feature_params[i].clone_spec());
+    }
+    var extra = Vec<TypedFeatureEntry>.with_capacity(src.extra_entries.len());
+    for i in 0usize..src.extra_entries.len() {
+        extra.push(src.extra_entries[i].clone_entry());
+    }
+    PackageManifest {
+        name: String.from_str(src.name.as_str()),
+        namespace: clone_opt_string(src.namespace),
+        version: clone_opt_string(src.version),
+        entry: String.from_str(src.entry.as_str()),
+        description: clone_opt_string(src.description),
+        license: clone_opt_string(src.license),
+        authors: clone_string_vec(src.authors),
+        default_features: clone_string_vec(src.default_features),
+        explicit_prelude: src.explicit_prelude.*,
+        bin: clone_opt_string(src.bin),
+        bins: clone_named_targets(src.bins),
+        examples: clone_named_targets(src.examples),
+        dependencies: clone_dep_vec(src.dependencies),
+        dev_dependencies: clone_dep_vec(src.dev_dependencies),
+        implicit_prelude: src.implicit_prelude.*,
+        build_mode: src.build_mode.*,
+        opt_level: src.opt_level.*,
+        kind: src.kind.*,
+        feature_params: params,
+        extra_entries: extra,
+    }
+}
+
+pub fn clone_umbrella_manifest(src: *UmbrellaManifest) -> UmbrellaManifest {
+    UmbrellaManifest {
+        name: String.from_str(src.name.as_str()),
+        members: clone_string_vec(src.members),
+        exclude: clone_string_vec(src.exclude),
+        default_members: clone_string_vec(src.default_members),
+        shared_dependencies: clone_dep_vec(src.shared_dependencies),
+    }
+}
+
+-- ── Configuration Evaluation Cache ───────────────────────────────────────────
+
+struct CachedConfigEntry {
+    manifest_path: String,
+    is_umbrella: bool,
+    source_digest: Digest256,
+    request_digest: Digest256,
+    inputs: GraphInputs,
+    normalized_compile_digest: Digest256,
+    extra_digest: Digest128,
+    package_manifest: ?PackageManifest = null,
+    umbrella_manifest: ?UmbrellaManifest = null,
+}
+
+pub struct ConfigEvalCache {
+    pub evals: usize = 0usize,
+    pub cache_hits: usize = 0usize,
+    pub early_cutoffs: usize = 0usize,
+    entries: Vec<CachedConfigEntry> = Vec<CachedConfigEntry>.new(),
+}
+
+fn config_request_digest(opts: SessionOptions) -> Digest256 {
+    var h = Blake3Hasher.new();
+    h.write_str("luna.config-req.v1");
+    var abi = compiler_abi_hash(opts.target).bytes;
+    h.write_bytes(abi.as_slice());
+    feed_str(h.ref, opts.build_mode'tag_name);
+    h.finish_256()
+}
+
+impl ConfigEvalCache {
+    pub fn new() -> Self = Self {}
+
+    fn find_entry(*self, path: str, is_umbrella: bool, req_digest: Digest256) -> ?usize {
+        for i in 0usize..self.entries.len() {
+            let e = self.entries[i];
+            return i while e.manifest_path.as_str() == path
+                and e.is_umbrella.* == is_umbrella
+                and e.request_digest.* == req_digest;
+        }
+        null
+    }
+
+    fn evaluate_package(
+        *self,
+        source: str,
+        manifest_path: str,
+        sysroot_dir: str,
+        opts: SessionOptions,
+        cache_dir: str,
+        .vfs: ?*Vfs = null,
+        .force_flurry: bool = false,
+        .detail: ?*String = null,
+    ) -> !ManifestErr PackageManifest {
+        let req_digest = config_request_digest(opts);
+        let src_digest = hash_str_256(source);
+        let prev_idx = self.find_entry(manifest_path, false, req_digest);
+        if prev_idx is idx? do {
+            let entry = self.entries[idx];
+            if entry.source_digest.* == src_digest and entry.inputs.current(.vfs = vfs) {
+                if entry.package_manifest is cached? do {
+                    self.cache_hits.* += 1usize;
+                    return clone_package_manifest(cached);
+                }
+            }
+        }
+
+        var tracked = GraphInputs.new();
+        tracked.record_manifest(manifest_path, source);
+        let pkg = if force_flurry or needs_flurry_config_eval(source) {
+            evaluate_flurry_package_manifest(
+                source,
+                manifest_path,
+                sysroot_dir,
+                opts,
+                cache_dir,
+                .vfs = vfs,
+                .inputs = tracked.ref,
+                .detail = detail,
+            )!
+        } else {
+            luna_resolve
+                .parse_package_manifest(source, manifest_path, .vfs = vfs, .inputs = tracked.ref)!
+        }
+        self.evals.* += 1usize;
+        let norm_digest = package_compile_digest(pkg.ref);
+        let extra_digest = digest_feature_entries(pkg.ref.extra_entries.as_slice());
+
+        if prev_idx is idx? do {
+            let entry = self.entries[idx];
+            if entry.normalized_compile_digest.* == norm_digest {
+                self.early_cutoffs.* += 1usize;
+            }
+            entry.source_digest.* = src_digest;
+            entry.inputs.* = tracked;
+            entry.normalized_compile_digest.* = norm_digest;
+            entry.extra_digest.* = extra_digest;
+            entry.package_manifest.* = clone_package_manifest(pkg.ref);
+        } else {
+            self
+                .entries
+                .push(
+                    CachedConfigEntry {
+                        manifest_path: String.from_str(manifest_path),
+                        is_umbrella: false,
+                        source_digest: src_digest,
+                        request_digest: req_digest,
+                        inputs: tracked,
+                        normalized_compile_digest: norm_digest,
+                        extra_digest: extra_digest,
+                        package_manifest: clone_package_manifest(pkg.ref),
+                    },
+                );
+        }
+        pkg
+    }
+
+    fn evaluate_umbrella(
+        *self,
+        source: str,
+        manifest_path: str,
+        sysroot_dir: str,
+        opts: SessionOptions,
+        cache_dir: str,
+        .vfs: ?*Vfs = null,
+        .force_flurry: bool = false,
+        .detail: ?*String = null,
+    ) -> !ManifestErr UmbrellaManifest {
+        let req_digest = config_request_digest(opts);
+        let src_digest = hash_str_256(source);
+        let prev_idx = self.find_entry(manifest_path, true, req_digest);
+        if prev_idx is idx? do {
+            let entry = self.entries[idx];
+            if entry.source_digest.* == src_digest and entry.inputs.current(.vfs = vfs) {
+                if entry.umbrella_manifest is cached? do {
+                    self.cache_hits.* += 1usize;
+                    return clone_umbrella_manifest(cached);
+                }
+            }
+        }
+
+        var tracked = GraphInputs.new();
+        tracked.record_manifest(manifest_path, source);
+        let ws = if force_flurry or needs_flurry_config_eval(source) {
+            evaluate_flurry_umbrella_manifest(
+                source,
+                manifest_path,
+                sysroot_dir,
+                opts,
+                cache_dir,
+                .vfs = vfs,
+                .inputs = tracked.ref,
+                .detail = detail,
+            )!
+        } else {
+            luna_resolve.parse_umbrella_manifest(source, manifest_path)!
+        }
+        self.evals.* += 1usize;
+        let norm_digest = umbrella_compile_digest(ws.ref);
+        if prev_idx is idx? do {
+            let entry = self.entries[idx];
+            if entry.normalized_compile_digest.* == norm_digest {
+                self.early_cutoffs.* += 1usize;
+            }
+            entry.source_digest.* = src_digest;
+            entry.inputs.* = tracked;
+            entry.normalized_compile_digest.* = norm_digest;
+            entry.umbrella_manifest.* = clone_umbrella_manifest(ws.ref);
+        } else {
+            self
+                .entries
+                .push(
+                    CachedConfigEntry {
+                        manifest_path: String.from_str(manifest_path),
+                        is_umbrella: true,
+                        source_digest: src_digest,
+                        request_digest: req_digest,
+                        inputs: tracked,
+                        normalized_compile_digest: norm_digest,
+                        extra_digest: Digest128.ZERO,
+                        umbrella_manifest: clone_umbrella_manifest(ws.ref),
+                    },
+                );
+        }
+        ws
+    }
+}
+
+-- ── Typed TermId Extraction Helpers (Zero Debug-String Parsing) ──────────────
+
+fn term_str(fc: *Fcu, term: TermId) -> !ManifestErr String {
+    return error ManifestErr.ParseFailed while not fc.pool.contains(term)
+        or fc.pool.tag_of(term) != RawTermTag.val_str;
+    let sym = SymId.new(fc.pool.data_of(term)).ok_or(ManifestErr.ParseFailed)!;
+    String.from_str(fc.strings.get(sym).ok_or(ManifestErr.ParseFailed)!)
+}
+
+fn term_symbol(fc: *Fcu, term: TermId) -> !ManifestErr String {
+    return error ManifestErr.ParseFailed while not fc.pool.contains(term)
+        or fc.pool.tag_of(term) != RawTermTag.val_symbol;
+    let sym = SymId.new(fc.pool.data_of(term)).ok_or(ManifestErr.ParseFailed)!;
+    String.from_str(fc.strings.get(sym).ok_or(ManifestErr.ParseFailed)!)
+}
+
+fn term_bool(fc: *Fcu, term: TermId) -> !ManifestErr bool {
+    return error ManifestErr.ParseFailed while not fc.pool.contains(term)
+        or fc.pool.tag_of(term) != RawTermTag.val_bool;
+    fc.pool.data_of(term) != 0u32
+}
+
+fn term_signed_i64(fc: *Fcu, term: TermId) -> !ManifestErr i64 {
+    return error ManifestErr.ParseFailed while not fc.pool.contains(term);
+    let tag = fc.pool.tag_of(term);
+    if tag == RawTermTag.val_int {
+        return fc.pool.data_of(term)'bitvec.as(i32).as(i64);
+    }
+    return error ManifestErr.ParseFailed while tag != RawTermTag.val_int_big;
+    let sign_len = fc.pool.extra_word(term, 0usize).ok_or(ManifestErr.ParseFailed)!;
+    let neg = sign_len >= 0x8000_0000u32;
+    let n = sign_len'bitvec[0..31].as(usize);
+    return error ManifestErr.ParseFailed while n > 2usize;
+    let lo = if n >= 1usize { fc.pool.extra_word(term, 1usize).unwrap_or(0u32) } else { 0u32 }
+    let hi = if n >= 2usize { fc.pool.extra_word(term, 2usize).unwrap_or(0u32) } else { 0u32 }
+    let mag = (hi'bitvec ++ lo'bitvec).as(u64);
+    if not neg {
+        return error ManifestErr.ParseFailed while mag > i64.MAX.as(u64);
+        return mag.as(i64);
+    }
+    return i64.MIN while mag == 0x8000_0000_0000_0000u64;
+    return error ManifestErr.ParseFailed while mag > i64.MAX.as(u64);
+    -mag.as(i64)
+}
+
+fn term_unsigned_u64(fc: *Fcu, term: TermId) -> !ManifestErr u64 {
+    return error ManifestErr.ParseFailed while not fc.pool.contains(term);
+    let tag = fc.pool.tag_of(term);
+    if tag == RawTermTag.val_int {
+        let v = fc.pool.data_of(term)'bitvec.as(i32).as(i64);
+        return error ManifestErr.ParseFailed while v < 0i64;
+        return v.as(u64);
+    }
+    return error ManifestErr.ParseFailed while tag != RawTermTag.val_int_big;
+    let sign_len = fc.pool.extra_word(term, 0usize).ok_or(ManifestErr.ParseFailed)!;
+    return error ManifestErr.ParseFailed while sign_len >= 0x8000_0000u32;
+    let n = sign_len'bitvec[0..31].as(usize);
+    return error ManifestErr.ParseFailed while n > 2usize;
+    let lo: u32 = if n >= 1usize { fc.pool.extra_word(term, 1usize).unwrap_or(0u32) } else { 0u32 };
+    let hi: u32 = if n >= 2usize { fc.pool.extra_word(term, 2usize).unwrap_or(0u32) } else { 0u32 };
+    (hi'bitvec ++ lo'bitvec).as(u64)
+}
+
+fn term_opt(fc: *Fcu, term: TermId) -> !ManifestErr ?TermId {
+    return error ManifestErr.ParseFailed while not fc.pool.contains(term);
+    let tag = fc.pool.tag_of(term);
+    if tag == RawTermTag.val_opt_none {
+        return null;
+    }
+    return error ManifestErr.ParseFailed while tag != RawTermTag.val_opt_some;
+    let inner = TermId.from_raw(fc.pool.extra_word(term, 1usize).ok_or(ManifestErr.ParseFailed)!).ok_or(ManifestErr.ParseFailed)!;
+    inner
+}
+
+fn term_opt_str(fc: *Fcu, term: TermId) -> !ManifestErr ?String {
+    let inner? = term_opt(fc, term)! else { return null; }
+    term_str(fc, inner)!
+}
+
+fn term_opt_symbol(fc: *Fcu, term: TermId) -> !ManifestErr ?String {
+    let inner? = term_opt(fc, term)! else { return null; }
+    term_symbol(fc, inner)!
+}
+
+fn term_opt_bool(fc: *Fcu, term: TermId) -> !ManifestErr ?bool {
+    let inner? = term_opt(fc, term)! else { return null; }
+    term_bool(fc, inner)!
+}
+
+fn term_opt_i64(fc: *Fcu, term: TermId) -> !ManifestErr ?i64 {
+    let inner? = term_opt(fc, term)! else { return null; }
+    term_signed_i64(fc, inner)!
+}
+
+fn term_opt_u8(fc: *Fcu, term: TermId) -> !ManifestErr ?u8 {
+    let inner? = term_opt(fc, term)! else { return null; }
+    let n = term_unsigned_u64(fc, inner)!;
+    return error ManifestErr.ParseFailed while n > 255u64;
+    n.as(u8)
+}
+
+fn collect_list_terms(fc: *Fcu, term: TermId, out: *Vec<TermId>, depth: usize) -> !ManifestErr void {
+    return error ManifestErr.ExpansionLimit while depth >= 64usize;
+    return error ManifestErr.ParseFailed while not fc.pool.contains(term);
+    let tag = fc.pool.tag_of(term);
+    if tag == RawTermTag.val_nominal {
+        let count = fc.pool.extra_word(term, 2usize).ok_or(ManifestErr.ParseFailed)!.as(usize);
+        for i in 0usize..count {
+            let raw = fc.pool.extra_word(term, 3usize + i).ok_or(ManifestErr.ParseFailed)!;
+            out.push(TermId.from_raw(raw).ok_or(ManifestErr.ParseFailed)!);
+        }
+        return;
+    }
+    if tag == RawTermTag.val_list_concat {
+        let total = fc.pool.extra_slice(term).len_usize();
+        for i in 2usize..total {
+            let raw = fc.pool.extra_word(term, i).ok_or(ManifestErr.ParseFailed)!;
+            let part = TermId.from_raw(raw).ok_or(ManifestErr.ParseFailed)!;
+            collect_list_terms(fc, part, out, depth + 1usize)!;
+        }
+        return;
+    }
+    error ManifestErr.ParseFailed
+}
+
+fn term_str_list(fc: *Fcu, term: TermId) -> !ManifestErr Vec<String> {
+    var items = Vec<TermId>.new();
+    collect_list_terms(fc, term, items.ref, 0usize)!;
+    var out = Vec<String>.with_capacity(items.len());
+    for i in 0usize..items.len() {
+        out.push(term_str(fc, items.get(i).unwrap())!);
+    }
+    out
+}
+
+fn term_symbol_list(fc: *Fcu, term: TermId) -> !ManifestErr Vec<String> {
+    var items = Vec<TermId>.new();
+    collect_list_terms(fc, term, items.ref, 0usize)!;
+    var out = Vec<String>.with_capacity(items.len());
+    for i in 0usize..items.len() {
+        out.push(term_symbol(fc, items.get(i).unwrap())!);
+    }
+    out
+}
+
+fn type_label_for_term(fc: *Fcu, ty: TermId) -> String {
+    let prim: ?str = ty match {
+        .ty_bool => "bool",
+        .ty_u8 => "u8",
+        .ty_u16 => "u16",
+        .ty_u32 => "u32",
+        .ty_u64 => "u64",
+        .ty_u128 => "u128",
+        .ty_usize => "usize",
+        .ty_i8 => "i8",
+        .ty_i16 => "i16",
+        .ty_i32 => "i32",
+        .ty_i64 => "i64",
+        .ty_i128 => "i128",
+        .ty_isize => "isize",
+        .ty_integer => "Integer",
+        .ty_str => "str",
+        .ty_symbol => "Symbol",
+        .ty_type => "Type",
+        .ty_object => "Object",
+        .ty_any => "Any",
+        _ => null,
+    }
+    if prim is label? do {
+        return String.from_str(label);
+    }
+    if fc.pool.tag_of(ty) == RawTermTag.nominal_nullary {
+        if DeclId.new(fc.pool.data_of(ty)) is d? do {
+            if fc.metadata(d) is meta! do {
+                if fc.strings.get(meta.name) is name? do {
+                    return String.from_str(name);
+                }
+            }
+        }
+    }
+    String.from_str("Type")
+}
+
+fn extract_typed_value(
+    fc: *Fcu,
+    key: str,
+    val_term: TermId,
+    ty_term: TermId,
+    depth: usize,
+) -> !ManifestErr TypedFeatureEntry {
+    return error ManifestErr.ExpansionLimit while depth >= 32usize;
+    let ty_name = type_label_for_term(fc, ty_term);
+    var entry = TypedFeatureEntry { key: String.from_str(key), type_name: ty_name }
+    if ty_term == TermId.ty_bool {
+        entry.kind = .bool_val;
+        entry.bool_value = term_bool(fc, val_term)!;
+    } else if ty_term == TermId.ty_u8 {
+        entry.kind = .u8_val;
+        entry.uint_value = term_unsigned_u64(fc, val_term)!;
+    } else if ty_term == TermId.ty_u16 {
+        entry.kind = .u16_val;
+        entry.uint_value = term_unsigned_u64(fc, val_term)!;
+    } else if ty_term == TermId.ty_u32 {
+        entry.kind = .u32_val;
+        entry.uint_value = term_unsigned_u64(fc, val_term)!;
+    } else if ty_term == TermId.ty_u64 {
+        entry.kind = .u64_val;
+        entry.uint_value = term_unsigned_u64(fc, val_term)!;
+    } else if ty_term == TermId.ty_usize {
+        entry.kind = .usize_val;
+        entry.uint_value = term_unsigned_u64(fc, val_term)!;
+    } else if ty_term == TermId.ty_i8 {
+        entry.kind = .i8_val;
+        entry.int_value = term_signed_i64(fc, val_term)!;
+    } else if ty_term == TermId.ty_i16 {
+        entry.kind = .i16_val;
+        entry.int_value = term_signed_i64(fc, val_term)!;
+    } else if ty_term == TermId.ty_i32 {
+        entry.kind = .i32_val;
+        entry.int_value = term_signed_i64(fc, val_term)!;
+    } else if ty_term == TermId.ty_i64 {
+        entry.kind = .i64_val;
+        entry.int_value = term_signed_i64(fc, val_term)!;
+    } else if ty_term == TermId.ty_isize {
+        entry.kind = .isize_val;
+        entry.int_value = term_signed_i64(fc, val_term)!;
+    } else if ty_term == TermId.ty_integer {
+        entry.kind = .integer_val;
+        entry.int_value = term_signed_i64(fc, val_term)!;
+    } else if ty_term == TermId.ty_str {
+        entry.kind = .str_val;
+        entry.text_value = term_str(fc, val_term)!;
+    } else if ty_term == TermId.ty_symbol {
+        entry.kind = .symbol_val;
+        entry.text_value = term_symbol(fc, val_term)!;
+    } else if ty_term == TermId.ty_type {
+        entry.kind = .type_val;
+        entry.text_value = type_label_for_term(fc, val_term);
+    } else if ty_term == TermId.ty_object {
+        entry.kind = .object_val;
+        entry.children = extract_object_entries(fc, val_term, false, depth + 1usize)!;
+    } else {
+        -- Lists or other comptime aggregates.
+        var items = Vec<TermId>.new();
+        if collect_list_terms(fc, val_term, items.ref, 0usize) is _! do {
+            entry.kind = .list_val;
+            for i in 0usize..items.len() {
+                let item_t = items.get(i).unwrap();
+                let elem_ty = infer_val_type(fc, item_t);
+                entry.children.push(extract_typed_value(fc, "", item_t, elem_ty, depth + 1usize)!);
+            }
+        } else {
+            entry.kind = .type_val;
+            entry.canonical_digest = fc.pool.canonical_term_digest(val_term);
+        }
+    }
+    let _ = entry.ref.compute_digest();
+    entry
+}
+
+fn infer_val_type(fc: *Fcu, term: TermId) -> TermId {
+    fc.pool.tag_of(term) match {
+        .val_bool => TermId.ty_bool,
+        .val_str => TermId.ty_str,
+        .val_symbol => TermId.ty_symbol,
+        .val_int or .val_int_big => TermId.ty_integer,
+        .val_record => TermId.ty_object,
+        _ => TermId.ty_any,
+    }
+}
+
+fn extract_object_entries(
+    fc: *Fcu,
+    term: TermId,
+    require_unique: bool,
+    depth: usize,
+) -> !ManifestErr Vec<TypedFeatureEntry> {
+    return error ManifestErr.ParseFailed while not fc.pool.contains(term)
+        or fc.pool.tag_of(term) != RawTermTag.val_record;
+    let count = fc.pool.extra_word(term, 0usize).ok_or(ManifestErr.ParseFailed)!.as(usize);
+    let total = fc.pool.extra_slice(term).len_usize();
+    return error ManifestErr.ParseFailed while total != 1usize + 3usize * count;
+    var out = Vec<TypedFeatureEntry>.with_capacity(count);
+    for i in 0usize..count {
+        let key_raw = fc.pool.extra_word(term, 1usize + 2usize * i).ok_or(ManifestErr.ParseFailed)!;
+        return error ManifestErr.ParseFailed while key_raw == u32.MAX;
+        let key_sym = SymId.new(key_raw).ok_or(ManifestErr.ParseFailed)!;
+        let key_text = fc.strings.get(key_sym).ok_or(ManifestErr.ParseFailed)!;
+        let key_owned = String.from_str(key_text);
+        if require_unique {
+            for j in 0usize..out.len() {
+                return error ManifestErr.DuplicateObjectKey while out[j].key.as_str() == key_owned.as_str();
+            }
+        }
+        let val_term =
+            TermId
+                .from_raw(fc.pool.extra_word(term, 2usize + 2usize * i).ok_or(ManifestErr.ParseFailed)!)
+                .ok_or(ManifestErr.ParseFailed)!;
+        let ty_term =
+            TermId
+                .from_raw(fc.pool.extra_word(term, 1usize + 2usize * count + i).ok_or(ManifestErr.ParseFailed)!)
+                .ok_or(ManifestErr.ParseFailed)!;
+        out.push(extract_typed_value(fc, key_owned.as_str(), val_term, ty_term, depth)!);
+    }
+    out
+}
+
+fn struct_field(fc: *Fcu, term: TermId, field_name: str) -> !ManifestErr ?TermId {
+    return error ManifestErr.ParseFailed while not fc.pool.contains(term)
+        or fc.pool.tag_of(term) != RawTermTag.val_nominal;
+    let ty = TermId.from_raw(fc.pool.extra_word(term, 0usize).ok_or(ManifestErr.ParseFailed)!)
+        .ok_or(ManifestErr.ParseFailed)!;
+    return error ManifestErr.ParseFailed while fc.pool.tag_of(ty) != RawTermTag.nominal_nullary;
+    let head = DeclId.new(fc.pool.data_of(ty)).ok_or(ManifestErr.ParseFailed)!;
+    let count = fc.pool.extra_word(term, 2usize).ok_or(ManifestErr.ParseFailed)!.as(usize);
+    for i in 0usize..count {
+        let sym? = fc.field_name(head, i) else { continue; }
+        if fc.strings.get(sym) == field_name {
+            let raw = fc.pool.extra_word(term, 3usize + i).ok_or(ManifestErr.ParseFailed)!;
+            return TermId.from_raw(raw).ok_or(ManifestErr.ParseFailed)!;
+        }
+    }
+    null
+}
+
+fn extract_package_kind(fc: *Fcu, term: TermId) -> !ManifestErr ManifestPackageKind {
+    return error ManifestErr.ParseFailed while not fc.pool.contains(term)
+        or fc.pool.tag_of(term) != RawTermTag.val_nominal;
+    let variant = fc.pool.extra_word(term, 1usize).ok_or(ManifestErr.ParseFailed)!;
+    variant match {
+        0u32 => .binary_app,
+        1u32 => .library_pkg,
+        2u32 => .macro_pkg,
+        3u32 => .pipeline_backend_pkg,
+        4u32 => .builtin_sysroot_pkg,
+        _ => error ManifestErr.ParseFailed,
+    }
+}
+
+fn parse_mode_str(raw: str) -> !ManifestErr BuildMode {
+    raw match {
+        "debug" => BuildMode.debug,
+        "release_safe" => BuildMode.release_safe,
+        "release_fast" => BuildMode.release_fast,
+        "release_small" => BuildMode.release_small,
+        _ => error ManifestErr.ParseFailed,
+    }
+}
+
+fn extract_named_targets(fc: *Fcu, term: TermId) -> !ManifestErr Vec<NamedTarget> {
+    var items = Vec<TermId>.new();
+    collect_list_terms(fc, term, items.ref, 0usize)!;
+    var out = Vec<NamedTarget>.with_capacity(items.len());
+    for i in 0usize..items.len() {
+        let item = items.get(i).unwrap();
+        let name = term_str(fc, struct_field(fc, item, "name")!.ok_or(ManifestErr.ParseFailed)!)!;
+        let entry = term_str(fc, struct_field(fc, item, "entry")!.ok_or(ManifestErr.ParseFailed)!)!;
+        return error ManifestErr.ParseFailed while name.is_empty();
+        return error ManifestErr.InvalidPathEscape while not is_safe_package_relative_path(entry.as_str());
+        for j in 0usize..out.len() {
+            return error ManifestErr.ParseFailed while out[j].name.as_str() == name.as_str();
+        }
+        out.push(NamedTarget { name: name, rel_path: entry });
+    }
+    out
+}
+
+fn extract_feature_params(fc: *Fcu, term: TermId) -> !ManifestErr Vec<FeatureParamSpec> {
+    var items = Vec<TermId>.new();
+    collect_list_terms(fc, term, items.ref, 0usize)!;
+    var out = Vec<FeatureParamSpec>.with_capacity(items.len());
+    for i in 0usize..items.len() {
+        let item = items.get(i).unwrap();
+        let name = term_symbol(fc, struct_field(fc, item, "name")!.ok_or(ManifestErr.ParseFailed)!)!;
+        let vty_term = struct_field(fc, item, "value_type")!.ok_or(ManifestErr.ParseFailed)!;
+        let vty = type_label_for_term(fc, vty_term);
+        let required = term_bool(fc, struct_field(fc, item, "required")!.ok_or(ManifestErr.ParseFailed)!)!;
+        let min_v = term_opt_i64(fc, struct_field(fc, item, "min_i64")!.ok_or(ManifestErr.ParseFailed)!)!;
+        let max_v = term_opt_i64(fc, struct_field(fc, item, "max_i64")!.ok_or(ManifestErr.ParseFailed)!)!;
+        let allowed =
+            term_symbol_list(
+                fc,
+                struct_field(fc, item, "allowed_symbols")!.ok_or(ManifestErr.ParseFailed)!,
+            )!;
+        for j in 0usize..out.len() {
+            return error ManifestErr.ConflictingFeatureArgs while out[j].name.as_str() == name.as_str();
+        }
+        out
+            .push(
+                FeatureParamSpec {
+                    name: name,
+                    value_type: vty,
+                    required: required,
+                    min_i64: min_v,
+                    max_i64: max_v,
+                    allowed_symbols: allowed,
+                },
+            );
+    }
+    out
+}
+
+fn extract_typed_dependency(fc: *Fcu, term: TermId) -> !ManifestErr DepSpec {
+    let alias = term_str(fc, struct_field(fc, term, "alias")!.ok_or(ManifestErr.ParseFailed)!)!;
+    return error ManifestErr.ParseFailed while alias.is_empty();
+    let pkg_override = term_opt_str(fc, struct_field(fc, term, "package")!.ok_or(ManifestErr.ParseFailed)!)!;
+    let package_name = if pkg_override is p? do { p } else { String.from_str(alias.as_str()) }
+    return error ManifestErr.ForbiddenImplicitBuiltinDep while is_implicit_prelude_sysroot_pkg(alias.as_str())
+        or is_implicit_prelude_sysroot_pkg(package_name.as_str());
+
+    let namespace = term_opt_str(fc, struct_field(fc, term, "namespace")!.ok_or(ManifestErr.ParseFailed)!)!;
+    let version = term_opt_str(fc, struct_field(fc, term, "version")!.ok_or(ManifestErr.ParseFailed)!)!;
+    if version.ref is v? do {
+        let _ = VersionReq.parse(v.as_str())! {
+            _ => return error ManifestErr.InvalidSemver,
+        }
+    }
+    let optional = term_bool(fc, struct_field(fc, term, "optional")!.ok_or(ManifestErr.ParseFailed)!)!;
+    let default_features =
+        term_opt_bool(fc, struct_field(fc, term, "default_features")!.ok_or(ManifestErr.ParseFailed)!)!
+            .unwrap_or(true);
+    let legacy_features =
+        term_str_list(fc, struct_field(fc, term, "legacy_features")!.ok_or(ManifestErr.ParseFailed)!)!;
+    let features_term = struct_field(fc, term, "features")!.ok_or(ManifestErr.ParseFailed)!;
+    let typed_features = extract_object_entries(fc, features_term, true, 0usize)!;
+
+    -- Decode `build.package.Source` variant.
+    let src_term = struct_field(fc, term, "source")!.ok_or(ManifestErr.ParseFailed)!;
+    return error ManifestErr.ParseFailed while fc.pool.tag_of(src_term) != RawTermTag.val_nominal;
+    let src_variant = fc.pool.extra_word(src_term, 1usize).ok_or(ManifestErr.ParseFailed)!;
+    var path: ?String = null;
+    var from_workspace = false;
+    var is_sysroot_std = false;
+    var resolved_pkg_name = package_name;
+    let src_kind: DepSourceKind = src_variant match {
+        0u32 => {
+            -- Source.path(str)
+            let p_term =
+                TermId
+                    .from_raw(fc.pool.extra_word(src_term, 3usize).ok_or(ManifestErr.ParseFailed)!)
+                    .ok_or(ManifestErr.ParseFailed)!;
+            let p = term_str(fc, p_term)!;
+            return error ManifestErr.InvalidPathEscape while p.is_empty() or p.as_str().contains("\0");
+            return error ManifestErr.ParseFailed while resolved_pkg_name.as_str() == "std"
+                or alias.as_str() == "std";
+            path = p;
+            DepSourceKind.path
+        },
+        1u32 => {
+            -- Source.member(str)
+            let m_term =
+                TermId
+                    .from_raw(fc.pool.extra_word(src_term, 3usize).ok_or(ManifestErr.ParseFailed)!)
+                    .ok_or(ManifestErr.ParseFailed)!;
+            let m = term_str(fc, m_term)!;
+            return error ManifestErr.ParseFailed while m.is_empty();
+            resolved_pkg_name = m;
+            from_workspace = false;
+            DepSourceKind.member
+        },
+        2u32 => {
+            -- Source.sysroot(Symbol)
+            let s_term =
+                TermId
+                    .from_raw(fc.pool.extra_word(src_term, 3usize).ok_or(ManifestErr.ParseFailed)!)
+                    .ok_or(ManifestErr.ParseFailed)!;
+            let s = term_symbol(fc, s_term)!;
+            return error ManifestErr.ForbiddenImplicitBuiltinDep while is_implicit_prelude_sysroot_pkg(s.as_str());
+            return error ManifestErr.ParseFailed while s.as_str() != "std";
+            resolved_pkg_name = s;
+            is_sysroot_std = true;
+            DepSourceKind.sysroot
+        },
+        3u32 => DepSourceKind.locked,
+        _ => return error ManifestErr.ParseFailed,
+    }
+
+    DepSpec {
+        alias: alias,
+        package_name: resolved_pkg_name,
+        namespace: namespace,
+        version_req: version,
+        path: path,
+        from_workspace: from_workspace,
+        is_sysroot_std: is_sysroot_std,
+        optional: optional,
+        default_features: default_features,
+        features: legacy_features,
+        typed_features: typed_features,
+        source_kind: src_kind,
+    }
+}
+
+fn extract_typed_dependencies(fc: *Fcu, term: TermId) -> !ManifestErr Vec<DepSpec> {
+    var items = Vec<TermId>.new();
+    collect_list_terms(fc, term, items.ref, 0usize)!;
+    var out = Vec<DepSpec>.with_capacity(items.len());
+    for i in 0usize..items.len() {
+        let dep = extract_typed_dependency(fc, items.get(i).unwrap())!;
+        for j in 0usize..out.len() {
+            return error ManifestErr.ParseFailed while out[j].alias.as_str() == dep.ref.alias.as_str();
+        }
+        out.push(dep);
+    }
+    out
+}
+
+fn extract_typed_package(fc: *Fcu, term: TermId) -> !ManifestErr PackageManifest {
+    let name = term_str(fc, struct_field(fc, term, "name")!.ok_or(ManifestErr.ParseFailed)!)!;
+    return error ManifestErr.ParseFailed while name.is_empty();
+    let version = term_opt_str(fc, struct_field(fc, term, "version")!.ok_or(ManifestErr.ParseFailed)!)!;
+    if version.ref is v? do {
+        let _ = VersionRef.parse(v.as_str())! {
+            _ => return error ManifestErr.InvalidSemver,
+        }
+    }
+    let namespace = term_opt_str(fc, struct_field(fc, term, "namespace")!.ok_or(ManifestErr.ParseFailed)!)!;
+    let kind = extract_package_kind(fc, struct_field(fc, term, "kind")!.ok_or(ManifestErr.ParseFailed)!)!;
+    let entry_opt = term_opt_str(fc, struct_field(fc, term, "entry")!.ok_or(ManifestErr.ParseFailed)!)!;
+    let entry = if entry_opt is e? do {
+        return error ManifestErr.InvalidPathEscape while not is_safe_package_relative_path(e.as_str());
+        e
+    } else {
+        String.from_str(kind.default_entry())
+    }
+    let targets = extract_named_targets(fc, struct_field(fc, term, "targets")!.ok_or(ManifestErr.ParseFailed)!)!;
+    let examples = extract_named_targets(fc, struct_field(fc, term, "examples")!.ok_or(ManifestErr.ParseFailed)!)!;
+    let dependencies =
+        extract_typed_dependencies(
+            fc,
+            struct_field(fc, term, "dependencies")!.ok_or(ManifestErr.ParseFailed)!,
+        )!;
+    let dev_dependencies =
+        extract_typed_dependencies(
+            fc,
+            struct_field(fc, term, "dev_dependencies")!.ok_or(ManifestErr.ParseFailed)!,
+        )!;
+    let feature_params =
+        extract_feature_params(
+            fc,
+            struct_field(fc, term, "feature_params")!.ok_or(ManifestErr.ParseFailed)!,
+        )!;
+    let default_features =
+        term_str_list(fc, struct_field(fc, term, "default_features")!.ok_or(ManifestErr.ParseFailed)!)!;
+    let description =
+        term_opt_str(fc, struct_field(fc, term, "description")!.ok_or(ManifestErr.ParseFailed)!)!;
+    let license = term_opt_str(fc, struct_field(fc, term, "license")!.ok_or(ManifestErr.ParseFailed)!)!;
+    let authors = term_str_list(fc, struct_field(fc, term, "authors")!.ok_or(ManifestErr.ParseFailed)!)!;
+    let implicit_opt =
+        term_opt_bool(fc, struct_field(fc, term, "implicit_prelude")!.ok_or(ManifestErr.ParseFailed)!)!;
+    let build_mode_sym =
+        term_opt_symbol(fc, struct_field(fc, term, "build_mode")!.ok_or(ManifestErr.ParseFailed)!)!;
+    let build_mode: ?BuildMode = if build_mode_sym is s? do { parse_mode_str(s.as_str())! } else { null }
+    let opt_level = term_opt_u8(fc, struct_field(fc, term, "opt_level")!.ok_or(ManifestErr.ParseFailed)!)!;
+    if opt_level is lvl? do {
+        return error ManifestErr.ParseFailed while lvl > 3u8;
+    }
+    let extra_term = struct_field(fc, term, "extra")!.ok_or(ManifestErr.ParseFailed)!;
+    let extra_entries = extract_object_entries(fc, extra_term, false, 0usize)!;
+
+    PackageManifest {
+        name: name,
+        namespace: namespace,
+        version: version,
+        entry: entry,
+        description: description,
+        license: license,
+        authors: authors,
+        default_features: default_features,
+        explicit_prelude: implicit_opt.is_some(),
+        bin: null,
+        bins: targets,
+        examples: examples,
+        dependencies: dependencies,
+        dev_dependencies: dev_dependencies,
+        implicit_prelude: implicit_opt.unwrap_or(true),
+        build_mode: build_mode,
+        opt_level: opt_level,
+        kind: kind,
+        feature_params: feature_params,
+        extra_entries: extra_entries,
+    }
+}
+
+fn extract_typed_umbrella(fc: *Fcu, term: TermId) -> !ManifestErr UmbrellaManifest {
+    let name =
+        term_opt_str(fc, struct_field(fc, term, "name")!.ok_or(ManifestErr.ParseFailed)!)!
+            .unwrap_or(String.new());
+    let members = term_str_list(fc, struct_field(fc, term, "members")!.ok_or(ManifestErr.ParseFailed)!)!;
+    let exclude = term_str_list(fc, struct_field(fc, term, "exclude")!.ok_or(ManifestErr.ParseFailed)!)!;
+    let default_members =
+        term_str_list(fc, struct_field(fc, term, "default_members")!.ok_or(ManifestErr.ParseFailed)!)!;
+    let shared_dependencies =
+        extract_typed_dependencies(
+            fc,
+            struct_field(fc, term, "dependencies")!.ok_or(ManifestErr.ParseFailed)!,
+        )!;
+    UmbrellaManifest {
+        name: name,
+        members: members,
+        exclude: exclude,
+        default_members: default_members,
+        shared_dependencies: shared_dependencies,
+    }
+}
+
+-- Extract a legacy `{ ... }` Object evaluated through the real Flurry frontend
+-- with parity to `build.package.from_legacy_package_v1`.
+fn legacy_obj_field(entries: Slice<TypedFeatureEntry>, key: str) -> ?*TypedFeatureEntry {
+    var i = entries.len();
+    while i > 0usize {
+        i -= 1usize;
+        return entries[i] while entries[i].key.as_str() == key;
+    }
+    null
+}
+
+fn legacy_opt_str(entries: Slice<TypedFeatureEntry>, key: str) -> !ManifestErr ?String {
+    let f? = legacy_obj_field(entries, key) else { return null; }
+    return error ManifestErr.ParseFailed while f.kind.* != .str_val and f.kind.* != .symbol_val;
+    String.from_str(f.text_value.as_str())
+}
+
+fn legacy_opt_bool(entries: Slice<TypedFeatureEntry>, key: str, fallback: bool) -> !ManifestErr bool {
+    let f? = legacy_obj_field(entries, key) else { return fallback; }
+    return error ManifestErr.ParseFailed while f.kind.* != .bool_val;
+    f.bool_value.*
+}
+
+fn legacy_str_list(entries: Slice<TypedFeatureEntry>, key: str) -> !ManifestErr Vec<String> {
+    var out = Vec<String>.new();
+    let f? = legacy_obj_field(entries, key) else { return out; }
+    return error ManifestErr.ParseFailed while f.kind.* != .list_val;
+    for i in 0usize..f.children.len() {
+        let item = f.children[i];
+        return error ManifestErr.ParseFailed while item.kind.* != .str_val;
+        out.push(String.from_str(item.text_value.as_str()));
+    }
+    out
+}
+
+fn extract_legacy_deps(entries: Slice<TypedFeatureEntry>, key: str) -> !ManifestErr Vec<DepSpec> {
+    var out = Vec<DepSpec>.new();
+    let f? = legacy_obj_field(entries, key) else { return out; }
+    return error ManifestErr.ParseFailed while f.kind.* != .object_val;
+    for i in 0usize..f.children.len() {
+        let dep_entry = f.children[i];
+        return error ManifestErr.ParseFailed while dep_entry.kind.* != .object_val;
+        let alias = String.from_str(dep_entry.key.as_str());
+        let sub = dep_entry.children.as_slice();
+        for k in 0usize..sub.len() {
+            let dk = sub[k].key.as_str();
+            return error ManifestErr.ForbiddenTierField while dk == "tier";
+            let ok =
+                dk == "package"
+                    or dk == "namespace"
+                    or dk == "version"
+                    or dk == "path"
+                    or dk == "workspace"
+                    or dk == "optional"
+                    or dk == "features"
+                    or dk == "default_features";
+            return error ManifestErr.UnknownField while not ok;
+        }
+        let pkg_name = legacy_opt_str(sub, "package")!.unwrap_or(String.from_str(alias.as_str()));
+        return error ManifestErr.ForbiddenImplicitBuiltinDep while is_implicit_prelude_sysroot_pkg(alias.as_str())
+            or is_implicit_prelude_sysroot_pkg(pkg_name.as_str());
+        let path = legacy_opt_str(sub, "path")!;
+        let inherited = legacy_opt_bool(sub, "workspace", false)!;
+        let is_std = pkg_name.as_str() == "std" and not inherited;
+        let has_path = if path.ref is _? do { true } else { false };
+        return error ManifestErr.ParseFailed while has_path
+            and (inherited or pkg_name.as_str() == "std" or alias.as_str() == "std");
+        let version = legacy_opt_str(sub, "version")!;
+        if version.ref is v? do {
+            let _ = VersionReq.parse(v.as_str())! {
+                _ => return error ManifestErr.InvalidSemver,
+            }
+        }
+        var legacy_feats = Vec<String>.new();
+        var typed_feats = Vec<TypedFeatureEntry>.new();
+        if legacy_obj_field(sub, "features") is ff? do {
+            if ff.kind.* == .list_val {
+                for j in 0usize..ff.children.len() {
+                    return error ManifestErr.ParseFailed while ff.children[j].kind.* != .str_val;
+                    legacy_feats.push(String.from_str(ff.children[j].text_value.as_str()));
+                }
+            } else if ff.kind.* == .object_val {
+                for j in 0usize..ff.children.len() {
+                    typed_feats.push(ff.children[j].clone_entry());
+                }
+            } else {
+                return error ManifestErr.ParseFailed;
+            }
+        }
+        out
+            .push(
+                DepSpec {
+                    alias: alias,
+                    package_name: pkg_name,
+                    namespace: legacy_opt_str(sub, "namespace")!,
+                    version_req: version,
+                    path: path,
+                    from_workspace: inherited,
+                    is_sysroot_std: is_std,
+                    optional: legacy_opt_bool(sub, "optional", false)!,
+                    default_features: legacy_opt_bool(sub, "default_features", true)!,
+                    features: legacy_feats,
+                    typed_features: typed_feats,
+                    source_kind: .legacy,
+                },
+            );
+    }
+    out
+}
+
+fn extract_legacy_package_object(
+    fc: *Fcu,
+    term: TermId,
+    manifest_path: str,
+) -> !ManifestErr PackageManifest {
+    let entries = extract_object_entries(fc, term, true, 0usize)!;
+    let slice = entries.as_slice();
+    for i in 0usize..slice.len() {
+        let k = slice[i].key.as_str();
+        return error ManifestErr.ForbiddenTierField while k == "tier";
+        let ok =
+            k == "name"
+                or k == "namespace"
+                or k == "version"
+                or k == "description"
+                or k == "license"
+                or k == "authors"
+                or k == "kind"
+                or k == "bin"
+                or k == "bins"
+                or k == "examples"
+                or k == "entry"
+                or k == "dependencies"
+                or k == "dev_dependencies"
+                or k == "features"
+                or k == "default_features"
+                or k == "implicit_prelude"
+                or k == "build_mode"
+                or k == "opt_level"
+                or k == "extra"
+                or k == "members"
+                or k == "exclude"
+                or k == "default_members";
+        return error ManifestErr.UnknownField while not ok;
+    }
+    let root_name: str = if Path.new(manifest_path).parent() is p? do {
+        p.file_name().unwrap_or("package")
+    } else {
+        "package"
+    }
+    let name = legacy_opt_str(slice, "name")!.unwrap_or(String.from_str(root_name));
+    return error ManifestErr.ParseFailed while name.is_empty();
+    let version = legacy_opt_str(slice, "version")!;
+    if version.ref is v? do {
+        let _ = VersionRef.parse(v.as_str())! {
+            _ => return error ManifestErr.InvalidSemver,
+        }
+    }
+    let kind_str = legacy_opt_str(slice, "kind")!;
+    let kind: ?ManifestPackageKind = if kind_str is ks? do {
+        ks.as_str() match {
+            "bin" or "binary" or "binary_app" => ManifestPackageKind.binary_app,
+            "lib" or "library" or "library_pkg" => ManifestPackageKind.library_pkg,
+            "macro" or "macro_pkg" => ManifestPackageKind.macro_pkg,
+            "backend" or "pipeline_backend_pkg" => ManifestPackageKind.pipeline_backend_pkg,
+            _ => return error ManifestErr.ParseFailed,
+        }
+    } else {
+        null
+    }
+    let entry_opt = legacy_opt_str(slice, "entry")!;
+    let bin_opt = legacy_opt_str(slice, "bin")!;
+    let entry = if entry_opt is e? do {
+        return error ManifestErr.InvalidPathEscape while not is_safe_package_relative_path(e.as_str());
+        e
+    } else if kind is k? do {
+        String.from_str(k.default_entry())
+    } else if bin_opt.ref is b? do {
+        return error ManifestErr.InvalidPathEscape while not is_safe_package_relative_path(b.as_str());
+        String.from_str(b.as_str())
+    } else {
+        String.from_str("src/lib.fl")
+    }
+    let mode_opt = legacy_opt_str(slice, "build_mode")!;
+    let build_mode: ?BuildMode = if mode_opt is ms? do { parse_mode_str(ms.as_str())! } else { null }
+    var extra_entries = Vec<TypedFeatureEntry>.new();
+    if legacy_obj_field(slice, "extra") is ex? do {
+        if ex.kind.* == .object_val {
+            for j in 0usize..ex.children.len() {
+                extra_entries.push(ex.children[j].clone_entry());
+            }
+        }
+    }
+    PackageManifest {
+        name: name,
+        namespace: legacy_opt_str(slice, "namespace")!,
+        version: version,
+        entry: entry,
+        description: legacy_opt_str(slice, "description")!,
+        license: legacy_opt_str(slice, "license")!,
+        authors: legacy_str_list(slice, "authors")!,
+        default_features: legacy_str_list(slice, "default_features")!,
+        explicit_prelude: legacy_obj_field(slice, "implicit_prelude").is_some(),
+        bin: bin_opt,
+        bins: Vec<NamedTarget>.new(),
+        examples: Vec<NamedTarget>.new(),
+        dependencies: extract_legacy_deps(slice, "dependencies")!,
+        dev_dependencies: extract_legacy_deps(slice, "dev_dependencies")!,
+        implicit_prelude: legacy_opt_bool(slice, "implicit_prelude", true)!,
+        build_mode: build_mode,
+        opt_level: null,
+        kind: kind,
+        extra_entries: extra_entries,
+    }
+}
+
+fn extract_legacy_umbrella_object(fc: *Fcu, term: TermId) -> !ManifestErr UmbrellaManifest {
+    let entries = extract_object_entries(fc, term, true, 0usize)!;
+    let slice = entries.as_slice();
+    for i in 0usize..slice.len() {
+        let k = slice[i].key.as_str();
+        return error ManifestErr.ForbiddenTierField while k == "tier";
+        let ok =
+            k == "name"
+                or k == "members"
+                or k == "exclude"
+                or k == "default_members"
+                or k == "dependencies"
+                or k == "extra";
+        return error ManifestErr.UnknownField while not ok;
+    }
+    UmbrellaManifest {
+        name: legacy_opt_str(slice, "name")!.unwrap_or(String.new()),
+        members: legacy_str_list(slice, "members")!,
+        exclude: legacy_str_list(slice, "exclude")!,
+        default_members: legacy_str_list(slice, "default_members")!,
+        shared_dependencies: extract_legacy_deps(slice, "dependencies")!,
+    }
+}
+
+-- ── 5-Package Bootstrap Evaluation Engine (Excludes `std` by Default) ────────
+
+fn build_5pkg_bootstrap_project(
+    source: str,
+    manifest_path: str,
+    sysroot_dir: str,
+    opts: SessionOptions,
+    sources: *SourceMap,
+    strings: *luna_base.StringPool,
+) -> !ManifestErr Tuple<Vec<PackageSources>, usize, Digest256> {
+    var builder = ManifestGraphBuilder.new()!;
+    builder.load_sysroot_5(sysroot_dir)!;
+    let sysroot_count = builder.sysroot_count();
+    let entry_leaf = Path.new(manifest_path).file_name().unwrap_or("package.fl");
+    let cfg_pkg = PackageManifest {
+        name: String.from_str("__luna_config"),
+        namespace: null,
+        version: null,
+        entry: String.from_str(entry_leaf),
+        description: null,
+        license: null,
+        authors: Vec<String>.new(),
+        default_features: Vec<String>.new(),
+        explicit_prelude: false,
+        bin: null,
+        bins: Vec<NamedTarget>.new(),
+        examples: Vec<NamedTarget>.new(),
+        dependencies: Vec<DepSpec>.new(),
+        dev_dependencies: Vec<DepSpec>.new(),
+        implicit_prelude: true,
+        build_mode: null,
+        opt_level: null,
+    }
+    let cfg_dir: str = if Path.new(manifest_path).parent() is p? do { p.as_str() } else { "." }
+    let primary = builder.register_evaluated_package(cfg_dir, cfg_pkg)!;
+    let graph = builder.finish(primary)!;
+
+    var sys5_hash = Blake3Hasher.new();
+    sys5_hash.write_str("luna.cfg5-bootstrap.v2");
+    var abi = compiler_abi_hash(opts.target).bytes;
+    sys5_hash.write_bytes(abi.as_slice());
+    feed_str(sys5_hash.ref, opts.build_mode'tag_name);
+
+    var packages = Vec<PackageSources>.new();
+    var disk = Vfs.new();
+    for i in 0usize..graph.packages.len() {
+        let pkg = graph.packages[i];
+        var owned_files = Vec<String>.new();
+        if i < sysroot_count {
+            let root = Path.new(pkg.entry_file.as_str()).parent().unwrap().as_str();
+            project.directory(root, owned_files.ref, 0usize, .exclude_scripts = true)! {
+                _ => return error ManifestErr.MissingSysroot,
+            }
+            owned_files.as_slice().sort_unstable_by(|a, b| a.cmp_ref(b));
+        } else {
+            owned_files.push(String.from_str(pkg.entry_file.as_str()));
+        }
+        var file_slices = Vec<str>.with_capacity(owned_files.len());
+        for fi in 0usize..owned_files.len() {
+            file_slices.push(owned_files[fi].as_str());
+        }
+        var mem = Vfs.new(.backing = .memory);
+        let snap = if i < sysroot_count {
+            disk.snapshot(file_slices.as_slice())! {
+                _ => return error ManifestErr.MissingSysroot,
+            }
+        } else {
+            mem.set_text(pkg.entry_file.as_str(), source)! {
+                _ => return error ManifestErr.IoFailed,
+            }
+            mem.snapshot(file_slices.as_slice())! {
+                _ => return error ManifestErr.IoFailed,
+            }
+        }
+        if i < sysroot_count {
+            feed_str(sys5_hash.ref, pkg.name.as_str());
+            sys5_hash.write_u64(snap.len().as(u64));
+            for si in 0usize..snap.len() {
+                feed_str(sys5_hash.ref, snap.path(si).unwrap_or(""));
+                let txt = snap.text_at(si)! {
+                    _ => "",
+                }
+                feed_str(sys5_hash.ref, txt);
+            }
+        }
+        var ps = PackageSources.from_package(pkg, snap.ref, sources, strings)! {
+            _ => return error ManifestErr.ParseFailed,
+        }
+        -- Mount ONLY the 5 bootstrap packages (`attrs`, `verification`, `builtin`, `meta`, `build`).
+        -- `std` is strictly excluded from configuration evaluation by default!
+        for j in 0usize..sysroot_count {
+            let dep = graph.packages[j];
+            continue while i == j;
+            let alias = strings.intern(dep.name.as_str())! {
+                _ => return error ManifestErr.ExpansionLimit,
+            }
+            ps.add_dependency(alias, dep.id.*, .fallback = true);
+        }
+        packages.push(ps);
+    }
+    (packages, sysroot_count, sys5_hash.finish_256())
+}
+
+const CFG5_PROTO_LINK: u32 = 10u32;
+const CFG5_PROTO_FILE_RANGE: u32 = 11u32;
+const CFG5_PROTO_DERIVED_RANGE: u32 = 13u32;
+
+fn cfg5_flimg_path(cache_dir: str, key: Digest256) -> String {
+    var bytes = key.bytes;
+    let hex = crypto_hash.to_hex(bytes.as_slice());
+    std.fmt.format("{}/{}.cfg5.flimg", cache_dir, hex.as_str())
+}
+
+fn cfg5_flres_path(cache_dir: str, key: Digest256) -> String {
+    var bytes = key.bytes;
+    let hex = crypto_hash.to_hex(bytes.as_slice());
+    std.fmt.format("{}/{}.cfg5.flres", cache_dir, hex.as_str())
+}
+
+fn compute_cfg5_key(sysroot_dir: str, opts: SessionOptions) -> !ManifestErr Digest256 {
+    var builder = ManifestGraphBuilder.new()!;
+    builder.load_sysroot_5(sysroot_dir)!;
+    let sysroot_count = builder.sysroot_count();
+    let graph = builder.finish(0usize)!;
+    var sys5_hash = Blake3Hasher.new();
+    sys5_hash.write_str("luna.cfg5-bootstrap.v2");
+    var abi = compiler_abi_hash(opts.target).bytes;
+    sys5_hash.write_bytes(abi.as_slice());
+    feed_str(sys5_hash.ref, opts.build_mode'tag_name);
+    var disk = Vfs.new();
+    for i in 0usize..sysroot_count {
+        let pkg = graph.packages[i];
+        var owned_files = Vec<String>.new();
+        let root = Path.new(pkg.entry_file.as_str()).parent().unwrap().as_str();
+        project.directory(root, owned_files.ref, 0usize, .exclude_scripts = true)! {
+            _ => return error ManifestErr.MissingSysroot,
+        }
+        owned_files.as_slice().sort_unstable_by(|a, b| a.cmp_ref(b));
+        var file_slices = Vec<str>.with_capacity(owned_files.len());
+        for fi in 0usize..owned_files.len() {
+            file_slices.push(owned_files[fi].as_str());
+        }
+        let snap = disk.snapshot(file_slices.as_slice())! {
+            _ => return error ManifestErr.MissingSysroot,
+        }
+        feed_str(sys5_hash.ref, pkg.name.as_str());
+        sys5_hash.write_u64(snap.len().as(u64));
+        for si in 0usize..snap.len() {
+            feed_str(sys5_hash.ref, snap.path(si).unwrap_or(""));
+            let txt = snap.text_at(si)! {
+                _ => "",
+            }
+            feed_str(sys5_hash.ref, txt);
+        }
+    }
+    sys5_hash.finish_256()
+}
+
+fn publish_cfg5_bootstrap(
+    sysroot_dir: str,
+    opts: SessionOptions,
+    sys5_key: Digest256,
+    cache_dir: str,
+) -> bool {
+    std.fs.create_dir_all(cache_dir)! {
+        _ => return false,
+    }
+    var builder = ManifestGraphBuilder.new()! {
+        _ => return false,
+    }
+    builder.load_sysroot_5(sysroot_dir)! {
+        _ => return false,
+    }
+    let sysroot_count = builder.sysroot_count();
+    let graph = builder.finish(0usize)! {
+        _ => return false,
+    }
+
+    var items = luna_elab.LanguageItems.new();
+    var up_sources = SourceMap.new();
+    var up_fc = Fcu.new(opts.target);
+    var packages = Vec<PackageSources>.new();
+    var disk = Vfs.new();
+    for i in 0usize..sysroot_count {
+        let pkg = graph.packages[i];
+        var owned_files = Vec<String>.new();
+        let root = Path.new(pkg.entry_file.as_str()).parent().unwrap().as_str();
+        project.directory(root, owned_files.ref, 0usize, .exclude_scripts = true)! {
+            _ => return false,
+        }
+        owned_files.as_slice().sort_unstable_by(|a, b| a.cmp_ref(b));
+        var file_slices = Vec<str>.with_capacity(owned_files.len());
+        for fi in 0usize..owned_files.len() {
+            file_slices.push(owned_files[fi].as_str());
+        }
+        let snap = disk.snapshot(file_slices.as_slice())! {
+            _ => return false,
+        }
+        var ps = PackageSources.from_package(pkg, snap.ref, up_sources.ref, up_fc.ref.strings)! {
+            _ => return false,
+        }
+        for j in 0usize..sysroot_count {
+            let dep = graph.packages[j];
+            continue while i == j;
+            let alias = up_fc.ref.strings.intern(dep.name.as_str())! {
+                _ => return false,
+            }
+            ps.add_dependency(alias, dep.id.*, .fallback = true);
+        }
+        packages.push(ps);
+    }
+
+    var up_diags = Vec<CompilerDiag>.new();
+    let built_res = luna_resolve.build_package_set_observed(packages.as_slice(), up_sources.ref, up_fc.ref.strings)# {
+        luna_resolve.stop_resolution() => false,
+        luna_base.emit_diag(d) => frontend.record(up_diags.ref, d),
+    }
+    let built = built_res! {
+        _ => return false,
+    }
+    return false while has_errors(up_diags.ref) or not built.base.tree.expansions.is_empty();
+
+    let next_decl_raw = built.base.next_decl_raw;
+    let next_scope_raw = built.base.next_scope_raw;
+    var up_scope = luna_resolve.ResolvedPackageSet { tree: built.base.tree, upstream_decl_end: 0u32 }
+    var up_asts = built.asts;
+
+    var up_files = Vec<luna_hir.FileHir>.new();
+    for i in 0usize..up_sources.len() {
+        let raw = FileId.from_raw(i.as(u32)).unwrap();
+        let file = up_scope.tree.expanded_file(raw);
+        let module? = up_scope.tree.module_for_file(file) else { continue; }
+        let pkg = up_scope.tree.get(module).unwrap().pkg;
+        if up_asts.take<up_sources.ref, file>(module) is cached? do {
+            var tree = cached;
+            up_files.push(lowering.lower(tree.ref, up_scope.ref, up_fc.ref.strings, pkg, module, up_diags.ref));
+            continue;
+        }
+        var tokens = frontend.scan<up_sources.ref, file>(up_fc.ref.strings, up_diags.ref)! {
+            _ => return false,
+        }
+        var tree = frontend.parse(tokens.ref, up_fc.ref.strings, up_diags.ref);
+        up_files.push(lowering.lower(tree.ref, up_scope.ref, up_fc.ref.strings, pkg, module, up_diags.ref));
+    }
+    up_asts.clear();
+    return false while has_errors(up_diags.ref) or up_files.is_empty();
+    let orig_file_count = up_files.len();
+
+    var attrs_root: ?ModuleId = null;
+    var builtin_root: ?ModuleId = null;
+    for i in 0usize..sysroot_count {
+        let pkg = packages[i];
+        let name = up_fc.ref.strings.get(pkg.name.*).unwrap_or("");
+        name match {
+            "builtin" => builtin_root = up_scope.tree.package_root(pkg.pkg.*),
+            "attrs" => attrs_root = up_scope.tree.package_root(pkg.pkg.*),
+            _ => {},
+        }
+    }
+
+    var names = Vec<SymId>.new();
+    for i in 0usize..sysroot_count {
+        names.push(packages[i].name.*);
+    }
+    var paths = Vec<SymId>.new();
+    for i in 0usize..up_scope.tree.modules.len() {
+        let node = up_scope.tree.modules.get(i).unwrap();
+        var path = String.new();
+        if node.parent is parent? do {
+            let prefix = paths.get(parent.index()).unwrap();
+            path.push_str(up_fc.ref.strings.get(prefix).unwrap());
+            path.push_str(".");
+        }
+        path.push_str(up_fc.ref.strings.get(node.name).unwrap());
+        paths
+            .push(
+                up_fc.ref.strings.intern(path.as_str())! {
+                    _ => return false,
+                },
+            );
+    }
+
+    var wt_diags = Vec<CompilerDiag>.new();
+    let wt_res = luna_elab.expand_where_templates(up_fc.ref, up_files.as_slice())# {
+        luna_base.emit_diag(d) => frontend.record(wt_diags.ref, d),
+    }
+    return false while (wt_res matches error _) or has_errors(wt_diags.ref);
+
+    var problems = Vec<CompilerDiag>.new();
+    var generated = derivations.expand(up_fc.ref, up_files.as_slice(), problems.ref)! {
+        _ => return false,
+    }
+    return false while not problems.is_empty();
+    up_files.append(generated.ref);
+
+    var mod_pkg_keys = Vec<Digest128>.with_capacity(paths.len());
+    for i in 0usize..paths.len() {
+        let node = up_scope.tree.modules.get(i).unwrap();
+        mod_pkg_keys.push(packages[node.pkg.index()].identity.*);
+    }
+    up_fc.ref.decls.bind_module_paths(paths.as_slice(), .packages = mod_pkg_keys.as_slice());
+
+    var links = Vec<?DeclId>.new();
+    var ranges = Vec<ExtraSlice>.new();
+    var deferred_sources = Vec<luna_resolve.FlresDeferredSource>.new();
+    var protocols = Vec<luna_resolve.FlresProtocolEntry>.new();
+    for i in 0usize..up_files.len() {
+        let range = ingest_file(up_fc.ref, up_files[i]);
+        let input = UnitInput.new(up_files[i], range).unwrap();
+        project.link_owners(input, links.ref)! {
+            _ => return false,
+        }
+        luna_elab.prepare_literals(up_fc.ref, input);
+        ranges.push(range);
+        if range.len() > 0u32 {
+            let start_decl = DeclId.new(range.start()).unwrap();
+            let f = up_files[i];
+            deferred_sources
+                .push(
+                    luna_resolve.FlresDeferredSource {
+                        decl: start_decl,
+                        file: f.file.*,
+                        pkg: f.pkg.*,
+                        module: f.module.*,
+                    },
+                );
+            let pkind = if i < orig_file_count {
+                CFG5_PROTO_FILE_RANGE
+            } else {
+                CFG5_PROTO_DERIVED_RANGE
+            }
+            protocols
+                .push(
+                    luna_resolve.FlresProtocolEntry {
+                        kind: pkind,
+                        key: SymId.empty,
+                        decl: start_decl,
+                        aux: range.len(),
+                    },
+                );
+        }
+    }
+    for i in 0usize..up_files.len() {
+        let _ = luna_elab.publish_where_templates(up_fc.ref, up_files[i], ranges[i].*, .links = links.ref);
+    }
+
+    let isa = native_attrs.effective_isa_features_for(opts.backend, opts);
+    let mask = native_attrs.target_feature_mask(opts);
+    let enabled = native_attrs.effective_feature_names(isa, mask);
+    let snapshot = BuildInputs.capture(up_fc.ref, opts.build_mode, .enabled = enabled.as_slice())! {
+        _ => return false,
+    }
+    let source_names = luna_elab.SourceNames.collect(up_files.as_slice(), ranges.as_slice());
+    var memo = luna_comptime.ComptimeMemo.new();
+    let pkg_names_col = luna_elab.NameColumn { values: names };
+    let mod_names_col = luna_elab.NameColumn { values: paths };
+    do {
+        var inputs = Vec<UnitInput>.new();
+        for i in 0usize..up_files.len() {
+            var input = UnitInput.new(up_files[i], ranges[i].*).unwrap();
+            input.build_inputs = snapshot;
+            input.source_names = source_names.ref;
+            input.links = links.ref;
+            input.memo = memo.ref;
+            input.files = up_files.as_slice();
+            input.ranges = ranges.as_slice();
+            input.sysroot_count = sysroot_count;
+            input.builtin_root = builtin_root;
+            input.attrs_root = attrs_root;
+            input.package_names = pkg_names_col.ref;
+            input.module_names = mod_names_col.ref;
+            input.package_name = pkg_names_col.values.get(up_files[i].pkg.*.index());
+            input.module_name = mod_names_col.values.get(up_files[i].module.*.index());
+            inputs.push(input);
+        }
+        if inputs.get(0usize) is first? do {
+            items = luna_elab.LanguageItems.collect(up_fc.ref, first);
+            up_fc.async_spawn_task = items.ref.async_spawn_task();
+        }
+        for i in 0usize..inputs.len() {
+            inputs[i].language_items.* = items.ref;
+        }
+        analyze(
+            up_fc.ref,
+            inputs.ref,
+            opts.jobs,
+            10_000_000u64,
+            false,
+            .test_roots = Slice<PackageId>.empty(),
+        )! {
+            _ => return false,
+        }
+    }
+
+    var up_reported = up_fc.ref.take_diagnostics().sorted(up_sources.ref);
+    return false while has_errors(up_reported.ref);
+
+    let item_records = items.export_records();
+    for i in 0usize..item_records.len() {
+        let (kind, key, decl, aux) = item_records.get(i).unwrap();
+        protocols.push(luna_resolve.FlresProtocolEntry { kind: kind, key: key, decl: decl, aux: aux });
+    }
+    let link_limit = if next_decl_raw.as(usize) < links.len() {
+        next_decl_raw.as(usize)
+    } else {
+        links.len()
+    }
+    for i in 0usize..link_limit {
+        let mapped? = links.get(i).unwrap() else { continue; }
+        protocols
+            .push(
+                luna_resolve.FlresProtocolEntry {
+                    kind: CFG5_PROTO_LINK,
+                    key: SymId.empty,
+                    decl: mapped,
+                    aux: i.as(u32),
+                },
+            );
+    }
+
+    let last_up_pkg = packages[sysroot_count - 1usize].pkg.*;
+    let flimg_path = cfg5_flimg_path(cache_dir, sys5_key);
+    let flimg_merkle = up_fc
+        .ref
+        .export_flimg(
+            last_up_pkg,
+            flimg_path.as_str(),
+            .include_all_bodies = true,
+            .durability_fsync = false,
+            .jobs = opts.jobs.as(usize),
+        )! {
+        _ => return false,
+    }
+
+    var up_base = luna_resolve.PackageSetBase {
+        tree: up_scope.tree,
+        next_decl_raw: next_decl_raw,
+        next_scope_raw: next_scope_raw,
+    }
+    var template_words = Vec<u32>.with_capacity(up_files.len() * 256usize);
+    for i in 0usize..up_files.len() {
+        let range = ranges.get(i).unwrap();
+        continue while range.len() == 0u32;
+        let at = template_words.len();
+        template_words.push(0u32);
+        luna_hir.append_hir_words(up_files[i], template_words.ref);
+        template_words.set(at, (template_words.len() - at - 1usize).as(u32));
+    }
+    var template_symbols = Vec<SymId>.with_capacity(up_fc.ref.strings.len());
+    for i in 0usize..up_fc.ref.strings.len() {
+        template_symbols.push(SymId.new(i.as(u32)).unwrap());
+    }
+    var meta = luna_resolve.FlresMeta {
+        abi_hash: compiler_abi_hash(opts.target),
+        upstream_key: sys5_key,
+        flimg_merkle: flimg_merkle,
+        standalone: items.is_standalone(),
+        sysroot_count: sysroot_count.as(u32),
+        upstream_decl_end: up_fc.ref.decls.len().as(u32),
+        builtin_root: builtin_root,
+        attrs_root: attrs_root,
+        std_pkg: null,
+        protocols: protocols,
+        deferred_sources: deferred_sources,
+        package_names: pkg_names_col.values,
+        module_paths: mod_names_col.values,
+        template_symbols: template_symbols,
+        template_words: template_words,
+    }
+    let flres_path = cfg5_flres_path(cache_dir, sys5_key);
+    let flres_jobs = (requests.effective_workers(opts.jobs)! {
+        _ => 1usize,
+    }).as(u16);
+    luna_resolve
+        .write_flres_file(
+            flres_path.as_str(),
+            up_base.ref,
+            meta.ref,
+            up_sources.ref,
+            up_fc.ref.strings,
+            .jobs = flres_jobs,
+        )! {
+        _ => return false,
+    }
+    true
+}
+
+fn try_evaluate_flurry_const_mounted(
+    source: str,
+    manifest_path: str,
+    sysroot_dir: str,
+    opts: SessionOptions,
+    cache_dir: str,
+    target_const_name: str,
+    fc: *Fcu,
+    .detail: ?*String = null,
+) -> !ManifestErr ?Tuple<TermId, TermId> {
+    return null while cache_dir.is_empty();
+    let sys5_key = compute_cfg5_key(sysroot_dir, opts)!;
+    let flres_path = cfg5_flres_path(cache_dir, sys5_key);
+    let flimg_path = cfg5_flimg_path(cache_dir, sys5_key);
+    if not std.fs.path_exists(flres_path.as_str()) or not std.fs.path_exists(flimg_path.as_str()) {
+        return null while not publish_cfg5_bootstrap(sysroot_dir, opts, sys5_key, cache_dir);
+    }
+
+    var sources = SourceMap.new();
+    let abi = compiler_abi_hash(opts.target);
+    let flres_jobs = (requests.effective_workers(opts.jobs)! {
+        _ => 1usize,
+    }).as(u16);
+    let bundle = luna_resolve
+        .read_flres_file(
+            flres_path.as_str(),
+            sources.ref,
+            fc.strings,
+            .expected_abi = abi,
+            .expected_key = sys5_key,
+            .jobs = flres_jobs,
+            .defer_templates = true,
+        )! {
+        _ => return null,
+    }
+    fc.mount_upstream_flimg(flimg_path.as_str(), bundle.meta.flimg_merkle)! {
+        _ => return null,
+    }
+    let upstream_decl_end = bundle.meta.upstream_decl_end;
+    return null while fc.decls.first_local() != upstream_decl_end;
+
+    let sysroot_count = bundle.meta.sysroot_count.as(usize);
+    let cfg_pkg_id = PackageId.from_index(sysroot_count).ok_or(ManifestErr.ExpansionLimit)!;
+    let cfg_name = fc.strings.intern("__luna_config")! {
+        _ => return error ManifestErr.ExpansionLimit,
+    }
+    let cfg_file = sources.add(manifest_path, source);
+    var cfg_ps = PackageSources.new(
+        cfg_pkg_id,
+        cfg_name,
+        cfg_file,
+        .auto_prelude = true,
+    );
+    cfg_ps.identity = Digest128.hash_str(manifest_path);
+    for j in 0usize..sysroot_count {
+        let dep_name = bundle.meta.package_names[j].*;
+        let dep_id = PackageId.from_index(j).unwrap();
+        cfg_ps.add_dependency(dep_name, dep_id, .fallback = true);
+    }
+    let base = bundle.base;
+    let resolved_item_count = base.next_decl_raw.as(usize);
+    let user_pkgs = [cfg_ps];
+    var diags = Vec<CompilerDiag>.new();
+    let extend_res = luna_resolve.extend_package_set_observed(base, user_pkgs.as_slice(), sources.ref, fc.strings)# {
+        luna_resolve.stop_resolution() => false,
+        luna_base.emit_diag(d) => frontend.record(diags.ref, d),
+    }
+    let extended = extend_res! {
+        _ => {
+            if detail is out? do {
+                if not diags.is_empty() {
+                    out.* = String.from_str(diags[0usize].message.as_str());
+                }
+            }
+            return error ManifestErr.ParseFailed;
+        },
+    }
+    if has_errors(diags.ref) {
+        if detail is out? do {
+            if not diags.is_empty() {
+                out.* = String.from_str(diags[0usize].message.as_str());
+            }
+        }
+        return error ManifestErr.ParseFailed;
+    }
+
+    var scope = extended.scope;
+    var asts = extended.asts;
+    let cfg_mod = scope.tree.module_for_file(cfg_file).ok_or(ManifestErr.ParseFailed)!;
+    var cfg_hir = if asts.take<sources.ref, cfg_file>(cfg_mod) is cached? do {
+        var tree = cached;
+        lowering.lower(tree.ref, scope.ref, fc.strings, cfg_pkg_id, cfg_mod, diags.ref)
+    } else {
+        var tokens = frontend.scan<sources.ref, cfg_file>(fc.strings, diags.ref)! {
+            _ => return error ManifestErr.ParseFailed,
+        }
+        var tree = frontend.parse(tokens.ref, fc.strings, diags.ref);
+        lowering.lower(tree.ref, scope.ref, fc.strings, cfg_pkg_id, cfg_mod, diags.ref)
+    }
+    asts.clear();
+    return error ManifestErr.ParseFailed while has_errors(diags.ref);
+
+    let original_files = sources.len();
+    var links = Vec<?DeclId>.with_capacity(resolved_item_count);
+    for _ in 0usize..resolved_item_count {
+        links.push(null);
+    }
+    var item_records = Vec<Tuple<u32, SymId, DeclId, u32>>.new();
+    for i in 0usize..bundle.meta.protocols.len() {
+        let p = bundle.meta.protocols.get(i).unwrap();
+        if luna_elab.LanguageItems.is_record(p.kind) {
+            item_records.push((p.kind, p.key, p.decl, p.aux));
+        } else if p.kind == CFG5_PROTO_LINK {
+            let idx = p.aux.as(usize);
+            if idx < resolved_item_count {
+                links[idx].* = p.decl;
+            }
+        }
+    }
+
+    var metadata = bundle.meta;
+    var upstream_files = Vec<pipeline_session.UpstreamFileEntry>.new();
+    var upstream_derived = Vec<pipeline_session.UpstreamDerivedEntry>.new();
+    metadata.ref.load_templates(flres_path.as_str(), flres_jobs)! {
+        _ => return null,
+    }
+    var hydration = pipeline_session.HydrationIndex {
+        template_symbols: metadata.template_symbols,
+        template_words: metadata.template_words,
+    }
+    var cursor = 0usize;
+    if not hydration.template_words.is_empty() {
+        for i in 0usize..metadata.deferred_sources.len() {
+            let d = metadata.deferred_sources[i].decl.*;
+            let size = hydration.template_words.get(cursor).ok_or(ManifestErr.ParseFailed)!;
+            cursor += 1usize;
+            return null while size.as(usize) > hydration.template_words.len() - cursor;
+            let slice = ExtraSlice.new(cursor.as(u32), size).ok_or(ManifestErr.ParseFailed)!;
+            let _ = hydration.templates.insert(d.index(), slice);
+            cursor += size.as(usize);
+        }
+        return null while cursor != hydration.template_words.len();
+    }
+    var def_cursor = 0usize;
+    for i in 0usize..metadata.protocols.len() {
+        let p = metadata.protocols.get(i).unwrap();
+        if p.kind == CFG5_PROTO_FILE_RANGE {
+            continue while def_cursor >= metadata.deferred_sources.len();
+            let def = metadata.deferred_sources.get(def_cursor).unwrap();
+            def_cursor += 1usize;
+            let range? = ExtraSlice.new(p.decl.raw_u32(), p.aux) else { continue; }
+            let path = String.from_str(sources.name(def.file).unwrap_or(""));
+            let _ = hydration.source_rows.insert(def.file.index(), upstream_files.len());
+            hydration.generated.push(Vec<usize>.new());
+            upstream_files
+                .push(
+                    pipeline_session.UpstreamFileEntry {
+                        range: range,
+                        file: def.file,
+                        pkg: def.pkg,
+                        module: def.module,
+                        path: path,
+                        is_deriver: false,
+                    },
+                );
+        } else if p.kind == CFG5_PROTO_DERIVED_RANGE {
+            continue while def_cursor >= metadata.deferred_sources.len();
+            let def = metadata.deferred_sources.get(def_cursor).unwrap();
+            def_cursor += 1usize;
+            let range? = ExtraSlice.new(p.decl.raw_u32(), p.aux) else { continue; }
+            let ui? = hydration.source_rows.get(def.file.index()) else { continue; }
+            let ord = hydration.generated[ui].len();
+            hydration.generated[ui].push(upstream_derived.len());
+            upstream_derived
+                .push(
+                    pipeline_session.UpstreamDerivedEntry {
+                        range: range,
+                        source_file: def.file,
+                        pkg: def.pkg,
+                        module: def.module,
+                        ordinal: ord,
+                    },
+                );
+        }
+    }
+
+    var paths = Vec<SymId>.new();
+    for i in 0usize..scope.tree.modules.len() {
+        let node = scope.tree.modules.get(i).unwrap();
+        var path = String.new();
+        if node.parent is parent? do {
+            let prefix = paths.get(parent.index()).unwrap();
+            path.push_str(fc.strings.get(prefix).unwrap());
+            path.push_str(".");
+        }
+        path.push_str(fc.strings.get(node.name).unwrap());
+        paths
+            .push(
+                fc.strings.intern(path.as_str())! {
+                    _ => return error ManifestErr.ExpansionLimit,
+                },
+            );
+    }
+    var mod_pkg_keys = Vec<Digest128>.with_capacity(paths.len());
+    for i in 0usize..paths.len() {
+        let node = scope.tree.modules.get(i).unwrap();
+        let key = if node.pkg == cfg_pkg_id {
+            Digest128.hash_str(manifest_path)
+        } else {
+            Digest128.hash_str(fc.strings.get(metadata.package_names[node.pkg.index()].*).unwrap_or(""))
+        }
+        mod_pkg_keys.push(key);
+    }
+    fc.decls.bind_module_paths(paths.as_slice(), .packages = mod_pkg_keys.as_slice());
+
+    var all_files = Vec<luna_hir.FileHir>.new();
+    all_files.push(cfg_hir);
+    var wt_diags = Vec<CompilerDiag>.new();
+    let wt_res = luna_elab
+        .expand_where_templates(fc, all_files.as_slice(), .links = links.as_slice())# {
+        luna_base.emit_diag(d) => frontend.record(wt_diags.ref, d),
+    }
+    return error ManifestErr.ParseFailed while (wt_res matches error _) or has_errors(wt_diags.ref);
+
+    var all_ranges = Vec<ExtraSlice>.new();
+    var seeds = Vec<DeclId>.new();
+    var ref_names = std.collections.HashMap<SymId, bool>.new();
+    var target_decl: ?DeclId = null;
+    let user_file_count = all_files.len();
+    for i in 0usize..user_file_count {
+        let range = ingest_file(fc, all_files[i]);
+        let input = UnitInput.new(all_files[i], range).unwrap();
+        project.link_owners(input, links.ref)! {
+            _ => return error ManifestErr.ParseFailed,
+        }
+        luna_elab.prepare_literals(fc, input);
+        for j in 0usize..range.len_usize() {
+            let owner = input.hir.owners_slice()[j].*;
+            continue while owner.lexical_parent.is_some();
+            continue while owner.item_tag != .const_def;
+            if fc.strings.get(owner.name) == target_const_name {
+                return error ManifestErr.ParseFailed while owner.visibility != .public
+                    or target_decl.is_some();
+                target_decl = input.decl(j);
+            }
+        }
+        all_ranges.push(range);
+        pipeline_session
+            .scan_hir_refs(
+                all_files[i],
+                links.as_slice(),
+                upstream_decl_end,
+                true,
+                seeds.ref,
+                ref_names.ref,
+            );
+    }
+    for i in 0usize..user_file_count {
+        let _ = luna_elab.publish_where_templates(fc, all_files[i], all_ranges[i].*, .links = links.ref);
+    }
+    let root_decl? = target_decl else { return error ManifestErr.ParseFailed; }
+
+    for i in 0usize..item_records.len() {
+        let (kind, _, decl, aux) = item_records.get(i).unwrap();
+        if kind <= 3u32 {
+            if aux == 0u32 {
+                seeds.push(decl);
+            }
+        } else {
+            seeds.push(decl);
+            if kind == 5u32 {
+                if DeclId.new(aux) is rt_decl? do {
+                    seeds.push(rt_decl);
+                }
+            }
+        }
+    }
+    if fc.simd_storage() is simd_d? do {
+        seeds.push(simd_d);
+    }
+    let _ = pipeline_session
+        .hydrate_closure(
+            hydration.ref,
+            fc,
+            scope.ref,
+            all_files.ref,
+            all_ranges.ref,
+            links.ref,
+            upstream_files.ref,
+            upstream_derived.ref,
+            upstream_decl_end,
+            seeds.as_slice(),
+            ref_names.ref,
+            sources.ref,
+            original_files,
+            false,
+        )! {
+        _ => return null,
+    }
+
+    let items = luna_elab.LanguageItems.from_records(metadata.standalone, item_records.as_slice());
+    fc.async_spawn_task.* = items.ref.async_spawn_task();
+
+    let isa = native_attrs.effective_isa_features_for(opts.backend, opts);
+    let mask = native_attrs.target_feature_mask(opts);
+    let enabled = native_attrs.effective_feature_names(isa, mask);
+    let snapshot = BuildInputs.capture(fc, opts.build_mode, .enabled = enabled.as_slice())! {
+        _ => return error ManifestErr.ParseFailed,
+    }
+    var cfg_mount = BuildMount.for_config_phase(snapshot);
+    cfg_mount
+        .register_package(
+            fc,
+            cfg_pkg_id,
+            Digest128.hash_str(manifest_path),
+            opts.build_mode,
+            opts.target,
+            enabled.as_slice(),
+            Vec<luna_elab.FeatureValueEntry>.new(),
+            Vec<luna_elab.DirectDepBinding>.new(),
+        )! {
+        _ => return error ManifestErr.ParseFailed,
+    }
+
+    var names = Vec<SymId>.with_capacity(sysroot_count + 1usize);
+    for j in 0usize..sysroot_count {
+        names.push(metadata.package_names[j].*);
+    }
+    names.push(cfg_name);
+    let pkg_names_col = luna_elab.NameColumn { values: names }
+    let mod_names_col = luna_elab.NameColumn { values: paths }
+    let user_start = all_files.len() - user_file_count;
+    let source_names = luna_elab
+        .SourceNames
+        .collect(all_files.as_slice(), all_ranges.as_slice(), .local_start = user_start);
+    var memo = luna_comptime.ComptimeMemo.new();
+
+    var inputs = Vec<UnitInput>.new();
+    for i in user_start..all_files.len() {
+        var input = UnitInput.new(all_files[i], all_ranges[i].*).unwrap();
+        input.build_inputs = snapshot;
+        input.build_mount = cfg_mount.ref;
+        input.source_names = source_names.ref;
+        input.links = links.ref;
+        input.memo = memo.ref;
+        input.files = all_files.as_slice();
+        input.ranges = all_ranges.as_slice();
+        input.sysroot_count = sysroot_count;
+        input.builtin_root = metadata.builtin_root;
+        input.attrs_root = metadata.attrs_root;
+        input.package_names = pkg_names_col.ref;
+        input.module_names = mod_names_col.ref;
+        input.package_name = pkg_names_col.values.get(all_files[i].pkg.*.index());
+        input.module_name = mod_names_col.values.get(all_files[i].module.*.index());
+        input.language_items = items.ref;
+        inputs.push(input);
+    }
+
+    let mentions_future_build_api =
+        source.contains("build.package_metadata") or source.contains("build.features");
+    let run_res = analyze(
+        fc,
+        inputs.ref,
+        opts.jobs,
+        10_000_000u64,
+        false,
+        .test_roots = Slice<PackageId>.empty(),
+    );
+    let reported = fc.take_diagnostics().sorted(sources.ref);
+    if (run_res matches error _) or has_errors(reported.ref) {
+        if mentions_future_build_api {
+            if detail is out? do {
+                out.* = String
+                    .from_str(
+                        "configuration cycle: manifest cannot observe unresolved `build.features` or `build.package_metadata` during bootstrap",
+                    );
+            }
+            return error ManifestErr.ConfigCycle;
+        }
+        if detail is out? do {
+            if not reported.is_empty() {
+                out.* = String.from_str(reported[0usize].message.as_str());
+            }
+        }
+        return error ManifestErr.ParseFailed;
+    }
+
+    let sig = (fc.signature(root_decl)! {
+        _ => return error ManifestErr.ParseFailed,
+    })
+        .ok_or(ManifestErr.ParseFailed)!
+        .term();
+    let existing_const = fc.const_value(root_decl)! {
+        _ => return error ManifestErr.ParseFailed,
+    }
+    let const_val = if existing_const is cached? do {
+        cached.term()
+    } else {
+        let root_input = inputs[0usize].*.for_decl(root_decl).ok_or(ManifestErr.ParseFailed)!;
+        var pt = luna_fcu.PerThread<fc>.new(0u16);
+        var eval_failed = false;
+        let evaluated = luna_elab.elaborate_const_val(pt.ref, root_input, root_decl)# {
+            luna_base.emit_diag(d) => {
+                if d.severity == .error_sev {
+                    eval_failed = true;
+                    if detail is out? do {
+                        out.* = String.from_str(d.message.as_str());
+                    }
+                }
+            },
+        }
+        if eval_failed or (evaluated matches error _) {
+            if mentions_future_build_api {
+                return error ManifestErr.ConfigCycle;
+            }
+            return error ManifestErr.ParseFailed;
+        }
+        let val_res = evaluated! {
+            _ => return error ManifestErr.ParseFailed,
+        }
+        val_res
+    };
+    (const_val, sig)
+}
+
+fn evaluate_flurry_const(
+    source: str,
+    manifest_path: str,
+    sysroot_dir: str,
+    opts: SessionOptions,
+    cache_dir: str,
+    target_const_name: str,
+    fc: *Fcu,
+    .detail: ?*String = null,
+) -> !ManifestErr Tuple<TermId, TermId> {
+    if
+        try_evaluate_flurry_const_mounted(
+            source,
+            manifest_path,
+            sysroot_dir,
+            opts,
+            cache_dir,
+            target_const_name,
+            fc,
+            .detail = detail,
+        )! is mounted?
+    do {
+        return mounted;
+    }
+    var sources = SourceMap.new();
+    let (packages, sysroot_count, sys5_key) =
+        build_5pkg_bootstrap_project(source, manifest_path, sysroot_dir, opts, sources.ref, fc.strings)!;
+    let total_files = sources.len();
+    let cfg_pkg_idx = packages.len() - 1usize;
+    let cfg_pkg_id = packages[cfg_pkg_idx].pkg.*;
+
+    -- Build or mount the cached 5-package bootstrap image when cache_dir is available.
+    var diags = Vec<CompilerDiag>.new();
+    let built = luna_resolve.build_package_set_observed(packages.as_slice(), sources.ref, fc.strings)# {
+        luna_resolve.stop_resolution() => false,
+        luna_base.emit_diag(d) => frontend.record(diags.ref, d),
+    }
+    let resolved = built! {
+        _ => {
+            if detail is out? do {
+                out.* = String.from_str("failed to resolve configuration manifest against 5-package bootstrap");
+            }
+            return error ManifestErr.ParseFailed;
+        },
+    }
+    if has_errors(diags.ref) {
+        if detail is out? do {
+            if not diags.is_empty() {
+                out.* = String.from_str(diags[0usize].message.as_str());
+            }
+        }
+        return error ManifestErr.ParseFailed;
+    }
+
+    var scope = luna_resolve.ResolvedPackageSet { tree: resolved.base.tree, upstream_decl_end: 0u32 }
+    var asts = resolved.asts;
+    var files = Vec<luna_hir.FileHir>.new();
+    for i in 0usize..total_files {
+        let raw = FileId.from_raw(i.as(u32)).unwrap();
+        let file = scope.tree.expanded_file(raw);
+        let module? = scope.tree.module_for_file(file) else { continue; }
+        let pkg = scope.tree.get(module).unwrap().pkg;
+        if asts.take<sources.ref, file>(module) is cached? do {
+            var tree = cached;
+            files.push(lowering.lower(tree.ref, scope.ref, fc.strings, pkg, module, diags.ref));
+            continue;
+        }
+        var tokens = frontend.scan<sources.ref, file>(fc.strings, diags.ref)! {
+            _ => return error ManifestErr.ParseFailed,
+        }
+        var tree = frontend.parse(tokens.ref, fc.strings, diags.ref);
+        files.push(lowering.lower(tree.ref, scope.ref, fc.strings, pkg, module, diags.ref));
+    }
+    asts.clear();
+    return error ManifestErr.ParseFailed while has_errors(diags.ref);
+
+    var attrs_root: ?ModuleId = null;
+    var builtin_root: ?ModuleId = null;
+    for i in 0usize..sysroot_count {
+        let pkg = packages[i];
+        let name = fc.strings.get(pkg.name.*).unwrap_or("");
+        name match {
+            "builtin" => builtin_root = scope.tree.package_root(pkg.pkg.*),
+            "attrs" => attrs_root = scope.tree.package_root(pkg.pkg.*),
+            _ => {},
+        }
+    }
+
+    var names = Vec<SymId>.new();
+    for i in 0usize..packages.len() {
+        names.push(packages[i].name.*);
+    }
+    var paths = Vec<SymId>.new();
+    for i in 0usize..scope.tree.modules.len() {
+        let node = scope.tree.modules.get(i).unwrap();
+        var path = String.new();
+        if node.parent is parent? do {
+            let prefix = paths.get(parent.index()).unwrap();
+            path.push_str(fc.strings.get(prefix).unwrap());
+            path.push_str(".");
+        }
+        path.push_str(fc.strings.get(node.name).unwrap());
+        paths
+            .push(
+                fc.strings.intern(path.as_str())! {
+                    _ => return error ManifestErr.ExpansionLimit,
+                },
+            );
+    }
+
+    var wt_diags = Vec<CompilerDiag>.new();
+    let wt_res = luna_elab.expand_where_templates(fc, files.as_slice())# {
+        luna_base.emit_diag(d) => frontend.record(wt_diags.ref, d),
+    }
+    return error ManifestErr.ParseFailed while (wt_res matches error _) or has_errors(wt_diags.ref);
+
+    var deriv_problems = Vec<CompilerDiag>.new();
+    var generated = derivations.expand(fc, files.as_slice(), deriv_problems.ref)! {
+        _ => return error ManifestErr.ParseFailed,
+    }
+    if not deriv_problems.is_empty() {
+        if detail is out? do {
+            out.* = String.from_str(deriv_problems[0usize].message.as_str());
+        }
+        return error ManifestErr.ParseFailed;
+    }
+    files.append(generated.ref);
+
+    var mod_pkg_keys = Vec<Digest128>.with_capacity(paths.len());
+    for i in 0usize..paths.len() {
+        let node = scope.tree.modules.get(i).unwrap();
+        let pkg_idx = node.pkg.index();
+        let key = if pkg_idx < packages.len() {
+            packages[pkg_idx].identity.*
+        } else {
+            Digest128.ZERO
+        }
+        mod_pkg_keys.push(key);
+    }
+    fc.decls.bind_module_paths(paths.as_slice(), .packages = mod_pkg_keys.as_slice());
+
+    var links = Vec<?DeclId>.new();
+    var ranges = Vec<ExtraSlice>.new();
+    var target_decl: ?DeclId = null;
+    for i in 0usize..files.len() {
+        let range = ingest_file(fc, files[i]);
+        let input = UnitInput.new(files[i], range).unwrap();
+        project.link_owners(input, links.ref)! {
+            _ => return error ManifestErr.ParseFailed,
+        }
+        luna_elab.prepare_literals(fc, input);
+        if input.hir.pkg.* == cfg_pkg_id {
+            for j in 0usize..range.len_usize() {
+                let owner = input.hir.owners_slice()[j].*;
+                continue while owner.lexical_parent.is_some();
+                continue while owner.item_tag != .const_def;
+                if fc.strings.get(owner.name) == target_const_name {
+                    return error ManifestErr.ParseFailed while owner.visibility != .public
+                        or target_decl.is_some();
+                    target_decl = input.decl(j);
+                }
+            }
+        }
+        ranges.push(range);
+    }
+    for i in 0usize..files.len() {
+        let _ = luna_elab.publish_where_templates(fc, files[i], ranges[i].*, .links = links.ref);
+    }
+    let root_decl? = target_decl else { return error ManifestErr.ParseFailed; }
+
+    let isa = native_attrs.effective_isa_features_for(opts.backend, opts);
+    let mask = native_attrs.target_feature_mask(opts);
+    let enabled = native_attrs.effective_feature_names(isa, mask);
+    let snapshot = BuildInputs.capture(fc, opts.build_mode, .enabled = enabled.as_slice())! {
+        _ => return error ManifestErr.ParseFailed,
+    }
+    -- Configuration phase mount: `build.mode` and `build.target` are read-only,
+    -- while `build.features` and `build.package_metadata` are rejected as a cycle.
+    var cfg_mount = BuildMount.for_config_phase(snapshot);
+    cfg_mount
+        .register_package(
+            fc,
+            cfg_pkg_id,
+            Digest128.hash_str(manifest_path),
+            opts.build_mode,
+            opts.target,
+            enabled.as_slice(),
+            Vec<luna_elab.FeatureValueEntry>.new(),
+            Vec<luna_elab.DirectDepBinding>.new(),
+        )! {
+        _ => return error ManifestErr.ParseFailed,
+    }
+
+    let source_names = luna_elab.SourceNames.collect(files.as_slice(), ranges.as_slice());
+    var memo = luna_comptime.ComptimeMemo.new();
+    var items = luna_elab.LanguageItems.new();
+    let pkg_names_col = luna_elab.NameColumn { values: names }
+    let mod_names_col = luna_elab.NameColumn { values: paths }
+
+    var inputs = Vec<UnitInput>.new();
+    for i in 0usize..files.len() {
+        var input = UnitInput.new(files[i], ranges[i].*).unwrap();
+        input.build_inputs = snapshot;
+        input.build_mount = cfg_mount.ref;
+        input.source_names = source_names.ref;
+        input.links = links.ref;
+        input.memo = memo.ref;
+        input.files = files.as_slice();
+        input.ranges = ranges.as_slice();
+        input.sysroot_count = sysroot_count;
+        input.builtin_root = builtin_root;
+        input.attrs_root = attrs_root;
+        input.package_names = pkg_names_col.ref;
+        input.module_names = mod_names_col.ref;
+        input.package_name = pkg_names_col.values.get(files[i].pkg.*.index());
+        input.module_name = mod_names_col.values.get(files[i].module.*.index());
+        if i == 0usize {
+            items = luna_elab.LanguageItems.collect(fc, input);
+        }
+        input.language_items = items.ref;
+        inputs.push(input);
+    }
+
+    -- Check if the manifest illegally references `build.features` or `build.package_metadata`
+    -- during configuration bootstrap (Proposal 0019 §3).
+    let mentions_future_build_api =
+        source.contains("build.package_metadata") or source.contains("build.features");
+
+    let run_res = analyze(
+        fc,
+        inputs.ref,
+        opts.jobs,
+        10_000_000u64,
+        false,
+        .test_roots = Slice<PackageId>.empty(),
+    );
+    let reported = fc.take_diagnostics().sorted(sources.ref);
+    if (run_res matches error _) or has_errors(reported.ref) {
+        if mentions_future_build_api {
+            if detail is out? do {
+                out.* = String
+                    .from_str(
+                        "configuration cycle: manifest cannot observe unresolved `build.features` or `build.package_metadata` during bootstrap",
+                    );
+            }
+            return error ManifestErr.ConfigCycle;
+        }
+        if detail is out? do {
+            if not reported.is_empty() {
+                out.* = String.from_str(reported[0usize].message.as_str());
+            }
+        }
+        return error ManifestErr.ParseFailed;
+    }
+
+    let sig = (fc.signature(root_decl)! {
+        _ => return error ManifestErr.ParseFailed,
+    })
+        .ok_or(ManifestErr.ParseFailed)!
+        .term();
+    let existing_const = fc.const_value(root_decl)! {
+        _ => return error ManifestErr.ParseFailed,
+    }
+    let const_val = if existing_const is cached? do {
+        cached.term()
+    } else {
+        let root_input = inputs[0usize].*.for_decl(root_decl).ok_or(ManifestErr.ParseFailed)!;
+        var pt = luna_fcu.PerThread<fc>.new(0u16);
+        var eval_failed = false;
+        let evaluated = luna_elab.elaborate_const_val(pt.ref, root_input, root_decl)# {
+            luna_base.emit_diag(d) => {
+                if d.severity == .error_sev {
+                    eval_failed = true;
+                    if detail is out? do {
+                        out.* = String.from_str(d.message.as_str());
+                    }
+                }
+            },
+        }
+        if eval_failed or (evaluated matches error _) {
+            if mentions_future_build_api {
+                return error ManifestErr.ConfigCycle;
+            }
+            return error ManifestErr.ParseFailed;
+        }
+        evaluated.unwrap()
+    }
+    let _ = sys5_key;
+    (const_val, sig)
+}
+
+fn evaluate_flurry_package_manifest(
+    source: str,
+    manifest_path: str,
+    sysroot_dir: str,
+    opts: SessionOptions,
+    cache_dir: str,
+    .vfs: ?*Vfs = null,
+    .inputs: ?*GraphInputs = null,
+    .detail: ?*String = null,
+) -> !ManifestErr PackageManifest {
+    let _ = vfs;
+    if inputs is track? do {
+        track.record_manifest(manifest_path, source);
+    }
+    var fc = Fcu.new(opts.target);
+    let (val, sig) =
+        evaluate_flurry_const(
+            source,
+            manifest_path,
+            sysroot_dir,
+            opts,
+            cache_dir,
+            "PACKAGE",
+            fc.ref,
+            .detail = detail,
+        )!;
+    if sig == TermId.ty_object {
+        return extract_legacy_package_object(fc.ref, val, manifest_path);
+    }
+    extract_typed_package(fc.ref, val)
+}
+
+fn evaluate_flurry_umbrella_manifest(
+    source: str,
+    manifest_path: str,
+    sysroot_dir: str,
+    opts: SessionOptions,
+    cache_dir: str,
+    .vfs: ?*Vfs = null,
+    .inputs: ?*GraphInputs = null,
+    .detail: ?*String = null,
+) -> !ManifestErr UmbrellaManifest {
+    let _ = vfs;
+    if inputs is track? do {
+        track.record_manifest(manifest_path, source);
+    }
+    var fc = Fcu.new(opts.target);
+    let (val, sig) =
+        evaluate_flurry_const(
+            source,
+            manifest_path,
+            sysroot_dir,
+            opts,
+            cache_dir,
+            "UMBRELLA",
+            fc.ref,
+            .detail = detail,
+        )!;
+    if sig == TermId.ty_object {
+        return extract_legacy_umbrella_object(fc.ref, val);
+    }
+    extract_typed_umbrella(fc.ref, val)
+}
+
+-- ── Recursive Workspace Graph Resolution Using Real Flurry Config Eval ───────
+
+fn read_manifest_text(path: str, vfs: ?*Vfs, inputs: ?*GraphInputs) -> !ManifestErr String {
+    var disk = Vfs.new();
+    let fs = vfs.unwrap_or(disk.ref);
+    let text = fs.read_text(path)! {
+        _ => return error ManifestErr.IoFailed,
+    }
+    if inputs is track? do {
+        track.record_manifest(path, text.as_str());
+    }
+    text
+}
+
+fn path_exists_tracked(path: str, vfs: ?*Vfs, inputs: ?*GraphInputs) -> bool {
+    let found = if vfs is fs? do { fs.path_exists(path) } else { std.fs.path_exists(path) }
+    if inputs is track? do {
+        track.record_presence(path, found);
+    }
+    found
+}
+
+fn resolve_dir_canonical(path: str, vfs: ?*Vfs) -> String {
+    if vfs.is_some() {
+        return Path.new(path).normalize().into_string();
+    }
+    WorkspaceGraph.canonical_path(path)! {
+        _ => Path.new(path).normalize().into_string(),
+    }
+}
+
+fn resolve_flurry_workspace_graph(
+    input_path: str,
+    sysroot_dir: str,
+    opts: SessionOptions,
+    cache_dir: str,
+    .include_dev: bool = false,
+    .vfs: ?*Vfs = null,
+    .inputs: ?*GraphInputs = null,
+    .config_cache: ?*ConfigEvalCache = null,
+    .cycle_path: ?*String = null,
+    .conflict_detail: ?*String = null,
+    .force_flurry: bool = false,
+) -> !ManifestErr WorkspaceGraph {
+    var local_cache = ConfigEvalCache.new();
+    let cache = config_cache.unwrap_or(local_cache.ref);
+
+    let root_dir = resolve_dir_canonical(input_path, vfs);
+    let pkg_manifest_path = join_paths(root_dir.as_str(), "package.fl");
+    return error ManifestErr.MissingMember while not path_exists_tracked(
+        pkg_manifest_path.as_str(),
+        vfs,
+        inputs,
+    );
+
+    var builder =
+        ManifestGraphBuilder
+            .new(
+                .sysroot = sysroot_dir,
+                .vfs = vfs,
+                .inputs = inputs,
+            )!;
+
+    var visited_dirs = Vec<String>.new();
+    var pending_dirs = Vec<String>.new();
+    pending_dirs.push(root_dir);
+    var primary_idx: ?usize = null;
+
+    while not pending_dirs.is_empty() {
+        let dir = pending_dirs.pop().unwrap();
+        var seen = false;
+        for i in 0usize..visited_dirs.len() {
+            if visited_dirs[i].as_str() == dir.as_str() {
+                seen = true;
+                break;
+            }
+        }
+        continue while seen;
+        visited_dirs.push(String.from_str(dir.as_str()));
+
+        let mpath = join_paths(dir.as_str(), "package.fl");
+        let text = read_manifest_text(mpath.as_str(), vfs, inputs)!;
+        let pkg = cache
+            .evaluate_package(
+                text.as_str(),
+                mpath.as_str(),
+                sysroot_dir,
+                opts,
+                cache_dir,
+                .vfs = vfs,
+                .force_flurry = force_flurry,
+                .detail = conflict_detail,
+            )!;
+        -- Enqueue path-based dependencies before moving `pkg` into the builder.
+        for di in 0usize..pkg.ref.dependencies.len() {
+            if pkg.ref.dependencies[di].path is rel? do {
+                let dep_dir = resolve_dir_canonical(join_paths(dir.as_str(), rel.as_str()).as_str(), vfs);
+                pending_dirs.push(dep_dir);
+            }
+        }
+        if include_dev and primary_idx.is_none() {
+            for di in 0usize..pkg.ref.dev_dependencies.len() {
+                if pkg.ref.dev_dependencies[di].path is rel? do {
+                    let dep_dir =
+                        resolve_dir_canonical(join_paths(dir.as_str(), rel.as_str()).as_str(), vfs);
+                    pending_dirs.push(dep_dir);
+                }
+            }
+        }
+        let idx = builder.register_evaluated_package(dir.as_str(), pkg)!;
+        if primary_idx.is_none() {
+            primary_idx = idx;
+        }
+    }
+
+    let primary = primary_idx.ok_or(ManifestErr.MissingMember)!;
+    builder.finish(primary, .include_dev = include_dev, .cycle_path = cycle_path)! {
+        e => {
+            if conflict_detail is out? do {
+                if not builder.conflict_note().is_empty() {
+                    out.* = String.from_str(builder.conflict_note());
+                }
+            }
+            return error e;
+        },
+    }
+}

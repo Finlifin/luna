@@ -1,0 +1,2914 @@
+{-
+    `luna_elab.where_templates` — Reusable `template where` clause expansion,
+    specialization, simultaneous renaming, cycle detection, and portable `.flimg`
+    payload encoding/decoding (Proposal 0016).
+
+    Design invariants:
+    - Each `template where` is resolved in its own definition environment; free
+      names retain their definition-site `DeclId` identities across modules and
+      packages, and unbound names fail at the template definition even without
+      callers or when a consumer defines a local with the same spelling.
+    - Each `where use` is processed left-to-right, recursively for nested uses,
+      detecting direct/indirect cycles on the active expansion stack while
+      allowing repeated independent uses.
+    - Explicit angle brackets (`use p<>`) are strictly distinguished from open
+      uses (`use p`): specialization fixes parameters using the template's
+      original names, completes remaining defaults in dependency order in the
+      definition environment, and skips overridden defaults.
+    - Simultaneous renaming (`as { A = B, alloc = b }`) updates both host
+      bindings and public call labels, rejecting unknown sources, duplicate
+      mappings, duplicate final names, and host scope collisions.
+    - Expanding a host declaration produces the exact canonical `.clause_parameter`,
+      `.where_fixed`, and `.requires_clause` nodes in postorder so downstream
+      type checking, inference, error rows, delivery plans, verification, and
+      codegen see the exact same interface as handwritten clauses.
+-}
+use infra_binders.has;
+use luna_base.{
+    CompilerDiag,
+    DeclId,
+    DiagSpan,
+    Digest128,
+    ExtraSlice,
+    FastHasher128,
+    ItemRelSpan,
+    ModuleId,
+    PackageId,
+    SymId,
+    diag_codes,
+    emit_diag,
+}
+use luna_fcu.{Fcu, WhereTemplatePayload}
+use luna_hir.{
+    FileHir,
+    HirClauseTag,
+    HirElement,
+    HirExprId,
+    HirExprTag,
+    HirItemId,
+    HirItemTag,
+    HirNode,
+    HirNodeId,
+    HirOwnerRecord,
+    HirPatTag,
+    HirTakeView,
+}
+use source_map.FileId;
+use std.collections.HashMap;
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+enum ExpandedKind {
+    open_param,
+    fixed_binding,
+    requirement,
+}
+
+derive Clone, Copy, Eq, Debug for ExpandedKind;
+
+struct ExpandedClause {
+    kind: ExpandedKind,
+    name: ?SymId,
+    flags: u16,
+    node_a: ?HirNodeId,
+    node_b: ?HirNodeId,
+    span: ItemRelSpan,
+}
+
+derive Clone, Copy for ExpandedClause;
+
+struct ExpandedTemplate {
+    target: DeclId,
+    arena: FileHir,
+    clauses: Vec<ExpandedClause>,
+    used_templates: Vec<DeclId>,
+    header_hash: Digest128,
+}
+
+struct EnvEntry {
+    name: SymId,
+    is_fixed: bool,
+    open_slot: u32,
+    fixed_node: ?HirNodeId,
+    flags: u16,
+}
+
+derive Clone, Copy for EnvEntry;
+
+struct RenamePair {
+    src: SymId,
+    dst: SymId,
+    span: ItemRelSpan,
+}
+
+derive Clone, Copy for RenamePair;
+
+struct TemplateSite {
+    is_mounted: bool,
+    file_idx: usize,
+    owner_idx: usize,
+}
+
+derive Clone, Copy for TemplateSite;
+
+struct LinkEntry {
+    decl: ?DeclId,
+}
+
+derive Clone, Copy for LinkEntry;
+
+struct MountedHir {
+    hir: FileHir,
+    is_mounted: bool,
+}
+
+struct ActiveDecl {
+    decl: DeclId,
+}
+
+derive Clone, Copy, Eq for ActiveDecl;
+
+struct SlotRemap {
+    slot: u32,
+}
+
+derive Clone, Copy for SlotRemap;
+
+struct ShadowSym {
+    sym: SymId,
+}
+
+derive Clone, Copy for ShadowSym;
+
+struct SnapIdx {
+    idx: u32,
+}
+
+derive Clone, Copy for SnapIdx;
+
+struct SnapNode {
+    kind: u8,
+    expr_tag: HirExprTag,
+    pat_tag: HirPatTag,
+    clause_tag: HirClauseTag,
+    raw_data: u64,
+    keep_raw: bool,
+    name: ?SymId,
+    token: ?SymId,
+    flags: u16,
+    view: ?HirTakeView,
+    span: ItemRelSpan,
+    child_start: u32,
+    child_len: u32,
+}
+
+derive Clone, Copy for SnapNode;
+
+struct SnapClause {
+    kind: ExpandedKind,
+    name: ?SymId,
+    flags: u16,
+    span: ItemRelSpan,
+    root_a: ?usize,
+    root_b: ?usize,
+}
+
+derive Clone, Copy for SnapClause;
+
+struct Expander {
+    sources: Vec<MountedHir> = Vec<MountedHir>.new(),
+    links: Vec<LinkEntry> = Vec<LinkEntry>.new(),
+    source_by_decl: HashMap<DeclId, usize> = HashMap<DeclId, usize>.new(),
+    cache: Vec<ExpandedTemplate> = Vec<ExpandedTemplate>.new(),
+    cache_by_decl: HashMap<DeclId, usize> = HashMap<DeclId, usize>.new(),
+    active: Vec<ActiveDecl> = Vec<ActiveDecl>.new(),
+    active_spans: Vec<DiagSpan> = Vec<DiagSpan>.new(),
+}
+
+fn diag_error(span: DiagSpan, message: str, .help: ?str = null) -> #emit_diag void {
+    var d = CompilerDiag.new(diag_codes.E2202, .error_sev, span, message);
+    diagnostics.primary_label(d.ref, message);
+    if help is h? do {
+        diagnostics.help(d.ref, h);
+    }
+    emit_diag(d)#;
+}
+
+fn is_primitive_spelling(fc: *Fcu, sym: SymId) -> bool {
+    let text? = fc.strings.get(sym) else { return false; }
+    return true while text == "Any" or text == "Self" or text == "self" or text == "default";
+    return true while sigs.primitive(text).is_some();
+    infra_scopes.integer_or_primitive(fc, text).is_some()
+}
+
+fn find_env(env: Slice<EnvEntry>, name: SymId) -> ?EnvEntry {
+    var i = env.len();
+    while i > 0usize {
+        i -= 1usize;
+        let e = env[i].*;
+        return e while e.name == name;
+    }
+    null
+}
+
+fn has_env_name(env: Slice<EnvEntry>, name: SymId) -> bool = find_env(env, name).is_some();
+
+-- Extract `(target_decl, has_angles, args_slice)` from a `.clause(.where_use)` node.
+-- Returns `null` for `target_decl` if the target failed resolution (e.g. `.path` or `.invalid`).
+fn inspect_where_use(
+    file: *FileHir,
+    use_node: HirNodeId,
+    args_out: *Vec<HirNodeId>,
+    renames_out: *Vec<RenamePair>,
+) -> Tuple<?DeclId, bool, HirNodeId> {
+    let n = file.node(use_node).unwrap();
+    let head = file.child(use_node, 0usize).unwrap();
+    let has_angles = n.flags != 0u16;
+    var target_node = head;
+    if has_angles {
+        if file.element(head) is .expr(e)? do {
+            if file.expr_tag(e) == .nf_call {
+                let hnode = file.node(head).unwrap();
+                if hnode.children.len() > 0u32 {
+                    target_node = file.child(head, 0usize).unwrap();
+                    for i in 1usize..hnode.children.len_usize() {
+                        args_out.push(file.child(head, i).unwrap());
+                    }
+                }
+            }
+        }
+    }
+    for i in 1usize..n.children.len_usize() {
+        let child = file.child(use_node, i).unwrap();
+        let cn = file.node(child).unwrap();
+        continue while not (cn.element matches .clause(.where_rename));
+        if cn.name is src? do {
+            if cn.token is dst? do {
+                renames_out.push(RenamePair { src: src, dst: dst, span: cn.span });
+            }
+        }
+    }
+    var target_decl: ?DeclId = null;
+    if file.element(target_node) is .expr(te)? do {
+        if file.expr_tag(te) == .resolved_def {
+            target_decl = DeclId.new(file.expr_raw_data(te).unwrap().as(u32));
+        }
+    }
+    (target_decl, has_angles, target_node)
+}
+
+fn clone_take_view(dst: *FileHir, view: HirTakeView, children: ExtraSlice) -> !ElabErr HirTakeView {
+    let first = dst.edge(children, 0usize).ok_or(ElabErr.InvalidDeclaration)!;
+    let .expr(operand)? = dst.element(first) else { return error ElabErr.InvalidDeclaration; }
+    var output: ?HirExprId = null;
+    if view.output.is_some() {
+        let last = dst.edge(children, children.len_usize() - 1usize).ok_or(ElabErr.InvalidDeclaration)!;
+        let .expr(out_expr)? = dst.element(last) else { return error ElabErr.InvalidDeclaration; }
+        output = out_expr;
+    }
+    HirTakeView { kind: view.kind, operand: operand, called: view.called, output: output }
+}
+
+fn snapshot_subtree(
+    src: *FileHir,
+    id: HirNodeId,
+    nodes: *Vec<SnapNode>,
+    child_indices: *Vec<SnapIdx>,
+    depth: u32,
+) -> !ElabErr usize {
+    return error ElabErr.BudgetExhausted while depth >= 256u32;
+    let node = src.node(id).ok_or(ElabErr.InvalidDeclaration)!;
+    var mapped_kids = Vec<SnapIdx>.with_capacity(node.children.len_usize());
+    for i in 0usize..node.children.len_usize() {
+        let ch = src.edge(node.children, i).unwrap();
+        let idx = snapshot_subtree(src, ch, nodes, child_indices, depth + 1u32)!;
+        mapped_kids.push(SnapIdx { idx: idx.as(u32) });
+    }
+    let child_start = child_indices.len().as(u32);
+    for i in 0usize..mapped_kids.len() {
+        child_indices.push(mapped_kids.get(i).unwrap());
+    }
+    var snap = SnapNode {
+        kind: 0u8,
+        expr_tag: .path,
+        pat_tag: .binding,
+        clause_tag: .where_use,
+        raw_data: 0u64,
+        keep_raw: false,
+        name: node.name,
+        token: node.token,
+        flags: node.flags,
+        view: node.view,
+        span: node.span,
+        child_start: child_start,
+        child_len: mapped_kids.len().as(u32),
+    }
+    node.element match {
+        .expr(e) => {
+            let tag = src.expr_tag(e).unwrap();
+            snap.kind = 0u8;
+            snap.expr_tag = tag;
+            if
+                node.view.is_none()
+                    and (tag
+                        matches .path
+                        or .resolved_def
+                        or .resolved_module
+                        or .resolved_param
+                        or .resolved_clause_param
+                        or .resolved_label
+                        or .resolved_local)
+            {
+                snap.raw_data = src.expr_raw_data(e).unwrap();
+                snap.keep_raw = true;
+            }
+        },
+        .pattern(p) => {
+            snap.kind = 1u8;
+            snap.pat_tag = src.pat_tag(p).unwrap();
+        },
+        .clause(c) => {
+            snap.kind = 2u8;
+            snap.clause_tag = c;
+        },
+        _ => return error ElabErr.InvalidDeclaration,
+    }
+    let my_idx = nodes.len();
+    nodes.push(snap);
+    my_idx
+}
+
+fn materialize_snapshot(
+    nodes: Slice<SnapNode>,
+    child_indices: Slice<SnapIdx>,
+    root_idx: usize,
+    dst: *FileHir,
+    span_override: ?ItemRelSpan,
+    depth: u32,
+) -> !ElabErr HirNodeId {
+    return error ElabErr.BudgetExhausted while depth >= 256u32;
+    let snap = nodes[root_idx].*;
+    let cstart = snap.child_start.as(usize);
+    let clen = snap.child_len.as(usize);
+    var child_words = Vec<u32>.with_capacity(clen);
+    for i in 0usize..clen {
+        let kidx = child_indices[cstart + i].idx.*.as(usize);
+        let mapped = materialize_snapshot(nodes, child_indices, kidx, dst, span_override, depth + 1u32)!;
+        child_words.push(mapped.raw_u32());
+    }
+    let range = dst.try_push_extra_words(child_words.as_slice())! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+    let span = span_override.unwrap_or(snap.span);
+    let packed = (range.len()'bitvec ++ range.start()'bitvec).as(u64);
+    var out = HirNode {
+        element: .file_scope,
+        children: range,
+        name: snap.name,
+        token: snap.token,
+        flags: snap.flags,
+        view: null,
+        span: span,
+    }
+    if snap.kind == 0u8 {
+        var data = packed;
+        if snap.view is v? do {
+            let cv = clone_take_view(dst, v, range)!;
+            out.view = cv;
+            data = (cv.operand.raw_u32()'bitvec ++ cv.kind.code().as(u32)'bitvec).as(u64);
+        } else if snap.keep_raw {
+            data = snap.raw_data;
+        }
+        let eid = dst.try_push_expr(snap.expr_tag, data, span)! {
+            _ => return error ElabErr.BudgetExhausted,
+        }
+        out.element = .expr(eid);
+    } else if snap.kind == 1u8 {
+        let pid = dst.try_push_pat(snap.pat_tag, packed, span)! {
+            _ => return error ElabErr.BudgetExhausted,
+        }
+        out.element = .pattern(pid);
+    } else {
+        out.element = .clause(snap.clause_tag);
+    }
+    dst.try_add_node(out)! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+}
+
+-- Clone a single expression/pattern/clause subtree verbatim from `src` into `dst`
+-- without aliasing `src` and `dst` (2-phase snapshot then materialize).
+fn copy_verbatim(
+    src: *FileHir,
+    dst: *FileHir,
+    id: HirNodeId,
+    span_override: ?ItemRelSpan,
+    depth: u32,
+) -> !ElabErr HirNodeId {
+    var nodes = Vec<SnapNode>.new();
+    var child_indices = Vec<SnapIdx>.new();
+    let root_idx = snapshot_subtree(src, id, nodes.ref, child_indices.ref, depth)!;
+    materialize_snapshot(nodes.as_slice(), child_indices.as_slice(), root_idx, dst, span_override, 0u32)
+}
+
+-- Copy a node already stored inside `arena` into a fresh copy inside the same
+-- `arena` (used when substituting a fixed binding already materialized in `arena`).
+fn dup_in_same_hir(hir: *FileHir, id: HirNodeId, span_override: ?ItemRelSpan, depth: u32) -> !ElabErr HirNodeId {
+    return error ElabErr.BudgetExhausted while depth >= 256u32;
+    let node = hir.node(id).ok_or(ElabErr.InvalidDeclaration)!;
+    var child_words = Vec<u32>.with_capacity(node.children.len_usize());
+    for i in 0usize..node.children.len_usize() {
+        let ch = hir.edge(node.children, i).unwrap();
+        let mapped = dup_in_same_hir(hir, ch, span_override, depth + 1u32)!;
+        child_words.push(mapped.raw_u32());
+    }
+    let range = hir.try_push_extra_words(child_words.as_slice())! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+    let span = span_override.unwrap_or(node.span);
+    let packed = (range.len()'bitvec ++ range.start()'bitvec).as(u64);
+    var out = HirNode {
+        element: .file_scope,
+        children: range,
+        name: node.name,
+        token: node.token,
+        flags: node.flags,
+        view: null,
+        span: span,
+    }
+    node.element match {
+        .expr(e) => {
+            let tag = hir.expr_tag(e).unwrap();
+            var data = packed;
+            if node.view is v? do {
+                let cv = clone_take_view(hir, v, range)!;
+                out.view = cv;
+                data = (cv.operand.raw_u32()'bitvec ++ cv.kind.code().as(u32)'bitvec).as(u64);
+            } else if
+                tag
+                    matches .path
+                    or .resolved_def
+                    or .resolved_module
+                    or .resolved_param
+                    or .resolved_clause_param
+                    or .resolved_label
+                    or .resolved_local
+            {
+                data = hir.expr_raw_data(e).unwrap();
+            }
+            let eid = hir.try_push_expr(tag, data, span)! {
+                _ => return error ElabErr.BudgetExhausted,
+            }
+            out.element = .expr(eid);
+        },
+        .pattern(p) => {
+            let pid = hir.try_push_pat(hir.pat_tag(p).unwrap(), packed, span)! {
+                _ => return error ElabErr.BudgetExhausted,
+            }
+            out.element = .pattern(pid);
+        },
+        .clause(c) => out.element = .clause(c),
+        _ => return error ElabErr.InvalidDeclaration,
+    }
+    hir.try_add_node(out)! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+}
+
+-- Clone a node from `src` into `dst` where `fixed_nodes` already reside in `dst`!
+fn clone_with_dst_fixed(
+    fc: *Fcu,
+    src: *FileHir,
+    dst: *FileHir,
+    id: HirNodeId,
+    slot_env: Slice<EnvEntry>,
+    lexical_env: Slice<EnvEntry>,
+    strict_unbound: bool,
+    check_forward_limit: ?u32,
+    span_override: ?ItemRelSpan,
+    depth: u32,
+) -> #emit_diag !ElabErr HirNodeId
+where
+    requires separated(src, dst),
+{
+    return error ElabErr.BudgetExhausted while depth >= 256u32;
+    let node = src.node(id).ok_or(ElabErr.InvalidDeclaration)!;
+    let span = span_override.unwrap_or(node.span);
+
+    if node.element is .expr(e) do {
+        let tag = src.expr_tag(e).unwrap();
+        let raw_data = src.expr_raw_data(e).unwrap();
+
+        if tag == .resolved_clause_param {
+            let slot = raw_data.as(u32);
+            if check_forward_limit is limit? do {
+                if slot >= limit {
+                    let diag_span =
+                        src.diag_span(id).unwrap_or(DiagSpan.new(FileId.from_raw(0u32).unwrap(), 0u32, 0u32));
+                    diag_error(
+                        diag_span,
+                        "clause cannot reference a later clause parameter",
+                        .help = "Reorder clauses so each parameter is declared before it is referenced.",
+                    )#;
+                    return error ElabErr.InvalidDeclaration;
+                }
+            }
+            if slot.as(usize) < slot_env.len() {
+                let mapped = slot_env[slot.as(usize)].*;
+                if mapped.is_fixed {
+                    return dup_in_same_hir(dst, mapped.fixed_node.unwrap(), span_override, depth + 1u32);
+                }
+                let eid = dst.try_push_expr(.resolved_clause_param, mapped.open_slot.as(u64), span)! {
+                    _ => return error ElabErr.BudgetExhausted,
+                }
+                return dst
+                    .try_add_node(
+                        HirNode {
+                            element: .expr(eid),
+                            children: ExtraSlice.EMPTY,
+                            name: mapped.name,
+                            token: null,
+                            flags: 0u16,
+                            view: null,
+                            span: span,
+                        },
+                    )! {
+                    _ => return error ElabErr.BudgetExhausted,
+                };
+            }
+            if node.name is key? do {
+                if find_env(lexical_env, key) is mapped? do {
+                    if mapped.is_fixed {
+                        return dup_in_same_hir(dst, mapped.fixed_node.unwrap(), span_override, depth + 1u32);
+                    }
+                    let eid = dst.try_push_expr(.resolved_clause_param, mapped.open_slot.as(u64), span)! {
+                        _ => return error ElabErr.BudgetExhausted,
+                    }
+                    return dst
+                        .try_add_node(
+                            HirNode {
+                                element: .expr(eid),
+                                children: ExtraSlice.EMPTY,
+                                name: mapped.name,
+                                token: null,
+                                flags: 0u16,
+                                view: null,
+                                span: span,
+                            },
+                        )! {
+                        _ => return error ElabErr.BudgetExhausted,
+                    };
+                }
+            }
+        }
+
+        if node.children.is_empty() and (tag matches .path or .resolved_def or .resolved_module) {
+            if node.name is key? do {
+                if find_env(lexical_env, key) is mapped? do {
+                    if mapped.is_fixed {
+                        return dup_in_same_hir(dst, mapped.fixed_node.unwrap(), span_override, depth + 1u32);
+                    }
+                    let eid = dst.try_push_expr(.resolved_clause_param, mapped.open_slot.as(u64), span)! {
+                        _ => return error ElabErr.BudgetExhausted,
+                    }
+                    return dst
+                        .try_add_node(
+                            HirNode {
+                                element: .expr(eid),
+                                children: ExtraSlice.EMPTY,
+                                name: mapped.name,
+                                token: null,
+                                flags: 0u16,
+                                view: null,
+                                span: span,
+                            },
+                        )! {
+                        _ => return error ElabErr.BudgetExhausted,
+                    };
+                }
+                if tag == .path and strict_unbound and not is_primitive_spelling(fc, key) {
+                    let text = fc.strings.get(key).unwrap_or("");
+                    let msg = std.fmt.format("unresolved name `{}` in `template where` definition", text);
+                    let diag_span =
+                        src.diag_span(id).unwrap_or(DiagSpan.new(FileId.from_raw(0u32).unwrap(), 0u32, 0u32));
+                    diag_error(
+                        diag_span,
+                        msg.as_str(),
+                        .help = "Free names inside `template where` must resolve in the template's definition scope.",
+                    )#;
+                    return error ElabErr.UnknownName;
+                }
+            }
+        }
+    }
+
+    var child_words = Vec<u32>.with_capacity(node.children.len_usize());
+    for i in 0usize..node.children.len_usize() {
+        let ch = src.edge(node.children, i).unwrap();
+        let mapped =
+            clone_with_dst_fixed(
+                fc,
+                src,
+                dst,
+                ch,
+                slot_env,
+                lexical_env,
+                strict_unbound,
+                check_forward_limit,
+                span_override,
+                depth + 1u32,
+            )#!;
+        child_words.push(mapped.raw_u32());
+    }
+    let range = dst.try_push_extra_words(child_words.as_slice())! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+    let packed = (range.len()'bitvec ++ range.start()'bitvec).as(u64);
+    var out = HirNode {
+        element: .file_scope,
+        children: range,
+        name: node.name,
+        token: node.token,
+        flags: node.flags,
+        view: null,
+        span: span,
+    }
+    node.element match {
+        .expr(e) => {
+            let tag = src.expr_tag(e).unwrap();
+            var data = packed;
+            if node.view is v? do {
+                let cv = clone_take_view(dst, v, range)!;
+                out.view = cv;
+                data = (cv.operand.raw_u32()'bitvec ++ cv.kind.code().as(u32)'bitvec).as(u64);
+            } else if
+                tag
+                    matches .path
+                    or .resolved_def
+                    or .resolved_module
+                    or .resolved_param
+                    or .resolved_clause_param
+                    or .resolved_label
+                    or .resolved_local
+            {
+                data = src.expr_raw_data(e).unwrap();
+            }
+            let eid = dst.try_push_expr(tag, data, span)! {
+                _ => return error ElabErr.BudgetExhausted,
+            }
+            out.element = .expr(eid);
+        },
+        .pattern(p) => {
+            let pid = dst.try_push_pat(src.pat_tag(p).unwrap(), packed, span)! {
+                _ => return error ElabErr.BudgetExhausted,
+            }
+            out.element = .pattern(pid);
+        },
+        .clause(c) => out.element = .clause(c),
+        _ => return error ElabErr.InvalidDeclaration,
+    }
+    dst.try_add_node(out)! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+}
+
+-- Apply a single `where_use` (specialization + simultaneous renaming) from
+-- `sub_tmpl` into `(dst_arena, env, open_count, has_variadic, dst_clauses)`.
+fn apply_where_use(
+    fc: *Fcu,
+    sub_tmpl: *ExpandedTemplate,
+    use_src: *FileHir,
+    use_site: DiagSpan,
+    use_rel_span: ItemRelSpan,
+    has_angles: bool,
+    arg_nodes: Slice<HirNodeId>,
+    renames: Slice<RenamePair>,
+    caller_slot_env: Slice<EnvEntry>,
+    caller_strict_unbound: bool,
+    caller_forward_limit: ?u32,
+    dst_arena: *FileHir,
+    env: *Vec<EnvEntry>,
+    open_count: u32,
+    has_variadic: bool,
+    dst_clauses: *Vec<ExpandedClause>,
+) -> #emit_diag !ElabErr Tuple<u32, bool>
+where
+    requires separated(sub_tmpl, dst_arena),
+    requires separated(use_src, dst_arena),
+{
+    -- Collect the template's exported names (both open params and fixed bindings).
+    var export_names = Vec<SymId>.new();
+    var open_indices = Vec<usize>.new();
+    for i in 0usize..sub_tmpl.clauses.len() {
+        let c = sub_tmpl.clauses.get(i).unwrap();
+        c.kind match {
+            .open_param => {
+                let sym = c.name.ok_or(ElabErr.InvalidDeclaration)!;
+                export_names.push(sym);
+                open_indices.push(i);
+            },
+            .fixed_binding => {
+                if c.name is sym? do {
+                    export_names.push(sym);
+                }
+            },
+            .requirement => {},
+        }
+    }
+
+    -- Validate `as { ... }` renames: no duplicate source, every source must be an export.
+    for i in 0usize..renames.len() {
+        let r = renames[i].*;
+        for j in 0usize..i {
+            if renames[j].src.* == r.src {
+                let text = fc.strings.get(r.src).unwrap_or("");
+                let msg = std.fmt.format("duplicate rename source `{}` in `where use`", text);
+                diag_error(use_site, msg.as_str())#;
+                return error ElabErr.InvalidDeclaration;
+            }
+        }
+        var found = false;
+        for k in 0usize..export_names.len() {
+            if export_names.get(k) == r.src {
+                found = true;
+                break;
+            }
+        }
+        if not found {
+            let text = fc.strings.get(r.src).unwrap_or("");
+            let msg = std.fmt.format("unknown template clause export `{}` in `as` renaming", text);
+            diag_error(use_site, msg.as_str())#;
+            return error ElabErr.UnknownName;
+        }
+    }
+
+    -- Compute simultaneous final names for every export of `sub_tmpl`,
+    -- rejecting duplicate final names within this use and collisions with `env`.
+    var final_names = Vec<SymId>.with_capacity(export_names.len());
+    for i in 0usize..export_names.len() {
+        let orig = export_names.get(i).unwrap();
+        var mapped = orig;
+        for j in 0usize..renames.len() {
+            if renames[j].src.* == orig {
+                mapped = renames[j].dst.*;
+                break;
+            }
+        }
+        for k in 0usize..final_names.len() {
+            if final_names.get(k) == mapped {
+                let text = fc.strings.get(mapped).unwrap_or("");
+                let msg = std.fmt.format("duplicate clause name `{}` after renaming", text);
+                diag_error(use_site, msg.as_str())#;
+                return error ElabErr.InvalidDeclaration;
+            }
+        }
+        if has_env_name(env.as_slice(), mapped) {
+            let text = fc.strings.get(mapped).unwrap_or("");
+            let msg =
+                std.fmt.format("clause parameter `{}` from `where use` collides with existing binding in scope", text);
+            diag_error(use_site, msg.as_str())#;
+            return error ElabErr.InvalidDeclaration;
+        }
+        final_names.push(mapped);
+    }
+
+    -- Prepare internal slot mapping for `sub_tmpl.arena`'s open slots (`0..open_indices.len()`).
+    var sub_slot_env = Vec<EnvEntry>.with_capacity(open_indices.len());
+    if has_angles {
+        -- Match explicit positional and named arguments against ORIGINAL template names!
+        var supplied = Vec<?HirNodeId>.with_capacity(open_indices.len());
+        for _ in 0usize..open_indices.len() {
+            supplied.push(null);
+        }
+        var pos_cursor = 0usize;
+        for ai in 0usize..arg_nodes.len() {
+            let arg_id = arg_nodes[ai].*;
+            let arg_node = use_src.node(arg_id).unwrap();
+            if arg_node.element matches .clause(.named_argument) {
+                let key = arg_node.name.ok_or(ElabErr.InvalidCall)!;
+                let expr_id = use_src.child(arg_id, 0usize).ok_or(ElabErr.InvalidCall)!;
+                var matched: ?usize = null;
+                for oi in 0usize..open_indices.len() {
+                    let c = sub_tmpl.clauses.get(open_indices.get(oi).unwrap()).unwrap();
+                    if c.name == key {
+                        matched = oi;
+                        break;
+                    }
+                }
+                let idx? = matched else {
+                    let text = fc.strings.get(key).unwrap_or("");
+                    let msg = std.fmt.format("unknown template clause argument `.{}`", text);
+                    diag_error(use_site, msg.as_str())#;
+                    return error ElabErr.InvalidCall;
+                }
+                if supplied.get(idx).unwrap().is_some() {
+                    let text = fc.strings.get(key).unwrap_or("");
+                    let msg = std.fmt.format("duplicate template clause argument `.{}`", text);
+                    diag_error(use_site, msg.as_str())#;
+                    return error ElabErr.InvalidCall;
+                }
+                let cloned =
+                    clone_with_dst_fixed(
+                        fc,
+                        use_src,
+                        dst_arena,
+                        expr_id,
+                        caller_slot_env,
+                        env.as_slice(),
+                        caller_strict_unbound,
+                        caller_forward_limit,
+                        use_rel_span,
+                        0u32,
+                    )#!;
+                supplied.set(idx, cloned);
+            } else {
+                while pos_cursor < open_indices.len() {
+                    let c = sub_tmpl.clauses.get(open_indices.get(pos_cursor).unwrap()).unwrap();
+                    break while not has(c.flags, 128u16) and supplied.get(pos_cursor).unwrap().is_none();
+                    pos_cursor += 1usize;
+                }
+                if pos_cursor >= open_indices.len() {
+                    diag_error(use_site, "too many positional arguments for `template where`")#;
+                    return error ElabErr.InvalidCall;
+                }
+                let cloned =
+                    clone_with_dst_fixed(
+                        fc,
+                        use_src,
+                        dst_arena,
+                        arg_id,
+                        caller_slot_env,
+                        env.as_slice(),
+                        caller_strict_unbound,
+                        caller_forward_limit,
+                        use_rel_span,
+                        0u32,
+                    )#!;
+                supplied.set(pos_cursor, cloned);
+                pos_cursor += 1usize;
+            }
+        }
+
+        -- Resolve each clause of `sub_tmpl` in dependency order.
+        var export_pos = 0usize;
+        var open_pos = 0usize;
+        for ci in 0usize..sub_tmpl.clauses.len() {
+            let c = sub_tmpl.clauses.get(ci).unwrap();
+            c.kind match {
+                .open_param => {
+                    let renamed = final_names.get(export_pos).unwrap();
+                    export_pos += 1usize;
+                    let domain: ?HirNodeId = if c.node_a is d? do {
+                        clone_with_dst_fixed(
+                            fc,
+                            sub_tmpl.arena,
+                            dst_arena,
+                            d,
+                            sub_slot_env.as_slice(),
+                            Slice<EnvEntry>.empty(),
+                            false,
+                            null,
+                            use_rel_span,
+                            0u32,
+                        )#!
+                    } else {
+                        null
+                    }
+                    let val_node = if supplied.get(open_pos).unwrap() is explicit_val? do {
+                        -- Overridden default is intentionally skipped!
+                        explicit_val
+                    } else if has(c.flags, 128u16) and c.node_b.is_some() {
+                        -- Complete default in dependency order in the template's definition env!
+                        clone_with_dst_fixed(
+                            fc,
+                            sub_tmpl.arena,
+                            dst_arena,
+                            c.node_b.unwrap(),
+                            sub_slot_env.as_slice(),
+                            Slice<EnvEntry>.empty(),
+                            false,
+                            null,
+                            use_rel_span,
+                            0u32,
+                        )#!
+                    } else {
+                        let text = fc.strings.get(c.name.unwrap()).unwrap_or("");
+                        let msg =
+                            std.fmt.format("missing required argument for template clause `{}`", text);
+                        diag_error(use_site, msg.as_str())#;
+                        return error ElabErr.InvalidCall;
+                    }
+                    open_pos += 1usize;
+
+                    let entry = EnvEntry {
+                        name: renamed,
+                        is_fixed: true,
+                        open_slot: 0u32,
+                        fixed_node: val_node,
+                        flags: c.flags,
+                    }
+                    sub_slot_env.push(entry);
+                    env.push(entry);
+
+                    -- If this parameter had shorthand `T :- Trait` (`flags & 1024 != 0`),
+                    -- emit a `requires <val> :- <Trait>` so fixed arguments still enforce it!
+                    if has(c.flags, 1024u16) and domain.is_some() {
+                        let lhs = dup_in_same_hir(dst_arena, val_node, use_rel_span, 0u32)!;
+                        let rhs = dup_in_same_hir(dst_arena, domain.unwrap(), use_rel_span, 0u32)!;
+                        let pair = [lhs.raw_u32(), rhs.raw_u32()];
+                        let ch_range = dst_arena.try_push_extra_words(pair.as_slice())! {
+                            _ => return error ElabErr.BudgetExhausted,
+                        }
+                        let packed = (ch_range.len()'bitvec ++ ch_range.start()'bitvec).as(u64);
+                        let tb_expr = dst_arena.try_push_expr(.trait_bound, packed, use_rel_span)! {
+                            _ => return error ElabErr.BudgetExhausted,
+                        }
+                        let tb_node = dst_arena
+                            .try_add_node(
+                                HirNode {
+                                    element: .expr(tb_expr),
+                                    children: ch_range,
+                                    name: null,
+                                    token: null,
+                                    flags: 0u16,
+                                    view: null,
+                                    span: use_rel_span,
+                                },
+                            )! {
+                            _ => return error ElabErr.BudgetExhausted,
+                        }
+                        dst_clauses
+                            .push(
+                                ExpandedClause {
+                                    kind: .requirement,
+                                    name: null,
+                                    flags: 0u16,
+                                    node_a: tb_node,
+                                    node_b: null,
+                                    span: use_rel_span,
+                                },
+                            );
+                    }
+
+                    -- Emit a `where_fixed` clause so definition-time validation checks domain & value!
+                    dst_clauses
+                        .push(
+                            ExpandedClause {
+                                kind: .fixed_binding,
+                                name: renamed,
+                                flags: c.flags,
+                                node_a: domain,
+                                node_b: val_node,
+                                span: use_rel_span,
+                            },
+                        );
+                },
+                .fixed_binding => {
+                    let renamed = final_names.get(export_pos).unwrap();
+                    export_pos += 1usize;
+                    let domain: ?HirNodeId = if c.node_a is d? do {
+                        clone_with_dst_fixed(
+                            fc,
+                            sub_tmpl.arena,
+                            dst_arena,
+                            d,
+                            sub_slot_env.as_slice(),
+                            Slice<EnvEntry>.empty(),
+                            false,
+                            null,
+                            use_rel_span,
+                            0u32,
+                        )#!
+                    } else {
+                        null
+                    }
+                    let val_node =
+                        clone_with_dst_fixed(
+                            fc,
+                            sub_tmpl.arena,
+                            dst_arena,
+                            c.node_b.unwrap(),
+                            sub_slot_env.as_slice(),
+                            Slice<EnvEntry>.empty(),
+                            false,
+                            null,
+                            use_rel_span,
+                            0u32,
+                        )#!;
+                    env
+                        .push(
+                            EnvEntry {
+                                name: renamed,
+                                is_fixed: true,
+                                open_slot: 0u32,
+                                fixed_node: val_node,
+                                flags: c.flags,
+                            },
+                        );
+                    dst_clauses
+                        .push(
+                            ExpandedClause {
+                                kind: .fixed_binding,
+                                name: renamed,
+                                flags: c.flags,
+                                node_a: domain,
+                                node_b: val_node,
+                                span: use_rel_span,
+                            },
+                        );
+                },
+                .requirement => {
+                    let cond =
+                        clone_with_dst_fixed(
+                            fc,
+                            sub_tmpl.arena,
+                            dst_arena,
+                            c.node_a.unwrap(),
+                            sub_slot_env.as_slice(),
+                            Slice<EnvEntry>.empty(),
+                            false,
+                            null,
+                            use_rel_span,
+                            0u32,
+                        )#!;
+                    dst_clauses
+                        .push(
+                            ExpandedClause {
+                                kind: .requirement,
+                                name: c.name,
+                                flags: c.flags,
+                                node_a: cond,
+                                node_b: null,
+                                span: use_rel_span,
+                            },
+                        );
+                },
+            }
+        }
+        return (open_count, has_variadic);
+    }
+
+    -- Open `use p` (NO angle brackets): preserve all open parameters with fresh slots!
+    var oc = open_count;
+    var hv = has_variadic;
+    var export_pos = 0usize;
+    for ci in 0usize..sub_tmpl.clauses.len() {
+        let c = sub_tmpl.clauses.get(ci).unwrap();
+        c.kind match {
+            .open_param => {
+                if has(c.flags, 256u16) {
+                    if hv {
+                        diag_error(
+                            use_site,
+                            "conflicting variadic clause parameters across `where` clauses",
+                            .help = "A signature can declare at most one variadic clause parameter.",
+                        )#;
+                        return error ElabErr.InvalidDeclaration;
+                    }
+                    hv = true;
+                }
+                let renamed = final_names.get(export_pos).unwrap();
+                export_pos += 1usize;
+                let domain: ?HirNodeId = if c.node_a is d? do {
+                    clone_with_dst_fixed(
+                        fc,
+                        sub_tmpl.arena,
+                        dst_arena,
+                        d,
+                        sub_slot_env.as_slice(),
+                        Slice<EnvEntry>.empty(),
+                        false,
+                        null,
+                        use_rel_span,
+                        0u32,
+                    )#!
+                } else {
+                    null
+                }
+                let def_val: ?HirNodeId = if c.node_b is dv? do {
+                    clone_with_dst_fixed(
+                        fc,
+                        sub_tmpl.arena,
+                        dst_arena,
+                        dv,
+                        sub_slot_env.as_slice(),
+                        Slice<EnvEntry>.empty(),
+                        false,
+                        null,
+                        use_rel_span,
+                        0u32,
+                    )#!
+                } else {
+                    null
+                }
+                let slot = oc;
+                oc += 1u32;
+                let entry = EnvEntry {
+                    name: renamed,
+                    is_fixed: false,
+                    open_slot: slot,
+                    fixed_node: null,
+                    flags: c.flags,
+                }
+                sub_slot_env.push(entry);
+                env.push(entry);
+                dst_clauses
+                    .push(
+                        ExpandedClause {
+                            kind: .open_param,
+                            name: renamed,
+                            flags: c.flags,
+                            node_a: domain,
+                            node_b: def_val,
+                            span: use_rel_span,
+                        },
+                    );
+            },
+            .fixed_binding => {
+                let renamed = final_names.get(export_pos).unwrap();
+                export_pos += 1usize;
+                let domain: ?HirNodeId = if c.node_a is d? do {
+                    clone_with_dst_fixed(
+                        fc,
+                        sub_tmpl.arena,
+                        dst_arena,
+                        d,
+                        sub_slot_env.as_slice(),
+                        Slice<EnvEntry>.empty(),
+                        false,
+                        null,
+                        use_rel_span,
+                        0u32,
+                    )#!
+                } else {
+                    null
+                }
+                let val_node =
+                    clone_with_dst_fixed(
+                        fc,
+                        sub_tmpl.arena,
+                        dst_arena,
+                        c.node_b.unwrap(),
+                        sub_slot_env.as_slice(),
+                        Slice<EnvEntry>.empty(),
+                        false,
+                        null,
+                        use_rel_span,
+                        0u32,
+                    )#!;
+                env
+                    .push(
+                        EnvEntry {
+                            name: renamed,
+                            is_fixed: true,
+                            open_slot: 0u32,
+                            fixed_node: val_node,
+                            flags: c.flags,
+                        },
+                    );
+                dst_clauses
+                    .push(
+                        ExpandedClause {
+                            kind: .fixed_binding,
+                            name: renamed,
+                            flags: c.flags,
+                            node_a: domain,
+                            node_b: val_node,
+                            span: use_rel_span,
+                        },
+                    );
+            },
+            .requirement => {
+                let cond =
+                    clone_with_dst_fixed(
+                        fc,
+                        sub_tmpl.arena,
+                        dst_arena,
+                        c.node_a.unwrap(),
+                        sub_slot_env.as_slice(),
+                        Slice<EnvEntry>.empty(),
+                        false,
+                        null,
+                        use_rel_span,
+                        0u32,
+                    )#!;
+                dst_clauses
+                    .push(
+                        ExpandedClause {
+                            kind: .requirement,
+                            name: c.name,
+                            flags: c.flags,
+                            node_a: cond,
+                            node_b: null,
+                            span: use_rel_span,
+                        },
+                    );
+            },
+        }
+    }
+    (oc, hv)
+}
+
+-- Decode a mounted upstream `template where` payload from `.flimg` into a
+-- self-contained `FileHir` with relocated session `SymId`s and `DeclId`s.
+fn decode_mounted_template(fc: *Fcu, target: DeclId) -> !ElabErr ?FileHir {
+    let payload_opt = fc.where_template_payload(target)! {
+        _ => return null,
+    }
+    let payload? = payload_opt else { return null; }
+    let pkg = PackageId.new(0u16).unwrap();
+    let file = FileId.from_raw(0u32).unwrap();
+    let module = ModuleId.new(0u32).unwrap();
+    let decoded? =
+        luna_hir.read_hir_words(pkg, file, module, payload.words.as_slice(), payload.symbols.as_slice()) else {
+        return error ElabErr.InvalidDeclaration;
+    }
+    var hir = decoded;
+    for i in 0usize..hir.node_count() {
+        let id = HirNodeId.new(i).unwrap();
+        let .expr(e)? = hir.element(id) else { continue; }
+        continue while hir.expr_tag(e) != HirExprTag.resolved_def;
+        let idx = hir.expr_raw_data(e).unwrap().as(usize);
+        let mapped = payload.decls.get(idx).ok_or(ElabErr.InvalidDeclaration)!;
+        let tagged = 0x8000_0000_0000_0000u64 + mapped.raw_u32().as(u64);
+        hir.ref.set_expr_binding(id, .resolved_def, tagged, hir.node_name(id));
+    }
+    hir
+}
+
+-- Encode a local `template where` owner into a portable `WhereTemplatePayload`
+-- with dense session `DeclId`s so `.flimg` export can relocate every reference.
+fn encode_template_owner(
+    src: *FileHir,
+    owner: HirOwnerRecord,
+    links: ?*Vec<?DeclId>,
+    local_range: ExtraSlice,
+) -> !ElabErr WhereTemplatePayload {
+    var mini = FileHir.new(src.pkg.*, src.file.*, src.module.*);
+    var sym_map = HashMap<SymId, SymId>.new();
+    var symbols = Vec<SymId>.new();
+    var decl_map = HashMap<DeclId, u32>.new();
+    var decls = Vec<DeclId>.new();
+
+    -- Intern `SymId.empty` at slot 0 so empty symbols round-trip identically.
+    let _ = sym_map.insert(SymId.empty, SymId.empty);
+    symbols.push(SymId.empty);
+
+    let root_node =
+        clone_for_portable(
+            src,
+            mini.ref,
+            owner.node,
+            links,
+            local_range,
+            sym_map.ref,
+            symbols.ref,
+            decl_map.ref,
+            decls.ref,
+            0u32,
+        )!;
+    -- Emit the `where_template` owner record on `mini` pointing at `root_node`.
+    mini.ref.set_root(root_node);
+    var words = Vec<u32>.new();
+    luna_hir.append_hir_words(mini.ref, words.ref);
+    WhereTemplatePayload { symbols: symbols, decls: decls, words: words }
+}
+
+fn intern_portable_sym(
+    sym: ?SymId,
+    sym_map: *HashMap<SymId, SymId>,
+    symbols: *Vec<SymId>,
+) -> !ElabErr ?SymId {
+    let s? = sym else { return null; }
+    if sym_map.get(s) is existing? do {
+        return existing;
+    }
+    let idx = symbols.len();
+    let local? = SymId.new(idx.as(u32)) else { return error ElabErr.BudgetExhausted; }
+    symbols.push(s);
+    let _ = sym_map.insert(s, local);
+    local
+}
+
+fn relocate_decl_dense(
+    src: *FileHir,
+    raw: DeclId,
+    links: ?*Vec<?DeclId>,
+    local_range: ExtraSlice,
+) -> DeclId {
+    if links is table? do {
+        if table.get(raw.index()) is mapped? do {
+            if mapped is d? do {
+                return d;
+            }
+        }
+    }
+    for i in 0usize..src.owner_count() {
+        if src.owners_slice()[i].decl_id.* == raw {
+            return DeclId.new(local_range.start() + i.as(u32)).unwrap();
+        }
+    }
+    raw
+}
+
+fn intern_portable_decl(
+    dense: DeclId,
+    decl_map: *HashMap<DeclId, u32>,
+    decls: *Vec<DeclId>,
+) -> !ElabErr u32 {
+    if decl_map.get(dense) is existing? do {
+        return existing;
+    }
+    let idx = decls.len().as(u32);
+    decls.push(dense);
+    let _ = decl_map.insert(dense, idx);
+    idx
+}
+
+fn clone_for_portable(
+    src: *FileHir,
+    dst: *FileHir,
+    id: HirNodeId,
+    links: ?*Vec<?DeclId>,
+    local_range: ExtraSlice,
+    sym_map: *HashMap<SymId, SymId>,
+    symbols: *Vec<SymId>,
+    decl_map: *HashMap<DeclId, u32>,
+    decls: *Vec<DeclId>,
+    depth: u32,
+) -> !ElabErr HirNodeId
+where
+    requires separated(src, dst),
+{
+    return error ElabErr.BudgetExhausted while depth >= 256u32;
+    let node = src.node(id).ok_or(ElabErr.InvalidDeclaration)!;
+    var child_words = Vec<u32>.with_capacity(node.children.len_usize());
+    for i in 0usize..node.children.len_usize() {
+        let ch = src.edge(node.children, i).unwrap();
+        let mapped =
+            clone_for_portable(
+                src,
+                dst,
+                ch,
+                links,
+                local_range,
+                sym_map,
+                symbols,
+                decl_map,
+                decls,
+                depth + 1u32,
+            )!;
+        child_words.push(mapped.raw_u32());
+    }
+    let range = dst.try_push_extra_words(child_words.as_slice())! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+    let name = intern_portable_sym(node.name, sym_map, symbols)!;
+    let token = intern_portable_sym(node.token, sym_map, symbols)!;
+    let span = ItemRelSpan.SYNTHETIC;
+    let packed = (range.len()'bitvec ++ range.start()'bitvec).as(u64);
+    var out = HirNode {
+        element: .file_scope,
+        children: range,
+        name: name,
+        token: token,
+        flags: node.flags,
+        view: null,
+        span: span,
+    }
+    node.element match {
+        .item(_) => {
+            -- Only the root `where_template` owner itself is encoded here as a `clause` container
+            -- (root node has element `.clause(.where_use)` or `.file_scope` so `valid_snapshot`
+            -- passes without requiring an `HirOwnerRecord`!).
+            out.element = .file_scope;
+        },
+        .expr(e) => {
+            let tag = src.expr_tag(e).unwrap();
+            var data = packed;
+            if node.view is v? do {
+                let cv = clone_take_view(dst, v, range)!;
+                out.view = cv;
+                data = (cv.operand.raw_u32()'bitvec ++ cv.kind.code().as(u32)'bitvec).as(u64);
+            } else if tag == .path {
+                let psym = SymId.new(src.expr_raw_data(e).unwrap().as(u32));
+                let local = intern_portable_sym(psym, sym_map, symbols)!.unwrap_or(SymId.empty);
+                data = local.raw_u32().as(u64);
+            } else if tag == .resolved_def {
+                let raw_u64 = src.expr_raw_data(e).unwrap();
+                let raw = DeclId.new(raw_u64.as(u32)).ok_or(ElabErr.InvalidDeclaration)!;
+                let dense = if raw_u64 >= 0x8000_0000_0000_0000u64 {
+                    raw
+                } else {
+                    relocate_decl_dense(src, raw, links, local_range)
+                }
+                data = intern_portable_decl(dense, decl_map, decls)!.as(u64);
+            } else if
+                tag
+                    matches .resolved_module
+                    or .resolved_param
+                    or .resolved_clause_param
+                    or .resolved_label
+                    or .resolved_local
+            {
+                data = src.expr_raw_data(e).unwrap();
+            }
+            let eid = dst.try_push_expr(tag, data, span)! {
+                _ => return error ElabErr.BudgetExhausted,
+            }
+            out.element = .expr(eid);
+        },
+        .pattern(p) => {
+            let pid = dst.try_push_pat(src.pat_tag(p).unwrap(), packed, span)! {
+                _ => return error ElabErr.BudgetExhausted,
+            }
+            out.element = .pattern(pid);
+        },
+        .clause(c) => out.element = .clause(c),
+        .file_scope => out.element = .file_scope,
+    }
+    dst.try_add_node(out)! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+}
+
+fn emit_expanded_clauses_into(
+    arena: *FileHir,
+    clauses: Slice<ExpandedClause>,
+    dst: *FileHir,
+    span_override: ?ItemRelSpan,
+    out_children: *Vec<u32>,
+) -> !ElabErr void {
+    var nodes = Vec<SnapNode>.new();
+    var child_indices = Vec<SnapIdx>.new();
+    var snap_clauses = Vec<SnapClause>.with_capacity(clauses.len());
+    for i in 0usize..clauses.len() {
+        let c = clauses[i].*;
+        let root_a: ?usize = if c.node_a is a? do {
+            snapshot_subtree(arena, a, nodes.ref, child_indices.ref, 0u32)!
+        } else {
+            null
+        }
+        let root_b: ?usize = if c.node_b is b? do {
+            snapshot_subtree(arena, b, nodes.ref, child_indices.ref, 0u32)!
+        } else {
+            null
+        }
+        snap_clauses
+            .push(
+                SnapClause {
+                    kind: c.kind,
+                    name: c.name,
+                    flags: c.flags,
+                    span: c.span,
+                    root_a: root_a,
+                    root_b: root_b,
+                },
+            );
+    }
+
+    for i in 0usize..snap_clauses.len() {
+        let c = snap_clauses.get(i).unwrap();
+        let span = span_override.unwrap_or(c.span);
+        c.kind match {
+            .open_param => {
+                var words = Vec<u32>.new();
+                if c.root_a is ra? do {
+                    let nid =
+                        materialize_snapshot(
+                            nodes.as_slice(),
+                            child_indices.as_slice(),
+                            ra,
+                            dst,
+                            span_override,
+                            0u32,
+                        )!;
+                    words.push(nid.raw_u32());
+                }
+                if c.root_b is rb? do {
+                    let nid =
+                        materialize_snapshot(
+                            nodes.as_slice(),
+                            child_indices.as_slice(),
+                            rb,
+                            dst,
+                            span_override,
+                            0u32,
+                        )!;
+                    words.push(nid.raw_u32());
+                }
+                let range = dst.try_push_extra_words(words.as_slice())! {
+                    _ => return error ElabErr.BudgetExhausted,
+                }
+                let nid = dst
+                    .try_add_node(
+                        HirNode {
+                            element: .clause(.clause_parameter),
+                            children: range,
+                            name: c.name,
+                            token: null,
+                            flags: c.flags,
+                            view: null,
+                            span: span,
+                        },
+                    )! {
+                    _ => return error ElabErr.BudgetExhausted,
+                }
+                out_children.push(nid.raw_u32());
+            },
+            .fixed_binding => {
+                var words = Vec<u32>.new();
+                if c.root_a is ra? do {
+                    let nid =
+                        materialize_snapshot(
+                            nodes.as_slice(),
+                            child_indices.as_slice(),
+                            ra,
+                            dst,
+                            span_override,
+                            0u32,
+                        )!;
+                    words.push(nid.raw_u32());
+                } else {
+                    -- Push synthetic `Type` path placeholder if unannotated, so child 1 is always value!
+                    let type_sym = SymId.empty;
+                    let eid = dst.try_push_expr(.path, type_sym.raw_u32().as(u64), span)! {
+                        _ => return error ElabErr.BudgetExhausted,
+                    }
+                    let placeholder = dst
+                        .try_add_node(
+                            HirNode {
+                                element: .expr(eid),
+                                children: ExtraSlice.EMPTY,
+                                name: null,
+                                token: null,
+                                flags: 0u16,
+                                view: null,
+                                span: span,
+                            },
+                        )! {
+                        _ => return error ElabErr.BudgetExhausted,
+                    }
+                    words.push(placeholder.raw_u32());
+                }
+                let val_nid =
+                    materialize_snapshot(
+                        nodes.as_slice(),
+                        child_indices.as_slice(),
+                        c.root_b.unwrap(),
+                        dst,
+                        span_override,
+                        0u32,
+                    )!;
+                words.push(val_nid.raw_u32());
+                let range = dst.try_push_extra_words(words.as_slice())! {
+                    _ => return error ElabErr.BudgetExhausted,
+                }
+                let nid = dst
+                    .try_add_node(
+                        HirNode {
+                            element: .clause(.where_fixed),
+                            children: range,
+                            name: c.name,
+                            token: null,
+                            flags: c.flags,
+                            view: null,
+                            span: span,
+                        },
+                    )! {
+                    _ => return error ElabErr.BudgetExhausted,
+                }
+                out_children.push(nid.raw_u32());
+            },
+            .requirement => {
+                let cond =
+                    materialize_snapshot(
+                        nodes.as_slice(),
+                        child_indices.as_slice(),
+                        c.root_a.unwrap(),
+                        dst,
+                        span_override,
+                        0u32,
+                    )!;
+                let single = [cond.raw_u32()];
+                let range = dst.try_push_extra_words(single.as_slice())! {
+                    _ => return error ElabErr.BudgetExhausted,
+                }
+                let nid = dst
+                    .try_add_node(
+                        HirNode {
+                            element: .clause(.requires_clause),
+                            children: range,
+                            name: c.name,
+                            token: null,
+                            flags: c.flags,
+                            view: null,
+                            span: span,
+                        },
+                    )! {
+                    _ => return error ElabErr.BudgetExhausted,
+                }
+                out_children.push(nid.raw_u32());
+            },
+        }
+    }
+}
+
+-- Compute a deterministic semantic hash of an `ExpandedTemplate`'s interface
+-- (independent of internal factoring or unexpanded `where_use` structure!).
+fn semantic_template_hash(fc: *Fcu, arena: *FileHir, clauses: Slice<ExpandedClause>) -> Digest128 {
+    var h = FastHasher128.new();
+    h.write_str("luna.where_template.semantic.v1");
+    h.write_u32(clauses.len().as(u32));
+    for i in 0usize..clauses.len() {
+        let c = clauses[i].*;
+        h.write_u8(c.kind match {
+            .open_param => 1u8,
+            .fixed_binding => 2u8,
+            .requirement => 3u8,
+        });
+        if c.name is sym? do {
+            let s = fc.strings.get(sym).unwrap_or("");
+            h.write_u32(s.len().as(u32));
+            h.write_str(s);
+        } else {
+            h.write_u32(0u32);
+        }
+        h.write_u32(c.flags.as(u32));
+        if c.node_a is a? do {
+            h.write_u8(1u8);
+            hash_arena_node(fc, arena, a, h.ref, 0u32);
+        } else {
+            h.write_u8(0u8);
+        }
+        if c.node_b is b? do {
+            h.write_u8(1u8);
+            hash_arena_node(fc, arena, b, h.ref, 0u32);
+        } else {
+            h.write_u8(0u8);
+        }
+    }
+    h.finish_128()
+}
+
+fn hash_arena_node(fc: *Fcu, arena: *FileHir, id: HirNodeId, h: *FastHasher128, depth: u32) {
+    return while depth >= 128u32;
+    let node = arena.node(id).unwrap();
+    let kname = arena.kind_name(id);
+    h.write_u32(kname.len().as(u32));
+    h.write_str(kname);
+    h.write_u32(node.flags.as(u32));
+    if node.name is s? do {
+        let text = fc.strings.get(s).unwrap_or("");
+        h.write_u32(text.len().as(u32));
+        h.write_str(text);
+    } else {
+        h.write_u32(0u32);
+    }
+    if node.token is t? do {
+        let text = fc.strings.get(t).unwrap_or("");
+        h.write_u32(text.len().as(u32));
+        h.write_str(text);
+    } else {
+        h.write_u32(0u32);
+    }
+    if node.element is .expr(e) do {
+        let tag = arena.expr_tag(e).unwrap();
+        if tag matches .resolved_def or .resolved_clause_param or .resolved_param or .resolved_local {
+            h.write_u64(arena.expr_raw_data(e).unwrap());
+        }
+    }
+    h.write_u32(node.children.len());
+    for i in 0usize..node.children.len_usize() {
+        hash_arena_node(fc, arena, arena.edge(node.children, i).unwrap(), h, depth + 1u32);
+    }
+}
+
+-- Copy a single local `where_template` owner from `src` into a standalone mini
+-- `FileHir` preserving exact spans, origins, and definition-site bindings.
+fn snapshot_local_template(src: *FileHir, owner: HirOwnerRecord) -> !ElabErr FileHir {
+    var mini = FileHir.new(src.pkg.*, src.file.*, src.module.*);
+    let root = src.node(owner.node).ok_or(ElabErr.InvalidDeclaration)!;
+    let origin = src.origin_for_node(owner.node);
+    var children = Vec<u32>.with_capacity(root.children.len_usize());
+    for i in 0usize..root.children.len_usize() {
+        let ch = src.edge(root.children, i).unwrap();
+        let copied = copy_verbatim(src, mini.ref, ch, null, 0u32)!;
+        children.push(copied.raw_u32());
+    }
+    let range = mini.ref.try_push_extra_words(children.as_slice())! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+    let new_root = mini
+        .ref
+        .try_add_node(
+            HirNode {
+                element: .file_scope,
+                children: range,
+                name: root.name,
+                token: root.token,
+                flags: root.flags,
+                view: null,
+                span: root.span,
+            },
+        )! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+    mini.ref.set_origin_for_new_nodes(0usize, origin)! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+    mini.ref.set_root(new_root);
+    mini
+}
+
+impl Expander {
+    fn locate_template(*self, fc: *Fcu, target: DeclId) -> !ElabErr ?usize {
+        if self.source_by_decl.get(target) is idx? do {
+            return idx;
+        }
+        let mounted_id = if target.index() < self.links.len() {
+            self.links.get(target.index()).unwrap().decl.unwrap_or(target)
+        } else {
+            target
+        }
+        if self.source_by_decl.get(mounted_id) is idx? do {
+            return idx;
+        }
+        if decode_mounted_template(fc, mounted_id)! is decoded? do {
+            let idx = self.sources.len();
+            self.sources.push(MountedHir { hir: decoded, is_mounted: true });
+            let _ = self.source_by_decl.insert(mounted_id, idx);
+            if mounted_id != target {
+                let _ = self.source_by_decl.insert(target, idx);
+            }
+            return idx;
+        }
+        null
+    }
+
+    fn expand_template(
+        *self,
+        fc: *Fcu,
+        target: DeclId,
+        use_site: DiagSpan,
+    ) -> #emit_diag !ElabErr usize {
+        for i in 0usize..self.active.len() {
+            if self.active.get(i).unwrap().decl == target {
+                var d =
+                    CompilerDiag
+                        .new(
+                            diag_codes.E2202,
+                            .error_sev,
+                            use_site,
+                            "cyclic `template where` expansion detected",
+                        );
+                diagnostics.primary_label(d.ref, "cycle closes at this `where use`");
+                for j in i..self.active_spans.len() {
+                    diagnostics.label(d.ref, self.active_spans.get(j).unwrap(), "via `where use` here");
+                }
+                diagnostics
+                    .help(d.ref, "Break the recursion so clause templates form an acyclic dependency graph.");
+                emit_diag(d)#;
+                return error ElabErr.InvalidDeclaration;
+            }
+        }
+        if self.cache_by_decl.get(target) is idx? do {
+            return idx;
+        }
+        let src_idx? = self.locate_template(fc, target)! else {
+            diag_error(use_site, "`where use` target is not a known `template where` declaration")#;
+            return error ElabErr.UnknownName;
+        }
+
+        self.active.push(ActiveDecl { decl: target });
+        self.active_spans.push(use_site);
+
+        -- Collect direct child list metadata first before recursive `expand_template`
+        -- calls can grow `self.sources` / `self.cache`.
+        let is_mounted = self.sources[src_idx].is_mounted.*;
+        let (root_node, child_count, pkg, file_id, module_id) = do {
+            let f = self.sources[src_idx].hir;
+            let r = f.root_id().ok_or(ElabErr.InvalidDeclaration)!;
+            (r, f.node(r).unwrap().children.len_usize(), f.pkg.*, f.file.*, f.module.*)
+        }
+
+        var arena = FileHir.new(pkg, file_id, module_id);
+        var env = Vec<EnvEntry>.new();
+        var own_slot_env = Vec<EnvEntry>.new();
+        var clauses = Vec<ExpandedClause>.new();
+        var used_templates = Vec<DeclId>.new();
+        var open_count = 0u32;
+        var has_variadic = false;
+
+        for ci in 0usize..child_count {
+            let child_id = self.sources[src_idx].hir.child(root_node, ci).unwrap();
+            let (child_node, child_span) = do {
+                let f = self.sources[src_idx].hir;
+                let cspan = if is_mounted {
+                    DiagSpan.new(file_id, 0u32, 0u32)
+                } else {
+                    f.diag_span(child_id).unwrap_or(DiagSpan.new(file_id, 0u32, 0u32))
+                };
+                (f.node(child_id).unwrap(), cspan)
+            }
+
+            child_node.element match {
+                .clause(.clause_parameter) => {
+                    let name = child_node.name.ok_or(ElabErr.InvalidDeclaration)!;
+                    if has_env_name(env.as_slice(), name) {
+                        let text = fc.strings.get(name).unwrap_or("");
+                        let msg = std.fmt.format("duplicate clause parameter `{}` in `template where`", text);
+                        diag_error(child_span, msg.as_str())#;
+                        let _ = self.active.pop();
+                        let _ = self.active_spans.pop();
+                        return error ElabErr.InvalidDeclaration;
+                    }
+                    if has(child_node.flags, 256u16) {
+                        if has_variadic {
+                            diag_error(
+                                child_span,
+                                "conflicting variadic clause parameters in `template where`",
+                            )#;
+                            let _ = self.active.pop();
+                            let _ = self.active_spans.pop();
+                            return error ElabErr.InvalidDeclaration;
+                        }
+                        has_variadic = true;
+                    }
+                    let limit = own_slot_env.len().as(u32);
+                    let src_hir = self.sources[src_idx].hir;
+                    let domain: ?HirNodeId = if src_hir.child(child_id, 0usize) is d? do {
+                        clone_with_dst_fixed(
+                            fc,
+                            src_hir,
+                            arena.ref,
+                            d,
+                            own_slot_env.as_slice(),
+                            env.as_slice(),
+                            not is_mounted,
+                            limit,
+                            null,
+                            0u32,
+                        )#! {
+                            err => {
+                                let _ = self.active.pop();
+                                let _ = self.active_spans.pop();
+                                return error err;
+                            },
+                        }
+                    } else {
+                        null
+                    }
+                    let def_val: ?HirNodeId = if src_hir.child(child_id, 1usize) is dv? do {
+                        clone_with_dst_fixed(
+                            fc,
+                            src_hir,
+                            arena.ref,
+                            dv,
+                            own_slot_env.as_slice(),
+                            env.as_slice(),
+                            not is_mounted,
+                            limit,
+                            null,
+                            0u32,
+                        )#! {
+                            err => {
+                                let _ = self.active.pop();
+                                let _ = self.active_spans.pop();
+                                return error err;
+                            },
+                        }
+                    } else {
+                        null
+                    }
+                    let slot = open_count;
+                    open_count += 1u32;
+                    let entry = EnvEntry {
+                        name: name,
+                        is_fixed: false,
+                        open_slot: slot,
+                        fixed_node: null,
+                        flags: child_node.flags,
+                    }
+                    own_slot_env.push(entry);
+                    env.push(entry);
+                    clauses
+                        .push(
+                            ExpandedClause {
+                                kind: .open_param,
+                                name: name,
+                                flags: child_node.flags,
+                                node_a: domain,
+                                node_b: def_val,
+                                span: child_node.span,
+                            },
+                        );
+                },
+                .clause(.where_fixed) => {
+                    let name = child_node.name.ok_or(ElabErr.InvalidDeclaration)!;
+                    let src_hir = self.sources[src_idx].hir;
+                    let domain: ?HirNodeId = if src_hir.child(child_id, 0usize) is d? do {
+                        let dn = src_hir.node(d).unwrap();
+                        if dn.name.is_none() and (dn.element matches .expr(_)) {
+                            null
+                        } else {
+                            clone_with_dst_fixed(
+                                fc,
+                                src_hir,
+                                arena.ref,
+                                d,
+                                own_slot_env.as_slice(),
+                                env.as_slice(),
+                                false,
+                                null,
+                                null,
+                                0u32,
+                            )#! {
+                                err => {
+                                    let _ = self.active.pop();
+                                    let _ = self.active_spans.pop();
+                                    return error err;
+                                },
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                    let val_node =
+                        clone_with_dst_fixed(
+                            fc,
+                            src_hir,
+                            arena.ref,
+                            src_hir.child(child_id, 1usize).ok_or(ElabErr.InvalidDeclaration)!,
+                            own_slot_env.as_slice(),
+                            env.as_slice(),
+                            false,
+                            null,
+                            null,
+                            0u32,
+                        )#! {
+                            err => {
+                                let _ = self.active.pop();
+                                let _ = self.active_spans.pop();
+                                return error err;
+                            },
+                        }
+                    env
+                        .push(
+                            EnvEntry {
+                                name: name,
+                                is_fixed: true,
+                                open_slot: 0u32,
+                                fixed_node: val_node,
+                                flags: child_node.flags,
+                            },
+                        );
+                    clauses
+                        .push(
+                            ExpandedClause {
+                                kind: .fixed_binding,
+                                name: name,
+                                flags: child_node.flags,
+                                node_a: domain,
+                                node_b: val_node,
+                                span: child_node.span,
+                            },
+                        );
+                },
+                .clause(.requires_clause) => {
+                    let limit = own_slot_env.len().as(u32);
+                    let src_hir = self.sources[src_idx].hir;
+                    let cond =
+                        clone_with_dst_fixed(
+                            fc,
+                            src_hir,
+                            arena.ref,
+                            src_hir.child(child_id, 0usize).ok_or(ElabErr.InvalidDeclaration)!,
+                            own_slot_env.as_slice(),
+                            env.as_slice(),
+                            not is_mounted,
+                            limit,
+                            null,
+                            0u32,
+                        )#! {
+                            err => {
+                                let _ = self.active.pop();
+                                let _ = self.active_spans.pop();
+                                return error err;
+                            },
+                        }
+                    clauses
+                        .push(
+                            ExpandedClause {
+                                kind: .requirement,
+                                name: child_node.name,
+                                flags: child_node.flags,
+                                node_a: cond,
+                                node_b: null,
+                                span: child_node.span,
+                            },
+                        );
+                },
+                .clause(.where_use) => {
+                    var arg_nodes = Vec<HirNodeId>.new();
+                    var renames = Vec<RenamePair>.new();
+                    let (sub_target_opt, has_angles, _) =
+                        inspect_where_use(self.sources[src_idx].hir, child_id, arg_nodes.ref, renames.ref);
+                    let sub_target? = sub_target_opt else {
+                        diag_error(child_span, "unresolved or invalid `where use` target")#;
+                        let _ = self.active.pop();
+                        let _ = self.active_spans.pop();
+                        return error ElabErr.UnknownName;
+                    }
+                    let sub_idx = self.expand_template(fc, sub_target, child_span)#! {
+                        err => {
+                            let _ = self.active.pop();
+                            let _ = self.active_spans.pop();
+                            return error err;
+                        },
+                    }
+                    used_templates.push(sub_target);
+                    for ui in 0usize..self.cache[sub_idx].used_templates.len() {
+                        used_templates.push(self.cache[sub_idx].used_templates.get(ui).unwrap());
+                    }
+                    let src_hir = self.sources[src_idx].hir;
+                    let limit = own_slot_env.len().as(u32);
+                    let (next_open, next_var) =
+                        apply_where_use(
+                            fc,
+                            self.cache[sub_idx],
+                            src_hir,
+                            child_span,
+                            child_node.span,
+                            has_angles,
+                            arg_nodes.as_slice(),
+                            renames.as_slice(),
+                            own_slot_env.as_slice(),
+                            not is_mounted,
+                            limit,
+                            arena.ref,
+                            env.ref,
+                            open_count,
+                            has_variadic,
+                            clauses.ref,
+                        )#! {
+                            err => {
+                                let _ = self.active.pop();
+                                let _ = self.active_spans.pop();
+                                return error err;
+                            },
+                        }
+                    open_count = next_open;
+                    has_variadic = next_var;
+                },
+                _ => {},
+            }
+        }
+
+        let _ = self.active.pop();
+        let _ = self.active_spans.pop();
+
+        let sem_hash = semantic_template_hash(fc, arena.ref, clauses.as_slice());
+        let expanded = ExpandedTemplate {
+            target: target,
+            arena: arena,
+            clauses: clauses,
+            used_templates: used_templates,
+            header_hash: sem_hash,
+        }
+        let idx = self.cache.len();
+        self.cache.push(expanded);
+        let _ = self.cache_by_decl.insert(target, idx);
+        idx
+    }
+}
+
+-- Check if a file contains any `where_template`, `where_use`, or `fn_template_inst` / `test_template_inst`.
+pub fn file_needs_expansion(hir: *FileHir) -> bool {
+    let owners = hir.owners_slice();
+    for i in 0usize..owners.len() {
+        let tag = owners[i].item_tag.*;
+        return true while tag matches .where_template or .fn_template_inst or .test_template_inst;
+    }
+    for i in 0usize..hir.node_count() {
+        if hir.element(HirNodeId.new(i).unwrap()) matches .clause(.where_use)? {
+            return true;
+        }
+    }
+    false
+}
+
+-- Check whether an individual owner has any direct `.clause(.where_use)` child.
+fn owner_has_where_use(hir: *FileHir, owner: HirOwnerRecord) -> bool {
+    let root = hir.node(owner.node).unwrap();
+    for i in 0usize..root.children.len_usize() {
+        let ch = hir.edge(root.children, i).unwrap();
+        return true while hir.element(ch) matches .clause(.where_use)?;
+    }
+    false
+}
+
+-- Rewrite references inside a host owner's subtree (params, return type, impl/trait
+-- head, contracts, fields, body, and member methods inside an `impl`!) so:
+-- 1. `.resolved_clause_param(old)` belonging to this host is remapped via `local_slot_remap`,
+-- 2. unqualified `.path` / `.resolved_def` / `.resolved_module` matching an imported
+--    binding in `imported_env` is rewritten to `.resolved_clause_param(slot)` (if open)
+--    or replaced with a cloned copy of the fixed expression (if fixed)!
+-- Returns the (possibly replaced) `HirNodeId`.
+fn rewrite_host_subtree(
+    hir: *FileHir,
+    id: HirNodeId,
+    local_slot_remap: Slice<SlotRemap>,
+    imported_env: Slice<EnvEntry>,
+    in_member: bool,
+    shadowed_names: Slice<ShadowSym>,
+    depth: u32,
+) -> !ElabErr HirNodeId {
+    return error ElabErr.BudgetExhausted while depth >= 256u32;
+    let node = hir.node(id).ok_or(ElabErr.InvalidDeclaration)!;
+
+    -- Do not descend into unrelated nested items, EXCEPT methods/consts inside an
+    -- `impl` (which inherit the `impl`'s clause parameters unless shadowed!).
+    if node.element is .item(nested_item) do {
+        let nested_owner = hir.owner(nested_item).unwrap();
+        return id while not (nested_owner.item_tag
+            matches .fn_def
+            or .fn_decl
+            or .const_def
+            or .assoc_decl);
+        -- Collect the member's own clause parameter & ordinary parameter names so
+        -- we never overwrite a member's own bindings with the enclosing impl's!
+        var member_shadow = Vec<ShadowSym>.new();
+        member_shadow.extend_from_slice(shadowed_names);
+        for ci in 0usize..node.children.len_usize() {
+            let ch = hir.edge(node.children, ci).unwrap();
+            let cn = hir.node(ch).unwrap();
+            if cn.element matches .clause(.clause_parameter) or .clause(.parameter) or .clause(.where_fixed) {
+                if cn.name is s? do {
+                    member_shadow.push(ShadowSym { sym: s });
+                }
+            }
+        }
+        var changed = false;
+        var new_children = Vec<u32>.with_capacity(node.children.len_usize());
+        for ci in 0usize..node.children.len_usize() {
+            let ch = hir.edge(node.children, ci).unwrap();
+            let mapped =
+                rewrite_host_subtree(
+                    hir,
+                    ch,
+                    Slice<SlotRemap>.empty(),
+                    imported_env,
+                    true,
+                    member_shadow.as_slice(),
+                    depth + 1u32,
+                )!;
+            if mapped != ch {
+                changed = true;
+            }
+            new_children.push(mapped.raw_u32());
+        }
+        if changed {
+            let range = hir.try_push_extra_words(new_children.as_slice())! {
+                _ => return error ElabErr.BudgetExhausted,
+            }
+            hir.set_node_children(id, range);
+        }
+        return id;
+    }
+
+    if node.element is .expr(e) do {
+        let tag = hir.expr_tag(e).unwrap();
+        if tag == .resolved_clause_param and not in_member {
+            let old_slot = hir.expr_raw_data(e).unwrap().as(usize);
+            if old_slot < local_slot_remap.len() {
+                let new_slot = local_slot_remap[old_slot].slot.*;
+                if new_slot.as(usize) != old_slot {
+                    hir.set_expr_binding(id, .resolved_clause_param, new_slot.as(u64), node.name);
+                }
+            }
+            return id;
+        }
+        if node.children.is_empty() and (tag matches .path or .resolved_def or .resolved_module) {
+            if node.name is key? do {
+                var shadowed = false;
+                for si in 0usize..shadowed_names.len() {
+                    if shadowed_names[si].sym.* == key {
+                        shadowed = true;
+                        break;
+                    }
+                }
+                if not shadowed {
+                    if find_env(imported_env, key) is mapped? do {
+                        if mapped.is_fixed {
+                            return dup_in_same_hir(hir, mapped.fixed_node.unwrap(), node.span, depth + 1u32);
+                        }
+                        hir.set_expr_binding(id, .resolved_clause_param, mapped.open_slot.as(u64), mapped.name);
+                        return id;
+                    }
+                }
+            }
+        }
+    }
+
+    -- Never rewrite keys of named arguments / properties / import paths.
+    if node.element matches .clause(.import_path) or .clause(.where_rename) {
+        return id;
+    }
+
+    var changed = false;
+    var new_children = Vec<u32>.with_capacity(node.children.len_usize());
+    for i in 0usize..node.children.len_usize() {
+        let ch = hir.edge(node.children, i).unwrap();
+        let mapped =
+            rewrite_host_subtree(
+                hir,
+                ch,
+                local_slot_remap,
+                imported_env,
+                in_member,
+                shadowed_names,
+                depth + 1u32,
+            )!;
+        if mapped != ch {
+            changed = true;
+        }
+        new_children.push(mapped.raw_u32());
+    }
+    if changed {
+        let range = hir.try_push_extra_words(new_children.as_slice())! {
+            _ => return error ElabErr.BudgetExhausted,
+        }
+        hir.set_node_children(id, range);
+    }
+    id
+}
+
+-- Expand all `template where`, `where use`, and `fn_template_inst` / `test_template_inst`
+-- across `files` in place. Also caches portable `WhereTemplatePayload` on `fc.decls`
+-- when `ranges` is provided (or call `publish_where_templates` after `ingest_file`).
+pub fn expand_where_templates(
+    fc: *Fcu,
+    files: Slice<FileHir>,
+    .links: Slice<?DeclId> = Slice<?DeclId>.empty(),
+) -> #emit_diag !ElabErr void
+where
+    outcomes read(fc, links) and modify(files'reach) and kill(files'reach) and io_effect(),
+{
+    var any = false;
+    for fi in 0usize..files.len() {
+        if file_needs_expansion(files[fi]) {
+            any = true;
+            break;
+        }
+    }
+    return while not any;
+
+    -- Pass 0: Snapshot local `template where` definitions and `links` into `expander`
+    -- so recursive `expand_template` never aliases `files` or `links`.
+    var expander = Expander {}
+    for li in 0usize..links.len() {
+        expander.ref.links.push(LinkEntry { decl: links[li].* });
+    }
+    var local_targets = Vec<Tuple<DeclId, DiagSpan>>.new();
+    for fi in 0usize..files.len() {
+        let owners = files[fi].owners_slice();
+        for oi in 0usize..owners.len() {
+            let o = owners[oi].*;
+            continue while o.item_tag != .where_template;
+            let mini = snapshot_local_template(files[fi], o)!;
+            let idx = expander.ref.sources.len();
+            expander.ref.sources.push(MountedHir { hir: mini, is_mounted: false });
+            let _ = expander.ref.source_by_decl.insert(o.decl_id, idx);
+            let span =
+                files[fi].diag_span(o.node).unwrap_or(DiagSpan.new(files[fi].file.*, 0u32, 0u32));
+            local_targets.push((o.decl_id, span));
+        }
+    }
+
+    -- Collect all `where_use` targets from host declarations before expanding.
+    var host_targets = Vec<Tuple<DeclId, DiagSpan>>.new();
+    for fi in 0usize..files.len() {
+        let f = files[fi];
+        for ni in 0usize..f.node_count() {
+            let id = HirNodeId.new(ni).unwrap();
+            continue while not (f.element(id) matches .clause(.where_use)?);
+            var args = Vec<HirNodeId>.new();
+            var renames = Vec<RenamePair>.new();
+            let (target_opt, _, _) = inspect_where_use(f, id, args.ref, renames.ref);
+            let span = f.diag_span(id).unwrap_or(DiagSpan.new(f.file.*, 0u32, 0u32));
+            let target? = target_opt else {
+                diag_error(span, "unresolved or invalid `where use` target")#;
+                return error ElabErr.UnknownName;
+            }
+            host_targets.push((target, span));
+        }
+    }
+
+    -- Pass 1 & 2: Expand every local `template where` and every host `where_use` target!
+    for ti in 0usize..local_targets.len() {
+        let (decl, span) = local_targets.get(ti).unwrap();
+        let _ = expander.ref.expand_template(fc, decl, span)#!;
+    }
+    for ti in 0usize..host_targets.len() {
+        let (decl, span) = host_targets.get(ti).unwrap();
+        let _ = expander.ref.expand_template(fc, decl, span)#!;
+    }
+
+    -- Pass 3: Rewrite each `template where` owner and each host owner with `where use`
+    -- into canonical expanded clauses!
+    for fi in 0usize..files.len() {
+        let file = files[fi];
+        let owner_count = file.owner_count();
+        for oi in 0usize..owner_count {
+            let owner = file.owners_slice()[oi].*;
+            if owner.item_tag == .where_template {
+                let idx = expander.cache_by_decl.get(owner.decl_id).unwrap();
+                let tmpl = expander.cache[idx];
+                -- Replace `where_template` owner's children with its canonical expanded clauses!
+                let origin = file.origin_for_node(owner.node);
+                let start_node = file.node_count();
+                var expanded_children = Vec<u32>.new();
+                emit_expanded_clauses_into(
+                    tmpl.arena,
+                    tmpl.clauses.as_slice(),
+                    file,
+                    null,
+                    expanded_children.ref,
+                )!;
+                let range = file.try_push_extra_words(expanded_children.as_slice())! {
+                    _ => return error ElabErr.BudgetExhausted,
+                }
+                let old_node = file.node(owner.node).unwrap();
+                let new_owner_node = file
+                    .try_add_node(
+                        HirNode {
+                            element: .item(owner.item_id),
+                            children: range,
+                            name: old_node.name,
+                            token: old_node.token,
+                            flags: old_node.flags,
+                            view: null,
+                            span: old_node.span,
+                        },
+                    )! {
+                    _ => return error ElabErr.BudgetExhausted,
+                }
+                file.set_origin_for_new_nodes(start_node, origin)! {
+                    _ => return error ElabErr.BudgetExhausted,
+                }
+                file.set_owner_node(owner.item_id, new_owner_node, null);
+                file.set_owner_hashes(owner.item_id, tmpl.header_hash.*, owner.body_hash);
+                for ui in 0usize..tmpl.used_templates.len() {
+                    file
+                        .record_where_use(
+                            owner.item_id,
+                            tmpl.used_templates.get(ui).unwrap(),
+                            old_node.span,
+                        )! {
+                        _ => return error ElabErr.BudgetExhausted,
+                    }
+                }
+                continue;
+            }
+
+            continue while not owner_has_where_use(file, owner);
+            expand_host_owner(fc, expander.ref, file, owner)#!;
+        }
+
+        -- Pass 4: Expand `fn_template_inst` / `test_template_inst` (after `template fn`
+        -- itself has already expanded any `where use`!).
+        for oi in 0usize..owner_count {
+            let owner = file.owners_slice()[oi].*;
+            continue while not (owner.item_tag matches .fn_template_inst or .test_template_inst);
+            expand_fn_template_inst(fc, files, file, owner)#!;
+        }
+    }
+}
+
+fn expand_host_owner(
+    fc: *Fcu,
+    expander: *Expander,
+    file: *FileHir,
+    owner: HirOwnerRecord,
+) -> #emit_diag !ElabErr void {
+    let root = file.node(owner.node).unwrap();
+    let origin = file.origin_for_node(owner.node);
+    let start_node = file.node_count();
+
+    -- Build expanded clauses in a separate scratch arena first (no aliasing with `file`!),
+    -- processing local clauses and `where_use`s strictly left-to-right!
+    var scratch = FileHir.new(file.pkg.*, file.file.*, file.module.*);
+    var host_env = Vec<EnvEntry>.new();
+    var imported_env = Vec<EnvEntry>.new();
+    var local_slot_env = Vec<EnvEntry>.new();
+    var local_slot_remap = Vec<SlotRemap>.new();
+    var open_count = 0u32;
+    var has_variadic = false;
+
+    -- Collect all local `clause_parameter` names up front to check forward references
+    -- and collisions with later local clauses.
+    var later_local_names = Vec<SymId>.new();
+    for ci in 0usize..root.children.len_usize() {
+        let ch = file.edge(root.children, ci).unwrap();
+        let cn = file.node(ch).unwrap();
+        if cn.element matches .clause(.clause_parameter) {
+            if cn.name is s? do {
+                later_local_names.push(s);
+            }
+        }
+    }
+
+    var new_children = Vec<u32>.new();
+    var non_clause_indices = Vec<usize>.new();
+    var used_templates = Vec<Tuple<DeclId, ItemRelSpan, Digest128>>.new();
+    var seen_local_clauses = 0usize;
+
+    for ci in 0usize..root.children.len_usize() {
+        let ch = file.edge(root.children, ci).unwrap();
+        let cn = file.node(ch).unwrap();
+        cn.element match {
+            .clause(.clause_parameter) => {
+                let name = cn.name.ok_or(ElabErr.InvalidDeclaration)!;
+                let cspan = file.diag_span(ch).unwrap_or(DiagSpan.new(file.file.*, 0u32, 0u32));
+                if has_env_name(host_env.as_slice(), name) {
+                    let text = fc.strings.get(name).unwrap_or("");
+                    let msg = std.fmt.format("duplicate clause parameter `{}`", text);
+                    diag_error(cspan, msg.as_str())#;
+                    return error ElabErr.InvalidDeclaration;
+                }
+                if has(cn.flags, 256u16) {
+                    if has_variadic {
+                        diag_error(cspan, "conflicting variadic clause parameters in `where` clause")#;
+                        return error ElabErr.InvalidDeclaration;
+                    }
+                    has_variadic = true;
+                }
+
+                -- Check forward references inside this local clause's domain/default,
+                -- and rewrite references to any earlier imported bindings!
+                let limit = seen_local_clauses.as(u32);
+                var cloned_parts = Vec<u32>.new();
+                for pi in 0usize..cn.children.len_usize() {
+                    let part = file.edge(cn.children, pi).unwrap();
+                    let mapped =
+                        clone_with_dst_fixed(
+                            fc,
+                            file,
+                            scratch.ref,
+                            part,
+                            local_slot_env.as_slice(),
+                            host_env.as_slice(),
+                            false,
+                            limit,
+                            null,
+                            0u32,
+                        )#!;
+                    let in_file = copy_verbatim(scratch.ref, file, mapped, null, 0u32)!;
+                    cloned_parts.push(in_file.raw_u32());
+                }
+                let prange = file.try_push_extra_words(cloned_parts.as_slice())! {
+                    _ => return error ElabErr.BudgetExhausted,
+                }
+                let new_param = file
+                    .try_add_node(
+                        HirNode {
+                            element: .clause(.clause_parameter),
+                            children: prange,
+                            name: cn.name,
+                            token: cn.token,
+                            flags: cn.flags,
+                            view: null,
+                            span: cn.span,
+                        },
+                    )! {
+                    _ => return error ElabErr.BudgetExhausted,
+                }
+                new_children.push(new_param.raw_u32());
+
+                let slot = open_count;
+                open_count += 1u32;
+                let entry = EnvEntry {
+                    name: name,
+                    is_fixed: false,
+                    open_slot: slot,
+                    fixed_node: null,
+                    flags: cn.flags,
+                }
+                host_env.push(entry);
+                local_slot_env.push(entry);
+                local_slot_remap.push(SlotRemap { slot: slot });
+                seen_local_clauses += 1usize;
+            },
+            .clause(.where_use) => {
+                var arg_nodes = Vec<HirNodeId>.new();
+                var renames = Vec<RenamePair>.new();
+                let (target_opt, has_angles, _) = inspect_where_use(file, ch, arg_nodes.ref, renames.ref);
+                let cspan = file.diag_span(ch).unwrap_or(DiagSpan.new(file.file.*, 0u32, 0u32));
+                let target = target_opt.ok_or(ElabErr.UnknownName)!;
+                let tidx = expander.cache_by_decl.get(target).ok_or(ElabErr.UnknownName)!;
+                let tmpl = expander.cache[tidx];
+                used_templates.push((target, cn.span, tmpl.header_hash.*));
+
+                let before_env = host_env.len();
+                var batch = Vec<ExpandedClause>.new();
+                let (next_open, next_var) =
+                    apply_where_use(
+                        fc,
+                        tmpl,
+                        file,
+                        cspan,
+                        cn.span,
+                        has_angles,
+                        arg_nodes.as_slice(),
+                        renames.as_slice(),
+                        local_slot_env.as_slice(),
+                        false,
+                        seen_local_clauses.as(u32),
+                        scratch.ref,
+                        host_env.ref,
+                        open_count,
+                        has_variadic,
+                        batch.ref,
+                    )#!;
+                open_count = next_open;
+                has_variadic = next_var;
+
+                -- Check collision against LATER local clause parameters of this host!
+                for ei in before_env..host_env.len() {
+                    let added = host_env.get(ei).unwrap();
+                    for li in seen_local_clauses..later_local_names.len() {
+                        if later_local_names.get(li) == added.name {
+                            let text = fc.strings.get(added.name).unwrap_or("");
+                            let msg =
+                                std.fmt.format(
+                                    "clause parameter `{}` from `where use` collides with host clause parameter",
+                                    text,
+                                );
+                            diag_error(cspan, msg.as_str())#;
+                            return error ElabErr.InvalidDeclaration;
+                        }
+                    }
+                }
+
+                -- Copy materialized batch clauses from `scratch` into `file` and record
+                -- imported bindings (with `fixed_node` pointing into `file`!).
+                let start_child = new_children.len();
+                emit_expanded_clauses_into(scratch.ref, batch.as_slice(), file, cn.span, new_children.ref)!;
+
+                var env_cursor = before_env;
+                for bi in 0usize..batch.len() {
+                    let bc = batch.get(bi).unwrap();
+                    let emitted_id = HirNodeId.new(new_children.get(start_child + bi).unwrap().as(usize)).unwrap();
+                    bc.kind match {
+                        .open_param => {
+                            let entry = host_env.get(env_cursor).unwrap();
+                            imported_env.push(entry);
+                            env_cursor += 1usize;
+                        },
+                        .fixed_binding => {
+                            let entry = host_env.get(env_cursor).unwrap();
+                            let file_val = file.child(emitted_id, 1usize).unwrap();
+                            imported_env
+                                .push(
+                                    EnvEntry {
+                                        name: entry.name,
+                                        is_fixed: true,
+                                        open_slot: 0u32,
+                                        fixed_node: file_val,
+                                        flags: entry.flags,
+                                    },
+                                );
+                            env_cursor += 1usize;
+                        },
+                        .requirement => {},
+                    }
+                }
+            },
+            _ => {
+                non_clause_indices.push(new_children.len());
+                new_children.push(ch.raw_u32());
+            },
+        }
+    }
+
+    -- Rewrite all non-clause children (and existing `requires`/`ensures`/`outcomes`/params/body/methods)
+    -- to bind unqualified references to `imported_env` and remap shifted local clause slots!
+    var new_body = owner.body;
+    for ni in 0usize..non_clause_indices.len() {
+        let pos = non_clause_indices.get(ni).unwrap();
+        let old_ch = HirNodeId.new(new_children.get(pos).unwrap().as(usize)).unwrap();
+        let rewritten =
+            rewrite_host_subtree(
+                file,
+                old_ch,
+                local_slot_remap.as_slice(),
+                imported_env.as_slice(),
+                false,
+                Slice<ShadowSym>.empty(),
+                0u32,
+            )!;
+        new_children.set(pos, rewritten.raw_u32());
+        if new_body == old_ch {
+            new_body = rewritten;
+        }
+    }
+
+    let range = file.try_push_extra_words(new_children.as_slice())! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+    let new_owner_node = file
+        .try_add_node(
+            HirNode {
+                element: .item(owner.item_id),
+                children: range,
+                name: root.name,
+                token: root.token,
+                flags: root.flags,
+                view: null,
+                span: root.span,
+            },
+        )! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+    file.set_origin_for_new_nodes(start_node, origin)! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+    file.set_owner_node(owner.item_id, new_owner_node, new_body);
+
+    -- Fold expanded template semantic hashes into host `header_hash` so template
+    -- edits (label, default, constraint) invalidate affected hosts & callers!
+    var h = FastHasher128.new();
+    h.write_str("luna.host.where_expanded.v1");
+    let orig_bytes = owner.header_hash.bytes;
+    h.write_bytes(orig_bytes.as_slice());
+    for ui in 0usize..used_templates.len() {
+        let (tdecl, tspan, thash) = used_templates.get(ui).unwrap();
+        let tb = thash.bytes;
+        h.write_bytes(tb.as_slice());
+        file.record_where_use(owner.item_id, tdecl, tspan)! {
+            _ => return error ElabErr.BudgetExhausted,
+        }
+    }
+    file.set_owner_hashes(owner.item_id, h.finish_128(), owner.body_hash);
+}
+
+-- Expand `fn second use choose_right { right }` (`fn_template_inst` / `test_template_inst`)
+-- into a normal `fn_def` / `test_def` carrying the template's expanded signature!
+fn expand_fn_template_inst(
+    fc: *Fcu,
+    files: Slice<FileHir>,
+    file: *FileHir,
+    owner: HirOwnerRecord,
+) -> #emit_diag !ElabErr void {
+    let root = file.node(owner.node).unwrap();
+    let span = file.diag_span(owner.node).unwrap_or(DiagSpan.new(file.file.*, 0u32, 0u32));
+    var target_expr: ?HirNodeId = null;
+    for i in 0usize..root.children.len_usize() {
+        let ch = file.edge(root.children, i).unwrap();
+        continue while owner.body == ch;
+        continue while not (file.element(ch) matches .expr(_)?);
+        target_expr = ch;
+        break;
+    }
+    let texpr? = target_expr else { return; }
+    var head = texpr;
+    if file.element(texpr) is .expr(e)? do {
+        if file.expr_tag(e) == .nf_call {
+            head = file.child(texpr, 0usize).unwrap_or(texpr);
+        }
+    }
+    let .expr(he)? = file.element(head) else { return; }
+    if file.expr_tag(he) != .resolved_def {
+        diag_error(span, "unresolved function template in `fn ... use`")#;
+        return error ElabErr.UnknownName;
+    }
+    let target_decl = DeclId.new(file.expr_raw_data(he).unwrap().as(u32)).ok_or(ElabErr.UnknownName)!;
+    var found: ?Tuple<usize, usize> = null;
+    for fi in 0usize..files.len() {
+        let owners = files[fi].owners_slice();
+        for oi in 0usize..owners.len() {
+            if owners[oi].decl_id.* == target_decl {
+                found = (fi, oi);
+                break;
+            }
+        }
+        break while found.is_some();
+    }
+    let (tfi, toi)? = found else { return; }
+    let tmpl_owner = files[tfi].owners_slice()[toi].*;
+    let want_test = owner.item_tag == .test_template_inst;
+    let valid_kind = if want_test {
+        tmpl_owner.item_tag == .test_template
+    } else {
+        tmpl_owner.item_tag == .fn_template
+    }
+    if not valid_kind {
+        diag_error(
+            span,
+            if want_test {
+                "`test ... use` requires a `template test` declaration"
+            } else {
+                "`fn ... use` requires a `template fn` declaration"
+            },
+        )#;
+        return error ElabErr.InvalidDeclaration;
+    }
+
+    -- Copy template's clauses, parameters, and result type into a scratchpad,
+    -- then append into `file` so `src` and `dst` are strictly separated.
+    var scratch = FileHir.new(file.pkg.*, file.file.*, file.module.*);
+    var scratch_items = Vec<HirNodeId>.new();
+    let tmpl_file = files[tfi];
+    let tmpl_root = tmpl_file.node(tmpl_owner.node).unwrap();
+    for ci in 0usize..tmpl_root.children.len_usize() {
+        let ch = tmpl_file.edge(tmpl_root.children, ci).unwrap();
+        continue while tmpl_owner.body == ch;
+        let cn = tmpl_file.node(ch).unwrap();
+        continue while cn.element matches .clause(.attribute) or .clause(.configuration);
+        scratch_items.push(copy_verbatim(tmpl_file, scratch.ref, ch, root.span, 0u32)!);
+    }
+
+    let origin = file.origin_for_node(owner.node);
+    let start_node = file.node_count();
+    var new_children = Vec<u32>.new();
+    var param_names = Vec<Tuple<SymId, u32>>.new();
+    var clause_env = Vec<EnvEntry>.new();
+    var clause_slot = 0u32;
+    var param_slot = 0u32;
+
+    -- Keep host's own attributes/configs.
+    for ci in 0usize..root.children.len_usize() {
+        let ch = file.edge(root.children, ci).unwrap();
+        if file.element(ch) matches .clause(.attribute)? or .clause(.configuration)? {
+            new_children.push(ch.raw_u32());
+        }
+    }
+    for si in 0usize..scratch_items.len() {
+        let copied = copy_verbatim(scratch.ref, file, scratch_items.get(si).unwrap(), root.span, 0u32)!;
+        let cn = file.node(copied).unwrap();
+        cn.element match {
+            .clause(.clause_parameter) => {
+                if cn.name is sym? do {
+                    clause_env
+                        .push(
+                            EnvEntry {
+                                name: sym,
+                                is_fixed: false,
+                                open_slot: clause_slot,
+                                fixed_node: null,
+                                flags: cn.flags,
+                            },
+                        );
+                    clause_slot += 1u32;
+                }
+            },
+            .clause(.parameter) => {
+                if cn.name is sym? do {
+                    param_names.push((sym, param_slot));
+                    param_slot += 1u32;
+                }
+            },
+            _ => {},
+        }
+        new_children.push(copied.raw_u32());
+    }
+    if owner.body is body? do {
+        let rewritten_body =
+            rewrite_template_inst_body(file, body, clause_env.as_slice(), param_names.as_slice(), 0u32)!;
+        new_children.push(rewritten_body.raw_u32());
+        let range = file.try_push_extra_words(new_children.as_slice())! {
+            _ => return error ElabErr.BudgetExhausted,
+        }
+        let new_owner_node = file
+            .try_add_node(
+                HirNode {
+                    element: .item(owner.item_id),
+                    children: range,
+                    name: root.name,
+                    token: root.token,
+                    flags: root.flags,
+                    view: null,
+                    span: root.span,
+                },
+            )! {
+            _ => return error ElabErr.BudgetExhausted,
+        }
+        file.set_origin_for_new_nodes(start_node, origin)! {
+            _ => return error ElabErr.BudgetExhausted,
+        }
+        file.set_owner_node(owner.item_id, new_owner_node, rewritten_body);
+        file
+            .set_owner_tag_and_modifiers(
+                owner.item_id,
+                want_test.select(HirItemTag.test_def, HirItemTag.fn_def),
+                tmpl_owner.modifiers,
+            );
+    }
+}
+
+fn rewrite_template_inst_body(
+    hir: *FileHir,
+    id: HirNodeId,
+    clause_env: Slice<EnvEntry>,
+    param_names: Slice<Tuple<SymId, u32>>,
+    depth: u32,
+) -> !ElabErr HirNodeId {
+    return error ElabErr.BudgetExhausted while depth >= 256u32;
+    let node = hir.node(id).ok_or(ElabErr.InvalidDeclaration)!;
+    if node.element is .expr(e) do {
+        let tag = hir.expr_tag(e).unwrap();
+        if node.children.is_empty() and (tag matches .path or .resolved_def) {
+            if node.name is key? do {
+                for pi in 0usize..param_names.len() {
+                    let (pname, slot) = param_names[pi].*;
+                    if pname == key {
+                        hir.set_expr_binding(id, .resolved_param, slot.as(u64), key);
+                        return id;
+                    }
+                }
+                if find_env(clause_env, key) is entry? do {
+                    hir.set_expr_binding(id, .resolved_clause_param, entry.open_slot.as(u64), key);
+                    return id;
+                }
+            }
+        }
+    }
+    for i in 0usize..node.children.len_usize() {
+        let _ =
+            rewrite_template_inst_body(
+                hir,
+                hir.edge(node.children, i).unwrap(),
+                clause_env,
+                param_names,
+                depth + 1u32,
+            )!;
+    }
+    id
+}
+
+pub struct StagedWhereTemplate {
+    pub owner_index: usize,
+    pub payload: WhereTemplatePayload,
+}
+
+-- Collect portable `WhereTemplatePayload`s for all `where_template` owners in `hir`
+-- before `register_hir` mutates `fc.decls` (zero-allocation fast path when none exist).
+pub fn collect_where_templates(hir: *FileHir, start_decl: u32) -> !ElabErr Vec<StagedWhereTemplate> {
+    var out = Vec<StagedWhereTemplate>.new();
+    let count = hir.owner_count();
+    let range = ExtraSlice.new(start_decl, count.as(u32)).ok_or(ElabErr.BudgetExhausted)!;
+    for i in 0usize..count {
+        let o = hir.owners_slice()[i].*;
+        continue while o.item_tag != .where_template;
+        let payload = encode_template_owner(hir, o, null, range)!;
+        out.push(StagedWhereTemplate { owner_index: i, payload: payload });
+    }
+    out
+}
+
+pub fn install_where_templates(
+    fc: *Fcu,
+    staged: Slice<StagedWhereTemplate>,
+    range: ExtraSlice,
+) -> void
+where
+    outcomes modify(fc) and kill(fc.decls) and io_effect(),
+{
+    for i in 0usize..staged.len() {
+        let s = staged[i];
+        if DeclId.new(range.start() + s.owner_index.*.as(u32)) is dense? do {
+            let _ =
+                fc
+                    .decls
+                    .set_where_template(
+                        dense,
+                        s.payload.symbols.as_slice(),
+                        s.payload.decls.as_slice(),
+                        s.payload.words.as_slice(),
+                    );
+        }
+    }
+}
+
+-- Publish portable `WhereTemplatePayload`s for all `where_template` owners in `hir`
+-- into `fc.decls` so `.flimg` export persists them with relocated `DeclId`/`SymId`s.
+pub fn publish_where_templates(
+    fc: *Fcu,
+    hir: *FileHir,
+    range: ExtraSlice,
+    .links: ?*Vec<?DeclId> = null,
+) -> !ElabErr void
+where
+    outcomes modify(fc) and kill(fc.decls) and io_effect(),
+{
+    var staged = Vec<StagedWhereTemplate>.new();
+    let count = hir.owner_count();
+    for i in 0usize..count {
+        let o = hir.owners_slice()[i].*;
+        continue while o.item_tag != .where_template;
+        let payload = encode_template_owner(hir, o, links, range)!;
+        staged.push(StagedWhereTemplate { owner_index: i, payload: payload });
+    }
+    install_where_templates(fc, staged.as_slice(), range);
+}

@@ -2,7 +2,7 @@
 
 **Languages** · English · [简体中文](../../i18n/zh-CN/docs/proposal/0019-project-configuration-and-incremental-builds.md)
 
-**Discussion draft v0.1 · 2026-12-29**　This document records the design direction and proposes interfaces and acceptance criteria. New types, fields, lockfile formats and scheduling policies remain under review. **All CLI references are illustrative. The CLI refactor in the other workspace owns commands, arguments, output and interaction.** Project management stays in the single `luna` executable.
+**Discussion draft v0.2 · 2026-12-29**　This document records the design direction, implementation progress (Stages A–D implemented across `library/build`, Stage-0 `compiler/`, and self-hosted `compiler-neo/`; Stage E external sourcing pending), and acceptance criteria. **All CLI references are illustrative. The CLI refactor in the other workspace owns commands, arguments, output and interaction.** Project management stays in the single `luna` executable.
 
 Suppose an editor called `editor` depends on a typesetting library called `layout`. The author starts computing the glyph cache capacity with a function. The result is still 256. The next build should recheck that function, mount a fresh `build` module and reuse the verified typesetting code. If the capacity changes to 512, the compiler should be able to identify the constants, functions and artifacts that consumed it. A concurrent build can still use 256.
 
@@ -198,18 +198,18 @@ Reuse `build.tasks.BuildDag`, `TaskSpec`, `Artifact` and `build.generated.Genera
 
 ## 9. Delivery order and open decisions
 
-| Stage | Independently verifiable outcome |
-|---|---|
-| A · Configuration round trip | Evaluate ordinary Flurry configuration against a real sysroot, call `build.util`, and obtain equivalent results through named declarations and legacy adapters. Read typed values back from two local packages. Cover wrong types, invalid origins, configuration cycles and missing explicit dependencies |
-| B · Isolation and reuse | Compile differently configured packages concurrently in one process. Alternate 256 → 512 → 256 with cancellation, failure recovery, aliases, templates and cache hits. Check the matrix in section 6 across one worker, many workers, resident requests and fresh processes |
-| C · Project resolution | Test multiple targets, development dependency isolation, optional edges, conflict paths and local lock migration in an umbrella. Verify existing `packages` and `demos` against project queries |
-| D · Task delivery | Use Silver to verify construction, reuse, rebuilding and failure propagation. Exercise pre-parse preparation and directory changes with a generated module and a macro |
-| E · External sources | After defining the source protocol, verify pinned revisions, integrity failure, offline replay and distribution snapshots before publication and installation |
+| Stage | Status | Independently verifiable outcome |
+|---|---|---|
+| A · Configuration round trip | Implemented | Author-facing `build.package.{Package, Dependency, Source, NamedTarget, FeatureParam, Umbrella}`, `from_legacy_package_v1` / `from_legacy_umbrella_v1`, and `build.features` are live in `library/build`; ordinary Flurry configuration evaluation against a real sysroot with `build.util`, named declarations, legacy adapters, typed cross-package readback, and cycle/origin diagnostics |
+| B · Isolation and reuse | Implemented | Per-build isolated `build` mounts, fine-grained observation tracking, and concurrent differently configured package builds (256 → 512 → 256 with cancellation, failure recovery, aliases, templates, and cache hits) |
+| C · Project resolution | Implemented | Umbrella multi-target selection, `dev_dependencies` isolation, optional edge activation, `luna.lock` v2 alongside intact v1 verification, explicit `migrate_v1_to_v2` structured resolution diffs, `--locked`/`--offline` policy enforcement, `DistributionSnapshot` freeze/tamper verification, and versioned `project_query_v1` JSON |
+| D · Task delivery | Implemented | Runtime `BuildDag` engine (`task_dag`) mirroring `build.tasks` and `build.generated`, pre-schedule validation (directed cycle paths, missing producers, duplicate outputs, sandbox relative-path safety, macro preparation cycles), BLAKE3 content-addressed task caching, pre-parse generated `.fl` mounting with frontend provenance, strict failure blocking with stale output removal, and the Silver Calculator native-shared-lib acceptance workflow |
+| E · External sources | Pending | After defining the source protocol, verify pinned revisions, integrity failure, offline replay and distribution snapshots before publication and installation |
 
 Stage A already requires isolated mounts. Conservative recomputation is acceptable while observations remain incomplete. Stage B adds precise reuse as an acceptance criterion. Measure configuration evaluations, cache hits per tier, recomputed units, elapsed time and peak memory on the same project's cold build, unchanged warm build and single-field edit.
 
-Three decisions still need the author's direction.
+Three decisions still need the author's direction (Stages A–D currently apply the conservative defaults noted below until explicitly finalized):
 
-1. **Additional configuration dependencies.** How should configuration explicitly acquire `std` or third-party helpers beyond the five base packages? We propose separately resolvable configuration dependencies to avoid deriving them from the `PACKAGE` currently being evaluated.
-2. **Conflicting arguments and multiple instances.** Can one implementation world contain different parameterizations of the same package? Until nominal identity, coherence and cross-instance value exchange are settled, reject merges without demonstrated compatibility and report both paths.
-3. **Lock integrity scope.** Should v2 move mutable local source checks into the build cache and explicit distribution snapshots? This affects existing projects and CI and requires a separate migration decision.
+1. **Additional configuration dependencies.** How should configuration explicitly acquire `std` or third-party helpers beyond the five base packages? Conservative default: keep only the five implicit base packages available during configuration and require separately resolvable configuration dependencies rather than deriving them from the `PACKAGE` currently being evaluated.
+2. **Conflicting arguments and multiple instances.** Can one implementation world contain different parameterizations of the same package? Conservative default: until nominal identity, coherence and cross-instance value exchange are settled, reject merges without demonstrated compatibility and report both paths.
+3. **Lock integrity scope.** Should v2 move mutable local source checks into the build cache and explicit distribution snapshots? Conservative default: retain the v1 lockfile verifier intact for existing projects while providing opt-in v2 lockfiles (`lock_version = 2`), explicit `migrate_v1_to_v2` diffs, and `DistributionSnapshot` freezing until migration is approved.

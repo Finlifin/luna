@@ -64,6 +64,7 @@ fn zeros(n: usize) -> !AllocErr Vec<f64, .A = A, .allocator = alloc> where A :- 
     x
 }
 
+^attrs.pipeline.profile(.max_opt)
 fn add4(left: Slice<f64>, right: Slice<f64>, start: usize, at: usize) -> Array<f64, 4> {
     let x = Simd<f64, 4>.from_slice(left.slice(start, start + 4usize).unwrap()).unwrap();
     let w = Simd<f64, 4>.from_slice(right.slice(at, at + 4usize).unwrap()).unwrap();

@@ -441,6 +441,7 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
                 for op in &flat {
                     let mut od = CanonicalDigest::new(b"effect-op");
                     self.hash_decl_identity(op.decl, &mut od)?;
+                    od.u32(op.layer);
                     od.usize(op.args.len());
                     for &arg in &op.args {
                         let ad = self.arg_digest(arg, depth + 1)?;

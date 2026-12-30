@@ -48,9 +48,367 @@ pub enum ManifestErr {
     DuplicatePackageName,
     MissingSysroot,
     IoFailed,
+    InvalidFeatureValue,
+    ConflictingFeatureArgs,
+    ConfigCycle,
+    DuplicateObjectKey,
 }
 
 derive Clone, Copy, Eq, Debug for ManifestErr;
+
+pub enum ManifestPackageKind {
+    library_pkg,
+    binary_app,
+    macro_pkg,
+    pipeline_backend_pkg,
+    builtin_sysroot_pkg,
+}
+
+derive Clone, Copy, Eq, Debug for ManifestPackageKind;
+
+impl ManifestPackageKind {
+    pub pure fn default_entry(self) -> str {
+        self match {
+            .binary_app => "src/main.fl",
+            _ => "src/lib.fl",
+        }
+    }
+}
+
+pub enum DepSourceKind {
+    legacy,
+    path,
+    member,
+    sysroot,
+    locked,
+}
+
+derive Clone, Copy, Eq, Debug for DepSourceKind;
+
+pub enum TypedFeatureKind {
+    bool_val,
+    u8_val,
+    u16_val,
+    u32_val,
+    u64_val,
+    usize_val,
+    i8_val,
+    i16_val,
+    i32_val,
+    i64_val,
+    isize_val,
+    integer_val,
+    str_val,
+    symbol_val,
+    type_val,
+    object_val,
+    list_val,
+}
+
+derive Clone, Copy, Eq, Debug for TypedFeatureKind;
+
+pub struct TypedFeatureEntry {
+    pub key: String = String.new(),
+    pub kind: TypedFeatureKind = .bool_val,
+    pub type_name: String = String.new(),
+    pub bool_value: bool = false,
+    pub int_value: i64 = 0i64,
+    pub uint_value: u64 = 0u64,
+    pub text_value: String = String.new(),
+    pub children: Vec<TypedFeatureEntry> = Vec<TypedFeatureEntry>.new(),
+    pub canonical_digest: luna_base.Digest128 = luna_base.Digest128.ZERO,
+}
+
+impl TypedFeatureEntry {
+    pub fn clone_entry(*self) -> Self {
+        var kids = Vec<TypedFeatureEntry>.with_capacity(self.children.len());
+        for i in 0usize..self.children.len() {
+            kids.push(self.children[i].clone_entry());
+        }
+        Self {
+            key: String.from_str(self.key.as_str()),
+            kind: self.kind.*,
+            type_name: String.from_str(self.type_name.as_str()),
+            bool_value: self.bool_value.*,
+            int_value: self.int_value.*,
+            uint_value: self.uint_value.*,
+            text_value: String.from_str(self.text_value.as_str()),
+            children: kids,
+            canonical_digest: self.canonical_digest.*,
+        }
+    }
+
+    pub fn compute_digest(*self) -> luna_base.Digest128 {
+        var hash = luna_base.Blake3Hasher.new();
+        hash.write_str("luna.typed-feature.v1");
+        hash.write_u32(self.kind.*'tag_name.len().as(u32));
+        hash.write_str(self.kind.*'tag_name);
+        hash.write_u64(self.type_name.len().as(u64));
+        hash.write_str(self.type_name.as_str());
+        self.kind.* match {
+            .bool_val => hash.write_u32(self.bool_value.*.select(1u32, 0u32)),
+            .u8_val
+            or .u16_val
+            or .u32_val
+            or .u64_val
+            or .usize_val => hash.write_u64(self.uint_value.*),
+            .i8_val
+            or .i16_val
+            or .i32_val
+            or .i64_val
+            or .isize_val
+            or .integer_val => hash.write_u64(self.int_value.*'bitvec.as(u64)),
+            .str_val or .symbol_val or .type_val => {
+                hash.write_u64(self.text_value.len().as(u64));
+                hash.write_str(self.text_value.as_str());
+            },
+            .object_val or .list_val => {
+                hash.write_u64(self.children.len().as(u64));
+                for i in 0usize..self.children.len() {
+                    let child = self.children[i];
+                    hash.write_u64(child.key.len().as(u64));
+                    hash.write_str(child.key.as_str());
+                    var cd = child.compute_digest().bytes;
+                    hash.write_bytes(cd.as_slice());
+                }
+            },
+        }
+        let d = hash.finish_128();
+        self.canonical_digest.* = d;
+        d
+    }
+
+    pub fn value_eq(*self, other: *Self) -> bool {
+        return false while self.kind.* != other.kind.*
+            or self.type_name.as_str() != other.type_name.as_str();
+        self.kind.* match {
+            .bool_val => self.bool_value.* == other.bool_value.*,
+            .u8_val
+            or .u16_val
+            or .u32_val
+            or .u64_val
+            or .usize_val => self.uint_value.* == other.uint_value.*,
+            .i8_val
+            or .i16_val
+            or .i32_val
+            or .i64_val
+            or .isize_val
+            or .integer_val => self.int_value.* == other.int_value.*,
+            .str_val or .symbol_val or .type_val => self.text_value.as_str() == other.text_value.as_str(),
+            .object_val or .list_val => {
+                return false while self.children.len() != other.children.len();
+                for i in 0usize..self.children.len() {
+                    return false while self.children[i].key.as_str() != other.children[i].key.as_str()
+                        or not self.children[i].value_eq(other.children[i]);
+                }
+                true
+            },
+        }
+    }
+
+    pub fn expected_type_label(*self) -> &self.type_name.buffer() str {
+        if not self.type_name.is_empty() {
+            return self.type_name.as_str();
+        }
+        self.kind.* match {
+            .bool_val => "bool",
+            .u8_val => "u8",
+            .u16_val => "u16",
+            .u32_val => "u32",
+            .u64_val => "u64",
+            .usize_val => "usize",
+            .i8_val => "i8",
+            .i16_val => "i16",
+            .i32_val => "i32",
+            .i64_val => "i64",
+            .isize_val => "isize",
+            .integer_val => "Integer",
+            .str_val => "str",
+            .symbol_val => "Symbol",
+            .type_val => "Type",
+            .object_val => "Object",
+            .list_val => "List",
+        }
+    }
+
+    pub fn signed_numeric(*self) -> ?i64 {
+        self.kind.* match {
+            .u8_val
+            or .u16_val
+            or .u32_val => self.uint_value.*.as(i64),
+            .u64_val or .usize_val => {
+                return null while self.uint_value.* > i64.MAX.as(u64);
+                self.uint_value.*.as(i64)
+            },
+            .i8_val
+            or .i16_val
+            or .i32_val
+            or .i64_val
+            or .isize_val
+            or .integer_val => self.int_value.*,
+            _ => null,
+        }
+    }
+}
+
+pub struct FeatureParamSpec {
+    pub name: String = String.new(),
+    pub value_type: String = String.new(),
+    pub required: bool = false,
+    pub min_i64: ?i64 = null,
+    pub max_i64: ?i64 = null,
+    pub allowed_symbols: Vec<String> = Vec<String>.new(),
+}
+
+impl FeatureParamSpec {
+    pub fn clone_spec(*self) -> Self {
+        var allowed = Vec<String>.with_capacity(self.allowed_symbols.len());
+        for i in 0usize..self.allowed_symbols.len() {
+            allowed.push(String.from_str(self.allowed_symbols[i].as_str()));
+        }
+        Self {
+            name: String.from_str(self.name.as_str()),
+            value_type: String.from_str(self.value_type.as_str()),
+            required: self.required.*,
+            min_i64: self.min_i64.*,
+            max_i64: self.max_i64.*,
+            allowed_symbols: allowed,
+        }
+    }
+}
+
+pub fn digest_feature_entries(entries: Slice<TypedFeatureEntry>) -> luna_base.Digest128 {
+    var hash = luna_base.Blake3Hasher.new();
+    hash.write_str("luna.feature-entries.v1");
+    hash.write_u64(entries.len().as(u64));
+    for i in 0usize..entries.len() {
+        let e = entries[i];
+        hash.write_u64(e.key.len().as(u64));
+        hash.write_str(e.key.as_str());
+        var copy = e.clone_entry();
+        var d = copy.ref.compute_digest().bytes;
+        hash.write_bytes(d.as_slice());
+    }
+    hash.finish_128()
+}
+
+pub fn validate_feature_contracts(
+    params: Slice<FeatureParamSpec>,
+    entries: Slice<TypedFeatureEntry>,
+    .detail: ?*String = null,
+) -> !ManifestErr void
+where
+    outcomes
+        modify(detail, params'reach, entries'reach)
+            and kill(cycle_path_view(detail))
+            and heap_effect(),
+{
+    -- Reject duplicate keys first.
+    for i in 0usize..entries.len() {
+        let k = entries[i].key.as_str();
+        for j in (i + 1usize)..entries.len() {
+            if entries[j].key.as_str() == k {
+                if detail is out? do {
+                    out.* = std.fmt.format("duplicate feature key `.{}`", k);
+                }
+                return error ManifestErr.DuplicateObjectKey;
+            }
+        }
+    }
+    for i in 0usize..params.len() {
+        let p = params[i];
+        var found: ?usize = null;
+        for j in 0usize..entries.len() {
+            if entries[j].key.as_str() == p.name.as_str() {
+                found = j;
+                break;
+            }
+        }
+        let idx? = found else {
+            if p.required.* {
+                if detail is out? do {
+                    out.* = std
+                        .fmt
+                        .format(
+                            "missing required feature parameter `.{}` (expected `{}`)",
+                            p.name.as_str(),
+                            p.value_type.as_str(),
+                        );
+                }
+                return error ManifestErr.InvalidFeatureValue;
+            }
+            continue;
+        }
+        let actual = entries[idx];
+        let actual_ty = actual.expected_type_label();
+        if not p.value_type.is_empty() and actual_ty != p.value_type.as_str() {
+            if detail is out? do {
+                out.* = std
+                    .fmt
+                    .format(
+                        "feature `.{}` expected type `{}`, got `{}`",
+                        p.name.as_str(),
+                        p.value_type.as_str(),
+                        actual_ty,
+                    );
+            }
+            return error ManifestErr.InvalidFeatureValue;
+        }
+        if p.min_i64.*.is_some() or p.max_i64.*.is_some() {
+            let num? = actual.signed_numeric() else {
+                if detail is out? do {
+                    out.* = std
+                        .fmt
+                        .format("feature `.{}` expected a numeric value for range check", p.name.as_str());
+                }
+                return error ManifestErr.InvalidFeatureValue;
+            }
+            if p.min_i64.* is lo? do {
+                if num < lo {
+                    if detail is out? do {
+                        out.* = std.fmt.format("feature `.{}` value {} is below minimum {}", p.name.as_str(), num, lo);
+                    }
+                    return error ManifestErr.InvalidFeatureValue;
+                }
+            }
+            if p.max_i64.* is hi? do {
+                if num > hi {
+                    if detail is out? do {
+                        out.* = std.fmt.format("feature `.{}` value {} exceeds maximum {}", p.name.as_str(), num, hi);
+                    }
+                    return error ManifestErr.InvalidFeatureValue;
+                }
+            }
+        }
+        if not p.allowed_symbols.is_empty() {
+            if actual.kind.* != .symbol_val {
+                if detail is out? do {
+                    out.* = std.fmt.format("feature `.{}` expected a Symbol value", p.name.as_str());
+                }
+                return error ManifestErr.InvalidFeatureValue;
+            }
+            var ok = false;
+            for k in 0usize..p.allowed_symbols.len() {
+                if p.allowed_symbols[k].as_str() == actual.text_value.as_str() {
+                    ok = true;
+                    break;
+                }
+            }
+            if not ok {
+                if detail is out? do {
+                    out.* = std
+                        .fmt
+                        .format(
+                            "feature `.{}` symbol `.{}` is not in allowed set",
+                            p.name.as_str(),
+                            actual.text_value.as_str(),
+                        );
+                }
+                return error ManifestErr.InvalidFeatureValue;
+            }
+        }
+    }
+}
 
 pub struct DepSpec
 where
@@ -68,6 +426,8 @@ where
     pub optional: bool,
     pub default_features: bool,
     pub features: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    pub typed_features: Vec<TypedFeatureEntry> = Vec<TypedFeatureEntry>.new(),
+    pub source_kind: DepSourceKind = .legacy,
 }
 
 pub struct NamedTarget
@@ -103,6 +463,9 @@ where
     pub implicit_prelude: bool,
     pub build_mode: ?BuildMode,
     pub opt_level: ?u8,
+    pub kind: ?ManifestPackageKind = null,
+    pub feature_params: Vec<FeatureParamSpec> = Vec<FeatureParamSpec>.new(),
+    pub extra_entries: Vec<TypedFeatureEntry> = Vec<TypedFeatureEntry>.new(),
 }
 
 pub struct UmbrellaManifest
@@ -137,6 +500,11 @@ where
     pub builtin_impl_exempt: bool,
     pub dep_ids: Vec<PackageId, .A = A, .allocator = allocator>,
     pub dep_aliases: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    pub build_mode: ?luna_base.BuildMode = null,
+    pub accepted_features: Vec<TypedFeatureEntry> = Vec<TypedFeatureEntry>.new(),
+    pub feature_params: Vec<FeatureParamSpec> = Vec<FeatureParamSpec>.new(),
+    pub config_digest: luna_base.Digest128 = luna_base.Digest128.ZERO,
+    pub extra_digest: luna_base.Digest128 = luna_base.Digest128.ZERO,
 }
 
 pub struct WorkspaceGraph
@@ -288,4 +656,318 @@ where
         graph.connect(primary, include_dev)!;
     }
     deliver_domain_alloc<allocator>(ManifestErr, graph.freeze<A, allocator>(primary, cycle_path))
+}
+
+-- Incremental graph builder driven by the real Flurry configuration evaluator
+-- in `luna_driver.config_eval`. Keeps sysroot prefix, topological sort, cycle
+-- detection, FeatureParam validation, and conflicting provider path diagnostics
+-- unified in one implementation.
+pub struct ManifestGraphBuilder {
+    graph: Graph,
+}
+
+impl ManifestGraphBuilder {
+    pub fn new(
+        .sysroot: ?str = null,
+        .manifest_only: bool = false,
+        .vfs: ?*vfs_kit.Vfs = null,
+        .inputs: ?*GraphInputs = null,
+        .issue: ?*ManifestIssue = null,
+    ) -> &vfs &inputs &issue !ManifestErr Self
+    where
+        outcomes
+            modify(inputs, issue)
+                and read(sysroot, vfs)
+                and io_effect(),
+    {
+        var g = Graph.new();
+        g.manifest_only = manifest_only;
+        g.vfs = vfs;
+        g.inputs = inputs;
+        g.issue = issue;
+        if sysroot is path? do {
+            g.load_sysroot(path)!;
+        }
+        Self { graph: g }
+    }
+
+    pub fn conflict_note(*self) -> &self.graph.conflict_note str = self.graph.conflict_note.as_str();
+
+    pub fn load_sysroot_5(*self, dir: str) -> !ManifestErr void
+    where
+        outcomes modify(self) and kill(self'reach) and read(dir) and io_effect(),
+    {
+        self.graph.load_sysroot_5(dir)
+    }
+
+    pub fn sysroot_count(*self) -> usize = self.graph.sysroot_count.*;
+
+    pub fn register_evaluated_package(*self, root_dir: str, pkg: PackageManifest) -> !ManifestErr usize
+    where
+        outcomes modify(self) and kill(self'reach) and read(root_dir, pkg'reach) and io_effect(),
+    {
+        let canon = paths.canonical(root_dir, .vfs = self.graph.vfs.*, .inputs = self.graph.inputs.*)! {
+            _ => String.from_str(root_dir),
+        }
+        let key = self.graph.intern(canon.as_str())!;
+        if self.graph.roots.get(key) is existing? do {
+            return existing;
+        }
+        self.graph.register_package(key, pkg)
+    }
+
+    pub fn register_member_alias(*self, name: str, idx: usize) -> !ManifestErr void
+    where
+        outcomes modify(self) and kill(self'reach) and read(name) and heap_effect(),
+    {
+        let sym = self.graph.intern(name)!;
+        let old = self.graph.members.insert(sym, idx);
+        return error ManifestErr.DuplicatePackageName while old.is_some();
+    }
+
+    pub fn register_umbrella_metadata(
+        *self,
+        umbrella_root: str,
+        umbrella_file: str,
+        ws: UmbrellaManifest,
+    ) -> !ManifestErr void
+    where
+        outcomes modify(self) and kill(self'reach) and read(umbrella_root, umbrella_file, ws'reach) and heap_effect(),
+    {
+        self.graph.umbrella.* = self.graph.intern(umbrella_root)!;
+        self.graph.umbrella_file.* = self.graph.intern(umbrella_file)!;
+        for dep in ws.shared_dependencies {
+            let req = self.graph.request(dep, false)!;
+            let _ = self.graph.shared.insert(req.alias, req);
+        }
+    }
+
+    pub fn mark_selected_root(*self, idx: usize)
+    where
+        outcomes modify(self) and kill(self'reach) and heap_effect(),
+    {
+        if idx < self.graph.nodes.len() {
+            self.graph.nodes[idx].selected_root.* = true;
+            self.graph.select_node(idx);
+        }
+    }
+
+    pub fn finish(
+        *self,
+        primary: usize,
+        .include_dev: bool = false,
+        .cycle_path: ?*String = null,
+    ) -> !ManifestErr WorkspaceGraph
+    where
+        outcomes
+            modify(self, cycle_path)
+                and kill(self'reach, cycle_path_view(cycle_path))
+                and io_effect(),
+    {
+        if not self.graph.nodes.is_empty() {
+            self.graph.connect(primary, include_dev)!;
+        }
+        deliver_domain_alloc<DefaultAllocator.default>(
+            ManifestErr,
+            self.graph.freeze<DefaultAllocator, DefaultAllocator.default>(primary, cycle_path),
+        )
+    }
+}
+
+test typed_feature_contract_and_conflict_validation {
+    var feat_ok = TypedFeatureEntry {
+        key: String.from_str("glyph_cache"),
+        kind: .u32_val,
+        type_name: String.from_str("u32"),
+        uint_value: 256u64,
+    }
+    let _ = feat_ok.ref.compute_digest();
+    let param = FeatureParamSpec {
+        name: String.from_str("glyph_cache"),
+        value_type: String.from_str("u32"),
+        required: true,
+        min_i64: 64i64,
+        max_i64: 4096i64,
+    }
+    let params_arr = [param];
+    let params = params_arr.as_slice();
+    var detail = String.new();
+    validate_feature_contracts(params, [feat_ok].as_slice(), .detail = detail.ref).unwrap();
+
+    -- Wrong type (`str` instead of `u32`) fails with InvalidFeatureValue.
+    var feat_bad_type = TypedFeatureEntry {
+        key: String.from_str("glyph_cache"),
+        kind: .str_val,
+        type_name: String.from_str("str"),
+        text_value: String.from_str("256"),
+    }
+    let _ = feat_bad_type.ref.compute_digest();
+    let bad_ty_res =
+        validate_feature_contracts(params, [feat_bad_type].as_slice(), .detail = detail.ref);
+    std.panic.assert(bad_ty_res matches error ManifestErr.InvalidFeatureValue);
+    std.panic.assert(detail.as_str().contains("glyph_cache") and detail.as_str().contains("u32"));
+
+    -- Out of range fails with InvalidFeatureValue.
+    var feat_oob = TypedFeatureEntry {
+        key: String.from_str("glyph_cache"),
+        kind: .u32_val,
+        type_name: String.from_str("u32"),
+        uint_value: 8192u64,
+    }
+    let _ = feat_oob.ref.compute_digest();
+    std
+        .panic
+        .assert(
+            validate_feature_contracts(params, [feat_oob].as_slice(), .detail = detail.ref)
+                matches error ManifestErr.InvalidFeatureValue,
+        );
+
+    -- Conflicting provider arguments across two requesters report BOTH paths.
+    var builder = ManifestGraphBuilder.new().unwrap();
+    var layout_params = Vec<FeatureParamSpec>.new();
+    layout_params.push(params[0usize].clone_spec());
+    let layout_pkg = PackageManifest {
+        name: String.from_str("layout"),
+        namespace: null,
+        version: String.from_str("0.1.0"),
+        entry: String.from_str("src/lib.fl"),
+        description: null,
+        license: null,
+        authors: Vec<String>.new(),
+        default_features: Vec<String>.new(),
+        explicit_prelude: false,
+        bin: null,
+        bins: Vec<NamedTarget>.new(),
+        examples: Vec<NamedTarget>.new(),
+        dependencies: Vec<DepSpec>.new(),
+        dev_dependencies: Vec<DepSpec>.new(),
+        implicit_prelude: true,
+        build_mode: null,
+        opt_level: null,
+        kind: ManifestPackageKind.library_pkg,
+        feature_params: layout_params,
+    }
+    let layout_idx = builder.register_evaluated_package("/virtual-conflict/layout", layout_pkg).unwrap();
+    builder.register_member_alias("layout", layout_idx).unwrap();
+
+    var f256 = Vec<TypedFeatureEntry>.new();
+    f256.push(
+        TypedFeatureEntry {
+            key: String.from_str("glyph_cache"),
+            kind: .u32_val,
+            type_name: String.from_str("u32"),
+            uint_value: 256u64,
+        },
+    );
+    var f512 = Vec<TypedFeatureEntry>.new();
+    f512.push(
+        TypedFeatureEntry {
+            key: String.from_str("glyph_cache"),
+            kind: .u32_val,
+            type_name: String.from_str("u32"),
+            uint_value: 512u64,
+        },
+    );
+
+    var deps_mid = Vec<DepSpec>.new();
+    deps_mid
+        .push(
+            DepSpec {
+                alias: String.from_str("layout"),
+                package_name: String.from_str("layout"),
+                namespace: null,
+                version_req: null,
+                path: null,
+                from_workspace: false,
+                is_sysroot_std: false,
+                optional: false,
+                default_features: true,
+                features: Vec<String>.new(),
+                typed_features: f512,
+                source_kind: .member,
+            },
+        );
+    let mid_pkg = PackageManifest {
+        name: String.from_str("renderer"),
+        namespace: null,
+        version: String.from_str("0.1.0"),
+        entry: String.from_str("src/lib.fl"),
+        description: null,
+        license: null,
+        authors: Vec<String>.new(),
+        default_features: Vec<String>.new(),
+        explicit_prelude: false,
+        bin: null,
+        bins: Vec<NamedTarget>.new(),
+        examples: Vec<NamedTarget>.new(),
+        dependencies: deps_mid,
+        dev_dependencies: Vec<DepSpec>.new(),
+        implicit_prelude: true,
+        build_mode: null,
+        opt_level: null,
+        kind: ManifestPackageKind.library_pkg,
+    }
+    let mid_idx = builder.register_evaluated_package("/virtual-conflict/renderer", mid_pkg).unwrap();
+    builder.register_member_alias("renderer", mid_idx).unwrap();
+
+    var deps_app = Vec<DepSpec>.new();
+    deps_app
+        .push(
+            DepSpec {
+                alias: String.from_str("layout"),
+                package_name: String.from_str("layout"),
+                namespace: null,
+                version_req: null,
+                path: null,
+                from_workspace: false,
+                is_sysroot_std: false,
+                optional: false,
+                default_features: true,
+                features: Vec<String>.new(),
+                typed_features: f256,
+                source_kind: .member,
+            },
+        );
+    deps_app
+        .push(
+            DepSpec {
+                alias: String.from_str("renderer"),
+                package_name: String.from_str("renderer"),
+                namespace: null,
+                version_req: null,
+                path: null,
+                from_workspace: false,
+                is_sysroot_std: false,
+                optional: false,
+                default_features: true,
+                features: Vec<String>.new(),
+                source_kind: .member,
+            },
+        );
+    let app_pkg = PackageManifest {
+        name: String.from_str("editor"),
+        namespace: null,
+        version: String.from_str("0.1.0"),
+        entry: String.from_str("src/main.fl"),
+        description: null,
+        license: null,
+        authors: Vec<String>.new(),
+        default_features: Vec<String>.new(),
+        explicit_prelude: false,
+        bin: null,
+        bins: Vec<NamedTarget>.new(),
+        examples: Vec<NamedTarget>.new(),
+        dependencies: deps_app,
+        dev_dependencies: Vec<DepSpec>.new(),
+        implicit_prelude: true,
+        build_mode: null,
+        opt_level: null,
+        kind: ManifestPackageKind.binary_app,
+    }
+    let app_idx = builder.register_evaluated_package("/virtual-conflict/editor", app_pkg).unwrap();
+    let res = builder.finish(app_idx);
+    std.panic.assert(res matches error ManifestErr.ConflictingFeatureArgs);
+    std.panic.assert(builder.conflict_note().contains("editor"));
+    std.panic.assert(builder.conflict_note().contains("renderer"));
+    std.panic.assert(builder.conflict_note().contains("glyph_cache"));
 }

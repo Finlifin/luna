@@ -1,0 +1,418 @@
+{-
+    `luna_pipeline.tuning` — Frozen, architecture-agnostic microarchitectural
+    tuning snapshot (`TuningSnapshot`) derived from `hardware_kit` /
+    `hardware_llvm_tables` once per compilation session in `luna_driver`.
+
+    Keeps `luna_flow_ir`, `luna_egraph`, `luna_mach_ir`, and `luna_hydrate`
+    zero-dependency with respect to the large generated LLVM ISA tables while
+    giving every middle-end and back-end pass deterministic, content-addressed
+    access to core parameters, LLVM tuning flags, and primitive op costs.
+-}
+use luna_base.{Blake3Hasher, Digest128, TargetSpec}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+use target_kit.Architecture;
+use target_spec.IsaFeatureMask;
+
+pub const TUNING_SCHEMA_VERSION: u32 = 1u32;
+
+-- Compact 64-bit LLVM processor tuning capability flags (never grant ISA legality).
+^attrs.packed.bit
+pub struct TuningFlags {
+    pub false_deps_popcnt: bool = false,
+    pub false_deps_tzcnt: bool = false,
+    pub false_deps_lzcnt: bool = false,
+    pub slow_3ops_lea: bool = false,
+    pub vzeroupper: bool = false,
+    pub macrofusion: bool = false,
+    pub branchfusion: bool = false,
+    pub fast_15bytenop: bool = false,
+    pub fast_11bytenop: bool = false,
+    pub prefer_256_bit: bool = false,
+    pub allow_light_256_bit: bool = false,
+    pub fast_gather: bool = false,
+    pub fast_variable_crosslane_shuffle: bool = false,
+    pub fast_variable_perlane_shuffle: bool = false,
+    pub idivq_to_divl: bool = false,
+    pub sbb_dep_breaking: bool = false,
+    pub fast_bextr: bool = false,
+    pub fast_lzcnt: bool = false,
+    pub fast_movbe: bool = false,
+    pub fast_scalar_fsqrt: bool = false,
+    pub fast_vector_fsqrt: bool = false,
+    pub fast_shld_rotate: bool = false,
+    pub slow_shld: bool = false,
+    pub fuse_adrp_add: bool = false,
+    pub fuse_aes: bool = false,
+    pub enable_select_opt: bool = false,
+    pub use_postra_scheduler: bool = false,
+    pub prefer_512_bit: bool = false,
+    pub _reserved: u36 = 0u36,
+}
+
+impl Clone for TuningFlags {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for TuningFlags {}
+
+impl Eq for TuningFlags {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u64) == other.*'bitvec.as(u64);
+}
+
+unsafe impl Send for TuningFlags {}
+
+unsafe impl Sync for TuningFlags {}
+
+impl TuningFlags {
+    pub const EMPTY: Self = Self {}
+
+    pub pure fn bits(self) -> u64 = self'bitvec.as(u64);
+
+    pub pure fn max_nop_bytes(self) -> u8 {
+        when {
+            self.fast_15bytenop => 15u8,
+            self.fast_11bytenop => 11u8,
+            else => 8u8,
+        }
+    }
+}
+
+-- Core pipeline parameters mirrored from LLVM `MCSchedModel` (`ModelInfo`).
+pub struct CoreModelInfo {
+    pub issue_width: u16 = 4u16,
+    pub micro_op_buffer: u16 = 192u16,
+    pub loop_micro_op_buffer: u16 = 64u16,
+    pub load_latency: u16 = 4u16,
+    pub high_latency: u16 = 25u16,
+    pub mispredict_penalty: u16 = 14u16,
+    pub loop_align_bytes: u8 = 16u8,
+    pub _pad: u8 = 0u8,
+}
+
+derive Clone, Copy, Eq, Debug for CoreModelInfo;
+
+unsafe impl Send for CoreModelInfo {}
+
+unsafe impl Sync for CoreModelInfo {}
+
+-- Fixed-point x10 cost record for a primitive IR/machine operation.
+pub struct OpCostEntry {
+    pub latency_x10: u16 = 10u16,
+    pub rthroughput_x10: u16 = 5u16,
+    pub uops_x10: u16 = 10u16,
+    pub _pad: u16 = 0u16,
+}
+
+derive Clone, Copy, Eq, Debug for OpCostEntry;
+
+unsafe impl Send for OpCostEntry {}
+
+unsafe impl Sync for OpCostEntry {}
+
+impl OpCostEntry {
+    pub pure fn from_cycles_ratio(latency: u16, uops: u16, rtp_cycles: u16, rtp_insts: u16) -> Self {
+        let denom = if rtp_insts == 0u16 { 1u16 } else { rtp_insts };
+        let rtp10 = ((rtp_cycles.as(u32) * 10u32 + denom.as(u32) / 2u32) / denom.as(u32)).min(65535u32).as(u16);
+        Self {
+            latency_x10: latency.saturating_mul(10u16),
+            rthroughput_x10: if rtp10 == 0u16 { 1u16 } else { rtp10 },
+            uops_x10: uops.saturating_mul(10u16),
+        }
+    }
+}
+
+-- High-frequency primitive cost table shared by FlowIR and E-Graph Statewalk.
+pub struct CoreOpCosts {
+    pub int_alu: OpCostEntry = OpCostEntry { latency_x10: 10u16, rthroughput_x10: 3u16, uops_x10: 10u16 },
+    pub int_mul: OpCostEntry = OpCostEntry { latency_x10: 30u16, rthroughput_x10: 10u16, uops_x10: 10u16 },
+    pub int_div: OpCostEntry = OpCostEntry { latency_x10: 240u16, rthroughput_x10: 120u16, uops_x10: 100u16 },
+    pub int_shift: OpCostEntry = OpCostEntry { latency_x10: 10u16, rthroughput_x10: 5u16, uops_x10: 10u16 },
+    pub int_shift_var: OpCostEntry = OpCostEntry { latency_x10: 20u16, rthroughput_x10: 10u16, uops_x10: 20u16 },
+    pub cmov: OpCostEntry = OpCostEntry { latency_x10: 10u16, rthroughput_x10: 5u16, uops_x10: 10u16 },
+    pub popcnt: OpCostEntry = OpCostEntry { latency_x10: 30u16, rthroughput_x10: 10u16, uops_x10: 10u16 },
+    pub lzcnt: OpCostEntry = OpCostEntry { latency_x10: 30u16, rthroughput_x10: 10u16, uops_x10: 10u16 },
+    pub tzcnt: OpCostEntry = OpCostEntry { latency_x10: 30u16, rthroughput_x10: 10u16, uops_x10: 10u16 },
+    pub pext: OpCostEntry = OpCostEntry { latency_x10: 30u16, rthroughput_x10: 10u16, uops_x10: 10u16 },
+    pub lea_3op: OpCostEntry = OpCostEntry { latency_x10: 30u16, rthroughput_x10: 10u16, uops_x10: 10u16 },
+    pub fp_add: OpCostEntry = OpCostEntry { latency_x10: 30u16, rthroughput_x10: 5u16, uops_x10: 10u16 },
+    pub fp_mul: OpCostEntry = OpCostEntry { latency_x10: 30u16, rthroughput_x10: 5u16, uops_x10: 10u16 },
+    pub fp_div: OpCostEntry = OpCostEntry { latency_x10: 130u16, rthroughput_x10: 50u16, uops_x10: 10u16 },
+    pub fp_fma: OpCostEntry = OpCostEntry { latency_x10: 40u16, rthroughput_x10: 5u16, uops_x10: 10u16 },
+    pub vec_alu: OpCostEntry = OpCostEntry { latency_x10: 10u16, rthroughput_x10: 5u16, uops_x10: 10u16 },
+    pub vec_mul: OpCostEntry = OpCostEntry { latency_x10: 30u16, rthroughput_x10: 5u16, uops_x10: 10u16 },
+    pub vec_div: OpCostEntry = OpCostEntry { latency_x10: 130u16, rthroughput_x10: 50u16, uops_x10: 10u16 },
+    pub vec_shuffle: OpCostEntry = OpCostEntry { latency_x10: 20u16, rthroughput_x10: 10u16, uops_x10: 10u16 },
+    pub vec_load: OpCostEntry = OpCostEntry { latency_x10: 70u16, rthroughput_x10: 5u16, uops_x10: 10u16 },
+    pub vec_store: OpCostEntry = OpCostEntry { latency_x10: 10u16, rthroughput_x10: 10u16, uops_x10: 20u16 },
+    pub scalar_load: OpCostEntry = OpCostEntry { latency_x10: 40u16, rthroughput_x10: 5u16, uops_x10: 10u16 },
+    pub scalar_store: OpCostEntry = OpCostEntry { latency_x10: 10u16, rthroughput_x10: 10u16, uops_x10: 10u16 },
+    pub branch: OpCostEntry = OpCostEntry { latency_x10: 10u16, rthroughput_x10: 5u16, uops_x10: 10u16 },
+}
+
+derive Clone, Copy, Eq, Debug for CoreOpCosts;
+
+unsafe impl Send for CoreOpCosts {}
+
+unsafe impl Sync for CoreOpCosts {}
+
+fn hash_op_cost(h: *Blake3Hasher, entry: OpCostEntry) {
+    h.write_u32(entry.latency_x10.as(u32));
+    h.write_u32(entry.rthroughput_x10.as(u32));
+    h.write_u32(entry.uops_x10.as(u32));
+}
+
+-- Immutable, content-addressed microarchitectural tuning snapshot pinned
+-- throughout compilation and included in `AtomBuild.tuning_digest`.
+pub struct TuningSnapshot {
+    pub schema_version: u32 = TUNING_SCHEMA_VERSION,
+    pub arch: Architecture = .x86_64,
+    pub model_id: u16 = 0u16,
+    pub preferred_vec_bytes: u8 = 16u8,
+    pub is_fallback: bool = false,
+    pub core: CoreModelInfo = CoreModelInfo {},
+    pub flags: TuningFlags = TuningFlags.EMPTY,
+    pub costs: CoreOpCosts = CoreOpCosts {},
+    pub model_digest: Digest128 = Digest128.ZERO,
+    pub tuning_digest: Digest128 = Digest128.ZERO,
+}
+
+derive Clone, Copy, Eq, Debug for TuningSnapshot;
+
+unsafe impl Send for TuningSnapshot {}
+
+unsafe impl Sync for TuningSnapshot {}
+
+impl TuningSnapshot {
+    pub fn compute_digest(self) -> Digest128 {
+        var h = Blake3Hasher.new();
+        h.write_str("luna.pipeline.tuning-snapshot.v1");
+        h.write_u32(self.schema_version);
+        h.write_str(self.arch'tag_name);
+        h.write_u32(self.model_id.as(u32));
+        h.write_u32(self.preferred_vec_bytes.as(u32));
+        h.write_u32(self.core.issue_width.as(u32));
+        h.write_u32(self.core.micro_op_buffer.as(u32));
+        h.write_u32(self.core.loop_micro_op_buffer.as(u32));
+        h.write_u32(self.core.load_latency.as(u32));
+        h.write_u32(self.core.high_latency.as(u32));
+        h.write_u32(self.core.mispredict_penalty.as(u32));
+        h.write_u32(self.core.loop_align_bytes.as(u32));
+        h.write_u64(self.flags.bits());
+        hash_op_cost(h.ref, self.costs.int_alu);
+        hash_op_cost(h.ref, self.costs.int_mul);
+        hash_op_cost(h.ref, self.costs.int_div);
+        hash_op_cost(h.ref, self.costs.int_shift);
+        hash_op_cost(h.ref, self.costs.int_shift_var);
+        hash_op_cost(h.ref, self.costs.cmov);
+        hash_op_cost(h.ref, self.costs.popcnt);
+        hash_op_cost(h.ref, self.costs.lzcnt);
+        hash_op_cost(h.ref, self.costs.tzcnt);
+        hash_op_cost(h.ref, self.costs.pext);
+        hash_op_cost(h.ref, self.costs.lea_3op);
+        hash_op_cost(h.ref, self.costs.fp_add);
+        hash_op_cost(h.ref, self.costs.fp_mul);
+        hash_op_cost(h.ref, self.costs.fp_div);
+        hash_op_cost(h.ref, self.costs.fp_fma);
+        hash_op_cost(h.ref, self.costs.vec_alu);
+        hash_op_cost(h.ref, self.costs.vec_mul);
+        hash_op_cost(h.ref, self.costs.vec_div);
+        hash_op_cost(h.ref, self.costs.vec_shuffle);
+        hash_op_cost(h.ref, self.costs.vec_load);
+        hash_op_cost(h.ref, self.costs.vec_store);
+        hash_op_cost(h.ref, self.costs.scalar_load);
+        hash_op_cost(h.ref, self.costs.scalar_store);
+        hash_op_cost(h.ref, self.costs.branch);
+        let md = self.model_digest.bytes;
+        h.write_bytes(md.as_slice());
+        h.finish_128()
+    }
+
+    pub fn finalize(self) -> Self {
+        var out = self;
+        out.tuning_digest = out.compute_digest();
+        out
+    }
+
+    pub pure fn preferred_vector_bytes_for(self, isa: IsaFeatureMask) -> u32 {
+        self.arch match {
+            .x86_64 => {
+                if isa.avx512f and isa.avx512bw and not self.flags.prefer_256_bit {
+                    return 64u32;
+                }
+                if isa.avx2 {
+                    return 32u32;
+                }
+                16u32
+            },
+            .aarch64 => 16u32,
+            .wasm32 => if isa.wasm_simd128 { 16u32 } else { 8u32 },
+            _ => self.preferred_vec_bytes.as(u32),
+        }
+    }
+
+    pub fn generic_x86_64() -> Self {
+        Self {
+            arch: .x86_64,
+            model_id: 1u16,
+            preferred_vec_bytes: 16u8,
+            core: CoreModelInfo {
+                issue_width: 4u16,
+                micro_op_buffer: 168u16,
+                loop_micro_op_buffer: 28u16,
+                load_latency: 5u16,
+                high_latency: 25u16,
+                mispredict_penalty: 16u16,
+                loop_align_bytes: 16u8,
+            },
+            flags: TuningFlags {
+                vzeroupper: true,
+                macrofusion: true,
+                fast_15bytenop: true,
+                idivq_to_divl: true,
+            },
+        }.finalize()
+    }
+
+    pub fn zen4() -> Self {
+        Self {
+            arch: .x86_64,
+            model_id: 2u16,
+            preferred_vec_bytes: 64u8,
+            core: CoreModelInfo {
+                issue_width: 6u16,
+                micro_op_buffer: 320u16,
+                loop_micro_op_buffer: 108u16,
+                load_latency: 4u16,
+                high_latency: 25u16,
+                mispredict_penalty: 13u16,
+                loop_align_bytes: 32u8,
+            },
+            flags: TuningFlags {
+                allow_light_256_bit: true,
+                branchfusion: true,
+                macrofusion: true,
+                fast_15bytenop: true,
+                fast_bextr: true,
+                fast_lzcnt: true,
+                fast_movbe: true,
+                fast_scalar_fsqrt: true,
+                fast_vector_fsqrt: true,
+                fast_variable_perlane_shuffle: true,
+                vzeroupper: true,
+                sbb_dep_breaking: true,
+                idivq_to_divl: true,
+                prefer_512_bit: true,
+            },
+        }.finalize()
+    }
+
+    pub fn skylake() -> Self {
+        Self {
+            arch: .x86_64,
+            model_id: 3u16,
+            preferred_vec_bytes: 32u8,
+            core: CoreModelInfo {
+                issue_width: 6u16,
+                micro_op_buffer: 224u16,
+                loop_micro_op_buffer: 64u16,
+                load_latency: 5u16,
+                high_latency: 25u16,
+                mispredict_penalty: 14u16,
+                loop_align_bytes: 32u8,
+            },
+            flags: TuningFlags {
+                false_deps_popcnt: true,
+                slow_3ops_lea: true,
+                allow_light_256_bit: true,
+                prefer_256_bit: true,
+                fast_15bytenop: true,
+                fast_gather: true,
+                fast_shld_rotate: true,
+                fast_scalar_fsqrt: true,
+                fast_vector_fsqrt: true,
+                fast_variable_crosslane_shuffle: true,
+                fast_variable_perlane_shuffle: true,
+                vzeroupper: true,
+                macrofusion: true,
+                idivq_to_divl: true,
+            },
+        }.finalize()
+    }
+
+    pub fn generic_aarch64() -> Self {
+        Self {
+            arch: .aarch64,
+            model_id: 101u16,
+            preferred_vec_bytes: 16u8,
+            core: CoreModelInfo {
+                issue_width: 3u16,
+                micro_op_buffer: 64u16,
+                loop_micro_op_buffer: 32u16,
+                load_latency: 4u16,
+                high_latency: 25u16,
+                mispredict_penalty: 12u16,
+                loop_align_bytes: 16u8,
+            },
+            flags: TuningFlags {
+                enable_select_opt: true,
+                fuse_aes: true,
+                fuse_adrp_add: true,
+                use_postra_scheduler: true,
+            },
+        }.finalize()
+    }
+
+    pub fn neoverse_v2() -> Self {
+        Self {
+            arch: .aarch64,
+            model_id: 103u16,
+            preferred_vec_bytes: 16u8,
+            core: CoreModelInfo {
+                issue_width: 6u16,
+                micro_op_buffer: 320u16,
+                loop_micro_op_buffer: 64u16,
+                load_latency: 4u16,
+                high_latency: 25u16,
+                mispredict_penalty: 12u16,
+                loop_align_bytes: 32u8,
+            },
+            flags: TuningFlags {
+                enable_select_opt: true,
+                fuse_aes: true,
+                fuse_adrp_add: true,
+                use_postra_scheduler: true,
+            },
+        }.finalize()
+    }
+
+    pub fn apple_m1() -> Self {
+        Self {
+            arch: .aarch64,
+            model_id: 104u16,
+            preferred_vec_bytes: 16u8,
+            core: CoreModelInfo {
+                issue_width: 8u16,
+                micro_op_buffer: 512u16,
+                loop_micro_op_buffer: 128u16,
+                load_latency: 4u16,
+                high_latency: 25u16,
+                mispredict_penalty: 14u16,
+                loop_align_bytes: 32u8,
+            },
+            flags: TuningFlags {
+                enable_select_opt: true,
+                fuse_aes: true,
+                fuse_adrp_add: true,
+                use_postra_scheduler: true,
+            },
+        }.finalize()
+    }
+
+    pub fn for_target(target: TargetSpec) -> Self {
+        target.arch match {
+            .aarch64 => Self.generic_aarch64(),
+            _ => Self.generic_x86_64(),
+        }
+    }
+}

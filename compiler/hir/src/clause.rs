@@ -83,3 +83,40 @@ pub enum ClauseConstraintKind<'hir> {
     /// Declared memory effect footprint upper bound (`outcomes`).
     Outcome(OutcomeExpr<'hir>),
 }
+
+/// Single `from = to` entry in `where use path as { ... }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WhereUseRename {
+    pub from: Ident,
+    pub to: Ident,
+    pub span: Span,
+}
+
+/// One fresh host binding introduced by a `where use` clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WhereUseBinding {
+    pub original_name: symbol::Symbol,
+    pub final_name: symbol::Symbol,
+    pub def_id: symbol::DefId,
+    pub is_fixed: bool,
+}
+
+/// A `where use path clause_args? renaming?` clause in a host or `template where`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WhereUse<'hir> {
+    pub hir_id: HirId,
+    /// Number of direct `clause_params` preceding this `use` in source order.
+    pub param_index: u32,
+    /// Number of direct `clause_constraints` preceding this `use` in source order.
+    pub constraint_index: u32,
+    /// Resolved `template where` definition identity.
+    pub target_def: Option<symbol::DefId>,
+    /// Source path display string for diagnostics.
+    pub path_text: String,
+    /// `None` = no angle brackets (`use p`); `Some(&[])` = explicit empty (`use p<>`);
+    /// `Some(&[...])` = explicit args (`use p<u8, .U = bool>`).
+    pub explicit_args: Option<&'hir [crate::common::Arg<'hir>]>,
+    pub renames: &'hir [WhereUseRename],
+    pub introduced: &'hir [WhereUseBinding],
+    pub span: Span,
+}

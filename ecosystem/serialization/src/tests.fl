@@ -168,6 +168,7 @@ impl CursorDeserialize<.mock, ByteCursor> for AllocCursorBox {
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
+        outcomes modify(cursor) and std.mem.alloc_effect(allocator),
     {
         let _ = budget.enter()!;
         let count = cursor.read_digit_u8()!.as(usize);

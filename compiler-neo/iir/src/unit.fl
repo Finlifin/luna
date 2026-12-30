@@ -522,6 +522,7 @@ pub struct IirParam {
     pub env: RuntimeEnvId,
     pub ptr_attrs: PointerParamAttrs,
     pub by_move: bool,
+    pub formal_ordinal: ?u32 = null,
 }
 
 derive Clone, Copy, Debug for IirParam;

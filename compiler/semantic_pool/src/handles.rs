@@ -884,8 +884,10 @@ impl RawTag {
 
     pub const REFINED_CALLBACK: Self = Self(74);
 
+    pub const VAL_TYPED_RECORD: Self = Self(75);
+
     /// Highest currently assigned tag value.
-    pub const MAX_KNOWN: u8 = 74;
+    pub const MAX_KNOWN: u8 = 75;
 
     #[inline(always)]
     pub const fn is_known(self) -> bool {
@@ -943,6 +945,7 @@ impl RawTag {
                 | 72
                 | 73
                 | 74
+                | 75
         )
     }
 }

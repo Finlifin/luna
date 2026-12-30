@@ -629,6 +629,7 @@ impl ResourceGraph {
         .created: ?ExprId = null,
         .local: ?LocalIdx = null,
         .hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
+        .callback_external_connect: bool = false,
     ) -> !VerifyErr void {
         let p = fact.place;
         let immutable = immutable_storage(fc, p, .allow_array = true, .hir = hir);
@@ -740,9 +741,17 @@ impl ResourceGraph {
             }
         }
 
+        let callback_io_covered =
+            callback_external_connect
+                and fact.action == .connect
+                and fact.target == Place.EXTERNAL
+                and (Fact { action: .system_event, place: Place.EXTERNAL }).permits(self.obligations.as_slice())
+                and (Fact { action: .write, place: Place.EXTERNAL }).permits(self.obligations.as_slice());
+
         if
             self.explicit.*
                 and not (verified_drop and fact.action == .drop_outcomes)
+                and not callback_io_covered
                 and not (fact.action matches .returned or .separated or .empty)
                 and not fact.permits_bound(self.obligations.as_slice())
         {
@@ -1549,6 +1558,28 @@ impl DependencyGraph {
         }
     }
 
+    fn transfer_buffer_owner(*self, from: LocalIdx, to: LocalIdx) {
+        return while from == to or self.edges.is_empty();
+        let from_ord = from.raw_u32();
+        let to_ord = to.raw_u32();
+        var changed = false;
+        for i in 0usize..self.edges.len() {
+            var link = self.edges[i].*;
+            if
+                link.place.root == .stack
+                    and link.place.ordinal == from_ord
+                    and (link.place.projection.is_some() or link.place.indirect != 0u32)
+            {
+                link.place.ordinal = to_ord;
+                self.edges.set(i, link);
+                changed = true;
+            }
+        }
+        if changed {
+            self.origins_index.heads.clear();
+        }
+    }
+
     fn depend(
         *self,
         slot: Slot,
@@ -2082,18 +2113,18 @@ fn contract_declares_receiver_sub_view(
         _ => return false,
     }
     let views? = views_opt else { return false; }
-    return false while words.len() % Fact.WIDTH != 0usize or views.len() % 3usize != 0usize;
-    let fact_count = words.len() / Fact.WIDTH;
-    for j in 0usize..views.len() / 3usize {
-        let index = views.get(3usize * j).unwrap().as(usize);
-        continue while index >= fact_count;
-        let view_member? = DeclId.new(views.get(3usize * j + 1usize).unwrap()) else { continue; }
-        continue while view_member != member;
-        -- This fallback has no substitution for the called interface.
-        -- Applied bounds can only come from the exact obligation closure.
-        continue while views.get(3usize * j + 3usize) == luna_fcu.VIEW_APPLICATION;
-        let f? = Fact.decode(words.as_slice(), index * Fact.WIDTH) else { continue; }
+    var draft = oracle.Draft.seed();
+    draft.decode(words.as_slice(), .spec_projection = true, .views = views.ref)! {
+        _ => return false,
+    }
+    for i in 0usize..draft.facts.len() {
+        let f = draft.facts.get(i).unwrap();
         continue while f.action != .sub_view;
+        -- This fallback has no substitution for the called interface.
+        -- Applied bounds and projected upper bounds stay in exact closure.
+        continue while f.place.projection != member
+            or f.place.view_application.is_some()
+            or f.target.projection.is_some();
         return true while f.place.root == root
             and f.place.ordinal == ordinal
             and f.place.depth == 0u32

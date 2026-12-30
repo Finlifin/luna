@@ -115,7 +115,17 @@ where
                 if feats.popcnt {
                     widen_alloc_void(
                         when {
-                            width_bits == 32u32 => self.code.try_popcnt_rr32(dst_reg, l_reg),
+                            width_bits == 32u32 => {
+                                if self.tuning.false_deps_popcnt.* and dst_reg != l_reg {
+                                    let rz = self.code.try_xor_rr32(dst_reg, dst_reg);
+                                    if rz is error e do {
+                                        self.regs.unlock_reg(d_guard);
+                                        self.release_use(l_guard);
+                                        return error e;
+                                    }
+                                }
+                                self.code.try_popcnt_rr32(dst_reg, l_reg)
+                            },
                             width_bits == 16u32 => {
                                 used_r11 = true;
                                 let r1 = self.code.try_movzx_r64_r16(Gpr64.r11, l_reg);
@@ -123,6 +133,14 @@ where
                                     self.regs.unlock_reg(d_guard);
                                     self.release_use(l_guard);
                                     return error e;
+                                }
+                                if self.tuning.false_deps_popcnt.* {
+                                    let rz = self.code.try_xor_rr32(dst_reg, dst_reg);
+                                    if rz is error e do {
+                                        self.regs.unlock_reg(d_guard);
+                                        self.release_use(l_guard);
+                                        return error e;
+                                    }
                                 }
                                 self.code.try_popcnt_rr32(dst_reg, Gpr64.r11)
                             },
@@ -134,9 +152,27 @@ where
                                     self.release_use(l_guard);
                                     return error e;
                                 }
+                                if self.tuning.false_deps_popcnt.* {
+                                    let rz = self.code.try_xor_rr32(dst_reg, dst_reg);
+                                    if rz is error e do {
+                                        self.regs.unlock_reg(d_guard);
+                                        self.release_use(l_guard);
+                                        return error e;
+                                    }
+                                }
                                 self.code.try_popcnt_rr32(dst_reg, Gpr64.r11)
                             },
-                            else => self.code.try_popcnt_rr64(dst_reg, l_reg),
+                            else => {
+                                if self.tuning.false_deps_popcnt.* and dst_reg != l_reg {
+                                    let rz = self.code.try_xor_rr32(dst_reg, dst_reg);
+                                    if rz is error e do {
+                                        self.regs.unlock_reg(d_guard);
+                                        self.release_use(l_guard);
+                                        return error e;
+                                    }
+                                }
+                                self.code.try_popcnt_rr64(dst_reg, l_reg)
+                            },
                         },
                     )
                 } else {
@@ -147,7 +183,17 @@ where
                 widen_alloc_void(
                     if feats.bmi1 {
                         when {
-                            width_bits == 32u32 => self.code.try_tzcnt_rr32(dst_reg, l_reg),
+                            width_bits == 32u32 => {
+                                if self.tuning.false_deps_tzcnt.* and dst_reg != l_reg {
+                                    let rz = self.code.try_xor_rr32(dst_reg, dst_reg);
+                                    if rz is error e do {
+                                        self.regs.unlock_reg(d_guard);
+                                        self.release_use(l_guard);
+                                        return error e;
+                                    }
+                                }
+                                self.code.try_tzcnt_rr32(dst_reg, l_reg)
+                            },
                             width_bits == 16u32 => {
                                 used_r11 = true;
                                 let r1 = self.code.try_movzx_r64_r16(Gpr64.r11, l_reg);
@@ -161,6 +207,14 @@ where
                                     self.regs.unlock_reg(d_guard);
                                     self.release_use(l_guard);
                                     return error e;
+                                }
+                                if self.tuning.false_deps_tzcnt.* {
+                                    let rz = self.code.try_xor_rr32(dst_reg, dst_reg);
+                                    if rz is error e do {
+                                        self.regs.unlock_reg(d_guard);
+                                        self.release_use(l_guard);
+                                        return error e;
+                                    }
                                 }
                                 self.code.try_tzcnt_rr32(dst_reg, Gpr64.r11)
                             },
@@ -178,9 +232,27 @@ where
                                     self.release_use(l_guard);
                                     return error e;
                                 }
+                                if self.tuning.false_deps_tzcnt.* {
+                                    let rz = self.code.try_xor_rr32(dst_reg, dst_reg);
+                                    if rz is error e do {
+                                        self.regs.unlock_reg(d_guard);
+                                        self.release_use(l_guard);
+                                        return error e;
+                                    }
+                                }
                                 self.code.try_tzcnt_rr32(dst_reg, Gpr64.r11)
                             },
-                            else => self.code.try_tzcnt_rr64(dst_reg, l_reg),
+                            else => {
+                                if self.tuning.false_deps_tzcnt.* and dst_reg != l_reg {
+                                    let rz = self.code.try_xor_rr32(dst_reg, dst_reg);
+                                    if rz is error e do {
+                                        self.regs.unlock_reg(d_guard);
+                                        self.release_use(l_guard);
+                                        return error e;
+                                    }
+                                }
+                                self.code.try_tzcnt_rr64(dst_reg, l_reg)
+                            },
                         }
                     } else {
                         used_r11 = true;
@@ -191,7 +263,17 @@ where
                 widen_alloc_void(
                     if feats.lzcnt {
                         when {
-                            width_bits == 32u32 => self.code.try_lzcnt_rr32(dst_reg, l_reg),
+                            width_bits == 32u32 => {
+                                if self.tuning.false_deps_lzcnt.* and dst_reg != l_reg {
+                                    let rz = self.code.try_xor_rr32(dst_reg, dst_reg);
+                                    if rz is error e do {
+                                        self.regs.unlock_reg(d_guard);
+                                        self.release_use(l_guard);
+                                        return error e;
+                                    }
+                                }
+                                self.code.try_lzcnt_rr32(dst_reg, l_reg)
+                            },
                             width_bits == 16u32 => {
                                 used_r11 = true;
                                 let r1 = self.code.try_mov_rr32(Gpr64.r11, l_reg);
@@ -211,6 +293,14 @@ where
                                     self.regs.unlock_reg(d_guard);
                                     self.release_use(l_guard);
                                     return error e;
+                                }
+                                if self.tuning.false_deps_lzcnt.* {
+                                    let rz = self.code.try_xor_rr32(dst_reg, dst_reg);
+                                    if rz is error e do {
+                                        self.regs.unlock_reg(d_guard);
+                                        self.release_use(l_guard);
+                                        return error e;
+                                    }
                                 }
                                 self.code.try_lzcnt_rr32(dst_reg, Gpr64.r11)
                             },
@@ -234,9 +324,27 @@ where
                                     self.release_use(l_guard);
                                     return error e;
                                 }
+                                if self.tuning.false_deps_lzcnt.* {
+                                    let rz = self.code.try_xor_rr32(dst_reg, dst_reg);
+                                    if rz is error e do {
+                                        self.regs.unlock_reg(d_guard);
+                                        self.release_use(l_guard);
+                                        return error e;
+                                    }
+                                }
                                 self.code.try_lzcnt_rr32(dst_reg, Gpr64.r11)
                             },
-                            else => self.code.try_lzcnt_rr64(dst_reg, l_reg),
+                            else => {
+                                if self.tuning.false_deps_lzcnt.* and dst_reg != l_reg {
+                                    let rz = self.code.try_xor_rr32(dst_reg, dst_reg);
+                                    if rz is error e do {
+                                        self.regs.unlock_reg(d_guard);
+                                        self.release_use(l_guard);
+                                        return error e;
+                                    }
+                                }
+                                self.code.try_lzcnt_rr64(dst_reg, l_reg)
+                            },
                         }
                     } else {
                         used_r11 = true;
@@ -433,12 +541,22 @@ where
                 self.release_use(l_guard);
                 return error e;
             }
-            bin_op match {
-                .int_add => self.code.try_add_ri32(dst_reg, imm),
-                .int_sub => self.code.try_sub_ri32(dst_reg, imm),
-                .bit_and => self.code.try_and_ri32(dst_reg, imm),
-                .bit_or => self.code.try_or_ri32(dst_reg, imm),
-                _ => self.code.try_xor_ri32(dst_reg, imm),
+            let is_identity =
+                (bin_op == .bit_and and imm == -1i32)
+                    or ((bin_op == .bit_or
+                        or bin_op == .bit_xor
+                        or bin_op == .int_add
+                        or bin_op == .int_sub) and imm == 0i32);
+            if is_identity {
+                r0
+            } else {
+                bin_op match {
+                    .int_add => self.code.try_add_ri32(dst_reg, imm),
+                    .int_sub => self.code.try_sub_ri32(dst_reg, imm),
+                    .bit_and => self.code.try_and_ri32(dst_reg, imm),
+                    .bit_or => self.code.try_or_ri32(dst_reg, imm),
+                    _ => self.code.try_xor_ri32(dst_reg, imm),
+                }
             }
         }
         self.regs.unlock_reg(d_guard);
@@ -1108,6 +1226,14 @@ where
         let res2: ![AllocErr, X86CodegenErr] void = sub_op match {
             2u32 =>
                 if feats.popcnt {
+                    if self.tuning.false_deps_popcnt.* and dst_reg != s_guard.reg {
+                        let rz = self.code.try_xor_rr32(dst_reg, dst_reg);
+                        if rz is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            self.release_use(s_guard);
+                            return error e;
+                        }
+                    }
                     widen_alloc_void(self.code.try_popcnt_rr64(dst_reg, s_guard.reg))
                 } else {
                     used_r11 = true;
@@ -1116,6 +1242,14 @@ where
             3u32 =>
                 widen_alloc_void(
                     if feats.lzcnt {
+                        if self.tuning.false_deps_lzcnt.* and dst_reg != s_guard.reg {
+                            let rz = self.code.try_xor_rr32(dst_reg, dst_reg);
+                            if rz is error e do {
+                                self.regs.unlock_reg(d_guard);
+                                self.release_use(s_guard);
+                                return error e;
+                            }
+                        }
                         self.code.try_lzcnt_rr64(dst_reg, s_guard.reg)
                     } else {
                         used_r11 = true;
@@ -1125,6 +1259,14 @@ where
             4u32 =>
                 widen_alloc_void(
                     if feats.bmi1 {
+                        if self.tuning.false_deps_tzcnt.* and dst_reg != s_guard.reg {
+                            let rz = self.code.try_xor_rr32(dst_reg, dst_reg);
+                            if rz is error e do {
+                                self.regs.unlock_reg(d_guard);
+                                self.release_use(s_guard);
+                                return error e;
+                            }
+                        }
                         self.code.try_tzcnt_rr64(dst_reg, s_guard.reg)
                     } else {
                         used_r11 = true;

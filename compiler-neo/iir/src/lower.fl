@@ -59,6 +59,8 @@ struct Lower {
     body: *BodyIr,
     out: *IirUnit,
     words: Slice<u32>,
+    certificate: ?*luna_fcu.Certificate = null,
+    effect_members: ?Slice<u32> = null,
     args: Slice<TypeRef>,
     runtime: RuntimeEnvId,
     declared_env_start: usize = 0usize,
@@ -469,12 +471,14 @@ pub fn lower_body(
     -- Discovery may still append callees and change linkage. Its owner
     -- must refresh the hash before exposing a pending unit to consumers.
     .pending_discovery: bool = false,
+    .certificate: ?*luna_fcu.Certificate = null,
+    .effect_members: ?Slice<u32> = null,
 ) -> !IirVerifyErr IirUnit
 where
     outcomes
         modify(fc, edges, verification, memo)
             and kill(fc.decls, fc.pool, fc.pool.bindings_view())
-            and read(body, summary, words, type_args, carried, overlay, edges)
+            and read(body, summary, words, type_args, carried, overlay, edges, certificate, certificate'reach, effect_members)
             and io_effect(),
 {
     return error IirVerifyErr.InvalidControlTarget while key.decl != body.owner.*
@@ -506,6 +510,8 @@ where
             root,
             declared_result,
             declared_env_start,
+            certificate,
+            effect_members,
         )!;
     verify_iir_unit(ir.ref, fc.pool, .site = verification)!;
     if not pending_discovery {
@@ -530,6 +536,8 @@ fn materialize(
     root: ExprId,
     declared_result: ?TypeRef,
     declared_env_start: usize,
+    certificate: ?*luna_fcu.Certificate,
+    effect_members: ?Slice<u32>,
 ) -> !IirVerifyErr IirInstId {
     let expr_n = body.expr_count();
     var ctx = Lower {
@@ -537,6 +545,8 @@ fn materialize(
         body: body,
         out: ir,
         words: words,
+        certificate: certificate,
+        effect_members: effect_members,
         args: type_args,
         runtime: runtime,
         declared_env_start: declared_env_start,
