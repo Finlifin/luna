@@ -1856,10 +1856,6 @@ const TYPE_PROP_COPY_KNOWN: u8 = 1 << 0;
 
 const TYPE_PROP_COPY_VAL: u8 = 1 << 1;
 
-const TYPE_PROP_LINEAR_KNOWN: u8 = 1 << 2;
-
-const TYPE_PROP_LINEAR_VAL: u8 = 1 << 3;
-
 const TYPE_PROP_NEEDS_DROP_KNOWN: u8 = 1 << 4;
 
 const TYPE_PROP_NEEDS_DROP_VAL: u8 = 1 << 5;
@@ -2112,25 +2108,7 @@ fn default_is_copy_tid_rec(pt: &mut PerThread<'_>, ty: TermId, depth: u32) -> bo
 
 /// Whether a concrete value must be consumed explicitly.
 pub fn default_is_linear_type(fcu: &Fcu, ty: TermId) -> bool {
-    if matches!(
-        fcu.pool.view(ty),
-        TermData::Primitive(_) | TermData::Pointer(_)
-    ) {
-        return false;
-    }
-    if let Some(cached) = fcu.cached_type_prop(ty, TYPE_PROP_LINEAR_KNOWN, TYPE_PROP_LINEAR_VAL) {
-        return cached;
-    }
-    let pre_epoch = fcu.type_props_epoch();
-    let res = fcu.requires_exact_use(ty, &[]);
-    fcu.cache_type_prop(
-        pre_epoch,
-        ty,
-        TYPE_PROP_LINEAR_KNOWN,
-        TYPE_PROP_LINEAR_VAL,
-        res,
-    );
-    res
+    fcu.requires_exact_use(ty, &[])
 }
 
 fn default_is_linear_in_env(fcu: &Fcu, ty: TermId, env: Option<&BoundEnv<'_>>) -> bool {
@@ -3049,5 +3027,70 @@ impl std::fmt::Display for CalleeContractView {
 impl std::fmt::Display for FcuVerifyProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "(fcu-verify-provider {})", self.options)
+    }
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use fcu::{Sort, ThreadId};
+    use semantic_pool::TermKey;
+
+    #[test]
+    fn needs_drop_follows_storage_bindings_within_one_compilation() {
+        let mut fcu = Fcu::new(1);
+        let array = DeclId(1);
+        let tuple = DeclId(2);
+        let list = DeclId(3);
+        let nf = |head, args: &[TermId]| {
+            fcu.pool.intern_term(
+                ThreadId::MAIN,
+                &TermKey::NormalForm {
+                    head,
+                    sort: Sort::Type,
+                    args,
+                },
+            )
+        };
+        let owned = nf(array, &[TermId::CONTINUATION, TermId::VAL_INT_1]);
+        let empty = nf(array, &[TermId::CONTINUATION, TermId::VAL_INT_0]);
+        let tuple_ty = nf(tuple, &[TermId::CONTINUATION]);
+        let list_ty = nf(list, &[TermId::TYPE]);
+        let elements = fcu.pool.intern_term(
+            ThreadId::MAIN,
+            &TermKey::ValNominal {
+                ty: list_ty,
+                variant: None,
+                fields: &[empty],
+            },
+        );
+        let tuple_of_empty = nf(tuple, &[elements]);
+        let check =
+            |fc: &Fcu, ty| default_needs_drop_type_with_tid(&mut fc.per_thread(ThreadId::MAIN), ty);
+
+        assert!(!check(&fcu, owned));
+        let stale = fcu.type_props_epoch();
+        fcu.protocols.array_nf_decl = Some(array);
+        fcu.cache_type_prop(
+            stale,
+            owned,
+            TYPE_PROP_NEEDS_DROP_KNOWN,
+            TYPE_PROP_NEEDS_DROP_VAL,
+            false,
+        );
+        assert!(check(&fcu, owned));
+        assert!(!check(&fcu, empty));
+
+        assert!(!check(&fcu, tuple_ty));
+        fcu.protocols.tuple_nf_decl = Some(tuple);
+        assert!(check(&fcu, tuple_ty));
+        assert!(check(&fcu, tuple_of_empty));
+        fcu.protocols.list_nf_decl = Some(list);
+        assert!(!check(&fcu, tuple_of_empty));
+
+        fcu.protocols.array_nf_decl = None;
+        assert!(!check(&fcu, owned));
+        fcu.protocols.tuple_nf_decl = None;
+        assert!(!check(&fcu, tuple_ty));
     }
 }

@@ -596,19 +596,20 @@ impl PatternEnumLayout {
     }
 }
 
-/// Epoch key invalidating structural type-property and ensured-protocol caches whenever any
-/// trait impl, nominal header, comptime predicate, or protocol trait binding changes.
-pub type TypePropsEpoch = (
-    u64,
-    u64,
-    u64,
-    u64,
-    u64,
-    Option<DeclId>,
-    Option<DeclId>,
-    Option<DeclId>,
-    Option<DeclId>,
-);
+/// The trait epoch already includes nominal header publication. Structural
+/// ownership also depends on the registered normal-form storage heads,
+/// including the list used to decode tuple elements.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TypePropsEpoch {
+    resolution: TraitEpoch,
+    copy_trait: Option<DeclId>,
+    linear_trait: Option<DeclId>,
+    drop_trait: Option<DeclId>,
+    option_case_trait: Option<DeclId>,
+    array_nf_decl: Option<DeclId>,
+    tuple_nf_decl: Option<DeclId>,
+    list_nf_decl: Option<DeclId>,
+}
 
 // Workers revisit the same closed trait obligations for almost every use of a
 // local. Keep only value IDs in this bounded front cache. An FCU can move, or a
@@ -648,7 +649,38 @@ impl<T: Copy> RecentTraits<T> {
     }
 }
 
+// Keep all known properties of a type together. A miss on one bit still
+// consults the shared table, since another lane may have proved it since
+// the last local hit. Entries never contain borrowed FCU storage.
+type PropertyKey = (u64, TypePropsEpoch, TermId);
+
+struct RecentProperties {
+    slots: [std::cell::Cell<Option<(PropertyKey, u8)>>; 128],
+}
+
+impl RecentProperties {
+    #[inline]
+    fn slot(&self, ty: TermId) -> &std::cell::Cell<Option<(PropertyKey, u8)>> {
+        let hash = ty.0 ^ (ty.0 >> 16) ^ (ty.0 >> 24);
+        &self.slots[hash as usize % self.slots.len()]
+    }
+
+    #[inline]
+    fn get(&self, key: PropertyKey, known_mask: u8) -> Option<u8> {
+        let (saved, bits) = self.slot(key.2).get()?;
+        (saved == key && bits & known_mask != 0).then_some(bits)
+    }
+
+    #[inline]
+    fn put(&self, key: PropertyKey, bits: u8) {
+        self.slot(key.2).set(Some((key, bits)));
+    }
+}
+
 thread_local! {
+    static RECENT_PROPERTIES: RecentProperties = const { RecentProperties {
+        slots: [const { std::cell::Cell::new(None) }; 128],
+    }};
     static RECENT_MATCHES: RecentTraits<Option<DeclId>> = const { RecentTraits::new() };
     static RECENT_SAT: RecentTraits<bool> = const { RecentTraits::new() };
 }
@@ -810,7 +842,7 @@ impl Fcu {
                 rustc_hash::FxHashMap::default(),
             )),
             ensured_protocol_cache: parking_lot::RwLock::new((
-                (0, 0, 0, 0, 0, None, None, None, None),
+                TypePropsEpoch::default(),
                 rustc_hash::FxHashMap::default(),
             )),
             ensured_trait_cache: parking_lot::RwLock::new((
@@ -818,7 +850,7 @@ impl Fcu {
                 rustc_hash::FxHashMap::default(),
             )),
             type_props_cache: parking_lot::RwLock::new((
-                (0, 0, 0, 0, 0, None, None, None, None),
+                TypePropsEpoch::default(),
                 rustc_hash::FxHashMap::default(),
             )),
             trait_methods_cache: parking_lot::RwLock::new((
@@ -923,27 +955,30 @@ impl Fcu {
 
     #[inline]
     pub fn type_props_epoch(&self) -> TypePropsEpoch {
-        let (a, b, c, d) = self.trait_resolution_epoch();
-        (
-            a,
-            b,
-            c,
-            d,
-            self.decls.nominals.publish_count(),
-            self.protocols.copy_trait,
-            self.protocols.linear_trait,
-            self.protocols.drop_trait,
-            self.protocols.option_case_trait,
-        )
+        TypePropsEpoch {
+            resolution: self.trait_resolution_epoch(),
+            copy_trait: self.protocols.copy_trait,
+            linear_trait: self.protocols.linear_trait,
+            drop_trait: self.protocols.drop_trait,
+            option_case_trait: self.protocols.option_case_trait,
+            array_nf_decl: self.protocols.array_nf_decl,
+            tuple_nf_decl: self.protocols.tuple_nf_decl,
+            list_nf_decl: self.protocols.list_nf_decl,
+        }
     }
 
     #[inline]
     pub fn cached_type_prop(&self, ty: TermId, known_mask: u8, val_mask: u8) -> Option<bool> {
         let epoch = self.type_props_epoch();
+        let key = (self.resolution_domain, epoch, ty);
+        if let Some(bits) = RECENT_PROPERTIES.with(|recent| recent.get(key, known_mask)) {
+            return Some(bits & val_mask != 0);
+        }
         let guard = self.type_props_cache.read();
         if guard.0 == epoch {
             let bits = *guard.1.get(&ty)?;
             if (bits & known_mask) != 0 {
+                RECENT_PROPERTIES.with(|recent| recent.put(key, bits));
                 return Some((bits & val_mask) != 0);
             }
         }
@@ -974,12 +1009,23 @@ impl Fcu {
             guard.1.clear();
         }
         let entry = guard.1.entry(ty).or_insert(0);
-        *entry |= known_mask;
-        if val {
-            *entry |= val_mask;
+        // A worker can retain this property until the epoch changes.
+        // Racing publishers must agree and cannot overwrite the first result.
+        if *entry & known_mask != 0 {
+            debug_assert_eq!(
+                *entry & val_mask != 0,
+                val,
+                "conflicting property for {ty:?}"
+            );
         } else {
-            *entry &= !val_mask;
+            *entry |= known_mask;
+            if val {
+                *entry |= val_mask;
+            }
         }
+        let bits = *entry;
+        drop(guard);
+        RECENT_PROPERTIES.with(|recent| recent.put((self.resolution_domain, pre_epoch, ty), bits));
     }
 
     pub(crate) fn lookup_ensured_protocol(
