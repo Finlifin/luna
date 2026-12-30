@@ -20,12 +20,14 @@ use luna_base.{
 }
 use luna_elab.{UnitInput, ingest_file}
 use luna_fcu.{Fcu, compiler_abi_hash, mount_cache_entry, publish_cache_entry}
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use project.{Project, build_mount_for_project, link_owners, lower_inputs, read_project, resolve_inputs}
 use requests.{DriverCommand, DriverErr, DriverResponse, SemanticRequest, SessionOptions}
 use revisions.Revision;
 use source_map.SourceMap;
 use std.path.join_paths;
 use std.prelude.*;
+use std.sync.Send;
 
 const UP_PROTO_LINK: u32 = 10u32;
 const UP_PROTO_FILE_RANGE: u32 = 11u32;
@@ -146,6 +148,135 @@ fn file_has_deriver(file: *luna_hir.FileHir) -> bool {
     false
 }
 
+-- Each file contributes one independently encoded record. The length
+-- excludes the prefix itself and is part of the existing .flres format.
+fn append_template(file: *luna_hir.FileHir, words: *Vec<u32>) -> bool {
+    let start = words.len();
+    words.push(0u32);
+    luna_hir.append_hir_words(file, words);
+    return false while words.len() > u32.MAX.as(usize);
+    words.set(start, (words.len() - start - 1usize).as(u32));
+    true
+}
+
+struct TemplateBatch {
+    files: Slice<luna_hir.FileHir>,
+    outputs: Slice<Vec<u32>>,
+}
+
+struct TemplateJob {
+    batch: *TemplateBatch,
+    file: usize,
+    output: usize,
+}
+
+-- Only immutable input crosses lanes. Each task owns one disjoint
+-- output slot until the coordinator joins the entire batch.
+unsafe impl Send for TemplateJob {}
+
+impl Task for TemplateJob {
+    fn run(self, worker: usize) -> Control {
+        let file = self.batch.files.*[self.file];
+        var words = Vec<u32>.with_capacity(file.node_count() * 12usize);
+        return Control.cancel while not append_template(file, words.ref);
+        self.batch.outputs.*[self.output].* = words;
+        Control.proceed
+    }
+}
+
+fn dispatch_template_batch(
+    pool: *ThreadPool<TemplateJob>,
+    batch: *TemplateBatch,
+    indices: Slice<usize>,
+) -> bool
+where
+    outcomes modify(pool, batch) and kill(pool) and read(indices) and io_effect(),
+{
+    let size = indices.len();
+    var weights = Vec<u32>.with_capacity(size);
+    var tasks = TaskGroup<TemplateJob>.new();
+    for i in 0usize..size {
+        let file = batch.files.*[indices[i].*];
+        weights.push(file.node_count().max(1usize).as(u32));
+        tasks.push(TemplateJob { batch: batch, file: indices[i].*, output: i });
+    }
+    let stats = pool.try_run_batch_lpt(tasks.ref, weights.as_slice())! {
+        _ => return false,
+    }
+    not stats.cancelled() and stats.completed() == size
+}
+
+fn append_template_batch(
+    pool: *ThreadPool<TemplateJob>,
+    files: Slice<luna_hir.FileHir>,
+    indices: Slice<usize>,
+    words: *Vec<u32>,
+) -> bool {
+    var rows = Vec<Vec<u32>>.with_capacity(indices.len());
+    for _ in 0usize..indices.len() {
+        rows.push(Vec<u32>.new());
+    }
+    let batch = TemplateBatch { files: files, outputs: rows.as_slice() }
+    return false while not dispatch_template_batch(pool, batch.ref, indices);
+
+    -- A join is the publication barrier. Completion order never changes
+    -- the association between a deferred source and its template.
+    var count = words.len();
+    for i in 0usize..rows.len() {
+        return false while rows[i].len() > u32.MAX.as(usize) - count;
+        count += rows[i].len();
+    }
+    words.reserve(count - words.len());
+    for i in 0usize..rows.len() {
+        words.extend_from_slice(rows[i].as_slice());
+    }
+    true
+}
+
+fn encode_upstream_templates(
+    files: Slice<luna_hir.FileHir>,
+    ranges: Slice<ExtraSlice>,
+    jobs: u16,
+    cancel: ?*cancellation.Token,
+) -> ?Vec<u32> {
+    return null while cancellation.stopped(cancel) or files.len() != ranges.len();
+    var indices = Vec<usize>.with_capacity(files.len());
+    var bytes = 0usize;
+    for i in 0usize..files.len() {
+        continue while ranges[i].*.len() == 0u32;
+        indices.push(i);
+        bytes += files[i].storage_bytes();
+    }
+    -- Avoid spinning up workers for tiny packages. Bound scratch space
+    -- by joining batches of adjacent files rather than duplicating the
+    -- entire template section for the duration of the export.
+    let workers = jobs.as(usize).min(indices.len()).min(1usize + bytes / 262144usize);
+    var words = Vec<u32>.with_capacity(indices.len() * 256usize);
+    if workers > 1usize {
+        if ThreadPool<TemplateJob>.new(workers) is pool! do {
+            var start = 0usize;
+            while start < indices.len() {
+                return null while cancellation.stopped(cancel);
+                var end = start;
+                var batch_bytes = 0usize;
+                while end < indices.len() and batch_bytes < 16777216usize {
+                    batch_bytes += files[indices[end].*].storage_bytes();
+                    end += 1usize;
+                }
+                let batch = indices.as_slice().slice(start, end).unwrap();
+                return null while not append_template_batch(pool.ref, files, batch, words.ref);
+                start = end;
+            }
+            return words;
+        }
+    }
+    for i in 0usize..indices.len() {
+        return null while cancellation.stopped(cancel);
+        return null while not append_template(files[indices[i].*], words.ref);
+    }
+    words
+}
+
 fn publish_upstream_cache(
     project: *Project,
     sources: *SourceMap,
@@ -161,6 +292,9 @@ fn publish_upstream_cache(
         _ => return false,
     }
 
+    let workers = requests.effective_workers(opts.jobs)! {
+        _ => return false,
+    }
     var items = luna_elab.LanguageItems.new();
     var up_fc = Fcu.new(opts.target);
     for si in 1usize..main_strings.len() {
@@ -174,7 +308,12 @@ fn publish_upstream_cache(
     let pkgs_slice = project.packages.as_slice();
     let upstream_pkgs? = pkgs_slice.slice(0usize, tier.upstream_count) else { return false; }
     var up_diags = Vec<CompilerDiag>.new();
-    let built_res = luna_resolve.build_package_set_observed(upstream_pkgs, sources, up_fc.ref.strings)# {
+    let built_res = luna_resolve.build_package_set_observed(
+        upstream_pkgs,
+        sources,
+        up_fc.ref.strings,
+        .jobs = workers.as(u16),
+    )# {
         luna_resolve.stop_resolution() => cancellation.stopped(cancel),
         luna_base.emit_diag(d) => frontend.record(up_diags.ref, d),
     }
@@ -188,8 +327,9 @@ fn publish_upstream_cache(
     var up_scope = luna_resolve.ResolvedPackageSet { tree: built.base.tree, upstream_decl_end: 0u32 }
     var up_asts = built.asts;
 
-    var up_files = Vec<luna_hir.FileHir>.new();
+    var up_files = Vec<luna_hir.FileHir>.with_capacity(up_scope.tree.modules.len());
     for i in 0usize..project.original_files.* {
+        return false while cancellation.stopped(cancel);
         let raw = source_map.FileId.from_raw(i.as(u32)).unwrap();
         let file = up_scope.tree.expanded_file(raw);
         let module? = up_scope.tree.module_for_file(file) else { continue; }
@@ -207,6 +347,7 @@ fn publish_upstream_cache(
             _ => return false,
         }
         var tree = frontend.parse(tokens.ref, up_fc.ref.strings, parsed.ref);
+        return false while has_errors(parsed.ref);
         up_files.push(lowering.lower(tree.ref, up_scope.ref, up_fc.ref.strings, pkg, module, up_diags.ref));
     }
     up_asts.clear();
@@ -274,11 +415,12 @@ fn publish_upstream_cache(
     return false while not problems.is_empty();
     up_files.append(generated.ref);
 
-    var links = Vec<?DeclId>.new();
-    var ranges = Vec<ExtraSlice>.new();
+    var links = Vec<?DeclId>.with_capacity(next_decl_raw.as(usize));
+    var ranges = Vec<ExtraSlice>.with_capacity(up_files.len());
     var memo = luna_comptime.ComptimeMemo.new();
-    var deferred_sources = Vec<luna_resolve.FlresDeferredSource>.new();
-    var protocols = Vec<luna_resolve.FlresProtocolEntry>.new();
+    var deferred_sources = Vec<luna_resolve.FlresDeferredSource>.with_capacity(up_files.len());
+    var protocols =
+        Vec<luna_resolve.FlresProtocolEntry>.with_capacity(next_decl_raw.as(usize) + up_files.len());
 
     bind_module_identities<up_scope.ref>(up_fc.ref, project, paths.as_slice())! {
         _ => return false,
@@ -367,7 +509,7 @@ fn publish_upstream_cache(
     let packages = luna_elab.NameColumn { values: names }
     let modules = luna_elab.NameColumn { values: paths };
     do {
-        var inputs = Vec<UnitInput>.new();
+        var inputs = Vec<UnitInput>.with_capacity(up_files.len());
         for i in 0usize..up_files.len() {
             var input = UnitInput.new(up_files[i], ranges[i].*).unwrap();
             input.build_inputs = snapshot;
@@ -474,6 +616,7 @@ fn publish_upstream_cache(
 
     host_intrinsics.publish(up_fc.ref, protocols.ref);
 
+    return false while cancellation.stopped(cancel);
     let last_up_pkg = project.packages[tier.upstream_count - 1usize].pkg.*;
     let flimg_path = upstream_flimg_path(cache_dir, tier.key);
     let flimg_merkle = up_fc
@@ -483,7 +626,7 @@ fn publish_upstream_cache(
             flimg_path.as_str(),
             .include_all_bodies = true,
             .durability_fsync = false,
-            .jobs = opts.jobs.as(usize),
+            .jobs = workers,
         )! {
         _ => return false,
     }
@@ -494,17 +637,14 @@ fn publish_upstream_cache(
         next_scope_raw: next_scope_raw,
     }
 
-    -- Keep the original and generated file templates in declaration
-    -- order. Every nonempty range has a single deferred source record.
-    var template_words = Vec<u32>.with_capacity(up_files.len() * 256usize);
-    for i in 0usize..up_files.len() {
-        let range = ranges.get(i).unwrap();
-        continue while range.len() == 0u32;
-        let at = template_words.len();
-        template_words.push(0u32);
-        luna_hir.append_hir_words(up_files[i], template_words.ref);
-        template_words.set(at, (template_words.len() - at - 1usize).as(u32));
-    }
+    -- Keep the template buffers out of the peak memory used by the
+    -- image writer. The resolution file remains the last member sealed.
+    let template_words? = encode_upstream_templates(
+        up_files.as_slice(),
+        ranges.as_slice(),
+        workers.as(u16),
+        cancel,
+    ) else { return false; }
     var template_symbols = Vec<SymId>.with_capacity(up_fc.ref.strings.len());
     for i in 0usize..up_fc.ref.strings.len() {
         template_symbols.push(SymId.new(i.as(u32)).unwrap());
@@ -527,11 +667,7 @@ fn publish_upstream_cache(
         template_words: template_words,
     }
     let flres_path = upstream_flres_path(cache_dir, tier.key);
-    let flres_jobs =
-        (requests.effective_workers(opts.jobs)! {
-            _ => 1usize,
-        })
-            .as(u16);
+    return false while cancellation.stopped(cancel);
     luna_resolve
         .write_flres_file(
             flres_path.as_str(),
@@ -539,7 +675,7 @@ fn publish_upstream_cache(
             meta.ref,
             sources,
             up_fc.ref.strings,
-            .jobs = flres_jobs,
+            .jobs = workers.as(u16),
         )! {
         _ => return false,
     }
@@ -616,6 +752,14 @@ where
         },
     }
 
+    -- The decoder has already remapped every module path into this
+    -- request's string pool. Verify the sealed prefix before extending it.
+    if bundle.meta.module_paths.len() != bundle.base.tree.modules.len() {
+        if not read_only {
+            evict_upstream_files(flres_path.as_str(), flimg_path.as_str());
+        }
+        return .miss;
+    }
     fc.mount_upstream_flimg(flimg_path.as_str(), bundle.meta.flimg_merkle)! {
         err => {
             if timings.is_enabled() {
@@ -641,7 +785,7 @@ where
         pkgs_slice.slice(tier.upstream_count, project.packages.len()).ok_or(DriverErr.CompilationFailed)!;
     let base = bundle.base;
     let resolved_item_count = base.next_decl_raw.as(usize);
-    let extend_res = luna_resolve.extend_package_set_observed(base, user_pkgs, sources, fc.strings)# {
+    let extend_res = luna_resolve.extend_package_set_observed(base, user_pkgs, sources, fc.strings, .jobs = flres_jobs)# {
         luna_resolve.stop_resolution() => cancellation.stopped(cancel),
         luna_base.emit_diag(d) => frontend.record(diags, d),
     }
@@ -689,7 +833,12 @@ where
     }
     var item_records = Vec<Tuple<u32, SymId, DeclId, u32>>.new();
     fc.host_bindings.* = luna_host_ops.HostBindings.new();
+    -- Links dominate this table. Retain only the small, ordered subsets
+    -- needed after the deriver markers and local policies are known.
     var deriver_starts = std.collections.HashMap<u32, bool>.new();
+    var file_ranges =
+        Vec<luna_resolve.FlresProtocolEntry>.with_capacity(bundle.meta.deferred_sources.len());
+    var policies = Vec<luna_resolve.FlresProtocolEntry>.new();
     for i in 0usize..bundle.meta.protocols.len() {
         let p = bundle.meta.protocols.get(i).unwrap();
         if luna_elab.LanguageItems.is_record(p.kind) {
@@ -703,10 +852,14 @@ where
             }
         } else if p.kind == UP_PROTO_DERIVER_FILE {
             let _ = deriver_starts.insert(p.decl.raw_u32(), true);
+        } else if p.kind == UP_PROTO_FILE_RANGE or p.kind == UP_PROTO_DERIVED_RANGE {
+            file_ranges.push(p);
+        } else if p.kind >= native_attrs.POLICY_PROFILE and p.kind <= native_attrs.POLICY_FLAGS {
+            policies.push(p);
         }
     }
 
-    var upstream_files = Vec<pipeline_session.UpstreamFileEntry>.new();
+    var upstream_files = Vec<pipeline_session.UpstreamFileEntry>.with_capacity(file_ranges.len());
     var upstream_derived = Vec<pipeline_session.UpstreamDerivedEntry>.new();
     var metadata = bundle.meta;
     let needs_syntax =
@@ -740,14 +893,13 @@ where
         }
         return error DriverErr.CacheCorrupted while cursor != hydration.template_words.len();
     }
-    var def_cursor = 0usize;
-    for i in 0usize..metadata.protocols.len() {
-        let p = metadata.protocols.get(i).unwrap();
+    return error DriverErr.CacheCorrupted while file_ranges.len() != metadata.deferred_sources.len();
+    for i in 0usize..file_ranges.len() {
+        let p = file_ranges.get(i).unwrap();
+        let def = metadata.deferred_sources.get(i).unwrap();
+        return error DriverErr.CacheCorrupted while def.decl != p.decl;
+        let range = ExtraSlice.new(p.decl.raw_u32(), p.aux).ok_or(DriverErr.CacheCorrupted)!;
         if p.kind == UP_PROTO_FILE_RANGE {
-            continue while def_cursor >= metadata.deferred_sources.len();
-            let def = metadata.deferred_sources.get(def_cursor).unwrap();
-            def_cursor += 1usize;
-            let range? = ExtraSlice.new(p.decl.raw_u32(), p.aux) else { continue; }
             let path = String.from_str(sources.name(def.file).unwrap_or(""));
             let _ = hydration.source_rows.insert(def.file.index(), upstream_files.len());
             hydration.generated.push(Vec<usize>.new());
@@ -762,11 +914,7 @@ where
                         is_deriver: deriver_starts.contains_key(p.decl.raw_u32()),
                     },
                 );
-        } else if p.kind == UP_PROTO_DERIVED_RANGE {
-            continue while def_cursor >= metadata.deferred_sources.len();
-            let def = metadata.deferred_sources.get(def_cursor).unwrap();
-            def_cursor += 1usize;
-            let range? = ExtraSlice.new(p.decl.raw_u32(), p.aux) else { continue; }
+        } else {
             let ui? = hydration.source_rows.get(def.file.index()) else {
                 return error DriverErr.CompilationFailed;
             }
@@ -829,7 +977,8 @@ where
         }
     }
 
-    let paths = module_paths<scope.ref>(fc)!;
+    var paths = metadata.module_paths;
+    append_module_paths<scope.ref>(fc, paths.ref)!;
     let pre_user_count = all_files.len();
     all_files.append(user_files.ref);
 
@@ -1064,7 +1213,7 @@ where
     let packages = luna_elab.NameColumn { values: names }
     let modules = luna_elab.NameColumn { values: paths }
     let projections = do {
-        var user_inputs = Vec<UnitInput>.new();
+        var user_inputs = Vec<UnitInput>.with_capacity(user_file_count);
         for i in user_start..all_files.len() {
             var input = UnitInput.new(all_files[i], all_ranges[i].*).unwrap();
             input.build_inputs = snapshot;
@@ -1110,9 +1259,8 @@ where
             }
         }
         var projections = pipeline_session.discover(fc, user_inputs.ref, scope.ref)!;
-        for i in 0usize..metadata.protocols.len() {
-            let record = metadata.protocols.get(i).unwrap();
-            continue while record.kind < native_attrs.POLICY_PROFILE or record.kind > native_attrs.POLICY_FLAGS;
+        for i in 0usize..policies.len() {
+            let record = policies.get(i).unwrap();
             return MountAttempt.miss while record.decl.raw_u32() >= upstream_decl_end
                 or not native_attrs.restore_policy(fc, projections.ref.policies, record);
         }
@@ -1359,8 +1507,18 @@ fn bind_module_identities(
 }
 
 fn module_paths(fc: *Fcu) -> !DriverErr Vec<SymId> where quote scope: *luna_resolve.ResolvedPackageSet {
-    var paths = Vec<SymId>.new();
-    for i in 0usize..scope.tree.modules.len() {
+    var paths = Vec<SymId>.with_capacity(scope.tree.modules.len());
+    append_module_paths<scope>(fc, paths.ref)!;
+    paths
+}
+
+fn append_module_paths(fc: *Fcu, paths: *Vec<SymId>) -> !DriverErr void
+where quote scope: *luna_resolve.ResolvedPackageSet
+{
+    let first = paths.len();
+    return error DriverErr.CacheCorrupted while first > scope.tree.modules.len();
+    paths.reserve(scope.tree.modules.len() - first);
+    for i in first..scope.tree.modules.len() {
         let node = scope.tree.modules.get(i).unwrap();
         var path = String.new();
         if node.parent is parent? do {
@@ -1376,7 +1534,6 @@ fn module_paths(fc: *Fcu) -> !DriverErr Vec<SymId> where quote scope: *luna_reso
                 },
             );
     }
-    paths
 }
 
 fn compile(
@@ -3360,6 +3517,51 @@ fn assert_ok_response(res: *DriverResponse, label: str) {
     }
 }
 
+test upstream_cache_templates_preserve_sparse_file_order_and_cancellation {
+    let pkg = luna_base.PackageId.new(0u16).unwrap();
+    var files = Vec<luna_hir.FileHir>.new();
+    var ranges = Vec<ExtraSlice>.new();
+    var expected = Vec<u32>.new();
+    for i in 0u32..7u32 {
+        let id = source_map.FileId.from_raw(i).unwrap();
+        var file = luna_hir.FileHir.new(pkg, id, ModuleId.new(i).unwrap());
+        -- Uneven payloads distinguish the templates even when every
+        -- declaration occupies exactly one slot.
+        for j in 0u32..(i + 1u32) {
+            let _ = file.push_expr(luna_hir.HirExprTag.resolved_def, j.as(u64), luna_base.ItemRelSpan.SYNTHETIC);
+        }
+        let empty = i == 1u32 or i == 4u32;
+        ranges.push(ExtraSlice.new(i, empty.select(0u32, 1u32)).unwrap());
+        if not empty {
+            var payload = Vec<u32>.new();
+            luna_hir.append_hir_words(file.ref, payload.ref);
+            expected.push(payload.len().as(u32));
+            expected.append(payload.ref);
+        }
+        files.push(file);
+    }
+    let serial = encode_upstream_templates(files.as_slice(), ranges.as_slice(), 1u16, null).unwrap();
+    var pool = ThreadPool<TemplateJob>.new(2usize)! {
+        _ => std.panic.panic("template worker startup"),
+    }
+    var concurrent = Vec<u32>.new();
+    let first = [0usize, 2usize, 3usize];
+    let last = [5usize, 6usize];
+    std.panic.assert(append_template_batch(pool.ref, files.as_slice(), first.as_slice(), concurrent.ref));
+    std.panic.assert(append_template_batch(pool.ref, files.as_slice(), last.as_slice(), concurrent.ref));
+    std.panic.assert_eq(serial.len(), expected.len());
+    std.panic.assert_eq(concurrent.len(), expected.len());
+    for i in 0usize..expected.len() {
+        std.panic.assert_eq(serial[i].*, expected[i].*);
+        std.panic.assert_eq(concurrent[i].*, expected[i].*);
+    }
+    let stopped = cancellation.Token {
+        request: std.sync.Arc<std.sync.AtomicBool>.new(std.sync.AtomicBool.new(true)),
+    }
+    let cancelled = encode_upstream_templates(files.as_slice(), ranges.as_slice(), 2u16, stopped.ref);
+    std.panic.assert(cancelled.is_none());
+}
+
 test upstream_cache_publishes_mounts_and_skips_upstream_elaboration {
     let root = upstream_cache_fixture("warm");
     let app = std.fmt.format("{}/app", root.as_str());
@@ -3881,19 +4083,30 @@ test upstream_cache_mounted_stateless_allocator_with_capacity_reserve_slow_and_d
         .fs
         .write_str(
             join_paths(sr_builtin.as_str(), "lib.fl").as_str(),
+            -- Protocol identity must survive mounting the builtin image.
             "pub mod prelude {}\n"
+            "const lang_linear = .lang_linear'builtin;\n"
+            "const lang_once = .lang_once'builtin;\n"
+            "const lang_drop = .lang_drop'builtin;\n"
+            "const lang_clone = .lang_clone'builtin;\n"
+            "const lang_copy = .lang_copy'builtin;\n"
+            "^lang_linear\n"
             "pub trait Linear {}\n"
+            "^lang_once\n"
             "pub trait Once :- Linear {}\n"
             "impl Once for T where T {}\n"
+            "^lang_drop\n"
             "pub trait Drop {\n"
             "    fn drop(*self);\n"
             "}\n"
+            "^lang_clone\n"
             "pub trait Clone :- Once {\n"
             "    spec fn clone_view(*self) -> MemoryView {\n"
             "        empty_view()\n"
             "    }\n"
             "    fn clone(*self) -> &Self.as(Clone).clone_view(self) Self;\n"
             "}\n"
+            "^lang_copy\n"
             "pub trait Copy :- Clone {}\n"
             "impl Clone for bool { fn clone(*self) -> Self { self.* } }\n"
             "impl Copy for bool {}\n"
@@ -3927,6 +4140,7 @@ test upstream_cache_mounted_stateless_allocator_with_capacity_reserve_slow_and_d
             "pub const mem_write = .mem_write'builtin;\n"
             "pub const mem_connect = .mem_connect'builtin;\n"
             "pub const mem_system = .mem_system'builtin;\n"
+            "const lang_empty_view = .lang_empty_view'builtin;\n"
             "pub const mem_empty_view = .mem_empty_view'builtin;\n"
             "pub const mem_empty_effect = .mem_empty_effect'builtin;\n"
             "pub mod prelude {\n"
@@ -3934,6 +4148,7 @@ test upstream_cache_mounted_stateless_allocator_with_capacity_reserve_slow_and_d
             "    pub spec fn write(...views: MemoryView) -> MemoryEffect { mem_write(views) }\n"
             "    pub spec fn connect(holder: MemoryView, target: MemoryView) -> MemoryEffect { mem_connect(holder, target) }\n"
             "    pub spec fn system() -> MemoryEffect { mem_system() }\n"
+            "    ^lang_empty_view\n"
             "    pub spec fn empty_view() -> MemoryView { mem_empty_view() }\n"
             "    pub spec fn empty_effect() -> MemoryEffect { mem_empty_effect() }\n"
             "}\n",

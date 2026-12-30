@@ -31,6 +31,7 @@ use luna_resolve.{
 }
 use requests.{DriverErr, SemanticRequest, SessionOptions}
 use source_map.{FileId, SourceMap}
+use std.collections.HashMap;
 use std.path.{Path, join_paths}
 use std.prelude.*;
 use vfs_kit.Vfs;
@@ -530,11 +531,34 @@ fn absolute(path: str) -> !DriverErr String {
     cwd.join(path).normalize().into_string()
 }
 
-fn is_excluded_path(path: str, exclusions: Slice<str>) -> bool {
-    for i in 0usize..exclusions.len() {
-        return true while exclusions[i].* == path;
+-- The graph owns the immutable paths until discovery has completed.
+-- An entry directory and the package root can coincide. A path claimed
+-- by multiple packages must remain excluded even for one of its owners.
+struct Exclusions {
+    owners: ?*HashMap<str, usize> = null,
+    current: usize = 0usize,
+}
+
+derive Clone, Copy for Exclusions;
+
+fn claim_boundary(owners: *HashMap<str, usize>, path: str, owner: usize) {
+    return while path.is_empty();
+    if owners.get(path) is prior? do {
+        return while prior == owner or prior == usize.MAX;
+        let _ = owners.insert(path, usize.MAX);
+    } else {
+        let _ = owners.insert(path, owner);
     }
-    false
+}
+
+-- Probing a boundary never retains the temporary directory entry.
+fn is_excluded_path(path: str, exclusions: Exclusions) -> bool
+where
+    outcomes modify(exclusions'reach) and read(path'reach) and io_effect(),
+{
+    let owners? = exclusions.owners else { return false; }
+    let owner? = owners.get_ref(path.ref) else { return false; }
+    owner != exclusions.current
 }
 
 fn is_package_root_entry_name(path: str) -> bool {
@@ -575,7 +599,7 @@ fn included_directory(
     exclude_scripts: bool,
     exclude_bin: bool,
     exclude_subpackages: bool,
-    exclusions: Slice<str>,
+    exclusions: Exclusions,
     .vfs: ?*Vfs = null,
     .watch: ?*resident.Watch = null,
 ) -> bool {
@@ -596,7 +620,7 @@ fn overlay_member(
     include_manifests: bool,
     exclude_bin: bool,
     exclude_subpackages: bool,
-    exclusions: Slice<str>,
+    exclusions: Exclusions,
     .watch: ?*resident.Watch = null,
 ) -> bool
 where
@@ -652,7 +676,7 @@ fn merge_overlays(
     include_manifests: bool,
     exclude_bin: bool,
     exclude_subpackages: bool,
-    exclusions: Slice<str>,
+    exclusions: Exclusions,
     .watch: ?*resident.Watch = null,
 )
 where
@@ -704,7 +728,7 @@ fn directory(
     .exclude_scripts: bool = false,
     .exclude_bin: bool = false,
     .exclude_subpackages: bool = false,
-    .exclusions: Slice<str> = Slice<str>.empty(),
+    .exclusions: Exclusions = Exclusions {},
     .watch: ?*resident.Watch = null,
     .vfs: ?*Vfs = null,
 ) -> !DriverErr void {
@@ -797,7 +821,7 @@ fn load_package(
     strings: *StringPool,
     hash: *Blake3Hasher,
     vfs: ?*Vfs,
-    exclusions: Slice<str>,
+    exclusions: Exclusions,
     .watch: ?*resident.Watch = null,
     .cancel: ?*cancellation.Token = null,
 ) -> !DriverErr PackageSources
@@ -1306,7 +1330,17 @@ where
     let cache_dir = if before > 0i64 { semantic.effective_cache_dir(req, opts) } else { null }
     var primary_start = 0usize;
     var primary_end = 0usize;
-    var other_boundaries = Vec<String>.new();
+    var boundaries = HashMap<str, usize>.new();
+    for i in 0usize..graph.packages.len() {
+        let pkg = graph.packages[i];
+        let entry = pkg.entry_file.as_str();
+        if is_package_root_entry_name(entry) {
+            if Path.new(entry).parent() is parent? do {
+                claim_boundary(boundaries.ref, parent.as_str(), i);
+            }
+        }
+        claim_boundary(boundaries.ref, pkg.root_dir.as_str(), i);
+    }
     for i in 0usize..graph.packages.len() {
         cancellation.checkpoint(cancel)!;
         let selected = i == graph.primary_index;
@@ -1315,27 +1349,6 @@ where
 
         if pkg.selected_root.* {
             roots.push(pkg.id.*);
-        }
-
-        other_boundaries.clear();
-        for j in 0usize..graph.packages.len() {
-            continue while i == j;
-            let other = graph.packages.get_ref(j).unwrap();
-            let other_entry = other.entry_file.as_str();
-            if is_package_root_entry_name(other_entry) {
-                if Path.new(other_entry).parent() is p? do {
-                    if not p.is_empty() {
-                        other_boundaries.push(String.from_str(p.as_str()));
-                    }
-                }
-            }
-            if not other.root_dir.is_empty() {
-                other_boundaries.push(String.from_str(other.root_dir.as_str()));
-            }
-        }
-        var excl_slices = Vec<str>.with_capacity(other_boundaries.len());
-        for bi in 0usize..other_boundaries.len() {
-            excl_slices.push(other_boundaries[bi].as_str());
         }
 
         let file_start = map.len();
@@ -1349,7 +1362,7 @@ where
             strings,
             hash.ref,
             vfs,
-            excl_slices.as_slice(),
+            Exclusions { owners: boundaries.ref, current: i },
             .watch = watch,
             .cancel = cancel,
         )! {
@@ -1687,7 +1700,10 @@ where
     } else {
         Vec<FileHir>.new()
     }
-    project.lowering.* = LoweringFiles { prior: prior }
+    project.lowering.* = LoweringFiles {
+        prior: prior,
+        current: Vec<FileHir>.with_capacity(project.asts.retained_count()),
+    }
     let result =
         lower_all(project, scope, sources, pool, diags, navigation, revision, upstream_count, cancel);
     project.asts.clear();
@@ -1713,11 +1729,26 @@ where
     requires separated(union_view(revision'reach, navigation'reach), diags),
     requires separated(project.asts, pool),
 {
+    -- Collapse expansion rounds in reverse order. Every replacement in
+    -- one round has the same freshly allocated output. Original physical
+    -- files retain module ownership regardless of how many rounds ran.
+    var outputs = HashMap<u32, FileId>.new();
+    var n = scope.tree.expansions.len();
+    while n != 0usize {
+        n -= 1usize;
+        if n % 256usize == 0usize {
+            cancellation.checkpoint(cancel)!;
+        }
+        let step = scope.tree.expansions[n].*;
+        let output = step.output.file;
+        let final_file = outputs.get(output.index().as(u32)).unwrap_or(output);
+        let _ = outputs.insert(step.call.file.index().as(u32), final_file);
+    }
     for i in 0usize..project.original_files.* {
         cancellation.checkpoint(cancel)!;
         let raw = FileId.from_raw(i.as(u32)).unwrap();
-        let file = scope.tree.expanded_file(raw);
-        let module? = scope.tree.module_for_file(file) else {
+        let file = if outputs.is_empty() { raw } else { outputs.get(i.as(u32)).unwrap_or(raw) }
+        let module? = scope.tree.module_for_original_file(raw) else {
             -- Mounted upstream files can use remapped source IDs.
             continue while upstream_count != 0usize;
             return error DriverErr.CompilationFailed;
@@ -2266,9 +2297,25 @@ test project_overlay_members_obey_source_boundaries {
     var files = Vec<String>.new();
     files.push(String.from_str(disk.as_str()));
     files.push(String.from_str(entry.as_str()));
-    let exclusions = [other.as_str()];
-    merge_overlays(fs.ref, files.ref, root.as_str(), false, true, false, exclusions.as_slice());
+    var boundaries = HashMap<str, usize>.new();
+    claim_boundary(boundaries.ref, other.as_str(), 1usize);
+    let exclusions = Exclusions { owners: boundaries.ref }
+    merge_overlays(fs.ref, files.ref, root.as_str(), false, true, false, exclusions);
     std.panic.assert_eq(files.len(), 2usize);
     std.panic.assert_eq(files[0usize].as_str(), entry.as_str());
     std.panic.assert_eq(files[1usize].as_str(), nested.as_str());
+}
+
+test upstream_cache_shared_package_boundaries_exclude_every_owner_but_ignore_duplicate_claims {
+    var owners = HashMap<str, usize>.new();
+    claim_boundary(owners.ref, "src", 1usize);
+    claim_boundary(owners.ref, "src", 1usize);
+    let first = Exclusions { owners: owners.ref, current: 1usize }
+    let second = Exclusions { owners: owners.ref, current: 2usize }
+    std.panic.assert(not is_excluded_path("src", first));
+    std.panic.assert(is_excluded_path("src", second));
+    claim_boundary(owners.ref, "src", 2usize);
+    std.panic.assert(is_excluded_path("src", first));
+    std.panic.assert(is_excluded_path("src", second));
+    std.panic.assert(not is_excluded_path("src2", second));
 }
