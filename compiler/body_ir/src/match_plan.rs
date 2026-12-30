@@ -1262,7 +1262,7 @@ fn encode_switch_kind(
             extra.push(on_ok.0 as u32);
             extra.push(cases.len() as u32);
             for (tag, target) in cases {
-                let sym = intern_sym(&tag.0);
+                let sym = intern_sym(tag.name());
                 extra.push(sym.0);
                 extra.push(target.0 as u32);
             }

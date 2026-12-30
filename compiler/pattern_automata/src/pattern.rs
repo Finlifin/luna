@@ -1052,18 +1052,35 @@ impl fmt::Display for IntType {
 
 /// Identifier of an error tag inside `!E T`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ErrorTag(pub String);
+pub struct ErrorTag {
+    // A producer with opaque, arena-local names can supply its row order.
+    // The name remains part of identity even when two ordinals coincide.
+    ordinal: usize,
+    name: String,
+}
 
 impl ErrorTag {
-    /// Construct a new error tag.
+    /// Construct an error tag in a row ordered by name.
     pub fn new(name: impl Into<String>) -> Self {
-        Self(name.into())
+        Self::at_ordinal(0, name)
+    }
+
+    /// Use the same canonical row position in the domain and its patterns.
+    pub fn at_ordinal(ordinal: usize, name: impl Into<String>) -> Self {
+        Self {
+            ordinal,
+            name: name.into(),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
     }
 }
 
 impl fmt::Display for ErrorTag {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        sexpr::write_quoted_str(f, &self.0)
+        sexpr::write_quoted_str(f, self.name())
     }
 }
 

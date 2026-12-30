@@ -32,6 +32,12 @@ use crate::hir_repr::{
 use crate::locals::LocalSlotFlags;
 use crate::unit_elab::UnitElab;
 
+// SemanticPool canonicalizes each error row before interning. Preserve
+// that order in the matrix, while keeping the local term for substitution.
+fn row_tag(ordinal: usize, term: TermId) -> ErrorTag {
+    ErrorTag::at_ordinal(ordinal, format!("E{}", term.0))
+}
+
 /// Recover only lexical outputs. Constructor heads, negated patterns and
 /// embedded expressions do not introduce names into the following statements.
 pub(crate) fn recover_let_bindings(
@@ -874,22 +880,24 @@ fn elaborate_pattern_input(
                 }
             };
             // A qualified constructor must belong to the row even for a single error.
-            let matched_err = if !is_catch_all_err {
+            let matched_index = if !is_catch_all_err {
                 let selected = crate::exprs::resolve_variant_owner_type(
                     exec, elab, file, *inner_id, &err_list,
                 )?;
-                if !selected.is_some_and(|ty| err_list.contains(&ty)) {
+                let Some(index) = selected.and_then(|ty| err_list.iter().position(|&e| e == ty))
+                else {
                     let diag = elab.emit_error(
                         file.pat(*inner_id).span,
                         Some(2243),
                         "error pattern must identify a member of the error row",
                     );
                     return Err(ElabError::Failed(diag));
-                }
-                selected
+                };
+                Some(index)
             } else {
-                err_list.first().copied()
+                None
             };
+            let matched_err = err_list.get(matched_index.unwrap_or(0)).copied();
             let inner_ty = if is_catch_all_err && err_list.len() > 1 {
                 if indirect && !matches!(file.pat(*inner_id).kind, OwnedPatternKind::Wild) {
                     let diag = elab.emit_error(
@@ -926,11 +934,7 @@ fn elaborate_pattern_input(
             // `error e` / `error _` with a catch-all inner binding matches ANY error tag in the
             // error row (`label: ANY_TYPE`, `tag: None`), whereas `error FooErr.Bar` narrows to
             // that specific error type's tag!
-            let tag = if is_catch_all_err {
-                None
-            } else {
-                matched_err.map(|e| ErrorTag::new(format!("E{}", e.0)))
-            };
+            let tag = matched_index.map(|i| row_tag(i, err_list[i]));
             let pat_label = if is_catch_all_err {
                 TermId::ANY_TYPE
             } else {
@@ -4931,9 +4935,9 @@ fn term_to_type_desc_inner(
             cur_steps.pop();
             let mut error_tags = BTreeMap::new();
             cur_steps.push(PaPlaceStep::ErrorErrInner);
-            for e in errors {
+            for (i, e) in errors.into_iter().enumerate() {
                 let ety = term_to_type_desc_inner(exec, elab, e, collector, cur_steps, depth + 1);
-                error_tags.insert(ErrorTag::new(format!("E{}", e.0)), ety);
+                error_tags.insert(row_tag(i, e), ety);
             }
             cur_steps.pop();
             TypeDesc::ErrorRow(ErrorRowType {

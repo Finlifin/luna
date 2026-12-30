@@ -486,6 +486,45 @@ fn multi_column_or_pattern_avoids_exponential_dag_blowup() {
 }
 
 #[test]
+fn opaque_error_names_do_not_determine_switch_or_node_order() {
+    fn targets(names: [&str; 2]) -> (NodeId, Vec<NodeId>) {
+        let tags = [
+            ErrorTag::at_ordinal(0, names[0]),
+            ErrorTag::at_ordinal(1, names[1]),
+        ];
+        let domain = TypeDesc::ErrorRow(ErrorRowType {
+            ok_type: Box::new(TypeDesc::Bool),
+            error_tags: tags.iter().map(|t| (t.clone(), TypeDesc::Bool)).collect(),
+            is_open: false,
+        });
+        let mut arms = vec![MatchArm::unguarded(0, Pattern::ok(Pattern::Wild)).unwrap()];
+        for tag in tags.iter().rev() {
+            let pat = Pattern::ErrorErr {
+                tag: Some(tag.clone()),
+                inner: Box::new(Pattern::Wild),
+            };
+            arms.push(MatchArm::unguarded(arms.len(), pat).unwrap());
+        }
+        let out = compile(&PatternMatrix::new(domain, arms).unwrap()).unwrap();
+        assert!(out.is_exhaustive);
+        let DagNode::Switch {
+            kind: SwitchKind::Error { cases, on_ok, .. },
+            ..
+        } = &out.dag.nodes[out.dag.root.0]
+        else {
+            panic!("expected error switch")
+        };
+        assert_eq!(
+            cases.keys().collect::<Vec<_>>(),
+            tags.iter().collect::<Vec<_>>()
+        );
+        assert_ne!(cases[&tags[0]], cases[&tags[1]]);
+        (*on_ok, cases.values().copied().collect())
+    }
+    assert_eq!(targets(["E2", "E99"]), targets(["E99", "E2"]));
+}
+
+#[test]
 fn exhaustiveness_witnesses_across_open_and_closed_domains() {
     // 1. Bool missing true.
     let bool_arms = vec![MatchArm::unguarded(0, Pattern::Bool(false)).unwrap()];
