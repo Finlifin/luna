@@ -182,6 +182,22 @@ test only_runtime_string_arguments_introduce_borrow_roots {
     std.panic.assert(return_string(false) matches error VerifyErr.UndeclaredReachability(_));
 }
 
+test forwarding_a_continuation_requires_declaring_its_borrow {
+    let unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let token = TypeRef.pure_core(TermId.ty_continuation);
+    let optional = TypeRef.pure_core(fc.pool.alloc_term(.optional, token.core.raw_u32()));
+    for ty in [token, optional] {
+        var b = BodyIrBuilder.new(fc.decls.add(.exported = true));
+        let slot = b.push_local(param(ty)).unwrap();
+        let value = b.local_read(slot).unwrap();
+        let body = b.finish(value).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        let result = verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty());
+        std.panic.assert(result matches error VerifyErr.UndeclaredReachability(_));
+    }
+}
+
 test public_borrow_requires_contract {
     std.panic.assert(escaping_address(1u32) matches error VerifyErr.UndeclaredReachability(_));
 }
@@ -2241,4 +2257,95 @@ test separation_distinguishes_loaded_reach_from_storage {
     loaded_separation(false, true).unwrap();
     std.panic.assert(loaded_separation(true, true) matches error VerifyErr.SeparationUnproven(_));
     std.panic.assert(loaded_separation(false, false) matches error VerifyErr.SeparationUnproven(_));
+}
+
+-- Build a capturing handler whose normal path carries no view. Only
+-- the suspended branch returns the right to resume the computation.
+fn parked_lease(
+    .local_pool: bool = false,
+    .capture_local: bool = false,
+    .enclosing: bool = false,
+    .unresolved: bool = false,
+) -> !VerifyErr bool {
+    let unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let owner = fc.decls.add();
+    let op = fc.decls.add();
+    std.panic.assert(fc.decls.set_effect_abi(op, 2u8));
+    let num = TypeRef.pure_core(TermId.ty_u32);
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(.pointer, num.core.raw_u32()));
+    let token = TypeRef.pure_core(TermId.ty_continuation);
+    let result = TypeRef.pure_core(fc.pool.alloc_term(.optional, token.core.raw_u32()));
+    let words = [num.core.raw_u32(), 1u32, token.core.raw_u32(), 10u32];
+    let signature = TypeRef.pure_core(fc.pool.intern(.function, 0u32, words.as_slice()));
+    var b = BodyIrBuilder.new(owner);
+    let pool_arg = b.push_local(param(ptr)).unwrap();
+    let by_value = b.push_local(param(num)).unwrap();
+    var meta = param(token);
+    meta.is_param = false;
+    let k = b.push_local(meta).unwrap();
+    let pool = if local_pool {
+        let value = b.local_read(by_value).unwrap();
+        b.push_expr(.address_of, value.raw_u32().as(u64), ptr)
+    } else {
+        b.local_read(pool_arg).unwrap()
+    }
+    let acquire = b.push_expr(.function, owner.raw_u32().as(u64), num);
+    let release = b.push_expr(.function, owner.raw_u32().as(u64), num);
+    let normal = b.push_expr(.optional_absent, 0u64, result);
+    let source = if capture_local {
+        let value = b.local_read(by_value).unwrap();
+        let address = b.push_expr(.address_of, value.raw_u32().as(u64), ptr);
+        b.block([address].as_slice(), normal, result).unwrap()
+    } else {
+        normal
+    }
+    let wild = b.push_pattern(.wild, 0u64);
+    let bound = b.bind_pattern(k, wild).unwrap();
+    let tuple = b.tuple_pattern([bound].as_slice()).unwrap();
+    let read = b.local_read(k).unwrap();
+    let parked = b.push_expr(.optional_present, read.raw_u32().as(u64), result);
+    let packet = [
+        BodyOperand.word(1u32),
+        .word(0u32),
+        .decl(op),
+        .word(0u32),
+        .word(luna_body_ir.handler_abi_word(2u32, 0usize).unwrap()),
+        .absent,
+        .ty(signature),
+        .word(1u32),
+        .pat(tuple),
+        .absent,
+        .expr(parked),
+    ];
+    let inner = b.packet_expr(.effect_handle, .expr(source), packet.as_slice(), result).unwrap();
+    let work = if enclosing {
+        let outer = [BodyOperand.word(0u32), .word(0u32)];
+        b.packet_expr(.effect_handle, .expr(inner), outer.as_slice(), result).unwrap()
+    } else {
+        inner
+    }
+    let setup = [BodyOperand.expr(pool), .expr(acquire), .expr(release)];
+    let root = if unresolved {
+        work
+    } else {
+        b.packet_expr(.effect_using, .expr(work), setup.as_slice(), result).unwrap()
+    }
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let facts = verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty())!;
+    let formal = Place { root: .param, ordinal: 0u32 }
+    for i in 0usize..facts.ref.fact_count() {
+        let fact = facts.ref.resources.facts.get(i).unwrap();
+        return true while fact.action == .returned and fact.place == formal;
+    }
+    false
+}
+
+test parked_continuation_retains_pool_captures_and_enclosing_frames {
+    std.panic.assert(parked_lease().unwrap());
+    std.panic.assert(parked_lease(.local_pool = true) matches error VerifyErr.StackEscape(_));
+    std.panic.assert(parked_lease(.capture_local = true) matches error VerifyErr.StackEscape(_));
+    std.panic.assert(parked_lease(.enclosing = true) matches error VerifyErr.UseAfterKill(_));
+    std.panic.assert(parked_lease(.unresolved = true) matches error VerifyErr.UseAfterKill(_));
 }

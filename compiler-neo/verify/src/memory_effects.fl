@@ -178,6 +178,7 @@ fn borrowed(pool: *SemanticPool, ty: TermId) -> bool {
             continue;
         }
         return t == TermId.ty_str
+            or t == TermId.ty_continuation
             or (tag matches .pointer or .contextual_closure or .trait_object or .trait_object_nullary);
     }
     true
@@ -1866,7 +1867,7 @@ impl Analysis {
                 -- handler result only if that result can carry one.
                 let result = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!;
                 if not self.layouts.independent(self.fc.*, result, .transported = true) {
-                    self.effects(graph, handlers, computation, id)!;
+                    self.effects(graph, cfg, handlers, computation, id)!;
                 }
                 graph.invalidate(Place { root: .temporary, ordinal: id.raw_u32() }, id);
             },

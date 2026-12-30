@@ -471,45 +471,106 @@ impl:origins Analysis {
         }
     }
 
+    -- On resume the dispatcher reinstalls this handler. Its stack
+    -- segment still belongs to the nearest active pool, and the saved
+    -- computation can still invoke any enclosing handler. An arm runs
+    -- outside its own installation, so follow computation edges only.
+    fn bind_stack_lease(
+        *self,
+        graph: *DependencyGraph,
+        cfg: *Cfg,
+        target: Slot,
+        handle_id: ExprId,
+        source: ExprId,
+    ) -> !VerifyErr void {
+        let body = self.body.*;
+        var child = handle_id;
+        var installed = false;
+        var leased = false;
+        while cfg.parent(child) is parent? do {
+            let op = body.ops_slice()[parent.index()].*;
+            if op matches .effect_handle or .effect_using {
+                let v = BodyExprView<.body = body> { id: parent }
+                v match {
+                    .effect_op(.handle { computation, ... }) if child == computation => {
+                        graph.depend(target, Place { root: .temporary, ordinal: parent.raw_u32() });
+                    },
+                    .effect_op(.using_pool { computation, pool, ... })
+                        if child == computation and not installed => {
+                        installed = true;
+                        leased = graph.has_origin(.register(pool));
+                        graph.transfer(.register(pool), target, source)!;
+                    },
+                    _ => {},
+                }
+            }
+            child = parent;
+        }
+        -- Without a proven provider origin retain the lexical boundary.
+        if not leased {
+            graph.depend(target, Place { root: .temporary, ordinal: handle_id.raw_u32() });
+            return;
+        }
+
+        -- A suspended call retains its inputs even when its ordinary
+        -- return type carries no view. Include captured addresses and
+        -- closure environments from the computation, never sibling arms.
+        let n = graph.edges.len();
+        for i in 0usize..n {
+            let link = graph.edges.get(i).unwrap();
+            let .register(input) = link.slot else { continue; }
+            continue while not (body.ops_slice()[input.index()].* matches .local or .address_of or .closure);
+            var at = input;
+            while at != source {
+                let parent? = cfg.parent(at) else { break; }
+                at = parent;
+            }
+            continue while at != source;
+            link.validate(source)!;
+            graph.depend(target, link.place, .layout_owner = link.layout_owner, .created = link.created);
+        }
+    }
+
     fn bind_continuation_scope(
         *self,
         graph: *DependencyGraph,
+        cfg: *Cfg,
         pat: PatId,
         handle_id: ExprId,
+        source: ExprId,
         depth: usize,
+        catch_index: ?usize,
+        .token: bool = false,
     ) -> !VerifyErr void {
-        return while depth >= 256usize;
+        return error VerifyErr.MemoryBudgetExceeded(source) while depth >= 256usize;
         let body = self.body.*;
         let node = pattern_tree.Node.read(body, pat)!;
         if node.op == .binding {
             if node.local is loc? do {
-                if loc.index() < body.locals_slice().len() {
-                    let lty = body.locals_slice()[loc.index()].ty.core.*;
-                    if lty == TermId.ty_continuation {
+                if body.locals_slice()[loc.index()].ty.core.* == TermId.ty_continuation {
+                    if token {
+                        self.bind_stack_lease(graph, cfg, .local(loc), handle_id, source)!;
+                    } else {
                         graph.depend(.local(loc), Place { root: .temporary, ordinal: handle_id.raw_u32() });
                     }
                 }
             }
         }
-        if node.op matches .binding or .observe {
-            if node.direct is inner_raw? do {
-                if inner_raw.as(usize) < node.id.index() {
-                    if PatId.new(inner_raw) is inner? do {
-                        self.bind_continuation_scope(graph, inner, handle_id, depth + 1usize)!;
-                    }
-                }
-            }
-            return;
-        }
         for i in 0usize..node.children {
             let child = node.child(body, i)!;
-            self.bind_continuation_scope(graph, child, handle_id, depth + 1usize)!;
+            let owns = (depth == 0usize and node.op == .tuple and catch_index == i)
+                or (token and node.op == .observe);
+            self
+                .bind_continuation_scope(
+                    graph, cfg, child, handle_id, source, depth + 1usize, catch_index, .token = owns,
+                )!;
         }
     }
 
     fn effects(
         *self,
         graph: *DependencyGraph,
+        cfg: *Cfg,
         handlers: ExtraSlice,
         source: ExprId,
         target: ?ExprId,
@@ -526,6 +587,12 @@ impl:origins Analysis {
         while pos < handlers.end_usize() {
             let word = self.body.*.extra_slice().get(pos + 2usize).ok_or(VerifyErr.CfgMalformed)!;
             let abi = luna_body_ir.handler_abi(word).ok_or(VerifyErr.CfgMalformed)!;
+            var catch_index: ?usize = null;
+            if abi == 2u32 and handle_scope.is_some() {
+                let raw = self.body.*.extra_slice().get(pos + 4usize).ok_or(VerifyErr.CfgMalformed)!;
+                let sig = TermId.from_raw(raw).ok_or(VerifyErr.CfgMalformed)!;
+                catch_index = luna_body_ir.handler_catch_index(self.fc.*.pool, sig, word);
+            }
             let count =
                 self.body.*.extra_slice().get(pos + 6usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
             pos += 7usize;
@@ -543,7 +610,7 @@ impl:origins Analysis {
                     let pat = PatId.new(self.body.*.extra_slice()[pos].*).ok_or(VerifyErr.CfgMalformed)!;
                     self.bind(graph, pat, source, 0usize)!;
                     if handle_scope is hid? do {
-                        self.bind_continuation_scope(graph, pat, hid, 0usize)!;
+                        self.bind_continuation_scope(graph, cfg, pat, hid, source, 0usize, catch_index)!;
                     }
                 }
                 pos += 3usize;
@@ -583,7 +650,7 @@ impl:origins Analysis {
                 self.errors(graph, handlers, id, null)!;
             },
             .effect_op(.handle { computation, handlers, ... })
-                if id == computation => self.effects(graph, handlers, id, null, .handle_scope = parent)!,
+                if id == computation => self.effects(graph, cfg, handlers, id, null, .handle_scope = parent)!,
             _ => {},
         }
     }
