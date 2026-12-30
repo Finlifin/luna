@@ -1425,6 +1425,29 @@ impl BodyStore {
         }
     }
 
+    /// Retire bodies at a phase boundary after all producers have joined.
+    /// Handles are monotonic and holes are normal after streaming verification.
+    pub fn release_except(&self, keep: impl IntoIterator<Item = BodyIrHandle>) {
+        if self.live_count() == 0 {
+            return;
+        }
+        let end = self.next_handle.load(Ordering::Acquire);
+        let mut retained = Vec::new();
+        for handle in keep {
+            if handle.0 < end {
+                if retained.is_empty() {
+                    retained.resize(end as usize, false);
+                }
+                retained[handle.index()] = true;
+            }
+        }
+        for raw in 0..end {
+            if retained.is_empty() || !retained[raw as usize] {
+                self.drop_body(BodyIrHandle(raw));
+            }
+        }
+    }
+
     #[inline]
     pub fn live_count(&self) -> usize {
         self.live_count.load(Ordering::Relaxed)

@@ -462,6 +462,31 @@ fn body_store_streaming_drop_reclaims_budget_bytes() {
 }
 
 #[test]
+fn body_store_retirement_preserves_declared_roots_across_holes() {
+    let fcu = Fcu::new(1);
+    let store = &fcu.body_store;
+    let body = Arc::new(make_sample_body(DeclId(0)));
+    let early = store.insert(body.clone());
+    let declared = store.insert(body.clone());
+    let late = store.insert(body.clone());
+    assert!(store.drop_body(early));
+    store.release_except([
+        declared,
+        declared,
+        fcu::BodyIrHandle::NONE,
+        fcu::BodyIrHandle::DROPPED,
+    ]);
+    assert!(Arc::ptr_eq(&store.get(declared).unwrap(), &body));
+    assert!(store.get(late).is_none());
+    assert_eq!(store.in_flight_bytes(), body.approx_bytes());
+    store.release_except([]);
+    store.release_except([]);
+    assert_eq!(store.live_count(), 0);
+    assert_eq!(store.dropped_count(), 3);
+    assert_eq!(store.in_flight_bytes(), 0);
+}
+
+#[test]
 fn truncated_flimg_returns_error_instead_of_panicking() {
     let dir = unique_temp_dir("flimg_truncated");
     let bad_path = dir.join("truncated.flimg");

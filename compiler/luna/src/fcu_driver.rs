@@ -3273,6 +3273,16 @@ impl PreparedFcuSession {
         cache_dir: &Path,
         config: &FcuCodegenConfig,
     ) -> Result<CompiledSession, String> {
+        // No further specialization can run. Volatility analysis in the
+        // emitter still walks bodies reachable from the declaration table.
+        {
+            let _t = crate::timings::phase("fcu.retire_analysis");
+            drop(self.exec);
+            let decls = &self.fcu.decls;
+            self.fcu
+                .body_store
+                .release_except((0..decls.decl_count()).map(|raw| decls.bodies.get(raw)));
+        }
         let codegen = compile_cgus_parallel(&self.fcu, &lowered.units, &plan, cache_dir, config)?;
         Ok(CompiledSession {
             primary_package: self.primary_package,
@@ -7987,21 +7997,10 @@ fn release_all_remaining_bodies(fcu: &Fcu) {
     for raw in 0..decl_count {
         let h = fcu.decls.bodies.get(raw);
         if h.is_live() {
-            fcu.body_store.drop_body(h);
             fcu.decls.bodies.set(raw, BodyIrHandle::DROPPED);
         }
     }
-    // Also sweep any open-instance / auxiliary handles still live in BodyStore.
-    let mut idx = 0u32;
-    while fcu.body_store.live_count() > 0 && idx < 1_000_000 {
-        let h = BodyIrHandle(idx);
-        if fcu.body_store.get(h).is_some() {
-            fcu.body_store.drop_body(h);
-        } else if idx > decl_count.saturating_add(4096) {
-            break;
-        }
-        idx += 1;
-    }
+    fcu.body_store.release_except([]);
 }
 
 fn link_or_copy_atomic(src: &Path, dest: &Path) -> Result<(), String> {
