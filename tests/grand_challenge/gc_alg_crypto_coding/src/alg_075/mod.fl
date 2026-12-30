@@ -42,6 +42,7 @@ fn coefficient(data: usize, parity: usize) -> u8 {
 }
 
 -- All callers keep the source and destination shards distinct.
+^attrs.pipeline.profile(.max_opt)
 fn accumulate(bytes: Slice<u8>, size: usize, dst: usize, src: usize, factor: u8) {
     if factor == 0u8 {
         return;

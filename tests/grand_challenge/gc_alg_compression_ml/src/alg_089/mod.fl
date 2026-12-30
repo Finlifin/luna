@@ -64,6 +64,7 @@ fn height() -> #Random usize {
     level
 }
 
+^attrs.pipeline.profile(.max_opt)
 fn vector(x: Array<f32, 8>, metric: Metric) -> ?Simd<f32, 8> {
     for i in 0usize..8usize {
         return null while not x[i].*.is_finite() or x[i].*.abs() > 1.0e17;
@@ -75,6 +76,7 @@ fn vector(x: Array<f32, 8>, metric: Metric) -> ?Simd<f32, 8> {
     a.mul(Simd<f32, 8>.splat(1.0 / norm.sqrt()))
 }
 
+^attrs.pipeline.profile(.max_opt)
 fn distance(a: Simd<f32, 8>, b: Simd<f32, 8>, metric: Metric) -> f32 {
     if metric == .cosine {
         return (1.0f32 - a.fma(b, Simd<f32, 8>.zero()).reduce_sum()).max(0.0f32);

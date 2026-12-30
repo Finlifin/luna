@@ -217,6 +217,7 @@ impl Query<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
         view.slice(16usize * i, 16usize * (i + 1usize)).unwrap()
     }
 
+    ^attrs.pipeline.profile(.max_opt)
     fn probe(*self, c: *Cursor, key: u16) -> ?usize {
         let groups = self.tags.len() / 16usize;
         while true {

@@ -99,6 +99,7 @@ struct Hessenberg {
 }
 
 impl Hessenberg {
+    ^attrs.pipeline.profile(.max_opt)
     fn apply(*self, first: usize, length: usize, col: usize, end: usize) {
         let a = self.a.*;
         let v = self.v.*;

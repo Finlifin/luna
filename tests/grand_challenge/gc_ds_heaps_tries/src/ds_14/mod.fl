@@ -179,6 +179,7 @@ impl Pool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
         self.active.* -= 1usize;
     }
 
+    ^attrs.pipeline.profile(.max_opt)
     fn slot(*self, node: Code, key: u8) -> ?usize {
         let view = Ref { value: node }
         view match {

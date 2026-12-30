@@ -78,6 +78,7 @@ impl Csr {
         true
     }
 
+    ^attrs.pipeline.profile(.max_opt)
     fn multiply(*self, x: Slice<f64>, dst: Slice<f64>) {
         for i in 0usize..dst.len() {
             let row = self.row_values(i).unwrap();

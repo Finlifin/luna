@@ -266,6 +266,7 @@ impl Transport<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
     }
 }
 
+^attrs.pipeline.profile(.max_opt)
 fn dot(a: Slice<f64>, b: Slice<f64>) -> f64 {
     var accum = Simd<f64, 4>.splat(0.0);
     var i = 0usize;

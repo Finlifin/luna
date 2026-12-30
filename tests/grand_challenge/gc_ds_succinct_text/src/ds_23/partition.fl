@@ -23,6 +23,7 @@ const ORDER: Array<Array<u8, 4>, 16> = permutations();
 
 -- A batch never straddles words. Save its four bits in source order
 -- and stream the shuffled dense symbols to their two stable partitions.
+^attrs.pipeline.profile(.max_opt)
 fn scatter(source: Slice<u32>, dest: Slice<u32>, words: Slice<BitVec<64>>, shift: usize, zeros: usize) {
     let n = source.len();
     var left = 0usize;
