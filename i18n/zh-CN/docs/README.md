@@ -112,6 +112,7 @@ Flurry 的语言架构围绕以下八个相互支撑的核心维度展开。每�
 | [Trait 两相](comptime/the-comptime-phases-of-traits.md) | phase 归属与执行阶段、共享 coherence、`Eq` / `Hash` 与 Splice |
 | [静态形状的张量加法](comptime/static-shaped-tensors.md) | 静态形状广播与分阶段执行的端到端案例 |
 | [属性系统](comptime/attribute.md) | 编译时元数据 Object、configuration 与属性读取 |
+| [属性求值与消费（提案 0021）](proposal/0021-attribute-evaluation-and-consumption.md) | 本地反射、契约检查和编译阶段共享查询 |
 | [编译流水线](compilation/phases.md) | 各阶段输入/输出与实现边界 |
 
 ### 2. 类型系统
@@ -428,6 +429,7 @@ Flurry 语言规范与六个内置 sysroot 包协同演进；除 `std` 外，其
 | [0018](proposal/0018-hardware-database.md) | 用 Flurry 描述硬件与优化成本 | 讨论稿 |
 | [0019](proposal/0019-project-configuration-and-incremental-builds.md) | Flurry 工程配置与增量构建 | 讨论稿 |
 | [0020](proposal/0020-independent-comptime-traits.md) | 移除双相 trait，独立声明 comptime trait | 讨论稿 |
+| [0021](proposal/0021-attribute-evaluation-and-consumption.md) | 属性只求值一次，编译阶段共享检查结果 | 讨论稿 |
 
 ---
 
