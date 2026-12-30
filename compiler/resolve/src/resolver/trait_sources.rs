@@ -35,7 +35,7 @@ impl fmt::Display for TraitSourcePlan {
 pub(crate) struct TraitSourceIndex {
     pub(super) declarations: FxHashSet<DefId>,
     pub(super) names: FxHashMap<ScopeId, Vec<Symbol>>,
-    all_names: FxHashSet<Symbol>,
+    affects_traits: Vec<bool>,
 }
 
 /// Cached trait-source resolution for a static module/file scope (no lexical
@@ -121,47 +121,44 @@ impl TraitSourceIndex {
                 }
             }
         }
+        // Every expression can ask this question for several enclosing
+        // scopes. Compute the static shadowing predicate once per scope.
+        let mut affects_traits = vec![false; scope_tree.raw_scopes().len()];
+        for scope in scope_tree.iter() {
+            affects_traits[scope.id.index()] = !scope.items.glob_entries.is_empty()
+                || !scope.items.glob_candidates.is_empty()
+                || names.contains_key(&scope.id)
+                || (!all_names.is_empty()
+                    && (scope
+                        .items
+                        .declarations()
+                        .keys()
+                        .any(|name| all_names.contains(name))
+                        || scope
+                            .items
+                            .clauses()
+                            .iter()
+                            .any(|cb| all_names.contains(&cb.name))));
+        }
         Self {
             declarations,
             names,
-            all_names,
+            affects_traits,
         }
     }
 
     #[inline]
-    pub(super) fn scope_may_affect_traits(
-        &self,
-        scope_tree: &ScopeTree,
-        scope_id: ScopeId,
-    ) -> bool {
-        if !scope_id.is_valid() {
-            return false;
-        }
-        let Some(scope) = scope_tree.get(scope_id) else {
-            return false;
-        };
-        !scope.items.glob_entries.is_empty()
-            || !scope.items.glob_candidates.is_empty()
-            || self.names.contains_key(&scope_id)
-            || (!self.all_names.is_empty()
-                && ((scope.items.declaration_count() > 0
-                    && scope
-                        .items
-                        .declarations()
-                        .keys()
-                        .any(|name| self.all_names.contains(name)))
-                    || (!scope.items.clauses().is_empty()
-                        && scope
-                            .items
-                            .clauses()
-                            .iter()
-                            .any(|cb| self.all_names.contains(&cb.name)))))
+    pub(super) fn scope_may_affect_traits(&self, scope_id: ScopeId) -> bool {
+        self.affects_traits
+            .get(scope_id.index())
+            .copied()
+            .unwrap_or(false)
     }
 
     #[inline]
     pub(super) fn canonical_scope(&self, scope_tree: &ScopeTree, scope_id: ScopeId) -> ScopeId {
         for scope in scope_tree.ancestors(scope_id) {
-            if scope.is_module() || self.scope_may_affect_traits(scope_tree, scope.id) {
+            if scope.is_module() || self.scope_may_affect_traits(scope.id) {
                 return scope.id;
             }
         }
@@ -276,25 +273,23 @@ impl Resolver<'_> {
             // cross a module/package visibility boundary) so every expression inside
             // the same module shares one cached `TraitSourcePlan`.
             let canonical = trait_sources.canonical_scope(self.scope_tree(), requester);
-            let cached_entry = self
-                .local_trait_sources
-                .borrow()
-                .get(&canonical)
-                .cloned()
-                .or_else(|| {
-                    let cache = self
-                        .scope_tree()
-                        .scope_trait_sources_cache
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let hit = cache.get(&canonical).cloned();
-                    if let Some(ref entry) = hit {
-                        self.local_trait_sources
-                            .borrow_mut()
-                            .insert(canonical, Arc::clone(entry));
-                    }
-                    hit
-                });
+            // Drop the local read borrow before installing a cross-file hit.
+            let local = self.local_trait_sources.borrow().get(&canonical).cloned();
+            let cached_entry = local.or_else(|| {
+                let hit = self
+                    .scope_tree()
+                    .scope_trait_sources_cache
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&canonical)
+                    .cloned();
+                if let Some(ref entry) = hit {
+                    self.local_trait_sources
+                        .borrow_mut()
+                        .insert(canonical, Arc::clone(entry));
+                }
+                hit
+            });
             let entry = if let Some(entry) = cached_entry {
                 Some(entry)
             } else if self.error_trait_scopes.borrow().contains(&canonical) {
@@ -363,8 +358,7 @@ impl Resolver<'_> {
                         rib.bindings
                             .keys()
                             .any(|name| entry.name_set.contains(name))
-                            || (trait_sources
-                                .scope_may_affect_traits(self.scope_tree(), rib.scope_id)
+                            || (trait_sources.scope_may_affect_traits(rib.scope_id)
                                 && self.scope_tree().get(rib.scope_id).is_some_and(|scope| {
                                     !scope.items.glob_entries.is_empty()
                                         || scope

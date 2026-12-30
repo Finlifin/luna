@@ -276,3 +276,44 @@ fn clause_parameter_shadows_a_trait_without_erasing_other_visible_sources() {
         },
     );
 }
+
+#[test]
+fn file_resolvers_share_static_queries_but_keep_lexical_shadowing_local() {
+    with_source(
+        "trait Base {} struct Target {} impl Base for Target {} mod client {}",
+        |resolver, client| {
+            let plan = resolver.visible_trait_sources_shared(client, DUMMY_SP);
+            let tree = resolver.module_tree();
+            let imp = &tree.impls[0];
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        let mut file = Resolver::new(tree);
+                        let hit = file.visible_trait_sources_shared(client, DUMMY_SP);
+                        assert!(std::sync::Arc::ptr_eq(&plan, &hit));
+                        let mut rib = Rib::new(RibKind::Block, ScopeId::INVALID);
+                        rib.define(Symbol::intern("Base"), local(3));
+                        file.ribs_mut().push(rib);
+                        assert!(
+                            file.visible_trait_sources_shared(client, DUMMY_SP)
+                                .names
+                                .is_empty()
+                        );
+                        assert_eq!(plan.names.len(), 1);
+                        assert_eq!(
+                            file.implementation_scope(imp.file_id, imp.ast_node),
+                            Some((imp.def_id, imp.impl_scope))
+                        );
+                        assert_eq!(
+                            file.implementation_scope(
+                                vfs::FileId::from_raw(u32::MAX),
+                                imp.ast_node
+                            ),
+                            None
+                        );
+                    });
+                }
+            });
+        },
+    );
+}

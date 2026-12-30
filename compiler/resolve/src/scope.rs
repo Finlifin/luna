@@ -433,6 +433,7 @@ impl ScopeHierarchyIndex {
 /// instances borrowing the same immutable [`ScopeTree`].
 pub(crate) struct ScopeQueryIndex {
     pub(crate) def_scopes: FxHashMap<DefId, ScopeId>,
+    pub(crate) impl_scopes: OnceLock<FxHashMap<AstNodeRef, (DefId, ScopeId)>>,
     pub(crate) block_scopes: FxHashMap<AstNodeRef, ScopeId>,
     pub(crate) adt_member_scopes: FxHashMap<Symbol, Vec<ScopeId>>,
     pub(crate) module_scopes_by_owner: FxHashMap<DefId, ScopeId>,
@@ -508,6 +509,7 @@ impl ScopeQueryIndex {
 
         Self {
             def_scopes,
+            impl_scopes: OnceLock::new(),
             block_scopes,
             adt_member_scopes,
             module_scopes_by_owner,

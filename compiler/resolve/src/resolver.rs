@@ -21,15 +21,6 @@ use crate::module_builder::ModuleTree;
 use crate::rib::RibStack;
 use crate::scope::{ScopeKind, ScopeTree};
 
-/// Lazy cache for `Resolver::implementation_scope` that stays O(file_impls) in
-/// per-file lowering and upgrades to O(1) full-tree indexing if multiple files
-/// share one resolver.
-enum ImplScopeCache {
-    Empty,
-    SingleFile(vfs::FileId, FxHashMap<ast::NodeIndex, (DefId, ScopeId)>),
-    All(FxHashMap<(vfs::FileId, ast::NodeIndex), (DefId, ScopeId)>),
-}
-
 /// Inline stack buffer for missed glob sources during name lookup (avoids heap
 /// allocation for the common <= 8 glob-entry case).
 struct MissedGlobs {
@@ -80,8 +71,6 @@ pub struct Resolver<'a> {
     tree: &'a ModuleTree,
     /// Rib stack for ordered (lexical) scopes.
     ribs: RibStack,
-    /// Lazy index for `implementation_scope`.
-    impl_cache: RefCell<ImplScopeCache>,
     /// Per-resolver lock-free cache of static `CachedScopeTraitSources` entries.
     pub(super) local_trait_sources: RefCell<FxHashMap<ScopeId, Arc<CachedScopeTraitSources>>>,
     /// Scopes whose static trait-source plan contained span-sensitive errors.
@@ -106,7 +95,6 @@ impl<'a> Resolver<'a> {
         Self {
             tree,
             ribs: RibStack::new(),
-            impl_cache: RefCell::new(ImplScopeCache::Empty),
             local_trait_sources: RefCell::new(FxHashMap::default()),
             error_trait_scopes: RefCell::new(FxHashSet::default()),
             negative_export_deps: RefCell::new(FxHashMap::default()),
@@ -428,37 +416,23 @@ impl<'a> Resolver<'a> {
         file: vfs::FileId,
         node: ast::NodeIndex,
     ) -> Option<(DefId, ScopeId)> {
-        let mut cache = self.impl_cache.borrow_mut();
-        match &*cache {
-            ImplScopeCache::SingleFile(cached_file, map) if *cached_file == file => {
-                return map.get(&node).copied();
-            }
-            ImplScopeCache::All(map) => {
-                return map.get(&(file, node)).copied();
-            }
-            ImplScopeCache::Empty => {
-                let mut map = FxHashMap::default();
+        // All per-file resolvers borrow the same immutable scan. Build its
+        // reverse map once, retaining the first directive for each AST site.
+        self.scope_tree()
+            .query_index()
+            .impl_scopes
+            .get_or_init(|| {
+                let mut index =
+                    FxHashMap::with_capacity_and_hasher(self.tree.impls.len(), Default::default());
                 for imp in &self.tree.impls {
-                    if imp.file_id == file {
-                        map.entry(imp.ast_node)
-                            .or_insert((imp.def_id, imp.impl_scope));
-                    }
+                    index
+                        .entry(crate::ids::AstNodeRef::new(imp.file_id, imp.ast_node))
+                        .or_insert((imp.def_id, imp.impl_scope));
                 }
-                let res = map.get(&node).copied();
-                *cache = ImplScopeCache::SingleFile(file, map);
-                return res;
-            }
-            ImplScopeCache::SingleFile(_, _) => {}
-        }
-        let mut all =
-            FxHashMap::with_capacity_and_hasher(self.tree.impls.len(), Default::default());
-        for imp in &self.tree.impls {
-            all.entry((imp.file_id, imp.ast_node))
-                .or_insert((imp.def_id, imp.impl_scope));
-        }
-        let res = all.get(&(file, node)).copied();
-        *cache = ImplScopeCache::All(all);
-        res
+                index
+            })
+            .get(&crate::ids::AstNodeRef::new(file, node))
+            .copied()
     }
 
     /// Resolve one static member without searching the container's ancestors.
