@@ -13,6 +13,25 @@ use rustc_span::{SourceFile, SourceMap};
 
 use ast::{Ast, NodeIndex};
 
+/// Directories for which resolution reserves module slots, in parent-first
+/// order. Package fingerprints must include exactly this set, including
+/// empty directories and implicit ancestors of explicitly supplied files.
+pub fn module_directories<'a>(
+    directories: &'a [PathBuf],
+    files: impl IntoIterator<Item = &'a Path>,
+) -> std::collections::BTreeSet<&'a Path> {
+    let mut paths: std::collections::BTreeSet<_> =
+        directories.iter().map(PathBuf::as_path).collect();
+    for file in files {
+        let mut parent = file.parent();
+        while let Some(path) = parent.filter(|p| !p.as_os_str().is_empty() && !p.is_absolute()) {
+            paths.insert(path);
+            parent = path.parent();
+        }
+    }
+    paths
+}
+
 /// Identifies a source file within a package's [`Vfs`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileId(u32);

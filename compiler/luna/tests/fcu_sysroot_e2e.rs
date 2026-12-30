@@ -146,6 +146,39 @@ fn first_leaf_edit_reuses_the_resolve_base_from_cold_publication() {
 }
 
 #[test]
+fn empty_directory_edits_invalidate_only_the_visible_package_image() {
+    let work = make_temp_dir("directory_modules");
+    let sysroot = repo_root().join("library");
+    let cache = work.join("cache");
+    let src = work.join("src");
+    let entry = src.join("lib.fl");
+    fs::create_dir(&src).unwrap();
+    fs::write(&entry, "pub fn value() -> u32 { 1u32 }").unwrap();
+    let check = |jobs| {
+        let report = check_path_fcu(&entry, &sysroot, &cache, jobs).unwrap();
+        assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+        report
+    };
+    let cold = check(1);
+    assert!(!cold.compiled_source_packages.is_empty());
+    assert!(check(4).compiled_source_packages.is_empty());
+    fs::create_dir(src.join("empty")).unwrap();
+    let changed = check(4);
+    assert!(changed.warm_resolve_hit);
+    assert_eq!(changed.compiled_source_packages, [cold.primary_package]);
+    fs::rename(src.join("empty"), src.join("renamed")).unwrap();
+    let renamed = check(1);
+    assert_eq!(
+        renamed.compiled_source_packages,
+        changed.compiled_source_packages
+    );
+    fs::remove_dir(src.join("renamed")).unwrap();
+    let restored = check(4);
+    assert!(restored.compiled_source_packages.is_empty());
+    assert_eq!(restored.total_units_executed, 0);
+}
+
+#[test]
 fn sysroot_declaration_edits_invalidate_shared_image_handles() {
     let work = make_temp_dir("sysroot_generation");
     let sysroot = work.join("library");

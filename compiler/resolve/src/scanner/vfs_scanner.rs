@@ -110,18 +110,14 @@ impl<'a> VfsScanner<'a> {
         self.def_names.push((package_def, package_name));
 
         // Reserve directory module slots before attaching any source bodies.
-        let mut paths = std::collections::BTreeSet::new();
-        for directory in &self.vfs.source_directories {
-            paths.insert(directory.clone());
-        }
-        for (_, entry) in self.vfs.files() {
-            let mut parent = entry.rel_path.parent();
-            while let Some(path) = parent.filter(|p| !p.as_os_str().is_empty() && !p.is_absolute())
-            {
-                paths.insert(path.to_path_buf());
-                parent = path.parent();
-            }
-        }
+        let vfs = &*self.vfs;
+        let paths = vfs::module_directories(
+            &vfs.source_directories,
+            vfs.files().map(|(_, entry)| entry.rel_path.as_path()),
+        )
+        .into_iter()
+        .map(std::path::Path::to_path_buf)
+        .collect::<Vec<_>>();
         let mut directories = std::collections::BTreeMap::new();
         directories.insert(std::path::PathBuf::new(), package_scope_id);
         for path in paths {

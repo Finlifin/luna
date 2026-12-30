@@ -7810,20 +7810,95 @@ fn compute_package_merkle_keys(
 }
 
 fn hash_pkg_files(h: &mut Sha256, src: &PackageSources) {
-    let mut sorted: Vec<(&Path, [u8; 32])> = src
-        .files
-        .iter()
-        .map(|f| (f.rel_path.as_path(), f.sha256))
-        .collect();
-    sorted.sort_by_key(|(p, _)| *p);
-    h.update(&(sorted.len() as u32).to_le_bytes());
-    for (p, sha) in sorted {
-        let components: Vec<&std::ffi::OsStr> = p.iter().collect();
-        h.update(&(components.len() as u32).to_le_bytes());
-        for comp in components {
-            hash_len_prefixed_bytes(h, comp.as_encoded_bytes());
+    fn hash_path(h: &mut Sha256, path: &Path) {
+        h.update(&(path.iter().count() as u32).to_le_bytes());
+        for part in path {
+            hash_len_prefixed_bytes(h, part.as_encoded_bytes());
         }
-        h.update(&sha);
+    }
+
+    h.update(b"flurry-fcu-package-sources-v2:");
+    let dirs = vfs::module_directories(
+        &src.directories,
+        src.files.iter().map(|file| file.rel_path.as_path()),
+    );
+    h.update(&(dirs.len() as u32).to_le_bytes());
+    for dir in dirs {
+        hash_path(h, dir);
+    }
+
+    let mut files: Vec<_> = src.files.iter().collect();
+    files.sort_by_key(|file| file.rel_path.as_path());
+    h.update(&(files.len() as u32).to_le_bytes());
+    for file in files {
+        hash_path(h, &file.rel_path);
+        h.update(&file.sha256);
+    }
+}
+
+#[cfg(test)]
+mod package_digest_tests {
+    use super::*;
+
+    #[test]
+    fn directory_edits_respect_package_boundaries_and_explicit_files() {
+        let work = crate::package_cache::IncrementalConfig {
+            no_cache: true,
+            ..Default::default()
+        }
+        .acquire_cache_dir();
+        let root = work.join("src");
+        let child = root.join("dep");
+        fs::create_dir_all(&child).unwrap();
+        let package = |resolution_id: u32, name: &str, entry: PathBuf| {
+            fs::write(&entry, "pub fn value() -> u32 { 1u32 }").unwrap();
+            SourcePackage {
+                resolution_id,
+                identity: resolution_id.into(),
+                name: name.to_owned(),
+                entry,
+            }
+        };
+        let explicit = package(2, "single", root.join("single.fl"));
+        let graph = FcuPackageGraph {
+            packages: vec![
+                package(0, "dep", child.join("lib.fl")),
+                package(1, "app", root.join("main.fl")),
+                explicit,
+            ],
+            versions: BTreeMap::new(),
+            dependencies: Vec::new(),
+            builtin_res_id: None,
+            preludes: Vec::new(),
+            sysroot_count: 0,
+            sysroot_primary: None,
+            package_features: BTreeMap::new(),
+            package_build_modes: BTreeMap::new(),
+            config_evaluations: 0,
+            config_cache_hits: 0,
+            config_early_cutoffs: 0,
+        };
+        let digests = |jobs| {
+            let sources = discover_and_hash_package_sources(&graph, jobs).unwrap();
+            sources
+                .iter()
+                .map(hash_pkg_files_digest)
+                .collect::<Vec<_>>()
+        };
+        let original = digests(1);
+        fs::create_dir_all(child.join("empty")).unwrap();
+        fs::create_dir_all(root.join("scripts/ignored")).unwrap();
+        let edited = digests(4);
+        assert_ne!(edited[0], original[0]);
+        assert_eq!(edited[1..], original[1..]);
+        fs::create_dir(root.join("visible")).unwrap();
+        let parent = digests(1);
+        assert_eq!(parent[0], edited[0]);
+        assert_ne!(parent[1], edited[1]);
+        assert_eq!(parent[2], edited[2]);
+        fs::remove_dir(root.join("visible")).unwrap();
+        fs::remove_dir(child.join("empty")).unwrap();
+        assert_eq!(digests(4), original);
     }
 }
 
