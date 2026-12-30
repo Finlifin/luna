@@ -508,7 +508,10 @@ impl MultiCycleReservationTable {
         cells
     }
 
-    fn build_caps(resource_units: Slice<u8>) -> Tuple<Array<u8, 48usize>, u8> {
+    fn build_caps(resource_units: Slice<u8>) -> Tuple<Array<u8, 48usize>, u8>
+    where
+        outcomes read(resource_units) and heap_effect(),
+    {
         if resource_units.is_empty() {
             return (
                 Array<u8, 48usize>.from_repeat(1u8),
@@ -527,7 +530,10 @@ impl MultiCycleReservationTable {
         (caps, n.as(u8))
     }
 
-    pub fn new(issue_width: u8, resource_units: Slice<u8>) -> Self {
+    pub fn new(issue_width: u8, resource_units: Slice<u8>) -> Self
+    where
+        outcomes read(resource_units) and heap_effect(),
+    {
         let (caps, rcount) = Self.build_caps(resource_units);
         Self {
             res_used: Self.alloc_zero_cells(),
@@ -547,7 +553,10 @@ impl MultiCycleReservationTable {
         }
     }
 
-    pub fn for_profile(profile: MicroArchProfile, resource_units: Slice<u8>) -> Self {
+    pub fn for_profile(profile: MicroArchProfile, resource_units: Slice<u8>) -> Self
+    where
+        outcomes read(resource_units) and heap_effect(),
+    {
         let (caps, rcount) = Self.build_caps(resource_units);
         Self {
             res_used: Self.alloc_zero_cells(),
@@ -570,7 +579,10 @@ impl MultiCycleReservationTable {
     pub fn for_tuning(
         snapshot: TuningSnapshot,
         .resource_units: Slice<u8> = Slice<u8>.empty(),
-    ) -> Self {
+    ) -> Self
+    where
+        outcomes read(resource_units) and heap_effect(),
+    {
         let profile = MicroArchProfile.from_tuning(snapshot);
         let (caps, rcount) = Self.build_caps(resource_units);
         let width = clamp_issue_width(snapshot.core.issue_width, profile.issue_width());
@@ -628,7 +640,7 @@ impl MultiCycleReservationTable {
 
     pub fn advance_to(*self, next_cycle: u32)
     where
-        outcomes modify(self, .heap) and kill(self.res_used.buffer(), .heap) and system(),
+        outcomes modify(self, .heap) and kill(self.res_used.live_view(), .heap) and system(),
     {
         return while next_cycle <= self.cur_cycle.*;
         let delta = next_cycle - self.cur_cycle.*;
@@ -721,7 +733,7 @@ impl MultiCycleReservationTable {
     -- Atomic check-and-reserve: commits ZERO state if any dispatch cycle or resource slot fails.
     pub fn try_reserve_desc(*self, cycle: u32, desc: MultiCycleSchedDesc) -> bool
     where
-        outcomes modify(self, .heap) and kill(self.res_used.buffer(), .heap) and system(),
+        outcomes modify(self, .heap) and kill(self.res_used.live_view(), .heap) and system(),
     {
         return false while not self.can_issue_desc(cycle, desc);
         let width = self.issue_width.*;
@@ -777,7 +789,7 @@ impl MultiCycleReservationTable {
 
     pub fn reserve_desc(*self, cycle: u32, desc: MultiCycleSchedDesc)
     where
-        outcomes modify(self, .heap) and kill(self.res_used.buffer(), .heap) and system(),
+        outcomes modify(self, .heap) and kill(self.res_used.live_view(), .heap) and system(),
     {
         let _ = self.try_reserve_desc(cycle, desc);
     }

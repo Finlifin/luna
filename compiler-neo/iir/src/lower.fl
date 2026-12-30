@@ -307,7 +307,7 @@ impl Lower {
 
         if luna_verify.expr_is_volatile_access(
             self.fc.*,
-            body,
+            self.body.*,
             id,
             .consumer = parent,
             .actuals = self.args.*,

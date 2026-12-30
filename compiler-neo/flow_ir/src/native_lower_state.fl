@@ -977,7 +977,11 @@ impl:state FlowLowerer {
         is_array: bool,
         span: ItemRelSpan,
         origin: ?IirInstId,
-    ) -> FlowValId {
+    ) -> FlowValId
+    where
+        requires separated(field_vals, self),
+        requires separated(field_tys, self),
+    {
         let slot = self.alloc_root_stack_slot(agg_size, span);
         if agg_size <= 8u32 and tag_opt.is_none() {
             self.initialize_tag_word(rid, slot, 0u32, span, origin);

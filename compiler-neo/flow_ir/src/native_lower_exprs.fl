@@ -1253,15 +1253,17 @@ impl:exprs FlowLowerer {
             .bit_write_ptr(bw) => self.lower_bit_write_ptr(rid, bw, span, inst)!,
             .address_of(target) => self.lower_address_of(rid, target, span, inst)!,
             .read_ptr(ptr_inst) => {
+                let vol = u.is_volatile_access(inst);
                 let ptr_v = self.lower_inst(rid, ptr_inst)!;
-                self.emit_mem_load(rid, ptr_v, 0i32, ty, u.is_volatile_access(inst), span, inst)
+                self.emit_mem_load(rid, ptr_v, 0i32, ty, vol, span, inst)
             },
             .write_ptr(b) => {
+                let vol = u.is_volatile_access(inst);
                 let ptr_v = self.lower_inst(rid, b.left)!;
                 let val = self.lower_inst(rid, b.right)!;
                 self.clear_move_flag(rid, b.right, span, inst);
                 let vty = self.unit.*.ty_of(b.right).unwrap_or(self.ty_u64.*);
-                self.emit_mem_store(rid, ptr_v, val, vty, 0i32, u.is_volatile_access(inst), span, inst);
+                self.emit_mem_store(rid, ptr_v, val, vty, 0i32, vol, span, inst);
                 self.emit_const_unit(rid, span)
             },
             .ptr_field(proj) or .ptr_anon_field(proj) => self.lower_ptr_field(rid, proj, ty, span, inst)!,
@@ -1315,9 +1317,11 @@ impl:exprs FlowLowerer {
             .invalid => return error LoweringErr.InvalidLowering,
         }
         if self.fc.*.pool.tag_of(ty.term()) == RawTermTag.effect_qualified {
+            let unit = self.unit.*;
+            let result_view = IirInstView<.unit = unit> { id: inst }
             if
                 self.local_request_root.* != inst
-                    and (view matches .call_direct or .call_indirect or .dyn_call)
+                    and (result_view matches .call_direct or .call_indirect or .dyn_call)
             {
                 let ctx = self.active_ctx.*.ok_or(LoweringErr.InvalidLowering)!;
                 self.check_direct_return(rid, ctx, span, inst)!;

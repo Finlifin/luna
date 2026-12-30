@@ -3198,7 +3198,7 @@ where
     use std.mem.alloc_params as { allocator = alloc },
     outcomes
         modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and kill(func.spill_slots.sub_view(0usize, func.spill_slots.length()), .heap)
+            and kill(func.block_insts.live_view(), func.spill_slots.live_view(), .heap)
             and read(fa)
             and system(),
 {
@@ -3766,7 +3766,7 @@ where
     use std.mem.alloc_params as { allocator = alloc },
     outcomes
         modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and kill(func.spill_slots.sub_view(0usize, func.spill_slots.length()), .heap)
+            and kill(func.block_insts.live_view(), func.spill_slots.live_view(), .heap)
             and read(fa)
             and system(),
 {

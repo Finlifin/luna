@@ -3859,7 +3859,10 @@ impl:calls FlowLowerer {
         args: *Vec<FlowValId>,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !LoweringErr void {
+    ) -> !LoweringErr void
+    where
+        requires separated(args, self),
+    {
         for i in 0usize..deliveries.len_usize() {
             let u = self.unit.*;
             let item = u.deliveries.get(deliveries.start_usize() + i).ok_or(LoweringErr.InvalidLowering)!;

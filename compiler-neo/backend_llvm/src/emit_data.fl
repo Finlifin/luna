@@ -314,6 +314,7 @@ impl:data Writer {
 
         let mode = unit.extra_slice().get(pos + 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
         return self.put_element(id, core, target.ptr, s.value) while mode == 1u32;
+        let vol = unit.is_volatile_access(id);
         let mut = self.visit(s.value)!;
         self.replace_local(local);
         var at = pos + 2usize;
@@ -350,13 +351,13 @@ impl:data Writer {
             }
             let total = target.ty.byte_size(self.frame.module.*.bits());
             if all_bytes {
-                self.ir.put_at_byte(target.ptr, total, mut, byte_off, .vol = unit.is_volatile_access(id))!;
+                self.ir.put_at_byte(target.ptr, total, mut, byte_off, .vol = vol)!;
             } else {
                 let extra_bytes = (bit_rem / 8u32).as(u64);
                 let ptr = self.ir.at_offset_u64(target.ptr, byte_off + extra_bytes);
                 let rem = bit_rem % 8u32;
                 let rem_ty = LlvmTypeKind.byte_array((total - byte_off - extra_bytes).as(u32));
-                self.ir.put_at_ptr(ptr, rem_ty, mut, rem, .vol = unit.is_volatile_access(id))!;
+                self.ir.put_at_ptr(ptr, rem_ty, mut, rem, .vol = vol)!;
             }
             return null;
         }
@@ -378,7 +379,7 @@ impl:data Writer {
                 base = self.frame.member(base, index)!;
             }
         }
-        if unit.is_volatile_access(id) {
+        if vol {
             self.ir.put_at_ptr(target.ptr, target.ty, mut, offset, .vol = true)!;
             return null;
         }
@@ -538,8 +539,9 @@ impl:indexing Writer {
         let u = self.frame.unit.*;
         let packet = u.operands(id).ok_or(LlvmBackendErr.VerificationFailed)!;
         let index = u.input(packet.inputs, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let vol = u.is_volatile_access(id);
         let place = self.element_address(core, ptr, index)!;
-        self.ir.store(place, self.visit(value)!, .vol = u.is_volatile_access(id));
+        self.ir.store(place, self.visit(value)!, .vol = vol);
         null
     }
 }

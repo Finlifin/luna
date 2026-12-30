@@ -166,7 +166,11 @@ impl:aggregates FlowLowerer {
         list: InstList,
         vin: *Vec<FlowValId>,
         vtys: *Vec<TypeId>,
-    ) -> !LoweringErr void {
+    ) -> !LoweringErr void
+    where
+        requires separated(vin, self),
+        requires separated(vtys, self),
+    {
         for k in 0usize..list.len() {
             let child = self.unit.*.input(list, k).ok_or(LoweringErr.InvalidLowering)!;
             vin.push(self.lower_inst(rid, child)!);
@@ -2450,7 +2454,8 @@ impl:aggregates FlowLowerer {
                         span,
                         inst,
                     );
-            self.emit_mem_store(rid, elem_ptr, rhs, vty, 0i32, u.is_volatile_access(inst), span, inst);
+            let vol = self.unit.*.is_volatile_access(inst);
+            self.emit_mem_store(rid, elem_ptr, rhs, vty, 0i32, vol, span, inst);
             return self.emit_const_unit(rid, span);
         }
 
@@ -2489,7 +2494,8 @@ impl:aggregates FlowLowerer {
             let width = self.packed_width(vty.term())!;
             self.packed_write(rid, slot, byte_off, packed, bit_off, width, rhs, vty.term(), span, inst)!;
         } else {
-            self.emit_mem_store(rid, slot, rhs, vty, byte_off, u.is_volatile_access(inst), span, inst);
+            let vol = self.unit.*.is_volatile_access(inst);
+            self.emit_mem_store(rid, slot, rhs, vty, byte_off, vol, span, inst);
         }
         self.set_place_drop_flags(rid, st.target.raw_u32(), st.path, span, inst);
         self.emit_const_unit(rid, span)
@@ -2861,7 +2867,11 @@ impl:aggregates FlowLowerer {
         types: *Vec<TypeId>,
         span: ItemRelSpan,
         inst: ?IirInstId,
-    ) -> !LoweringErr FlowValId {
+    ) -> !LoweringErr FlowValId
+    where
+        requires separated(fields, self),
+        requires separated(types, self),
+    {
         let size = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ty.term());
         return self.emit_const_unit(rid, span) while size == 0u32;
         if size <= 8u32 {
