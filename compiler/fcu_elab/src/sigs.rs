@@ -4925,7 +4925,7 @@ pub fn eval_type_expr(
                     .meta(interface)
                     .is_some_and(|m| m.kind == DeclKind::Trait)
             {
-                let member = (0..pt.fcu.decls.decl_count()).map(DeclId).find(|&m| {
+                let member = pt.fcu.decls.named_children(interface, sym).find(|&m| {
                     pt.fcu.decls.meta(m).is_some_and(|meta| {
                         meta.parent.get() == Some(interface)
                             && meta.name == sym
@@ -4951,7 +4951,7 @@ pub fn eval_type_expr(
                 } = pool.view(base_ty)
             {
                 let pargs: SmallVec<[TermId; 8]> = parent_args.into_iter().collect();
-                let nested_child = (0..pt.fcu.decls.decl_count()).map(DeclId).find(|&cd| {
+                let nested_child = pt.fcu.decls.named_children(parent_decl, sym).find(|&cd| {
                     pt.fcu.decls.meta(cd).is_some_and(|m| {
                         m.parent.get() == Some(parent_decl)
                             && m.name == sym

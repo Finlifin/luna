@@ -13,6 +13,7 @@ use bitflags::bitflags;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use semantic_pool::{NominalKind, TermData};
+use smallvec::SmallVec;
 
 use crate::handles::{
     BodyIrHandle, DeclId, ExtraSlice, FileId, FnSummaryId, ModuleId, OptDeclId, OptSymId,
@@ -1105,9 +1106,14 @@ pub struct ExpandedHostClauses {
     pub entries: Vec<ExpandedClauseEntry>,
 }
 
+const CHILD_SHARDS: usize = 64;
+
+type NamedChildren = FxHashMap<(DeclId, SymId), SmallVec<[DeclId; 1]>>;
+
 /// Dense SoA declaration catalog indexed by `DeclId(u32)` (`02-fcu-and-concurrency.md` §2.2.2).
 pub struct DenseDeclTable {
     next_decl: AtomicU32,
+    named_children: Box<[RwLock<NamedChildren>]>,
     synth_map: RwLock<FxHashMap<SynthDeclKey, DeclId>>,
     stable_hash_map: RwLock<FxHashMap<StableDefHash128, DeclId>>,
 
@@ -1176,6 +1182,7 @@ impl DenseDeclTable {
     pub fn new() -> Self {
         Self {
             next_decl: AtomicU32::new(0),
+            named_children: (0..CHILD_SHARDS).map(|_| RwLock::default()).collect(),
             synth_map: RwLock::new(FxHashMap::default()),
             stable_hash_map: RwLock::new(FxHashMap::default()),
             meta: ChunkedOnceSlab::new(),
@@ -1402,11 +1409,43 @@ impl DenseDeclTable {
             || self.statics.get(decl.0).is_some_and(|s| s.volatile)
     }
 
+    #[inline]
+    fn child_shard(&self, parent: DeclId, name: SymId) -> &RwLock<NamedChildren> {
+        &self.named_children[(parent.0 ^ name.0) as usize % CHILD_SHARDS]
+    }
+
+    /// All direct children with this name, in declaration order. Snapshot
+    /// the candidates so callers can elaborate or publish further declarations
+    /// without holding the index lock. Visibility and kind are caller-specific.
+    pub fn named_children(&self, parent: DeclId, name: SymId) -> impl Iterator<Item = DeclId> {
+        self.child_shard(parent, name)
+            .read()
+            .get(&(parent, name))
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+    }
+
     /// Deterministically pre-allocate a static source declaration in canonical order
     /// `(PackageId, sorted FilePath, item_index)` before parallel elaboration begins.
     pub fn alloc_static_decl(&self, meta: DeclMeta) -> DeclId {
+        self.alloc_decl(meta)
+    }
+
+    fn alloc_decl(&self, meta: DeclMeta) -> DeclId {
         let id = DeclId(self.next_decl.fetch_add(1, Ordering::AcqRel));
-        self.meta.publish(id.0, meta);
+        if let Some(parent) = meta.parent.get() {
+            // Hold the shard across publication so a lookup that observes
+            // this metadata cannot miss the new candidate. Concurrent writers
+            // may reserve IDs in a different order from their publication.
+            let mut shard = self.child_shard(parent, meta.name).write();
+            self.meta.publish(id.0, meta);
+            let ids = shard.entry((parent, meta.name)).or_default();
+            let pos = ids.partition_point(|&other| other < id);
+            ids.insert(pos, id);
+        } else {
+            self.meta.publish(id.0, meta);
+        }
         if meta.stable_hash != StableDefHash128::ZERO {
             self.stable_hash_map.write().insert(meta.stable_hash, id);
         }
@@ -1426,11 +1465,7 @@ impl DenseDeclTable {
         if let Some(&id) = map.get(&key) {
             return id;
         }
-        let id = DeclId(self.next_decl.fetch_add(1, Ordering::AcqRel));
-        self.meta.publish(id.0, meta);
-        if meta.stable_hash != StableDefHash128::ZERO {
-            self.stable_hash_map.write().insert(meta.stable_hash, id);
-        }
+        let id = self.alloc_decl(meta);
         map.insert(key, id);
         id
     }
@@ -1459,6 +1494,69 @@ impl Default for DenseDeclTable {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[test]
+fn named_children_follow_publication_in_decl_order() {
+    let table = DenseDeclTable::new();
+    let base = DeclMeta {
+        pkg: PackageId(0),
+        kind: DeclKind::Trait,
+        boundary: ContractBoundary::Public,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::empty(),
+        hir_item: 0,
+        name: SymId(1),
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::ZERO,
+    };
+    let owner = table.alloc_static_decl(base);
+    let other = table.alloc_static_decl(base);
+    let child = DeclMeta {
+        parent: owner.some(),
+        kind: DeclKind::AssocType,
+        ..base
+    };
+    table.alloc_static_decl(DeclMeta {
+        parent: other.some(),
+        ..child
+    });
+    table.alloc_static_decl(DeclMeta {
+        name: SymId(2),
+        ..child
+    });
+    assert!(table.named_children(owner, child.name).next().is_none());
+
+    let first = table.alloc_static_decl(DeclMeta {
+        kind: DeclKind::Method,
+        ..child
+    });
+    let snapshot = table.named_children(owner, child.name);
+    let key = SynthDeclKey::ImplAssoc {
+        impl_decl: owner,
+        assoc_idx: 0,
+    };
+    let second = table.intern_synth_decl(key, child);
+    assert_eq!(table.intern_synth_decl(key, child), second);
+    assert!(snapshot.eq([first]));
+    assert!(table.named_children(owner, child.name).eq([first, second]));
+
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..16 {
+                    table.alloc_static_decl(child);
+                }
+            });
+        }
+    });
+    let expected = (0..table.decl_count()).map(DeclId).filter(|&id| {
+        table
+            .meta(id)
+            .is_some_and(|m| m.parent == child.parent && m.name == child.name)
+    });
+    assert!(table.named_children(owner, child.name).eq(expected));
 }
 
 #[test]
