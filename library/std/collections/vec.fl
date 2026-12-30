@@ -1166,7 +1166,10 @@ where
         self.buffer()
     }
 
-    fn index(*self, idx: usize) -> *T {
+    fn index(*self, idx: usize) -> *T
+    where
+        outcomes read(self),
+    {
         assumes idx < self.raw_len.*;
         unsafe { builtin.mem.raw_ptr(T, slot_address(T, self.raw_addr.*, idx)) }
     }

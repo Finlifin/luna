@@ -1760,7 +1760,7 @@ impl Analysis {
                     }
                     self.errors(graph, handlers, value, id)!;
                     if self.enforce_error_reach.* {
-                        if body.ty_of(id) is hty? do {
+                        if self.body.*.ty_of(id) is hty? do {
                             if concrete_error_row_carries_view(self.fc.*, hty) {
                                 self.copy_error_origins(.register(value), reg);
                             }

@@ -55,7 +55,9 @@ struct Demand {
     prior: ?usize = null,
     first_type: usize = 0usize,
     type_count: usize = 0usize,
-    receiver: ?Tuple<DeclId, TypeRef> = null,
+    -- An inherited method stores Self at the front of its type slice.
+    -- Direct calls only carry their actuals and pay no inline TypeRef cost.
+    receiver_iface: ?DeclId = null,
 }
 
 derive Clone, Copy for Demand;
@@ -233,7 +235,8 @@ impl Analysis {
             let old = self.pending.get(index).unwrap();
             cursor = old.prior;
             continue while old.closure != job.closure or old.external_receiver != job.external_receiver
-                or old.count != job.count or old.type_count != job.type_count or old.receiver != job.receiver;
+                or old.count != job.count or old.type_count != job.type_count
+                or old.receiver_iface != job.receiver_iface;
             var same = true;
             for i in 0usize..job.type_count {
                 if self.types.get(old.first_type + i) != self.types.get(job.first_type + i) {
@@ -268,10 +271,18 @@ impl Analysis {
     where
         outcomes passes.fcu_verify_outcomes(fc) and read(self, body),
     {
-        return ty while frame.type_count == 0usize and frame.receiver.is_none();
-        let args = self.types.as_slice()
+        return ty while frame.type_count == 0usize and frame.receiver_iface.is_none();
+        let types = self.types.as_slice()
             .slice(frame.first_type, frame.first_type + frame.type_count).ok_or(VerifyErr.CfgMalformed)!;
-        body.instance_type(fc.pool, ty, args, .receiver = frame.receiver).ok_or(VerifyErr.CfgMalformed)
+        -- Self substitutes the rigid interface owner and does not occupy
+        -- a positional binder. Keep its environment with the concrete type.
+        if frame.receiver_iface is iface? do {
+            let subject = types.get(0usize).ok_or(VerifyErr.CfgMalformed)!;
+            let args = types.slice(1usize, types.len()).ok_or(VerifyErr.CfgMalformed)!;
+            return body.instance_type(fc.pool, ty, args, .receiver = (iface, subject))
+                .ok_or(VerifyErr.CfgMalformed)!;
+        }
+        body.instance_type(fc.pool, ty, types).ok_or(VerifyErr.CfgMalformed)
     }
 
     fn actuals(*self, fc: *Fcu, body: *BodyIr, frame: Demand, range: ExtraSlice) -> !VerifyErr Vec<TypeRef>
@@ -346,11 +357,13 @@ impl Analysis {
                 let (target, bindings) = selected;
                 job.target = target;
                 if target == promised {
-                    job.receiver = (iface, concrete);
+                    job.receiver_iface = iface;
+                    self.types.push(concrete);
                 }
                 self.types.extend_from_slice(bindings.as_slice());
             } else if record.inherited {
-                job.receiver = (iface, concrete);
+                job.receiver_iface = iface;
+                self.types.push(concrete);
                 self.types.extend_from_slice(args.as_slice());
             } else {
                 let owner = record.kind match {
@@ -562,4 +575,40 @@ where
     }
     analysis.proof.owner = body.owner.*;
     analysis.proof
+}
+
+test inherited_purity_demands_keep_self_separate_from_positional_binders {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let iface = fc.ref.decls.add();
+    let target = fc.ref.decls.add();
+    let other = fc.ref.decls.add();
+    let body = BodyIr.new(target);
+    let call = Call { callee: target, arguments: ExtraSlice.EMPTY }
+    let frame = Demand { target: target, external_receiver: false, site: ExprId.new(0u32).unwrap() }
+    let a = TypeRef.pure_core(luna_pool.TermId.ty_u32);
+    let b = TypeRef.pure_core(luna_pool.TermId.ty_bool);
+    let param = TypeRef.pure_core(luna_pool.TermId.ty_u8);
+    var analysis = Analysis {}
+    for i in 0usize..4usize {
+        var job = frame;
+        job.first_type = analysis.types.len();
+        job.type_count = 2usize;
+        job.receiver_iface = if i == 2usize { other } else { iface }
+        analysis.types.push(if i == 1usize { b } else { a });
+        analysis.types.push(param);
+        analysis.enqueue(fc.ref, body.ref, frame, call, job).unwrap();
+    }
+    -- Same target and arguments, distinct subject or interface. Only
+    -- the final repetition is redundant and releases its entire slice.
+    std.panic.assert_eq(analysis.pending.len(), 3usize);
+    std.panic.assert_eq(analysis.types.len(), 6usize);
+    let rigid = TypeRef.pure_core(fc.ref.pool.alloc_term(luna_pool.RawTermTag.rigid_type, iface.raw_u32()));
+    let binder = TypeRef.pure_core(fc.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap());
+    let first = analysis.pending.get(0usize).unwrap();
+    let second = analysis.pending.get(1usize).unwrap();
+    let third = analysis.pending.get(2usize).unwrap();
+    std.panic.assert_eq(analysis.specialize(fc.ref, body.ref, first, rigid).unwrap(), a);
+    std.panic.assert_eq(analysis.specialize(fc.ref, body.ref, second, rigid).unwrap(), b);
+    std.panic.assert_eq(analysis.specialize(fc.ref, body.ref, third, rigid).unwrap(), rigid);
+    std.panic.assert_eq(analysis.specialize(fc.ref, body.ref, first, binder).unwrap(), param);
 }
