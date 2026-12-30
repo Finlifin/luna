@@ -8,6 +8,7 @@
     giving every middle-end and back-end pass deterministic, content-addressed
     access to core parameters, LLVM tuning flags, and primitive op costs.
 -}
+use builtin.fmt.{ByteWriter, Debug}
 use luna_base.{Blake3Hasher, Digest128, TargetSpec}
 use std.prelude.*;
 use std.sync.{Send, Sync}
@@ -58,6 +59,15 @@ impl Copy for TuningFlags {}
 
 impl Eq for TuningFlags {
     fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u64) == other.*'bitvec.as(u64);
+}
+
+impl Debug for TuningFlags {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("TuningFlags(")!;
+        let bits = self.*.bits();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
 }
 
 unsafe impl Send for TuningFlags {}
@@ -415,4 +425,12 @@ impl TuningSnapshot {
             _ => Self.generic_x86_64(),
         }
     }
+}
+
+test tuning_snapshot_debug_includes_packed_flags {
+    let snapshot = TuningSnapshot.zen4();
+    var text = String.new();
+    snapshot.as(Debug).write_debug(text.ref).unwrap();
+    let flags = std.fmt.format("flags: TuningFlags({})", snapshot.flags.bits());
+    std.panic.assert(text.as_str().contains(flags.as_str()));
 }
