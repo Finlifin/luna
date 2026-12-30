@@ -13,6 +13,7 @@ use fcu::{
     VerifyFlags,
 };
 use smallvec::SmallVec;
+use std::rc::Rc;
 
 use crate::codec::{
     AffineParamDisposition, CleanupAction, CleanupSite, FootprintEntry, ParamContractEntry,
@@ -196,8 +197,8 @@ impl From<BorrowTarget> for BorrowedValue {
 }
 
 /// Cold per-local tracking vectors allocated only when a local participates in partial field
-/// moves, deferred multi-path drop flags, or field-granular borrows. Keeping these out of
-/// `LocalTrack` shrinks per-branch `Vec<LocalTrack>::clone` by ~4x for typical locals.
+/// moves, deferred multi-path drop flags, or field-granular borrows. A detached
+/// local page copies these vectors only for the few rows that need them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct LocalTrackExtra {
     /// Moves merged before a live predecessor required a dynamic flag.
@@ -336,9 +337,74 @@ struct ScopeFrame {
     observe_locals: SmallVec<[LocalIdx; 4]>,
 }
 
+// Forks of an affine flow belong to the same verification worker. Share
+// immutable pages between branches, handler snapshots and loop probes.
+// A write detaches just the containing page, including its cold move and
+// borrow lists. A short function needs no heap-allocated page directory.
+const LOCALS_PER_PAGE: usize = 16;
+
+#[derive(Clone, Debug)]
+struct LocalTracks {
+    pages: SmallVec<[Rc<[LocalTrack]>; 1]>,
+    len: usize,
+}
+
+impl LocalTracks {
+    fn new(len: usize) -> Self {
+        let mut pages = SmallVec::with_capacity(len.div_ceil(LOCALS_PER_PAGE));
+        for start in (0..len).step_by(LOCALS_PER_PAGE) {
+            let count = (len - start).min(LOCALS_PER_PAGE);
+            let page: Rc<[LocalTrack]> = (0..count).map(|_| LocalTrack::default()).collect();
+            pages.push(page);
+        }
+        Self { pages, len }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> Option<&LocalTrack> {
+        self.pages
+            .get(i / LOCALS_PER_PAGE)?
+            .get(i % LOCALS_PER_PAGE)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, i: usize) -> Option<&mut LocalTrack> {
+        if i < self.len {
+            Some(&mut self[i])
+        } else {
+            None
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &LocalTrack> {
+        self.pages.iter().flat_map(|page| page.iter())
+    }
+}
+
+impl std::ops::Index<usize> for LocalTracks {
+    type Output = LocalTrack;
+
+    #[inline]
+    fn index(&self, i: usize) -> &Self::Output {
+        &self.pages[i / LOCALS_PER_PAGE][i % LOCALS_PER_PAGE]
+    }
+}
+
+impl std::ops::IndexMut<usize> for LocalTracks {
+    #[inline]
+    fn index_mut(&mut self, i: usize) -> &mut Self::Output {
+        &mut Rc::make_mut(&mut self.pages[i / LOCALS_PER_PAGE])[i % LOCALS_PER_PAGE]
+    }
+}
+
 #[derive(Clone, Debug)]
 struct FlowState {
-    locals: Vec<LocalTrack>,
+    locals: LocalTracks,
     scopes: Vec<ScopeFrame>,
     prep_scopes: SmallVec<[usize; 4]>,
     /// Affine/linear consumption state of active non-`Copy` `DirectPassing` effect slots
@@ -351,7 +417,7 @@ struct FlowState {
 impl FlowState {
     fn new(local_count: usize) -> Self {
         Self {
-            locals: vec![LocalTrack::default(); local_count],
+            locals: LocalTracks::new(local_count),
             prep_scopes: SmallVec::new(),
             scopes: vec![ScopeFrame {
                 locals: SmallVec::new(),
@@ -517,7 +583,7 @@ impl FlowState {
 struct LoopFrame {
     label: LocalIdx,
     /// Snapshot of local states at loop entry (used to detect outer-local moves across iterations).
-    entry_locals: Vec<LocalTrack>,
+    entry_locals: LocalTracks,
     /// Snapshot of active `DirectPassing` slot states at loop entry (Issue 0034).
     entry_dp_slots: SmallVec<[(fcu::DeclId, InitState); 2]>,
     /// Depth of `scopes` at loop entry.
@@ -570,7 +636,7 @@ struct AffineChecker<'a, 'fcu> {
     /// `verify_handler_arm_moves` runs at `ExprView::EffectResume` for all repeatable
     /// handler arms (Issue 0048 & Issue 0259); arm-scope stack-switch cleanup runs when
     /// `is_capturing` is true (Issue 0043A).
-    capturing_handler_frames: Vec<(usize, Vec<LocalTrack>, SmallVec<[LocalIdx; 4]>, bool)>,
+    capturing_handler_frames: Vec<(usize, LocalTracks, SmallVec<[LocalIdx; 4]>, bool)>,
     /// Function-entry `Linear` `DirectPassing` ops declared on this function's own effect row
     /// (`(op_decl, site_expr)`), checked at function exit / `return` / early error exit (Issue 0034).
     entry_linear_dp_ops: SmallVec<[(fcu::DeclId, ExprId); 2]>,
@@ -988,7 +1054,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
     fn widen_reentry(
         &mut self,
         header_state: &mut FlowState,
-        back_edges: &[Vec<LocalTrack>],
+        back_edges: &[LocalTracks],
         expr: ExprId,
     ) {
         if back_edges.is_empty() {
@@ -2585,7 +2651,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     let probe_frame = self.loop_stack.pop();
                     self.probe_mode = prev_probe;
 
-                    let mut back_edges: Vec<Vec<LocalTrack>> = Vec::new();
+                    let mut back_edges: Vec<LocalTracks> = Vec::new();
                     if !probe_state.diverged {
                         back_edges.push(probe_state.locals);
                     }
@@ -5285,8 +5351,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
 
     fn verify_handler_arm_moves(
         &mut self,
-        pre_arm_locals: &[LocalTrack],
-        post_arm_locals: &[LocalTrack],
+        pre_arm_locals: &LocalTracks,
+        post_arm_locals: &LocalTracks,
         already_reported: &[LocalIdx],
         arm_expr: ExprId,
     ) -> SmallVec<[LocalIdx; 4]> {
@@ -5631,13 +5697,23 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
     fn join_flow_states(&mut self, acc: &mut FlowState, other: &FlowState, join_expr: ExprId) {
         let len = acc.locals.len().min(other.locals.len());
         for i in 0..len {
+            let src = &other.locals[i];
+            // Joining identical untouched live/uninitialized rows is an
+            // identity. Moved paths must still merge their cleanup sites,
+            // even if both reference the very same predecessor.
+            if std::ptr::eq(&acc.locals[i], src)
+                && matches!(src.state, InitState::Live | InitState::Uninitialized)
+            {
+                continue;
+            }
+            let dst = &mut acc.locals[i];
             let local = LocalIdx::new(i as u32);
             let needs_drop = self.local_needs_drop[i];
             let local_ty = self.body.locals[i].ty.core;
 
-            acc.locals[i].linear_payload_absent &= other.locals[i].linear_payload_absent;
-            let a = acc.locals[i].state.clone();
-            let b = other.locals[i].state.clone();
+            dst.linear_payload_absent &= src.linear_payload_absent;
+            let a = dst.state.clone();
+            let b = src.state.clone();
             let joined = match (a, b) {
                 (InitState::Uninitialized, InitState::Uninitialized) => InitState::Uninitialized,
                 (InitState::Live, InitState::Live) => InitState::Live,
@@ -5651,12 +5727,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 | (InitState::Moved { move_expr }, InitState::MaybeMoved { .. })
                 | (InitState::MaybeMoved { move_expr }, InitState::Moved { .. })
                 | (InitState::MaybeMoved { move_expr }, InitState::MaybeMoved { .. }) => {
-                    if needs_drop
-                        && !acc.locals[i].drop_flag_emitted
-                        && !other.locals[i].drop_flag_emitted
-                    {
-                        if let Some(init_e) = acc.locals[i].init_expr.or(other.locals[i].init_expr)
-                        {
+                    if needs_drop && !dst.drop_flag_emitted && !src.drop_flag_emitted {
+                        if let Some(init_e) = dst.init_expr.or(src.init_expr) {
                             self.emit_cleanup_site(
                                 init_e,
                                 CleanupAction::SetDropFlag,
@@ -5682,7 +5754,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     // Issue 0026 (D26-A): fields moved on BOTH paths stay in `moved_fields`;
                     // fields moved on ONLY ONE path (or already maybe-moved) enter
                     // `maybe_moved_fields` with per-field dynamic drop flags!
-                    let is_lin = acc.locals[i].requires_linear_use(self.local_is_linear[i]);
+                    let is_lin = dst.requires_linear_use(self.local_is_linear[i]);
                     let mut both_moved: SmallVec<[u32; 4]> = SmallVec::new();
                     let mut maybe_moved: SmallVec<[(u32, ExprId); 4]> = SmallVec::new();
                     let lookup_move = |track: &LocalTrack, fi: u32, fallback: ExprId| {
@@ -5698,13 +5770,13 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 both_moved.push(fi);
                             }
                         } else if !maybe_moved.iter().any(|&(mf, _)| mf == fi) {
-                            let mexpr = lookup_move(&acc.locals[i], fi, first_move);
+                            let mexpr = lookup_move(dst, fi, first_move);
                             maybe_moved.push((fi, mexpr));
                         }
                     }
                     for &fi in &f2 {
                         if !f1.contains(&fi) && !maybe_moved.iter().any(|&(mf, _)| mf == fi) {
-                            let mexpr = lookup_move(&other.locals[i], fi, second_move);
+                            let mexpr = lookup_move(src, fi, second_move);
                             maybe_moved.push((fi, mexpr));
                         }
                     }
@@ -5728,14 +5800,14 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 }
                 (InitState::Uninitialized, InitState::Live)
                 | (InitState::Live, InitState::Uninitialized) => {
-                    if needs_drop && !acc.locals[i].drop_flag_emitted {
+                    if needs_drop && !dst.drop_flag_emitted {
                         self.emit_cleanup_site(
                             join_expr,
                             CleanupAction::SetDropFlag,
                             local,
                             local_ty,
                         );
-                        acc.locals[i].drop_flag_emitted = true;
+                        dst.drop_flag_emitted = true;
                     }
                     InitState::MaybeMoved {
                         move_expr: join_expr,
@@ -5763,10 +5835,10 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     let mut maybe_moved: SmallVec<[(u32, ExprId); 4]> = prev_maybe;
                     for fi in moved_fields {
                         if !maybe_moved.iter().any(|&(mf, _)| mf == fi) {
-                            let mexpr = acc.locals[i]
+                            let mexpr = dst
                                 .field_move_exprs_slice()
                                 .iter()
-                                .chain(other.locals[i].field_move_exprs_slice().iter())
+                                .chain(src.field_move_exprs_slice().iter())
                                 .find(|&&(f, _)| f == fi)
                                 .map_or(first_move, |&(_, e)| e);
                             maybe_moved.push((fi, mexpr));
@@ -5798,8 +5870,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     InitState::PartialMoved { .. } | InitState::MaybeMoved { .. }
                 )
             {
-                let left = &acc.locals[i];
-                let right = &other.locals[i];
+                let left = &*dst;
+                let right = src;
                 let mut fields = SmallVec::<[u32; 4]>::new();
                 match &joined {
                     InitState::PartialMoved {
@@ -5860,8 +5932,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     }
                 }
                 for fi in fields {
-                    if !acc.locals[i].field_drop_flags_slice().contains(&fi) {
-                        acc.locals[i].extra_mut().field_drop_flags_emitted.push(fi);
+                    if !dst.field_drop_flags_slice().contains(&fi) {
+                        dst.extra_mut().field_drop_flags_emitted.push(fi);
                     }
                 }
             }
@@ -5873,12 +5945,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     InitState::Moved { .. } | InitState::MaybeMoved { .. }
                 )
             {
-                let mut sites: SmallVec<[ExprId; 2]> = acc.locals[i]
+                let mut sites: SmallVec<[ExprId; 2]> = dst
                     .extra
                     .as_deref_mut()
                     .map(|e| std::mem::take(&mut e.pending_moves))
                     .unwrap_or_default();
-                for source in [&acc.locals[i], &other.locals[i]] {
+                for source in [&*dst, src] {
                     if source.drop_flag_emitted {
                         continue;
                     }
@@ -5893,60 +5965,53 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     }
                 }
                 if matches!(joined, InitState::MaybeMoved { .. })
-                    || acc.locals[i].drop_flag_emitted
-                    || other.locals[i].drop_flag_emitted
+                    || dst.drop_flag_emitted
+                    || src.drop_flag_emitted
                 {
                     for site in sites {
                         self.emit_cleanup_site(site, CleanupAction::ClearDropFlag, local, local_ty);
                     }
-                    acc.locals[i].drop_flag_emitted = true;
+                    dst.drop_flag_emitted = true;
                 } else if !sites.is_empty() {
-                    acc.locals[i].extra_mut().pending_moves = sites;
+                    dst.extra_mut().pending_moves = sites;
                 }
             }
-            acc.locals[i].state = joined;
-            acc.locals[i].shared_borrows = acc.locals[i]
-                .shared_borrows
-                .max(other.locals[i].shared_borrows);
-            acc.locals[i].mut_borrows = acc.locals[i].mut_borrows.max(other.locals[i].mut_borrows);
-            acc.locals[i].drop_flag_emitted |= other.locals[i].drop_flag_emitted;
-            if let Some(o_extra) = other.locals[i].extra.as_deref() {
+            dst.state = joined;
+            dst.shared_borrows = dst.shared_borrows.max(src.shared_borrows);
+            dst.mut_borrows = dst.mut_borrows.max(src.mut_borrows);
+            dst.drop_flag_emitted |= src.drop_flag_emitted;
+            if let Some(o_extra) = src.extra.as_deref() {
                 if !o_extra.field_drop_flags_emitted.is_empty() {
-                    let dst = &mut acc.locals[i].extra_mut().field_drop_flags_emitted;
+                    let merged = &mut dst.extra_mut().field_drop_flags_emitted;
                     for &fi in &o_extra.field_drop_flags_emitted {
-                        if !dst.contains(&fi) {
-                            dst.push(fi);
+                        if !merged.contains(&fi) {
+                            merged.push(fi);
                         }
                     }
                 }
                 if !o_extra.field_move_exprs.is_empty() {
-                    let dst = &mut acc.locals[i].extra_mut().field_move_exprs;
+                    let merged = &mut dst.extra_mut().field_move_exprs;
                     for &(fi, mexpr) in &o_extra.field_move_exprs {
-                        if !dst.contains(&(fi, mexpr)) {
-                            dst.push((fi, mexpr));
+                        if !merged.contains(&(fi, mexpr)) {
+                            merged.push((fi, mexpr));
                         }
                     }
                 }
                 if !o_extra.env_borrows.is_empty() {
-                    let dst = &mut acc.locals[i].extra_mut().env_borrows;
+                    let merged = &mut dst.extra_mut().env_borrows;
                     for &env_loc in &o_extra.env_borrows {
-                        if !dst.contains(&env_loc) {
-                            dst.push(env_loc);
+                        if !merged.contains(&env_loc) {
+                            merged.push(env_loc);
                         }
                     }
                 }
             }
-            acc.locals[i].live_across_unwind |= other.locals[i].live_across_unwind;
-            acc.locals[i].is_owned_dyn &= other.locals[i].is_owned_dyn;
-            acc.locals[i].is_proven_repeatable_closure &=
-                other.locals[i].is_proven_repeatable_closure;
-            acc.locals[i].callable_invocations = acc.locals[i]
-                .callable_invocations
-                .max(other.locals[i].callable_invocations);
-            if acc.locals[i].callable_origin_param != other.locals[i].callable_origin_param {
-                acc.locals[i].callable_origin_param = acc.locals[i]
-                    .callable_origin_param
-                    .or(other.locals[i].callable_origin_param);
+            dst.live_across_unwind |= src.live_across_unwind;
+            dst.is_owned_dyn &= src.is_owned_dyn;
+            dst.is_proven_repeatable_closure &= src.is_proven_repeatable_closure;
+            dst.callable_invocations = dst.callable_invocations.max(src.callable_invocations);
+            if dst.callable_origin_param != src.callable_origin_param {
+                dst.callable_origin_param = dst.callable_origin_param.or(src.callable_origin_param);
             }
         }
         // Join active `DirectPassing` slot consumption states across branches (Issue 0034).
@@ -6097,8 +6162,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
 
     fn verify_loop_back_edge(
         &mut self,
-        entry_locals: &[LocalTrack],
-        back_locals: &[LocalTrack],
+        entry_locals: &LocalTracks,
+        back_locals: &LocalTracks,
         entry_dp_slots: &[(fcu::DeclId, InitState)],
         back_dp_slots: &[(fcu::DeclId, InitState)],
         loop_expr: ExprId,
@@ -6567,7 +6632,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     )
                 {
                     self.has_drop_across_unwind_point = true;
-                    state.locals[idx].live_across_unwind = true;
+                    if !state.locals[idx].live_across_unwind {
+                        state.locals[idx].live_across_unwind = true;
+                    }
                 }
             }
         }
@@ -8641,5 +8708,48 @@ fn type_may_contain_closure(fcu: &fcu::Fcu, ty: TermId, depth: u8) -> bool {
             false
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod flow_state_tests {
+    use super::*;
+
+    #[test]
+    fn branches_isolate_moves_and_borrows_on_both_sides_of_a_page_boundary() {
+        let boundary = LOCALS_PER_PAGE;
+        let mut entry = FlowState::new(boundary * 2 + 1);
+        let owner = boundary - 1;
+        let borrowed = boundary;
+        entry.locals[owner].initialize(ExprId(1));
+        entry.locals[owner]
+            .extra_mut()
+            .pending_moves
+            .push(ExprId(2));
+        entry.locals[borrowed].shared_borrows = 1;
+        let mut left = entry.clone();
+        let mut right = entry.clone();
+        left.locals[owner].state = InitState::Moved {
+            move_expr: ExprId(3),
+        };
+        left.locals[owner].clear_pending_moves();
+        right.locals.get_mut(borrowed).unwrap().shared_borrows = 0;
+
+        assert_eq!(entry.locals[owner].state, InitState::Live);
+        assert_eq!(right.locals[owner].pending_moves_slice(), &[ExprId(2)]);
+        assert!(left.locals[owner].pending_moves_slice().is_empty());
+        assert!(left.locals[borrowed].is_borrowed());
+        assert!(!right.locals[borrowed].is_borrowed());
+        assert!(entry.locals[borrowed].is_borrowed());
+
+        // An untouched tail page stays shared until the first actual write.
+        let tail = boundary * 2;
+        assert!(left.locals.get_mut(tail + 1).is_none());
+        assert!(std::ptr::eq(&left.locals[tail], &right.locals[tail]));
+        right.locals[tail].initialize(ExprId(4));
+        assert_eq!(left.locals[tail].state, InitState::Uninitialized);
+        assert_eq!(right.locals.iter().count(), tail + 1);
+        assert_eq!(right.locals.iter().last().unwrap().state, InitState::Live);
+        assert!(LocalTracks::new(0).get(0).is_none());
     }
 }
