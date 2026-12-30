@@ -7,7 +7,7 @@
 - **Related Proposals**:
   - [Proposal 0004: Zero-TLS Effect ABI, OSDCU Out-of-Stack Cold Unwinding, and Bounded Stack Reflection](0004-zero-tls-effect-abi-and-osdc-unwinding.md)
   - [Proposal 0005: Nessa-Aligned Non-Preemptive Async Effect Control Chains and 1M Concurrency Architecture](0005-cooperative-async-control-chain-and-1m-concurrency.md)
-- **Related Design Drafts**: `tmp/silver-design/{00-overview,01-stack-instance-and-event-loop,02-dsl-and-reactivity-bridge,03-async-and-scheduling}.md`
+- **Related Design Drafts**: `337af202:tmp/silver-design/{00-overview,01-stack-instance-and-event-loop,02-dsl-and-reactivity-bridge,03-async-and-scheduling}.md`
 
 ---
 

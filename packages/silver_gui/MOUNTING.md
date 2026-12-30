@@ -1,6 +1,6 @@
 # 声明式挂载
 
-[设计 07](../../tmp/silver-design/07-declarative-mounting.md) 中的计算器与表格已迁移到 `MountedState<Model, Change, Message>`。它拥有模型和 `BindingSet`，通过 [DesktopSession](SCHEDULING.md) 接收窗口事件。布局声明放在 `compose`，业务更新放在 `receive`。模型通过 `publish` 发布具体变化，框架负责合并和写回。
+[设计 07](https://github.com/Finlifin/luna/blob/337af202d8197cfc4856a8fa490d0673a8b5910a/tmp/silver-design/07-declarative-mounting.md) 中的计算器与表格已迁移到 `MountedState<Model, Change, Message>`。它拥有模型和 `BindingSet`，通过 [DesktopSession](SCHEDULING.md) 接收窗口事件。布局声明放在 `compose`，业务更新放在 `receive`。模型通过 `publish` 发布具体变化，框架负责合并和写回。
 
 ## 声明一次，更新局部
 

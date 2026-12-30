@@ -22,7 +22,7 @@ $$
 
 The two premises on the left state that $I$ contains all fault states and is closed under taking predecessors. By Knaster–Tarski least-fixed-point induction, every state capable of reaching a fault in finitely many steps belongs to $I$. To exclude fault executions starting from a program entry point, one must additionally prove that the entry state is disjoint from $I$.
 
-The snippet below is excerpted from the [executable prototype](../../tmp/mml-design/demo.fl). The function builds a pattern containing a bound set variable whose enclosing $\mu$ binder is supplied by `Goal`. `prove_reach` searches the premise list for matching inclusions and assembles candidate proof code; `require_proof` invokes the kernel at compile time to verify that evidence.
+The snippet below is excerpted from the [executable prototype](https://github.com/Finlifin/luna/blob/5630a41977d20b4a931509c3bb8d951ba6f02c02/tmp/mml-design/demo.fl). The function builds a pattern containing a bound set variable whose enclosing $\mu$ binder is supplied by `Goal`. `prove_reach` searches the premise list for matching inclusions and assembles candidate proof code; `require_proof` invokes the kernel at compile time to verify that evidence.
 
 ```flurry
 pure comptime fn reaches(seed: Pattern) -> Pattern {
@@ -597,13 +597,13 @@ reference_lowering_trust = ReferenceLowering(target=x86_64_linux, version=v1)
    - **Injected write edge omitted only from the failure VC**: accepted by V3 (exposing V3's VC-translation trust assumption), **rejected by V4** (caught by replaying operational steps against the encoded program tree).
    - **Injected write edge omitted already during raw IIR-to-program-tree encoding**: accepted by both V3 and V4 (showing why raw frozen `IirUnit` encoding fidelity remains an explicit audit boundary in both versions).
    - **Valid program missing a terminal step in the path certificate**: inapplicable to V3 (no path certificate), **rejected by V4**.
-3. **Early Prototype Experiment**: The [initial prototype and verification scripts](../../tmp/mml-design/README.md) (commit `5630a419`) reproduce at the repository root using Stage-0 `luna` and the real sysroot:
+3. **Early Prototype Experiment**: The [initial prototype and verification scripts](https://github.com/Finlifin/luna/blob/5630a41977d20b4a931509c3bb8d951ba6f02c02/tmp/mml-design/README.md) (commit `5630a419`) can be run from the root of a checkout of that commit using Stage-0 `luna` and the real sysroot.
 
 ```sh
 python3 -B tmp/mml-design/verify.py
 ```
 
-The prototype verified one conditional reachability theorem and one zero-premise theorem inside the same `comptime` VM, rejected all 13 adversarial mutations as expected, and proved a distinct conditional theorem with the same proof instructions after swapping both the goal and corresponding premises. Across all 256 independently enumerated two-state transition combinations, 112 satisfy the inductive premises and 32 also satisfy entry disjointness (see [experiment record](../../tmp/mml-design/evidence.md)). Finite enumeration does not establish kernel soundness, and that early prototype lacked standalone replay, the general MmL calculus, and real program delivery integration.
+The prototype verified one conditional reachability theorem and one zero-premise theorem inside the same `comptime` VM, rejected all 13 adversarial mutations as expected, and proved a distinct conditional theorem with the same proof instructions after swapping both the goal and corresponding premises. Across all 256 independently enumerated two-state transition combinations, 112 satisfy the inductive premises and 32 also satisfy entry disjointness (see [experiment record](https://github.com/Finlifin/luna/blob/5630a41977d20b4a931509c3bb8d951ba6f02c02/tmp/mml-design/evidence.md)). Finite enumeration does not establish kernel soundness, and that early prototype lacked standalone replay, the general MmL calculus, and real program delivery integration.
 
 ### Staged Acceptance Matrix (Stages A–D)
 
