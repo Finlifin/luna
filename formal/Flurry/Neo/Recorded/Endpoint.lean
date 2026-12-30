@@ -40,11 +40,11 @@ theorem leaf_checked (t : System) : check (leafSample t) (leafPlan t) = true := 
       Darwin.generation.1,Darwin.fetched .o1⟩
 
 theorem reject_ambiguous_entry :
-    check {leafSample .darwin with symbol := "main"} (leafPlan .darwin) = false := by
+    check {leafSample .darwin with image := Darwin.legacy .o1, symbol := "main"} (leafPlan .darwin) = false := by
   apply Endpoint.reject_read
   intro found
   have absent := Darwin.reject_ambiguous .o1 (code .aarch64).length
-  change Hydrate.MachORead.fetch (Darwin.image .o1) "_main" (code .aarch64).length = _ at found
+  change Hydrate.MachORead.fetch (Darwin.legacy .o1) "_main" (code .aarch64).length = _ at found
   rw [absent] at found
   contradiction
 

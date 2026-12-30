@@ -81,3 +81,7 @@ run_cmd do
 #print axioms Flurry.Neo.Recorded.Sum.truncated
 #print axioms Flurry.Neo.Recorded.Sum.attributed_chain
 #print axioms Flurry.Neo.Recorded.Sum.all_words
+#print axioms Flurry.Neo.Recorded.Darwin.linked
+#print axioms Flurry.Neo.Recorded.Darwin.linked_sum
+#print axioms Flurry.Neo.Recorded.Darwin.reject_legacy
+#print axioms Flurry.Neo.Recorded.Darwin.branch

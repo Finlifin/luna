@@ -1,3 +1,4 @@
+import Flurry.Neo.Recorded.Darwin.Legacy
 import Flurry.Neo.Recorded.Darwin.ARM64
 import Flurry.Neo.Recorded.DarwinO0.ARM64
 import Flurry.Neo.Recorded.DarwinDirect.ARM64
@@ -67,13 +68,18 @@ theorem verified (b : Build) :
   | direct => exact Direct.arm_refines
   | o1 | o0 => exact source_to_fetched .aarch64 (Recorded.fetched .aarch64)
 
-/-- A name alone does not distinguish the startup wrapper from the user
+def legacy : Build → Hydrate.ELFRead.Image
+  | .o1 => Legacy.o1
+  | .o0 => Legacy.o0
+  | .direct => Legacy.direct
+
+/-- In the historical images a name alone does not distinguish the startup wrapper from the user
 function. LC_MAIN is a different lookup and still selects the wrapper. -/
 theorem duplicate_main (b : Build) :
-    (locate (image b) "_main").map Prod.snd = some [0x1000002c0,0x100000290] := by
+    (locate (legacy b) "_main").map Prod.snd = some [0x1000002c0,0x100000290] := by
   cases b <;> decide
 
-theorem reject_ambiguous (b : Build) (n : Nat) : fetch (image b) "_main" n = none := by
+theorem reject_ambiguous (b : Build) (n : Nat) : fetch (legacy b) "_main" n = none := by
   obtain ⟨⟨t,vs⟩,found,eq⟩ := Option.map_eq_some_iff.mp (duplicate_main b)
   change vs = _ at eq
   subst vs

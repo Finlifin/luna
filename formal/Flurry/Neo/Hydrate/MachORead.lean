@@ -37,7 +37,8 @@ def text (f : Image) (stop : Nat) (c : Command) : Option Text := do
   guard (t.base + t.offset = t.addr ∧ t.addr % 4 = 0 ∧ t.size % 4 = 0)
   return t
 
-def lookup (f : Image) (c : Command) (name : String) : Option (List Nat) := do
+/-- N_SECT is 0x0e. Public definitions also have N_EXT set. -/
+def lookup (f : Image) (c : Command) (name : String) (external : Bool := true) : Option (List Nat) := do
   guard (c.size = 24 ∧ c.kind = 2)
   let w := fun j => word f (c.pos+j) 4
   let syms := w 8
@@ -52,12 +53,12 @@ def lookup (f : Image) (c : Command) (name : String) : Option (List Nat) := do
     let j := word f p 4
     guard (j < len)
     if j + key.length ≤ len ∧ slice f (strings+j) key.length = some key then
-      guard (word f (p+4) 1 = 15 ∧ word f (p+5) 1 = 1)
+      guard (word f (p+4) 1 = (if external then 15 else 14) ∧ word f (p+5) 1 = 1)
       return some (word f (p+8) 8)
     else return none
   return rows.filterMap id
 
-def locate (f : Image) (name : String) : Option (Text × List Nat) := do
+def locate (f : Image) (name : String) (external : Bool := true) : Option (Text × List Nat) := do
   guard (canonical f && 32 ≤ fileSize f)
   guard (word f 0 4 = 0xfeedfacf ∧ word f 4 4 = 0x100000c ∧ word f 12 4 = 2)
   let stop := 32 + word f 20 4
@@ -66,7 +67,7 @@ def locate (f : Image) (name : String) : Option (Text × List Nat) := do
   let zero :: code :: _ := cmds | none
   guard (zero.kind = 0x19 ∧ zero.size = 72 ∧ word f (zero.pos+64) 4 = 0)
   let [table] := cmds.filter (·.kind == 2) | none
-  return (← text f stop code, ← lookup f table name)
+  return (← text f stop code, ← lookup f table name external)
 
 def readAt (f : Image) (t : Text) (va n : Nat) : Option Bytes :=
   if 0 < n ∧ va % 4 = 0 ∧ n % 4 = 0 ∧ t.addr ≤ va ∧ va+n ≤ t.addr+t.size ∧

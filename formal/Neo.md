@@ -1,6 +1,6 @@
 # Neo 原生后端的 Lean 模型
 
-**现有模型和证明已通过 Lean 4.36.0 检查。** 本轮对照的 Neo 源码版本为 `2f6c1299e88d6ca1d1bc30d9e4ed03526a105597`。入口为 [Flurry.Neo](Flurry/Neo.lean)，命名空间为 `Flurry.Neo`。本目录原有的 `Flurry` 入口保持独立。没有改动编译器、库、提案或构建依赖。
+**现有模型和证明已通过 Lean 4.36.0 检查。** 本轮对照的 Neo 源码版本为 `2d6ba776d597e83e5fa2e920a67ad98bce3757e1`。入口为 [Flurry.Neo](Flurry/Neo.lean)，命名空间为 `Flurry.Neo`。本目录原有的 `Flurry` 入口保持独立。没有改动编译器、库、提案或构建依赖。
 
 目标是对每个已实例化、合法的 host IIR 程序，在相同入口参数、环境、可见内存及允许的外部行为下，证明由自举 Neo 实际生成并装载的程序只产生源程序允许的行为。当前工作包括可执行模型、局部定理、反例和带前提的组合定理。**尚未建立该全称命题**。
 
@@ -104,7 +104,9 @@ python3 -B formal/capture/test_record.py
 
 [MachORead.origin](Flurry/Neo/Hydrate/MachORead.lean) 通过 LC_SEGMENT_64、LC_SYMTAB 和 nlist_64 追溯唯一外部符号在可执行节中的文件字节。符号没有长度字段，读取长度由单次发码的产品提供。解析器限定为首两段是无节段和单节 __TEXT 的布局，核对权限、页对齐和范围。它不证明加载器、代码签名或后续动态修补正确。
 
-[Darwin.verified](Flurry/Neo/Recorded/Darwin/Proof.lean) 覆盖三个实测 Mach-O 的 _identity。shared 证明其采集列与 Linux 同配置的列完全相同，generation 对两个优化后端请求按 Darwin ABI 重新发码。[直接发码](Flurry/Neo/Recorded/Direct/Arm.lean) 额外执行了到返回块的跳转。完整进程验收与叶函数精化的证明范围不同。[重名反例](../tmp/neo-formal-issues/macho-entry.md) 记录了 _main 按名称查找的歧义。
+[Darwin.verified](Flurry/Neo/Recorded/Darwin/Proof.lean) 覆盖三个实测 Mach-O 的 _identity。shared 证明其采集列与 Linux 同配置的列完全相同，generation 对两个优化后端请求按 Darwin ABI 重新发码。[直接发码](Flurry/Neo/Recorded/Direct/Arm.lean) 额外执行了到返回块的跳转。完整进程验收与叶函数精化的证明范围不同。[重名反例](../tmp/neo-formal-issues/macho-entry.md) 保留了修复前的 _main 查找歧义。旧版的三份真实镜像独立保存在 [Legacy](Flurry/Neo/Recorded/Darwin/Legacy.lean)，不参与当前版本的重采集。
+
+[Darwin.Entry](Flurry/Neo/Recorded/Darwin/Entry.lean) 从重采集的三个恒等函数和一个加法程序检查 LC_MAIN、唯一外部 _main、局部 main 和启动包装函数内的 BL。四份镜像的入口文件偏移均为 656，调用从 0x100000298 跳到 0x1000002c0。branch 证明此指令更新 PC 和 X30，保持内存和空轨迹。该证明未执行包装函数中的栈序言和尾声。
 
 ## x86-64 私有栈帧
 
@@ -126,7 +128,7 @@ python3 -B formal/capture/test_record.py
 
 [Sum.all_words](Flurry/Neo/Recorded/Sum/Attribution.lean) 另外证明了带外部故障位置表的观察结果。x86-64 的 UD2 在偏移 9，模型完成解码后 PC 为 11。ARM64 的 BRK #1 在偏移 8，PC 保持为 8。只有终止原因、指令和位置同时匹配时，观察器才交付 overflow。此时任意两个 u64 参数均可沿所有实测 Mach 步骤精化至读回的指令。截断指令及错误位置保留原始原因。这个表只用于证明，未假定操作系统或运行时自带该表。
 
-要重采集并比较全部受版本控制的样例，可在仓库根目录运行以下命令。可选参数 `--sysroot-cache DIR` 指向一个含各目标配套镜像的只读缓存目录。检查器每次编译使用独立的临时工程缓存。它不会运行生成的程序。
+要重采集并比较当前版本的 12 个样例，可在仓库根目录运行以下命令。可选参数 `--sysroot-cache DIR` 指向一个含各目标配套镜像的只读缓存目录。检查器每次编译使用独立的临时工程缓存。它不会运行生成的程序。
 
 ```sh
 python3 -B formal/capture/recheck.py formal/.lake/recording/luna
