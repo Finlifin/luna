@@ -279,28 +279,15 @@ where
             inputs.push(self.bound_value(meta)!);
         }
 
-        -- A foreign-phase candidate still competes for specificity.
-        -- Its premises belong to the declaration's own phase. The caller
-        -- phase is checked against the winner after coherence ranking.
-        -- An inherent block can contain members of either phase.
-        -- Its header does not fix a method's invocation phase.
-        let evidence: luna_base.StagePhase = if e.inherent {
-            phase
-        } else {
-            e.phase match {
-                .runtime => .runtime_phase,
-                .compile_time => .comptime_phase,
-                .two_phase => phase,
-            }
-        }
-
+        -- An inherent block can contain members at either stage. Trait
+        -- evidence has already been locked to the declaration by the query.
         self
             .conjunction(
                 e.lane,
                 e.constraints.start_usize(),
                 e.constraints.end_usize(),
                 inputs.ref,
-                evidence,
+                phase,
                 depth,
             )!;
         inputs

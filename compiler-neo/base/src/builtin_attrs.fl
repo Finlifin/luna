@@ -1,0 +1,138 @@
+{-
+    Stable public attribute IDs, independent of BuiltinId declaration anchors.
+    Keep assigned values fixed when adding keys. The Object itself stores the
+    reserved Symbol and ordinary typed payload, including across package images.
+-}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum BuiltinAttrId {
+    abi = 1,
+    align = 2,
+    codegen_max_frame = 3,
+    cold = 4,
+    deprecated = 5,
+    deprecated_reason = 6,
+    deprecated_since = 7,
+    derivation_default = 8,
+    direct_passing = 9,
+    effect_strategy = 10,
+    enum_base_type = 11,
+    enum_discrete_tag = 12,
+    enum_dst = 13,
+    enum_width = 14,
+    experimental = 15,
+    inline_always = 16,
+    inline_never = 17,
+    intrinsic_enum = 18,
+    macro_grammar = 19,
+    macro_kind = 20,
+    macro_variadic = 21,
+    metadata = 22,
+    naked = 23,
+    packed_mode = 24,
+    pattern_stable = 25,
+    pipeline = 26,
+    pipeline_align_section = 27,
+    pipeline_hydrate_group = 28,
+    pipeline_joint_ra_sched = 29,
+    pipeline_multiversion = 30,
+    pipeline_profile = 31,
+    pipeline_projection = 32,
+    pipeline_schedule = 33,
+    pipeline_section = 34,
+    pipeline_with_pass = 35,
+    pipeline_with_rules = 36,
+    purity = 37,
+    quote_fn_template_allow_non_exhaustive_instance = 38,
+    quote_fn_template_for_match_arms = 39,
+    stable = 40,
+    stable_since = 41,
+    target_feature = 42,
+    value_receiver = 43,
+    volatile = 44,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for BuiltinAttrId;
+
+unsafe impl Send for BuiltinAttrId {}
+
+unsafe impl Sync for BuiltinAttrId {}
+
+impl BuiltinAttrId {
+    pub fn is_reserved(key: str) -> bool = key.starts_with("__flurry_");
+
+    pub fn from_key(key: str) -> ?Self {
+        key match {
+            "__flurry_abi" => Self.abi,
+            "__flurry_align" => Self.align,
+            "__flurry_codegen_max_frame" => Self.codegen_max_frame,
+            "__flurry_cold" => Self.cold,
+            "__flurry_deprecated" => Self.deprecated,
+            "__flurry_deprecated_reason" => Self.deprecated_reason,
+            "__flurry_deprecated_since" => Self.deprecated_since,
+            "__flurry_derivation_default" => Self.derivation_default,
+            "__flurry_direct_passing" => Self.direct_passing,
+            "__flurry_effect_strategy" => Self.effect_strategy,
+            "__flurry_enum_base_type" => Self.enum_base_type,
+            "__flurry_enum_discrete_tag" => Self.enum_discrete_tag,
+            "__flurry_enum_dst" => Self.enum_dst,
+            "__flurry_enum_width" => Self.enum_width,
+            "__flurry_experimental" => Self.experimental,
+            "__flurry_inline_always" => Self.inline_always,
+            "__flurry_inline_never" => Self.inline_never,
+            "__flurry_intrinsic_enum" => Self.intrinsic_enum,
+            "__flurry_macro_grammar" => Self.macro_grammar,
+            "__flurry_macro_kind" => Self.macro_kind,
+            "__flurry_macro_variadic" => Self.macro_variadic,
+            "__flurry_metadata" => Self.metadata,
+            "__flurry_naked" => Self.naked,
+            "__flurry_packed_mode" => Self.packed_mode,
+            "__flurry_pattern_stable" => Self.pattern_stable,
+            "__flurry_pipeline" => Self.pipeline,
+            "__flurry_pipeline_align_section" => Self.pipeline_align_section,
+            "__flurry_pipeline_hydrate_group" => Self.pipeline_hydrate_group,
+            "__flurry_pipeline_joint_ra_sched" => Self.pipeline_joint_ra_sched,
+            "__flurry_pipeline_multiversion" => Self.pipeline_multiversion,
+            "__flurry_pipeline_profile" => Self.pipeline_profile,
+            "__flurry_pipeline_projection" => Self.pipeline_projection,
+            "__flurry_pipeline_schedule" => Self.pipeline_schedule,
+            "__flurry_pipeline_section" => Self.pipeline_section,
+            "__flurry_pipeline_with_pass" => Self.pipeline_with_pass,
+            "__flurry_pipeline_with_rules" => Self.pipeline_with_rules,
+            "__flurry_purity" => Self.purity,
+            "__flurry_quote_fn_template_allow_non_exhaustive_instance" => Self.quote_fn_template_allow_non_exhaustive_instance,
+            "__flurry_quote_fn_template_for_match_arms" => Self.quote_fn_template_for_match_arms,
+            "__flurry_stable" => Self.stable,
+            "__flurry_stable_since" => Self.stable_since,
+            "__flurry_target_feature" => Self.target_feature,
+            "__flurry_value_receiver" => Self.value_receiver,
+            "__flurry_volatile" => Self.volatile,
+            _ => null,
+        }
+    }
+
+    pub fn allows_repetition(self) -> bool {
+        self matches .metadata
+            or .target_feature
+            or .pipeline_with_rules
+            or .pipeline_with_pass
+            or .pipeline_schedule
+    }
+
+    pub pure fn code(self) -> u32 = self'bitvec.as(u32);
+}
+
+test official_keys_are_reserved_independently_of_registration {
+    std.panic.assert(BuiltinAttrId.is_reserved("__flurry_future_key"));
+    std.panic.assert(BuiltinAttrId.from_key("__flurry_future_key").is_none());
+    std.panic.assert(not BuiltinAttrId.is_reserved("volatile"));
+    std.panic.assert(BuiltinAttrId.from_key("volatile").is_none());
+    let access = BuiltinAttrId.from_key("__flurry_volatile").unwrap();
+    std.panic.assert_eq(access, BuiltinAttrId.volatile);
+    std.panic.assert(not access.allows_repetition());
+    std.panic.assert(BuiltinAttrId.from_key("__flurry_target_feature").unwrap().allows_repetition());
+}

@@ -18,7 +18,6 @@ fn phase_id(phase: ImplPhase) -> u32 {
     phase match {
         .runtime => 0u32,
         .compile_time => 1u32,
-        .two_phase => 2u32,
     }
 }
 
@@ -317,7 +316,6 @@ impl:impl_access MappedFlimg {
         let phase: ImplPhase = get(data, 3usize) match {
             0u32 => .runtime,
             1u32 => .compile_time,
-            2u32 => .two_phase,
             _ => return error FlimgErr.InvalidRecord,
         }
 

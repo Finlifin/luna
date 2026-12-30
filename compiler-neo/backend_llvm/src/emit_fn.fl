@@ -691,6 +691,11 @@ fn scan_emit_safety(root: *IirUnit, module: *Program) -> EmitSafety {
         for i in 0usize..u.inst_count() {
             let id = IirInstId.new(i.as(u32)).unwrap();
             let op = u.op_of(id).unwrap();
+            if u.is_volatile_access(id) {
+                out.has_volatile_or_atomic = true;
+                out.may_write_mem = true;
+                out.may_read_mem = true;
+            }
             if u.ty_of(id) is ty_id? do {
                 if ty_id.term() == TermId.ty_noreturn {
                     let is_ctrl = op match {
@@ -1080,10 +1085,10 @@ impl Writer {
         self.frame.static_ptr(self.ir, d, null, ty)!
     }
 
-    fn set_local(*self, s: luna_iir.Store) -> !LlvmBackendErr Operand {
+    fn set_local(*self, id: IirInstId, s: luna_iir.Store) -> !LlvmBackendErr Operand {
         let rhs = self.visit(s.value)!;
         self.replace_local(s.target.index());
-        self.ir.store_slot(self.frame.slot(s.target.index())!, rhs);
+        self.ir.store_slot(self.frame.slot(s.target.index())!, rhs, .vol = self.frame.unit.*.is_volatile_access(id));
         null
     }
 
@@ -1109,11 +1114,11 @@ impl Writer {
         null
     }
 
-    fn write_pointer(*self, b: luna_iir.Binary) -> !LlvmBackendErr Operand {
+    fn write_pointer(*self, id: IirInstId, b: luna_iir.Binary) -> !LlvmBackendErr Operand {
         let ptr = self.visit(b.left)!;
         let value = self.visit(b.right)!;
         let slot = SlotRef { ptr: addr_of(ptr), ty: kind_of(value) }
-        self.ir.store_slot(slot, value, .preserve = true);
+        self.ir.store_slot(slot, value, .preserve = true, .vol = self.frame.unit.*.is_volatile_access(id));
         null
     }
 
@@ -1155,8 +1160,9 @@ impl Writer {
             .static_addr(d) => self.static_address(id, d)!,
             .const_addr(c) => self.frame.static_ptr(self.ir, c.decl, c.value, self.frame.core(c.value)!)!,
             .fn_ref(d) => self.frame.reference(self.ir, id, d)!,
-            .local(slot) => self.ir.load_slot(self.frame.slot(slot.index())!),
-            .let_local(s) or .assign_local(s) => self.set_local(s)!,
+            .local(slot) =>
+                self.ir.load_slot(self.frame.slot(slot.index())!, .vol = unit.is_volatile_access(id)),
+            .let_local(s) or .assign_local(s) => self.set_local(id, s)!,
             .discard(value) => {
                 let _ = self.visit(value)!;
                 null
@@ -1205,8 +1211,8 @@ impl Writer {
             .bit_write_ptr(x) => self.bit_pointer(id, x)!,
             .address_of(x) => self.address(x)!,
             .enum_variant_index(x) => self.variant_index(id, x)!,
-            .read_ptr(x) => self.ir.load(self.frame.kind(id)!, addr_of(self.visit(x)!)),
-            .write_ptr(b) => self.write_pointer(b)!,
+            .read_ptr(x) => self.ir.load(self.frame.kind(id)!, addr_of(self.visit(x)!), .vol = unit.is_volatile_access(id)),
+            .write_ptr(b) => self.write_pointer(id, b)!,
             .error_wrap(e) => self.error_wrap(id, e)!,
             .error_elim(e) => self.error_elim(id, e)!,
             .closure(c) => self.closure(id, c)!,

@@ -162,6 +162,8 @@ where use std.mem.alloc_params
     pub joint_ra_sched: ?JointRaSchedMode = null,
     pub hydrate_group: HydrateGroupId = .primary,
     pub has_explicit_group: bool = false,
+    pub group_name: ?SymId = null,
+    pub inline_request: ?bool = null,
     pub section: ?SymId = null,
     pub align_section: ?u32 = null,
     pub max_frame_bytes: ?u32 = null,
@@ -198,26 +200,20 @@ where use std.mem.alloc_binding
     pub fn set_route_same_scope(*self, domain: DomainId) -> !PipelineErr void {
         if self.route_domain.* is existing? do {
             return error PipelineErr.ConflictingRoute while existing != domain;
-            return;
+            return error PipelineErr.DuplicateScalarAttr;
         }
         self.route_domain.* = domain;
     }
 
     pub fn set_section_align(*self, align_bytes: usize) -> !PipelineErr void {
         let checked = validate_section_align(align_bytes)!;
-        if self.align_section.* is prev? do {
-            return error PipelineErr.DuplicateScalarAttr while prev != checked;
-        }
+        return error PipelineErr.DuplicateScalarAttr while self.align_section.*.is_some();
         self.align_section.* = checked;
     }
 
     pub fn set_max_frame(*self, bytes: u32) -> !PipelineErr void {
         return error PipelineErr.InvalidFrameBound while bytes == 0u32;
-        if self.max_frame_bytes.* is prev? do {
-            return error PipelineErr.RelaxedFrameBound while bytes > prev;
-            self.max_frame_bytes.* = bytes;
-            return;
-        }
+        return error PipelineErr.DuplicateScalarAttr while self.max_frame_bytes.*.is_some();
         self.max_frame_bytes.* = bytes;
     }
 
@@ -225,10 +221,6 @@ where use std.mem.alloc_binding
     where
         outcomes realloc_effect(self, self.rules_view(), alloc),
     {
-        for i in 0usize..self.rules.len() {
-            let cur = self.rules.get(i).unwrap();
-            return while cur.rule_pkg == rule.rule_pkg and cur.priority == rule.priority;
-        }
         self.rules.try_push(rule)
     }
 
@@ -243,10 +235,6 @@ where use std.mem.alloc_binding
     where
         outcomes realloc_effect(self, self.passes_view(), alloc),
     {
-        for i in 0usize..self.passes.len() {
-            let cur = self.passes.get(i).unwrap();
-            return while cur.anchor == pass.anchor and cur.pass_decl == pass.pass_decl;
-        }
         self.passes.try_push(pass)
     }
 
@@ -261,10 +249,6 @@ where use std.mem.alloc_binding
     where
         outcomes realloc_effect(self, self.schedules_view(), alloc),
     {
-        for i in 0usize..self.schedules.len() {
-            let cur = self.schedules.get(i).unwrap();
-            return while cur.cursor_decl == sched.cursor_decl;
-        }
         self.schedules.try_push(sched)
     }
 
@@ -279,7 +263,7 @@ where use std.mem.alloc_binding
     -- - Route & scalar overrides: child overrides parent (when specified).
     -- - `max_frame`: strictly monotonic tightening (`child <= parent`, else `RelaxedFrameBound`).
     -- - Ordered lists (`rules`, `passes`, `schedules`): parent items first, then child items,
-    --   with stable deduplication preserving first occurrence.
+    --   including repeated requests at the same anchor.
     pub fn try_merge_child(parent: *Self, child: *Self) -> ![AllocErr, PipelineErr] Self {
         var out = Self.new();
 
@@ -289,15 +273,19 @@ where use std.mem.alloc_binding
 
         if child.has_explicit_group.* {
             out.hydrate_group = child.hydrate_group.*;
+            out.group_name = child.group_name.*;
             out.has_explicit_group = true;
         } else {
             out.hydrate_group = parent.hydrate_group.*;
+            out.group_name = parent.group_name.*;
             out.has_explicit_group = parent.has_explicit_group.*;
         }
 
         out.section = if child.section.* is s? do { s } else { parent.section.* }
         out.align_section = if child.align_section.* is a? do { a } else { parent.align_section.* }
-        out.is_naked = child.is_naked.* or parent.is_naked.*;
+        -- Entry constraints never flow from a parent to its children.
+        out.is_naked = child.is_naked.*;
+        out.inline_request = child.inline_request.*;
 
         if parent.max_frame_bytes.* is p_bound? do {
             if child.max_frame_bytes.* is c_bound? do {
@@ -351,7 +339,7 @@ where use std.mem.alloc_binding
     -- Excludes source spans, process-local declaration indices, and struct padding.
     pub fn compute_augment_hash(*self, strings: *StringPool) -> Digest128 {
         var h = Blake3Hasher.new();
-        h.write_str("luna.pipeline.augment.v1");
+        h.write_str("luna.pipeline.augment.v2");
 
         if self.profile.* is p? do {
             h.write_u32(1u32);
@@ -367,7 +355,19 @@ where use std.mem.alloc_binding
             h.write_u32(0u32);
         }
 
-        h.write_u32(self.hydrate_group.*.raw_u16().as(u32));
+        h.write_u32(self.effective_domain().raw_u16().as(u32));
+        if self.group_name.* is group? do {
+            h.write_u32(1u32);
+            h.write_str(strings.get(group).unwrap_or(""));
+        } else {
+            h.write_u32(0u32);
+            h.write_u32(self.hydrate_group.*.raw_u16().as(u32));
+        }
+        if self.inline_request.* is enabled? do {
+            h.write_u32(if enabled { 1u32 } else { 2u32 });
+        } else {
+            h.write_u32(0u32);
+        }
 
         if self.section.* is sec? do {
             h.write_u32(1u32);

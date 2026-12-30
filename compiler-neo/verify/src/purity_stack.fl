@@ -360,6 +360,7 @@ fn certify(
     scalar: *ScalarFlow,
     memory: *MemoryEffects,
     sig: *Signature,
+    comptime_proof: *comptime_purity.Proof,
     recursive: bool,
 ) -> !VerifyErr Certification {
     let root = body.root.*.ok_or(VerifyErr.CfgMalformed)!;
@@ -428,7 +429,11 @@ fn certify(
         behavior.purity = behavior.purity.min(4u8);
     }
 
-    if sig.comptime_phase.* and sig.pure_call.* and sig.effects.* == EffectRowId.EMPTY {
+    if sig.comptime_phase.* and sig.pure_call.* {
+        -- Value-reference mutations and compile-time reads are checked in
+        -- their own domain. Only that proof can discharge the promise.
+        return error VerifyErr.PurityViolation(root) while comptime_proof.owner.* != body.owner.*;
+
         behavior.purity = behavior.purity.max(4u8);
         flags.no_sync = true;
         flags.no_free = true;
@@ -482,7 +487,9 @@ where
     outcomes fcu_verify_outcomes(fc) and read(body, graph, scalar, memory),
 {
     let sig = Signature.read(fc, body.owner.*)!;
-    certify(fc, body, graph, scalar, memory, sig.ref, false)
+    var overlay = luna_resolution.ImplOverlay.new();
+    let proof = comptime_purity.check(fc, overlay.ref, body, graph, sig.ref)!;
+    certify(fc, body, graph, scalar, memory, sig.ref, proof.ref, false)
 }
 
 fn staged_binding(

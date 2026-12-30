@@ -1,7 +1,7 @@
 -- Publish the lowered data table in the target object format.
 use luna_base.{DeclId, Digest128, DiskHandle, SymId, TargetSpec}
 use luna_fcu.Fcu;
-use luna_flow_ir.native_rodata.RodataTable;
+use luna_flow_ir.native_rodata.{DataRelocEntry, RodataEntry, RodataTable}
 use luna_hydrate.{compute_canonical_section_hash, make_compact_reloc}
 use luna_iir.{CodegenInfo, EnvAbiKind, IirInstId, IirInstView, IirUnit, PhysicalCodegenKey, RawIirOp}
 use luna_pipeline.{
@@ -27,6 +27,7 @@ use luna_pipeline.{
     SymbolVisibility,
 }
 use requests.DriverErr;
+use std.collections.HashMap;
 use std.prelude.*;
 
 fn is_all_zero_bytes(bytes: Slice<u8>) -> bool {
@@ -47,11 +48,56 @@ fn align_bytes_log2(align_bytes: u32) -> u8 {
     p
 }
 
+struct Placement {
+    section: ?SymId = null,
+    group: HydrateGroupId = .primary,
+    alignment: u32 = 1u32,
+    digest: Digest128 = Digest128.ZERO,
+}
+
+derive Clone, Copy for Placement;
+
+-- Resolve static symbols before the lowered session releases its policy table.
+-- Constants and literals without an owning static keep ordinary data defaults.
+fn placements(
+    table: *RodataTable,
+    fc: *Fcu,
+    policies: *HashMap<DeclId, native_attrs.Policy>,
+    groups: *native_attrs.HydrateGroupTable,
+) -> !DriverErr HashMap<SymId, Placement> {
+    var result = HashMap<SymId, Placement>.new();
+    for i in 0usize..table.static_syms.len() {
+        let (d, sym) = table.static_syms.get(i).unwrap();
+        let policy? = policies.get(d) else { continue; }
+        var plan = luna_pipeline.AugmentPlan.new();
+        plan.section = policy.section;
+        plan.align_section = policy.align_section;
+        if policy.group is group? do {
+            if fc.strings.get(group) != "primary" {
+                plan.hydrate_group = groups.intern(group)!;
+                plan.group_name = group;
+            }
+        }
+        let placement = Placement {
+            section: plan.section,
+            group: plan.hydrate_group,
+            alignment: plan.align_section.unwrap_or(1u32),
+            digest: plan.compute_augment_hash(fc.strings),
+        }
+        if result.insert(sym, placement) is prior? do {
+            return error codegen.failure(fc, d, "static placement", "incompatible placement for shared data")
+                while prior.digest != placement.digest;
+        }
+    }
+    result
+}
+
 fn emit_products(
     table: *RodataTable,
     fc: *Fcu,
     domain: DomainId,
     build: Digest128,
+    placement: *HashMap<SymId, Placement>,
     .target: TargetSpec = TargetSpec.host_x86_64_linux(),
 ) -> !DriverErr Vec<CguProduct>
 where
@@ -104,14 +150,17 @@ where
             all_zero => SectionKind.bss_zero,
             else => SectionKind.data_rw,
         }
-        let sec_sym = when {
+        let policy = placement.get(sym).unwrap_or(Placement {});
+        let default_section = when {
             not is_mut => rodata_sec_sym,
             all_zero => bss_sec_sym,
             else => data_sec_sym,
         }
+        let sec_sym = policy.section.unwrap_or(default_section);
         let sec_flags = if is_mut { SECTION_FLAG_WRITABLE } else { SECTION_FLAG_ICF_ELIGIBLE }
 
-        let align_bytes = entry.align_bytes.*.max(if data.len() >= 16usize { 16u32 } else { 8u32 });
+        let natural = entry.align_bytes.*.max(if data.len() >= 16usize { 16u32 } else { 8u32 });
+        let align_bytes = natural.max(policy.alignment);
         let align_log2 = align_bytes_log2(align_bytes);
 
         var imports = Vec<ImportedRef>.new();
@@ -152,7 +201,7 @@ where
                 );
         }
 
-        let icf_digest =
+        let content =
             compute_canonical_section_hash(
                 sec_kind,
                 align_log2,
@@ -160,6 +209,20 @@ where
                 data.as_slice(),
                 relocs.as_slice(),
             );
+
+        -- The same bytes in different explicit sections or hydration groups
+        -- must not be folded together by a header-only consumer.
+        let icf_digest = if policy.digest == Digest128.ZERO {
+            content
+        } else {
+            let bytes = content.bytes;
+            let policy_bytes = policy.digest.bytes;
+            var h = luna_base.Blake3Hasher.new();
+            h.write_str("luna.native.static.layout.v1");
+            h.write_bytes(bytes.as_slice());
+            h.write_bytes(policy_bytes.as_slice());
+            h.finish_256()
+        }
 
         let data_decl = DeclId.new(0x7FFF_F000u32 - rank.as(u32)).unwrap();
         let key = CguAtomKey {
@@ -170,7 +233,7 @@ where
                 .AtomBuild
                 .bind(
                     build,
-                    Digest128.ZERO,
+                    policy.digest,
                     Digest128.from_blake3_256(icf_digest.bytes),
                     fc.strings.get(sym).unwrap_or("__flurry_data"),
                 ),
@@ -196,7 +259,7 @@ where
             canonical_content_hash: icf_digest,
         }
 
-        var header = CguProductHeader.new(key, HydrateGroupId.primary, ProductPayloadKind.native_sections);
+        var header = CguProductHeader.new(key, policy.group, ProductPayloadKind.native_sections);
         var wire = header.wire;
         wire.region1_offset = FLPROD_PAGE_ALIGN;
         wire.region1_bytes = if all_zero { 0u64 } else { byte_len.as(u64) }
@@ -240,4 +303,67 @@ where
             );
     }
     products
+}
+
+test static_products_keep_group_section_and_minimum_alignment {
+    let fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let sym = fc.ref.strings.intern("slot").unwrap();
+    let section = fc.ref.strings.intern(".data.shared").unwrap();
+    let group = fc.ref.strings.intern("shared").unwrap();
+    let d = DeclId.new(1u32).unwrap();
+    var table = RodataTable.new();
+    var bytes = Vec<u8>.new();
+    bytes.push(42u8);
+    table.entries.push(RodataEntry {
+        sym: sym,
+        digest: luna_base.Digest256.blake3_str("slot"),
+        bytes: bytes,
+        relocs: Vec<DataRelocEntry>.new(),
+        align_bytes: 32u32,
+        is_mutable: true,
+    });
+    table.static_syms.push((d, sym));
+    var groups = native_attrs.HydrateGroupTable.new();
+    var policies = HashMap<DeclId, native_attrs.Policy>.new();
+    let _ = policies.insert(d, native_attrs.Policy {
+        section: section,
+        group: group,
+        align_section: 64u32,
+    });
+    let assignments = placements(table.ref, fc.ref, policies.ref, groups.ref).unwrap();
+    let products = emit_products(table.ref, fc.ref, DomainId.HOST_NATIVE, Digest128.ZERO, assignments.ref).unwrap();
+    let header = products[0usize].header;
+    std.panic.assert_eq(header.section_names.get(0usize), section);
+    std.panic.assert_eq(header.section_tocs.get(0usize).unwrap().align_log2, 6u8);
+    std.panic.assert_eq(header.exports.get(0usize).unwrap().align, 64u32);
+    std.panic.assert_eq(header.hydrate_group.*, groups.intern(group).unwrap());
+    std.panic.assert(not header.hydrate_group.*.is_primary());
+
+    let _ = policies.insert(d, native_attrs.Policy { align_section: 8u32 });
+    let ordinary = placements(table.ref, fc.ref, policies.ref, groups.ref).unwrap();
+    let other = emit_products(table.ref, fc.ref, DomainId.HOST_NATIVE, Digest128.ZERO, ordinary.ref).unwrap();
+    let second = other[0usize].header;
+    std.panic.assert_eq(second.exports.get(0usize).unwrap().align, 32u32);
+    std.panic.assert(second.hydrate_group.*.is_primary());
+    std.panic.assert(second.key.augment_hash.* != header.key.augment_hash.*);
+}
+
+test checked_static_attributes_reach_native_product {
+    let path = std.fmt.format("/tmp/luna-placement-{}.fl", std.process.id());
+    let req = requests.SemanticRequest { path: path.as_str(), sysroot: "library" }
+    var opts = requests.SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = .tpde;
+    var driver = engine.DriverEngine.new(opts);
+    driver.set_overlay(
+        req.path,
+        "^attrs.pipeline.align_section(64usize) mod storage {\n"
+        "    ^attrs.pipeline.section(\".data.shared\")\n"
+        "    static var CELL: i32 = 42i32;\n"
+        "}\n"
+        "pub fn main() -> i32 { unsafe { storage.CELL } }\n",
+    ).unwrap();
+    let result = driver.execute_semantic(.dump_cmd(.flprod), req).unwrap();
+    std.panic.assert_eq(result.exit_code, 0i32);
+    std.panic.assert(result.payload.as_str().contains("\".data.shared\" (kind data_rw) (len 4) (align-log2 6)"));
 }

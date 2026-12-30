@@ -150,6 +150,12 @@ fn member_nodes(input: UnitInput, owner: DeclId, variants: bool) -> ?Vec<luna_hi
 -- projecting a list on an open instance.
 fn fixed_member_attributes(fc: *Fcu, input: UnitInput, subject: TermId, variants: bool) -> bool {
     let owner? = head(fc, subject) else { return false; }
+    if fc.upstream(owner).is_some() {
+        let meta = fc.metadata(owner)! {
+            _ => return false,
+        }
+        return not meta.attributes.members_deferred and variants == (meta.kind == .enumeration);
+    }
     return true while not variants and fc.decls.generated_names(owner).is_some();
     let file? = input.for_decl(owner) else { return false; }
     let nodes? = member_nodes(input, owner, variants) else { return false; }
@@ -426,50 +432,14 @@ where
     HostObserveReply.groups(groups)
 }
 
-fn decl_stable_since(fc: *Fcu, file: UnitInput, owner: luna_hir.HirOwnerRecord) -> ?str {
-    let h = file.hir;
-    for i in 0usize..owner.configs.len_usize() {
-        let row? = h.edge(owner.configs, i) else { continue; }
-        let key? = h.node(row)?.name else { continue; }
-        let ks = fc.strings.get(key).unwrap_or("");
-        continue while ks != "__flurry_stable_since";
-        let val_node? = h.child(row, 0usize) else { continue; }
-        let tok? = h.node(val_node)?.token else { continue; }
-        return fc.strings.get(tok);
+fn decl_stable_since(fc: *Fcu, file: UnitInput, decl: DeclId) -> ?SymId {
+    var binder = sigs.Binder.open(fc, file, decl)! {
+        _ => return null,
     }
-    let attrs_pkg = infra_attrs.package_for(file);
-    for i in 0usize..owner.attrs.len_usize() {
-        let row? = h.edge(owner.attrs, i) else { continue; }
-        let expr? = h.child(row, 0usize) else { continue; }
-        let enode? = h.node(expr) else { continue; }
-        let .expr(e) = enode.element else { continue; }
-        let etag = h.expr_tag(e);
-        if etag == .call {
-            let head? = h.child(expr, 0usize) else { continue; }
-            let name? = h.node(head)?.name else { continue; }
-            let ns = fc.strings.get(name).unwrap_or("");
-            continue while ns != "stable_since";
-            if attrs_pkg is apkg? do {
-                let resolved? = sigs.reference(fc, file, head, name) else { continue; }
-                let src? = file.for_decl(resolved) else { continue; }
-                continue while src.hir.pkg.* != apkg;
-            }
-            let arg? = h.child(expr, 1usize) else { continue; }
-            let tok? = h.node(arg)?.token else { continue; }
-            return fc.strings.get(tok);
-        } else if etag == .object_expr {
-            for j in 0usize..enode.children.len_usize() {
-                let f? = h.child(expr, j) else { continue; }
-                let fname? = h.node(f)?.name else { continue; }
-                let fs = fc.strings.get(fname).unwrap_or("");
-                continue while fs != "__flurry_stable_since";
-                let rhs? = h.child(f, 0usize) else { continue; }
-                let tok? = h.node(rhs)?.token else { continue; }
-                return fc.strings.get(tok);
-            }
-        }
+    let facts = infra_attrs.read(binder.ref)! {
+        _ => return null,
     }
-    null
+    facts.stable_since
 }
 
 fn canonical_symbol_digest(fc: *Fcu, sym: SymId) -> luna_base.Digest128 {
@@ -495,58 +465,75 @@ fn nominal_kind_code(k: luna_pool.NominalKind) -> u32 {
     }
 }
 
+fn source_decl_digest(
+    fc: *Fcu,
+    file: UnitInput,
+    decl: DeclId,
+    stable_since: ?SymId,
+) -> luna_base.Digest128 {
+    let owner? = file.owner(decl) else { return luna_base.Digest128.ZERO; }
+    let version = if stable_since is sym? do { fc.strings.get(sym) } else { null }
+    var h = luna_base.Blake3Hasher.new();
+    h.write_str("luna.abi.decl.v1");
+    let pkg_str = if file.package_name is psym? do {
+        fc.strings.get(psym).unwrap_or("")
+    } else {
+        ""
+    }
+    let mod_str = if file.module_name is msym? do {
+        fc.strings.get(msym).unwrap_or("")
+    } else {
+        ""
+    }
+    h.write_str("source");
+    h.write_u64(pkg_str.len().as(u64));
+    h.write_str(pkg_str);
+    if version is since? do {
+        h.write_u32(1u32);
+        h.write_u64(since.len().as(u64));
+        h.write_str(since);
+    } else {
+        h.write_u32(0u32);
+    }
+    h.write_u64(mod_str.len().as(u64));
+    h.write_str(mod_str);
+
+    -- Walk lexical parent chain by canonical names (never session DeclIds).
+    var chain = Vec<SymId>.new();
+    var cur = owner;
+    for _ in 0usize..32usize {
+        let parent_raw? = cur.lexical_parent else { break; }
+        let parent_id? = file.relocate(parent_raw) else { break; }
+        let parent_owner? = file.owner(parent_id) else { break; }
+        chain.push(parent_owner.name);
+        cur = parent_owner;
+    }
+    h.write_u32(chain.len().as(u32));
+    var ci = chain.len();
+    while ci > 0usize {
+        ci -= 1usize;
+        let ps = fc.strings.get(chain.get(ci).unwrap()).unwrap_or("");
+        h.write_u64(ps.len().as(u64));
+        h.write_str(ps);
+    }
+    let name = fc.strings.get(owner.name).unwrap_or("");
+    h.write_u64(name.len().as(u64));
+    h.write_str(name);
+    h.write_u32(owner.item_tag'bitvec.as(u32));
+    h.finish_128()
+}
+
 fn canonical_decl_digest(fc: *Fcu, decl: DeclId, input: ?UnitInput) -> luna_base.Digest128 {
     var h = luna_base.Blake3Hasher.new();
     h.write_str("luna.abi.decl.v1");
+    if fc.metadata(decl) is record! do {
+        let digest = record.attributes.abi_digest;
+        return digest while digest != luna_base.Digest128.ZERO;
+    }
     if input is scope? do {
         if scope.for_decl(decl) is file? do {
-            if file.owner(decl) is owner? do {
-                let pkg_str = if file.package_name is psym? do {
-                    fc.strings.get(psym).unwrap_or("")
-                } else {
-                    ""
-                }
-                let mod_str = if file.module_name is msym? do {
-                    fc.strings.get(msym).unwrap_or("")
-                } else {
-                    ""
-                }
-                h.write_str("source");
-                h.write_u64(pkg_str.len().as(u64));
-                h.write_str(pkg_str);
-                if decl_stable_since(fc, file, owner) is since? do {
-                    h.write_u32(1u32);
-                    h.write_u64(since.len().as(u64));
-                    h.write_str(since);
-                } else {
-                    h.write_u32(0u32);
-                }
-                h.write_u64(mod_str.len().as(u64));
-                h.write_str(mod_str);
-
-                -- Walk lexical parent chain by canonical names (never session DeclIds).
-                var chain = Vec<SymId>.new();
-                var cur = owner;
-                for _ in 0usize..32usize {
-                    let parent_raw? = cur.lexical_parent else { break; }
-                    let parent_id? = file.relocate(parent_raw) else { break; }
-                    let parent_owner? = file.owner(parent_id) else { break; }
-                    chain.push(parent_owner.name);
-                    cur = parent_owner;
-                }
-                h.write_u32(chain.len().as(u32));
-                var ci = chain.len();
-                while ci > 0usize {
-                    ci -= 1usize;
-                    let ps = fc.strings.get(chain.get(ci).unwrap()).unwrap_or("");
-                    h.write_u64(ps.len().as(u64));
-                    h.write_str(ps);
-                }
-                let name = fc.strings.get(owner.name).unwrap_or("");
-                h.write_u64(name.len().as(u64));
-                h.write_str(name);
-                h.write_u32(owner.item_tag'bitvec.as(u32));
-                return h.finish_128();
+            if file.owner(decl).is_some() {
+                return source_decl_digest(fc, file, decl, decl_stable_since(fc, file, decl));
             }
         }
     }
@@ -1711,6 +1698,23 @@ where
     {
         let owner? = d else { return failed(); }
         let variants = selector == RawOp.ENUM_VARIANT_ATTRIBUTES.as(u32);
+        if fc.upstream(owner).is_some() {
+            let meta = infra_attrs.mounted_header(pt, owner)! {
+                _ => return failed(),
+            }
+            return failed() while variants != (meta.kind == .enumeration);
+            if not meta.attributes.members_deferred {
+                let count = meta.fields.len_usize();
+                let packed? = meta.attributes.members else { return generated_attributes(fc, count); }
+                var values = Vec<ComptimeVal>.with_capacity(count);
+                for i in 0usize..count {
+                    let raw? = fc.pool.extra_word(packed, 2usize + i * 2usize) else { return failed(); }
+                    let value? = TermId.from_raw(raw) else { return failed(); }
+                    values.push(ComptimeVal.from_term_id(value));
+                }
+                return .items(values);
+            }
+        }
         if not variants {
             if fc.decls.generated_names(owner) is names? do {
                 let count = fc.field_count(owner);
@@ -2018,13 +2022,19 @@ where
         }
         return .items(out);
     }
+    if selector == luna_comptime.SEL_NEWTYPE_REPRESENTATION.as(u32) {
+        return failed() while not (fc.pool.tag_of(t) matches .nominal or .nominal_nullary);
+        let owner? = d else { return failed(); }
+        let md = fc.metadata(owner)! {
+            _ => return failed(),
+        }
+        return failed() while md.kind != .transparent or fc.field_count(owner) != 1usize;
+        -- Substitute the nominal arguments without unwrapping a second newtype.
+        let fields? = members(fc, t, false, source.*) else { return failed(); }
+        let repr? = fields.get(0usize) else { return failed(); }
+        return .ready(repr);
+    }
     selector match {
-        4u32 => {
-            let owner? = d else { return failed(); }
-            let first? = fc.field_type(owner, 0usize) else { return failed(); }
-            .ready(ComptimeVal.from_term_id(first))
-        },
-
         6u32..=9u32 => {
             return failed() while selector >= 8u32 and fc.pool.tag_of(t) != RawTermTag.record;
             let fields? = members(
@@ -2232,6 +2242,30 @@ test multilevel_enum_reflection_and_header_names_use_full_dotted_paths {
         luna_base.emit_diag(d) => std.panic.panic("ok {} {}", d.code.number, d.message.as_str()),
     }
     std.panic.assert_eq(val.unwrap(), TermId.val_true);
+}
+
+test newtype_representation_preserves_the_inner_nominal_and_rejects_structs {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let source = "newtype Inner = u32; newtype Outer = Inner; struct Single { value: Inner, }";
+    let file = expr_tests.frontend(source, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u16);
+    infra_tests.register(input, pt.ref);
+    let op = RawOp.reflect_unary.code();
+    let sel = luna_comptime.SEL_NEWTYPE_REPRESENTATION.as(u32);
+    let inner = infra_tests.find(fc.ref, input, "Inner");
+    let outer = infra_tests.find(fc.ref, input, "Outer");
+    let single = infra_tests.find(fc.ref, input, "Single");
+    let a = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, inner.raw_u32());
+    let b = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, outer.raw_u32());
+    let s = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, single.raw_u32());
+    let reply = query(pt.ref, op, sel, b, u32.MAX, u32.MAX, input);
+    let .ready(value) = reply else { std.panic.panic("missing newtype representation"); }
+    std.panic.assert_eq(value.as_term_id().unwrap(), a);
+    std.panic.assert(a != b and a != TermId.ty_u32);
+    std.panic.assert(query(pt.ref, op, sel, s, u32.MAX, u32.MAX, input) matches .failed(_));
 }
 
 test layout_queries_unpublished_hir_then_uses_published_fields {

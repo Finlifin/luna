@@ -566,8 +566,9 @@ test total_packed_bit_struct_allows_safe_bitvec_cast_and_rejects_partial {
     let ok =
         "pub typealias ArbitraryWidthInteger<width: Integer, .signed: bool = false> = .ArbitraryWidthInteger'builtin<width, .signed = signed>; "
         "pub typealias u7 = ArbitraryWidthInteger<7>; "
-        "pub const bit = { __flurry_packed_mode: .bit } "
-        "^attrs.packed.bit struct Flags { a: bool, b: u7, } "
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub const bit: Object = entry(Symbol, .__flurry_packed_mode, .bit); "
+        "^bit struct Flags { a: bool, b: u7, } "
         "fn run(raw: u8) -> Flags { raw'bitvec.as(Flags) }";
     let _ = expr_tests.program(ok, code.ref, .builtin_protocols = true, .attrs_protocols = true)! {
         err => std.panic.panic("total packed.bit cast failed {} {}", code, err'tag_name),
@@ -575,13 +576,14 @@ test total_packed_bit_struct_allows_safe_bitvec_cast_and_rejects_partial {
 
     -- Negative: packed.bit struct containing `char` has invalid bit patterns and still requires `unsafe`.
     let bad =
-        "pub const bit = { __flurry_packed_mode: .bit } "
-        "^attrs.packed.bit struct WithChar { c: char, } "
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub const bit: Object = entry(Symbol, .__flurry_packed_mode, .bit); "
+        "^bit struct WithChar { c: char, } "
         "fn run(raw: u32) -> WithChar { raw'bitvec.as(WithChar) }";
     std
         .panic
         .assert(
-            expr_tests.program(bad, code.ref, .attrs_protocols = true)
+            expr_tests.program(bad, code.ref, .builtin_protocols = true, .attrs_protocols = true)
                 matches error ElabErr.InvalidExpression,
         );
 }

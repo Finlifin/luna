@@ -138,6 +138,7 @@ struct DeclColumns {
     fields: Vec<TermId>,
     field_names: Vec<SymId>,
     field_public: Vec<bool>,
+    field_volatile: Vec<bool>,
     field_alignments: Vec<u32>,
     associated: Vec<DeclId>,
     summary_extra: Vec<u32>,
@@ -175,6 +176,7 @@ impl DeclColumns {
             fields: Vec<TermId>.new(),
             field_names: Vec<SymId>.new(),
             field_public: Vec<bool>.new(),
+            field_volatile: Vec<bool>.new(),
             field_alignments: Vec<u32>.new(),
             associated: Vec<DeclId>.new(),
             summary_extra: Vec<u32>.new(),
@@ -232,6 +234,7 @@ impl DeclColumns {
             self.fields.buffer(),
             self.field_names.buffer(),
             self.field_public.buffer(),
+            self.field_volatile.buffer(),
             self.field_alignments.buffer(),
         );
 
@@ -384,6 +387,11 @@ impl DeclColumns {
                         .public_member = entry.public_member,
                     )!;
             let index = self.local_index(id).unwrap();
+            -- A skipped header has no materialized projection. Distinguish
+            -- this from a checked declaration with an empty attribute set.
+            let pending = not (owner.attrs.is_empty() and owner.configs.is_empty());
+            self.meta[index].attributes.deferred.* = pending;
+            self.meta[index].attributes.forward_alias.* = owner.item_tag == .typealias_def and not pending;
             self.meta[index].inherent_member.* = entry.inherent_member;
             self.meta[index].is_module.* = owner.item_tag matches .mod_def or .mod_decl;
             self.meta[index].is_struct.* = owner.item_tag == .struct_def;
@@ -566,6 +574,10 @@ impl DeclColumns {
             }
         }
         self.meta[i].minimum_alignment.* = minimum_alignment;
+        for _ in 0usize..r.len_usize() {
+            self.field_volatile.push(false);
+        }
+        self.meta[i].has_volatile_fields.* = false;
         self.meta[i].has_field_alignment.* = aligned_fields;
         self.meta[i].fields.* = r;
         self.meta[i].encoding.* = encoding;

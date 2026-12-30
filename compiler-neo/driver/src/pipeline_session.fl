@@ -18,6 +18,7 @@ use luna_fcu.Fcu;
 use luna_iir.{IirUnit, MonoKey, PhysicalCodegenKey, RawIirOp, RuntimeEnvShapeId}
 use luna_pool.{RawTermTag, RuntimeEnvId, TermId, TypeId, TypeRef}
 use requests.{DriverErr, SessionOptions}
+use std.collections.HashMap;
 use std.prelude.*;
 
 struct Projection {
@@ -105,12 +106,18 @@ fn callback_signature(
 
 -- Interface validation runs after the declaration and constant barriers,
 -- independently of whether this request will demand any concrete IIR.
-fn discover(fc: *Fcu, inputs: *Vec<luna_elab.UnitInput>) -> !DriverErr Vec<Projection>
+fn discover(
+    fc: *Fcu,
+    inputs: *Vec<luna_elab.UnitInput>,
+    scope: *luna_resolve.ResolvedPackageSet,
+) -> !DriverErr Plan
 where
     requires separated(fc, inputs.buffer()),
 {
-    var plan = Vec<Projection>.new();
-    var marked = std.collections.HashMap<DeclId, bool>.new();
+    var plan = Plan {}
+    var marked = HashMap<DeclId, bool>.new();
+    var local = HashMap<DeclId, native_attrs.Policy>.new();
+    var modules = HashMap<luna_base.ModuleId, DeclId>.new();
     var pending = Vec<Tuple<DeclId, DeclId>>.new();
     var pt = luna_fcu.PerThread<fc>.new(0u16);
 
@@ -118,9 +125,15 @@ where
         let input = inputs[i].*;
         for j in 0usize..input.range.len_usize() {
             let owner = input.hir.owners_slice()[j].*;
-            continue while owner.attrs.is_empty() and owner.configs.is_empty();
-
             let d = input.decl(j).unwrap();
+            if owner.item_tag matches .mod_def or .mod_decl {
+                if scope.tree.local(owner.module, owner.name) is entry? do {
+                    if entry.target is .module_ref(child) do {
+                        let _ = modules.insert(child, d);
+                    }
+                }
+            }
+            continue while owner.attrs.is_empty() and owner.configs.is_empty();
             let attrs = luna_elab.pipeline_attributes(pt.ref, input, d)! {
                 _ =>
                     return error codegen
@@ -133,11 +146,68 @@ where
             }
 
             if attrs.enabled {
+                if callback_signature(fc, input, d, d).is_none() {
+                    return error codegen.failure(
+                        fc,
+                        d,
+                        "pipeline callback",
+                        "expected comptime fn(meta.compilation.IIR.Func) returning void or !CompileErr void",
+                    );
+                }
                 let _ = marked.insert(d, true);
             }
 
-            if attrs.projection is callback? do {
-                pending.push((d, callback));
+            let policy = native_attrs.checked_policy(pt.ref, input, d, attrs)!;
+            if not policy.is_empty() {
+                let _ = local.insert(d, policy);
+            }
+        }
+    }
+
+    -- A mod declaration in another file owns its contents through the
+    -- resolver's module identity. Lexical parents cover inline and nested
+    -- scopes, including methods declared inside an impl.
+    plan.has_callbacks = not marked.is_empty();
+    return plan while local.is_empty();
+    for i in 0usize..inputs.len() {
+        let input = inputs[i].*;
+        for j in 0usize..input.range.len_usize() {
+            let owner = input.hir.owners_slice()[j].*;
+            let module = owner.item_tag matches .mod_def or .mod_decl;
+            let data = owner.item_tag == .static_def;
+            let function = (owner.item_tag matches .fn_def or .fn_decl)
+                and not owner.modifiers.is_comptime;
+            continue while not module and not data and not function;
+            let d = input.decl(j).unwrap();
+            var policy = local.get(d).unwrap_or(native_attrs.Policy {});
+            var cursor = owner;
+            var source = input;
+            var remaining = scope.tree.module_count() + input.range.len_usize();
+            while true {
+                let parent = if cursor.lexical_parent is raw? do {
+                    source.relocate(raw)
+                } else {
+                    modules.get(cursor.module)
+                }
+                let id? = parent else { break; }
+                return error codegen.failure(fc, d, "pipeline attributes", "cyclic owner chain")
+                    while remaining == 0usize;
+                remaining -= 1usize;
+                source = input.for_decl(id).ok_or(DriverErr.CompilationFailed)!;
+                cursor = source.owner(id).ok_or(DriverErr.CompilationFailed)!;
+                if cursor.item_tag matches .mod_def or .mod_decl {
+                    if local.get(id) is inherited? do {
+                        policy.inherit(fc, d, inherited, data)!;
+                    }
+                }
+            }
+            if function and owner.item_tag == .fn_def {
+                if policy.projection is callback? do {
+                    pending.push((d, callback));
+                }
+            }
+            if not policy.is_empty() {
+                let _ = plan.policies.insert(d, policy);
             }
         }
     }
@@ -159,7 +229,7 @@ where
                 );
         }
 
-        plan.push(job);
+        plan.jobs.push(job);
     }
     plan
 }
@@ -317,6 +387,7 @@ fn hydrate_single_file(
     path: str,
     sources: ?*source_map.SourceMap,
     original_files: usize,
+    links: Slice<?DeclId>,
 ) -> !DriverErr luna_hir.FileHir {
     -- The publisher prepares every template before sealing the complete
     -- symbol remap. A hit has already interned decoded strings and operator
@@ -333,8 +404,25 @@ fn hydrate_single_file(
         _ => return error DriverErr.CompilationFailed,
     }
     var tree = frontend.parse(tokens.ref, pool, diags.ref);
-    let hir = lowering.lower(tree.ref, scope, pool, pkg, module, diags.ref);
-    luna_elab.prepare_literals(fc, luna_elab.UnitInput.new(hir.ref, range).unwrap());
+    -- A missing or rejected template must reproduce the published binder
+    -- layout. Resolve external where templates through the mounted owner
+    -- links before preparing literals or scanning dependencies.
+    var files = Vec<luna_hir.FileHir>.new();
+    files.push(lowering.lower(tree.ref, scope, pool, pkg, module, diags.ref));
+    return error DriverErr.CacheCorrupted while frontend.has_errors(diags.ref);
+    let expanded = luna_elab.expand_where_templates(fc, files.as_slice(), .links = links)# {
+        luna_base.emit_diag(d) => frontend.record(diags.ref, d),
+    }
+    if (expanded matches error _) or frontend.has_errors(diags.ref) {
+        diags.reverse();
+        while diags.pop() is d? do {
+            fc.report(d);
+        }
+        return error DriverErr.CompilationFailed;
+    }
+    let hir = files.pop().unwrap();
+    let input = luna_elab.UnitInput.new(hir.ref, range).ok_or(DriverErr.CacheCorrupted)!;
+    luna_elab.prepare_literals(fc, input);
     hir
 }
 
@@ -769,6 +857,7 @@ fn hydrate_closure(
                         entry_path.as_str(),
                         sources,
                         original_files,
+                        links.as_slice(),
                     )!;
                 scan_hir_refs(
                     hir.ref,
@@ -835,6 +924,7 @@ fn hydrate_closure(
                             u_path.as_str(),
                             sources,
                             original_files,
+                            links.as_slice(),
                         )!;
                     scan_hir_refs(
                         u_hir.ref,
@@ -871,6 +961,7 @@ fn hydrate_closure(
                         u_path.as_str(),
                         sources,
                         original_files,
+                        links.as_slice(),
                     )!;
                 scan_hir_refs(
                     u_hir.ref,
@@ -921,7 +1012,15 @@ fn hydrate_closure(
             continue while complete and upstream_derived[didx].hydrated.*;
             var problems = Vec<luna_base.CompilerDiag>.new();
             var expanded =
-                derivations.expand(fc, files.as_slice(), problems.ref, .only_file = target_file)!;
+                derivations.expand(
+                    fc,
+                    files.as_slice(),
+                    problems.ref,
+                    .ranges = ranges.as_slice(),
+                    .links = links,
+                    .only_file = target_file,
+                )!;
+            return error DriverErr.CacheCorrupted while not problems.is_empty();
             expanded.reverse();
             var ord = 0usize;
             while expanded.pop() is restored? do {
@@ -1313,6 +1412,8 @@ where
 }
 
 struct Plan {
+    has_callbacks: bool = false,
+    policies: HashMap<DeclId, native_attrs.Policy> = HashMap<DeclId, native_attrs.Policy>.new(),
     jobs: Vec<Projection> = Vec<Projection>.new(),
     sources: ?Sources = null,
     artifacts: Vec<requests.ProjectionArtifact> = Vec<requests.ProjectionArtifact>.new(),
@@ -1491,6 +1592,56 @@ fn prepare_verified(
 
 fn describe_test_type(t: TypeRef) -> String = std.fmt.format("type({})", t.core.raw_u32());
 
+test rejected_upstream_template_derives_expanded_parameters_from_source {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var map = source_map.SourceMap.new();
+    let path = "mounted.fl";
+    let file =
+        map.add(
+            path,
+            "pub template where pair_types { T, .U: Type = T, } "
+            "pub struct Pair where use pair_types { a: T, b: U, }",
+        );
+    var diags = Vec<luna_base.CompilerDiag>.new();
+    var tokens = frontend.scan<map.ref, file>(fc.ref.strings, diags.ref).unwrap();
+    var tree = frontend.parse(tokens.ref, fc.ref.strings, diags.ref);
+    let pkg = luna_base.PackageId.new(0u16).unwrap();
+    let name = fc.ref.strings.intern("mounted").unwrap();
+    var scope = lowering.resolve(tree.ref, fc.ref.strings, pkg, name, diags.ref).unwrap();
+    let module = scope.tree.module_for_file(file).unwrap();
+    var index = HydrationIndex {};
+    let range = ExtraSlice.new(0u32, 2u32).unwrap();
+    -- A recorded but empty snapshot exercises the rejected-cache path.
+    let _ = index.templates.insert(0usize, ExtraSlice.EMPTY);
+    let hir =
+        hydrate_single_file(
+            index.ref,
+            range,
+            scope.ref,
+            fc.ref,
+            file,
+            pkg,
+            module,
+            path,
+            map.ref,
+            1usize,
+            Slice<?DeclId>.empty(),
+        ).unwrap();
+    let root = hir.owners_slice()[1usize].node.*;
+    var parameters = 0usize;
+    for i in 0usize..hir.node(root).unwrap().children.len_usize() {
+        let child = hir.child(root, i).unwrap();
+        let node = hir.node(child).unwrap();
+        std.panic.assert(not (node.element matches .clause(.where_use)));
+        continue while not (node.element matches .clause(.clause_parameter));
+        if parameters == 1usize {
+            std.panic.assert(node.parameter_flags().is_optional and node.children.len() == 2u32);
+        }
+        parameters += 1usize;
+    }
+    std.panic.assert_eq(parameters, 2usize);
+}
+
 test only_verified_iir_can_supply_a_comptime_pipeline_snapshot {
     let decl = DeclId.new(0u32).unwrap();
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
@@ -1552,14 +1703,14 @@ test pipeline_contracts_are_checked_even_when_no_iir_is_requested {
     use engine.DriverEngine;
     let path = std.fmt.format("/tmp/luna-projection-{}.fl", std.process.id());
     var engine = DriverEngine.new(SessionOptions.default_options());
-    let req = requests.SemanticRequest { path: path.as_str() }
+    let req = requests.SemanticRequest { path: path.as_str(), sysroot: "library" }
     let invalid = [
-        "^{__flurry_pipeline:true} fn runtime() {}",
-        "comptime fn callback(ir:u32) {} ^{__flurry_pipeline_projection:callback} fn target() {}",
-        "^{__flurry_pipeline:true} comptime fn callback(ir:u32) {} const domain = "
-        "{__flurry_pipeline_projection:callback} ^domain fn target() {}",
-        "struct Func {} ^{__flurry_pipeline:true} comptime fn callback(ir:Func) {} "
-        "^{__flurry_pipeline_projection:callback} fn target() {}",
+        "^attrs.compilation.pipeline fn runtime() {}",
+        "comptime fn callback(ir:u32) {} ^attrs.compilation.project(callback) fn target() {}",
+        "^attrs.compilation.pipeline comptime fn callback(ir:u32) {} const domain = "
+        "attrs.compilation.project(callback); ^domain fn target() {}",
+        "struct Func {} ^attrs.compilation.pipeline comptime fn callback(ir:Func) {} "
+        "^attrs.compilation.project(callback) fn target() {}",
     ];
     for i in 0usize..invalid.len() {
         engine.set_overlay(req.path, invalid[i].*).unwrap();
@@ -1571,50 +1722,26 @@ test pipeline_contracts_are_checked_even_when_no_iir_is_requested {
     engine
         .set_overlay(
             req.path,
-            "^{__flurry_pipeline:true} comptime fn available(x:u32) {} ^{pipeline:true} fn target() {}",
+            "^attrs.compilation.pipeline comptime fn available(ir:meta.compilation.IIR.Func) {} ^{pipeline:true} fn target() {}",
         )
         .unwrap();
     let result = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(result.exit_code, 0i32);
 }
 
-fn install_pipeline_bindings(engine: *engine.DriverEngine) {
-    engine
-        .set_overlay(
-            "compiler-neo/driver/fixtures/wave5/sysroot/meta/lib.fl",
-            "pub pure comptime fn body(id:usize) -> ?str { .iir_func_body_sexpr'builtin(id) } pub "
-            "comptime fn send(id:usize,k:str,n:str,c:str) -> bool { "
-            ".iir_emit_artifact'builtin(id,k,n,c) } pub mod prelude {} pub mod compilation { pub enum "
-            "CompileErr { Failed, } pub mod IIR { private struct Seal {} pub struct Func { "
-            "raw_id:usize, raw_name:str, raw_param_count:usize, raw_is_frozen:bool, seal:Seal, } pub "
-            "comptime fn publish(ir:Func) { if meta.body(ir.raw_id) is text? do { let _ = "
-            "meta.send(ir.raw_id, \"frozen\", ir.raw_name, text); } } } }",
-        )
-        .unwrap();
-    engine
-        .set_overlay(
-            "compiler-neo/driver/fixtures/wave5/sysroot/attrs/lib.fl",
-            "pub mod prelude {} pub mod purity { pub const value_receiver = "
-            "{__flurry_value_receiver:true} } pub mod compilation { pub const pipeline = "
-            "{__flurry_pipeline:true} }",
-        )
-        .unwrap();
-}
-
 test pipeline_projection_accepts_an_evaluated_constant_and_the_registered_handle {
     use engine.DriverEngine;
     let path = std.fmt.format("/tmp/luna-projection-accepted-{}.fl", std.process.id());
     var driver = DriverEngine.new(SessionOptions.default_options());
-    install_pipeline_bindings(driver.ref);
     let req = requests.SemanticRequest {
         path: path.as_str(),
-        sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
+        sysroot: "library",
     }
     driver
         .set_overlay(
             req.path,
             "^attrs.compilation.pipeline comptime fn emit(ir:meta.compilation.IIR.Func) -> "
-            "!meta.compilation.CompileErr void {} const project = {__flurry_pipeline_projection:emit} "
+            "!meta.compilation.CompileErr void {} const project = attrs.compilation.project(emit); "
             "^project fn calculate(value:u32) -> u32 { value }",
         )
         .unwrap();
@@ -1629,16 +1756,15 @@ test pipeline_dispatch_publishes_only_successful_verified_instances {
     use engine.DriverEngine;
     let path = std.fmt.format("/tmp/luna-projection-run-{}.fl", std.process.id());
     var driver = DriverEngine.new(SessionOptions.default_options());
-    install_pipeline_bindings(driver.ref);
     let req = requests.SemanticRequest {
         path: path.as_str(),
-        sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
+        sysroot: "library",
     }
     driver
         .set_overlay(
             req.path,
-            "^attrs.compilation.pipeline comptime fn emit(ir:meta.compilation.IIR.Func) { "
-            "meta.compilation.IIR.publish(ir); } const project = {__flurry_pipeline_projection:emit} "
+            "^attrs.compilation.pipeline comptime fn emit(ir:meta.compilation.IIR.Func) -> !meta.compilation.CompileErr void { "
+            "let token = meta.compilation.IIR.access(ir)!; token.emit_artifact(\"frozen\", ir.name(), token.body_sexpr()!)!; } const project = attrs.compilation.project(emit); "
             "^project fn calculate(value:u32) -> u32 { value }",
         )
         .unwrap();
@@ -1664,8 +1790,8 @@ test pipeline_dispatch_publishes_only_successful_verified_instances {
         .set_overlay(
             req.path,
             "^attrs.compilation.pipeline comptime fn emit(ir:meta.compilation.IIR.Func) -> "
-            "!meta.compilation.CompileErr void { meta.compilation.IIR.publish(ir); return error "
-            "meta.compilation.CompileErr.Failed; } ^{__flurry_pipeline_projection:emit} fn "
+            "!meta.compilation.CompileErr void { let token = meta.compilation.IIR.access(ir)!; token.emit_artifact(\"frozen\", ir.name(), token.body_sexpr()!)!; return error "
+            "meta.compilation.CompileErr.Failed; } ^attrs.compilation.project(emit) fn "
             "calculate(value:u32) -> u32 { value }",
         )
         .unwrap();
@@ -1684,19 +1810,18 @@ test pipeline_dispatch_reaches_nested_declarations_and_concrete_call_edges {
     use engine.DriverEngine;
     let path = std.fmt.format("/tmp/luna-projection-mono-{}.fl", std.process.id());
     var driver = DriverEngine.new(SessionOptions.default_options());
-    install_pipeline_bindings(driver.ref);
     let req = requests.SemanticRequest {
         path: path.as_str(),
-        sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
+        sysroot: "library",
     }
     driver
         .set_overlay(
             req.path,
             "^attrs.compilation.pipeline comptime fn emit(ir:meta.compilation.IIR.Func) -> "
-            "!meta.compilation.CompileErr void { meta.compilation.IIR.publish(ir); } const project = "
-            "{__flurry_pipeline_projection:emit} ^project pub fn identity(value:T) -> T where T { "
-            "value } pub fn public_entry(value:u32) -> u32 { identity(value) } mod private_namespace "
-            "{ ^{__flurry_pipeline_projection:emit} fn nested(x:u32) -> u32 { x } }",
+            "!meta.compilation.CompileErr void { let token = meta.compilation.IIR.access(ir)!; token.emit_artifact(\"frozen\", ir.name(), token.body_sexpr()!)!; } const project = "
+            "attrs.compilation.project(emit); ^project pub fn identity(value:T) -> T where T { "
+            "value } pub fn public_entry(value:u32) -> u32 { identity(value) } "
+            "^attrs.compilation.project(emit) mod private_namespace { fn nested(x:u32) -> u32 { x } }",
         )
         .unwrap();
     let result = driver.execute_semantic(.dump_cmd(.iir), req).unwrap();

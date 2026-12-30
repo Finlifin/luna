@@ -362,17 +362,50 @@ test function_type_preserves_the_bound_abi_symbol {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
-            "pub pure comptime fn abi(name: Symbol) -> Object { { __flurry_abi: name } } typealias "
-            "Invoke = ^attrs.abi(.c) unsafe fn(i32) -> u8;",
+            "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+            "pub pure comptime fn abi(name: Symbol) -> Object { entry(Symbol, .__flurry_abi, name) } typealias "
+            "Invoke = ^abi(.c) unsafe fn(i32) -> u8;",
             fc.ref.strings,
         );
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     input.attrs_root = file.module;
+    input.builtin_root = file.module;
     let sig = registered_signature(fc.ref, input, "Invoke");
     let core = sigs.function_core(fc.ref, sig).unwrap();
     std
         .panic
         .assert_eq(fc.ref.pool.extra_word(core, 4usize), fc.ref.strings.lookup("c").unwrap().raw_u32());
+}
+
+test callable_type_arguments_preserve_the_checked_abi {
+    let prefix =
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pure comptime fn convention(name: Symbol) -> Object { entry(Symbol, .__flurry_abi, name) } "
+        "typealias Callback = ^convention(.system) fn(usize, *i32) -> usize; "
+        "fn load(comptime T: Type) -> T; ";
+    let cases = [
+        "fn run() -> Callback { load(^convention(.system) fn(usize, *i32) -> usize) }",
+        "fn run() -> fn(u8) -> u8 { load(^{note:true} fn(u8) -> u8) }",
+        "fn run() -> Callback { load(^convention(.c) fn(usize, *i32) -> usize) }",
+        "fn run() -> Callback { load(^convention(.c) ^convention(.system) fn(usize, *i32) -> usize) }",
+        "fn run() -> u8 { ^convention(.system) 1u8 }",
+    ];
+    for i in 0usize..cases.len() {
+        let text = std.fmt.format("{}{}", prefix, cases[i].*);
+        var code = 0u16;
+        let checked = expr_tests.program(
+            text.as_str(),
+            code.ref,
+            .builtin_protocols = true,
+            .attrs_protocols = true,
+            .load_bindings = true,
+        );
+        if i < 2usize {
+            let _ = checked.unwrap();
+        } else {
+            std.panic.assert(checked matches error _);
+        }
+    }
 }
 
 test nested_enum_variants_collect_only_data_payloads {
@@ -1962,16 +1995,17 @@ test discrete_pattern_variants_follow_three_way_shape_and_domain_rules {
         frontend(
             "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; "
             "pub typealias Bits<n: Integer> = .BitVec'builtin<n>; "
-            "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
-            "pub pure comptime fn width(n: usize) -> Object = { __flurry_enum_width: n } "
-            "pub const discrete_tag = { __flurry_enum_discrete_tag: true } "
+            "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+            "pub pure comptime fn base_type(t: Type) -> Object = entry(Type, .__flurry_enum_base_type, t); "
+            "pub pure comptime fn width(n: usize) -> Object = entry(usize, .__flurry_enum_width, n); "
+            "pub const discrete_tag: Object = entry(bool, .__flurry_enum_discrete_tag, true); "
             "const shapes: comptime fn(Type) -> Seq<Symbol> = .enum_variant_shapes'builtin; "
             "const fnames: comptime fn(Type) -> Seq<Seq<Symbol>> = .enum_variant_field_names'builtin; "
             "const ftypes: comptime fn(Type) -> Seq<Seq<Type>> = .enum_variant_field_types'builtin; "
             "const sym: comptime fn(str) -> Symbol = .str_to_symbol'builtin; "
-            "^attrs.base_type(u16) ^attrs.width(16) ^attrs.discrete_tag "
+            "^base_type(u16) ^width(16) ^discrete_tag "
             "pub enum SlotId { invalid: 0xFFFF, at: 0..0xFFFF, } "
-            "^attrs.base_type(u8) ^attrs.width(8) ^attrs.discrete_tag "
+            "^base_type(u8) ^width(8) ^discrete_tag "
             "pub enum Mode { zero: 0b0000_0000, one: 1..=1, pair: 0b0000_001x, "
             "low_raw: 0b0001xxxx as raw, wild_seg: 0b01 (_: Bits<1>) 00101, high: 0b1 (payload: Bits<7>), } "
             "comptime fn CheckShapes() -> Type { "
@@ -2045,10 +2079,11 @@ test discrete_pattern_variants_follow_three_way_shape_and_domain_rules {
     var bad_fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let bad_file =
         frontend(
-            "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
-            "pub pure comptime fn width(n: usize) -> Object = { __flurry_enum_width: n } "
-            "pub const discrete_tag = { __flurry_enum_discrete_tag: true } "
-            "^attrs.base_type(u16) ^attrs.width(16) ^attrs.discrete_tag "
+            "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+            "pub pure comptime fn base_type(t: Type) -> Object = entry(Type, .__flurry_enum_base_type, t); "
+            "pub pure comptime fn width(n: usize) -> Object = entry(usize, .__flurry_enum_width, n); "
+            "pub const discrete_tag: Object = entry(bool, .__flurry_enum_discrete_tag, true); "
+            "^base_type(u16) ^width(16) ^discrete_tag "
             "pub enum SlotId { invalid: 0xFFFF, at: 0..0xFFFF, } "
             "fn bad() -> SlotId { SlotId.at(0xFFFFu16) }",
             bad_fc.ref.strings,
@@ -2276,12 +2311,12 @@ test extended_variadic_call_collects_properties_for_comptime_const_type_and_reje
     let src =
         "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; "
         "pub const Tuple: pure comptime fn<...Es: Seq<Type>> -> Type = .Tuple'builtin; "
-        "pub trait ExtendedVariadicCollector { "
-        "    comptime fn comptime_extended_variadic_collect(properties: Ps) -> Self where Ps; "
+        "const collector = .lang_comptime_extended_variadic_collector'builtin; ^collector pub comptime trait ComptimeExtendedVariadicCollector { "
+        "    comptime fn extended_variadic_collect(properties: Ps) -> Self where Ps; "
         "} "
         "pub struct Props where V { ok: bool, } "
-        "comptime impl ExtendedVariadicCollector for Props<V> where V { "
-        "    comptime fn comptime_extended_variadic_collect(properties: Ps) -> Props<V> where Ps { "
+        "comptime impl ComptimeExtendedVariadicCollector for Props<V> where V { "
+        "    comptime fn extended_variadic_collect(properties: Ps) -> Props<V> where Ps { "
         "        Props<V> { ok: Ps == Object and V == Type } "
         "    } "
         "} "
@@ -2596,10 +2631,11 @@ test mounted_signatures_preserve_all_collector_slots_and_c_tail {
         var up = Fcu.new(target);
         let hir =
             frontend(
-                "pub pure comptime fn abi(name: Symbol) -> Object { { __flurry_abi: name } } "
+                "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+                "pub pure comptime fn abi(name: Symbol) -> Object { entry(Symbol, .__flurry_abi, name) } "
                 "pub typealias Any = .Any'builtin; "
                 "pub fn route(...p: u8, fixed: bool, ...q: u16) -> u32; "
-                "pub typealias Foreign = ^attrs.abi(.c) unsafe fn(...fixed: u8, ...args: Any) -> u32;",
+                "pub typealias Foreign = ^abi(.c) unsafe fn(...fixed: u8, ...args: Any) -> u32;",
                 up.ref.strings,
             );
         var input = UnitInput.new(hir.ref, ingest_file(up.ref, hir.ref)).unwrap();
@@ -2640,12 +2676,12 @@ test normal_form_arguments_run_the_comptime_collector_before_interning {
     let src =
         "pub struct Seq where T {} "
         "pub const Tuple: pure comptime fn<...Es: Seq<Type>> -> Type = .Tuple'builtin; "
-        "pub trait VariadicCollector { "
-        "    comptime fn comptime_variadic_collect(args: S) -> Self where S; "
+        "const collector = .lang_comptime_variadic_collector'builtin; ^collector pub comptime trait ComptimeVariadicCollector { "
+        "    comptime fn variadic_collect(args: S) -> Self where S; "
         "} "
         "pub struct Batch { accepted: bool, } "
-        "comptime impl VariadicCollector for Batch { "
-        "    comptime fn comptime_variadic_collect(args: S) -> Batch where S { Batch { accepted: true } } "
+        "comptime impl ComptimeVariadicCollector for Batch { "
+        "    comptime fn variadic_collect(args: S) -> Batch where S { Batch { accepted: true } } "
         "} "
         "pub pure comptime fn Pack<...elements: Batch> -> Type; "
         "typealias Static = Pack<u8, bool>; "

@@ -108,6 +108,9 @@ pub fn dump_iir(unit: *IirUnit, pool: *SemanticPool) -> String {
 
             out.push_str(")");
         }
+        if unit.is_volatile_access(id) {
+            out.push_str(" (volatile true)");
+        }
         let view = views.IirInstView<.unit = unit> { id: id }
         let call = view match {
             .call_direct(c) => unit.direct_call(c),

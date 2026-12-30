@@ -380,7 +380,7 @@ test witness_delivery_is_explicit_and_transactional {
         impl_decl: id(88u32),
         trait_decl: iface,
         subject: app(pool, t),
-        phase: .two_phase,
+        phase: .runtime,
         params: 1u32,
     }
     std.panic.assert(index.add_for(pool, entry));
@@ -753,7 +753,6 @@ test comptime_only_cloning_grants_no_runtime_duplication {
     var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     overlay.register(.resource(.clone), ordinary);
-    overlay.register(.comptime_trait(ordinary), staged);
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
     let flags = classify_resource_traits(pt.ref, subject, overlay.ref, inf.ref, ptc.ref).unwrap();
@@ -761,14 +760,12 @@ test comptime_only_cloning_grants_no_runtime_duplication {
     let args = Slice<TypeRef>.empty();
     let attempt =
         select_trait_impl(pt.ref, subject, ordinary, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
-    std
-        .panic
-        .assert_eq(
-            attempt,
-            SelectOutcome.missing_phase { expected: .runtime_phase, impl_decl: entry.impl_decl },
-        );
-    let allowed =
+    std.panic.assert(attempt matches .no_matching_impl);
+    let missing =
         select_trait_impl(pt.ref, subject, ordinary, args, .comptime_phase, overlay.ref, inf.ref, ptc.ref);
+    std.panic.assert(missing matches .no_matching_impl);
+    let allowed =
+        select_trait_impl(pt.ref, subject, staged, args, .comptime_phase, overlay.ref, inf.ref, ptc.ref);
     std.panic.assert_eq(witness(allowed), entry.impl_decl);
 }
 
@@ -1295,4 +1292,40 @@ test blanket_once_excludes_linear_owners_but_keeps_pointer_and_stronger_bounds {
     world.rollback(mark);
     let again = select_trait_impl(pt.ref, ty(rigid), once, args, phase, world.ref, inf.ref, ptc.ref);
     std.panic.assert_eq(witness(again), affine.impl_decl);
+}
+
+test staged_views_check_their_own_stability_witness {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<unit.ref>.new(0u16);
+    var world = ImplOverlay.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+    let subject = ty(TermId.ty_i32);
+    bind(world.ref, .pattern(.list_view), id(1u32), subject);
+    bind(world.ref, .stable(.list_view), id(2u32), subject);
+    std.panic.assert(
+        resolve_pattern_view(pt.ref, subject, .list_view, .comptime_phase, world.ref, inf.ref, ptc.ref).is_none(),
+    );
+
+    let keys = [
+        Protocol.staged(.lang_comptime_list_pattern_view),
+        Protocol.staged(.lang_comptime_stable_list_pattern_view),
+    ];
+    for i in 0usize..keys.len() {
+        let iface = id(3u32 + i.as(u32));
+        world.register(keys[i].*, iface);
+        world.push_local_impl(
+            LocalImplEntry {
+                local_id: iface.raw_u32(),
+                trait_decl: iface,
+                subject: subject,
+                phase: .comptime_phase,
+            },
+        );
+        let view =
+            resolve_pattern_view(pt.ref, subject, .list_view, .comptime_phase, world.ref, inf.ref, ptc.ref)
+                .unwrap();
+        std.panic.assert_eq(view.witness.trait_decl, id(3u32));
+        std.panic.assert_eq(view.is_stable, i == 1usize);
+    }
 }

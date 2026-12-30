@@ -310,7 +310,10 @@ where
             and modify(unit)
             and read(summary_extra, effect_members, param_ordinals),
 {
-    let fn_purity = purity_from_summary(summary, unit);
+    -- A concrete MMIO access overrides optimistic whole-function facts.
+    -- The region bound must admit the P0 nodes on the volatile chain.
+    let has_volatile = unit.has_volatile_access();
+    let fn_purity = if has_volatile { PurityTier.p0 } else { purity_from_summary(summary, unit) }
     let flags = if summary is s? do { s.flags } else { VerifyFlags.EMPTY }
     let is_conservative = flags.conservative_fallback;
     let fn_no_sync = if summary.is_some() { flags.no_sync } else { unit.behavior.no_sync.* }
@@ -599,7 +602,7 @@ where
     var next_disjoint: u32 = 0u32;
     var shared_mem: ?StateChainId = null;
 
-    let need_shared = not unit.behavior.readnone_mem.*;
+    let need_shared = has_volatile or not unit.behavior.readnone_mem.*;
     if need_shared {
         let sid = graph.try_push_state_chain(StateChainKind.mem_disjoint(0u32))!;
         shared_mem = sid;
@@ -611,7 +614,7 @@ where
 
         -- Combine IIR `noalias` attributes with decoded `summary_extra` footprint separation proofs.
         let is_separated = (param.ptr_attrs.noalias or param_globally_separated[i].*) and not is_conservative;
-        let fn_no_writes = unit.behavior.readonly_mem.* or unit.behavior.readnone_mem.*;
+        let fn_no_writes = not has_volatile and (unit.behavior.readonly_mem.* or unit.behavior.readnone_mem.*);
         let is_readonly = param.ptr_attrs.readonly or param_summary_readonly[i].*;
 
         -- Soundness (default-deny): 仅当整函数只读/无内存写，或参数同时具备 readonly + separated/noalias 证明时
@@ -650,14 +653,19 @@ where
         null
     }
 
+    let volatile_chain = if has_volatile {
+        graph.try_push_state_chain(StateChainKind.volatile_mmio)!
+    } else {
+        null
+    }
     StatePartitionPlan<.A = A, .allocator = alloc> {
         fn_purity: fn_purity,
         is_conservative: is_conservative,
-        fn_no_sync: fn_no_sync,
-        fn_no_free: fn_no_free,
+        fn_no_sync: fn_no_sync and not has_volatile,
+        fn_no_free: fn_no_free and not has_volatile,
         io_chain: io_chain,
         shared_mem_chain: shared_mem,
-        volatile_chain: null,
+        volatile_chain: volatile_chain,
         unwind_chain: unwind_chain,
         effect_chain: effect_chain,
         disjoint_count: next_disjoint,

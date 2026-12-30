@@ -330,10 +330,6 @@ where
         self.search.bitwise_clone_ok.* = saved_bitwise_clone;
         result.outcome match {
             .selected(w) => (true, w.kind matches .caller_assumption(_)),
-            -- Classification asks whether a value can be duplicated at
-            -- runtime. A comptime-only witness grants no such permission.
-            -- Actual invocations still report the missing winning phase.
-            .missing_phase { ... } if key matches .clone or .copy => (false, false),
             -- A negative marker suppresses field-derived evidence even for
             -- an empty aggregate. Apply the fallback per constraint branch.
             .no_matching_impl
@@ -1006,7 +1002,7 @@ test projection_owns_linear_fields_only_under_active_constructor_evidence {
     std.panic.assert(not pointer.is_linear);
 }
 
-test dual_candidates_read_the_declared_phase_of_a_projected_payload {
+test independent_candidates_do_not_share_projected_payload_evidence {
     use luna_fcu.{ImplEntry, ImplIndexBuilder}
     var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let pool = unit.ref.pool;
@@ -1015,6 +1011,7 @@ test dual_candidates_read_the_declared_phase_of_a_projected_payload {
     let member = table.add();
     let runtime = table.add();
     let staged = table.add();
+    std.panic.assert(table.set_call_attributes(staged, null, true));
     std.panic.assert(table.set_associated(provider, [member].as_slice()));
 
     let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
@@ -1046,7 +1043,6 @@ test dual_candidates_read_the_declared_phase_of_a_projected_payload {
     var world = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
-    world.register(.comptime_trait(runtime), staged);
     protocol_tests.bind(world.ref, .resource(.clone), runtime, payload);
     world
         .push_assumption(
@@ -1066,16 +1062,14 @@ test dual_candidates_read_the_declared_phase_of_a_projected_payload {
             .select_trait_impl(
                 pt.ref,
                 projected,
-                runtime,
+                staged,
                 empty,
                 .comptime_phase,
                 world.ref,
                 inf.ref,
                 ptc.ref,
             );
-    std
-        .panic
-        .assert_eq(choice, SelectOutcome.missing_phase { impl_decl: ordinary, expected: .comptime_phase });
+    std.panic.assert_eq(choice, SelectOutcome.no_matching_impl);
 }
 
 test enum_resource_evidence_checks_payloads_without_inventing_record_obligations {
@@ -1187,14 +1181,9 @@ test integer_resource_contracts_preserve_phase_and_ownership_checks {
         .push_local_impl(
             LocalImplEntry { local_id: 9u32, trait_decl: copy, subject: field, phase: .comptime_phase },
         );
-    let shadowed = classify_resource_traits(pt.ref, field, overlay.ref, inf.ref, ptc.ref).unwrap();
-    std.panic.assert(not shadowed.is_copy);
-    std
-        .panic
-        .assert(
-            classify_resource_traits(pt.ref, value, overlay.ref, inf.ref, ptc.ref)
-                matches error ResourceErr.InvalidCopy(_, _),
-        );
+    -- Malformed evidence cannot silently become a valid scalar marker.
+    std.panic.assert(classify_resource_traits(pt.ref, field, overlay.ref, inf.ref, ptc.ref)
+        matches error ResourceErr.Unresolved(_, _, .invalid_image(.InvalidRecord)));
     overlay.rollback(mark);
     std.panic.assert(decls.set_fields(flags, [unsigned, owned.core].as_slice()));
     std
@@ -1350,7 +1339,7 @@ test copy_marker_follows_resource_evidence_after_explicit_selection {
         .panic
         .assert(
             solver.select_trait_impl(pt.ref, addr, copy, empty, runtime, world.ref, inf.ref, ptc.ref)
-                matches .missing_phase { ... },
+                matches .invalid_image(.InvalidRecord),
         );
     world.rollback(mark);
     world

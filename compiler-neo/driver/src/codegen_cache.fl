@@ -150,7 +150,8 @@ const INC_MAGIC_3: u8 = 78u8; -- 'N'
 -- v5 uses owner-scoped helper symbols and has no global serial cursor.
 -- v6 binds cached verification to projection members and applications.
 -- v7 records external `@builtin.include_str`/`include_bytes` dependencies.
-const INC_VERSION: u32 = 7u32;
+-- v8 rejects verification products built before checked comptime purity.
+const INC_VERSION: u32 = 8u32;
 
 const INC_OWNER_PLAIN_FN: u8 = 1u8;
 const INC_OWNER_PUB: u8 = 2u8;

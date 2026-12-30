@@ -748,8 +748,7 @@ fn associated_value(b: *Binder, decl: DeclId, body: HirNodeId, .publish: bool = 
     fc.pool.application(RawTermTag.val_fn, decl, captures.as_slice())
 }
 
--- A method or a declaration owned by the other phase has no substitution
--- in this impl. Keep the member's own unresolved projection in that slot.
+-- Preserve each method position with its own unresolved projection.
 -- It retains both declaration identities when an image is remapped.
 fn projection(b: *Binder, iface: DeclId, member: DeclId, subject: TermId, args: Slice<TermId>) -> TermId {
     var words = Vec<u32>.new();
@@ -873,14 +872,6 @@ fn collect_slots(
         let .item(item) = hir.element(node).unwrap() else { continue; }
         let declaration = hir.owner(item).unwrap();
         let member = scope.input.decl(item.index()).unwrap();
-        var child = scope.nested(member)!;
-        let phase = parent.modifiers.is_comptime or infra_attrs.read(child.ref)!.phase;
-
-        if phase != b.owner.modifiers.is_comptime.* {
-            skipped.push(member);
-            continue;
-        }
-
         if declaration.item_tag != .assoc_decl {
             if declaration.item_tag matches .fn_def or .fn_decl {
                 let method = method_for_impl(b, declaration.name)!;
@@ -1132,6 +1123,15 @@ fn entry_for(
     } else {
         let edge? = b.expression(row.node, 0usize) else { return error ElabErr.InvalidDeclaration; }
         trait_head(b, edge, arguments.ref, .subject = subject)!
+    }
+
+    -- Check the definition even for empty, negative and generated impls.
+    -- A member's own execution stage never changes the required impl form.
+    if not inherent and sigs.is_comptime_decl(b.fc.*, trait_id) != row.modifiers.is_comptime {
+        if b.failure.* is failed? do {
+            failed.* = sigs.TypeFailure { decl: b.decl.*, node: row.node, trait_kind: true }
+        }
+        return error ElabErr.InvalidDeclaration;
     }
 
     if not is_block_local_impl(b) {
@@ -1634,7 +1634,6 @@ fn conflicting_heads(
         or pe.args.len() != e.args.len()
         or pe.inherent
         or pe.name.is_some();
-    return false while pe.phase != e.phase and pe.phase != .two_phase and e.phase != .two_phase;
     let pool = fc.pool;
     let tag = pool.dispatch_tag(e.subject);
     if
@@ -1757,7 +1756,14 @@ fn index_impls(
                     if err == ElabErr.UnknownName {
                         emit_diag(diagnostics.unknown(fc, file, at.node, Slice<SymId>.empty(), true))#;
                     } else {
-                        if at.associated {
+                        if at.trait_kind {
+                            let message = if owner.modifiers.is_comptime {
+                                "ordinary traits require an ordinary impl or derive"
+                            } else {
+                                "comptime traits require a comptime impl or comptime derive"
+                            }
+                            diagnostic(file, at.node, luna_base.diag_codes.E6005, message)#;
+                        } else if at.associated {
                             diagnostic(
                                 file,
                                 at.node,
@@ -1868,10 +1874,21 @@ fn index_impls(
     }
 }
 
-test pure_comptime_bounds_choose_the_declared_phase_even_in_runtime_heads {
+test mismatched_trait_implementation_forms_fail_even_without_members {
+    var code = 0u16;
+    for source in [
+        "struct Tag {} trait Foo {} comptime impl Foo for Tag {} fn run() {}",
+        "struct Tag {} comptime trait Foo {} impl Foo for Tag {} fn run() {}",
+    ] {
+        std.panic.assert(expr_tests.program(source, code.ref) matches error ElabErr.InvalidDeclaration);
+        std.panic.assert_eq(code, 6005u16);
+    }
+}
+
+test comptime_bounds_choose_the_declared_phase_even_in_runtime_heads {
     var code = 0u16;
     let runtime =
-        "pure comptime trait Fits where U {} comptime impl Fits<u8> for bool {} "
+        "comptime trait Fits where U {} comptime impl Fits<u8> for bool {} "
         "trait Store { fn size(self) -> u32; } struct Cell where T {} "
         "impl Store for Cell<T> where T, requires T :- Fits<u8> { fn size(self) -> u32 { 1u32 } } "
         "fn size_of_cell(x:Cell<bool>) -> u32 { x.as(Store).size() }";
@@ -1881,7 +1898,7 @@ test pure_comptime_bounds_choose_the_declared_phase_even_in_runtime_heads {
     std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
     std.panic.assert_eq(body.witnesses_slice()[0usize].phase.*, luna_base.StagePhase.runtime_phase);
     let generic =
-        "pure comptime trait Sized {} struct Cell where T {} "
+        "comptime trait Sized {} struct Cell where T {} "
         "impl Cell<T> where T :- Sized { comptime fn count(self) -> u32 { 1u32 } } "
         "comptime fn measure(x:Cell<T>) -> u32 where T :- Sized { x.count() }";
     let _ = expr_tests.program(generic, code.ref)! {

@@ -136,27 +136,12 @@ fn prepared_tier(project: *Project, tier: UpstreamTier, local: str, prepared: st
     UpstreamTier { upstream_count: count, key: key }
 }
 
-fn file_has_deriver(fc: *Fcu, file: *luna_hir.FileHir) -> bool {
+-- Marker expressions have already been evaluated and serialized with
+-- their owner. Only the actual strategy templates require hydration.
+fn file_has_deriver(file: *luna_hir.FileHir) -> bool {
     let owners = file.owners_slice();
     for i in 0usize..owners.len() {
-        let owner = owners[i].*;
-        return true while owner.item_tag == .deriver_def;
-        continue while owner.item_tag != .const_def;
-        let body? = owner.body else { continue; }
-        file.element(body) match {
-            .expr(e)? => {
-                continue while file.expr_tag(e) != .object_expr;
-                if file.node(body) is obj? do {
-                    for k in 0usize..obj.children.len_usize() {
-                        let child? = file.child(body, k) else { continue; }
-                        let child_node? = file.node(child) else { continue; }
-                        let name? = child_node.name else { continue; }
-                        return true while fc.strings.get(name) == "__flurry_derivation_default";
-                    }
-                }
-            },
-            _ => {},
-        }
+        return true while owners[i].item_tag.* == .deriver_def;
     }
     false
 }
@@ -277,6 +262,11 @@ fn publish_upstream_cache(
             up_files.as_slice(),
             problems.ref,
             .structural_markers = markers.as_slice(),
+            .roots = derivations.Context {
+                attrs_root: attrs_root,
+                builtin_root: builtin_root,
+                sysroot_count: up_sysroot_count,
+            },
             .cancel = cancel,
         )! {
         _ => return false,
@@ -324,7 +314,7 @@ fn publish_upstream_cache(
                             aux: range.len(),
                         },
                     );
-                if file_has_deriver(up_fc.ref, f) {
+                if file_has_deriver(f) {
                     protocols
                         .push(
                             luna_resolve.FlresProtocolEntry {
@@ -420,6 +410,34 @@ fn publish_upstream_cache(
             .test_roots = Slice<luna_base.PackageId>.empty(),
         )! {
             _ => return false,
+        }
+        -- Strategy declarations have no signature job. Freeze their
+        -- checked attributes into the final FCU with real symbol IDs.
+        var worker = luna_fcu.PerThread<up_fc.ref>.new(0u16);
+        for i in 0usize..inputs.len() {
+            let input = inputs[i].*;
+            for j in 0usize..input.range.len_usize() {
+                continue while input.hir.owners_slice()[j].item_tag.* != .deriver_def;
+                let _ = luna_elab.derivation_default(worker.ref, input, input.decl(j).unwrap())! {
+                    _ => return false,
+                }
+            }
+        }
+        let pipeline = pipeline_session.discover(up_fc.ref, inputs.ref, up_scope.ref)! {
+            _ => return false,
+        }
+        -- A policy record cannot deliver a callback's artifacts. Keep its
+        -- executable owner in the ordinary request until it can be mounted.
+        return false while pipeline.has_callbacks;
+        for i in 0usize..inputs.len() {
+            let input = inputs[i].*;
+            for j in 0usize..input.range.len_usize() {
+                let d = input.decl(j).unwrap();
+                let policy? = pipeline.policies.get(d) else { continue; }
+                native_attrs.publish_policy(up_fc.ref, protocols.ref, d, policy)! {
+                    _ => return false,
+                }
+            }
         }
     }
 
@@ -804,6 +822,7 @@ where
                         u_path.as_str(),
                         sources,
                         project.original_files.*,
+                        links.as_slice(),
                     )!;
             pipeline_session.insert_sorted_hir(null, all_files.ref, all_ranges.ref, u_hir, u_range);
             upstream_files[ui].hydrated.* = true;
@@ -826,54 +845,9 @@ where
     }
     return error DriverErr.CompilationFailed while mount_wt_failed;
 
-    if has_user_derive {
-        var problems = Vec<CompilerDiag>.new();
-        let markers =
-            mounted_structural_markers(
-                fc,
-                scope.ref,
-                metadata.std_pkg,
-                paths.as_slice(),
-                item_records.as_slice(),
-                links.as_slice(),
-            );
-        var generated =
-            derivations
-                .expand(
-                    fc,
-                    all_files.as_slice(),
-                    problems.ref,
-                    .structural_markers = markers.as_slice(),
-                    .first_application_file = pre_user_count,
-                    .cancel = cancel,
-                )!;
-        var user_problem = false;
-        while problems.pop() is d? do {
-            if scope.tree.module_for_file(d.primary.file) is mod_id? do {
-                if scope.tree.get(mod_id) is mmeta? do {
-                    if mmeta.pkg.index() >= tier.upstream_count {
-                        fc.report(d);
-                        user_problem = true;
-                    }
-                }
-            }
-        }
-        return error DriverErr.CompilationFailed while user_problem;
-        generated.reverse();
-        while generated.pop() is cand? do {
-            if cand.pkg.index() >= tier.upstream_count {
-                all_files.push(cand);
-            }
-        }
-    }
-
-    let user_file_count = all_files.len() - pre_user_count;
-    let primary = project.primary.*;
-    let upstream_key = project.upstream_key.*;
-    var selected: ?DeclId = null;
-    var seeds = Vec<DeclId>.new();
-    var ref_names = std.collections.HashMap<SymId, bool>.new();
-
+    -- Register user declarations against the mounted prefix before
+    -- evaluating their strategy attributes. Generated owners are
+    -- appended below and cannot change any of these declaration IDs.
     bind_module_identities<scope.ref>(fc, project, paths.as_slice())!;
     for i in pre_user_count..all_files.len() {
         let range = ingest_file(fc, all_files[i]);
@@ -898,6 +872,72 @@ where
         }
         luna_elab.prepare_literals(fc, input);
 
+        all_ranges.push(range);
+    }
+
+    if has_user_derive {
+        var problems = Vec<CompilerDiag>.new();
+        let markers =
+            mounted_structural_markers(
+                fc,
+                scope.ref,
+                metadata.std_pkg,
+                paths.as_slice(),
+                item_records.as_slice(),
+                links.as_slice(),
+            );
+        var generated =
+            derivations
+                .expand(
+                    fc,
+                    all_files.as_slice(),
+                    problems.ref,
+                    .structural_markers = markers.as_slice(),
+                    .first_application_file = pre_user_count,
+                    .roots = derivations.Context {
+                        attrs_root: metadata.attrs_root,
+                        builtin_root: metadata.builtin_root,
+                        sysroot_count: metadata.sysroot_count.as(usize),
+                    },
+                    .ranges = all_ranges.as_slice(),
+                    .links = links.ref,
+                    .cancel = cancel,
+                )!;
+        var user_problem = false;
+        while problems.pop() is d? do {
+            if scope.tree.module_for_file(d.primary.file) is mod_id? do {
+                if scope.tree.get(mod_id) is mmeta? do {
+                    if mmeta.pkg.index() >= tier.upstream_count {
+                        fc.report(d);
+                        user_problem = true;
+                    }
+                }
+            }
+        }
+        return error DriverErr.CompilationFailed while user_problem;
+        generated.reverse();
+        while generated.pop() is cand? do {
+            if cand.pkg.index() >= tier.upstream_count {
+                let range = ingest_file(fc, cand.ref);
+                let input = UnitInput.new(cand.ref, range).unwrap();
+                link_owners(input, links.ref)!;
+                luna_elab.prepare_literals(fc, input);
+                all_ranges.push(range);
+                all_files.push(cand);
+            }
+        }
+    }
+
+    let user_file_count = all_files.len() - pre_user_count;
+    let primary = project.primary.*;
+    let upstream_key = project.upstream_key.*;
+    var selected: ?DeclId = null;
+    var seeds = Vec<DeclId>.new();
+    var ref_names = std.collections.HashMap<SymId, bool>.new();
+
+    for i in pre_user_count..all_files.len() {
+        let range = all_ranges.get(i).unwrap();
+        let input = UnitInput.new(all_files[i], range).unwrap();
         if not entry.is_empty() and input.hir.pkg.* == primary {
             for j in 0usize..range.len_usize() {
                 let owner = input.hir.owners_slice()[j].*;
@@ -908,7 +948,6 @@ where
             }
         }
 
-        all_ranges.push(range);
         if needs_syntax {
             pipeline_session
                 .scan_hir_refs(
@@ -968,17 +1007,9 @@ where
         -- Seed language items and SIMD storage declarations for elab lookup.
         for i in 0usize..item_records.len() {
             let (kind, _, decl, aux) = item_records.get(i).unwrap();
-            if kind <= 3u32 {
-                if aux == 0u32 {
-                    seeds.push(decl);
-                }
-            } else {
+            -- Ambiguous entries carry a placeholder declaration.
+            if (kind == 1u32 and aux == 0u32) or (kind == 7u32 and aux < 0x8000_0000u32) {
                 seeds.push(decl);
-                if kind == 5u32 {
-                    if DeclId.new(aux) is rt_decl? do {
-                        seeds.push(rt_decl);
-                    }
-                }
             }
         }
         if fc.simd_storage() is simd_d? do {
@@ -1078,7 +1109,13 @@ where
                 return MountAttempt.compiled(null);
             }
         }
-        let projections = pipeline_session.discover(fc, user_inputs.ref)!;
+        var projections = pipeline_session.discover(fc, user_inputs.ref, scope.ref)!;
+        for i in 0usize..metadata.protocols.len() {
+            let record = metadata.protocols.get(i).unwrap();
+            continue while record.kind < native_attrs.POLICY_PROFILE or record.kind > native_attrs.POLICY_FLAGS;
+            return MountAttempt.miss while record.decl.raw_u32() >= upstream_decl_end
+                or not native_attrs.restore_policy(fc, projections.ref.policies, record);
+        }
         if bindings is output? do {
             if not user_inputs.is_empty() {
                 output.world.* = luna_elab.protocol_overlay<fc>(user_inputs.get(0usize).unwrap());
@@ -1105,8 +1142,9 @@ where
     }
     let destination: ?*codegen.Bindings = if cleanup.active() { cleanup.ref.bindings } else { bindings }
     if destination is output? do {
-        if cleanup.active() or keep_sources or not projections.is_empty() or codegen.needs_sources(fc) {
-            output.pipeline.jobs.* = projections;
+        let keep = cleanup.active() or keep_sources or not projections.jobs.is_empty() or codegen.needs_sources(fc);
+        output.pipeline.* = projections;
+        if keep {
             output.pipeline.sources.* =
                 pipeline_session
                     .Sources
@@ -1268,9 +1306,7 @@ fn mounted_structural_markers(
     let sync_code = luna_base.BuiltinId.lang_sync.code();
     for i in 0usize..item_records.len() {
         let (kind, _, fcu_decl, aux) = item_records[i].*;
-        let is_marker =
-            (kind == 7u32 and (aux == send_code or aux == sync_code))
-                or (kind == 4u32 and (aux == 29u32 or aux == 30u32));
+        let is_marker = kind == 7u32 and (aux == send_code or aux == sync_code);
         continue while not is_marker;
         for idx in 0usize..links.len() {
             if links[idx].* == fcu_decl {
@@ -1478,6 +1514,7 @@ fn compile_resolved(
 where
     requires separated(progress'reach, fc),
     requires separated(fc, project),
+    requires separated(fc, scope),
 {
     cancellation.checkpoint(cancel)!;
     var files = Vec<luna_hir.FileHir>.new();
@@ -1618,6 +1655,11 @@ where
                 files.as_slice(),
                 problems.ref,
                 .structural_markers = markers.as_slice(),
+                .roots = derivations.Context {
+                    attrs_root: attrs_root,
+                    builtin_root: builtin_root,
+                    sysroot_count: sysroot_count,
+                },
                 .cancel = cancel,
                 .saved = if revision is edit? do { edit.previous_derived.take() } else { null },
                 .unchanged = if revision is edit? do { edit.unchanged.as_slice() } else { null },
@@ -1829,7 +1871,7 @@ where
                 return null;
             }
         }
-        let projections = pipeline_session.discover(fc, inputs.ref)!;
+        let projections = pipeline_session.discover(fc, inputs.ref, scope)!;
         if bindings is output? do {
             if not inputs.is_empty() {
                 output.world.* = luna_elab.protocol_overlay<fc>(inputs.get(0usize).unwrap());
@@ -1843,8 +1885,9 @@ where
     }
     let destination: ?*codegen.Bindings = if cleanup.active() { cleanup.ref.bindings } else { bindings }
     if destination is output? do {
-        if cleanup.active() or keep_sources or not projections.is_empty() or codegen.needs_sources(fc) {
-            output.pipeline.jobs.* = projections;
+        let keep = cleanup.active() or keep_sources or not projections.jobs.is_empty() or codegen.needs_sources(fc);
+        output.pipeline.* = projections;
+        if keep {
             output.pipeline.sources.* =
                 pipeline_session
                     .Sources
@@ -3476,7 +3519,7 @@ test upstream_cache_with_upstream_derives_builds_and_tests_natively {
         .fs
         .write_str(
             std.fmt.format("{}/dep/src/lib.fl", root.as_str()).as_str(),
-            "pub const default_mark = { __flurry_derivation_default: true }\n"
+            "pub const default_mark: Object = attrs.derivation.default;\n"
             "pub trait Ping { fn ping(*self) -> u32; }\n"
             "^default_mark\n"
             "pub derive fn auto_ping for Ping { fn ping(*self) -> u32 { 7u32 } }\n"
@@ -3517,12 +3560,13 @@ test upstream_cache_with_upstream_derives_builds_and_tests_natively {
     let app = std.fmt.format("{}/app", root.as_str());
     let out_bin = join_paths(out_dir.as_str(), "app_bin");
     var opts = SessionOptions.default_options();
-    opts.no_sysroot = true;
+    let sysroot = "compiler-neo/driver/fixtures/wave5/sysroot";
     opts.backend = requests.BackendKind.tpde;
     opts.opt_level = 0u8;
 
     -- 1. Cold build publishes upstream `.up.flimg` + `.up.flres` including derived impl links.
     let build_req = SemanticRequest {
+        sysroot: sysroot,
         path: app.as_str(),
         cache_dir: cache_dir.as_str(),
         output: out_bin.as_str(),
@@ -3588,7 +3632,7 @@ test upstream_cache_with_upstream_derives_builds_and_tests_natively {
     var warm_cmd = std.process.Command.new(out_bin.as_str());
     std.panic.assert_eq(linker.exit_code(warm_cmd.status().unwrap()), 29i32);
 
-    let test_req = SemanticRequest { path: app.as_str(), cache_dir: cache_dir.as_str() }
+    let test_req = SemanticRequest { path: app.as_str(), sysroot: sysroot, cache_dir: cache_dir.as_str() }
     let warm_test = process(.test_cmd, test_req, opts).unwrap();
     assert_ok_response(warm_test.ref, "warm-derive-test");
     std.panic.assert(warm_test.payload.as_str().contains("1 passed; 0 failed"));

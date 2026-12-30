@@ -150,7 +150,15 @@ where
             .kw_struct => self.container(cp, header, .item_struct)!,
             .kw_union => self.container(cp, header, .item_union)!,
             .kw_enum => self.container(cp, header, .item_enum)!,
-            .kw_trait => self.container(cp, header, .item_trait)!,
+            .kw_trait => {
+                var allowed = FnModifiers.NONE;
+                allowed.is_comptime = flags.is_comptime;
+                allowed.is_unsafe = flags.is_unsafe;
+                if flags != allowed {
+                    self.complain("trait declarations accept only comptime and unsafe modifiers")!;
+                }
+                self.container(cp, header, .item_trait)!;
+            },
             .kw_mod => self.container(cp, header, .item_mod)!,
 
             .kw_fn =>

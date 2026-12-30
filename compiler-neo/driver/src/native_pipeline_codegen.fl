@@ -1343,6 +1343,7 @@ where
                 fc,
                 DomainId.HOST_NATIVE,
                 target_backend.atom_build(opts, backend),
+                session.placements,
                 .target = opts.target,
             )!;
     ro_vec.reverse();
@@ -1510,6 +1511,7 @@ where
                 fc,
                 DomainId.HOST_NATIVE,
                 target_backend.atom_build(opts, backend),
+                session.placements,
                 .target = opts.target,
             )!;
     ro_vec.reverse();

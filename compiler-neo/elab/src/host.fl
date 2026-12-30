@@ -7,7 +7,6 @@ use input.UnitInput;
 use luna_base.{DeclId, DiagCode, DiagSpan, ItemRelSpan, SymId}
 use luna_body_ir.BodyIr;
 use luna_comptime.{
-    BcCacheKey,
     ComptimeErr,
     ComptimeMemo,
     ComptimeSideEffect,
@@ -34,6 +33,19 @@ fn capture(diagnostics: *Vec<luna_base.CompilerDiag>, d: luna_base.CompilerDiag)
     diagnostics.push(d);
 }
 
+-- A declaration modifier alone is a promise. Reuse requires an already
+-- published proof. Never start verification from an optional cache probe.
+fn checked_pure(fc: *Fcu, id: DeclId) -> ?luna_base.Digest128 {
+    let src? = fc.decls.source(id) else { return null; }
+    let flags = src.owner.modifiers;
+    return null while not flags.is_comptime or not flags.is_pure;
+    let summary = fc.decls.summary(id)?;
+    return null while not summary.flags.is_pure
+        or summary.flags.conservative_fallback
+        or summary.summary_hash == luna_base.Digest128.ZERO;
+    summary.summary_hash
+}
+
 fn load_published_bc(
     fc: *Fcu,
     id: DeclId,
@@ -41,48 +53,27 @@ fn load_published_bc(
     .allow_inline: bool = false,
     .memo: ?*ComptimeMemo = null,
 ) -> ?HostObserveReply {
-    let source_meta = fc.decls.source(id);
-    let session = fc.pool.session_id();
-    if memo is cache? do {
-        if source_meta is src? do {
-            let key = BcCacheKey {
-                session: session,
-                decl: id,
-                revision: src.owner.body_hash,
-                instance: null,
-            }
-            if cache.lookup_bc(key) is cached? do {
-                if src.owner.modifiers.is_pure {
-                    return .observed_body {
-                        code: cached,
-                        header: src.owner.header_hash,
-                        body: src.owner.body_hash,
-                    }
-                }
-                return HostObserveReply.bytecode(cached);
-            }
-        }
-    }
     let loaded = fc.body_or_load(id)! {
         _ => return null,
     }
     let read = loaded?;
     let has_inline = read.view().flags.*.has_inline_control;
     if not has_inline or (allow_inline and has_instance) {
-        let bc = if not has_inline {
-            if memo is cache? do {
-                let rev: ?luna_base.Digest128 = if source_meta is src? do {
-                    src.owner.body_hash
-                } else {
-                    null
-                }
-                cache.get_or_compile_bc(session, read.view(), .revision = rev)! {
-                    _ => return failed(),
-                }
-            } else {
-                compile_body_to_bc(read.view())! {
-                    _ => return failed(),
-                }
+        -- A source digest can outlive a selected implementation or a
+        -- match plan. Key compiled code by the actual frozen columns.
+        let proof: ?luna_base.Digest128 = if has_instance or memo.is_none() {
+            null
+        } else {
+            checked_pure(fc, id)
+        }
+        let formed: ?luna_base.Digest128 = if proof.is_some() {
+            luna_comptime.body_digest(read.view(), .probe = true)
+        } else {
+            null
+        }
+        let bc = if memo is cache? do {
+            cache.get_or_compile_bc(fc.pool.session_id(), read.view(), .revision = formed)! {
+                _ => return failed(),
             }
         } else {
             compile_body_to_bc(read.view())! {
@@ -90,12 +81,16 @@ fn load_published_bc(
             }
         }
 
-        if source_meta is src? do {
-            if src.owner.modifiers.is_pure {
-                return .observed_body { code: bc, header: src.owner.header_hash, body: src.owner.body_hash }
+        if formed is digest? do {
+            let src? = fc.decls.source(id) else { return HostObserveReply.bytecode(bc); }
+            return .observed_body {
+                code: bc,
+                header: src.owner.header_hash,
+                body: src.owner.body_hash,
+                summary: proof.unwrap(),
+                formed: digest,
             }
         }
-
         return HostObserveReply.bytecode(bc);
     }
     return failed() while not has_instance;
@@ -115,6 +110,13 @@ where
     quote fc: *Fcu,
     requires separated(input, fc.body_cache_view()),
 {
+    if input.* is source? do {
+        if source.for_decl(id) is file? do {
+            if file.owner(id) is owner? do {
+                pt.observe(luna_fcu.Observation.new(.src_body_hash, id.raw_u32().as(u64), owner.body_hash));
+            }
+        }
+    }
     if load_published_bc(fc, id, instance.is_some(), .memo = memo) is reply? do {
         return reply;
     }
@@ -224,7 +226,7 @@ fn project_method(
             subject,
             iface,
             arguments,
-            .comptime_phase,
+            infra_contracts.trait_phase(fc, iface, .comptime_phase),
             unit.overlay,
             unit.inf,
             unit.ptc,
@@ -386,7 +388,7 @@ fn project_value(
                     TypeRef.pure_core(core),
                     iface,
                     i.as(u16),
-                    .comptime_phase,
+                    infra_contracts.trait_phase(fc, iface, .comptime_phase),
                     unit.overlay,
                     unit.inf,
                     unit.ptc,
@@ -492,7 +494,7 @@ where
             HostObserveReply.ready(ComptimeVal.from_term_id(term))
         },
         .associated_value(term) => project_value(pt, unit, input, term),
-        .validate_dependency(edge) => {
+        .validate_dependency { edge, formed } => {
             return failed() while edge.dependee.key > u32.MAX.as(u64);
 
             let decl? = DeclId.new(edge.dependee.key.as(u32)) else { return failed(); }
@@ -500,10 +502,22 @@ where
             let current = edge.dependee.kind match {
                 .src_header_hash => src.owner.header_hash,
                 .src_body_hash => src.owner.body_hash,
+                .fn_summary => {
+                    let proof? = checked_pure(fc, decl) else { return failed(); }
+                    proof
+                },
                 _ => return failed(),
             }
-
-            HostObserveReply.ready(ComptimeVal.from_bool(edge.digest == current))
+            return .ready(ComptimeVal.FALSE) while edge.digest != current;
+            if formed is digest? do {
+                -- Do not load missing code or ask the scheduler for a unit.
+                let published? = fc.decls.body(decl) else { return failed(); }
+                let now? = luna_comptime.body_digest(published.view(), .probe = true) else {
+                    return failed();
+                }
+                return .ready(ComptimeVal.from_bool(now == digest));
+            }
+            HostObserveReply.ready(ComptimeVal.TRUE)
         },
         .query_build_metadata { owner_pkg, alias, result_ty } => {
             let file? = input else { return .rejected(ComptimeErr.HostFailed); }
@@ -583,6 +597,9 @@ where
                 return failed() while not src.owner.modifiers.is_comptime;
                 pt.observe(Observation.new(.src_header_hash, id.raw_u32().as(u64), src.owner.header_hash));
                 pt.observe(Observation.new(.src_body_hash, id.raw_u32().as(u64), src.owner.body_hash));
+                if checked_pure(fc, id) is proof? do {
+                    pt.observe(Observation.new(.fn_summary, id.raw_u32().as(u64), proof));
+                }
             } else {
                 return failed() while not sigs.is_comptime_decl(fc, id);
             }
@@ -675,7 +692,7 @@ where
                     subject,
                     trait_decl,
                     types.as_slice(),
-                    .comptime_phase,
+                    infra_contracts.trait_phase(fc, trait_decl, .comptime_phase),
                     unit.overlay,
                     unit.inf,
                     unit.ptc,
@@ -793,8 +810,16 @@ fn execute(
             and session.is_none()
             and instance.is_none()
         {
-            if memo is cache? do {
-                return eval_memoized(cache, pt, body, args, cap, src.owner.body_hash, deps.as_slice())#;
+            if checked_pure(fc, id) is proof? do {
+                let inputs = [
+                    deps[0usize].*,
+                    deps[1usize].*,
+                    Observation.new(.fn_summary, id.raw_u32().as(u64), proof),
+                ];
+                if memo is cache? do {
+                    return eval_memoized(cache, pt, body, args, cap, src.owner.body_hash, inputs.as_slice())#;
+                }
+                pt.observe(inputs[2usize].*);
             }
         }
 
@@ -830,6 +855,7 @@ fn failure(err: ComptimeErr) -> str {
         .UnsupportedOp => "unsupported comptime operation",
         .InvalidBody => "invalid comptime function body",
         .InvalidValue => "invalid comptime operand",
+        .ReservedObjectKey => "reserved Object entries must come from attribute constructors",
         .EscapingReference => "comptime reference escapes its arena",
         .BorrowConflict => "conflicting comptime borrows",
         .UninitializedLocal => "read of an uninitialized comptime local",
@@ -1085,7 +1111,7 @@ test dependent_methods_require_real_evidence_for_the_current_field {
     let file =
         expr_tests
             .frontend(
-                "struct Data { flag:bool, code:u32, } pure comptime trait Check { pure comptime fn "
+                "struct Data { flag:bool, code:u32, } comptime trait Check { pure comptime fn "
                 "ok(self) -> bool; } comptime impl Check for u32 { pure comptime fn ok(self) -> bool "
                 "{ self == 19u32 } } pure comptime fn Field(S:Type,k:Symbol) -> Type { "
                 ".struct_field_type'builtin(S,k) } pure comptime fn read(v:S,k:Symbol) -> Field(S,k) "

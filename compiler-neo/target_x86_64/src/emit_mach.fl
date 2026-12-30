@@ -65,6 +65,7 @@ use luna_pipeline.{
     HydrationContract,
     IPRA_FLAG_EXTERN_C,
     IPRA_FLAG_FLURRY_FAST,
+    IPRA_FLAG_FRAMELESS,
     IPRA_FLAG_HAS_CERTIFIED_BOUND,
     IPRA_FLAG_INDIRECT_CALL,
     IpraFnSummary,
@@ -2356,6 +2357,7 @@ fn try_seal_mach_cgu_product(
     layout: FrameLayout,
     ipra_mach: IpraSummary,
     has_indirect_call: bool,
+    frameless: bool,
     hot_code: *ResolvedCode<.A = A, .allocator = alloc>,
     cold_code: *ResolvedCode<.A = A, .allocator = alloc>,
     split_cold: bool,
@@ -2464,6 +2466,9 @@ where
         ipra_flags = (ipra_flags'bitvec or IPRA_FLAG_HAS_CERTIFIED_BOUND'bitvec).as(u8);
         bound_bytes = limit;
         header.try_add_contract(HydrationContract.certified_max_frame { bound_bytes: limit })!;
+    if frameless {
+        ipra_flags = (ipra_flags'bitvec or IPRA_FLAG_FRAMELESS'bitvec).as(u8);
+    }
     }
     let clamped_callees = if prod_relocs.len() > u32.MAX.as(usize) {
         u32.MAX
@@ -3770,6 +3775,7 @@ where
         layout,
         ipra_mach,
         has_indirect_call,
+        not has_frame and saved_regs.is_empty() and not realigned,
         resolved_hot.ref,
         resolved_cold.ref,
         split_cold,

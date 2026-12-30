@@ -6,7 +6,7 @@
 use arena.ArenaObjKind;
 use engine.{BuildObjectOrigin, BuildReadOp, ComptimeErr, comptime_host_observe}
 use kernel.Vm;
-use luna_base.SymId;
+use luna_base.{BuiltinAttrId, SymId}
 use luna_body_ir.BuiltinOperation;
 use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
@@ -37,6 +37,22 @@ impl:object_ops Vm {
         return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.OPTIONAL
             or row.count != 1usize;
         self.name_id(self.arena.field(option, 0usize)!, true)!.raw_u32()
+    }
+
+    -- Check creation and payload replacement only. Snapshot copies preserve
+    -- complete entries and do not turn a read Symbol into write permission.
+    fn check_object_key(*self, raw: u32, official: bool) -> #comptime_host_observe !ComptimeErr void {
+        return while raw == u32.MAX and not official;
+        let id = SymId.new(raw).ok_or(ComptimeErr.InvalidValue)!;
+        let .text(text) = comptime_host_observe(.read_text(id))# else {
+            return error ComptimeErr.HostFailed;
+        }
+        return error ComptimeErr.ArenaBudgetExhausted while text.len() > self.budget.max_arena_bytes.*;
+        if official {
+            return error ComptimeErr.ReservedObjectKey while BuiltinAttrId.from_key(text.as_str()).is_none();
+        } else {
+            return error ComptimeErr.ReservedObjectKey while BuiltinAttrId.is_reserved(text.as_str());
+        }
     }
 
     fn object_alloc(*self, count: usize) -> !ComptimeErr ComptimeVal {
@@ -84,13 +100,22 @@ impl:object_ops Vm {
     ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
         let pool = self.pool.*;
         let lookup = op == .object_get or op == .object_value;
-        let typed = lookup or op == .object_append or op == .object_replace;
+        let typed = lookup or op == .object_append or op == .object_replace or op == .official_entry;
         let domain = if typed {
             let id = args[0usize].as_term_id().ok_or(ComptimeErr.InvalidValue)!;
             return error ComptimeErr.InvalidValue while not pool.contains(id) or pool.sort(id) != .ty;
             id
         } else {
             TermId.ty_symbol
+        }
+
+        if op == .official_entry {
+            return error ComptimeErr.InvalidBody while out != TermId.ty_object;
+            let key = self.name_id(args[1usize].*, true)!.raw_u32();
+            self.check_object_key(key, true)#!;
+            let result = self.object_alloc(1usize)!;
+            self.object_write(result, 0usize, key, domain.raw_u32(), args[2usize].*)!;
+            return result;
         }
 
         let first = if typed { 1usize } else { 0usize }
@@ -239,6 +264,7 @@ impl:object_ops Vm {
 
             .object_append => {
                 let key = self.object_key(args[2usize].*)!;
+                self.check_object_key(key, false)#!;
                 let result = self.object_alloc(count + 1usize)!;
                 self.object_copy(result, 0usize, source, 0usize, count)!;
                 self.object_write(result, count, key, domain.raw_u32(), args[3usize].*)!;
@@ -248,11 +274,14 @@ impl:object_ops Vm {
             .object_remove or .object_replace => {
                 let at = self.object_index(args[first + 1usize].*, count)!;
                 let replace = op == .object_replace;
+                let key = self.arena.data.get(row.words + at).unwrap();
+                if replace {
+                    self.check_object_key(key, false)#!;
+                }
                 let result = self.object_alloc(if replace { count } else { count - 1usize })!;
                 self.object_copy(result, 0usize, source, 0usize, at)!;
 
                 if replace {
-                    let key = self.arena.data.get(row.words + at).unwrap();
                     self.object_write(result, at, key, domain.raw_u32(), args[3usize].*)!;
                 }
 

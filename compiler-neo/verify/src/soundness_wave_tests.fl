@@ -15076,7 +15076,118 @@ test p0_comptime_value_ref_receiver_mutation_havocs_sequence_length {
     }
 }
 
-test p0_private_pure_comptime_fn_certifies_pure_in_oracle_and_purity_stack {
+test checked_comptime_specializes_each_helper_before_following_the_selected_witness {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let result = ty(TermId.ty_unit);
+    let raw = make_fn_sig_exact(fc, Slice<TermId>.empty(), TermId.ty_unit, .is_comptime = true);
+    let ct = pool.alloc_term(RawTermTag.comptime_function, raw.raw_u32());
+    let ct_sig = TypeId.from_term(pool, ct).unwrap();
+    let promised = pool.alloc_term(RawTermTag.pure_function, ct.raw_u32());
+    let sig = signatures.Signature.decode(pool, promised).unwrap();
+    let name = fc.strings.intern("observe").unwrap();
+    let iface = fc.decls.add();
+    let member = fc.decls.add(.name = name);
+    std.panic.assert(fc.decls.set_associated(iface, [member].as_slice()));
+    std.panic.assert(fc.decls.set_signature(member, ct_sig));
+
+    -- Neither implementation promises purity. Only the second publishes
+    -- a diagnostic. Both are checked through the same generic helper body.
+    var idx = ImplIndexBuilder.new();
+    for subject in [TermId.ty_u8, TermId.ty_u16] {
+        let owner = fc.decls.add();
+        let target = fc.decls.add(.name = name);
+        std.panic.assert(fc.decls.set_associated(owner, [target].as_slice()));
+        std.panic.assert(fc.decls.set_signature(target, ct_sig));
+        let entry = ImplEntry {
+            impl_decl: owner,
+            trait_decl: iface,
+            subject: subject,
+            phase: .compile_time,
+        }
+        std.panic.assert(idx.add_for(pool, entry));
+        var b = BodyIrBuilder.new(target);
+        let root = if subject == TermId.ty_u8 {
+            b.push_expr(RawOp.unit, 0u64, result)
+        } else {
+            let message = b.push_expr(RawOp.lit_str, 0u64, ty(TermId.ty_str));
+            b.push_expr(RawOp.emit_diagnostic, message.raw_u32().as(u64), result)
+        }
+        std.panic.assert(fc.decls.set_body(target, b.finish(root).unwrap()));
+    }
+    fc.impl_index.* = idx.freeze();
+
+    let helper = fc.decls.add();
+    std.panic.assert(fc.decls.set_signature(helper, ct_sig));
+    var generic = BodyIrBuilder.new(helper);
+    let subject = ty(pool.try_bound(0u32, 0u32, 0u32).unwrap());
+    var witness = witness_rec(subject, iface);
+    witness.kind = .caller_assumption(0u32);
+    witness.phase = .comptime_phase;
+    let slot = generic.push_witness(witness).unwrap();
+    let packet = [BodyOperand.decl(iface), .word(0u32), .word(0u32), .ty(subject)];
+    let method = generic.packet_expr(RawOp.trait_method, .decl(member), packet.as_slice(), ty(ct)).unwrap();
+    let call = generic.call_witness(slot, [method].as_slice(), result).unwrap();
+    std.panic.assert(fc.decls.set_body(helper, generic.finish(call).unwrap()));
+
+    for second in [TermId.ty_u8, TermId.ty_u16] {
+        var caller = BodyIrBuilder.new(fc.decls.add());
+        var calls = Vec<ExprId>.new();
+        for t in [TermId.ty_u8, second] {
+            let args = [BodyOperand.word(1u32), .env(luna_pool.RuntimeEnvId.empty), .ty(ty(t))];
+            let head = caller.packet_expr(RawOp.function_instance, .decl(helper), args.as_slice(), ty(ct)).unwrap();
+            calls.push(caller.call(head, Slice<ExprId>.empty(), result).unwrap());
+        }
+        let last = calls.pop().unwrap();
+        let root = caller.block(calls.as_slice(), last, result).unwrap();
+        let body = caller.finish(root).unwrap();
+        let graph = build_cfg(body.ref, .pool = pool).unwrap();
+        var overlay = ImplOverlay.new();
+        let proof = comptime_purity.check(fc, overlay.ref, body.ref, graph.ref, sig.ref);
+        if second == TermId.ty_u8 {
+            std.panic.assert(proof.is_ok());
+        } else {
+            std.panic.assert(proof matches error VerifyErr.PurityViolation(_));
+        }
+    }
+}
+
+test checked_comptime_observes_diagnostic_operands_and_distinguishes_failure {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let owner = fc.decls.add();
+    let raw = make_fn_sig_exact(fc, Slice<TermId>.empty(), TermId.ty_void, .is_comptime = true);
+    let ct = fc.pool.alloc_term(RawTermTag.comptime_function, raw.raw_u32());
+    let promised = fc.pool.alloc_term(RawTermTag.pure_function, ct.raw_u32());
+    let sig = signatures.Signature.decode(fc.pool, promised).unwrap();
+    let void_t = ty(TermId.ty_void);
+    for level in 0u64..2u64 {
+        var b = BodyIrBuilder.new(owner);
+        let severity = b.push_expr(RawOp.lit_u64, level, ty(TermId.ty_u8));
+        var args = Vec<BodyOperand>.new();
+        args.push(.expr(severity));
+        for i in 0u64..4u64 {
+            args.push(.expr(b.push_expr(RawOp.lit_u64, i, ty(TermId.ty_usize))));
+        }
+        let packet = b.packet_expr(RawOp.tuple, .word(5u32), args.as_slice(), ty(TermId.ty_any)).unwrap();
+        let diagnostic =
+            b.push_expr(RawOp.reflect_unary, pack_sub(RawOp.EMIT_DIAGNOSTIC, packet.raw_u32()), void_t);
+        -- A required operand still executes when the outer operation fails.
+        let root = b.push_expr(RawOp.compile_error, diagnostic.raw_u32().as(u64), void_t);
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref, .pool = fc.pool).unwrap();
+        var overlay = ImplOverlay.new();
+        let result = comptime_purity.check(fc, overlay.ref, body.ref, graph.ref, sig.ref);
+        if level == 0u64 {
+            std.panic.assert(result.is_ok());
+        } else {
+            std.panic.assert(result matches error VerifyErr.PurityViolation(_));
+        }
+    }
+}
+
+test private_comptime_contract_does_not_certify_an_opaque_helper {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
     let pool = fc.pool;
@@ -15084,7 +15195,7 @@ test p0_private_pure_comptime_fn_certifies_pure_in_oracle_and_purity_stack {
     var pt = PerThread<fc>.new(0u16);
     var ov = ImplOverlay.new();
 
-    -- Impure comptime helper (analogous to `meta.List.push`) with a system-event fact.
+    -- No body is available to prove this helper local to the evaluation.
     let helper = fc.decls.add(.exported = true);
     let helper_raw = pool.intern(RawTermTag.function, 0u32, [TermId.ty_void.raw_u32(), 0u32].as_slice());
     let helper_sig = pool.alloc_term(RawTermTag.comptime_function, helper_raw.raw_u32());
@@ -15094,7 +15205,7 @@ test p0_private_pure_comptime_fn_certifies_pure_in_oracle_and_purity_stack {
         .encode(helper_words.ref);
     std.panic.assert(fc.decls.set_contract(helper, helper_words.as_slice()));
 
-    -- Private `pure comptime fn` calling `helper()` (analogous to `mask_bit_positions` in `pext_hash.fl`).
+    -- The ordinary caller can see an interface before its proof is ready.
     let priv_ct = fc.decls.add(.exported = false);
     let ct_raw = pool.intern(RawTermTag.function, 0u32, [TermId.ty_void.raw_u32(), 0u32].as_slice());
     let ct_fn = pool.alloc_term(RawTermTag.comptime_function, ct_raw.raw_u32());
@@ -15112,15 +15223,11 @@ test p0_private_pure_comptime_fn_certifies_pure_in_oracle_and_purity_stack {
     std.panic.assert(resolved.behavior.flags.no_sync);
     std.panic.assert(resolved.behavior.flags.no_free);
 
-    let out =
-        verify_fn_unit(pt.ref, priv_ct, body.ref, ov.ref)# {
-            emit_diag(_) => std.panic.panic("unexpected diagnostic"),
-        }
-        .unwrap();
-    std.panic.assert(out.summary.purity >= 4u8);
-    std.panic.assert(out.summary.flags.is_pure);
-    std.panic.assert(out.summary.flags.no_sync);
-    std.panic.assert(out.summary.flags.no_free);
+    let out = verify_fn_unit(pt.ref, priv_ct, body.ref, ov.ref)# {
+        emit_diag(d) => std.panic.assert_eq(d.code.number, 7501u16),
+    }
+    std.panic.assert(out matches error VerifyErr.PurityViolation(_));
+    std.panic.assert(fc.decls.summary(priv_ct).is_none());
 }
 
 test gc_finger_cfg_comptime_bool_prunes_dead_branch {

@@ -13,7 +13,13 @@ use luna_pool.{MetaId, RawTermTag, RuntimeEnvId, TermId, TypeRef}
 use protocols.{Protocol, Registration}
 use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
-use two_phase.phase_of;
+
+fn phase_of(stage: StagePhase) -> ImplPhase {
+    stage match {
+        .runtime_phase => .runtime,
+        .comptime_phase => .compile_time,
+    }
+}
 
 pub enum WaitKey {
     meta_var(MetaId),
@@ -208,20 +214,18 @@ where use std.mem.alloc_binding
 
     fn collect(*self, fcu: *Fcu, id: DeclId, head: ?TermId) -> !FlimgErr Candidates {
         var output = Candidates {}
-        let parallel = self.lookup(.comptime_trait(id));
         for layer in 0u8..4u8 {
-            self.append_layer(fcu, id, parallel, head, layer, output.ref)!;
+            self.append_layer(fcu, id, head, layer, output.ref)!;
         }
         output
     }
 
-    -- Paired traits share each candidate source. Ordinary candidates
-    -- precede staged ones. next_layer groups sources for ranking.
+    -- A query names exactly one trait. A different trait with a matching
+    -- member name may participate only in a separate lookup by the caller.
     fn append_layer(
         *self,
         fcu: *Fcu,
         id: DeclId,
-        parallel: ?DeclId,
         head: ?TermId,
         layer: u8,
         output: *Candidates,
@@ -230,17 +234,7 @@ where use std.mem.alloc_binding
         return while (layer == 0u8 and self.local_count() == 0usize)
             or (layer == 1u8 and self.mounted_count() == 0usize)
             or (layer == 2u8 and self.assumption_count() == 0usize);
-        let first = output.len();
         self.candidates(fcu, id, head, layer, output, .include_negative = include_negative)!;
-        let staged? = parallel else { return; }
-        let split = output.len();
-        self.candidates(fcu, staged, head, layer, output)!;
-        for i in first..split {
-            output.set_phase(i, ImplPhase.runtime, null);
-        }
-        for i in split..output.len() {
-            output.set_phase(i, ImplPhase.compile_time, id);
-        }
     }
 
     fn candidates(
@@ -373,13 +367,12 @@ struct Candidate {
     kind: WitnessKind,
     env: RuntimeEnvId,
     layer: u8,
-    track: ?DeclId = null,
     assumed: ?ExtraSlice = null,
 }
 
 derive Clone, Copy for Candidate;
 
--- Most concrete lookups have 1-4 visible candidates (exact + blanket + phase pair).
+-- Most concrete lookups have 1-4 visible candidates (exact + blanket).
 -- Keep 4 inline slots on the stack to avoid heap allocation on the hot path,
 -- spilling to `others` only for larger candidate sets.
 struct Candidates {
@@ -413,17 +406,6 @@ impl Candidates {
             return if index < self.inline_len.* { self.inline_slots[index].* } else { null }
         }
         self.others.get(index - 4usize)
-    }
-
-    fn set_phase(*self, index: usize, phase: ImplPhase, track: ?DeclId) {
-        var value = self.get(index).unwrap();
-        value.entry.phase = phase;
-        value.track = track;
-        if index < 4usize {
-            self.inline_slots[index].* = value;
-        } else {
-            self.others[index - 4usize].* = value;
-        }
     }
 }
 
@@ -493,25 +475,25 @@ test protocol_registration_restores_shadowed_and_colliding_declarations {
     let target = DeclId.new(12u32).unwrap();
     let empty = world.checkpoint();
     world.register(.resource(.copy), first);
-    world.register(.comptime_trait(first), target);
+    world.register(.option_case, target);
     let outer = world.checkpoint();
-    world.register(.comptime_trait(other), first);
-    std.panic.assert_eq(world.lookup(.comptime_trait(first)), target);
-    world.register(.comptime_trait(first), other);
+    world.register(.pattern(.list_view), first);
+    std.panic.assert_eq(world.lookup(.option_case), target);
+    world.register(.option_case, other);
     world.register(.resource(.copy), other);
-    std.panic.assert_eq(world.lookup(.comptime_trait(other)), first);
-    std.panic.assert_eq(world.lookup(.comptime_trait(first)), other);
+    std.panic.assert_eq(world.lookup(.pattern(.list_view)), first);
+    std.panic.assert_eq(world.lookup(.option_case), other);
     std.panic.assert_eq(world.lookup(.resource(.copy)), other);
     world.rollback(outer);
-    std.panic.assert_eq(world.lookup(.comptime_trait(first)), target);
-    std.panic.assert(world.lookup(.comptime_trait(other)).is_none());
+    std.panic.assert_eq(world.lookup(.option_case), target);
+    std.panic.assert(world.lookup(.pattern(.list_view)).is_none());
     std.panic.assert_eq(world.lookup(.resource(.copy)), first);
     world.rollback(empty);
-    std.panic.assert(world.lookup(.comptime_trait(first)).is_none());
+    std.panic.assert(world.lookup(.option_case).is_none());
     std.panic.assert(world.lookup(.resource(.copy)).is_none());
 }
 
-test paired_candidates_preserve_order_across_layers_and_reuse {
+test candidate_layers_preserve_definition_identity_and_order {
     var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     var world = ImplOverlay.new();
     let iface = DeclId.new(10u32).unwrap();
@@ -524,7 +506,7 @@ test paired_candidates_preserve_order_across_layers_and_reuse {
                     local_id: i + 4u32,
                     trait_decl: if i == 1u32 { staged } else { iface },
                     subject: sub,
-                    phase: .runtime_phase,
+                    phase: if i == 1u32 { .comptime_phase } else { .runtime_phase },
                 },
             );
     }
@@ -534,23 +516,22 @@ test paired_candidates_preserve_order_across_layers_and_reuse {
                 assumption_id: 9u32,
                 trait_decl: staged,
                 subject: sub,
-                phase: .runtime_phase,
+                phase: .comptime_phase,
             },
         );
     var choices = Candidates {}
-    world.append_layer(unit.ref, iface, staged, sub.core, 0u8, choices.ref).unwrap();
-    std.panic.assert_eq(choices.len(), 3usize);
+    world.append_layer(unit.ref, iface, sub.core, 0u8, choices.ref).unwrap();
+    std.panic.assert_eq(choices.len(), 2usize);
     std.panic.assert(choices.get(0usize).unwrap().kind matches .local_impl(6u32));
     std.panic.assert(choices.get(1usize).unwrap().kind matches .local_impl(4u32));
-    let paired = choices.get(2usize).unwrap();
-    std.panic.assert(paired.kind matches .local_impl(5u32));
-    std.panic.assert(paired.entry.phase == .compile_time and paired.track == iface);
     choices.clear();
-    world.append_layer(unit.ref, iface, staged, sub.core, 2u8, choices.ref).unwrap();
+    world.append_layer(unit.ref, iface, sub.core, 2u8, choices.ref).unwrap();
+    std.panic.assert_eq(choices.len(), 0usize);
+    world.append_layer(unit.ref, staged, sub.core, 2u8, choices.ref).unwrap();
     std.panic.assert_eq(choices.len(), 1usize);
     let first = choices.get(0usize).unwrap();
     std.panic.assert(first.kind matches .caller_assumption(9u32));
-    std.panic.assert(first.entry.phase == .compile_time and first.track == iface);
+    std.panic.assert(first.entry.phase == .compile_time and first.entry.trait_decl == staged);
 }
 
 test failed_assumption_publication_discards_arguments {

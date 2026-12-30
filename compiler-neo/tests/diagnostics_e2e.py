@@ -290,6 +290,30 @@ pub const compile_error: comptime fn(str) -> NoReturn = .compile_error'builtin;
         schema(report, program)
         assert result.returncode == int(bool(expected))
         assert [(d["code"], d["message"]) for d in report["diagnostics"]] == expected
+    # DR-0015. Only the final access may consume a volatile field path
+    # in safe code. A volatile pointee carries the contract across a call.
+    registers = """
+^attrs.mem.volatile
+newtype Reg32 = u32;
+^attrs.mem.volatile
+struct Uart { ctrl: u32, status: Reg32 }
+fn poll(status: *Reg32) -> u32 { status.*.as(u32) }
+"""
+    fields = "struct Regs { ^attrs.mem.volatile data: u32, ordinary: u32 }\n"
+    for name, program, expected in (
+            ("direct", registers + "fn use_uart(r: *Uart) -> u32 { r.ctrl.* = 1u32; poll(r.status) }", []),
+            ("escape", registers + "fn escape(r: *Uart) -> *u32 { r.ctrl }", ["E2263"]),
+            ("field", fields + "fn observe(r: *Regs) { let p = r.data; }", ["E2263"]),
+            ("ordinary", fields + "fn observe(r: *Regs) { let p = r.ordinary; }", []),
+            ("unsafe", fields + "fn observe(r: *Regs) { let p = unsafe { r.data }; }", [])):
+        path = directory / f"volatile_{name}.fl"
+        path.write_text(program)
+        result = execute(binary, "check", path, "--format", "json", "--sysroot", "library",
+                         "--cache-dir", directory / "stage1-cache", timeout=240)
+        report = json.loads(result.stdout)
+        schema(report, program)
+        errors = [d["code"] for d in report["diagnostics"] if d["severity"] == "error"]
+        assert result.returncode == int(bool(expected)) and errors == expected, (name, report)
     # Some syntactically valid but suspicious expressions are also rejected
     # by elaboration. Check the warning separately from the eventual error.
     for code, source in NEGATIVE.items():

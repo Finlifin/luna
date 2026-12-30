@@ -155,10 +155,11 @@ fn operation_ref(fc: *Fcu, input: UnitInput, raw_head: HirNodeId) -> ?DeclId {
     lookup_effect_decl(fc, input, name)
 }
 
-fn operation_shape(fc: *Fcu, input: UnitInput, id: DeclId) -> !ElabErr Tuple<u32, usize, ?usize> {
+fn operation_shape(input: UnitInput, id: DeclId, direct: bool) -> !ElabErr Tuple<u32, usize, ?usize> {
     let item = input.owner(id).ok_or(ElabErr.InvalidDeclaration)!;
     let node = input.hir.node(item.node).ok_or(ElabErr.InvalidDeclaration)!;
-    var abi = item.modifiers.is_async.select(3u32, 0u32);
+    return error ElabErr.InvalidDeclaration while direct and item.modifiers.is_async;
+    var abi = item.modifiers.is_async.select(3u32, direct.select(1u32, 0u32));
     var count = 0usize;
     var continuation: ?usize = null;
 
@@ -174,14 +175,6 @@ fn operation_shape(fc: *Fcu, input: UnitInput, id: DeclId) -> !ElabErr Tuple<u32
 
                 count += 1usize;
             },
-            .clause(.attribute) => {
-                let attr_expr = input.hir.edge(child.children, 0usize).ok_or(ElabErr.InvalidDeclaration)!;
-                if infra_attrs.is_direct_passing_attr(fc, input, attr_expr) {
-                    return error ElabErr.InvalidDeclaration while abi != 0u32;
-                    abi = 1u32;
-                }
-            },
-
             _ => {},
         }
     }
@@ -221,7 +214,13 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         return error ElabErr.InvalidCall while item.item_tag != .effect_def;
 
         let sig? = self.callable(self.signature(id)!) else { return error ElabErr.InvalidType; }
-        let (abi, count, continuation) = operation_shape(fc, input, id)!;
+        let direct = if fc.decls.effect_abi(id) is published? do {
+            published == 1u8
+        } else {
+            var context = sigs.Binder.open(fc, input, id)!;
+            infra_attrs.read_with(self.pt.*, context.ref)!.direct_passing
+        }
+        let (abi, count, continuation) = operation_shape(input, id, direct)!;
         var caller =
             sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
 
@@ -1008,7 +1007,6 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 );
         query match {
             .selected(_) => true,
-            .missing_phase { impl_decl: decl, expected: phase } => error self.missing_phase(decl, phase),
             .no_matching_impl => false,
             .ambiguous { ... } => error ElabErr.Ambiguous,
             .budget_exceeded => error ElabErr.BudgetExhausted,
@@ -1384,7 +1382,6 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 );
         query match {
             .selected(_) => true,
-            .missing_phase { impl_decl: decl, expected: phase } => error self.missing_phase(decl, phase),
             .no_matching_impl => false,
             .ambiguous { ... } => error ElabErr.Ambiguous,
             .budget_exceeded => error ElabErr.BudgetExhausted,
@@ -2157,19 +2154,21 @@ test explicit_stack_pool_requires_trusted_bridges_and_evidence {
         "const a_receipt = .lang_stack_pool_receipt'builtin; "
         "const a_acq = .lang_stack_pool_vtable_acquire'builtin; "
         "const a_rel = .lang_stack_pool_vtable_release'builtin; "
-        "pub pure comptime fn convention(name: Symbol) -> Object { { __flurry_abi: name } } "
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub pure comptime fn convention(name: Symbol) -> Object { entry(Symbol, .__flurry_abi, name) } "
         "^a_pool pub trait StackPool {} "
         "^a_receipt pub struct StackPoolReceipt { top:usize, owner:u64, token:usize, } "
-        "^a_acq ^attrs.convention(.c) pub unsafe fn stack_pool_vtable_acquire(ctx:*P,n:usize,size:*usize,"
+        "^a_acq ^convention(.c) pub unsafe fn stack_pool_vtable_acquire(ctx:*P,n:usize,size:*usize,"
         "receipt:*StackPoolReceipt) -> *u8 where P, requires P :- StackPool; "
-        "^a_rel ^attrs.convention(.c) pub unsafe fn stack_pool_vtable_release(ctx:*P,base:*u8,n:usize,"
+        "^a_rel ^convention(.c) pub unsafe fn stack_pool_vtable_release(ctx:*P,base:*u8,n:usize,"
         "receipt:*StackPoolReceipt) where P, requires P :- StackPool; "
         "fn run(p:*P) -> u32 where P :- StackPool { (42u32).use(p) }";
     let unanchored =
-        "pub pure comptime fn convention(name: Symbol) -> Object { { __flurry_abi: name } } pub trait "
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub pure comptime fn convention(name: Symbol) -> Object { entry(Symbol, .__flurry_abi, name) } pub trait "
         "StackPool {} pub struct StackPoolReceipt { top:usize, owner:u64, token:usize, } "
-        "^attrs.convention(.c) pub unsafe fn stack_pool_vtable_acquire(ctx:*P,n:usize,size:*usize,"
-        "receipt:*StackPoolReceipt) -> *u8 where P, requires P :- StackPool; ^attrs.convention(.c) "
+        "^convention(.c) pub unsafe fn stack_pool_vtable_acquire(ctx:*P,n:usize,size:*usize,"
+        "receipt:*StackPoolReceipt) -> *u8 where P, requires P :- StackPool; ^convention(.c) "
         "pub unsafe fn stack_pool_vtable_release(ctx:*P,base:*u8,n:usize,receipt:*StackPoolReceipt) "
         "where P, requires P :- StackPool; fn run(p:*P) -> u32 where P :- StackPool { (42u32).use(p) }";
     let body =
@@ -2192,7 +2191,7 @@ test explicit_stack_pool_requires_trusted_bridges_and_evidence {
     std
         .panic
         .assert(
-            expr_tests.program(unanchored, code.ref, .attrs_protocols = true) matches error ElabErr.InvalidCall,
+            expr_tests.program(unanchored, code.ref, .builtin_protocols = true, .attrs_protocols = true) matches error ElabErr.InvalidCall,
         );
 }
 
@@ -2251,7 +2250,8 @@ test match_subject_runs_once_through_the_ambient_effect_slots {
 test await_uses_the_capability_and_checks_the_ambient_effect_row {
     var code = 0u16;
     let defs =
-        "inline effect tick(); pub trait Await { assoc Output:Type; "
+        "const a_await = .lang_await'builtin; "
+        "inline effect tick(); ^a_await pub trait Await { assoc Output:Type; "
         "fn await_value(self) -> #tick Self.Output; } struct Ready {} "
         "impl Await for Ready { assoc Output:Type = u32; "
         "fn await_value(self) -> #tick u32 { tick()#; 42u32 } } ";
@@ -2280,8 +2280,10 @@ test await_uses_the_capability_and_checks_the_ambient_effect_row {
 test async_requests_deliver_a_handle_before_awaiting_the_output {
     var code = 0u16;
     let defs =
-        "pub struct AsyncHandle where T { value:T, } inline effect tick(); "
-        "pub trait Await { assoc Output:Type; fn await_value(self) -> #tick Self.Output; } "
+        "const a_async_handle = .lang_async_handle'builtin; "
+        "^a_async_handle pub struct AsyncHandle where T { value:T, } inline effect tick(); "
+        "const a_await = .lang_await'builtin; "
+        "^a_await pub trait Await { assoc Output:Type; fn await_value(self) -> #tick Self.Output; } "
         "impl Await for AsyncHandle<T> where T { assoc Output:Type = T; "
         "fn await_value(self) -> #tick T { self.value } } "
         "async effect start(x:u32) -> u32; ";
@@ -2298,7 +2300,8 @@ test async_requests_deliver_a_handle_before_awaiting_the_output {
 test handle_error_translates_error_rows_and_preserves_residual_errors {
     var code = 0u16;
     let defs =
-        "pub trait HandleError where E, R { fn handle_error(*self, value: E) -> R; } "
+        "const a_handle_error = .lang_handle_error'builtin; "
+        "^a_handle_error pub trait HandleError where E, R { fn handle_error(*self, value: E) -> R; } "
         "enum FontErr { Missing } enum AllocErr { Oom } enum MarkdownErr { FontFailed(FontErr), Oom } "
         "struct FontToMarkdown {} "
         "impl HandleError<FontErr, !MarkdownErr T> for FontToMarkdown where T { "
@@ -2361,7 +2364,8 @@ test async_runtime_use_installs_ops_row_and_dispatches_run_async {
     let defs =
         "effect yield_now(); "
         "effect task_id() -> u32; "
-        "pub trait AsyncRuntime { "
+        "const a_async_runtime = .lang_async_runtime'builtin; "
+        "^a_async_runtime pub trait AsyncRuntime { "
         "fn run_async(*self, body: %c fn() -> #[yield_now, task_id] R) -> R where R, c: Type.vars.Closure; } "
         "struct LocalRt {} "
         "impl AsyncRuntime for LocalRt { "
@@ -2428,16 +2432,20 @@ test async_runtime_use_installs_ops_row_and_dispatches_run_async {
 test async_handler_arms_check_against_operation_output_not_handler_result {
     var code = 0u16;
     let defs =
-        "pub struct AsyncHandle where T { value: T, } "
+        "const a_async_handle = .lang_async_handle'builtin; "
+        "^a_async_handle pub struct AsyncHandle where T { value: T, } "
         "struct Pair { a: u32, b: u32, } "
         "inline effect tick(); "
-        "pub struct AsyncScopeGuard { slot:usize, } "
+        "const a_async_scope_guard = .lang_async_scope_guard'builtin; "
+        "^a_async_scope_guard pub struct AsyncScopeGuard { slot:usize, } "
         "impl AsyncScopeGuard { pub fn enter() -> #tick Self { Self { slot: 1usize } } "
         "pub fn id(*self) -> usize { self.slot.* } "
         "pub fn finish(*self) -> #tick void { tick()#; } } "
-        "pub fn async_spawn_task(scope: usize, work: %c fn() -> #tick Y) -> #tick AsyncHandle<Y> "
+        "const a_async_spawn_task = .lang_async_spawn_task'builtin; "
+        "^a_async_spawn_task pub fn async_spawn_task(scope: usize, work: %c fn() -> #tick Y) -> #tick AsyncHandle<Y> "
         "where Y, c: Type.vars.Closure { AsyncHandle<Y> { value: work()# } } "
-        "pub trait Await { assoc Output: Type; fn await_value(self) -> #tick Self.Output; } "
+        "const a_await = .lang_await'builtin; "
+        "^a_await pub trait Await { assoc Output: Type; fn await_value(self) -> #tick Self.Output; } "
         "impl Await for AsyncHandle<T> where T { assoc Output: Type = T; "
         "fn await_value(self) -> #tick T { self.value } } "
         "async effect double(x: u32) -> u32; "
@@ -2596,7 +2604,8 @@ test async_runtime_run_async_peels_return_reachability_refinement {
     let ok =
         "effect yield_now(); "
         "effect task_id() -> u64; "
-        "pub trait AsyncRuntime { "
+        "const a_async_runtime = .lang_async_runtime'builtin; "
+        "^a_async_runtime pub trait AsyncRuntime { "
         "    fn run_async(*self, body: %c fn() -> #[yield_now, task_id] R) -> &self &body R "
         "    where R, c: Type.vars.Closure; "
         "} "
@@ -2615,7 +2624,8 @@ test async_runtime_run_async_peels_return_reachability_refinement {
     -- Negative: non-type-parameter return type under reachability still rejects with InvalidType.
     let bad =
         "effect yield_now(); "
-        "pub trait AsyncRuntime { "
+        "const a_async_runtime = .lang_async_runtime'builtin; "
+        "^a_async_runtime pub trait AsyncRuntime { "
         "    fn run_async(*self, body: %c fn() -> #[yield_now] u32) -> &self u32 "
         "    where c: Type.vars.Closure; "
         "} "
@@ -2637,7 +2647,8 @@ test async_runtime_run_async_peels_return_reachability_refinement {
 test use_error_adapter_accepts_reachability_refined_error_result {
     var code = 0u16;
     let ok =
-        "pub trait HandleError where E, R { fn handle_error(*self, value: E) -> R; } "
+        "const a_handle_error = .lang_handle_error'builtin; "
+        "^a_handle_error pub trait HandleError where E, R { fn handle_error(*self, value: E) -> R; } "
         "enum InnerErr { Bad } enum OuterErr { Wrapped } "
         "struct Adapt {} "
         "impl HandleError<InnerErr, !OuterErr T> for Adapt where T { "

@@ -1,230 +1,36 @@
 {-
-    Field-level, nominal, and static `^attrs.memory.volatile` / `^attrs.mem.volatile` /
-    `^attrs.volatile` (`__flurry_volatile: true`) tracking, aligned with Stage-0
-    `compiler/fcu_verify/src/flow_behavior.rs:1681-1885` and `provider.rs:766-907`.
-
-    Inspects HIR declaration and member attributes (`HirOwnerRecord.attrs` and
-    `FileHir.member_attrs_of`) plus constant object bindings (`__flurry_volatile: true`).
-    Transitively walks nominal structs, unions, newtypes, tuples, records, optionals,
-    error rows, and normal-form type arguments with bounded depth.
+    Read only published declaration facts. Field ordinals, including
+    private ones, have the same meaning in local and mounted headers.
+    A pointer value is ordinary data, even when its pointee is volatile.
 -}
-use cfg.Cfg;
 use luna_base.{DeclId, ExtraSlice, SymId}
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, RawOp}
 use luna_fcu.Fcu;
-use luna_hir.{FileHir, HirExprTag, HirNodeId}
-use luna_pool.{RawTermTag, SemanticPool, TermId}
+use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
 
-struct HirLookup {
-    hir: ?*FileHir = null,
-    hirs: ?Slice<*FileHir> = null,
-}
-
-derive Clone, Copy for HirLookup;
-
-impl HirLookup {
-    const EMPTY: Self = Self {}
-
-    fn single(hir: ?*FileHir) -> Self = Self { hir: hir }
-
-    fn from_slice(hir: ?*FileHir, hirs: ?Slice<*FileHir>) -> Self = Self { hir: hir, hirs: hirs }
-
-    fn file_for(self, fc: *Fcu, decl: DeclId) -> ?*FileHir {
-        if fc.decls.source(decl) is src? do {
-            if self.hir is h? do {
-                return h while h.file.* == src.file;
-            }
-            if self.hirs is list? do {
-                for i in 0usize..list.len() {
-                    let h = list[i].*;
-                    return h while h.file.* == src.file;
-                }
-            }
-        }
-        fc.decls.synth_hir_ptr(decl)
+fn is_nominal_volatile(fc: *Fcu, decl: DeclId) -> bool {
+    let meta = fc.metadata(decl)! {
+        _ => return false,
     }
+    meta.is_volatile
 }
 
-fn sym_str(fc: *Fcu, sym: ?SymId) -> str {
-    let s? = sym else { return ""; }
-    fc.strings.get(s).unwrap_or("")
-}
-
-fn val_record_has_volatile(fc: *Fcu, term: TermId) -> bool {
-    let pool = fc.pool;
-    return false while pool.tag_of(term) != RawTermTag.val_record;
-    let count? = pool.extra_word(term, 0usize) else { return false; }
-    let n = count.as(usize);
-    return false while pool.extra_slice(term).len_usize() < 1usize + 2usize * n;
-    for i in 0usize..n {
-        let key_raw? = pool.extra_word(term, 1usize + 2usize * i) else { return false; }
-        let val_raw? = pool.extra_word(term, 2usize + 2usize * i) else { return false; }
-        let key? = SymId.new(key_raw) else { continue; }
-        continue while fc.strings.get(key).unwrap_or("") != "__flurry_volatile";
-        let val? = TermId.from_raw(val_raw) else { continue; }
-        return true while val == TermId.val_true
-            or (pool.tag_of(val) == RawTermTag.val_bool and pool.data_of(val) != 0u32);
+fn is_field_volatile(fc: *Fcu, decl: DeclId, index: u32) -> bool {
+    let meta = fc.metadata(decl)! {
+        _ => return false,
     }
-    false
+    meta.is_volatile or (meta.has_volatile_fields and fc.field_is_volatile(decl, index.as(usize)))
 }
 
-fn hir_expr_is_true_lit(fc: *Fcu, hir: *FileHir, id: HirNodeId) -> bool {
-    let node? = hir.node(id) else { return false; }
-    let .expr(eid) = node.element else { return false; }
-    let tag? = hir.expr_tag(eid) else { return false; }
-    if tag == HirExprTag.lit {
-        let tok = sym_str(fc, node.token);
-        return true while tok == "true";
-        let data = hir.expr_raw_data(eid).unwrap_or(0u64);
-        return tok.is_empty() and data != 0u64;
+fn is_named_field_volatile(fc: *Fcu, decl: DeclId, name: SymId) -> bool {
+    let meta = fc.metadata(decl)! {
+        _ => return false,
     }
-    false
-}
-
-fn hir_expr_is_volatile_attr(fc: *Fcu, hir: *FileHir, id: HirNodeId, depth: u32) -> bool {
-    return false while depth >= 16u32;
-    let node? = hir.node(id) else { return false; }
-    node.element match {
-        .clause(.attribute) => {
-            let inner? = hir.child(id, 0usize) else { return false; }
-            hir_expr_is_volatile_attr(fc, hir, inner, depth + 1u32)
-        },
-        .expr(eid) => {
-            let tag? = hir.expr_tag(eid) else { return false; }
-            tag match {
-                .projection => {
-                    let field_name = sym_str(fc, node.name);
-                    let tok_name = sym_str(fc, node.token);
-                    let member = if not field_name.is_empty() { field_name } else { tok_name }
-                    return false while member != "volatile";
-                    let recv? = hir.child(id, 0usize) else { return true; }
-                    let rnode? = hir.node(recv) else { return false; }
-                    let rname = sym_str(fc, rnode.name);
-                    let rtok = sym_str(fc, rnode.token);
-                    let rlabel = if not rname.is_empty() { rname } else { rtok }
-                    return true while rlabel == "attrs" or rlabel == "mem" or rlabel == "memory";
-                    -- Nested projection `attrs.mem` or `attrs.memory`.
-                    if rnode.element is .expr(reid) do {
-                        if hir.expr_tag(reid) == HirExprTag.projection {
-                            let base? = hir.child(recv, 0usize) else { return false; }
-                            let bnode? = hir.node(base) else { return false; }
-                            let blabel = sym_str(fc, bnode.name);
-                            let btok = sym_str(fc, bnode.token);
-                            return blabel == "attrs" or btok == "attrs";
-                        }
-                    }
-                    false
-                },
-                .path => {
-                    let name = sym_str(fc, node.name);
-                    let tok = sym_str(fc, node.token);
-                    let label = if not name.is_empty() { name } else { tok }
-                    label == "volatile"
-                        or label == "attrs.volatile"
-                        or label == "attrs.mem.volatile"
-                        or label == "attrs.memory.volatile"
-                },
-                .resolved_def => {
-                    let raw = hir.expr_raw_data(eid).unwrap_or(u64.MAX);
-                    if raw <= u32.MAX.as(u64) {
-                        if DeclId.new(raw.as(u32)) is decl? do {
-                            if fc.const_value(decl) is found! do {
-                                if found is cv? do {
-                                    return val_record_has_volatile(fc, cv.term());
-                                }
-                            }
-                        }
-                    }
-                    false
-                },
-                .object_expr => {
-                    for i in 0usize..node.children.len_usize() {
-                        let prop? = hir.child(id, i) else { continue; }
-                        let pnode? = hir.node(prop) else { continue; }
-                        continue while not (pnode.element matches .clause(.property));
-                        let key = sym_str(fc, pnode.name);
-                        let tok = sym_str(fc, pnode.token);
-                        continue while key != "__flurry_volatile" and tok != "__flurry_volatile";
-                        let val? = hir.child(prop, 0usize) else { return true; }
-                        return true while hir_expr_is_true_lit(fc, hir, val);
-                    }
-                    false
-                },
-                _ => false,
-            }
-        },
-        _ => false,
-    }
-}
-
-fn attr_slice_is_volatile(fc: *Fcu, hir: *FileHir, attrs: ExtraSlice) -> bool {
-    return false while attrs.is_empty();
-    for i in 0usize..attrs.len_usize() {
-        let attr_node? = hir.edge(attrs, i) else { continue; }
-        return true while hir_expr_is_volatile_attr(fc, hir, attr_node, 0u32);
-    }
-    false
-}
-
-fn is_nominal_volatile(fc: *Fcu, lookup: HirLookup, decl: DeclId) -> bool {
-    let src? = fc.decls.source(decl) else { return false; }
-    return false while src.owner.attrs.is_empty();
-    let hir? = lookup.file_for(fc, decl) else { return false; }
-    attr_slice_is_volatile(fc, hir, src.owner.attrs)
-}
-
-fn is_static_volatile(fc: *Fcu, lookup: HirLookup, decl: DeclId) -> bool {
-    let src? = fc.decls.source(decl) else { return false; }
-    return false while src.owner.item_tag != .static_def or src.owner.attrs.is_empty();
-    let hir? = lookup.file_for(fc, decl) else { return false; }
-    attr_slice_is_volatile(fc, hir, src.owner.attrs)
-}
-
-fn is_field_volatile(fc: *Fcu, lookup: HirLookup, decl: DeclId, index: u32) -> bool {
-    return true while is_nominal_volatile(fc, lookup, decl);
-    let src? = fc.decls.source(decl) else { return false; }
-    let hir? = lookup.file_for(fc, decl) else { return false; }
-    let children? = hir.child_range(src.owner.node) else { return false; }
-    var seen = 0u32;
-    for i in 0usize..children.len_usize() {
-        let child? = hir.edge(children, i) else { continue; }
-        let elem? = hir.element(child) else { continue; }
-        continue while not (elem matches .clause(.field) or .clause(.union_variant));
-        if seen == index {
-            return attr_slice_is_volatile(fc, hir, hir.member_attrs_of(child));
-        }
-        seen += 1u32;
-    }
-    false
-}
-
-fn is_named_field_volatile(fc: *Fcu, lookup: HirLookup, decl: DeclId, name: SymId) -> bool {
-    return true while is_nominal_volatile(fc, lookup, decl);
-    let src? = fc.decls.source(decl) else { return false; }
-    let hir? = lookup.file_for(fc, decl) else { return false; }
-    let children? = hir.child_range(src.owner.node) else { return false; }
-    for i in 0usize..children.len_usize() {
-        let child? = hir.edge(children, i) else { continue; }
-        let elem? = hir.element(child) else { continue; }
-        continue while not (elem matches .clause(.field) or .clause(.union_variant));
-        if hir.node_name(child) == name {
-            return attr_slice_is_volatile(fc, hir, hir.member_attrs_of(child));
-        }
-    }
-    false
-}
-
-fn has_any_volatile_field(fc: *Fcu, lookup: HirLookup, decl: DeclId) -> bool {
-    return true while is_nominal_volatile(fc, lookup, decl);
-    let src? = fc.decls.source(decl) else { return false; }
-    let hir? = lookup.file_for(fc, decl) else { return false; }
-    let children? = hir.child_range(src.owner.node) else { return false; }
-    for i in 0usize..children.len_usize() {
-        let child? = hir.edge(children, i) else { continue; }
-        let elem? = hir.element(child) else { continue; }
-        continue while not (elem matches .clause(.field) or .clause(.union_variant));
-        return true while attr_slice_is_volatile(fc, hir, hir.member_attrs_of(child));
+    return true while meta.is_volatile;
+    return false while not meta.has_volatile_fields;
+    for i in 0usize..meta.fields.len_usize() {
+        return fc.field_is_volatile(decl, i) while fc.field_name(decl, i) == name;
     }
     false
 }
@@ -248,19 +54,18 @@ fn nominal_decl_of_ty(fc: *Fcu, raw_ty: TermId) -> ?DeclId {
     null
 }
 
-fn is_nominal_volatile_ty(fc: *Fcu, lookup: HirLookup, raw_ty: TermId) -> bool {
+fn is_nominal_volatile_ty(fc: *Fcu, raw_ty: TermId) -> bool {
     let decl? = nominal_decl_of_ty(fc, raw_ty) else { return false; }
-    is_nominal_volatile(fc, lookup, decl)
+    is_nominal_volatile(fc, decl)
 }
 
 fn type_contains_volatile_env(
     fc: *Fcu,
-    lookup: HirLookup,
     raw_ty: TermId,
     env: Slice<TermId>,
     depth: u32,
 ) -> bool {
-    return false while depth > 8u32;
+    return false while depth > 64u32;
     let pool = fc.pool;
     let resolved = alias_domain.resolve_in_env(pool, raw_ty, env);
     let ty = resolved.core;
@@ -268,11 +73,11 @@ fn type_contains_volatile_env(
     tag match {
         .nominal or .nominal_nullary => {
             let decl? = luna_resolution.nominal_head(fc, ty) else { return false; }
-            return true while has_any_volatile_field(fc, lookup, decl);
             let meta = fc.metadata(decl)! {
                 _ => return false,
             }
-            return false while not (meta.kind matches .structure or .shared_storage or .transparent);
+            return true while meta.is_volatile or meta.has_volatile_fields;
+            return false while meta.fields.is_empty();
             var child_args = Vec<TermId>.new();
             if tag == .nominal {
                 let _ = alias_domain.resolve_nominal_args(pool, ty, resolved.env, child_args.ref);
@@ -281,20 +86,20 @@ fn type_contains_volatile_env(
             for fi in 0usize..meta.fields.len_usize() {
                 let raw_ft? = fc.field_type(decl, fi) else { continue; }
                 continue while raw_ft == ty;
-                return true while type_contains_volatile_env(fc, lookup, raw_ft, next_env, depth + 1u32);
+                return true while type_contains_volatile_env(fc, raw_ft, next_env, depth + 1u32);
             }
             false
         },
         .optional or .lift_op => {
             let inner? = TermId.from_raw(pool.data_of(ty)) else { return false; }
-            type_contains_volatile_env(fc, lookup, inner, resolved.env, depth + 1u32)
+            type_contains_volatile_env(fc, inner, resolved.env, depth + 1u32)
         },
         .record => {
             let count? = pool.extra_word(ty, 0usize) else { return false; }
             for i in 0usize..count.as(usize) {
                 let raw_ft? = pool.extra_word(ty, i * 2usize + 2usize) else { continue; }
                 let ft? = TermId.from_raw(raw_ft) else { continue; }
-                return true while type_contains_volatile_env(fc, lookup, ft, resolved.env, depth + 1u32);
+                return true while type_contains_volatile_env(fc, ft, resolved.env, depth + 1u32);
             }
             false
         },
@@ -303,7 +108,7 @@ fn type_contains_volatile_env(
                 continue while not pool.extra_is_term(ty, i);
                 let raw_w? = pool.extra_word(ty, i) else { continue; }
                 let item? = TermId.from_raw(raw_w) else { continue; }
-                return true while type_contains_volatile_env(fc, lookup, item, resolved.env, depth + 1u32);
+                return true while type_contains_volatile_env(fc, item, resolved.env, depth + 1u32);
             }
             false
         },
@@ -313,7 +118,7 @@ fn type_contains_volatile_env(
                 continue while not pool.extra_is_term(ty, i);
                 let raw_a? = pool.extra_word(ty, i) else { continue; }
                 let arg? = TermId.from_raw(raw_a) else { continue; }
-                return true while type_contains_volatile_env(fc, lookup, arg, resolved.env, depth + 1u32);
+                return true while type_contains_volatile_env(fc, arg, resolved.env, depth + 1u32);
             }
             false
         },
@@ -321,42 +126,71 @@ fn type_contains_volatile_env(
     }
 }
 
-fn type_contains_volatile(fc: *Fcu, lookup: HirLookup, ty: TermId, depth: u32) -> bool =
-    type_contains_volatile_env(fc, lookup, ty, Slice<TermId>.empty(), depth);
+fn type_contains_volatile(fc: *Fcu, ty: TermId, depth: u32) -> bool =
+    type_contains_volatile_env(fc, ty, Slice<TermId>.empty(), depth);
 
-fn type_is_volatile_whole(fc: *Fcu, lookup: HirLookup, raw_ty: TermId) -> bool {
+fn type_is_volatile_whole(fc: *Fcu, raw_ty: TermId) -> bool {
     let pool = fc.pool;
     var ty = raw_ty;
     for _ in 0usize..8usize {
         let tag = pool.tag_of(ty);
-        if tag matches .pointer or .lift_op {
+        if tag == .lift_op {
             let inner? = TermId.from_raw(pool.data_of(ty)) else { return false; }
             ty = inner;
             continue;
         }
-        return type_contains_volatile(fc, lookup, ty, 0u32);
+        return type_contains_volatile(fc, ty, 0u32);
     }
     false
 }
 
-fn is_volatile_static(fc: *Fcu, lookup: HirLookup, decl: DeclId) -> bool {
-    return true while is_static_volatile(fc, lookup, decl);
+fn is_volatile_static(fc: *Fcu, decl: DeclId) -> bool {
+    return false while not fc.may_have_volatile_storage();
     if fc.signature(decl) is sig_res! do {
         if sig_res is ty? do {
-            return type_contains_volatile(fc, lookup, ty.term(), 0u32);
+            return type_contains_volatile(fc, ty.term(), 0u32);
         }
     }
     false
 }
 
-fn check_volatile_whole_expr(fc: *Fcu, lookup: HirLookup, body: *BodyIr, expr: ExprId) -> bool {
+fn check_volatile_whole_expr(fc: *Fcu, body: *BodyIr, expr: ExprId) -> bool {
     let tr? = body.ty_of(expr) else { return false; }
-    type_is_volatile_whole(fc, lookup, tr.core)
+    type_is_volatile_whole(fc, tr.core)
+}
+
+-- Ancestors contribute only the field crossed, never volatile siblings.
+fn volatile_parent_path(fc: *Fcu, body: *BodyIr, container: ExprId) -> bool {
+    var at = container;
+    for _ in 0usize..body.expr_count() {
+        let view = BodyExprView<.body = body> { id: at }
+        view match {
+            .aggregate(.field { value, index, ... })
+            or .memory(.field { pointer: value, index, ... }) => {
+                let t? = body.ty_of(value) else { return false; }
+                if nominal_decl_of_ty(fc, t.core) is decl? do {
+                    return true while is_field_volatile(fc, decl, index);
+                }
+                at = value;
+            },
+            .aggregate(.named { value, name }) => {
+                let t? = body.ty_of(value) else { return false; }
+                if nominal_decl_of_ty(fc, t.core) is decl? do {
+                    return true while is_named_field_volatile(fc, decl, name);
+                }
+                at = value;
+            },
+            .memory(.unary { op: .read_ptr, value })
+            or .memory(.unary { op: .address_of, value })
+            or .memory(.index { value, ... }) => at = value,
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn check_volatile_field_access(
     fc: *Fcu,
-    lookup: HirLookup,
     body: *BodyIr,
     container_expr: ExprId,
     index: u32,
@@ -364,15 +198,14 @@ fn check_volatile_field_access(
 ) -> bool {
     if body.ty_of(container_expr) is ctr? do {
         if nominal_decl_of_ty(fc, ctr.core) is decl? do {
-            return true while is_field_volatile(fc, lookup, decl, index);
+            return true while is_field_volatile(fc, decl, index);
         }
     }
-    check_volatile_whole_expr(fc, lookup, body, result_expr)
+    volatile_parent_path(fc, body, container_expr) or check_volatile_whole_expr(fc, body, result_expr)
 }
 
 fn check_volatile_named_field_access(
     fc: *Fcu,
-    lookup: HirLookup,
     body: *BodyIr,
     container_expr: ExprId,
     name: SymId,
@@ -380,89 +213,26 @@ fn check_volatile_named_field_access(
 ) -> bool {
     if body.ty_of(container_expr) is ctr? do {
         if nominal_decl_of_ty(fc, ctr.core) is decl? do {
-            return true while is_named_field_volatile(fc, lookup, decl, name);
+            return true while is_named_field_volatile(fc, decl, name);
         }
     }
-    check_volatile_whole_expr(fc, lookup, body, result_expr)
+    volatile_parent_path(fc, body, container_expr) or check_volatile_whole_expr(fc, body, result_expr)
 }
 
-fn check_volatile_ptr_expr(fc: *Fcu, lookup: HirLookup, body: *BodyIr, ptr_expr: ExprId) -> bool {
+fn check_volatile_ptr_expr(fc: *Fcu, body: *BodyIr, ptr_expr: ExprId) -> bool {
     let pool = fc.pool;
     if body.ty_of(ptr_expr) is ptr_ty? do {
         if pool.tag_of(ptr_ty.core) == RawTermTag.pointer {
             if TermId.from_raw(pool.data_of(ptr_ty.core)) is pointee? do {
-                return true while type_contains_volatile(fc, lookup, pointee, 0u32);
+                return true while type_contains_volatile(fc, pointee, 0u32);
             }
         }
     }
-    var cur = ptr_expr;
-    var projected_field = false;
-    for _ in 0usize..16usize {
-        break while cur.index() >= body.expr_count();
-        let v = BodyExprView<.body = body> { id: cur }
-        v match {
-            .memory(.address(decl)) => {
-                return true while is_static_volatile(fc, lookup, decl);
-                if fc.signature(decl) is sig_res! do {
-                    if sig_res is st_ty? do {
-                        if not projected_field {
-                            return true while type_contains_volatile(fc, lookup, st_ty.term(), 0u32);
-                        } else {
-                            return true while is_nominal_volatile_ty(fc, lookup, st_ty.term());
-                        }
-                    }
-                }
-                break;
-            },
-            .memory(.field { op: _, pointer, index }) => {
-                if body.ty_of(pointer) is pty? do {
-                    if nominal_decl_of_ty(fc, pty.core) is decl? do {
-                        return true while is_field_volatile(fc, lookup, decl, index);
-                    }
-                }
-                projected_field = true;
-                cur = pointer;
-            },
-            .memory(.unary { op: .address_of, value: inner }) => {
-                if body.ty_of(inner) is ity? do {
-                    let inner_vol = if projected_field {
-                        is_nominal_volatile_ty(fc, lookup, ity.core)
-                    } else {
-                        type_contains_volatile(fc, lookup, ity.core, 0u32)
-                    }
-                    return true while inner_vol;
-                    let iv = BodyExprView<.body = body> { id: inner }
-                    if iv is .aggregate(.field { op: _, value, index }) do {
-                        return true while check_volatile_field_access(
-                            fc,
-                            lookup,
-                            body,
-                            value,
-                            index,
-                            inner,
-                        );
-                    } else if iv is .aggregate(.named { value, name }) do {
-                        return true while check_volatile_named_field_access(
-                            fc,
-                            lookup,
-                            body,
-                            value,
-                            name,
-                            inner,
-                        );
-                    }
-                }
-                break;
-            },
-            _ => break,
-        }
-    }
-    false
+    volatile_parent_path(fc, body, ptr_expr)
 }
 
 fn check_volatile_place(
     fc: *Fcu,
-    lookup: HirLookup,
     body: *BodyIr,
     local: luna_body_ir.LocalIdx,
     fields: ExtraSlice,
@@ -475,32 +245,40 @@ fn check_volatile_place(
         let owner_raw = extra[fields.start_usize() + 2usize * i].*;
         let field_idx = extra[fields.start_usize() + 2usize * i + 1usize].*;
         if DeclId.new(owner_raw) is decl? do {
-            return true while is_field_volatile(fc, lookup, decl, field_idx);
+            return true while is_field_volatile(fc, decl, field_idx);
         }
     }
     if local.index() < locals.len() {
         let slot_ty = locals[local.index()].ty.core.*;
         if not has_fields {
-            return true while type_is_volatile_whole(fc, lookup, slot_ty);
+            return true while type_is_volatile_whole(fc, slot_ty);
         } else {
-            return true while is_nominal_volatile_ty(fc, lookup, slot_ty);
+            return true while is_nominal_volatile_ty(fc, slot_ty);
         }
     }
-    check_volatile_whole_expr(fc, lookup, body, value_expr)
+    check_volatile_whole_expr(fc, body, value_expr)
 }
 
-fn expr_is_volatile_access(fc: *Fcu, lookup: HirLookup, body: *BodyIr, id: ExprId) -> bool {
+pub fn expr_is_volatile_access(
+    fc: *Fcu,
+    body: *BodyIr,
+    id: ExprId,
+    .consumer: ?ExprId = null,
+    .actuals: Slice<luna_pool.TypeRef> = Slice<luna_pool.TypeRef>.empty(),
+) -> bool
+where
+    outcomes passes.fcu_verify_outcomes(fc) and read(body, actuals),
+{
     let op? = body.op_of(id) else { return false; }
-    -- Fast reject: only memory, field/aggregate, local write, and intrinsic ops can touch volatile storage.
+    -- Skip operations which cannot touch storage.
     return false while not (op
-        matches .static_address
-        or .read_ptr
+        matches .read_ptr
+        or .local
         or .write_ptr
-        or .ptr_field
-        or .ptr_anon_field
         or .field
         or .anon_field
         or .named_field
+        or .index
         or .assign_field
         or .assign_index
         or .assign_place
@@ -509,52 +287,73 @@ fn expr_is_volatile_access(fc: *Fcu, lookup: HirLookup, body: *BodyIr, id: ExprI
         or .bit_write_ptr
         or .intrinsic_op);
 
+    return false while op != .intrinsic_op and not fc.may_have_volatile_storage();
+    -- Treat an addressable projection chain as one access at its leaf.
+    -- A whole value passed to a function or returned still reads every
+    -- field. Loading a pointer from a slot never reads its pointee.
+    if op matches .local or .read_ptr or .field or .anon_field or .named_field or .index {
+        if consumer is next? do {
+            if body.op_of(next) is parent? do {
+                return false while parent matches .field or .anon_field or .named_field or .address_of;
+                if parent == RawOp.index {
+                    let outer = BodyExprView<.body = body> { id: next }
+                    if outer is .memory(.index { value, ... }) do {
+                        return false while value == id;
+                    }
+                }
+            }
+        }
+        if not actuals.is_empty() {
+            if body.ty_of(id) is original? do {
+                if body.instance_type(fc.pool, original, actuals) is ready? do {
+                    return true while type_is_volatile_whole(fc, ready.core);
+                }
+            }
+        }
+    }
+
     let v = BodyExprView<.body = body> { id: id }
     v match {
-        .memory(.address(decl)) => is_volatile_static(fc, lookup, decl),
+        .local_read(_) => check_volatile_whole_expr(fc, body, id),
         .memory(.unary { op: .read_ptr, value: ptr }) =>
-            check_volatile_ptr_expr(fc, lookup, body, ptr)
-                or check_volatile_whole_expr(fc, lookup, body, id),
+            check_volatile_ptr_expr(fc, body, ptr)
+                or check_volatile_whole_expr(fc, body, id),
         .memory(.write { pointer, value }) =>
-            check_volatile_ptr_expr(fc, lookup, body, pointer)
-                or check_volatile_whole_expr(fc, lookup, body, value),
+            check_volatile_ptr_expr(fc, body, pointer)
+                or check_volatile_whole_expr(fc, body, value),
         .arithmetic(.write_pointer { pointer, value, ... }) =>
-            check_volatile_ptr_expr(fc, lookup, body, pointer)
-                or check_volatile_whole_expr(fc, lookup, body, value),
-        .memory(.field { op: _, pointer, index }) =>
-            check_volatile_field_access(fc, lookup, body, pointer, index, id),
-        .aggregate(.field { op: _, value, index }) => {
-            return true while check_volatile_field_access(fc, lookup, body, value, index, id);
-            if body.ty_of(value) is vty? do {
-                return is_nominal_volatile_ty(fc, lookup, vty.core);
-            }
-            false
-        },
+            check_volatile_ptr_expr(fc, body, pointer)
+                or check_volatile_whole_expr(fc, body, value),
+        .aggregate(.field { op: _, value, index }) =>
+            check_volatile_field_access(fc, body, value, index, id),
         .aggregate(.named { value, name }) =>
-            check_volatile_named_field_access(fc, lookup, body, value, name, id),
+            check_volatile_named_field_access(fc, body, value, name, id),
+        .memory(.index { value, ... }) =>
+            volatile_parent_path(fc, body, value) or check_volatile_whole_expr(fc, body, id),
         .memory(.store_field { local, field, value }) => {
             let locals = body.locals_slice();
             if local.index() < locals.len() {
                 let slot_ty = locals[local.index()].ty.core.*;
                 if nominal_decl_of_ty(fc, slot_ty) is decl? do {
-                    return true while is_field_volatile(fc, lookup, decl, field);
+                    return true while is_field_volatile(fc, decl, field);
+                    return check_volatile_whole_expr(fc, body, value);
                 }
-                return true while is_nominal_volatile_ty(fc, lookup, slot_ty);
+                return true while is_nominal_volatile_ty(fc, slot_ty);
             }
-            check_volatile_whole_expr(fc, lookup, body, value)
+            check_volatile_whole_expr(fc, body, value)
         },
         .memory(.store_index { local, index: _, value }) => {
             let locals = body.locals_slice();
             if local.index() < locals.len() {
-                return true while type_is_volatile_whole(fc, lookup, locals[local.index()].ty.core.*);
+                return true while type_is_volatile_whole(fc, locals[local.index()].ty.core.*);
             }
-            check_volatile_whole_expr(fc, lookup, body, value)
+            check_volatile_whole_expr(fc, body, value)
         },
         .local_write(.place { local, fields, value }) =>
-            check_volatile_place(fc, lookup, body, local, fields, value),
+            check_volatile_place(fc, body, local, fields, value),
         .local_write(.assign { local, value })
         or .local_write(.bind { local, value }) =>
-            check_volatile_place(fc, lookup, body, local, ExtraSlice.EMPTY, value),
+            check_volatile_place(fc, body, local, ExtraSlice.EMPTY, value),
         .call(.intrinsic { family, variant, ... }) => {
             let iop? = fc.host_bindings.resolve(family, variant) else { return false; }
             iop matches .mem_volatile_read or .mem_volatile_write
@@ -563,228 +362,8 @@ fn expr_is_volatile_access(fc: *Fcu, lookup: HirLookup, body: *BodyIr, id: ExprI
     }
 }
 
-fn body_has_volatile_access(
-    fc: *Fcu,
-    lookup: HirLookup,
-    body: *BodyIr,
-    graph: *Cfg,
-) -> ?ExprId {
-    for i in 0usize..body.expr_count() {
-        let id = ExprId.new(i.as(u32)).unwrap();
-        continue while not graph.reachable_including_closures(id);
-        return id while expr_is_volatile_access(fc, lookup, body, id);
-    }
-    null
-}
-
--- Build a minimal FileHir containing:
--- - Node 0: expr `.path` "attrs"
--- - Node 1: expr `.projection` "memory" (child: 0)
--- - Node 2: expr `.projection` "volatile" (child: 1)
--- - Node 3: clause `.attribute` (child: 2)
--- - Node 4: clause `.field` "status" (member_attr: [3])
--- - Node 5: clause `.field` "plain" (no member_attrs)
--- - Node 6: item `struct Reg` (children: [4, 5])
--- - Node 7: item `^attrs.memory.volatile struct MmioReg` (owner.attrs: [3])
--- - Node 8: item `^attrs.memory.volatile static MMIO_PORT` (owner.attrs: [3])
-typealias TestFileId = meta.structs.FieldType(luna_fcu.DeclSource, .file);
-
-fn build_snd01_test_hir(
-    fc: *Fcu,
-    file_id: TestFileId,
-    reg_decl: DeclId,
-    mmio_decl: DeclId,
-    static_decl: DeclId,
-) -> Tuple<FileHir, ExtraSlice> {
-    let s_attrs = fc.strings.intern("attrs").unwrap();
-    let s_memory = fc.strings.intern("memory").unwrap();
-    let s_volatile = fc.strings.intern("volatile").unwrap();
-    let s_status = fc.strings.intern("status").unwrap();
-    let s_plain = fc.strings.intern("plain").unwrap();
-    let s_reg = fc.strings.intern("Reg").unwrap();
-    let s_mmio = fc.strings.intern("MmioReg").unwrap();
-    let s_port = fc.strings.intern("MMIO_PORT").unwrap();
-    let syms = [s_attrs, s_memory, s_volatile, s_status, s_plain, s_reg, s_mmio, s_port];
-
-    -- extra pool:
-    -- [0] = 0 (child of node 1: attrs)
-    -- [1] = 1 (child of node 2: attrs.memory)
-    -- [2] = 2 (child of node 3: attrs.memory.volatile)
-    -- [3] = 3 (attr edge pointing to node 3)
-    -- [4] = 4, [5] = 5 (fields of Reg)
-    let extra = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32];
-
-    var w = Vec<u32>.new();
-    -- root, source_name, generated_at, strategy_pkg
-    w.push(u32.MAX);
-    w.push(u32.MAX);
-    w.push(u32.MAX);
-    w.push(u32.MAX);
-    -- line_starts (0)
-    w.push(0u32);
-    -- extra
-    w.push(extra.len().as(u32));
-    for i in 0usize..extra.len() {
-        w.push(extra[i].*);
-    }
-    -- spellings (0), unresolved (0)
-    w.push(0u32);
-    w.push(0u32);
-    -- member_attrs (1): node 4 -> extra[3..4]
-    w.push(1u32);
-    w.push(4u32);
-    w.push(3u32);
-    w.push(1u32);
-    -- origins (0)
-    w.push(0u32);
-    -- nodes (9 nodes, 7 words each)
-    w.push(9u32);
-    -- Node 0: expr(0) .path "attrs"
-    w.push(2u32);
-    w.push(0u32);
-    w.push(0u32);
-    w.push(0u32);
-    w.push(0u32);
-    w.push(0u32);
-    w.push(u32.MAX);
-    -- Node 1: expr(1) .projection "memory", child extra[0..1]
-    w.push(2u32);
-    w.push(1u32);
-    w.push(0u32);
-    w.push(1u32);
-    w.push(1u32);
-    w.push(1u32);
-    w.push(u32.MAX);
-    -- Node 2: expr(2) .projection "volatile", child extra[1..2]
-    w.push(2u32);
-    w.push(2u32);
-    w.push(1u32);
-    w.push(1u32);
-    w.push(2u32);
-    w.push(2u32);
-    w.push(u32.MAX);
-    -- Node 3: clause(attribute=18), child extra[2..3], cold=other_spans[0]
-    w.push(4u32);
-    w.push(18u32);
-    w.push(2u32);
-    w.push(1u32);
-    w.push(u32.MAX);
-    w.push(u32.MAX);
-    w.push(0u32);
-    -- Node 4: clause(field=6) "status", cold=other_spans[0]
-    w.push(4u32);
-    w.push(6u32);
-    w.push(0u32);
-    w.push(0u32);
-    w.push(3u32);
-    w.push(3u32);
-    w.push(0u32);
-    -- Node 5: clause(field=6) "plain", cold=other_spans[0]
-    w.push(4u32);
-    w.push(6u32);
-    w.push(0u32);
-    w.push(0u32);
-    w.push(4u32);
-    w.push(4u32);
-    w.push(0u32);
-    -- Node 6: item(0) Reg, children extra[4..6], cold=other_spans[0]
-    w.push(1u32);
-    w.push(0u32);
-    w.push(4u32);
-    w.push(2u32);
-    w.push(5u32);
-    w.push(5u32);
-    w.push(0u32);
-    -- Node 7: item(1) MmioReg, cold=other_spans[0]
-    w.push(1u32);
-    w.push(1u32);
-    w.push(0u32);
-    w.push(0u32);
-    w.push(6u32);
-    w.push(6u32);
-    w.push(0u32);
-    -- Node 8: item(2) MMIO_PORT, cold=other_spans[0]
-    w.push(1u32);
-    w.push(2u32);
-    w.push(0u32);
-    w.push(0u32);
-    w.push(7u32);
-    w.push(7u32);
-    w.push(0u32);
-    -- The three declaration owners share a real point at their item origin.
-    -- The attribute expressions below have no source and remain synthetic.
-    let origin = luna_base.ItemRelSpan.direct(0u32, 0u32).unwrap();
-    w.push(0u32);
-    w.push(1u32);
-    w.push(origin.rel_start());
-    w.push(origin.rel_len());
-    let decls = [reg_decl, mmio_decl, static_decl];
-    w.push(3u32);
-    for i in 0usize..decls.len() {
-        let ordinal = i.as(u32);
-        let kind = if i == 2usize { luna_hir.HirItemTag.static_def } else { luna_hir.HirItemTag.struct_def }
-        w.push(decls[i].raw_u32());
-        w.push(ordinal);
-        w.push(6u32 + ordinal);
-        w.push((i == 2usize).select(0u32, u32.MAX));
-        w.push(kind.as(u8).as(u32));
-        w.push(5u32 + ordinal);
-        w.push(0u32);
-        w.push(u32.MAX);
-        w.push(u32.MAX);
-        w.push(0u32);
-        w.push(0u32);
-        w.push(u32.MAX);
-        w.push(u32.MAX);
-
-        -- Empty mount scopes, transparency flag and both digests.
-        for _ in 0usize..11usize {
-            w.push(0u32);
-        }
-        w.push((i == 0usize).select(0u32, 3u32));
-        w.push((i == 0usize).select(0u32, 1u32));
-        w.push(0u32);
-        w.push(0u32);
-    }
-
-    -- exprs (3): path(1) with sym 0, projection(24) x 2
-    w.push(3u32);
-    w.push(1u32);
-    w.push(0u32);
-    w.push(0u32);
-    w.push(24u32);
-    w.push(0u32);
-    w.push(1u32);
-    w.push(24u32);
-    w.push(1u32);
-    w.push(1u32);
-
-    -- pats (0)
-    w.push(0u32);
-    -- expr_spans (3 synthetic spans = 6 words)
-    w.push(3u32);
-    for _ in 0usize..3usize {
-        w.push(luna_base.ItemRelSpan.SYNTHETIC.rel_start());
-        w.push(luna_base.ItemRelSpan.SYNTHETIC.rel_len());
-    }
-    -- pat_spans (0)
-    w.push(0u32);
-
-    let pkg = luna_base.PackageId.new(0u16).unwrap();
-    let module = luna_base.ModuleId.new(0u32).unwrap();
-    let hir = luna_hir.read_hir_words(pkg, file_id, module, w.as_slice(), syms.as_slice()).unwrap();
-    let attr_range = ExtraSlice.new(3u32, 1u32).unwrap();
-    for i in 0usize..decls.len() {
-        let owner = hir.owners_slice()[i].*;
-        let source = luna_fcu.DeclSource { pkg: pkg, byte_origin: 0u32, file: file_id, owner: owner }
-        std.panic.assert(fc.decls.set_source(decls[i].*, source));
-    }
-    (hir, attr_range)
-}
-
-fn setup_snd01_fixture(fc: *Fcu) -> Tuple<FileHir, DeclId, DeclId, DeclId, DeclId, SymId, SymId> {
+fn setup_snd01_fixture(fc: *Fcu) -> Tuple<DeclId, DeclId, DeclId, DeclId, SymId, SymId> {
     let pool = fc.pool;
-    let file_id = TestFileId.from_raw(1u32).unwrap();
 
     let reg_decl = fc.decls.add(.exported = true);
     let mmio_decl = fc.decls.add(.exported = true);
@@ -811,28 +390,31 @@ fn setup_snd01_fixture(fc: *Fcu) -> Tuple<FileHir, DeclId, DeclId, DeclId, DeclI
     std
         .panic
         .assert(
-            fc.decls.set_signature(static_decl, luna_pool.TypeId.from_term(pool, TermId.ty_u32).unwrap()),
+            fc.decls.set_signature(static_decl, luna_pool.TypeId.from_term(pool, mmio_ty).unwrap()),
         );
 
-    let (hir, _) = build_snd01_test_hir(fc, file_id, reg_decl, mmio_decl, static_decl);
-    (hir, reg_decl, mmio_decl, wrap_decl, static_decl, s_status, s_plain)
+    std.panic.assert(fc.decls.set_volatile(reg_decl, .field = 0usize));
+    std.panic.assert(fc.decls.set_volatile(mmio_decl));
+    (reg_decl, mmio_decl, wrap_decl, static_decl, s_status, s_plain)
 }
 
 test snd01_volatile_attribute_queries {
     var fcu = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let fc = fcu.ref;
     let pool = fc.pool;
-    let (hir, reg_decl, mmio_decl, wrap_decl, static_decl, s_status, s_plain) = setup_snd01_fixture(fc);
+    let (reg_decl, mmio_decl, wrap_decl, static_decl, s_status, s_plain) = setup_snd01_fixture(fc);
     let wrap_ty = pool.alloc_term(RawTermTag.nominal_nullary, wrap_decl.raw_u32());
-    let lookup = HirLookup.single(hir.ref);
 
-    std.panic.assert(is_field_volatile(fc, lookup, reg_decl, 0u32));
-    std.panic.assert(not is_field_volatile(fc, lookup, reg_decl, 1u32));
-    std.panic.assert(is_named_field_volatile(fc, lookup, reg_decl, s_status));
-    std.panic.assert(not is_named_field_volatile(fc, lookup, reg_decl, s_plain));
-    std.panic.assert(is_nominal_volatile(fc, lookup, mmio_decl));
-    std.panic.assert(type_contains_volatile(fc, lookup, wrap_ty, 0u32));
-    std.panic.assert(is_volatile_static(fc, lookup, static_decl));
+    std.panic.assert(is_field_volatile(fc, reg_decl, 0u32));
+    std.panic.assert(not is_field_volatile(fc, reg_decl, 1u32));
+    std.panic.assert(is_named_field_volatile(fc, reg_decl, s_status));
+    std.panic.assert(not is_named_field_volatile(fc, reg_decl, s_plain));
+    std.panic.assert(fc.decls.set_volatile(reg_decl, .field = 1usize));
+    std.panic.assert(is_field_volatile(fc, reg_decl, 0u32));
+    std.panic.assert(is_field_volatile(fc, reg_decl, 1u32));
+    std.panic.assert(is_nominal_volatile(fc, mmio_decl));
+    std.panic.assert(type_contains_volatile(fc, wrap_ty, 0u32));
+    std.panic.assert(is_volatile_static(fc, static_decl));
     std
         .panic
         .assert(
@@ -840,7 +422,6 @@ test snd01_volatile_attribute_queries {
                 .immutable_storage(
                     fc,
                     places.Place { root: .global, ordinal: static_decl.raw_u32() },
-                    .hir = lookup,
                 ),
         );
 }
@@ -849,7 +430,7 @@ test snd01_volatile_field_rejected_in_pure_and_spec_fn {
     var fcu = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let fc = fcu.ref;
     let pool = fc.pool;
-    let (hir, reg_decl, _, _, static_decl, _, _) = setup_snd01_fixture(fc);
+    let (reg_decl, mmio_decl, _, static_decl, _, _) = setup_snd01_fixture(fc);
     let reg_ty = pool.alloc_term(RawTermTag.nominal_nullary, reg_decl.raw_u32());
     let ptr_reg_ty = pool.alloc_term(RawTermTag.pointer, reg_ty.raw_u32());
     let ptr_u32_ty = pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
@@ -896,7 +477,7 @@ test snd01_volatile_field_rejected_in_pure_and_spec_fn {
         let ld =
             b.push_expr(RawOp.read_ptr, fp.raw_u32().as(u64), luna_pool.TypeRef.pure_core(TermId.ty_u32));
         let body = b.finish(ld).unwrap();
-        let res = pipeline.verify_fn_unit(pt.ref, fn_decl, body.ref, ov.ref, .hir = hir.ref)# {
+        let res = pipeline.verify_fn_unit(pt.ref, fn_decl, body.ref, ov.ref)# {
             luna_base.emit_diag(_) => {},
         }
         std.panic.assert(res matches error passes.VerifyErr.PurityViolation(_));
@@ -934,7 +515,7 @@ test snd01_volatile_field_rejected_in_pure_and_spec_fn {
         let ld =
             b.push_expr(RawOp.read_ptr, fp.raw_u32().as(u64), luna_pool.TypeRef.pure_core(TermId.ty_u32));
         let body = b.finish(ld).unwrap();
-        let res = pipeline.verify_fn_unit(pt.ref, fn_decl, body.ref, ov.ref, .hir = hir.ref)# {
+        let res = pipeline.verify_fn_unit(pt.ref, fn_decl, body.ref, ov.ref)# {
             luna_base.emit_diag(_) => {},
         }
         std.panic.assert(res matches error passes.VerifyErr.PurityViolation(_));
@@ -973,7 +554,7 @@ test snd01_volatile_field_rejected_in_pure_and_spec_fn {
             b.push_expr(RawOp.read_ptr, fp.raw_u32().as(u64), luna_pool.TypeRef.pure_core(TermId.ty_u32));
         let body = b.finish(ld).unwrap();
         let out =
-            pipeline.verify_fn_unit(pt.ref, fn_decl, body.ref, ov.ref, .hir = hir.ref)# {
+            pipeline.verify_fn_unit(pt.ref, fn_decl, body.ref, ov.ref)# {
                 luna_base.emit_diag(_) => {},
             }.unwrap();
         std.panic.assert(out.summary.purity >= 3u8);
@@ -982,7 +563,9 @@ test snd01_volatile_field_rejected_in_pure_and_spec_fn {
 
     -- Case 4: Reading volatile static `MMIO_PORT` in `pure fn` MUST fail PurityViolation!
     if true {
-        let z_sig = pool.intern(RawTermTag.function, 0u32, [TermId.ty_u32.raw_u32(), 0u32].as_slice());
+        let device = pool.alloc_term(RawTermTag.nominal_nullary, mmio_decl.raw_u32());
+        let ptr_device = pool.alloc_term(RawTermTag.pointer, device.raw_u32());
+        let z_sig = pool.intern(RawTermTag.function, 0u32, [device.raw_u32(), 0u32].as_slice());
         let z_pure = pool.alloc_term(RawTermTag.pure_function, z_sig.raw_u32());
         let fn_decl = fc.decls.add(.exported = true);
         std
@@ -994,12 +577,12 @@ test snd01_volatile_field_rejected_in_pure_and_spec_fn {
                 .push_expr(
                     RawOp.static_address,
                     static_decl.raw_u32().as(u64),
-                    luna_pool.TypeRef.pure_core(ptr_u32_ty),
+                    luna_pool.TypeRef.pure_core(ptr_device),
                 );
         let ld =
-            b.push_expr(RawOp.read_ptr, addr.raw_u32().as(u64), luna_pool.TypeRef.pure_core(TermId.ty_u32));
+            b.push_expr(RawOp.read_ptr, addr.raw_u32().as(u64), luna_pool.TypeRef.pure_core(device));
         let body = b.finish(ld).unwrap();
-        let res = pipeline.verify_fn_unit(pt.ref, fn_decl, body.ref, ov.ref, .hir = hir.ref)# {
+        let res = pipeline.verify_fn_unit(pt.ref, fn_decl, body.ref, ov.ref)# {
             luna_base.emit_diag(_) => {},
         }
         std.panic.assert(res matches error passes.VerifyErr.PurityViolation(_));
@@ -1010,7 +593,7 @@ test snd01_volatile_field_requires_system_outcomes_and_degrades_flags {
     var fcu = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let fc = fcu.ref;
     let pool = fc.pool;
-    let (hir, reg_decl, _, _, _, _, _) = setup_snd01_fixture(fc);
+    let (reg_decl, _, _, _, _, _) = setup_snd01_fixture(fc);
     let reg_ty = pool.alloc_term(RawTermTag.nominal_nullary, reg_decl.raw_u32());
     let ptr_reg_ty = pool.alloc_term(RawTermTag.pointer, reg_ty.raw_u32());
     let ptr_u32_ty = pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
@@ -1068,7 +651,7 @@ test snd01_volatile_field_requires_system_outcomes_and_degrades_flags {
         let ld =
             b.push_expr(RawOp.read_ptr, fp.raw_u32().as(u64), luna_pool.TypeRef.pure_core(TermId.ty_u32));
         let body = b.finish(ld).unwrap();
-        let res = pipeline.verify_fn_unit(pt.ref, fn_decl, body.ref, ov.ref, .hir = hir.ref)# {
+        let res = pipeline.verify_fn_unit(pt.ref, fn_decl, body.ref, ov.ref)# {
             luna_base.emit_diag(_) => {},
         }
         std.panic.assert(res matches error passes.VerifyErr.FootprintExceeded(_));
@@ -1145,7 +728,7 @@ test snd01_volatile_field_requires_system_outcomes_and_degrades_flags {
             b.push_expr(RawOp.read_ptr, fp.raw_u32().as(u64), luna_pool.TypeRef.pure_core(TermId.ty_u32));
         let body = b.finish(ld).unwrap();
         let out =
-            pipeline.verify_fn_unit(pt.ref, fn_decl, body.ref, ov.ref, .hir = hir.ref)# {
+            pipeline.verify_fn_unit(pt.ref, fn_decl, body.ref, ov.ref)# {
                 luna_base.emit_diag(_) => {},
             }.unwrap();
         std.panic.assert_eq(out.summary.purity, 0u8);

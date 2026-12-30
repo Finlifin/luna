@@ -25,25 +25,40 @@ use view_types.{
     WitnessCall,
 }
 
+-- NF packets interleave expression references and frozen plan records.
+-- Return the next offset and the executable operand, if any, so consumers
+-- never reinterpret counts, symbols or descriptor offsets as expressions.
+pub fn nf_operand(data: Slice<u32>, at: usize) -> ?Tuple<usize, ?ExprId> {
+    let kind = data.get(at)?;
+    var value: ?ExprId = null;
+    let width = kind match {
+        0u32 or 1u32 => {
+            value = ExprId.new(data.get(at + 1usize)?)?;
+            2usize
+        },
+        2u32 => 5usize,
+        3u32 or 4u32 => 4usize + data.get(at + 3usize)?.as(usize),
+        5u32 => 6usize,
+        6u32 => 5usize + data.get(at + 3usize)?.as(usize),
+        7u32 => 5usize + data.get(at + 4usize)?.as(usize) * 3usize,
+        _ => return null,
+    }
+    return null while width > data.len() - at;
+    (at + width, value)
+}
+
 impl:forms Reader {
     fn nf_args(*self, start: usize, n: usize) -> ?ExtraSlice {
-        var at = start;
-        for j in 0usize..n {
-            let kind = self.word(at)?;
-            at += kind match {
-                0u32 or 1u32 => {
-                    let _ = self.expr(self.word(at + 1usize)?)?;
-                    2usize
-                },
-                2u32 => 5usize,
-                3u32 or 4u32 => 4usize + self.count(at + 3usize)?,
-                5u32 => 6usize,
-                6u32 => 5usize + self.count(at + 3usize)?,
-                7u32 => 5usize + self.count(at + 4usize)? * 3usize,
-                _ => return null,
+        let first = self.at.* + start;
+        var at = first;
+        for _ in 0usize..n {
+            let (next, value) = nf_operand(self.extra.*, at)?;
+            if value is id? do {
+                return null while id.index() >= self.exprs.*;
             }
+            at = next;
         }
-        self.span(start, at - start)
+        self.span(start, at - first)
     }
 
     fn type_op(*self) -> ?TypeExpr {

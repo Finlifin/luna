@@ -4,7 +4,7 @@
     waiting for evidence cannot silently eliminate the specialization.
 -}
 use luna_base.{DeclId, ExtraSlice, StagePhase}
-use luna_fcu.{Fcu, ImplRequirement}
+use luna_fcu.{Fcu, FlimgErr, ImplRequirement}
 use luna_pool.{TermId, TypeRef}
 use ptc.{Evidence, PtcProp}
 use search.{Query, Search, TrialErr}
@@ -415,7 +415,7 @@ where
                 or e.args.len_usize() != query.args.len();
             let canonical = overlay.canonical_layer(cand.layer) and overlay.canonical_layer(winner_layer);
             continue while not canonical and cand.layer > winner_layer;
-            continue while not two_phase.available(e.phase, query.phase);
+            continue while e.phase != overlay.phase_of(query.phase);
 
             let cand_shape = self.precision(e)! {
                 _ => return true,
@@ -1072,15 +1072,11 @@ where
 
                 let subject = self.resource_owner(captured, id)!;
 
-                -- A pure comptime trait denotes a comptime proposition even
-                -- when required by a runtime implementation. Use the very
-                -- same phase for lookup, caller facts and learned evidence.
-                var required = phase;
-
-                if self.unit.*.decls.source(id) is source? do {
-                    if source.owner.modifiers.is_comptime {
-                        required = .comptime_phase;
-                    }
+                -- Bounds name their own interface even inside an implementation
+                -- of the other kind. Detached queries supply their declaration kind.
+                let required = associated.trait_kind(self.unit.*, id)! {
+                    FlimgErr.InvalidHandle => phase,
+                    err => return error TrialErr.InvalidImage(err),
                 }
 
                 let query = Query {

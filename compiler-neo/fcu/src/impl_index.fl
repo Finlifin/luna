@@ -12,7 +12,6 @@ use std.prelude.*;
 pub enum ImplPhase {
     runtime,
     compile_time,
-    two_phase,
 }
 
 derive Clone, Copy, Eq, Debug for ImplPhase;
@@ -220,7 +219,6 @@ impl ImplIndexBuilder {
                 or prior.subject != e.subject
                 or prior.params != e.params
                 or prior.args.len() != e.args.len();
-            continue while prior.phase != e.phase and prior.phase != .two_phase and e.phase != .two_phase;
 
             var equal = true;
             for j in 0usize..e.args.len_usize() {

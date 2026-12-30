@@ -1641,7 +1641,14 @@ fn publish_cfg5_bootstrap(
     return false while (wt_res matches error _) or has_errors(wt_diags.ref);
 
     var problems = Vec<CompilerDiag>.new();
-    var generated = derivations.expand(up_fc.ref, up_files.as_slice(), problems.ref)! {
+    var generated = derivations.expand(
+        up_fc.ref, up_files.as_slice(), problems.ref,
+        .roots = derivations.Context {
+            attrs_root: attrs_root,
+            builtin_root: builtin_root,
+            sysroot_count: sysroot_count,
+        },
+    )! {
         _ => return false,
     }
     return false while not problems.is_empty();
@@ -2108,17 +2115,9 @@ fn try_evaluate_flurry_const_mounted(
 
     for i in 0usize..item_records.len() {
         let (kind, _, decl, aux) = item_records.get(i).unwrap();
-        if kind <= 3u32 {
-            if aux == 0u32 {
-                seeds.push(decl);
-            }
-        } else {
+        -- Ambiguous entries carry a placeholder declaration.
+        if (kind == 1u32 and aux == 0u32) or (kind == 7u32 and aux < 0x8000_0000u32) {
             seeds.push(decl);
-            if kind == 5u32 {
-                if DeclId.new(aux) is rt_decl? do {
-                    seeds.push(rt_decl);
-                }
-            }
         }
     }
     if fc.simd_storage() is simd_d? do {
@@ -2386,7 +2385,14 @@ fn evaluate_flurry_const(
     return error ManifestErr.ParseFailed while (wt_res matches error _) or has_errors(wt_diags.ref);
 
     var deriv_problems = Vec<CompilerDiag>.new();
-    var generated = derivations.expand(fc, files.as_slice(), deriv_problems.ref)! {
+    var generated = derivations.expand(
+        fc, files.as_slice(), deriv_problems.ref,
+        .roots = derivations.Context {
+            attrs_root: attrs_root,
+            builtin_root: builtin_root,
+            sysroot_count: sysroot_count,
+        },
+    )! {
         _ => return error ManifestErr.ParseFailed,
     }
     if not deriv_problems.is_empty() {

@@ -3,6 +3,7 @@
 -}
 pub mod diag_codes;
 
+pub use builtin_attrs.BuiltinAttrId;
 pub use builtin_ids.BuiltinId;
 
 pub use diag.{

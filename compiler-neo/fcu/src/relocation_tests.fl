@@ -209,7 +209,7 @@ fn extend_image(path: str, key: Digest256, output: str) -> !FlimgErr Digest256 {
             impl_decl: entry,
             trait_decl: iface,
             subject: heads[i].*,
-            phase: .two_phase,
+            phase: .runtime,
         }
 
         std.panic.assert(index.add_for(fc.ref.pool, mut_entry));

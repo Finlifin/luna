@@ -7,7 +7,8 @@ test variadic_call_uses_one_witness_for_both_protocol_steps {
     var code = 0u16;
     let text =
         "struct List where T {} pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = "
-        ".Tuple'builtin; struct Bag {} trait VariadicCollector {} impl VariadicCollector for Bag { fn "
+        ".Tuple'builtin; struct Bag {} const lang_variadic_collector = .lang_variadic_collector'builtin; "
+        "^lang_variadic_collector trait VariadicCollector {} impl VariadicCollector for Bag { fn "
         "variadic_init() -> u32 { 0 } fn variadic_collect(tmp: *u32, args: S) -> Bag where S { Bag {} "
         "} } fn collect(...xs: Bag) -> u32 { 0 } fn run() -> u32 { let pair = (3u32,true); "
         "collect(1u32,...pair,false) + collect() }";
@@ -24,6 +25,48 @@ test variadic_call_uses_one_witness_for_both_protocol_steps {
         }
     }
     std.panic.assert_eq(count, 4usize);
+}
+
+test fallible_collection_matches_once_and_merges_the_callee_row {
+    var code = 0u16;
+    let defs =
+        "struct List where T {} pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = "
+        ".Tuple'builtin; struct Bag {} enum BagErr { Full, } enum CallErr { Busy, } "
+        "const fallible = .lang_try_variadic_collector'builtin; "
+        "^fallible trait Gather { assoc Err: Type; fn try_variadic_init() -> u32 where S; "
+        "fn try_variadic_collect(tmp: *u32, args: S) -> !Self.Err Self where S; } "
+        "impl Gather for Bag { assoc Err: Type = BagErr; fn try_variadic_init() -> u32 where S { 0u32 } "
+        "fn try_variadic_collect(tmp: *u32, args: S) -> !BagErr Bag where S { Bag {} } } "
+        "fn take(...xs: Bag) -> !CallErr u32 { 7u32 } ";
+    let text = std.fmt.format("{}{}", defs, "fn run() -> ![BagErr, CallErr] u32 { take(1u32, 2u32) }");
+    let body = program(text.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
+    std.panic.assert(contains(body.ref, RawOp.address_of));
+    std.panic.assert(contains(body.ref, RawOp.error_convert));
+    std.panic.assert_eq(body.match_plans_slice().len(), 1usize);
+    std.panic.assert(body.match_plans_slice()[0usize].is_exhaustive.*);
+    let missing = std.fmt.format("{}{}", defs, "fn run() -> !CallErr u32 { take(1u32) }");
+    std.panic.assert(program(missing.as_str(), code.ref, .builtin_protocols = true).is_err());
+}
+
+test comptime_fallible_collection_has_no_pointer_or_initializer {
+    var code = 0u16;
+    let text =
+        "struct List where T {} pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = "
+        ".Tuple'builtin; struct Bag {} enum BagErr { Full, } "
+        "const fallible = .lang_comptime_try_variadic_collector'builtin; "
+        "^fallible comptime trait Gather { assoc Err: Type; "
+        "comptime fn try_variadic_collect(args: S) -> !Self.Err Self where S; } "
+        "comptime impl Gather for Bag { assoc Err: Type = BagErr; "
+        "comptime fn try_variadic_collect(args: S) -> !BagErr Bag where S { Bag {} } } "
+        "comptime fn take(...xs: Bag) -> u32 { 7u32 } "
+        "comptime fn run(v: u32) -> !BagErr u32 { take(v) }";
+    let body = program(text, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
+    std.panic.assert(not contains(body.ref, RawOp.address_of));
+    std.panic.assert(contains(body.ref, RawOp.match_op));
+    std.panic.assert_eq(body.match_plans_slice().len(), 1usize);
+    std.panic.assert(body.match_plans_slice()[0usize].is_exhaustive.*);
 }
 
 test named_variadic_argument_is_already_collected {
@@ -46,7 +89,10 @@ test named_variadic_argument_is_already_collected {
 test omitted_implicit_argument_runs_pass_and_splices_the_result {
     var code = 0u16;
     let text =
-        "struct Context { callable_name_val: str, } struct CallDescription {} trait ImplicitPassing "
+        "const lang_call_context = .lang_call_context'builtin; "
+        "^lang_call_context struct Context { callable_name_val: str, } "
+        "const lang_call_description = .lang_call_description'builtin; ^lang_call_description struct CallDescription {} "
+        "const lang_implicit_passing = .lang_implicit_passing'builtin; ^lang_implicit_passing trait ImplicitPassing "
         "where key:Symbol {} impl ImplicitPassing<.chosen> for u32 { pure comptime fn pass(caller: "
         "Context, callee: Context, calling: CallDescription) -> <|- u32> { '(27u32) } } fn f(implicit "
         "chosen:u32) -> u32 { chosen } fn run() -> u32 { f() }";
@@ -169,7 +215,8 @@ test collector_storage_lives_through_the_call_after_prior_arguments {
     var code = 0u16;
     let text =
         "struct List where T {} pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = "
-        ".Tuple'builtin; struct Bag {} trait VariadicCollector {} impl VariadicCollector for Bag { fn "
+        ".Tuple'builtin; struct Bag {} const lang_variadic_collector = .lang_variadic_collector'builtin; "
+        "^lang_variadic_collector trait VariadicCollector {} impl VariadicCollector for Bag { fn "
         "variadic_init() -> u32 { 0u32 } fn variadic_collect(tmp: *u32, args: S) -> Bag where S { Bag {} "
         "} } fn before() -> u32 { 3u32 } fn collect(a: u32, ...xs: Bag) -> u32 { a } "
         "fn run() -> u32 { collect(before(), 1u32, 2u32) }";

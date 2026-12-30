@@ -2450,7 +2450,7 @@ impl:aggregates FlowLowerer {
                         span,
                         inst,
                     );
-            self.emit_mem_store(rid, elem_ptr, rhs, vty, 0i32, false, span, inst);
+            self.emit_mem_store(rid, elem_ptr, rhs, vty, 0i32, u.is_volatile_access(inst), span, inst);
             return self.emit_const_unit(rid, span);
         }
 
@@ -2489,7 +2489,7 @@ impl:aggregates FlowLowerer {
             let width = self.packed_width(vty.term())!;
             self.packed_write(rid, slot, byte_off, packed, bit_off, width, rhs, vty.term(), span, inst)!;
         } else {
-            self.emit_mem_store(rid, slot, rhs, vty, byte_off, false, span, inst);
+            self.emit_mem_store(rid, slot, rhs, vty, byte_off, u.is_volatile_access(inst), span, inst);
         }
         self.set_place_drop_flags(rid, st.target.raw_u32(), st.path, span, inst);
         self.emit_const_unit(rid, span)
@@ -2714,7 +2714,8 @@ impl:aggregates FlowLowerer {
             }
             if desc.kind == .array {
                 let address = self.lower_address_of(rid, inst, span, inst)!;
-                return self.emit_mem_load(rid, address, 0i32, ty, false, span, inst);
+                let vol = self.unit.*.is_volatile_access(inst);
+                return self.emit_mem_load(rid, address, 0i32, ty, vol, span, inst);
             }
         }
         let base_v = self.lower_inst(rid, b.left)!;
@@ -2814,6 +2815,7 @@ impl:aggregates FlowLowerer {
         inst: ?IirInstId,
     ) -> !LoweringErr void {
         return while width == 0u32;
+        let vol = if inst is id? do { self.unit.*.is_volatile_access(id) } else { false }
         let size = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, storage);
         return error LoweringErr.InvalidLowering while start.as(u64) + width.as(u64) > size.as(u64) * 8u64;
         let word = if size <= 8u32 {
@@ -2832,7 +2834,7 @@ impl:aggregates FlowLowerer {
             } else {
                 self.emit_extract_bits(rid, rhs, source, done, count, self.ty_u64.*, span, inst)
             }
-            let old = self.emit_mem_load(rid, slot, disp, word, false, span, inst);
+            let old = self.emit_mem_load(rid, slot, disp, word, vol, span, inst);
             let args = [old, part];
             let range = [pos, count];
             let next =
@@ -2846,7 +2848,7 @@ impl:aggregates FlowLowerer {
                         span,
                         inst,
                     );
-            self.emit_mem_store(rid, slot, next, word, disp, false, span, inst);
+            self.emit_mem_store(rid, slot, next, word, disp, vol, span, inst);
             done += count;
         }
     }
@@ -2902,8 +2904,18 @@ impl:aggregates FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !LoweringErr FlowValId {
-        let base_v = self.lower_inst(rid, proj.base)!;
         let base_term = self.unit.*.ty_of(proj.base).map(|t| t.term()).unwrap_or(TermId.ty_u64);
+        if self.unit.*.is_volatile_access(inst) {
+            let base = self.lower_address_of(rid, proj.base, span, inst)!;
+            if self.packed_record(base_term) {
+                let storage = self.unit.*.ty_of(proj.base).ok_or(LoweringErr.InvalidLowering)!;
+                let value = self.emit_mem_load(rid, base, 0i32, storage, true, span, inst);
+                return self.packed_read(rid, value, base_term, proj.index.as(usize), ty, span, inst);
+            }
+            let offset = layout_field_byte_offset(self.layouts.*, self.fc.*, base_term, proj.index);
+            return self.emit_mem_load(rid, base, offset, ty, true, span, inst);
+        }
+        let base_v = self.lower_inst(rid, proj.base)!;
         self.extract_field_value(rid, base_v, base_term, proj.index, ty, span, inst)
     }
 

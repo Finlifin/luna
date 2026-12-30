@@ -158,7 +158,8 @@ test module_predicate_uses_owner_identity_before_and_after_mount {
 
 test has_niche_follows_option_case_evidence_instead_of_payload_size {
     let declarations =
-        "pub unsafe trait OptionCase {} struct Slot { id:u32, } struct Plain { id:u32, } "
+        "const a_option_case = .lang_option_case'builtin; "
+        "^a_option_case pub unsafe trait OptionCase {} struct Slot { id:u32, } struct Plain { id:u32, } "
         "unsafe impl OptionCase for Slot {} ";
     for name in ["Slot", "Plain"] {
         let text = std.fmt.format("{}fn inspect() -> bool {{ Type.has_niche({}) }}", declarations, name);
@@ -179,12 +180,13 @@ test has_niche_follows_option_case_evidence_instead_of_payload_size {
 
 test has_niche_distinguishes_pattern_sentinels_from_representation_padding {
     let declarations =
-        "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
-        "pub pure comptime fn width(n: usize) -> Object = { __flurry_enum_width: n } "
-        "pub const discrete_tag = { __flurry_enum_discrete_tag: true } "
-        "^attrs.base_type(u32) ^attrs.width(32) ^attrs.discrete_tag "
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub pure comptime fn base_type(t: Type) -> Object = entry(Type, .__flurry_enum_base_type, t); "
+        "pub pure comptime fn width(n: usize) -> Object = entry(usize, .__flurry_enum_width, n); "
+        "pub const discrete_tag: Object = entry(bool, .__flurry_enum_discrete_tag, true); "
+        "^base_type(u32) ^width(32) ^discrete_tag "
         "enum ValIdx { at: 0..0xFFFF_FFFF, } "
-        "^attrs.base_type(u32) ^attrs.width(32) ^attrs.discrete_tag "
+        "^base_type(u32) ^width(32) ^discrete_tag "
         "enum Full { invalid: 0xFFFF_FFFF, at: 0..0xFFFF_FFFF, } "
         "struct Slot where T { value: T, } "
         "struct Pair { flag: bool, item: Slot<ValIdx>, } ";
@@ -194,7 +196,7 @@ test has_niche_distinguishes_pattern_sentinels_from_representation_padding {
         let name = cases[i].*;
         let text = std.fmt.format("{}fn inspect() -> bool {{ Type.has_niche({}) }}", declarations, name);
         var code = 0u16;
-        let body = expr_tests.program(text.as_str(), code.ref, .attrs_protocols = true)! {
+        let body = expr_tests.program(text.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)! {
             err => std.panic.panic("has_niche({}) {} {}", name, code, err'tag_name),
         }
         let expected = if i < 3usize { TermId.val_true } else { TermId.val_false }

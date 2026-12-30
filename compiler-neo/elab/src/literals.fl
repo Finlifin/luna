@@ -2,7 +2,7 @@ use builtin.text.{parse_bf16, parse_char, parse_f16, parse_f32, parse_f64}
 use expr_protocol_calls.ProtocolCall;
 use exprs.{Expressions, ty}
 use input.UnitInput;
-use luna_base.{DeclId, SymId}
+use luna_base.SymId;
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, RawOp}
 use luna_fcu.Fcu;
 use luna_hir.{HirExprTag, HirNode, HirNodeId}
@@ -536,7 +536,8 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     ) -> !ElabErr ExprId {
         let suffix = fc.strings.get(suffix_name).unwrap();
         let unit = self.unit.*;
-        let iface? = unit.overlay.lookup(.capability(.literal_into)) else {
+        let key = luna_resolution.Protocol.for_capability(.literal_into, self.phase());
+        let iface? = unit.overlay.lookup(key) else {
             return error self
                 .reject(
                     .InvalidType,
@@ -567,8 +568,13 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 luna_resolution
                     .member_instances(self.pt.*, subject, iface, unit.overlay, unit.inf, unit.ptc);
             discovered match {
+                .failed(.no_matching_impl) => {},
                 .failed(.budget_exceeded) => return error ElabErr.BudgetExhausted,
-                .failed(_) => {},
+                .failed(.ambiguous { candidate_count: _ }) => return error ElabErr.Ambiguous,
+                .failed(.unresolved_requirement(_))
+                or .failed(.blocked { wait_key: _, observed_gen: _, higher_precision_pending: _ }) =>
+                    return error ElabErr.UnresolvedMandatoryObligation,
+                .failed(_) => return error ElabErr.InvalidCall,
                 .found(instances) => {
                     var chosen: ?Vec<TypeRef> = null;
                     for i in 0usize..instances.len() {
@@ -599,24 +605,8 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
         let val_term = self.comptime_number_term(raw, float, negative)!;
         let lit_expr = self.emit(n, RawOp.comptime_value, val_term.raw_u32().as(u64), subject);
-        let record = call.record;
-        let owner = record.kind match {
-            .frozen_impl(d) or .mounted_named_impl(d) => d,
-            .local_impl(i) => DeclId.new(i).unwrap(),
-            _ => record.trait_decl,
-        }
-        var method_name = "literal_into";
-        var extra: ?TypeRef = ty(val_term);
-        if self.phase() == .comptime_phase {
-            extra = null;
-            if fc.strings.lookup("comptime_literal_into") is key? do {
-                if self.method_id(owner, key).is_some() {
-                    method_name = "comptime_literal_into";
-                }
-            }
-        }
-
-        let member = self.protocol_member(n, call, method_name, extra)!;
+        let extra: ?TypeRef = if self.phase() == .comptime_phase { null } else { ty(val_term) }
+        let member = self.protocol_member(n, call, "literal_into", extra)!;
         let actuals = [lit_expr];
         self.protocol_apply(n, call, member, actuals.as_slice())
     }
@@ -987,15 +977,17 @@ test spec_memory_roots_use_the_argument_type {
 test custom_numeric_literal_suffix_dispatches_through_literal_into {
     var code = 0u16;
     let defs =
-        "pub const comptime_phase = { __flurry_comptime_phase: true } "
-        "pub trait LiteralInto where suffix: Symbol, R: Type { "
-        "pure fn literal_into(comptime value: Self) -> R; "
-        "^attrs.comptime_phase pure comptime fn comptime_literal_into(comptime value: Self) -> R; } "
+        "const rt = .lang_literal_into'builtin; "
+        "const ct = .lang_comptime_literal_into'builtin; "
+        "^rt pub trait LiteralInto where suffix: Symbol, R: Type { "
+        "pure fn literal_into(comptime value: Self) -> R; } "
+        "^ct pub comptime trait Convert where suffix: Symbol, R: Type { "
+        "pure comptime fn literal_into(comptime value: Self) -> R; } "
         "pub struct Dimension { px: f32 } "
         "impl LiteralInto<.px, Dimension> for Integer { "
         "pure fn literal_into(comptime value: Integer) -> Dimension { Dimension { px: 1.0f32 } } } "
-        "comptime impl LiteralInto<.px, Dimension> for Integer { "
-        "pure comptime fn comptime_literal_into(comptime value: Integer) -> Dimension { Dimension { px: "
+        "comptime impl Convert<.px, Dimension> for Integer { "
+        "pure comptime fn literal_into(comptime value: Integer) -> Dimension { Dimension { px: "
         "1.0f32 } } } "
         "impl LiteralInto<.px, Dimension> for Float { "
         "pure fn literal_into(comptime value: Float) -> Dimension { Dimension { px: 2.0f32 } } } ";
@@ -1016,7 +1008,7 @@ test custom_numeric_literal_suffix_dispatches_through_literal_into {
     std.panic.assert(expr_tests.contains(body.ref, RawOp.call_trait_witness));
     std.panic.assert(expr_tests.contains(body.ref, RawOp.comptime_value));
 
-    -- Comptime context selects the comptime impl (`comptime_literal_into`).
+    -- Comptime context uses the independently anchored conversion.
     let ct = std.fmt.format("{}comptime fn run() -> Dimension {{ 64px }}", defs);
     let ct_body =
         expr_tests
@@ -1024,6 +1016,13 @@ test custom_numeric_literal_suffix_dispatches_through_literal_into {
             .unwrap();
     std.panic.assert_eq(ct_body.witnesses_slice().len(), 1usize);
     std.panic.assert(expr_tests.contains(ct_body.ref, RawOp.call_trait_witness));
+
+    std.panic.assert(body.witnesses_slice()[0usize].trait_decl.* != ct_body.witnesses_slice()[0usize].trait_decl.*);
+
+    -- The float conversion is runtime-only. Its suffix gives no staged evidence.
+    let missing = std.fmt.format("{}comptime fn run() -> Dimension {{ 1.5px }}", defs);
+    std.panic.assert(expr_tests.program(missing.as_str(), code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2239.number);
 
     -- Unknown suffix still fails with E2239.
     code = 0u16;

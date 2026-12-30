@@ -315,6 +315,7 @@ struct LoweredSession {
     uses_effect_rt: bool = false,
     uses_capturing_rt: bool,
     rodata: RodataTable,
+    placements: std.collections.HashMap<SymId, native_rodata.Placement>,
 }
 
 fn is_flurry_fast_call_conv(unit: *IirUnit) -> bool {
@@ -2751,8 +2752,10 @@ where
     }
     atom_set.canonicalize();
     timings.add_flow_midend_us(prof, t_midend);
+    let placements = native_rodata.placements(rodata.ref, fc, bindings.pipeline.policies, groups.ref)!;
     LoweredSession {
         units: units,
+        placements: placements,
         lowered: lowered,
         synth_helpers: effect_synth.synth_units,
         synth_deps: synth_deps,
@@ -3503,9 +3506,17 @@ where
         dirty_synth_products.push(sprod);
         dirty_synth_owners.push(su.owner_decl.*);
     }
+    let placements = native_rodata.placements(rodata.ref, fc, bindings.pipeline.policies, groups.ref)!;
     let new_rodata =
         native_rodata
-            .emit_products(rodata.ref, fc, DomainId.HOST_NATIVE, build_digest, .target = opts.target)!;
+            .emit_products(
+                rodata.ref,
+                fc,
+                DomainId.HOST_NATIVE,
+                build_digest,
+                placements.ref,
+                .target = opts.target,
+            )!;
     timings.add_codegen_user_us(prof, t_cg);
 
     IncrementalCompileOutput {

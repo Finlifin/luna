@@ -154,7 +154,7 @@ impl SynthMethodSpec {
 
 pub struct TraitSpec {
     pub name: SymId,
-    pub is_pure_comptime: bool,
+    pub is_comptime: bool,
     pub supertraits: Vec<TermId>,
     pub assoc_items: Vec<SynthAssocSpec>,
     pub methods: Vec<SynthMethodSpec>,
@@ -629,7 +629,7 @@ impl SynthDefinition {
         let packet = self.packet?;
         return null while self.key.kind != .trait_def or count(pool, packet) != 5usize;
         let name = symbol(pool, entry(pool, packet, 0usize)?)?;
-        let is_pure_comptime = boolean(entry(pool, packet, 1usize)?)?;
+        let is_comptime = boolean(entry(pool, packet, 1usize)?)?;
 
         let supers_term = entry(pool, packet, 2usize)?;
         let scount = count(pool, supers_term)?;
@@ -661,7 +661,7 @@ impl SynthDefinition {
         let methods = decode_methods(pool, entry(pool, packet, 4usize)?, false)?;
         TraitSpec {
             name: name,
-            is_pure_comptime: is_pure_comptime,
+            is_comptime: is_comptime,
             supertraits: supertraits,
             assoc_items: assoc_items,
             methods: methods,
@@ -1222,7 +1222,7 @@ impl:synth_products DenseDeclTable {
         let ty = pool.alloc_term(RawTermTag.nominal_nullary, id.raw_u32());
         std.panic.assert(cols.set_signature(id, luna_pool.TypeId.from_term(pool, ty).unwrap()));
         let idx = cols.local_index(id).unwrap();
-        cols.meta[idx].comptime_phase.* = desc.is_pure_comptime;
+        cols.meta[idx].comptime_phase.* = desc.is_comptime;
         cols.generated.push(Generated { key: key, decl: id, names: TermId.val_unit });
         self.published.publish(cols, id);
         ty

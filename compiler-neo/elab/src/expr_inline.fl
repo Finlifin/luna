@@ -107,7 +107,8 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 values.push(self.component(subject, args.get(i).unwrap()));
             }
             let phase = infra_contracts.trait_phase(fc, iface, .runtime_phase);
-            let selected = self.trial_method(subject, iface, values.as_slice(), false, .requested = phase)!;
+            let selected =
+                self.trial_method(subject, iface, values.as_slice(), false, .requested = phase, .selector = true)!;
             if selected.is_some() {
                 return self.emit(n, RawOp.lit_bool, 1u64, result);
             }
@@ -873,12 +874,17 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let object = ty(TermId.ty_object);
 
         if self.direct_target(id) is d? do {
-            let file = self.input.*.for_decl(d).ok_or(ElabErr.UnknownName)!;
-            let owner = file.owner(d).ok_or(ElabErr.InvalidDeclaration)!;
-            if
-                owner.item_tag != .typealias_def
-                    or not (owner.attrs.is_empty() and owner.configs.is_empty())
-            {
+            let forward = if fc.upstream(d).is_some() {
+                let meta = fc.metadata(d)! {
+                    _ => return error ElabErr.InvalidDeclaration,
+                }
+                meta.attributes.forward_alias
+            } else {
+                let file = self.input.*.for_decl(d).ok_or(ElabErr.UnknownName)!;
+                let owner = file.owner(d).ok_or(ElabErr.InvalidDeclaration)!;
+                owner.item_tag == .typealias_def and owner.attrs.is_empty() and owner.configs.is_empty()
+            }
+            if not forward {
                 return self.emit(n, RawOp.reflect_unary, pack2(RawOp.DECL_ATTRIBUTES, d.raw_u32()), object);
             }
         }
@@ -1327,6 +1333,21 @@ test open_trait_selector_defers_missing_evidence_until_specialization {
     std.panic.assert(expr_tests.contains(body.ref, RawOp.trait_test));
 }
 
+test open_trait_selector_defers_conditional_impl_premises {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "trait Marker {} impl Marker for T where T, requires T == u32 {} "
+                "fn select() -> u32 where K, V { "
+                "inline if not (K :- Marker and V :- Marker) { 1u32 } else { 2u32 } }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.inline_control));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.trait_test));
+}
+
 test inline_trait_selector_uses_the_exact_immutable_type_slot {
     let defs = "trait Encode {} fn need(comptime F:Type) -> u32 where requires F :- Encode { 1u32 } ";
     var code = 0u16;
@@ -1469,9 +1490,10 @@ test multilevel_enum_tag_names_emit_full_dotted_paths {
     var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let source =
         "pub typealias Bits<n: Integer> = .BitVec'builtin<n>; "
-        "pub pure comptime fn storage(t:Type) -> Object = { __flurry_enum_base_type:t } "
-        "pub pure comptime fn bits(n:usize) -> Object = { __flurry_enum_width:n } "
-        "pub const encoded = { __flurry_enum_discrete_tag:true } "
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub pure comptime fn storage(t:Type) -> Object = entry(Type, .__flurry_enum_base_type, t); "
+        "pub pure comptime fn bits(n:usize) -> Object = entry(usize, .__flurry_enum_width, n); "
+        "pub const encoded: Object = entry(bool, .__flurry_enum_discrete_tag, true); "
         "enum Event { "
         "    top, "
         "    a.{ "
@@ -1483,7 +1505,7 @@ test multilevel_enum_tag_names_emit_full_dotted_paths {
         "        leaf, "
         "    }, "
         "} "
-        "^attrs.storage(u8) ^attrs.bits(8) ^attrs.encoded enum Packet { "
+        "^storage(u8) ^bits(8) ^encoded enum Packet { "
         "    hi.{ "
         "        sub.{ "
         "            zero: 0b0000_0000, "
@@ -1588,10 +1610,12 @@ test unrolled_inline_for_skips_contradictory_inline_if_observation_and_keeps_gen
     -- while a genuinely ill-typed untaken branch inside `inline for` stays rejected.
     var code = 0u16;
     let positive =
-        "pub trait Copy {} "
+        "const a_copy = .lang_copy'builtin; "
+        "^a_copy pub trait Copy {} "
         "impl Copy for bool {} "
         "impl Copy for u32 {} "
-        "pub trait Eq { fn eq(*self, other: *Self) -> bool; } "
+        "const a_eq = .lang_eq'builtin; "
+        "^a_eq pub trait Eq { fn eq(*self, other: *Self) -> bool; } "
         "impl Eq for bool { fn eq(*self, other: *bool) -> bool { self.* == other.* } } "
         "impl Eq for u32 { fn eq(*self, other: *u32) -> bool { self.* == other.* } } "
         "impl Eq for ?T where T :- Eq { fn eq(*self, other: *?T) -> bool { true } } "

@@ -236,6 +236,7 @@ fn unit_name(decls: *DenseDeclTable, strings: *StringPool, unit: AnalUnit) -> St
         .impl_header? or .impl_bucket? => "implementation",
         .module_exports? => "module exports",
         .package_attrs? => "package attributes",
+        .attribute? => "attribute",
         .fn_default? or .field_default? or .type_default? => "default value",
         _ => "definition",
     }

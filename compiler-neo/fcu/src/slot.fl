@@ -1,6 +1,6 @@
 {-
     A slot address is stable for the FCU lifetime. Common `sub == 0` units
-    (`decl_sig`, `fn_body`, `fn_verify`, etc.) resolve through 24 lock-free
+    (`decl_sig`, `fn_body`, `fn_verify`, etc.) resolve through lock-free
     geometric page directories (2 acquire loads, zero `RwLock`/`atomic_cmpxchg`
     on read hits); `sub != 0` units hash across 64 cache-line-padded shards.
     Each `UnitSlot` is padded so adjacent claims never false-share.
@@ -53,7 +53,7 @@ pub const MAX_SLOT_EPOCH: u32 = 0x0FFF_FFFFu32;
 
 pub const SLOT_EPOCH_HIGH_WATER: u32 = 0x0F00_0000u32;
 
-const DENSE_KINDS: usize = 24usize;
+const DENSE_KINDS: usize = 25usize;
 const SLOT_PAGE0_SHIFT: u32 = 10u32;
 const SLOT_PAGE0_LEN: usize = 1024usize;
 const SLOT_MAX_LEVELS: usize = 18usize;
@@ -397,7 +397,7 @@ impl InFlightGuard<fcu> where quote fcu: *Fcu {
 
     -- The guard retains the boxed slot, which is owned by the unit table.
     pub fn begin(unit: AnalUnit, tid: u16) -> &fcu.units !QueryErr Self {
-        return error QueryErr.InvalidUnit while unit.kind >= 24u16 or tid >= MAX_WORKERS;
+        return error QueryErr.InvalidUnit while unit.kind.as(usize) >= DENSE_KINDS or tid >= MAX_WORKERS;
         let slot = fcu.units.at(unit);
         let fresh? = slot.claim(slot.load(), tid) else { return error QueryErr.Busy; }
         Self.claimed(unit, slot, fresh)

@@ -18,9 +18,32 @@ use luna_body_ir.{
 use luna_fcu.Fcu;
 use luna_hir.{HirExprTag, HirNode, HirNodeId, HirPatTag}
 use luna_pool.{RawTermTag, TermId, TypeRef}
-use luna_resolution.{normalize_assoc_type, observe_pattern_view}
+use luna_resolution.{PatternOutcome, PatternViewWitness, normalize_assoc_type, observe_pattern_view}
 use std.prelude.*;
 use unit_elab.ElabErr;
+
+-- A different view is eligible only after a definitive negative answer.
+-- A pending requirement or a malformed witness must not change the protocol.
+fn checked_view(result: PatternOutcome) -> !ElabErr ?PatternViewWitness {
+    result match {
+        .resolved(view) => view,
+        .rejected(.no_matching_impl) => null,
+        .rejected(.budget_exceeded) => error ElabErr.BudgetExhausted,
+        .rejected(.ambiguous { candidate_count: _ }) => error ElabErr.Ambiguous,
+        .rejected(.unresolved_requirement(_))
+        or .rejected(.blocked { wait_key: _, observed_gen: _, higher_precision_pending: _ }) =>
+            error ElabErr.UnresolvedMandatoryObligation,
+        _ => error ElabErr.InvalidPattern,
+    }
+}
+
+test pending_observations_do_not_enable_an_alternative_view {
+    std.panic.assert(checked_view(.rejected(.no_matching_impl)).unwrap().is_none());
+    let pending = checked_view(.rejected(.unresolved_requirement(.unprovable)));
+    std.panic.assert(pending matches error ElabErr.UnresolvedMandatoryObligation);
+    let ambiguous = checked_view(.rejected(.ambiguous { candidate_count: 2u16 }));
+    std.panic.assert(ambiguous matches error ElabErr.Ambiguous);
+}
 
 -- Closed domains belong to one matrix construction, never to the
 -- frozen body. Variant views share a declaration. Error rows belong to
@@ -287,53 +310,30 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         )
     }
 
-    -- The selected view and its associated types belong to the same
-    -- overlay. Search for primary name first, then an optional fallback
-    -- (e.g. ComptimeListPatternView uses unsuffixed Element/Rest).
-    fn pattern_assoc_type(
+    -- The selected protocol and its associated types belong to the same
+    -- overlay. Associated item indices are relative to this declaration.
+    fn protocol_assoc_type(
         *self,
         subject: TypeRef,
         iface: DeclId,
-        primary: str,
-        fallback: ?str,
+        name: str,
     ) -> !ElabErr ?TypeRef {
         let u = self.unit.*;
-        var fallback_index: ?u16 = null;
-
+        var index: ?u16 = null;
         if self.input.*.for_decl(iface) is scope? do {
             let owner = scope.owner(iface).unwrap();
             let root = scope.hir.node(owner.node).unwrap();
-            var index = 0u16;
-
+            var slot = 0usize;
             for i in 0usize..root.children.len_usize() {
                 let id = scope.hir.child(owner.node, i).unwrap();
                 let .item(item) = scope.hir.element(id).unwrap() else { continue; }
                 let entry = scope.hir.owner(item).unwrap();
-
-                if entry.item_tag == .assoc_decl {
-                    let text = fc.strings.get(entry.name);
-                    if text == primary {
-                        let resolved =
-                            normalize_assoc_type(
-                                self.pt.*,
-                                subject,
-                                iface,
-                                index,
-                                self.phase(),
-                                u.overlay,
-                                u.inf,
-                                u.ptc,
-                            );
-                        let .normalized(t) = resolved else { return null; }
-                        return t;
-                    }
-                    if fallback is alt? do {
-                        if text == alt and fallback_index.is_none() {
-                            fallback_index = index;
-                        }
-                    }
+                if entry.item_tag == .assoc_decl and fc.strings.get(entry.name) == name {
+                    return error ElabErr.InvalidType while slot > u16.MAX.as(usize);
+                    index = slot.as(u16);
+                    break;
                 }
-                index += 1u16;
+                slot += 1usize;
             }
         } else {
             let meta = fc.metadata(iface)! {
@@ -347,51 +347,34 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 let child = fc.metadata(member)! {
                     _ => continue,
                 }
-                let text = fc.strings.get(child.name);
-                if text == primary {
-                    let resolved =
-                        normalize_assoc_type(
-                            self.pt.*,
-                            subject,
-                            iface,
-                            i.as(u16),
-                            self.phase(),
-                            u.overlay,
-                            u.inf,
-                            u.ptc,
-                        );
-                    let .normalized(t) = resolved else { return null; }
-                    return t;
-                }
-                if fallback is alt? do {
-                    if text == alt and fallback_index.is_none() {
-                        fallback_index = i.as(u16);
-                    }
+                if fc.strings.get(child.name) == name {
+                    index = i.as(u16);
+                    break;
                 }
             }
         }
-        if fallback_index is alt_idx? do {
-            let resolved =
-                normalize_assoc_type(
-                    self.pt.*,
-                    subject,
-                    iface,
-                    alt_idx,
-                    self.phase(),
-                    u.overlay,
-                    u.inf,
-                    u.ptc,
-                );
-            if resolved is .normalized(t) do {
-                return t;
-            }
+        let ordinal? = index else { return null; }
+        let resolved =
+            normalize_assoc_type(
+                self.pt.*,
+                subject,
+                iface,
+                ordinal,
+                self.phase(),
+                u.overlay,
+                u.inf,
+                u.ptc,
+            );
+        resolved match {
+            .normalized(t) or .rigid_projection(t) => t,
+            .blocked { wait_key: _, observed_gen: _ } => error ElabErr.UnresolvedMandatoryObligation,
+            .budget_exceeded => error ElabErr.BudgetExhausted,
+            _ => null,
         }
-        null
     }
 
     fn pattern_tag_type(*self, subject: TypeRef, iface: DeclId) -> !ElabErr TypeRef {
-        let name = if self.phase() == .comptime_phase { "TagComptime" } else { "Tag" }
-        self.pattern_assoc_type(subject, iface, name, null)!.ok_or(ElabErr.InvalidPattern)
+        self.protocol_assoc_type(subject, iface, "Tag")!.ok_or(ElabErr.InvalidPattern)
     }
 
     fn is_enum_decl(*self, decl: DeclId) -> bool {
@@ -446,7 +429,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 .builder = u.body,
                 .delivery = plans.as_slice(),
             );
-        let .resolved(view) = outcome else { return error ElabErr.InvalidPattern; }
+        let view = checked_view(outcome)!.ok_or(ElabErr.InvalidPattern)!;
         let tags = self.pattern_tag_type(subject, view.witness.trait_decl)!;
         (tags, WitnessIdx.new(index), view.is_stable)
     }
@@ -2096,8 +2079,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         shape: TypeRef,
         iface: DeclId,
         sym_term: TermId,
-        runtime_assoc: str,
-        comptime_assoc: str,
+        assoc_name: str,
     ) -> !ElabErr TypeRef {
         var out = raw_out;
         let peeled = self.value_operand(out).unwrap_or(out);
@@ -2111,17 +2093,12 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         shape,
                         iface,
                         sym_term,
-                        runtime_assoc,
-                        comptime_assoc,
+                        assoc_name,
                     )!;
             return self.optional_of(resolved_inner);
         }
         if tag == RawTermTag.associated_type_call {
-            let view_fn = if self.phase() == .comptime_phase {
-                self.pattern_assoc_type(shape, iface, comptime_assoc, runtime_assoc)!
-            } else {
-                self.pattern_assoc_type(shape, iface, runtime_assoc, null)!
-            }
+            let view_fn = self.protocol_assoc_type(shape, iface, assoc_name)!;
             if view_fn is fn_ref? do {
                 let fn_tag = fc.pool.tag_of(fn_ref.core);
                 var words = Vec<u32>.new();
@@ -2182,7 +2159,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         iface: DeclId,
         sym_term: TermId,
     ) -> !ElabErr TypeRef {
-        self.resolve_symbol_type_fn(raw_out, shape, iface, sym_term, "View", "ViewComptime")
+        self.resolve_symbol_type_fn(raw_out, shape, iface, sym_term, "View")
     }
 
     fn variant_view_apply(
@@ -2261,14 +2238,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     ) -> !ElabErr Tuple<LocalIdx, PatId> {
         let record = self.unit.*.body.body.witness_of(w_slot).ok_or(ElabErr.InvalidPattern)!;
         let call = expr_protocol_calls.ProtocolCall { slot: w_slot, record: record }
-        let tag_m = if self.phase() == .comptime_phase {
-            self.protocol_member(n, call, "variant_pattern_view_tag_comptime", null)! {
-                .InvalidCall => self.protocol_member(n, call, "variant_pattern_view_tag", null)!,
-                err => return error err,
-            }
-        } else {
-            self.protocol_member(n, call, "variant_pattern_view_tag", null)!
-        }
+        let tag_m = self.protocol_member(n, call, "variant_pattern_view_tag", null)!;
         let local = luna_body_ir.LocalMeta {
             name: SymId.empty,
             ty: target_subject,
@@ -2318,15 +2288,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let call = expr_protocol_calls.ProtocolCall { slot: w_slot, record: record }
         let sym_term =
             fc.pool.alloc_term(RawTermTag.val_symbol, name.raw_u32(), .local = self.pt.*.pool_local);
-        let payload_m = if self.phase() == .comptime_phase {
-            self.protocol_member(n, call, "variant_pattern_view_payload_comptime", null)! {
-                .InvalidCall =>
-                    self.protocol_member(n, call, "variant_pattern_view_payload", ty(sym_term))!,
-                err => return error err,
-            }
-        } else {
-            self.protocol_member(n, call, "variant_pattern_view_payload", ty(sym_term))!
-        }
+        let tag_arg: ?TypeRef = if self.phase() == .comptime_phase { null } else { ty(sym_term) }
+        let payload_m = self.protocol_member(n, call, "variant_pattern_view_payload", tag_arg)!;
 
         -- Observe the scrutinee after the tag check succeeds so payload
         -- extraction never runs on a mismatched variant and the match
@@ -2428,18 +2391,12 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 .builder = u.body,
                 .delivery = plans.as_slice(),
             );
-        let call_opt: ?expr_protocol_calls.ProtocolCall = sv match {
-            .resolved(view) =>
+        let call_opt: ?expr_protocol_calls.ProtocolCall = checked_view(sv)! match {
+            view? =>
                 expr_protocol_calls.ProtocolCall {
                     slot: WitnessIdx.new(struct_idx).unwrap(),
                     record: view.witness,
                 },
-            .rejected(.budget_exceeded) => return error ElabErr.BudgetExhausted,
-            .rejected(.ambiguous { candidate_count: _ }) => return error ElabErr.Ambiguous,
-            .rejected(.blocked { wait_key: _, observed_gen: _, higher_precision_pending: _ }) =>
-                return error ElabErr.UnresolvedMandatoryObligation,
-            .rejected(.missing_phase { impl_decl: decl, expected: phase }) =>
-                return error self.missing_phase(decl, phase),
             _ => {
                 let map_idx = u.body.body.witnesses_slice().len().as(u32);
                 let mv =
@@ -2454,20 +2411,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         .builder = u.body,
                         .delivery = plans.as_slice(),
                     );
-                mv match {
-                    .resolved(view) => {
+                checked_view(mv)! match {
+                    view? => {
                         is_map = true;
                         expr_protocol_calls.ProtocolCall {
                             slot: WitnessIdx.new(map_idx).unwrap(),
                             record: view.witness,
                         }
                     },
-                    .rejected(.budget_exceeded) => return error ElabErr.BudgetExhausted,
-                    .rejected(.ambiguous { candidate_count: _ }) => return error ElabErr.Ambiguous,
-                    .rejected(.blocked { wait_key: _, observed_gen: _, higher_precision_pending: _ }) =>
-                        return error ElabErr.UnresolvedMandatoryObligation,
-                    .rejected(.missing_phase { impl_decl: decl, expected: phase }) =>
-                        return error self.missing_phase(decl, phase),
                     _ => null,
                 }
             },
@@ -2477,12 +2428,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let (base_pat, scrut_read) = self.observed_input(node, raw_subject)!;
         var cur_pat = base_pat;
         var rest = false;
-        let rt_method = if is_map { "map_pattern_view_get" } else { "struct_pattern_view_get" }
-        let ct_method = if is_map {
-            "map_pattern_view_get_comptime"
-        } else {
-            "struct_pattern_view_get_comptime"
-        }
+        let method = if is_map { "map_pattern_view_get" } else { "struct_pattern_view_get" }
 
         for i in start..node.children.len_usize() {
             let child = self.child(node, i)!;
@@ -2501,14 +2447,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 fc
                     .pool
                     .alloc_term(RawTermTag.val_symbol, field_sym.raw_u32(), .local = self.pt.*.pool_local);
-            let get_m = if self.phase() == .comptime_phase {
-                self.protocol_member(node, call, ct_method, null)! {
-                    .InvalidCall => self.protocol_member(node, call, rt_method, ty(sym_term))!,
-                    err => return error err,
-                }
-            } else {
-                self.protocol_member(node, call, rt_method, ty(sym_term))!
-            }
+            let field_arg: ?TypeRef = if self.phase() == .comptime_phase { null } else { ty(sym_term) }
+            let get_m = self.protocol_member(node, call, method, field_arg)!;
             let recv = self.list_receiver(node, get_m, scrut_read, shape, borrowed)!;
             let sym_e = self.emit(node, RawOp.lit_sym, field_sym.raw_u32().as(u64), ty(TermId.ty_symbol));
 
@@ -2524,7 +2464,6 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         call.record.trait_decl,
                         sym_term,
                         "FieldType",
-                        "FieldTypeComptime",
                     )!;
             let eff_field_ty = if is_map {
                 let peeled_out = self.value_operand(resolved_out).ok_or(ElabErr.InvalidType)!;
@@ -3392,22 +3331,6 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         cur_pat
     }
 
-    fn list_protocol_member(
-        *self,
-        n: HirNode,
-        call: expr_protocol_calls.ProtocolCall,
-        runtime_name: str,
-        comptime_name: str,
-    ) -> !ElabErr ExprId {
-        if self.phase() == .comptime_phase {
-            return self.protocol_member(n, call, comptime_name, null)! {
-                .InvalidCall => return self.protocol_member(n, call, runtime_name, null),
-                err => return error err,
-            }
-        }
-        self.protocol_member(n, call, runtime_name, null)
-    }
-
     fn list_receiver(
         *self,
         n: HirNode,
@@ -3433,16 +3356,11 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         out: TypeRef,
         shape: TypeRef,
         iface: DeclId,
-        runtime_assoc: str,
-        comptime_assoc: str,
+        assoc_name: str,
     ) -> !ElabErr TypeRef {
         let inner = self.value_operand(out).unwrap_or(out);
         if fc.pool.tag_of(inner.core) == RawTermTag.associated_type {
-            let resolved = if self.phase() == .comptime_phase {
-                self.pattern_assoc_type(shape, iface, comptime_assoc, runtime_assoc)!
-            } else {
-                self.pattern_assoc_type(shape, iface, runtime_assoc, null)!
-            }
+            let resolved = self.protocol_assoc_type(shape, iface, assoc_name)!;
             if resolved is norm? do {
                 return norm;
             }
@@ -3508,22 +3426,12 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 .delivery = plans.as_slice(),
             );
 
-        let call = finite match {
-            .resolved(
-                view,
-            ) =>
+        let call = checked_view(finite)! match {
+            view? =>
                 expr_protocol_calls.ProtocolCall {
                     slot: WitnessIdx.new(finite_idx).unwrap(),
                     record: view.witness,
                 },
-            .rejected(.budget_exceeded) => return error ElabErr.BudgetExhausted,
-            .rejected(.ambiguous { candidate_count: _ }) => return error ElabErr.Ambiguous,
-            .rejected(
-                .blocked { wait_key: _, observed_gen: _, higher_precision_pending: _ },
-            ) => return error ElabErr.UnresolvedMandatoryObligation,
-            .rejected(
-                .missing_phase { impl_decl: decl, expected: phase },
-            ) => return error self.missing_phase(decl, phase),
             _ => {
                 let endless_idx = u.body.body.witnesses_slice().len().as(u32);
                 let endless =
@@ -3538,8 +3446,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         .builder = u.body,
                         .delivery = plans.as_slice(),
                     );
-                endless match {
-                    .resolved(view) => {
+                checked_view(endless)! match {
+                    view? => {
                         if not has_rest {
                             let got = self.printer().format(subject);
                             let msg =
@@ -3558,14 +3466,6 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                             record: view.witness,
                         }
                     },
-                    .rejected(.budget_exceeded) => return error ElabErr.BudgetExhausted,
-                    .rejected(.ambiguous { candidate_count: _ }) => return error ElabErr.Ambiguous,
-                    .rejected(
-                        .blocked { wait_key: _, observed_gen: _, higher_precision_pending: _ },
-                    ) => return error ElabErr.UnresolvedMandatoryObligation,
-                    .rejected(
-                        .missing_phase { impl_decl: decl, expected: phase },
-                    ) => return error self.missing_phase(decl, phase),
                     _ => {
                         let got = self.printer().format(subject);
                         let msg =
@@ -3586,13 +3486,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
         if not is_endless {
             let len_m =
-                self
-                    .list_protocol_member(
-                        n,
-                        call,
-                        "list_pattern_view_get_len",
-                        "list_pattern_view_get_len_comptime",
-                    )!;
+                self.protocol_member(n, call, "list_pattern_view_get_len", null)!;
             let recv = self.list_receiver(n, len_m, scrut_read, shape, borrowed)!;
             let len_args = [recv];
             let len_e = self.protocol_apply(n, call, len_m, len_args.as_slice())!;
@@ -3610,13 +3504,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
         for i in 0usize..elems.len() {
             let elem_m =
-                self
-                    .list_protocol_member(
-                        n,
-                        call,
-                        "list_pattern_view_get_element",
-                        "list_pattern_view_get_element_comptime",
-                    )!;
+                self.protocol_member(n, call, "list_pattern_view_get_element", null)!;
             let recv = self.list_receiver(n, elem_m, scrut_read, shape, borrowed)!;
             let idx_e = self.emit(n, RawOp.lit_u64, i.as(u64), ty(TermId.ty_usize));
             let elem_args = [recv, idx_e];
@@ -3632,7 +3520,6 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         shape,
                         call.record.trait_decl,
                         "Element",
-                        "ElementComptime",
                     )!;
             let sub_pat = self.pattern(elems.get(i).unwrap(), elem_ty, domains)!;
             cur_pat = self.unit.*.body.then_pattern(cur_pat, elem_e, sub_pat, .span = n.span)! {
@@ -3647,13 +3534,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             }
             if not is_wild {
                 let rest_m =
-                    self
-                        .list_protocol_member(
-                            n,
-                            call,
-                            "list_pattern_view_rest",
-                            "list_pattern_view_rest_comptime",
-                        )!;
+                    self.protocol_member(n, call, "list_pattern_view_rest", null)!;
                 let recv = self.list_receiver(n, rest_m, scrut_read, shape, borrowed)!;
                 let start_e = self.emit(n, RawOp.lit_u64, elems.len().as(u64), ty(TermId.ty_usize));
                 let rest_args = [recv, start_e];
@@ -3665,7 +3546,6 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                             shape,
                             call.record.trait_decl,
                             "Rest",
-                            "RestComptime",
                         )!;
                 let sub_pat = self.pattern(rp, rest_ty, domains)!;
                 cur_pat = self.unit.*.body.then_pattern(cur_pat, rest_e, sub_pat, .span = n.span)! {
@@ -3717,29 +3597,19 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 .builder = u.body,
                 .delivery = plans.as_slice(),
             );
-        let call = found match {
-            .resolved(view) =>
+        let call = checked_view(found)! match {
+            view? =>
                 expr_protocol_calls.ProtocolCall {
                     slot: WitnessIdx.new(idx).unwrap(),
                     record: view.witness,
                 },
-            .rejected(.budget_exceeded) => return error ElabErr.BudgetExhausted,
-            .rejected(.ambiguous { candidate_count: _ }) => return error ElabErr.Ambiguous,
-            .rejected(.blocked { wait_key: _, observed_gen: _, higher_precision_pending: _ }) =>
-                return error ElabErr.UnresolvedMandatoryObligation,
-            .rejected(.missing_phase { impl_decl: decl, expected: phase }) =>
-                return error self.missing_phase(decl, phase),
             _ => return error ElabErr.InvalidPattern,
         }
 
         let range_end_decl =
             ingest.builtin_record(fc, self.input.*, "RangeEnd").ok_or(ElabErr.InvalidPattern)!;
         let bound_ty =
-            if self.phase() == .comptime_phase {
-                self.pattern_assoc_type(shape, call.record.trait_decl, "BoundComptime", "Bound")!
-            } else {
-                self.pattern_assoc_type(shape, call.record.trait_decl, "Bound", null)!
-            }.unwrap_or(shape);
+            self.protocol_assoc_type(shape, call.record.trait_decl, "Bound")!.unwrap_or(shape);
         let range_end_core =
             fc
                 .pool
@@ -3767,13 +3637,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
         let (binding, scrut_read) = self.observed_input(n, subject)!;
         let contains_m =
-            self
-                .list_protocol_member(
-                    n,
-                    call,
-                    "range_pattern_view_contains",
-                    "range_pattern_view_contains_comptime",
-                )!;
+            self.protocol_member(n, call, "range_pattern_view_contains", null)!;
         let recv = self.list_receiver(n, contains_m, scrut_read, shape, borrowed)!;
         let call_args = [recv, start_e, end_e];
         let cond = self.protocol_apply(n, call, contains_m, call_args.as_slice())!;
@@ -3880,18 +3744,12 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 .builder = u.body,
                 .delivery = plans.as_slice(),
             );
-        let call = found match {
-            .resolved(view) =>
+        let call = checked_view(found)! match {
+            view? =>
                 expr_protocol_calls.ProtocolCall {
                     slot: WitnessIdx.new(idx).unwrap(),
                     record: view.witness,
                 },
-            .rejected(.budget_exceeded) => return error ElabErr.BudgetExhausted,
-            .rejected(.ambiguous { candidate_count: _ }) => return error ElabErr.Ambiguous,
-            .rejected(.blocked { wait_key: _, observed_gen: _, higher_precision_pending: _ }) =>
-                return error ElabErr.UnresolvedMandatoryObligation,
-            .rejected(.missing_phase { impl_decl: decl, expected: phase }) =>
-                return error self.missing_phase(decl, phase),
             _ => {
                 let msg =
                     std
@@ -3925,11 +3783,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
 
         let part_ty =
-            if self.phase() == .comptime_phase {
-                self.pattern_assoc_type(shape, call.record.trait_decl, "PartComptime", "Part")!
-            } else {
-                self.pattern_assoc_type(shape, call.record.trait_decl, "Part", null)!
-            }.ok_or(ElabErr.InvalidType)!;
+            self.protocol_assoc_type(shape, call.record.trait_decl, "Part")!.ok_or(ElabErr.InvalidType)!;
         let part_e = self.range_endpoint(part_node, part_ty)!;
 
         let rt_name = if is_prefix {
@@ -3937,12 +3791,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         } else {
             "concat_pattern_view_strip_suffix"
         }
-        let ct_name = if is_prefix {
-            "concat_pattern_view_strip_prefix_comptime"
-        } else {
-            "concat_pattern_view_strip_suffix_comptime"
-        }
-        let strip_m = self.list_protocol_member(n, call, rt_name, ct_name)!;
+        let strip_m = self.protocol_member(n, call, rt_name, null)!;
 
         let (base_pat, scrut_read) = self.observed_input(n, subject)!;
         let recv = self.list_receiver(n, strip_m, scrut_read, shape, borrowed)!;
@@ -3951,9 +3800,9 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let ret_ty = self.value_operand(self.value_type(strip_e)).ok_or(ElabErr.InvalidType)!;
         let eff_rest_ty = if fc.pool.tag_of(ret_ty.core) == RawTermTag.optional {
             let inner = self.operand_type(ret_ty).ok_or(ElabErr.InvalidType)!;
-            self.resolve_list_output_type(inner, shape, call.record.trait_decl, "Rest", "RestComptime")!
+            self.resolve_list_output_type(inner, shape, call.record.trait_decl, "Rest")!
         } else {
-            self.resolve_list_output_type(ret_ty, shape, call.record.trait_decl, "Rest", "RestComptime")!
+            self.resolve_list_output_type(ret_ty, shape, call.record.trait_decl, "Rest")!
         }
         let rest_pat = self.pattern(rest_node, eff_rest_ty, domains)!;
         let opt_present =
@@ -5990,10 +5839,12 @@ test bitvec_patterns_decode_literals_wildcards_typed_and_computed_segments {
     let bad_packed =
         expr_tests
             .program(
-                "pub const bit = { __flurry_packed_mode: .bit } "
-                "^attrs.packed.bit struct Raw { c: char, } "
+                "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+                "pub const bit: Object = entry(Symbol, .__flurry_packed_mode, .bit); "
+                "^bit struct Raw { c: char, } "
                 "fn bad(x: u32) -> u8 { x'bitvec match { 0b (r: Raw) => 1u8, _ => 0u8, } }",
                 code.ref,
+                .builtin_protocols = true,
                 .attrs_protocols = true,
             );
     if not bad_packed.is_err() or code != luna_base.diag_codes.E2202.number {
@@ -6055,12 +5906,14 @@ test comptime_range_endpoints_support_consts_associated_consts_and_hex_literals 
 test list_patterns_desugar_finite_and_endless_views_with_rest_and_reject_non_lists {
     var code = 0u16;
     let finite_decls =
-        "pub trait ListPatternView { "
+        "const lang_list_pattern_view = .lang_list_pattern_view'builtin; "
+        "^lang_list_pattern_view pub trait ListPatternView { "
         "assoc Element: Type; assoc Rest: Type = Self; "
         "fn list_pattern_view_get_len(*self) -> usize; "
         "unsafe fn list_pattern_view_get_element(*self, comptime index: usize) -> Element; "
         "fn list_pattern_view_rest(*self, comptime start: usize) -> Rest; } "
-        "pub trait ListPatternViewEndless { "
+        "const lang_list_pattern_view_endless = .lang_list_pattern_view_endless'builtin; "
+        "^lang_list_pattern_view_endless pub trait ListPatternViewEndless { "
         "assoc Element: Type; assoc Rest: Type = Self; "
         "fn list_pattern_view_get_element(*self, comptime index: usize) -> Element; "
         "fn list_pattern_view_rest(*self, comptime start: usize) -> Rest; } "
@@ -6424,10 +6277,11 @@ test view_qualified_str_pointer_enum_and_discrete_tag_bit_patterns {
     -- 3. Encoded discrete_tag bit-pattern variant accepts both positional and named forms.
     let bit_tag =
         "pub typealias BitVec<n: Integer> = .BitVec'builtin<n>; "
-        "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
-        "pub pure comptime fn width(n: usize) -> Object = { __flurry_enum_width: n } "
-        "pub const discrete_tag = { __flurry_enum_discrete_tag: true } "
-        "^attrs.base_type(u8) ^attrs.width(8) ^attrs.discrete_tag "
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub pure comptime fn base_type(t: Type) -> Object = entry(Type, .__flurry_enum_base_type, t); "
+        "pub pure comptime fn width(n: usize) -> Object = entry(usize, .__flurry_enum_width, n); "
+        "pub const discrete_tag: Object = entry(bool, .__flurry_enum_discrete_tag, true); "
+        "^base_type(u8) ^width(8) ^discrete_tag "
         "enum ByteClass { zero = 0x00, high: 0b1 (bits: BitVec<7>), } "
         "fn run(b: ?ByteClass) -> bool { "
         "    let p = b matches .high(_)?; "
@@ -6442,10 +6296,11 @@ test view_qualified_str_pointer_enum_and_discrete_tag_bit_patterns {
     -- sub-byte capture cannot be matched as an address.
     let prefix =
         "pub typealias BitVec<n: Integer> = .BitVec'builtin<n>; "
-        "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
-        "pub pure comptime fn width(n: usize) -> Object = { __flurry_enum_width: n } "
-        "pub const discrete_tag = { __flurry_enum_discrete_tag: true } "
-        "^attrs.base_type(u8) ^attrs.width(8) ^attrs.discrete_tag "
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub pure comptime fn base_type(t: Type) -> Object = entry(Type, .__flurry_enum_base_type, t); "
+        "pub pure comptime fn width(n: usize) -> Object = entry(usize, .__flurry_enum_width, n); "
+        "pub const discrete_tag: Object = entry(bool, .__flurry_enum_discrete_tag, true); "
+        "^base_type(u8) ^width(8) ^discrete_tag "
         "enum ByteClass { zero = 0x00, high: 0b1 (bits: BitVec<7>), } ";
     let ptr_bit_tag =
         std.fmt.format("{}{}", prefix, "fn run(b: *ByteClass) -> bool { b matches .high(_) }");
@@ -6671,13 +6526,15 @@ test variant_pattern_view_payload_tuple_struct_and_let_else {
         "        _ => NoReturn, "
         "    } "
         "} "
-        "pub trait VariantPatternView { "
+        "const lang_variant_pattern_view = .lang_variant_pattern_view'builtin; "
+        "^lang_variant_pattern_view pub trait VariantPatternView { "
         "    assoc Tag: Type; "
         "    assoc View: pure comptime fn(Symbol) -> Type; "
         "    fn variant_pattern_view_tag(*self) -> Tag; "
         "    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag); "
         "} "
-        "pub unsafe trait StableVariantPatternView :- VariantPatternView {} "
+        "const lang_stable_variant_pattern_view = .lang_stable_variant_pattern_view'builtin; "
+        "^lang_stable_variant_pattern_view pub unsafe trait StableVariantPatternView :- VariantPatternView {} "
         "pub struct NodeHandle { pub raw: u32, } "
         "impl VariantPatternView for NodeHandle { "
         "    assoc Tag: Type = NodeTag; "
@@ -7008,17 +6865,22 @@ test pattern_columns_follow_instantiated_width_and_projection {
 
 test struct_map_range_concat_pattern_views_elaborate_and_reject_noreturn_fields {
     let protos =
-        "pub trait StructPatternView { "
+        "const lang_struct_pattern_view = .lang_struct_pattern_view'builtin; "
+        "^lang_struct_pattern_view pub trait StructPatternView { "
         "assoc FieldType: pure comptime fn(Symbol) -> Type; "
         "fn struct_pattern_view_get(*self, comptime field: Symbol) -> FieldType(field); } "
-        "pub trait MapPatternView { "
+        "const lang_map_pattern_view = .lang_map_pattern_view'builtin; "
+        "^lang_map_pattern_view pub trait MapPatternView { "
         "assoc FieldType: pure comptime fn(Symbol) -> Type; "
         "fn map_pattern_view_get(*self, comptime property: Symbol) -> ?FieldType(property); } "
-        "pub enum RangeEnd where T { unbounded, inclusive(T), exclusive(T), } "
-        "pub trait RangePatternView { "
+        "const lang_range_end = .lang_range_end'builtin; "
+        "^lang_range_end pub enum RangeEnd where T { unbounded, inclusive(T), exclusive(T), } "
+        "const lang_range_pattern_view = .lang_range_pattern_view'builtin; "
+        "^lang_range_pattern_view pub trait RangePatternView { "
         "assoc Bound: Type = Self; "
         "fn range_pattern_view_contains(*self, start: RangeEnd<Bound>, end: RangeEnd<Bound>) -> bool; } "
-        "pub trait ConcatPatternView { "
+        "const lang_concat_pattern_view = .lang_concat_pattern_view'builtin; "
+        "^lang_concat_pattern_view pub trait ConcatPatternView { "
         "assoc Part: Type; "
         "assoc Rest: Type = Self; "
         "fn concat_pattern_view_strip_prefix(*self, part: Part) -> ?Rest; "
@@ -7125,10 +6987,11 @@ test struct_map_range_concat_pattern_views_elaborate_and_reject_noreturn_fields 
 test dst_enum_requires_wildcard_and_emits_no_unreachable_warning {
     let header =
         "pub typealias BitVec<n: Integer> = .BitVec'builtin<n>; "
-        "pub const dst = { __flurry_enum_dst: true } "
-        "pub const discrete_tag = { __flurry_enum_discrete_tag: true } "
-        "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
-        "^attrs.dst ^attrs.discrete_tag ^attrs.base_type(u8) "
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub const dst: Object = entry(bool, .__flurry_enum_dst, true); "
+        "pub const discrete_tag: Object = entry(bool, .__flurry_enum_discrete_tag, true); "
+        "pub pure comptime fn base_type(t: Type) -> Object = entry(Type, .__flurry_enum_base_type, t); "
+        "^dst ^discrete_tag ^base_type(u8) "
         "enum Wire { a: 0b0 (bits: BitVec<7>), b: 0b10 (bits: BitVec<6>), } ";
     var diag_codes = Vec<luna_base.DiagCode>.new();
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());

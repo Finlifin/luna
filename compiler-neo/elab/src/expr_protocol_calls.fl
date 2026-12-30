@@ -5,12 +5,14 @@
 -}
 use exprs.{Expressions, ty}
 use luna_base.{DeclId, StagePhase, SymId}
-use luna_body_ir.{BodyOperand, BodyWitnessRecord, ExprId, RawOp, WitnessIdx}
+use luna_body_ir.{
+    BodyOperand, BodyWitnessRecord, ExprId, LocalIdx, MatchArm, RawOp, RawPatOp, WitnessIdx, pack_sub,
+}
 use luna_comptime.CodePort;
 use luna_fcu.Fcu;
 use luna_hir.HirNode;
 use luna_pool.{RawTermTag, TermId, TypeRef}
-use luna_resolution.{CapabilityKind, resolve_capability}
+use luna_resolution.{CapabilityKind, Protocol, resolve_capability}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -26,11 +28,22 @@ derive Clone, Copy for ProtocolCall;
 struct Collected {
     value: ExprId,
     binding: ?ExprId = null,
+    fallible: bool = false,
 }
+
+-- A successful collection supplies a local to the rest of the call.
+-- Steps after this boundary run only inside its success arm.
+struct CollectorGuard {
+    source: ExprId,
+    success: LocalIdx,
+    prefix: usize,
+}
+
+derive Clone, Copy for CollectorGuard;
 
 impl Collected {
     fn closed(self) -> !ElabErr ExprId {
-        return error ElabErr.InvalidCall while self.binding.is_some();
+        return error ElabErr.InvalidCall while self.binding.is_some() or self.fallible;
         self.value
     }
 }
@@ -44,7 +57,7 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         params: Slice<TypeRef>,
     ) -> !ElabErr ProtocolCall {
         let u = self.unit.*;
-        let iface = u.overlay.lookup(.capability(cap)).ok_or(ElabErr.InvalidCall)!;
+        let iface = u.overlay.lookup(Protocol.for_capability(cap, phase)).ok_or(ElabErr.InvalidCall)!;
         let plans = self.witness_delivery(t, iface, params)!;
         let index = u.body.body.witnesses_slice().len();
         let slot = WitnessIdx.new(index.as(u32)).unwrap();
@@ -65,7 +78,7 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
             .selected(w) => ProtocolCall { slot: slot, record: w },
             .budget_exceeded => error ElabErr.BudgetExhausted,
             .ambiguous { candidate_count: _ } => error ElabErr.Ambiguous,
-            .missing_phase { impl_decl: decl, expected: phase } => error self.missing_phase(decl, phase),
+            .unresolved_requirement(_) => error ElabErr.UnresolvedMandatoryObligation,
             .blocked {
                 wait_key: _,
                 observed_gen: _,
@@ -205,28 +218,158 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         self.finish_steps(n, steps.as_slice(), product)
     }
 
+    fn variadic_protocol(*self, subject: TypeRef) -> !ElabErr Tuple<ProtocolCall, bool> {
+        let phase = self.phase();
+        let key = Protocol.for_capability(.variadic_collector, phase);
+        let ordinary = self.unit.*.overlay.lookup(key);
+        let fallback = if phase == .comptime_phase {
+            luna_base.BuiltinId.lang_comptime_try_variadic_collector
+        } else {
+            luna_base.BuiltinId.lang_try_variadic_collector
+        }
+        -- Only an absent implementation enables the fallible protocol.
+        -- Pending evidence or any error from a selected source must propagate.
+        for i in 0usize..2usize {
+            let iface = if i == 0usize {
+                ordinary
+            } else {
+                ingest.builtin_id_decl(fc, self.input.*, fallback)
+            }
+            let decl? = iface else { continue; }
+            let index = self.unit.*.body.body.witnesses_slice().len();
+            let record? = self.trial_method(subject, decl, Slice<TypeRef>.empty(), true)! else {
+                continue;
+            }
+            let slot = WitnessIdx.new(index.as(u32)).ok_or(ElabErr.InvalidCall)!;
+            return (ProtocolCall { slot: slot, record: record }, i == 1usize);
+        }
+        error ElabErr.InvalidCall
+    }
+
+    fn collector_result(
+        *self,
+        n: HirNode,
+        call: ProtocolCall,
+        value: ExprId,
+        binding: ?ExprId,
+        fallible: bool,
+    ) -> !ElabErr Collected {
+        let t = call.record.subject;
+        if not fallible {
+            return Collected { value: self.coerce(n, value, t)!, binding: binding }
+        }
+        let row = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!;
+        let label = self.protocol_assoc_type(t, call.record.trait_decl, "Err")!.ok_or(ElabErr.InvalidType)!;
+        return error ElabErr.TypeMismatch while fc.pool.tag_of(row.core) != RawTermTag.error_qualified
+            or fc.pool.extra_slice(row.core).len() != 3u32
+            or self.operand_type(row).ok_or(ElabErr.InvalidType)! != t
+            or self.component(row, self.signature_term(row.core, 2usize)!) != label;
+        Collected { value: value, binding: binding, fallible: true }
+    }
+
+    -- Build !Err Result through a substitution so independently numbered
+    -- runtime dependencies in Result and Err are canonicalized together.
+    -- The pool flattens an existing callee row and deduplicates labels.
+    fn collector_row(*self, result: TypeRef, member: TypeRef) -> !ElabErr TypeRef {
+        let pool = fc.pool;
+        let local = self.pt.*.pool_local;
+        let ok = pool.try_bound(0u32, 0u32, 0u32, .local = local).unwrap();
+        let err = pool.try_bound(0u32, 1u32, 0u32, .local = local).unwrap();
+        let shape = pool.error_result(ok, [err].as_slice(), .local = local);
+        pool.subst_term(shape, [result, member].as_slice(), .local = local)
+    }
+
+    fn collector_match(*self, n: HirNode, guard: CollectorGuard, body: ExprId) -> !ElabErr ExprId {
+        let row = self.value_operand(self.value_type(guard.source)).ok_or(ElabErr.InvalidType)!;
+        let label = self.signature_term(row.core, 2usize)!;
+        let error_type = self.component(row, label);
+        let returned = self.value_operand(self.value_type(body)).ok_or(ElabErr.InvalidType)!;
+        let result = self.collector_row(returned, error_type)!;
+        let success = self.coerce(n, body, result)!;
+        let err_slot = self.declare(SymId.empty, error_type, false, self.phase() == .comptime_phase)!;
+        let _ = self.unit.*.slots.pop();
+        let read = self.emit(n, RawOp.local, err_slot.raw_u32().as(u64), error_type);
+        let failure = self.emit(n, RawOp.error_convert, pack_sub(1u8, read.raw_u32()), result);
+
+        var domains = patterns.PatternDomains {}
+        var arms = Vec<MatchArm>.new();
+        for i in 0usize..2usize {
+            let slot = if i == 0usize { guard.success } else { err_slot }
+            let key = if i == 0usize { u32.MAX } else { label.raw_u32() }
+            let wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+            let bind = self.unit.*.body.bind_pattern(slot, wild, .span = n.span)! {
+                _ => return error ElabErr.InvalidPattern,
+            }
+            let pat = self.result_pattern(n, row.core, bind, key, domains.ref);
+            arms.push(MatchArm { pattern: pat, body: if i == 0usize { success } else { failure } });
+        }
+        self
+            .finish_match(
+                n,
+                guard.source,
+                arms.as_slice(),
+                domains.variants.as_slice(),
+                result,
+                false,
+                .contract_shape = row,
+                .error_domains = domains.errors.view(),
+            )
+    }
+
+    fn finish_collection(
+        *self,
+        n: HirNode,
+        setup: Slice<ExprId>,
+        guards: Slice<CollectorGuard>,
+        value: ExprId,
+    ) -> !ElabErr ExprId {
+        return self.finish_steps(n, setup, value) while guards.is_empty();
+
+        -- Building each match mutates the expression arena. Keep only owned
+        -- IDs and guard boundaries across those mutations.
+        var steps = Vec<ExprId>.with_capacity(setup.len());
+        steps.extend_from_slice(setup);
+        var pending = Vec<CollectorGuard>.with_capacity(guards.len());
+        pending.extend_from_slice(guards);
+        var tail = value;
+        var end = steps.len();
+        var i = pending.len();
+        while i > 0usize {
+            i -= 1usize;
+            let guard = pending.get(i).unwrap();
+            let part = steps.as_slice().slice(guard.prefix, end).ok_or(ElabErr.InvalidCall)!;
+            let success = self.finish_steps(n, part, tail)!;
+            tail = self.collector_match(n, guard, success)!;
+            end = guard.prefix;
+        }
+        self.finish_steps(n, steps.as_slice().slice(0usize, end).ok_or(ElabErr.InvalidCall)!, tail)
+    }
+
     fn collect_arguments(
         *self,
         n: HirNode,
         call: ProtocolCall,
         source: ExprId,
         .extended: bool = false,
+        .fallible: bool = false,
     ) -> !ElabErr Collected {
-        let t = call.record.subject;
         let input = self.value_type(source);
+        let collect = when {
+            extended => "extended_variadic_collect",
+            fallible => "try_variadic_collect",
+            else => "variadic_collect",
+        }
         if self.phase() == .comptime_phase {
-            let name = if extended {
-                "comptime_extended_variadic_collect"
-            } else {
-                "comptime_variadic_collect"
-            }
-            let member = self.protocol_member(n, call, name, input)!;
+            let member = self.protocol_member(n, call, collect, input)!;
             let args = [source];
             let result = self.protocol_apply(n, call, member, args.as_slice())!;
-            return Collected { value: self.coerce(n, result, t)! }
+            return self.collector_result(n, call, result, null, fallible);
         }
-        let collect = if extended { "extended_variadic_collect" } else { "variadic_collect" }
-        let initialize = if extended { "extended_variadic_init" } else { "variadic_init" }
+        let initialize = when {
+            extended => "extended_variadic_init",
+            fallible => "try_variadic_init",
+            else => "variadic_init",
+        }
         let mutator = self.protocol_member(n, call, collect, input)!;
         let init = self.protocol_member(n, call, initialize, input)!;
         let tmp = self.protocol_apply(n, call, init, Slice<ExprId>.empty())!;
@@ -236,7 +379,16 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
             self.emit(n, RawOp.address_of, scratch.value.raw_u32().as(u64), self.pointer_to(base));
         let actuals = [address, source];
         let result = self.protocol_apply(n, call, mutator, actuals.as_slice())!;
-        Collected { value: self.coerce(n, result, t)!, binding: scratch.binding }
+        self.collector_result(n, call, result, scratch.binding, fallible)
+    }
+
+    fn extended_collector(*self) -> ?DeclId {
+        let id = if self.phase() == .comptime_phase {
+            luna_base.BuiltinId.lang_comptime_extended_variadic_collector
+        } else {
+            luna_base.BuiltinId.lang_extended_variadic_collector
+        }
+        ingest.builtin_id_decl(fc, self.input.*, id)
     }
 
     fn collect_extended(
@@ -245,8 +397,7 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         target_type: TypeRef,
         ext_items: Vec<luna_hir.HirNodeId>,
     ) -> !ElabErr Collected {
-        let iface =
-            ingest.builtin_trait(fc, self.input.*, "ExtendedVariadicCollector").ok_or(ElabErr.InvalidCall)!;
+        let iface = self.extended_collector().ok_or(ElabErr.InvalidCall)!;
         let index = self.unit.*.body.body.witnesses_slice().len();
         let slot = WitnessIdx.new(index.as(u32)).unwrap();
         let record =

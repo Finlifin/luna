@@ -39,6 +39,7 @@ pub use domain_prove.{
 pub use match_plan.{DecisionIdx, DecisionKind, DecisionNode, ErrorPatternDomains, MatchArm, VariantDomain}
 pub use operands.BodyOperand;
 pub use projection.Projection;
+pub use view_types_extra.nf_operand;
 pub use view_types.{
     AccessRequirement,
     AggregateExpr,

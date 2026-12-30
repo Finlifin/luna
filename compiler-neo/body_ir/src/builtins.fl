@@ -57,6 +57,7 @@ pub enum BuiltinOperation {
     invoke_pipeline = 308,
     invoke_pipeline_tool = 309,
     integer_representation = 341,
+    official_entry = 342,
 }
 
 derive Clone, Copy, Eq, Debug for BuiltinOperation;
@@ -73,7 +74,7 @@ unsafe impl Send for Binding {}
 
 unsafe impl Sync for Binding {}
 
-static BINDINGS: Array<Binding, 48usize> = [
+static BINDINGS: Array<Binding, 49usize> = [
     Binding { family: "builtin", member: "str_byte_length", op: .str_byte_length },
     Binding { family: "builtin", member: "str_byte", op: .str_byte },
     Binding { family: "builtin", member: "str_slice", op: .str_slice },
@@ -106,6 +107,7 @@ static BINDINGS: Array<Binding, 48usize> = [
     Binding { family: "object", member: "object_replace", op: .object_replace },
     Binding { family: "object", member: "object_remove", op: .object_remove },
     Binding { family: "object", member: "object_slice", op: .object_slice },
+    Binding { family: "object", member: "official_entry", op: .official_entry },
     Binding { family: "text", member: "int_to_str", op: .int_to_str },
     Binding { family: "text", member: "str_to_symbol", op: .str_to_symbol },
     Binding { family: "text", member: "symbol_to_str", op: .symbol_to_str },
@@ -163,7 +165,7 @@ impl BuiltinOperation {
     pub fn arity(self) -> usize {
         self match {
             .object_append or .object_replace => 4usize,
-            .object_value or .object_get or .object_slice => 3usize,
+            .object_value or .object_get or .object_slice or .official_entry => 3usize,
             .object_key or .object_entry_type or .object_concat or .object_remove => 2usize,
             .invoke_pipeline_tool => 7usize,
             .invoke_command => 6usize,

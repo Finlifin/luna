@@ -1616,8 +1616,28 @@ fn classify_mutated_or_escaped_locals(unit: *IirUnit) -> Tuple<Vec<bool>, Vec<Sl
                 }
             },
             .let_pattern(pb) => patterns.push(pb.pat),
-            .local(lidx) => ensure_bool_len(needs.ref, lidx.index()),
-            .let_local(st) => ensure_bool_len(needs.ref, st.target.index()),
+            .local(lidx) => {
+                ensure_bool_len(needs.ref, lidx.index());
+                if unit.is_volatile_access(iid) {
+                    needs.set(lidx.index(), true);
+                }
+            },
+            .let_local(st) => {
+                ensure_bool_len(needs.ref, st.target.index());
+                if unit.is_volatile_access(iid) {
+                    needs.set(st.target.index(), true);
+                }
+            },
+            .ptr_elem(b) => {
+                if unit.is_volatile_access(iid) {
+                    mark_address_root(unit, b.left, needs.ref);
+                }
+            },
+            .field(p) or .anon_field(p) => {
+                if unit.is_volatile_access(iid) {
+                    mark_address_root(unit, p.base, needs.ref);
+                }
+            },
             _ => {},
         }
     }

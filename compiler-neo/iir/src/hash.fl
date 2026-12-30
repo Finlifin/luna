@@ -437,6 +437,7 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where use std.mem.alloc_binding 
         let ops = self.hot.col(.op);
         let datas = self.hot.col(.data);
         let tys = self.hot.col(.ty);
+        let accesses = self.hot.col(.is_volatile);
         let spans = self.spans.as_slice();
         let envs = self.envs.as_slice();
         let has_envs = not envs.is_empty();
@@ -451,6 +452,7 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where use std.mem.alloc_binding 
             let inst_ty = tys[i].*;
             let inst_env = if has_envs and i < envs.len() { envs[i].* } else { RuntimeEnvId.empty }
             h.write_u32(op.code().as(u32));
+            h.write_u32(accesses[i].*.select(1u32, 0u32));
             ty(h.ref, pool, inst_ty.term(), inst_env);
 
             let span = spans[i].*;

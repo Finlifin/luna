@@ -637,17 +637,7 @@ fn create_math_neon_mini_sysroot(scratch_dir: str) -> String {
     std.fs.create_dir_all(meta_dir.as_str()).unwrap();
     std.fs.create_dir_all(std_dir.as_str()).unwrap();
     std.fs.create_dir_all(verif_dir.as_str()).unwrap();
-    std
-        .fs
-        .write_str(
-            join_paths(attrs_dir.as_str(), "lib.fl").as_str(),
-            "pub mod prelude {}\n"
-            "pub mod compilation {\n"
-            "    pub const intrinsic_enum = { __flurry_intrinsic_enum: true }\n"
-            "    pub const inline_always = { __flurry_inline: \"always\" }\n"
-            "}\n",
-        )
-        .unwrap();
+    native_pipeline_tests.write_intrinsic_attrs(attrs_dir.as_str());
     std
         .fs
         .write_str(

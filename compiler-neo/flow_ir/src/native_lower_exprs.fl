@@ -471,7 +471,7 @@ impl:exprs FlowLowerer {
                     slot,
                     0i32,
                     ty,
-                    false,
+                    self.unit.*.is_volatile_access(inst),
                     span,
                     inst,
                     .proven_readable = stable,
@@ -484,7 +484,7 @@ impl:exprs FlowLowerer {
             }
         }
         let slot = self.ensure_local_slot(i, ty, span);
-        self.emit_mem_load(rid, slot, 0i32, ty, false, span, inst)
+        self.emit_mem_load(rid, slot, 0i32, ty, self.unit.*.is_volatile_access(inst), span, inst)
     }
 
     fn finish_local_write(
@@ -505,7 +505,7 @@ impl:exprs FlowLowerer {
                 self.localize_arm_binding(i, vty, span);
             }
             let slot = self.ensure_local_slot(i, vty, span);
-            self.emit_mem_store(rid, slot, rhs, vty, 0i32, false, span, inst);
+            self.emit_mem_store(rid, slot, rhs, vty, 0i32, self.unit.*.is_volatile_access(inst), span, inst);
             -- An arm may also initialize an outer cell. Only a newly
             -- allocated local slot can establish a new immutable binding.
             if
@@ -1085,13 +1085,14 @@ impl:exprs FlowLowerer {
         let ptr_v = self.lower_inst(rid, bw.pointer)!;
         let val = self.lower_inst(rid, bw.source)!;
         let vin = [ptr_v, val];
-        let st = [self.state_plan.fallback_mem_chain()];
+        let vol = self.unit.*.is_volatile_access(inst);
+        let st = [self.mem_access_chain(ptr_v, true, vol).unwrap_or(self.state_plan.fallback_mem_chain())];
         let _ =
             self
                 .emit_packet(
                     rid,
                     .bit_mem_write,
-                    FlowNodeFlags.STATEFUL_PACKET,
+                    FlowNodeFlags.STATEFUL_PACKET.with_volatile(vol),
                     self.ty_unit.*,
                     vin.as_slice(),
                     st.as_slice(),
@@ -1253,14 +1254,14 @@ impl:exprs FlowLowerer {
             .address_of(target) => self.lower_address_of(rid, target, span, inst)!,
             .read_ptr(ptr_inst) => {
                 let ptr_v = self.lower_inst(rid, ptr_inst)!;
-                self.emit_mem_load(rid, ptr_v, 0i32, ty, false, span, inst)
+                self.emit_mem_load(rid, ptr_v, 0i32, ty, u.is_volatile_access(inst), span, inst)
             },
             .write_ptr(b) => {
                 let ptr_v = self.lower_inst(rid, b.left)!;
                 let val = self.lower_inst(rid, b.right)!;
                 self.clear_move_flag(rid, b.right, span, inst);
                 let vty = self.unit.*.ty_of(b.right).unwrap_or(self.ty_u64.*);
-                self.emit_mem_store(rid, ptr_v, val, vty, 0i32, false, span, inst);
+                self.emit_mem_store(rid, ptr_v, val, vty, 0i32, u.is_volatile_access(inst), span, inst);
                 self.emit_const_unit(rid, span)
             },
             .ptr_field(proj) or .ptr_anon_field(proj) => self.lower_ptr_field(rid, proj, ty, span, inst)!,

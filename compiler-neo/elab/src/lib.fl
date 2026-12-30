@@ -25,7 +25,16 @@ pub use freeze.{
     elaborate_instance_with_result,
     elaborate_verified_instance,
 }
-pub use infra_attrs.{PipelineAttrs, decl_builtin_id, macro_grammar, pipeline_attributes, resolve_builtin_attr}
+pub use infra_attrs.{
+    PipelineAttrs,
+    attribute_entries,
+    attribute_object,
+    decl_builtin_id,
+    derivation_default,
+    macro_grammar,
+    pipeline_attributes,
+    resolve_builtin_attr,
+}
 pub use infra_binders.standalone_arguments;
 pub use infra_contracts.body_assumptions;
 pub use infra_headers.{

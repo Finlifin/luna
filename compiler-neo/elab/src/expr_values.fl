@@ -584,7 +584,10 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
             }
             let op = if field.decl.is_some() { RawOp.ptr_field } else { RawOp.ptr_anon_field }
-            return self.emit(n, op, pack2(base.raw_u32(), field.index.as(u32)), self.pointer_to(field.t));
+            let address = self.emit(n, op, pack2(base.raw_u32(), field.index.as(u32)), self.pointer_to(field.t));
+            return error self.volatile_address() while packed_path.is_none()
+                and self.projects_volatile_field(address, .projected_pointer = true);
+            return address;
         }
 
         let field = self.field(t, name)! {
@@ -1223,6 +1226,15 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let value = if dynamic_object {
             for i in 0usize..count {
                 if keys.get(i).unwrap() is name? do {
+                    -- Includes expanded fields and named arguments collected
+                    -- into an Object. A nominal record may still use this name.
+                    let text = fc.strings.get(name).ok_or(ElabErr.InvalidExpression)!;
+                    return error self.reject(
+                        .InvalidExpression,
+                        luna_base.diag_codes.E2270,
+                        "reserved Object key must be supplied by an attribute constructor",
+                        .at = self.input.*.span(site),
+                    ) while luna_base.BuiltinAttrId.is_reserved(text);
                     packet.push(.symbol(name));
                 } else {
                     packet.push(.absent);

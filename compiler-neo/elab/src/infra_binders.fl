@@ -1065,7 +1065,7 @@ impl:binders Binder {
 
         let pending = if self.invocations.*.is_some() { self.invocations.* } else { self.collectors.* }
         if pending is calls? do {
-            if ingest.builtin_trait(self.fc.*, self.input.*, "VariadicCollector") is iface? do {
+            if ingest.builtin_id_decl(self.fc.*, self.input.*, .lang_comptime_variadic_collector) is iface? do {
                 let target = [domain.core];
                 if
                     luna_pool.all_closed(pool, target.as_slice())

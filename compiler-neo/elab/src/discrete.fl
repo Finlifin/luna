@@ -404,10 +404,11 @@ fn inspect(source: str) -> !ElabErr EncodingTable {
     var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let prefix =
         "pub typealias Bits<n: Integer> = .BitVec'builtin<n>; "
-        "pub pure comptime fn storage(t:Type) -> Object = { __flurry_enum_base_type:t } "
-        "pub pure comptime fn bits(n:usize) -> Object = { __flurry_enum_width:n } "
-        "pub const encoded = { __flurry_enum_discrete_tag:true } "
-        "^attrs.storage(u8) ^attrs.bits(8) ^attrs.encoded pub enum Packet { ";
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub pure comptime fn storage(t:Type) -> Object = entry(Type, .__flurry_enum_base_type, t); "
+        "pub pure comptime fn bits(n:usize) -> Object = entry(usize, .__flurry_enum_width, n); "
+        "pub const encoded: Object = entry(bool, .__flurry_enum_discrete_tag, true); "
+        "^storage(u8) ^bits(8) ^encoded pub enum Packet { ";
     let text = std.fmt.format("{}{}{}", prefix, source, " }");
     let file = expr_tests.frontend(text.as_str(), fc.ref.strings);
     var input = input.UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
@@ -423,12 +424,14 @@ fn inspect(source: str) -> !ElabErr EncodingTable {
 test explicit_discriminants_share_the_source_and_published_representation {
     var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let text =
-        "pub pure comptime fn storage(t:Type) -> Object = { __flurry_enum_base_type:t } "
-        "^attrs.storage(u32) enum Format { none = 0, linear = 37, srgb = 43, } "
-        "^attrs.storage(i8) enum SignedCode { first = -128, last = 127, }";
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub pure comptime fn storage(t:Type) -> Object = entry(Type, .__flurry_enum_base_type, t); "
+        "^storage(u32) enum Format { none = 0, linear = 37, srgb = 43, } "
+        "^storage(i8) enum SignedCode { first = -128, last = 127, }";
     let file = expr_tests.frontend(text, fc.ref.strings);
     var source = input.UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     source.attrs_root = file.module;
+    source.builtin_root = file.module;
     let format = infra_tests.find(fc.ref, source, "Format");
     let signed_code = infra_tests.find(fc.ref, source, "SignedCode");
     let (_, _, early) = infra_headers.source_fields(fc.ref, source, format).unwrap();
@@ -448,19 +451,21 @@ test explicit_discriminants_share_the_source_and_published_representation {
 }
 
 test expression_discriminants_require_disjoint_complete_in_range_codes {
-    let header = "pub pure comptime fn storage(t:Type) -> Object = { __flurry_enum_base_type:t } ";
+    let header =
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub pure comptime fn storage(t:Type) -> Object = entry(Type, .__flurry_enum_base_type, t); ";
     for bad in [
-        "^attrs.storage(u8) enum Code { a = 2, b = 2, }",
-        "^attrs.storage(u8) enum Code { a = 256, }",
-        "^attrs.storage(u8) enum Code { a = -1, }",
-        "^attrs.storage(i8) enum Code { a = -129, }",
-        "^attrs.storage(i8) enum Code { a = 128, }",
-        "^attrs.storage(u8) enum Code { a = 1, b, }",
-        "^attrs.storage(u8) enum Code { a, b = 1, }",
+        "^storage(u8) enum Code { a = 2, b = 2, }",
+        "^storage(u8) enum Code { a = 256, }",
+        "^storage(u8) enum Code { a = -1, }",
+        "^storage(i8) enum Code { a = -129, }",
+        "^storage(i8) enum Code { a = 128, }",
+        "^storage(u8) enum Code { a = 1, b, }",
+        "^storage(u8) enum Code { a, b = 1, }",
     ] {
         var code = 0u16;
         let text = std.fmt.format("{}{} fn use_code(c: Code) {{}}", header, bad);
-        std.panic.assert(expr_tests.program(text.as_str(), code.ref, .attrs_protocols = true).is_err());
+        std.panic.assert(expr_tests.program(text.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true).is_err());
     }
 }
 

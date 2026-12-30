@@ -192,7 +192,7 @@ impl:construction Vm {
         result
     }
 
-    fn field_entry(*self, f: Frame, i: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
+    fn field_entry(*self, f: Frame, i: Inst, tail: Slice<u32>) -> #comptime_host_observe !ComptimeErr ComptimeVal {
         return error ComptimeErr.InvalidBody while tail.len() != 2usize;
         let source = self.get(f, i.x)!;
         let name = self.index_of(self.get(f, tail[0usize].*)!)!;
@@ -200,6 +200,7 @@ impl:construction Vm {
         let pool = self.pool.*;
         return error ComptimeErr.InvalidValue while not pool.contains(ty) or pool.sort(ty) != .ty;
         let field = self.named(source, name)!.ok_or(ComptimeErr.IndexOutOfBounds)!;
+        self.check_object_key(name, false)#!;
         let object = self.arena.allocate(ArenaObjKind.OBJECT, i.ty, u32.MAX, 1usize, 2usize)!;
         let row = self.arena.row(object)!;
         self.arena.data[row.words].* = name;

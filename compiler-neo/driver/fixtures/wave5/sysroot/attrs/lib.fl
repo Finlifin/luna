@@ -1,19 +1,31 @@
+const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin;
+
+pub mod derivation {
+    use .entry;
+
+    pub const default: Object = entry(bool, .__flurry_derivation_default, true);
+}
+
 pub mod packed {
-    pub const bit = { __flurry_packed_mode: .bit }
+    use .entry;
+
+    pub const bit: Object = entry(Symbol, .__flurry_packed_mode, .bit);
 }
 
 pub mod prelude {}
 
-pub pure comptime fn abi(name: Symbol) -> Object {
-    { __flurry_abi: name }
-}
+pub pure comptime fn abi(name: Symbol) -> Object = entry(Symbol, .__flurry_abi, name);
 
 pub mod purity {
-    pub const value_receiver = { __flurry_value_receiver: true }
+    use .entry;
+
+    pub const value_receiver: Object = entry(bool, .__flurry_value_receiver, true);
 }
 
 pub mod layout {
-    pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t }
-    pub pure comptime fn width(bits: usize) -> Object = { __flurry_enum_width: bits }
-    pub const discrete_tag = { __flurry_enum_discrete_tag: true }
+    use .entry;
+
+    pub pure comptime fn base_type(t: Type) -> Object = entry(Type, .__flurry_enum_base_type, t);
+    pub pure comptime fn width(bits: usize) -> Object = entry(usize, .__flurry_enum_width, bits);
+    pub const discrete_tag: Object = entry(bool, .__flurry_enum_discrete_tag, true);
 }

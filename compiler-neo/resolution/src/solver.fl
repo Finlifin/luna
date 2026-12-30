@@ -1,12 +1,11 @@
 {-
     `luna_resolution.solver` — 全编译器唯一权威 Trait Resolution、结构精度特化、
-    两相协议选择、关联类型归一与资源分类入口。
+    独立协议选择、关联类型归一与资源分类入口。
 
     核心不变量（对齐 `docs/compilation/candidate-solving.md` 与 `AGENTS.md` §5）：
     - 统一结构精度（Precision 0 blanket + Precision 1+ 具体特化）：当更高精度候选仍 `Pending`
       时绝不提前提交宽泛实现（如 `Sample<?M>` 不得在 `Sample<i32>` 未排除前提交 `Sample<T>`）。
-    - 两相协议（单 trait `^attrs.comptime_phase` 与双轨 `pure comptime trait`）共享同一
-      coherence 与精度世界：最精确实现缺相直接返回 `SelectOutcome.missing_phase`，绝不静默回退粗精度。
+    - 查询锁定完整的 trait 实例。只有同一定义下的实现参与精度比较。
     - `classify_resource_traits` 为全编译器唯一 `Copy`/`Clone`/`Linear`/`Once`/`Drop` 分类器，
       供 `elab`、`comptime`、`verify`、`iir` 共用，彻底根除 `fcu_verify` 双份分类器。
 -}
@@ -75,7 +74,6 @@ pub enum SelectOutcome {
     selected(BodyWitnessRecord),
     blocked { wait_key: WaitKey, observed_gen: u64, higher_precision_pending: bool },
     ambiguous { candidate_count: u16 },
-    missing_phase { impl_decl: DeclId, expected: StagePhase },
     no_matching_impl,
     unresolved_requirement(PtcUnknownReason),
     invalid_image(FlimgErr),
@@ -358,7 +356,7 @@ where
 -- These are candidate queries, never impl selections. A method with no
 -- explicit qualifier can learn a complete interface instance from the
 -- receiver head or a rigid caller assumption. Only select_trait_impl may
--- discharge requirements, resolve phases and commit the actual witness.
+-- discharge requirements and commit the actual witness.
 pub enum MemberInstances {
     found(Vec<Vec<TypeRef>>),
     failed(SelectOutcome),
@@ -431,7 +429,7 @@ where
     arguments
 }
 
--- A two-phase pair (or several applicable heads) can infer the same
+-- Multiple applicable heads can infer the same
 -- trait arguments. Probe each distinct query once. Selection still sees
 -- every matching implementation and retains true coherence conflicts.
 fn duplicate_instance(found: *Vec<Vec<TypeRef>>, args: Slice<TypeRef>) -> bool {

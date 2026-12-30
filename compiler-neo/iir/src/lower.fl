@@ -83,6 +83,7 @@ struct Lower {
     cleanup_next: Vec<?u32>,
     captures: Vec<ExtraSlice>,
     depth: usize = 0usize,
+    consumer: ?ExprId = null,
 
     impl use lower_drop.drops;
     impl use lower_types.types;
@@ -297,10 +298,22 @@ impl Lower {
             elided: builtin.math.bit_and(proof, 1u32.wrapping_shl(id.raw_u32() % 32u32)) != 0u32,
         }
 
+        let parent = self.consumer.*;
+        self.consumer.* = id;
         self.depth.* += 1usize;
         let raw = self.lower_expr(frame)!;
         self.depth.* -= 1usize;
+        self.consumer.* = parent;
 
+        if luna_verify.expr_is_volatile_access(
+            self.fc.*,
+            body,
+            id,
+            .consumer = parent,
+            .actuals = self.args.*,
+        ) {
+            self.out.*.mark_volatile_access(raw);
+        }
         let result = self.cleanup(frame, raw)!;
         self.emitted.set(id.index(), result);
         result

@@ -515,7 +515,7 @@ impl LocalSlab<A, alloc> where use std.mem.alloc_binding {
         for l1 in 0usize..max_l1 {
             let l2_addr = self.dir_l1[l1].load(.acquire);
             continue while l2_addr == 0usize;
-            let l2_table = unsafe { builtin.mem.raw_ptr(L2Table, l2_addr) }
+            let l2_table = unsafe { builtin.mem.raw_ptr(L2Table<A, alloc>, l2_addr) }
             for l2 in 0usize..DIR_L2_LEN {
                 let chunk_id = (l1 * DIR_L2_LEN + l2).as(u32);
                 break while chunk_id >= limit;

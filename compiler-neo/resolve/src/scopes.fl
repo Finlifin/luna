@@ -873,7 +873,9 @@ impl ModuleTree<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     }
 }
 
-pub const FLRES_FORMAT_VERSION: u32 = 11u32;
+-- v12 replaces two-phase protocol records with independent identities
+-- and carries native policies and explicit pre-expansion item links.
+pub const FLRES_FORMAT_VERSION: u32 = 12u32;
 
 pub enum FlresErr {
     InvalidMagic,

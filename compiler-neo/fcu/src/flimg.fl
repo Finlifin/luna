@@ -1,5 +1,5 @@
 {-
-    `luna_fcu.flimg` — 4 KiB 页对齐真正零拷贝 `.flimg`（FLIM v18）镜像契约与 `Linear` 段写入器。
+    `luna_fcu.flimg` — 4 KiB 页对齐真正零拷贝 `.flimg`（FLIM v23）镜像契约与 `Linear` 段写入器。
 
     核心不变量（根除 Stage-0 `flimg_codec.rs` 绕过零拷贝的缺陷）：
     - 12 个 4 KiB 对齐分区：Header / ChunkChecksumTable（64 KiB 按需核验） / ImportTable（1+31）
@@ -29,7 +29,12 @@ pub const FLIMG_MAGIC: Array<u8, 4usize> = [0x46u8, 0x4Cu8, 0x49u8, 0x4Du8]; -- 
 -- v20 persists closed declaration builtin anchors in bits 8..=31 of `flags`.
 -- v21 unifies all declaration builtin identities (anchors, runtime callables, build hooks)
 -- into a single closed `BuiltinId` in bits 8..=31 of `flags`; word 20 carries only ABI symbols.
-pub const FLIMG_FORMAT_VERSION: u32 = 21u32;
+-- v22 records independent trait identities. Legacy phase pairs and
+-- their cross-definition protocol links cannot be interpreted as evidence.
+-- Invalidate cached purity claims from before checked comptime bodies.
+-- v23 carries typed attribute projections, ordered occurrences, member
+-- ordinals and the source-side ABI identity in the declaration table.
+pub const FLIMG_FORMAT_VERSION: u32 = 23u32;
 
 pub const FLIMG_PAGE_BYTES: usize = 4096usize;
 

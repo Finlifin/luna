@@ -484,10 +484,13 @@ impl:calls Lower {
 
             .dyn_cast { value, iface, witness, subject, by_pointer, env_args, env_terms } => {
                 let w = self.body.*.witness_of(witness).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
+                let header = self.fc.*.metadata(iface)! {
+                    _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+                }
                 return error IirVerifyErr.UnresolvedMetaOrEvidence while w.trait_decl != iface
                     or w.subject != subject
                     or w.impl_subst.len() % 2u32 != 0u32
-                    or w.phase != .runtime_phase;
+                    or (w.phase == .comptime_phase) != header.comptime_phase;
                 var selected_decl = DeclId.new(0u32).unwrap();
                 var dyn_subst = Vec<TypeRef>.new();
                 if w.kind matches .caller_assumption(_) or .dependent_member(_) {

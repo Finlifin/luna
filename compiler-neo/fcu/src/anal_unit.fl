@@ -1,5 +1,5 @@
 {-
-    `luna_fcu.anal_unit` — 全量 24 种单飞 `AnalUnit`（8B）与 扩展 `DepGraph` `DependeeKind`。
+    `luna_fcu.anal_unit` — 全量 25 种单飞 `AnalUnit`（8B）与 扩展 `DepGraph` `DependeeKind`。
 
     严格对齐 `docs/compilation/fcu-architecture/02-fcu-and-concurrency.md`。
 -}
@@ -31,6 +31,7 @@ pub enum AnalUnitKind {
     open_instance,
     fn_verify,
     codegen_unit,
+    attribute,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for AnalUnitKind;
@@ -107,6 +108,7 @@ impl AnalUnitKind {
             .open_instance => 21u16,
             .fn_verify => 22u16,
             .codegen_unit => 23u16,
+            .attribute => 24u16,
         }
     }
 
@@ -136,6 +138,7 @@ impl AnalUnitKind {
             21u16 => Self.open_instance,
             22u16 => Self.fn_verify,
             23u16 => Self.codegen_unit,
+            24u16 => Self.attribute,
             _ => null,
         }
     }
@@ -204,7 +207,7 @@ impl AnalUnit {
 
     pub pure fn from_word(w: u64) -> ?Self {
         let kind = w'bitvec[48..64].as(u16);
-        return null while kind >= 24u16;
+        return null while AnalUnitKind.from_code(kind).is_none();
         Self.new(kind, w'bitvec[0..32].as(u32), .sub = w'bitvec[32..48].as(u16))
     }
 }

@@ -229,19 +229,6 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.tx.issues.push(err.diagnostic(file.span(id)));
     }
 
-    fn missing_phase(*self, decl: DeclId, phase: luna_base.StagePhase) -> ElabErr {
-        let kind = if phase == .runtime_phase { "runtime" } else { "comptime" }
-        let msg = std.fmt.format("the selected trait implementation has no {} phase", kind);
-        var d =
-            CompilerDiag.new(diag_codes.E6005, .error_sev, self.input.*.span(self.site.*), msg.as_str());
-        if self.input.*.for_decl(decl) is file? do {
-            label(d.ref, file.span(file.owner(decl).unwrap().node), "selected implementation");
-        }
-        help(d.ref, "provide the required phase on the selected implementation");
-        self.tx.issues.push(d);
-        ElabErr.InvalidCall
-    }
-
     fn immutable(*self, id: HirNodeId, local: luna_body_ir.LocalIdx) -> ElabErr {
         let body = self.unit.*.body.body;
         let meta = body.locals_slice()[local.index()].*;

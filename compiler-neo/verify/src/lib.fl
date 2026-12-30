@@ -12,12 +12,13 @@ pub use passes.{
 }
 use arith_domain;
 use call_projections;
+use comptime_purity;
 use element_origins;
 use places;
 use quote_origins;
 use tests;
 use view_relations;
-use volatile_attrs;
+pub use volatile_attrs.expr_is_volatile_access;
 pub use conformance.requirement;
 pub use contracts.{
     append_view_decision,

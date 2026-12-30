@@ -3,7 +3,7 @@
     Resolving a protocol never derives a trait ID from spelling, tag
     number, or a fixed sysroot insertion order.
 -}
-use luna_base.DeclId;
+use luna_base.{BuiltinId, DeclId}
 use solver.{CapabilityKind, PatternProtoKind}
 use std.prelude.*;
 
@@ -21,7 +21,7 @@ derive Clone, Copy, Eq, Debug for ResourceKind;
 
 pub enum Protocol {
     option_case,
-    comptime_trait(DeclId),
+    staged(BuiltinId),
     pattern(PatternProtoKind),
     stable(PatternProtoKind),
     capability(CapabilityKind),
@@ -30,9 +30,49 @@ pub enum Protocol {
 
 derive Clone, Copy, Eq, Debug for Protocol;
 
--- Resource queries use dedicated chains. The staged counterpart of a
--- trait is keyed by its complete declaration identity, even on collision.
+-- Resource queries use dedicated chains. Comptime protocols are keyed by
+-- their own closed IDs even when no runtime binding exists.
 impl Protocol {
+    pub fn for_capability(cap: CapabilityKind, phase: StagePhase) -> Self {
+        if phase == .comptime_phase {
+            cap match {
+                .variadic_collector => return .staged(.lang_comptime_variadic_collector),
+                .literal_into => return .staged(.lang_comptime_literal_into),
+                _ => {},
+            }
+        }
+        .capability(cap)
+    }
+
+    fn for_view(kind: PatternProtoKind, phase: StagePhase, stable: bool) -> Self {
+        -- TuplePatternView has one declaration with a comptime member.
+        if phase == .runtime_phase or kind == .tuple_view {
+            return if stable { Self.stable(kind) } else { Self.pattern(kind) }
+        }
+        if stable {
+            return kind match {
+                .list_view => .staged(.lang_comptime_stable_list_pattern_view),
+                .list_view_endless => .staged(.lang_comptime_stable_list_pattern_view_endless),
+                .range_view => .staged(.lang_comptime_stable_range_pattern_view),
+                .concat_view => .staged(.lang_comptime_stable_concat_pattern_view),
+                .map_view => .staged(.lang_comptime_stable_map_pattern_view),
+                .struct_view => .staged(.lang_comptime_stable_struct_pattern_view),
+                .variant_view => .staged(.lang_comptime_stable_variant_pattern_view),
+                .tuple_view => .stable(kind),
+            }
+        }
+        kind match {
+            .list_view => .staged(.lang_comptime_list_pattern_view),
+            .list_view_endless => .staged(.lang_comptime_list_pattern_view_endless),
+            .range_view => .staged(.lang_comptime_range_pattern_view),
+            .concat_view => .staged(.lang_comptime_concat_pattern_view),
+            .map_view => .staged(.lang_comptime_map_pattern_view),
+            .struct_view => .staged(.lang_comptime_struct_pattern_view),
+            .variant_view => .staged(.lang_comptime_variant_pattern_view),
+            .tuple_view => .pattern(kind),
+        }
+    }
+
     fn bucket(self) -> usize {
         self match {
             .resource(.copy) => 0usize,
@@ -42,7 +82,7 @@ impl Protocol {
             .resource(.drop) => 4usize,
             .resource(.send) => 5usize,
             .resource(.sync) => 6usize,
-            .comptime_trait(d) => 8usize + d.raw_u32().as(usize) % 8usize,
+            .staged(id) => 8usize + id.code().as(usize) % 8usize,
             _ => 7usize,
         }
     }
@@ -89,11 +129,11 @@ where
     use std.mem.alloc_binding as { A = IA, alloc = ia },
     use std.mem.alloc_binding as { A = PA, alloc = pa },
 {
-    let iface? = overlay.lookup(.pattern(proto)) else { return .rejected(.no_matching_impl); }
+    let iface? = overlay.lookup(Protocol.for_view(proto, phase, false)) else { return .rejected(.no_matching_impl); }
     let inputs = args.unwrap_or(Slice<TypeRef>.empty());
     var stable = false;
 
-    if overlay.lookup(.stable(proto)) is marker? do {
+    if overlay.lookup(Protocol.for_view(proto, phase, true)) is marker? do {
         let status = select_trait_impl(pt, scrutinee, marker, inputs, phase, overlay, inf, ptc);
         status match {
             .selected(_) => stable = true,
@@ -172,7 +212,7 @@ where
     use std.mem.alloc_binding as { A = IA, alloc = ia },
     use std.mem.alloc_binding as { A = PA, alloc = pa },
 {
-    let iface? = overlay.lookup(.capability(cap)) else { return .no_matching_impl; }
+    let iface? = overlay.lookup(Protocol.for_capability(cap, phase)) else { return .no_matching_impl; }
     select_trait_impl(
         pt,
         subject,

@@ -470,7 +470,9 @@ test p0_wave3_narrowing_invalidation_extern_safety_and_static_copy {
 
     -- Issue 0083: safe by-value read of non-Copy static rejected with E2225; .ref succeeds.
     let non_copy_static =
-        "pub trait Clone {} pub trait Copy :- Clone {} impl Clone for i32 {} impl Copy for i32 {} "
+        "const clone_id = .lang_clone'builtin; ^clone_id pub trait Clone {} "
+        "const copy_id = .lang_copy'builtin; ^copy_id pub trait Copy :- Clone {} "
+        "impl Clone for i32 {} impl Copy for i32 {} "
         "struct NonCopy { v: i32 } static S: NonCopy = NonCopy { v: 1i32 }; pub fn bad() -> "
         "NonCopy { S }";
     let nc_res = check_source(non_copy_static, .builtin_protocols = true);
@@ -479,7 +481,9 @@ test p0_wave3_narrowing_invalidation_extern_safety_and_static_copy {
     }
 
     let ref_static =
-        "pub trait Clone {} pub trait Copy :- Clone {} impl Clone for i32 {} impl Copy for i32 {} "
+        "const clone_id = .lang_clone'builtin; ^clone_id pub trait Clone {} "
+        "const copy_id = .lang_copy'builtin; ^copy_id pub trait Copy :- Clone {} "
+        "impl Clone for i32 {} impl Copy for i32 {} "
         "struct NonCopy { v: i32 } impl NonCopy { pub fn get(*self) -> i32 { self.*.v } } "
         "static S: NonCopy = NonCopy { v: 1i32 }; pub fn ok() -> i32 { S.ref.v.* + S.get() + S.v }";
     if not check_source(ref_static, .builtin_protocols = true).is_ok() {
@@ -487,7 +491,9 @@ test p0_wave3_narrowing_invalidation_extern_safety_and_static_copy {
     }
 
     let static_by_val_method =
-        "pub trait Clone {} pub trait Copy :- Clone {} impl Clone for i32 {} impl Copy for i32 {} "
+        "const clone_id = .lang_clone'builtin; ^clone_id pub trait Clone {} "
+        "const copy_id = .lang_copy'builtin; ^copy_id pub trait Copy :- Clone {} "
+        "impl Clone for i32 {} impl Copy for i32 {} "
         "struct NonCopy { v: i32 } impl NonCopy { pub fn take(self) -> i32 { self.v } } "
         "static S: NonCopy = NonCopy { v: 1i32 }; pub fn bad() -> i32 { S.take() }";
     if not check_source(static_by_val_method, .builtin_protocols = true).has_code(diag_codes.E2225.number) {
@@ -495,7 +501,9 @@ test p0_wave3_narrowing_invalidation_extern_safety_and_static_copy {
     }
 
     let static_non_copy_field =
-        "pub trait Clone {} pub trait Copy :- Clone {} impl Clone for i32 {} impl Copy for i32 {} "
+        "const clone_id = .lang_clone'builtin; ^clone_id pub trait Clone {} "
+        "const copy_id = .lang_copy'builtin; ^copy_id pub trait Copy :- Clone {} "
+        "impl Clone for i32 {} impl Copy for i32 {} "
         "struct NonCopy { v: i32 } struct Outer { inner: NonCopy } "
         "static S: Outer = Outer { inner: NonCopy { v: 1i32 } }; pub fn bad() -> NonCopy { S.inner }";
     if
@@ -667,17 +675,18 @@ test p0_wave7_runtime_env_preservation_generic_bounds_and_bitvec_discriminants {
 
     let bv_attrs =
         "pub typealias BitVec<n: Integer> = .BitVec'builtin<n>; "
-        "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
-        "pub pure comptime fn width(w: Integer) -> Object = { __flurry_enum_width: w } "
-        "pub const discrete_tag = { __flurry_discrete_tag: true } ";
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub pure comptime fn base_type(t: Type) -> Object = entry(Type, .__flurry_enum_base_type, t); "
+        "pub pure comptime fn width(w: usize) -> Object = entry(usize, .__flurry_enum_width, w); "
+        "pub const discrete_tag: Object = entry(bool, .__flurry_enum_discrete_tag, true); ";
     let bv_dup =
         std
             .fmt
             .format(
-                "{}^attrs.base_type(BitVec<8>) ^attrs.width(8) ^attrs.discrete_tag enum Bad {{ a = 1, b = 1 }}",
+                "{}^base_type(BitVec<8>) ^width(8) ^discrete_tag enum Bad {{ a = 1, b = 1 }}",
                 bv_attrs,
             );
-    if check_source(bv_dup.as_str(), .attrs_protocols = true).is_ok() {
+    if check_source(bv_dup.as_str(), .builtin_protocols = true, .attrs_protocols = true).is_ok() {
         std.panic.panic("wave7: bv_dup unexpectedly passed");
     }
 
@@ -685,10 +694,10 @@ test p0_wave7_runtime_env_preservation_generic_bounds_and_bitvec_discriminants {
         std
             .fmt
             .format(
-                "{}^attrs.base_type(BitVec<8>) ^attrs.width(8) ^attrs.discrete_tag enum Bad {{ a = 300 }}",
+                "{}^base_type(BitVec<8>) ^width(8) ^discrete_tag enum Bad {{ a = 300 }}",
                 bv_attrs,
             );
-    if check_source(bv_oob.as_str(), .attrs_protocols = true).is_ok() {
+    if check_source(bv_oob.as_str(), .builtin_protocols = true, .attrs_protocols = true).is_ok() {
         std.panic.panic("wave7: bv_oob unexpectedly passed");
     }
 }
@@ -1086,7 +1095,7 @@ test m2_enum_unit_variant_shadowing_type_method_falls_through_to_type_method {
 
 test m2_mounted_flimg_open_tuple_variadic_collector_evaluates_without_source_hir {
     -- Reproduces `soa_kit/src/tuple_schema.fl` (`StructOfTuple` / `StructBuilder.new`):
-    -- an upstream `.flimg` package defines `VariadicCollector` for `List<T>` using
+    -- an upstream `.flimg` package defines `ComptimeVariadicCollector` for `List<T>` using
     -- `for (_idx, elem) in args'tuple_indexed` (`has_inline_control == true`), and a
     -- downstream consumer with ZERO upstream source HIR in `UnitInput` evaluates variadic
     -- comptime calls during header elaboration (`typealias Chosen = make_ty()`).
@@ -1097,15 +1106,15 @@ test m2_mounted_flimg_open_tuple_variadic_collector_evaluates_without_source_hir
         "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
         "pub const compiler_list_length: comptime fn(comptime T: Type, List<T>) -> Integer = .list_length'builtin; "
         "pub const compiler_list_concat: comptime fn(comptime T: Type, List<T>, List<T>) -> List<T> = .list_concat'builtin; "
-        "pub trait VariadicCollector { "
-        "    comptime fn comptime_variadic_collect(args: S) -> Self where S; "
+        "const collector = .lang_comptime_variadic_collector'builtin; ^collector pub comptime trait ComptimeVariadicCollector { "
+        "    comptime fn variadic_collect(args: S) -> Self where S; "
         "} "
         "impl List<T> where T { "
         "    pub pure comptime fn len(self) -> Integer { compiler_list_length(T, self) } "
         "    pub comptime fn push(self, item: T) { self = compiler_list_concat(T, self, [item]); } "
         "} "
-        "comptime impl VariadicCollector for List<T> where T { "
-        "    comptime fn comptime_variadic_collect(args: S) -> List<T> where S { "
+        "comptime impl ComptimeVariadicCollector for List<T> where T { "
+        "    comptime fn variadic_collect(args: S) -> List<T> where S { "
         "        var out: List<T> = []; "
         "        if Type.predicates.is_tuple(S) { "
         "            for (_idx, elem) in args'tuple_indexed { "
@@ -1220,7 +1229,7 @@ test m2_mounted_flimg_open_tuple_variadic_collector_evaluates_without_source_hir
                 emit_diag(d) => std.panic.panic("up body {} {}", d.code.number, d.message.as_str()),
             }
             done.unwrap();
-            if up.ref.strings.get(o.name) == "comptime_variadic_collect" {
+            if up.ref.strings.get(o.name) == "variadic_collect" {
                 cdecl = d;
             }
         }
@@ -1468,31 +1477,34 @@ test issue_0216_and_0217_synth_impl_validation_rejects_trait_impl_and_bodyless_s
 }
 
 test issue_0246_enum_base_type_rejects_non_discrete_payload_enum_with_e2105 {
-    let header = "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } ";
+    let header =
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub pure comptime fn base_type(t: Type) -> Object = entry(Type, .__flurry_enum_base_type, t); ";
     let bad =
         std
             .fmt
             .format(
-                "{}^attrs.base_type(u64) enum WideTagged {{ a(u8), b(u16), }} fn f(w: WideTagged) {{}}",
+                "{}^base_type(u64) enum WideTagged {{ a(u8), b(u16), }} fn f(w: WideTagged) {{}}",
                 header,
             );
-    std.panic.assert(check_source(bad.as_str(), .attrs_protocols = true).has_code(diag_codes.E2105.number));
+    std.panic.assert(check_source(bad.as_str(), .builtin_protocols = true, .attrs_protocols = true).has_code(diag_codes.E2105.number));
 
     let ok_unit =
         std
             .fmt
             .format(
-                "{}^attrs.base_type(u32) enum UnitCode {{ zero = 0, one = 1, }} fn f(c: UnitCode) {{}}",
+                "{}^base_type(u32) enum UnitCode {{ zero = 0, one = 1, }} fn f(c: UnitCode) {{}}",
                 header,
             );
-    std.panic.assert_eq(check_source(ok_unit.as_str(), .attrs_protocols = true).error_count, 0usize);
+    std.panic.assert_eq(check_source(ok_unit.as_str(), .builtin_protocols = true, .attrs_protocols = true).error_count, 0usize);
 }
 
 test issue_0283_bit_packed_pointer_fields_are_values_only {
     let header =
-        "pub const bit = { __flurry_packed_mode: .bit } "
-        "^attrs.packed.bit struct Inner { b: u16, } "
-        "^attrs.packed.bit struct Packed { a: u8, inner: Inner, } "
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub const bit: Object = entry(Symbol, .__flurry_packed_mode, .bit); "
+        "^bit struct Inner { b: u16, } "
+        "^bit struct Packed { a: u8, inner: Inner, } "
         "impl Inner { fn get(*self) -> u16 { self.b.* } } ";
     let ok =
         std
@@ -1502,7 +1514,7 @@ test issue_0283_bit_packed_pointer_fields_are_values_only {
                 header,
             );
     var code = 0u16;
-    let body = expr_tests.program(ok.as_str(), code.ref, .attrs_protocols = true)! {
+    let body = expr_tests.program(ok.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)! {
         err => std.panic.panic("bit-packed field access failed {} {}", code, err'tag_name),
     }
     std.panic.assert(expr_tests.contains(body.ref, RawOp.read_ptr));
@@ -1520,7 +1532,7 @@ test issue_0283_bit_packed_pointer_fields_are_values_only {
         "fn call(p: *Packed) -> u16 { p.inner.*.get() }",
     ] {
         let source = std.fmt.format("{}{}", header, bad);
-        let result = check_source(source.as_str(), .attrs_protocols = true);
+        let result = check_source(source.as_str(), .builtin_protocols = true, .attrs_protocols = true);
         if not result.has_code(diag_codes.E2211.number) {
             std.panic.panic("expected E2211 for {}", bad);
         }

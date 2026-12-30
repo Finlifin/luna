@@ -1232,7 +1232,6 @@ impl:types Binder {
                 self.fc.*.pool.alloc_term(tag, inner.raw_u32(), .local = self.pool_local.*)
             },
             .attributed => {
-                let pkg = infra_attrs.package_for(self.input.*).ok_or(ElabErr.InvalidType)!;
                 let n = node.children.len_usize();
                 return error ElabErr.InvalidType while n < 2usize;
 
@@ -1240,16 +1239,9 @@ impl:types Binder {
                 let raw = self.input.*.hir.node(value).unwrap();
                 let .expr(fn_expr) = raw.element else { return error ElabErr.InvalidType; }
                 let modifiers = raw.flags'bitvec.as(FnModifiers);
-                return error ElabErr.InvalidType while self.input.*.hir.expr_tag(fn_expr) != .ty_fn
-                    or modifiers.is_comptime;
-                var attrs = infra_attrs.Attributes {}
-
-                for i in 0usize..n - 1usize {
-                    let edge = self.child(id, i)!;
-                    infra_attrs.apply(self, attrs.ref, pkg, edge, .fn_type = true)!;
-                }
-
-                let abi = attrs.abi.ok_or(ElabErr.InvalidType)!;
+                return error ElabErr.InvalidType while self.input.*.hir.expr_tag(fn_expr) != .ty_fn;
+                let abi = infra_attrs.callable_abi(self, id, n - 1usize)!;
+                return error ElabErr.InvalidType while modifiers.is_comptime and abi.is_some();
                 self.callable_type(value, modifiers, false, abi)
             },
 

@@ -199,7 +199,7 @@ fn immutable_static_storage(fc: ?*Fcu, decl: DeclId) -> bool {
         return false while source.owner.item_tag != .static_def
             or source.owner.modifiers.is_mutable
             or source.owner.body.is_none();
-        return not volatile_attrs.is_volatile_static(unit, volatile_attrs.HirLookup.EMPTY, decl);
+        return not volatile_attrs.is_volatile_static(unit, decl);
     }
     let meta = unit.metadata(decl)! {
         _ => return false,

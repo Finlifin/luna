@@ -12,7 +12,6 @@ use precision.Shape;
 use ptc.PtcSolver;
 use solver.{NoNormalizer, SelectOutcome, TermNormalizer}
 use std.prelude.*;
-use two_phase.{available, complementary}
 
 -- The canonical marker has no implementation body or dispatch target.
 const REPRESENTATION_COPY: u16 = 1u16;
@@ -116,7 +115,7 @@ enum Observation {
     rejected,
     failed(SelectOutcome, u32, ?ImplRequirement),
     pending(WaitKey, u64, u32),
-    ready(Candidate, u32, Vec<TypeRef>, StagePhase),
+    ready(Candidate, u32, Vec<TypeRef>),
 }
 
 -- Check a committed specialization in the same concrete environment
@@ -134,8 +133,7 @@ fn overrides_final(
     return false while base.trait_decl != next.trait_decl
         or base.impl_decl == next.impl_decl
         or lower.assumed.is_some()
-        or higher.assumed.is_some()
-        or (base.phase != next.phase and base.phase != .two_phase and next.phase != .two_phase);
+        or higher.assumed.is_some();
     return true while unit.final_impl(base)!;
     for i in 0usize..base.assoc_types.len_usize() {
         continue while not unit.final_associated(base, i)!;
@@ -154,7 +152,6 @@ struct Ranking {
     final_conflict: bool = false,
     depth: u32 = 0u32,
     count: u16 = 0u16,
-    paired: bool = false,
     inputs: Vec<TypeRef>,
     pending: ?WaitKey = null,
     generation: u64 = 0u64,
@@ -167,44 +164,17 @@ impl Ranking {
     fn ready(
         *self,
         unit: *Fcu,
-        world: *ImplOverlay<.A = A, .allocator = alloc>,
         choice: Candidate,
         depth: u32,
         args: Vec<TypeRef>,
-        phase: StagePhase,
-    ) -> !TrialErr void where use std.mem.alloc_binding {
+    ) -> !TrialErr void {
         let current = self.best.*;
         if current is old? do {
-            -- A separate `pure comptime trait` (`Comptime*`) never overrides
-            -- a runtime trait implementation during runtime selection; it only
-            -- surfaces `.missing_phase` when no runtime candidate applies.
-            let old_foreign = old.track.is_some() and phase == .runtime_phase;
-            let new_foreign = choice.track.is_some() and phase == .runtime_phase;
-            if old_foreign != new_foreign {
-                return while new_foreign;
-                self.count.* = 1u16;
-                self.paired.* = false;
-                self.best.* = choice;
-                self.depth.* = depth;
-                self.inputs.* = args;
-                return;
-            }
             if depth == self.depth.* {
-                let pair =
-                    not self.paired.*
-                        and (complementary(unit, world, old, choice)! {
-                            err => return error TrialErr.InvalidImage(err),
-                        });
-                if pair {
-                    self.paired.* = true;
-                }
-
-                if not pair and old.kind != choice.kind {
+                if old.kind != choice.kind {
                     self.count.* = self.count.*.saturating_add(1u16);
-                    return;
                 }
-
-                return while available(old.entry.phase, phase);
+                return;
             } else {
                 let conflict = if depth < self.depth.* {
                     overrides_final(unit, choice, args.as_slice(), old, self.inputs.as_slice())
@@ -224,7 +194,6 @@ impl Ranking {
 
         if self.depth.* < depth or current matches null {
             self.count.* = 1u16;
-            self.paired.* = false;
         }
 
         self.best.* = choice;
@@ -241,21 +210,16 @@ impl Ranking {
 
     fn finish(self, q: Query) -> Choice {
         return Choice.failure(.ambiguous { candidate_count: 2u16 }) while self.final_conflict;
-        let best_is_foreign = if self.best is b? do {
-            b.track.is_some() and q.phase == .runtime_phase
-        } else {
-            false
-        }
         if self.issue is failure? do {
             return Choice
                 .failure(
                     failure,
-                ) while (best_is_foreign or self.issue_depth >= self.depth)
+                ) while self.issue_depth >= self.depth
                 and self.issue_depth >= self.pending_depth;
         }
 
         if self.pending is wait? do {
-            if self.best.is_none() or best_is_foreign or self.pending_depth >= self.depth {
+            if self.best.is_none() or self.pending_depth >= self.depth {
                 let blocked = SelectOutcome.blocked {
                     wait_key: wait,
                     observed_gen: self.generation,
@@ -268,9 +232,6 @@ impl Ranking {
 
         let best? = self.best else { return Choice.failure(.no_matching_impl); }
         return Choice.failure(.ambiguous { candidate_count: self.count }) while self.count > 1u16;
-        if not available(best.entry.phase, q.phase) {
-            return Choice.failure(.missing_phase { impl_decl: best.entry.impl_decl, expected: q.phase });
-        }
 
         -- A negative row is a decision, never a body witness. Keep the
         -- matched row so an automatic marker cannot fill this absence.
@@ -318,6 +279,9 @@ where
 
     fn probe(*self, query: Query, cand: Candidate, depth: u32) -> !TrialErr Observation {
         let entry = cand.entry;
+        -- Reject malformed candidate records before evaluating any premises.
+        return error TrialErr.InvalidImage(.InvalidRecord) while not entry.inherent
+            and (entry.trait_decl != query.trait_decl or entry.phase != overlay.phase_of(query.phase));
         let count = cand.assumed.unwrap_or(entry.args).len_usize();
         return .rejected while count != query.args.len();
 
@@ -325,8 +289,6 @@ where
         return error TrialErr.Budget while shape.slots > self.fuel.*;
 
         -- Rollback can revoke the borrowed arguments carried by query.
-        let phase = query.phase;
-        let foreign_track = cand.track.is_some() and phase == .runtime_phase;
         let saved_qualifier = self.open_qualifier.*;
         self.open_qualifier.* = null;
         let mark = self.inf.*.checkpoint();
@@ -340,16 +302,14 @@ where
         let args = result! {
             .Rejected => return .rejected,
             .Failed(outcome) => {
-                return .rejected while foreign_track;
                 return .failed(outcome, shape.depth(), qualifier);
             },
             .Pending(wait, generation) => {
-                return .rejected while foreign_track;
                 return .pending(wait, generation, shape.depth());
             },
             e => return error e,
         }
-        Observation.ready(cand, shape.depth(), args, phase)
+        Observation.ready(cand, shape.depth(), args)
     }
 
     fn publish(*self, rank: *Ranking, result: !TrialErr Observation) -> !TrialErr void {
@@ -364,12 +324,7 @@ where
                 }
             },
             .pending(wait, generation, depth) => rank.suspend(wait, generation, depth),
-            .ready(
-                cand,
-                depth,
-                args,
-                phase,
-            ) => rank.ready(self.unit.*, self.world.*, cand, depth, args, phase)!,
+            .ready(cand, depth, args) => rank.ready(self.unit.*, cand, depth, args)!,
         }
     }
 
@@ -487,7 +442,6 @@ where
         let marker =
             self.world.*.lookup(.resource(.send)) == query.trait_decl
                 or self.world.*.lookup(.resource(.sync)) == query.trait_decl;
-        let parallel = self.world.*.lookup(.comptime_trait(query.trait_decl));
         var layer = 0u8;
         while layer < 4u8 {
             choices.clear();
@@ -497,7 +451,6 @@ where
                 .append_layer(
                     self.unit.*,
                     query.trait_decl,
-                    parallel,
                     head,
                     layer,
                     choices.ref,
@@ -517,12 +470,7 @@ where
                     _ => return Choice.failure(.budget_exceeded),
                 }
             }
-            let has_real_best = if rank.best is b? do {
-                not (b.track.is_some() and query.phase == .runtime_phase)
-            } else {
-                false
-            }
-            let matched = has_real_best or rank.pending.is_some() or rank.issue.is_some();
+            let matched = rank.best.is_some() or rank.pending.is_some() or rank.issue.is_some();
             layer = overlay.next_layer(layer, matched);
         }
         let chosen = rank.finish(query);
@@ -558,7 +506,7 @@ where
         }
 
         -- Only rooted, methodless protocols receive structural evidence.
-        -- Explicit candidates, pending facts and missing phases keep the
+        -- Explicit candidates, and pending facts keep the
         -- ordinary ranking result.
         return chosen while not (chosen.outcome matches .no_matching_impl)
             or chosen.entry.is_some()

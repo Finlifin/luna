@@ -1539,7 +1539,7 @@ test generic_method_constraints_instantiate_the_interface_below_the_method_binde
 test default_trait_subject_keeps_its_outer_method_frame {
     var code = 0u16;
     let inherited =
-        "pure comptime trait Check where .Rhs:Type = Self { comptime fn check(self, rhs:Rhs) -> bool; } "
+        "comptime trait Check where .Rhs:Type = Self { comptime fn check(self, rhs:Rhs) -> bool; } "
         "struct Bag where T { value:T, } impl Bag<T> where T :- Check { "
         "comptime fn find(self, item:T) -> ?u32 { null } "
         "comptime fn run(self, item:T) -> bool { self.find(item) match { _? => true, null => false, } } } "
@@ -1550,7 +1550,7 @@ test default_trait_subject_keeps_its_outer_method_frame {
 test earlier_trait_arguments_cannot_capture_the_default_receiver {
     var code = 0u16;
     let inherited =
-        "pure comptime trait Check where .A:Type=u8, .Rhs:Type=Self {} "
+        "comptime trait Check where .A:Type=u8, .Rhs:Type=Self {} "
         "struct Bag where T { value:T, } impl Bag<T> where T :- Check { "
         "comptime fn find(self, item:T) -> ?u32 { null } "
         "comptime fn run(self, item:T) -> ?u32 { self.find(item) } } fn main() {}";
@@ -1641,7 +1641,8 @@ test comptime_requirements_read_runtime_associated_types_without_phase_dispatch 
 
 test comptime_value_param_requirements_reduce_type_calls_before_trait_dispatch {
     let head =
-        "pub trait Copy {} impl Copy for u32 {} impl Copy for f32 {} "
+        "const a_copy = .lang_copy'builtin; "
+        "^a_copy pub trait Copy {} impl Copy for u32 {} impl Copy for f32 {} "
         "struct NonCopy { id: u32, } "
         "struct Particle { x: f32, tag: NonCopy, } "
         "pub pure comptime fn FieldType(comptime S: Type, comptime name: Symbol) -> Type "
@@ -1760,7 +1761,8 @@ test recursive_comptime_predicate_impl_and_is_bitvec_blanket {
         "    while i < n { out = list_cat(Type, out, [es[i]]); i += 1; } "
         "    out "
         "} "
-        "pub trait Eq { fn eq(*self, other: *Self) -> bool; } "
+        "const a_eq = .lang_eq'builtin; "
+        "^a_eq pub trait Eq { fn eq(*self, other: *Self) -> bool; } "
         "impl Eq for u64 { fn eq(*self, other: *Self) -> bool { self.* == other.* } } "
         "impl Eq for Tuple<> { fn eq(*self, _other: *Self) -> bool { true } } "
         "impl Eq for Tuple<.Es = Es> "
@@ -1805,8 +1807,10 @@ test recursive_comptime_predicate_impl_and_is_bitvec_blanket {
     --    (`BitVec<31>`) without conflicting with concrete `BitVec<32>` and reject non-BitVec types.
     let bv_defs =
         "pub typealias BitVec<n: Integer> = .BitVec'builtin<n>; "
-        "pub trait Clone { fn clone(*self) -> Self; } "
-        "pub trait Copy :- Clone {} "
+        "const a_clone = .lang_clone'builtin; "
+        "^a_clone pub trait Clone { fn clone(*self) -> Self; } "
+        "const a_copy = .lang_copy'builtin; "
+        "^a_copy pub trait Copy :- Clone {} "
         "impl Clone for T where T, requires Type.predicates.is_bitvec(T) { fn clone(*self) -> Self { self.* } } "
         "impl Copy for T where T, requires Type.predicates.is_bitvec(T) {} "
         "impl Clone for BitVec<32> { fn clone(*self) -> Self { self.* } } "
@@ -1849,7 +1853,8 @@ test deferred_bound_reduces_unpublished_comptime_predicates {
         "    while i < n { out = list_cat(Type, out, [es[i]]); i += 1; } "
         "    out "
         "} "
-        "pub trait Eq { fn eq(*self, other: *Self) -> bool; } "
+        "const a_eq = .lang_eq'builtin; "
+        "^a_eq pub trait Eq { fn eq(*self, other: *Self) -> bool; } "
         "impl Eq for u64 { fn eq(*self, other: *Self) -> bool { self.* == other.* } } "
         "impl Eq for Tuple<> { fn eq(*self, _other: *Self) -> bool { true } } "
         "impl Eq for Tuple<.Es = Es> "
@@ -1958,7 +1963,8 @@ test recursive_tuple_eq_with_self_referential_list_slice_methods {
         "pure comptime fn tuple_tail_types(es: List<Type>) -> List<Type> { "
         "    es.slice(1, es.len()) match { sliced? => sliced, null => [] } "
         "} "
-        "pub trait Eq { fn eq(*self, other: *Self) -> bool; } "
+        "const a_eq = .lang_eq'builtin; "
+        "^a_eq pub trait Eq { fn eq(*self, other: *Self) -> bool; } "
         "impl Eq for u64 { fn eq(*self, other: *Self) -> bool { self.* == other.* } } "
         "impl Eq for Tuple<> { fn eq(*self, _other: *Self) -> bool { true } } "
         "impl Eq for Tuple<.Es = Es> "
@@ -2022,7 +2028,9 @@ test const_if_branch_cases_prove_comptime_predicate_requirements {
 test affine_parameter_rejects_a_linear_transfer_bound_at_the_call_site {
     let prelude =
         "pub typealias Any = .Any'builtin; fn erase(x: Any) {} "
-        "pub trait Linear {} pub trait Once :- Linear {} impl Once for T where T {} "
+        "const a_linear = .lang_linear'builtin; "
+        "const a_once = .lang_once'builtin; "
+        "^a_linear pub trait Linear {} ^a_once pub trait Once :- Linear {} impl Once for T where T {} "
         "struct Token { id: u32, } impl Linear for Token {} "
         "struct Holder { value: ?Token, } "
         "fn default_affine(x: T) where T {} fn observe(x: *T) where T {} "

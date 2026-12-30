@@ -245,7 +245,7 @@ fn produce(path: str, workers: usize) -> !FlimgErr Tuple<Digest256, Digest128, D
         impl_decl: implementation,
         trait_decl: proto,
         subject: frame,
-        phase: .two_phase,
+        phase: .runtime,
         precision: 1u32,
         assoc_types: associated,
     }
@@ -358,7 +358,7 @@ fn consume(path: str, key: Digest256, stable: Digest128, summary_hash: Digest128
             ty,
             proto,
             args.as_slice(),
-            .comptime_phase,
+            .runtime_phase,
             overlay.ref,
             arena.ref,
             ptc.ref,
@@ -553,18 +553,20 @@ fn check_chain(
         normalize_assoc_type(pt.ref, subject, iface, 0u16, .runtime_phase, overlay.ref, arena.ref, ptc.ref);
     std.panic.assert_eq(projection, .normalized(TypeRef.pure_core(frame)));
 
-    let missing =
+    let selected =
         select_trait_impl(
             pt.ref,
             subject,
             iface,
             args.as_slice(),
-            .comptime_phase,
+            .runtime_phase,
             overlay.ref,
             arena.ref,
             ptc.ref,
         );
-    std.panic.assert(missing matches .missing_phase { expected: .comptime_phase, ... });
+    let .selected(row) = selected else { std.panic.panic("missing relocated implementation"); }
+    std.panic.assert_eq(row.trait_decl, iface);
+    std.panic.assert_eq(row.phase, luna_base.StagePhase.runtime_phase);
     std.panic.assert_eq(fc.ref.pool.local_term_count(), 64usize);
 }
 

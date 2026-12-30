@@ -46,15 +46,13 @@ impl:dynamic_dispatch Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
         }
 
         if fc.decls.source(iface) is trait_row? do {
-            return error ElabErr.InvalidType while trait_row.owner.item_tag != .trait_def
-                or trait_row.owner.modifiers.is_comptime;
+            return error ElabErr.InvalidType while trait_row.owner.item_tag != .trait_def;
         } else {
             let meta = fc.metadata(iface)! {
                 _ => return error ElabErr.InvalidType,
             }
             return error ElabErr.InvalidType while meta.is_module
                 or meta.is_static
-                or meta.comptime_phase
                 or not meta.fields.is_empty();
         }
         var arguments = Vec<TypeRef>.new();
@@ -114,7 +112,7 @@ impl:dynamic_dispatch Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
                     let md = fc.metadata(m)! {
                         _ => continue,
                     }
-                    continue while md.is_spec or md.comptime_phase;
+                    continue while md.is_spec or sigs.is_comptime_decl(fc, m);
                     if self.signature(m) is sig_ty! do {
                         if self.callable(sig_ty).is_some() {
                             members.push(m);

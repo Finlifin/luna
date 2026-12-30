@@ -1,0 +1,25 @@
+use std.prelude.*;
+
+struct Ticket {
+    value: u32,
+}
+
+derive Clone, Copy for Ticket;
+
+fn tickets() -> !std.mem.DecideAllocErr(allocator) Vec<Ticket, .A = A, .allocator = allocator>
+where use std.mem.alloc_params
+{
+    var items = Vec<Ticket, .A = A, .allocator = allocator>.new();
+    items.push(Ticket { value: 42u32 })!;
+    items
+}
+
+test mounted_methods_preserve_allocator_inference_and_error_rows {
+    let items: Vec<Ticket> = tickets();
+    let arena = std.mem.ArenaAllocator.new();
+    let custom! = tickets<.allocator = arena.ref>() else {
+        std.panic.panic("failed to allocate a ticket");
+    }
+    std.panic.assert_eq(custom.get(0usize).unwrap().value, 42u32);
+    std.panic.assert_eq(items.get(0usize).unwrap().value, 42u32);
+}

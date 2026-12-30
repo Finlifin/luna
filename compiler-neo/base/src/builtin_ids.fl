@@ -98,7 +98,7 @@ pub enum BuiltinId {
     lang_div_assign = 269,
     lang_rem_assign = 270,
 
-    -- Comptime Dual Traits (280..=299)
+    -- Comptime Operator Traits (280..=299)
     lang_comptime_eq = 280,
     lang_comptime_ord = 281,
     lang_comptime_add = 282,
@@ -171,6 +171,28 @@ pub enum BuiltinId {
     lang_repeatable = 361,
     lang_nonescaping_args = 362,
     lang_returns_only = 363,
+
+    -- Independent comptime view, collection, literal and hashing contracts.
+    lang_comptime_list_pattern_view = 380,
+    lang_comptime_stable_list_pattern_view = 381,
+    lang_comptime_list_pattern_view_endless = 382,
+    lang_comptime_stable_list_pattern_view_endless = 383,
+    lang_comptime_range_pattern_view = 384,
+    lang_comptime_stable_range_pattern_view = 385,
+    lang_comptime_concat_pattern_view = 386,
+    lang_comptime_stable_concat_pattern_view = 387,
+    lang_comptime_map_pattern_view = 388,
+    lang_comptime_stable_map_pattern_view = 389,
+    lang_comptime_struct_pattern_view = 390,
+    lang_comptime_stable_struct_pattern_view = 391,
+    lang_comptime_variant_pattern_view = 392,
+    lang_comptime_stable_variant_pattern_view = 393,
+    lang_comptime_variadic_collector = 394,
+    lang_comptime_extended_variadic_collector = 395,
+    lang_comptime_try_variadic_collector = 396,
+    lang_comptime_literal_into = 397,
+    lang_comptime_hash = 398,
+    lang_space_apply = 399,
 
     -- Runtime Builtin Callable Operations (400..=499)
     rt_str_byte_length = 400,
@@ -340,6 +362,27 @@ impl BuiltinId {
             "lang_repeatable" => Self.lang_repeatable,
             "lang_nonescaping_args" => Self.lang_nonescaping_args,
             "lang_returns_only" => Self.lang_returns_only,
+
+            "lang_comptime_list_pattern_view" => Self.lang_comptime_list_pattern_view,
+            "lang_comptime_stable_list_pattern_view" => Self.lang_comptime_stable_list_pattern_view,
+            "lang_comptime_list_pattern_view_endless" => Self.lang_comptime_list_pattern_view_endless,
+            "lang_comptime_stable_list_pattern_view_endless" => Self.lang_comptime_stable_list_pattern_view_endless,
+            "lang_comptime_range_pattern_view" => Self.lang_comptime_range_pattern_view,
+            "lang_comptime_stable_range_pattern_view" => Self.lang_comptime_stable_range_pattern_view,
+            "lang_comptime_concat_pattern_view" => Self.lang_comptime_concat_pattern_view,
+            "lang_comptime_stable_concat_pattern_view" => Self.lang_comptime_stable_concat_pattern_view,
+            "lang_comptime_map_pattern_view" => Self.lang_comptime_map_pattern_view,
+            "lang_comptime_stable_map_pattern_view" => Self.lang_comptime_stable_map_pattern_view,
+            "lang_comptime_struct_pattern_view" => Self.lang_comptime_struct_pattern_view,
+            "lang_comptime_stable_struct_pattern_view" => Self.lang_comptime_stable_struct_pattern_view,
+            "lang_comptime_variant_pattern_view" => Self.lang_comptime_variant_pattern_view,
+            "lang_comptime_stable_variant_pattern_view" => Self.lang_comptime_stable_variant_pattern_view,
+            "lang_comptime_variadic_collector" => Self.lang_comptime_variadic_collector,
+            "lang_comptime_extended_variadic_collector" => Self.lang_comptime_extended_variadic_collector,
+            "lang_comptime_try_variadic_collector" => Self.lang_comptime_try_variadic_collector,
+            "lang_comptime_literal_into" => Self.lang_comptime_literal_into,
+            "lang_comptime_hash" => Self.lang_comptime_hash,
+            "lang_space_apply" => Self.lang_space_apply,
             _ => null,
         }
     }
@@ -413,30 +456,14 @@ impl BuiltinId {
         self matches .comptime_intrinsic_scalar or .host_intrinsic_scalar
     }
 
-    pub pure fn comptime_dual_runtime(self) -> ?Self {
-        self match {
-            .lang_comptime_eq => Self.lang_eq,
-            .lang_comptime_ord => Self.lang_ord,
-            .lang_comptime_add => Self.lang_add,
-            .lang_comptime_sub => Self.lang_sub,
-            .lang_comptime_mul => Self.lang_mul,
-            .lang_comptime_div => Self.lang_div,
-            .lang_comptime_rem => Self.lang_rem,
-            .lang_comptime_lt => Self.lang_lt,
-            .lang_comptime_gt => Self.lang_gt,
-            .lang_comptime_neg => Self.lang_neg,
-            .lang_comptime_not => Self.lang_not,
-            .lang_comptime_implies => Self.lang_implies,
-            .lang_comptime_index => Self.lang_index,
-            .lang_comptime_iterator => Self.lang_iterator,
-            .lang_comptime_into_iterator => Self.lang_into_iterator,
-            .lang_comptime_add_assign => Self.lang_add_assign,
-            .lang_comptime_sub_assign => Self.lang_sub_assign,
-            .lang_comptime_mul_assign => Self.lang_mul_assign,
-            .lang_comptime_div_assign => Self.lang_div_assign,
-            .lang_comptime_rem_assign => Self.lang_rem_assign,
-            _ => null,
-        }
+    pub pure fn is_comptime_protocol(self) -> bool {
+        let raw = self.code();
+        (raw >= 280u32 and raw <= 299u32) or (raw >= 380u32 and raw <= 398u32)
+    }
+
+    pub pure fn is_trait_protocol(self) -> bool {
+        let raw = self.code();
+        (raw >= 200u32 and raw <= 299u32) or (raw >= 380u32 and raw <= 399u32)
     }
 
     pub fn intrinsic_family_name(self) -> ?str {
@@ -532,6 +559,7 @@ impl BuiltinId {
             .lang_mul_assign => "MulAssign",
             .lang_div_assign => "DivAssign",
             .lang_rem_assign => "RemAssign",
+            .lang_space_apply => "SpaceApply",
             _ => null,
         }
     }
@@ -630,6 +658,7 @@ impl BuiltinId {
             "MulAssign" => Self.lang_mul_assign,
             "DivAssign" => Self.lang_div_assign,
             "RemAssign" => Self.lang_rem_assign,
+            "SpaceApply" => Self.lang_space_apply,
             _ => null,
         }
     }
@@ -708,4 +737,15 @@ test builtin_id_unifies_anchors_callables_and_build_hooks {
     std.panic.assert(BuiltinId.from_code(0u32).is_none());
     std.panic.assert(BuiltinId.from_code(999u32).is_none());
     std.panic.assert(BuiltinId.from_builtin_sym("BitVec").is_none());
+}
+
+test staged_protocol_anchors_have_independent_wire_identities {
+    for raw in 380u32..=399u32 {
+        let id = BuiltinId.from_code(raw).unwrap();
+        std.panic.assert(id.is_language_item() and id.is_trait_protocol());
+        std.panic.assert(id.is_comptime_protocol() == (raw != 399u32));
+    }
+    std.panic.assert_eq(BuiltinId.from_attr_sym("lang_comptime_list_pattern_view"), BuiltinId.lang_comptime_list_pattern_view);
+    std.panic.assert_eq(BuiltinId.from_attr_sym("lang_comptime_hash"), BuiltinId.lang_comptime_hash);
+    std.panic.assert(BuiltinId.from_attr_sym("ComptimeEq").is_none());
 }

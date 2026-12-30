@@ -1,8 +1,10 @@
 {-
-    DeclTable contains 21-word local records followed by field (term, name/visibility) pairs,
+    DeclTable contains 31-word local records followed by field (term, name/visibility) pairs,
     associated DeclIds and u64 layout offsets. Word 20 carries the full
     31-bit ABI disk symbol index (u32.MAX when absent); bits 8..=31 of `flags`
     carry the unified closed `BuiltinId` (0 when absent).
+    Words 21..24 carry typed Object handles, 25 a target feature symbol,
+    26 the deferred and alias flags, and 27..30 the canonical ABI digest.
     All references are disk handles except image-local symbol and module
     indices. The cold source record carries header and body digests
     independently.
@@ -21,7 +23,7 @@ use std.mem.Allocator;
 use std.prelude.*;
 use std.sync.OnceLock;
 
-const STRIDE: usize = 84usize;
+const STRIDE: usize = 124usize;
 
 -- Two term handles precede the ordinary variant slice for this role.
 -- Older readers reject the unknown role instead of adding a second tag.
@@ -67,8 +69,9 @@ const STRUCT_DECL: u32 = 131072u32;
 const INHERENT_MEMBER: u32 = 262144u32;
 
 -- Keep member term/name pairs and the fixed declaration stride intact.
--- An aligned declaration appends one (minimum, reserved) pair per
--- declaration and field. Old readers reject the nonzero role bit.
+-- Optional header and field pairs carry layout and access facts together.
+-- The header flags distinguish explicit alignment, a volatile nominal
+-- and volatile fields. Each field has its own volatile bit.
 const ALIGNMENT: u32 = 1048576u32;
 
 -- Bits 8..=31 of the `flags` word carry the unified closed `BuiltinId` (0 = none).
@@ -77,6 +80,27 @@ const BUILTIN_ID_SHIFT: u32 = 256u32;
 fn alignment_words(count: u32) -> !FlimgErr u32 {
     let n = count.checked_add(1u32).ok_or(FlimgErr.ImageTooLarge)!;
     n.checked_mul(2u32).ok_or(FlimgErr.ImageTooLarge)!
+}
+
+fn object_count(
+    pool: *SemanticPool<.A = A, .allocator = a>,
+    value: TermId,
+) -> !FlimgErr usize where use std.mem.alloc_binding as { alloc = a } {
+    return error FlimgErr.InvalidRecord while pool.tag_of(value) != .val_record;
+    let count = pool.extra_word(value, 0usize).ok_or(FlimgErr.InvalidRecord)!.as(usize);
+    return error FlimgErr.InvalidRecord while pool.extra_slice(value).len_usize() != 1usize + 3usize * count;
+    count
+}
+
+fn attribute_object(
+    pool: *SemanticPool<.A = A, .allocator = a>,
+    image: u32,
+    raw: u32,
+) -> !FlimgErr ?TermId where use std.mem.alloc_binding as { alloc = a } {
+    return null while raw == u32.MAX;
+    let value = decode_term_in(pool, image, raw)!;
+    let _ = object_count(pool, value)!;
+    value
 }
 
 fn check_roles(raw_attributes: u32, flags: u32, abi_sym: u32, fields: u32) -> !FlimgErr void {
@@ -91,7 +115,8 @@ fn check_roles(raw_attributes: u32, flags: u32, abi_sym: u32, fields: u32) -> !F
             or (code != ENCODED_ENUM
                 and code != role(.enumeration)
                 and code != role(.transparent)
-                and (code != role(.structure) or attributes < STRUCT_DECL));
+                and not ((code == role(.structure) or code == role(.packed_byte)
+                    or code == role(.packed_bit)) and attributes >= STRUCT_DECL));
     }
     let raw_builtin = flags / BUILTIN_ID_SHIFT;
     let base_flags = flags % BUILTIN_ID_SHIFT;
@@ -393,7 +418,9 @@ fn declarations(
             field_end
                 .checked_add(row.fields.len().checked_mul(FIELD_WORDS).ok_or(FlimgErr.ImageTooLarge)!)
                 .ok_or(FlimgErr.ImageTooLarge)!;
-        if row.minimum_alignment != 1u32 or row.has_field_alignment {
+        if row.minimum_alignment != 1u32 or row.has_field_alignment
+            or row.is_volatile or row.has_volatile_fields
+        {
             field_end =
                 field_end.checked_add(alignment_words(row.fields.len())!).ok_or(FlimgErr.ImageTooLarge)!;
         }
@@ -517,7 +544,9 @@ fn declarations(
         if row.inherent_member {
             kind += INHERENT_MEMBER;
         }
-        if row.minimum_alignment != 1u32 or row.has_field_alignment {
+        if row.minimum_alignment != 1u32 or row.has_field_alignment
+            or row.is_volatile or row.has_volatile_fields
+        {
             kind += ALIGNMENT;
         }
         check_roles(kind, flags, abi_sym, row.fields.len())!;
@@ -552,6 +581,24 @@ fn declarations(
         out.word(assoc_end);
         out.word(offset_end);
         out.word(abi_sym);
+        let attrs = row.attributes;
+        let projections = [attrs.merged, attrs.occurrences, attrs.source_order, attrs.members];
+        for j in 0usize..4usize {
+            out.word(projections[j].* match {
+                value? => plan.term(value)!,
+                null => u32.MAX,
+            });
+        }
+        out.word(attrs.target_features match {
+            sym? => plan.symbol(sym.raw_u32())!,
+            null => u32.MAX,
+        });
+        out.word(
+            attrs.deferred.select(1u32, 0u32)
+                + attrs.members_deferred.select(2u32, 0u32)
+                + attrs.forward_alias.select(4u32, 0u32),
+        );
+        out.digest(attrs.abi_digest);
     }
 
     for i in 0usize..table.len() {
@@ -567,12 +614,18 @@ fn declarations(
             let visible = table.field_public.get(j).unwrap();
             out.word(name + visible.select(FIELD_PUBLIC, 0u32));
         }
-        if row.minimum_alignment != 1u32 or row.has_field_alignment {
+        if row.minimum_alignment != 1u32 or row.has_field_alignment
+            or row.is_volatile or row.has_volatile_fields
+        {
             out.word(row.minimum_alignment);
-            out.word(row.has_field_alignment.select(1u32, 0u32));
+            out.word(
+                row.has_field_alignment.select(1u32, 0u32)
+                    + row.is_volatile.select(2u32, 0u32)
+                    + row.has_volatile_fields.select(4u32, 0u32),
+            );
             for j in span.start_usize()..span.end_usize() {
                 out.word(table.field_alignments.get(j).unwrap());
-                out.word(0u32);
+                out.word(table.field_volatile.get(j).unwrap().select(1u32, 0u32));
             }
         }
     }
@@ -1256,6 +1309,39 @@ impl:decl_access MappedFlimg {
     ) -> !FlimgErr DecodedHeader where use std.mem.alloc_binding as { alloc = a } {
         let v = self.decl_view(index)!;
         let flags = col(v, 2usize);
+        let attr_flags = col(v, 26usize);
+        return error FlimgErr.InvalidRecord while attr_flags >= 8u32;
+        let image = self.image_idx.*;
+        let features = col(v, 25usize);
+        let snapshot = decl_table.AttributeSnapshot {
+            merged: attribute_object(pool, image, col(v, 21usize))!,
+            occurrences: attribute_object(pool, image, col(v, 22usize))!,
+            source_order: attribute_object(pool, image, col(v, 23usize))!,
+            members: attribute_object(pool, image, col(v, 24usize))!,
+            target_features: if features == u32.MAX {
+                null
+            } else {
+                pool.mapped_symbol_in(image, features).ok_or(FlimgErr.InvalidHandle)!
+            },
+            deferred: attr_flags % 2u32 == 1u32,
+            members_deferred: attr_flags % 4u32 >= 2u32,
+            forward_alias: attr_flags >= 4u32,
+            abi_digest: flimg_reader.digest(v, 108usize),
+        }
+        return error FlimgErr.InvalidRecord while snapshot.merged.is_some() != snapshot.occurrences.is_some()
+            or snapshot.merged.is_some() != snapshot.source_order.is_some()
+            or (snapshot.forward_alias and (snapshot.merged.is_some() or snapshot.deferred))
+            or (snapshot.members_deferred and snapshot.members.is_some());
+        if snapshot.members is members? do {
+            let n = object_count(pool, members)!;
+            return error FlimgErr.InvalidRecord while n != col(v, 6usize).as(usize);
+            for i in 0usize..n {
+                return error FlimgErr.InvalidRecord while pool.extra_word(members, 1usize + 2usize * i) != u32.MAX
+                    or pool.extra_word(members, 1usize + n * 2usize + i) != TermId.ty_object.raw_u32();
+                let item = pool.extra_word(members, 2usize + 2usize * i).ok_or(FlimgErr.InvalidRecord)!;
+                let _ = object_count(pool, TermId.from_raw(item).ok_or(FlimgErr.InvalidHandle)!)!;
+            }
+        }
         let abi_word = col(v, 20usize);
         var abi: ?SymId = null;
         let op = flags'bitvec[3..6].as(u8);
@@ -1297,12 +1383,19 @@ impl:decl_access MappedFlimg {
         let raw_attrs = col(v, 4usize) % ALIGNMENT;
         var minimum_alignment = 1u32;
         var has_field_alignment = false;
+        var is_volatile = false;
+        var has_volatile_fields = false;
         if col(v, 4usize) >= ALIGNMENT {
             let (requested, flag) = self.alignment_pair(v, 0usize)!;
-            return error FlimgErr.InvalidRecord while flag > 1u32
-                or (flag == 1u32 and (kind != .structure or fields.is_empty()));
+            has_field_alignment = flag % 2u32 == 1u32;
+            is_volatile = flag % 4u32 >= 2u32;
+            has_volatile_fields = flag >= 4u32;
+            return error FlimgErr.InvalidRecord while flag >= 8u32
+                or (has_field_alignment and (kind != .structure or fields.is_empty()))
+                or (has_volatile_fields and fields.is_empty())
+                or (kind == .enumeration and flag != 0u32)
+                or ((kind matches .packed_byte or .packed_bit) and requested != 1u32);
             minimum_alignment = requested;
-            has_field_alignment = flag == 1u32;
         }
         let is_spec = raw_attrs % STRUCT_DECL >= SPEC_DECL;
         let without_spec = raw_attrs % SPEC_DECL;
@@ -1327,8 +1420,11 @@ impl:decl_access MappedFlimg {
             is_struct: raw_attrs % INHERENT_MEMBER >= STRUCT_DECL,
             minimum_alignment: minimum_alignment,
             has_field_alignment: has_field_alignment,
+            is_volatile: is_volatile,
+            has_volatile_fields: has_volatile_fields,
             inherent_member: raw_attrs >= INHERENT_MEMBER,
             abi: abi,
+            attributes: snapshot,
             builtin_id: builtin_id,
             c_variadic: attrs % INTRINSIC_ENUM >= C_VARIADIC,
             intrinsic_enum: attrs % MODULE >= INTRINSIC_ENUM,
@@ -1396,8 +1492,17 @@ impl:decl_access MappedFlimg {
         return error FlimgErr.InvalidHandle while i >= col(v, 6usize).as(usize);
         return 1u32 while col(v, 4usize) < ALIGNMENT;
         let (value, flag) = self.alignment_pair(v, i + 1usize)!;
-        return error FlimgErr.InvalidRecord while flag != 0u32;
+        return error FlimgErr.InvalidRecord while flag > 1u32;
         value
+    }
+
+    pub fn field_is_volatile(*self, index: u32, i: usize) -> !FlimgErr bool {
+        let v = self.decl_view(index)!;
+        return error FlimgErr.InvalidHandle while i >= col(v, 6usize).as(usize);
+        return false while col(v, 4usize) < ALIGNMENT;
+        let (_, flag) = self.alignment_pair(v, i + 1usize)!;
+        return error FlimgErr.InvalidRecord while flag > 1u32;
+        flag == 1u32
     }
 
     pub fn field_identity(
@@ -1637,6 +1742,8 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
                         .field_alignments = [1u32, 16u32].as_slice(),
                     ),
             );
+        std.panic.assert(upstream.ref.decls.set_volatile(aligned, .field = 1usize));
+        std.panic.assert(not upstream.ref.decls.set_volatile(aligned, .field = 2usize));
         upstream.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap()
     }
     var fc = fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
@@ -1646,6 +1753,10 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
     let aligned = DeclId.new(10u32).unwrap();
     std.panic.assert_eq(fc.metadata(aligned).unwrap().minimum_alignment, 32u32);
     std.panic.assert(fc.metadata(aligned).unwrap().has_field_alignment);
+    std.panic.assert(fc.metadata(aligned).unwrap().has_volatile_fields);
+    std.panic.assert(not fc.metadata(aligned).unwrap().is_volatile);
+    std.panic.assert(not fc.field_is_volatile(aligned, 0usize));
+    std.panic.assert(fc.field_is_volatile(aligned, 1usize));
     std.panic.assert_eq(fc.field_alignment(aligned, 0usize), 1u32);
     std.panic.assert_eq(fc.field_alignment(aligned, 1usize), 16u32);
     std.panic.assert(fc.field_alignment(aligned, 2usize).is_none());
@@ -1814,7 +1925,7 @@ test indexed_vector_is_unique_even_with_valid_image_checksums {
         for col in 0usize..STRIDE / 4usize {
             let word = when {
                 col == 4usize => role(.vector),
-                col == 20usize => u32.MAX,
+                col >= 20usize and col <= 25usize => u32.MAX,
                 else => 0u32,
             }
             decls.word(word);
@@ -2193,4 +2304,16 @@ test where_template_payload_round_trips_and_relocates_across_flimg_mount {
     std.panic.assert_eq(payload.words[1usize].*, 202u32);
     std.panic.assert_eq(payload.words[2usize].*, 303u32);
     std.panic.assert(consumer.where_template_payload(alloc_id).unwrap().is_none());
+}
+
+test typed_attribute_snapshots_reject_non_objects_and_untyped_records {
+    var source = fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = source.ref.pool;
+    std.panic.assert(object_count(pool, TermId.val_true) matches error FlimgErr.InvalidRecord);
+    let words = [1u32, u32.MAX, TermId.val_true.raw_u32()];
+    let record = pool.intern(luna_pool.RawTermTag.val_record, 0u32, words.as_slice());
+    std.panic.assert(object_count(pool, record) matches error FlimgErr.InvalidRecord);
+    let typed = [1u32, u32.MAX, TermId.val_true.raw_u32(), TermId.ty_bool.raw_u32()];
+    let object = pool.intern(luna_pool.RawTermTag.val_record, 0u32, typed.as_slice());
+    std.panic.assert_eq(object_count(pool, object).unwrap(), 1usize);
 }

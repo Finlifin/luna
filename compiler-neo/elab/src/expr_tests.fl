@@ -384,9 +384,14 @@ test installed_effect_uses_direct_passing_slot {
     var code = 0u16;
     let body =
         program(
-            "^attrs.effects.direct_passing effect current() -> u32; fn read() -> #current u32 { "
-            "current()# }",
+            "const make: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+            "const policy: Object = make(bool, .__flurry_direct_passing, true); "
+            "const forwarded: Object = policy; "
+            "^forwarded effect current() -> u32; fn read() -> #current u32 { current()# }",
             code.ref,
+            .builtin_protocols = true,
+            .attrs_protocols = true,
+            .load_bindings = true,
         )
             .unwrap();
     let ops = body.ops_slice();
@@ -600,15 +605,18 @@ test enum_and_stable_variant_view_domains_are_reused {
     std.panic.assert_eq(direct.witnesses_slice().len(), 0usize);
     std.panic.assert(direct.match_plans_slice()[0usize].is_exhaustive.*);
     let text =
-        "enum Flag { on, off, } struct Handle {} trait VariantPatternView { assoc Tag: Type; } unsafe "
-        "trait StableVariantPatternView {} impl VariantPatternView for Handle { typealias Tag = Flag; "
+        "const a_variant_pattern_view = .lang_variant_pattern_view'builtin; "
+        "enum Flag { on, off, } struct Handle {} ^a_variant_pattern_view trait VariantPatternView { assoc Tag: Type; } "
+        "const a_stable_variant_pattern_view = .lang_stable_variant_pattern_view'builtin; "
+        "^a_stable_variant_pattern_view unsafe trait StableVariantPatternView {} impl VariantPatternView for Handle { typealias Tag = Flag; "
         "} unsafe impl StableVariantPatternView for Handle {} fn is_on(x:Handle) -> bool { x match { "
         ".on => true, .off => false, } }";
     let viewed = program(text, code.ref, .builtin_protocols = true).unwrap();
     std.panic.assert_eq(viewed.witnesses_slice().len(), 1usize);
     std.panic.assert(viewed.match_plans_slice()[0usize].is_exhaustive.*);
     let partial =
-        "enum Flag { on, off, } struct Handle {} trait VariantPatternView { assoc Tag: Type; } impl "
+        "const a_variant_pattern_view = .lang_variant_pattern_view'builtin; "
+        "enum Flag { on, off, } struct Handle {} ^a_variant_pattern_view trait VariantPatternView { assoc Tag: Type; } impl "
         "VariantPatternView for Handle { typealias Tag = Flag; } fn is_on(x:Handle) -> bool { x match "
         "{ .on => true, .off => false, } }";
     let unstable = program(partial, code.ref, .builtin_protocols = true);
@@ -780,7 +788,7 @@ test comptime_receiver_rebinding_requires_a_mutable_root_but_field_updates_do_no
     std.panic.assert(nested matches error ElabErr.InvalidExpression);
     let applied =
         program(
-            "pure comptime trait Compare { comptime fn eq(self, other:Self) -> bool; } comptime fn "
+            "comptime trait Compare { comptime fn eq(self, other:Self) -> bool; } comptime fn "
             "run(x:T, y:T) -> bool where T :- Compare { x.as(Compare).eq(y) }",
             code.ref,
         );
@@ -1454,16 +1462,15 @@ test comptime_for_vm_uses_invocation_arguments_and_advances_after_continue {
         );
 }
 
-test dual_trait_lookup_counts_the_actual_witness_once {
+test independent_trait_lookup_counts_the_actual_witness_once {
     var code = 0u16;
     let body =
         program(
-            "struct X {} pub trait Read { fn read(self) -> bool; } pub pure comptime trait "
-            "ComptimeRead { pure comptime fn read(self) -> u32; } impl Read for X { fn read(self) -> "
-            "bool { false } } comptime impl ComptimeRead for X { pure comptime fn read(self) -> u32 { "
+            "struct X {} pub trait Read { fn read(self) -> bool; } pub comptime trait "
+            "Describe { pure comptime fn read(self) -> u32; } impl Read for X { fn read(self) -> "
+            "bool { false } } comptime impl Describe for X { pure comptime fn read(self) -> u32 { "
             "1u32 } } comptime fn run(x:X) -> u32 { x.read() }",
             code.ref,
-            .builtin_protocols = true,
         )
             .unwrap();
     std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
@@ -1496,7 +1503,8 @@ test dual_trait_lookup_counts_the_actual_witness_once {
 test ordinary_package_can_declare_a_same_named_binary_tag {
     var code = 0u16;
     let source =
-        "pub const mark = { __flurry_intrinsic_enum: true } ^mark enum Scalar { ctpop, } "
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub const mark: Object = entry(bool, .__flurry_intrinsic_enum, true); ^mark enum Scalar { ctpop, } "
         "fn combine(x:u32,y:u32) -> u32 { unsafe { Scalar.ctpop'intrinsic(x,y).as(u32) } }";
     let checked = program(source, code.ref, .builtin_protocols = true, .attrs_protocols = true).unwrap();
     let view = luna_body_ir.BodyExprView<.body = checked.ref> { id: luna_body_ir.ExprId.new(2u32).unwrap() }
@@ -1512,7 +1520,8 @@ test ordinary_package_can_declare_a_same_named_binary_tag {
 test intrinsic_output_is_explicit_even_for_a_recognizable_label {
     var code = 0u16;
     let prefix =
-        "pub const mark = { __flurry_intrinsic_enum: true } ^mark enum Memory { representation_byte, } ";
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub const mark: Object = entry(bool, .__flurry_intrinsic_enum, true); ^mark enum Memory { representation_byte, } ";
     let cases = [
         "fn read(p:u32) -> u8 { unsafe { Memory.representation_byte'intrinsic(p,true).as(u8) } }",
         "fn read(p:*u32) -> u32 { unsafe { Memory.representation_byte'intrinsic(p,0usize).as(u32) } }",

@@ -823,18 +823,18 @@ test non_type_lists_and_user_defined_collectors_avoid_hardcoded_list_type {
         std.panic.assert(not binder.is_list_domain(box_u8));
     };
 
-    -- User-defined collector accepting non-Type elements via VariadicCollector.
+    -- User-defined collector accepting non-Type elements via ComptimeVariadicCollector.
     do {
         var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let src =
             "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
             "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
-            "pub trait VariadicCollector { "
-            "    comptime fn comptime_variadic_collect(args: S) -> Self where S; "
+            "const collector = .lang_comptime_variadic_collector'builtin; ^collector pub comptime trait ComptimeVariadicCollector { "
+            "    comptime fn variadic_collect(args: S) -> Self where S; "
             "} "
             "pub struct FlagBag { ok: bool, } "
-            "comptime impl VariadicCollector for FlagBag { "
-            "    comptime fn comptime_variadic_collect(args: S) -> FlagBag where S { FlagBag { ok: true } } "
+            "comptime impl ComptimeVariadicCollector for FlagBag { "
+            "    comptime fn variadic_collect(args: S) -> FlagBag where S { FlagBag { ok: true } } "
             "} "
             "pub pure comptime fn FlagPack<...flags: FlagBag> -> Type { bool } "
             "typealias StaticFlags = FlagPack<true, false, 7>;";

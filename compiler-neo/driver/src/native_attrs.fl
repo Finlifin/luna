@@ -1,22 +1,14 @@
 {-
-    `luna_driver.native_attrs` — Official `^attrs.*` attribute verification, comptime
-    constant argument resolution, deterministic `package -> module -> item` `AugmentPlan`
-    merging, `HydrateGroupId` interning, `InlineHint` extraction, and `PipelineIsaMask`
-    preset construction.
-
-    Trust boundary (matching `luna_elab.infra_attrs`):
-    - Only constructor functions/constants originating in the registered sysroot `attrs`
-      package (`input.attrs_root`) are recognized as compiler attributes. User-defined
-      functions sharing a spelling (e.g. a user `fn max_frame(...)`) are ignored.
-    - Inline `^{ __flurry_*: ... }` config blocks only recognize canonical `__flurry_*`
-      keys and evaluate comptime `const` references via `fc.const_value(...)`.
+    Session and target policy for native CGUs. Discovery checks the ordered
+    attribute entries once, before IIR is requested. Lowering consumes a
+    declaration's effective policy without revisiting constructor syntax.
 -}
 use codegen.Bindings;
-use luna_base.{DeclId, PackageId, SymId, str_as_bytes}
+use luna_base.{DeclId, SymId}
 use luna_elab.UnitInput;
 use luna_fcu.Fcu;
 use luna_flow_ir.InlineHint;
-use luna_hir.{FileHir, HirExprTag, HirNodeId}
+use luna_hir.HirOwnerRecord;
 use luna_iir.IirUnit;
 use luna_pipeline.{
     AugmentPlan,
@@ -25,12 +17,14 @@ use luna_pipeline.{
     IsaFeatureMask as PipelineIsaMask,
     JointRaSchedMode,
     OptProfile,
+    validate_section_align,
     validate_section_name,
 }
 use luna_pool.{RawTermTag, TermId}
 use luna_target_aarch64.IsaFeatureMask as Aarch64IsaMask;
 use luna_target_x86_64.IsaFeatureMask as X86IsaMask;
 use requests.{BackendKind, CpuName, DriverErr, SessionOptions, TargetCpuProfile}
+use std.collections.HashMap;
 use std.prelude.*;
 
 struct HydrateGroupTable {
@@ -40,14 +34,7 @@ struct HydrateGroupTable {
 impl HydrateGroupTable {
     fn new() -> Self = Self { names: Vec<SymId>.new() }
 
-    fn intern(*self, fc: *Fcu, name: str) -> !DriverErr HydrateGroupId
-    where
-        requires separated(self, fc),
-    {
-        return HydrateGroupId.primary while name.is_empty() or name == "primary";
-        let sym = fc.strings.intern(name)! {
-            _ => return error DriverErr.CompilationFailed,
-        }
+    fn intern(*self, sym: SymId) -> !DriverErr HydrateGroupId {
         for i in 0usize..self.names.len() {
             if self.names.get(i).unwrap() == sym {
                 return HydrateGroupId.from_index(1usize + i).ok_or(DriverErr.CompilationFailed);
@@ -64,16 +51,6 @@ struct ResolvedItemAttrs {
     inline_hint: InlineHint,
     is_default_plan: bool,
 }
-
-enum AttrScalar {
-    none,
-    unsigned(u64),
-    text(str),
-    sym(str),
-    flag(bool),
-}
-
-derive Clone, Copy for AttrScalar;
 
 pure fn profile_for_options(backend: BackendKind, opts: SessionOptions) -> OptProfile {
     when {
@@ -878,512 +855,291 @@ fn intern_str(fc: *Fcu, text: str) -> !DriverErr SymId {
     }
 }
 
-pure fn is_valid_int_suffix(suffix: str) -> bool {
-    suffix
-        matches ""
-        or "u8"
-        or "u16"
-        or "u32"
-        or "u64"
-        or "u128"
-        or "usize"
-        or "i8"
-        or "i16"
-        or "i32"
-        or "i64"
-        or "i128"
-        or "isize"
+-- A compact value per declaration with non-default requests. No borrowed
+-- constructor inputs survive the declaration barrier.
+struct Policy {
+    profile: ?OptProfile = null,
+    joint: ?JointRaSchedMode = null,
+    section: ?SymId = null,
+    align_section: ?u32 = null,
+    group: ?SymId = null,
+    max_frame: ?u32 = null,
+    naked: bool = false,
+    cold: bool = false,
+    hint: InlineHint = .normal,
+    projection: ?DeclId = null,
 }
 
-pure fn digit_value_for_base(b: u8, base: u64) -> ?u64 {
-    let val: ?u64 = when {
-        b >= 48u8 and b <= 57u8 => (b - 48u8).as(u64),
-        b >= 65u8 and b <= 70u8 => (b - 65u8 + 10u8).as(u64),
-        b >= 97u8 and b <= 102u8 => (b - 97u8 + 10u8).as(u64),
-        else => null,
-    }
-    let v = val?;
-    return v while v < base;
-    null
-}
+derive Clone, Copy for Policy;
 
--- Parse decimal, `0x`/`0X` hex, `0b`/`0B` binary, or `0o`/`0O` octal integer literals
--- with `_` separators and optional Flurry integer type suffixes (fixes P0-5).
-fn parse_u64_literal(text: str) -> ?u64 {
-    let bytes = str_as_bytes(text);
-    return null while bytes.is_empty();
-    var start = 0usize;
-    var base: u64 = 10u64;
-    if bytes.len() >= 2usize and bytes[0usize].* == 48u8 {
-        let p = bytes[1usize].*;
-        if p == 120u8 or p == 88u8 {
-            base = 16u64;
-            start = 2usize;
-        } else if p == 98u8 or p == 66u8 {
-            base = 2u64;
-            start = 2usize;
-        } else if p == 111u8 or p == 79u8 {
-            base = 8u64;
-            start = 2usize;
+impl Policy {
+    fn is_empty(self) -> bool =
+        self.profile.is_none() and self.joint.is_none() and self.section.is_none()
+            and self.align_section.is_none() and self.group.is_none() and self.max_frame.is_none()
+            and not self.naked and not self.cold and self.hint == .normal and self.projection.is_none();
+
+    -- Called from inner to outer scopes. Never propagate entry or inlining
+    -- markers. Data declarations inherit placement alone.
+    fn inherit(*self, fc: *Fcu, d: DeclId, parent: Policy, data: bool) -> !DriverErr void {
+        if self.section.*.is_none() {
+            self.section.* = parent.section;
         }
-    }
-
-    var acc: u64 = 0u64;
-    var any = false;
-    var i = start;
-    while i < bytes.len() {
-        let b = bytes[i].*;
-        if b == 95u8 {
-            i += 1usize;
-            continue;
+        if self.align_section.*.is_none() {
+            self.align_section.* = parent.align_section;
         }
-        if digit_value_for_base(b, base) is digit? do {
-            any = true;
-            let mul? = acc.checked_mul(base) else { return null; }
-            let next? = mul.checked_add(digit) else { return null; }
-            acc = next;
-            i += 1usize;
-        } else {
-            break;
+        if self.group.*.is_none() {
+            self.group.* = parent.group;
         }
-    }
-    return null while not any;
-    if i < bytes.len() {
-        let tail = text.slice(i.as(u64), bytes.len().as(u64)).unwrap_or("");
-        return null while not is_valid_int_suffix(tail);
-    }
-    acc
-}
-
-fn strip_quotes(text: str) -> str {
-    let bytes = str_as_bytes(text);
-    return text while bytes.len() < 2usize;
-    if bytes[0usize].* == 34u8 and bytes[bytes.len() - 1usize].* == 34u8 {
-        return text.slice(1u64, bytes.len().as(u64) - 1u64).unwrap_or(text);
-    }
-    text
-}
-
-fn expr_tag_of(hir: *FileHir, id: HirNodeId) -> ?HirExprTag {
-    let .expr(e) = hir.element(id)? else { return null; }
-    hir.expr_tag(e)
-}
-
-fn package_for_attrs(input: UnitInput) -> ?PackageId {
-    let root = input.attrs_root?;
-
-    -- Mounted sysroots hydrate referenced modules on demand. The
-    -- package root itself may have no live declarations in this view.
-    if input.module_names is modules? do {
-        if input.package_names is packages? do {
-            if modules.values.get(root.index()) is canonical? do {
-                for i in 0usize..input.sysroot_count.min(packages.values.len()) {
-                    return PackageId.new(i.as(u16)) while packages.values.get(i) == canonical;
+        return while data;
+        if self.projection.*.is_none() {
+            self.projection.* = parent.projection;
+        }
+        if self.profile.*.is_none() {
+            self.profile.* = parent.profile;
+        }
+        if self.joint.*.is_none() {
+            self.joint.* = parent.joint;
+        }
+        if parent.max_frame is cap? do {
+            if self.max_frame.* is local? do {
+                if local > cap {
+                    let msg = std.fmt.format("max_frame {} exceeds inherited limit {}", local, cap);
+                    return error codegen.failure(fc, d, "pipeline attributes", msg.as_str());
                 }
+            } else {
+                self.max_frame.* = cap;
             }
         }
     }
-    return input.hir.pkg.* while input.hir.module.* == root;
-    let files = input.files?;
-    for i in 0usize..files.len() {
-        return files[i].pkg.* while files[i].module.* == root;
-    }
-    null
 }
 
--- Verify that an attribute constructor belongs strictly to the registered sysroot `attrs` package.
-fn resolve_official_attrs_decl(fc: *Fcu, input: UnitInput, attrs_pkg: PackageId, id: HirNodeId) -> ?DeclId {
-    if input.resolved(id) is d? do {
-        let source = input.for_decl(d)?;
-        return d while source.hir.pkg.* == attrs_pkg;
-        return null;
-    }
-    let hir = input.hir;
-    let name = hir.node(id)?.name?;
-    var root = id;
-    while expr_tag_of(hir, root) == .projection {
-        root = hir.child(root, 0usize)?;
-    }
-    return null while root == id or fc.strings.get(hir.node(root)?.name?) != "attrs";
-    var found: ?DeclId = null;
-    for i in 0usize..fc.decls.len() {
-        let d = DeclId.new(fc.decls.first_local() + i.as(u32))?;
-        let source? = fc.decls.source(d) else { continue; }
-        continue while source.owner.name != name or source.owner.lexical_parent.is_some();
-        let file? = input.for_decl(d) else { continue; }
-        continue while file.hir.pkg.* != attrs_pkg;
-        return null while found.is_some();
-        found = d;
-    }
-    found
-}
-
--- Decode a frozen comptime `TermId` (e.g. `const MAX_FRAME: u32 = 128u32;`) into an `AttrScalar`.
-fn decode_term_scalar(fc: *Fcu, term: TermId) -> AttrScalar {
-    if term == TermId.val_true {
-        return .flag(true);
-    }
-    if term == TermId.val_false {
-        return .flag(false);
-    }
-    if term == TermId.val_int_0 {
-        return .unsigned(0u64);
-    }
-    if term == TermId.val_int_1 {
-        return .unsigned(1u64);
-    }
+fn unsigned_bound(fc: *Fcu, term: TermId) -> ?u32 {
+    return 0u32 while term == TermId.val_int_0;
+    return 1u32 while term == TermId.val_int_1;
     let pool = fc.pool;
     pool.tag_of(term) match {
-        .val_bool => .flag(pool.data_of(term) != 0u32),
-        .val_int => .unsigned(pool.data_of(term).as(u64)),
+        .val_int => {
+            let n = pool.data_of(term);
+            return null while n > i32.MAX.as(u32);
+            n
+        },
         .val_int_big => {
-            let limbs = pool.extra_word(term, 0usize).unwrap_or(0u32);
-            let lo = if limbs >= 1u32 { pool.extra_word(term, 1usize).unwrap_or(0u32) } else { 0u32 }
-            let hi = if limbs >= 2u32 { pool.extra_word(term, 2usize).unwrap_or(0u32) } else { 0u32 };
-            .unsigned((hi'bitvec ++ lo'bitvec).as(u64))
-        },
-        .val_str => {
-            if SymId.new(pool.data_of(term)) is sym? do {
-                return .text(fc.strings.get(sym).unwrap_or(""));
-            }
-            .none
-        },
-        .val_symbol => {
-            if SymId.new(pool.data_of(term)) is sym? do {
-                return .sym(fc.strings.get(sym).unwrap_or(""));
-            }
-            .none
-        },
-        _ => .none,
-    }
-}
-
--- Evaluate an attribute argument expression: supports literals, symbols, and comptime `const` items!
-fn eval_attr_expr(fc: *Fcu, input: UnitInput, expr_id: HirNodeId) -> AttrScalar {
-    let hir = input.hir;
-    let node? = hir.node(expr_id) else { return .none; }
-    let tag? = expr_tag_of(hir, expr_id) else { return .none; }
-
-    tag match {
-        .symbol => {
-            let s = if node.name is sym? do { fc.strings.get(sym).unwrap_or("") } else { "" };
-            .sym(s)
-        },
-        .lit or .lit_conv => {
-            let tok = if node.token is sym? do { fc.strings.get(sym).unwrap_or("") } else { "" }
-            when {
-                tok == "true" => .flag(true),
-                tok == "false" => .flag(false),
-                tok.byte_length() >= 2u64 and tok.starts_with("\"") => .text(strip_quotes(tok)),
-                else => {
-                    if parse_u64_literal(tok) is n? do {
-                        return .unsigned(n);
-                    }
-                    .text(tok)
-                },
-            }
-        },
-        .resolved_def or .path or .projection => {
-            var target = input.resolved(expr_id);
-            if target.is_none() {
-                target = luna_elab.initializer_reference(fc, input, expr_id);
-            }
-            if target is decl? do {
-                if fc.const_value(decl) is maybe_val! do {
-                    if maybe_val is frozen? do {
-                        return decode_term_scalar(fc, frozen.term());
-                    }
-                }
-            }
-            .none
-        },
-        _ => .none,
-    }
-}
-
-fn scalar_as_str(val: AttrScalar) -> str {
-    val match {
-        .sym(s) or .text(s) => s,
-        .flag(b) => if b { "true" } else { "false" },
-        _ => "",
-    }
-}
-
-fn scalar_as_u32(val: AttrScalar) -> ?u32 {
-    val match {
-        .unsigned(n) => if n <= u32.MAX.as(u64) { n.as(u32) } else { null },
-        .text(s) => {
-            let n = parse_u64_literal(s)?;
-            if n <= u32.MAX.as(u64) { n.as(u32) } else { null }
+            -- Negative, multi-limb and oversized requests must not truncate.
+            return null while pool.extra_word(term, 0usize) != 1u32;
+            pool.extra_word(term, 1usize)
         },
         _ => null,
     }
 }
 
-fn apply_official_key(
+fn symbol_payload(fc: *Fcu, value: TermId, kind: RawTermTag) -> ?SymId {
+    return null while fc.pool.tag_of(value) != kind;
+    let sym = SymId.new(fc.pool.data_of(value))?;
+    return null while fc.strings.get(sym)?.is_empty();
+    sym
+}
+
+fn check_entry(
     fc: *Fcu,
-    plan: *AugmentPlan,
-    inline_hint: *InlineHint,
-    groups: *HydrateGroupTable,
-    key_name: str,
-    val: AttrScalar,
-) -> !DriverErr void
-where
-    requires separated(fc, union_view(plan, inline_hint, groups)),
-{
+    owner: HirOwnerRecord,
+    policy: *Policy,
+    key: str,
+    item: TermId,
+) -> !DriverErr void {
+    let function = (owner.item_tag matches .fn_def or .fn_decl) and not owner.modifiers.is_comptime;
+    let module = owner.item_tag matches .mod_def or .mod_decl;
+    let executable = function or module;
+    let placeable = executable or owner.item_tag == .static_def;
+    key match {
+        "__flurry_codegen_max_frame" => {
+            let n = unsigned_bound(fc, item).unwrap_or(0u32);
+            return error DriverErr.CompilationFailed while not executable or n == 0u32
+                or policy.max_frame.*.is_some();
+            policy.max_frame.* = n;
+        },
+        "__flurry_pipeline_joint_ra_sched" => {
+            return error DriverErr.CompilationFailed while not executable or policy.joint.*.is_some();
+            let sym = symbol_payload(fc, item, .val_symbol).ok_or(DriverErr.CompilationFailed)!;
+            let mode = JointRaSchedMode.parse(fc.strings.get(sym).unwrap());
+            policy.joint.* = mode.ok_or(DriverErr.CompilationFailed)!;
+        },
+        "__flurry_pipeline_hydrate_group" => {
+            return error DriverErr.CompilationFailed while not placeable or policy.group.*.is_some();
+            policy.group.* = symbol_payload(fc, item, .val_symbol).ok_or(DriverErr.CompilationFailed)!;
+        },
+        "__flurry_pipeline_section" => {
+            return error DriverErr.CompilationFailed while not placeable or policy.section.*.is_some();
+            let sym = symbol_payload(fc, item, .val_str).ok_or(DriverErr.CompilationFailed)!;
+            validate_section_name(fc.strings.get(sym).unwrap())! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            policy.section.* = sym;
+        },
+        "__flurry_pipeline_align_section" => {
+            return error DriverErr.CompilationFailed while not placeable or policy.align_section.*.is_some();
+            let n = unsigned_bound(fc, item).unwrap_or(0u32);
+            policy.align_section.* = validate_section_align(n.as(usize))! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+        },
+        "__flurry_naked" => {
+            return error DriverErr.CompilationFailed while not function or not owner.modifiers.is_unsafe or policy.naked.*
+                or item != TermId.val_true;
+            policy.naked.* = true;
+        },
+        "__flurry_inline_always" or "__flurry_inline_never" => {
+            return error DriverErr.CompilationFailed while not function or item != TermId.val_true
+                or policy.hint.* != .normal;
+            policy.hint.* = if key == "__flurry_inline_always" { InlineHint.always } else { InlineHint.never }
+        },
+        "__flurry_cold" => {
+            return error DriverErr.CompilationFailed while not function or item != TermId.val_true or policy.cold.*;
+            policy.cold.* = true;
+        },
+        "__flurry_pipeline_with_rules" or "__flurry_pipeline_with_pass"
+        or "__flurry_pipeline_schedule" or "__flurry_pipeline_multiversion" => {
+            -- No executor / dispatch stub is currently registered for these
+            -- descriptors. Do not produce a successful unmodified artifact.
+            return error DriverErr.CompilationFailed;
+        },
+        _ => {},
+    }
+}
+
+fn checked_policy(
+    pt: *luna_fcu.PerThread<fc>,
+    input: UnitInput,
+    d: DeclId,
+    attrs: luna_elab.PipelineAttrs,
+) -> !DriverErr Policy where quote fc: *Fcu {
+    let owner = input.owner(d).ok_or(DriverErr.CompilationFailed)!;
+    var result = Policy { projection: attrs.projection }
+    if attrs.profile is symbol? do {
+        result.profile = OptProfile.parse(fc.strings.get(symbol).unwrap_or("")).ok_or(DriverErr.CompilationFailed)!;
+    }
+    let entries = luna_elab.attribute_entries(pt, input, d, .source_order = true)! {
+        _ => return error codegen.failure(fc, d, "pipeline attributes", "invalid attribute object"),
+    }
+    let count = fc.pool.extra_word(entries, 0usize).ok_or(DriverErr.CompilationFailed)!.as(usize);
+    for i in 0usize..count {
+        let key? = SymId.new(fc.pool.extra_word(entries, 1usize + i * 2usize).unwrap()) else { continue; }
+        let item = TermId.from_raw(fc.pool.extra_word(entries, 2usize + i * 2usize).unwrap()).unwrap();
+        check_entry(fc, owner, result.ref, fc.strings.get(key).unwrap_or(""), item)! {
+            _ => {
+                let name = fc.strings.get(key).unwrap_or("");
+                let reason = std.fmt.format("invalid or unsupported request for {}", name);
+                return error codegen.failure(fc, d, "pipeline attributes", reason.as_str());
+            },
+        }
+    }
+    result
+}
+
+-- .flres keeps FCU declaration offsets stable. Put strings in the key
+-- column so the loader relocates them through the destination string pool.
+const POLICY_PROFILE: u32 = 512u32;
+const POLICY_JOINT: u32 = 513u32;
+const POLICY_SECTION: u32 = 514u32;
+const POLICY_GROUP: u32 = 515u32;
+const POLICY_ALIGN: u32 = 516u32;
+const POLICY_FRAME: u32 = 517u32;
+const POLICY_FLAGS: u32 = 518u32;
+
+fn publish_policy(
+    fc: *Fcu,
+    records: *Vec<luna_resolve.FlresProtocolEntry>,
+    d: DeclId,
+    policy: Policy,
+) -> !DriverErr void {
+    if policy.profile is p? do {
+        let sym = intern_str(fc, p'tag_name)!;
+        records.push(luna_resolve.FlresProtocolEntry { kind: POLICY_PROFILE, decl: d, key: sym });
+    }
+    if policy.joint is mode? do {
+        let sym = intern_str(fc, mode'tag_name)!;
+        records.push(luna_resolve.FlresProtocolEntry { kind: POLICY_JOINT, decl: d, key: sym });
+    }
+    if policy.section is sym? do {
+        records.push(luna_resolve.FlresProtocolEntry { kind: POLICY_SECTION, decl: d, key: sym });
+    }
+    if policy.group is sym? do {
+        records.push(luna_resolve.FlresProtocolEntry { kind: POLICY_GROUP, decl: d, key: sym });
+    }
+    if policy.align_section is n? do {
+        records.push(luna_resolve.FlresProtocolEntry { kind: POLICY_ALIGN, decl: d, key: SymId.empty, aux: n });
+    }
+    if policy.max_frame is n? do {
+        records.push(luna_resolve.FlresProtocolEntry { kind: POLICY_FRAME, decl: d, key: SymId.empty, aux: n });
+    }
+    var flags = policy.hint match {
+        .always => 1u32,
+        .never => 2u32,
+        _ => 0u32,
+    }
+    if policy.cold {
+        flags += 4u32;
+    }
+    if policy.naked {
+        flags += 8u32;
+    }
+    if flags != 0u32 {
+        records.push(luna_resolve.FlresProtocolEntry { kind: POLICY_FLAGS, decl: d, key: SymId.empty, aux: flags });
+    }
+}
+
+fn restore_policy(
+    fc: *Fcu,
+    policies: *HashMap<DeclId, Policy>,
+    record: luna_resolve.FlresProtocolEntry,
+) -> bool {
+    let d = record.decl;
+    var p = policies.get(d).unwrap_or(Policy {});
+    let n = record.aux;
+    let name = fc.strings.get(record.key).unwrap_or("");
     when {
-        key_name == "__flurry_pipeline_profile" => {
-            let s = scalar_as_str(val);
-            if OptProfile.parse(s) is p? do {
-                plan.profile.* = p;
-            } else {
-                return error DriverErr.CompilationFailed;
+        record.kind == POLICY_PROFILE => {
+            let value? = OptProfile.parse(name) else { return false; }
+            return false while p.profile.is_some();
+            p.profile = value;
+        },
+        record.kind == POLICY_JOINT => {
+            let value? = JointRaSchedMode.parse(name) else { return false; }
+            return false while p.joint.is_some();
+            p.joint = value;
+        },
+        record.kind == POLICY_SECTION => {
+            return false while p.section.is_some() or (validate_section_name(name) matches error _);
+            p.section = record.key;
+        },
+        record.kind == POLICY_GROUP => {
+            return false while p.group.is_some() or name.is_empty();
+            p.group = record.key;
+        },
+        record.kind == POLICY_ALIGN => {
+            return false while p.align_section.is_some() or (validate_section_align(n.as(usize)) matches error _);
+            p.align_section = n;
+        },
+        record.kind == POLICY_FRAME => {
+            return false while p.max_frame.is_some() or n == 0u32;
+            p.max_frame = n;
+        },
+        record.kind == POLICY_FLAGS => {
+            return false while n == 0u32 or n >= 16u32 or n % 4u32 == 3u32
+                or p.cold or p.naked or p.hint != .normal;
+            p.cold = n'bitvec[2..3].as(u32) != 0u32;
+            p.naked = n'bitvec[3..4].as(u32) != 0u32;
+            p.hint = (n % 4u32) match {
+                1u32 => InlineHint.always,
+                2u32 => InlineHint.never,
+                _ => InlineHint.normal,
             }
         },
-        key_name == "__flurry_pipeline_joint_ra_sched" => {
-            let s = scalar_as_str(val);
-            if JointRaSchedMode.parse(s) is m? do {
-                plan.joint_ra_sched.* = m;
-            } else {
-                return error DriverErr.CompilationFailed;
-            }
-        },
-        key_name == "__flurry_codegen_max_frame" => {
-            let bytes? = scalar_as_u32(val) else { return error DriverErr.CompilationFailed; }
-            plan.set_max_frame(bytes)! {
-                _ => return error DriverErr.CompilationFailed,
-            }
-        },
-        key_name == "__flurry_pipeline_section" => {
-            let sec = strip_quotes(scalar_as_str(val));
-            validate_section_name(sec)! {
-                _ => return error DriverErr.CompilationFailed,
-            }
-            plan.section.* = intern_str(fc, sec)!;
-        },
-        key_name == "__flurry_pipeline_align_section" => {
-            let align? = scalar_as_u32(val) else { return error DriverErr.CompilationFailed; }
-            plan.set_section_align(align.as(usize))! {
-                _ => return error DriverErr.CompilationFailed,
-            }
-        },
-        key_name == "__flurry_naked" => {
-            let enabled = val match {
-                .flag(b) => b,
-                .none => true,
-                _ => scalar_as_str(val) == "true",
-            }
-            if enabled {
-                plan.is_naked.* = true;
-            }
-        },
-        key_name == "__flurry_pipeline_hydrate_group" => {
-            let gname = strip_quotes(scalar_as_str(val));
-            let gid = groups.intern(fc, gname)!;
-            plan.hydrate_group.* = gid;
-            plan.has_explicit_group.* = true;
-        },
-        key_name == "__flurry_pipeline_project" or key_name == "__flurry_compilation_project" => {
-            let dname = strip_quotes(scalar_as_str(val));
-            let dom = when {
-                dname == "wasm.plugin" or dname == "wasm_plugin" => DomainId.WASM_PLUGIN,
-                dname == "llvm.oracle" or dname == "llvm_oracle" => DomainId.LLVM_ORACLE,
-                else => DomainId.HOST_NATIVE,
-            }
-            plan.set_route_same_scope(dom)! {
-                _ => return error DriverErr.CompilationFailed,
-            }
-        },
-        key_name == "__flurry_inline" or key_name == "__flurry_inline_hint" => {
-            let h = scalar_as_str(val);
-            when {
-                h == "always" => inline_hint.* = .always,
-                h == "never" => inline_hint.* = .never,
-                h == "cold" => inline_hint.* = .cold,
-                else => {},
-            }
-        },
-        key_name == "__flurry_cold" => {
-            if val is .flag(enabled) do {
-                if enabled {
-                    inline_hint.* = .cold;
-                }
-            }
-        },
-        key_name == "__flurry_inline_always" => {
-            inline_hint.* = .always;
-        },
-        key_name == "__flurry_inline_never" => {
-            inline_hint.* = .never;
-        },
-        else => {},
+        else => return false,
     }
-}
-
--- Locate the 1-based call-node child index matching a constructor parameter by name (fixes P1-2).
-fn find_param_call_child_index(h: *FileHir, owner_node: HirNodeId, param_name: SymId) -> ?usize {
-    let root = h.node(owner_node)?;
-    var param_pos = 0usize;
-    for i in 0usize..root.children.len_usize() {
-        let cid = h.child(owner_node, i)?;
-        let cn = h.node(cid)?;
-        continue while not (cn.element matches .clause(.parameter));
-        if cn.name is n? do {
-            if n == param_name {
-                return 1usize + param_pos;
-            }
-        }
-        param_pos += 1usize;
-    }
-    null
-}
-
--- Inspect a verified `attrs` package constructor body's returned `object_expr` to obtain
--- its canonical `__flurry_*` keys and bind either constant fields or positional call arguments.
-fn apply_official_constructor(
-    fc: *Fcu,
-    sources: *pipeline_session.Sources,
-    owner_decl: DeclId,
-    attrs_decl: DeclId,
-    call_node: HirNodeId,
-    called: bool,
-    plan: *AugmentPlan,
-    inline_hint: *InlineHint,
-    groups: *HydrateGroupTable,
-) -> !DriverErr void
-where
-    requires separated(fc, union_view(plan, inline_hint, groups))
-        and separated(sources, fc)
-        and separated(sources, groups),
-{
-    let call_input? = sources.input(owner_decl) else { return error DriverErr.CompilationFailed; }
-    let source? = call_input.for_decl(attrs_decl) else { return; }
-    let owner? = source.owner(attrs_decl) else { return; }
-    let h = source.hir;
-    let body? = owner.body else { return; }
-    var obj = body;
-    if expr_tag_of(h, body) == .block_expr {
-        return while h.node(body).unwrap().children.len() != 1u32;
-        obj = h.child(body, 0usize).unwrap();
-    }
-    return while expr_tag_of(h, obj) != .object_expr;
-
-    let n_fields = h.node(obj).unwrap().children.len_usize();
-    for i in 0usize..n_fields {
-        let field = h.child(obj, i).unwrap();
-        let key_sym? = h.node(field).unwrap().name else { continue; }
-        let key_name = fc.strings.get(key_sym).unwrap_or("");
-        let rhs? = h.child(field, 0usize) else { continue; }
-        let rhs_tag = expr_tag_of(h, rhs);
-        let scalar = if rhs_tag == .resolved_param and called {
-            let arg_child_idx = if h.node(rhs).and_then(|n| n.name) is pname? do {
-                find_param_call_child_index(h, owner.node, pname).unwrap_or(1usize)
-            } else {
-                1usize
-            }
-            if call_input.hir.child(call_node, arg_child_idx) is arg? do {
-                eval_attr_expr(fc, call_input, arg)
-            } else {
-                AttrScalar.none
-            }
-        } else {
-            eval_attr_expr(fc, source, rhs)
-        }
-        apply_official_key(fc, plan, inline_hint, groups, key_name, scalar)!;
-    }
-}
-
-fn scan_owner_attrs(
-    fc: *Fcu,
-    sources: *pipeline_session.Sources,
-    decl: DeclId,
-    attrs_pkg: ?PackageId,
-    plan: *AugmentPlan,
-    inline_hint: *InlineHint,
-    groups: *HydrateGroupTable,
-) -> !DriverErr bool
-where
-    requires separated(fc, union_view(plan, inline_hint, groups))
-        and separated(sources, fc)
-        and separated(sources, groups),
-{
-    let input? = sources.input(decl) else { return false; }
-    let owner? = input.owner(decl) else { return true; }
-    let hir = input.hir;
-
-    -- 1. Direct config fields (`^{ __flurry_*: ... }`): only canonical `__flurry_*` keys accepted.
-    for i in 0usize..owner.configs.len_usize() {
-        let row = hir.edge(owner.configs, i).unwrap();
-        let key_sym? = hir.node(row).unwrap().name else { continue; }
-        let key_name = fc.strings.get(key_sym).unwrap_or("");
-        let rhs? = hir.child(row, 0usize) else { continue; }
-        let val = eval_attr_expr(fc, input, rhs);
-        apply_official_key(fc, plan, inline_hint, groups, key_name, val)!;
-    }
-
-    -- 2. Attribute prefixes (inner defaults first, outer overrides second).
-    for i in 0usize..owner.attrs.len_usize() {
-        let attr = hir.edge(owner.attrs, owner.attrs.len_usize() - i - 1usize).unwrap();
-        let expr? = hir.child(attr, 0usize) else { continue; }
-        let tag? = expr_tag_of(hir, expr) else { continue; }
-        tag match {
-            .object_expr => {
-                let n_children = hir.node(expr).unwrap().children.len_usize();
-                for j in 0usize..n_children {
-                    let field = hir.child(expr, j).unwrap();
-                    let key_sym? = hir.node(field).unwrap().name else { continue; }
-                    let key_name = fc.strings.get(key_sym).unwrap_or("");
-                    let rhs? = hir.child(field, 0usize) else { continue; }
-                    let val = eval_attr_expr(fc, input, rhs);
-                    apply_official_key(fc, plan, inline_hint, groups, key_name, val)!;
-                }
-            },
-            .call => {
-                if attrs_pkg is pkg? do {
-                    if hir.child(expr, 0usize) is callee? do {
-                        if resolve_official_attrs_decl(fc, input, pkg, callee) is target_decl? do {
-                            apply_official_constructor(
-                                fc,
-                                sources,
-                                decl,
-                                target_decl,
-                                expr,
-                                true,
-                                plan,
-                                inline_hint,
-                                groups,
-                            )!;
-                        }
-                    }
-                }
-            },
-            .projection or .path or .resolved_def => {
-                if attrs_pkg is pkg? do {
-                    if resolve_official_attrs_decl(fc, input, pkg, expr) is target_decl? do {
-                        apply_official_constructor(
-                            fc,
-                            sources,
-                            decl,
-                            target_decl,
-                            expr,
-                            false,
-                            plan,
-                            inline_hint,
-                            groups,
-                        )!;
-                    }
-                }
-            },
-            _ => {},
-        }
-    }
+    let _ = policies.insert(d, p);
     true
 }
 
-{-
-    Resolve an item's `AugmentPlan` and `InlineHint` in deterministic
-    `session defaults -> enclosing package/module scopes -> item` merge order.
--}
 fn resolve_item_attrs(
     fc: *Fcu,
     unit: *IirUnit,
@@ -1395,84 +1151,35 @@ fn resolve_item_attrs(
 where
     requires separated(fc, union_view(groups, bindings)) and separated(bindings, groups),
 {
-    var merged_plan = AugmentPlan.new();
-    merged_plan.profile = profile_for_options(backend, opts);
-    merged_plan.route_domain = domain_for_backend(backend);
-
-    var hint = if unit.link_attrs.is_cold.* { InlineHint.cold } else { InlineHint.normal }
-    let decl = unit.key.decl.*;
-    var is_default_plan = true;
-
-    if bindings.pipeline.sources is srcs? do {
-        if srcs.input(decl) is input? do {
-            -- Fast path for attribute-less top-level declarations: avoid Vec + AugmentPlan merge churn.
-            if input.for_decl(decl) is fast_file? do {
-                if fast_file.owner(decl) is fast_owner? do {
-                    if
-                        fast_owner.lexical_parent.is_none()
-                            and fast_owner.configs.len_usize() == 0usize
-                            and fast_owner.attrs.len_usize() == 0usize
-                    {
-                        return ResolvedItemAttrs {
-                            plan: merged_plan,
-                            inline_hint: hint,
-                            is_default_plan: true,
-                        }
-                    }
-                }
-            }
-
-            is_default_plan = false;
-            let attrs_pkg = package_for_attrs(input);
-
-            -- Collect lexical scope chain from item up to outermost enclosing module/package,
-            -- then merge outermost -> innermost so child overrides follow Proposal 0013 §二.2.
-            var chain = Vec<DeclId>.new();
-            var cursor: ?DeclId = decl;
-            var guard = 0usize;
-            while cursor is cur? do {
-                break while guard >= 32usize;
-                chain.push(cur);
-                guard += 1usize;
-                if input.for_decl(cur) is cfile? do {
-                    if cfile.owner(cur) is cowner? do {
-                        if cowner.lexical_parent is parent_raw? do {
-                            cursor = cfile.relocate(parent_raw);
-                        } else {
-                            cursor = null;
-                        }
-                    } else {
-                        cursor = null;
-                    }
-                } else {
-                    cursor = null;
-                }
-            }
-
-            var idx = chain.len();
-            while idx > 0usize {
-                idx -= 1usize;
-                let scope_decl = chain.get(idx).unwrap();
-                var scope_plan = AugmentPlan.new();
-                let found =
-                    scan_owner_attrs(fc, srcs, scope_decl, attrs_pkg, scope_plan.ref, hint.ref, groups)!;
-                if found {
-                    merged_plan = AugmentPlan.merge_child(merged_plan.ref, scope_plan.ref)! {
-                        _ =>
-                            return error codegen
-                                .failure(
-                                    fc,
-                                    decl,
-                                    "pipeline attributes",
-                                    "conflicting pipeline augment plan",
-                                ),
-                    }
-                }
-            }
-        }
+    let d = unit.key.decl.*;
+    let policy = bindings.pipeline.policies.get(d).unwrap_or(Policy {});
+    var plan = AugmentPlan.new();
+    plan.route_domain = domain_for_backend(backend);
+    plan.profile = policy.profile.unwrap_or(profile_for_options(backend, opts));
+    plan.joint_ra_sched = policy.joint;
+    plan.section = policy.section;
+    if policy.cold and policy.section.is_none() {
+        plan.section = intern_str(fc, ".text.cold")!;
     }
-
-    ResolvedItemAttrs { plan: merged_plan, inline_hint: hint, is_default_plan: is_default_plan }
+    if policy.hint == .always or policy.hint == .never {
+        plan.inline_request = policy.hint == .always;
+    }
+    plan.align_section = policy.align_section;
+    plan.max_frame_bytes = policy.max_frame;
+    plan.is_naked = policy.naked;
+    if policy.group is name? do {
+        if fc.strings.get(name) != "primary" {
+            plan.hydrate_group = groups.intern(name)!;
+            plan.group_name = name;
+        }
+        plan.has_explicit_group = true;
+    }
+    let hint = if policy.hint == .normal and (policy.cold or unit.link_attrs.is_cold.*) {
+        InlineHint.cold
+    } else {
+        policy.hint
+    }
+    ResolvedItemAttrs { plan: plan, inline_hint: hint, is_default_plan: policy.is_empty() }
 }
 
 fn check_mounted_call_policy(fixture: str, source: str) {

@@ -450,6 +450,21 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where use std.mem.alloc_bindin
         self.decls.field_alignment(id, index)
     }
 
+    -- Image headers are lazy. Never interpret an unvisited page as proof
+    -- of absence. In a source-only session avoid walking every type tree
+    -- when there is no volatile storage anywhere in the declarations.
+    pub fn may_have_volatile_storage(*self) -> bool =
+        not self.mounted_images.is_empty() or self.decls.published.volatile_present.load(.acquire) != 0u32;
+
+    pub fn field_is_volatile(*self, id: DeclId, index: usize) -> bool {
+        if self.upstream(id) is img? do {
+            return img.field_is_volatile(id.raw_u32() - img.decl_base.*, index)! {
+                _ => return true,
+            }
+        }
+        self.decls.field_is_volatile(id, index)
+    }
+
     pub fn field_is_public(*self, id: DeclId, index: usize) -> bool {
         if self.upstream(id) is img? do {
             let (_, visible) = img.field_identity(self.pool, id.raw_u32() - img.decl_base.*, index)! {
@@ -546,6 +561,42 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where use std.mem.alloc_bindin
     pub spec fn body_cache_view(*self) -> MemoryView =
         union_view(self.decls.storage.payload().mounted_body_buffers(), self.pool.bindings_view());
 
+    -- Verification can inspect a mounted helper while other body views
+    -- remain live. Relocate its identities without replacing any cache slot.
+    pub fn decode_upstream_body(*self, id: DeclId) -> &self &self.pool !FlimgErr ?BodyIr
+    where
+        outcomes read(self) and self.pool.bindings_outcomes(alloc),
+    {
+        let img? = self.upstream(id) else { return null; }
+        let local_idx = id.raw_u32() - img.decl_base.*;
+        let mapped? = img.body(local_idx)! else { return null; }
+        var src = MappedBodySource<A, alloc> { mapped: mapped, pool: self.pool }
+        let body = BodyIr.read_words(src.ref)! {
+            FlimgErr.InvalidMagic => return error FlimgErr.InvalidMagic,
+            FlimgErr.UnsupportedVersion => return error FlimgErr.UnsupportedVersion,
+            FlimgErr.AbiHashMismatch => return error FlimgErr.AbiHashMismatch,
+            FlimgErr.HeaderChecksumMismatch => return error FlimgErr.HeaderChecksumMismatch,
+            FlimgErr.ChunkChecksumMismatch => return error FlimgErr.ChunkChecksumMismatch,
+            FlimgErr.SectionOutOfBounds => return error FlimgErr.SectionOutOfBounds,
+            FlimgErr.UnalignedSection => return error FlimgErr.UnalignedSection,
+            FlimgErr.IoFailed => return error FlimgErr.IoFailed,
+            FlimgErr.ChunkTableChecksumMismatch => return error FlimgErr.ChunkTableChecksumMismatch,
+            FlimgErr.PackageMerkleMismatch => return error FlimgErr.PackageMerkleMismatch,
+            FlimgErr.InvalidSectionOrder => return error FlimgErr.InvalidSectionOrder,
+            FlimgErr.InvalidHandle => return error FlimgErr.InvalidHandle,
+            FlimgErr.InvalidTerm => return error FlimgErr.InvalidTerm,
+            FlimgErr.NonPersistentTerm => return error FlimgErr.NonPersistentTerm,
+            FlimgErr.ImageTooLarge => return error FlimgErr.ImageTooLarge,
+            FlimgErr.InvalidRecord => return error FlimgErr.InvalidRecord,
+            FlimgErr.MissingImport => return error FlimgErr.MissingImport,
+            FlimgErr.LaneExhausted => return error FlimgErr.LaneExhausted,
+            _ => return error FlimgErr.InvalidRecord,
+        }
+        return error FlimgErr.InvalidRecord while body.owner != id
+            or src.pos != mapped.words.len() / 4usize;
+        body
+    }
+
     -- Read a local body or demand-decode and cache an upstream .flimg body.
     -- Upstream body chunks remain unverified until first accessed.
     -- Decoding relocates term identities through the immutable mounted
@@ -559,37 +610,7 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where use std.mem.alloc_bindin
             return hit;
         }
 
-        let decoded = do {
-            let img? = self.upstream(id) else { return null; }
-            let local_idx = id.raw_u32() - img.decl_base.*;
-            let mapped? = img.body(local_idx)! else { return null; }
-            var src = MappedBodySource<A, alloc> { mapped: mapped, pool: self.pool }
-            let body = BodyIr.read_words(src.ref)! {
-                FlimgErr.InvalidMagic => return error FlimgErr.InvalidMagic,
-                FlimgErr.UnsupportedVersion => return error FlimgErr.UnsupportedVersion,
-                FlimgErr.AbiHashMismatch => return error FlimgErr.AbiHashMismatch,
-                FlimgErr.HeaderChecksumMismatch => return error FlimgErr.HeaderChecksumMismatch,
-                FlimgErr.ChunkChecksumMismatch => return error FlimgErr.ChunkChecksumMismatch,
-                FlimgErr.SectionOutOfBounds => return error FlimgErr.SectionOutOfBounds,
-                FlimgErr.UnalignedSection => return error FlimgErr.UnalignedSection,
-                FlimgErr.IoFailed => return error FlimgErr.IoFailed,
-                FlimgErr.ChunkTableChecksumMismatch => return error FlimgErr.ChunkTableChecksumMismatch,
-                FlimgErr.PackageMerkleMismatch => return error FlimgErr.PackageMerkleMismatch,
-                FlimgErr.InvalidSectionOrder => return error FlimgErr.InvalidSectionOrder,
-                FlimgErr.InvalidHandle => return error FlimgErr.InvalidHandle,
-                FlimgErr.InvalidTerm => return error FlimgErr.InvalidTerm,
-                FlimgErr.NonPersistentTerm => return error FlimgErr.NonPersistentTerm,
-                FlimgErr.ImageTooLarge => return error FlimgErr.ImageTooLarge,
-                FlimgErr.InvalidRecord => return error FlimgErr.InvalidRecord,
-                FlimgErr.MissingImport => return error FlimgErr.MissingImport,
-                FlimgErr.LaneExhausted => return error FlimgErr.LaneExhausted,
-                _ => return error FlimgErr.InvalidRecord,
-            }
-            return error FlimgErr.InvalidRecord while body.owner != id
-                or src.pos != mapped.words.len() / 4usize;
-            body
-        }
-
+        let decoded? = self.decode_upstream_body(id)! else { return null; }
         let reader = self.install_upstream_body(id, decoded)! {
             _ => return error FlimgErr.ImageTooLarge,
         }

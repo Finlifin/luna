@@ -16,13 +16,23 @@ use std.collections.HashMap;
 use std.prelude.*;
 use std.sync.{RwLock, Send, Sync}
 
+-- The dependency graph tracks the declaration's source revision. A
+-- session-local hit must additionally prove its selected code is unchanged.
+struct MemoRead {
+    edge: Observation,
+    formed: ?Digest128,
+}
+
+derive Clone, Copy for MemoRead;
+
 struct MemoizedCall {
     session: u64,
     decl: DeclId,
     revision: Digest128,
+    formed: Digest128,
     args: Vec<TermId>,
     deps: Vec<Observation>,
-    observed: Vec<Observation>,
+    observed: Vec<MemoRead>,
     result: TermId,
     steps: u64,
     limits: VmBudget,
@@ -131,24 +141,33 @@ fn count_entries(storage: *Entries) -> usize = storage.calls.len();
 struct Hit {
     result: TermId,
     cost: u64,
-    observed: Vec<Observation>,
+    observed: Vec<MemoRead>,
 }
 
 -- Release the table guard before validating provider state. A handler can
 -- legitimately suspend for another query that enters the same memo table.
 fn valid(hit: *Hit) -> #comptime_host_observe bool {
     for i in 0usize..hit.observed.len() {
-        let edge = hit.observed.get(i).unwrap();
-        let .ready(flag) = comptime_host_observe(.validate_dependency(edge))# else { return false; }
+        let read = hit.observed.get(i).unwrap();
+        let request = engine.HostObserveReq.validate_dependency { edge: read.edge, formed: read.formed }
+        let .ready(flag) = comptime_host_observe(request)# else { return false; }
         return false while flag != val.ComptimeVal.TRUE;
     }
     true
 }
 
+-- Optional work is bounded independently of the source program's VM
+-- limits. Only exact, closed, pool-local snapshots are probed. A user
+-- equality or hashing method is never run as part of the probe.
+const MAX_PROBE_WORDS: usize = 65_536usize;
+const MAX_PROBE_ROWS: usize = 1_024usize;
+const MAX_PROBE_CHAIN: usize = 16usize;
+
 struct Query {
     session: u64,
     decl: DeclId,
     revision: Digest128,
+    formed: Digest128,
     args: Slice<TermId>,
     deps: *Vec<Observation>,
     limits: VmBudget,
@@ -160,6 +179,10 @@ impl Query {
         var h = StableHasher.new();
         h.write_u64(self.session.*);
         h.write_u32(self.decl.*.raw_u32());
+        let bytes = self.formed.*.bytes;
+        for i in 0usize..16usize {
+            h.write_u8(bytes[i].*);
+        }
         for i in 0usize..args.len() {
             h.write_u32(args[i].*.raw_u32());
         }
@@ -171,7 +194,8 @@ impl Query {
         let deps = self.deps.*.as_slice();
         return false while self.session.* != entry.session.*
             or self.decl.* != entry.decl.*
-            or self.revision.* != entry.revision.*;
+            or self.revision.* != entry.revision.*
+            or self.formed.* != entry.formed.*;
         let cap = entry.limits.*;
         let here = self.limits.*;
         return false while cap.max_arena_bytes != here.max_arena_bytes
@@ -190,7 +214,8 @@ impl Query {
 
     fn find(*self, storage: *Entries, hash: u64) -> ?usize {
         var slot = storage.heads.get(hash);
-        while slot is current? do {
+        for _ in 0usize..MAX_PROBE_CHAIN {
+            let current = slot?;
             let entry = storage.calls.get_ref(current).unwrap();
             return current while self.same(entry);
             slot = entry.next.*;
@@ -203,7 +228,13 @@ impl Query {
         let storage = unsafe { guard.as_ptr() }
         let i = self.find(storage, hash)?;
         let entry = storage.calls.get_ref(i).unwrap();
-        var observed = Vec<Observation>.with_capacity(entry.observed.len());
+        -- Tier 1 also derives a per-frame fuel limit from the initial
+        -- step allowance. Replay only at an equal or larger allowance.
+        -- In particular, do not even validate reads after a possible
+        -- earlier failure. The VM must produce the exact failing prefix.
+        return null while self.limits.max_steps.* < entry.limits.max_steps.*
+            or self.limits.max_steps.* < entry.steps.*;
+        var observed = Vec<MemoRead>.with_capacity(entry.observed.len());
         observed.extend_from_slice(entry.observed.as_slice());
         Hit { result: entry.result.*, cost: entry.steps.*, observed: observed }
     }
@@ -214,21 +245,32 @@ impl Query {
         hash: u64,
         result: TermId,
         steps: u64,
-        edges: Slice<Observation>,
+        edges: Slice<MemoRead>,
     ) {
         let guard = cache.entries.write();
         self.insert(guard.as_ptr(), hash, result, steps, edges)
     }
 
-    fn insert(*self, storage: *Entries, hash: u64, result: TermId, steps: u64, edges: Slice<Observation>) {
-        var observed = Vec<Observation>.with_capacity(edges.len());
+    fn insert(*self, storage: *Entries, hash: u64, result: TermId, steps: u64, edges: Slice<MemoRead>) {
+        var observed = Vec<MemoRead>.with_capacity(edges.len());
         observed.extend_from_slice(edges);
         if self.find(storage, hash) is i? do {
             let entry = storage.calls.get_ref(i).unwrap();
+            entry.limits.* = self.limits.*;
             entry.result.* = result;
             entry.steps.* = steps;
             entry.observed.* = observed;
             return;
+        }
+
+        -- Bound insertion too. A full collision chain must not grow
+        -- indefinitely while its older entries are out of probe range.
+        var slot = storage.heads.get(hash);
+        var count = 0usize;
+        while slot is current? do {
+            count += 1usize;
+            return while count >= MAX_PROBE_CHAIN;
+            slot = storage.calls.get_ref(current).unwrap().next.*;
         }
 
         let mut_args = self.args.*;
@@ -247,6 +289,7 @@ impl Query {
                     session: self.session.*,
                     decl: self.decl.*,
                     revision: self.revision.*,
+                    formed: self.formed.*,
                     args: args,
                     deps: deps,
                     observed: observed,
@@ -272,6 +315,7 @@ struct ClosedChecker {
     used: usize = 0usize,
     seen: HashMap<u32, u8>,
     visits: usize = 0usize,
+    remaining: usize = MAX_PROBE_WORDS,
 }
 
 impl ClosedChecker {
@@ -297,8 +341,9 @@ impl ClosedChecker {
     }
 
     fn check_height(*self, term: TermId, depth: usize) -> ?u8 {
+        return null while depth > MAX_CLOSED_DEPTH or self.remaining.* == 0usize;
+        self.remaining.* -= 1usize;
         self.visits.* += 1usize;
-        return null while depth > MAX_CLOSED_DEPTH;
         let raw = term.raw_u32();
         if self.lookup(raw) is cached? do {
             return null while depth + cached.as(usize) > MAX_CLOSED_DEPTH;
@@ -327,6 +372,8 @@ impl ClosedChecker {
 
         let extra_len = pool.extra_slice(term).len_usize();
         return 0u8 while extra_len == 0usize;
+        return null while extra_len > self.remaining.*;
+        self.remaining.* -= extra_len;
 
         var has_child = false;
         var max_child: u8 = 0u8;
@@ -386,7 +433,7 @@ where
     for i in 0usize..replay.len() {
         pt.observe(replay.get(i).unwrap());
     }
-    var observed = Vec<Observation>.new();
+    var observed = Vec<MemoRead>.new();
     let answer =
         compute(
             cache,
@@ -401,7 +448,7 @@ where
             .local = pt.pool_local,
         )#;
     for i in 0usize..observed.len() {
-        pt.observe(observed.get(i).unwrap());
+        pt.observe(observed.get(i).unwrap().edge);
     }
     answer
 }
@@ -414,7 +461,7 @@ fn compute(
     budget: *VmBudget,
     revision: Digest128,
     deps: *Vec<Observation>,
-    observed: *Vec<Observation>,
+    observed: *Vec<MemoRead>,
     .instance: ?TermId = null,
     .local: ?*luna_pool.PoolLocal = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId {
@@ -423,7 +470,11 @@ fn compute(
     let flags = body.flags.*;
     -- Generic instantiations bind lexical type parameters outside `args` and
     -- must never enter or read the uninstantiated declaration memo table.
-    var eligible = instance.is_none() and not flags.has_runtime_envs and not ty.has_runtime_env();
+    var eligible = instance.is_none()
+        and not flags.has_runtime_envs
+        and not ty.has_runtime_env()
+        and args.len() <= MAX_PROBE_ROWS
+        and deps.len() <= MAX_PROBE_ROWS;
 
     if eligible and not args.is_empty() {
         var checker = ClosedChecker.new(pool);
@@ -435,6 +486,8 @@ fn compute(
         }
     }
 
+    let formed: ?Digest128 = if eligible { bc_cache.body_digest(body, .probe = true) } else { null }
+    eligible = formed.is_some();
     let session = pool.session_id();
     let decl = body.owner.*;
     let limits = budget.*;
@@ -442,21 +495,17 @@ fn compute(
         session: session,
         decl: decl,
         revision: revision,
+        formed: formed.unwrap_or(Digest128.ZERO),
         args: args,
         deps: deps,
         limits: limits,
     }
 
-    let hash = key.hash();
+    let hash = if eligible { key.hash() } else { 0u64 }
     if eligible {
         if key.lookup(cache, hash) is hit? do {
             if (valid(hit.ref)#) {
                 observed.extend_from_slice(hit.observed.as_slice());
-
-                if budget.max_steps.* < hit.cost {
-                    budget.max_steps.* = 0u64;
-                    return error ComptimeErr.StepBudgetExhausted;
-                }
 
                 budget.max_steps.* -= hit.cost;
                 return hit.result;
@@ -475,7 +524,7 @@ fn compute(
     let compiled = flags.has_loops or body.expr_count() > 64usize;
 
     if compiled {
-        code = cache.get_or_compile_bc_local(session, body, .revision = revision)!;
+        code = cache.get_or_compile_bc_local(session, body, .revision = formed, .instance = instance)!;
     }
 
     var vm = Vm.new(pool, budget.*, .workspace = cache, .local = local);
@@ -496,16 +545,20 @@ fn compute(
     }
 
     budget.max_steps.* -= vm.spent;
+    if output is value! do {
+        vm.ref.observe_escaping_build_origins(value)#;
+    }
     let replayable = vm.replayable;
     let spent = vm.spent;
     observed.extend_from_slice(vm.observed.as_slice());
 
     let term = vm.finish(output, result_type, cache)!;
-    if eligible and replayable and closed(pool, term) {
+    if eligible and replayable and observed.len() <= MAX_PROBE_ROWS and closed(pool, term) {
         let published = Query {
             session: session,
             decl: decl,
             revision: revision,
+            formed: formed.unwrap(),
             args: saved_args.as_slice(),
             deps: deps,
             limits: limits,

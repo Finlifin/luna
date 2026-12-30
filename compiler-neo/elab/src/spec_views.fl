@@ -4079,7 +4079,8 @@ test spec_views_follow_bound_addresses_and_fields {
     let source =
         "pub const convert = .mem_addr_ptr'builtin; "
         "pub spec fn from_bits(x:usize) -> *T where T { convert(x) } "
-        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "const a_as_cell = .lang_as_cell'builtin; "
+        "^a_as_cell pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
         "pub spec fn write(...views:MemoryView) -> MemoryEffect; "
         "pub struct Blob { addr: usize, } "
@@ -4098,7 +4099,8 @@ test nested_spec_pointer_keeps_its_intermediate_pointee_and_fields {
     let source =
         "pub const convert = .mem_addr_ptr'builtin; "
         "pub spec fn from_bits(x:usize) -> *T where T { convert(x) } "
-        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "const a_as_cell = .lang_as_cell'builtin; "
+        "^a_as_cell pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
         "pub spec fn write(...views:MemoryView) -> MemoryEffect; "
         "pub struct Payload { head:u32, tail:u32, } "
@@ -4129,7 +4131,8 @@ test nested_spec_pointer_keeps_its_intermediate_pointee_and_fields {
 test transparent_spec_results_apply_the_declared_view_conversion {
     var code = 0u16;
     let source =
-        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "const a_as_cell = .lang_as_cell'builtin; "
+        "^a_as_cell pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
         "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
         "spec fn region(p:*u8) -> MemoryView { p } "
@@ -4149,7 +4152,8 @@ fn assert_selected_cell(body: *BodyIr, id: ExprId) {
 test implicit_cells_in_forwarded_results_and_match_arms_select_the_same_field {
     var code = 0u16;
     let source =
-        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "const a_as_cell = .lang_as_cell'builtin; "
+        "^a_as_cell pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
         "struct Pair { left:*u8, right:*u8, } "
         "impl AsCell for Pair { spec fn as_cell(self) -> MemoryView { self.right'refcell } } "
@@ -4258,7 +4262,8 @@ test generic_method_contract_uses_the_impl_quote_slot {
 test forwarded_refcell_selector_keeps_both_actual_bounds {
     var code = 0u16;
     let source =
-        "pub struct Range where T { pub start:T, pub end:T, } "
+        "const a_range = .lang_range'builtin; "
+        "^a_range pub struct Range where T { pub start:T, pub end:T, } "
         "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
         "struct Inner { p:*u8, } impl Inner { "
         "spec fn part(*self, a:usize, b:usize) -> MemoryView { self.p.*'refcell(a..b) } } "
@@ -4287,7 +4292,8 @@ test forwarded_refcell_selector_keeps_both_actual_bounds {
 test receiver_only_forwarding_keeps_nested_refcell_selector {
     var code = 0u16;
     let source =
-        "pub struct Range where T { pub start:T, pub end:T, } "
+        "const a_range = .lang_range'builtin; "
+        "^a_range pub struct Range where T { pub start:T, pub end:T, } "
         "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
         "struct Inner { p:*u8, } impl Inner { "
         "spec fn part(*self) -> MemoryView { self.p.*'refcell(0usize..2usize) } } "
@@ -4362,7 +4368,8 @@ test published_spec_union_preserves_all_and_only_forwarded_inputs {
 test nominal_view_uses_the_selected_cell_projection {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let source =
-        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "const a_as_cell = .lang_as_cell'builtin; "
+        "^a_as_cell pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "pub struct Pair { left:*u8, right:*u8, } "
         "impl AsCell for Pair { spec fn as_cell(self) -> MemoryView { self.right'refcell } } "
         "impl AsCell for *Pair { spec fn as_cell(self) -> MemoryView { self.left'refcell } } "
@@ -4413,7 +4420,8 @@ test effect_conjunction_in_an_independent_spec_body_is_not_boolean {
 test direct_and_inherited_nominal_selectors_keep_the_same_cell_recipe {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let source =
-        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "const a_as_cell = .lang_as_cell'builtin; "
+        "^a_as_cell pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "pub struct Window where T { base:*T, len:usize, } "
         "impl AsCell for Window<T> where T { "
         "spec fn as_cell(self) -> MemoryView { self.base'refcell(0usize..self.len) } } "
@@ -4517,7 +4525,8 @@ test optional_projection_requires_a_borrowed_payload_and_empty_alternative {
 test forwarded_abstract_cells_keep_the_callers_witness {
     var code = 0u16;
     let source =
-        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "const a_as_cell = .lang_as_cell'builtin; "
+        "^a_as_cell pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
         "spec fn region(x:T) -> MemoryView where T :- AsCell { x } "
         "fn inspect(x:T) where T :- AsCell, outcomes read(region(x)) {}";
@@ -4572,7 +4581,8 @@ test cell_spec_views_expand_and_trait_default_outcomes_substitute_trait_params {
         "pub const nothing = .mem_empty_view'builtin; "
         "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
         "pub spec fn empty() -> MemoryEffect; "
-        "pub trait Eq where .Rhs: Type = Self { "
+        "const a_eq = .lang_eq'builtin; "
+        "^a_eq pub trait Eq where .Rhs: Type = Self { "
         "    spec fn eq_effect(*self, other: *Rhs) -> MemoryEffect = read(self'refcell, other'refcell); "
         "    fn eq(*self, other: *Rhs) -> bool where outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other); "
         "} "
@@ -4621,7 +4631,8 @@ test unoverridden_default_spec_fn_marks_used_spec_override_and_expands {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let src =
         "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
-        "pub trait Eq where .Rhs: Type = Self { "
+        "const a_eq = .lang_eq'builtin; "
+        "^a_eq pub trait Eq where .Rhs: Type = Self { "
         "    spec fn eq_effect(*self, other: *Rhs) -> MemoryEffect = read(self'refcell, other'refcell); "
         "    fn eq(*self, other: *Rhs) -> bool where outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other); "
         "} "
@@ -4664,7 +4675,8 @@ test inline_control_and_block_eq_effect_expands_and_preserves_deferred_inline_lo
     let src =
         "pub spec fn none() -> MemoryEffect; "
         "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
-        "pub trait Eq where .Rhs: Type = Self { "
+        "const a_eq = .lang_eq'builtin; "
+        "^a_eq pub trait Eq where .Rhs: Type = Self { "
         "    spec fn eq_effect(*self, other: *Rhs) -> MemoryEffect; "
         "    fn eq(*self, other: *Rhs) -> bool where outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other); "
         "} "
@@ -4738,7 +4750,8 @@ test expanded_spec_eq_effect_resolves_const_type_locals_and_rolls_back_open_inli
         "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
         "pub pure comptime fn Pick(i: usize) -> Type { u32 } "
         "pub spec fn ptr_of(comptime i: usize) -> *Pick(i); "
-        "pub trait Eq where .Rhs: Type = Self { "
+        "const a_eq = .lang_eq'builtin; "
+        "^a_eq pub trait Eq where .Rhs: Type = Self { "
         "    spec fn eq_effect(*self, other: *Rhs) -> MemoryEffect; "
         "    fn eq(*self, other: *Rhs) -> bool where outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other); "
         "} "
@@ -4830,7 +4843,8 @@ test expanded_spec_clears_spec_call_for_default_comptime_arguments {
         "    pub unsafe fn cast_ptr(self, comptime Dst: Type, comptime .align: usize = Type.align_of(Dst)) "
         "        -> &self *Dst { self.cast_ptr(Dst, .align = align) } "
         "} "
-        "pub trait Eq where .Rhs: Type = Self { "
+        "const a_eq = .lang_eq'builtin; "
+        "^a_eq pub trait Eq where .Rhs: Type = Self { "
         "    spec fn eq_effect(*self, other: *Rhs) -> MemoryEffect; "
         "    fn eq(*self, other: *Rhs) -> bool where outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other); "
         "} "
@@ -4916,11 +4930,13 @@ test expanded_spec_clears_spec_call_for_default_comptime_arguments {
 test expanded_block_eq_effect_lowers_nested_protocol_calls_without_call_simple {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let src =
-        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "const a_as_cell = .lang_as_cell'builtin; "
+        "^a_as_cell pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
         "pub spec fn read(...views: MemoryView) -> MemoryEffect; "
         "pub spec fn empty_effect() -> MemoryEffect; "
-        "pub trait Eq where .Rhs: Type = Self { "
+        "const a_eq = .lang_eq'builtin; "
+        "^a_eq pub trait Eq where .Rhs: Type = Self { "
         "    spec fn eq_effect(*self, other: *Rhs) -> MemoryEffect; "
         "    fn eq(*self, other: *Rhs) -> bool where outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other); "
         "} "
@@ -4995,7 +5011,8 @@ test expanded_block_eq_effect_lowers_nested_protocol_calls_without_call_simple {
     -- Negative control: `or` on `MemoryEffect` inside a block body is rejected with E2269.
     var bad_code = 0u16;
     let bad =
-        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "const a_as_cell = .lang_as_cell'builtin; "
+        "^a_as_cell pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
         "pub spec fn read(...views: MemoryView) -> MemoryEffect; "
         "spec fn invalid(a: *u32, b: *u32) -> MemoryEffect { var acc = read(a) or read(b); acc }";
@@ -5006,10 +5023,12 @@ test expanded_block_eq_effect_lowers_nested_protocol_calls_without_call_simple {
 test nested_parameterized_impl_eq_effect_binds_witness_impl_subst {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let src =
-        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "const a_as_cell = .lang_as_cell'builtin; "
+        "^a_as_cell pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
         "pub spec fn read(...views: MemoryView) -> MemoryEffect; "
-        "pub trait Eq where .Rhs: Type = Self { "
+        "const a_eq = .lang_eq'builtin; "
+        "^a_eq pub trait Eq where .Rhs: Type = Self { "
         "    spec fn eq_effect(*self, other: *Rhs) -> MemoryEffect; "
         "    fn eq(*self, other: *Rhs) -> bool where outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other); "
         "} "
@@ -5132,7 +5151,8 @@ test multi_root_as_cell_propagates_all_fields_and_rejects_partial_union {
         "pub const text_view = .mem_str_view'builtin; "
         "pub const join_views = .mem_union_view'builtin; "
         "pub spec fn union_view(...views: MemoryView) -> MemoryView { join_views(views) } "
-        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "const a_as_cell = .lang_as_cell'builtin; "
+        "^a_as_cell pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "impl AsCell for str { spec fn as_cell(self) -> MemoryView { text_view(self) } } "
         "pub struct SchemaField { wire_name: str, required: bool, type_name: str, } "
         "impl AsCell for SchemaField { "
@@ -5184,7 +5204,8 @@ test recursive_union_view_unfolds_exact_element_buffers_and_rejects_shifted_recu
         "pub const join_views = .mem_union_view'builtin; "
         "pub spec fn empty_view() -> MemoryView { empty_mem() } "
         "pub spec fn union_view(...views: MemoryView) -> MemoryView { join_views(views) } "
-        "pub trait Index where Idx: Type { "
+        "const a_index = .lang_index'builtin; "
+        "^a_index pub trait Index where Idx: Type { "
         "    assoc Output: Type; "
         "    spec fn index_view(*self) -> MemoryView { self } "
         "    fn index(*self, idx: Idx) -> *Self.Output; "
@@ -5323,7 +5344,8 @@ test single_branch_empty_view_if_and_mounted_contract_words_decode_roots {
         "pub spec fn ptr_from_addr(x: usize) -> *T where T { convert(x) } "
         "pub const mem_empty_view: spec fn() -> MemoryView = .mem_empty_view'builtin; "
         "pub spec fn empty_view() -> MemoryView { mem_empty_view() } "
-        "pub trait Index where Idx: Type { assoc Output: Type; spec fn index_view(*self) -> MemoryView { self } "
+        "const a_index = .lang_index'builtin; "
+        "^a_index pub trait Index where Idx: Type { assoc Output: Type; spec fn index_view(*self) -> MemoryView { self } "
         "    fn index(*self, i: Idx) -> *Self.Output; } "
         "pub struct Buf where T: Type { raw_addr: usize, len: usize } "
         "impl Buf<T> where T: Type { "

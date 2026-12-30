@@ -1,8 +1,8 @@
 use input.NameColumn;
 {-
-    Compiler attributes come from the registered attrs package. Inspect
-    the returned Object key, including the simple pure symbol constructor,
-    so renaming its public binding cannot change the meaning of the key.
+    Each attachment has one ordinary comptime evaluation. Reflection
+    projects last writers, while contract readers use all occurrences.
+    Exclusive declaration bindings are never public Object entries.
 -}
 use input.UnitInput;
 use luna_base.{DeclId, PackageId, SymId}
@@ -19,12 +19,69 @@ enum Target {
     type_term(TermId),
 }
 
+derive Clone, Copy for Target;
+
+fn empty_object(fc: *Fcu) -> TermId =
+    fc.pool.intern(RawTermTag.val_record, 0u32, [0u32].as_slice());
+
+-- Observe the same signature slot as an ordinary mounted reference.
+-- Module declarations do not have a signature.
+fn mounted_header(
+    pt: *PerThread<fc>,
+    decl: DeclId,
+) -> !ElabErr luna_fcu.DeclMeta where quote fc: *Fcu {
+    let signature = fc.signature(decl)! {
+        _ => return error ElabErr.InvalidDeclaration,
+    }
+    if signature.is_some() {
+        let _ = pt.ensure_decl_sig(decl).ok_or(ElabErr.InvalidDeclaration)!;
+    }
+    fc.metadata(decl)! {
+        _ => return error ElabErr.InvalidDeclaration,
+    }
+}
+
+-- A mounted image owns its projection. A deferred projection can only
+-- be recomputed with a source recipe and the actual instance.
+fn mounted(
+    pt: *PerThread<fc>,
+    target: Target,
+    .all: bool = false,
+    .source_order: bool = false,
+) -> !ElabErr ?TermId where quote fc: *Fcu {
+    let decl = target match {
+        .declaration(d) => d,
+        .type_term(t) => {
+            return error ElabErr.InvalidType while fc.pool.sort(t) != .ty;
+            let d? = luna_resolution.nominal_head(fc, t) else { return null; }
+            d
+        },
+    }
+    return null while fc.upstream(decl).is_none();
+    let meta = mounted_header(pt, decl)!;
+    let attrs = meta.attributes;
+    return null while attrs.deferred;
+    let value = when {
+        source_order => attrs.source_order,
+        all => attrs.occurrences,
+        else => attrs.merged,
+    }
+    if value is result? do { return result; }
+    empty_object(fc)
+}
+
 fn observe(
     pt: *PerThread<fc>,
     input: ?UnitInput,
     target: Target,
 ) -> luna_comptime.HostObserveReply where quote fc: *Fcu {
-    let source? = input else { return host.failed(); }
+    let source? = input else {
+        let value = mounted(pt, target)! {
+            _ => return host.failed(),
+        }
+        let result? = value else { return host.failed(); }
+        return .ready(luna_comptime.ComptimeVal.from_term_id(result));
+    }
     let result = merged(pt, source, target)! {
         _ => return host.failed(),
     }
@@ -40,58 +97,162 @@ struct AttributeFrame {
     member: ?HirNodeId,
 }
 
+struct Entry {
+    key: u32,
+    value: TermId,
+    domain: TermId,
+    site: HirNodeId,
+}
+
+derive Clone, Copy for Entry;
+
 struct MergedObject {
     positions: HashMap<SymId, usize> = HashMap<SymId, usize>.new(),
-    words: Vec<u32> = Vec<u32>.new(),
-    types: Vec<u32> = Vec<u32>.new(),
+    entries: Vec<Entry> = Vec<Entry>.new(),
     tracked: ?SymId = null,
     origin: ?HirNodeId = null,
+    configs: usize = 0usize,
+    deferred: bool = false,
 }
 
 impl MergedObject {
     fn get(*self, key: SymId) -> ?TermId {
         let slot = self.positions.get(key)?;
-        TermId.from_raw(self.words.get(2usize + 2usize * slot)?)
+        self.entries.get(slot)?.value
     }
 
-    fn insert(*self, key: SymId, value: u32, ty: u32, site: HirNodeId) {
-        if self.tracked.* == key {
-            self.origin.* = site;
-        }
-        if self.positions.get(key) is slot? do {
-            self.words.set(2usize + 2usize * slot, value);
-            self.types.set(slot, ty);
-            return;
-        }
-        let _ = self.positions.insert(key, self.types.len());
-        self.words.push(key.raw_u32());
-        self.words.push(value);
-        self.types.push(ty);
-    }
-
-    fn apply(*self, fc: *Fcu, value: TermId, site: HirNodeId) -> !ElabErr void {
+    fn apply(*self, fc: *Fcu, input: UnitInput, value: TermId, site: HirNodeId) -> !ElabErr void {
         let pool = fc.pool;
-        return while pool.tag_of(value) == RawTermTag.val_builtin_attr;
         return error ElabErr.InvalidType while pool.tag_of(value) != RawTermTag.val_record;
         let count = pool.extra_word(value, 0usize).ok_or(ElabErr.InvalidType)!.as(usize);
         return error ElabErr.InvalidType while pool.extra_slice(value).len_usize()
             != 1usize + 3usize * count;
         for i in 0usize..count {
-            let key =
-                SymId.new(pool.extra_word(value, 1usize + 2usize * i).unwrap()).ok_or(ElabErr.InvalidType)!;
+            let raw = pool.extra_word(value, 1usize + 2usize * i).unwrap();
             let item = pool.extra_word(value, 2usize + 2usize * i).unwrap();
             let t = pool.extra_word(value, 1usize + 2usize * count + i).unwrap();
-            self.insert(key, item, t, site);
+            if raw != u32.MAX {
+                let key = SymId.new(raw).ok_or(ElabErr.InvalidType)!;
+                if self.tracked.* == key {
+                    self.origin.* = site;
+                }
+                let old = self.positions.insert(key, self.entries.len());
+                let name = fc.strings.get(key).ok_or(ElabErr.InvalidType)!;
+                if name.starts_with("__flurry_") {
+                    let id = luna_base.BuiltinAttrId.from_key(name).ok_or(ElabErr.InvalidDeclaration)!;
+                    if old is prior? do {
+                        if not id.allows_repetition() {
+                            let first = self.entries.get(prior).unwrap();
+                            var diag = luna_base.CompilerDiag.new(
+                                luna_base.diag_codes.E2511,
+                                .error_sev,
+                                input.span(site),
+                                "repeated official attribute",
+                            );
+                            diagnostics.label(diag.ref, input.span(first.site), "conflicting occurrence");
+                            fc.report(diag);
+                            return error ElabErr.InvalidDeclaration;
+                        }
+                    }
+                }
+            }
+            self.entries.push(Entry {
+                key: raw,
+                value: TermId.from_raw(item).ok_or(ElabErr.InvalidType)!,
+                domain: TermId.from_raw(t).ok_or(ElabErr.InvalidType)!,
+                site: site,
+            });
         }
     }
 
-    fn freeze(*self, fc: *Fcu) -> TermId {
-        self.words.set(0usize, self.types.len().as(u32));
-        for i in 0usize..self.types.len() {
-            self.words.push(self.types.get(i).unwrap());
+    -- Mark the last position and emit forward, preserving the winning
+    -- entry's original type and all positional entries.
+    fn freeze(*self, fc: *Fcu, .all: bool = false, .source_order: bool = false) -> TermId {
+        var words = Vec<u32>.new();
+        var types = Vec<u32>.new();
+        words.push(0u32);
+        let limit = if source_order { self.configs.* } else { self.entries.len() }
+        for i in 0usize..limit {
+            let e = self.entries.get(i).unwrap();
+            continue while not all and e.key != u32.MAX and self.positions.get(SymId.new(e.key).unwrap()) != i;
+            words.push(e.key);
+            words.push(e.value.raw_u32());
+            types.push(e.domain.raw_u32());
         }
-        fc.pool.intern(RawTermTag.val_record, 0u32, self.words.as_slice())
+        -- Reverse attachment groups, never the entries within one
+        -- attachment. Configuration entries stay at the front.
+        var end = self.entries.len();
+        while end > limit {
+            let site = self.entries.get(end - 1usize).unwrap().site;
+            var start = end - 1usize;
+            while start > limit and self.entries.get(start - 1usize).unwrap().site == site {
+                start -= 1usize;
+            }
+            for i in start..end {
+                let e = self.entries.get(i).unwrap();
+                words.push(e.key);
+                words.push(e.value.raw_u32());
+                types.push(e.domain.raw_u32());
+            }
+            end = start;
+        }
+        words.set(0usize, types.len().as(u32));
+        words.append(types.ref);
+        fc.pool.intern(RawTermTag.val_record, 0u32, words.as_slice())
     }
+}
+
+pub fn attribute_entries(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    decl: DeclId,
+    .source_order: bool = false,
+) -> !ElabErr TermId
+where
+    quote fc: *Fcu,
+    outcomes pt_elab_outcomes(pt, fc) and modify(input'cell),
+{
+    let stored = mounted(pt, .declaration(decl), .all = true, .source_order = source_order)!;
+    if stored is entries? do { return entries; }
+    var result = merge_attributes(pt, input.ref, .declaration(decl), null, null)!;
+    result.ref.freeze(fc, .all = true, .source_order = source_order)
+}
+
+-- Deriver headers precede impl expansion and have no ordinary signature
+-- provider. Use the same attachment queries and checked Object snapshot
+-- as other declarations, including when the provider is already mounted.
+pub fn derivation_default(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    decl: DeclId,
+) -> !ElabErr bool
+where
+    quote fc: *Fcu,
+    outcomes pt_elab_outcomes(pt, fc) and modify(input'cell),
+{
+    let owner = input.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
+    return error ElabErr.InvalidDeclaration while owner.item_tag != .deriver_def;
+    return false while owner.attrs.is_empty() and owner.configs.is_empty();
+    if fc.upstream(decl).is_none() {
+        var binder = Binder.open(fc, input, decl, .local = pt.pool_local)!;
+        let _ = read_with(pt, binder.ref, .publish = true)!;
+    }
+    let meta = fc.metadata(decl)! {
+        _ => return error ElabErr.InvalidDeclaration,
+    }
+    let attrs = meta.attributes;
+    return error ElabErr.InvalidDeclaration while attrs.deferred;
+    let object = attrs.merged.ok_or(ElabErr.InvalidDeclaration)!;
+    let value = stored_entry(fc, object, fc.strings.lookup("__flurry_derivation_default"));
+    value == TermId.val_true
+}
+
+pub fn attribute_object(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) -> !ElabErr TermId
+where
+    quote fc: *Fcu,
+    outcomes pt_elab_outcomes(pt, fc) and modify(input'cell),
+{
+    merged(pt, input, .declaration(decl))
 }
 
 fn check_attribute_stack(
@@ -113,6 +274,10 @@ fn merged(
     target: Target,
     .member: ?HirNodeId = null,
 ) -> !ElabErr TermId where quote fc: *Fcu {
+    if member.is_none() {
+        let stored = mounted(pt, target)!;
+        if stored is object? do { return object; }
+    }
     var result = merge_attributes(pt, input.ref, target, member, null)!;
     result.ref.freeze(fc)
 }
@@ -135,6 +300,7 @@ fn merge_attributes(
     target: Target,
     member: ?HirNodeId,
     tracked: ?SymId,
+    .header: bool = false,
 ) -> !ElabErr MergedObject
 where
     quote fc: *Fcu,
@@ -142,7 +308,6 @@ where
 {
     let pool = fc.pool;
     var result = MergedObject { tracked: tracked }
-    result.words.push(0u32);
 
     var instance: ?TermId = null;
     let decl = target match {
@@ -183,72 +348,134 @@ where
     let configs = if member.is_some() { luna_base.ExtraSlice.EMPTY } else { owner.configs }
     return result while attrs.is_empty() and configs.is_empty();
 
-    var unit = UnitElab.new(decl);
     let frame = AttributeFrame {
         parent: source.attribute_stack.*,
         declaration: decl,
         instance: instance,
         member: member,
     }
-    unit.budgets.depth = check_attribute_stack(frame.ref, frame.parent, unit.budgets.depth)!;
     file.attribute_stack = frame.ref;
+    file.default_owner = null;
+
+    -- Source-order readers reuse the same answers. Do not let them
+    -- change the order in which the source expressions execute.
+    for i in 0usize..configs.len_usize() {
+        let row = file.hir.edge(configs, i).ok_or(ElabErr.InvalidDeclaration)!;
+        let site = file.hir.child(row, 0usize).ok_or(ElabErr.InvalidExpression)!;
+        let key = file.hir.node(row).unwrap().name.ok_or(ElabErr.InvalidDeclaration)!;
+        let name = fc.strings.get(key).ok_or(ElabErr.InvalidDeclaration)!;
+        return error ElabErr.InvalidDeclaration while name.starts_with("__flurry_");
+        if header and depends_on_parameters(file, site) {
+            result.deferred = true;
+            continue;
+        }
+        let value = attachment(pt, file, decl, site, key, instance)!;
+        result.ref.apply(fc, file, value, site)!;
+    }
+    result.configs = result.entries.len();
+    for i in 0usize..attrs.len_usize() {
+        let row = file.hir.edge(attrs, attrs.len_usize() - i - 1usize).ok_or(ElabErr.InvalidDeclaration)!;
+        let site = file.hir.child(row, 0usize).ok_or(ElabErr.InvalidExpression)!;
+        continue while resolve_builtin_attr(fc, file, site).is_some();
+        if header and depends_on_parameters(file, site) {
+            result.deferred = true;
+            continue;
+        }
+        let value = attachment(pt, file, decl, site, null, instance)!;
+        result.ref.apply(fc, file, value, site)!;
+    }
+    result
+}
+
+fn depends_on_parameters(input: UnitInput, root: HirNodeId) -> bool {
+    var stack = Vec<HirNodeId>.new();
+    stack.push(root);
+    while stack.pop() is id? do {
+        return true while tag(input, id) matches .resolved_param? or .resolved_clause_param? or .self_value? or .ty_self?;
+        let node = input.hir.node(id).unwrap();
+        for i in 0usize..node.children.len_usize() {
+            stack.push(input.hir.child(id, i).unwrap());
+        }
+    }
+    false
+}
+
+fn evaluate_attachment(
+    pt: *PerThread<fc>,
+    file: UnitInput,
+    decl: DeclId,
+    site: HirNodeId,
+    key: ?SymId,
+    instance: ?TermId,
+) -> !ElabErr TermId where quote fc: *Fcu {
+    let owner = file.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
+    pt.observe(Observation.new(.src_header_hash, decl.raw_u32().as(u64), owner.header_hash));
+    var unit = UnitElab.new(decl);
+    if file.attribute_stack is frame? do {
+        unit.budgets.depth = check_attribute_stack(frame, frame.parent.*, unit.budgets.depth)!;
+    }
     if instance is t? do {
-        for i in 2usize..pool.extra_slice(t).len_usize() {
-            let value = TermId.from_raw(pool.extra_word(t, i).unwrap()).ok_or(ElabErr.InvalidType)!;
+        for i in 2usize..fc.pool.extra_slice(t).len_usize() {
+            let value = TermId.from_raw(fc.pool.extra_word(t, i).unwrap()).ok_or(ElabErr.InvalidType)!;
             unit.subst.push(TypeRef.pure_core(value));
         }
     }
-
     ingest.register_protocols<fc>(file, unit.ref);
-    var state = exprs
-        .Expressions<
-        fc,
-        exprs.ComptimeOwner> {
+    var state = exprs.Expressions<fc, exprs.ComptimeOwner> {
         pt: pt,
         input: file,
         unit: unit.ref,
         returns: null,
-        site: owner.node,
+        site: site,
         frames: Vec<closures.Frame>.new(),
     }
-
-    fold_attributes(state.ref, configs, attrs, result)
+    let wanted: ?TypeRef = if key.is_none() { exprs.ty(TermId.ty_object) } else { null }
+    let (value, ty) = state.ref.fold_attr_value(site, wanted)!;
+    return error ElabErr.InvalidType while ty.has_runtime_env();
+    let delivered = infra_eval.flush_source_diags(unit.ref)# {
+        luna_base.emit_diag(d) => fc.report(d),
+    }
+    delivered!;
+    if key is name? do {
+        let words = [1u32, name.raw_u32(), value.raw_u32(), ty.core.raw_u32()];
+        return fc.pool.intern(RawTermTag.val_record, 0u32, words.as_slice());
+    }
+    return error ElabErr.InvalidType while ty.core != TermId.ty_object
+        or fc.pool.tag_of(value) != RawTermTag.val_record;
+    value
 }
 
-fn fold_attributes(
-    state: *exprs.Expressions<fc, exprs.ComptimeOwner>,
-    configs: luna_base.ExtraSlice,
-    attrs: luna_base.ExtraSlice,
-    initial: MergedObject,
-) -> !ElabErr MergedObject
-where
-    quote fc: *Fcu,
-    requires separated(
-        state,
-        union_view(fc.decls, fc.pool.bindings_view(), fc.pool.intern_view(), fc.strings.intern_view()),
-    ),
-{
-    var result = initial;
-    for i in 0usize..configs.len_usize() {
-        let active = state.input;
-        let row = active.hir.edge(configs, i).ok_or(ElabErr.InvalidDeclaration)!;
-        let key = active.hir.node(row).unwrap().name.ok_or(ElabErr.InvalidDeclaration)!;
-        let expr = active.hir.child(row, 0usize).ok_or(ElabErr.InvalidExpression)!;
-        let (value, t) = state.fold_attr_value(expr, null)!;
-        return error ElabErr.InvalidType while t.has_runtime_env();
-        result.insert(key, value.raw_u32(), t.core.raw_u32(), expr);
+fn attachment(
+    pt: *PerThread<fc>,
+    file: UnitInput,
+    decl: DeclId,
+    site: HirNodeId,
+    key: ?SymId,
+    instance: ?TermId,
+) -> !ElabErr TermId where quote fc: *Fcu {
+    -- HIR is in postorder. Keep the offset relative to the owner so
+    -- movement of earlier declarations cannot change this query key.
+    let root = file.owner(decl).ok_or(ElabErr.InvalidDeclaration)!.node;
+    if instance.is_some() and depends_on_parameters(file, site)
+        or site.index() >= root.index()
+        or root.index() - site.index() > u16.MAX.as(usize)
+    {
+        return evaluate_attachment(pt, file, decl, site, key, instance);
     }
-
-    -- Prefixes are stored outermost first. Inner defaults are applied
-    -- before outer overrides without changing the position of a key.
-    for i in 0usize..attrs.len_usize() {
-        let active = state.input;
-        let row = active.hir.edge(attrs, attrs.len_usize() - i - 1usize).ok_or(ElabErr.InvalidDeclaration)!;
-        let expr = active.hir.child(row, 0usize).ok_or(ElabErr.InvalidExpression)!;
-        let (value, _) = state.fold_attr_value(expr, exprs.ty(TermId.ty_object))!;
-        result.apply(fc, value, expr)!;
+    let slot = (root.index() - site.index()).as(u16);
+    let query = luna_fcu.AnalUnit.of(.attribute, decl.raw_u32(), .sub = slot);
+    let answer = pt.ensure_unit(query, |worker, _unit| do {
+        let value = evaluate_attachment(worker, file, decl, site, key, null)! {
+            e => {
+                fc.report(e.diagnostic(file.span(site)));
+                return error luna_fcu.QueryErr.Failed;
+            },
+        }
+        luna_fcu.UnitResult { handle: value.raw_u32(), digest: fc.pool.canonical_term_digest(value) }
+    })! {
+        _ => return error ElabErr.ComptimeFailed,
     }
-    result
+    TermId.from_raw(answer.handle).ok_or(ElabErr.InvalidType)
 }
 
 -- Direct calls to module declarations with closed arguments do not
@@ -299,76 +526,16 @@ fn independent_prefixes(fc: *Fcu, file: UnitInput, owner: DeclId, attrs: luna_ba
     true
 }
 
--- Query only the declarations reachable from a prefix. This does not
--- select callbacks: a referenced constructor may return a different
--- Object, and outer prefixes may override any of its fields.
-fn may_set_keys(
-    fc: *Fcu,
-    input: UnitInput,
-    decl: DeclId,
-    keys: Slice<?SymId>,
-    .provider: ?PackageId = null,
-) -> bool {
-    let owner? = input.owner(decl) else { return false; }
-    return false while owner.attrs.is_empty() and owner.configs.is_empty();
-
-    var stack = Vec<Tuple<DeclId, HirNodeId>>.new();
-    if provider.is_none() or provider == input.hir.pkg.* {
-        for i in 0usize..owner.configs.len_usize() {
-            let row = input.hir.edge(owner.configs, i).unwrap();
-            let key? = input.hir.node(row).unwrap().name else { continue; }
-            for j in 0usize..keys.len() {
-                return true while keys[j].* == key;
-            }
-        }
+fn stored_entry(fc: *Fcu, object: TermId, key: ?SymId) -> ?TermId {
+    let sym = key?;
+    let count = fc.pool.extra_word(object, 0usize)?.as(usize);
+    for i in 0usize..count {
+        continue while fc.pool.extra_word(object, 1usize + 2usize * i) != sym.raw_u32();
+        return TermId.from_raw(fc.pool.extra_word(object, 2usize + 2usize * i)?);
     }
-
-    for i in 0usize..owner.attrs.len_usize() {
-        stack.push((decl, input.hir.edge(owner.attrs, i).unwrap()));
-    }
-
-    var seen = HashMap<DeclId, bool>.new();
-    let attrs = package_for(input);
-    while stack.pop() is pair? do {
-        let (source, id) = pair;
-        let file = input.for_decl(source).unwrap();
-        let node = file.hir.node(id).unwrap();
-
-        if node.name is key? do {
-            if provider.is_none() or provider == file.hir.pkg.* {
-                for j in 0usize..keys.len() {
-                    return true while keys[j].* == key;
-                }
-            }
-        }
-
-        for i in 0usize..node.children.len_usize() {
-            stack.push((source, file.hir.child(id, i).unwrap()));
-        }
-
-        continue while not (node.element matches .expr(_));
-        var next = sigs.initializer_reference(fc, file, id);
-        if attrs is pkg? do {
-            if next.is_none() {
-                next = constructor(fc, file, pkg, id);
-            }
-        }
-
-        let target? = next else { continue; }
-        continue while seen.insert(target, true).is_some();
-        let origin? = file.for_decl(target) else { continue; }
-        let def = origin.owner(target).unwrap();
-        continue while not (def.item_tag == .const_def or def.modifiers.is_comptime);
-
-        if def.body is body? do {
-            stack.push((target, body));
-        }
-    }
-    false
+    null
 }
 
--- Resolve the registered attribute constructor through declaration edges,
--- then use the merged value. Only the winning prefix supplies the span.
 pub fn macro_grammar(
     pt: *PerThread<fc>,
     input: UnitInput,
@@ -378,23 +545,49 @@ where
     quote fc: *Fcu,
     outcomes pt_elab_outcomes(pt, fc) and modify(input'cell),
 {
-    let pkg? = package_for(input) else { return null; }
-    let grammar? = fc.strings.lookup("__flurry_macro_grammar") else { return null; }
-    let kind? = fc.strings.lookup("__flurry_macro_kind") else { return null; }
-    let keys: Array<?SymId, 1> = [grammar];
-    return null while not may_set_keys(fc, input, decl, keys.as_slice(), .provider = pkg);
-
-    var attrs = merge_attributes(pt, input.ref, .declaration(decl), null, grammar)!;
-    let mode? = attrs.get(kind) else { return null; }
+    let grammar = fc.strings.lookup("__flurry_macro_grammar");
+    let kind = fc.strings.lookup("__flurry_macro_kind");
+    let variadic = fc.strings.lookup("__flurry_macro_variadic");
+    let stored = mounted(pt, .declaration(decl))!;
+    var span = luna_base.DiagSpan.unlocated();
+    let (mode, arg, data) = if stored is object? do {
+        (stored_entry(fc, object, kind), stored_entry(fc, object, variadic), stored_entry(fc, object, grammar))
+    } else {
+        var attrs = merge_attributes(pt, input.ref, .declaration(decl), null, grammar, .header = true)!;
+        let mode: ?TermId = if kind is k? do { attrs.get(k) } else { null }
+        let arg: ?TermId = if variadic is k? do { attrs.get(k) } else { null }
+        let data: ?TermId = if grammar is k? do { attrs.get(k) } else { null }
+        if data.is_some() {
+            let site = attrs.origin.ok_or(ElabErr.InvalidDeclaration)!;
+            span = input.hir.diag_span(site).ok_or(ElabErr.InvalidDeclaration)!;
+        }
+        (mode, arg, data)
+    }
+    let field? = mode else {
+        return error ElabErr.InvalidDeclaration while arg.is_some() or data.is_some();
+        return null;
+    }
     let pool = fc.pool;
-    return error ElabErr.InvalidType while pool.tag_of(mode) != RawTermTag.val_symbol;
-    let name = SymId.new(pool.data_of(mode)).ok_or(ElabErr.InvalidType)!;
-    return null while fc.strings.get(name) != "peg";
-    let text = attrs.get(grammar).ok_or(ElabErr.InvalidType)!;
+    return error ElabErr.InvalidType while pool.tag_of(field) != RawTermTag.val_symbol;
+    let name = SymId.new(pool.data_of(field)).ok_or(ElabErr.InvalidType)!;
+    fc.strings.get(name).unwrap_or("") match {
+        "ast" => {
+            return error ElabErr.InvalidType while data.is_some()
+                or not (arg == TermId.val_true or arg == TermId.val_false);
+            return null;
+        },
+        "tokens" or "source" => {
+            return error ElabErr.InvalidType while arg.is_some() or data.is_some();
+            return null;
+        },
+        "peg" => {
+            return error ElabErr.InvalidType while arg.is_some();
+        },
+        _ => return error ElabErr.InvalidType,
+    }
+    let text = data.ok_or(ElabErr.InvalidType)!;
     return error ElabErr.InvalidType while pool.tag_of(text) != RawTermTag.val_str;
     let sym = SymId.new(pool.data_of(text)).ok_or(ElabErr.InvalidType)!;
-    let site = attrs.origin.ok_or(ElabErr.InvalidDeclaration)!;
-    let span = input.hir.diag_span(site).ok_or(ElabErr.InvalidDeclaration)!;
     (sym, span)
 }
 
@@ -410,38 +603,63 @@ where
     outcomes pt_elab_outcomes(pt, fc) and modify(input'cell),
 {
     var attrs = PipelineAttrs {}
-    let marker = fc.strings.lookup("__flurry_pipeline");
-    let projection = fc.strings.lookup("__flurry_pipeline_projection");
-    let profile = fc.strings.lookup("__flurry_pipeline_profile");
-    return attrs while marker.is_none() and projection.is_none() and profile.is_none();
-    let keys = [marker, projection, profile];
-    return attrs while not may_set_keys(fc, input, decl, keys.as_slice());
-    let owner = input.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
-    let value = merged(pt, input, .declaration(decl))!;
+    let stored = mounted(pt, .declaration(decl))!;
+    let owner = input.owner(decl);
+    let value = if stored is object? do {
+        object
+    } else {
+        let item = owner.ok_or(ElabErr.InvalidDeclaration)!;
+        return attrs while item.attrs.is_empty() and item.configs.is_empty();
+        var local = merge_attributes(pt, input.ref, .declaration(decl), null, null, .header = true)!;
+        let projection = local.ref.freeze(fc);
+        if item.item_tag matches .mod_def or .mod_decl {
+            -- Modules have no ordinary signature provider.
+            var binder = Binder.open(fc, input, decl)!;
+            var facts = Attributes {}
+            consume(binder.ref, facts.ref, local.ref)!;
+            let snapshot = luna_fcu.AttributeSnapshot {
+                merged: projection,
+                occurrences: local.ref.freeze(fc, .all = true),
+                source_order: local.ref.freeze(fc, .all = true, .source_order = true),
+                deferred: local.deferred,
+                abi_digest: infra_reflect.source_decl_digest(fc, input, decl, facts.stable_since),
+            }
+            return error ElabErr.InvalidDeclaration while not fc.decls.set_attributes(decl, snapshot);
+        }
+        projection
+    }
     let pool = fc.pool;
     let count = pool.extra_word(value, 0usize).unwrap().as(usize);
 
     for i in 0usize..count {
-        let key = SymId.new(pool.extra_word(value, 1usize + 2usize * i).unwrap()).unwrap();
+        let key? = SymId.new(pool.extra_word(value, 1usize + 2usize * i).unwrap()) else { continue; }
         let item = TermId.from_raw(pool.extra_word(value, 2usize + 2usize * i).unwrap()).unwrap();
         fc.strings.get(key).unwrap_or("") match {
             "__flurry_pipeline" => {
-                return error ElabErr.InvalidDeclaration while owner.item_tag != .fn_def
-                    or not owner.modifiers.is_comptime;
+                if owner is item_owner? do {
+                    return error ElabErr.InvalidDeclaration while item_owner.item_tag != .fn_def
+                        or not item_owner.modifiers.is_comptime;
+                }
                 return error ElabErr.InvalidType while item != TermId.val_true;
                 attrs.enabled = true;
             },
 
             "__flurry_pipeline_projection" => {
-                return error ElabErr.InvalidDeclaration while owner.item_tag != .fn_def
-                    or owner.modifiers.is_comptime;
+                if owner is item_owner? do {
+                    return error ElabErr.InvalidDeclaration while not (item_owner.item_tag
+                        matches .fn_def or .static_def or .mod_def or .mod_decl)
+                        or item_owner.modifiers.is_comptime;
+                }
                 return error ElabErr.InvalidType while pool.tag_of(item) != RawTermTag.val_fn_nullary;
                 attrs.projection = DeclId.new(pool.data_of(item)).ok_or(ElabErr.InvalidType)!;
             },
 
             "__flurry_pipeline_profile" => {
-                return error ElabErr.InvalidDeclaration while owner.item_tag != .fn_def
-                    and owner.item_tag != .fn_decl;
+                if owner is item_owner? do {
+                    return error ElabErr.InvalidDeclaration while not (item_owner.item_tag
+                        matches .fn_def or .fn_decl or .mod_def or .mod_decl)
+                        or item_owner.modifiers.is_comptime;
+                }
                 return error ElabErr.InvalidType while pool.tag_of(item) != RawTermTag.val_symbol;
                 let prof = SymId.new(pool.data_of(item)).ok_or(ElabErr.InvalidType)!;
                 let prof_name = fc.strings.get(prof).unwrap_or("");
@@ -462,6 +680,8 @@ where
 }
 
 struct Attributes {
+    member_object: ?TermId = null,
+    member_deferred: bool = false,
     layout: ?NominalKind = null,
     alignment: ?u32 = null,
     abi: ?SymId = null,
@@ -472,7 +692,14 @@ struct Attributes {
     enum_width: ?u32 = null,
     discrete: bool = false,
     enum_dst: bool = false,
-    phase: bool = false,
+    direct_passing: bool = false,
+    volatile_access: bool = false,
+    stable_since: ?SymId = null,
+    stable: bool = false,
+    experimental: bool = false,
+    deprecated: bool = false,
+    deprecation_details: bool = false,
+    inline_never: bool = false,
     inline_always: bool = false,
     target_features: ?SymId = null,
 }
@@ -834,13 +1061,23 @@ fn split_csv(raw: str) -> Vec<String> {
 fn validate_target_features_str(fc: *Fcu, raw: str) -> bool {
     let arch = arch_name(fc.target.*);
     let parts = split_csv(raw);
+    var enabled = Vec<String>.new();
+    var disabled = Vec<String>.new();
     var count = 0usize;
     for i in 0usize..parts.len() {
         let piece = parts.get_ref(i).unwrap().as_str();
         let norm? = normalize_target_feature_name(piece) else { return false; }
-        let (name, _) = norm;
+        let (name, positive) = norm;
         return false while not is_known_target_feature_for_arch(arch, name);
+        if positive {
+            expand_target_feature_implications(arch, name, enabled.ref, 0u32);
+        } else {
+            disabled.push(String.from_str(name));
+        }
         count += 1usize;
+    }
+    for i in 0usize..disabled.len() {
+        return false while contains_str(enabled.ref, disabled.get_ref(i).unwrap().as_str());
     }
     count > 0usize
 }
@@ -872,16 +1109,23 @@ fn extra_target_features_from_strs(fc: *Fcu, caller_raw: ?str, callee_raw: str) 
     missing
 }
 
-fn decl_target_features(fc: *Fcu, input: UnitInput, decl: DeclId) -> ?SymId {
-    let file = input.for_decl(decl)?;
-    let owner = file.owner(decl)?;
+fn decl_target_features(fc: *Fcu, input: UnitInput, decl: DeclId) -> !ElabErr ?SymId {
+    if fc.upstream(decl).is_some() {
+        let row = fc.metadata(decl)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        return row.attributes.target_features;
+    }
+    let file? = input.for_decl(decl) else { return null; }
+    let owner? = file.owner(decl) else { return null; }
     return null while owner.attrs.is_empty();
-    var binder = Binder.open(fc, file, decl)! {
-        _ => return null,
+    if fc.decls.metadata(decl) is meta? do {
+        if meta.attributes.abi_digest != luna_base.Digest128.ZERO {
+            return meta.attributes.target_features;
+        }
     }
-    let attrs = read(binder.ref)! {
-        _ => return null,
-    }
+    var binder = Binder.open(fc, file, decl)!;
+    let attrs = read(binder.ref)!;
     attrs.target_features
 }
 
@@ -890,11 +1134,15 @@ fn missing_target_features_for_callee(
     input: UnitInput,
     caller: ?DeclId,
     callee: DeclId,
-) -> Vec<String> {
-    let callee_sym? = decl_target_features(fc, input, callee) else { return Vec<String>.new(); }
-    let callee_str? = fc.strings.get(callee_sym) else { return Vec<String>.new(); }
+) -> !ElabErr Vec<String> {
+    let callee_sym? = decl_target_features(fc, input, callee)! else { return Vec<String>.new(); }
+    let callee_str = fc.strings.get(callee_sym).ok_or(ElabErr.InvalidDeclaration)!;
     let caller_str: ?str = if caller is c? do {
-        if decl_target_features(fc, input, c) is csym? do { fc.strings.get(csym) } else { null }
+        if decl_target_features(fc, input, c)! is csym? do {
+            fc.strings.get(csym).ok_or(ElabErr.InvalidDeclaration)!
+        } else {
+            null
+        }
     } else {
         null
     }
@@ -939,200 +1187,96 @@ fn tag(input: UnitInput, id: HirNodeId) -> ?HirExprTag {
     input.hir.expr_tag(e)
 }
 
-fn constructor(fc: *Fcu, input: UnitInput, pkg: PackageId, id: HirNodeId) -> ?DeclId {
-    if input.resolved(id) is d? do {
-        let source = input.for_decl(d)?;
-        return d while source.hir.pkg.* == pkg;
-        return null;
-    }
-    let hir = input.hir;
-    let name = hir.node(id)?.name?;
-    var root = id;
-    while tag(input, root) == .projection {
-        root = hir.child(root, 0usize)?;
-    }
-    return null while root == id or fc.strings.get(hir.node(root)?.name?) != "attrs";
-    var result: ?DeclId = null;
-    for i in 0usize..fc.decls.len() {
-        let d = DeclId.new(fc.decls.first_local() + i.as(u32))?;
-        let source? = fc.decls.source(d) else { continue; }
-        continue while source.owner.name != name or source.owner.lexical_parent.is_some();
-        let file? = input.for_decl(d) else { continue; }
-        continue while file.hir.pkg.* != pkg;
-        return null while result.is_some();
-        result = d;
-    }
-    result
+fn uint_value(fc: *Fcu, value: TermId) -> !ElabErr u32 {
+    let n = flat_numbers.read(fc.pool, value).ok_or(ElabErr.InvalidType)!;
+    return error ElabErr.InvalidType while n.negative or n.magnitude > u32.MAX.as(u128);
+    n.magnitude.as(u32)
 }
 
-fn apply(
+fn symbol_value(fc: *Fcu, value: TermId, kind: RawTermTag) -> !ElabErr SymId {
+    return error ElabErr.InvalidType while fc.pool.tag_of(value) != kind;
+    SymId.new(fc.pool.data_of(value)).ok_or(ElabErr.InvalidType)
+}
+
+fn consume(
     b: *Binder,
     attributes: *Attributes,
-    pkg: PackageId,
-    attr: HirNodeId,
+    entries: *MergedObject,
     .fn_type: bool = false,
     .member: bool = false,
 ) -> !ElabErr void {
     let input = b.input.*;
     let fc = b.fc.*;
-    let node = b.child(attr, 0usize)!;
-    let called = tag(input, node) == .call;
-    let name = if called { b.child(node, 0usize)! } else { node }
-    let d? = constructor(fc, input, pkg, name) else { return; }
-    let source = input.for_decl(d).unwrap();
-    let declaration = source.owner(d).unwrap();
-    let h = source.hir;
-    let body? = declaration.body else { return; }
-    var value = body;
-
-    if tag(source, body) == .block_expr {
-        return while not declaration.modifiers.is_pure or not declaration.modifiers.is_comptime;
-        let blen = h.node(body).unwrap().children.len();
-        if blen == 1u32 {
-            value = h.child(body, 0usize).unwrap();
-        } else if blen == 2u32 {
-            let first = h.child(body, 0usize).unwrap();
-            return while tag(source, first) != .let_stmt;
-            let fnode = h.node(first).unwrap();
-            return while fnode.children.len() < 2u32;
-            value = h.child(first, fnode.children.len_usize() - 1usize).unwrap();
-        } else {
-            return;
-        }
-    }
-
-    return while tag(source, value) != .object_expr;
-    var features = String.new();
     let owner = b.owner.*;
-    for i in 0usize..h.node(value).unwrap().children.len_usize() {
-        let input = b.input.*;
-        let source = input.for_decl(d).unwrap();
-        let h = source.hir;
-        let field = h.child(value, i).unwrap();
-        let key? = h.node(field).unwrap().name else { continue; }
-        let rhs? = h.child(field, 0usize) else { continue; }
-        let raw = h.node(rhs).unwrap();
-        let attribute = fc.strings.get(key).unwrap_or("");
-        continue while member and attribute != "__flurry_align";
+    let function = owner.item_tag matches .fn_def or .fn_decl;
+    let runtime_fn = function and not owner.modifiers.is_comptime;
+    var features = String.new();
+    for i in 0usize..entries.entries.len() {
+        let e = entries.entries.get(i).unwrap();
+        let key? = SymId.new(e.key) else { continue; }
+        let attribute = fc.strings.get(key).ok_or(ElabErr.InvalidType)!;
+        continue while not attribute.starts_with("__flurry_") or attribute == "__flurry_metadata";
+        return error ElabErr.InvalidDeclaration while fn_type and attribute != "__flurry_abi";
+        return error ElabErr.InvalidDeclaration while member
+            and not (attribute matches "__flurry_align" or "__flurry_volatile");
         attribute match {
             "__flurry_align" => {
-                return error ElabErr.InvalidDeclaration while not called
-                    or fn_type
-                    or attributes.alignment.*.is_some()
-                    or attributes.layout.*.is_some()
+                return error ElabErr.InvalidDeclaration while attributes.layout.*.is_some()
                     or not (owner.item_tag matches .struct_def or .enum_def or .newtype_def);
-                return error ElabErr.InvalidCall while input.hir.node(node).unwrap().children.len() != 2u32
-                    or tag(source, rhs) != .resolved_param;
-                let actual = b.child(node, 1usize)!;
-                let value = discrete.unsigned(b, actual)!;
-                return error ElabErr.InvalidType while value > u32.MAX.as(u128)
-                    or not luna_pool.valid_minimum_alignment(value.as(u32));
-                attributes.alignment.* = value.as(u32);
+                let value = uint_value(fc, e.value)!;
+                return error ElabErr.InvalidType while not luna_pool.valid_minimum_alignment(value);
+                attributes.alignment.* = value;
             },
-
-            "__flurry_enum_discrete_tag" => {
-                return error ElabErr.InvalidDeclaration while called
-                    or fn_type
-                    or attributes.discrete.*
-                    or owner.item_tag != .enum_def;
-                return error ElabErr.InvalidType while tag(source, rhs) != .lit
-                    or fc.strings.get(raw.token.ok_or(ElabErr.InvalidType)!) != "true";
-                attributes.discrete.* = true;
-            },
-
-            "__flurry_enum_dst" => {
-                return error ElabErr.InvalidDeclaration while called
-                    or fn_type
-                    or attributes.enum_dst.*
-                    or owner.item_tag != .enum_def;
-                return error ElabErr.InvalidType while tag(source, rhs) != .lit
-                    or fc.strings.get(raw.token.ok_or(ElabErr.InvalidType)!) != "true";
-                attributes.enum_dst.* = true;
-            },
-
-            "__flurry_enum_base_type" or "__flurry_enum_width" => {
-                return error ElabErr.InvalidDeclaration while fn_type or owner.item_tag != .enum_def;
-                return error ElabErr.InvalidCall while not called
-                    or input.hir.node(node).unwrap().children.len() != 2u32
-                    or tag(source, rhs) != .resolved_param;
-                let actual = b.child(node, 1usize)!;
-                if fc.strings.get(key) == "__flurry_enum_width" {
-                    return error ElabErr.InvalidDeclaration while attributes.enum_width.*.is_some();
-                    let width = discrete.unsigned(b, actual)!;
-                    return error ElabErr.InvalidType while width == 0u128 or width > u32.MAX.as(u128);
-                    attributes.enum_width.* = width.as(u32);
-                } else {
-                    return error ElabErr.InvalidDeclaration while attributes.enum_base.*.is_some();
-                    attributes.enum_base.* = b.resolve(actual)!;
+            "__flurry_enum_discrete_tag" or "__flurry_enum_dst" or "__flurry_intrinsic_enum" => {
+                return error ElabErr.InvalidDeclaration while owner.item_tag != .enum_def;
+                return error ElabErr.InvalidType while e.value != TermId.val_true;
+                attribute match {
+                    "__flurry_enum_discrete_tag" => { attributes.discrete.* = true; },
+                    "__flurry_enum_dst" => { attributes.enum_dst.* = true; },
+                    _ => { attributes.intrinsic_enum.* = true; },
                 }
             },
-
-            "__flurry_intrinsic_enum" => {
-                return error ElabErr.InvalidDeclaration while called
-                    or fn_type
-                    or attributes.intrinsic_enum.*
-                    or owner.item_tag != .enum_def;
-                return error ElabErr.InvalidType while tag(source, rhs) != .lit
-                    or fc.strings.get(raw.token.ok_or(ElabErr.InvalidType)!) != "true";
-                attributes.intrinsic_enum.* = true;
+            "__flurry_enum_base_type" => {
+                return error ElabErr.InvalidDeclaration while owner.item_tag != .enum_def;
+                return error ElabErr.InvalidType while fc.pool.sort(e.value) != .ty;
+                attributes.enum_base.* = e.value;
             },
-
+            "__flurry_enum_width" => {
+                return error ElabErr.InvalidDeclaration while owner.item_tag != .enum_def;
+                let width = uint_value(fc, e.value)!;
+                return error ElabErr.InvalidType while width == 0u32;
+                attributes.enum_width.* = width;
+            },
             "__flurry_packed_mode" => {
-                return error ElabErr.InvalidDeclaration while called
-                    or attributes.layout.*.is_some()
-                    or attributes.alignment.*.is_some()
+                return error ElabErr.InvalidDeclaration while attributes.alignment.*.is_some()
                     or owner.item_tag != .struct_def;
-                return error ElabErr.InvalidType while tag(source, rhs) != .symbol;
-
-                let mode = raw.name.ok_or(ElabErr.InvalidType)!;
+                let mode = symbol_value(fc, e.value, .val_symbol)!;
                 attributes.layout.* = fc.strings.get(mode).unwrap_or("") match {
                     "bit" => NominalKind.packed_bit,
                     "byte" => NominalKind.packed_byte,
                     _ => return error ElabErr.InvalidType,
                 }
             },
-
             "__flurry_abi" => {
-                let function = fn_type or (owner.item_tag matches .fn_def or .fn_decl);
                 let layout = not fn_type and (owner.item_tag matches .struct_def or .union_def);
-                return error ElabErr.InvalidDeclaration while not called
-                    or attributes.abi.*.is_some()
-                    or not (layout or fn_type or (function and not owner.modifiers.is_comptime));
-                return error ElabErr.InvalidCall while input.hir.node(node).unwrap().children.len() != 2u32
-                    or tag(source, rhs) != .resolved_param;
-                let actual = b.child(node, 1usize)!;
-                return error ElabErr.InvalidType while tag(input, actual) != .symbol;
-
-                let symbol = input.hir.node(actual).unwrap().name.ok_or(ElabErr.InvalidType)!;
+                return error ElabErr.InvalidDeclaration while not (layout or fn_type or runtime_fn);
+                let symbol = symbol_value(fc, e.value, .val_symbol)!;
                 let spelling = fc.strings.get(symbol).unwrap_or("");
                 if layout and spelling != "c" {
                     if b.failure.* is failed? do {
-                        failed.* = sigs.TypeFailure { decl: b.decl.*, node: actual, bad_layout_abi: true }
+                        failed.* = sigs.TypeFailure { decl: b.decl.*, node: e.site, bad_layout_abi: true }
                     }
-
                     return error ElabErr.InvalidType;
                 }
                 return error ElabErr.InvalidType while not (spelling
-                    matches "c"
-                    or "system"
-                    or "stdcall"
-                    or "win64"
-                    or "sysv64");
+                    matches "c" or "system" or "stdcall" or "win64" or "sysv64");
                 attributes.abi.* = symbol;
             },
-
             "__flurry_value_receiver" => {
                 let parent = b.parent().ok_or(ElabErr.InvalidDeclaration)!;
                 let slot = input.owner(parent).ok_or(ElabErr.InvalidDeclaration)!;
-                return error ElabErr.InvalidDeclaration while called
-                    or attributes.value_receiver.*
-                    or slot.item_tag != .trait_def
-                    or slot.modifiers.is_comptime
-                    or not owner.modifiers.is_pure
-                    or owner.modifiers.is_comptime
-                    or not (owner.item_tag matches .fn_decl or .fn_def);
-                return error ElabErr.InvalidType while fc.strings.get(raw.token.ok_or(ElabErr.InvalidType)!)
-                    != "true";
+                return error ElabErr.InvalidDeclaration while slot.item_tag != .trait_def or not runtime_fn;
+                return error ElabErr.InvalidType while e.value != TermId.val_true;
                 for j in 0usize..input.hir.node(owner.node).unwrap().children.len_usize() {
                     let param = input.hir.node(b.child(owner.node, j)!).unwrap();
                     continue while not (param.element matches .clause(.parameter));
@@ -1140,66 +1284,78 @@ fn apply(
                         param.name.is_none() and builtin.math.bit_and(param.flags, 512u16) != 0u16;
                     break;
                 }
-
                 return error ElabErr.InvalidDeclaration while not attributes.value_receiver.*;
             },
-            "__flurry_comptime_phase" => {
-                let parent? = b.parent() else { return error ElabErr.InvalidDeclaration; }
-                let slot = input.owner(parent).ok_or(ElabErr.InvalidDeclaration)!;
-                return error ElabErr.InvalidDeclaration while called
-                    or attributes.phase.*
-                    or slot.item_tag != .trait_def;
-                return error ElabErr.InvalidType while fc.strings.get(raw.token.ok_or(ElabErr.InvalidType)!)
-                    != "true";
-                attributes.phase.* = true;
-            },
-
-            "__flurry_inline_always" => {
-                return error ElabErr.InvalidDeclaration while called
-                    or fn_type
-                    or not (owner.item_tag matches .fn_def or .fn_decl);
-                return error ElabErr.InvalidType while tag(source, rhs) != .lit
-                    or fc.strings.get(raw.token.ok_or(ElabErr.InvalidType)!) != "true";
-                attributes.inline_always.* = true;
-            },
-
-            "__flurry_target_feature" => {
-                return error ElabErr.InvalidDeclaration while fn_type
-                    or not (owner.item_tag matches .fn_def or .fn_decl)
-                    or owner.modifiers.is_comptime;
-                return error ElabErr.InvalidCall while not called
-                    or input.hir.node(node).unwrap().children.len() != 2u32
-                    or tag(source, rhs) != .resolved_param;
-                let actual = b.child(node, 1usize)!;
-                return error ElabErr.InvalidType while tag(input, actual) != .lit;
-                let tok = input.hir.node(actual).unwrap().token.ok_or(ElabErr.InvalidType)!;
-                let raw_lit = fc.strings.get(tok).ok_or(ElabErr.InvalidType)!;
-                return error ElabErr.InvalidType while not raw_lit.starts_with("\"");
-                let decoded = luna_lex.decode_string_literal(raw_lit)! {
-                    _ => return error ElabErr.InvalidType,
+            "__flurry_inline_always" or "__flurry_inline_never" or "__flurry_cold" => {
+                return error ElabErr.InvalidDeclaration while not runtime_fn;
+                return error ElabErr.InvalidType while e.value != TermId.val_true;
+                if attribute == "__flurry_inline_always" {
+                    attributes.inline_always.* = true;
                 }
-                return error ElabErr.InvalidType while not validate_target_features_str(
-                    fc,
-                    decoded.as_str(),
-                );
-                if features.is_empty() {
-                    if attributes.target_features.* is prev? do {
-                        features.push_str(fc.strings.get(prev).unwrap_or(""));
-                        features.push_str(",");
-                    }
-                } else {
+                if attribute == "__flurry_inline_never" {
+                    attributes.inline_never.* = true;
+                }
+            },
+            "__flurry_target_feature" => {
+                return error ElabErr.InvalidDeclaration while not runtime_fn;
+                let symbol = symbol_value(fc, e.value, .val_str)!;
+                let request = fc.strings.get(symbol).ok_or(ElabErr.InvalidType)!;
+                return error ElabErr.InvalidType while request.is_empty();
+                if not features.is_empty() {
                     features.push_str(",");
                 }
-                features.push_str(decoded.as_str());
+                features.push_str(request);
             },
-
+            "__flurry_derivation_default" => {
+                return error ElabErr.InvalidDeclaration while owner.item_tag != .deriver_def;
+                return error ElabErr.InvalidType while e.domain != TermId.ty_bool or e.value != TermId.val_true;
+            },
+            "__flurry_direct_passing" => {
+                return error ElabErr.InvalidDeclaration while owner.item_tag != .effect_def;
+                return error ElabErr.InvalidType while e.value != TermId.val_true;
+                attributes.direct_passing.* = true;
+            },
+            "__flurry_volatile" => {
+                return error ElabErr.InvalidDeclaration while not member
+                    and not (owner.item_tag matches .struct_def or .newtype_def);
+                return error ElabErr.InvalidType while e.value != TermId.val_true;
+                attributes.volatile_access.* = true;
+            },
+            "__flurry_stable_since" => {
+                attributes.stable_since.* = symbol_value(fc, e.value, .val_str)!;
+                attributes.stable.* = true;
+            },
+            "__flurry_stable" or "__flurry_experimental" or "__flurry_deprecated" => {
+                return error ElabErr.InvalidType while e.value != TermId.val_true;
+                attribute match {
+                    "__flurry_stable" => { attributes.stable.* = true; },
+                    "__flurry_experimental" => { attributes.experimental.* = true; },
+                    _ => { attributes.deprecated.* = true; },
+                }
+            },
+            "__flurry_deprecated_reason" or "__flurry_deprecated_since" => {
+                attributes.deprecation_details.* = true;
+            },
+            "__flurry_macro_kind" or "__flurry_macro_variadic" or "__flurry_macro_grammar" => {
+                return error ElabErr.InvalidDeclaration while not function or not owner.modifiers.is_comptime;
+            },
+            "__flurry_codegen_max_frame" => {
+                return error ElabErr.InvalidDeclaration while not runtime_fn
+                    and not (owner.item_tag matches .mod_def or .mod_decl);
+                return error ElabErr.InvalidType while uint_value(fc, e.value)! == 0u32;
+            },
+            "__flurry_naked" => {
+                return error ElabErr.InvalidDeclaration while not runtime_fn or not owner.modifiers.is_unsafe;
+                return error ElabErr.InvalidType while e.value != TermId.val_true;
+            },
             _ => {},
         }
     }
-
-    -- Intern after reading the constructor so resizing the string pool
-    -- cannot invalidate a view still in use by another field.
+    return error ElabErr.InvalidDeclaration while (attributes.inline_always.* and attributes.inline_never.*)
+        or (attributes.stable.* and attributes.experimental.*)
+        or (attributes.deprecation_details.* and not attributes.deprecated.*);
     if not features.is_empty() {
+        return error ElabErr.InvalidType while not validate_target_features_str(fc, features.as_str());
         let symbol = fc.strings.intern(features.as_str())! {
             _ => return error ElabErr.InvalidType,
         }
@@ -1207,103 +1363,49 @@ fn apply(
     }
 }
 
-fn field_alignment(b: *Binder, id: HirNodeId, kind: NominalKind) -> !ElabErr ?u32 {
-    let attrs = b.input.hir.*.member_attrs_of(id);
-    return null while attrs.is_empty();
-    let pkg? = package_for(b.input.*) else { return null; }
+fn field_attributes(
+    pt: *PerThread<fc>,
+    b: *Binder,
+    id: HirNodeId,
+    kind: NominalKind,
+) -> !ElabErr Attributes where quote fc: *Fcu {
+    let file = b.input.*;
+    return Attributes {} while file.hir.member_attrs_of(id).is_empty();
     var found = Attributes {}
-    for i in 0usize..attrs.len_usize() {
-        let node = b.input.hir.*.edge(attrs, i).unwrap();
-        apply(b, found.ref, pkg, node, .member = true)!;
+    var entries = merge_attributes(pt, file.ref, .declaration(b.decl.*), id, null, .header = true)!;
+    consume(b, found.ref, entries.ref, .member = true)!;
+    if entries.deferred {
+        found.member_deferred = true;
+    } else {
+        found.member_object = entries.ref.freeze(fc);
     }
     return error ElabErr.InvalidDeclaration while found.alignment.is_some() and kind != .structure;
-    found.alignment
+    found
 }
 
-pub fn is_direct_passing_attr(fc: *Fcu, input: UnitInput, expr: HirNodeId) -> bool {
-    let pkg = package_for(input);
-    if pkg is attrs_pkg? do {
-        if attrs_bool_key(fc, input, attrs_pkg, expr, "__flurry_direct_passing") is flag? do {
-            return flag;
-        }
-    }
-    -- Allow direct evaluated `{ __flurry_direct_passing: true }` or standalone test `^direct_passing`.
-    if tag(input, expr) == .object_expr {
-        if input.hir.node(expr) is node? do {
-            for i in 0usize..node.children.len_usize() {
-                let prop? = input.hir.child(expr, i) else { continue; }
-                let pnode? = input.hir.node(prop) else { continue; }
-                continue while not (pnode.element matches .clause(.property));
-                let key = if pnode.name is s? do { fc.strings.get(s).unwrap_or("") } else { "" }
-                continue while key != "__flurry_direct_passing";
-                let val? = input.hir.child(prop, 0usize) else { return false; }
-                return input.hir.node(val).and_then(|n| n.token).and_then(|t| fc.strings.get(t)) == "true";
-            }
-        }
-        return false;
-    }
-    -- Standalone no-sysroot unit tests may attach bare `^direct_passing`.
-    if input.sysroot_count == 0usize and pkg.is_none() {
-        if input.hir.node(expr) is n? do {
-            if n.name is key? do {
-                return fc.strings.get(key) == "direct_passing";
-            }
-        }
-    }
-    false
+fn field_alignment(b: *Binder, id: HirNodeId, kind: NominalKind) -> !ElabErr ?u32 {
+    return null while b.input.hir.*.member_attrs_of(id).is_empty();
+    let fc = b.fc.*;
+    var worker = PerThread<fc>.new(0u16);
+    let facts = field_attributes(worker.ref, b, id, kind)!;
+    facts.alignment
 }
 
-fn attrs_bool_key(
-    fc: *Fcu,
-    input: UnitInput,
-    attrs_pkg: PackageId,
-    expr: HirNodeId,
-    expected_key: str,
-) -> ?bool {
-    var current: ?DeclId = input.resolved(expr);
-    if current.is_none() {
-        let kind? = tag(input, expr) else { return null; }
-        if kind matches .resolved_def or .path {
-            if input.hir.node(expr)?.name is sym? do {
-                current = sigs.reference(fc, input, expr, sym);
-            }
-        }
+fn callable_abi(b: *Binder, id: HirNodeId, count: usize) -> !ElabErr ?SymId {
+    let fc = b.fc.*;
+    let file = b.input.*;
+    var worker = PerThread<fc>.new(0u16);
+    var entries = MergedObject {}
+    for i in 0usize..count {
+        let edge = b.child(id, count - i - 1usize)!;
+        let site = b.child(edge, 0usize)!;
+        let value = attachment(worker.ref, file, b.decl.*, site, null, null)!;
+        entries.ref.apply(fc, file, value, site)!;
     }
-    let decl = current?;
-    if fc.const_value(decl) is ok_val! do {
-        if ok_val is frozen? do {
-            let term = frozen.term();
-            if fc.pool.tag_of(term) == RawTermTag.val_record {
-                let count = fc.pool.extra_word(term, 0usize)?.as(usize);
-                for i in 0usize..count {
-                    let kraw = fc.pool.extra_word(term, 1usize + 2usize * i)?;
-                    let vraw = fc.pool.extra_word(term, 2usize + 2usize * i)?;
-                    let ksym? = luna_base.SymId.new(kraw) else { continue; }
-                    continue while fc.strings.get(ksym) != expected_key;
-                    let vterm = luna_pool.TermId.from_raw(vraw)?;
-                    return vterm == luna_pool.TermId.val_true
-                        or (fc.pool.tag_of(vterm) == RawTermTag.val_bool and fc.pool.data_of(vterm) != 0u32);
-                }
-            }
-        }
-    }
-    let source = input.for_decl(decl)?;
-    return null while source.hir.pkg.* != attrs_pkg;
-    let owner = source.owner(decl)?;
-    return null while owner.item_tag != .const_def;
-    let body = owner.body?;
-    return null while tag(source, body) != .object_expr;
-    let bnode = source.hir.node(body)?;
-    for i in 0usize..bnode.children.len_usize() {
-        let prop? = source.hir.child(body, i) else { continue; }
-        let pnode? = source.hir.node(prop) else { continue; }
-        continue while not (pnode.element matches .clause(.property));
-        let key = if pnode.name is s? do { fc.strings.get(s).unwrap_or("") } else { "" }
-        continue while key != expected_key;
-        let val? = source.hir.child(prop, 0usize) else { return false; }
-        return source.hir.node(val).and_then(|n| n.token).and_then(|t| fc.strings.get(t)) == "true";
-    }
-    null
+    var facts = Attributes {}
+    consume(b, facts.ref, entries.ref, .fn_type = true)!;
+    -- Metadata alone leaves the default calling convention unchanged.
+    facts.abi
 }
 
 -- Resolve an attribute expression strictly through `'builtin` bindings
@@ -1324,7 +1426,8 @@ pub fn resolve_builtin_attr(
         }
     }
     var decl = current?;
-    for _ in 0usize..8usize {
+    var seen = HashMap<DeclId, bool>.new();
+    while seen.insert(decl, true).is_none() {
         if fc.const_value(decl) is ok_val! do {
             if ok_val is frozen? do {
                 let term = frozen.term();
@@ -1403,6 +1506,10 @@ fn apply_builtin_attr(
         return true;
     }
     if id.is_language_item() {
+        if id.is_trait_protocol() {
+            return error ElabErr.InvalidDeclaration while owner.item_tag != .trait_def
+                or owner.modifiers.is_comptime != id.is_comptime_protocol();
+        }
         return error ElabErr.InvalidDeclaration while called
             or fn_type
             or attributes.builtin_id.*.is_some();
@@ -1412,18 +1519,79 @@ fn apply_builtin_attr(
     false
 }
 
+-- Pack only annotated member sets. A dense positional Object preserves
+-- empty ordinals and reuses the pool's normal symbol and type relocation.
+struct MemberObjects {
+    values: Vec<TermId> = Vec<TermId>.new(),
+    deferred: bool = false,
+}
+
+impl MemberObjects {
+    fn add(*self, fc: *Fcu, index: usize, attrs: *Attributes) {
+        if attrs.member_deferred.* {
+            self.deferred.* = true;
+        }
+        let value? = attrs.member_object.* else { return; }
+        while self.values.len() < index {
+            self.values.push(empty_object(fc));
+        }
+        self.values.push(value);
+    }
+
+    fn publish(*self, fc: *Fcu, decl: DeclId, count: usize) -> !ElabErr void {
+        return while self.values.is_empty() and not self.deferred.*;
+        let meta = fc.decls.metadata(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        var attrs = meta.attributes;
+        attrs.members_deferred = self.deferred.*;
+        if not self.deferred.* {
+            return error ElabErr.InvalidDeclaration while self.values.len() > count;
+            var words = Vec<u32>.new();
+            words.push(count.as(u32));
+            let empty = empty_object(fc);
+            for i in 0usize..count {
+                words.push(u32.MAX);
+                words.push(self.values.get(i).unwrap_or(empty).raw_u32());
+            }
+            for _ in 0usize..count {
+                words.push(TermId.ty_object.raw_u32());
+            }
+            attrs.members = fc.pool.intern(RawTermTag.val_record, 0u32, words.as_slice());
+        }
+        return error ElabErr.InvalidDeclaration while not fc.decls.set_attributes(decl, attrs);
+    }
+}
+
 fn read(b: *Binder) -> !ElabErr Attributes {
+    return Attributes {} while b.owner.attrs.*.is_empty() and b.owner.configs.*.is_empty();
+    let fc = b.fc.*;
+    var worker = PerThread<fc>.new(0u16);
+    read_with(worker.ref, b)
+}
+
+fn read_with(
+    pt: *PerThread<fc>,
+    b: *Binder,
+    .publish: bool = false,
+) -> !ElabErr Attributes where quote fc: *Fcu {
     var result = Attributes {}
     let owner = b.owner.*;
-    return result while owner.attrs.is_empty();
-    let pkg = package_for(b.input.*);
-    for i in 0usize..owner.attrs.len_usize() {
-        let node = b.input.hir.*.edge(owner.attrs, i).unwrap();
-        continue while apply_builtin_attr(b, result.ref, node)!;
-        if pkg is attrs_pkg? do {
-            apply(b, result.ref, attrs_pkg, node)!;
+    let file = b.input.*;
+    if owner.attrs.is_empty() and owner.configs.is_empty() {
+        if publish {
+            let snapshot = luna_fcu.AttributeSnapshot {
+                forward_alias: owner.item_tag == .typealias_def,
+                abi_digest: infra_reflect.source_decl_digest(fc, file, b.decl.*, null),
+            }
+            return error ElabErr.InvalidDeclaration while not fc.decls.set_attributes(b.decl.*, snapshot);
         }
+        return result;
     }
+    for i in 0usize..owner.attrs.len_usize() {
+        let node = file.hir.edge(owner.attrs, i).unwrap();
+        let _ = apply_builtin_attr(b, result.ref, node)!;
+    }
+    var entries = merge_attributes(pt, file.ref, .declaration(b.decl.*), null, null, .header = true)!;
+    consume(b, result.ref, entries.ref)!;
     if result.inline_always {
         if result.target_features is tf? do {
             let extra = extra_target_features_from_strs(b.fc.*, null, b.fc.*.strings.get(tf).unwrap_or(""));
@@ -1431,6 +1599,17 @@ fn read(b: *Binder) -> !ElabErr Attributes {
                 return error ElabErr.InvalidDeclaration;
             }
         }
+    }
+    if publish {
+        let snapshot = luna_fcu.AttributeSnapshot {
+            merged: entries.ref.freeze(fc),
+            occurrences: entries.ref.freeze(fc, .all = true),
+            source_order: entries.ref.freeze(fc, .all = true, .source_order = true),
+            deferred: entries.deferred,
+            target_features: result.target_features,
+            abi_digest: infra_reflect.source_decl_digest(fc, file, b.decl.*, result.stable_since),
+        }
+        return error ElabErr.InvalidDeclaration while not fc.decls.set_attributes(b.decl.*, snapshot);
     }
     result
 }
@@ -1440,14 +1619,17 @@ test rooted_attribute_data_selects_packing_and_call_mode {
     let file =
         expr_tests
             .frontend(
-                "pub const small = { __flurry_packed_mode: .bit } pub pure comptime fn "
-                "convention(name: Symbol) -> Object { { __flurry_abi: name } } ^attrs.packed.small "
-                "pub struct Mask { yes:bool, other:bool, } ^attrs.convention(.c) pub fn invoke() -> "
+                "const make: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+                "pub const small: Object = make(Symbol, .__flurry_packed_mode, .bit); pub pure comptime fn "
+                "convention(name: Symbol) -> Object { make(Symbol, .__flurry_abi, name) } ^small "
+                "pub struct Mask { yes:bool, other:bool, } ^convention(.c) pub fn invoke() -> "
                 "void;",
                 fc.ref.strings,
             );
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.attrs_root = file.module;
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
     let mask = infra_tests.find(fc.ref, input, "Mask");
     let invoke = infra_tests.find(fc.ref, input, "invoke");
     var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
@@ -1470,15 +1652,18 @@ test rooted_alignment_affects_decl_and_member_layout {
     let file =
         expr_tests
             .frontend(
-                "pub pure comptime fn align(bytes: usize) -> Object { { __flurry_align: bytes } } "
-                "pub const packed_mode = { __flurry_packed_mode: .byte } "
-                "^attrs.align(32usize) pub struct Slot { tag:u8, ^attrs.align(16usize) next:u16, } "
-                "^attrs.align(3usize) struct Bad {} ^attrs.align(1usize) ^attrs.packed_mode struct Packed {} "
-                "^attrs.align(32usize) ^attrs.align(64usize) struct Conflict {}",
+                "const make: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+                "pub pure comptime fn align(bytes: usize) -> Object { let x = make(usize, .__flurry_align, bytes); x } "
+                "pub const packed_mode: Object = make(Symbol, .__flurry_packed_mode, .byte); "
+                "^align(32usize) pub struct Slot { tag:u8, ^align(16usize) next:u16, } "
+                "^align(3usize) struct Bad {} ^align(1usize) ^packed_mode struct Packed {} "
+                "^align(32usize) ^align(64usize) struct Conflict {}",
                 fc.ref.strings,
             );
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.attrs_root = file.module;
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
     let item = infra_tests.find(fc.ref, input, "Slot");
     var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     let sig = infra_headers.elaborate_decl_sig(pt.ref, input, item)# {
@@ -1496,22 +1681,60 @@ test rooted_alignment_affects_decl_and_member_layout {
     std.panic.assert(read(conflict.ref) matches error ElabErr.InvalidDeclaration);
 }
 
-test attribute_conflicts_and_foreign_bindings_are_distinct {
+test unrelated_names_have_no_privileges_and_unused_invalid_prefixes_are_rejected {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
-    let file =
-        expr_tests
-            .frontend(
-                "pub const compact = { __flurry_packed_mode: .byte } ^attrs.packed.compact "
-                "^attrs.packed.compact pub struct Record {}",
-                fc.ref.strings,
-            );
+    let file = expr_tests.frontend(
+        "const direct_passing = { label:true } ^direct_passing effect echo(x:u32) -> u32; "
+        "const volatile = { label:true } ^volatile struct Item { ^volatile x:u32, } "
+        "^1u32 struct Invalid {}",
+        fc.ref.strings,
+    );
+    let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u16);
+    for name in ["echo", "Item"] {
+        let id = infra_tests.find(fc.ref, input, name);
+        let result = infra_headers.elaborate_decl_sig(pt.ref, input, id)# {
+            luna_base.emit_diag(_) => std.panic.panic("unrelated name interpreted as an attribute"),
+        }
+        let _ = result.unwrap();
+    }
+    let echo = infra_tests.find(fc.ref, input, "echo");
+    std.panic.assert_eq(fc.ref.decls.effect_abi(echo), 0u8);
+    let item = infra_tests.find(fc.ref, input, "Item");
+    std.panic.assert(not fc.metadata(item).unwrap().is_volatile);
+    std.panic.assert(not fc.field_is_volatile(item, 0usize));
+    let bad = infra_tests.find(fc.ref, input, "Invalid");
+    let rejected = infra_headers.elaborate_decl_sig(pt.ref, input, bad)# {
+        luna_base.emit_diag(_) => {},
+    }
+    std.panic.assert(rejected matches error _);
+}
+
+test volatile_forwarding_keeps_declaration_and_field_requests_distinct {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file = expr_tests.frontend(
+        "const make: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "const policy: Object = make(bool, .__flurry_volatile, true); "
+        "const alias: Object = policy; "
+        "pure comptime fn pass(input: Object) -> Object { let saved = input; saved } "
+        "^pass(alias) struct Register { x:u32, } "
+        "struct Block { ordinary:u32, ^alias status:u32, }",
+        fc.ref.strings,
+    );
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
-    let record = infra_tests.find(fc.ref, input, "Record");
-    var foreign = Binder.open(fc.ref, input, record).unwrap();
-    std.panic.assert(read(foreign.ref).unwrap().layout.is_none());
+    input.builtin_root = file.module;
     input.attrs_root = file.module;
-    var local = Binder.open(fc.ref, input, record).unwrap();
-    std.panic.assert(read(local.ref) matches error ElabErr.InvalidDeclaration);
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u16);
+    infra_tests.register(input, pt.ref);
+    let register = infra_tests.find(fc.ref, input, "Register");
+    let block = infra_tests.find(fc.ref, input, "Block");
+    std.panic.assert(fc.metadata(register).unwrap().is_volatile);
+    std.panic.assert(not fc.metadata(block).unwrap().is_volatile);
+    std.panic.assert(fc.metadata(block).unwrap().has_volatile_fields);
+    std.panic.assert(not fc.field_is_volatile(block, 0usize));
+    std.panic.assert(fc.field_is_volatile(block, 1usize));
 }
 
 test c_aggregate_abi_preserves_distinct_struct_and_union_layouts {
@@ -1519,14 +1742,17 @@ test c_aggregate_abi_preserves_distinct_struct_and_union_layouts {
     let file =
         expr_tests
             .frontend(
-                "pub pure comptime fn abi(name: Symbol) -> Object { { __flurry_abi: name } } "
-                "^attrs.abi(.c) struct Pair { first:u8, second:u64, } ^attrs.abi(.c) union Shared { "
-                "first:u8, second:u64, } ^attrs.abi(.system) struct Bad {} ^attrs.abi(.c) comptime fn "
+                "const make: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+                "pub pure comptime fn abi(name: Symbol) -> Object { make(Symbol, .__flurry_abi, name) } "
+                "^abi(.c) struct Pair { first:u8, second:u64, } ^abi(.c) union Shared { "
+                "first:u8, second:u64, } ^abi(.system) struct Bad {} ^abi(.c) comptime fn "
                 "staged() -> u32 { 2u32 }",
                 fc.ref.strings,
             );
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.attrs_root = file.module;
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
     let pair = infra_tests.find(fc.ref, input, "Pair");
     let shared = infra_tests.find(fc.ref, input, "Shared");
     var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
@@ -1589,7 +1815,14 @@ test merged_attributes_use_source_order_dynamic_type_and_decl_targets {
     let result = answer.unwrap();
     std.panic.assert_eq(fc.ref.pool.tag_of(result), RawTermTag.val_record);
     std.panic.assert_eq(fc.ref.pool.extra_word(result, 0usize), 4u32);
-    let keys = ["rank", "flag", "inner", "extra"];
+    let occurrences = attribute_entries(pt.ref, input, packet).unwrap();
+    let ordered = attribute_entries(pt.ref, input, packet, .source_order = true).unwrap();
+    std.panic.assert_eq(fc.ref.pool.extra_word(occurrences, 0usize), 6u32);
+    std.panic.assert_eq(fc.ref.pool.extra_word(ordered, 0usize), 6u32);
+    std.panic.assert_eq(fc.ref.pool.extra_word(occurrences, 7usize), fc.ref.strings.lookup("inner").unwrap().raw_u32());
+    std.panic.assert_eq(fc.ref.pool.extra_word(ordered, 7usize), fc.ref.strings.lookup("extra").unwrap().raw_u32());
+    std.panic.assert_eq(attribute_object(pt.ref, input, packet).unwrap(), result);
+    let keys = ["flag", "inner", "rank", "extra"];
     for i in 0usize..keys.len() {
         std
             .panic
@@ -1601,13 +1834,13 @@ test merged_attributes_use_source_order_dynamic_type_and_decl_targets {
     std
         .panic
         .assert_eq(
-            fc.ref.pool.data_of(TermId.from_raw(fc.ref.pool.extra_word(result, 2usize).unwrap()).unwrap()),
+            fc.ref.pool.data_of(TermId.from_raw(fc.ref.pool.extra_word(result, 6usize).unwrap()).unwrap()),
             7u32,
         );
     std.panic.assert_eq(fc.ref.pool.extra_word(result, 4usize), TermId.val_true.raw_u32());
-    std.panic.assert_eq(fc.ref.pool.extra_word(result, 6usize), TermId.val_true.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.extra_word(result, 2usize), TermId.val_true.raw_u32());
     std.panic.assert_eq(fc.ref.pool.extra_word(result, 8usize), TermId.val_false.raw_u32());
-    std.panic.assert_eq(fc.ref.pool.extra_word(result, 9usize), TermId.ty_u32.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.extra_word(result, 11usize), TermId.ty_u32.raw_u32());
     let empty = infra_eval
         .eval_frozen(pt.ref, body.ref, [TermId.ty_u8].as_slice(), budget.ref, .input = input)# {
         luna_base.emit_diag(_) => std.panic.panic("unexpected primitive diagnostic"),
@@ -1626,6 +1859,28 @@ test merged_attributes_use_source_order_dynamic_type_and_decl_targets {
     std.panic.assert_eq(fc.ref.pool.extra_word(attributes.unwrap(), 2usize), TermId.val_false.raw_u32());
 }
 
+test positional_attributes_keep_types_and_the_order_of_survivors {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file = expr_tests.frontend(
+        "^{true, x:7u32, 9u8} ^{x:false, 3u8} struct Packet {}",
+        fc.ref.strings,
+    );
+    let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u16);
+    let packet = infra_tests.find(fc.ref, input, "Packet");
+    let answer = attribute_object(pt.ref, input, packet).unwrap();
+    let pool = fc.ref.pool;
+    std.panic.assert_eq(pool.extra_word(answer, 0usize), 4u32);
+    std.panic.assert_eq(pool.extra_word(answer, 1usize), u32.MAX);
+    std.panic.assert_eq(pool.extra_word(answer, 3usize), u32.MAX);
+    std.panic.assert_eq(pool.extra_word(answer, 5usize), fc.ref.strings.lookup("x").unwrap().raw_u32());
+    std.panic.assert_eq(pool.extra_word(answer, 7usize), u32.MAX);
+    std.panic.assert_eq(pool.extra_word(answer, 9usize), TermId.ty_u8.raw_u32());
+    std.panic.assert_eq(pool.extra_word(answer, 10usize), TermId.ty_bool.raw_u32());
+    std.panic.assert_eq(pool.extra_word(answer, 11usize), TermId.ty_u32.raw_u32());
+}
+
 test attribute_views_reject_runtime_and_recursive_evaluation {
     var code = 0u16;
     let runtime = expr_tests.program("struct S {} fn bad() { let x = S'attribute; }", code.ref);
@@ -1637,7 +1892,6 @@ test attribute_views_reject_runtime_and_recursive_evaluation {
     let file = expr_tests.frontend("struct Loop { .recursive Loop'attribute, }", fc.ref.strings);
     let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     var pt = PerThread<fc.ref>.new(0u16);
-    infra_tests.register(input, pt.ref);
     let target = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, input.decl(0usize).unwrap().raw_u32());
     let result = merged(pt.ref, input, .type_term(target));
     std.panic.assert(result matches error ElabErr.ComptimeFailed);
@@ -1728,14 +1982,17 @@ test pipeline_callbacks_are_values_in_the_merged_attribute_object {
     let file =
         expr_tests
             .frontend(
-                "^{__flurry_pipeline:true} comptime fn chosen(x:u32) {} comptime fn skipped(y:u32) {} "
-                "^{__flurry_pipeline_projection:chosen} ^{__flurry_pipeline_projection:skipped} fn "
-                "target() {} ^{__flurry_pipeline:true} fn bad() {} "
-                "^{__flurry_pipeline_projection:42u32} fn invalid() {} ^{pipeline:chosen} fn "
+                "const make: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+                "^make(bool, .__flurry_pipeline, true) comptime fn chosen(x:u32) {} comptime fn skipped(y:u32) {} "
+                "^make(comptime fn(u32) -> void, .__flurry_pipeline_projection, chosen) fn "
+                "target() {} ^make(bool, .__flurry_pipeline, true) fn bad() {} "
+                "^make(u32, .__flurry_pipeline_projection, 42u32) fn invalid() {} ^{pipeline:chosen} fn "
                 "ordinary() {}",
                 fc.ref.strings,
             );
-    let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.attrs_root = file.module;
+    input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
     var pt = PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
@@ -1756,12 +2013,15 @@ test pipeline_profile_attribute_validates_known_profiles {
     let file =
         expr_tests
             .frontend(
-                "^{__flurry_pipeline_profile:.max_opt} fn hot(x:i32) -> i32 = x; "
-                "^{__flurry_pipeline_profile:.bogus} fn bad_prof(x:i32) -> i32 = x; "
-                "^{__flurry_pipeline_profile:.max_opt} struct BadTarget { x: i32 }",
+                "const make: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+                "^make(Symbol, .__flurry_pipeline_profile, .max_opt) fn hot(x:i32) -> i32 = x; "
+                "^make(Symbol, .__flurry_pipeline_profile, .bogus) fn bad_prof(x:i32) -> i32 = x; "
+                "^make(Symbol, .__flurry_pipeline_profile, .max_opt) struct BadTarget { x: i32 }",
                 fc.ref.strings,
             );
-    let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.attrs_root = file.module;
+    input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
     var pt = PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
@@ -1809,9 +2069,10 @@ test attrs_package_resolves_from_sysroot_metadata_without_hydrated_root_file {
 
 test target_feature_validation_inline_always_conflict_and_call_coercion_safety {
     let defs =
-        "pub const inline_always = { __flurry_inline_always: true }\n"
+        "const make: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub const inline_always: Object = make(bool, .__flurry_inline_always, true);\n"
         "pub pure comptime fn target_feature(features: str) -> Object {\n"
-        "    let attr = { __flurry_target_feature: features }\n"
+        "    let attr = make(str, .__flurry_target_feature, features);\n"
         "    attr\n"
         "}\n";
 
@@ -1822,19 +2083,23 @@ test target_feature_validation_inline_always_conflict_and_call_coercion_safety {
             .fmt
             .format(
                 "{}"
-                "^attrs.target_feature(\"+avx2\") fn good_avx2() -> u32 = 1u32; "
-                "^attrs.target_feature(\"+sse2\") ^attrs.inline_always fn good_baseline_inline() -> u32 = 2u32; "
-                "^attrs.target_feature(\"+avx2\") ^attrs.inline_always fn bad_inline_conflict() -> u32 = 3u32; "
-                "^attrs.target_feature(\"bogus_feat\") fn bad_unknown() -> u32 = 4u32; "
-                "^attrs.target_feature(\"neon\") fn bad_wrong_arch() -> u32 = 5u32; "
-                "^attrs.target_feature(\"\") fn bad_empty() -> u32 = 6u32;",
+                "^target_feature(\"+avx2\") fn good_avx2() -> u32 = 1u32; "
+                "^target_feature(\"+sse2\") ^inline_always fn good_baseline_inline() -> u32 = 2u32; "
+                "^target_feature(\"+avx2\") ^inline_always fn bad_inline_conflict() -> u32 = 3u32; "
+                "^target_feature(\"bogus_feat\") fn bad_unknown() -> u32 = 4u32; "
+                "^target_feature(\"neon\") fn bad_wrong_arch() -> u32 = 5u32; "
+                "^target_feature(\"\") fn bad_empty() -> u32 = 6u32;",
                 defs,
             );
     let file = expr_tests.frontend(decls_src.as_str(), fc.ref.strings);
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.attrs_root = file.module;
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
 
     var b_good = Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "good_avx2")).unwrap();
+    std.panic.assert(not validate_target_features_str(fc.ref, "+avx2,-avx"));
+    std.panic.assert(not validate_target_features_str(fc.ref, "-sse2,+sse2"));
     let r_good = read(b_good.ref)! {
         err => std.panic.panic("step1 good_avx2 read err {}", err'tag_name),
     }
@@ -1879,6 +2144,7 @@ test target_feature_validation_inline_always_conflict_and_call_coercion_safety {
         let f = expr_tests.frontend(full.as_str(), cfc.ref.strings);
         var inp = UnitInput.new(f.ref, ingest.ingest_file(cfc.ref, f.ref)).unwrap();
         inp.attrs_root = f.module;
+        inp.builtin_root = f.module;
         literals.prepare_literals(cfc.ref, inp);
         var pt = PerThread<cfc.ref>.new(0u16);
         infra_tests.register(inp, pt.ref);
@@ -1896,7 +2162,7 @@ test target_feature_validation_inline_always_conflict_and_call_coercion_safety {
 
     let (ok_unsafe, unsafe_code) =
         run_case(
-            "^attrs.target_feature(\"+avx2\") fn avx_fn() -> u32 = 1u32; "
+            "^target_feature(\"+avx2\") fn avx_fn() -> u32 = 1u32; "
             "fn run() -> u32 { unsafe { avx_fn() } }",
         );
     if not ok_unsafe {
@@ -1906,8 +2172,8 @@ test target_feature_validation_inline_always_conflict_and_call_coercion_safety {
     -- Implied feature: caller with `+avx2` satisfies callee requiring `+avx`.
     let (ok_implied, implied_code) =
         run_case(
-            "^attrs.target_feature(\"+avx\") fn avx_fn() -> u32 = 1u32; "
-            "^attrs.target_feature(\"+avx2\") fn run() -> u32 { avx_fn() }",
+            "^target_feature(\"+avx\") fn avx_fn() -> u32 = 1u32; "
+            "^target_feature(\"+avx2\") fn run() -> u32 { avx_fn() }",
         );
     if not ok_implied {
         std.panic.panic("step8 ok_implied failed code={}", implied_code);
@@ -1916,7 +2182,7 @@ test target_feature_validation_inline_always_conflict_and_call_coercion_safety {
     -- Safe call without matching target_feature or unsafe -> E2262.
     let (ok_safe_call, safe_code) =
         run_case(
-            "^attrs.target_feature(\"+avx2\") fn avx_fn() -> u32 = 1u32; "
+            "^target_feature(\"+avx2\") fn avx_fn() -> u32 = 1u32; "
             "fn run() -> u32 { avx_fn() }",
         );
     if ok_safe_call or safe_code != luna_base.diag_codes.E2262.number {
@@ -1926,7 +2192,7 @@ test target_feature_validation_inline_always_conflict_and_call_coercion_safety {
     -- Safe fn-pointer coercion of extra-feature safe fn -> E2268.
     let (ok_safe_ptr, ptr_code) =
         run_case(
-            "^attrs.target_feature(\"+avx2\") fn avx_fn() -> u32 = 1u32; "
+            "^target_feature(\"+avx2\") fn avx_fn() -> u32 = 1u32; "
             "fn run() -> fn() -> u32 { avx_fn }",
         );
     if ok_safe_ptr or ptr_code != luna_base.diag_codes.E2268.number {
@@ -1936,10 +2202,106 @@ test target_feature_validation_inline_always_conflict_and_call_coercion_safety {
     -- Unsafe fn with extra target_feature CAN coerce to `unsafe fn() -> u32`.
     let (ok_unsafe_ptr, uptr_code) =
         run_case(
-            "^attrs.target_feature(\"+avx2\") unsafe fn avx_fn() -> u32 = 1u32; "
+            "^target_feature(\"+avx2\") unsafe fn avx_fn() -> u32 = 1u32; "
             "fn run() -> unsafe fn() -> u32 { avx_fn }",
         );
     if not ok_unsafe_ptr {
         std.panic.panic("step11 ok_unsafe_ptr failed code={}", uptr_code);
     }
+}
+
+test mounted_attributes_relocate_types_occurrences_and_empty_member_ordinals_without_source {
+    let path = std.fmt.format("/tmp/luna-attrs-mount-{}.flimg", std.process.id());
+    let target = luna_base.TargetSpec.host_x86_64_linux();
+    let (key, decl, digest) = do {
+        var up = Fcu.new(target);
+        let file = expr_tests.frontend(
+            "^{rank:true, outer:false} ^{rank:7u32} pub struct Packet { "
+            ".flag true, plain:u8, ^{wire:true} payload:u32, tail:u8, }",
+            up.ref.strings,
+        );
+        let input = UnitInput.new(file.ref, ingest.ingest_file(up.ref, file.ref)).unwrap();
+        literals.prepare_literals(up.ref, input);
+        var pt = PerThread<up.ref>.new(0u16);
+        infra_tests.register(input, pt.ref);
+        let id = infra_tests.find(up.ref, input, "Packet");
+        let expected = infra_reflect.source_decl_digest(up.ref, input, id, null);
+        let image = up.export_flimg(file.pkg, path.as_str()).unwrap();
+        (image, id, expected)
+    }
+    var fc = Fcu.new(target);
+    let _ = fc.ref.strings.intern("different symbol sequence").unwrap();
+    let wire = fc.ref.strings.intern("wire").unwrap();
+    fc.mount_upstream_flimg(path.as_str(), key).unwrap();
+    std.fs.remove_file(path.as_str()).unwrap();
+    std.panic.assert_eq(infra_reflect.canonical_decl_digest(fc.ref, decl, null), digest);
+    var pt = PerThread<fc.ref>.new(0u16);
+    let pool = fc.ref.pool;
+    let .ready(object) = observe(pt.ref, null, .declaration(decl)) else {
+        std.panic.panic("mounted attributes missing");
+    }
+    let result = object.as_term_id().unwrap();
+    std.panic.assert_eq(pool.extra_word(result, 0usize), 3u32);
+    std.panic.assert_eq(pool.extra_word(result, 3usize), fc.ref.strings.lookup("rank").unwrap().raw_u32());
+    std.panic.assert_eq(pool.extra_word(result, 4usize), TermId.val_true.raw_u32());
+    std.panic.assert_eq(pool.extra_word(result, 8usize), TermId.ty_bool.raw_u32());
+    let merged_order = mounted(pt.ref, .declaration(decl), .all = true).unwrap().unwrap();
+    let source = mounted(pt.ref, .declaration(decl), .source_order = true).unwrap().unwrap();
+    std.panic.assert_eq(pool.extra_word(merged_order, 0usize), 4u32);
+    std.panic.assert_eq(pool.extra_word(merged_order, 10usize), TermId.ty_u32.raw_u32());
+    std.panic.assert_eq(pool.extra_word(source, 10usize), TermId.ty_bool.raw_u32());
+    std.panic.assert_eq(pool.extra_word(source, 12usize), TermId.ty_u32.raw_u32());
+    let nominal = pool.alloc_term(RawTermTag.nominal_nullary, decl.raw_u32());
+    let .ready(typed) = observe(pt.ref, null, .type_term(nominal)) else {
+        std.panic.panic("mounted type attributes missing");
+    }
+    std.panic.assert_eq(typed.as_term_id(), result);
+    let reply = infra_reflect.query(
+        pt.ref,
+        luna_body_ir.RawOp.reflect_unary.code(),
+        luna_body_ir.RawOp.STRUCT_FIELD_ATTRIBUTES.as(u32),
+        nominal,
+        0u32,
+        0u32,
+        null,
+    );
+    let .items(fields) = reply else { std.panic.panic("mounted member attributes missing"); }
+    std.panic.assert_eq(fields.len(), 3usize);
+    let first = fields.get(0usize).unwrap().as_term_id().unwrap();
+    let middle = fields.get(1usize).unwrap().as_term_id().unwrap();
+    let last = fields.get(2usize).unwrap().as_term_id().unwrap();
+    std.panic.assert_eq(pool.extra_word(first, 0usize), 0u32);
+    std.panic.assert_eq(pool.extra_word(middle, 1usize), wire.raw_u32());
+    std.panic.assert_eq(pool.extra_word(middle, 2usize), TermId.val_true.raw_u32());
+    std.panic.assert_eq(pool.extra_word(last, 0usize), 0u32);
+}
+
+test mounted_deferred_attributes_cannot_be_observed_as_partial_objects {
+    let path = std.fmt.format("/tmp/luna-attrs-deferred-{}.flimg", std.process.id());
+    let target = luna_base.TargetSpec.host_x86_64_linux();
+    let key = do {
+        var up = Fcu.new(target);
+        let name = up.ref.strings.intern("Deferred").unwrap();
+        let id = up.ref.decls.add(.name = name, .exported = true);
+        let flags = luna_fcu.AttributeSnapshot { deferred: true, members_deferred: true }
+        std.panic.assert(up.ref.decls.set_attributes(id, flags));
+        up.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap()
+    }
+    var fc = Fcu.new(target);
+    fc.mount_upstream_flimg(path.as_str(), key).unwrap();
+    std.fs.remove_file(path.as_str()).unwrap();
+    var pt = PerThread<fc.ref>.new(0u16);
+    let decl = DeclId.new(0u32).unwrap();
+    std.panic.assert(observe(pt.ref, null, .declaration(decl)) matches .failed(_));
+    let nominal = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, decl.raw_u32());
+    let reply = infra_reflect.query(
+        pt.ref,
+        luna_body_ir.RawOp.reflect_unary.code(),
+        luna_body_ir.RawOp.STRUCT_FIELD_ATTRIBUTES.as(u32),
+        nominal,
+        0u32,
+        0u32,
+        null,
+    );
+    std.panic.assert(reply matches .failed(_));
 }

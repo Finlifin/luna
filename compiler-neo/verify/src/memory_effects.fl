@@ -73,7 +73,6 @@ struct Analysis {
     ptc: ?*luna_resolution.PtcSolver = null,
     copy_locals: Vec<bool> = Vec<bool>.new(),
     cleanup_paths: Vec<u32> = Vec<u32>.new(),
-    hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
     scratch_origins: Vec<Place> = Vec<Place>.new(),
     specialize_depth: u32 = 0u32,
     enforce_error_reach: bool = false,
@@ -319,7 +318,7 @@ fn check_error_reach(
     return while not ctx.enforce_error_reach.*;
     for i in 0usize..origins.len() {
         let p = origins[i].*;
-        continue while graphs.immutable_storage(ctx.fc.*, p, .hir = ctx.hir.*);
+        continue while graphs.immutable_storage(ctx.fc.*, p);
         var covered = false;
         for j in 0usize..ctx.error_returns.len() {
             let bound = ctx.error_returns.get(j).unwrap();
@@ -1259,7 +1258,13 @@ impl Analysis {
             graph.reset(reg);
         }
 
-        if volatile_attrs.expr_is_volatile_access(self.fc.*, self.hir.*, body, id) {
+        if volatile_attrs.expr_is_volatile_access(
+            self.fc.*,
+            body,
+            id,
+            .consumer = cfg.parent(id),
+            .actuals = self.instance.actuals.*,
+        ) {
             self.output.has_volatile_access.* = true;
             if self.output.volatile_site.*.is_none() {
                 self.output.volatile_site.* = id;
@@ -1273,7 +1278,6 @@ impl Analysis {
                     Fact { action: .system_event, place: Place.EXTERNAL },
                     id,
                     .fc = self.fc.*,
-                    .hir = self.hir.*,
                 )!;
         }
 
@@ -1631,7 +1635,6 @@ impl Analysis {
                                                     .immutable_storage(
                                                         self.fc.*,
                                                         op_place,
-                                                        .hir = self.hir.*,
                                                     )
                                             {
                                                 self.add_error_origin(reg, op_place);
@@ -4231,7 +4234,6 @@ fn analyze(
     .copy_locals: Slice<bool> = Slice<bool>.empty(),
     .runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
     .actuals: Slice<luna_pool.TypeRef> = Slice<luna_pool.TypeRef>.empty(),
-    .hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
     .specialize_depth: u32 = 0u32,
 ) -> !VerifyErr MemoryEffects {
     -- Every region shares these frozen cleanup coordinates. Snapshot
@@ -4365,7 +4367,6 @@ fn analyze(
         isolated_exprs: Vec<bool>.with_capacity(count),
         empty_views: empty_views,
         ptc: ptc,
-        hir: hir,
         specialize_depth: specialize_depth,
     }
     ctx.drop_calls = drop_calls;
@@ -4602,7 +4603,7 @@ impl Analysis {
                     let mapped = self.origins(graph, site, id, ep)!;
                     for j in 0usize..mapped.len() {
                         let p = mapped.get(j).unwrap();
-                        if not graphs.immutable_storage(fc, p, .hir = self.hir.*) {
+                        if not graphs.immutable_storage(fc, p) {
                             self.add_error_origin(reg, p);
                         }
                     }
@@ -4617,7 +4618,7 @@ impl Analysis {
             let origins = graph.origins(reg, id)!;
             for i in 0usize..origins.len() {
                 let p = origins.get(i).unwrap();
-                if not graphs.immutable_storage(fc, p, .hir = self.hir.*) {
+                if not graphs.immutable_storage(fc, p) {
                     self.add_error_origin(reg, p);
                 }
             }

@@ -627,7 +627,6 @@ test real_attrs_package_links_across_files {
         "library/attrs/pipeline/mod.fl",
         "library/attrs/purity/mod.fl",
         "library/attrs/quote_fn_template/mod.fl",
-        "library/attrs/staging/phase.fl",
         "library/attrs/version/mod.fl",
     ];
     var map = SourceMap.new();

@@ -140,20 +140,34 @@ test vm_recycles_slabs_after_success_and_failure_and_resets_the_limit {
 fn nested_reply(req: engine.HostObserveReq, version: Digest128, value: u64) -> engine.HostObserveReply {
     let header = Digest128.hash_str("signature");
     let owner = luna_base.DeclId.new(9u32).unwrap();
+    let proof = Digest128.hash_str("verified");
+    var b = luna_body_ir.BodyIrBuilder.new(owner);
+    let n = b.push_expr(RawOp.lit_u64, value, execution_tests.ty(TermId.ty_u32));
+    let body = b.finish(n).unwrap();
+    let current = bc_cache.body_digest(body.ref).unwrap();
     req match {
         .ensure_body(id) => {
             std.panic.assert_eq(id, owner);
 
-            var b = luna_body_ir.BodyIrBuilder.new(id);
-            let n = b.push_expr(RawOp.lit_u64, value, execution_tests.ty(TermId.ty_u32));
-            let body = b.finish(n).unwrap();
             let code = engine.compile_body_to_bc(body.ref).unwrap();
-            .observed_body { code: code, header: header, body: version }
+            .observed_body {
+                code: code,
+                header: header,
+                body: version,
+                summary: proof,
+                formed: current,
+            }
         },
-        .validate_dependency(edge) => {
+        .validate_dependency { edge, formed } => {
             std.panic.assert_eq(edge.dependee.key, 9u64);
-            let expected = if edge.dependee.kind == .src_body_hash { version } else { header }
-            engine.HostObserveReply.ready(ComptimeVal.from_bool(edge.digest == expected))
+            let expected = edge.dependee.kind match {
+                .src_body_hash => version,
+                .src_header_hash => header,
+                .fn_summary => proof,
+                _ => std.panic.panic("unexpected dependency"),
+            }
+            let same = if formed is digest? do { digest == current } else { true }
+            engine.HostObserveReply.ready(ComptimeVal.from_bool(edge.digest == expected and same))
         },
         _ => std.panic.panic("unexpected VM request"),
     }
@@ -217,7 +231,121 @@ test dynamic_callee_digest_replays_to_new_callers_and_invalidates_on_change {
     let second = nested_call(pt.ref, cache.ref, body.ref, fresh, 31u64, 1u32);
     std.panic.assert_eq(fc.ref.pool.data_of(second), 31u32);
     std.panic.assert_eq(second, nested_call(pt.ref, cache.ref, body.ref, fresh, 31u64, 0u32));
+    -- An edit outside this declaration can change its selected code
+    -- without changing either its source text or its purity proof.
+    let third = nested_call(pt.ref, cache.ref, body.ref, fresh, 37u64, 1u32);
+    std.panic.assert_eq(fc.ref.pool.data_of(third), 37u32);
+    std.panic.assert_eq(third, nested_call(pt.ref, cache.ref, body.ref, fresh, 37u64, 0u32));
     std.panic.assert_eq(cache.len(), 1usize);
+}
+
+test smaller_budget_does_not_validate_unreached_callee {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<fc.ref>.new(0u16);
+    var cache = ComptimeMemo.new();
+    var b = execution_tests.builder();
+    let fun = b.push_expr(RawOp.function, 9u64, execution_tests.ty(TermId.ty_any));
+    let call = b.call(fun, Slice<luna_body_ir.ExprId>.empty(), execution_tests.ty(TermId.ty_u32)).unwrap();
+    let body = b.finish(call).unwrap();
+    let rev = Digest128.hash_str("before");
+    let initial = nested_call(pt.ref, cache.ref, body.ref, rev, 15u64, 1u32);
+    var cap = VmBudget.default_budget();
+    cap.max_steps = 0u64;
+    let answer = eval_memoized(
+        cache.ref,
+        pt.ref,
+        body.ref,
+        Slice<TermId>.empty(),
+        cap.ref,
+        Digest128.hash_str("outer"),
+        Slice<Observation>.empty(),
+    )# {
+        comptime_host_observe(_req, _k) => std.panic.panic("unreached dependency"),
+        comptime_side_effect(_op) => std.panic.panic("unexpected side effect"),
+    }
+    std.panic.assert(answer matches error ComptimeErr.StepBudgetExhausted);
+    std.panic.assert_eq(initial, nested_call(pt.ref, cache.ref, body.ref, rev, 15u64, 0u32));
+}
+
+test formed_body_and_collision_probes_preserve_the_exact_step_budget {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<fc.ref>.new(0u16);
+    var cache = ComptimeMemo.new();
+    let first = execution_tests.binary(RawOp.int_add, 9u64, 11u64);
+    let second = execution_tests.binary(RawOp.int_add, 9u64, 7u64);
+    let same = Digest128.hash_str("unchanged");
+    let original = Observation.new(.src_body_hash, 0u64, same);
+    var cap = VmBudget.default_budget();
+    cap.max_steps = 3u64;
+    let (initial, _, _) = evaluate(cache.ref, pt.ref, first.ref, cap, original).unwrap();
+    std.panic.assert_eq(fc.ref.pool.data_of(initial), 20u32);
+    let (changed, _, _) = evaluate(cache.ref, pt.ref, second.ref, cap, original).unwrap();
+    std.panic.assert_eq(fc.ref.pool.data_of(changed), 16u32);
+
+    -- These keys select the same bucket. Even exhaustion of the compiler's
+    -- probe allowance must leave all three source steps available.
+    for i in 1usize..25usize {
+        let dep = Observation.new(.src_body_hash, i.as(u64), same);
+        let (result, remaining, _) = evaluate(cache.ref, pt.ref, first.ref, cap, dep).unwrap();
+        std.panic.assert_eq(result, initial);
+        std.panic.assert_eq(remaining, 0u64);
+    }
+    let (hit, left, _) = evaluate(cache.ref, pt.ref, first.ref, cap, original).unwrap();
+    std.panic.assert_eq(hit, initial);
+    std.panic.assert_eq(left, 0u64);
+}
+
+test bytecode_keeps_current_diagnostic_locations {
+    var cache = ComptimeMemo.new();
+    for pos in [12u32, 48u32] {
+        var b = execution_tests.builder();
+        let span = luna_base.ItemRelSpan.direct(pos, 2u32).unwrap();
+        let expr = b.push_expr(RawOp.lit_u64, 42u64, execution_tests.ty(TermId.ty_u32), .span = span);
+        let body = b.finish(expr).unwrap();
+        let code = cache.get_or_compile_bc(1u64, body.ref).unwrap();
+        std.panic.assert_eq(code.cold_spans.get(0usize).unwrap(), span);
+    }
+}
+
+test build_origin_survives_deep_shared_escape {
+    var pool = luna_pool.SemanticPool.new();
+    var vm = kernel.Vm.new(pool.ref, VmBudget.default_budget());
+    let origin = engine.BuildObjectOrigin {
+        kind: .dep_features,
+        owner_pkg: 1u16,
+        alias: luna_base.SymId.empty,
+        provider_pkg: 2u16,
+    }
+    let object =
+        vm.arena.allocate(arena.ArenaObjKind.OBJECT, TermId.ty_object, u32.MAX, 0usize, 0usize).unwrap();
+    var value = vm.ref.tag_object_origin(object, origin).unwrap();
+    for _ in 0usize..20usize {
+        let fields = [value, value];
+        value =
+            vm.arena.aggregate(arena.ArenaObjKind.TUPLE, TermId.ty_any, u32.MAX, fields.as_slice()).unwrap();
+    }
+    var seen = 0u32;
+    vm.ref.observe_escaping_build_origins(value)# {
+        comptime_host_observe(req, _k) => {
+            let .record_build_read {
+                owner_decl: _,
+                origin: src,
+                op,
+                key: _,
+                domain: _,
+                present: _,
+                value_term: _,
+            } = req else {
+                std.panic.panic("unexpected observation");
+            }
+            std.panic.assert_eq(src, origin);
+            std.panic.assert_eq(op, engine.BuildReadOp.feature_whole);
+            seen += 1u32;
+            resume engine.HostObserveReply.ready(ComptimeVal.UNIT);
+        },
+    }
+    std.panic.assert_eq(seen, 1u32);
+    std.panic.assert(not vm.replayable);
 }
 
 fn loop_adder_body(owner_raw: u32) -> BodyIr {

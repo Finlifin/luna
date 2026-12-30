@@ -1,5 +1,5 @@
 {-
-    BIR7 transparent body, little-endian u32 words. Every section start
+    BIR9 transparent body, little-endian u32 words. Every section start
     is the prefix sum of its row count times the stride given below.
     The reader can skip all cold columns using just the 32-word header.
 
@@ -16,8 +16,9 @@
     Pairs and u64 use low word first. Optional IDs use MAX. Sink callbacks
     distinguish raw words from relocatable disk handles without pointer casts.
 -}
--- BIR7 reserves bit 1 of the witness phase word for inherited bodies.
-pub const BODY_WIRE_MAGIC: u32 = 0x42495238u32;
+-- BIR9 stores the selected trait kind in bit 0 and inheritance in bit 1.
+-- Earlier witness records may refer to a merged pair of definitions.
+pub const BODY_WIRE_MAGIC: u32 = 0x42495239u32;
 
 use body.{
     BodyContracts,
@@ -1223,7 +1224,7 @@ test write_and_read_words_round_trip_relocates_handles_and_impl_frame {
 
     -- Corruption rejection: bad magic, truncated stream, bad impl_frame tag.
     var bad_magic = TestWordBuffer { words: reencoded.words }
-    bad_magic.ref.words.as_slice()[0usize].* = 0x42495236u32;
+    bad_magic.ref.words.as_slice()[0usize].* = 0x42495238u32;
     std.panic.assert(BodyIr.read_words(bad_magic.ref) matches error BodyErr.InvalidWireData);
     bad_magic.ref.words.as_slice()[0usize].* = BODY_WIRE_MAGIC;
     bad_magic.pos = 0usize;

@@ -63,6 +63,7 @@ use product.{
     FLPROD_PAGE_ALIGN,
     FlprodHeader,
     HydrationContract,
+    IPRA_FLAG_FRAMELESS,
     IPRA_FLAG_HAS_CERTIFIED_BOUND,
     IpraFnSummary,
     MmapWindowAlign,
@@ -233,6 +234,61 @@ test augment_plan_merge_enforces_order_monotonic_max_frame_and_hash_determinism 
     std.panic.assert_eq(validate_section_align(64usize).unwrap(), 64u32);
     var bad_frame = AugmentPlan.new();
     std.panic.assert(bad_frame.set_max_frame(0u32) matches error PipelineErr.InvalidFrameBound);
+}
+
+test repeated_pipeline_extensions_keep_order_and_identity {
+    var strings = StringPool.new();
+    let first = DeclId.new(1u32).unwrap();
+    let second = DeclId.new(2u32).unwrap();
+    let digest = Digest256.blake3_str("pass");
+    let pass = AnchoredPass {
+        anchor: .before_emit,
+        pass_decl: first,
+        pass_digest: digest,
+        order_index: 0u32,
+    }
+    let rule = RuleBinding {
+        rule_pkg: RulePkgId.new(1u32).unwrap(),
+        package_digest: digest,
+        priority: 5u16,
+    }
+    let schedule = ScheduleBinding { cursor_decl: second, cursor_digest: digest, order_index: 1u32 }
+    var parent = AugmentPlan.new();
+    parent.push_pass(pass);
+    parent.push_rule(rule);
+    parent.push_schedule(schedule);
+    var child = AugmentPlan.new();
+    child.push_pass(pass);
+    child.push_rule(rule);
+    child.push_schedule(schedule);
+    child.push_pass(AnchoredPass {
+        anchor: .before_emit,
+        pass_decl: second,
+        pass_digest: Digest256.blake3_str("second"),
+        order_index: 1u32,
+    });
+    let merged = AugmentPlan.merge_child(parent.ref, child.ref).unwrap();
+    std.panic.assert_eq(merged.rules.len(), 2usize);
+    std.panic.assert_eq(merged.schedules.len(), 2usize);
+    std.panic.assert_eq(merged.passes.len(), 3usize);
+    std.panic.assert_eq(merged.passes.get(0usize).unwrap().pass_decl, first);
+    std.panic.assert_eq(merged.passes.get(1usize).unwrap().pass_decl, first);
+    std.panic.assert_eq(merged.passes.get(2usize).unwrap().pass_decl, second);
+    std.panic.assert(merged.compute_augment_hash(strings.ref) != child.compute_augment_hash(strings.ref));
+}
+
+test scalar_duplicates_and_frame_evidence {
+    var plan = AugmentPlan.new();
+    plan.set_max_frame(16u32).unwrap();
+    std.panic.assert(plan.set_max_frame(16u32) matches error PipelineErr.DuplicateScalarAttr);
+    plan.set_section_align(16usize).unwrap();
+    std.panic.assert(plan.set_section_align(16usize) matches error PipelineErr.DuplicateScalarAttr);
+    var fact = IpraFnSummary.empty();
+    std.panic.assert(not fact.proves_frameless());
+    fact.abi_flags = IPRA_FLAG_FRAMELESS;
+    std.panic.assert(fact.proves_frameless());
+    fact.actual_frame_bytes = 16u32;
+    std.panic.assert(not fact.proves_frameless());
 }
 
 test compliance_gate_rejects_cross_feature_inline_always_and_wasm_osdc {

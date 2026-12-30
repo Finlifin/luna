@@ -16,6 +16,7 @@ use luna_pool.TypeRef;
 use luna_pool.{PoolLocal, RawTermTag, SemanticPool, TermId}
 use slots.ComptimeSlots;
 use std.prelude.*;
+use std.collections.HashSet;
 use val.ComptimeVal;
 
 -- The method receiver is a separate lexical binding. It is never an
@@ -186,7 +187,7 @@ struct Vm {
 
     owner: u32 = u32.MAX,
     replayable: bool = true,
-    observed: Vec<luna_fcu.Observation> = Vec<luna_fcu.Observation>.new(),
+    observed: Vec<memo.MemoRead> = Vec<memo.MemoRead>.new(),
     tier1_active: u32 = 0u32,
     tier0_active: u32 = 0u32,
     gc_inhibit: u32 = 0u32,
@@ -919,17 +920,31 @@ impl Vm {
         decl
     }
 
-    fn dependency(*self, edge: luna_fcu.Observation) {
+    fn dependency(*self, edge: luna_fcu.Observation, .formed: ?luna_base.Digest128 = null) {
         return while not self.replayable.*;
         for i in 0usize..self.observed.len() {
             let before = self.observed.get(i).unwrap();
-            continue while before.dependee != edge.dependee;
-            if before.digest != edge.digest {
+            continue while before.edge.dependee != edge.dependee;
+            if before.edge.digest != edge.digest or before.formed != formed {
                 self.replayable.* = false;
             }
             return;
         }
-        self.observed.push(edge);
+        self.observed.push(memo.MemoRead { edge: edge, formed: formed });
+    }
+
+    fn record_callee(
+        *self,
+        id: DeclId,
+        header: luna_base.Digest128,
+        body: luna_base.Digest128,
+        summary: luna_base.Digest128,
+        formed: luna_base.Digest128,
+    ) {
+        let key = id.raw_u32().as(u64);
+        self.dependency(luna_fcu.Observation.new(.src_header_hash, key, header));
+        self.dependency(luna_fcu.Observation.new(.src_body_hash, key, body), .formed = formed);
+        self.dependency(luna_fcu.Observation.new(.fn_summary, key, summary));
     }
 
     fn register_build_origin(*self, origin: engine.BuildObjectOrigin) -> u32 {
@@ -1020,30 +1035,40 @@ impl Vm {
     -- (e.g., `const layout_features = build.package_metadata("layout").features`),
     -- freezing it bakes its full contents into `SemanticPool`; record a whole-object
     -- observation so downstream caches remain sound when those features change.
-    fn observe_escaping_build_origins(
-        *self,
-        v: ComptimeVal,
-        depth: usize,
-    ) -> #comptime_host_observe void {
-        return while depth >= 16usize or not v.is_arena_handle();
-        if self.build_origins.is_empty() and self.target_origins.is_empty() {
-            return;
-        }
-        if self.lookup_target_origin(v) is owner_pkg? do {
-            let origin = engine.BuildObjectOrigin {
-                kind: .target_features,
-                owner_pkg: owner_pkg,
-                alias: SymId.empty,
-                provider_pkg: owner_pkg,
+    fn observe_escaping_build_origins(*self, value: ComptimeVal) -> #comptime_host_observe void {
+        return while not value.is_arena_handle()
+            or (self.build_origins.is_empty() and self.target_origins.is_empty());
+
+        -- Traverse the same field graph as freezing. Copies inside an
+        -- erased value, enum payload, or ordinary object can retain an
+        -- origin too. Visit each shared node once, without a depth cutoff.
+        var seen = HashSet<ComptimeVal>.new();
+        var pending = Vec<ComptimeVal>.new();
+        pending.push(value);
+        while pending.pop() is v? do {
+            continue while not seen.insert(v);
+            if self.lookup_target_origin(v) is owner_pkg? do {
+                let origin = engine.BuildObjectOrigin {
+                    kind: .target_features,
+                    owner_pkg: owner_pkg,
+                    alias: SymId.empty,
+                    provider_pkg: owner_pkg,
+                }
+                self
+                    .emit_build_read(
+                        origin,
+                        .target_whole,
+                        SymId.empty,
+                        TermId.ty_object,
+                        true,
+                        TermId.val_unit,
+                    )#;
+                continue;
             }
-            self.emit_build_read(origin, .target_whole, SymId.empty, TermId.ty_object, true, TermId.val_unit)#;
-            return;
-        }
-        let row = self.arena.row(v)! {
-            _ => return,
-        }
-        if row.kind == ArenaObjKind.OBJECT {
-            if row.aux != u32.MAX {
+            let row = self.arena.row(v)! {
+                _ => continue,
+            }
+            if row.kind == ArenaObjKind.OBJECT and row.aux != u32.MAX {
                 if self.build_origins.get(row.aux.as(usize)) is origin? do {
                     self
                         .emit_build_read(
@@ -1056,18 +1081,11 @@ impl Vm {
                         )#;
                 }
             }
-            return;
-        }
-        if
-            row.kind == ArenaObjKind.STRUCT
-                or row.kind == ArenaObjKind.TUPLE
-                or row.kind == ArenaObjKind.OPTIONAL
-                or row.kind == ArenaObjKind.ERROR_RESULT
-                or row.kind == ArenaObjKind.LIST
-        {
             for i in 0usize..row.count {
                 if self.arena.field(v, i) is child! do {
-                    self.observe_escaping_build_origins(child, depth + 1usize)#;
+                    if child.is_arena_handle() {
+                        pending.push(child);
+                    }
                 }
             }
         }
@@ -1129,9 +1147,8 @@ impl Vm {
                 self.replayable.* = false;
                 code
             },
-            .observed_body { code, header, body } => {
-                self.dependency(luna_fcu.Observation.new(.src_header_hash, id.raw_u32().as(u64), header));
-                self.dependency(luna_fcu.Observation.new(.src_body_hash, id.raw_u32().as(u64), body));
+            .observed_body { code, header, body, summary, formed } => {
+                self.record_callee(id, header, body, summary, formed);
                 code
             },
             .rejected(e) => return error e,
@@ -1161,9 +1178,8 @@ impl Vm {
                 self.replayable.* = false;
                 code
             },
-            .observed_body { code, header, body } => {
-                self.dependency(luna_fcu.Observation.new(.src_header_hash, id.raw_u32().as(u64), header));
-                self.dependency(luna_fcu.Observation.new(.src_body_hash, id.raw_u32().as(u64), body));
+            .observed_body { code, header, body, summary, formed } => {
+                self.record_callee(id, header, body, summary, formed);
                 code
             },
             _ => return error ComptimeErr.HostFailed,
@@ -1567,7 +1583,7 @@ impl Vm {
             },
             62u8 => self.build_metadata(f, i, tail.as_slice())#,
             135u8 or 136u8 => self.construct(f, i),
-            138u8 => self.field_entry(f, i, tail.as_slice()),
+            138u8 => self.field_entry(f, i, tail.as_slice())#,
             164u8 => {
                 let from = TermId.from_raw(i.y).ok_or(ComptimeErr.InvalidBody)!;
                 if self.pool.*.tag_of(from) matches .nominal or .nominal_nullary {

@@ -29,21 +29,19 @@ fn slot_phase(unit: *Fcu, projection: *Projection) -> !FlimgErr StagePhase {
     signature_phase(unit, projection.iface.*, member)
 }
 
-pub fn signature_phase(unit: *Fcu, iface: DeclId, member: DeclId) -> !FlimgErr StagePhase {
-    if unit.decls.source(iface) is source? do {
-        return .comptime_phase while source.owner.modifiers.is_comptime;
-    } else {
-        -- The interface owns the phase of all its members. Mounted methods
-        -- need not carry a separate phase attribute.
-        let parent = unit.metadata(iface)!;
-        return .comptime_phase while parent.comptime_phase;
-    }
-    let meta = unit.metadata(member)!;
-    if meta.comptime_phase { .comptime_phase } else { .runtime_phase }
+pub fn signature_phase(unit: *Fcu, iface: DeclId, _member: DeclId) -> !FlimgErr StagePhase {
+    trait_kind(unit, iface)
 }
 
--- Aligned substitutions retain an unresolved self projection for method
--- positions and slots belonging only to the complementary phase.
+fn trait_kind(unit: *Fcu, iface: DeclId) -> !FlimgErr StagePhase {
+    if unit.decls.source(iface) is source? do {
+        return if source.owner.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }
+    }
+    let parent = unit.metadata(iface)!;
+    if parent.comptime_phase { .comptime_phase } else { .runtime_phase }
+}
+
+-- Aligned substitutions keep a self projection in each method position.
 fn unassigned(unit: *Fcu, entry: ImplEntry, index: usize, term: TermId) -> !FlimgErr bool {
     let pool = unit.pool;
     return false while pool.tag_of(term) != RawTermTag.associated_value;

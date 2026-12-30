@@ -12,6 +12,14 @@ pub mod prelude {
     pub spec fn system() -> MemoryEffect;
 }
 
+typealias AttrObject = .Object'builtin;
+const lang_option_case: AttrObject = .lang_option_case'builtin;
+const lang_copy: AttrObject = .lang_copy'builtin;
+const lang_clone: AttrObject = .lang_clone'builtin;
+const lang_drop: AttrObject = .lang_drop'builtin;
+const lang_implicit_passing: AttrObject = .lang_implicit_passing'builtin;
+
+^lang_option_case
 pub unsafe trait OptionCase {
     ^attrs.purity.value_receiver
     pure fn option_case_is_some(*self) -> bool;
@@ -19,6 +27,21 @@ pub unsafe trait OptionCase {
     unsafe fn option_case_null() -> Self;
 }
 
+^lang_clone
+pub trait Clone {
+    fn clone(*self) -> &self.* Self;
+}
+
+^lang_copy
+pub trait Copy :- Clone {}
+
+impl Clone for *T where T {
+    fn clone(*self) -> &self.* Self { self.* }
+}
+
+impl Copy for *T where T {}
+
+^lang_drop
 pub trait Drop {
     fn drop(*self);
 }
@@ -45,6 +68,7 @@ pub struct Context {
 
 pub struct CallDescription {}
 
+^lang_implicit_passing
 pub trait ImplicitPassing where param_name: Symbol {
     assoc ArgType: Type;
 

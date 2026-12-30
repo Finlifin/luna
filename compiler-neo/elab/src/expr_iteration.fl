@@ -939,13 +939,15 @@ test ordinary_comptime_ranges_evaluate_bounds_per_invocation {
 
 test runtime_iteration_is_a_witness_call_and_an_inline_delivery_handler {
     var code = 0u16;
-    let text =
-        "inline effect give(v:T) where T; trait Iterator { assoc Item: Type; inline fn iterate(self) "
-        "-> #give<Item> void; } struct Counter {} impl Iterator for Counter { assoc Item:Type = u32; "
+    let definitions =
+        "trait Iterator { assoc Item: Type; inline fn iterate(self) -> #give<Item> void; } "
+        "struct Counter {} impl Iterator for Counter { assoc Item:Type = u32; "
         "inline fn iterate(self) -> #give<u32> void { give(1u32)#; } } fn run(src:Counter) -> u32 { "
         "var n=0u32; for i if i != 0u32 in src { if i == 2u32 {continue;} if i == 3u32 {break;} n += "
         "i; } n }";
-    let body = expr_tests.program(text, code.ref, .builtin_protocols = true).unwrap();
+    let head = "inline effect give(v:T) where T; ";
+    let text = std.fmt.format("{}const a_iter = .lang_iterator'builtin; ^a_iter {}", head, definitions);
+    let body = expr_tests.program(text.as_str(), code.ref, .builtin_protocols = true).unwrap();
     std.panic.assert_eq(body.ref.witnesses_slice().len(), 1usize);
     var handlers = 0usize;
     for i in 0usize..body.ref.expr_count() {
@@ -954,14 +956,20 @@ test runtime_iteration_is_a_witness_call_and_an_inline_delivery_handler {
         }
     }
     std.panic.assert_eq(handlers, 1usize);
-    std.panic.assert(expr_tests.program(text, code.ref) matches error _);
+    let ordinary = std.fmt.format("{}{}", head, definitions);
+    std.panic.assert(expr_tests.program(ordinary.as_str(), code.ref) matches error _);
+    std
+        .panic
+        .assert(expr_tests.program(ordinary.as_str(), code.ref, .builtin_protocols = true) matches error _);
 }
 
 test runtime_iteration_converts_once_and_requires_the_item_contract {
     var code = 0u16;
     let text =
-        "inline effect give(v:T) where T; trait Iterator { assoc Item: Type; inline fn iterate(self) "
-        "-> #give<Item> void; } trait IntoIterator { assoc Iter:Type; fn into_iter(self) -> Iter; } "
+        "const a_iterator = .lang_iterator'builtin; "
+        "const a_into_iterator = .lang_into_iterator'builtin; "
+        "inline effect give(v:T) where T; ^a_iterator trait Iterator { assoc Item: Type; inline fn iterate(self) "
+        "-> #give<Item> void; } ^a_into_iterator trait IntoIterator { assoc Iter:Type; fn into_iter(self) -> Iter; } "
         "struct Boxed {value:u32,} impl IntoIterator for Boxed {assoc Iter:Type=u32; fn "
         "into_iter(self) -> u32 {self.value}} impl Iterator for u32 {assoc Item:Type=bool; inline fn "
         "iterate(self) -> #give<bool> void {give(false)#;}} fn run(src:Boxed) { for true in src {} }";
@@ -972,7 +980,8 @@ test runtime_iteration_converts_once_and_requires_the_item_contract {
         .assert(
             expr_tests
                 .program(
-                    "inline effect give(v:u32); trait Iterator {assoc Item:Type; inline fn "
+                    "const a_iterator = .lang_iterator'builtin; "
+                    "inline effect give(v:u32); ^a_iterator trait Iterator {assoc Item:Type; inline fn "
                     "iterate(self) -> #give void;} impl Iterator for u32 {assoc Item:Type=bool; "
                     "inline fn iterate(self) -> #give void {give(self)#;}} fn run(src:u32) {for x in "
                     "src {}}",
@@ -986,14 +995,16 @@ test runtime_iteration_converts_once_and_requires_the_item_contract {
 test runtime_iteration_accepts_caller_evidence_and_rejects_unrelated_methods {
     var code = 0u16;
     let text =
-        "inline effect give(v:T) where T; trait Iterator { assoc Item: Type; inline fn iterate(self) "
+        "const a_iterator = .lang_iterator'builtin; "
+        "inline effect give(v:T) where T; ^a_iterator trait Iterator { assoc Item: Type; inline fn iterate(self) "
         "-> #give<Item> void; } fn run(src:I) where I :- Iterator { for i in src { let item:I.Item=i; "
         "} }";
     let body = expr_tests.program(text, code.ref, .builtin_protocols = true).unwrap();
     std.panic.assert_eq(body.ref.witnesses_slice().len(), 1usize);
     std.panic.assert(body.ref.witnesses_slice()[0usize].kind.* matches .caller_assumption(_));
     let lookalike =
-        "inline effect give(v:T) where T; trait Iterator { assoc Item: Type; inline fn iterate(self) "
+        "const a_iterator = .lang_iterator'builtin; "
+        "inline effect give(v:T) where T; ^a_iterator trait Iterator { assoc Item: Type; inline fn iterate(self) "
         "-> #give<Item> void; } struct Stream {} impl Stream { inline fn iterate(self) -> #give<u32> "
         "void { give(1u32)#; } } fn run(src:Stream) { for i in src {} }";
     std.panic.assert(expr_tests.program(lookalike, code.ref, .builtin_protocols = true) matches error _);
@@ -1201,8 +1212,10 @@ test for_loop_peels_reachability_refinement_on_iterable {
     var code = 0u16;
     let source =
         "inline effect give(v: T) where T; "
-        "trait Iterator { assoc Item: Type; inline fn iterate(self) -> #give<Item> void; } "
-        "trait IntoIterator { assoc Iter: Type; fn into_iter(self) -> Iter; } "
+        "const a_iterator = .lang_iterator'builtin; "
+        "^a_iterator trait Iterator { assoc Item: Type; inline fn iterate(self) -> #give<Item> void; } "
+        "const a_into_iterator = .lang_into_iterator'builtin; "
+        "^a_into_iterator trait IntoIterator { assoc Iter: Type; fn into_iter(self) -> Iter; } "
         "struct ViewIter { n: u32, } "
         "impl Iterator for ViewIter { "
         "    assoc Item: Type = u32; "

@@ -1072,7 +1072,8 @@ test reflected_constructors_materialize_nested_list_parts_in_both_tiers {
 test resolved_build_entries_and_named_field_objects_keep_selected_values {
     var pool = SemanticPool.new();
     var b = builder();
-    let key = SymId.new(12u32).unwrap();
+    var strings = luna_base.StringPool.new();
+    let key = strings.intern("selected").unwrap();
     let name = b.push_expr(RawOp.lit_sym, key.raw_u32().as(u64), ty(TermId.ty_symbol));
     let packet_words = [
         BodyOperand.word(1u32),
@@ -1101,7 +1102,7 @@ test resolved_build_entries_and_named_field_objects_keep_selected_values {
             .unwrap();
     let body = b.finish(entry).unwrap();
     for j in 0usize..2usize {
-        let term = eval(pool.ref, body.ref, j == 0usize, VmBudget.default_budget()).unwrap();
+        let term = text_tests.evaluate(strings.ref, pool.ref, body.ref, j == 0usize).unwrap();
         std.panic.assert_eq(pool.tag_of(term), luna_pool.RawTermTag.val_record);
         std.panic.assert_eq(pool.extra_word(term, 1usize), key.raw_u32());
         std.panic.assert_eq(pool.extra_word(term, 2usize), TermId.val_true.raw_u32());

@@ -135,7 +135,8 @@ test nested_inline_exclusions_jointly_discharge_three_way_derivation_guard {
                 .fmt
                 .format(
                     "pure fn variant_index(ptr: *T) -> usize where T {{ .enum_variant_index'builtin(ptr) }} "
-                    "trait Eq {{ fn eq(*self, other: *Self) -> bool; }} "
+                    "const a_eq = .lang_eq'builtin; "
+                    "^a_eq trait Eq {{ fn eq(*self, other: *Self) -> bool; }} "
                     "derive fn by_fields for Eq "
                     "where requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self) "
                     "or Type.predicates.is_newtype(Self), {{ "

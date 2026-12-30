@@ -602,7 +602,7 @@ fn verify_synthesized(fc: *Fcu, inputs: Slice<UnitInput>) -> !DriverErr void {
         let id = DeclId.new(raw.as(u32)).unwrap();
         continue while fc.decls.summary(id).is_some() or not fc.decls.has_cached_body(id);
         if fc.decls.source(id) is s? do {
-            continue while s.owner.modifiers.is_comptime;
+            continue while s.owner.modifiers.is_comptime and not s.owner.modifiers.is_pure;
         }
         var diagnostics = Vec<luna_base.CompilerDiag>.new();
         let checked = do {
@@ -1003,6 +1003,7 @@ where
     var pt = PerThread<fc>.new(0u16);
     var local = Vec<Pending>.new();
     var interfaces = Vec<Pending>.new();
+    var comptime_helpers = Vec<Pending>.new();
     var exits = Vec<Pending>.new();
     let invalid_contract = Failures.new();
     var specs = Vec<Pending>.new();
@@ -1105,6 +1106,9 @@ where
                     }
                 }
             }
+            if owner.modifiers.is_comptime and not owner.modifiers.is_pure {
+                comptime_helpers.push(job);
+            }
             if luna_verify.boundary(fc, id) {
                 interfaces.push(job);
             } else {
@@ -1177,6 +1181,12 @@ where
             _ => return error DriverErr.CompilationFailed,
         }
     }
+    -- Private pure bodies can refer to public ordinary comptime helpers.
+    -- Freeze these transparent bodies once before dispatching proofs. Later
+    -- requests use the same fn_body query and never execute the helper here.
+    let helper_failures = Failures.new();
+    run_units(fc, inputs, pool, cancel, comptime_helpers.as_slice(), .bodies, helper_failures.share())!;
+    return error DriverErr.CompilationFailed while helper_failures.any();
     verify_synthesized(fc, inputs)!;
 
     if not skipped_decls.is_empty() {

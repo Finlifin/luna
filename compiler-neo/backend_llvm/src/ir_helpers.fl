@@ -333,14 +333,34 @@ impl IrEmit {
         }
     }
 
-    fn load_slot(*self, slot: SlotRef) -> Operand {
+    -- Only the device side of an aggregate transfer is volatile. Preserve
+    -- its width and alignment and never add a load to a write-only access.
+    fn transfer_volatile(*self, dst: PtrRef, src: PtrRef, k: LlvmTypeKind, read_device: bool) {
+        let bytes = k.byte_size(self.bits.*);
+        return while bytes == 0u64;
+        let wire = if bytes == 1u64 or bytes == 2u64 or bytes == 4u64 or bytes == 8u64 {
+            LlvmTypeKind.integer(bytes.as(u32) * 8u32)
+        } else {
+            k
+        }
+        let read_access = llvm_kit.Access { alignment: src.alignment, is_volatile: read_device }
+        let write_access = llvm_kit.Access { alignment: dst.alignment, is_volatile: not read_device }
+        let raw = self.builder.load_with(self.storage(src, wire), read_access).unwrap();
+        self.builder.store_with(self.storage(dst, wire), raw, write_access).unwrap();
+    }
+
+    fn load_slot(*self, slot: SlotRef, .vol: bool = false) -> Operand {
         return null while self.terminated.* or slot.ty == .unit_type;
         if slot.ty.is_bytes() {
             let copy = self.alloc_slot_exact(slot.ty, slot.ptr.alignment);
-            self.copy_mem(copy.ptr, slot.ptr, slot.ty.byte_size(self.bits.*));
+            if vol {
+                self.transfer_volatile(copy.ptr, slot.ptr, slot.ty, true);
+            } else {
+                self.copy_mem(copy.ptr, slot.ptr, slot.ty.byte_size(self.bits.*));
+            }
             return self.slot_value(copy);
         }
-        let access = llvm_kit.Access { alignment: slot.ptr.alignment }
+        let access = llvm_kit.Access { alignment: slot.ptr.alignment, is_volatile: vol }
         self.load_scalar(slot.ptr, slot.ty, access).unwrap()
     }
 
@@ -353,23 +373,27 @@ impl IrEmit {
         self.load_scalar(slot.ptr, slot.ty, access).unwrap()
     }
 
-    fn store_slot(*self, slot: SlotRef, value: Operand, .preserve: bool = false) {
+    fn store_slot(*self, slot: SlotRef, value: Operand, .preserve: bool = false, .vol: bool = false) {
         return while self.terminated.* or slot.ty == .unit_type;
         std.panic.assert(kind_of(value) == slot.ty);
         if slot.ty.is_bytes() {
-            self.copy_mem(slot.ptr, self.byte_ptr(value), slot.ty.byte_size(self.bits.*));
+            if vol {
+                self.transfer_volatile(slot.ptr, self.byte_ptr(value), slot.ty, false);
+            } else {
+                self.copy_mem(slot.ptr, self.byte_ptr(value), slot.ty.byte_size(self.bits.*));
+            }
             return;
         }
-        let access = llvm_kit.Access { alignment: slot.ptr.alignment }
+        let access = llvm_kit.Access { alignment: slot.ptr.alignment, is_volatile: vol }
         self.store_scalar(slot.ptr, value, access, preserve).unwrap();
     }
 
-    fn load(*self, ty: LlvmTypeKind, address: PtrRef) -> Operand {
-        self.load_slot(SlotRef { ptr: address, ty: ty })
+    fn load(*self, ty: LlvmTypeKind, address: PtrRef, .vol: bool = false) -> Operand {
+        self.load_slot(SlotRef { ptr: address, ty: ty }, .vol = vol)
     }
 
-    fn store(*self, address: PtrRef, value: Operand) {
-        self.store_slot(SlotRef { ptr: address, ty: kind_of(value) }, value);
+    fn store(*self, address: PtrRef, value: Operand, .vol: bool = false) {
+        self.store_slot(SlotRef { ptr: address, ty: kind_of(value) }, value, .vol = vol);
     }
 }
 
@@ -549,6 +573,7 @@ impl IrEmit {
         dst_bytes: u64,
         v: Operand,
         byte_offset: u64,
+        .vol: bool = false,
     ) -> !LlvmBackendErr void {
         return while kind_of(v) == .unit_type;
         let bits = self.bits.*;
@@ -558,10 +583,10 @@ impl IrEmit {
         let ptr = self.at_offset_u64(dst, byte_offset);
         if kind_of(v) == .integer(1u32) {
             let widened = self.convert(.zext, v, .integer(8u32));
-            self.store(ptr, widened);
+            self.store(ptr, widened, .vol = vol);
             return;
         }
-        self.store(ptr, v);
+        self.store(ptr, v, .vol = vol);
     }
 
     fn put_at_ptr(
@@ -570,12 +595,13 @@ impl IrEmit {
         dst_ty: LlvmTypeKind,
         v: Operand,
         offset: u32,
+        .vol: bool = false,
     ) -> !LlvmBackendErr void {
         return while kind_of(v) == .unit_type;
         let bits = self.bits.*;
         let dst_bytes = dst_ty.byte_size(bits);
         if offset % 8u32 == 0u32 and kind_of(v).width(bits) % 8u32 == 0u32 {
-            return self.put_at_byte(dst, dst_bytes, v, (offset / 8u32).as(u64));
+            return self.put_at_byte(dst, dst_bytes, v, (offset / 8u32).as(u64), .vol = vol);
         }
         let byte_off = (offset / 8u32).as(u64);
         let bit_rem = offset % 8u32;
@@ -585,9 +611,9 @@ impl IrEmit {
             or span_bytes > dst_bytes - byte_off;
         let ptr = self.at_offset_u64(dst, byte_off);
         let word_ty = LlvmTypeKind.integer(span_bytes.as(u32) * 8u32);
-        let cur = self.load(word_ty, ptr);
+        let cur = self.load(word_ty, ptr, .vol = vol);
         let updated = self.put(cur, v, bit_rem, true)!;
-        self.store(ptr, updated);
+        self.store(ptr, updated, .vol = vol);
     }
 
     fn take(*self, v: Operand, offset: u32, k: LlvmTypeKind) -> !LlvmBackendErr Operand {

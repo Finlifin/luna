@@ -869,7 +869,8 @@ test comptime_any_preserves_the_actual_value_without_creating_type_equality {
 test as_cell_observes_only_the_explicit_receiver_layer {
     var code = 0u16;
     let text =
-        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "const a_as_cell = .lang_as_cell'builtin; "
+        "^a_as_cell pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
         "struct Buffer where T { data:*T, } "
         "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
@@ -917,20 +918,28 @@ test as_cell_observes_only_the_explicit_receiver_layer {
 
 test as_cell_requires_the_builtin_protocol_and_a_spec_target {
     var code = 0u16;
-    let text =
+    let definitions =
         "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "struct Slot { p:*u8, } "
         "impl AsCell for Slot { spec fn as_cell(self) -> MemoryView { self.p'refcell } } "
         "spec fn see(v:MemoryView) -> MemoryView { v } "
         "spec fn inspect(s:Slot) -> MemoryView { see(s) }";
-    let body = expr_tests.program(text, code.ref, .builtin_protocols = true)! {
+    let text = std.fmt.format("const a_as_cell = .lang_as_cell'builtin; ^a_as_cell {}", definitions);
+    let body = expr_tests.program(text.as_str(), code.ref, .builtin_protocols = true)! {
         err => std.panic.panic("as_cell argument {} {}", code, err'tag_name),
     }
     std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
     std.panic.assert(expr_tests.contains(body.ref, RawOp.call_trait_witness));
-    std.panic.assert(expr_tests.program(text, code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert(expr_tests.program(definitions, code.ref) matches error ElabErr.TypeMismatch);
+    std
+        .panic
+        .assert(
+            expr_tests.program(definitions, code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
     let runtime =
-        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } struct Slot { p:*u8, } "
+        "const a_as_cell = .lang_as_cell'builtin; "
+        "^a_as_cell pub trait AsCell { spec fn as_cell(self) -> MemoryView; } struct Slot { p:*u8, } "
         "impl AsCell for Slot { spec fn as_cell(self) -> MemoryView { self.p'refcell } } "
         "fn inspect(s:Slot) -> MemoryView { s }";
     std
@@ -940,7 +949,8 @@ test as_cell_requires_the_builtin_protocol_and_a_spec_target {
                 matches error ElabErr.TypeMismatch,
         );
     let missing =
-        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "const a_as_cell = .lang_as_cell'builtin; "
+        "^a_as_cell pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "struct Slot { p:*u8, } "
         "impl AsCell for Slot { spec fn as_cell(self) -> MemoryView { self.p'refcell } } "
         "spec fn inspect(s:*Slot) -> MemoryView { s }";
@@ -957,7 +967,8 @@ test as_cell_requires_the_builtin_protocol_and_a_spec_target {
 test as_cell_respects_pointer_specialization {
     var code = 0u16;
     let specialized =
-        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "const a_as_cell = .lang_as_cell'builtin; "
+        "^a_as_cell pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
         "impl AsCell for *u8 { spec fn as_cell(self) -> MemoryView { self'refcell(3usize) } } "
         "spec fn inspect(s:*u8) -> MemoryView { s }";
@@ -986,7 +997,8 @@ test scalar_casts_require_evidence_for_every_admissible_endpoint {
 test reach_qualified_pointer_adapts_as_cell_memory_view {
     var code = 0u16;
     let ok =
-        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "const a_as_cell = .lang_as_cell'builtin; "
+        "^a_as_cell pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
         "struct Boxed { a: u32, } "
         "spec fn field_ptr(p: *Boxed) -> &p *u32 { p.a } "
@@ -997,7 +1009,8 @@ test reach_qualified_pointer_adapts_as_cell_memory_view {
     std.panic.assert(expr_tests.contains(body.ref, RawOp.mem_ref_cell_view));
 
     let bad =
-        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "const a_as_cell = .lang_as_cell'builtin; "
+        "^a_as_cell pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
         "struct Boxed { a: u32, } "
         "spec fn copy_field(p: *Boxed) -> &p u32 { p.a.* } "

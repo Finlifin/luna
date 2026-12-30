@@ -81,6 +81,14 @@ where use std.mem.alloc_binding
     for i in 0usize..unit.inst_count() {
         let iid? = IirInstId.from_index(i) else { continue; }
         let op? = unit.op_of(iid) else { continue; }
+        if unit.is_volatile_access(iid) {
+            let view = IirInstView<.unit = unit> { id: iid }
+            view match {
+                .let_local(st) or .assign_local(st) => { escaped.set(st.target.index(), true); },
+                .local(slot) => { escaped.set(slot.index(), true); },
+                _ => {},
+            }
+        }
         continue while op.code() != RawIirOp.address_of.code();
         if unit.operands(iid) is ops? do {
             if unit.input(ops.inputs, 0usize) is target? do {
@@ -973,7 +981,10 @@ where
     }
 
     let call_flags = plan.callsite_flags(inst_id.index());
-    let maybe_chain = if op_needs_state(raw_op) {
+    let vol = unit.is_volatile_access(inst_id);
+    let maybe_chain = if vol {
+        plan.volatile_chain.*
+    } else if op_needs_state(raw_op) {
         select_state_chain(raw_op, plan, ptr_param_hint, .call_flags = call_flags)
     } else {
         null
@@ -1011,7 +1022,7 @@ where
             maybe_chain.is_some(),
             unit.link_attrs.is_cold.*,
             .call_flags = call_flags,
-        );
+        ).with_volatile(vol);
     let nid =
         graph
             .try_append_node(

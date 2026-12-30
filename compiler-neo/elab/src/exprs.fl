@@ -641,8 +641,18 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var binder = sigs.Binder.open(fc, input, d)!;
         let row = binder.owner;
         if row.item_tag == .const_def {
-            let annotation = binder.ref.expression(row.node, 0usize).ok_or(ElabErr.UnknownName)!;
-            return binder.ref.resolve(annotation);
+            if binder.ref.expression(row.node, 0usize) is annotation? do {
+                return binder.ref.resolve(annotation);
+            }
+            -- Inferred constant domains need the ordinary declaration
+            -- query, including wait-graph cycle detection during headers.
+            let result = self.pt.*.ensure_unit(
+                luna_fcu.AnalUnit.of(.decl_sig, d.raw_u32()),
+                |worker, _key| infra_headers.provide_header(worker, input, d, .decl_sig),
+            )! {
+                _ => return error ElabErr.InvalidDeclaration,
+            }
+            return TermId.from_raw(result.handle).ok_or(ElabErr.InvalidType);
         }
         return error ElabErr.UnknownName while not row.modifiers.is_comptime
             or not (row.item_tag matches .fn_def or .fn_decl);
@@ -1001,6 +1011,11 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return self.emit(n, RawOp.comptime_value, term.raw_u32().as(u64), ty(sig));
         }
 
+        if self.input.*.for_decl(d) is file? do {
+            if file.owner(d) is owner? do {
+                self.pt.*.observe(luna_fcu.Observation.new(.src_body_hash, d.raw_u32().as(u64), owner.body_hash));
+            }
+        }
         let saved = fc.const_value(d)! {
             _ => return error ElabErr.InvalidDeclaration,
         }
@@ -1548,6 +1563,15 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         body
     }
 
+    -- Type operands keep both the resolved core and the lexical
+    -- environment. Resolve an attributed callable as a whole so its ABI
+    -- is part of the signature even when passed as a comptime argument.
+    fn compound_type_value(*self, id: HirNodeId, n: HirNode) -> !ElabErr ExprId {
+        let value = self.local_type(id)!;
+        let bits = pack2(value.core.raw_u32(), value.env.raw_u32());
+        self.emit(n, RawOp.type_value, bits, ty(TermId.ty_type))
+    }
+
     fn synth(*self, id: HirNodeId, want: ?TypeRef, .stage_selector: bool = false) -> !ElabErr ExprId {
         let n = self.node(id);
         if n.element is .item(item) do {
@@ -1658,7 +1682,27 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
             },
             .inline_control => self.inline_control(n, want)!,
-            .attributed => self.check(self.child(n, n.children.len_usize().saturating_sub(1usize))!, want)!,
+            .attributed => {
+                let count = n.children.len_usize();
+                return error ElabErr.InvalidExpression while count < 2usize;
+                let target = self.child(n, count - 1usize)!;
+                return self.compound_type_value(id, n) while self.kind(target) == .ty_fn;
+                var entries = infra_attrs.MergedObject {}
+                for i in 0usize..count - 1usize {
+                    let prefix = self.child(n, count - i - 2usize)!;
+                    let site = self.child(self.node(prefix), 0usize)!;
+                    let value = self.fold_selector(site, ty(TermId.ty_object), .failure = luna_base.diag_codes.E2511)!;
+                    let object = value.ok_or(ElabErr.UnresolvedMandatoryObligation)!;
+                    entries.ref.apply(fc, self.input.*, object, site)!;
+                }
+                for i in 0usize..entries.entries.len() {
+                    let key? = SymId.new(entries.entries.get(i).unwrap().key) else { continue; }
+                    let name = fc.strings.get(key).ok_or(ElabErr.InvalidType)!;
+                    return error ElabErr.InvalidDeclaration while name.starts_with("__flurry_")
+                        and name != "__flurry_metadata";
+                }
+                self.check(target, want)!
+            },
             .defer_expr => {
                 let prev_defer = self.allow_open_defer.*;
                 self.allow_open_defer.* = true;
@@ -1684,14 +1728,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             or .ty_lift
             or .ty_err
             or .ty_eff
-            or .ty_refined => {
-                -- Like a type application, a compound type can enclose
-                -- formal arguments and local quotes. Resolve both into
-                -- one lexical environment before emitting the value.
-                let value = self.local_type(id)!;
-                let bits = pack2(value.core.raw_u32(), value.env.raw_u32());
-                self.emit(n, RawOp.type_value, bits, ty(TermId.ty_type))
-            },
+            or .ty_refined => self.compound_type_value(id, n)!,
 
             _ => error ElabErr.Unsupported,
         }

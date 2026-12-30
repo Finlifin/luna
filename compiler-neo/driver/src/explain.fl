@@ -839,9 +839,7 @@ static ENTRIES: Array<Entry, 188> = [
         details: "Verify `where` type/value parameters, default values, `quote` "
         "runtime-dependent parameters, and `requires` trait bounds.",
         bad: "",
-        good: "fn push(*self, val: T) -> !DecideAllocErr(allocator) void\nwhere\n"
-        "    .A: Type = std.mem.DefaultAllocator,\n    requires A :- std.mem.Allocator,\n"
-        "    quote .allocator: lift *A = std.mem.DefaultAllocator.default",
+        good: "fn push(*self, val: T) -> !std.mem.DecideAllocErr(allocator) void\nwhere use std.mem.alloc_params",
         related: "E6004",
     },
 
@@ -1013,7 +1011,7 @@ static ENTRIES: Array<Entry, 188> = [
         details: "Use `var` when a method updates `self`. Comptime receivers use value-reference "
         "semantics. Taking an address with `.ref` is unavailable at comptime.",
         bad: "struct Counter { n: u32 }\n"
-        "pure comptime trait Reset { comptime fn reset(self); }\n"
+        "comptime trait Reset { comptime fn reset(self); }\n"
         "comptime impl Reset for Counter {\n"
         "    comptime fn reset(self) { self = Counter { n: 0u32 } }\n"
         "}\n"
@@ -1024,7 +1022,7 @@ static ENTRIES: Array<Entry, 188> = [
         "}\n"
         "const result = clear(Counter { n: 1u32 });",
         good: "struct Counter { n: u32 }\n"
-        "pure comptime trait Reset { comptime fn reset(self); }\n"
+        "comptime trait Reset { comptime fn reset(self); }\n"
         "comptime impl Reset for Counter {\n"
         "    comptime fn reset(self) { self = Counter { n: 0u32 } }\n"
         "}\n"
@@ -1045,33 +1043,25 @@ static ENTRIES: Array<Entry, 188> = [
         summary: "Containers parameterized by a runtime-dependent allocator "
         "(`quote .allocator`) have distinct types per allocator identity.",
         details: "Allocating containers (`Box`, `Vec`, `String`) carry an optional allocator via "
-        "`where .A: Type = std.mem.DefaultAllocator, requires A :- std.mem.Allocator, "
-        "quote .allocator: lift *A = std.mem.DefaultAllocator.default`. Two containers with "
+        "`where use std.mem.alloc_params`, which supplies the allocator type, bound and quoted handle. Two containers with "
         "different runtime allocator identities have incompatible dependent types (sharing "
         "a core type with distinct runtime environments). Use `std.mem.Id<allocator>`, "
         "`std.mem.DecideAllocErr(allocator)`, and `std.mem.deliver_alloc<allocator>(res)`.",
         bad: "",
-        good: "use std.mem.{Allocator, DecideAllocErr, DefaultAllocator};\n"
-        "fn make_buf() -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>\n"
-        "where\n    .A: Type = DefaultAllocator,\n    requires A :- Allocator,\n"
-        "    quote .allocator: lift *A = DefaultAllocator.default",
+        good: "use std.mem.DecideAllocErr;\nfn make_buf() -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>\nwhere use std.mem.alloc_params",
         related: "E6002, E8105",
     },
 
     Entry {
         code: diag_codes.E6005,
         stage: "elab",
-        name: "two_phase_traits",
-        title: "Two-phase comptime/runtime trait protocol error",
-        summary: "A trait implementation violated Flurry's two-phase "
-        "(`^attrs.comptime_phase` + `comptime impl`) or `pure comptime trait` rules.",
-        details: "For compiler protocol traits not directly called by users (pattern views, "
-        "variadic collectors), declare comptime phase members on the same trait "
-        "with `^attrs.comptime_phase` and satisfy them via `comptime impl`. Use "
-        "`pure comptime trait Comptime*` only when users directly call the same "
-        "method name in both runtime and comptime contexts (e.g. `Eq`, `Hash`).",
-        bad: "",
-        good: "",
+        name: "trait_implementation_kind",
+        title: "Trait and implementation kinds differ",
+        summary: "The declaration of a trait fixes the required implementation form.",
+        details: "Pair an ordinary trait with impl or derive, and a comptime trait with "
+        "comptime impl or comptime derive. Each method keeps its own execution stage.",
+        bad: "comptime trait Read {} struct Item {} impl Read for Item {}",
+        good: "comptime trait Read {} struct Item {} comptime impl Read for Item {}",
         related: "E2601, E2602, E6003",
     },
 

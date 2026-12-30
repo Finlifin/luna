@@ -133,7 +133,10 @@ where
                         },
                     );
             }
-            (luna_pool.TermId.ty_object, luna_elab.intern_feature_record(fc, sub.as_slice()))
+            let record = luna_elab.intern_feature_record(fc, sub.as_slice())! {
+                _ => return error DriverErr.ManifestError,
+            };
+            (luna_pool.TermId.ty_object, record)
         },
         _ => (luna_pool.TermId.ty_any, luna_pool.TermId.val_unit),
     }

@@ -152,6 +152,7 @@ derive Clone, Copy, Eq, Debug for WitnessKind;
 pub struct BodyWitnessRecord {
     pub kind: WitnessKind,
     pub trait_decl: DeclId,
+    -- The trait declaration fixes this kind. Its methods may execute at either stage.
     pub phase: StagePhase,
     pub subject: TypeRef,
     -- The selected implementation is still the proof of the call.

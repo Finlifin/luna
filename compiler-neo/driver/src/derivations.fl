@@ -118,36 +118,87 @@ fn same_head(a: *FileHir, x: HirNodeId, b: *FileHir, y: HirNodeId, depth: u32) -
     true
 }
 
-fn marker(fc: *Fcu, file: *FileHir, obj: HirNodeId) -> bool {
-    return false while tag(file, obj) != .object_expr;
-    for i in 0usize..file.node(obj).unwrap().children.len_usize() {
-        let field = file.child(obj, i).unwrap();
-        let name? = file.node(field).unwrap().name else { continue; }
-        continue while fc.strings.get(name) != "__flurry_derivation_default";
-        let value? = file.child(field, 0usize) else { return false; }
-        let token? = file.node(value).unwrap().token else { return false; }
-        return tag(file, value) == .lit and fc.strings.get(token) == "true";
-    }
-    false
+struct Context {
+    attrs_root: ?luna_base.ModuleId = null,
+    builtin_root: ?luna_base.ModuleId = null,
+    sysroot_count: usize = 0usize,
 }
 
-fn marked(fc: *Fcu, files: Slice<FileHir>, file: *FileHir, owner: HirOwnerRecord) -> bool {
-    for i in 0usize..owner.attrs.len_usize() {
-        let attr = file.edge(owner.attrs, i).unwrap();
-        let expr? = file.child(attr, 0usize) else { continue; }
-        return true while marker(fc, file, expr);
-        let id? = target(file, expr) else { continue; }
-        for j in 0usize..files.len() {
-            let source = files[j];
-            for k in 0usize..source.owner_count() {
-                let other = source.owners_slice()[k].*;
-                continue while other.decl_id != id or other.item_tag != .const_def;
-                let body? = other.body else { continue; }
-                return true while marker(fc, source, body);
-            }
+derive Clone, Copy for Context;
+
+-- Only resolver identities cross the early/normal FCU boundary. Never
+-- publish provisional slots into a resident revision before its dirty
+-- owner set and generated declaration ranges are known.
+fn resolve_defaults(
+    fc: *Fcu,
+    files: Slice<FileHir>,
+    ranges: Slice<luna_base.ExtraSlice>,
+    links: *Vec<?DeclId>,
+    roots: Context,
+    strategies: *Vec<Strategy>,
+    diags: *Vec<CompilerDiag>,
+    cancel: ?*cancellation.Token,
+) -> !DriverErr void {
+    return error DriverErr.CompilationFailed while files.len() != ranges.len();
+    var pt = luna_fcu.PerThread<fc>.new(0u16);
+    var items = luna_elab.LanguageItems.new();
+    var ready = false;
+    for i in 0usize..strategies.len() {
+        cancellation.checkpoint(cancel)!;
+        let entry = strategies.get(i).unwrap();
+        continue while entry.owner.attrs.is_empty() and entry.owner.configs.is_empty();
+        let file = files[entry.file];
+        var input = luna_elab.UnitInput.new(file, ranges[entry.file].*).ok_or(DriverErr.CompilationFailed)!;
+        input.files = files;
+        input.ranges = ranges;
+        input.links = links;
+        input.sysroot_count = roots.sysroot_count;
+        input.attrs_root = roots.attrs_root;
+        input.builtin_root = roots.builtin_root;
+        if not ready {
+            items = luna_elab.LanguageItems.collect(fc, input);
+            ready = true;
         }
+        input.language_items = items.ref;
+        let id = input.relocate(entry.owner.decl_id).ok_or(DriverErr.CompilationFailed)!;
+        let selected = luna_elab.derivation_default(pt.ref, input, id)! {
+            err => {
+                diags.push(err.diagnostic(input.span(entry.owner.node)));
+                continue;
+            },
+        }
+        strategies[i].defaulted.* = selected;
     }
-    false
+}
+
+fn bootstrap_defaults(
+    fc: *Fcu,
+    files: Slice<FileHir>,
+    roots: Context,
+    strategies: *Vec<Strategy>,
+    diags: *Vec<CompilerDiag>,
+    cancel: ?*cancellation.Token,
+) -> !DriverErr void {
+    var early = Fcu.new(fc.target.*);
+    for i in 1usize..fc.strings.len() {
+        let sym = luna_base.SymId.new(i.as(u32)).ok_or(DriverErr.CompilationFailed)!;
+        let text = fc.strings.get(sym).ok_or(DriverErr.CompilationFailed)!;
+        let copied = early.ref.strings.intern(text)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        return error DriverErr.CompilationFailed while copied != sym;
+    }
+    var links = Vec<?DeclId>.new();
+    var ranges = Vec<luna_base.ExtraSlice>.with_capacity(files.len());
+    for i in 0usize..files.len() {
+        cancellation.checkpoint(cancel)!;
+        let range = luna_elab.ingest_file(early.ref, files[i]);
+        let input = luna_elab.UnitInput.new(files[i], range).unwrap();
+        project.link_owners(input, links.ref)!;
+        luna_elab.prepare_literals(early.ref, input);
+        ranges.push(range);
+    }
+    resolve_defaults(early.ref, files, ranges.as_slice(), links.ref, roots, strategies, diags, cancel)
 }
 
 fn problem(diags: *Vec<CompilerDiag>, file: *FileHir, node: HirNodeId, text: str) {
@@ -325,6 +376,9 @@ fn expand(
     files: Slice<FileHir>,
     diags: *Vec<CompilerDiag>,
     .structural_markers: Slice<DeclId> = Slice<DeclId>.empty(),
+    .roots: Context = Context {},
+    .ranges: ?Slice<luna_base.ExtraSlice> = null,
+    .links: ?*Vec<?DeclId> = null,
     .only_file: ?source_map.FileId = null,
     .first_application_file: usize = 0usize,
     .cancel: ?*cancellation.Token = null,
@@ -335,6 +389,9 @@ fn expand(
             files,
             diags,
             .structural_markers = structural_markers,
+            .roots = roots,
+            .ranges = ranges,
+            .links = links,
             .only_file = only_file,
             .first_application_file = first_application_file,
             .cancel = cancel,
@@ -347,6 +404,9 @@ fn expand_cached(
     files: Slice<FileHir>,
     diags: *Vec<CompilerDiag>,
     .structural_markers: Slice<DeclId> = Slice<DeclId>.empty(),
+    .roots: Context = Context {},
+    .ranges: ?Slice<luna_base.ExtraSlice> = null,
+    .links: ?*Vec<?DeclId> = null,
     .only_file: ?source_map.FileId = null,
     .first_application_file: usize = 0usize,
     .saved: ?Vec<Saved> = null,
@@ -358,6 +418,7 @@ fn expand_cached(
     var prior = saved.unwrap_or(Vec<Saved>.new());
     var replay = Replay {}
     var strategies = Vec<Strategy>.new();
+    var needs_attributes = false;
     var next = 0u32;
     for i in 0usize..files.len() {
         cancellation.checkpoint(cancel)!;
@@ -373,6 +434,9 @@ fn expand_cached(
             let expressions = heads(file, owner);
             let head? = expressions.get(0usize) else { continue; }
             let key? = interface_id(file, head) else { continue; }
+            if not owner.attrs.is_empty() or not owner.configs.is_empty() {
+                needs_attributes = true;
+            }
             strategies
                 .push(
                     Strategy {
@@ -380,10 +444,22 @@ fn expand_cached(
                         owner: owner,
                         trait_id: key,
                         head: head,
-                        defaulted: marked(fc, files, file, owner),
+                        defaulted: false,
                     },
                 );
         }
+    }
+
+    if needs_attributes {
+        if ranges is registered? do {
+            let table = links.ok_or(DriverErr.CompilationFailed)!;
+            resolve_defaults(fc, files, registered, table, roots, strategies.ref, diags, cancel)!;
+        } else {
+            bootstrap_defaults(fc, files, roots, strategies.ref, diags, cancel)!;
+        }
+        -- Preserve the cause instead of cascading a missing-strategy
+        -- diagnostic into each downstream application.
+        return (Vec<FileHir>.new(), replay) while not diags.is_empty();
     }
 
     -- Mounted strategy providers still contribute names and declaration
@@ -498,7 +574,7 @@ fn expand_cached(
 
 test symbol_and_type_parameterized_trait_head_derivation_selection {
     let path = std.fmt.format("/tmp/luna-derive-heads-{}.fl", std.process.id());
-    let req = requests.SemanticRequest { path: path.as_str() }
+    let req = requests.SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
     var drv = engine.DriverEngine.new(requests.SessionOptions.default_options());
 
     let explicit_sym =
@@ -512,7 +588,7 @@ test symbol_and_type_parameterized_trait_head_derivation_selection {
 
     let default_multi_sym =
         "trait Format where fmt: Symbol { fn tag(self) -> u32; } "
-        "const choose = { __flurry_derivation_default: true } "
+        "const choose: Object = attrs.derivation.default; "
         "^choose derive fn json_fmt for Format<.json> { fn tag(self) -> u32 { 1u32 } } "
         "^choose derive fn yaml_fmt for Format<.yaml> { fn tag(self) -> u32 { 2u32 } } "
         "struct Payload {} "
@@ -535,7 +611,7 @@ test symbol_and_type_parameterized_trait_head_derivation_selection {
 
     let invalid_cases = [
         "trait Format where fmt: Symbol { fn tag(self) -> u32; } "
-        "const choose = { __flurry_derivation_default: true } "
+        "const choose: Object = attrs.derivation.default; "
         "^choose derive fn json_fmt for Format<.json> { fn tag(self) -> u32 { 1u32 } } "
         "struct Payload {} derive Format<.xml> for Payload;",
         "trait Format where fmt: Symbol { fn tag(self) -> u32; } "
@@ -559,7 +635,7 @@ test symbol_and_type_parameterized_trait_head_derivation_selection {
 
 test parameterized_derive_strategies_bind_explicit_named_positional_and_default_args {
     let path = std.fmt.format("/tmp/luna-derive-params-{}.fl", std.process.id());
-    let req = requests.SemanticRequest { path: path.as_str() }
+    let req = requests.SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
     var drv = engine.DriverEngine.new(requests.SessionOptions.default_options());
 
     let valid_explicit =
@@ -590,7 +666,7 @@ test parameterized_derive_strategies_bind_explicit_named_positional_and_default_
 
     let valid_default_param =
         "trait Metric { fn weight(*self) -> usize; } "
-        "const choose = { __flurry_derivation_default: true } "
+        "const choose: Object = attrs.derivation.default; "
         "^choose derive fn def_metric(.step: usize = 3usize) for Metric { "
         "    fn weight(*self) -> usize { step } "
         "} "

@@ -213,17 +213,17 @@ impl:data Writer {
         false
     }
 
-    fn direct_place_ptr(*self, id: IirInstId) -> !LlvmBackendErr ?PtrRef {
+    fn direct_place_ptr(*self, id: IirInstId, .vol: bool = false) -> !LlvmBackendErr ?PtrRef {
         return null while self.has_temp_drop_cell(id);
         let k = self.frame.kind(id)!;
-        return null while not k.is_bytes();
+        return null while not vol and not k.is_bytes();
         let u = self.frame.unit.*;
         let view = IirInstView<.unit = u> { id: id }
         view match {
             .local(slot) => self.frame.slot(slot.index())!.ptr,
             .read_ptr(ptr) => addr_of(self.visit(ptr)!),
             .field(inner) or .anon_field(inner) => {
-                let base? = self.direct_place_ptr(inner.base)! else { return null; }
+                let base? = self.direct_place_ptr(inner.base, .vol = vol)! else { return null; }
                 let byte_off? =
                     self.frame.field_byte_offset(self.frame.core(inner.base)!, inner.index.as(usize))!
                 else {
@@ -274,11 +274,16 @@ impl:data Writer {
         }
         -- Fast path: read the projected field directly from an addressable
         -- aggregate place without cloning the enclosing aggregate onto the stack.
-        if self.direct_place_ptr(p.base)! is base_ptr? do {
+        let vol = self.frame.unit.*.is_volatile_access(id);
+        if self.direct_place_ptr(p.base, .vol = vol)! is base_ptr? do {
             if self.frame.field_byte_offset(core, p.index.as(usize))! is byte_off? do {
                 let result = self.frame.kind(id)!;
                 return null while result == .unit_type;
-                return self.ir.load(result, self.ir.at_offset_u64(base_ptr, byte_off));
+                return self.ir.load(result, self.ir.at_offset_u64(base_ptr, byte_off), .vol = vol);
+            }
+            if vol {
+                let storage = self.ir.load(self.frame.kind(p.base)!, base_ptr, .vol = true);
+                return self.project_value(storage, core, p.index.as(usize), self.frame.kind(id)!);
             }
         }
         let value = self.visit(p.base)!;
@@ -345,17 +350,16 @@ impl:data Writer {
             }
             let total = target.ty.byte_size(self.frame.module.*.bits());
             if all_bytes {
-                self.ir.put_at_byte(target.ptr, total, mut, byte_off)!;
+                self.ir.put_at_byte(target.ptr, total, mut, byte_off, .vol = unit.is_volatile_access(id))!;
             } else {
                 let extra_bytes = (bit_rem / 8u32).as(u64);
                 let ptr = self.ir.at_offset_u64(target.ptr, byte_off + extra_bytes);
                 let rem = bit_rem % 8u32;
                 let rem_ty = LlvmTypeKind.byte_array((total - byte_off - extra_bytes).as(u32));
-                self.ir.put_at_ptr(ptr, rem_ty, mut, rem)!;
+                self.ir.put_at_ptr(ptr, rem_ty, mut, rem, .vol = unit.is_volatile_access(id))!;
             }
             return null;
         }
-        let old = self.ir.load_slot(target);
         var offset = 0u32;
         while at < s.path.end_usize() {
             let where_index = at + (mode == 0u32).select(1usize, 0usize);
@@ -374,6 +378,11 @@ impl:data Writer {
                 base = self.frame.member(base, index)!;
             }
         }
+        if unit.is_volatile_access(id) {
+            self.ir.put_at_ptr(target.ptr, target.ty, mut, offset, .vol = true)!;
+            return null;
+        }
+        let old = self.ir.load_slot(target);
         self.ir.store_slot(target, self.ir.put(old, mut, offset, true)!);
         null
     }
@@ -476,8 +485,24 @@ impl:indexing Writer {
     fn element(*self, id: IirInstId, b: Binary) -> !LlvmBackendErr Operand {
         let m = self.frame.module.*;
         let core = self.frame.core(b.left)!;
-        let source = self.visit(b.left)!;
         let desc = m.nominal(core).ok_or(LlvmBackendErr.UnsupportedIirOp)!;
+        if self.frame.unit.*.is_volatile_access(id) {
+            if self.direct_place_ptr(b.left, .vol = true)! is ptr? do {
+                if desc.kind == .array {
+                    let address = self.element_address(core, ptr, b.right)!;
+                    return self.ir.load(self.frame.kind(id)!, address, .vol = true);
+                }
+                if desc.kind == .product {
+                    let unit = self.frame.unit.*;
+                    let index = IirInstView<.unit = unit> { id: b.right }
+                    let .lit_u64(at) = index else { return error LlvmBackendErr.VerificationFailed; }
+                    let offset = self.frame.field_offset(core, at.as(usize))!;
+                    let address = self.ir.at_offset(ptr, offset / 8u32);
+                    return self.ir.load(self.frame.kind(id)!, address, .vol = true);
+                }
+            }
+        }
+        let source = self.visit(b.left)!;
         if desc.kind == .product {
             let u = self.frame.unit.*;
             let index = IirInstView<.unit = u> { id: b.right }
@@ -514,7 +539,7 @@ impl:indexing Writer {
         let packet = u.operands(id).ok_or(LlvmBackendErr.VerificationFailed)!;
         let index = u.input(packet.inputs, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
         let place = self.element_address(core, ptr, index)!;
-        self.ir.store(place, self.visit(value)!);
+        self.ir.store(place, self.visit(value)!, .vol = u.is_volatile_access(id));
         null
     }
 }

@@ -364,6 +364,10 @@ fn builtin_value(fc: *Fcu, input: UnitInput, decl: DeclId, node: luna_hir.HirNod
     -- the identity and checked signature of its defining declaration.
     return error ElabErr.InvalidDeclaration while ingest.compiler_symbol(input, decl) != name;
     let sig = sigs.published_sig(fc, decl).ok_or(ElabErr.InvalidDeclaration)!;
+    -- The entry constructor is a private capability of the registered
+    -- attribute provider. Callers only receive ordinary Object snapshots.
+    return error ElabErr.InvalidDeclaration while symbol == "official_entry"
+        and infra_attrs.package_for(input) != input.hir.pkg.*;
     let callable = luna_base.BuiltinId.from_callable_sym(symbol);
     if callable is hook? do {
         if hook.is_build_hook() {
@@ -748,7 +752,8 @@ test reflect_callable_abi_fn_type_and_build_impl_synthesize_callable_methods {
         "    attributes: List<u8>, is_variadic: bool, is_weak: bool, link_name: ?str, "
         "    type_binding_names: List<Symbol>, type_binding_values: List<Type>, "
         "} "
-        "pub trait Drop { fn drop(*self); } "
+        "const a_drop = .lang_drop'builtin; "
+        "^a_drop pub trait Drop { fn drop(*self); } "
         "enum LinkErr { Missing, } "
         "struct Loader { handle: usize, } "
         "impl Drop for Loader { fn drop(*self) {} } "
@@ -886,7 +891,8 @@ test generic_comptime_map_and_dynamic_link_descriptor_pipeline {
         "const to_sym: comptime fn(str) -> Symbol = .str_to_symbol'builtin; "
         "const sym_str: comptime fn(Symbol) -> str = .symbol_to_str'builtin; "
         "const cat_str: comptime fn(str, str) -> str = .str_concat'builtin; "
-        "pure comptime trait ComptimeEq where .Rhs: Type = Self { comptime fn eq(self, other: Rhs) -> bool; } "
+        "const a_comptime_eq = .lang_comptime_eq'builtin; "
+        "^a_comptime_eq comptime trait ComptimeEq where .Rhs: Type = Self { comptime fn eq(self, other: Rhs) -> bool; } "
         "comptime impl ComptimeEq for Symbol { comptime fn eq(self, other: Symbol) -> bool { self == other } } "
         "struct MapEntry where K, V { key: K, value: V, } "
         "struct Map where K, V { raw_keys: List<K>, raw_values: List<V>, } "

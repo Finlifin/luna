@@ -247,7 +247,7 @@ test layer2_safety_scan_and_target_string_attributes {
         fields: Vec<TermId>.new(),
         digest: Digest256.ZERO,
     }
-    let names = [fn_clean, fn_vol, fn_trap, fn_loop];
+    let names = [fn_clean, fn_vol, fn_trap, fn_loop, strings.intern("s2_device").unwrap()];
     for i in 0usize..names.len() {
         var link = FunctionLinkAttrs.default_internal();
         link.no_mangle = true;
@@ -342,6 +342,29 @@ test layer2_safety_scan_and_target_string_attributes {
     u_vol.root = u_vol.append(RawIirOp.host_op, v_pkt, u32_ty, e, s);
     u_vol.refresh_hash(pool.ref);
 
+    -- Ordinary pointer operations retain their checked access mode even
+    -- with no intrinsic or source attribute left in the module.
+    var device = make_unit(4u32, u32_ty);
+    device.locals.push(TypeRef.pure_core(ptr_u32.term()));
+    device.params.push(u_vol.params.get(0usize).unwrap());
+    let ptr = device.append(RawIirOp.local, 0u64, ptr_u32, e, s);
+    let word = device.append(RawIirOp.lit_u64, 42u64, u32_ty, e, s);
+    let store_data = device.encode(
+        [ptr, word].as_slice(),
+        [luna_body_ir.RawOp.write_ptr.code().as(u32), 0u32].as_slice(),
+    );
+    let store = device.append(RawIirOp.write_ptr, store_data, void_ty, e, s);
+    let load_data = device.encode([ptr].as_slice(), Slice<u32>.empty());
+    let load = device.append(RawIirOp.read_ptr, load_data, u32_ty, e, s);
+    let result = device.encode([store, load].as_slice(), [1u32].as_slice());
+    device.root = device.append(RawIirOp.block, result, u32_ty, e, s);
+    device.refresh_hash(pool.ref);
+    let ordinary = device.content_hash;
+    device.mark_volatile_access(store);
+    device.mark_volatile_access(load);
+    device.refresh_hash(pool.ref);
+    std.panic.assert(ordinary != device.content_hash);
+
     -- 2: runtime_check (may trap -> Layer-2 must block willreturn & memory(none))
     var u_trap = make_unit(2u32, u32_ty);
     let ok_flag = u_trap.append(RawIirOp.lit_bool, 1u64, bool_ty, e, s);
@@ -404,6 +427,12 @@ test layer2_safety_scan_and_target_string_attributes {
     std.panic.assert(not ir_vol.as_str().contains("nosync"));
     std.panic.assert(not ir_vol.as_str().contains("memory(none)"));
     std.panic.assert(not ir_vol.as_str().contains("memory(read)"));
+
+    let ir_device = check_ir(device);
+    std.panic.assert(ir_device.as_str().contains("load volatile i32"));
+    std.panic.assert(ir_device.as_str().contains("store volatile i32"));
+    std.panic.assert(not ir_device.as_str().contains("nosync"));
+    std.panic.assert(not ir_device.as_str().contains("memory(none)"));
 
     let ir_trap = check_ir(u_trap);
     std.panic.assert(not ir_trap.as_str().contains("willreturn"));

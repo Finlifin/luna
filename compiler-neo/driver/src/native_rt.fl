@@ -163,7 +163,7 @@ pure fn align_bytes_to_log2(align_bytes: u32) -> u8 {
     Finalize a user CGU product BEFORE sealing its `CguMetricCert` (fixes P0-1 & P0-3):
     - Applies custom `plan.section` name and `plan.align_section` (`align_log2`, `exports[0].align`,
       and updated Safe ICF canonical section digest);
-    - Enforces `plan.is_naked` zero-spill-frame discipline;
+    - Enforces `plan.is_naked` emitter evidence for absence of automatic entry and exit sequences;
     - Attaches dense `import_syms` (`ImportedRef` + `wire.import_count`);
     - Verifies all `HydrationContract`s via `luna_pipeline.verify_product_contracts`.
 -}
@@ -270,12 +270,12 @@ where
         product.header.section_names.set(0usize, text_sec);
     }
 
-    -- Enforce `^attrs.codegen.naked`: naked functions must not materialize local spill frames.
+    -- Even a zero-byte spill payload can have a saved frame pointer. Require emitter evidence.
     let ipra = product.header.ipra.*;
-    if plan_is_naked and ipra.actual_frame_bytes > 16u32 {
+    if plan_is_naked and not ipra.proves_frameless() {
         let decl = product.header.key.*.physical.decl;
         return error codegen
-            .failure(fc, decl, "naked function", "local spill frame exceeded 16-byte naked limit");
+            .failure(fc, decl, "naked function", "target did not certify omission of automatic prologue and epilogue");
     }
 
     var slots = Vec<u32>.new();

@@ -420,6 +420,24 @@ impl RawOp {
     pub const STRUCT_FIELD_ATTRIBUTES: u8 = 28u8;
     pub const ENUM_VARIANT_ATTRIBUTES: u8 = 29u8;
 
+    -- Observable reflection operations share one identity between
+    -- the VM and the verifier. These are reflect_unary selectors.
+    pub const EMIT_DIAGNOSTIC: u8 = 66u8;
+    pub const BUILD_NEWTYPE: u8 = 67u8;
+    pub const BUILD_ENUM: u8 = 68u8;
+    pub const BUILD_UNION: u8 = 69u8;
+    pub const BUILD_TRAIT: u8 = 70u8;
+    pub const BUILD_FUNCTION: u8 = 71u8;
+    pub const BUILD_TYPE_ALIAS: u8 = 72u8;
+    pub const BUILD_MODULE: u8 = 73u8;
+    pub const BUILD_TRAIT_IMPL: u8 = 74u8;
+
+    pub pure fn publishes(selector: u8) -> bool {
+        selector == RawOp.EMIT_DIAGNOSTIC
+            or (selector >= RawOp.BUILD_NEWTYPE and selector <= RawOp.BUILD_TRAIT_IMPL)
+            or selector == RawOp.BUILD_IMPL
+    }
+
     -- Comptime callable reflection, ABI function construction, and impl synthesis.
     pub const REFLECT_CALLABLE: u8 = 245u8;
     pub const ABI_FN_TYPE: u8 = 246u8;

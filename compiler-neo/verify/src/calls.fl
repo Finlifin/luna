@@ -109,7 +109,10 @@ fn witness_is_ground(
     pool: *luna_pool.SemanticPool,
     body: *BodyIr,
     record: luna_body_ir.BodyWitnessRecord,
-) -> bool {
+) -> bool
+where
+    outcomes read(body) and modify(pool) and io_effect(),
+{
     return false while not luna_pool.closed_identity(pool, record.subject.core, .env = record.subject.env);
     let words = body.extra_slice();
     var pos = record.impl_subst.start_usize();
@@ -122,7 +125,10 @@ fn witness_is_ground(
     true
 }
 
-fn ground_impl_callee(fc: *luna_fcu.Fcu, body: *BodyIr, site: Call) -> ?DeclId {
+fn ground_impl_callee(fc: *luna_fcu.Fcu, body: *BodyIr, site: Call) -> ?DeclId
+where
+    outcomes read(body) and modify(fc) and io_effect(),
+{
     let slot = site.witness?;
     let record = body.witness_of(slot)?;
     let impl_decl = record.kind match {

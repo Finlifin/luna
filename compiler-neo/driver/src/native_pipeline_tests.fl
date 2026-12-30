@@ -216,20 +216,20 @@ test p13_max_frame_attribute_enforces_certified_bound_on_native_tracks {
         engine
             .set_overlay(
                 src_path.as_str(),
-                "^{ __flurry_codegen_max_frame: 8u32 } pub fn main() -> i32 { var buf = [10i64, 32i64]; let p = buf.ref; p[0usize].*.as(i32) + p[1usize].*.as(i32) }",
+                "^attrs.codegen.max_frame(8usize) pub fn main() -> i32 { var buf = [10i64, 32i64]; let p = buf.ref; p[0usize].*.as(i32) + p[1usize].*.as(i32) }",
             )
             .unwrap();
-        let tight = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+        let tight = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str(), sysroot: "library" }).unwrap();
         std.panic.assert_eq(tight.exit_code, 1i32);
 
         -- Sufficient bound (256B) succeeds and returns 42 on both tracks!
         engine
             .set_overlay(
                 src_path.as_str(),
-                "^{ __flurry_codegen_max_frame: 256u32 } pub fn main() -> i32 { let a = 10i32; let b = 32i32; a + b }",
+                "^attrs.codegen.max_frame(256usize) pub fn main() -> i32 { let a = 10i32; let b = 32i32; a + b }",
             )
             .unwrap();
-        let ok = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+        let ok = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str(), sysroot: "library" }).unwrap();
         std.panic.assert(ok.diagnostics.is_empty());
         std.panic.assert_eq(ok.exit_code, 42i32);
     }
@@ -350,23 +350,23 @@ test p13_comptime_const_attr_eval_and_official_package_authority {
 
     -- 1. Comptime `const` argument to `__flurry_codegen_max_frame` must evaluate to 8 and fail tight bound!
     let const_src =
-        "const TIGHT_LIMIT: u32 = 8u32;\n^{ __flurry_codegen_max_frame: TIGHT_LIMIT }\npub fn main() -> i32 { 42i32 }\n";
+        "pure comptime fn limit(n: usize) -> meta.Object { let cap = attrs.codegen.max_frame(n); cap }\nconst TIGHT_LIMIT: usize = 8usize;\n^limit(TIGHT_LIMIT)\npub fn main() -> i32 { 42i32 }\n";
     engine.set_overlay(src_path.as_str(), const_src).unwrap();
-    let tight = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    let tight = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str(), sysroot: "library" }).unwrap();
     std.panic.assert_eq(tight.exit_code, 1i32);
 
-    -- 2. Hex integer literal `0x100u32` (256B) must parse cleanly as 256, not 0 (fixes P0-5)!
-    let hex_src = "^{ __flurry_codegen_max_frame: 0x100u32 }\npub fn main() -> i32 { 42i32 }\n";
+    -- 2. Hex integer literal `0x100usize` (256B) must parse cleanly as 256, not 0 (fixes P0-5)!
+    let hex_src = "^attrs.codegen.max_frame(0x100usize)\npub fn main() -> i32 { 42i32 }\n";
     engine.set_overlay(src_path.as_str(), hex_src).unwrap();
-    let hex_ok = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    let hex_ok = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str(), sysroot: "library" }).unwrap();
     std.panic.assert(hex_ok.diagnostics.is_empty());
     std.panic.assert_eq(hex_ok.exit_code, 42i32);
 
     -- 3. User-defined attribute constructor named `max_frame` outside `attrs` package MUST NOT spoof compiler attr!
     let spoof_src =
-        "pure comptime fn max_frame(n: u32) -> Object = { user_frame: n };\n^max_frame(8u32)\npub fn main() -> i32 { 42i32 }\n";
+        "pure comptime fn max_frame(n: u32) -> meta.Object = { user_frame: n };\n^max_frame(8u32)\npub fn main() -> i32 { 42i32 }\n";
     engine.set_overlay(src_path.as_str(), spoof_src).unwrap();
-    let ok = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    let ok = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str(), sysroot: "library" }).unwrap();
     std.panic.assert(ok.diagnostics.is_empty());
     std.panic.assert_eq(ok.exit_code, 42i32);
 }
@@ -5077,6 +5077,21 @@ test wave8_stage_b_osdc_effects_direct_and_capturing_e2e {
     assert_native_tpde_and_max_opt_exit("stage-b-osdc", source, 42i32);
 }
 
+fn write_intrinsic_attrs(attrs_dir: str) {
+    std
+        .fs
+        .write_str(
+            join_paths(attrs_dir, "lib.fl").as_str(),
+            "pub mod prelude {}\n"
+            "pub mod compilation {\n"
+            "    const official_entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin;\n"
+            "    pub const intrinsic_enum: Object = official_entry(bool, .__flurry_intrinsic_enum, true);\n"
+            "    pub const inline_always: Object = official_entry(bool, .__flurry_inline_always, true);\n"
+            "}\n",
+        )
+        .unwrap();
+}
+
 test wave9_escaping_continuation_intrinsics_and_control_panic_e2e {
     let base = std.env.temp_dir();
     let scratch = Scratch.create(base.as_str()).unwrap();
@@ -5094,16 +5109,7 @@ test wave9_escaping_continuation_intrinsics_and_control_panic_e2e {
     std.fs.create_dir_all(std_dir.as_str()).unwrap();
     std.fs.create_dir_all(verif_dir.as_str()).unwrap();
 
-    std
-        .fs
-        .write_str(
-            join_paths(attrs_dir.as_str(), "lib.fl").as_str(),
-            "pub mod prelude {}\n"
-            "pub mod compilation {\n"
-            "    pub const intrinsic_enum = { __flurry_intrinsic_enum: true }\n"
-            "}\n",
-        )
-        .unwrap();
+    write_intrinsic_attrs(attrs_dir.as_str());
     std
         .fs
         .write_str(
@@ -5410,16 +5416,7 @@ test wave36_bitops_and_scalar_f32_math_tpde_and_max_opt_zero_dep_e2e {
     std.fs.create_dir_all(std_dir.as_str()).unwrap();
     std.fs.create_dir_all(verif_dir.as_str()).unwrap();
 
-    std
-        .fs
-        .write_str(
-            join_paths(attrs_dir.as_str(), "lib.fl").as_str(),
-            "pub mod prelude {}\n"
-            "pub mod compilation {\n"
-            "    pub const intrinsic_enum = { __flurry_intrinsic_enum: true }\n"
-            "}\n",
-        )
-        .unwrap();
+    write_intrinsic_attrs(attrs_dir.as_str());
     std
         .fs
         .write_str(

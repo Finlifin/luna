@@ -420,6 +420,18 @@ impl Builder {
         }
     }
 
+    fn type_arguments(*self, body: *BodyIr, arguments: ExtraSlice) -> !VerifyErr void {
+        var at = arguments.start_usize();
+        while at < arguments.end_usize() {
+            let (next, value) = luna_body_ir.nf_operand(body.extra_slice(), at).ok_or(VerifyErr.CfgMalformed)!;
+            return error VerifyErr.CfgMalformed while next > arguments.end_usize();
+            if value is id? do {
+                self.append(id)!;
+            }
+            at = next;
+        }
+    }
+
     -- Dynamic selections contain executable index expressions. Evaluate
     -- each one before the RHS, in the same order used by VM and IIR.
     fn selections(*self, body: *BodyIr, words: ExtraSlice) -> !VerifyErr void {
@@ -1158,27 +1170,56 @@ impl Builder {
 
             .effect_op(e) => self.visit_effect_op(body, e)!,
 
-            .reflection(.unary { op: .construct_struct, value }) => self.append(value)!,
-            .reflection(.binary { op: .construct_enum, left, right }) => {
+            -- Reflection and type construction evaluate operands too. A
+            -- warning, callback or write in an argument must be visible to
+            -- the same analysis as a direct statement. Quoted runtime
+            -- fragments remain inert. Only the splice operand executes.
+            .reflection(.unary { value, ... }) or .type_op(.unary { value, ... }) => self.append(value)!,
+            .reflection(.binary { left, right, ... }) or .type_op(.binary { left, right, ... }) => {
                 self.append(left)!;
                 self.append(right)!;
             },
-
-            .reflection(.query { op: .reflect_unary, selector, operand })
-                if selector == RawOp.ENUM_VARIANT_INDEX_PTR => self.append(operand)!,
-            .reflection(.projection { op, subject, variant, field }) if op
-                == RawOp.enum_variant_field_ptr => {
+            .reflection(.metadata { selector, ... }) => self.append(selector)!,
+            .reflection(.query { operand, ... }) => self.append(operand)!,
+            .reflection(.projection { subject, variant, field, ... }) => {
                 self.append(subject)!;
                 self.append(variant)!;
                 self.append(field)!;
             },
-
-            .reflection(.binary { op, left, right })
-                if op matches .field_ptr or .tuple_append or .list_concat => {
-                self.append(left)!;
-                self.append(right)!;
+            .reflection(.code_branch { condition, yes, no }) => {
+                self.append(condition)!;
+                self.append(yes)!;
+                self.append(no)!;
             },
-
+            .reflection(.entry { value, field, ty }) => {
+                self.append(value)!;
+                self.append(field)!;
+                self.append(ty)!;
+            },
+            .reflection(.publish { captures, ... }) => self.series(body, captures, 2usize)!,
+            .type_op(.normal_form { arguments, ... }) => self.type_arguments(body, arguments)!,
+            .type_op(.nominal { preparations, arguments, body: expansion, ... }) => {
+                self.series(body, preparations, 2usize)!;
+                self.type_arguments(body, arguments)!;
+                if expansion is value? do {
+                    self.append(value)!;
+                }
+            },
+            .type_op(.inputs { preparations, arguments, body: value, ... }) => {
+                self.series(body, preparations, 2usize)!;
+                self.type_arguments(body, arguments)!;
+                self.append(value)!;
+            },
+            .type_op(.apply { callee, arguments, ... }) => {
+                self.append(callee)!;
+                self.type_arguments(body, arguments)!;
+            },
+            .type_op(.closure { signature, environment }) => {
+                self.append(signature)!;
+                self.series(body, environment, 1usize)!;
+            },
+            .type_op(.trait_object { arguments, ... }) => self.series(body, arguments, 1usize)!,
+            .type_op(.signature { parameters, ... }) => self.series(body, parameters, 1usize)!,
             .closure(c) => self.series(body, c.captures, 4usize)!,
             .capture(.store { capture: _, value }) => self.append(value)!,
             .splice(s) => self.append(s.code)!,
@@ -1352,6 +1393,7 @@ impl Builder {
                 self.series(body, arguments, 2usize)!;
             },
 
+            .planned { arguments, ... } => self.type_arguments(body, arguments)!,
             .comptime_call { decl: _, statements, arguments, observations: _ } => {
                 self.series(body, statements, 1usize)!;
                 self.series(body, arguments, 1usize)!;

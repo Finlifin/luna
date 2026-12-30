@@ -101,7 +101,7 @@ struct Row {
     summary: ?FnVerificationSummary,
     contract_raw: ?decl_columns.Contract,
     contract: ?Arc<PublishedContract>,
-    fields: Vec<Tuple<SymId, TermId, bool, u32>>,
+    fields: Vec<Tuple<SymId, TermId, bool, u32, bool>>,
     associated: Vec<DeclId>,
 }
 
@@ -117,6 +117,7 @@ struct Headers {
     base: u32 = 0u32,
     local_len: AtomicUsize,
     vector_storage_raw: AtomicU32,
+    volatile_present: AtomicU32,
     page_ptrs: Array<AtomicUsize, MAX_LEVELS>,
 }
 
@@ -142,6 +143,7 @@ impl Headers {
             base: 0u32,
             local_len: AtomicUsize.new(0usize),
             vector_storage_raw: AtomicU32.new(0u32),
+            volatile_present: AtomicU32.new(0u32),
             page_ptrs: Array<AtomicUsize, MAX_LEVELS>.from_fn(|_i| AtomicUsize.new(0usize)),
         }
     }
@@ -189,7 +191,7 @@ impl Headers {
         unsafe { builtin.mem.raw_ptr(Row, addr) }
     }
 
-    fn publish(*self, cols: *DeclColumns, id: DeclId) {
+    fn publish(*self, cols: *DeclColumns, id: DeclId, .refresh_fields: bool = false) {
         self.local_len.store(cols.len(), .release);
         self.set_vector_storage(cols.vector_storage.*);
         let i = cols.local_index(id).unwrap();
@@ -204,9 +206,10 @@ impl Headers {
         if cols.headers.get_ref(i) is box? do {
             let old = box.as_ptr();
 
-            -- Field and associated ranges are append-only. Equal ranges
-            -- identify the same elements even if an unrelated column has grown.
-            return while old.meta.* == meta
+            -- The access checker can publish another volatile field in an
+            -- existing range. All other field and associated data append.
+            return while not refresh_fields
+                and old.meta.* == meta
                 and old.signature.* == signature
                 and old.source.* == source
                 and old.const_value.* == const_value
@@ -219,7 +222,7 @@ impl Headers {
                 }
             }
         }
-        var fields = Vec<Tuple<SymId, TermId, bool, u32>>.with_capacity(meta.fields.len_usize());
+        var fields = Vec<Tuple<SymId, TermId, bool, u32, bool>>.with_capacity(meta.fields.len_usize());
         for k in 0usize..meta.fields.len_usize() {
             let j = meta.fields.start_usize() + k;
             fields
@@ -229,6 +232,7 @@ impl Headers {
                         cols.fields.get(j).unwrap(),
                         cols.field_public.get(j).unwrap(),
                         cols.field_alignments.get(j).unwrap(),
+                        cols.field_volatile.get(j).unwrap(),
                     ),
                 );
         }

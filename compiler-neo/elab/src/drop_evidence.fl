@@ -27,7 +27,6 @@ fn selection_reason(choice: SelectOutcome) -> str =
     choice match {
         .ambiguous { ... } => "several resource implementations have equal precision",
         .blocked { ... } => "a resource implementation depends on unresolved arguments",
-        .missing_phase { ... } => "the selected implementation has no runtime phase",
         .no_matching_impl => "no matching destructor is visible",
         .unresolved_requirement(_) => "an implementation requirement could not be proved",
         .invalid_image(_) => "the imported implementation is invalid",
@@ -230,14 +229,18 @@ fn frozen_drop_count(code: str, .total: ?usize = null, .replay: ?bool = null) ->
 
 test nested_drop_obligations_share_one_frozen_witness {
     let code =
-        "trait Drop { fn drop(*self); } struct A {} impl Drop for A { fn drop(*self) {} } struct Pair "
+        "const a_drop = .lang_drop'builtin; "
+        "^a_drop trait Drop { fn drop(*self); } struct A {} impl Drop for A { fn drop(*self) {} } struct Pair "
         "{ a: A, b: A, } fn run(x: Pair) {}";
     std.panic.assert_eq(frozen_drop_count(code, .total = 1usize), 1usize);
 }
 
 test optional_projected_fields_share_candidate_resource_evidence {
     let code =
-        "trait Drop { fn drop(*self); } trait Clone {} trait Copy :- Clone {} "
+        "const a_drop = .lang_drop'builtin; "
+        "const a_clone = .lang_clone'builtin; "
+        "const a_copy = .lang_copy'builtin; "
+        "^a_drop trait Drop { fn drop(*self); } ^a_clone trait Clone {} ^a_copy trait Copy :- Clone {} "
         "impl Clone for *T where T {} impl Copy for *T where T {} "
         "impl Clone for ?T where T :- Clone {} impl Copy for ?T where T :- Copy {} "
         "trait Make { assoc Item: Type; } struct Builder where T {} "
@@ -246,7 +249,8 @@ test optional_projected_fields_share_candidate_resource_evidence {
     std.panic.assert_eq(frozen_drop_count(code), 0usize);
 
     let custom =
-        "trait Drop { fn drop(*self); } struct Token {} impl Drop for Token { fn drop(*self) {} } "
+        "const a_drop = .lang_drop'builtin; "
+        "^a_drop trait Drop { fn drop(*self); } struct Token {} impl Drop for Token { fn drop(*self) {} } "
         "trait Make { assoc Item: Type; } struct Builder where T {} "
         "impl Make for Builder<T> where T { assoc Item: Type = Token; } "
         "fn run(t:?Builder<T>.as(Make).Item) where T {}";
@@ -255,7 +259,8 @@ test optional_projected_fields_share_candidate_resource_evidence {
 
 test rigid_projection_uses_owned_fields_of_the_proven_constructor {
     let source =
-        "trait Drop { fn drop(*self); } "
+        "const a_drop = .lang_drop'builtin; "
+        "^a_drop trait Drop { fn drop(*self); } "
         "struct Token where T { value: T, } impl Drop for Token<T> where T { fn drop(*self) {} } "
         "struct Pair where T { value: Token<T>, } trait Make { assoc Item: Type; } ";
     let owned =
@@ -294,7 +299,8 @@ test cleanup_delivery_keeps_local_addresses_distinct_from_stored_values {
 
 test concrete_destructor_candidates_require_rechecking_open_owners {
     let defs =
-        "trait Drop { fn drop(*self); } struct Foo {} struct Bar {} "
+        "const a_drop = .lang_drop'builtin; "
+        "^a_drop trait Drop { fn drop(*self); } struct Foo {} struct Bar {} "
         "struct Guard where T { value: T, } struct Outer where T { inner: Guard<T>, } "
         "impl Drop for Guard<*Foo> { fn drop(*self) {} } ";
     let open = std.fmt.format("{}{}", defs, "fn run(x: Outer<T>) where T {}");

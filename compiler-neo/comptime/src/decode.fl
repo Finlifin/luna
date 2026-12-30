@@ -295,8 +295,9 @@ impl:operands Walk<A, a> where use std.mem.alloc_binding as { alloc = a } {
                 }
             },
             .dependent_member(member) => {
-                return error ComptimeErr.PhaseMismatch while record.phase != .comptime_phase
-                    or record.subject.has_runtime_env();
+                -- The VM host checks the method signature independently of
+                -- the declaring trait kind when resolving this projection.
+                return error ComptimeErr.PhaseMismatch while record.subject.has_runtime_env();
                 return error ComptimeErr.InvalidBody while child.raw_u32() >= inst.dst
                     or method.instruction.x != member.raw_u32()
                     or method.instruction.y != record.trait_decl.raw_u32()
@@ -312,8 +313,9 @@ impl:operands Walk<A, a> where use std.mem.alloc_binding as { alloc = a } {
                 i.y = 0u32;
             },
             .caller_assumption(_) => {
-                return error ComptimeErr.PhaseMismatch while record.phase != .comptime_phase
-                    or record.subject.has_runtime_env();
+                -- The VM host checks the method signature independently of
+                -- the declaring trait kind when resolving this projection.
+                return error ComptimeErr.PhaseMismatch while record.subject.has_runtime_env();
                 return error ComptimeErr.InvalidBody while child.raw_u32() >= inst.dst
                     or method.instruction.y != record.trait_decl.raw_u32()
                     or method.other != record.subject.core.raw_u32();
@@ -564,6 +566,11 @@ fn exercise_loan(mutable: bool) {
 }
 
 test caller_assumption_witness_resolves_comptime_method_in_both_tiers {
+    check_comptime_member(.runtime_phase);
+    check_comptime_member(.comptime_phase);
+}
+
+fn check_comptime_member(kind: luna_base.StagePhase) {
     let method = execution_tests.projected_method();
     let t = execution_tests.ty(TermId.ty_u32);
     let unit = execution_tests.ty(TermId.ty_unit);
@@ -575,7 +582,7 @@ test caller_assumption_witness_resolves_comptime_method_in_both_tiers {
             .push_witness(
                 luna_body_ir.BodyWitnessRecord {
                     kind: .caller_assumption(0u32),
-                    phase: .comptime_phase,
+                    phase: kind,
                     trait_decl: iface,
                     subject: t,
                     impl_subst: luna_base.ExtraSlice.EMPTY,

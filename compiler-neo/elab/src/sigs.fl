@@ -328,6 +328,7 @@ struct TypeFailure {
     node: HirNodeId,
     bad_layout_abi: bool = false,
     associated: bool = false,
+    trait_kind: bool = false,
 }
 
 derive Clone, Copy for TypeFailure;

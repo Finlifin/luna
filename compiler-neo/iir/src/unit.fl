@@ -560,6 +560,7 @@ derive Clone, Copy, Eq, Debug for SwitchTagViewCall;
 
 pub struct IirHotRow {
     pub op: RawIirOp,
+    pub is_volatile: bool = false,
     pub data: u64,
     pub ty: TypeId,
 }
@@ -726,6 +727,21 @@ where use std.mem.alloc_binding
 
     ^attrs.compilation.inline_always
     pub fn raw_data_of(*self, id: IirInstId) -> ?u64 = self.hot.col_get(.data, id.index());
+
+    pub fn is_volatile_access(*self, id: IirInstId) -> bool =
+        self.hot.col_get(.is_volatile, id.index()).unwrap_or(false);
+
+    pub fn has_volatile_access(*self) -> bool {
+        let marked = self.hot.col(.is_volatile);
+        for i in 0usize..marked.len() {
+            return true while marked[i].*;
+        }
+        false
+    }
+
+    pub fn mark_volatile_access(*self, id: IirInstId) {
+        std.panic.assert(self.hot.col_set(.is_volatile, id.index(), true));
+    }
 
     ^attrs.compilation.inline_always
     pub fn ty_of(*self, id: IirInstId) -> ?TypeId = self.hot.col_get(.ty, id.index());

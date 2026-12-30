@@ -748,6 +748,13 @@ fn operation(ctx: Context, e: VerifyErr) -> CompilerDiag {
             .intrinsic_op? => "intrinsic call",
             .builtin_op? => "builtin call",
             .effect_request? => "effect request",
+            .assign_local? or .assign_place? or .assign_index? or .assign_field?
+            or .bit_assign? or .bit_update? or .assign_capture?
+                if code == diag_codes.E7501 and ctx.source.owner.modifiers.is_comptime =>
+                    "write through the caller's value-reference receiver",
+            .call? or .call_simple? or .call_trait_witness?
+                if code == diag_codes.E7501 and ctx.source.owner.modifiers.is_comptime =>
+                    "call may update the caller or publish an observable effect",
             .call? => "function call",
             _ => "",
         }

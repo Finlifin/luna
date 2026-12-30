@@ -48,6 +48,7 @@ pub enum ComptimeErr {
     FlatValueTooDeep,
     FlatValueTooLarge,
     BodyTooLarge,
+    ReservedObjectKey,
 }
 
 pub const MAX_COMPTIME_FRAME_SLOTS: usize = 4_194_304usize;
@@ -172,7 +173,7 @@ pub enum HostObserveReq {
     reflect { op: u8, selector: u32, subject: TermId, key: u32, variant: u32 },
     ensure_body(DeclId),
     ensure_instance { declaration: DeclId, instance: TermId },
-    validate_dependency(luna_fcu.Observation),
+    validate_dependency { edge: luna_fcu.Observation, formed: ?Digest128 },
     associated_value(TermId),
     check_application { head: DeclId, term: TermId },
     append_product { prefix: TermId, element: TermId },
@@ -203,7 +204,13 @@ pub enum HostObserveReply {
     items(Vec<ComptimeVal>),
     groups(Vec<Vec<ComptimeVal>>),
     bytecode(ComptimeBc),
-    observed_body { code: ComptimeBc, header: Digest128, body: Digest128 },
+    observed_body {
+        code: ComptimeBc,
+        header: Digest128,
+        body: Digest128,
+        summary: Digest128,
+        formed: Digest128,
+    },
     build_metadata_callable(u16),
     build_metadata_value { value: TermId, provider_pkg: u16 },
     rejected(ComptimeErr),
@@ -359,7 +366,7 @@ where
             )#;
     budget.max_steps.* -= vm.spent;
     if evaluated is val! do {
-        vm.ref.observe_escaping_build_origins(val, 0usize)#;
+        vm.ref.observe_escaping_build_origins(val)#;
     }
     let frozen = vm.finish(evaluated, result_type, active, .generated = generated);
     if not scoped_types.is_empty() and not scoped_scalar(pool, ty) {
@@ -407,7 +414,7 @@ where
     let evaluated = tier1.run(vm.ref, bc, mut_args.as_slice(), .instance = instance)#;
     budget.max_steps.* -= vm.spent;
     if evaluated is val! do {
-        vm.ref.observe_escaping_build_origins(val, 0usize)#;
+        vm.ref.observe_escaping_build_origins(val)#;
     }
     let frozen = vm.finish(evaluated, result_type, workspace, .generated = generated);
     complete(session, saved, frozen)

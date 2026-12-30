@@ -160,6 +160,55 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         false
     }
 
+    -- Carry the complete path until the dereference consumes it. Taking
+    -- an address or auto-borrowing a field would erase its access mode.
+    fn projects_volatile_field(*self, id: ExprId, .projected_pointer: bool = false) -> bool {
+        return false while self.unsafe_access() or not fc.may_have_volatile_storage();
+        -- A pointer to a volatile type preserves the contract in its
+        -- pointee, even when it originates in another volatile record.
+        let target = self.value_type(id);
+        let retained = if projected_pointer { self.pointee(target).unwrap_or(target) } else { target }
+        if self.nominal(retained.core) is declaration? do {
+            if fc.metadata(declaration) is meta! do {
+                return false while meta.is_volatile;
+            }
+        }
+        let body = self.unit.*.body.body;
+        var cur = id;
+        for _ in 0usize..body.expr_count() {
+            let v = luna_body_ir.BodyExprView<.body = body> { id: cur }
+            v match {
+                .aggregate(.field { value, index, ... })
+                or .memory(.field { pointer: value, index, ... }) => {
+                    let base = self.value_type(value);
+                    let t = self.pointee(base).unwrap_or(base);
+                    if self.nominal(t.core) is decl? do {
+                        let meta = fc.metadata(decl)! {
+                            _ => return true,
+                        }
+                        return true while meta.is_volatile
+                            or (meta.has_volatile_fields and fc.field_is_volatile(decl, index.as(usize)));
+                    }
+                    cur = value;
+                },
+                .memory(.unary { op: .read_ptr, value })
+                or .memory(.index { value, ... }) => cur = value,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn volatile_address(*self) -> ElabErr {
+        self
+            .reject(
+                .InvalidExpression,
+                luna_base.diag_codes.E2263,
+                "a plain pointer cannot preserve volatile field access",
+                .hint = "dereference the field directly or pass a pointer to its enclosing type",
+            )
+    }
+
     fn packed_address(*self) -> ElabErr {
         self
             .reject(
@@ -251,12 +300,12 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let payload = fc.field_type(d, j).ok_or(ElabErr.InvalidDeclaration)!;
             return null while payload != TermId.ty_unit;
         }
-        if ingest.builtin_trait(fc, self.input.*, "Eq") is runtime_iface? do {
-            let iface = if self.phase() == .comptime_phase {
-                self.unit.*.overlay.lookup(.comptime_trait(runtime_iface)).unwrap_or(runtime_iface)
-            } else {
-                runtime_iface
-            }
+        let equality = if self.phase() == .comptime_phase {
+            luna_base.BuiltinId.lang_comptime_eq
+        } else {
+            luna_base.BuiltinId.lang_eq
+        }
+        if ingest.builtin_id_decl(fc, self.input.*, equality) is iface? do {
             return null while self.trial_method(t, iface, [t].as_slice(), false)!.is_some();
         }
         let domain = VariantDomain { decl: d, tag_count: meta.fields.len(), stable: true, witness: null }
@@ -851,6 +900,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let source = self.value_type(value);
             if tag == .refer {
                 return error self.packed_address() while self.projects_packed_field(value);
+                return error self.volatile_address() while self.projects_volatile_field(value);
                 let pointee_ty = if self.kind(a) matches .resolved_local or .resolved_param or .path {
                     source
                 } else {
@@ -936,7 +986,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 return self
                     .protocol_operator(
                         n,
-                        expr_overloads.Operation { protocol: "Neg", member: "neg" },
+                        expr_overloads.Operation { protocol: .lang_neg, staged: .lang_comptime_neg, member: "neg" },
                         value,
                         null,
                     ),
@@ -945,7 +995,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 return self
                     .protocol_operator(
                         n,
-                        expr_overloads.Operation { protocol: "Not", member: "invert" },
+                        expr_overloads.Operation { protocol: .lang_not, staged: .lang_comptime_not, member: "invert" },
                         value,
                         null,
                     ),
@@ -1495,9 +1545,11 @@ test equality_on_unit_variants_compares_values_and_preserves_user_evidence {
     std.panic.assert(expr_tests.contains(body.ref, RawOp.match_op));
     std.panic.assert(expr_tests.contains(body.ref, RawOp.int_eq));
     let custom =
-        "trait Eq where .Rhs: Type = Self { fn eq(*self, other:*Rhs) -> bool; } enum State { idle, "
-        "busy, } impl Eq for State { fn eq(*self, other:*State) -> bool { false } } fn "
-        "same(a:State,b:State) -> bool { a == b }";
+        "const a_eq = .lang_eq'builtin; "
+        "^a_eq trait Equivalent where .Rhs: Type = Self { fn eq(*self, other:*Rhs) -> bool; } "
+        "enum State { idle, busy, } "
+        "impl Equivalent for State { fn eq(*self, other:*State) -> bool { false } } "
+        "fn same(a:State,b:State) -> bool { a == b }";
     let by_user = expr_tests.program(custom, code.ref, .builtin_protocols = true).unwrap();
     std.panic.assert(expr_tests.contains(by_user.ref, RawOp.call_trait_witness));
     std.panic.assert_eq(by_user.witnesses_slice().len(), 1usize);
@@ -1755,11 +1807,14 @@ test static_var_and_immutable_static_enforce_dr0016_safety {
 test compound_assignment_dispatches_through_binary_operator_protocols {
     var code = 0u16;
     let source =
-        "trait Add where .Rhs: Type = Self, .postfix: str = \"\" { assoc Output: Type; fn add(self, "
+        "const a_add = .lang_add'builtin; "
+        "^a_add trait Add where .Rhs: Type = Self, .postfix: str = \"\" { assoc Output: Type; fn add(self, "
         "rhs: Rhs) -> Output; } "
-        "trait Sub where .Rhs: Type = Self, .postfix: str = \"\" { assoc Output: Type; fn sub(self, "
+        "const a_sub = .lang_sub'builtin; "
+        "^a_sub trait Sub where .Rhs: Type = Self, .postfix: str = \"\" { assoc Output: Type; fn sub(self, "
         "rhs: Rhs) -> Output; } "
-        "trait Mul where .Rhs: Type = Self, .postfix: str = \"\" { assoc Output: Type; fn mul(self, "
+        "const a_mul = .lang_mul'builtin; "
+        "^a_mul trait Mul where .Rhs: Type = Self, .postfix: str = \"\" { assoc Output: Type; fn mul(self, "
         "rhs: Rhs) -> Output; } "
         "struct Vec2 { x: i32, y: i32 } "
         "impl Add for Vec2 { assoc Output: Type = Vec2; fn add(self, rhs: Vec2) -> Vec2 { Vec2 { x: "
@@ -1782,7 +1837,8 @@ test compound_assignment_dispatches_through_binary_operator_protocols {
 
     -- Compound assignment rejects an Add impl whose Output differs from the LHS type.
     let mismatch_output =
-        "trait Add where .Rhs: Type = Self, .postfix: str = \"\" { assoc Output: Type; fn add(self, "
+        "const a_add = .lang_add'builtin; "
+        "^a_add trait Add where .Rhs: Type = Self, .postfix: str = \"\" { assoc Output: Type; fn add(self, "
         "rhs: Rhs) -> Output; } "
         "struct Tag { x: i32 } "
         "impl Add for Tag { assoc Output: Type = i32; fn add(self, rhs: Tag) -> i32 { self.x + rhs.x } } "
@@ -1798,12 +1854,13 @@ test compound_assignment_dispatches_through_binary_operator_protocols {
 test packed_field_pointer_deref_allowed_while_escaping_pointer_rejected {
     var code = 0u16;
     let header =
-        "pub const byte = { __flurry_packed_mode: .byte } "
-        "^attrs.packed.byte struct FontSet { count: i32, capacity: i32 } ";
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub const byte: Object = entry(Symbol, .__flurry_packed_mode, .byte); "
+        "^byte struct FontSet { count: i32, capacity: i32 } ";
 
     -- Immediate deref read and write on a packed field pointer succeed.
     let ok = std.fmt.format("{}fn run(set: *FontSet) -> i32 {{ set.count.* = 7i32; set.count.* }}", header);
-    let body = expr_tests.program(ok.as_str(), code.ref, .attrs_protocols = true).unwrap();
+    let body = expr_tests.program(ok.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true).unwrap();
     std.panic.assert_eq(code, 0u16);
     std.panic.assert(expr_tests.contains(body.ref, RawOp.ptr_field));
     std.panic.assert(expr_tests.contains(body.ref, RawOp.read_ptr));
@@ -1812,20 +1869,21 @@ test packed_field_pointer_deref_allowed_while_escaping_pointer_rejected {
     -- Escaping pointer to a packed field still fails with E2211.
     code = 0u16;
     let escape = std.fmt.format("{}fn bad(set: *FontSet) -> *i32 {{ set.count }}", header);
-    std.panic.assert(expr_tests.program(escape.as_str(), code.ref, .attrs_protocols = true).is_err());
+    std.panic.assert(expr_tests.program(escape.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true).is_err());
     std.panic.assert_eq(code, luna_base.diag_codes.E2211.number);
 
     -- Taking `.ref` on a dereferenced packed field still fails with E2211.
     code = 0u16;
     let ref_deref = std.fmt.format("{}fn bad(set: *FontSet) -> *i32 {{ set.count.*.ref }}", header);
-    std.panic.assert(expr_tests.program(ref_deref.as_str(), code.ref, .attrs_protocols = true).is_err());
+    std.panic.assert(expr_tests.program(ref_deref.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true).is_err());
     std.panic.assert_eq(code, luna_base.diag_codes.E2211.number);
 }
 
 test open_inline_comptime_field_type_deref_defers_copy_check_until_instantiation {
     var code = 0u16;
     let source =
-        "pub trait Copy {} "
+        "const a_copy = .lang_copy'builtin; "
+        "^a_copy pub trait Copy {} "
         "impl Copy for u32 {} "
         "pure comptime fn FieldTy(S: Type) -> Type { S } "
         "fn field_ptr(p: *S) -> *FieldTy(S) where S; "
@@ -1837,7 +1895,8 @@ test open_inline_comptime_field_type_deref_defers_copy_check_until_instantiation
     -- Concrete non-Copy deref, non-inline open comptime deref, and unconstrained generic `*T.*` still reject with E2225.
     code = 0u16;
     let bad =
-        "pub trait Copy {} "
+        "const a_copy = .lang_copy'builtin; "
+        "^a_copy pub trait Copy {} "
         "struct NonCopy {} "
         "fn read_bad(p: *NonCopy) { inline if true { let _v = p.*; } }";
     std.panic.assert(expr_tests.program(bad, code.ref, .builtin_protocols = true).is_err());
@@ -1845,7 +1904,8 @@ test open_inline_comptime_field_type_deref_defers_copy_check_until_instantiation
 
     code = 0u16;
     let bad_non_inline =
-        "pub trait Copy {} "
+        "const a_copy = .lang_copy'builtin; "
+        "^a_copy pub trait Copy {} "
         "pure comptime fn FieldTy(S: Type) -> Type { S } "
         "fn field_ptr(p: *S) -> *FieldTy(S) where S; "
         "fn read_non_inline(p: *S) where S { let _v = field_ptr(p).*; }";
@@ -1853,7 +1913,9 @@ test open_inline_comptime_field_type_deref_defers_copy_check_until_instantiation
     std.panic.assert_eq(code, luna_base.diag_codes.E2225.number);
 
     code = 0u16;
-    let bad_generic = "pub trait Copy {} fn read_gen(p: *T) where T { let _v = p.*; }";
+    let bad_generic =
+        "const a_copy = .lang_copy'builtin; "
+        "^a_copy pub trait Copy {} fn read_gen(p: *T) where T { let _v = p.*; }";
     std.panic.assert(expr_tests.program(bad_generic, code.ref, .builtin_protocols = true).is_err());
     std.panic.assert_eq(code, luna_base.diag_codes.E2225.number);
 }
@@ -1861,10 +1923,11 @@ test open_inline_comptime_field_type_deref_defers_copy_check_until_instantiation
 test discrete_tag_casts_to_base_and_scalars_while_gating_non_exhaustive_reverse {
     var code = 0u16;
     let header =
-        "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
-        "pub pure comptime fn width(n: usize) -> Object = { __flurry_enum_width: n } "
-        "pub const discrete_tag = { __flurry_enum_discrete_tag: true } "
-        "^attrs.base_type(u32) ^attrs.width(32) ^attrs.discrete_tag "
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub pure comptime fn base_type(t: Type) -> Object = entry(Type, .__flurry_enum_base_type, t); "
+        "pub pure comptime fn width(n: usize) -> Object = entry(usize, .__flurry_enum_width, n); "
+        "pub const discrete_tag: Object = entry(bool, .__flurry_enum_discrete_tag, true); "
+        "^base_type(u32) ^width(32) ^discrete_tag "
         "enum AstId { at: (0..0xFFFF_FFFF) as index, } ";
 
     -- Positive: casting a non-exhaustive discrete_tag to its repr.base and scalar integer targets succeeds.
@@ -1875,7 +1938,7 @@ test discrete_tag_casts_to_base_and_scalars_while_gating_non_exhaustive_reverse 
                 "{}fn run(id: AstId) -> usize {{ let r: u32 = id.as(u32); let u: usize = id.as(usize); r.as(usize) + u }}",
                 header,
             );
-    let body = expr_tests.program(ok.as_str(), code.ref, .attrs_protocols = true)! {
+    let body = expr_tests.program(ok.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)! {
         err => std.panic.panic("discrete_tag base cast failed {} {}", code, err'tag_name),
     }
     std.panic.assert(expr_tests.contains(body.ref, RawOp.unary_conv));
@@ -1885,7 +1948,7 @@ test discrete_tag_casts_to_base_and_scalars_while_gating_non_exhaustive_reverse 
     std
         .panic
         .assert(
-            expr_tests.program(bad_rev.as_str(), code.ref, .attrs_protocols = true)
+            expr_tests.program(bad_rev.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
                 matches error ElabErr.TypeMismatch,
         );
 
@@ -1894,7 +1957,7 @@ test discrete_tag_casts_to_base_and_scalars_while_gating_non_exhaustive_reverse 
     std
         .panic
         .assert(
-            expr_tests.program(bad_bool.as_str(), code.ref, .attrs_protocols = true)
+            expr_tests.program(bad_bool.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
                 matches error ElabErr.TypeMismatch,
         );
 }
@@ -1902,7 +1965,8 @@ test discrete_tag_casts_to_base_and_scalars_while_gating_non_exhaustive_reverse 
 test reachability_qualified_optional_compares_with_payload {
     var code = 0u16;
     let src =
-        "trait Eq where .Rhs: Type = Self { fn eq(*self, other: *Rhs) -> bool; } "
+        "const a_eq = .lang_eq'builtin; "
+        "^a_eq trait Eq where .Rhs: Type = Self { fn eq(*self, other: *Rhs) -> bool; } "
         "impl Eq for str { fn eq(*self, other: *str) -> bool { true } } "
         "impl Eq for ?T where T :- Eq { fn eq(*self, other: *?T) -> bool { true } } "
         "struct Buf { s: ?str } "
@@ -1937,8 +2001,9 @@ test comptime_numeric_operands_are_consumed_before_runtime_lowering {
 test base_type_unit_enum_casts_to_base_and_scalars {
     var code = 0u16;
     let header =
-        "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
-        "^attrs.base_type(u32) enum VkFormat { undef = 0, r8 = 9, srgb = 43 } ";
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub pure comptime fn base_type(t: Type) -> Object = entry(Type, .__flurry_enum_base_type, t); "
+        "^base_type(u32) enum VkFormat { undef = 0, r8 = 9, srgb = 43 } ";
 
     -- Positive: base_type unit enum casts to its declared base and other scalar integers.
     let ok =
@@ -1948,7 +2013,7 @@ test base_type_unit_enum_casts_to_base_and_scalars {
                 "{}fn run(f: VkFormat) -> usize {{ let r: u32 = f.as(u32); let u: usize = f.as(usize); r.as(usize) + u }}",
                 header,
             );
-    let body = expr_tests.program(ok.as_str(), code.ref, .attrs_protocols = true)! {
+    let body = expr_tests.program(ok.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)! {
         err => std.panic.panic("base_type unit enum cast failed {} {}", code, err'tag_name),
     }
     std.panic.assert(expr_tests.contains(body.ref, RawOp.unary_conv));
@@ -1958,17 +2023,18 @@ test base_type_unit_enum_casts_to_base_and_scalars {
     std
         .panic
         .assert(
-            expr_tests.program(bad_rev.as_str(), code.ref, .attrs_protocols = true)
+            expr_tests.program(bad_rev.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
                 matches error ElabErr.TypeMismatch,
         );
 
     -- Negative 2: payload enum with base_type is rejected at header time with E2105 (#0246).
     code = 0u16;
     let bad_payload =
-        "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
-        "^attrs.base_type(u32) enum Tagged { a, b(u32) } "
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub pure comptime fn base_type(t: Type) -> Object = entry(Type, .__flurry_enum_base_type, t); "
+        "^base_type(u32) enum Tagged { a, b(u32) } "
         "fn run(t: Tagged) -> u32 { t.as(u32) }";
-    std.panic.assert(expr_tests.program(bad_payload, code.ref, .attrs_protocols = true).is_err());
+    std.panic.assert(expr_tests.program(bad_payload, code.ref, .builtin_protocols = true, .attrs_protocols = true).is_err());
     std.panic.assert_eq(code, luna_base.diag_codes.E2105.number);
 
     -- Negative 2b: plain payload enum must NOT allow raw scalar bitcast.
@@ -1993,12 +2059,14 @@ test base_type_unit_enum_casts_to_base_and_scalars {
 test packed_field_deref_by_value_method_allows_copy_and_rejects_address {
     var code = 0u16;
     let defs =
-        "pub const byte = { __flurry_packed_mode: .byte } "
-        "pub trait Copy {} "
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub const byte: Object = entry(Symbol, .__flurry_packed_mode, .byte); "
+        "const a_copy = .lang_copy'builtin; "
+        "^a_copy pub trait Copy {} "
         "struct Inner { raw: u32 } "
         "impl Copy for Inner {} "
         "impl Inner { fn get(self) -> u32 { self.raw } fn by_ptr(*self) -> u32 { self.raw.* } } "
-        "^attrs.packed.byte struct Packed { tag: u8, inner: Inner } ";
+        "^byte struct Packed { tag: u8, inner: Inner } ";
     let ok = std.fmt.format("{}fn run(p: *Packed) -> u32 {{ p.inner.*.get() }}", defs);
     let body = expr_tests
         .program(ok.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)! {

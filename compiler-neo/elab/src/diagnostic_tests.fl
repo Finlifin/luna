@@ -193,7 +193,8 @@ test effect_handler_arms_and_error_capabilities_are_distinct {
     expect("async effect ping() -> u32; fn f() -> u32 { ping()# { ping() => 0u32 } }", diag_codes.E2246);
     var code = 0u16;
     let fixture =
-        "pub trait HandleError where E, R { fn handle_error(*self, value:E) -> R; } struct Handler {} "
+        "const a_handle_error = .lang_handle_error'builtin; "
+        "^a_handle_error pub trait HandleError where E, R { fn handle_error(*self, value:E) -> R; } struct Handler {} "
         "enum ReadErr { Empty } impl HandleError<ReadErr, u32> for Handler { fn handle_error(*self, "
         "value:ReadErr) -> u32 { 42u32 } } fn read() -> !ReadErr u32; fn f(h:*Handler) -> u32 { "
         "read().use(h) }";
@@ -339,7 +340,8 @@ test repeated_member_or_discriminant_reports_both_declarations {
 test nominal_layout_rejects_only_recursive_value_edges_and_invalid_bit_fields {
     let fixtures = [
         "struct Head { nested:Tail } struct Tail { item:Head }",
-        "pub const small = { __flurry_packed_mode: .bit } ^attrs.packed.small struct Mask { yes:*u8 }",
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub const small: Object = entry(Symbol, .__flurry_packed_mode, .bit); ^small struct Mask { yes:*u8 }",
         "struct Head { nested:Tail } struct Tail { item:*Head }",
     ];
     for i in 0usize..fixtures.len() {
@@ -348,6 +350,7 @@ test nominal_layout_rejects_only_recursive_value_edges_and_invalid_bit_fields {
         var input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
         if i == 1usize {
             input.attrs_root = hir.module;
+            input.builtin_root = hir.module;
         }
         var pt = PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, pt.ref);
@@ -384,9 +387,11 @@ test nominal_layout_rejects_only_recursive_value_edges_and_invalid_bit_fields {
     }
     let errors =
         rejected(
-            "pub const small = { __flurry_packed_mode: .bit } ^attrs.packed.small struct Mask { "
+            "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+            "pub const small: Object = entry(Symbol, .__flurry_packed_mode, .bit); ^small struct Mask { "
             "value:u8 } fn f(x:Mask) -> *u8 { x.value.ref }",
             .attributes = true,
+            .register_builtin = true,
         );
     std.panic.assert_eq(errors[0usize].code.*, diag_codes.E2211);
 }
@@ -394,12 +399,14 @@ test nominal_layout_rejects_only_recursive_value_edges_and_invalid_bit_fields {
 test packed_layout_labels_later_unvisited_nominal_fields {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let source =
-        "pub const small = { __flurry_packed_mode: .bit } "
-        "^attrs.packed.small struct Mask { first: *u8, second: Later, } "
+        "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+        "pub const small: Object = entry(Symbol, .__flurry_packed_mode, .bit); "
+        "^small struct Mask { first: *u8, second: Later, } "
         "struct Later { count: u32, }";
     let hir = expr_tests.frontend(source, fc.ref.strings);
     var input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
     input.attrs_root = hir.module;
+    input.builtin_root = hir.module;
     var pt = PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     var diagnostics = Vec<CompilerDiag>.new();
@@ -497,7 +504,10 @@ test recovery_keeps_failed_bindings_out_of_name_search {
 
 test conflicting_ownership_evidence_identifies_the_rejected_subject {
     let code =
-        "trait Drop { fn drop(*self); } trait Copy {} trait Clone {} struct Token {} "
+        "const a_drop = .lang_drop'builtin; "
+        "const a_copy = .lang_copy'builtin; "
+        "const a_clone = .lang_clone'builtin; "
+        "^a_drop trait Drop { fn drop(*self); } ^a_copy trait Copy {} ^a_clone trait Clone {} struct Token {} "
         "impl Drop for Token { fn drop(*self) {} } impl Clone for Token {} "
         "impl Copy for Token {} fn run(x: Token) {}";
     let errors = rejected(code, .register_builtin = true);

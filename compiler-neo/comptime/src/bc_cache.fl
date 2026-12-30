@@ -77,75 +77,41 @@ unsafe impl Send for ComptimeBcCache {}
 
 unsafe impl Sync for ComptimeBcCache {}
 
-pub fn body_digest(body: *BodyIr<.A = A, .allocator = a>) -> Digest128
+-- This fingerprint identifies one executable body inside a pool session.
+-- Use the full wire walk so a new witness, match decision, lexical frame
+-- or diagnostic location cannot reuse code from a different elaboration.
+struct BodyFingerprint {
+    hash: FastHasher128,
+}
+
+impl luna_body_ir.BodyWordSink for BodyFingerprint {
+    assoc Err: Type = ComptimeErr;
+
+    fn put(*self, word: u32) -> !ComptimeErr void {
+        self.hash.write_u32(word);
+    }
+
+    fn put_term(*self, term: TermId) -> !ComptimeErr void = self.put(term.raw_u32());
+
+    fn put_env(*self, env: luna_pool.RuntimeEnvId) -> !ComptimeErr void = self.put(env.raw_u32());
+
+    fn put_decl(*self, decl: DeclId) -> !ComptimeErr void = self.put(decl.raw_u32());
+
+    fn put_symbol(*self, symbol: luna_base.SymId) -> !ComptimeErr void = self.put(symbol.raw_u32());
+}
+
+pub fn body_digest(
+    body: *BodyIr<.A = A, .allocator = a>,
+    .probe: bool = false,
+) -> ?Digest128
 where use std.mem.alloc_binding as { alloc = a }
 {
-    var h = FastHasher128.new();
-    h.write_u32(body.owner.*.raw_u32());
-    h.write_u32(body.param_count.*.as(u32));
-    h.write_u32(body.env_param_count.*.as(u32));
-    h.write_u8(body.flags.*'bitvec.as(u8));
-    let root = if body.root.* is r? do { r.raw_u32() } else { u32.MAX }
-    h.write_u32(root);
-    if body.impl_frame.* is frame? do {
-        h.write_u8(if frame.nested { 1u8 } else { 2u8 });
-        h.write_u64(frame.prefix().as(u64));
-    } else {
-        h.write_u8(0u8);
+    return null while probe and body.word_count() > memo.MAX_PROBE_WORDS;
+    var sink = BodyFingerprint { hash: FastHasher128.new() }
+    body.write_words(sink.ref)! {
+        _ => return null,
     }
-    let contracts = body.contracts.*;
-    let res_local = if contracts.result_local is l? do { l.raw_u32() } else { u32.MAX }
-    h.write_u32(res_local);
-    h.write_u32(contracts.entry_snapshots.start());
-    h.write_u32(contracts.entry_snapshots.len());
-    h.write_u32(contracts.requires_exprs.start());
-    h.write_u32(contracts.requires_exprs.len());
-    h.write_u32(contracts.ensures_exprs.start());
-    h.write_u32(contracts.ensures_exprs.len());
-
-    let ops = body.ops_slice();
-    let data = body.data_slice();
-    let cores = body.cores_slice();
-    h.write_u64(ops.len().as(u64));
-    for i in 0usize..ops.len() {
-        h.write_u8(ops[i].*.code());
-        h.write_u64(data[i].*);
-        h.write_u32(cores[i].*.raw_u32());
-    }
-
-    let extra = body.extra_slice();
-    h.write_u64(extra.len().as(u64));
-    for i in 0usize..extra.len() {
-        h.write_u32(extra[i].*);
-    }
-
-    let locals = body.locals_slice();
-    h.write_u64(locals.len().as(u64));
-    for i in 0usize..locals.len() {
-        let local = locals[i].*;
-        h.write_u32(local.ty.core.raw_u32());
-        h.write_u32(local.ty.env.raw_u32());
-        h.write_u8(if local.is_mutable { 1u8 } else { 0u8 });
-        h.write_u8(if local.is_comptime { 1u8 } else { 0u8 });
-        h.write_u8(if local.is_param { 1u8 } else { 0u8 });
-        h.write_u8(if local.is_env_param { 1u8 } else { 0u8 });
-    }
-
-    let pat_ops = body.pat_ops_slice();
-    let pat_data = body.pat_data_slice();
-    h.write_u64(pat_ops.len().as(u64));
-    for i in 0usize..pat_ops.len() {
-        h.write_u8(pat_ops[i].*.code());
-        h.write_u64(pat_data[i].*);
-    }
-
-    let pat_extra = body.pat_extra_slice();
-    h.write_u64(pat_extra.len().as(u64));
-    for i in 0usize..pat_extra.len() {
-        h.write_u32(pat_extra[i].*);
-    }
-
-    h.finish_128()
+    sink.hash.finish_128()
 }
 
 fn find_entry(storage: *BcCacheStorage, hash: u64, key: BcCacheKey) -> ?usize {
@@ -277,7 +243,13 @@ impl ComptimeBcCache {
     ) -> !ComptimeErr ComptimeBc
     where use std.mem.alloc_binding as { alloc = a }
     {
-        let rev = if revision is r? do { r } else { body_digest(body) }
+        let rev = if revision is r? do {
+            r
+        } else {
+            -- A missing optional key must not change execution.
+            let digest? = body_digest(body) else { return compile_body_to_bc(body); }
+            digest
+        }
         let key = BcCacheKey {
             session: session,
             decl: body.owner.*,

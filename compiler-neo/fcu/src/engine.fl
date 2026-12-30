@@ -241,7 +241,7 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
     }
 
     fn acquire(*self, unit: AnalUnit) -> &fcu.units !QueryErr Acquisition {
-        return error QueryErr.InvalidUnit while unit.kind >= 24u16 or self.tid.* >= slot.MAX_WORKERS;
+        return error QueryErr.InvalidUnit while AnalUnitKind.from_code(unit.kind).is_none() or self.tid.* >= slot.MAX_WORKERS;
         let slot = fcu.units.at(unit);
 
         -- Retry only acquisition. The winning worker may consume an
@@ -566,14 +566,29 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where use std.mem.alloc_bindi
     -- Mounted contracts reconstruct only the portable subset.
     pub fn declaration_digest(*self, id: DeclId, core: TermId) -> !flimg.FlimgErr luna_base.Digest128 {
         var h = Blake3Hasher.new();
-        h.write_str("luna.decl-signature.v12");
+        h.write_str("luna.decl-signature.v14");
         hash_key(h.ref, self.pool.canonical_decl_key(id));
         hash_key(h.ref, self.pool.canonical_term_digest(core));
         let published = self.decls.published.get(id);
         let m = if published is r? do { r.meta.* } else { self.metadata(id)! }
         hash_symbol(h.ref, self.strings, m.name)!;
         hash_symbol(h.ref, self.strings, m.abi)!;
+        let attrs = m.attributes;
+        hash_symbol(h.ref, self.strings, attrs.target_features)!;
+        hash_key(h.ref, attrs.abi_digest);
+        let projections = [attrs.merged, attrs.occurrences, attrs.source_order, attrs.members];
+        for i in 0usize..4usize {
+            if projections[i].* is projection? do {
+                h.write_u32(1u32);
+                hash_key(h.ref, self.pool.canonical_term_digest(projection));
+            } else {
+                h.write_u32(0u32);
+            }
+        }
         let flags = [
+            attrs.deferred,
+            attrs.members_deferred,
+            attrs.forward_alias,
             m.exported,
             m.transparent,
             m.public_member,
@@ -589,6 +604,7 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where use std.mem.alloc_bindi
             m.is_spec,
             m.value_receiver,
             m.has_quote_params,
+            m.is_volatile,
         ];
         var mask = 0u32;
         for flag in flags {
@@ -622,7 +638,8 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where use std.mem.alloc_bindi
         h.write_u32(m.fields.len());
         for i in 0usize..m.fields.len_usize() {
             if published is r? do {
-                let (name, ty, visible, alignment) = r.fields.get(i).unwrap();
+                let (name, ty, visible, alignment, marked) = r.fields.get(i).unwrap();
+                h.write_u32(marked.select(1u32, 0u32));
                 h.write_u32(alignment);
                 h.write_u32(visible.select(1u32, 0u32));
                 hash_symbol(h.ref, self.strings, name)!;
@@ -631,6 +648,8 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where use std.mem.alloc_bindi
                 let ty = self.field_type(id, i).ok_or(flimg.FlimgErr.InvalidHandle)!;
                 let img = self.upstream(id).ok_or(flimg.FlimgErr.InvalidHandle)!;
                 let (name, visible) = img.field_identity(self.pool, id.raw_u32() - img.decl_base.*, i)!;
+                let marked = img.field_is_volatile(id.raw_u32() - img.decl_base.*, i)!;
+                h.write_u32(marked.select(1u32, 0u32));
                 h.write_u32(img.field_alignment(id.raw_u32() - img.decl_base.*, i)!);
                 h.write_u32(visible.select(1u32, 0u32));
                 hash_symbol(h.ref, self.strings, name)!;

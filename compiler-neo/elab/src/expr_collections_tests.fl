@@ -26,7 +26,8 @@ test runtime_index_uses_the_protocol_result_on_a_known_sequence {
     let body =
         program(
             "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin; "
-            "trait Index where Idx { assoc Output: Type; fn index(*self,i:Idx) -> *Output; } "
+            "const a_index = .lang_index'builtin; "
+            "^a_index trait Index where Idx { assoc Output: Type; fn index(*self,i:Idx) -> *Output; } "
             "impl Index<usize> for Array<T,N> where T, N:usize { assoc Output:Type=T; "
             "fn index(*self,i:usize) -> *T; } "
             "fn run(a:Array<u32,2>) -> u32 { a[1].* }",
@@ -221,7 +222,8 @@ test nested_success_and_presence_preserve_sequence_element_hints {
 test nested_index_protocol_keeps_the_borrow_on_each_argument {
     let definitions =
         "pub const Array: pure comptime fn<T:Type,N:usize> -> Type = .Array'builtin; "
-        "trait Index where Idx { assoc Output:Type; fn index(*self,i:Idx) -> &self.* *Output; } "
+        "const a_index = .lang_index'builtin; "
+        "^a_index trait Index where Idx { assoc Output:Type; fn index(*self,i:Idx) -> &self.* *Output; } "
         "impl Index<usize> for Array<T,N> where T, N:usize { "
         "assoc Output:Type=T; fn index(*self,i:usize) -> &self.* *T; } "
         "struct Bucket where T {} impl Index<usize> for Bucket<T> where T { "
@@ -245,7 +247,8 @@ test nested_index_protocol_keeps_the_borrow_on_each_argument {
 test indexing_retains_the_selected_element_owner {
     let definitions =
         "pub const Array: pure comptime fn<T:Type,N:usize> -> Type = .Array'builtin; "
-        "trait Index where Idx { assoc Output:Type; fn index(*self,i:Idx) -> &self.* *Output; } "
+        "const a_index = .lang_index'builtin; "
+        "^a_index trait Index where Idx { assoc Output:Type; fn index(*self,i:Idx) -> &self.* *Output; } "
         "impl Index<usize> for Array<T,N> where T, N:usize { "
         "assoc Output:Type=T; fn index(*self,i:usize) -> &self.* *T; } "
         "struct Ticket where quote token:lift *u32 {} "
@@ -269,7 +272,8 @@ test known_sequence_index_uses_the_value_type_of_an_annotated_result {
     var code = 0u16;
     let source =
         "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin; "
-        "trait Index where Idx { assoc Output: Type; fn index(*self,i:Idx) -> *Output; } "
+        "const a_index = .lang_index'builtin; "
+        "^a_index trait Index where Idx { assoc Output: Type; fn index(*self,i:Idx) -> *Output; } "
         "impl Index<usize> for Array<T,N> where T, N:usize { assoc Output:Type=T; "
         "fn index(*self,i:usize) -> *T; } "
         "fn get(i:usize) -> &i usize { i } "

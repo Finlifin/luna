@@ -1,0 +1,565 @@
+{-
+    A comptime receiver is a loan on a value. A fixed helper may write
+    that loan when it belongs to the current evaluation. Check each
+    reachable (body, loan origin, callback bindings) once. Recursion can add
+    obligations, never establish termination. The first call from the root
+    owns the diagnostic when following a chain of helpers.
+-}
+use calls.Call;
+use cfg.{Cfg, Region, build_cfg}
+use luna_base.{DeclId, ExtraSlice}
+use luna_body_ir.{BodyExprView, BodyIr, CaptureIdx, ExprId, LocalIdx, RawOp}
+use luna_fcu.{Fcu, Observation, PerThread}
+use luna_pool.{EffectRowId, TypeRef}
+use luna_resolution.ImplOverlay;
+use passes.VerifyErr;
+use signatures.Signature;
+use std.collections.HashMap;
+use std.prelude.*;
+
+struct Proof {
+    owner: ?DeclId = null,
+    reads: Vec<Observation> = Vec<Observation>.new(),
+}
+
+impl Proof {
+    -- Private verification workers are detached from the owning query.
+    -- Publish their observations only after the join.
+    fn observe(*self, pt: *PerThread<fc>) where quote fc: *Fcu {
+        for i in 0usize..self.reads.len() {
+            pt.observe(self.reads.get(i).unwrap());
+        }
+    }
+}
+
+-- A callback may be passed through multiple ordinary helpers without
+-- ever being invoked. Keep its identity until reaching an invocation.
+-- Literal identifiers are meaningful only in their declaring body.
+enum Argument {
+    unknown,
+    zero,
+    decl(DeclId),
+    literal { owner: DeclId, expr: ExprId, external_receiver: bool },
+    pure_callback,
+}
+
+derive Clone, Copy, Eq for Argument;
+
+struct Demand {
+    target: DeclId,
+    external_receiver: bool,
+    site: ExprId,
+    closure: ?ExprId = null,
+    first: usize = 0usize,
+    count: usize = 0usize,
+    prior: ?usize = null,
+    first_type: usize = 0usize,
+    type_count: usize = 0usize,
+    receiver: ?Tuple<DeclId, TypeRef> = null,
+}
+
+derive Clone, Copy for Demand;
+
+struct Analysis {
+    pending: Vec<Demand> = Vec<Demand>.new(),
+    seen: HashMap<DeclId, usize> = HashMap<DeclId, usize>.new(),
+    inputs: Vec<Argument> = Vec<Argument>.new(),
+    types: Vec<TypeRef> = Vec<TypeRef>.new(),
+    proof: Proof = Proof {},
+}
+
+-- A snapshot of an ordinary argument has its own storage. The reserved
+-- self binder is the sole value-reference formal. Rebinding self or
+-- writing any projection of it uses the same origin.
+fn external_local(fc: *Fcu, body: *BodyIr, local: LocalIdx, external_receiver: bool) -> bool {
+    let meta? = body.locals_slice().get(local.index()) else { return true; }
+    meta.is_env_param or (external_receiver and meta.is_param and fc.strings.get(meta.name) == "self")
+}
+
+fn captured(body: *BodyIr, region: Region, capture: CaptureIdx) -> ?LocalIdx {
+    let literal = region.closure?;
+    let node = BodyExprView<.body = body> { id: literal }
+    let .closure(c) = node else { return null; }
+    let index = capture.index();
+    return null while index >= c.captures.len_usize() / 4usize;
+    LocalIdx.new(body.extra_slice().get(c.captures.start_usize() + 4usize * index)?)
+}
+
+fn external_place(
+    fc: *Fcu,
+    body: *BodyIr,
+    region: Region,
+    value: ExprId,
+    external_receiver: bool,
+) -> bool {
+    var current = value;
+    for _ in 0usize..body.expr_count() {
+        let node = BodyExprView<.body = body> { id: current }
+        current = node match {
+            .local_read(slot) => return external_local(fc, body, slot, external_receiver),
+            .capture(.load(index)) => {
+                let slot? = captured(body, region, index) else { return true; }
+                return external_local(fc, body, slot, external_receiver);
+            },
+            .aggregate(.field { value: base, ... })
+            or .aggregate(.named { value: base, ... })
+            or .memory(.index { value: base, ... }) => base,
+            _ => return true,
+        }
+    }
+    true
+}
+
+-- Indexed arguments carry the receiver loan explicitly. A call may have
+-- evaluated keyword arguments before the receiver's final borrow.
+fn passes_external(
+    fc: *Fcu,
+    body: *BodyIr,
+    region: Region,
+    call: Call,
+    external_receiver: bool,
+) -> !VerifyErr bool {
+    return false while not call.indexed;
+    let words = body.extra_slice();
+    for i in 0usize..call.arguments.len_usize() / 2usize {
+        let flags = words[call.arguments.start_usize() + 2usize * i].*;
+        continue while flags % 4u32 != 1u32;
+        let value = call.argument(body, (flags / 256u32).as(usize))!;
+        return true while external_place(fc, body, region, value, external_receiver);
+    }
+    false
+}
+
+-- Follow an immutable callable binding. A mutable variable with multiple
+-- potential producers must instead supply a sufficient callable contract.
+fn producer(body: *BodyIr, start: ExprId) -> ExprId {
+    var value = start;
+    for _ in 0usize..body.expr_count() {
+        let node = BodyExprView<.body = body> { id: value }
+        let .local_read(slot) = node else { return value; }
+        let meta? = body.locals_slice().get(slot.index()) else { return value; }
+        return value while meta.is_param or meta.is_mutable;
+        var next: ?ExprId = null;
+        for i in 0usize..value.index() {
+            let id = ExprId.new(i.as(u32)).unwrap();
+            continue while body.op_of(id) != RawOp.let_op;
+            let binding = BodyExprView<.body = body> { id: id }
+            if binding is .local_write(.bind { local, value: init }) do {
+                if local == slot {
+                    next = init;
+                    break;
+                }
+            }
+        }
+        let init? = next else { return value; }
+        value = init;
+    }
+    value
+}
+
+fn formal(body: *BodyIr, frame: Demand, local: LocalIdx) -> ?usize {
+    let meta = body.locals_slice().get(local.index())?;
+    return null while meta.is_mutable or meta.is_env_param;
+    if frame.closure is literal? do {
+        let node = BodyExprView<.body = body> { id: literal }
+        let .closure(c) = node else { return null; }
+        for i in 0usize..c.parameters.len_usize() {
+            return i while body.extra_slice()[c.parameters.start_usize() + i].* == local.raw_u32();
+        }
+        return null;
+    }
+    return null while not meta.is_param;
+    let place = places.Place.local(body, local)! {
+        _ => return null,
+    }
+    place.ordinal.as(usize)
+}
+
+impl Analysis {
+    -- Work items retain only declaration, expression and argument indices.
+    -- A body can be dropped as soon as its reachable calls have been read.
+    spec fn work_outcomes(*self) -> MemoryEffect =
+        modify(self)
+            and kill(self.pending.buffer(), self.inputs.buffer(), self.seen.buffer(), self.types.buffer());
+
+    fn argument(*self, fc: *Fcu, body: *BodyIr, frame: Demand, expr: ExprId) -> !VerifyErr Argument
+    where
+        outcomes passes.fcu_verify_outcomes(fc) and read(self, body),
+    {
+        let value = producer(body, expr);
+        if body.op_of(value) == RawOp.closure {
+            return Argument.literal {
+                owner: body.owner.*,
+                expr: value,
+                external_receiver: frame.external_receiver,
+            }
+        }
+        if calls.target(body, value) is decl? do { return Argument.decl(decl); }
+        if cfg.closed_integer(fc.pool, body, value) is n? do {
+            return Argument.zero while n == 0i128;
+        }
+        let node = BodyExprView<.body = body> { id: value }
+        if node is .local_read(local) do {
+            if formal(body, frame, local) is i? do {
+                if i < frame.count {
+                    let input = self.inputs.get(frame.first + i).unwrap();
+                    return input while input != Argument.unknown;
+                }
+            }
+        }
+        let ty = body.ty_of(expr).ok_or(VerifyErr.CfgMalformed)!;
+        if fc.pool.tag_of(ty.core) matches .comptime_function or .pure_function or .contextual_closure {
+            let sig = Signature.decode(fc.pool, ty.core)!;
+            return Argument.pure_callback while sig.comptime_phase and sig.pure_call
+                and sig.effects == EffectRowId.EMPTY;
+        }
+        Argument.unknown
+    }
+
+    fn enqueue(*self, fc: *Fcu, body: *BodyIr, frame: Demand, call: Call, next: Demand) -> !VerifyErr void
+    where
+        outcomes passes.fcu_verify_outcomes(fc) and read(body) and self.work_outcomes(),
+    {
+        var job = next;
+        job.first = self.inputs.len();
+        job.count = call.count();
+        job.prior = self.seen.get(job.target);
+        for i in 0usize..job.count {
+            let input = self.argument(fc, body, frame, call.argument(body, i)!)!;
+            self.inputs.push(input);
+        }
+        var cursor = job.prior;
+        while cursor is index? do {
+            let old = self.pending.get(index).unwrap();
+            cursor = old.prior;
+            continue while old.closure != job.closure or old.external_receiver != job.external_receiver
+                or old.count != job.count or old.type_count != job.type_count or old.receiver != job.receiver;
+            var same = true;
+            for i in 0usize..job.type_count {
+                if self.types.get(old.first_type + i) != self.types.get(job.first_type + i) {
+                    same = false;
+                    break;
+                }
+            }
+            continue while not same;
+            for i in 0usize..job.count {
+                if self.inputs.get(old.first + i) != self.inputs.get(job.first + i) {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                self.inputs.truncate(job.first);
+                if job.type_count != 0usize {
+                    self.types.truncate(job.first_type);
+                }
+                return;
+            }
+        }
+        return error VerifyErr.SccBudgetExceeded while self.pending.len() >= passes.MAX_SCC_SUMMARY_ENTRIES;
+        let _ = self.seen.insert(job.target, self.pending.len());
+        self.pending.push(job);
+    }
+
+    -- Each edge carries its own binder substitution. In particular, a
+    -- method on a generic receiver can forward its impl prefix to another
+    -- helper before the first actual use of the trait constraint.
+    fn specialize(*self, fc: *Fcu, body: *BodyIr, frame: Demand, ty: TypeRef) -> !VerifyErr TypeRef
+    where
+        outcomes passes.fcu_verify_outcomes(fc) and read(self, body),
+    {
+        return ty while frame.type_count == 0usize and frame.receiver.is_none();
+        let args = self.types.as_slice()
+            .slice(frame.first_type, frame.first_type + frame.type_count).ok_or(VerifyErr.CfgMalformed)!;
+        body.instance_type(fc.pool, ty, args, .receiver = frame.receiver).ok_or(VerifyErr.CfgMalformed)
+    }
+
+    fn actuals(*self, fc: *Fcu, body: *BodyIr, frame: Demand, range: ExtraSlice) -> !VerifyErr Vec<TypeRef>
+    where
+        outcomes passes.fcu_verify_outcomes(fc) and read(self, body),
+    {
+        var args = calls.call_types(body, range)!;
+        for i in 0usize..args.len() {
+            let ty = self.specialize(fc, body, frame, args.get(i).unwrap())!;
+            args.set(i, ty);
+        }
+        args
+    }
+
+    fn invoke(
+        *self,
+        fc: *Fcu,
+        overlay: *ImplOverlay,
+        body: *BodyIr,
+        region: Region,
+        call: Call,
+        site: ExprId,
+        frame: Demand,
+    ) -> !VerifyErr void
+    where
+        outcomes passes.fcu_verify_outcomes(fc) and read(body, overlay) and self.work_outcomes(),
+    {
+        var resolved = call.callee;
+        if resolved.is_none() {
+            let head? = call.function else { return error VerifyErr.PurityViolation(site); }
+            let arg = self.argument(fc, body, frame, head)!;
+            arg match {
+                .literal { owner, expr, external_receiver } => {
+                    let job = Demand {
+                        target: owner,
+                        external_receiver: external_receiver,
+                        site: site,
+                        closure: expr,
+                    }
+                    return self.enqueue(fc, body, frame, call, job);
+                },
+                .decl(d) => resolved = d,
+                .pure_callback => return,
+                _ => return error VerifyErr.PurityViolation(site),
+            }
+        }
+        let promised = resolved.unwrap();
+        let signature = Signature.declared(fc, promised)!;
+        return error VerifyErr.PurityViolation(site) while not signature.comptime_phase
+            or signature.effects != EffectRowId.EMPTY;
+        -- An open call may rely only on the explicit interface promise.
+        -- Every definition providing this contract is checked separately.
+        return while signature.pure_call;
+        return error VerifyErr.PurityViolation(site) while call.dynamic;
+        let external = passes_external(fc, body, region, call, frame.external_receiver)!;
+        var job = Demand { target: promised, external_receiver: external, site: site }
+        job.first_type = self.types.len();
+        if call.witness is slot? do {
+            let record = body.witness_of(slot).ok_or(VerifyErr.MissingWitness)!;
+            let head = call.function.ok_or(VerifyErr.CfgMalformed)!;
+            let node = BodyExprView<.body = body> { id: head }
+            let .call(.method { iface, subject, interface_arguments, method_arguments, ... }) = node else {
+                return error VerifyErr.CfgMalformed;
+            }
+            return error VerifyErr.CfgMalformed while record.trait_decl != iface or record.subject != subject;
+            let concrete = self.specialize(fc, body, frame, subject)!;
+            let args = self.actuals(fc, body, frame, interface_arguments)!;
+            if record.kind matches .caller_assumption(_) {
+                -- Resolve only the previously selected trait application.
+                -- A different member source cannot rescue a failed proof.
+                let selected = project(fc, overlay, call, record, concrete, args.as_slice(), site)!;
+                let (target, bindings) = selected;
+                job.target = target;
+                if target == promised {
+                    job.receiver = (iface, concrete);
+                }
+                self.types.extend_from_slice(bindings.as_slice());
+            } else if record.inherited {
+                job.receiver = (iface, concrete);
+                self.types.extend_from_slice(args.as_slice());
+            } else {
+                let owner = record.kind match {
+                    .frozen_impl(d) or .mounted_named_impl(d) => d,
+                    .local_impl(index) => DeclId.new(index).ok_or(VerifyErr.CfgMalformed)!,
+                    _ => return error VerifyErr.PurityViolation(site),
+                }
+                job.target = calls.selected_member(fc, call, owner).ok_or(VerifyErr.PurityViolation(site))!;
+                let bindings = self.actuals(fc, body, frame, record.impl_subst)!;
+                self.types.extend_from_slice(bindings.as_slice());
+            }
+            if method_arguments is suffix? do {
+                let inner = self.actuals(fc, body, frame, suffix)!;
+                self.types.extend_from_slice(inner.as_slice());
+            }
+            if job.target != promised {
+                let implementation = Signature.declared(fc, job.target)!;
+                return error VerifyErr.PurityViolation(site) while not implementation.comptime_phase
+                    or implementation.effects != EffectRowId.EMPTY;
+                if implementation.pure_call {
+                    self.types.truncate(job.first_type);
+                    return;
+                }
+            }
+        } else if call.function is head? do {
+            let node = BodyExprView<.body = body> { id: producer(body, head) }
+            if node is .call(.function { arguments, ... }) do {
+                let args = self.actuals(fc, body, frame, arguments.types)!;
+                self.types.extend_from_slice(args.as_slice());
+            }
+        }
+        job.type_count = self.types.len() - job.first_type;
+        self.enqueue(fc, body, frame, call, job)
+    }
+
+    fn inspect(
+        *self,
+        fc: *Fcu,
+        overlay: *ImplOverlay,
+        body: *BodyIr,
+        graph: *Cfg,
+        frame: Demand,
+        origin: ?ExprId,
+    ) -> !VerifyErr void
+    where
+        outcomes passes.fcu_verify_outcomes(fc) and read(body, graph, overlay) and self.work_outcomes(),
+    {
+        let external_receiver = frame.external_receiver;
+        let literal = frame.closure;
+        var scope: ?Region = null;
+        for j in 0usize..graph.regions.len() {
+            let region = graph.regions.get(j).unwrap();
+            if region.closure == literal {
+                scope = region;
+                break;
+            }
+        }
+        let region = scope.ok_or(VerifyErr.CfgMalformed)!;
+        for i in 0usize..body.expr_count() {
+            let id = ExprId.new(i.as(u32)).unwrap();
+            continue while not graph.active(id, region);
+            let site = origin.unwrap_or(id);
+            let view = BodyExprView<.body = body> { id: id }
+            view match {
+                .local_write(.assign { local, ... })
+                or .local_write(.place { local, ... })
+                or .memory(.store_index { local, ... })
+                or .memory(.store_field { local, ... })
+                or .arithmetic(.store_bits { local, ... })
+                or .arithmetic(.update_bits { local, ... }) => {
+                    return error VerifyErr.PurityViolation(site) while external_local(
+                        fc, body, local, external_receiver,
+                    );
+                },
+                .capture(.store { capture, ... }) => {
+                    let slot = captured(body, region, capture).ok_or(VerifyErr.PurityViolation(site))!;
+                    return error VerifyErr.PurityViolation(site) while external_local(
+                        fc, body, slot, external_receiver,
+                    );
+                },
+                .reflection(.query { op: .reflect_unary, selector, operand }) => {
+                    continue while not RawOp.publishes(selector);
+                    -- Only a level-zero packet always terminates the evaluation.
+                    -- Its operands still participate in this independent CFG walk.
+                    if selector == RawOp.EMIT_DIAGNOSTIC {
+                        let packet = BodyExprView<.body = body> { id: operand }
+                        if packet is .aggregate(.sequence { op: .tuple, items }) do {
+                            continue while items.len_usize() == 4usize;
+                            if items.len_usize() == 5usize {
+                                let level = contracts.extra_expr(body, items, 0usize)!;
+                                let input = self.argument(fc, body, frame, level)!;
+                                continue while input == Argument.zero;
+                            }
+                        }
+                    }
+                    return error VerifyErr.PurityViolation(site);
+                },
+                .reflection(.unary { op: .emit_diagnostic, ... })
+                or .reflection(.query { op: .build_nominal, ... })
+                or .reflection(.publish { ... })
+                or .effect_op(_)
+                or .memory(.write { ... })
+                or .arithmetic(.write_pointer { ... }) => return error VerifyErr.PurityViolation(site),
+                .call(.builtin_call { operation, ... }) => {
+                    return error VerifyErr.PurityViolation(site) while operation.invokes_host()
+                        or operation == .iir_emit_artifact;
+                },
+                .call(.intrinsic { family, variant, inputs }) => {
+                    let op = fc.host_bindings.resolve(family, variant).ok_or(VerifyErr.PurityViolation(site))!;
+                    return error VerifyErr.PurityViolation(site) while not purity_stack
+                        .value_operation(op.code(), inputs.len_usize());
+                },
+                .call(.simple { ... })
+                or .call(.general { ... })
+                or .call(.dyn_call { ... })
+                or .call_witness(_) => {
+                    let call = Call.read(body, id)!.ok_or(VerifyErr.CfgMalformed)!;
+                    self.invoke(fc, overlay, body, region, call, site, frame)!;
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+-- Match the VM projection of a caller assumption. The phase, interface
+-- and member come from the original witness, never from a second lookup.
+fn project(
+    fc: *Fcu,
+    overlay: *ImplOverlay,
+    call: Call,
+    record: luna_body_ir.BodyWitnessRecord,
+    subject: TypeRef,
+    args: Slice<TypeRef>,
+    site: ExprId,
+) -> !VerifyErr Tuple<DeclId, Vec<TypeRef>>
+where
+    outcomes passes.fcu_verify_outcomes(fc) and read(overlay, args),
+{
+    return error VerifyErr.PurityViolation(site) while subject.has_runtime_env()
+        or not luna_pool.closed_identity(fc.pool, subject.core);
+    for i in 0usize..args.len() {
+        let arg = args[i].*;
+        return error VerifyErr.PurityViolation(site) while arg.has_runtime_env()
+            or not luna_pool.closed_identity(fc.pool, arg.core);
+    }
+    var pt = PerThread<fc>.new(0u16);
+    var inf = luna_pool.InferenceArena.new();
+    var solver = luna_resolution.PtcSolver.new();
+    var scratch = luna_body_ir.BodyIrBuilder.new(record.trait_decl);
+    let choice = luna_resolution.select_trait_impl(
+        pt.ref, subject, record.trait_decl, args, record.phase,
+        overlay, inf.ref, solver.ref, .builder = scratch.ref,
+    );
+    let .selected(witness) = choice else { return error VerifyErr.PurityViolation(site); }
+    let owner = witness.kind match {
+        .frozen_impl(d) or .mounted_named_impl(d) => d,
+        .local_impl(index) => DeclId.new(index).ok_or(VerifyErr.CfgMalformed)!,
+        _ => return error VerifyErr.PurityViolation(site),
+    }
+    if calls.selected_member(fc, call, owner) is target? do {
+        let bindings = calls.call_types(scratch.body.ref, witness.impl_subst)!;
+        return (target, bindings);
+    }
+    -- A missing override requires checking the inherited body. A missing
+    -- body is rejected by the same loader as any other opaque helper.
+    let member = call.callee.ok_or(VerifyErr.CfgMalformed)!;
+    var bindings = Vec<TypeRef>.new();
+    bindings.extend_from_slice(args);
+    (member, bindings)
+}
+
+fn check(fc: *Fcu, overlay: *ImplOverlay, body: *BodyIr, graph: *Cfg, signature: *Signature) -> !VerifyErr Proof
+where
+    outcomes passes.fcu_verify_outcomes(fc) and read(body, graph, signature, overlay),
+{
+    return Proof {} while not signature.comptime_phase.* or not signature.pure_call.*;
+    let root = body.root.*.ok_or(VerifyErr.CfgMalformed)!;
+    return error VerifyErr.PurityViolation(root) while signature.effects.* != EffectRowId.EMPTY;
+    var analysis = Analysis {}
+    let initial = Demand { target: body.owner.*, external_receiver: true, site: root }
+    analysis.inspect(fc, overlay, body, graph, initial, null)!;
+    var cursor = 0usize;
+    while cursor < analysis.pending.len() {
+        let job = analysis.pending.get(cursor).unwrap();
+        cursor += 1usize;
+        let callee = job.target;
+        if callee == body.owner.* {
+            analysis.inspect(fc, overlay, body, graph, job, job.site)!;
+            continue;
+        }
+        if fc.decls.source(callee) is src? do {
+            let key = callee.raw_u32().as(u64);
+            analysis.proof.reads.push(Observation.new(.src_header_hash, key, src.owner.header_hash));
+            analysis.proof.reads.push(Observation.new(.src_body_hash, key, src.owner.body_hash));
+        }
+        if fc.decls.body(callee) is reader? do {
+            let helper = reader.view();
+            let cfg = build_cfg(helper, .pool = fc.pool)!;
+            analysis.inspect(fc, overlay, helper, cfg.ref, job, job.site)!;
+        } else {
+            let loaded = fc.decode_upstream_body(callee)! {
+                _ => return error VerifyErr.CfgMalformed,
+            }
+            let helper? = loaded else { return error VerifyErr.PurityViolation(job.site); }
+            let cfg = build_cfg(helper.ref, .pool = fc.pool)!;
+            analysis.inspect(fc, overlay, helper.ref, cfg.ref, job, job.site)!;
+        }
+    }
+    analysis.proof.owner = body.owner.*;
+    analysis.proof
+}

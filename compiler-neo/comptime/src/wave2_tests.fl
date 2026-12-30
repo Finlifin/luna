@@ -25,6 +25,7 @@ use reflection.{
     SEL_BUILD_TRAIT_IMPL,
     SEL_BUILD_TYPE_ALIAS,
     SEL_BUILD_UNION,
+    SEL_NEWTYPE_REPRESENTATION,
 }
 use std.prelude.*;
 use val.ComptimeVal;
@@ -547,6 +548,27 @@ fn push_fn_builder_struct(
     let fn_decl = DeclId.new(202u32).unwrap();
     let fn_ty = pool.alloc_term(RawTermTag.nominal_nullary, fn_decl.raw_u32());
     b.packet_expr(RawOp.record, .decl(fn_decl), fields.as_slice(), ty(fn_ty)).unwrap()
+}
+
+test staged_newtype_representation_in_both_tiers {
+    var pool = SemanticPool.new();
+    var b = builder();
+    let name = b.push_expr(RawOp.lit_sym, 10u64, ty(TermId.ty_symbol));
+    let rep = b.push_expr(RawOp.type_value, TermId.ty_u64.raw_u32().as(u64), ty(TermId.ty_type));
+    let tuple = push_tuple_expr(b.ref, [name, rep].as_slice());
+    let nt = b.push_expr(RawOp.reflect_unary, pack_sub(SEL_BUILD_NEWTYPE, tuple.raw_u32()), ty(TermId.ty_type));
+    let result =
+        b.push_expr(
+            RawOp.reflect_unary,
+            pack_sub(SEL_NEWTYPE_REPRESENTATION, nt.raw_u32()),
+            ty(TermId.ty_type),
+        );
+    let body = b.finish(result).unwrap();
+    for tier in [false, true] {
+        var table = synth.StagedSynthDefs.new();
+        let value = eval_with_synth(pool.ref, body.ref, table.ref, tier).unwrap();
+        std.panic.assert_eq(value, TermId.ty_u64);
+    }
 }
 
 test cmp2_all_seven_builders_stage_and_decode_in_both_tiers {

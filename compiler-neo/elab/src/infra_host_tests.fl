@@ -53,6 +53,18 @@ test host_memo_is_pure_and_checks_budget {
         emit_diag(_) => std.panic.panic("unexpected eval diagnostic"),
     }
     std.panic.assert_eq(fc.ref.pool.data_of(term.unwrap()), 12u32);
+    -- Before verification, the declaration alone cannot authorize a hit.
+    std.panic.assert_eq(memo.len(), 0usize);
+    var summary =
+        luna_fcu.FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    summary.flags.is_pure = true;
+    summary.purity = 4u8;
+    let sealed = fc.ref.decls.seal_summary(fc.ref.pool, summary).unwrap();
+    std.panic.assert(fc.ref.decls.set_summary(id, sealed));
+    let checked_term = eval_frozen(pt.ref, body.ref, args.as_slice(), cap.ref, .memo = memo.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected checked eval diagnostic"),
+    }
+    std.panic.assert_eq(fc.ref.pool.data_of(checked_term.unwrap()), 12u32);
     std.panic.assert_eq(memo.len(), 1usize);
     cap.max_steps = 0u64;
     var code = 0u16;
@@ -201,7 +213,8 @@ test wrapping_intrinsics_use_the_observed_target_pointer_width {
     var fc = Fcu.new(target);
     let file =
         frontend(
-            "pub const mark = { __flurry_intrinsic_enum: true } ^mark enum Scalar { "
+            "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+            "pub const mark: Object = entry(bool, .__flurry_intrinsic_enum, true); ^mark enum Scalar { "
             "wrapping_sub, } const high:usize = unsafe { "
             "Scalar.wrapping_sub'intrinsic(0usize,1usize).as(usize) };",
             fc.ref.strings,
@@ -258,7 +271,8 @@ test generic_calls_keep_distinct_arguments_on_reused_bytecode {
     var fc = Fcu.new(target);
     let file =
         frontend(
-            "pub const mark = { __flurry_intrinsic_enum: true } ^mark enum Scalar { "
+            "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
+            "pub const mark: Object = entry(bool, .__flurry_intrinsic_enum, true); ^mark enum Scalar { "
             "wrapping_sub, } pure comptime fn difference(a:T,b:T) -> T where T { unsafe { "
             "Scalar.wrapping_sub'intrinsic(a,b).as(T) } } pure comptime fn forward(x:T,y:T) -> T "
             "where T { difference(x,y) } const small = forward(0u8,1u8); const large = "

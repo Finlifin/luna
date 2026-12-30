@@ -1,7 +1,7 @@
 {-
     The driver resolves the package root before registration. Keep source
     declarations in that order so relocated IDs are independent of workers.
-    Builtin protocol spellings are interpreted only in the package identified by the supplied root.
+    Only declaration anchors bound through trusted builtin symbols identify protocols.
 -}
 use input.UnitInput;
 use luna_base.{BuiltinId, DeclId, ExtraSlice, PackageId, SymId}
@@ -90,33 +90,20 @@ fn builtin_binding(fc: *Fcu, input: UnitInput, name: str) -> ?DeclId {
     index.symbols.get(symbol)?
 }
 
-struct Entry {
-    key: Protocol,
-    decl: DeclId,
-}
-
-derive Copy, Clone for Entry;
-
--- Collect identities once from the trusted file intervals. The resolver
--- may attach the same spelling to a user trait or a nested declaration.
--- Neither is eligible for a language protocol.
+-- A single table supplies both direct lookups and resolution overlays.
+-- Only the declaration is relocated when a package image is mounted.
 pub struct LanguageItems {
-    task_spawn: ?DeclId = null,
-    ambiguous_spawn: bool = false,
     symbols: HashMap<SymId, ?DeclId>,
     symbol_keys: Vec<SymId>,
-    protocols: Vec<Entry>,
     standalone: bool,
-    runtime: HashMap<SymId, ?DeclId>,
-    runtime_keys: Vec<SymId>,
-    records: HashMap<SymId, ?DeclId>,
-    record_keys: Vec<SymId>,
     anchors: HashMap<u32, ?DeclId>,
     anchor_keys: Vec<u32>,
 }
 
 fn record_u32(table: *HashMap<u32, ?DeclId>, keys: *Vec<u32>, key: u32, decl: DeclId) {
-    if table.contains_key(key) {
+    if table.get(key) is existing? do {
+        -- The same declaration may be visible via multiple prelude exports.
+        return while existing == decl;
         let _ = table.insert(key, null);
     } else {
         keys.push(key);
@@ -132,7 +119,9 @@ fn record_u32_ambiguous(table: *HashMap<u32, ?DeclId>, keys: *Vec<u32>, key: u32
 }
 
 fn record(table: *HashMap<SymId, ?DeclId>, keys: *Vec<SymId>, key: SymId, decl: DeclId) {
-    if table.contains_key(key) {
+    if table.get(key) is existing? do {
+        -- The same declaration may be visible via multiple prelude exports.
+        return while existing == decl;
         let _ = table.insert(key, null);
     } else {
         keys.push(key);
@@ -148,136 +137,30 @@ fn record_ambiguous(table: *HashMap<SymId, ?DeclId>, keys: *Vec<SymId>, key: Sym
 }
 
 const RECORD_SYMBOL: u32 = 1u32;
-const RECORD_RUNTIME: u32 = 2u32;
-const RECORD_STRUCT: u32 = 3u32;
-const RECORD_PROTOCOL: u32 = 4u32;
-const RECORD_COMPTIME_TRAIT: u32 = 5u32;
-const RECORD_TASK_SPAWN: u32 = 6u32;
 const RECORD_ANCHOR: u32 = 7u32;
-
-fn protocol_code(key: Protocol) -> ?Tuple<u32, u32> {
-    key match {
-        .option_case => (RECORD_PROTOCOL, 1u32),
-        .pattern(.list_view) => (RECORD_PROTOCOL, 2u32),
-        .pattern(.list_view_endless) => (RECORD_PROTOCOL, 3u32),
-        .pattern(.range_view) => (RECORD_PROTOCOL, 4u32),
-        .pattern(.concat_view) => (RECORD_PROTOCOL, 5u32),
-        .pattern(.map_view) => (RECORD_PROTOCOL, 6u32),
-        .pattern(.struct_view) => (RECORD_PROTOCOL, 7u32),
-        .pattern(.variant_view) => (RECORD_PROTOCOL, 8u32),
-        .pattern(.tuple_view) => (RECORD_PROTOCOL, 31u32),
-        .stable(.list_view) => (RECORD_PROTOCOL, 9u32),
-        .stable(.list_view_endless) => (RECORD_PROTOCOL, 10u32),
-        .stable(.range_view) => (RECORD_PROTOCOL, 11u32),
-        .stable(.concat_view) => (RECORD_PROTOCOL, 12u32),
-        .stable(.map_view) => (RECORD_PROTOCOL, 13u32),
-        .stable(.struct_view) => (RECORD_PROTOCOL, 14u32),
-        .stable(.variant_view) => (RECORD_PROTOCOL, 15u32),
-        .stable(.tuple_view) => (RECORD_PROTOCOL, 32u32),
-        .capability(.handle_error) => (RECORD_PROTOCOL, 16u32),
-        .capability(.handle_effect) => (RECORD_PROTOCOL, 17u32),
-        .capability(.handle_capturing_effect) => (RECORD_PROTOCOL, 18u32),
-        .capability(.await_cap) => (RECORD_PROTOCOL, 19u32),
-        .capability(.async_runtime) => (RECORD_PROTOCOL, 20u32),
-        .capability(.implicit_passing) => (RECORD_PROTOCOL, 21u32),
-        .capability(.variadic_collector) => (RECORD_PROTOCOL, 22u32),
-        .capability(.literal_into) => (RECORD_PROTOCOL, 23u32),
-        .resource(.copy) => (RECORD_PROTOCOL, 24u32),
-        .resource(.clone) => (RECORD_PROTOCOL, 25u32),
-        .resource(.once) => (RECORD_PROTOCOL, 26u32),
-        .resource(.linear) => (RECORD_PROTOCOL, 27u32),
-        .resource(.drop) => (RECORD_PROTOCOL, 28u32),
-        .resource(.send) => (RECORD_PROTOCOL, 29u32),
-        .resource(.sync) => (RECORD_PROTOCOL, 30u32),
-        .comptime_trait(runtime_decl) => (RECORD_COMPTIME_TRAIT, runtime_decl.raw_u32()),
-    }
-}
-
-fn protocol_from_code(kind: u32, aux: u32, decl_base: u32) -> ?Protocol {
-    if kind == RECORD_COMPTIME_TRAIT {
-        let raw = aux.checked_add(decl_base)?;
-        return .comptime_trait(DeclId.new(raw)?);
-    }
-    return null while kind != RECORD_PROTOCOL;
-    aux match {
-        1u32 => .option_case,
-        2u32 => .pattern(.list_view),
-        3u32 => .pattern(.list_view_endless),
-        4u32 => .pattern(.range_view),
-        5u32 => .pattern(.concat_view),
-        6u32 => .pattern(.map_view),
-        7u32 => .pattern(.struct_view),
-        8u32 => .pattern(.variant_view),
-        9u32 => .stable(.list_view),
-        10u32 => .stable(.list_view_endless),
-        11u32 => .stable(.range_view),
-        12u32 => .stable(.concat_view),
-        13u32 => .stable(.map_view),
-        14u32 => .stable(.struct_view),
-        15u32 => .stable(.variant_view),
-        16u32 => .capability(.handle_error),
-        17u32 => .capability(.handle_effect),
-        18u32 => .capability(.handle_capturing_effect),
-        19u32 => .capability(.await_cap),
-        20u32 => .capability(.async_runtime),
-        21u32 => .capability(.implicit_passing),
-        22u32 => .capability(.variadic_collector),
-        23u32 => .capability(.literal_into),
-        24u32 => .resource(.copy),
-        25u32 => .resource(.clone),
-        26u32 => .resource(.once),
-        27u32 => .resource(.linear),
-        28u32 => .resource(.drop),
-        29u32 => .resource(.send),
-        30u32 => .resource(.sync),
-        31u32 => .pattern(.tuple_view),
-        32u32 => .stable(.tuple_view),
-        _ => null,
-    }
-}
 
 impl LanguageItems {
     pub fn new() -> Self {
         Self {
-            runtime: HashMap<SymId, ?DeclId>.new(),
-            runtime_keys: Vec<SymId>.new(),
-            records: HashMap<SymId, ?DeclId>.new(),
-            record_keys: Vec<SymId>.new(),
             anchors: HashMap<u32, ?DeclId>.new(),
             anchor_keys: Vec<u32>.new(),
             symbols: HashMap<SymId, ?DeclId>.new(),
             symbol_keys: Vec<SymId>.new(),
-            protocols: Vec<Entry>.new(),
             standalone: true,
         }
     }
 
     pub fn is_standalone(*self) -> bool = self.standalone.*;
 
-    pub fn is_record(kind: u32) -> bool = kind >= RECORD_SYMBOL and kind <= RECORD_ANCHOR;
+    pub fn is_record(kind: u32) -> bool = kind == RECORD_SYMBOL or kind == RECORD_ANCHOR;
 
     pub fn anchor_decl(*self, id: BuiltinId) -> ?DeclId = self.anchors.get(id.code())?;
 
-    -- One trusted runtime entry may install a child with the parent's
-    -- evidence. The same spelling in a different package has no authority.
-    fn register_spawn(*self, id: DeclId) {
-        if self.task_spawn.*.is_some() {
-            self.ambiguous_spawn.* = true;
-        }
-        self.task_spawn.* = id;
-    }
-
-    pub fn async_spawn_task(*self) -> ?DeclId {
-        return null while self.ambiguous_spawn.*;
-        self.task_spawn.*
-    }
+    pub fn async_spawn_task(*self) -> ?DeclId = self.anchor_decl(.lang_async_spawn_task);
 
     pub fn export_records(*self) -> Vec<Tuple<u32, SymId, DeclId, u32>> {
         var out = Vec<Tuple<u32, SymId, DeclId, u32>>.new();
         let placeholder = DeclId.new(0u32).unwrap();
-        if self.async_spawn_task() is id? do {
-            out.push((RECORD_TASK_SPAWN, SymId.empty, id, 0u32));
-        }
         for i in 0usize..self.symbol_keys.len() {
             let key = self.symbol_keys.get(i).unwrap();
             let val = self.symbols.get(key).unwrap_or(null);
@@ -287,24 +170,6 @@ impl LanguageItems {
                 out.push((RECORD_SYMBOL, key, placeholder, 1u32));
             }
         }
-        for i in 0usize..self.runtime_keys.len() {
-            let key = self.runtime_keys.get(i).unwrap();
-            let val = self.runtime.get(key).unwrap_or(null);
-            if val is decl? do {
-                out.push((RECORD_RUNTIME, key, decl, 0u32));
-            } else {
-                out.push((RECORD_RUNTIME, key, placeholder, 1u32));
-            }
-        }
-        for i in 0usize..self.record_keys.len() {
-            let key = self.record_keys.get(i).unwrap();
-            let val = self.records.get(key).unwrap_or(null);
-            if val is decl? do {
-                out.push((RECORD_STRUCT, key, decl, 0u32));
-            } else {
-                out.push((RECORD_STRUCT, key, placeholder, 1u32));
-            }
-        }
         for i in 0usize..self.anchor_keys.len() {
             let code = self.anchor_keys.get(i).unwrap();
             let val = self.anchors.get(code).unwrap_or(null);
@@ -312,13 +177,6 @@ impl LanguageItems {
                 out.push((RECORD_ANCHOR, SymId.empty, decl, code));
             } else {
                 out.push((RECORD_ANCHOR, SymId.empty, placeholder, code + 0x8000_0000u32));
-            }
-        }
-        for i in 0usize..self.protocols.len() {
-            let row = self.protocols.get(i).unwrap();
-            if protocol_code(row.key) is encoded? do {
-                let (kind, aux) = encoded;
-                out.push((kind, SymId.empty, row.decl, aux));
             }
         }
         out
@@ -341,40 +199,12 @@ impl LanguageItems {
                         record(result.ref.symbols, result.ref.symbol_keys, key, rebased);
                     }
                 }
-            } else if kind == RECORD_RUNTIME {
-                if aux != 0u32 {
-                    record_ambiguous(result.ref.runtime, result.ref.runtime_keys, key);
-                } else if decl.raw_u32().checked_add(decl_base) is raw? do {
-                    if DeclId.new(raw) is rebased? do {
-                        record(result.ref.runtime, result.ref.runtime_keys, key, rebased);
-                    }
-                }
-            } else if kind == RECORD_STRUCT {
-                if aux != 0u32 {
-                    record_ambiguous(result.ref.records, result.ref.record_keys, key);
-                } else if decl.raw_u32().checked_add(decl_base) is raw? do {
-                    if DeclId.new(raw) is rebased? do {
-                        record(result.ref.records, result.ref.record_keys, key, rebased);
-                    }
-                }
-            } else if kind == RECORD_TASK_SPAWN {
-                if decl.raw_u32().checked_add(decl_base) is raw? do {
-                    if DeclId.new(raw) is rebased? do {
-                        result.register_spawn(rebased);
-                    }
-                }
             } else if kind == RECORD_ANCHOR {
                 if aux >= 0x8000_0000u32 {
                     record_u32_ambiguous(result.ref.anchors, result.ref.anchor_keys, aux - 0x8000_0000u32);
                 } else if decl.raw_u32().checked_add(decl_base) is raw? do {
                     if DeclId.new(raw) is rebased? do {
                         record_u32(result.ref.anchors, result.ref.anchor_keys, aux, rebased);
-                    }
-                }
-            } else if protocol_from_code(kind, aux, decl_base) is proto? do {
-                if decl.raw_u32().checked_add(decl_base) is raw? do {
-                    if DeclId.new(raw) is rebased? do {
-                        result.protocols.push(Entry { key: proto, decl: rebased });
                     }
                 }
             }
@@ -388,13 +218,7 @@ impl LanguageItems {
         return result while pkg_opt.is_none() and input.sysroot_count == 0usize;
         result.standalone = false;
 
-        var order = Vec<SymId>.new();
-        var pairs = HashMap<SymId, ?DeclId>.new();
-        var pair_keys = Vec<SymId>.new();
-        var dual_anchors = HashMap<u32, ?DeclId>.new();
-        var dual_anchor_keys = Vec<u32>.new();
         let count = if input.files is files? do { files.len() } else { 1usize }
-        var saw_anchor = false;
 
         -- Primary path: discover every compiler-recognized language item strictly
         -- by observing closed `'builtin` declaration identities (`BuiltinId`),
@@ -416,87 +240,13 @@ impl LanguageItems {
 
                 let anchor? = infra_attrs.decl_builtin_id(fc, input, id) else { continue; }
                 continue while not anchor.is_language_item();
-                saw_anchor = true;
+                continue while not is_trusted_pkg;
+                if anchor.is_trait_protocol() {
+                    continue while owner.item_tag != .trait_def
+                        or owner.modifiers.is_comptime != anchor.is_comptime_protocol();
+                }
+                continue while anchor == .lang_async_spawn_task and owner.item_tag != .fn_def;
                 record_u32(result.ref.anchors, result.ref.anchor_keys, anchor.code(), id);
-
-                if anchor == .lang_async_spawn_task and owner.item_tag == .fn_def {
-                    result.register_spawn(id);
-                }
-                if anchor.canonical_record_name() is rname? do {
-                    if fc.strings.lookup(rname) is rsym? do {
-                        record(result.ref.records, result.ref.record_keys, rsym, id);
-                    }
-                }
-                if anchor.canonical_trait_name() is tname? do {
-                    if fc.strings.lookup(tname) is tsym? do {
-                        record(result.ref.runtime, result.ref.runtime_keys, tsym, id);
-                    }
-                }
-                if anchor.comptime_dual_runtime() is rt_anchor? do {
-                    record_u32(dual_anchors.ref, dual_anchor_keys.ref, rt_anchor.code(), id);
-                }
-            }
-        }
-
-        for i in 0usize..result.anchor_keys.len() {
-            let code = result.anchor_keys.get(i).unwrap();
-            let id? = result.anchors.get(code).unwrap_or(null) else { continue; }
-            let anchor? = BuiltinId.from_code(code) else { continue; }
-
-            if anchor.canonical_trait_name() is tname? do {
-                if protocol(tname) is key? do {
-                    result.protocols.push(Entry { key: key, decl: id });
-                }
-            }
-            if dual_anchors.get(code).unwrap_or(null) is dual? do {
-                result.protocols.push(Entry { key: .comptime_trait(id), decl: dual });
-            }
-        }
-
-        -- Standalone synthetic single-file `elab` unit-test fallback ONLY when no
-        -- real sysroot (`sysroot_count == 0`) and no `^lang_*` anchors are present.
-        if input.sysroot_count == 0usize and not saw_anchor {
-            if pkg_opt is pkg? do {
-                for i in 0usize..count {
-                    let file = if input.files is files? do { files[i] } else { input.hir }
-                    let primary = file.pkg.* == pkg;
-                    continue while not primary;
-                    let range = if input.ranges is ranges? do { ranges[i].* } else { input.range }
-                    let owners = file.owners_slice();
-                    for j in 0usize..owners.len() {
-                        let owner = owners[j].*;
-                        let id = DeclId.new(range.start() + j.as(u32)).unwrap();
-                        continue while owner.lexical_parent.is_some();
-                        continue while owner.visibility != .public and input.builtin_root != file.module.*;
-                        if owner.item_tag == .fn_def and owner.visibility == .public and fc.strings.get(owner.name) == "async_spawn_task" {
-                            result.register_spawn(id);
-                        }
-                        if owner.item_tag matches .struct_def or .enum_def {
-                            record(result.ref.records, result.ref.record_keys, owner.name, id);
-                        }
-                        continue while owner.item_tag != .trait_def;
-                        record(result.ref.runtime, result.ref.runtime_keys, owner.name, id);
-                        order.push(owner.name);
-                        continue while not owner.modifiers.is_comptime or not owner.modifiers.is_pure;
-                        let text? = fc.strings.get(owner.name) else { continue; }
-                        let ordinary? = text.strip_prefix("Comptime") else { continue; }
-                        let symbol? = fc.strings.lookup(ordinary) else { continue; }
-                        record(pairs.ref, pair_keys.ref, symbol, id);
-                    }
-                }
-            }
-        }
-
-        for i in 0usize..order.len() {
-            let symbol = order.get(i).unwrap();
-            let id? = result.runtime.get(symbol).unwrap() else { continue; }
-
-            if protocol(fc.strings.get(symbol).unwrap()) is key? do {
-                result.protocols.push(Entry { key: key, decl: id });
-            }
-
-            if pairs.get(symbol).unwrap_or(null) is dual? do {
-                result.protocols.push(Entry { key: .comptime_trait(id), decl: dual });
             }
         }
         result
@@ -506,9 +256,13 @@ impl LanguageItems {
         if self.standalone.* {
             overlay.use_standalone_primitives();
         }
-        for i in 0usize..self.protocols.len() {
-            let row = self.protocols.get(i).unwrap();
-            overlay.register(row.key, row.decl);
+        for i in 0usize..self.anchor_keys.len() {
+            let code = self.anchor_keys.get(i).unwrap();
+            let anchor? = BuiltinId.from_code(code) else { continue; }
+            let declaration? = self.anchor_decl(anchor) else { continue; }
+            if protocol(anchor) is key? do {
+                overlay.register(key, declaration);
+            }
         }
     }
 }
@@ -522,67 +276,48 @@ pub fn builtin_id_decl(fc: *Fcu, input: UnitInput, id: BuiltinId) -> ?DeclId {
 }
 
 fn builtin_record(fc: *Fcu, input: UnitInput, name: str) -> ?DeclId {
-    if BuiltinId.from_canonical_record_name(name) is anchor? do {
-        if builtin_id_decl(fc, input, anchor) is decl? do {
-            return decl;
-        }
-    }
-    let key = fc.strings.lookup(name)?;
-    if input.language_items is index? do {
-        return index.records.get(key)?;
-    }
-    let catalog = LanguageItems.collect(fc, input);
-    catalog.records.get(key)?
+    builtin_id_decl(fc, input, BuiltinId.from_canonical_record_name(name)?)
 }
 
 fn builtin_trait(fc: *Fcu, input: UnitInput, name: str) -> ?DeclId {
-    if BuiltinId.from_canonical_trait_name(name) is anchor? do {
-        if builtin_id_decl(fc, input, anchor) is decl? do {
-            return decl;
-        }
-    }
-    let key = fc.strings.lookup(name)?;
-    if input.language_items is index? do {
-        return index.runtime.get(key)?;
-    }
-    let catalog = LanguageItems.collect(fc, input);
-    catalog.runtime.get(key)?
+    builtin_id_decl(fc, input, BuiltinId.from_canonical_trait_name(name)?)
 }
 
-fn protocol(name: str) -> ?Protocol {
-    name match {
-        "OptionCase" => .option_case,
-        "ListPatternView" => .pattern(.list_view),
-        "ListPatternViewEndless" => .pattern(.list_view_endless),
-        "RangePatternView" => .pattern(.range_view),
-        "ConcatPatternView" => .pattern(.concat_view),
-        "MapPatternView" => .pattern(.map_view),
-        "StructPatternView" => .pattern(.struct_view),
-        "VariantPatternView" => .pattern(.variant_view),
-        "TuplePatternView" => .pattern(.tuple_view),
-        "StableListPatternView" => .stable(.list_view),
-        "StableListPatternViewEndless" => .stable(.list_view_endless),
-        "StableRangePatternView" => .stable(.range_view),
-        "StableConcatPatternView" => .stable(.concat_view),
-        "StableMapPatternView" => .stable(.map_view),
-        "StableStructPatternView" => .stable(.struct_view),
-        "StableVariantPatternView" => .stable(.variant_view),
-        "StableTuplePatternView" => .stable(.tuple_view),
-        "HandleError" => .capability(.handle_error),
-        "HandleEffect" => .capability(.handle_effect),
-        "HandleCapturingEffect" => .capability(.handle_capturing_effect),
-        "Await" => .capability(.await_cap),
-        "AsyncRuntime" => .capability(.async_runtime),
-        "ImplicitPassing" => .capability(.implicit_passing),
-        "VariadicCollector" => .capability(.variadic_collector),
-        "LiteralInto" => .capability(.literal_into),
-        "Copy" => .resource(.copy),
-        "Clone" => .resource(.clone),
-        "Once" => .resource(.once),
-        "Linear" => .resource(.linear),
-        "Drop" => .resource(.drop),
-        "Send" => .resource(.send),
-        "Sync" => .resource(.sync),
+fn protocol(id: BuiltinId) -> ?Protocol {
+    return .staged(id) while id.is_comptime_protocol();
+    id match {
+        .lang_option_case => .option_case,
+        .lang_list_pattern_view => .pattern(.list_view),
+        .lang_list_pattern_view_endless => .pattern(.list_view_endless),
+        .lang_range_pattern_view => .pattern(.range_view),
+        .lang_concat_pattern_view => .pattern(.concat_view),
+        .lang_map_pattern_view => .pattern(.map_view),
+        .lang_struct_pattern_view => .pattern(.struct_view),
+        .lang_variant_pattern_view => .pattern(.variant_view),
+        .lang_tuple_pattern_view => .pattern(.tuple_view),
+        .lang_stable_list_pattern_view => .stable(.list_view),
+        .lang_stable_list_pattern_view_endless => .stable(.list_view_endless),
+        .lang_stable_range_pattern_view => .stable(.range_view),
+        .lang_stable_concat_pattern_view => .stable(.concat_view),
+        .lang_stable_map_pattern_view => .stable(.map_view),
+        .lang_stable_struct_pattern_view => .stable(.struct_view),
+        .lang_stable_variant_pattern_view => .stable(.variant_view),
+        .lang_stable_tuple_pattern_view => .stable(.tuple_view),
+        .lang_handle_error => .capability(.handle_error),
+        .lang_handle_effect => .capability(.handle_effect),
+        .lang_handle_capturing_effect => .capability(.handle_capturing_effect),
+        .lang_await => .capability(.await_cap),
+        .lang_async_runtime => .capability(.async_runtime),
+        .lang_implicit_passing => .capability(.implicit_passing),
+        .lang_variadic_collector => .capability(.variadic_collector),
+        .lang_literal_into => .capability(.literal_into),
+        .lang_copy => .resource(.copy),
+        .lang_clone => .resource(.clone),
+        .lang_once => .resource(.once),
+        .lang_linear => .resource(.linear),
+        .lang_drop => .resource(.drop),
+        .lang_send => .resource(.send),
+        .lang_sync => .resource(.sync),
         _ => null,
     }
 }
@@ -621,78 +356,75 @@ test language_item_identity_uses_the_rooted_binding_not_a_same_named_declaration
     std.panic.assert(builtin_binding(fc.ref, input, "Constructor").is_none());
 }
 
-test protocol_catalog_uses_the_rooted_pair_and_ignores_nested_names {
+test protocol_catalog_requires_anchors_even_in_a_standalone_root {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(
-                "pub trait Eq {} pub pure comptime trait ComptimeEq {} pub trait Copy {} mod shadow { "
-                "pub trait Copy {} }",
+                "pub trait Eq {} pub comptime trait ComptimeEq {} pub trait Copy {} "
+                "pub fn async_spawn_task() -> void {} pub struct Range {}",
                 fc.ref.strings,
             );
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
-    std.panic.assert(builtin_trait(fc.ref, input, "Eq").is_none());
     input.builtin_root = file.module;
-    let key = builtin_trait(fc.ref, input, "Eq").unwrap();
     let items = LanguageItems.collect(fc.ref, input);
     input.language_items = items.ref;
-    std.panic.assert_eq(builtin_trait(fc.ref, input, "Eq"), key);
-    var scope = protocol_overlay<fc.ref>(input);
-    scope.register(.resource(.copy), key);
     let overlay = protocol_overlay<fc.ref>(input);
-    std.panic.assert_eq(overlay.lookup(.comptime_trait(key)), input.decl(1usize));
-    std.panic.assert_eq(overlay.lookup(.resource(.copy)), input.decl(2usize));
+    std.panic.assert(builtin_trait(fc.ref, input, "Eq").is_none());
+    std.panic.assert(builtin_record(fc.ref, input, "Range").is_none());
+    std.panic.assert(overlay.lookup(.staged(.lang_comptime_eq)).is_none());
+    std.panic.assert(overlay.lookup(.resource(.copy)).is_none());
+    std.panic.assert(items.async_spawn_task().is_none());
 }
 
-test language_items_round_trip_export_and_rebasing {
+test language_items_relocate_independent_staged_anchors_without_a_runtime_peer {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(
                 "pub const Tuple: pure comptime fn<T: Type> -> Type = .Tuple'builtin; "
-                "pub struct Range {} "
-                "pub trait Eq {} "
-                "pub pure comptime trait ComptimeEq {} "
-                "pub trait Copy {}",
+                "const staged = .lang_comptime_variadic_collector'builtin; "
+                "^staged pub comptime trait Gather {} "
+                "const ranges = .lang_range'builtin; ^ranges pub struct Span {}",
                 fc.ref.strings,
             );
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
     let items = LanguageItems.collect(fc.ref, input);
-    std.panic.assert(not items.is_standalone());
-
     let exported = items.export_records();
     let restored =
         LanguageItems.from_records(items.is_standalone(), exported.as_slice(), .decl_base = 10u32);
     std.panic.assert(not restored.is_standalone());
-
     input.language_items = restored.ref;
     std.panic.assert_eq(builtin_binding(fc.ref, input, "Tuple"), DeclId.new(10u32));
-    std.panic.assert_eq(builtin_record(fc.ref, input, "Range"), DeclId.new(11u32));
-    std.panic.assert_eq(builtin_trait(fc.ref, input, "Eq"), DeclId.new(12u32));
+    std.panic.assert_eq(builtin_record(fc.ref, input, "Range"), DeclId.new(14u32));
     let overlay = protocol_overlay<fc.ref>(input);
-    std.panic.assert_eq(overlay.lookup(.comptime_trait(DeclId.new(12u32).unwrap())), DeclId.new(13u32));
-    std.panic.assert_eq(overlay.lookup(.resource(.copy)), DeclId.new(14u32));
+    std.panic.assert_eq(overlay.lookup(.staged(.lang_comptime_variadic_collector)), DeclId.new(12u32));
+    std.panic.assert(overlay.lookup(.capability(.variadic_collector)).is_none());
 }
 
-test task_spawn_identity_uses_the_trusted_package_and_relocates {
-    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
-    let file =
-        expr_tests
-            .frontend(
-                "pub fn async_spawn_task() -> void {} "
-                "mod shadow { pub fn async_spawn_task() -> void {} }",
-                fc.ref.strings,
-            );
-    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
-    let untrusted = LanguageItems.collect(fc.ref, input);
-    std.panic.assert(untrusted.async_spawn_task().is_none());
-    input.builtin_root = file.module;
-    let items = LanguageItems.collect(fc.ref, input);
-    std.panic.assert_eq(items.async_spawn_task(), input.decl(0usize));
-    let exported = items.export_records();
-    let restored = LanguageItems.from_records(false, exported.as_slice(), .decl_base = 10u32);
-    std.panic.assert_eq(restored.async_spawn_task(), DeclId.new(10u32));
+test repeated_exports_of_one_declaration_preserve_its_protocol {
+    let row = (RECORD_ANCHOR, SymId.empty, DeclId.new(2u32).unwrap(), BuiltinId.lang_comptime_eq.code());
+    let rows = [row, row];
+    let restored = LanguageItems.from_records(false, rows.as_slice(), .decl_base = 40u32);
+    std.panic.assert_eq(restored.anchor_decl(.lang_comptime_eq), DeclId.new(42u32));
+    std.panic.assert_eq(restored.export_records().len(), 1usize);
+}
+
+test protocol_catalog_preserves_ambiguity_and_ignores_legacy_pairs {
+    let rows = [
+        (RECORD_ANCHOR, SymId.empty, DeclId.new(1u32).unwrap(), BuiltinId.lang_comptime_eq.code()),
+        (RECORD_ANCHOR, SymId.empty, DeclId.new(2u32).unwrap(), BuiltinId.lang_comptime_eq.code()),
+        (5u32, SymId.empty, DeclId.new(3u32).unwrap(), 1u32),
+    ];
+    let catalog = LanguageItems.from_records(false, rows.as_slice());
+    let exported = catalog.export_records();
+    let restored = LanguageItems.from_records(false, exported.as_slice(), .decl_base = 40u32);
+    var overlay = ImplOverlay.new();
+    restored.ref.bind(overlay.ref);
+    std.panic.assert(restored.anchor_decl(.lang_comptime_eq).is_none());
+    std.panic.assert(overlay.lookup(.staged(.lang_comptime_eq)).is_none());
+    std.panic.assert(not LanguageItems.is_record(5u32));
 }
 
 test sysroot_language_items_require_builtin_anchors_and_ignore_spelling {
@@ -708,7 +440,7 @@ test sysroot_language_items_require_builtin_anchors_and_ignore_spelling {
                 "pub fn async_spawn_task() -> void {} "
                 "^a_copy pub trait RenamedCopy {} "
                 "^a_eq pub trait RenamedEq {} "
-                "^a_ct_eq pub pure comptime trait RenamedDual {} "
+                "^a_ct_eq pub comptime trait RenamedDual {} "
                 "^a_spawn pub fn custom_spawn() -> void {}",
                 fc.ref.strings,
             );
@@ -729,7 +461,7 @@ test sysroot_language_items_require_builtin_anchors_and_ignore_spelling {
     std.panic.assert_eq(builtin_trait(fc.ref, input, "Eq"), input.decl(7usize));
     let overlay = protocol_overlay<fc.ref>(input);
     std.panic.assert_eq(overlay.lookup(.resource(.copy)), input.decl(6usize));
-    std.panic.assert_eq(overlay.lookup(.comptime_trait(input.decl(7usize).unwrap())), input.decl(8usize));
+    std.panic.assert_eq(overlay.lookup(.staged(.lang_comptime_eq)), input.decl(8usize));
 
     -- Round-trip and rebase across `.flres` protocol records.
     let exported = items.export_records();

@@ -187,7 +187,7 @@ test stage_zero_repository_formatting {
         "compiler-neo/lex/src/errors.fl",
         "library/std/text/utf8.fl",
         "compiler-neo/fmt/src/config.fl",
-        "library/attrs/staging/phase.fl",
+        "library/attrs/effects/mod.fl",
         "library/attrs/derivation/mod.fl",
         "library/attrs/mem/mod.fl",
         "library/attrs/purity/mod.fl",
@@ -212,6 +212,15 @@ test pattern_parentheses_and_statement_boundary {
 test import_order_ignores_whitespace_and_respects_eof_comment {
     let result = formatted("use    z;\nuse a;\nuse b; -- last");
     std.panic.assert_eq(result.as_str(), "use a;\nuse z;\nuse b; -- last\n");
+}
+
+test independent_trait_and_member_modifiers_roundtrip {
+    let text = formatted("pub comptime trait Stamp{fn stamp(self)->u32;}");
+    std.panic.assert(text.contains("pub comptime trait Stamp"));
+    std.panic.assert(text.contains("fn stamp(self) -> u32;"));
+    std.panic.assert(not text.contains("comptime fn"));
+    let marker = formatted("comptime unsafe trait Marker{}");
+    std.panic.assert(marker.contains("comptime unsafe trait Marker"));
 }
 
 test contextual_and_generic_angle_delimiters {

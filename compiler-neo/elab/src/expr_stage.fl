@@ -379,6 +379,12 @@ fn body_nominal_attr_query(fc: *Fcu, decl: DeclId, depth: u32) -> bool {
 
 fn fixed_nominal_attrs(fc: *Fcu, input: UnitInput, subject: TermId) -> bool {
     let owner? = infra_reflect.head(fc, subject) else { return false; }
+    if fc.upstream(owner).is_some() {
+        let meta = fc.metadata(owner)! {
+            _ => return false,
+        }
+        return not meta.attributes.deferred;
+    }
     let file? = input.for_decl(owner) else { return false; }
     let record? = file.owner(owner) else { return false; }
     let attrs_ok =
@@ -2370,8 +2376,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let source = self.source.*;
         let caller = self.caller.*;
         let subject = self.caller.*.captured_type(self.witness.*, proof.subject)!;
-        return error ElabErr.InvalidType while proof.phase != .runtime_phase
-            or (subject == proof.subject and requested.is_some());
+        return error ElabErr.InvalidType while subject == proof.subject and requested.is_some();
         let method = ExprId.new(self.extra(call.arguments.start_usize())!).ok_or(ElabErr.InvalidCall)!;
         let view = BodyExprView<.body = source> { id: method }
         let .call(
@@ -2382,7 +2387,9 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let member = requested.unwrap_or(original);
         return error ElabErr.InvalidCall while original != member
             or abstract != proof.subject
-            or iface != proof.trait_decl;
+            or iface != proof.trait_decl
+            or sigs.is_comptime_decl(fc, member)
+            or proof.phase != infra_contracts.trait_phase(fc, iface, .runtime_phase);
         let suffix = self.captured_arguments(method_arguments.ok_or(ElabErr.InvalidCall)!)!;
         let args = self.captured_arguments(interface_arguments)!;
         let unit = caller.unit.*;
@@ -2395,7 +2402,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     subject,
                     iface,
                     args.as_slice(),
-                    .runtime_phase,
+                    proof.phase,
                     unit.overlay,
                     unit.inf,
                     unit.ptc,

@@ -14,7 +14,25 @@ use std.prelude.*;
 use std.sync.{AtomicU64, FrozenArc, RwLock, RwLockReadGuard, Send, Sync}
 use verify_summary.{FnVerificationSummary, SummaryErr}
 
+-- Frozen, relocatable results of a checked header. Absence means no
+-- attributes. Deferred entries require an instance and a source recipe,
+-- so they must never be read back as an empty or partial Object.
+pub struct AttributeSnapshot {
+    pub merged: ?TermId = null,
+    pub occurrences: ?TermId = null,
+    pub source_order: ?TermId = null,
+    pub members: ?TermId = null,
+    pub target_features: ?SymId = null,
+    pub deferred: bool = false,
+    pub members_deferred: bool = false,
+    pub forward_alias: bool = false,
+    pub abi_digest: luna_base.Digest128 = luna_base.Digest128.ZERO,
+}
+
+derive Clone, Copy, Eq, Debug for AttributeSnapshot;
+
 pub struct DeclMeta {
+    pub attributes: AttributeSnapshot = AttributeSnapshot {},
     pub name: SymId,
     pub module: u32,
     pub exported: bool,
@@ -40,6 +58,8 @@ pub struct DeclMeta {
     pub encoding: ?luna_pool.EnumRepr = null,
     pub minimum_alignment: u32 = 1u32,
     pub has_field_alignment: bool = false,
+    pub is_volatile: bool = false,
+    pub has_volatile_fields: bool = false,
     pub comptime_phase: bool = false,
     pub is_spec: bool = false,
     pub is_final: bool = false,
@@ -504,6 +524,15 @@ impl DenseDeclTable {
         true
     }
 
+    pub fn set_attributes(*self, id: DeclId, attributes: AttributeSnapshot) -> bool {
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let i? = cols.local_index(id) else { return false; }
+        cols.meta[i].attributes.* = attributes;
+        self.published.publish(cols, id);
+        true
+    }
+
     pub fn set_builtin_id(*self, id: DeclId, builtin_id: luna_base.BuiltinId) -> bool {
         let guard = self.storage.write();
         let cols = guard.as_ptr();
@@ -614,19 +643,45 @@ impl DenseDeclTable {
     -- Name and type come from the same published version.
     pub fn named_field(*self, id: DeclId, index: usize) -> ?Tuple<SymId, TermId> {
         let row = self.published.get(id)?;
-        let (name, ty, _, _) = row.fields.get(index)?;
+        let (name, ty, _, _, _) = row.fields.get(index)?;
         (name, ty)
+    }
+
+    -- Only the header checker publishes these access requirements. A
+    -- volatile sibling does not make an unrelated projection volatile.
+    pub fn set_volatile(*self, id: DeclId, .field: ?usize = null) -> bool {
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let i? = cols.local_index(id) else { return false; }
+        if field is index? do {
+            let range = cols.meta[i].fields.*;
+            return false while index >= range.len_usize();
+            return true while cols.field_volatile[range.start_usize() + index].*;
+            cols.field_volatile[range.start_usize() + index].* = true;
+            cols.meta[i].has_volatile_fields.* = true;
+        } else {
+            cols.meta[i].is_volatile.* = true;
+        }
+        self.published.volatile_present.store(1u32, .release);
+        self.published.publish(cols, id, .refresh_fields = field.is_some());
+        true
+    }
+
+    pub fn field_is_volatile(*self, id: DeclId, index: usize) -> bool {
+        let row? = self.published.get(id) else { return false; }
+        let (_, _, _, _, marked)? = row.fields.get(index) else { return false; }
+        marked
     }
 
     pub fn field_alignment(*self, id: DeclId, index: usize) -> ?u32 {
         let row = self.published.get(id)?;
-        let (_, _, _, alignment) = row.fields.get(index)?;
+        let (_, _, _, alignment, _) = row.fields.get(index)?;
         alignment
     }
 
     pub fn field_is_public(*self, id: DeclId, index: usize) -> bool {
         let row? = self.published.get(id) else { return false; }
-        let (_, _, visible, _)? = row.fields.get(index) else { return false; }
+        let (_, _, visible, _, _)? = row.fields.get(index) else { return false; }
         visible
     }
 

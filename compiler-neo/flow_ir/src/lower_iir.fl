@@ -223,7 +223,10 @@ where use std.mem.alloc_params as { allocator = alloc }
         }
 
         let call_flags = plan.callsite_flags(inst_id.index());
-        let maybe_chain = if op_needs_state(raw_op) {
+        let vol = unit.is_volatile_access(inst_id);
+        let maybe_chain = if vol {
+            plan.ref.volatile_chain.*
+        } else if op_needs_state(raw_op) {
             select_state_chain(raw_op, plan.ref, ptr_param_hint, .call_flags = call_flags)
         } else {
             null
@@ -262,7 +265,7 @@ where use std.mem.alloc_params as { allocator = alloc }
                 maybe_chain.is_some(),
                 unit.link_attrs.is_cold.*,
                 .call_flags = call_flags,
-            );
+            ).with_volatile(vol);
         let nid =
             graph
                 .try_append_node(
@@ -327,6 +330,46 @@ where use std.mem.alloc_params as { allocator = alloc }
 
 -- 校验 FlowGraph 四大核心结构不变量（区域归属、Packet 边界、状态链有效性、区域树无环）
 pub use native_lower.lower_codegen_unit;
+
+test volatile_load_requires_mmio_state_even_with_optimistic_summary {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, luna_pool.TermId.ty_u32).unwrap();
+    let ptr = pool.alloc_term(luna_pool.RawTermTag.pointer, word.term().raw_u32());
+    let decl = luna_base.DeclId.new(810u32).unwrap();
+    let mkey = luna_iir.MonoKey {
+        decl: decl,
+        type_args: ExtraSlice.EMPTY,
+        env_shape: luna_iir.RuntimeEnvShapeId.empty,
+    }
+    let pkey = luna_iir.PhysicalCodegenKey {
+        decl: decl,
+        erased_abi_args: luna_base.Digest128.ZERO,
+        env_abi_kind: luna_iir.EnvAbiKind.empty_env,
+        dispatch_hash: luna_base.Digest128.ZERO,
+    }
+    var unit = IirUnit.new(mkey, pkey, word);
+    unit.behavior.readnone_mem = true;
+    unit.behavior.no_sync = true;
+    unit.behavior.no_free = true;
+    let env = luna_pool.RuntimeEnvId.empty;
+    let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let addr = unit.append(RawIirOp.static_addr, 0u64, TypeId.from_term(pool.ref, ptr).unwrap(), env, span);
+    let data = unit.encode([addr].as_slice(), Slice<u32>.empty());
+    let load = unit.append(RawIirOp.read_ptr, data, word, env, span);
+    unit.root = load;
+    unit.mark_volatile_access(load);
+    let lowered = lower_iir_to_flow(unit.ref, null, Slice<u32>.empty()).unwrap();
+    verify_flow_graph(lowered.graph.ref).unwrap();
+    std.panic.assert_eq(lowered.state_plan.fn_purity, PurityTier.p0);
+    std.panic.assert(not lowered.state_plan.fn_no_sync and not lowered.state_plan.fn_no_free);
+    let node = FlowNodeId.from_index(1usize).unwrap();
+    let hot = lowered.graph.hot_row(node).unwrap();
+    std.panic.assert(hot.flags.is_volatile and hot.flags.has_state_edge);
+    let packet = lowered.graph.decode_packet(node).unwrap();
+    let state = lowered.graph.packet_state_in(packet, 0usize).unwrap();
+    std.panic.assert(lowered.graph.state_chain_kind(state).unwrap() matches .volatile_mmio);
+    std.panic.assert_eq(lowered.graph.packet_state_out(packet, 0usize).unwrap().raw_u32(), state.raw_u32());
+}
 
 test callsite_behaviors_propagate_through_lower_iir_to_flow {
     var pool = SemanticPool.new();

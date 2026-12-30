@@ -4,7 +4,7 @@
     freeze successfully cross into call or witness packets.
 -}
 use expr_methods.Invocation;
-use expr_protocol_calls.Collected;
+use expr_protocol_calls.{Collected, CollectorGuard}
 use expr_runtime.Clauses;
 use exprs.{Expressions, ty}
 use infra_binders.has;
@@ -1587,7 +1587,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             or .comptime_call
             or .associated_type;
         return false while (self.product_fields(applied)!).is_some();
-        let iface? = ingest.builtin_trait(fc, self.input.*, "ExtendedVariadicCollector") else {
+        let iface? = self.extended_collector() else {
             return false;
         }
         (self.trial_method(applied, iface, Slice<TypeRef>.empty(), false)!).is_some()
@@ -1635,6 +1635,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         reserved: Slice<bool>,
         metas: Slice<InferTermId>,
         env: RuntimeEnvId,
+        input: UnitInput,
+        params: Slice<HirNodeId>,
+        comptime_call: bool,
     ) -> !ElabErr ?usize {
         var properties = false;
         for i in 1usize..n.children.len_usize() {
@@ -1644,12 +1647,14 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 break;
             }
         }
-        var collectors = Vec<usize>.new();
+        var collectors = Vec<Tuple<usize, bool>>.new();
         var only: ?usize = null;
         for i in 0usize..reserved.len() {
             continue while reserved[i].* or not fc.pool.is_collector(sig, i);
             only = i;
-            collectors.push(i);
+            let staged = comptime_call
+                or (i < params.len() and has(input.hir.node(params[i].*).unwrap().flags, 2u16));
+            collectors.push((i, staged));
         }
         if collectors.len() <= 1usize {
             return only while properties or n.children.len_usize() == 1usize;
@@ -1661,8 +1666,13 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         bindings.extend_from_slice(metas);
         var selected: ?usize = null;
         for j in 0usize..collectors.len() {
-            let i = collectors.get(j).unwrap();
-            continue while not (self.property_candidate(sig, i, bindings.as_slice(), env)!);
+            let (i, staged) = collectors.get(j).unwrap();
+            -- Probe in the operand context that will perform collection.
+            let previous = self.staging.*;
+            self.staging.* = previous or staged;
+            let candidate = self.property_candidate(sig, i, bindings.as_slice(), env);
+            self.staging.* = previous;
+            continue while not (candidate!);
             if selected.is_some() {
                 return error self
                     .reject(
@@ -1768,6 +1778,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         .env: RuntimeEnvId = RuntimeEnvId.empty,
         .c_variadic: bool = false,
         .ext_call: bool = false,
+        .comptime_call: bool = false,
         .ext_items: ?*Vec<HirNodeId> = null,
         .order: ?*SourceOrder = null,
         .issue: ?*ArgumentIssue = null,
@@ -1807,6 +1818,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     reserved.as_slice(),
                     clauses.metas.as_slice(),
                     env,
+                    clauses.source(self.input.*),
+                    clauses.params.as_slice(),
+                    comptime_call,
                 )!
         } else {
             null
@@ -2281,11 +2295,10 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             null
         }
         let direct = fields.ref matches _?;
-        let empty = Vec<TypeRef>.new();
-        let collector: ?expr_protocol_calls.ProtocolCall = if direct or views or target_type.is_none() {
+        let collector: ?Tuple<expr_protocol_calls.ProtocolCall, bool> = if direct or views or target_type.is_none() {
             null
         } else {
-            self.protocol_call(target_type.unwrap(), .variadic_collector, self.phase(), empty.as_slice())!
+            self.variadic_protocol(target_type.unwrap())!
         }
 
         -- Evaluate each spread once. Bind preceding arguments too so
@@ -2341,8 +2354,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
         let product = self.argument_tuple(n, steps.as_slice(), values.as_slice())!;
-        if collector is call? do {
-            return self.collect_arguments(n, call, product);
+        if collector is chosen? do {
+            let (call, fallible) = chosen;
+            return self.collect_arguments(n, call, product, .fallible = fallible);
         }
 
         -- The product domain constrains the individual arguments. Each
@@ -2567,7 +2581,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             if not self.unsafe_access() and self.phase() == .runtime_phase {
                 let caller: ?DeclId = if self.frames.is_empty() { self.source_owner() } else { null }
                 let missing =
-                    infra_attrs.missing_target_features_for_callee(fc, self.input.*, caller, declared);
+                    infra_attrs.missing_target_features_for_callee(fc, self.input.*, caller, declared)!;
                 if not missing.is_empty() {
                     let fn_name = fc.metadata(declared) match {
                         m! => fc.strings.get(m.name).unwrap_or("_"),
@@ -2669,6 +2683,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         let c_variadic = fc.pool.variadic_arity(sig).is_some();
         var issue = ArgumentIssue.unclassified;
+        let comptime_call = self.comptime_callee(clauses.source(self.input.*), target_decl);
         let ordered =
             self
                 .order_args(
@@ -2681,6 +2696,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     .env = env,
                     .c_variadic = c_variadic,
                     .ext_call = is_ext_call,
+                    .comptime_call = comptime_call,
                     .ext_items = ext_items.ref,
                     .issue = issue.ref,
                 );
@@ -2861,7 +2877,6 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
 
-        let comptime_call = self.comptime_callee(clauses.source(self.input.*), target_decl);
         var has_collector = false;
         for i in 0usize..args.len() {
             let arg = args.get(i).unwrap();
@@ -2998,6 +3013,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         var setup = Vec<ExprId>.new();
+        var guards = Vec<CollectorGuard>.new();
         var next = 0usize;
         -- Let ordinary arguments solve the collector and implicit target types first.
         for i in 0usize..args.len() {
@@ -3029,11 +3045,11 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 Collected { value: value }
             }
 
-            if pack.binding is binding? do {
+            if pack.binding.is_some() or pack.fallible {
                 -- Keep the backing storage in the call's lexical scope.
                 -- Evaluate any dynamic callee and preceding operands before
                 -- this initializer, once, in their original source order.
-                if setup.is_empty() and target_decl.is_none() {
+                if setup.is_empty() and guards.is_empty() and target_decl.is_none() {
                     invoke.callee = self.materialize(n, invoke.callee)!.append(setup.ref);
                 }
                 for j in next..i {
@@ -3048,10 +3064,20 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     let saved = self.materialize(n, original)!.append(setup.ref);
                     args[j].value.* = saved;
                 }
-                setup.push(binding);
+                if pack.binding is binding? do {
+                    setup.push(binding);
+                }
                 next = i;
             }
-            args[i].value.* = pack.value;
+            if pack.fallible {
+                let slot = self.declare(SymId.empty, target_type, false, staged or self.phase() == .comptime_phase)!;
+                let _ = self.unit.*.slots.pop();
+                guards.push(CollectorGuard { source: pack.value, success: slot, prefix: setup.len() });
+                args[i].value.* = self.emit(n, RawOp.local, slot.raw_u32().as(u64), target_type);
+                next = i + 1usize;
+            } else {
+                args[i].value.* = pack.value;
+            }
         }
         let applied = if self.apply_type(result, metas, env) is resolved? do {
             resolved
@@ -3067,7 +3093,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if (self.quote_scope.*.is_some() or self.checking_inline.*) and invoke.witness.is_none() {
             if target_decl is d? do {
                 if reflection_projections.defer_tuple_method(self, n, d, args.as_slice())! is saved? do {
-                    return self.finish_steps(n, setup.as_slice(), saved);
+                    return self.finish_collection(n, setup.as_slice(), guards.as_slice(), saved);
                 }
                 if self.quote_scope.*.is_some() and clauses.values.is_empty() {
                     if
@@ -3081,7 +3107,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                                 applied,
                             )! is saved? do
                     {
-                        return self.finish_steps(n, setup.as_slice(), saved);
+                        return self.finish_collection(n, setup.as_slice(), guards.as_slice(), saved);
                     }
                 }
             }
@@ -3093,7 +3119,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             if clauses.source(self.input.*).owner(decl) is item? do {
                 if item.modifiers.is_quote {
                     let quoted = self.instantiate_quote(n, decl, params, args.as_slice(), out)!;
-                    return self.finish_steps(n, setup.as_slice(), quoted);
+                    return self.finish_collection(n, setup.as_slice(), guards.as_slice(), quoted);
                 }
             }
             if not sigs.is_comptime_decl(fc, decl) and clauses.values.is_empty() {
@@ -3108,7 +3134,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             out,
                         )! is projected? do
                 {
-                    return self.finish_steps(n, setup.as_slice(), projected);
+                    return self.finish_collection(n, setup.as_slice(), guards.as_slice(), projected);
                 }
             }
         }
@@ -3143,7 +3169,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         let raw = self.emit_call(n, selected, args.as_slice(), clauses.values.ref, out, clauses.env)!;
-        let call = self.finish_steps(n, setup.as_slice(), raw)!;
+        let call = self.finish_collection(n, setup.as_slice(), guards.as_slice(), raw)!;
         if
             self.staging.* and comptime_call and not self.checking_inline.* and self.quote_scope.*.is_none()
         {
@@ -3271,7 +3297,7 @@ test witness_arguments_retain_quote_delivery_and_reference_flags {
     let ref_body =
         expr_tests
             .program(
-                "struct Item {} pure comptime trait Scale { comptime fn scale(self, v:u32) -> u32; } "
+                "struct Item {} comptime trait Scale { comptime fn scale(self, v:u32) -> u32; } "
                 "comptime impl Scale for Item { comptime fn scale(self, v:u32) -> u32 { v } } "
                 "comptime fn run(i:Item) -> u32 { i.scale(3u32) }",
                 code.ref,
@@ -4466,7 +4492,8 @@ test dual_collectors_route_properties_by_domain_on_direct_and_indirect_calls {
     var code = 0u16;
     let src =
         "struct Group where T {} pub const Tuple: pure comptime fn<...Es: Group<Type>> -> Type = .Tuple'builtin; "
-        "struct Props {} trait ExtendedVariadicCollector {} "
+        "struct Props {} const lang_extended_variadic_collector = .lang_extended_variadic_collector'builtin; "
+        "^lang_extended_variadic_collector trait ExtendedVariadicCollector {} "
         "impl ExtendedVariadicCollector for Props { "
         "    fn extended_variadic_init() -> u32 { 0u32 } "
         "    fn extended_variadic_collect(tmp: *u32, properties: Ps) -> Props where Ps { Props {} } "

@@ -281,6 +281,16 @@ test stable_definition_identity {
     std.panic.assert(a.header_hash != c.header_hash);
 }
 
+test trait_kind_invalidates_header_without_rewriting_member_stage {
+    let staged = "comptime trait Stamp { fn stamp(self) -> u32; }";
+    let ordinary = owner_for("trait Stamp { fn stamp(self) -> u32; }", "Stamp");
+    let iface = owner_for(staged, "Stamp");
+    let method = owner_for(staged, "stamp");
+    std.panic.assert(iface.modifiers.is_comptime and not iface.modifiers.is_pure);
+    std.panic.assert(not method.modifiers.is_comptime);
+    std.panic.assert(ordinary.header_hash != iface.header_hash);
+}
+
 test early_cutoff {
     let a = owner_for("pub fn f() -> u32 { 1u32 }", "f");
     let b = owner_for("-- comment\npub fn f() -> u32 { 2u32 }", "f");
@@ -1469,4 +1479,42 @@ test where_template_lowering_preserves_angles_renames_and_rejects_position_misma
         }
     }
     std.panic.assert(saw_path_t);
+}
+
+test snapshots_distinguish_expanded_owners_and_check_substituted_edges {
+    var pool = StringPool.new();
+    var hir = build("pub template where params { T, } pub struct X where use params { x:T, }", pool.ref);
+    var symbols = Vec<SymId>.new();
+    for i in 0usize..pool.len() {
+        symbols.push(SymId.new(i.as(u32)).unwrap());
+    }
+    let owner = hir.owners.get(hir.owner_count() - 1usize).unwrap();
+    let origin = hir.origin_for_node(owner.node);
+    let old = hir.node(owner.node).unwrap();
+    let start = hir.node_count();
+    let first = hir.child(owner.node, 0usize).unwrap();
+    let value = hir.node(first).unwrap();
+    var leaf = value;
+    leaf.children = luna_base.ExtraSlice.EMPTY;
+    let appended = hir.try_add_node(leaf).unwrap();
+    let edges = hir.try_push_extra_words([appended.raw_u32()].as_slice()).unwrap();
+    hir.set_node_children(first, edges);
+    var expanded = old;
+    expanded.children = hir.try_push_extra_words([first.raw_u32()].as_slice()).unwrap();
+    let current = hir.try_add_node(expanded).unwrap();
+    hir.set_origin_for_new_nodes(start, origin).unwrap();
+    hir.set_owner_node(owner.item_id, current, null);
+    var words = Vec<u32>.new();
+    snapshot.append_hir_words(hir.ref, words.ref);
+    let copy = snapshot.read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), symbols.as_slice()).unwrap();
+    std.panic.assert_eq(copy.owner(owner.item_id).unwrap().node, current);
+    std.panic.assert_eq(copy.child(first, 0usize), appended);
+
+    -- A backwards edge closing the cycle is invalid even when both
+    -- endpoints exist and one is a legitimate substituted node.
+    let cycle = hir.try_push_extra_words([first.raw_u32()].as_slice()).unwrap();
+    hir.set_node_children(appended, cycle);
+    words.clear();
+    snapshot.append_hir_words(hir.ref, words.ref);
+    std.panic.assert(snapshot.read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), symbols.as_slice()).is_none());
 }

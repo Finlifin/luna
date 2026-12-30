@@ -95,7 +95,6 @@ impl Input {
 struct Member {
     source: Input,
     facts: ?*BodyAssumptions,
-    hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
     proof: ?LocalEvidence = null,
     draft: ?Draft = null,
     output: ?VerifyOutput = null,
@@ -148,7 +147,7 @@ impl Member {
         var pending = callbacks.CallbackChecks.new();
         let checks = if step == .seal and defer_checks { pending.ref } else { null }
         let result =
-            solve(fc, body, proof, oracle, self.cyclic.*, .checks = checks, .ptc = ptc, .hir = self.hir.*)!;
+            solve(fc, body, proof, oracle, self.cyclic.*, .checks = checks, .ptc = ptc)!;
         if step == .seal {
             let final_proof? = self.proof else { return error VerifyErr.CfgMalformed; }
             self.output.* = publish(fc, body, final_proof, result.ref, .oracle = oracle)!;
@@ -494,17 +493,18 @@ where
         var slots = Vec<Member>.new();
         for i in 0usize..bodies.len() {
             let scope = if assumptions is scopes? do { scopes[i] } else { null }
-            let lookup = volatile_attrs.HirLookup.from_slice(body_hir(hir, hirs, i), hirs);
             let source = inline if T == *BodyIr {
                 Input.borrowed(bodies[i].*)
             } else {
                 Input.stored(bodies[i])
             }
-            slots.push(Member { source: source, facts: scope, hir: lookup });
+            slots.push(Member { source: source, facts: scope });
         }
         verify_members(fc, overlay, slots.as_slice(), hir, hirs, sink, multi_package)#!;
         var outputs = Vec<VerifyOutput>.new();
         while slots.pop() is slot? do {
+            let proof? = slot.proof else { return error VerifyErr.CfgMalformed; }
+            proof.ref.comptime_proof.observe(pt);
             outputs.push(slot.output.ok_or(VerifyErr.CfgMalformed)!);
         }
         outputs

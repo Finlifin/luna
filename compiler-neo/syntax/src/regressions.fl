@@ -955,6 +955,9 @@ test declaration_modifiers_enforce_independent_axes_and_normal_form_heads {
         "quote comptime fn f() {}",
         "spec unsafe fn f() {}",
         "async spec fn f() {}",
+        "pure comptime trait Legacy {}",
+        "pure trait Legacy {}",
+        "inline trait Legacy {}",
         "verified atomic fn f() {}",
     ] {
         std.panic.assert(not issues(bad).is_empty());
@@ -967,6 +970,8 @@ test declaration_modifiers_enforce_independent_axes_and_normal_form_heads {
     std.panic.assert(issues("pure unsafe fn f() {}").is_empty());
     std.panic.assert(issues("pure comptime fn Head<T: Type> -> Type = T;").is_empty());
     std.panic.assert(issues("quote fn f() {}").is_empty());
+    std.panic.assert(issues("comptime trait Generate { fn run(self); }").is_empty());
+    std.panic.assert(issues("comptime unsafe trait Marker {}").is_empty());
 }
 
 test missing_expression_at_second_item_does_not_consume_its_delimiter {

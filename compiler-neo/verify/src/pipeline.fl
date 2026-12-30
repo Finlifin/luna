@@ -30,6 +30,7 @@ struct LocalEvidence {
     text: TextFlow,
     cleanup: CleanupPlan,
     sig: Signature,
+    comptime_proof: comptime_purity.Proof,
     empty_views: EmptyViews,
     clone_trait: ?DeclId = null,
     drop_trait: ?DeclId = null,
@@ -51,6 +52,7 @@ fn prepare(
     var sig = Signature.read(fc, body.owner.*)!;
     specialize_return_views(pt, body, overlay, sig.ref)!;
     let graph = build_cfg(body, .pool = fc.pool)!;
+    let comptime_proof = comptime_purity.check(fc, overlay, body, graph.ref, sig.ref)!;
     purity_stack.safety(fc, body, graph.ref, sig.ref)!;
     let is_verified = if fc.decls.source(body.owner.*) is src? do {
         src.owner.modifiers.is_verified
@@ -86,6 +88,7 @@ fn prepare(
         text: text,
         cleanup: cleanup,
         sig: sig,
+        comptime_proof: comptime_proof,
         empty_views: views,
         clone_trait: clone_trait,
         drop_trait: drop_trait,
@@ -102,7 +105,6 @@ fn solve(
     .ptc: ?*luna_resolution.PtcSolver = null,
     .runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
     .actuals: Slice<luna_pool.TypeRef> = Slice<luna_pool.TypeRef>.empty(),
-    .hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
 ) -> !VerifyErr Certified {
     let memory =
         analyze(
@@ -122,7 +124,6 @@ fn solve(
             .copy_locals = proof.cleanup.copy_locals.as_slice(),
             .runtime = runtime,
             .actuals = actuals,
-            .hir = hir,
         )!;
     let required =
         callbacks
@@ -135,7 +136,8 @@ fn solve(
                 oracle,
                 checks,
             )!;
-    var cert = certify(fc, body, proof.cfg, proof.scalar, memory.ref, proof.sig, cyclic)!;
+    var cert =
+        certify(fc, body, proof.cfg, proof.scalar, memory.ref, proof.sig, proof.comptime_proof, cyclic)!;
     var flags = cert.flags;
     flags.has_text_provenance = flags.has_text_provenance or proof.text.has_provenance.*;
     flags.affine_once_verified = true;
@@ -543,6 +545,7 @@ where
     let proof = prepare(pt, body, overlay, .assumptions = assumptions)! {
         e => return error diagnostic(fc, body, e, hir, .owner = owner)#,
     }
+    proof.ref.comptime_proof.observe(pt);
     var oracle = Oracle {}
     let ptc: ?*luna_resolution.PtcSolver = if assumptions is scope? do { scope.ptc } else { null }
     let solved = solve(
@@ -554,7 +557,6 @@ where
         .ptc = ptc,
         .runtime = runtime,
         .actuals = actuals,
-        .hir = volatile_attrs.HirLookup.single(hir),
     )! {
         e => return error diagnostic(fc, body, e, hir, .owner = owner, .sig = proof.ref.sig)#,
     }

@@ -49,6 +49,7 @@ impl BuildInputs {
         var words = Vec<u32>.with_capacity(1usize + 3usize * enabled.len());
         words.push(enabled.len().as(u32));
         for i in 0usize..enabled.len() {
+            return error ElabErr.InvalidDeclaration while luna_base.BuiltinAttrId.is_reserved(enabled[i].*);
             let name = fc.strings.intern(enabled[i].*)! {
                 _ => return error ElabErr.InvalidDeclaration,
             }
@@ -525,14 +526,18 @@ impl PackageBuildInstance {
     }
 }
 
-pub fn intern_feature_record(fc: *Fcu, entries: Slice<FeatureValueEntry>) -> TermId
+pub fn intern_feature_record(fc: *Fcu, entries: Slice<FeatureValueEntry>) -> !ElabErr TermId
 where
     outcomes modify(fc, .external) and kill(fc.pool.intern_view()) and read(entries'reach) and heap_effect(),
 {
     var words = Vec<u32>.with_capacity(1usize + 3usize * entries.len());
     words.push(entries.len().as(u32));
     for i in 0usize..entries.len() {
-        words.push(entries[i].key.*.raw_u32());
+        let key = entries[i].key.*;
+        let text = fc.strings.get(key).ok_or(ElabErr.InvalidDeclaration)!;
+        return error ElabErr.InvalidDeclaration while luna_base.BuiltinAttrId.is_reserved(text)
+            or text != entries[i].key_name.as_str();
+        words.push(key.raw_u32());
         words.push(entries[i].value_term.*.raw_u32());
     }
     for i in 0usize..entries.len() {
@@ -601,6 +606,7 @@ impl BuildMount {
         words.push(enabled_isa.len().as(u32));
         for i in 0usize..enabled_isa.len() {
             let fname = enabled_isa[i].*;
+            return error ElabErr.InvalidDeclaration while luna_base.BuiltinAttrId.is_reserved(fname);
             target_names.push(String.from_str(fname));
             let sym = fc.strings.intern(fname)! {
                 _ => return error ElabErr.InvalidDeclaration,
@@ -612,7 +618,7 @@ impl BuildMount {
             words.push(TermId.ty_bool.raw_u32());
         }
         let target_record = fc.pool.intern(RawTermTag.val_record, 0u32, words.as_slice());
-        let accepted_record = intern_feature_record(fc, accepted_features.as_slice());
+        let accepted_record = intern_feature_record(fc, accepted_features.as_slice())!;
         self
             .add_instance(
                 PackageBuildInstance {
@@ -1344,4 +1350,25 @@ test build_mount_isolates_packages_and_revalidates_fine_grained_observations {
 
     -- Switching back to mount_256 revalidates 100% of observations cleanly!
     std.panic.assert(mount_256.revalidate_all(decoded.as_slice()));
+}
+
+test build_feature_objects_cannot_create_reserved_entries {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let names = ["__flurry_volatile"];
+    let bad = BuildInputs.capture(fc.ref, .debug, .enabled = names.as_slice());
+    std.panic.assert(bad matches error ElabErr.InvalidDeclaration);
+    let sym = fc.ref.strings.intern(names[0usize].*).unwrap();
+    var entries = Vec<FeatureValueEntry>.new();
+    entries.push(
+        FeatureValueEntry {
+            key: sym,
+            key_name: String.from_str(names[0usize].*),
+            value_type: TermId.ty_bool,
+            value_term: TermId.val_true,
+            type_digest: canonical_type_digest(fc.ref, TermId.ty_bool),
+            value_digest: canonical_value_digest(fc.ref, TermId.val_true),
+        },
+    );
+    let result = intern_feature_record(fc.ref, entries.as_slice());
+    std.panic.assert(result matches error ElabErr.InvalidDeclaration);
 }

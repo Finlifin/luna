@@ -234,7 +234,6 @@ fn immutable_storage(
     fc: ?*luna_fcu.Fcu,
     p: Place,
     .allow_array: bool = false,
-    .hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
 ) -> bool {
     return true while p.root == .constant;
     return false while distinct_singleton_payload(fc, p);
@@ -242,7 +241,7 @@ fn immutable_storage(
         or (p.indirect != 0u32 and not (allow_array and p.depth == 1u32 and p.indirect == 1u32));
     let unit? = fc else { return false; }
     let decl? = luna_base.DeclId.new(p.ordinal) else { return false; }
-    return false while volatile_attrs.is_volatile_static(unit, hir, decl);
+    return false while volatile_attrs.is_volatile_static(unit, decl);
     if unit.decls.source(decl) is source? do {
         if source.owner.item_tag == .const_def {
             return true while p.indirect == 0u32;
@@ -628,11 +627,10 @@ impl ResourceGraph {
         .verified_drop: bool = false,
         .created: ?ExprId = null,
         .local: ?LocalIdx = null,
-        .hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
         .callback_external_connect: bool = false,
     ) -> !VerifyErr void {
         let p = fact.place;
-        let immutable = immutable_storage(fc, p, .allow_array = true, .hir = hir);
+        let immutable = immutable_storage(fc, p, .allow_array = true);
         let restricted = immutable or view_relations.read_only(self.obligations.as_slice(), p);
         let issue = MemoryIssue {
             id: id,

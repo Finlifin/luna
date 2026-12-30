@@ -142,6 +142,8 @@ pub const IPRA_FLAG_YMM_UPPER_DIRTY: u8 = 2u8;
 pub const IPRA_FLAG_INDIRECT_CALL: u8 = 4u8;
 pub const IPRA_FLAG_EXTERN_C: u8 = 8u8;
 pub const IPRA_FLAG_HAS_CERTIFIED_BOUND: u8 = 16u8;
+-- Set only by a target emitter which omitted both automatic entry and exit sequences.
+pub const IPRA_FLAG_FRAMELESS: u8 = 32u8;
 
 ^attrs.layout.base_type(u8)
 ^attrs.layout.width(8)
@@ -402,6 +404,10 @@ impl IpraFnSummary {
             certified_bound_bytes: 0u32,
         }
     }
+
+    pub pure fn proves_frameless(self) -> bool =
+        self.actual_frame_bytes == 0u32
+            and (self.abi_flags'bitvec and IPRA_FLAG_FRAMELESS'bitvec).as(u8) != 0u8;
 
     pub pure fn has_certified_bound(self) -> bool =
         (self.abi_flags'bitvec and IPRA_FLAG_HAS_CERTIFIED_BOUND'bitvec).as(u8) != 0u8;

@@ -128,7 +128,13 @@ where
         let row = f.nodes.get(i).unwrap();
         let (tag, index) = row.element match {
             .file_scope => (0u32, 0u32),
-            .item(x) => (1u32, x.raw_u32()),
+            .item(x) => {
+                -- Expansion appends an owner with new children. Source
+                -- links keep the old node for diagnostics and traversal.
+                let active = f.owner(x);
+                let replaced = if active is o? do { o.node.index() != i } else { false };
+                (replaced.select(5u32, 1u32), x.raw_u32())
+            },
             .expr(x) => (2u32, x.raw_u32()),
             .pattern(x) => (3u32, x.raw_u32()),
             .clause(x) => (4u32, x.as(u8).as(u32)),
@@ -371,7 +377,39 @@ fn valid_edges(f: *FileHir, range: ExtraSlice, limit: usize, .kind: ?HirClauseTa
     true
 }
 
-fn valid_snapshot(f: *FileHir) -> bool {
+-- A fixed template argument may be copied into an existing subtree.
+-- Only expanded files can have these forward edges. Validate every
+-- connected component without using the native stack for deep inputs.
+fn acyclic(f: *FileHir) -> bool {
+    let count = f.nodes.len();
+    var state = Vec<u8>.with_capacity(count);
+    for _ in 0usize..count {
+        state.push(0u8);
+    }
+    var stack = Vec<Tuple<usize, usize>>.new();
+    for root in 0usize..count {
+        continue while state[root].* != 0u8;
+        stack.push((root, 0usize));
+        while stack.pop() is (index, cursor)? do {
+            let range = f.nodes.col_get(.children, index).unwrap();
+            if cursor == range.len_usize() {
+                state[index].* = 2u8;
+                continue;
+            }
+            state[index].* = 1u8;
+            stack.push((index, cursor + 1usize));
+            let child = f.extra[range.start_usize() + cursor].*.as(usize);
+            let mark = state[child].*;
+            return false while mark == 1u8;
+            if mark == 0u8 {
+                stack.push((child, 0usize));
+            }
+        }
+    }
+    true
+}
+
+fn valid_snapshot(f: *FileHir, replaced: Slice<usize>) -> bool {
     let nodes = f.nodes.len();
     if f.root.* is root? do {
         return false while root.index() >= nodes;
@@ -422,11 +460,16 @@ fn valid_snapshot(f: *FileHir) -> bool {
             or not valid_edges(f, o.configs, o.node.index(), .kind = .configuration);
     }
     available = f.extra.len();
+    var prior = 0usize;
+    var forward = false;
     for i in 0usize..nodes {
         let link = f.nodes.get(i).unwrap();
         return false while link.children.len_usize() > available;
         available -= link.children.len_usize();
-        return false while not valid_edges(f, link.children, i);
+        if not valid_edges(f, link.children, i) {
+            return false while replaced.is_empty() or not valid_edges(f, link.children, nodes);
+            forward = true;
+        }
         link.element match {
             .expr(e) => {
                 let row? = f.exprs.get(e.index()) else { return false; }
@@ -451,12 +494,21 @@ fn valid_snapshot(f: *FileHir) -> bool {
                 return false while slot.index() >= f.other_spans.len();
                 if link.element is .item(item) do {
                     let owner? = f.owner(item) else { return false; }
-                    return false while owner.node.index() != i or f.diag_span(owner.node).is_none();
+                    let site? = f.diag_span(owner.node) else { return false; }
+                    if replaced.get(prior) == i {
+                        prior += 1usize;
+                        return false while owner.node.index() <= i;
+                        let active = f.nodes.get(owner.node.index()).unwrap();
+                        return false while active.name != link.name or active.token != link.token
+                            or active.flags != link.flags or f.diag_span(HirNodeId.new(i).unwrap()) != site;
+                    } else {
+                        return false while owner.node.index() != i;
+                    }
                 }
             },
         }
     }
-    true
+    prior == replaced.len() and (not forward or acyclic(f))
 }
 
 pub fn read_hir_words(
@@ -510,6 +562,7 @@ pub fn read_hir_words(
     let nodes = r.count()?;
     return null while nodes > (words.len() - r.pos) / 7usize;
     f.nodes.reserve(nodes);
+    var replaced = Vec<usize>.new();
 
     -- The count check covers the entire fixed-width section. Keep
     -- symbol relocation and child range checks on each decoded link.
@@ -521,6 +574,10 @@ pub fn read_hir_words(
         let element = flags'bitvec[0..16].as(u16) match {
             0u16 => HirElement.file_scope,
             1u16 => HirElement.item(HirItemId.new(index)?),
+            5u16 => {
+                replaced.push(i);
+                HirElement.item(HirItemId.new(index)?)
+            },
             2u16 => HirElement.expr(HirExprId.new(index)?),
             3u16 => HirElement.pattern(HirPatId.new(index)?),
             4u16 => HirElement.clause(HirClauseTag.try_from(index.as(u8))?),
@@ -648,6 +705,6 @@ pub fn read_hir_words(
     let ne = r.spans(f.expr_spans.ref)?;
     let np = r.spans(f.pat_spans.ref)?;
     return null while ne != exprs or np != pats or r.pos != words.len() or r.bad_symbol;
-    return null while not valid_snapshot(f.ref);
+    return null while not valid_snapshot(f.ref, replaced.as_slice());
     f
 }

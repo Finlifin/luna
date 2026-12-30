@@ -73,6 +73,7 @@ use luna_pipeline.{
     HydrationContract,
     IPRA_FLAG_EXTERN_C,
     IPRA_FLAG_FLURRY_FAST,
+    IPRA_FLAG_FRAMELESS,
     IPRA_FLAG_HAS_CERTIFIED_BOUND,
     IpraFnSummary,
     ProductPayload,
@@ -3678,6 +3679,9 @@ where
         ipra_flags = (ipra_flags'bitvec or IPRA_FLAG_HAS_CERTIFIED_BOUND'bitvec).as(u8);
         bound_val = limit;
         header.try_add_contract(HydrationContract.certified_max_frame { bound_bytes: limit })!;
+    if total == 0u32 and gp_cnt == 0usize and vec_cnt == 0usize {
+        ipra_flags = (ipra_flags'bitvec or IPRA_FLAG_FRAMELESS'bitvec).as(u8);
+    }
     }
     header.ipra = IpraFnSummary {
         gpr_clobber_mask: ipra.gpr_clobber_mask,

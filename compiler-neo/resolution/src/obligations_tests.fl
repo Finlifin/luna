@@ -98,7 +98,7 @@ test unresolved_requirements_preserve_the_reason_over_a_blanket {
     let expected = [
         SelectOutcome.unresolved_requirement(.unsupported_fragment),
         SelectOutcome.ambiguous { candidate_count: 2u16 },
-        SelectOutcome.missing_phase { impl_decl: partial_impl, expected: .runtime_phase },
+        SelectOutcome.invalid_image(.InvalidRecord),
         SelectOutcome.unresolved_requirement(.unprovable),
         SelectOutcome.unresolved_requirement(.unsupported_fragment),
     ];
@@ -294,7 +294,7 @@ test trait_arguments_contribute_runtime_delivery_classes {
     std.panic.assert_eq(builder.ref.body.deliveries_slice().len(), 1usize);
 }
 
-test separately_declared_comptime_track_competes_at_the_same_precision {
+test ordinary_specializations_do_not_shadow_an_independent_blanket {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let runtime = id(0u32);
     let staged = id(1u32);
@@ -364,13 +364,12 @@ test separately_declared_comptime_track_competes_at_the_same_precision {
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
     let empty = Vec<TypeRef>.new();
-    let before = overlay.checkpoint();
-    overlay.register(.comptime_trait(runtime), staged);
+
     let hit =
         select_trait_impl(
             pt.ref,
             ty(TermId.ty_i32),
-            runtime,
+            staged,
             empty.as_slice(),
             .comptime_phase,
             overlay.ref,
@@ -390,33 +389,30 @@ test separately_declared_comptime_track_competes_at_the_same_precision {
             ptc.ref,
         );
     std.panic.assert_eq(witness(ordinary), id(2u32));
-    let miss =
+    let fallback =
         select_trait_impl(
             pt.ref,
             ty(TermId.ty_bool),
-            runtime,
+            staged,
             empty.as_slice(),
             .comptime_phase,
             overlay.ref,
             inf.ref,
             ptc.ref,
         );
-    std
-        .panic
-        .assert_eq(miss, SelectOutcome.missing_phase { impl_decl: id(4u32), expected: .comptime_phase });
-    overlay.rollback(before);
+    std.panic.assert_eq(witness(fallback), id(5u32));
     let absent =
         select_trait_impl(
             pt.ref,
-            ty(TermId.ty_i32),
+            ty(TermId.ty_u8),
             runtime,
             empty.as_slice(),
-            .comptime_phase,
+            .runtime_phase,
             overlay.ref,
             inf.ref,
             ptc.ref,
         );
-    std.panic.assert(absent matches .missing_phase { ... });
+    std.panic.assert(absent matches .no_matching_impl);
 }
 
 test later_obligations_share_the_budget_spent_on_earlier_proofs {
@@ -857,7 +853,6 @@ test comptime_clone_for_integer_never_shadows_runtime_integer_clone_blanket {
     var scope = ImplOverlay.new();
     scope.ref.register(.resource(.copy), copy_trait);
     scope.ref.register(.resource(.clone), clone_trait);
-    scope.ref.register(.comptime_trait(clone_trait), comptime_clone);
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
     let empty = Slice<TypeRef>.empty();
@@ -881,7 +876,7 @@ test comptime_clone_for_integer_never_shadows_runtime_integer_clone_blanket {
         select_trait_impl(
             pt.ref,
             ty(TermId.ty_integer),
-            clone_trait,
+            comptime_clone,
             empty,
             .comptime_phase,
             scope.ref,
@@ -897,7 +892,7 @@ test comptime_clone_for_integer_never_shadows_runtime_integer_clone_blanket {
             .unwrap();
     std.panic.assert(int_flags.is_copy and int_flags.is_clone and not int_flags.needs_drop);
 
-    -- Type has ONLY ComptimeClone (no runtime Clone), so runtime query still reports missing_phase.
+    -- The independent ComptimeClone implementation grants no runtime Clone.
     let ty_miss =
         select_trait_impl(
             pt.ref,
@@ -909,12 +904,7 @@ test comptime_clone_for_integer_never_shadows_runtime_integer_clone_blanket {
             inf.ref,
             ptc.ref,
         );
-    std
-        .panic
-        .assert_eq(
-            ty_miss,
-            SelectOutcome.missing_phase { impl_decl: ct_type_clone_impl, expected: .runtime_phase },
-        );
+    std.panic.assert_eq(ty_miss, SelectOutcome.no_matching_impl);
     let ty_flags =
         resources
             .classify_resource_traits(pt.ref, ty(TermId.ty_type), scope.ref, inf.ref, ptc.ref)

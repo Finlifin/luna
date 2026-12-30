@@ -289,8 +289,8 @@ fn bind_supertraits(
     }
 }
 
-fn trait_phase(fc: *Fcu, iface: DeclId, requested: StagePhase) -> StagePhase {
-    if sigs.is_comptime_decl(fc, iface) { .comptime_phase } else { requested }
+fn trait_phase(fc: *Fcu, iface: DeclId, _requested: StagePhase) -> StagePhase {
+    if sigs.is_comptime_decl(fc, iface) { .comptime_phase } else { .runtime_phase }
 }
 
 fn conjuncts(
@@ -2411,7 +2411,8 @@ fn assume_trait_test(
         actual.push(state.component(subject, args.get(i).unwrap()));
     }
     let phase = trait_phase(fc, iface, state.phase());
-    let evidence = state.trial_method(subject, iface, actual.as_slice(), false, .requested = phase)!;
+    let evidence =
+        state.trial_method(subject, iface, actual.as_slice(), false, .requested = phase, .selector = true)!;
     return while evidence.is_some();
     provide_trait<fc>(
         state.input,
@@ -2726,8 +2727,8 @@ test branches_refine_only_the_guarded_type_equality {
 test associated_definitions_prove_method_rows_only_for_their_own_trait_instance {
     var code = 0u16;
     let source =
-        "pure comptime trait Read where S { assoc Err:Type; pure comptime fn read(s:S) -> !Err Self; "
-        "} pure comptime trait Write where T { assoc Err:Type; pure comptime fn write(self) -> !Err "
+        "comptime trait Read where S { assoc Err:Type; pure comptime fn read(s:S) -> !Err Self; "
+        "} comptime trait Write where T { assoc Err:Type; pure comptime fn write(self) -> !Err "
         "T; } comptime impl Write<T> for S where S,T, requires T :- Read<S> { assoc Err:Type = "
         "T.as(Read<S>).Err; pure comptime fn write(self) -> !Err T { T.as(Read<S>).read(self) } } fn "
         "run() {}";
@@ -2738,14 +2739,14 @@ test associated_definitions_prove_method_rows_only_for_their_own_trait_instance 
     -- Reversing receiver and argument changes the projection even though
     -- both complete interface instances are available in the same scope.
     let wrong =
-        "pure comptime trait Read where S { assoc Err:Type; pure comptime fn read(s:S) -> !Err Self; "
-        "} pure comptime trait Write where T { assoc Err:Type; pure comptime fn write(self) -> !Err "
+        "comptime trait Read where S { assoc Err:Type; pure comptime fn read(s:S) -> !Err Self; "
+        "} comptime trait Write where T { assoc Err:Type; pure comptime fn write(self) -> !Err "
         "T; } comptime impl Write<T> for S where S,T, requires T :- Read<S>, requires S :- Read<T> { "
         "assoc Err:Type = S.as(Read<T>).Err; pure comptime fn write(self) -> !Err T { "
         "T.as(Read<S>).read(self) } } fn run() {}";
     std.panic.assert(expr_tests.program(wrong, code.ref) matches error ElabErr.TypeMismatch);
     let cycle =
-        "pure comptime trait Pair { assoc A:Type; assoc B:Type; comptime fn touch(self); } struct Box "
+        "comptime trait Pair { assoc A:Type; assoc B:Type; comptime fn touch(self); } struct Box "
         "{} comptime impl Pair for Box { assoc A:Type = ?B; assoc B:Type = A; pure comptime fn "
         "touch(self) {} } fn run() {}";
     std.panic.assert(expr_tests.program(cycle, code.ref) matches error ElabErr.InvalidDeclaration);
@@ -2754,7 +2755,7 @@ test associated_definitions_prove_method_rows_only_for_their_own_trait_instance 
 test ordinary_associated_type_functions_reduce_only_proven_result_equations {
     var code = 0u16;
     let good =
-        "pure comptime fn Payload(key:Symbol) -> Type where V { V } pure comptime trait View { assoc "
+        "pure comptime fn Payload(key:Symbol) -> Type where V { V } comptime trait View { assoc "
         "Get: pure comptime fn(Symbol) -> Type; pure comptime fn field(self,key:Symbol) -> ?Get(key); "
         "} struct Item where T { data:T, } comptime impl View for Item<T> where T { assoc Get: pure "
         "comptime fn(Symbol) -> Type = Payload<T>; pure comptime fn field(self,key:Symbol) -> "
@@ -2766,7 +2767,7 @@ test ordinary_associated_type_functions_reduce_only_proven_result_equations {
                 .panic("an open ordinary associated family should preserve the captured type {}", code),
     }
     let bad =
-        "pure comptime fn Payload(key:Symbol) -> Type where V { V } pure comptime trait View { assoc "
+        "pure comptime fn Payload(key:Symbol) -> Type where V { V } comptime trait View { assoc "
         "Get: pure comptime fn(Symbol) -> Type; pure comptime fn field(self,key:Symbol) -> ?Get(key); "
         "} struct Item where T { data:T, } comptime impl View for Item<T> where T { assoc Get: pure "
         "comptime fn(Symbol) -> Type = Payload<bool>; pure comptime fn field(self,key:Symbol) -> "
@@ -2777,7 +2778,8 @@ test ordinary_associated_type_functions_reduce_only_proven_result_equations {
 test memory_protocol_uses_the_resolved_definition_through_import_aliases {
     var code = 0u16;
     let source =
-        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "const a_as_cell = .lang_as_cell'builtin; "
+        "^a_as_cell pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
         "mod storage { pub spec fn read(...views: MemoryView) -> MemoryEffect; pub spec fn "
         "separated(x:MemoryView,y:MemoryView) -> bool; } "
@@ -2824,7 +2826,9 @@ test variadic_spec_views_use_checked_origins_without_runtime_collector {
 test copy_from_type_cases_requires_the_marker_in_every_alternative {
     var code = 0u16;
     let defs =
-        "pub trait Clone {} pub trait Copy :- Clone {} "
+        "const a_clone = .lang_clone'builtin; "
+        "const a_copy = .lang_copy'builtin; "
+        "^a_clone pub trait Clone {} ^a_copy pub trait Copy :- Clone {} "
         "struct A {} struct B {} impl Clone for A {} impl Copy for A {} impl Clone for B {} ";
     let access = "fn get(x:*T) -> T where T, requires T == A or T == B, { x.* }";
     let missing = std.fmt.format("{}{}", defs, access);
@@ -3045,7 +3049,8 @@ test nested_inline_type_guards_narrow_both_arms_without_leaking {
 test compound_inline_type_equalities_refine_conjunctions_and_disjunctions {
     var code = 0u16;
     let prelude =
-        "pub trait Copy {} impl Copy for f32 {} impl Copy for u32 {} impl Copy for bool {} "
+        "const a_copy = .lang_copy'builtin; "
+        "^a_copy pub trait Copy {} impl Copy for f32 {} impl Copy for u32 {} impl Copy for bool {} "
         "struct Insets { all: f32, } impl Copy for Insets {} "
         "impl Insets { fn uniform(v: f32) -> Insets { Insets { all: v } } } ";
 

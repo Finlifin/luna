@@ -70,7 +70,7 @@ fn save(pool: *SemanticPool, images: Slice<MappedFlimg>, root: TermId, path: str
         impl_decl: item,
         trait_decl: trait_id,
         subject: root,
-        phase: .two_phase,
+        phase: .runtime,
         assoc_types: args,
         constraints: obligations,
         precision: 2u32,
