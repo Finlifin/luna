@@ -15645,6 +15645,64 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             }
                             let addr_root_local =
                                 actual.and_then(|ae| self.inline_address_local(ae));
+                            // Per `docs/resource-management/reachability.md:40`:
+                            // `PARAMETRIC_ELEM_PROVENANCE_FIELD` transfers the element's external
+                            // view provenance without binding the container's own buffer epoch
+                            // (so `Atomic.load`, `raw.replace`, `Vec.get` extracted elements are
+                            // not invalidated when a closure/mutation touches `*self`!).
+                            // A direct slot reborrow from inline storage has no buffer
+                            // generation of its own. Never erase a generation already
+                            // carried by the input, including one borrowed from a container.
+                            // A pointer returned from a certified slot reborrow can
+                            // be named before the next reborrow. Require the current
+                            // live local node, just as for an immediate address.
+                            let is_direct_inline_root = state
+                                .nodes
+                                .get(adep.node.0 as usize)
+                                .is_some_and(|n| match n.origin {
+                                    ResourceOrigin::Local(l) => {
+                                        state.local_nodes.get(l.index()) == Some(&adep.node)
+                                    }
+                                    ResourceOrigin::Param(_) | ResourceOrigin::EnvParam(_) => true,
+                                    _ => false,
+                                });
+                            let is_slot_reborrow = ptr_ty.is_some_and(|ptr| {
+                                is_inline_slot_reborrow(
+                                    self.pt,
+                                    ptr,
+                                    call_ret_ty,
+                                    &self.view_protocol_traits,
+                                )
+                            });
+                            let declared_slot = SignatureGuarantee::decode(guarantees).any(|g| {
+                                matches!(g, SignatureGuarantee::ReachSlot(slot, path)
+                                    if slot == edge.param_slot && edge.field_index.indices() == Some(path)
+                                        && !edge.field_index.is_deref_value())
+                            });
+                            let slot_only = (declared_slot
+                                || edge.source_kind == ReachSourceKind::ParamSlot
+                                || (edge.field_index == Projection::Whole && is_slot_reborrow))
+                                && edge.strength == DepStrength::Alive
+                                && adep.strength == DepStrength::Alive
+                                && !matches!(adep.field, Projection::DerefPath(_))
+                                && adep.interior_generation.is_none()
+                                && adep.rebind_generation.is_none()
+                                && !adep.indirect_deref
+                                && !adep.loaded_ptr
+                                && !adep.from_connect
+                                && is_direct_inline_root;
+                            // A certified inline slot names the address of storage, not
+                            // every address carried in the value held by that storage.
+                            // Keep its local edge: loaded_view_deps (and the parametric
+                            // element path) will recover the payload on an actual load.
+                            let inline_address = slot_only
+                                && (declared_slot
+                                    || edge.source_kind == ReachSourceKind::ParamSlot)
+                                && !adep.field_aliased
+                                && !adep.explicit_handle
+                                && !adep.env_witness
+                                && adep.abstract_view.is_none()
+                                && type_is_pointer(self.pt.fcu, call_ret_ty);
                             let carried_local = addr_root_local.or_else(|| {
                                 state
                                     .nodes
@@ -15672,6 +15730,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 // validate and propagate those deps without laundering stale epochs!
                                 for cdep in carried {
                                     self.check_dep_valid(state, &cdep, call_expr);
+                                    if inline_address {
+                                        continue;
+                                    }
                                     let mut c_prop = cdep.clone();
                                     if !c_prop.env_witness
                                         && c_prop.interior_generation.is_none()
@@ -15685,48 +15746,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     insert_dep(&mut ret_deps, c_prop);
                                 }
                             }
-                            // Per `docs/resource-management/reachability.md:40`:
-                            // `PARAMETRIC_ELEM_PROVENANCE_FIELD` transfers the element's external
-                            // view provenance without binding the container's own buffer epoch
-                            // (so `Atomic.load`, `raw.replace`, `Vec.get` extracted elements are
-                            // not invalidated when a closure/mutation touches `*self`!).
-                            // A direct slot reborrow from inline storage has no buffer
-                            // generation of its own. Never erase a generation already
-                            // carried by the input, including one borrowed from a container.
-                            let is_direct_inline_root =
-                                addr_root_local.is_some_and(|l| {
-                                    state.local_nodes.get(l.index()) == Some(&adep.node)
-                                }) || state.nodes.get(adep.node.0 as usize).is_some_and(|n| {
-                                    matches!(
-                                        n.origin,
-                                        ResourceOrigin::Param(_) | ResourceOrigin::EnvParam(_)
-                                    )
-                                });
-                            let is_slot_reborrow = ptr_ty.is_some_and(|ptr| {
-                                is_inline_slot_reborrow(
-                                    self.pt,
-                                    ptr,
-                                    call_ret_ty,
-                                    &self.view_protocol_traits,
-                                )
-                            });
-                            let declared_slot = SignatureGuarantee::decode(guarantees).any(|g| {
-                                matches!(g, SignatureGuarantee::ReachSlot(slot, path)
-                                    if slot == edge.param_slot && edge.field_index.indices() == Some(path)
-                                        && !edge.field_index.is_deref_value())
-                            });
-                            let slot_only = (declared_slot
-                                || edge.source_kind == ReachSourceKind::ParamSlot
-                                || (edge.field_index == Projection::Whole && is_slot_reborrow))
-                                && edge.strength == DepStrength::Alive
-                                && adep.strength == DepStrength::Alive
-                                && !matches!(adep.field, Projection::DerefPath(_))
-                                && adep.interior_generation.is_none()
-                                && adep.rebind_generation.is_none()
-                                && !adep.indirect_deref
-                                && !adep.loaded_ptr
-                                && !adep.from_connect
-                                && is_direct_inline_root;
                             if slot_only
                                 && let Some(ptr) = ptr_ty
                                 && let semantic_pool::TermData::Pointer(slot_ty) =
