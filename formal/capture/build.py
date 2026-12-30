@@ -68,7 +68,7 @@ def prepare(directory):
 
 def guarded(compiler, args, **kwargs):
     subprocess.run([sys.executable, '-B', ROOT / 'development/luna_safe.py',
-                    '--timeout', '600', '--max-rss-mib', '9216', '--min-avail-mib', '12288',
+                    '--timeout', '1200', '--max-rss-mib', '9216', '--min-avail-mib', '12288',
                     '--kill-avail-mib', '6144', '--luna-bin', compiler, '--', *args],
                    cwd=ROOT, check=True, stdin=subprocess.DEVNULL, **kwargs)
 

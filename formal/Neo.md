@@ -8,7 +8,7 @@
 
 1. [Capture](Flurry/Neo/Pipeline/Capture.lean) 的 `Example.source_to_fetched` 使用单参数 u64 恒等函数。输入有 IIR 热列和 Flow 热冷列、区域、状态端口及返回包。两份样例由手工构造。符号、池、类型环境、源位置和外部服务由调用者提供。
 2. [Replay](Flurry/Neo/Pipeline/Replay.lean) 的 `replay` 检查程序，从入口递归降码，核对中端变换，按单元选择 TPDE 或 Mach，再对静态映像的入口字节做逐字节回读。失败和深度耗尽都不会生成可运行产物。匹配多个快照时严格比较列表长度，禁止遗失末尾的变换。
-3. [Identity](Flurry/Neo/Pipeline/Identity.lean) 的 `fetched` 给出 x86-64 的 `48 89 f8 c3` 和 AArch64 的 `c0 03 5f d6`。这两个字节串是模型计算的预期结果，尚无编译器实测。入口按函数调用解释，调用者已完成栈与返回地址准备。这里使用无栈访问的函数体，未建模内核进程入口。
+3. [Identity](Flurry/Neo/Pipeline/Identity.lean) 的 `fetched` 给出 x86-64 的 `48 89 f8 c3` 和 AArch64 的 `c0 03 5f d6`。这两个字节串也出现在下文实测的 max-opt 产物中。TPDE 实际还会生成跳转或栈帧指令。入口按函数调用解释，调用者已完成栈与返回地址准备。这里使用无栈访问的函数体，未建模内核进程入口。
 4. [Refinement](Flurry/Neo/Pipeline/Refinement.lean) 的 `Witness.host_refines` 对任意初始内存及满足 `x + y < 2^64` 的两个无符号参数，比较检查加法与两份给定的已分配 Mach 叶函数。它没有从选择器和分配器推导出这两份函数。[Witness](Flurry/Neo/Pipeline/Witness.lean) 保留了最大值加一的反例。缺少范围证明时，回绕加法无法交付源端所要求的溢出陷阱。
 5. [Preservation](Flurry/Neo/Pipeline/Preservation.lean) 中 `replay_facts` 只提取实际成功路径上的事实。`conditional_preservation` 还要求为降码、优化、选择、每个非恒等 Mach 变换及发码提供模拟关系。TPDE 路径需要证明区域投影正确和字节执行实现符号产品。`BackendProof` 将义务绑定到本次请求、目标和产物。仅有快照相等、表项一致或结构检查通过，均不能交付这些证明。
 
@@ -80,4 +80,20 @@ lake env lean -j1 -M3072 -DwarningAsError=true NeoAudit.lean
 
 审计按定义所在的模块筛选定理，包含私有声明和 Lean 自动生成的引理。传递依赖只使用 `propext`、`Classical.choice`、`Quot.sound`。审计还逐项输出关键定理的公理依赖。声明数量不衡量后端覆盖率，带前提的定理仍需逐项证明其前提。
 
-下一步需要从 Neo 同一次编译采集已提交的 IIR、Flow 和 Mach 列快照及代码字节，核对 `Snapshot.check`，再逐项消除 `Obligations` 的前提。当前缺少这个真实采集器。面向阅读的 dump 会丢失列信息，不能用作无损输入。
+## 从同一次 Neo 编译读回产物
+
+在仓库根目录运行以下命令。构建脚本复制私有源码树，在已提交的列上采样。它会检查插入点，保留生产编译器源码，使用 luna_safe.py 限制内存与运行时间。
+
+```sh
+python3 -B formal/capture/build.py target/cargo/release/luna formal/.lake/recording
+python3 -B formal/capture/record.py formal/.lake/recording/luna formal/capture/leaf.fl identity x86_64 > formal/.lake/recording/AMD64.lean
+python3 -B formal/capture/test_record.py
+```
+
+换成 aarch64 可采集另一目标。默认使用 max-opt 和 -O 1。追加 `--group Unoptimized -O 0` 生成独立命名空间。每次使用新工程缓存，`--sysroot-cache DIR` 仅复制已有 sysroot 镜像与索引，防止工程缓存命中导致采集点被跳过。源码版本、sysroot 与目标影响列内编号，复现时应比较完整文件。
+
+[Recorded.verified](Flurry/Neo/Recorded/Proof.lean) 对两次 Linux 编译分别证明了原始 IIR 解码、整图降码、优化前后 Flow 行为、Mach 顺序与分配检查、发码和 ELF 符号读回。优化前后的 Flow 有一个 unit 节点从执行列表中删除，保留死标记。中端只采集了首尾两图，证明覆盖净效果。对任意合法 u64 参数和初始内存，函数返回相同值且内存不变。[RecordedMach](Flurry/Neo/Pipeline/RecordedMach.lean) 对同一条路径的每份 Mach 快照证明行为，分配后按实际寄存器位置解释。移动消除后继续按虚拟号解释会阻塞。
+
+[Unoptimized.verified](Flurry/Neo/Recorded/Unoptimized/Proof.lean) 使用另一次真实编译。零优化下中端为空，因此可以检查完整的 Snapshot.check 和 replay。它通过最终字节相等复用目标执行证明。两个拒绝例覆盖缺失 Mach 路径与截断函数体。
+
+采集器限制为受支持的单元和单代码段、无重定位的函数。模式表、带类型实参的特化和部分环境投递仍会被拒绝。采集器和编译器本身不在 Lean 的可信证明范围内。函数调用约定、入口参数和符号体有明确边界，以上结论不覆盖完整进程启动或任意源程序。

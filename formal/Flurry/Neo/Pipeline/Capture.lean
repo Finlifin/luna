@@ -163,7 +163,7 @@ def lowered : Flow.Columns.Image :=
       {opcode := 16, flags := {}, isPacket := false, reserved := 0, region := 0, ty := 8, data := 0},
       {opcode := 10, flags := {}, isPacket := true, reserved := 0, region := 0,
        ty := 22, data := 6 + 9 * 2^32}]
-    cold := [{span := (0,0)}, {span := (0,0)}]
+    cold := [{span := Flow.syntheticSpan}, {span := Flow.syntheticSpan}]
     regions := [{kind := 3, purity := 5, args := ⟨0,1⟩, results := ⟨1,1⟩,
                  stateIn := ⟨2,1⟩, stateOut := ⟨3,1⟩, nodes := ⟨4,2⟩}]
     extra := [0,0,0,0,0,1, 1,0,0,0,0,0,0,0,0]

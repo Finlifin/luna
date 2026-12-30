@@ -25,7 +25,7 @@ def graphRows : Flow.Columns.Image :=
        region := 0, ty := 22, data := 8 + 9 * 2^32},
       {opcode := 10, flags := {}, isPacket := true, reserved := 0, region := 0,
        ty := 22, data := 17 + 9 * 2^32}]
-    cold := [{span := (0,0)}, {span := (0,0), origin := 2}, {span := (0,0)}]
+    cold := [{span := Flow.syntheticSpan}, {span := Flow.syntheticSpan, origin := 2}, {span := Flow.syntheticSpan}]
     regions := [{kind := 3, purity := 5, args := ⟨0,2⟩, results := ⟨2,1⟩,
                  stateIn := ⟨3,1⟩, stateOut := ⟨4,1⟩, nodes := ⟨5,3⟩}]
     extra := [0,1,0x40000001,0,0,0,1,2, 2,0,1,0,0,1,22,0,0, 1,0,0,0,0x40000001,0,0,0,0]

@@ -3,6 +3,7 @@ from collections import deque
 from pathlib import Path
 import argparse
 import re
+import shutil
 import tempfile
 
 import flow
@@ -79,7 +80,7 @@ def product(rows):
     return bytes(values)
 
 
-def render(trace, binary, symbol, arch):
+def render(trace, binary, symbol, arch, group=None):
     if not re.fullmatch('[a-zA-Z_][a-zA-Z_0-9]*', symbol):
         raise ValueError('expected a plain symbol name')
     records = sections(trace)
@@ -115,6 +116,10 @@ def render(trace, binary, symbol, arch):
         pairs = ', '.join(f'({PASSES[p]}, {v})' for p, v in changes[1:])
         path = f'.mach {changes[0][1]} [{pairs}]'
     suffix = 'AMD64' if arch == 'x86_64' else 'ARM64'
+    if group is not None:
+        if not re.fullmatch('[A-Z][a-zA-Z0-9]*', group):
+            raise ValueError('expected a namespace identifier')
+        suffix = group + '.' + suffix
     ns = 'Flurry.Neo.Recorded.' + suffix
     decls = '\n\n'.join(f'def {ref} : Mach.Raw.MachFunc :=\n  {expr}' for expr, ref in images.items())
     return f'''import Flurry.Neo.Flow.Capture
@@ -154,21 +159,30 @@ end {ns}
 '''
 
 
-def record(compiler, source, symbol, arch, backend, level):
+def record(compiler, source, symbol, arch, backend, level, group=None, sysroot_cache=None):
+    (ROOT / 'formal/.lake').mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="neo-record-", dir=ROOT / 'formal/.lake') as tmp:
+        # Project receipts can bypass the instrumented code generator.
+        # Seed only sysroot data and never write into the supplied directory.
+        cache = Path(tmp) / 'cache'
+        cache.mkdir()
+        if sysroot_cache is not None:
+            for item in sysroot_cache.iterdir():
+                if item.name.endswith(('.up.flimg', '.up.flres', '.sysroot.flst')):
+                    shutil.copyfile(item, cache / item.name)
         dest = Path(tmp) / 'program'
         log = Path(tmp) / 'trace'
         with log.open('wb') as stream:
             try:
                 guarded(compiler, ['build', source, '-Z', f'backend={backend}', '-O', str(level),
                         '-j', '1', '--target', arch + '-linux', '--sysroot', ROOT / 'library',
-                        '--cache-dir', Path(tmp) / 'cache', '-o', dest], stderr=stream)
+                        '--cache-dir', cache, '-o', dest], stderr=stream)
             finally:
                 import sys
                 for line in log.read_text().splitlines():
                     if not line.startswith('NEO '):
                         print(line, file=sys.stderr)
-        return render(log.read_text(), dest.read_bytes(), symbol, arch)
+        return render(log.read_text(), dest.read_bytes(), symbol, arch, group)
 
 
 if __name__ == '__main__':
@@ -179,6 +193,9 @@ if __name__ == '__main__':
     parser.add_argument('arch', choices=ARCHES)
     parser.add_argument('--backend', choices=('max-opt', 'tpde'), default='max-opt')
     parser.add_argument('-O', type=int, choices=range(4), default=1)
+    parser.add_argument('--sysroot-cache', type=Path)
+    parser.add_argument('--group', help='optional Lean namespace for a second capture')
     args = parser.parse_args()
     print(record(args.compiler.resolve(), args.source.resolve(), args.symbol,
-                 args.arch, args.backend, args.O), end='')
+                 args.arch, args.backend, args.O,
+                 args.group, args.sysroot_cache), end='')

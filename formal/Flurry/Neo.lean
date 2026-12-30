@@ -28,3 +28,5 @@ import Flurry.Neo.Schedule.Semantics
 import Flurry.Neo.ARM.CheckedMulRefinement
 import Flurry.Neo.Flow.Capture
 import Flurry.Neo.Hydrate.ELFRead
+import Flurry.Neo.Recorded.Proof
+import Flurry.Neo.Recorded.Unoptimized.Proof

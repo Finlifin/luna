@@ -45,3 +45,6 @@ run_cmd do
 #print axioms Flurry.Neo.Pipeline.finish_refines
 #print axioms Flurry.Neo.Hydrate.ELFRead.fetch_mapped
 #print axioms Flurry.Neo.Hydrate.ELFRead.fetch_origin
+#print axioms Flurry.Neo.Recorded.verified
+#print axioms Flurry.Neo.Pipeline.RecordedMach.elided_virtual_blocks
+#print axioms Flurry.Neo.Recorded.Unoptimized.verified

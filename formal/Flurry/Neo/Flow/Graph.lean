@@ -131,6 +131,10 @@ theorem Packet.exit_control (p : Packet) (kind : EarlyExitKind) :
     ({ p with aux := [0, 0, 0, kind.code] } : Packet).exitKind = some kind := by
   cases kind <;> rfl
 
+/-- Neo base/src/span.fl reserves this pair for ItemRelSpan.SYNTHETIC.
+A zero-length span at byte zero is an ordinary source location. -/
+def syntheticSpan : Nat × Nat := (2^32 - 1, 2^32 - 2)
+
 structure Node where
   op : Op
   region : Nat := 0
@@ -142,7 +146,7 @@ structure Node where
   dialectOp : Option Nat := none
   proofTag : Nat := 0
   env : Nat := 0
-  span : Nat × Nat := (0, 0)
+  span : Nat × Nat := syntheticSpan
   deriving DecidableEq, Repr, Inhabited
 
 def Node.inputs (n : Node) : List Val := (n.packet.getD {}).inputs
