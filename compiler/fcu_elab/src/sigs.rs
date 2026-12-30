@@ -4725,6 +4725,7 @@ pub fn eval_type_expr(
                     OwnedExprKind::SelfValue => Some("self"),
                     OwnedExprKind::ResolvedClauseParam(name, _)
                     | OwnedExprKind::ResolvedFnParam(name, _)
+                    | OwnedExprKind::ResolvedLocal(name, _)
                     | OwnedExprKind::UnresolvedIdent(name) => Some(name.as_str()),
                     _ => sig_expr_head_name(file, *base_expr),
                 };

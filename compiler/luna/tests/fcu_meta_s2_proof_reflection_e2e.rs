@@ -631,6 +631,43 @@ fn main() -> i32 {
 }
 
 #[test]
+fn stage2_local_reflection_receiver_supplies_runtime_call_type_argument() {
+    let src = r#"
+struct Row {
+    number: i64,
+    enabled: bool,
+}
+
+fn sample(comptime T: Type) -> T {
+    inline when {
+        T == i64 => 51i64,
+        T == bool => true,
+        else => meta.compilation.err("unexpected field type"),
+    }
+}
+
+fn make(comptime T: Type) -> ?T {
+    const fields = T.fields();
+    var builder = meta.StructInit<T>.new();
+    inline for i in 0..fields.len() {
+        const member = fields.get(i) match {
+            field? => field,
+            null => meta.compilation.err("missing field"),
+        }
+        builder.put(member, sample(member.Type()));
+    }
+    builder.finish()
+}
+
+fn main() -> i32 {
+    let row? = make(Row) else { return 1i32; }
+    if row.number == 51i64 and row.enabled { 0i32 } else { 2i32 }
+}
+"#;
+    assert_eq!(build_and_run("s2_local_reflection_receiver", src), 0);
+}
+
+#[test]
 fn stage2_variant_of_unified_reflect_enum_and_union_e2e() {
     let src = r#"
 enum Msg {
