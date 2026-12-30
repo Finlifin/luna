@@ -85,3 +85,8 @@ run_cmd do
 #print axioms Flurry.Neo.Recorded.Darwin.linked_sum
 #print axioms Flurry.Neo.Recorded.Darwin.reject_legacy
 #print axioms Flurry.Neo.Recorded.Darwin.branch
+#print axioms Flurry.Neo.Recorded.Recovery.complete
+#print axioms Flurry.Neo.Recorded.Recovery.sound
+#print axioms Flurry.Neo.Recorded.Recovery.unique
+#print axioms Flurry.Neo.Recorded.Recovery.identity
+#print axioms Flurry.Neo.Recorded.Recovery.from_recording
