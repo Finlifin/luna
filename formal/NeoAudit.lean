@@ -71,3 +71,9 @@ run_cmd do
 #print axioms Flurry.Neo.Recorded.Sum.reject_new_operand
 #print axioms Flurry.Neo.Recorded.Sum.reject_cold_change
 #print axioms Flurry.Neo.Recorded.reject_live
+#print axioms Flurry.Neo.Pipeline.Endpoint.allocation
+#print axioms Flurry.Neo.Pipeline.Endpoint.sound
+#print axioms Flurry.Neo.Pipeline.Endpoint.reject_missing_mach
+#print axioms Flurry.Neo.Recorded.leaf_verified
+#print axioms Flurry.Neo.Recorded.reject_ambiguous_entry
+#print axioms Flurry.Neo.Recorded.Sum.via_capture

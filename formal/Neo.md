@@ -122,6 +122,8 @@ python3 -B formal/capture/test_record.py
 
 [DeadUnit.validate](Flurry/Neo/FlowOpt/DeadUnit.lean) 从优化前图自行读取调度表、算术行与末尾返回。它检查单区域的首个 const_unit 未被读取，并要求优化后仅改变该节点的 dead 位、调度与失效 epoch。[ScalarRun.run](Flurry/Neo/FlowOpt/ScalarRun.lean) 逐步证明余下任意长度的标量算术和返回，保留首次失败原因、内存和轨迹。证明允许时钟和寄存器文件不同，因此检查器排除了时钟读取、弱原子操作和其他服务调用。[实测应用与拒绝例](Flurry/Neo/Recorded/Optimized.lean) 覆盖恒等函数与加法，保留整图冷列比较。该结论覆盖两个采集点之间的净变化，未推断中间各个 pass 的图。
 
+[Endpoint.check](Flurry/Neo/Pipeline/Endpoint.lean) 把原始 IIR 解码、带位置的降码、两张实测 Flow 图、净变化验证、全部 Mach 记录、发码和按符号读回放在同一检查中。ELF 使用目标架构和符号，Darwin ARM64 使用带下划线的符号和已生成的字节数。检查成功可提取寄存器分配证书。另由 Chain 沿实测顺序逐个证明 Mach 执行视图之间的精化，覆盖重复出现的快照。[leaf_verified 和 Sum.via_capture](Flurry/Neo/Recorded/Endpoint.lean) 对 O1 的三种主机目标分别给出了完整组合，恒等函数接受任意 u64，加法精确原始终止原因要求结果可表示。证明入口是叶函数的调用 ABI，未覆盖进程启动代码、操作系统加载器或前端构造证书的过程。
+
 要重采集并比较全部受版本控制的样例，可在仓库根目录运行以下命令。可选参数 `--sysroot-cache DIR` 指向一个含各目标配套镜像的只读缓存目录。检查器每次编译使用独立的临时工程缓存。它不会运行生成的程序。
 
 ```sh
