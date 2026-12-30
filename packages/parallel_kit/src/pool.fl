@@ -115,7 +115,8 @@ where
         use std.mem.alloc_binding as { A = G, alloc = ga },
         outcomes self.submit_effect(ga, group'cell, group'reach),
     {
-        self.submit(group, ranked)
+        var batch = group;
+        self.run_batch(batch.ref, .ranked = ranked)
     }
 
     -- Longest processing time first. Each weight belongs to the job
@@ -125,22 +126,33 @@ where
         use std.mem.alloc_binding as { A = G, alloc = ga },
         outcomes self.lpt_effect(ga, group'cell, group'reach, weights),
     {
-        let order = lpt_order<A, alloc>(group.jobs.len(), weights, group.cancelled)!;
+        var batch = group;
+        self.try_run_batch_lpt(batch.ref, weights)
+    }
+
+    -- Order a reusable batch before lending any job to the workers.
+    -- A malformed permutation or allocation failure leaves it intact.
+    pub fn try_run_batch_lpt(*self, group: *TaskGroup<T, .A = G, .allocator = ga>, weights: Slice<u32>) -> ![AllocErr, PoolErr] GroupStats
+    where
+        use std.mem.alloc_binding as { A = G, alloc = ga },
+        requires separated(self, group),
+        outcomes self.lpt_effect(ga, group, group'reach, weights) and kill(group.jobs.live_view()),
+    {
+        let order = lpt_order<A, alloc>(group.jobs.len(), weights, group.cancelled.*)!;
 
         -- Apply each cycle once before lending the jobs. Workers never
         -- borrow the temporary permutation or the caller's weight slice.
-        var ranked = group;
         for i in 0usize..order.len() {
             var dest = i;
             while order[dest].* != i {
                 let src = order[dest].*;
                 order[dest].* = dest;
-                let _ = ranked.jobs.swap(dest, src);
+                let _ = group.jobs.swap(dest, src);
                 dest = src;
             }
             order[dest].* = dest;
         }
-        self.submit(ranked, true)
+        self.run_batch(group, .ranked = true)
     }
 
     pub fn run_lpt(*self, group: TaskGroup<T, .A = G, .allocator = ga>, weights: Slice<u32>) -> !DecideAllocErr(alloc) !PoolErr GroupStats
@@ -157,26 +169,28 @@ where
         }
     }
 
-    fn submit(*self, group: TaskGroup<T, .A = G, .allocator = ga>, prioritized: bool) -> !PoolErr GroupStats
+    -- Synchronous borrowed submission. Keep the allocation for the next
+    -- wave, but retire skipped jobs on the coordinator after every join,
+    -- including cancellation and rejection by a busy or closed pool.
+    pub fn run_batch(*self, group: *TaskGroup<T, .A = G, .allocator = ga>, .ranked: bool = false) -> !PoolErr GroupStats
     where
         use std.mem.alloc_binding as { A = G, alloc = ga },
-        outcomes self.submit_effect(ga, group'cell, group'reach),
+        outcomes self.submit_effect(ga, group, group'reach) and kill(group.jobs.live_view()),
     {
-        var jobs = group.jobs;
-        let count = jobs.len();
-
-        -- Transfer the initialized slots, retaining only the allocation here.
-        -- No worker accesses the allocator. Both rejection and completion
-        -- return all slots initialized (a claimed slot contains null).
+        let count = group.jobs.len();
         let slots = unsafe {
-            let addr = jobs.as_addr();
-            jobs.set_len(0usize);
+            let addr = group.jobs.as_addr();
+            group.jobs.set_len(0usize);
             JobSlots<T>.new(addr, count)
         }
-        let result = self.shared.as_ptr().execute(self.lanes.as_slice(), slots, group.cancelled, prioritized);
+        let result = self.shared.as_ptr().execute(self.lanes.as_slice(), slots, group.cancelled.*, ranked);
+        -- A claimed slot now holds null. Unclaimed slots still own their
+        -- original task. Restore the full initialized prefix before clear.
         unsafe {
-            jobs.set_len(count);
+            group.jobs.set_len(count);
         }
+        group.jobs.clear();
+        group.cancelled.* = false;
         result
     }
 

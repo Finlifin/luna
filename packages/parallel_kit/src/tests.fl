@@ -567,3 +567,29 @@ test chunked_multiworker_cancellation_accounts_and_drops_all_tasks {
     pool.close().unwrap();
     check(retired.strong_count() == 1usize);
 }
+
+test borrowed_batches_reuse_storage_and_retire_every_job_on_join {
+    let target = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
+    var pool = ThreadPool<Add>.new(3usize)! { _ => std.process.abort(), }
+    var group = TaskGroup<Add>.new();
+    let weights = [2u32, 1u32];
+    for i in 0usize..5usize {
+        group.push(Add { target: replicate(target.ref), value: 2usize });
+        group.push(Add { target: replicate(target.ref), value: 1usize });
+        let storage = group.jobs.as_addr();
+        if i == 0usize {
+            check(pool.try_run_batch_lpt(group.ref, Slice<u32>.empty()) matches error PoolErr.InvalidRange);
+            check(group.len() == 2usize);
+            group.cancel();
+        }
+        let stats = pool.try_run_batch_lpt(group.ref, weights.as_slice())! { _ => std.process.abort(), }
+        check(stats.cancelled() == (i == 0usize));
+        check(group.len() == 0usize and group.jobs.as_addr() == storage);
+        check(target.strong_count() == 1usize);
+        check(unsafe { target.as_ptr() }.load(AtomicOrdering.acquire) == i * 3usize);
+    }
+    pool.close().unwrap();
+    group.push(Add { target: replicate(target.ref), value: 1usize });
+    check(pool.run_batch(group.ref) matches error PoolErr.Closed);
+    check(group.len() == 0usize and target.strong_count() == 1usize);
+}
