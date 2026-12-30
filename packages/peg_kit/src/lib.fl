@@ -1,0 +1,71 @@
+{-
+    `lang.flurry.packages.peg_kit` — Compile-time staged PEG parser generator
+    with SIMD/SWAR/PEXT specialization, `@climb` precedence climbing, compact
+    16-byte flat Arena CST, zero-overhead `comptime trace: bool` replay
+    diagnostics with Ariadne rendering, and Tier 2 `parser_protocol` support.
+-}
+use comptime_eval;
+use ct_grammar;
+use ct_opt;
+use doc;
+use engine;
+use errors;
+use kernels;
+use matcher;
+use tests;
+use types;
+
+-- Core handles, budgets, streaming events & optimization summaries
+pub use types.{
+    PEG_TOKEN_ATOMIC,
+    PEG_TOKEN_CLIMB_INFIX,
+    PEG_TOKEN_CLIMB_POSTFIX,
+    PEG_TOKEN_CLIMB_PREFIX,
+    PEG_TOKEN_COMMITTED,
+    PEG_TOKEN_ENTER,
+    PEG_TOKEN_EXIT,
+    PegBudget,
+    PegNodeId,
+    PegOptSummary,
+    PegParseSummary,
+    PegRuleId,
+    PegTokenSpan,
+    on_peg_token,
+}
+
+-- Errors, diagnostics & Tier 2 HandleError adaptor
+pub use errors.{PegDiagnostic, PegErr, PegErrToParseErrAdaptor, PegGrammarDiagnostic, PegGrammarErr, peg_err_to_parse_err}
+
+-- Compile-time grammar inspection, validation & static output typing
+pub use ct_opt.{PegOutputType, peg_has_rule, peg_is_valid, peg_is_zero_alloc, peg_opt_summary, validate_peg_grammar}
+
+-- Layer A/B/C execution & diagnostic replay APIs
+pub use engine.{
+    check_peg,
+    check_peg_prefix,
+    diagnose_peg,
+    is_peg_match,
+    parse_peg,
+    parse_peg_doc,
+    parse_peg_doc_into,
+    parse_peg_recovering,
+    scan_peg_stream,
+}
+
+-- Layer B `TuplePatternView` matcher
+pub use matcher.PegMatcher;
+
+-- Layer C 16B flat Arena CST
+pub use doc.{
+    NODE_KIND_ATOMIC,
+    NODE_KIND_CLIMB_INFIX,
+    NODE_KIND_CLIMB_OP,
+    NODE_KIND_CLIMB_POSTFIX,
+    NODE_KIND_CLIMB_PREFIX,
+    NODE_KIND_NORMAL,
+    PegCompactNode,
+    PegDoc,
+}
+
+-- Layer D compile-time evaluator & Tier 2 `parser_protocol` engine
+pub use comptime_eval.{CtPegFieldEdge, CtPegNode, CtPegTreeEntry, StagedPeg, comptime_parse_peg, comptime_parse_peg_prefix}

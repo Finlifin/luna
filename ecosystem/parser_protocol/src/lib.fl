@@ -17,7 +17,7 @@ pub use errors.ParseErr;
 pub use location.TextLocation;
 pub use trace.{DiagnosticTrace, ExpectedToken, TraceRecorder, trace_cursor_step, trace_step}
 pub use traits.{AllocParser, DiagnosticCursor, ErrorRecoveringParser, Parser, StreamingParser, TokenSource}
-pub use types.{Associativity, CursorCheckpoint, ParseCursor, ParseDiagnostic, ParseSpan, ParseStep, PrecedenceLevel}
+pub use types.{Associativity, ComptimeParseCursor, CursorCheckpoint, ParseCursor, ParseDiagnostic, ParseSpan, ParseStep, PrecedenceLevel}
 
 pub mod attrs {
     pub use .domain_attrs.{grammar, precedence, skip_whitespace, token_alias}

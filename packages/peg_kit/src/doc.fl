@@ -1,0 +1,281 @@
+use parser_protocol.ParseSpan;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use types.{PegNodeId, PegRuleId}
+
+{-
+    Compact 16-byte flat Arena Concrete Syntax Tree (`PegDoc<.A, quote .allocator>`).
+
+    Storage layout:
+    - `PegCompactNode` (16 bytes exact):
+        `rule_and_kind: u16`  (low 13 bits = rule index `0..8191`, high 3 bits = node kind)
+        `child_count: u16`    (`0..65534` inline count; `65535` overflows to `large_counts`)
+        `start: u32`          (byte start offset into input)
+        `len: u32`            (byte length in input)
+        `child_start: u32`    (offset into flat `children: Vec<PegNodeId>`)
+    - `children`: contiguous `Vec<PegNodeId>` (4 bytes per child edge)
+    - `fields`: sparse `Vec<PegFieldEntry>` mapping `(parent, field_name_idx) -> child`
+    - `rule_names` / `field_names`: borrowed static slices from grammar metadata
+
+    `PegDoc` is an owning heap container and intentionally does NOT implement
+    `AsCell`; borrowed slices expose explicit `&self.nodes_view()` reachability.
+-}
+pub const NODE_KIND_NORMAL: u16 = 0u16;
+pub const NODE_KIND_ATOMIC: u16 = 1u16;
+pub const NODE_KIND_CLIMB_INFIX: u16 = 2u16;
+pub const NODE_KIND_CLIMB_PREFIX: u16 = 3u16;
+pub const NODE_KIND_CLIMB_POSTFIX: u16 = 4u16;
+pub const NODE_KIND_CLIMB_OP: u16 = 5u16;
+
+const RULE_MASK: u16 = 0x1FFFu16;
+const KIND_SHIFT: u32 = 13u32;
+const LARGE_COUNT_TAG: u16 = u16.MAX;
+
+pub struct PegCompactNode {
+    rule_and_kind: u16,
+    child_count: u16,
+    start: u32,
+    len: u32,
+    child_start: u32,
+}
+
+derive Clone, Copy, Eq, Debug for PegCompactNode;
+
+impl PegCompactNode {
+    pub pure fn new(rule_idx: u16, kind: u16, start: u32, len: u32, child_start: u32, child_count: u16) -> Self {
+        let packed = builtin.math.bit_or(builtin.math.bit_and(rule_idx, RULE_MASK), kind.wrapping_shl(KIND_SHIFT));
+        PegCompactNode { rule_and_kind: packed, child_count: child_count, start: start, len: len, child_start: child_start }
+    }
+
+    pub pure fn rule_raw(self) -> u16 = builtin.math.bit_and(self.rule_and_kind, RULE_MASK);
+
+    pub pure fn kind(self) -> u16 = self.rule_and_kind.wrapping_shr(KIND_SHIFT);
+}
+
+struct PegFieldEntry {
+    parent_raw: u32,
+    child_raw: u32,
+    name_idx: u32,
+}
+
+derive Clone, Copy, Eq, Debug for PegFieldEntry;
+
+struct PegLargeCountEntry {
+    node_raw: u32,
+    count: usize,
+}
+
+derive Clone, Copy, Eq, Debug for PegLargeCountEntry;
+
+pub struct PegDoc
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    nodes: Vec<PegCompactNode, .A = A, .allocator = allocator>,
+    children: Vec<PegNodeId, .A = A, .allocator = allocator>,
+    fields: Vec<PegFieldEntry, .A = A, .allocator = allocator>,
+    large_counts: Vec<PegLargeCountEntry, .A = A, .allocator = allocator>,
+    rule_names: Vec<str, .A = A, .allocator = allocator>,
+    field_names: Vec<str, .A = A, .allocator = allocator>,
+    root: ?PegNodeId,
+}
+
+impl PegDoc<.A = A, .allocator = allocator>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote allocator: lift *A,
+{
+    pub spec fn nodes_view(*self) -> MemoryView {
+        union_view(union_view(self.nodes.buffer(), self.children.buffer()), self.rule_names.buffer())
+    }
+
+    pub spec fn buffers_view(*self) -> MemoryView {
+        union_view(
+            union_view(union_view(self.nodes.buffer(), self.children.buffer()), union_view(self.fields.buffer(), self.large_counts.buffer())),
+            union_view(self.rule_names.buffer(), self.field_names.buffer()),
+        )
+    }
+
+    pub fn new() -> Self {
+        PegDoc<.A = A, .allocator = allocator> {
+            nodes: Vec<PegCompactNode, .A = A, .allocator = allocator>.new(),
+            children: Vec<PegNodeId, .A = A, .allocator = allocator>.new(),
+            fields: Vec<PegFieldEntry, .A = A, .allocator = allocator>.new(),
+            large_counts: Vec<PegLargeCountEntry, .A = A, .allocator = allocator>.new(),
+            rule_names: Vec<str, .A = A, .allocator = allocator>.new(),
+            field_names: Vec<str, .A = A, .allocator = allocator>.new(),
+            root: null,
+        }
+    }
+
+    pub fn clear(*self)
+    where
+        outcomes modify(self) and read(.heap) and system() and kill(self.buffers_view()),
+    {
+        self.nodes.clear();
+        self.children.clear();
+        self.fields.clear();
+        self.large_counts.clear();
+        self.rule_names.clear();
+        self.field_names.clear();
+        self.root.* = null;
+    }
+
+    fn try_push_rule_name(*self, name: str) -> !AllocErr void {
+        self.rule_names.try_push(name)
+    }
+
+    fn try_push_field_name(*self, name: str) -> !AllocErr void {
+        self.field_names.try_push(name)
+    }
+
+    fn set_root(*self, root: ?PegNodeId) {
+        self.root.* = root;
+    }
+
+    pub fn root_id(*self) -> ?PegNodeId = self.root.*;
+
+    pub fn node_count(*self) -> usize = self.nodes.len();
+
+    fn children_len(*self) -> usize = self.children.len();
+
+    fn fields_len(*self) -> usize = self.fields.len();
+
+    fn large_counts_len(*self) -> usize = self.large_counts.len();
+
+    fn truncate_state(*self, nodes_len: usize, children_len: usize, fields_len: usize, large_len: usize) {
+        self.nodes.truncate(nodes_len);
+        self.children.truncate(children_len);
+        self.fields.truncate(fields_len);
+        self.large_counts.truncate(large_len);
+    }
+
+    fn try_push_child(*self, child: PegNodeId) -> !AllocErr void {
+        self.children.try_push(child)
+    }
+
+    fn try_push_field(*self, parent: PegNodeId, child: PegNodeId, name_idx: u32) -> !AllocErr void {
+        self.fields.try_push(PegFieldEntry { parent_raw: parent.raw(), child_raw: child.raw(), name_idx: name_idx })
+    }
+
+    fn try_push_node(*self, rule_idx: u16, kind: u16, start: usize, len: usize, child_start: usize, child_count: usize) -> !AllocErr PegNodeId {
+        let idx = self.nodes.len();
+        let node_id? = PegNodeId.new(idx) else { return error AllocErr.OutOfMemory; }
+        let inline_count: u16 = if child_count < LARGE_COUNT_TAG.as(usize) {
+            child_count.as(u16)
+        } else {
+            self.large_counts.try_push(PegLargeCountEntry { node_raw: node_id.raw(), count: child_count })!;
+            LARGE_COUNT_TAG
+        }
+        let compact = PegCompactNode.new(rule_idx, kind, start.as(u32), len.as(u32), child_start.as(u32), inline_count);
+        self.nodes.try_push(compact)!;
+        node_id
+    }
+
+    private fn resolve_child_count(*self, id: PegNodeId, raw_count: u16) -> usize {
+        return raw_count.as(usize) while raw_count != LARGE_COUNT_TAG;
+        let target = id.raw();
+        for i in 0usize..self.large_counts.len() {
+            if self.large_counts.get(i) is entry? do {
+                return entry.count while entry.node_raw == target;
+            }
+        }
+        0usize
+    }
+
+    pub fn rule_id(*self, id: PegNodeId) -> ?PegRuleId {
+        let node? = self.nodes.get(id.index()) else { return null; }
+        PegRuleId.new(node.rule_raw().as(usize))
+    }
+
+    pub fn rule_name(*self, id: PegNodeId) -> &self.nodes_view() ?str {
+        let rid? = self.rule_id(id) else { return null; }
+        self.rule_names.get(rid.index())
+    }
+
+    pub fn node_kind(*self, id: PegNodeId) -> ?u16 {
+        let node? = self.nodes.get(id.index()) else { return null; }
+        node.kind()
+    }
+
+    pub fn is_atomic(*self, id: PegNodeId) -> bool {
+        self.node_kind(id) match {
+            k? => k == NODE_KIND_ATOMIC,
+            null => false,
+        }
+    }
+
+    pub fn is_climb_infix(*self, id: PegNodeId) -> bool {
+        self.node_kind(id) match {
+            k? => k == NODE_KIND_CLIMB_INFIX,
+            null => false,
+        }
+    }
+
+    pub fn is_climb_prefix(*self, id: PegNodeId) -> bool {
+        self.node_kind(id) match {
+            k? => k == NODE_KIND_CLIMB_PREFIX,
+            null => false,
+        }
+    }
+
+    pub fn is_climb_postfix(*self, id: PegNodeId) -> bool {
+        self.node_kind(id) match {
+            k? => k == NODE_KIND_CLIMB_POSTFIX,
+            null => false,
+        }
+    }
+
+    pub fn is_climb_op(*self, id: PegNodeId) -> bool {
+        self.node_kind(id) match {
+            k? => k == NODE_KIND_CLIMB_OP,
+            null => false,
+        }
+    }
+
+    pub fn span(*self, id: PegNodeId) -> ?ParseSpan {
+        let node? = self.nodes.get(id.index()) else { return null; }
+        let s = node.start.as(usize);
+        let e = s.checked_add(node.len.as(usize)).unwrap_or(s);
+        ParseSpan.new(s, e)
+    }
+
+    pub fn text(*self, id: PegNodeId, input: str) -> &input ?str {
+        let sp? = self.span(id) else { return null; }
+        input.slice(sp.start_byte().as(u64), sp.end_byte().as(u64))
+    }
+
+    pub fn children(*self, id: PegNodeId) -> &self.nodes_view() Slice<PegNodeId> {
+        let node? = self.nodes.get(id.index()) else { return Slice<PegNodeId>.empty(); }
+        let start = node.child_start.as(usize);
+        let count = self.resolve_child_count(id, node.child_count);
+        let end? = start.checked_add(count) else { return Slice<PegNodeId>.empty(); }
+        self.children.as_slice().slice(start, end).unwrap_or(Slice<PegNodeId>.empty())
+    }
+
+    pub fn child_by_rule(*self, id: PegNodeId, target_rule: str) -> ?PegNodeId {
+        let kids = self.children(id);
+        for i in 0usize..kids.len() {
+            let cid? = kids.get(i) else { continue; }
+            if self.rule_name(cid) is rname? do {
+                return cid while rname == target_rule;
+            }
+        }
+        null
+    }
+
+    pub fn field_by_name(*self, id: PegNodeId, target_field: str) -> ?PegNodeId {
+        let parent_raw = id.raw();
+        for i in 0usize..self.fields.len() {
+            let entry? = self.fields.get(i) else { continue; }
+            continue while entry.parent_raw != parent_raw;
+            if self.field_names.get(entry.name_idx.as(usize)) is fname? do {
+                return PegNodeId.new(entry.child_raw.as(usize)) while fname == target_field;
+            }
+        }
+        null
+    }
+}

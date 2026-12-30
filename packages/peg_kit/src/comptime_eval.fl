@@ -1,0 +1,834 @@
+use builtin.{Any, Integer, Symbol, Tuple, Type, bool, emit_item, str, u8, usize, void}
+use ct_grammar.{CtByteSet, CtClimbAssoc, CtExpr, ct_byte_at, ct_slice}
+use ct_opt.{CtPegPlan, DEFAULT_START_RULE, ct_compile_peg_plan, ct_resolve_start_rule, ct_rule_skip_ws, peg_is_valid}
+use engine.{check_peg, check_peg_prefix, diagnose_peg, parse_peg_doc, parse_peg_recovering, try_parse_peg_doc}
+use errors.{PegErr, ct_peg_err_to_parse_err, peg_err_to_parse_err}
+use meta.List;
+use meta.SourceSpan;
+use parser_protocol.{
+    AllocParser,
+    CompiledParserCode,
+    ComptimeParseCursor,
+    ComptimeParser,
+    ComptimeParserCompiler,
+    ErrorRecoveringParser,
+    ParseCursor,
+    ParseDiagnostic,
+    ParseErr,
+    ParseSpan,
+    Parser,
+}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use types.{PegBudget, PegParseSummary, PegRuleId}
+
+{-
+    Layer D: Compile-Time PEG Evaluator (`comptime_parse_peg` -> `CtPegNode`)
+    and Tier 2 `parser_protocol` engine (`StagedPeg<grammar, .start>`)
+    implementing:
+      - `ComptimeParser<.peg>`
+      - `ComptimeParserCompiler<.peg>`
+      - `Parser<.peg>`
+      - `AllocParser<.peg>`
+      - `ErrorRecoveringParser<.peg>`
+-}
+
+-- ============================================================================
+-- 1. Compile-Time CST (`CtPegNode`)
+-- ============================================================================
+pub struct CtPegFieldEdge {
+    pub field_name: str,
+    pub child_index: Integer,
+}
+
+pub struct CtPegTreeEntry {
+    pub rule: Symbol,
+    pub rule_name: str,
+    pub start: usize,
+    pub end: usize,
+    pub text: str,
+    pub child_indices: List<Integer>,
+    pub field_edges: List<CtPegFieldEdge>,
+}
+
+pub struct CtPegNode {
+    tree: List<CtPegTreeEntry>,
+    root: Integer,
+}
+
+impl CtPegNode {
+    pub pure comptime fn new(tree: List<CtPegTreeEntry>, root: Integer) -> Self {
+        CtPegNode { tree: tree, root: root }
+    }
+
+    pure comptime fn entry(self) -> ?CtPegTreeEntry {
+        self.tree.get(self.root)
+    }
+
+    pub pure comptime fn rule(self) -> Symbol {
+        self.entry() match {
+            e? => e.rule,
+            null => .invalid,
+        }
+    }
+
+    pub pure comptime fn rule_name(self) -> str {
+        self.entry() match {
+            e? => e.rule_name,
+            null => "",
+        }
+    }
+
+    pub pure comptime fn start(self) -> usize {
+        self.entry() match {
+            e? => e.start,
+            null => 0usize,
+        }
+    }
+
+    pub pure comptime fn end(self) -> usize {
+        self.entry() match {
+            e? => e.end,
+            null => 0usize,
+        }
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.entry() match {
+            e? => SourceSpan.new("<comptime>", e.start.as(Integer), e.end.as(Integer), 0),
+            null => SourceSpan.synthetic(),
+        }
+    }
+
+    pub pure comptime fn text(self) -> str {
+        self.entry() match {
+            e? => e.text,
+            null => "",
+        }
+    }
+
+    pub pure comptime fn children(self) -> List<CtPegNode> {
+        let e? = self.entry() else { return []; }
+        var out: List<CtPegNode> = [];
+        var i: Integer = 0;
+        while i < e.child_indices.len() {
+            out.push(CtPegNode { tree: self.tree, root: e.child_indices[i] });
+            i += 1;
+        }
+        out
+    }
+
+    pub pure comptime fn child_by_rule(self, name: str) -> ?CtPegNode {
+        let e? = self.entry() else { return null; }
+        var i: Integer = 0;
+        while i < e.child_indices.len() {
+            let cid = e.child_indices[i];
+            if self.tree[cid].rule_name == name {
+                return CtPegNode { tree: self.tree, root: cid }
+            }
+            i += 1;
+        }
+        null
+    }
+
+    pub pure comptime fn field_by_name(self, name: str) -> ?CtPegNode {
+        let e? = self.entry() else { return null; }
+        var i: Integer = 0;
+        while i < e.field_edges.len() {
+            if e.field_edges[i].field_name == name {
+                return CtPegNode { tree: self.tree, root: e.field_edges[i].child_index }
+            }
+            i += 1;
+        }
+        null
+    }
+}
+
+-- ============================================================================
+-- 2. Compile-Time PEG Evaluator (`comptime_parse_peg` & `comptime_parse_peg_prefix`)
+-- ============================================================================
+struct CtEvalState {
+    plan: CtPegPlan,
+    input: str,
+    len: Integer,
+    pos: Integer,
+    depth: Integer,
+    nodes: List<CtPegTreeEntry>,
+}
+
+struct CtEvalOutcome {
+    matched: bool,
+    cut_failed: bool,
+    err: ?PegErr,
+    children: List<Integer>,
+    fields: List<CtPegFieldEdge>,
+}
+
+pure comptime fn ct_ok(children: List<Integer>, fields: List<CtPegFieldEdge>) -> CtEvalOutcome {
+    CtEvalOutcome { matched: true, cut_failed: false, err: null, children: children, fields: fields }
+}
+
+pure comptime fn ct_fail() -> CtEvalOutcome {
+    CtEvalOutcome { matched: false, cut_failed: false, err: null, children: [], fields: [] }
+}
+
+pure comptime fn ct_hard_err(err: PegErr) -> CtEvalOutcome {
+    CtEvalOutcome { matched: false, cut_failed: err matches .CutFailure, err: err, children: [], fields: [] }
+}
+
+pure comptime fn ct_append_ints(dst: List<Integer>, src: List<Integer>) -> List<Integer> {
+    var out = dst;
+    var i: Integer = 0;
+    while i < src.len() {
+        out.push(src[i]);
+        i += 1;
+    }
+    out
+}
+
+pure comptime fn ct_append_fields(dst: List<CtPegFieldEdge>, src: List<CtPegFieldEdge>) -> List<CtPegFieldEdge> {
+    var out = dst;
+    var i: Integer = 0;
+    while i < src.len() {
+        out.push(src[i]);
+        i += 1;
+    }
+    out
+}
+
+pure comptime fn ct_lower_ascii(b: u8) -> u8 {
+    if b >= 0x41u8 and b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+pure comptime fn ct_sorted_climb_tier_indices(plan: CtPegPlan, tstart: Integer, tlen: Integer) -> List<Integer> {
+    var indices: List<Integer> = [];
+    var i: Integer = 0;
+    while i < tlen {
+        let cur_idx = tstart + i;
+        let cur_prec = plan.climb_tiers[cur_idx].prec;
+        var pos = indices.len();
+        var j: Integer = 0;
+        while j < indices.len() {
+            if cur_prec > plan.climb_tiers[indices[j]].prec {
+                pos = j;
+                break;
+            }
+            j += 1;
+        }
+        indices.push(cur_idx);
+        var k = indices.len() - 1;
+        while k > pos {
+            indices.set(k, indices[k - 1]) match {
+                _! => {},
+                error _ => {},
+            }
+            k -= 1;
+        }
+        indices.set(pos, cur_idx) match {
+            _! => {},
+            error _ => {},
+        }
+        i += 1;
+    }
+    indices
+}
+
+pure comptime fn ct_rule_is_skip_ws(plan: CtPegPlan, rule_idx: Integer) -> bool {
+    let r = plan.rules[rule_idx];
+    plan.trivia_rule.is_some() and not r.is_atomic and not r.is_silent
+}
+
+impl CtEvalState {
+    pure comptime fn skip_trivia(self) -> ?PegErr {
+        if self.plan.trivia_rule is ws_idx? do {
+            let r = self.eval_rule(ws_idx);
+            if r.err is e? do {
+                return e;
+            }
+        }
+        null
+    }
+
+    pure comptime fn push_node(self, rule_name: str, start: Integer, end: Integer, children: List<Integer>, fields: List<CtPegFieldEdge>) -> Integer {
+        let idx = self.nodes.len();
+        self
+            .nodes
+            .push(
+                CtPegTreeEntry {
+                    rule: meta.str_to_symbol(rule_name),
+                    rule_name: rule_name,
+                    start: start.as(usize),
+                    end: end.as(usize),
+                    text: ct_slice(self.input, start, end),
+                    child_indices: children,
+                    field_edges: fields,
+                },
+            );
+        idx
+    }
+
+    pure comptime fn eval_rule(self, rule_idx: Integer) -> CtEvalOutcome {
+        if self.depth >= 256 {
+            return ct_hard_err(PegErr.RecursionLimitExceeded);
+        }
+        let rule = self.plan.rules[rule_idx];
+        let skip_ws = ct_rule_is_skip_ws(self.plan, rule_idx);
+        let start = self.pos;
+        self.depth += 1;
+        let out = self.eval_expr(rule.body, rule_idx, skip_ws);
+        self.depth -= 1;
+        if out.err.is_some() or not out.matched {
+            return out;
+        }
+        if rule.is_silent {
+            return ct_ok([], []);
+        }
+        let kids: List<Integer> = if rule.is_atomic { [] } else { out.children }
+        let flds: List<CtPegFieldEdge> = if rule.is_atomic { [] } else { out.fields }
+        let nid = self.push_node(rule.name, start, self.pos, kids, flds);
+        ct_ok([nid], [])
+    }
+
+    pure comptime fn eval_climb(self, expr_id: Integer, rule_idx: Integer, skip_ws: bool, min_prec: Integer) -> CtEvalOutcome {
+        let (atom_expr, tstart, tlen) = self.plan.exprs[expr_id] match {
+            .climb(a, ts, tl) => (a, ts, tl),
+            _ => return ct_fail(),
+        }
+        let sorted = ct_sorted_climb_tier_indices(self.plan, tstart, tlen);
+        let rule_name = self.plan.rules[rule_idx].name;
+
+        let lhs_start = self.pos;
+        var lhs_out = ct_fail();
+        var ti: Integer = 0;
+        while ti < sorted.len() {
+            let tier = self.plan.climb_tiers[sorted[ti]];
+            if tier.fixity == CtClimbAssoc.prefix {
+                let p_save = self.pos;
+                let op_r = self.eval_expr(tier.op_expr, rule_idx, skip_ws);
+                if op_r.err.is_some() {
+                    return op_r;
+                }
+                if op_r.matched {
+                    let op_nid = self.push_node(rule_name, p_save, self.pos, [], []);
+                    if skip_ws {
+                        if self.skip_trivia() is e? do {
+                            return ct_hard_err(e);
+                        }
+                    }
+                    let sub_r = self.eval_climb(expr_id, rule_idx, skip_ws, tier.prec);
+                    if sub_r.err.is_some() {
+                        return sub_r;
+                    }
+                    if sub_r.matched {
+                        var kids: List<Integer> = [op_nid];
+                        kids = ct_append_ints(kids, sub_r.children);
+                        let nid = self.push_node(rule_name, lhs_start, self.pos, kids, []);
+                        lhs_out = ct_ok([nid], []);
+                        break;
+                    }
+                    self.pos = p_save;
+                } else {
+                    self.pos = p_save;
+                }
+            }
+            ti += 1;
+        }
+        if not lhs_out.matched {
+            lhs_out = self.eval_expr(atom_expr, rule_idx, skip_ws);
+            if lhs_out.err.is_some() or not lhs_out.matched {
+                return lhs_out;
+            }
+        }
+
+        var cur_children = lhs_out.children;
+        var non_assoc_locked: ?Integer = null;
+        while true {
+            let before_op = self.pos;
+            if skip_ws {
+                if self.skip_trivia() is e? do {
+                    return ct_hard_err(e);
+                }
+            }
+            var matched_any = false;
+            var k: Integer = 0;
+            while k < sorted.len() {
+                let tier = self.plan.climb_tiers[sorted[k]];
+                let blocked = non_assoc_locked match {
+                    lp? => lp == tier.prec,
+                    null => false,
+                }
+                if tier.fixity != CtClimbAssoc.prefix and tier.prec >= min_prec and not blocked {
+                    let op_start = self.pos;
+                    let op_r = self.eval_expr(tier.op_expr, rule_idx, skip_ws);
+                    if op_r.err.is_some() {
+                        return op_r;
+                    }
+                    if op_r.matched {
+                        let op_nid = self.push_node(rule_name, op_start, self.pos, [], []);
+                        if tier.fixity == CtClimbAssoc.postfix {
+                            var kids = cur_children;
+                            kids.push(op_nid);
+                            let nid = self.push_node(rule_name, lhs_start, self.pos, kids, []);
+                            cur_children = [nid];
+                            matched_any = true;
+                            break;
+                        } else {
+                            if skip_ws {
+                                if self.skip_trivia() is e? do {
+                                    return ct_hard_err(e);
+                                }
+                            }
+                            let next_min = if tier.fixity == CtClimbAssoc.right { tier.prec } else { tier.prec + 1 }
+                            let rhs_r = self.eval_climb(expr_id, rule_idx, skip_ws, next_min);
+                            if rhs_r.err.is_some() {
+                                return rhs_r;
+                            }
+                            if rhs_r.matched {
+                                var kids = cur_children;
+                                kids.push(op_nid);
+                                kids = ct_append_ints(kids, rhs_r.children);
+                                let nid = self.push_node(rule_name, lhs_start, self.pos, kids, []);
+                                cur_children = [nid];
+                                matched_any = true;
+                                non_assoc_locked = if tier.fixity == CtClimbAssoc.non_assoc { tier.prec } else { null }
+                                break;
+                            }
+                            self.pos = op_start;
+                        }
+                    } else {
+                        self.pos = op_start;
+                    }
+                }
+                k += 1;
+            }
+            if not matched_any {
+                self.pos = before_op;
+                break;
+            }
+        }
+        ct_ok(cur_children, [])
+    }
+
+    pure comptime fn eval_expr(self, expr_id: Integer, rule_idx: Integer, skip_ws: bool) -> CtEvalOutcome {
+        self.plan.exprs[expr_id] match {
+            .literal(lidx) => {
+                let lit = self.plan.literals[lidx];
+                let ci = self.plan.lit_ci[lidx];
+                let n = lit.byte_length().as(Integer);
+                if self.pos + n > self.len {
+                    return ct_fail();
+                }
+                var i: Integer = 0;
+                while i < n {
+                    let a = ct_byte_at(self.input, self.pos + i).unwrap_or(0u8);
+                    let b = ct_byte_at(lit, i).unwrap_or(0u8);
+                    let ok = if ci { ct_lower_ascii(a) == ct_lower_ascii(b) } else { a == b }
+                    if not ok {
+                        return ct_fail();
+                    }
+                    i += 1;
+                }
+                self.pos += n;
+                ct_ok([], [])
+            },
+            .char_class(cidx) => {
+                if self.pos >= self.len {
+                    return ct_fail();
+                }
+                let b = ct_byte_at(self.input, self.pos).unwrap_or(0u8);
+                if self.plan.char_classes[cidx].contains(b) {
+                    self.pos += 1;
+                    ct_ok([], [])
+                } else {
+                    ct_fail()
+                }
+            },
+            .any_char => {
+                if self.pos >= self.len {
+                    return ct_fail();
+                }
+                let b0 = ct_byte_at(self.input, self.pos).unwrap_or(0u8);
+                let step: Integer = if b0 < 0x80u8 {
+                    1
+                } else if b0 >= 0xC2u8 and b0 <= 0xDFu8 {
+                    2
+                } else if b0 >= 0xE0u8 and b0 <= 0xEFu8 {
+                    3
+                } else if b0 >= 0xF0u8 and b0 <= 0xF4u8 {
+                    4
+                } else {
+                    return ct_hard_err(PegErr.InvalidUtf8);
+                }
+                if self.pos + step > self.len {
+                    return ct_hard_err(PegErr.InvalidUtf8);
+                }
+                self.pos += step;
+                ct_ok([], [])
+            },
+            .soi => if self.pos == 0 { ct_ok([], []) } else { ct_fail() },
+            .eoi => if self.pos == self.len { ct_ok([], []) } else { ct_fail() },
+            .cut => ct_ok([], []),
+            .rule_ref(ridx) => self.eval_rule(self.plan.resolved_refs[ridx]),
+            .field(fidx, sub) => {
+                let res = self.eval_expr(sub, rule_idx, skip_ws);
+                if res.err.is_some() or not res.matched {
+                    return res;
+                }
+                var flds = res.fields;
+                if res.children.len() > 0 {
+                    flds.push(CtPegFieldEdge { field_name: self.plan.field_names[fidx], child_index: res.children[0] });
+                }
+                ct_ok(res.children, flds)
+            },
+            .and_pred(sub) => {
+                let saved = self.pos;
+                let res = self.eval_expr(sub, rule_idx, skip_ws);
+                self.pos = saved;
+                if res.err.is_some() {
+                    res
+                } else if res.matched {
+                    ct_ok([], [])
+                } else {
+                    ct_fail()
+                }
+            },
+            .not_pred(sub) => {
+                let saved = self.pos;
+                let res = self.eval_expr(sub, rule_idx, skip_ws);
+                self.pos = saved;
+                if res.err.is_some() {
+                    res
+                } else if not res.matched {
+                    ct_ok([], [])
+                } else {
+                    ct_fail()
+                }
+            },
+            .opt(sub) => {
+                let saved = self.pos;
+                let res = self.eval_expr(sub, rule_idx, skip_ws);
+                if res.err.is_some() {
+                    return res;
+                }
+                if res.matched {
+                    res
+                } else {
+                    self.pos = saved;
+                    ct_ok([], [])
+                }
+            },
+            .repeat(sub, min_v, max_v) => {
+                let saved_all = self.pos;
+                var kids: List<Integer> = [];
+                var flds: List<CtPegFieldEdge> = [];
+                var count: Integer = 0;
+                while true {
+                    if max_v is mx? do {
+                        if count >= mx {
+                            break;
+                        }
+                    }
+                    let iter_save = self.pos;
+                    if skip_ws and count > 0 {
+                        if self.skip_trivia() is e? do {
+                            return ct_hard_err(e);
+                        }
+                    }
+                    let r = self.eval_expr(sub, rule_idx, skip_ws);
+                    if r.err.is_some() {
+                        return r;
+                    }
+                    if not r.matched {
+                        self.pos = iter_save;
+                        break;
+                    }
+                    kids = ct_append_ints(kids, r.children);
+                    flds = ct_append_fields(flds, r.fields);
+                    count += 1;
+                    if self.pos == iter_save {
+                        break;
+                    }
+                }
+                if count < min_v {
+                    self.pos = saved_all;
+                    ct_fail()
+                } else {
+                    ct_ok(kids, flds)
+                }
+            },
+            .seq(cstart, clen) => {
+                let saved = self.pos;
+                var did_cut = false;
+                var kids: List<Integer> = [];
+                var flds: List<CtPegFieldEdge> = [];
+                var i: Integer = 0;
+                while i < clen {
+                    let child = self.plan.expr_children[cstart + i];
+                    if self.plan.exprs[child] matches .cut {
+                        did_cut = true;
+                    } else {
+                        if skip_ws and i > 0 {
+                            let is_pred = self.plan.exprs[child] match {
+                                .and_pred(_) => true,
+                                .not_pred(_) => true,
+                                _ => false,
+                            }
+                            if not is_pred {
+                                if self.skip_trivia() is e? do {
+                                    return ct_hard_err(e);
+                                }
+                            }
+                        }
+                        let r = self.eval_expr(child, rule_idx, skip_ws);
+                        if r.err.is_some() {
+                            return r;
+                        }
+                        if not r.matched {
+                            if did_cut {
+                                return ct_hard_err(PegErr.CutFailure);
+                            }
+                            self.pos = saved;
+                            return ct_fail();
+                        }
+                        kids = ct_append_ints(kids, r.children);
+                        flds = ct_append_fields(flds, r.fields);
+                    }
+                    i += 1;
+                }
+                ct_ok(kids, flds)
+            },
+            .choice(cstart, clen) => {
+                let saved = self.pos;
+                var i: Integer = 0;
+                while i < clen {
+                    let arm = self.plan.expr_children[cstart + i];
+                    let r = self.eval_expr(arm, rule_idx, skip_ws);
+                    if r.err.is_some() or r.matched {
+                        return r;
+                    }
+                    self.pos = saved;
+                    i += 1;
+                }
+                ct_fail()
+            },
+            .climb(_, _, _) => self.eval_climb(expr_id, rule_idx, skip_ws, 0),
+        }
+    }
+}
+
+pub pure comptime fn comptime_parse_peg_prefix(
+    grammar: str,
+    input: str,
+    start_offset: usize,
+    .start: Symbol = DEFAULT_START_RULE,
+) -> !PegErr Tuple<CtPegNode, usize> {
+    let plan = ct_compile_peg_plan(grammar);
+    let ridx? = ct_resolve_start_rule(plan, start) else { return error PegErr.UnexpectedToken; }
+    let skip_ws = ct_rule_is_skip_ws(plan, ridx);
+    let ilen = input.byte_length().as(Integer);
+    let clamped = if start_offset.as(Integer) > ilen { ilen } else { start_offset.as(Integer) }
+    var st = CtEvalState { plan: plan, input: input, len: ilen, pos: clamped, depth: 0, nodes: [] }
+    if skip_ws {
+        if st.skip_trivia() is e? do {
+            return error e;
+        }
+    }
+    let out = st.eval_rule(ridx);
+    if out.err is e? do {
+        return error e;
+    }
+    if not out.matched {
+        return error PegErr.UnexpectedEof while st.pos >= st.len;
+        return error PegErr.UnexpectedToken;
+    }
+    let root_idx: Integer = if out.children.len() > 0 { out.children[0] } else { st.push_node(plan.rules[ridx].name, clamped, st.pos, [], []) };
+    (CtPegNode.new(st.nodes, root_idx), st.pos.as(usize))
+}
+
+pub pure comptime fn comptime_parse_peg(grammar: str, input: str, .start: Symbol = DEFAULT_START_RULE) -> !PegErr CtPegNode {
+    let plan = ct_compile_peg_plan(grammar);
+    let ridx? = ct_resolve_start_rule(plan, start) else { return error PegErr.UnexpectedToken; }
+    let skip_ws = ct_rule_is_skip_ws(plan, ridx);
+    let ilen = input.byte_length().as(Integer);
+    var st = CtEvalState { plan: plan, input: input, len: ilen, pos: 0, depth: 0, nodes: [] }
+    if skip_ws {
+        if st.skip_trivia() is e? do {
+            return error e;
+        }
+    }
+    let out = st.eval_rule(ridx);
+    if out.err is e? do {
+        return error e;
+    }
+    if not out.matched {
+        return error PegErr.UnexpectedEof while st.pos >= st.len;
+        return error PegErr.UnexpectedToken;
+    }
+    if skip_ws {
+        if st.skip_trivia() is e? do {
+            return error e;
+        }
+    }
+    return error PegErr.TrailingInput while st.pos < st.len;
+    let root_idx: Integer = if out.children.len() > 0 { out.children[0] } else { st.push_node(plan.rules[ridx].name, 0, st.pos, [], []) }
+    CtPegNode.new(st.nodes, root_idx)
+}
+
+-- ============================================================================
+-- 3. Tier 2 `parser_protocol` Engine (`StagedPeg<grammar, .start>`)
+-- ============================================================================
+pub struct StagedPeg where grammar: str {}
+
+derive Clone, Copy, Eq, Debug for StagedPeg<grammar> where grammar: str;
+
+impl StagedPeg<grammar> where grammar: str {
+    pub pure fn new() -> Self = StagedPeg<grammar> {}
+    pub pure comptime fn ct_new() -> Self = StagedPeg<grammar> {}
+}
+
+impl Parser<.peg> for StagedPeg<grammar>
+where
+    grammar: str,
+    requires peg_is_valid(grammar),
+{
+    assoc Output: Type = ParseSpan;
+
+    fn parse_prefix(*self, cursor: *ParseCursor) -> !ParseErr ParseSpan {
+        let span = check_peg_prefix(grammar, cursor.source(), cursor.offset()).use(peg_err_to_parse_err)!;
+        let delta = if span.end_byte() >= cursor.offset() { span.end_byte() - cursor.offset() } else { 0usize }
+        cursor.advance_bytes(delta);
+        span
+    }
+
+    fn parse_all(*self, input: str) -> !ParseErr ParseSpan {
+        check_peg(grammar, input).use(peg_err_to_parse_err)!;
+        ParseSpan.new(0usize, input.len())
+    }
+}
+
+impl AllocParser<.peg> for StagedPeg<grammar>
+where
+    grammar: str,
+    requires peg_is_valid(grammar),
+{
+    assoc Output: Type = PegParseSummary;
+
+    fn parse_prefix_with(*self, cursor: *ParseCursor) -> !DecideAllocErr(allocator) !ParseErr PegParseSummary
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let span = check_peg_prefix(grammar, cursor.source(), cursor.offset()).use(peg_err_to_parse_err)!;
+        let slice = cursor.source().slice(span.start_byte().as(u64), span.end_byte().as(u64)).unwrap_or("");
+        let doc = try_parse_peg_doc(grammar, slice, .A = A, .allocator = allocator) match {
+            d! => d,
+            error AllocErr.OutOfMemory => return deliver_alloc<allocator>(error AllocErr.OutOfMemory),
+            error AllocErr.InvalidLayout => return deliver_alloc<allocator>(error AllocErr.InvalidLayout),
+            error PegErr.UnexpectedToken => return error ParseErr.UnexpectedToken,
+            error PegErr.UnexpectedEof => return error ParseErr.UnexpectedEof,
+            error PegErr.TrailingInput => return error ParseErr.UnexpectedToken,
+            error PegErr.CutFailure => return error ParseErr.InvalidSyntax,
+            error PegErr.RecursionLimitExceeded => return error ParseErr.RecursionLimitExceeded,
+            error PegErr.BacktrackLimitExceeded => return error ParseErr.BacktrackLimitExceeded,
+            error PegErr.InvalidUtf8 => return error ParseErr.InvalidSyntax,
+        }
+        let delta = if span.end_byte() >= cursor.offset() { span.end_byte() - cursor.offset() } else { 0usize }
+        cursor.advance_bytes(delta);
+        let root_rule = doc.root_id() match {
+            r? => doc.rule_id(r).unwrap_or(PegRuleId.new(0usize).unwrap()),
+            null => PegRuleId.new(0usize).unwrap(),
+        }
+        PegParseSummary { span: span, node_count: doc.node_count(), root_rule: root_rule }
+    }
+
+    fn parse_all_with(*self, input: str) -> !DecideAllocErr(allocator) !ParseErr PegParseSummary
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let doc = try_parse_peg_doc(grammar, input, .A = A, .allocator = allocator) match {
+            d! => d,
+            error AllocErr.OutOfMemory => return deliver_alloc<allocator>(error AllocErr.OutOfMemory),
+            error AllocErr.InvalidLayout => return deliver_alloc<allocator>(error AllocErr.InvalidLayout),
+            error PegErr.UnexpectedToken => return error ParseErr.UnexpectedToken,
+            error PegErr.UnexpectedEof => return error ParseErr.UnexpectedEof,
+            error PegErr.TrailingInput => return error ParseErr.UnexpectedToken,
+            error PegErr.CutFailure => return error ParseErr.InvalidSyntax,
+            error PegErr.RecursionLimitExceeded => return error ParseErr.RecursionLimitExceeded,
+            error PegErr.BacktrackLimitExceeded => return error ParseErr.BacktrackLimitExceeded,
+            error PegErr.InvalidUtf8 => return error ParseErr.InvalidSyntax,
+        }
+        let root_rule = doc.root_id() match {
+            r? => doc.rule_id(r).unwrap_or(PegRuleId.new(0usize).unwrap()),
+            null => PegRuleId.new(0usize).unwrap(),
+        }
+        PegParseSummary { span: ParseSpan.new(0usize, input.len()), node_count: doc.node_count(), root_rule: root_rule }
+    }
+}
+
+impl ErrorRecoveringParser<.peg> for StagedPeg<grammar>
+where
+    grammar: str,
+    requires peg_is_valid(grammar),
+{
+    assoc Output: Type = ParseSpan;
+
+    inline fn parse_recovering(*self, input: str) -> #emit_item<ParseDiagnostic> ?ParseSpan {
+        parse_peg_recovering(grammar, input)# {
+            emit_item(peg_diag) => {
+                emit_item(peg_diag.to_parse_diagnostic())#;
+            },
+        }
+    }
+}
+
+comptime impl ComptimeParser<.peg> for StagedPeg<grammar>
+where
+    grammar: str,
+    requires peg_is_valid(grammar),
+{
+    assoc Output: Type = CtPegNode;
+
+    comptime fn parse_prefix(self, cursor: ParseCursor) -> !ParseErr Tuple<CtPegNode, ParseCursor> {
+        let src = cursor.as(ComptimeParseCursor).source();
+        let off = cursor.as(ComptimeParseCursor).offset();
+        let (node, end_pos) = comptime_parse_peg_prefix(grammar, src, off) match {
+            ok! => ok,
+            error e => return error ct_peg_err_to_parse_err(e),
+        };
+        (node, cursor.as(ComptimeParseCursor).with_offset(end_pos))
+    }
+
+    comptime fn parse_all(self, input: str) -> !ParseErr CtPegNode {
+        comptime_parse_peg(grammar, input) match {
+            node! => node,
+            error e => error ct_peg_err_to_parse_err(e),
+        }
+    }
+}
+
+fn run_compiled_peg_any(comptime grammar: str, input: str) -> !ParseErr Any
+where
+    requires peg_is_valid(grammar),
+{
+    check_peg(grammar, input).use(peg_err_to_parse_err)!;
+}
+
+comptime fn build_compiled_parser_code(comptime grammar_spec: str) -> CompiledParserCode
+where
+    requires peg_is_valid(grammar_spec),
+{
+    let code: < input: str |- !ParseErr Any > = '(run_compiled_peg_any(grammar_spec, input));
+    code
+}
+
+comptime impl ComptimeParserCompiler<.peg> for StagedPeg<grammar> where grammar: str {
+    comptime fn compile_parser(grammar_spec: str) -> !ParseErr CompiledParserCode {
+        if not peg_is_valid(grammar_spec) {
+            return error ParseErr.InvalidGrammarSpec;
+        }
+        build_compiled_parser_code(grammar_spec)
+    }
+}

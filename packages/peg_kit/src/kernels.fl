@@ -1,0 +1,556 @@
+use attrs.compilation.{cold, inline_always}
+use builtin.mem.MaybeUninit;
+use builtin.{Array, Integer, Slice, Symbol, Tuple, Type, bool, str, u16, u32, u64, u8, usize, void}
+use ct_grammar.{CtByteSet, byte_in_mask, ct_byte_at}
+use ct_opt.{
+    PegOutputType,
+    PegOutputTypeAt,
+    ct_cluster_all_in_boundary,
+    ct_cluster_boundary_set,
+    ct_cluster_has_boundary,
+    ct_cluster_keywords,
+    ct_cluster_kw_at,
+    ct_cluster_kw_count,
+    ct_layout_mode_tag,
+    ct_layout_slot_count_int,
+    ct_layout_slot_field,
+    ct_layout_slot_is_opt,
+}
+use errors.{PegDiagnostic, PegErr}
+use parser_protocol.{ExpectedToken, ParseSpan, TextLocation}
+use simd;
+use simd.lex.{DelimAndCtrlPolicy, find_any2_fast, find_byte_fast, find_special_fast, skip_ws_fast}
+use staged_lookup.pext_hash;
+use staged_lookup.swar_words;
+use std.prelude.*;
+use std.text.utf8.decode_utf8_step;
+use types.PegBudget;
+
+{-
+    Shared low-level execution kernels for `peg_kit` (`kernels.fl`):
+    - Hot cursor state `PegCtx` (64B, zero grammar strings, zero trace fields).
+    - Cold trace state `PegTraceCtx` (only written when `comptime trace == true`).
+    - SIMD/SWAR/PEXT/UTF-8 terminal matchers.
+    - Stack-allocated `PegCaptureFrame<K>` and exact-reachability `&input`
+      output materializer for `PegOutputType` (void, str, ?str, Tuple, StructBuilder).
+-}
+
+-- ============================================================================
+-- 1. Hot Cursor (`PegCtx`) & Cold Trace State (`PegTraceCtx`)
+-- ============================================================================
+struct PegCtx {
+    ptr: *u8,
+    len: usize,
+    pos: usize,
+    depth: usize,
+    backtracks: usize,
+    max_depth: usize,
+    max_backtracks: usize,
+    max_nodes: usize,
+    had_invalid_utf8: bool,
+}
+
+impl PegCtx {
+    fn new(input: str, budget: PegBudget) -> &input Self {
+        PegCtx {
+            ptr: unsafe { input.ptr() },
+            len: input.len(),
+            pos: 0usize,
+            depth: 0usize,
+            backtracks: 0usize,
+            max_depth: budget.max_depth,
+            max_backtracks: budget.max_backtracks,
+            max_nodes: budget.max_nodes,
+            had_invalid_utf8: false,
+        }
+    }
+
+    fn new_at(input: str, start_pos: usize, budget: PegBudget) -> &input Self {
+        let clamped = if start_pos > input.len() { input.len() } else { start_pos }
+        var ctx = Self.new(input, budget);
+        ctx.pos = clamped;
+        ctx
+    }
+
+    ^inline_always
+    fn count_backtrack(*self) -> !PegErr void {
+        let next = self.backtracks.* + 1usize;
+        self.backtracks.* = next;
+        return error PegErr.BacktrackLimitExceeded while next > self.max_backtracks.*;
+    }
+
+    ^inline_always
+    fn enter_rule_depth(*self) -> !PegErr void {
+        let next = self.depth.* + 1usize;
+        return error PegErr.RecursionLimitExceeded while next > self.max_depth.*;
+        self.depth.* = next;
+    }
+
+    ^inline_always
+    fn leave_rule_depth(*self) {
+        if self.depth.* > 0usize {
+            self.depth.* = self.depth.* - 1usize;
+        }
+    }
+}
+
+struct PegTraceCtx {
+    silent_depth: usize,
+    committed: bool,
+    committed_rule: ?str,
+    committed_open_start: usize,
+    committed_open_end: usize,
+    has_committed_span: bool,
+    farthest_pos: usize,
+    expected: Array<ExpectedToken, 8>,
+    expected_len: usize,
+}
+
+impl PegTraceCtx {
+    fn new() -> Self {
+        PegTraceCtx {
+            silent_depth: 0usize,
+            committed: false,
+            committed_rule: null,
+            committed_open_start: 0usize,
+            committed_open_end: 0usize,
+            has_committed_span: false,
+            farthest_pos: 0usize,
+            expected: [
+                ExpectedToken.none,
+                ExpectedToken.none,
+                ExpectedToken.none,
+                ExpectedToken.none,
+                ExpectedToken.none,
+                ExpectedToken.none,
+                ExpectedToken.none,
+                ExpectedToken.none,
+            ],
+            expected_len: 0usize,
+        }
+    }
+
+    inline fn record_expected(*self, comptime trace: bool, pos: usize, tok: ExpectedToken) {
+        inline if trace {
+            return () while self.silent_depth.* > 0usize;
+            let best = self.farthest_pos.*;
+            return () while pos < best;
+            if pos > best {
+                self.farthest_pos.* = pos;
+                self.expected_len.* = 0usize;
+            }
+            let cur_len = self.expected_len.*;
+            for i in 0usize..cur_len {
+                return () while self.expected[i].* == tok;
+            }
+            if cur_len < 8usize {
+                self.expected[cur_len].* = tok;
+                self.expected_len.* = cur_len + 1usize;
+            }
+        }
+    }
+
+    inline fn record_commit(*self, comptime trace: bool, rule_name: str, open_start: usize, open_end: usize, input_len: usize) {
+        inline if trace {
+            if not self.committed.* {
+                self.committed.* = true;
+                self.committed_rule.* = rule_name;
+                self.committed_open_start.* = open_start;
+                self.committed_open_end.* = if open_end > open_start {
+                    open_end
+                } else if open_start < input_len {
+                    open_start + 1usize
+                } else {
+                    open_start
+                }
+                self.has_committed_span.* = true;
+            }
+        }
+    }
+
+    ^cold
+    fn build_diagnostic(self, ctx_pos: usize, ctx_len: usize, input: str, err: PegErr) -> &(input, self) PegDiagnostic {
+        let fault_pos = if self.farthest_pos > ctx_pos { self.farthest_pos } else { ctx_pos }
+        let clamped = if fault_pos > ctx_len { ctx_len } else { fault_pos }
+        let loc = TextLocation.at(input, clamped);
+        let iptr = unsafe { input.ptr() }
+
+        let found_end: usize = if clamped >= ctx_len {
+            clamped
+        } else {
+            let b0 = unsafe { iptr.padding_add(clamped).* }
+            if (b0 >= 0x61u8 and b0 <= 0x7Au8) or (b0 >= 0x41u8 and b0 <= 0x5Au8) or b0 == 0x5Fu8 or (b0 >= 0x30u8 and b0 <= 0x39u8) {
+                var e = clamped + 1usize;
+                while e < ctx_len and e - clamped < 32usize {
+                    let bx = unsafe { iptr.padding_add(e).* }
+                    let is_w = (bx >= 0x61u8 and bx <= 0x7Au8) or (bx >= 0x41u8 and bx <= 0x5Au8) or (bx >= 0x30u8 and bx <= 0x39u8) or bx == 0x5Fu8;
+                    break while not is_w;
+                    e += 1usize;
+                }
+                e
+            } else {
+                let step = unsafe { decode_utf8_step(iptr.padding_add(clamped), ctx_len - clamped) }
+                step match {
+                    (_, w)? => clamped + w,
+                    null => clamped + 1usize,
+                }
+            }
+        }
+        let fault_span = ParseSpan.new(clamped, found_end);
+        let found_slice: ?str = if found_end > clamped { input.slice(clamped.as(u64), found_end.as(u64)) } else { null }
+        let open_span: ?ParseSpan = if self.has_committed_span { ParseSpan.new(self.committed_open_start, self.committed_open_end) } else { null }
+        let final_err = if (err matches .UnexpectedToken) and clamped >= ctx_len { PegErr.UnexpectedEof } else { err }
+        PegDiagnostic {
+            err: final_err,
+            location: loc,
+            fault_span: fault_span,
+            committed_rule: self.committed_rule,
+            committed_open_span: open_span,
+            expected: self.expected,
+            expected_len: self.expected_len,
+            found_slice: found_slice,
+        }
+    }
+}
+
+-- ============================================================================
+-- 2. Specialized SIMD / SWAR / PEXT / UTF-8 Terminal Matchers
+-- ============================================================================
+^inline_always
+fn match_literal_fast(ctx: *PegCtx, tr: *PegTraceCtx, comptime lit: str, comptime ci: bool, comptime trace: bool) -> bool {
+    const L: usize = lit.byte_length().as(usize);
+    inline if L == 0usize {
+        return true;
+    }
+    let pos = ctx.pos.*;
+    let rem = ctx.len.* - pos;
+    if rem < L {
+        tr.record_expected(trace, pos, ExpectedToken.literal(lit));
+        return false;
+    }
+    let p = unsafe { ctx.ptr.*.padding_add(pos) }
+    inline if not ci {
+        inline if L == 1usize {
+            const B0: u8 = ct_byte_at(lit, 0).unwrap_or(0u8);
+            if unsafe { p.* } == B0 {
+                ctx.pos.* = pos + 1usize;
+                return true;
+            }
+        } else if L <= 16usize {
+            if unsafe { swar_words.swar_matches_ptr(lit, p, rem) } {
+                ctx.pos.* = pos + L;
+                return true;
+            }
+        } else {
+            if unsafe { simd.eq_bytes_raw(p, lit.ptr(), L) } {
+                ctx.pos.* = pos + L;
+                return true;
+            }
+        }
+    } else {
+        var ok = true;
+        for i in 0usize..L {
+            let a = unsafe { p.padding_add(i).* }
+            let b = unsafe { lit.ptr().padding_add(i).* }
+            let al = if a >= 0x41u8 and a <= 0x5Au8 { a + 32u8 } else { a }
+            let bl = if b >= 0x41u8 and b <= 0x5Au8 { b + 32u8 } else { b }
+            if al != bl {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            ctx.pos.* = pos + L;
+            return true;
+        }
+    }
+    tr.record_expected(trace, pos, ExpectedToken.literal(lit));
+    false
+}
+
+^inline_always
+fn match_char_class_fast(ctx: *PegCtx, tr: *PegTraceCtx, comptime bs: CtByteSet, comptime trace: bool) -> bool {
+    let pos = ctx.pos.*;
+    if pos >= ctx.len.* {
+        tr.record_expected(trace, pos, ExpectedToken.description("character"));
+        return false;
+    }
+    let b = unsafe { ctx.ptr.*.padding_add(pos).* }
+    if byte_in_mask(b, bs.w0, bs.w1, bs.w2, bs.w3) {
+        ctx.pos.* = pos + 1usize;
+        return true;
+    }
+    tr.record_expected(trace, pos, ExpectedToken.description("character"));
+    false
+}
+
+^inline_always
+fn match_any_utf8(ctx: *PegCtx, tr: *PegTraceCtx, comptime trace: bool) -> !PegErr bool {
+    let pos = ctx.pos.*;
+    if pos >= ctx.len.* {
+        tr.record_expected(trace, pos, ExpectedToken.description("any character"));
+        return false;
+    }
+    let rem = ctx.len.* - pos;
+    let p = unsafe { ctx.ptr.*.padding_add(pos) }
+    let b0 = unsafe { p.* }
+    if b0 < 0x80u8 {
+        ctx.pos.* = pos + 1usize;
+        return true;
+    }
+    let (_, width)? = unsafe { decode_utf8_step(p, rem) } else {
+        ctx.had_invalid_utf8.* = true;
+        return error PegErr.InvalidUtf8;
+    }
+    ctx.pos.* = pos + width;
+    true
+}
+
+^inline_always
+fn match_simd_ws_run(ctx: *PegCtx, tr: *PegTraceCtx, comptime min_one: bool, comptime trace: bool) -> bool {
+    let pos = ctx.pos.*;
+    let next = unsafe { skip_ws_fast(ctx.ptr.*, pos, ctx.len.*) }
+    inline if min_one {
+        if next == pos {
+            tr.record_expected(trace, pos, ExpectedToken.description("whitespace"));
+            return false;
+        }
+    }
+    ctx.pos.* = next;
+    true
+}
+
+^inline_always
+fn match_simd_neg1_run(ctx: *PegCtx, tr: *PegTraceCtx, comptime excluded: u8, comptime min_one: bool, comptime trace: bool) -> bool {
+    let pos = ctx.pos.*;
+    let rem = ctx.len.* - pos;
+    let adv = unsafe { find_byte_fast(ctx.ptr.*.padding_add(pos), rem, excluded) }
+    inline if min_one {
+        if adv == 0usize {
+            tr.record_expected(trace, pos, ExpectedToken.description("character"));
+            return false;
+        }
+    }
+    ctx.pos.* = pos + adv;
+    true
+}
+
+^inline_always
+fn match_simd_neg2_run(ctx: *PegCtx, tr: *PegTraceCtx, comptime a: u8, comptime b: u8, comptime min_one: bool, comptime trace: bool) -> bool {
+    let pos = ctx.pos.*;
+    let rem = ctx.len.* - pos;
+    let adv = unsafe { find_any2_fast(ctx.ptr.*.padding_add(pos), rem, a, b) }
+    inline if min_one {
+        if adv == 0usize {
+            tr.record_expected(trace, pos, ExpectedToken.description("character"));
+            return false;
+        }
+    }
+    ctx.pos.* = pos + adv;
+    true
+}
+
+^inline_always
+fn match_simd_delim_ctrl_run(
+    ctx: *PegCtx,
+    tr: *PegTraceCtx,
+    comptime delim: u8,
+    comptime esc: u8,
+    comptime ctrl_limit: u8,
+    comptime min_one: bool,
+    comptime trace: bool,
+) -> bool {
+    let pos = ctx.pos.*;
+    let rem = ctx.len.* - pos;
+    let adv = unsafe { find_special_fast(DelimAndCtrlPolicy<delim, esc, ctrl_limit>, ctx.ptr.*.padding_add(pos), rem) }
+    inline if min_one {
+        if adv == 0usize {
+            tr.record_expected(trace, pos, ExpectedToken.description("string character"));
+            return false;
+        }
+    }
+    ctx.pos.* = pos + adv;
+    true
+}
+
+^inline_always
+fn match_byte_class_run(ctx: *PegCtx, tr: *PegTraceCtx, comptime bs: CtByteSet, comptime min_one: bool, comptime trace: bool) -> bool {
+    let start = ctx.pos.*;
+    let len = ctx.len.*;
+    let ptr = ctx.ptr.*;
+    var cur = start;
+    while cur < len {
+        let b = unsafe { ptr.padding_add(cur).* }
+        break while not byte_in_mask(b, bs.w0, bs.w1, bs.w2, bs.w3);
+        cur += 1usize;
+    }
+    inline if min_one {
+        if cur == start {
+            tr.record_expected(trace, start, ExpectedToken.description("character"));
+            return false;
+        }
+    }
+    ctx.pos.* = cur;
+    true
+}
+
+{-
+    O(1) PEXT + SWAR keyword cluster matcher backed by `staged_lookup.pext_hash`.
+-}
+^inline_always
+fn match_keyword_cluster_fast(ctx: *PegCtx, tr: *PegTraceCtx, comptime grammar: str, comptime cluster_idx: Integer, comptime trace: bool) -> bool {
+    const kws = ct_cluster_keywords(grammar, cluster_idx);
+    const has_boundary = ct_cluster_has_boundary(grammar, cluster_idx);
+    const all_in_b = ct_cluster_all_in_boundary(grammar, cluster_idx);
+    const kw_count = ct_cluster_kw_count(grammar, cluster_idx);
+    let pos = ctx.pos.*;
+    let len = ctx.len.*;
+    let ptr = ctx.ptr.*;
+    let rem = len - pos;
+
+    inline if has_boundary {
+        const bbs = ct_cluster_boundary_set(grammar, cluster_idx);
+        inline if all_in_b {
+            var end = pos;
+            while end < len {
+                let b = unsafe { ptr.padding_add(end).* }
+                break while not byte_in_mask(b, bbs.w0, bbs.w1, bbs.w2, bbs.w3);
+                end += 1usize;
+            }
+            let wlen = end - pos;
+            if wlen > 0usize and wlen <= 16usize {
+                let slice = unsafe { Slice<u8>.from_raw_parts(ptr.padding_add(pos).addr(), wlen) }
+                if pext_hash.lookup_exact(kws, slice, .max_bits = 6u64) is _? do {
+                    ctx.pos.* = end;
+                    return true;
+                }
+            }
+        } else {
+            let rem_slice = unsafe { Slice<u8>.from_raw_parts(ptr.padding_add(pos).addr(), rem) }
+            if pext_hash.lookup_prefix(kws, rem_slice, .max_bits = 6u64) is (_, matched_len)? do {
+                let after = pos + matched_len;
+                let boundary_ok = if after >= len {
+                    true
+                } else {
+                    not byte_in_mask(unsafe { ptr.padding_add(after).* }, bbs.w0, bbs.w1, bbs.w2, bbs.w3)
+                }
+                if boundary_ok {
+                    ctx.pos.* = after;
+                    return true;
+                }
+            }
+        }
+    } else {
+        let rem_slice = unsafe { Slice<u8>.from_raw_parts(ptr.padding_add(pos).addr(), rem) }
+        if pext_hash.lookup_prefix(kws, rem_slice, .max_bits = 6u64) is (_, matched_len)? do {
+            ctx.pos.* = pos + matched_len;
+            return true;
+        }
+    }
+
+    inline if trace {
+        inline for ki in 0..kw_count {
+            const kw_s: str = ct_cluster_kw_at(grammar, cluster_idx, ki);
+            tr.record_expected(true, pos, ExpectedToken.literal(kw_s));
+        }
+    }
+    false
+}
+
+-- ============================================================================
+-- 3. Stack Capture Frame & Exact-Reachability Output Materializer
+-- ============================================================================
+struct PegCaptureFrame where K: usize {
+    starts: Array<usize, K>,
+    ends: Array<usize, K>,
+    sets: Array<bool, K>,
+}
+
+impl PegCaptureFrame<K> where K: usize {
+    fn new() -> Self {
+        PegCaptureFrame<
+            K> { starts: Array<usize, K>.from_repeat(0usize), ends: Array<usize, K>.from_repeat(0usize), sets: Array<bool, K>.from_repeat(false) }
+    }
+}
+
+fn slice_checked(input: str, start: usize, end: usize) -> &input str {
+    let s? = input.slice(start.as(u64), end.as(u64)) else {
+        return unsafe {
+            let empty_bytes = Slice<u8>.from_raw_parts(builtin.mem.ptr_addr(input.ptr()), 0usize);
+            builtin.text.from_utf8_unchecked(empty_bytes.ref)
+        }
+    }
+    s
+}
+
+fn materialize_peg_output_typed(
+    comptime grammar: str,
+    comptime start: Symbol,
+    input: str,
+    frame: *PegCaptureFrame<K>,
+) -> &input !PegErr T where T: Type, K: usize {
+    const mode_tag: usize = ct_layout_mode_tag(grammar, start);
+    var out = unsafe { MaybeUninit<T>.uninit() }
+    inline if mode_tag == 0usize {
+        -- `T == void` (zero-sized); `assume_init()` is a no-op.
+    } else if mode_tag == 1usize {
+        let s = slice_checked(input, frame.starts[0usize].*, frame.ends[0usize].*);
+        unsafe {
+            let dst = out.ref.as_mut_ptr().cast_ptr(str);
+            dst.write_ptr(s);
+        }
+    } else if mode_tag == 2usize {
+        let opt_s: ?str = if frame.sets[0usize].* { slice_checked(input, frame.starts[0usize].*, frame.ends[0usize].*) } else { null }
+        unsafe {
+            let dst = out.ref.as_mut_ptr().cast_ptr(?str);
+            dst.write_ptr(opt_s);
+        }
+    } else if mode_tag == 3usize {
+        inline if Type.predicates.is_tuple(T) {
+            let dst_ptr = unsafe { out.ref.as_mut_ptr() }
+            inline for i in 0usize..T.arity() {
+                const F: Type = T.ElementType(i);
+                let fp = dst_ptr.elem_ptr(i);
+                inline if F == str {
+                    let s = slice_checked(input, frame.starts[i].*, frame.ends[i].*);
+                    unsafe {
+                        fp.write_ptr(s);
+                    }
+                } else {
+                    let opt_s: ?str = if frame.sets[i].* { slice_checked(input, frame.starts[i].*, frame.ends[i].*) } else { null }
+                    unsafe {
+                        fp.write_ptr(opt_s);
+                    }
+                }
+            }
+        }
+    } else {
+        const slot_count: Integer = ct_layout_slot_count_int(grammar, start);
+        let dst_ptr = unsafe { out.ref.as_mut_ptr() }
+        inline for i in 0..slot_count {
+            const sym: Symbol = ct_layout_slot_field(grammar, start, i);
+            const is_opt: bool = ct_layout_slot_is_opt(grammar, start, i);
+            const idx: usize = i.as(usize);
+            inline if Type.predicates.has_field(T, sym) {
+                const F: Type = meta.structs.FieldType(T, sym);
+                let fp = meta.structs.field_ptr(dst_ptr, sym);
+                inline if is_opt {
+                    inline if F == ?str {
+                        let opt_s: ?str = if frame.sets[idx].* { slice_checked(input, frame.starts[idx].*, frame.ends[idx].*) } else { null }
+                        unsafe {
+                            fp.write_ptr(opt_s);
+                        }
+                    }
+                } else {
+                    inline if F == str {
+                        let s = slice_checked(input, frame.starts[idx].*, frame.ends[idx].*);
+                        unsafe {
+                            fp.write_ptr(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    unsafe { out.assume_init() }
+}

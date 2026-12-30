@@ -1,0 +1,471 @@
+use builtin.fmt.{ByteWriter, Debug, Display}
+use diagnostic.{Color, Config, Kind, Label, Location, Report, Stream}
+use parser_protocol.{ExpectedToken, ParseDiagnostic, ParseErr, ParseSpan, TextLocation}
+use source_map.{FileId, SourceMap}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+{-
+    Two-stage PEG diagnostics:
+    1. Compile-time grammar diagnostics (`PegGrammarErr`, `PegGrammarDiagnostic`)
+       reporting exact grammar locations, offending rules, and left-recursion
+       cycles.
+    2. Runtime 1-byte `PegErr` for zero-overhead hot parsing, `HandleError`
+       adaptor `peg_err_to_parse_err` to Tier 2 `parser_protocol.ParseErr`, and
+       cold-replay `PegDiagnostic` with multi-label Ariadne `Report` rendering.
+-}
+
+-- ============================================================================
+-- 1. Runtime 1-Byte `PegErr` & Tier 2 `HandleError` Adaptor
+-- ============================================================================
+pub enum PegErr {
+    UnexpectedToken,
+    UnexpectedEof,
+    TrailingInput,
+    CutFailure,
+    RecursionLimitExceeded,
+    BacktrackLimitExceeded,
+    InvalidUtf8,
+}
+
+derive Clone, Copy, Eq, Debug for PegErr;
+
+impl PegErr {
+    pub pure fn message(self) -> str {
+        self match {
+            .UnexpectedToken => "unexpected token",
+            .UnexpectedEof => "unexpected end of input",
+            .TrailingInput => "trailing input after complete match",
+            .CutFailure => "syntax error after committed grammar cut",
+            .RecursionLimitExceeded => "PEG recursion depth limit exceeded",
+            .BacktrackLimitExceeded => "PEG backtrack budget exceeded",
+            .InvalidUtf8 => "invalid UTF-8 sequence",
+        }
+    }
+
+    pub pure fn to_parse_err(self) -> ParseErr {
+        self match {
+            .UnexpectedToken or .TrailingInput => ParseErr.UnexpectedToken,
+            .UnexpectedEof => ParseErr.UnexpectedEof,
+            .CutFailure or .InvalidUtf8 => ParseErr.InvalidSyntax,
+            .RecursionLimitExceeded => ParseErr.RecursionLimitExceeded,
+            .BacktrackLimitExceeded => ParseErr.BacktrackLimitExceeded,
+        }
+    }
+}
+
+pub pure comptime fn ct_peg_err_to_parse_err(err: PegErr) -> ParseErr {
+    err match {
+        .UnexpectedToken or .TrailingInput => ParseErr.UnexpectedToken,
+        .UnexpectedEof => ParseErr.UnexpectedEof,
+        .CutFailure or .InvalidUtf8 => ParseErr.InvalidSyntax,
+        .RecursionLimitExceeded => ParseErr.RecursionLimitExceeded,
+        .BacktrackLimitExceeded => ParseErr.BacktrackLimitExceeded,
+    }
+}
+
+impl Display for PegErr {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.message())
+    }
+}
+
+{- Zero-size `.use(peg_err_to_parse_err)!` adaptor translating `PegErr` -> `ParseErr`. -}
+pub struct PegErrToParseErrAdaptor {}
+
+impl HandleError<PegErr, !ParseErr T> for PegErrToParseErrAdaptor where T {
+    fn handle_error(*self, value: PegErr) -> !ParseErr T = error value.to_parse_err();
+}
+
+pub const peg_err_to_parse_err: PegErrToParseErrAdaptor = PegErrToParseErrAdaptor {}
+
+-- ============================================================================
+-- 2. Compile-Time Grammar Validation Diagnostics
+-- ============================================================================
+pub enum PegGrammarErr {
+    EmptyGrammar,
+    UnexpectedToken,
+    UnexpectedEof,
+    UnterminatedLiteral,
+    UnterminatedCharClass,
+    InvalidEscape,
+    InvalidCharRange,
+    InvalidRepetition,
+    UndefinedRule,
+    DuplicateRule,
+    LeftRecursion,
+    NullableInfiniteLoop,
+    InvalidClimbSpec,
+    UnknownStartRule,
+}
+
+derive Clone, Copy, Eq, Debug for PegGrammarErr;
+
+impl PegGrammarErr {
+    pub pure fn message(self) -> str {
+        self match {
+            .EmptyGrammar => "PEG grammar contains no rules",
+            .UnexpectedToken => "unexpected token in PEG grammar",
+            .UnexpectedEof => "unexpected end of PEG grammar",
+            .UnterminatedLiteral => "unterminated string literal in PEG grammar",
+            .UnterminatedCharClass => "unterminated character class in PEG grammar",
+            .InvalidEscape => "invalid escape sequence in PEG grammar",
+            .InvalidCharRange => "invalid character class range (start > end)",
+            .InvalidRepetition => "invalid repetition quantifier bounds",
+            .UndefinedRule => "reference to undefined PEG rule",
+            .DuplicateRule => "duplicate PEG rule definition",
+            .LeftRecursion => "left-recursive cycle in PEG grammar",
+            .NullableInfiniteLoop => "unbounded repetition over nullable PEG expression",
+            .InvalidClimbSpec => "invalid @climb precedence specification",
+            .UnknownStartRule => "requested start rule does not exist in PEG grammar",
+        }
+    }
+}
+
+impl Display for PegGrammarErr {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.message())
+    }
+}
+
+pub struct PegGrammarDiagnostic {
+    pub kind: PegGrammarErr,
+    pub location: TextLocation,
+    pub rule_name: str,
+    pub message: str,
+    pub cycle_trace: str,
+}
+
+derive Clone, Copy, Eq, Debug for PegGrammarDiagnostic;
+
+impl PegGrammarDiagnostic {
+    pub pure fn new(
+        kind: PegGrammarErr,
+        location: TextLocation,
+        rule_name: str,
+        message: str,
+        .cycle_trace: str = "",
+    ) -> &(rule_name, message, cycle_trace) Self {
+        PegGrammarDiagnostic { kind: kind, location: location, rule_name: rule_name, message: message, cycle_trace: cycle_trace }
+    }
+
+    pub pure comptime fn from_parts(kind: PegGrammarErr, location: TextLocation, rule_name: str, message: str, .cycle_trace: str = "") -> Self {
+        PegGrammarDiagnostic { kind: kind, location: location, rule_name: rule_name, message: message, cycle_trace: cycle_trace }
+    }
+}
+
+impl Display for PegGrammarDiagnostic {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        output.write_str("PEG grammar error at ")!;
+        self.location.fmt(output)!;
+        if self.rule_name.* != "" {
+            output.write_str(" in rule `")!;
+            output.write_str(self.rule_name.*)!;
+            output.write_str("`")!;
+        }
+        output.write_str(": ")!;
+        output.write_str(self.message.*)!;
+        if self.cycle_trace.* != "" {
+            output.write_str(" (cycle: ")!;
+            output.write_str(self.cycle_trace.*)!;
+            output.write_str(")")!;
+        }
+    }
+}
+
+-- ============================================================================
+-- 3. Runtime Cold-Replay `PegDiagnostic` & Multi-Label Ariadne Rendering
+-- ============================================================================
+pub struct PegDiagnostic {
+    pub err: PegErr,
+    pub location: TextLocation,
+    pub fault_span: ParseSpan,
+    pub committed_rule: ?str,
+    pub committed_open_span: ?ParseSpan,
+    pub expected: Array<ExpectedToken, 8>,
+    pub expected_len: usize,
+    pub found_slice: ?str,
+}
+
+impl Clone for PegDiagnostic {
+    spec fn clone_view(*self) -> MemoryView {
+        self.*
+    }
+
+    fn clone(*self) -> Self {
+        PegDiagnostic {
+            err: self.err.*,
+            location: self.location.*,
+            fault_span: self.fault_span.*,
+            committed_rule: self.committed_rule.*,
+            committed_open_span: self.committed_open_span.*,
+            expected: self.expected.*,
+            expected_len: self.expected_len.*,
+            found_slice: self.found_slice.*,
+        }
+    }
+}
+
+impl Copy for PegDiagnostic {}
+
+derive Eq, Debug for PegDiagnostic;
+
+-- Zero-allocation fixed stack UTF-8 formatting buffer for Ariadne labels.
+struct StackMsgBuf {
+    buf: Array<u8, 256>,
+    len: usize,
+}
+
+impl StackMsgBuf {
+    fn new() -> Self {
+        StackMsgBuf { buf: Array<u8, 256>.from_repeat(0u8), len: 0usize }
+    }
+
+    fn as_str(*self) -> &self str {
+        let slice = self.buf.as_slice().slice(0usize, self.len.*).unwrap_or(Slice<u8>.empty());
+
+        -- SAFETY: Only valid UTF-8 strings (`write_str`) and ASCII bytes (`write_byte`) are appended.
+        unsafe { builtin.text.from_utf8_unchecked(slice.ref) }
+    }
+}
+
+impl ByteWriter for StackMsgBuf {
+    assoc Err: Type = AllocErr;
+
+    fn write_byte(*self, b: u8) -> !AllocErr void {
+        let idx = self.len.*;
+        return () while idx >= 256usize;
+        self.buf[idx].* = b;
+        self.len.* = idx + 1usize;
+    }
+
+    fn write_str(*self, s: str) -> !AllocErr void {
+        let n = s.len();
+        let avail = 256usize - self.len.*;
+        let to_copy = if n <= avail { n } else { avail }
+        let p = unsafe { s.ptr() }
+        let base = self.len.*;
+        for i in 0usize..to_copy {
+            self.buf[base + i].* = unsafe { p.padding_add(i).* }
+        }
+        self.len.* = base + to_copy;
+    }
+}
+
+impl AsCell for PegDiagnostic {
+    spec fn as_cell(self) -> MemoryView {
+        union_view(self.committed_rule, self.found_slice)
+    }
+}
+
+impl PegDiagnostic {
+    pub pure fn new(
+        err: PegErr,
+        location: TextLocation,
+        fault_span: ParseSpan,
+        committed_rule: ?str,
+        committed_open_span: ?ParseSpan,
+        expected: Array<ExpectedToken, 8>,
+        expected_len: usize,
+        found_slice: ?str,
+    ) -> &(committed_rule, expected, found_slice) Self {
+        PegDiagnostic {
+            err: err,
+            location: location,
+            fault_span: fault_span,
+            committed_rule: committed_rule,
+            committed_open_span: committed_open_span,
+            expected: expected,
+            expected_len: if expected_len > 8usize { 8usize } else { expected_len },
+            found_slice: found_slice,
+        }
+    }
+
+    pub pure fn expected_count(self) -> usize = self.expected_len;
+
+    pub fn expected_at(*self, idx: usize) -> &self ?ExpectedToken {
+        return null while idx >= self.expected_len.*;
+        self.expected[idx].*
+    }
+
+    pub fn primary_expected(self) -> &self str {
+        return self.err.message() while self.expected_len == 0usize;
+        self.expected[0usize].label()
+    }
+
+    pub fn to_parse_diagnostic(self) -> &self ParseDiagnostic {
+        ParseDiagnostic.new(self.fault_span, self.primary_expected(), self.found_slice, self.err.to_parse_err())
+    }
+
+    fn fmt_expected_list(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        let count = self.expected_len.*;
+        if count == 0usize {
+            return output.write_str(self.err.*.message());
+        }
+        output.write_str("expected ")!;
+        for i in 0usize..count {
+            if i > 0usize {
+                if i + 1usize == count {
+                    output.write_str(" or ")!;
+                } else {
+                    output.write_str(", ")!;
+                }
+            }
+            let tok = self.expected[i].*;
+            tok match {
+                .literal(lit) => {
+                    output.write_str("'")!;
+                    output.write_str(lit)!;
+                    output.write_str("'")!;
+                },
+                _ => tok.fmt(output)!,
+            }
+        }
+        self.found_slice.* match {
+            found? => {
+                if found != "" {
+                    output.write_str(", found `")!;
+                    output.write_str(found)!;
+                    output.write_str("`")!;
+                }
+            },
+            null => {
+                if self.err.* matches .UnexpectedEof {
+                    output.write_str(", found end of input")!;
+                }
+            },
+        }
+    }
+
+    {-
+        Renders a multi-label Ariadne diagnostic report via `packages/diagnostic`:
+        - Primary label at `fault_span` with formatted expected tokens & found slice.
+        - Secondary context label at `committed_open_span` whenever parsing
+          committed via a `^` cut operator inside an enclosing rule.
+    -}
+    pub fn write_report(
+        *self,
+        sources: *SourceMap<.A = A, .allocator = alloc>,
+        file_id: FileId,
+        writer: *W,
+        .config: Config = Config.new(.color = .never, .index_type = .byte),
+        .stream: Stream = Stream.stderr,
+    ) -> !DecideAllocErr(alloc) !W.Err void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+        W :- ByteWriter,
+        requires separated(self, writer),
+    {
+        let rendered = self.render_report(sources, file_id, .config = config, .stream = stream)!;
+        writer.write_str(rendered.as_str())!
+    }
+
+    pub fn render_report(
+        *self,
+        sources: *SourceMap<.A = A, .allocator = alloc>,
+        file_id: FileId,
+        .config: Config = Config.new(.color = .never, .index_type = .byte),
+        .stream: Stream = Stream.stderr,
+    ) -> !DecideAllocErr(alloc) String<.A = A, .allocator = alloc>
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        var header_buf = StackMsgBuf.new();
+        if self.committed_rule.* is rule_name? do {
+            let _ = header_buf.ref.write_str("syntax error in ");
+            let _ = header_buf.ref.write_str(rule_name);
+            let _ = header_buf.ref.write_str(": ");
+        }
+        let _ = self.fmt_expected_list(header_buf.ref);
+
+        var primary_msg_buf = StackMsgBuf.new();
+        let _ = self.fmt_expected_list(primary_msg_buf.ref);
+
+        var secondary_msg_buf = StackMsgBuf.new();
+        let has_secondary = if self.committed_open_span.* is _? do {
+            let _ = secondary_msg_buf.ref.write_str("committed here while parsing ");
+            let rname = self.committed_rule.*.unwrap_or("rule");
+            let _ = secondary_msg_buf.ref.write_str(rname);
+            true
+        } else {
+            false
+        }
+
+        let fspan = self.fault_span.*;
+        if has_secondary {
+            let open_span = self.committed_open_span.*.unwrap();
+            let primary_lbl =
+                Label
+                    .half_open(
+                        file_id,
+                        fspan.start_byte(),
+                        fspan.end_byte(),
+                        .message = primary_msg_buf.ref.as_str(),
+                        .color = Color.red,
+                        .order = 0i32,
+                        .priority = 2i32,
+                    )
+                    .unwrap();
+            let secondary_lbl =
+                Label
+                    .half_open(
+                        file_id,
+                        open_span.start_byte(),
+                        open_span.end_byte(),
+                        .message = secondary_msg_buf.ref.as_str(),
+                        .color = Color.cyan,
+                        .order = 1i32,
+                        .priority = 1i32,
+                    )
+                    .unwrap();
+            let labels = [primary_lbl, secondary_lbl];
+            let report = Report {
+                kind: Kind.failure,
+                message: header_buf.ref.as_str(),
+                primary: Location { file: file_id, offset: fspan.start_byte() },
+                labels: labels.as_slice(),
+                config: config,
+            }
+            report.ref.render(sources, .stream = stream)
+        } else {
+            let primary_lbl =
+                Label
+                    .half_open(
+                        file_id,
+                        fspan.start_byte(),
+                        fspan.end_byte(),
+                        .message = primary_msg_buf.ref.as_str(),
+                        .color = Color.red,
+                        .order = 0i32,
+                        .priority = 2i32,
+                    )
+                    .unwrap();
+            let labels = [primary_lbl];
+            let report = Report {
+                kind: Kind.failure,
+                message: header_buf.ref.as_str(),
+                primary: Location { file: file_id, offset: fspan.start_byte() },
+                labels: labels.as_slice(),
+                config: config,
+            }
+            report.ref.render(sources, .stream = stream)
+        }
+    }
+}
+
+impl Display for PegDiagnostic {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        self.location.fmt(output)!;
+        output.write_str(": ")!;
+        if self.committed_rule.* is rule_name? do {
+            output.write_str("in ")!;
+            output.write_str(rule_name)!;
+            output.write_str(": ")!;
+        }
+        self.fmt_expected_list(output)!
+    }
+}

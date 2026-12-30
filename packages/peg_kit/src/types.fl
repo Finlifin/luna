@@ -1,0 +1,171 @@
+use builtin.fmt.Debug;
+use parser_protocol.ParseSpan;
+use std.prelude.*;
+
+{-
+    Core value types, zero-niche `OptionCase` handles, execution budgets,
+    16-byte streaming token spans, and algebraic effect declarations for
+    `peg_kit`.
+-}
+
+{-
+    Compact 2-byte rule identifier with zero-tag `OptionCase` niche (`u16.MAX`).
+    `Type.size_of(?PegRuleId) == Type.size_of(PegRuleId) == 2`.
+-}
+pub struct PegRuleId {
+    raw: u16,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for PegRuleId;
+
+unsafe impl OptionCase for PegRuleId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u16.MAX;
+    unsafe fn option_case_null() -> Self = PegRuleId { raw: u16.MAX }
+}
+
+impl PegRuleId {
+    pub pure fn new(index: usize) -> ?Self {
+        return null while index >= u16.MAX.as(usize);
+        PegRuleId { raw: index.as(u16) }
+    }
+
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+
+    pub pure fn raw(self) -> u16 = self.raw;
+}
+
+{-
+    Compact 4-byte CST node handle with zero-tag `OptionCase` niche (`u32.MAX`).
+    `Type.size_of(?PegNodeId) == Type.size_of(PegNodeId) == 4`.
+-}
+pub struct PegNodeId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for PegNodeId;
+
+unsafe impl OptionCase for PegNodeId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = PegNodeId { raw: u32.MAX }
+}
+
+impl PegNodeId {
+    pub pure fn new(index: usize) -> ?Self {
+        return null while index >= u32.MAX.as(usize);
+        PegNodeId { raw: index.as(u32) }
+    }
+
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+
+    pub pure fn raw(self) -> u32 = self.raw;
+}
+
+{-
+    Execution safety limits guarding recursion depth, backtracking steps, and
+    CST arena allocation count against adversarial inputs.
+-}
+pub struct PegBudget {
+    pub max_depth: usize,
+    pub max_backtracks: usize,
+    pub max_nodes: usize,
+}
+
+derive Clone, Copy, Eq, Debug for PegBudget;
+
+impl PegBudget {
+    pub pure fn default_budget() -> Self {
+        PegBudget { max_depth: 256usize, max_backtracks: 1_000_000usize, max_nodes: 1_048_576usize }
+    }
+
+    pub pure fn new(.max_depth: usize = 256usize, .max_backtracks: usize = 1_000_000usize, .max_nodes: usize = 1_048_576usize) -> Self {
+        PegBudget { max_depth: max_depth, max_backtracks: max_backtracks, max_nodes: max_nodes }
+    }
+}
+
+-- Bit flags for `PegTokenSpan.flags`
+pub const PEG_TOKEN_ATOMIC: u16 = 0x0001u16;
+pub const PEG_TOKEN_ENTER: u16 = 0x0002u16;
+pub const PEG_TOKEN_EXIT: u16 = 0x0004u16;
+pub const PEG_TOKEN_COMMITTED: u16 = 0x0008u16;
+pub const PEG_TOKEN_CLIMB_INFIX: u16 = 0x0010u16;
+pub const PEG_TOKEN_CLIMB_PREFIX: u16 = 0x0020u16;
+pub const PEG_TOKEN_CLIMB_POSTFIX: u16 = 0x0040u16;
+
+{-
+    Compact 16-byte `Copy` streaming event emitted by `scan_peg_stream` via
+    `on_peg_token`. Carries exact byte span, rule identifier, nesting depth,
+    optional field slot index, and semantic flags with zero heap allocation.
+-}
+pub struct PegTokenSpan {
+    pub rule: PegRuleId,
+    pub flags: u16,
+    pub depth: u16,
+    pub field_index: u16,
+    pub start: u32,
+    pub len: u32,
+}
+
+derive Clone, Copy, Eq, Debug for PegTokenSpan;
+
+impl PegTokenSpan {
+    pub pure fn new(rule: PegRuleId, flags: u16, depth: u16, start: usize, len: usize, .field_index: u16 = u16.MAX) -> Self {
+        PegTokenSpan { rule: rule, flags: flags, depth: depth, field_index: field_index, start: start.as(u32), len: len.as(u32) }
+    }
+
+    pub pure fn span(self) -> ParseSpan {
+        let s = self.start.as(usize);
+        let e = s.checked_add(self.len.as(usize)).unwrap_or(s);
+        ParseSpan.new(s, e)
+    }
+
+    pub pure fn slice(self, input: str) -> &input ?str {
+        let s = self.start.as(u64);
+        let e? = s.checked_add(self.len.as(u64)) else { return null; }
+        input.slice(s, e)
+    }
+
+    pub pure fn is_atomic(self) -> bool = builtin.math.bit_and(self.flags, PEG_TOKEN_ATOMIC) != 0u16;
+
+    pub pure fn is_enter(self) -> bool = builtin.math.bit_and(self.flags, PEG_TOKEN_ENTER) != 0u16;
+
+    pub pure fn is_exit(self) -> bool = builtin.math.bit_and(self.flags, PEG_TOKEN_EXIT) != 0u16;
+
+    pub pure fn is_committed(self) -> bool = builtin.math.bit_and(self.flags, PEG_TOKEN_COMMITTED) != 0u16;
+}
+
+{-
+    Zero-allocation push-based streaming effect emitted by `scan_peg_stream`.
+    Silent (`_`) rules never emit token spans.
+-}
+pub effect on_peg_token(tok: PegTokenSpan) -> void;
+
+{-
+    Summary returned by Tier 2 `AllocParser<.peg>` implementations after
+    constructing and validating a full CST within the caller's allocator.
+-}
+pub struct PegParseSummary {
+    pub span: ParseSpan,
+    pub node_count: usize,
+    pub root_rule: PegRuleId,
+}
+
+derive Clone, Copy, Eq, Debug for PegParseSummary;
+
+{-
+    Compile-time optimization summary returned by `peg_opt_summary(grammar)` so
+    callers and tests can inspect which SIMD/SWAR/PEXT/disjoint-FIRST/@climb
+    specializations fired on a grammar.
+-}
+pub struct PegOptSummary {
+    pub rule_count: usize,
+    pub expr_count: usize,
+    pub simd_ws_count: usize,
+    pub simd_neg_count: usize,
+    pub byte_class_run_count: usize,
+    pub swar_literal_count: usize,
+    pub disjoint_choice_count: usize,
+    pub keyword_cluster_count: usize,
+    pub climb_count: usize,
+}
+
+derive Clone, Copy, Eq, Debug for PegOptSummary;

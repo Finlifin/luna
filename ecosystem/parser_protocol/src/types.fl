@@ -89,6 +89,10 @@ impl ParseCursor {
         ParseCursor { input: input, byte_offset: 0usize }
     }
 
+    pub pure comptime fn at(input: str, byte_offset: usize) -> Self {
+        ParseCursor { input: input, byte_offset: byte_offset }
+    }
+
     pub fn source(*self) -> &self.input.* str {
         self.input.*
     }
@@ -122,6 +126,18 @@ impl DiagnosticCursor for ParseCursor {
     fn cursor_offset(*self) -> usize {
         self.byte_offset.*
     }
+}
+
+pub pure comptime trait ComptimeParseCursor {
+    comptime fn source(self) -> str;
+    comptime fn offset(self) -> usize;
+    comptime fn with_offset(self, byte_offset: usize) -> Self;
+}
+
+comptime impl ComptimeParseCursor for ParseCursor {
+    comptime fn source(self) -> str = self.input;
+    comptime fn offset(self) -> usize = self.byte_offset;
+    comptime fn with_offset(self, byte_offset: usize) -> Self = ParseCursor { input: self.input, byte_offset: byte_offset }
 }
 
 {-

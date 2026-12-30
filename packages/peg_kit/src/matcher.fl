@@ -1,0 +1,182 @@
+use builtin.{Any, Symbol, Type, bool, str, usize}
+use ct_opt.{
+    CtProjectionMode,
+    DEFAULT_START_RULE,
+    PegOutputType,
+    PegOutputTypeAt,
+    PegTupleCaptureType,
+    ct_compile_peg_plan,
+    ct_output_layout,
+    ct_output_slot_count,
+    ct_resolve_start_rule,
+    peg_is_valid,
+}
+use engine.{check_peg, diagnose_peg, is_peg_match, parse_peg}
+use errors.{PegDiagnostic, PegErr}
+use meta.compilation;
+use meta.{CodeBinding, ExprCode, MatchPreparation, PatternInput, TuplePatternPrefix, TuplePatternSlot, TuplePatternStart, TuplePatternView}
+use types.PegBudget;
+
+{-
+    Ergonomic input-bound PEG matcher view (`PegMatcher`) implementing
+    `builtin.AsCell` and `meta.patterns.TuplePatternView`:
+
+        PegMatcher.new(line) match {
+            (KV_GRAMMAR, key, val) => ...,
+            _ => ...,
+        }
+
+    Slot 0 receives a compile-time PEG grammar string (e.g. `@builtin.str.raw_aligned { ... }`);
+    slots `1..=N` unpack the statically typed tuple/single capture slots produced by
+    `PegOutputType(grammar)`.
+-}
+pub struct PegMatcher {
+    input: str,
+}
+
+derive Copy, Clone, Eq, Debug for PegMatcher;
+
+impl AsCell for PegMatcher {
+    spec fn as_cell(self) -> MemoryView {
+        self.input
+    }
+}
+
+impl PegMatcher {
+    pub pure fn new(input: str) -> &input Self = PegMatcher { input: input }
+
+    pub pure fn input(self) -> &self str = self.input;
+
+    pub fn is_match(
+        self,
+        comptime grammar: str,
+        comptime .start: Symbol = DEFAULT_START_RULE,
+        .budget: PegBudget = PegBudget.default_budget(),
+    ) -> bool
+    where
+        requires peg_is_valid(grammar),
+    {
+        is_peg_match(grammar, self.input, .start = start, .budget = budget)
+    }
+
+    pub fn check(
+        self,
+        comptime grammar: str,
+        comptime .start: Symbol = DEFAULT_START_RULE,
+        .budget: PegBudget = PegBudget.default_budget(),
+    ) -> !PegErr void
+    where
+        requires peg_is_valid(grammar),
+    {
+        check_peg(grammar, self.input, .start = start, .budget = budget)
+    }
+
+    pub fn parse(
+        self,
+        comptime grammar: str,
+        comptime .start: Symbol = DEFAULT_START_RULE,
+        .budget: PegBudget = PegBudget.default_budget(),
+    ) -> &self !PegErr PegOutputTypeAt(grammar, start)
+    where
+        requires peg_is_valid(grammar),
+    {
+        parse_peg(grammar, self.input, .start = start, .budget = budget)
+    }
+
+    pub fn diagnose(
+        self,
+        comptime grammar: str,
+        comptime .start: Symbol = DEFAULT_START_RULE,
+        .budget: PegBudget = PegBudget.default_budget(),
+    ) -> &(self, grammar) ?PegDiagnostic
+    where
+        requires peg_is_valid(grammar),
+    {
+        diagnose_peg(grammar, self.input, .start = start, .budget = budget)
+    }
+}
+
+-- ============================================================================
+-- `meta.patterns.TuplePatternView` Integration for `PegMatcher`
+-- ============================================================================
+fn parse_peg_opt_for_matcher(input: str, comptime grammar: str) -> &input ?PegTupleCaptureType(grammar)
+where
+    requires peg_is_valid(grammar),
+{
+    parse_peg(grammar, input) match {
+        val! => val,
+        error _ => null,
+    }
+}
+
+comptime fn compile_peg_for_matcher(comptime grammar: str) -> ExprCode<?PegTupleCaptureType(grammar)> {
+    let q: < matcher: PegMatcher |- ?PegTupleCaptureType(grammar) > = '(parse_peg_opt_for_matcher(matcher.input, grammar));
+    ExprCode<?PegTupleCaptureType(grammar)>.from_quoted(q)
+}
+
+struct PegTuplePlan {
+    subject: CodeBinding<PegMatcher>,
+    arity: usize,
+    is_tuple: bool,
+    captures: ?CodeBinding<Any>,
+}
+
+impl TuplePatternView for PegMatcher {
+    assoc Plan: Type = PegTuplePlan;
+
+    comptime fn tuple_pattern_view_begin(subject: CodeBinding<PegMatcher>, arity: usize) -> TuplePatternStart<PegTuplePlan> {
+        if arity == 0usize {
+            compilation.err("PegMatcher tuple pattern requires a PEG grammar string in slot 0");
+        }
+        TuplePatternStart<PegTuplePlan>.new(PegTuplePlan { subject: subject, arity: arity, is_tuple: false, captures: null })
+    }
+
+    comptime fn tuple_pattern_view_next(
+        plan: PegTuplePlan,
+        prefix: TuplePatternPrefix<PegMatcher>,
+        item: PatternInput,
+    ) -> TuplePatternSlot<PegTuplePlan> {
+        let idx = prefix.index();
+        if idx == 0usize {
+            let grammar? = item.constant_as(str) else {
+                compilation.err("PegMatcher tuple pattern requires a compile-time PEG grammar string in slot 0");
+            }
+            if not peg_is_valid(grammar) {
+                compilation.err("invalid PEG grammar in PegMatcher tuple pattern");
+            }
+            let ct_plan = ct_compile_peg_plan(grammar);
+            let ridx = ct_resolve_start_rule(ct_plan, DEFAULT_START_RULE).unwrap();
+            let layout = ct_output_layout(ct_plan, ridx);
+            let slot_count = ct_output_slot_count(grammar);
+            if layout.mode == CtProjectionMode.struct_proj {
+                compilation.err("PegMatcher tuple pattern expects positional tuple/single captures; use `parse_peg` for named-field struct rules");
+            }
+            let expected_arity = 1usize + slot_count;
+            if plan.arity != expected_arity {
+                compilation.err("PegMatcher tuple pattern arity does not match grammar output capture count");
+            }
+            let matcher_code = compile_peg_for_matcher(grammar).bind(.matcher, plan.subject);
+            var prep = MatchPreparation.empty();
+            let captures = prep.try_bind(matcher_code);
+            let gram_lit: < |- str > = '(grammar);
+            let next_plan = PegTuplePlan {
+                subject: plan.subject,
+                arity: plan.arity,
+                is_tuple: layout.mode == CtProjectionMode.tuple_proj,
+                captures: captures.into_any(),
+            }
+            TuplePatternSlot<PegTuplePlan>.new(ExprCode<str>.from_closed(gram_lit), next_plan, .prepare = prep)
+        } else {
+            let caps? = plan.captures else { compilation.err("PegMatcher tuple pattern internal state missing captures"); }
+            let elem_code = if plan.is_tuple { caps.tuple_elem(idx - 1usize) } else { caps.as_expr() }
+            TuplePatternSlot<PegTuplePlan>.new(elem_code, plan)
+        }
+    }
+
+    comptime fn tuple_pattern_view_finish(plan: PegTuplePlan, prefix: TuplePatternPrefix<PegMatcher>) -> MatchPreparation {
+        if prefix.index() != plan.arity {
+            compilation.err("PegMatcher tuple pattern did not consume all capture slots");
+        }
+        MatchPreparation.empty()
+    }
+}

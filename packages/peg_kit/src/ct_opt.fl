@@ -1,0 +1,1834 @@
+use builtin.{Integer, Symbol, Tuple, Type, bool, str, u64, u8, usize, void}
+use ct_grammar.{CtByteSet, CtClimbAssoc, CtClimbTier, CtExpr, CtGrammar, CtRule, ct_byte_at, ct_text_loc, parse_peg_grammar}
+use errors.{PegGrammarDiagnostic, PegGrammarErr}
+use meta.List;
+use staged_lookup.pext_hash;
+use types.PegOptSummary;
+
+{-
+    Strictly O(|G|) compile-time PEG validation, static analysis, optimization,
+    and `PegOutputType` synthesis (`ct_opt.fl`).
+
+    Passes:
+    1. Duplicate rule & undefined rule reference validation.
+    2. Bounded fixed-point `nullable(e)` computation.
+    3. Direct & hidden-nullable left-recursion cycle detection with exact cycle
+       trace (`A -> B -> A`).
+    4. Unbounded repetition over nullable body (`('a'?)*`) rejection.
+    5. Exact 256-bit `FIRST(e)` (`CtByteSet`) + `may_eoi(e)` fixed-point.
+    6. Specialization discovery:
+       - `[ \t\r\n]*` / `+` -> `simd_ws` (`simd.lex.skip_ws_fast`)
+       - `[^c]*` / `(!'c' .)*` -> `simd_neg1` (`simd.lex.find_byte_fast`)
+       - `[^ab]*` / `(!'a' !'b' .)*` -> `simd_neg2` (`simd.lex.find_any2_fast`)
+       - `[^"\\\x00-\x1f]*` -> `simd_delim_ctrl` (`DelimAndCtrlPolicy`)
+       - Pure ASCII `[...]` `*`/`+` -> `byte_class_run`
+       - Case-sensitive multi-byte literals -> `swar_literal`
+       - Disjoint-`FIRST` ordered choices -> `disjoint_choice` (zero checkpoint)
+       - Multi-keyword choice clusters -> `keyword_cluster` (`staged_lookup`)
+    7. Static `PegOutputType` & `peg_is_zero_alloc` computation.
+-}
+pub enum CtExprOpt {
+    none,
+    simd_ws(bool),
+    simd_neg1(u8, bool),
+    simd_neg2(u8, u8, bool),
+    simd_delim_ctrl(u8, u8, u8, bool),
+    byte_class_run(Integer, bool),
+    swar_literal(Integer),
+    disjoint_choice,
+    keyword_cluster(Integer),
+}
+
+pub struct CtKeywordCluster {
+    pub keywords: List<str>,
+    pub boundary_class: ?Integer,
+    pub pext_mask: u64,
+    pub all_in_boundary: bool,
+}
+
+pub struct CtPegPlan {
+    pub ok: bool,
+    pub err: ?PegGrammarDiagnostic,
+    pub src: str,
+    pub rules: List<CtRule>,
+    pub exprs: List<CtExpr>,
+    pub expr_offsets: List<usize>,
+    pub expr_children: List<Integer>,
+    pub literals: List<str>,
+    pub lit_ci: List<bool>,
+    pub char_classes: List<CtByteSet>,
+    pub resolved_refs: List<Integer>,
+    pub field_names: List<str>,
+    pub climb_tiers: List<CtClimbTier>,
+    pub trivia_rule: ?Integer,
+    pub rule_nullable: List<bool>,
+    pub expr_nullable: List<bool>,
+    pub expr_first: List<CtByteSet>,
+    pub expr_may_eoi: List<bool>,
+    pub expr_opt: List<CtExprOpt>,
+    pub keyword_clusters: List<CtKeywordCluster>,
+    pub summary: PegOptSummary,
+}
+
+pure comptime fn empty_summary() -> PegOptSummary {
+    PegOptSummary {
+        rule_count: 0usize,
+        expr_count: 0usize,
+        simd_ws_count: 0usize,
+        simd_neg_count: 0usize,
+        byte_class_run_count: 0usize,
+        swar_literal_count: 0usize,
+        disjoint_choice_count: 0usize,
+        keyword_cluster_count: 0usize,
+        climb_count: 0usize,
+    }
+}
+
+pure comptime fn failed_plan(src: str, diag: PegGrammarDiagnostic) -> CtPegPlan {
+    CtPegPlan {
+        ok: false,
+        err: diag,
+        src: src,
+        rules: [],
+        exprs: [],
+        expr_offsets: [],
+        expr_children: [],
+        literals: [],
+        lit_ci: [],
+        char_classes: [],
+        resolved_refs: [],
+        field_names: [],
+        climb_tiers: [],
+        trivia_rule: null,
+        rule_nullable: [],
+        expr_nullable: [],
+        expr_first: [],
+        expr_may_eoi: [],
+        expr_opt: [],
+        keyword_clusters: [],
+        summary: empty_summary(),
+    }
+}
+
+pure comptime fn find_rule_index(rules: List<CtRule>, name: str) -> ?Integer {
+    var i: Integer = 0;
+    while i < rules.len() {
+        if rules[i].name == name {
+            return i;
+        }
+        i += 1;
+    }
+    null
+}
+
+pure comptime fn ascii_toggle_case(b: u8) -> u8 {
+    if b >= 0x61u8 and b <= 0x7Au8 {
+        b - 32u8
+    } else if b >= 0x41u8 and b <= 0x5Au8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+-- ============================================================================
+-- Pass 2: Nullable Fixed-Point
+-- ============================================================================
+pure comptime fn eval_expr_nullable(g: CtGrammar, resolved_refs: List<Integer>, rule_null: List<bool>, expr_id: Integer) -> bool {
+    g.exprs[expr_id] match {
+        .literal(lidx) => g.literals[lidx].byte_length() == 0u64,
+        .char_class(_) => false,
+        .any_char => false,
+        .soi => true,
+        .eoi => true,
+        .cut => true,
+        .rule_ref(ridx) => rule_null[resolved_refs[ridx]],
+        .and_pred(_) => true,
+        .not_pred(_) => true,
+        .opt(_) => true,
+        .repeat(body, min_v, _) => min_v == 0 or eval_expr_nullable(g, resolved_refs, rule_null, body),
+        .field(_, sub) => eval_expr_nullable(g, resolved_refs, rule_null, sub),
+        .seq(cstart, clen) => {
+            var i: Integer = 0;
+            while i < clen {
+                if not eval_expr_nullable(g, resolved_refs, rule_null, g.expr_children[cstart + i]) {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        },
+        .choice(cstart, clen) => {
+            var i: Integer = 0;
+            while i < clen {
+                if eval_expr_nullable(g, resolved_refs, rule_null, g.expr_children[cstart + i]) {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        },
+        .climb(atom, _, _) => eval_expr_nullable(g, resolved_refs, rule_null, atom),
+    }
+}
+
+-- ============================================================================
+-- Pass 3: Left-Corner Graph & Exact Cycle Detection
+-- ============================================================================
+pure comptime fn list_contains_int(xs: List<Integer>, target: Integer) -> bool {
+    var i: Integer = 0;
+    while i < xs.len() {
+        if xs[i] == target {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pure comptime fn collect_left_corners(
+    g: CtGrammar,
+    resolved_refs: List<Integer>,
+    expr_null: List<bool>,
+    expr_id: Integer,
+    acc: List<Integer>,
+) -> List<Integer> {
+    var out = acc;
+    g.exprs[expr_id] match {
+        .rule_ref(ridx) => {
+            let target = resolved_refs[ridx];
+            if not list_contains_int(out, target) {
+                out.push(target);
+            }
+            out
+        },
+        .seq(cstart, clen) => {
+            var i: Integer = 0;
+            while i < clen {
+                let child = g.expr_children[cstart + i];
+                out = collect_left_corners(g, resolved_refs, expr_null, child, out);
+                if not expr_null[child] {
+                    break;
+                }
+                i += 1;
+            }
+            out
+        },
+        .choice(cstart, clen) => {
+            var i: Integer = 0;
+            while i < clen {
+                out = collect_left_corners(g, resolved_refs, expr_null, g.expr_children[cstart + i], out);
+                i += 1;
+            }
+            out
+        },
+        .opt(sub) => collect_left_corners(g, resolved_refs, expr_null, sub, out),
+        .repeat(sub, _, _) => collect_left_corners(g, resolved_refs, expr_null, sub, out),
+        .and_pred(sub) => collect_left_corners(g, resolved_refs, expr_null, sub, out),
+        .not_pred(sub) => collect_left_corners(g, resolved_refs, expr_null, sub, out),
+        .field(_, sub) => collect_left_corners(g, resolved_refs, expr_null, sub, out),
+        .climb(atom, tstart, tlen) => {
+            out = collect_left_corners(g, resolved_refs, expr_null, atom, out);
+            var i: Integer = 0;
+            while i < tlen {
+                let tier = g.climb_tiers[tstart + i];
+                if tier.fixity == CtClimbAssoc.prefix {
+                    out = collect_left_corners(g, resolved_refs, expr_null, tier.op_expr, out);
+                }
+                i += 1;
+            }
+            out
+        },
+        _ => out,
+    }
+}
+
+pure comptime fn build_cycle_trace(rules: List<CtRule>, stack: List<Integer>, cycle_start: Integer) -> str {
+    var trace = "";
+    var started = false;
+    var i: Integer = 0;
+    while i < stack.len() {
+        let r = stack[i];
+        if r == cycle_start {
+            started = true;
+        }
+        if started {
+            if trace != "" {
+                trace = meta.str_concat(trace, " -> ");
+            }
+            trace = meta.str_concat(trace, rules[r].name);
+        }
+        i += 1;
+    }
+    trace = meta.str_concat(trace, " -> ");
+    meta.str_concat(trace, rules[cycle_start].name)
+}
+
+struct CycleSearchRes {
+    found: bool,
+    rule_idx: Integer,
+    trace: str,
+    colors: List<Integer>,
+}
+
+pure comptime fn dfs_left_rec(
+    rules: List<CtRule>,
+    adj: List<List<Integer>>,
+    u: Integer,
+    colors_in: List<Integer>,
+    stack_in: List<Integer>,
+) -> CycleSearchRes {
+    var colors = colors_in;
+    colors.set(u, 1) match {
+        _! => {},
+        error _ => {},
+    }
+    var stack = stack_in;
+    stack.push(u);
+
+    let edges = adj[u];
+    var i: Integer = 0;
+    while i < edges.len() {
+        let v = edges[i];
+        if colors[v] == 1 {
+            let tr = build_cycle_trace(rules, stack, v);
+            return CycleSearchRes { found: true, rule_idx: v, trace: tr, colors: colors }
+        }
+        if colors[v] == 0 {
+            let sub = dfs_left_rec(rules, adj, v, colors, stack);
+            colors = sub.colors;
+            if sub.found {
+                return sub;
+            }
+        }
+        i += 1;
+    }
+
+    colors.set(u, 2) match {
+        _! => {},
+        error _ => {},
+    }
+    CycleSearchRes { found: false, rule_idx: 0, trace: "", colors: colors }
+}
+
+-- ============================================================================
+-- Pass 5: Exact 256-Bit `FIRST(e)` & `may_eoi(e)` Fixed-Point
+-- ============================================================================
+struct FirstEvalRes {
+    first: CtByteSet,
+    may_eoi: bool,
+}
+
+pure comptime fn eval_expr_first(
+    g: CtGrammar,
+    resolved_refs: List<Integer>,
+    expr_null: List<bool>,
+    rule_first: List<CtByteSet>,
+    rule_eoi: List<bool>,
+    expr_id: Integer,
+) -> FirstEvalRes {
+    g.exprs[expr_id] match {
+        .literal(lidx) => {
+            let s = g.literals[lidx];
+            if s.byte_length() == 0u64 {
+                FirstEvalRes { first: CtByteSet.empty(), may_eoi: true }
+            } else {
+                let b0 = ct_byte_at(s, 0).unwrap_or(0u8);
+                var bs = CtByteSet.single(b0);
+                if g.lit_ci[lidx] {
+                    bs = bs.with_byte(ascii_toggle_case(b0));
+                }
+                FirstEvalRes { first: bs, may_eoi: false }
+            }
+        },
+        .char_class(cidx) => FirstEvalRes { first: g.char_classes[cidx], may_eoi: false },
+        .any_char => FirstEvalRes { first: CtByteSet.utf8_leads(), may_eoi: false },
+        .soi => FirstEvalRes { first: CtByteSet.empty(), may_eoi: true },
+        .eoi => FirstEvalRes { first: CtByteSet.empty(), may_eoi: true },
+        .cut => FirstEvalRes { first: CtByteSet.empty(), may_eoi: true },
+        .rule_ref(ridx) => {
+            let target = resolved_refs[ridx];
+            FirstEvalRes { first: rule_first[target], may_eoi: rule_eoi[target] }
+        },
+        .and_pred(sub) => eval_expr_first(g, resolved_refs, expr_null, rule_first, rule_eoi, sub),
+        .not_pred(_) => FirstEvalRes { first: CtByteSet.all(), may_eoi: true },
+        .opt(sub) => {
+            let r = eval_expr_first(g, resolved_refs, expr_null, rule_first, rule_eoi, sub);
+            FirstEvalRes { first: r.first, may_eoi: true }
+        },
+        .repeat(sub, min_v, _) => {
+            let r = eval_expr_first(g, resolved_refs, expr_null, rule_first, rule_eoi, sub);
+            FirstEvalRes { first: r.first, may_eoi: min_v == 0 or r.may_eoi }
+        },
+        .field(_, sub) => eval_expr_first(g, resolved_refs, expr_null, rule_first, rule_eoi, sub),
+        .seq(cstart, clen) => {
+            var acc = CtByteSet.empty();
+            var all_eoi = true;
+            var i: Integer = 0;
+            while i < clen {
+                let child = g.expr_children[cstart + i];
+                let r = eval_expr_first(g, resolved_refs, expr_null, rule_first, rule_eoi, child);
+                acc = acc.merge(r.first);
+                if not r.may_eoi {
+                    all_eoi = false;
+                }
+                if not expr_null[child] {
+                    break;
+                }
+                i += 1;
+            }
+            FirstEvalRes { first: acc, may_eoi: all_eoi }
+        },
+        .choice(cstart, clen) => {
+            var acc = CtByteSet.empty();
+            var any_eoi = false;
+            var i: Integer = 0;
+            while i < clen {
+                let r = eval_expr_first(g, resolved_refs, expr_null, rule_first, rule_eoi, g.expr_children[cstart + i]);
+                acc = acc.merge(r.first);
+                if r.may_eoi {
+                    any_eoi = true;
+                }
+                i += 1;
+            }
+            FirstEvalRes { first: acc, may_eoi: any_eoi }
+        },
+        .climb(atom, tstart, tlen) => {
+            let base = eval_expr_first(g, resolved_refs, expr_null, rule_first, rule_eoi, atom);
+            var acc = base.first;
+            var any_eoi = base.may_eoi;
+            var i: Integer = 0;
+            while i < tlen {
+                let tier = g.climb_tiers[tstart + i];
+                if tier.fixity == CtClimbAssoc.prefix {
+                    let pr = eval_expr_first(g, resolved_refs, expr_null, rule_first, rule_eoi, tier.op_expr);
+                    acc = acc.merge(pr.first);
+                }
+                i += 1;
+            }
+            FirstEvalRes { first: acc, may_eoi: any_eoi }
+        },
+    }
+}
+
+-- ============================================================================
+-- Pass 6: Pattern Recognition for SIMD / SWAR / Disjoint-FIRST / PEXT Clusters
+-- ============================================================================
+
+{-
+    Recognizes `(!'a' .)` or `(!'a' !'b' .)` sequences inside `*`/`+` so
+    `(!'\n' .)*` lowers directly to `simd.lex.find_byte_fast` and
+    `(!'\r' !'\n' .)*` lowers directly to `simd.lex.find_any2_fast`.
+-}
+pure comptime fn match_negated_any_seq(g: CtGrammar, expr_id: Integer) -> ?CtExprOpt {
+    g.exprs[expr_id] match {
+        .seq(cstart, clen) => {
+            if clen == 2 {
+                let p0 = g.expr_children[cstart];
+                let p1 = g.expr_children[cstart + 1];
+                if not (g.exprs[p1] matches .any_char) {
+                    return null;
+                }
+                g.exprs[p0] match {
+                    .not_pred(inner) => {
+                        g.exprs[inner] match {
+                            .literal(lidx) => {
+                                let s = g.literals[lidx];
+                                if not g.lit_ci[lidx] and s.byte_length() == 1u64 {
+                                    let b0 = ct_byte_at(s, 0).unwrap_or(0u8);
+                                    if b0 < 0x80u8 {
+                                        return CtExprOpt.simd_neg1(b0, false);
+                                    }
+                                }
+                                null
+                            },
+                            _ => null,
+                        }
+                    },
+                    _ => null,
+                }
+            } else if clen == 3 {
+                let p0 = g.expr_children[cstart];
+                let p1 = g.expr_children[cstart + 1];
+                let p2 = g.expr_children[cstart + 2];
+                if not (g.exprs[p2] matches .any_char) {
+                    return null;
+                }
+                let b0? = g.exprs[p0] match {
+                    .not_pred(
+                        in0,
+                    ) =>
+                        g.exprs[in0] match {
+                            .literal(l0) => {
+                                let s0 = g.literals[l0];
+                                if not g.lit_ci[l0] and s0.byte_length() == 1u64 {
+                                    let c = ct_byte_at(s0, 0).unwrap_or(0u8);
+                                    if c < 0x80u8 { c } else { null }
+                                } else {
+                                    null
+                                }
+                            },
+                            _ => null,
+                        },
+                    _ => null,
+                } else {
+                    return null;
+                }
+                let b1? = g.exprs[p1] match {
+                    .not_pred(
+                        in1,
+                    ) =>
+                        g.exprs[in1] match {
+                            .literal(l1) => {
+                                let s1 = g.literals[l1];
+                                if not g.lit_ci[l1] and s1.byte_length() == 1u64 {
+                                    let c = ct_byte_at(s1, 0).unwrap_or(0u8);
+                                    if c < 0x80u8 { c } else { null }
+                                } else {
+                                    null
+                                }
+                            },
+                            _ => null,
+                        },
+                    _ => null,
+                } else {
+                    return null;
+                }
+                CtExprOpt.simd_neg2(b0, b1, false)
+            } else {
+                null
+            }
+        },
+        _ => null,
+    }
+}
+
+{-
+    Extracts `(literal_text, optional_boundary_class_idx)` from a choice arm if
+    it has the form `'kw'` or `'kw' ![class]` or `'kw' !atomic_char_class_rule`.
+-}
+struct KwArmMatch {
+    keyword: str,
+    boundary_class: ?Integer,
+}
+
+pure comptime fn resolve_boundary_class(g: CtGrammar, resolved_refs: List<Integer>, expr_id: Integer) -> ?Integer {
+    g.exprs[expr_id] match {
+        .char_class(cidx) => cidx,
+        .rule_ref(ridx) => {
+            let target = resolved_refs[ridx];
+            g.exprs[g.rules[target].body] match {
+                .char_class(cidx) => cidx,
+                _ => null,
+            }
+        },
+        _ => null,
+    }
+}
+
+pure comptime fn match_keyword_arm(g: CtGrammar, resolved_refs: List<Integer>, expr_id: Integer) -> ?KwArmMatch {
+    g.exprs[expr_id] match {
+        .literal(lidx) => {
+            let s = g.literals[lidx];
+            if not g.lit_ci[lidx] and s.byte_length() >= 1u64 and s.byte_length() <= 16u64 {
+                KwArmMatch { keyword: s, boundary_class: null }
+            } else {
+                null
+            }
+        },
+        .seq(cstart, clen) => {
+            if clen != 2 {
+                return null;
+            }
+            let e0 = g.expr_children[cstart];
+            let e1 = g.expr_children[cstart + 1];
+            let kw? = g.exprs[e0] match {
+                .literal(lidx) => {
+                    let s = g.literals[lidx];
+                    if not g.lit_ci[lidx] and s.byte_length() >= 1u64 and s.byte_length() <= 16u64 { s } else { null }
+                },
+                _ => null,
+            } else {
+                return null;
+            }
+            let bcls? = g.exprs[e1] match {
+                .not_pred(inner) => resolve_boundary_class(g, resolved_refs, inner),
+                _ => null,
+            } else {
+                return null;
+            }
+            KwArmMatch { keyword: kw, boundary_class: bcls }
+        },
+        _ => null,
+    }
+}
+
+pure comptime fn opt_eq_int(a: ?Integer, b: ?Integer) -> bool {
+    a match {
+        av? =>
+            b match {
+                bv? => av == bv,
+                null => false,
+            },
+        null => b.is_none(),
+    }
+}
+
+pure comptime fn str_bytes_in_set(s: str, bs: CtByteSet) -> bool {
+    let n = s.byte_length().as(Integer);
+    var i: Integer = 0;
+    while i < n {
+        if not bs.contains(ct_byte_at(s, i).unwrap_or(0u8)) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pure comptime fn try_build_keyword_cluster(g: CtGrammar, resolved_refs: List<Integer>, cstart: Integer, clen: Integer) -> ?CtKeywordCluster {
+    if clen < 3 {
+        return null;
+    }
+    let first? = match_keyword_arm(g, resolved_refs, g.expr_children[cstart]) else { return null; }
+    var kws: List<str> = [first.keyword];
+    var i: Integer = 1;
+    while i < clen {
+        let arm? = match_keyword_arm(g, resolved_refs, g.expr_children[cstart + i]) else { return null; }
+
+        -- Require identical boundary class across all arms
+        let same_boundary = if first.boundary_class is b0? do {
+            if arm.boundary_class is b1? do { g.char_classes[b0] == g.char_classes[b1] } else { false }
+        } else {
+            arm.boundary_class.is_none()
+        }
+        if not same_boundary {
+            return null;
+        }
+
+        -- Reject duplicates
+        var j: Integer = 0;
+        while j < kws.len() {
+            if kws[j] == arm.keyword {
+                return null;
+            }
+            j += 1;
+        }
+        kws.push(arm.keyword);
+        i += 1;
+    }
+
+    var all_in_boundary = false;
+    if first.boundary_class is bidx? do {
+        let bs = g.char_classes[bidx];
+        all_in_boundary = true;
+        var k: Integer = 0;
+        while k < kws.len() {
+            if not str_bytes_in_set(kws[k], bs) {
+                all_in_boundary = false;
+                break;
+            }
+            k += 1;
+        }
+    }
+
+    -- Compute `staged_lookup.pext_hash.key_hash_mask` (up to 6 bits = 64 slots)
+    let mask = pext_hash.key_hash_mask(kws, .max_bits = 6u64);
+
+    -- Without a boundary class, only accept PEXT prefix cluster when `mask != 0`
+    -- (which guarantees pairwise prefix-free keys in the 8B window).
+    if first.boundary_class.is_none() and mask == 0u64 {
+        return null;
+    }
+    CtKeywordCluster { keywords: kws, boundary_class: first.boundary_class, pext_mask: mask, all_in_boundary: all_in_boundary }
+}
+
+-- ============================================================================
+-- Main Compile-Time Plan Builder
+-- ============================================================================
+pub pure comptime fn ct_compile_peg_plan(grammar: str) -> CtPegPlan {
+    let g = parse_peg_grammar(grammar);
+    if not g.ok {
+        return failed_plan(grammar, g.err.unwrap());
+    }
+
+    let num_rules = g.rules.len();
+    let num_exprs = g.exprs.len();
+
+    -- 1. Check duplicate rule names & find optional `_ws` trivia rule
+    var trivia_rule: ?Integer = null;
+    var r: Integer = 0;
+    while r < num_rules {
+        let rname = g.rules[r].name;
+        if rname == "_ws" and g.rules[r].is_silent {
+            trivia_rule = r;
+        }
+        var prev: Integer = 0;
+        while prev < r {
+            if g.rules[prev].name == rname {
+                return failed_plan(
+                    grammar,
+                    PegGrammarDiagnostic
+                        .from_parts(
+                            PegGrammarErr.DuplicateRule,
+                            ct_text_loc(grammar, g.rules[r].offset.as(Integer)),
+                            rname,
+                            "duplicate rule definition",
+                        ),
+                );
+            }
+            prev += 1;
+        }
+        r += 1;
+    }
+
+    -- Resolve all rule references
+    var resolved_refs: List<Integer> = [];
+    var ri: Integer = 0;
+    while ri < g.rule_ref_names.len() {
+        let target_name = g.rule_ref_names[ri];
+        let found? = find_rule_index(g.rules, target_name) else {
+            -- Find offending expr offset for accurate location
+            var off: Integer = 0;
+            var ei: Integer = 0;
+            while ei < num_exprs {
+                if g.exprs[ei] is .rule_ref(idx) do {
+                    if idx == ri {
+                        off = g.expr_offsets[ei].as(Integer);
+                        break;
+                    }
+                }
+                ei += 1;
+            }
+            return failed_plan(
+                grammar,
+                PegGrammarDiagnostic
+                    .from_parts(
+                        PegGrammarErr.UndefinedRule,
+                        ct_text_loc(grammar, off),
+                        target_name,
+                        meta.str_concat("reference to undefined rule `", meta.str_concat(target_name, "`")),
+                    ),
+            );
+        }
+        resolved_refs.push(found);
+        ri += 1;
+    }
+
+    -- 2. Nullable fixed-point
+    var rule_nullable: List<bool> = [];
+    var i: Integer = 0;
+    while i < num_rules {
+        rule_nullable.push(false);
+        i += 1;
+    }
+    var changed = true;
+    var iter: Integer = 0;
+    while changed and iter <= num_rules {
+        changed = false;
+        var k: Integer = 0;
+        while k < num_rules {
+            if not rule_nullable[k] {
+                if eval_expr_nullable(g, resolved_refs, rule_nullable, g.rules[k].body) {
+                    rule_nullable.set(k, true) match {
+                        _! => {},
+                        error _ => {},
+                    }
+                    changed = true;
+                }
+            }
+            k += 1;
+        }
+        iter += 1;
+    }
+
+    var expr_nullable: List<bool> = [];
+    var ei: Integer = 0;
+    while ei < num_exprs {
+        expr_nullable.push(eval_expr_nullable(g, resolved_refs, rule_nullable, ei));
+        ei += 1;
+    }
+
+    -- 3. Left-recursion cycle detection (direct and hidden-nullable)
+    var adj: List<List<Integer>> = [];
+    var k: Integer = 0;
+    while k < num_rules {
+        adj.push(collect_left_corners(g, resolved_refs, expr_nullable, g.rules[k].body, []));
+        k += 1;
+    }
+    var colors: List<Integer> = [];
+    k = 0;
+    while k < num_rules {
+        colors.push(0);
+        k += 1;
+    }
+    k = 0;
+    while k < num_rules {
+        if colors[k] == 0 {
+            let res = dfs_left_rec(g.rules, adj, k, colors, []);
+            colors = res.colors;
+            if res.found {
+                let bad_rule = g.rules[res.rule_idx];
+                return failed_plan(
+                    grammar,
+                    PegGrammarDiagnostic
+                        .from_parts(
+                            PegGrammarErr.LeftRecursion,
+                            ct_text_loc(grammar, bad_rule.offset.as(Integer)),
+                            bad_rule.name,
+                            "left-recursive cycle detected",
+                            .cycle_trace = res.trace,
+                        ),
+                );
+            }
+        }
+        k += 1;
+    }
+
+    -- 4. Nullable infinite-loop detection (`('a'?)*`, `('a'?)+`, `('a'?){2,}`)
+    ei = 0;
+    while ei < num_exprs {
+        if g.exprs[ei] is .repeat(body, _, max_v) do {
+            if max_v.is_none() and expr_nullable[body] {
+                return failed_plan(
+                    grammar,
+                    PegGrammarDiagnostic
+                        .from_parts(
+                            PegGrammarErr.NullableInfiniteLoop,
+                            ct_text_loc(grammar, g.expr_offsets[ei].as(Integer)),
+                            "",
+                            "unbounded repetition (`*`/`+`/`{m,}`) over nullable expression",
+                        ),
+                );
+            }
+        }
+        ei += 1;
+    }
+
+    -- 5. Exact 256-bit FIRST(e) & may_eoi(e) fixed-point
+    var rule_first: List<CtByteSet> = [];
+    var rule_eoi: List<bool> = [];
+    k = 0;
+    while k < num_rules {
+        rule_first.push(CtByteSet.empty());
+        rule_eoi.push(false);
+        k += 1;
+    }
+    changed = true;
+    iter = 0;
+    while changed and iter <= num_rules {
+        changed = false;
+        k = 0;
+        while k < num_rules {
+            let fr = eval_expr_first(g, resolved_refs, expr_nullable, rule_first, rule_eoi, g.rules[k].body);
+            let merged = rule_first[k].merge(fr.first);
+            let merged_eoi = rule_eoi[k] or fr.may_eoi;
+            if merged != rule_first[k] or merged_eoi != rule_eoi[k] {
+                rule_first.set(k, merged) match {
+                    _! => {},
+                    error _ => {},
+                }
+                rule_eoi.set(k, merged_eoi) match {
+                    _! => {},
+                    error _ => {},
+                }
+                changed = true;
+            }
+            k += 1;
+        }
+        iter += 1;
+    }
+
+    var expr_first: List<CtByteSet> = [];
+    var expr_may_eoi: List<bool> = [];
+    ei = 0;
+    while ei < num_exprs {
+        let fr = eval_expr_first(g, resolved_refs, expr_nullable, rule_first, rule_eoi, ei);
+        expr_first.push(fr.first);
+        expr_may_eoi.push(fr.may_eoi);
+        ei += 1;
+    }
+
+    -- 6. Specialization & optimization annotations
+    var expr_opt: List<CtExprOpt> = [];
+    var keyword_clusters: List<CtKeywordCluster> = [];
+    var simd_ws_count: usize = 0usize;
+    var simd_neg_count: usize = 0usize;
+    var byte_class_run_count: usize = 0usize;
+    var swar_literal_count: usize = 0usize;
+    var disjoint_choice_count: usize = 0usize;
+    var keyword_cluster_count: usize = 0usize;
+    var climb_count: usize = 0usize;
+
+    ei = 0;
+    while ei < num_exprs {
+        var opt = CtExprOpt.none;
+        g.exprs[ei] match {
+            .literal(lidx) => {
+                if not g.lit_ci[lidx] and g.literals[lidx].byte_length() >= 2u64 {
+                    opt = CtExprOpt.swar_literal(lidx);
+                    swar_literal_count += 1usize;
+                }
+            },
+            .repeat(body, min_v, max_v) => {
+                if (min_v == 0 or min_v == 1) and max_v.is_none() {
+                    let min_one = min_v == 1;
+                    g.exprs[body] match {
+                        .char_class(cidx) => {
+                            let bs = g.char_classes[cidx];
+                            if bs.is_ascii_ws() {
+                                opt = CtExprOpt.simd_ws(min_one);
+                                simd_ws_count += 1usize;
+                            } else if bs.single_excluded_ascii() is ex1? do {
+                                opt = CtExprOpt.simd_neg1(ex1, min_one);
+                                simd_neg_count += 1usize;
+                            } else if bs.two_excluded_ascii() is (a, b)? do {
+                                opt = CtExprOpt.simd_neg2(a, b, min_one);
+                                simd_neg_count += 1usize;
+                            } else if bs.delim_esc_ctrl_policy() is (d, e, c)? do {
+                                opt = CtExprOpt.simd_delim_ctrl(d, e, c, min_one);
+                                simd_neg_count += 1usize;
+                            } else if bs.is_pure_ascii() {
+                                opt = CtExprOpt.byte_class_run(cidx, min_one);
+                                byte_class_run_count += 1usize;
+                            }
+                        },
+                        _ => {
+                            if match_negated_any_seq(g, body) is neg_opt? do {
+                                neg_opt match {
+                                    .simd_neg1(ex1, _) => {
+                                        opt = CtExprOpt.simd_neg1(ex1, min_one);
+                                        simd_neg_count += 1usize;
+                                    },
+                                    .simd_neg2(a, b, _) => {
+                                        opt = CtExprOpt.simd_neg2(a, b, min_one);
+                                        simd_neg_count += 1usize;
+                                    },
+                                    _ => {},
+                                }
+                            }
+                        },
+                    }
+                }
+            },
+            .choice(cstart, clen) => {
+                -- Priority 1: Keyword cluster -> `staged_lookup`
+                if try_build_keyword_cluster(g, resolved_refs, cstart, clen) is cluster? do {
+                    let kc_idx = keyword_clusters.len();
+                    keyword_clusters.push(cluster);
+                    opt = CtExprOpt.keyword_cluster(kc_idx);
+                    keyword_cluster_count += 1usize;
+                } else {
+                    -- Priority 2: Disjoint-FIRST elimination (zero backtracking checkpoint)
+                    var disjoint = true;
+                    var seen = CtByteSet.empty();
+                    var ai: Integer = 0;
+                    while ai < clen {
+                        let arm = g.expr_children[cstart + ai];
+                        let af = expr_first[arm];
+                        if ai + 1 < clen and (expr_nullable[arm] or expr_may_eoi[arm]) {
+                            disjoint = false;
+                            break;
+                        }
+                        if af.is_empty() or seen.overlaps(af) {
+                            disjoint = false;
+                            break;
+                        }
+                        seen = seen.merge(af);
+                        ai += 1;
+                    }
+                    if disjoint {
+                        opt = CtExprOpt.disjoint_choice;
+                        disjoint_choice_count += 1usize;
+                    }
+                }
+            },
+            .climb(_, _, _) => {
+                climb_count += 1usize;
+            },
+            _ => {},
+        }
+        expr_opt.push(opt);
+        ei += 1;
+    }
+
+    let summary = PegOptSummary {
+        rule_count: num_rules.as(usize),
+        expr_count: num_exprs.as(usize),
+        simd_ws_count: simd_ws_count,
+        simd_neg_count: simd_neg_count,
+        byte_class_run_count: byte_class_run_count,
+        swar_literal_count: swar_literal_count,
+        disjoint_choice_count: disjoint_choice_count,
+        keyword_cluster_count: keyword_cluster_count,
+        climb_count: climb_count,
+    }
+
+    CtPegPlan {
+        ok: true,
+        err: null,
+        src: grammar,
+        rules: g.rules,
+        exprs: g.exprs,
+        expr_offsets: g.expr_offsets,
+        expr_children: g.expr_children,
+        literals: g.literals,
+        lit_ci: g.lit_ci,
+        char_classes: g.char_classes,
+        resolved_refs: resolved_refs,
+        field_names: g.field_names,
+        climb_tiers: g.climb_tiers,
+        trivia_rule: trivia_rule,
+        rule_nullable: rule_nullable,
+        expr_nullable: expr_nullable,
+        expr_first: expr_first,
+        expr_may_eoi: expr_may_eoi,
+        expr_opt: expr_opt,
+        keyword_clusters: keyword_clusters,
+        summary: summary,
+    }
+}
+
+-- ============================================================================
+-- Public Comptime Grammar Inspection APIs
+-- ============================================================================
+pub const DEFAULT_START_RULE: Symbol = .__peg_default__;
+
+pub pure comptime fn ct_resolve_start_rule(plan: CtPegPlan, start: Symbol) -> ?Integer {
+    if not plan.ok or plan.rules.len() == 0 {
+        return null;
+    }
+    if start == DEFAULT_START_RULE {
+        var i: Integer = 0;
+        while i < plan.rules.len() {
+            if not plan.rules[i].is_silent {
+                return i;
+            }
+            i += 1;
+        }
+        return 0;
+    }
+    find_rule_index(plan.rules, meta.symbol_to_str(start))
+}
+
+pub pure comptime fn validate_peg_grammar(grammar: str, .start: Symbol = DEFAULT_START_RULE) -> ?PegGrammarDiagnostic {
+    let plan = ct_compile_peg_plan(grammar);
+    if not plan.ok {
+        return plan.err;
+    }
+    if start != DEFAULT_START_RULE {
+        let sname = meta.symbol_to_str(start);
+        if find_rule_index(plan.rules, sname).is_none() {
+            return PegGrammarDiagnostic
+                .from_parts(
+                    PegGrammarErr.UnknownStartRule,
+                    ct_text_loc(grammar, 0),
+                    sname,
+                    meta.str_concat("start rule `", meta.str_concat(sname, "` not found in grammar")),
+                );
+        }
+    }
+    null
+}
+
+pub pure comptime fn peg_is_valid(grammar: str) -> bool {
+    validate_peg_grammar(grammar).is_none()
+}
+
+pub pure comptime fn peg_has_rule(grammar: str, rule: Symbol) -> bool {
+    let plan = ct_compile_peg_plan(grammar);
+    if not plan.ok {
+        return false;
+    }
+    find_rule_index(plan.rules, meta.symbol_to_str(rule)).is_some()
+}
+
+pub pure comptime fn peg_opt_summary(grammar: str) -> PegOptSummary {
+    ct_compile_peg_plan(grammar).summary
+}
+
+-- ============================================================================
+-- Pass 7: Static `PegOutputType` & `peg_is_zero_alloc` Synthesis
+-- ============================================================================
+pure comptime fn rule_has_cycle_rec(plan: CtPegPlan, expr_id: Integer, visiting: List<bool>) -> bool {
+    plan.exprs[expr_id] match {
+        .rule_ref(ridx) => {
+            let target = plan.resolved_refs[ridx];
+            if plan.rules[target].is_silent or plan.rules[target].is_atomic {
+                return false;
+            }
+            if visiting[target] {
+                return true;
+            }
+            var next_vis = visiting;
+            next_vis.set(target, true) match {
+                _! => {},
+                error _ => {},
+            }
+            rule_has_cycle_rec(plan, plan.rules[target].body, next_vis)
+        },
+        .seq(cstart, clen) => {
+            var i: Integer = 0;
+            while i < clen {
+                if rule_has_cycle_rec(plan, plan.expr_children[cstart + i], visiting) {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        },
+        .choice(cstart, clen) => {
+            var i: Integer = 0;
+            while i < clen {
+                if rule_has_cycle_rec(plan, plan.expr_children[cstart + i], visiting) {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        },
+        .opt(sub) => rule_has_cycle_rec(plan, sub, visiting),
+        .repeat(sub, _, _) => rule_has_cycle_rec(plan, sub, visiting),
+        .and_pred(sub) => rule_has_cycle_rec(plan, sub, visiting),
+        .not_pred(sub) => rule_has_cycle_rec(plan, sub, visiting),
+        .field(_, sub) => rule_has_cycle_rec(plan, sub, visiting),
+        .climb(atom, tstart, tlen) => {
+            if rule_has_cycle_rec(plan, atom, visiting) {
+                return true;
+            }
+            var i: Integer = 0;
+            while i < tlen {
+                if rule_has_cycle_rec(plan, plan.climb_tiers[tstart + i].op_expr, visiting) {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+{-
+    Returns `true` when the grammar (starting from `start`) is acyclic over
+    non-atomic rules so its full syntactic structure fits in a flat static
+    `PegOutputType` with zero heap allocation.
+-}
+pub pure comptime fn peg_is_zero_alloc(grammar: str, .start: Symbol = DEFAULT_START_RULE) -> bool {
+    let plan = ct_compile_peg_plan(grammar);
+    let ridx? = ct_resolve_start_rule(plan, start) else { return false; }
+    if plan.rules[ridx].is_silent or plan.rules[ridx].is_atomic {
+        return true;
+    }
+    var visiting: List<bool> = [];
+    var i: Integer = 0;
+    while i < plan.rules.len() {
+        visiting.push(false);
+        i += 1;
+    }
+    visiting.set(ridx, true) match {
+        _! => {},
+        error _ => {},
+    }
+    not rule_has_cycle_rec(plan, plan.rules[ridx].body, visiting)
+}
+
+{-
+    Descriptor of how a single top-level slot in `PegOutputType` maps back to
+    matched capture spans during `parse_peg`.
+-}
+pub struct CtCaptureSlot {
+    pub expr_id: Integer,
+    pub field_name: ?Symbol,
+    pub is_optional: bool,
+}
+
+pub enum CtProjectionMode {
+    void_proj,
+    single_str,
+    single_opt_str,
+    tuple_proj,
+    struct_proj,
+}
+
+derive Clone, Copy, Eq for CtProjectionMode;
+
+pub struct CtOutputLayout {
+    pub mode: CtProjectionMode,
+    pub struct_name: str,
+    pub slots: List<CtCaptureSlot>,
+}
+
+pure comptime fn expr_produces_value(plan: CtPegPlan, expr_id: Integer) -> bool {
+    plan.exprs[expr_id] match {
+        .literal(_) => false,
+        .soi => false,
+        .eoi => false,
+        .cut => false,
+        .and_pred(_) => false,
+        .not_pred(_) => false,
+        .rule_ref(ridx) => not plan.rules[plan.resolved_refs[ridx]].is_silent,
+        .opt(sub) => expr_produces_value(plan, sub),
+        .repeat(sub, _, _) => expr_produces_value(plan, sub),
+        .field(_, sub) => expr_produces_value(plan, sub),
+        _ => true,
+    }
+}
+
+pure comptime fn expr_is_optional_proj(plan: CtPegPlan, expr_id: Integer) -> bool {
+    plan.exprs[expr_id] match {
+        .opt(_) => true,
+        .field(_, sub) => expr_is_optional_proj(plan, sub),
+        _ => false,
+    }
+}
+
+pure comptime fn collect_named_slots_rec(plan: CtPegPlan, expr_id: Integer, under_opt: bool, acc: List<CtCaptureSlot>) -> List<CtCaptureSlot> {
+    var out = acc;
+    plan.exprs[expr_id] match {
+        .field(fidx, sub) => {
+            let fname = plan.field_names[fidx];
+            let fsym = meta.str_to_symbol(fname);
+            let is_opt = under_opt or expr_is_optional_proj(plan, sub);
+            out.push(CtCaptureSlot { expr_id: sub, field_name: fsym, is_optional: is_opt });
+            out
+        },
+        .seq(cstart, clen) => {
+            var i: Integer = 0;
+            while i < clen {
+                out = collect_named_slots_rec(plan, plan.expr_children[cstart + i], under_opt, out);
+                i += 1;
+            }
+            out
+        },
+        .opt(sub) => collect_named_slots_rec(plan, sub, true, out),
+        _ => out,
+    }
+}
+
+pure comptime fn expr_has_named_fields(plan: CtPegPlan, expr_id: Integer) -> bool {
+    collect_named_slots_rec(plan, expr_id, false, []).len() > 0
+}
+
+pub pure comptime fn ct_output_layout(plan: CtPegPlan, rule_idx: Integer) -> CtOutputLayout {
+    let rule = plan.rules[rule_idx];
+    if rule.is_silent {
+        return CtOutputLayout { mode: CtProjectionMode.void_proj, struct_name: "", slots: [] }
+    }
+    if rule.is_atomic {
+        return CtOutputLayout {
+            mode: CtProjectionMode.single_str,
+            struct_name: "",
+            slots: [CtCaptureSlot { expr_id: rule.body, field_name: null, is_optional: false }],
+        }
+    }
+
+    let body = rule.body;
+    if expr_has_named_fields(plan, body) {
+        let slots = collect_named_slots_rec(plan, body, false, []);
+        var sname = meta.str_concat("PegOut_", rule.name);
+        var i: Integer = 0;
+        while i < slots.len() {
+            if slots[i].field_name is fsym? do {
+                sname = meta.str_concat(sname, meta.str_concat("_", meta.symbol_to_str(fsym)));
+            }
+            i += 1;
+        }
+        return CtOutputLayout { mode: CtProjectionMode.struct_proj, struct_name: sname, slots: slots }
+    }
+
+    plan.exprs[body] match {
+        .seq(cstart, clen) => {
+            var slots: List<CtCaptureSlot> = [];
+            var i: Integer = 0;
+            while i < clen {
+                let child = plan.expr_children[cstart + i];
+                if expr_produces_value(plan, child) {
+                    let is_opt = expr_is_optional_proj(plan, child);
+                    slots.push(CtCaptureSlot { expr_id: child, field_name: null, is_optional: is_opt });
+                }
+                i += 1;
+            }
+            if slots.len() == 0 {
+                CtOutputLayout { mode: CtProjectionMode.void_proj, struct_name: "", slots: [] }
+            } else if slots.len() == 1 {
+                let m = if slots[0].is_optional { CtProjectionMode.single_opt_str } else { CtProjectionMode.single_str }
+                CtOutputLayout { mode: m, struct_name: "", slots: slots }
+            } else {
+                CtOutputLayout { mode: CtProjectionMode.tuple_proj, struct_name: "", slots: slots }
+            }
+        },
+        .opt(sub) => {
+            if expr_produces_value(plan, sub) {
+                CtOutputLayout {
+                    mode: CtProjectionMode.single_opt_str,
+                    struct_name: "",
+                    slots: [CtCaptureSlot { expr_id: body, field_name: null, is_optional: true }],
+                }
+            } else {
+                CtOutputLayout { mode: CtProjectionMode.void_proj, struct_name: "", slots: [] }
+            }
+        },
+        _ => {
+            if expr_produces_value(plan, body) {
+                CtOutputLayout {
+                    mode: CtProjectionMode.single_str,
+                    struct_name: "",
+                    slots: [CtCaptureSlot { expr_id: body, field_name: null, is_optional: false }],
+                }
+            } else {
+                CtOutputLayout { mode: CtProjectionMode.void_proj, struct_name: "", slots: [] }
+            }
+        },
+    }
+}
+
+pub pure comptime fn ct_output_slot_count(grammar: str, .start: Symbol = DEFAULT_START_RULE) -> usize {
+    let plan = ct_compile_peg_plan(grammar);
+    let ridx? = ct_resolve_start_rule(plan, start) else { return 0usize; }
+    let layout = ct_output_layout(plan, ridx);
+    layout.slots.len().as(usize)
+}
+
+pure comptime fn CtTupleElemTypes(grammar: str, start: Symbol) -> List<Type> {
+    let plan = ct_compile_peg_plan(grammar);
+    let ridx = ct_require_start_rule(grammar, start);
+    let layout = ct_output_layout(plan, ridx);
+    var elems: List<Type> = [];
+    var i: Integer = 0;
+    while i < layout.slots.len() {
+        if layout.slots[i].is_optional {
+            elems.push(?str);
+        } else {
+            elems.push(str);
+        }
+        i += 1;
+    }
+    elems
+}
+
+pure comptime fn CtBuildStructOutput(grammar: str, start: Symbol) -> Type {
+    let plan = ct_compile_peg_plan(grammar);
+    let ridx = ct_require_start_rule(grammar, start);
+    let layout = ct_output_layout(plan, ridx);
+    var builder = meta.StructBuilder.new(.name = meta.str_to_symbol(layout.struct_name));
+    var i: Integer = 0;
+    while i < layout.slots.len() {
+        let slot = layout.slots[i];
+        if slot.field_name is fsym? do {
+            if slot.is_optional {
+                builder.add_field(fsym, ?str);
+            } else {
+                builder.add_field(fsym, str);
+            }
+        }
+        i += 1;
+    }
+    builder.Build()
+}
+
+pure comptime fn CtTupleFromList(elems: List<Type>) -> R: Type
+where
+    ensures Type.predicates.is_tuple(R),
+{
+    Tuple<.Es = elems>
+}
+
+pub pure comptime fn PegOutputTypeAt(grammar: str, start: Symbol) -> Type {
+    let mode_tag = ct_layout_mode_tag(grammar, start);
+    if mode_tag == 0usize {
+        return void;
+    }
+    if mode_tag == 1usize {
+        return str;
+    }
+    if mode_tag == 2usize {
+        return ?str;
+    }
+    if mode_tag == 3usize {
+        return CtTupleFromList(CtTupleElemTypes(grammar, start));
+    }
+    CtBuildStructOutput(grammar, start)
+}
+
+pub pure comptime fn PegTupleCaptureType(grammar: str) -> R: Type
+where
+    ensures Type.predicates.is_tuple(R),
+{
+    Tuple<.Es = CtTupleElemTypes(grammar, DEFAULT_START_RULE)>
+}
+
+pub pure comptime fn PegOutputType(grammar: str, .start: Symbol = DEFAULT_START_RULE) -> Type {
+    PegOutputTypeAt(grammar, start)
+}
+
+-- ============================================================================
+-- Comptime Accessor Projections for Staged Runtime Engines (`kernels.fl`, `engine.fl`)
+-- ============================================================================
+pub pure comptime fn ct_require_start_rule(grammar: str, start: Symbol) -> Integer {
+    let plan = ct_compile_peg_plan(grammar);
+    ct_resolve_start_rule(plan, start) match {
+        idx? => idx,
+        null => meta.compilation.err("peg_kit: invalid grammar or unknown start rule"),
+    }
+}
+
+pub pure comptime fn ct_has_trivia(grammar: str) -> bool = ct_compile_peg_plan(grammar).trivia_rule.is_some();
+
+pub pure comptime fn ct_trivia_rule_idx(grammar: str) -> Integer {
+    ct_compile_peg_plan(grammar).trivia_rule match {
+        idx? => idx,
+        null => 0,
+    }
+}
+
+pub pure comptime fn ct_rule_count(grammar: str) -> Integer = ct_compile_peg_plan(grammar).rules.len();
+
+pub pure comptime fn ct_rule_name(grammar: str, r: Integer) -> str = ct_compile_peg_plan(grammar).rules[r].name;
+
+pub pure comptime fn ct_rule_label(grammar: str, r: Integer) -> str = ct_compile_peg_plan(grammar).rules[r].label;
+
+pub pure comptime fn ct_rule_display(grammar: str, r: Integer) -> str {
+    let rule = ct_compile_peg_plan(grammar).rules[r];
+    if rule.label != "" { rule.label } else { rule.name }
+}
+
+pub pure comptime fn ct_rule_is_silent(grammar: str, r: Integer) -> bool = ct_compile_peg_plan(grammar).rules[r].is_silent;
+
+pub pure comptime fn ct_rule_is_atomic(grammar: str, r: Integer) -> bool = ct_compile_peg_plan(grammar).rules[r].is_atomic;
+
+pub pure comptime fn ct_rule_body(grammar: str, r: Integer) -> Integer = ct_compile_peg_plan(grammar).rules[r].body;
+
+pub pure comptime fn ct_rule_skip_ws(grammar: str, r: Integer) -> bool {
+    let plan = ct_compile_peg_plan(grammar);
+    let rule = plan.rules[r];
+    plan.trivia_rule.is_some() and not rule.is_atomic and not rule.is_silent
+}
+
+pub pure comptime fn ct_field_name_count(grammar: str) -> Integer = ct_compile_peg_plan(grammar).field_names.len();
+
+pub pure comptime fn ct_field_name(grammar: str, f: Integer) -> str = ct_compile_peg_plan(grammar).field_names[f];
+
+-- Opt tags: 0=none, 1=simd_ws, 2=simd_neg1, 3=simd_neg2, 4=simd_delim_ctrl, 5=byte_class_run, 6=keyword_cluster, 7=disjoint_choice
+pub pure comptime fn ct_expr_opt_tag(grammar: str, e: Integer) -> usize {
+    ct_compile_peg_plan(grammar).expr_opt[e] match {
+        .none => 0usize,
+        .simd_ws(_) => 1usize,
+        .simd_neg1(_, _) => 2usize,
+        .simd_neg2(_, _, _) => 3usize,
+        .simd_delim_ctrl(_, _, _, _) => 4usize,
+        .byte_class_run(_, _) => 5usize,
+        .keyword_cluster(_) => 6usize,
+        .disjoint_choice => 7usize,
+        .swar_literal(_) => 0usize,
+    }
+}
+
+pub pure comptime fn ct_expr_opt_min_one(grammar: str, e: Integer) -> bool {
+    ct_compile_peg_plan(grammar).expr_opt[e] match {
+        .simd_ws(m) => m,
+        .simd_neg1(_, m) => m,
+        .simd_neg2(_, _, m) => m,
+        .simd_delim_ctrl(_, _, _, m) => m,
+        .byte_class_run(_, m) => m,
+        _ => false,
+    }
+}
+
+pub pure comptime fn ct_expr_opt_b0(grammar: str, e: Integer) -> u8 {
+    ct_compile_peg_plan(grammar).expr_opt[e] match {
+        .simd_neg1(a, _) => a,
+        .simd_neg2(a, _, _) => a,
+        .simd_delim_ctrl(a, _, _, _) => a,
+        _ => 0u8,
+    }
+}
+
+pub pure comptime fn ct_expr_opt_b1(grammar: str, e: Integer) -> u8 {
+    ct_compile_peg_plan(grammar).expr_opt[e] match {
+        .simd_neg2(_, b, _) => b,
+        .simd_delim_ctrl(_, b, _, _) => b,
+        _ => 0u8,
+    }
+}
+
+pub pure comptime fn ct_expr_opt_b2(grammar: str, e: Integer) -> u8 {
+    ct_compile_peg_plan(grammar).expr_opt[e] match {
+        .simd_delim_ctrl(_, _, c, _) => c,
+        _ => 0u8,
+    }
+}
+
+pub pure comptime fn ct_expr_opt_class(grammar: str, e: Integer) -> CtByteSet {
+    let plan = ct_compile_peg_plan(grammar);
+    plan.expr_opt[e] match {
+        .byte_class_run(cidx, _) => plan.char_classes[cidx],
+        _ => CtByteSet.empty(),
+    }
+}
+
+pub pure comptime fn ct_expr_opt_cluster_idx(grammar: str, e: Integer) -> Integer {
+    ct_compile_peg_plan(grammar).expr_opt[e] match {
+        .keyword_cluster(idx) => idx,
+        _ => 0,
+    }
+}
+
+-- Expr tags: 0=literal, 1=char_class, 2=any_char, 3=soi, 4=eoi, 5=cut, 6=rule_ref, 7=seq, 8=choice, 9=and_pred, 10=not_pred, 11=opt, 12=repeat, 13=field, 14=climb
+pub pure comptime fn ct_expr_tag(grammar: str, e: Integer) -> usize {
+    ct_compile_peg_plan(grammar).exprs[e] match {
+        .literal(_) => 0usize,
+        .char_class(_) => 1usize,
+        .any_char => 2usize,
+        .soi => 3usize,
+        .eoi => 4usize,
+        .cut => 5usize,
+        .rule_ref(_) => 6usize,
+        .seq(_, _) => 7usize,
+        .choice(_, _) => 8usize,
+        .and_pred(_) => 9usize,
+        .not_pred(_) => 10usize,
+        .opt(_) => 11usize,
+        .repeat(_, _, _) => 12usize,
+        .field(_, _) => 13usize,
+        .climb(_, _, _) => 14usize,
+    }
+}
+
+pub pure comptime fn ct_expr_lit_str(grammar: str, e: Integer) -> str {
+    let plan = ct_compile_peg_plan(grammar);
+    plan.exprs[e] match {
+        .literal(lidx) => plan.literals[lidx],
+        _ => "",
+    }
+}
+
+pub pure comptime fn ct_expr_lit_ci(grammar: str, e: Integer) -> bool {
+    let plan = ct_compile_peg_plan(grammar);
+    plan.exprs[e] match {
+        .literal(lidx) => plan.lit_ci[lidx],
+        _ => false,
+    }
+}
+
+pub pure comptime fn ct_expr_class(grammar: str, e: Integer) -> CtByteSet {
+    let plan = ct_compile_peg_plan(grammar);
+    plan.exprs[e] match {
+        .char_class(cidx) => plan.char_classes[cidx],
+        _ => CtByteSet.empty(),
+    }
+}
+
+pub pure comptime fn ct_expr_target_rule(grammar: str, e: Integer) -> Integer {
+    let plan = ct_compile_peg_plan(grammar);
+    plan.exprs[e] match {
+        .rule_ref(ridx) => plan.resolved_refs[ridx],
+        _ => 0,
+    }
+}
+
+pub pure comptime fn ct_expr_sub(grammar: str, e: Integer) -> Integer {
+    ct_compile_peg_plan(grammar).exprs[e] match {
+        .and_pred(s) => s,
+        .not_pred(s) => s,
+        .opt(s) => s,
+        .repeat(s, _, _) => s,
+        .field(_, s) => s,
+        _ => 0,
+    }
+}
+
+pub pure comptime fn ct_expr_field_idx(grammar: str, e: Integer) -> u32 {
+    ct_compile_peg_plan(grammar).exprs[e] match {
+        .field(fidx, _) => fidx.as(u32),
+        _ => 0u32,
+    }
+}
+
+pub pure comptime fn ct_expr_child_len(grammar: str, e: Integer) -> Integer {
+    ct_compile_peg_plan(grammar).exprs[e] match {
+        .seq(_, clen) => clen,
+        .choice(_, clen) => clen,
+        _ => 0,
+    }
+}
+
+pub pure comptime fn ct_expr_child_at(grammar: str, e: Integer, idx: Integer) -> Integer {
+    let plan = ct_compile_peg_plan(grammar);
+    plan.exprs[e] match {
+        .seq(cstart, _) => plan.expr_children[cstart + idx],
+        .choice(cstart, _) => plan.expr_children[cstart + idx],
+        _ => 0,
+    }
+}
+
+pub pure comptime fn ct_expr_rep_min(grammar: str, e: Integer) -> usize {
+    ct_compile_peg_plan(grammar).exprs[e] match {
+        .repeat(_, mn, _) => mn.as(usize),
+        _ => 0usize,
+    }
+}
+
+pub pure comptime fn ct_expr_rep_has_max(grammar: str, e: Integer) -> bool {
+    ct_compile_peg_plan(grammar).exprs[e] match {
+        .repeat(_, _, mx) => mx.is_some(),
+        _ => false,
+    }
+}
+
+pub pure comptime fn ct_expr_rep_max(grammar: str, e: Integer) -> usize {
+    ct_compile_peg_plan(grammar).exprs[e] match {
+        .repeat(
+            _,
+            _,
+            mx,
+        ) =>
+            mx match {
+                v? => v.as(usize),
+                null => 0usize,
+            },
+        _ => 0usize,
+    }
+}
+
+pub pure comptime fn ct_expr_first_set(grammar: str, e: Integer) -> CtByteSet = ct_compile_peg_plan(grammar).expr_first[e];
+
+pub pure comptime fn ct_expr_is_nullable(grammar: str, e: Integer) -> bool = ct_compile_peg_plan(grammar).expr_nullable[e];
+
+pub pure comptime fn ct_expr_may_match_eoi(grammar: str, e: Integer) -> bool = ct_compile_peg_plan(grammar).expr_may_eoi[e];
+
+pub pure comptime fn ct_climb_atom(grammar: str, e: Integer) -> Integer {
+    ct_compile_peg_plan(grammar).exprs[e] match {
+        .climb(a, _, _) => a,
+        _ => 0,
+    }
+}
+
+pure comptime fn ct_sorted_climb_indices_for(plan: CtPegPlan, e: Integer) -> List<Integer> {
+    let (tstart, tlen) = plan.exprs[e] match {
+        .climb(_, ts, tl) => (ts, tl),
+        _ => return [],
+    }
+    var indices: List<Integer> = [];
+    var i: Integer = 0;
+    while i < tlen {
+        let cur_idx = tstart + i;
+        let cur_prec = plan.climb_tiers[cur_idx].prec;
+        var pos = indices.len();
+        var j: Integer = 0;
+        while j < indices.len() {
+            if cur_prec > plan.climb_tiers[indices[j]].prec {
+                pos = j;
+                break;
+            }
+            j += 1;
+        }
+        indices.push(cur_idx);
+        var k = indices.len() - 1;
+        while k > pos {
+            indices.set(k, indices[k - 1]) match {
+                _! => {},
+                error _ => {},
+            }
+            k -= 1;
+        }
+        indices.set(pos, cur_idx) match {
+            _! => {},
+            error _ => {},
+        }
+        i += 1;
+    }
+    indices
+}
+
+pub pure comptime fn ct_climb_tier_count(grammar: str, e: Integer) -> Integer {
+    ct_compile_peg_plan(grammar).exprs[e] match {
+        .climb(_, _, tl) => tl,
+        _ => 0,
+    }
+}
+
+pub pure comptime fn ct_climb_tier_prec(grammar: str, e: Integer, sorted_i: Integer) -> usize {
+    let plan = ct_compile_peg_plan(grammar);
+    let idx = ct_sorted_climb_indices_for(plan, e)[sorted_i];
+    plan.climb_tiers[idx].prec.as(usize)
+}
+
+-- Fixity tags: 0=left, 1=right, 2=non_assoc, 3=prefix, 4=postfix
+pub pure comptime fn ct_climb_tier_fixity_tag(grammar: str, e: Integer, sorted_i: Integer) -> usize {
+    let plan = ct_compile_peg_plan(grammar);
+    let idx = ct_sorted_climb_indices_for(plan, e)[sorted_i];
+    plan.climb_tiers[idx].fixity match {
+        .left => 0usize,
+        .right => 1usize,
+        .non_assoc => 2usize,
+        .prefix => 3usize,
+        .postfix => 4usize,
+    }
+}
+
+pub pure comptime fn ct_climb_tier_op(grammar: str, e: Integer, sorted_i: Integer) -> Integer {
+    let plan = ct_compile_peg_plan(grammar);
+    let idx = ct_sorted_climb_indices_for(plan, e)[sorted_i];
+    plan.climb_tiers[idx].op_expr
+}
+
+pub pure comptime fn ct_cluster_keywords(grammar: str, kc_idx: Integer) -> List<str> {
+    let plan = ct_compile_peg_plan(grammar);
+    if kc_idx < 0 or kc_idx >= plan.keyword_clusters.len() {
+        return [];
+    }
+    plan.keyword_clusters[kc_idx].keywords
+}
+
+pub pure comptime fn ct_cluster_kw_count(grammar: str, kc_idx: Integer) -> Integer {
+    let plan = ct_compile_peg_plan(grammar);
+    if kc_idx < 0 or kc_idx >= plan.keyword_clusters.len() {
+        return 0;
+    }
+    plan.keyword_clusters[kc_idx].keywords.len()
+}
+
+pub pure comptime fn ct_cluster_kw_at(grammar: str, kc_idx: Integer, i: Integer) -> str {
+    let plan = ct_compile_peg_plan(grammar);
+    if kc_idx < 0 or kc_idx >= plan.keyword_clusters.len() {
+        return "";
+    }
+    let kws = plan.keyword_clusters[kc_idx].keywords;
+    if i < 0 or i >= kws.len() {
+        return "";
+    }
+    kws[i]
+}
+
+pub pure comptime fn ct_cluster_has_boundary(grammar: str, kc_idx: Integer) -> bool {
+    let plan = ct_compile_peg_plan(grammar);
+    if kc_idx < 0 or kc_idx >= plan.keyword_clusters.len() {
+        return false;
+    }
+    plan.keyword_clusters[kc_idx].boundary_class.is_some()
+}
+
+pub pure comptime fn ct_cluster_boundary_set(grammar: str, kc_idx: Integer) -> CtByteSet {
+    let plan = ct_compile_peg_plan(grammar);
+    if kc_idx < 0 or kc_idx >= plan.keyword_clusters.len() {
+        return CtByteSet.empty();
+    }
+    plan.keyword_clusters[kc_idx].boundary_class match {
+        bidx? => plan.char_classes[bidx],
+        null => CtByteSet.empty(),
+    }
+}
+
+pub pure comptime fn ct_cluster_all_in_boundary(grammar: str, kc_idx: Integer) -> bool {
+    let plan = ct_compile_peg_plan(grammar);
+    if kc_idx < 0 or kc_idx >= plan.keyword_clusters.len() {
+        return false;
+    }
+    plan.keyword_clusters[kc_idx].all_in_boundary
+}
+
+-- Layout projection tags: 0=void, 1=single_str, 2=single_opt_str, 3=tuple, 4=struct
+pub pure comptime fn ct_layout_mode_tag(grammar: str, start: Symbol) -> usize {
+    let plan = ct_compile_peg_plan(grammar);
+    let ridx = ct_require_start_rule(grammar, start);
+    ct_output_layout(plan, ridx).mode match {
+        .void_proj => 0usize,
+        .single_str => 1usize,
+        .single_opt_str => 2usize,
+        .tuple_proj => 3usize,
+        .struct_proj => 4usize,
+    }
+}
+
+pub pure comptime fn ct_layout_slot_count_int(grammar: str, start: Symbol) -> Integer {
+    let plan = ct_compile_peg_plan(grammar);
+    let ridx = ct_require_start_rule(grammar, start);
+    ct_output_layout(plan, ridx).slots.len()
+}
+
+pub pure comptime fn ct_layout_slot_field(grammar: str, start: Symbol, idx: Integer) -> Symbol {
+    let plan = ct_compile_peg_plan(grammar);
+    let ridx = ct_require_start_rule(grammar, start);
+    ct_output_layout(plan, ridx).slots[idx].field_name match {
+        sym? => sym,
+        null => .invalid,
+    }
+}
+
+pub pure comptime fn ct_layout_slot_is_opt(grammar: str, start: Symbol, idx: Integer) -> bool {
+    let plan = ct_compile_peg_plan(grammar);
+    let ridx = ct_require_start_rule(grammar, start);
+    ct_output_layout(plan, ridx).slots[idx].is_optional
+}
+
+pub pure comptime fn ct_seq_slot_has(grammar: str, ridx: Integer, item_index: Integer) -> bool {
+    let plan = ct_compile_peg_plan(grammar);
+    let layout = ct_output_layout(plan, ridx);
+    let body = plan.rules[ridx].body;
+    let (cstart, clen) = plan.exprs[body] match {
+        .seq(cs, cl) => (cs, cl),
+        _ => return false,
+    }
+    if item_index < 0 or item_index >= clen {
+        return false;
+    }
+    let child = plan.expr_children[cstart + item_index];
+    if layout.mode == CtProjectionMode.struct_proj { plan.exprs[child] matches .field(_, _) } else { expr_produces_value(plan, child) }
+}
+
+pub pure comptime fn ct_seq_slot_idx(grammar: str, ridx: Integer, item_index: Integer) -> usize {
+    let plan = ct_compile_peg_plan(grammar);
+    let layout = ct_output_layout(plan, ridx);
+    let body = plan.rules[ridx].body;
+    let (cstart, clen) = plan.exprs[body] match {
+        .seq(cs, cl) => (cs, cl),
+        _ => return 0usize,
+    }
+    var slot: usize = 0usize;
+    var i: Integer = 0;
+    while i < item_index and i < clen {
+        let child = plan.expr_children[cstart + i];
+        let cap = if layout.mode == CtProjectionMode.struct_proj { plan.exprs[child] matches .field(_, _) } else { expr_produces_value(plan, child) }
+        if cap {
+            slot += 1usize;
+        }
+        i += 1;
+    }
+    slot
+}
+
+pub pure comptime fn ct_field_slot_idx_for_expr(grammar: str, ridx: Integer, field_expr_id: Integer) -> ?usize {
+    let plan = ct_compile_peg_plan(grammar);
+    let layout = ct_output_layout(plan, ridx);
+    let sub_target = plan.exprs[field_expr_id] match {
+        .field(_, s) => s,
+        _ => return null,
+    }
+    var i: Integer = 0;
+    while i < layout.slots.len() {
+        if layout.slots[i].expr_id == sub_target {
+            return i.as(usize);
+        }
+        i += 1;
+    }
+    null
+}
+
+pub pure comptime fn ct_field_slot_has(grammar: str, ridx: Integer, field_expr_id: Integer) -> bool {
+    ct_field_slot_idx_for_expr(grammar, ridx, field_expr_id).is_some()
+}
+
+pub pure comptime fn ct_field_slot_idx(grammar: str, ridx: Integer, field_expr_id: Integer) -> usize {
+    ct_field_slot_idx_for_expr(grammar, ridx, field_expr_id) match {
+        v? => v,
+        null => 0usize,
+    }
+}
+
+pub pure comptime fn ct_seq_inner_expr(grammar: str, child: Integer) -> Integer {
+    ct_compile_peg_plan(grammar).exprs[child] match {
+        .field(_, sub) => sub,
+        _ => child,
+    }
+}

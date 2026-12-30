@@ -1,0 +1,505 @@
+@use builtin.str.raw_aligned;
+
+use builtin.emit_item;
+use comptime_eval.{StagedPeg, comptime_parse_peg}
+use ct_opt.{PegOutputType, peg_has_rule, peg_is_valid, peg_is_zero_alloc, peg_opt_summary, validate_peg_grammar}
+use diagnostic.Config;
+use doc.{PegCompactNode, PegDoc}
+use engine.{check_peg, diagnose_peg, is_peg_match, parse_peg, parse_peg_doc, parse_peg_doc_into, parse_peg_recovering, scan_peg_stream}
+use errors.{PegErr, PegGrammarErr, peg_err_to_parse_err}
+use matcher.PegMatcher;
+use parser_protocol.{AllocParser, ComptimeParser, ComptimeParserCompiler, ErrorRecoveringParser, ParseCursor, ParseErr, Parser}
+use source_map.SourceMap;
+use std.mem.{AllocErr, FixedBufferAllocator}
+use std.prelude.*;
+use types.{PegBudget, PegNodeId, PegRuleId, PegTokenSpan, on_peg_token}
+
+fn fail() -> NoReturn = builtin.control.runtime_abort();
+
+fn expect(cond: bool) {
+    if not cond {
+        fail()
+    }
+}
+
+-- ============================================================================
+-- 1. Layout & Zero-Niche Contracts
+-- ============================================================================
+test peg_layout_sizes {
+    expect(Type.size_of(PegErr) == 1usize);
+    expect(Type.size_of(PegRuleId) == 2usize);
+    expect(Type.size_of(?PegRuleId) == 2usize);
+    expect(Type.size_of(PegNodeId) == 4usize);
+    expect(Type.size_of(?PegNodeId) == 4usize);
+    expect(Type.size_of(PegTokenSpan) == 16usize);
+    expect(Type.size_of(PegCompactNode) == 16usize);
+}
+
+-- ============================================================================
+-- 2. Compile-Time Grammar Validation (Left Recursion, Infinite Loops, Undefined)
+-- ============================================================================
+const DIRECT_LEFT_REC =
+@raw_aligned {
+    expr <- expr '+' term / term
+    @term <- [0-9]+
+};
+
+const HIDDEN_LEFT_REC =
+@raw_aligned {
+    a <- opt_prefix b
+    opt_prefix <- 'x'?
+    b <- a / 'y'
+};
+
+const NULLABLE_LOOP =
+@raw_aligned {
+    bad <- ('a'?)*
+};
+
+const UNDEF_RULE =
+@raw_aligned {
+    start <- missing_rule
+};
+
+const DUP_RULE =
+@raw_aligned {
+    a <- 'x'
+    a <- 'y'
+};
+
+test comptime_grammar_validation {
+    const d1 = validate_peg_grammar(DIRECT_LEFT_REC);
+    expect(d1.is_some());
+    let diag1 = d1.unwrap();
+    expect(diag1.kind == PegGrammarErr.LeftRecursion);
+    expect(diag1.cycle_trace == "expr -> expr");
+
+    const d2 = validate_peg_grammar(HIDDEN_LEFT_REC);
+    expect(d2.is_some());
+    let diag2 = d2.unwrap();
+    expect(diag2.kind == PegGrammarErr.LeftRecursion);
+    expect(diag2.cycle_trace == "a -> b -> a");
+
+    const d3 = validate_peg_grammar(NULLABLE_LOOP);
+    expect(d3.is_some());
+    expect(d3.unwrap().kind == PegGrammarErr.NullableInfiniteLoop);
+
+    const d4 = validate_peg_grammar(UNDEF_RULE);
+    expect(d4.is_some());
+    expect(d4.unwrap().kind == PegGrammarErr.UndefinedRule);
+
+    const d5 = validate_peg_grammar(DUP_RULE);
+    expect(d5.is_some());
+    expect(d5.unwrap().kind == PegGrammarErr.DuplicateRule);
+}
+
+-- ============================================================================
+-- 3. Optimizations Verification (SIMD ws/neg, SWAR, PEXT cluster, disjoint-FIRST, @climb)
+-- ============================================================================
+const OPT_SHOWCASE_GRAMMAR =
+@raw_aligned {
+    -- Exercises every compile-time optimization simultaneously
+    _ws       <- [ \t\r\n]*
+    stmt      <- kw_stmt / assign_stmt / comment_line
+    kw_stmt   <- kw expr
+    @kw       <- 'def' !id_c / 'class' !id_c / 'return' !id_c / 'while' !id_c / 'import' !id_c
+    @id_c     <- [a-zA-Z0-9_]
+    assign_stmt <- 'let' !id_c ident '=' expr
+    @comment_line <- '#' (!'\n' .)*
+    expr      <- @climb(atom) {
+        10 left:  '+' / '-',
+        20 left:  '*' / '/',
+        30 right: '**',
+    }
+    atom      <- num / str_lit / ident / '(' expr ')'
+    @num      <- [0-9]+
+    @ident    <- [a-zA-Z_][a-zA-Z0-9_]*
+    @str_lit  <- '"' [^"\\\x00-\x1f]* '"'
+};
+
+test optimizations_verified {
+    expect(peg_is_valid(OPT_SHOWCASE_GRAMMAR));
+    expect(peg_has_rule(OPT_SHOWCASE_GRAMMAR, .expr));
+    expect(not peg_has_rule(OPT_SHOWCASE_GRAMMAR, .nonexistent));
+
+    const sum = peg_opt_summary(OPT_SHOWCASE_GRAMMAR);
+    expect(sum.simd_ws_count >= 1usize);
+    expect(sum.simd_neg_count >= 2usize);
+    expect(sum.byte_class_run_count >= 2usize);
+    expect(sum.swar_literal_count >= 1usize);
+    expect(sum.keyword_cluster_count >= 1usize);
+    expect(sum.disjoint_choice_count >= 1usize);
+    expect(sum.climb_count >= 1usize);
+
+    expect(is_peg_match(OPT_SHOWCASE_GRAMMAR, "return 1 + 2 * 3 ** 4"));
+    expect(is_peg_match(OPT_SHOWCASE_GRAMMAR, "let total = \"hello world\""));
+    expect(is_peg_match(OPT_SHOWCASE_GRAMMAR, "# full line comment"));
+    expect(not is_peg_match(OPT_SHOWCASE_GRAMMAR, "returned 1"));
+}
+
+-- ============================================================================
+-- 4. Layer A: Check, Escaped Braces (`\x7b`/`\x7d`), Case-Insensitive & Streaming
+-- ============================================================================
+const BRACE_PAIR_GRAMMAR =
+@raw_aligned {
+    _ws <- [ \t\r\n]*
+    pair <- '\x7b' key ':' val '\x7d'
+    @key <- [a-zA-Z_][a-zA-Z0-9_]*
+    @val <- 'true'i / 'false'i / [0-9]+
+};
+
+test layer_a_check_and_stream {
+    expect(peg_is_valid(BRACE_PAIR_GRAMMAR));
+    expect(is_peg_match(BRACE_PAIR_GRAMMAR, "{ active : TRUE }"));
+    expect(is_peg_match(BRACE_PAIR_GRAMMAR, "{ count : 42 }"));
+    expect(not is_peg_match(BRACE_PAIR_GRAMMAR, "{ count : nope }"));
+
+    -- Streaming zero-alloc token spans (silent `_ws` must NOT emit tokens)
+    var count: usize = 0usize;
+    var atomic_count: usize = 0usize;
+    let stream_res = scan_peg_stream(BRACE_PAIR_GRAMMAR, "{ count : 42 }")# {
+        on_peg_token(tok) => {
+            count += 1usize;
+            if tok.is_atomic() {
+                atomic_count += 1usize;
+            }
+        },
+    }
+    expect(stream_res matches _!);
+
+    -- Expect: key (atomic), val (atomic), pair (normal) = 3 tokens, zero `_ws`
+    expect(count == 3usize);
+    expect(atomic_count == 2usize);
+}
+
+-- ============================================================================
+-- 5. Layer B: Zero-Alloc `parse_peg` (StructBuilder + Tuple) & `PegMatcher`
+-- ============================================================================
+const NAMED_ASSIGN_GRAMMAR =
+@raw_aligned {
+    _ws <- [ \t\r\n]*
+    assign <- 'let' name:ident (':' ty:ident)? '=' value:num ';'
+    @ident <- [a-zA-Z_][a-zA-Z0-9_]*
+    @num <- [0-9]+
+};
+
+const TUPLE_KV_GRAMMAR =
+@raw_aligned {
+    _ws <- [ \t\r\n]*
+    entry <- key '=' val
+    @key <- [a-zA-Z_][a-zA-Z0-9_]*
+    @val <- [0-9]+
+};
+
+test layer_b_typed_extraction_and_matcher {
+    const z1 = peg_is_zero_alloc(NAMED_ASSIGN_GRAMMAR);
+    const z2 = peg_is_zero_alloc(TUPLE_KV_GRAMMAR);
+    expect(z1);
+    expect(z2);
+
+    let parsed = parse_peg(NAMED_ASSIGN_GRAMMAR, "let count : usize = 99;")! {
+        _ => fail(),
+    }
+    expect(parsed.name == "count");
+    expect(parsed.ty.unwrap_or("") == "usize");
+    expect(parsed.value == "99");
+
+    let parsed_no_ty = parse_peg(NAMED_ASSIGN_GRAMMAR, "let x = 7;")! {
+        _ => fail(),
+    }
+    expect(parsed_no_ty.name == "x");
+    expect(parsed_no_ty.ty.is_none());
+    expect(parsed_no_ty.value == "7");
+
+    let (k, v) = parse_peg(TUPLE_KV_GRAMMAR, "port = 8080")! {
+        _ => fail(),
+    }
+    expect(k == "port");
+    expect(v == "8080");
+
+    -- `PegMatcher` with `meta.patterns.TuplePatternView`
+    let matched_val = PegMatcher.new("timeout = 30") match {
+        (
+            "_ws <- [ \\t\\r\\n]*; entry <- key '=' val; @key <- [a-zA-Z_][a-zA-Z0-9_]*; @val <- [0-9]+;",
+            mk,
+            mv,
+        ) => if mk == "timeout" { mv } else { "" },
+        _ => "",
+    }
+    expect(matched_val == "30");
+}
+
+-- ============================================================================
+-- 6. Layer C: Compact 16B CST (`PegDoc`), `@climb` Tree, Buffer Reuse & Custom Allocator
+-- ============================================================================
+const ARITH_GRAMMAR =
+@raw_aligned {
+    _ws <- [ \t\r\n]*
+    expr <- @climb(atom) {
+        10 left:   '+' / '-',
+        20 left:   '*' / '/',
+        30 prefix: '-',
+        40 right:  '**',
+    }
+    atom <- num / '(' expr ')'
+    @num <- [0-9]+
+};
+
+test layer_c_cst_climb_precedence_and_reuse {
+    const arith_za = peg_is_zero_alloc(ARITH_GRAMMAR);
+    expect(not arith_za);
+
+    let src = "1 + 2 * 3 ** 2";
+    var doc = parse_peg_doc(ARITH_GRAMMAR, src)! {
+        _ => fail(),
+    }
+    let root = doc.root_id().unwrap();
+    expect(doc.rule_name(root).unwrap_or("") == "expr");
+
+    -- Top expression node wraps the `+` infix node: `1 + (2 * (3 ** 2))`
+    let top_kids = doc.children(root);
+    expect(top_kids.len() == 1usize);
+    let add_node = top_kids.get(0usize).unwrap();
+    expect(doc.is_climb_infix(add_node));
+    let add_kids = doc.children(add_node);
+    expect(add_kids.len() == 3usize);
+    expect(doc.text(add_kids.get(0usize).unwrap(), src).unwrap_or("") == "1");
+    expect(doc.text(add_kids.get(1usize).unwrap(), src).unwrap_or("") == "+");
+    let mul_node = add_kids.get(2usize).unwrap();
+    expect(doc.is_climb_infix(mul_node));
+    let mul_kids = doc.children(mul_node);
+    expect(doc.text(mul_kids.get(0usize).unwrap(), src).unwrap_or("") == "2");
+    expect(doc.text(mul_kids.get(1usize).unwrap(), src).unwrap_or("") == "*");
+    let pow_node = mul_kids.get(2usize).unwrap();
+    expect(doc.is_climb_infix(pow_node));
+    let pow_kids = doc.children(pow_node);
+    expect(doc.text(pow_kids.get(0usize).unwrap(), src).unwrap_or("") == "3");
+    expect(doc.text(pow_kids.get(1usize).unwrap(), src).unwrap_or("") == "**");
+    expect(doc.text(pow_kids.get(2usize).unwrap(), src).unwrap_or("") == "2");
+
+    -- Buffer reuse via `parse_peg_doc_into`
+    let src2 = "2 ** 3 ** 4";
+    let root2 = parse_peg_doc_into(ARITH_GRAMMAR, src2, doc.ref)! {
+        _ => fail(),
+    }
+
+    -- Right-associativity: `2 ** (3 ** 4)`
+    let pow_outer = doc.children(root2).get(0usize).unwrap();
+    let outer_kids = doc.children(pow_outer);
+    expect(doc.text(outer_kids.get(0usize).unwrap(), src2).unwrap_or("") == "2");
+    expect(doc.text(outer_kids.get(2usize).unwrap(), src2).unwrap_or("") == "3 ** 4");
+
+    -- Custom allocator (`FixedBufferAllocator`) + OOM propagation (`DecideAllocErr`)
+    var small_buf = Array<u8, 64>.from_repeat(0u8);
+    var small_alloc = FixedBufferAllocator.from_slice(small_buf.as_slice());
+    let oom_res = parse_peg_doc(ARITH_GRAMMAR, src, .A = FixedBufferAllocator, .allocator = small_alloc.ref);
+    expect(oom_res matches error AllocErr.OutOfMemory);
+
+    var big_buf = Array<u8, 8192>.from_repeat(0u8);
+    var big_alloc = FixedBufferAllocator.from_slice(big_buf.as_slice());
+    let custom_doc = parse_peg_doc(ARITH_GRAMMAR, "10 + 20", .A = FixedBufferAllocator, .allocator = big_alloc.ref)! {
+        _ => fail(),
+    }
+    expect(custom_doc.root_id().is_some());
+}
+
+-- ============================================================================
+-- 7. Two-Stage Diagnostics: `^` Cut Commit, Ariadne Multi-Label Report & Recovery
+-- ============================================================================
+const FUNC_CUT_GRAMMAR =
+@raw_aligned {
+    _ws <- [ \t\r\n]*
+    program <- stmt+
+    stmt <- func_def / assign_stmt
+    func_def "function definition" <- 'def' ^ name:ident '(' params ')' ':' body
+    assign_stmt "assignment" <- ident '=' num
+    params <- ident?
+    body <- 'pass' / num
+    @ident <- [a-zA-Z_][a-zA-Z0-9_]*
+    @num <- [0-9]+
+};
+
+test diagnostics_cut_and_ariadne_report {
+    let bad_src = "def foo(x) pass";
+    let res = check_peg(FUNC_CUT_GRAMMAR, bad_src);
+    expect(res matches error PegErr.CutFailure);
+
+    -- Cold replay captures committed rule, open span, and expected `:` (never `_ws`)
+    let diag? = diagnose_peg(FUNC_CUT_GRAMMAR, bad_src) else { fail() }
+    expect(diag.err == PegErr.CutFailure);
+    expect(diag.committed_rule.unwrap_or("") == "function definition");
+    expect(diag.committed_open_span.is_some());
+    expect(diag.expected_count() >= 1usize);
+    expect(diag.primary_expected() == ":");
+
+    -- Render multi-label Ariadne report via `packages/diagnostic`
+    var sources = SourceMap.new();
+    let fid = sources.add("sample.py", bad_src);
+    let rendered = diag.ref.render_report(sources.ref, fid, .config = Config.new(.color = .never, .char_set = .ascii, .index_type = .byte));
+    expect(rendered.contains("function definition"));
+    expect(rendered.contains("expected ':'"));
+    expect(rendered.contains("committed here"));
+
+    -- Multi-error recovery via `#emit_item<PegDiagnostic>`
+    let multi_bad = "def a(x) pass\ndef b(y) pass";
+    var err_count: usize = 0usize;
+    let _ = parse_peg_recovering(FUNC_CUT_GRAMMAR, multi_bad)# {
+        emit_item(_) => {
+            err_count += 1usize;
+        },
+    }
+    expect(err_count == 2usize);
+}
+
+-- ============================================================================
+-- 8. Layer D: `comptime_parse_peg` & Tier 2 `parser_protocol` (`StagedPeg`)
+-- ============================================================================
+comptime fn ct_check_compiler_rejects_bad() -> bool {
+    StagedPeg<TUPLE_KV_GRAMMAR>.as(ComptimeParserCompiler<.peg>).compile_parser("bad <- ") match {
+        _! => false,
+        error e => e matches .InvalidGrammarSpec,
+    }
+}
+
+test layer_d_comptime_and_parser_protocol {
+    const ct_tree = comptime_parse_peg(TUPLE_KV_GRAMMAR, "host = 127") match {
+        n! => n,
+        error _ => meta.compilation.err("comptime_parse_peg failed unexpectedly"),
+    }
+    const ct_root_name = ct_tree.rule_name();
+    const ct_key_text = ct_tree.child_by_rule("key").unwrap().text();
+    const ct_val_text = ct_tree.child_by_rule("val").unwrap().text();
+    expect(ct_root_name == "entry");
+    expect(ct_key_text == "host");
+    expect(ct_val_text == "127");
+
+    -- Tier 2 `Parser<.peg>`
+    let engine = StagedPeg<TUPLE_KV_GRAMMAR>.new();
+    let sp = engine.as(Parser<.peg>).parse_all("x = 1")! {
+        _ => fail(),
+    }
+    expect(sp.len() == 5usize);
+
+    var cur = ParseCursor.new("a = 5 trailing");
+    let pref = engine.as(Parser<.peg>).parse_prefix(cur.ref)! {
+        _ => fail(),
+    }
+    expect(pref.end_byte() == 5usize);
+    expect(cur.offset() == 5usize);
+
+    -- Tier 2 `AllocParser<.peg>` (both `parse_all_with` and `parse_prefix_with`)
+    let summary = engine.as(AllocParser<.peg>).parse_all_with("k = 42")! {
+        _ => fail(),
+    }
+    expect(summary.node_count >= 3usize);
+
+    var cur2 = ParseCursor.new("b = 9 rest");
+    let pref_sum = engine.as(AllocParser<.peg>).parse_prefix_with(cur2.ref)! {
+        _ => fail(),
+    }
+    expect(pref_sum.span.end_byte() == 5usize);
+    expect(cur2.offset() == 5usize);
+
+    -- Tier 2 `ErrorRecoveringParser<.peg>`
+    var rec_errs: usize = 0usize;
+    let _ = engine.as(ErrorRecoveringParser<.peg>).parse_recovering("bad input")# {
+        emit_item(_) => {
+            rec_errs += 1usize;
+        },
+    }
+    expect(rec_errs >= 1usize);
+
+    -- Tier 2 `ComptimeParser<.peg>` & `ComptimeParserCompiler<.peg>`
+    const ct_engine = StagedPeg<TUPLE_KV_GRAMMAR>.ct_new();
+    const ct_proto_node = ct_engine.as(ComptimeParser<.peg>).parse_all("z = 9") match {
+        n! => n,
+        error _ => meta.compilation.err("ComptimeParser.parse_all failed"),
+    }
+    const ct_proto_text = ct_proto_node.text();
+    expect(ct_proto_text == "z = 9");
+
+    const bad_rejected = ct_check_compiler_rejects_bad();
+    expect(bad_rejected);
+
+    const compiled_ok = comptime_eval.build_compiled_parser_code(TUPLE_KV_GRAMMAR);
+    let compiled_input = "m = 8";
+    let spliced_res = ~[input = compiled_input]<compiled_ok>;
+    expect(spliced_res matches _!);
+
+    -- `HandleError` adaptor (`peg_err_to_parse_err`)
+    let adapted = check_peg(TUPLE_KV_GRAMMAR, "123 = 456").use(peg_err_to_parse_err);
+    expect(adapted matches error ParseErr.UnexpectedToken);
+}
+
+-- ============================================================================
+-- 9. Extended Surface Coverage: UTF-8 `.`, `{m,n}`, `SOI`/`EOI`, `non_assoc`, `postfix`, `field_by_name`, Budget
+-- ============================================================================
+const EXTENDED_SURFACE_GRAMMAR =
+@raw_aligned {
+    _ws <- [ \t\r\n]*
+    entry <- SOI tag:[a-z]{2,4} ':' ch:. EOI
+};
+
+const CLIMB_EXT_GRAMMAR =
+@raw_aligned {
+    _ws <- [ \t\r\n]*
+    expr <- @climb(atom) {
+        10 non_assoc: '==' / '!=',
+        20 left:      '+',
+        30 postfix:   '!',
+    }
+    atom <- [0-9]+
+};
+
+const DEEP_PARENS_GRAMMAR =
+@raw_aligned {
+    _ws <- [ \t\r\n]*
+    expr <- '(' expr ')' / 'x'
+};
+
+test extended_surface_and_budgets {
+    -- UTF-8 scalar `.` (multi-byte UTF-8) + `{2,4}` quantifier + `SOI`/`EOI`
+    expect(is_peg_match(EXTENDED_SURFACE_GRAMMAR, "ab:π"));
+    expect(is_peg_match(EXTENDED_SURFACE_GRAMMAR, "abcd:中"));
+    expect(not is_peg_match(EXTENDED_SURFACE_GRAMMAR, "a:π"));
+    expect(not is_peg_match(EXTENDED_SURFACE_GRAMMAR, "abcde:π"));
+    expect(not is_peg_match(EXTENDED_SURFACE_GRAMMAR, "ab:xy"));
+
+    -- Named field preservation in `PegDoc` (`field_by_name`)
+    let assign_src = "let ratio : f64 = 314;";
+    let adoc = parse_peg_doc(NAMED_ASSIGN_GRAMMAR, assign_src)! {
+        _ => fail(),
+    }
+    let aroot = adoc.root_id().unwrap();
+    expect(adoc.text(adoc.field_by_name(aroot, "name").unwrap(), assign_src).unwrap_or("") == "ratio");
+    expect(adoc.text(adoc.field_by_name(aroot, "ty").unwrap(), assign_src).unwrap_or("") == "f64");
+    expect(adoc.text(adoc.field_by_name(aroot, "value").unwrap(), assign_src).unwrap_or("") == "314");
+
+    -- `@climb` `non_assoc` and `postfix`
+    expect(is_peg_match(CLIMB_EXT_GRAMMAR, "1! + 2! == 3!"));
+    expect(not is_peg_match(CLIMB_EXT_GRAMMAR, "1 == 2 == 3"));
+
+    let cdoc = parse_peg_doc(CLIMB_EXT_GRAMMAR, "5!")! {
+        _ => fail(),
+    }
+    let croot = cdoc.root_id().unwrap();
+    let post = cdoc.children(croot).get(0usize).unwrap();
+    expect(cdoc.is_climb_postfix(post));
+
+    -- `PegBudget` recursion limit enforcement
+    let tiny_budget = PegBudget.new(.max_depth = 3usize);
+    let rec_err = check_peg(DEEP_PARENS_GRAMMAR, "((((x))))", .budget = tiny_budget);
+    expect(rec_err matches error PegErr.RecursionLimitExceeded);
+    let ok_rec = check_peg(DEEP_PARENS_GRAMMAR, "((x))", .budget = tiny_budget);
+    expect(ok_rec matches _!);
+
+    -- `write_report` streaming into a `ByteWriter` (`String`)
+    let bad_src = "def foo(x) pass";
+    let diag? = diagnose_peg(FUNC_CUT_GRAMMAR, bad_src) else { fail() }
+    var sources = SourceMap.new();
+    let fid = sources.add("writer_test.py", bad_src);
+    var out_buf = String.new();
+    let wr = diag.ref.write_report(sources.ref, fid, out_buf.ref, .config = Config.new(.color = .never, .char_set = .ascii, .index_type = .byte));
+    expect(wr matches _!);
+    expect(out_buf.as_str().contains("expected ':'"));
+}

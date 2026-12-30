@@ -1,0 +1,1764 @@
+use attrs.compilation.{cold, inline_always}
+use builtin.{Array, Integer, Symbol, Tuple, Type, bool, emit_item, str, u16, u32, u64, u8, usize, void}
+use ct_grammar.{CtByteSet, byte_in_mask}
+use ct_opt.{
+    DEFAULT_START_RULE,
+    PegOutputType,
+    PegOutputTypeAt,
+    ct_climb_atom,
+    ct_climb_tier_count,
+    ct_climb_tier_fixity_tag,
+    ct_climb_tier_op,
+    ct_climb_tier_prec,
+    ct_expr_child_at,
+    ct_expr_child_len,
+    ct_expr_class,
+    ct_expr_field_idx,
+    ct_expr_first_set,
+    ct_expr_is_nullable,
+    ct_expr_lit_ci,
+    ct_expr_lit_str,
+    ct_expr_may_match_eoi,
+    ct_expr_opt_b0,
+    ct_expr_opt_b1,
+    ct_expr_opt_b2,
+    ct_expr_opt_class,
+    ct_expr_opt_cluster_idx,
+    ct_expr_opt_min_one,
+    ct_expr_opt_tag,
+    ct_expr_rep_has_max,
+    ct_expr_rep_max,
+    ct_expr_rep_min,
+    ct_expr_sub,
+    ct_expr_tag,
+    ct_expr_target_rule,
+    ct_field_name,
+    ct_field_name_count,
+    ct_field_slot_has,
+    ct_field_slot_idx,
+    ct_has_trivia,
+    ct_layout_mode_tag,
+    ct_output_slot_count,
+    ct_require_start_rule,
+    ct_rule_body,
+    ct_rule_count,
+    ct_rule_display,
+    ct_rule_is_atomic,
+    ct_rule_is_silent,
+    ct_rule_label,
+    ct_rule_name,
+    ct_rule_skip_ws,
+    ct_seq_inner_expr,
+    ct_seq_slot_has,
+    ct_seq_slot_idx,
+    ct_trivia_rule_idx,
+    peg_is_valid,
+}
+use doc.{NODE_KIND_ATOMIC, NODE_KIND_CLIMB_INFIX, NODE_KIND_CLIMB_OP, NODE_KIND_CLIMB_POSTFIX, NODE_KIND_CLIMB_PREFIX, NODE_KIND_NORMAL, PegDoc}
+use errors.{PegDiagnostic, PegErr}
+use kernels.{
+    PegCaptureFrame,
+    PegCtx,
+    PegTraceCtx,
+    match_any_utf8,
+    match_byte_class_run,
+    match_char_class_fast,
+    match_keyword_cluster_fast,
+    match_literal_fast,
+    match_simd_delim_ctrl_run,
+    match_simd_neg1_run,
+    match_simd_neg2_run,
+    match_simd_ws_run,
+    materialize_peg_output_typed,
+}
+use parser_protocol.{ExpectedToken, ParseSpan, TextLocation}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, deliver_alloc}
+use std.prelude.*;
+use types.{
+    PEG_TOKEN_ATOMIC,
+    PEG_TOKEN_CLIMB_INFIX,
+    PEG_TOKEN_CLIMB_POSTFIX,
+    PEG_TOKEN_CLIMB_PREFIX,
+    PEG_TOKEN_EXIT,
+    PegBudget,
+    PegNodeId,
+    PegRuleId,
+    PegTokenSpan,
+    on_peg_token,
+}
+
+{-
+    Comptime-monomorphized PEG execution engines (`engine.fl`):
+    - Dual-mode (`comptime trace: bool`) zero-alloc check & cold diagnostic replay.
+    - Layer A: `is_peg_match`, `check_peg`, `check_peg_prefix`, `scan_peg_stream`.
+    - Layer B: `parse_peg` (zero-alloc typed `PegOutputType` extraction).
+    - Layer C: `parse_peg_doc` / `parse_peg_doc_into` (16B flat Arena CST with
+      O(1) rollback checkpoints, `@climb` precedence trees, and named fields).
+    - Cold replay `diagnose_peg` and multi-error `parse_peg_recovering`.
+-}
+
+-- ============================================================================
+-- 1. Zero-Alloc Dual-Mode (`comptime trace: bool`) Check Engine
+-- ============================================================================
+fn skip_trivia_check(comptime grammar: str, comptime trace: bool, ctx: *PegCtx, tr: *PegTraceCtx) -> !PegErr void {
+    inline if ct_has_trivia(grammar) {
+        const ws_idx: Integer = ct_trivia_rule_idx(grammar);
+        let _ = exec_rule_check(grammar, ws_idx, trace, ctx, tr)!;
+    }
+}
+
+fn exec_rule_check(comptime grammar: str, comptime rule_idx: Integer, comptime trace: bool, ctx: *PegCtx, tr: *PegTraceCtx) -> !PegErr bool {
+    const is_silent: bool = ct_rule_is_silent(grammar, rule_idx);
+    const rule_label: str = ct_rule_label(grammar, rule_idx);
+    const body_id: Integer = ct_rule_body(grammar, rule_idx);
+    const skip_ws: bool = ct_rule_skip_ws(grammar, rule_idx);
+
+    ctx.enter_rule_depth()!;
+    inline if trace and is_silent {
+        tr.silent_depth.* = tr.silent_depth.* + 1usize;
+    }
+
+    let entry_pos = ctx.pos.*;
+    let res = exec_expr_check(grammar, body_id, rule_idx, skip_ws, trace, ctx, tr);
+
+    inline if trace and is_silent {
+        if tr.silent_depth.* > 0usize {
+            tr.silent_depth.* = tr.silent_depth.* - 1usize;
+        }
+    }
+    ctx.leave_rule_depth();
+
+    res match {
+        matched! => {
+            inline if trace and not is_silent and rule_label != "" {
+                if not matched and ctx.pos.* == entry_pos and tr.farthest_pos.* == entry_pos {
+                    tr.expected_len.* = 0usize;
+                    tr.record_expected(true, entry_pos, ExpectedToken.description(rule_label));
+                }
+            }
+            matched
+        },
+        error e => error e,
+    }
+}
+
+fn exec_climb_check(
+    comptime grammar: str,
+    comptime expr_id: Integer,
+    comptime rule_idx: Integer,
+    comptime skip_ws: bool,
+    comptime trace: bool,
+    ctx: *PegCtx,
+    tr: *PegTraceCtx,
+    min_prec: usize,
+) -> !PegErr bool {
+    const atom_expr: Integer = ct_climb_atom(grammar, expr_id);
+    const tier_count: Integer = ct_climb_tier_count(grammar, expr_id);
+
+    ctx.enter_rule_depth()!;
+
+    var has_lhs = false;
+    inline for ti in 0..tier_count {
+        const fixity: usize = ct_climb_tier_fixity_tag(grammar, expr_id, ti);
+        inline if fixity == 3usize {
+            const t_prec: usize = ct_climb_tier_prec(grammar, expr_id, ti);
+            const t_op: Integer = ct_climb_tier_op(grammar, expr_id, ti);
+            if not has_lhs {
+                let p_save = ctx.pos.*;
+                if (exec_expr_check(grammar, t_op, rule_idx, skip_ws, trace, ctx, tr)!) {
+                    inline if skip_ws {
+                        skip_trivia_check(grammar, trace, ctx, tr)!;
+                    }
+                    if (exec_climb_check(grammar, expr_id, rule_idx, skip_ws, trace, ctx, tr, t_prec)!) {
+                        has_lhs = true;
+                    } else {
+                        ctx.pos.* = p_save;
+                        ctx.count_backtrack()!;
+                    }
+                } else {
+                    ctx.pos.* = p_save;
+                }
+            }
+        }
+    }
+    if not has_lhs {
+        if not (exec_expr_check(grammar, atom_expr, rule_idx, skip_ws, trace, ctx, tr)!) {
+            ctx.leave_rule_depth();
+            return false;
+        }
+    }
+
+    var non_assoc_locked: ?usize = null;
+    while true {
+        let before_op = ctx.pos.*;
+        inline if skip_ws {
+            skip_trivia_check(grammar, trace, ctx, tr)!;
+        }
+        var matched_any = false;
+
+        inline for ti in 0..tier_count {
+            const fixity: usize = ct_climb_tier_fixity_tag(grammar, expr_id, ti);
+            inline if fixity != 3usize {
+                const t_prec: usize = ct_climb_tier_prec(grammar, expr_id, ti);
+                const t_op: Integer = ct_climb_tier_op(grammar, expr_id, ti);
+                if not matched_any and t_prec >= min_prec {
+                    let blocked = non_assoc_locked match {
+                        lp? => lp == t_prec,
+                        null => false,
+                    }
+                    if not blocked {
+                        let op_start = ctx.pos.*;
+                        if (exec_expr_check(grammar, t_op, rule_idx, skip_ws, trace, ctx, tr)!) {
+                            inline if fixity == 4usize {
+                                matched_any = true;
+                            } else {
+                                inline if skip_ws {
+                                    skip_trivia_check(grammar, trace, ctx, tr)!;
+                                }
+                                const next_min: usize = if fixity == 1usize { t_prec } else { t_prec + 1usize }
+                                if (exec_climb_check(grammar, expr_id, rule_idx, skip_ws, trace, ctx, tr, next_min)!) {
+                                    matched_any = true;
+                                    inline if fixity == 2usize {
+                                        non_assoc_locked = t_prec;
+                                    } else {
+                                        non_assoc_locked = null;
+                                    }
+                                } else {
+                                    ctx.pos.* = op_start;
+                                    ctx.count_backtrack()!;
+                                }
+                            }
+                        } else {
+                            ctx.pos.* = op_start;
+                        }
+                    }
+                }
+            }
+        }
+
+        if not matched_any {
+            ctx.pos.* = before_op;
+            break;
+        }
+    }
+
+    ctx.leave_rule_depth();
+    true
+}
+
+fn exec_expr_check(
+    comptime grammar: str,
+    comptime expr_id: Integer,
+    comptime rule_idx: Integer,
+    comptime skip_ws: bool,
+    comptime trace: bool,
+    ctx: *PegCtx,
+    tr: *PegTraceCtx,
+) -> !PegErr bool {
+    const opt_tag: usize = ct_expr_opt_tag(grammar, expr_id);
+    const etag: usize = ct_expr_tag(grammar, expr_id);
+
+    inline if opt_tag == 1usize {
+        return match_simd_ws_run(ctx, tr, ct_expr_opt_min_one(grammar, expr_id), trace);
+    } else if opt_tag == 2usize {
+        return match_simd_neg1_run(ctx, tr, ct_expr_opt_b0(grammar, expr_id), ct_expr_opt_min_one(grammar, expr_id), trace);
+    } else if opt_tag == 3usize {
+        return match_simd_neg2_run(
+            ctx,
+            tr,
+            ct_expr_opt_b0(grammar, expr_id),
+            ct_expr_opt_b1(grammar, expr_id),
+            ct_expr_opt_min_one(grammar, expr_id),
+            trace,
+        );
+    } else if opt_tag == 4usize {
+        return match_simd_delim_ctrl_run(
+            ctx,
+            tr,
+            ct_expr_opt_b0(grammar, expr_id),
+            ct_expr_opt_b1(grammar, expr_id),
+            ct_expr_opt_b2(grammar, expr_id),
+            ct_expr_opt_min_one(grammar, expr_id),
+            trace,
+        );
+    } else if opt_tag == 5usize {
+        return match_byte_class_run(ctx, tr, ct_expr_opt_class(grammar, expr_id), ct_expr_opt_min_one(grammar, expr_id), trace);
+    } else if opt_tag == 6usize {
+        return match_keyword_cluster_fast(ctx, tr, grammar, ct_expr_opt_cluster_idx(grammar, expr_id), trace);
+    }
+
+    inline if etag == 0usize {
+        return match_literal_fast(ctx, tr, ct_expr_lit_str(grammar, expr_id), ct_expr_lit_ci(grammar, expr_id), trace);
+    } else if etag == 1usize {
+        return match_char_class_fast(ctx, tr, ct_expr_class(grammar, expr_id), trace);
+    } else if etag == 2usize {
+        return match_any_utf8(ctx, tr, trace);
+    } else if etag == 3usize {
+        return ctx.pos.* == 0usize;
+    } else if etag == 4usize {
+        if ctx.pos.* == ctx.len.* {
+            return true;
+        }
+        tr.record_expected(trace, ctx.pos.*, ExpectedToken.end_of_input);
+        return false;
+    } else if etag == 5usize {
+        return true;
+    } else if etag == 6usize {
+        return exec_rule_check(grammar, ct_expr_target_rule(grammar, expr_id), trace, ctx, tr);
+    } else if etag == 13usize {
+        return exec_expr_check(grammar, ct_expr_sub(grammar, expr_id), rule_idx, skip_ws, trace, ctx, tr);
+    } else if etag == 9usize {
+        let saved = ctx.pos.*;
+        inline if trace {
+            tr.silent_depth.* = tr.silent_depth.* + 1usize;
+        }
+        let ok = exec_expr_check(grammar, ct_expr_sub(grammar, expr_id), rule_idx, skip_ws, trace, ctx, tr)!;
+        inline if trace {
+            if tr.silent_depth.* > 0usize {
+                tr.silent_depth.* = tr.silent_depth.* - 1usize;
+            }
+        }
+        ctx.pos.* = saved;
+        return ok;
+    } else if etag == 10usize {
+        let saved = ctx.pos.*;
+        inline if trace {
+            tr.silent_depth.* = tr.silent_depth.* + 1usize;
+        }
+        let ok = exec_expr_check(grammar, ct_expr_sub(grammar, expr_id), rule_idx, skip_ws, trace, ctx, tr)!;
+        inline if trace {
+            if tr.silent_depth.* > 0usize {
+                tr.silent_depth.* = tr.silent_depth.* - 1usize;
+            }
+        }
+        ctx.pos.* = saved;
+        return not ok;
+    } else if etag == 11usize {
+        let saved = ctx.pos.*;
+        if not (exec_expr_check(grammar, ct_expr_sub(grammar, expr_id), rule_idx, skip_ws, trace, ctx, tr)!) {
+            ctx.pos.* = saved;
+        }
+        return true;
+    } else if etag == 12usize {
+        const sub: Integer = ct_expr_sub(grammar, expr_id);
+        const min_v: usize = ct_expr_rep_min(grammar, expr_id);
+        const has_max: bool = ct_expr_rep_has_max(grammar, expr_id);
+        const max_v: usize = ct_expr_rep_max(grammar, expr_id);
+        let saved_all = ctx.pos.*;
+        var count: usize = 0usize;
+        while true {
+            inline if has_max {
+                break while count >= max_v;
+            }
+            let iter_save = ctx.pos.*;
+            inline if skip_ws {
+                if count > 0usize {
+                    skip_trivia_check(grammar, trace, ctx, tr)!;
+                }
+            }
+            if not (exec_expr_check(grammar, sub, rule_idx, skip_ws, trace, ctx, tr)!) {
+                ctx.pos.* = iter_save;
+                break;
+            }
+            count += 1usize;
+            break while ctx.pos.* == iter_save;
+        }
+        if count < min_v {
+            ctx.pos.* = saved_all;
+            return false;
+        }
+        return true;
+    } else if etag == 7usize {
+        const clen: Integer = ct_expr_child_len(grammar, expr_id);
+        const rdisp: str = ct_rule_display(grammar, rule_idx);
+        let saved = ctx.pos.*;
+        var did_cut = false;
+        inline for i in 0..clen {
+            const child: Integer = ct_expr_child_at(grammar, expr_id, i);
+            inline if ct_expr_tag(grammar, child) == 5usize {
+                did_cut = true;
+                tr.record_commit(trace, rdisp, saved, ctx.pos.*, ctx.len.*);
+            } else {
+                inline if skip_ws and i > 0 and ct_expr_tag(grammar, child) != 9usize and ct_expr_tag(grammar, child) != 10usize {
+                    skip_trivia_check(grammar, trace, ctx, tr)!;
+                }
+                if not (exec_expr_check(grammar, child, rule_idx, skip_ws, trace, ctx, tr)!) {
+                    if did_cut {
+                        return error PegErr.CutFailure;
+                    }
+                    ctx.pos.* = saved;
+                    return false;
+                }
+            }
+        }
+        return true;
+    } else if etag == 8usize {
+        const clen: Integer = ct_expr_child_len(grammar, expr_id);
+        inline if opt_tag == 7usize {
+            let pos = ctx.pos.*;
+            const last_arm: Integer = ct_expr_child_at(grammar, expr_id, clen - 1);
+            if pos >= ctx.len.* {
+                inline if ct_expr_may_match_eoi(grammar, last_arm) {
+                    return exec_expr_check(grammar, last_arm, rule_idx, skip_ws, trace, ctx, tr);
+                } else {
+                    inline if trace {
+                        let _ = exec_expr_check(grammar, ct_expr_child_at(grammar, expr_id, 0), rule_idx, skip_ws, true, ctx, tr)!;
+                    }
+                    return false;
+                }
+            }
+            let b = unsafe { ctx.ptr.*.padding_add(pos).* }
+            inline for i in 0..clen {
+                const arm: Integer = ct_expr_child_at(grammar, expr_id, i);
+                const af: CtByteSet = ct_expr_first_set(grammar, arm);
+                if byte_in_mask(b, af.w0, af.w1, af.w2, af.w3) {
+                    return exec_expr_check(grammar, arm, rule_idx, skip_ws, trace, ctx, tr);
+                }
+            }
+            inline if ct_expr_is_nullable(grammar, last_arm) or ct_expr_may_match_eoi(grammar, last_arm) {
+                return exec_expr_check(grammar, last_arm, rule_idx, skip_ws, trace, ctx, tr);
+            } else {
+                inline if trace {
+                    inline for i in 0..clen {
+                        const arm: Integer = ct_expr_child_at(grammar, expr_id, i);
+                        const atag: usize = ct_expr_tag(grammar, arm);
+                        inline if atag == 0usize {
+                            tr.record_expected(true, pos, ExpectedToken.literal(ct_expr_lit_str(grammar, arm)));
+                        } else if atag == 6usize {
+                            tr.record_expected(true, pos, ExpectedToken.description(ct_rule_display(grammar, ct_expr_target_rule(grammar, arm))));
+                        }
+                    }
+                }
+                return false;
+            }
+        } else {
+            let saved = ctx.pos.*;
+            inline for i in 0..clen {
+                const arm: Integer = ct_expr_child_at(grammar, expr_id, i);
+                if (exec_expr_check(grammar, arm, rule_idx, skip_ws, trace, ctx, tr)!) {
+                    return true;
+                }
+                ctx.pos.* = saved;
+                inline if i + 1 < clen {
+                    ctx.count_backtrack()!;
+                }
+            }
+            return false;
+        }
+    } else if etag == 14usize {
+        return exec_climb_check(grammar, expr_id, rule_idx, skip_ws, trace, ctx, tr, 0usize);
+    }
+    false
+}
+
+-- ============================================================================
+-- 2. Layer A Public APIs: `is_peg_match`, `check_peg`, `check_peg_prefix`, `diagnose_peg`
+-- ============================================================================
+pub fn check_peg_prefix(
+    comptime grammar: str,
+    input: str,
+    start_offset: usize,
+    comptime .start: Symbol = DEFAULT_START_RULE,
+    .budget: PegBudget = PegBudget.default_budget(),
+) -> !PegErr ParseSpan
+where
+    requires peg_is_valid(grammar),
+{
+    const ridx: Integer = ct_require_start_rule(grammar, start);
+    const skip_ws: bool = ct_rule_skip_ws(grammar, ridx);
+    var ctx = PegCtx.new_at(input, start_offset, budget);
+    var tr = PegTraceCtx.new();
+    inline if skip_ws {
+        skip_trivia_check(grammar, false, ctx.ref, tr.ref)!;
+    }
+    let matched_start = ctx.pos;
+    if not (exec_rule_check(grammar, ridx, false, ctx.ref, tr.ref)!) {
+        return error PegErr.UnexpectedEof while ctx.pos >= ctx.len;
+        return error PegErr.UnexpectedToken;
+    }
+    ParseSpan.new(matched_start, ctx.pos)
+}
+
+pub fn check_peg(
+    comptime grammar: str,
+    input: str,
+    comptime .start: Symbol = DEFAULT_START_RULE,
+    .budget: PegBudget = PegBudget.default_budget(),
+) -> !PegErr void
+where
+    requires peg_is_valid(grammar),
+{
+    const ridx: Integer = ct_require_start_rule(grammar, start);
+    const skip_ws: bool = ct_rule_skip_ws(grammar, ridx);
+    var ctx = PegCtx.new(input, budget);
+    var tr = PegTraceCtx.new();
+    inline if skip_ws {
+        skip_trivia_check(grammar, false, ctx.ref, tr.ref)!;
+    }
+    if not (exec_rule_check(grammar, ridx, false, ctx.ref, tr.ref)!) {
+        return error PegErr.UnexpectedEof while ctx.pos >= ctx.len;
+        return error PegErr.UnexpectedToken;
+    }
+    inline if skip_ws {
+        skip_trivia_check(grammar, false, ctx.ref, tr.ref)!;
+    }
+    return error PegErr.TrailingInput while ctx.pos < ctx.len;
+}
+
+pub fn is_peg_match(
+    comptime grammar: str,
+    input: str,
+    comptime .start: Symbol = DEFAULT_START_RULE,
+    .budget: PegBudget = PegBudget.default_budget(),
+) -> bool
+where
+    requires peg_is_valid(grammar),
+{
+    check_peg(grammar, input, .start = start, .budget = budget) match {
+        _! => true,
+        error _ => false,
+    }
+}
+
+^cold
+pub fn diagnose_peg(
+    comptime grammar: str,
+    input: str,
+    comptime .start: Symbol = DEFAULT_START_RULE,
+    .budget: PegBudget = PegBudget.default_budget(),
+) -> &(input, grammar) ?PegDiagnostic
+where
+    requires peg_is_valid(grammar),
+{
+    const ridx: Integer = ct_require_start_rule(grammar, start);
+    const skip_ws: bool = ct_rule_skip_ws(grammar, ridx);
+    var ctx = PegCtx.new(input, budget);
+    var tr = PegTraceCtx.new();
+    inline if skip_ws {
+        skip_trivia_check(grammar, true, ctx.ref, tr.ref) match {
+            _! => {},
+            error e => return tr.build_diagnostic(ctx.pos, ctx.len, input, e),
+        }
+    }
+    exec_rule_check(grammar, ridx, true, ctx.ref, tr.ref) match {
+        ok! => {
+            if not ok {
+                let err = if tr.farthest_pos >= ctx.len { PegErr.UnexpectedEof } else { PegErr.UnexpectedToken }
+                return tr.build_diagnostic(ctx.pos, ctx.len, input, err);
+            }
+        },
+        error e => return tr.build_diagnostic(ctx.pos, ctx.len, input, e),
+    }
+    inline if skip_ws {
+        skip_trivia_check(grammar, true, ctx.ref, tr.ref) match {
+            _! => {},
+            error e => return tr.build_diagnostic(ctx.pos, ctx.len, input, e),
+        }
+    }
+    if ctx.pos < ctx.len {
+        tr.ref.record_expected(true, ctx.pos, ExpectedToken.end_of_input);
+        return tr.build_diagnostic(ctx.pos, ctx.len, input, PegErr.TrailingInput);
+    }
+    null
+}
+
+-- ============================================================================
+-- 3. Layer B: Zero-Alloc Typed Extraction (`parse_peg`)
+-- ============================================================================
+fn exec_named_capture_tree(
+    comptime grammar: str,
+    comptime expr_id: Integer,
+    comptime ridx: Integer,
+    comptime skip_ws: bool,
+    ctx: *PegCtx,
+    tr: *PegTraceCtx,
+    frame: *PegCaptureFrame<K>,
+) -> !PegErr bool where K: usize {
+    const etag: usize = ct_expr_tag(grammar, expr_id);
+    inline if etag == 13usize {
+        const sub: Integer = ct_expr_sub(grammar, expr_id);
+        inline if ct_field_slot_has(grammar, ridx, expr_id) {
+            const slot_idx: usize = ct_field_slot_idx(grammar, ridx, expr_id);
+            inline if ct_expr_tag(grammar, sub) == 11usize {
+                const opt_sub: Integer = ct_expr_sub(grammar, sub);
+                let s0 = ctx.pos.*;
+                if (exec_expr_check(grammar, opt_sub, ridx, skip_ws, false, ctx, tr)!) {
+                    frame.starts[slot_idx].* = s0;
+                    frame.ends[slot_idx].* = ctx.pos.*;
+                    frame.sets[slot_idx].* = true;
+                } else {
+                    ctx.pos.* = s0;
+                    frame.sets[slot_idx].* = false;
+                }
+                return true;
+            } else {
+                let s0 = ctx.pos.*;
+                if not (exec_expr_check(grammar, sub, ridx, skip_ws, false, ctx, tr)!) {
+                    return false;
+                }
+                frame.starts[slot_idx].* = s0;
+                frame.ends[slot_idx].* = ctx.pos.*;
+                frame.sets[slot_idx].* = true;
+                return true;
+            }
+        } else {
+            return exec_expr_check(grammar, sub, ridx, skip_ws, false, ctx, tr);
+        }
+    } else if etag == 7usize {
+        const clen: Integer = ct_expr_child_len(grammar, expr_id);
+        let saved = ctx.pos.*;
+        var did_cut = false;
+        inline for i in 0..clen {
+            const child: Integer = ct_expr_child_at(grammar, expr_id, i);
+            inline if ct_expr_tag(grammar, child) == 5usize {
+                did_cut = true;
+            } else {
+                inline if skip_ws and i > 0 and ct_expr_tag(grammar, child) != 9usize and ct_expr_tag(grammar, child) != 10usize {
+                    skip_trivia_check(grammar, false, ctx, tr)!;
+                }
+                if not (exec_named_capture_tree(grammar, child, ridx, skip_ws, ctx, tr, frame)!) {
+                    return error PegErr.CutFailure while did_cut;
+                    ctx.pos.* = saved;
+                    return false;
+                }
+            }
+        }
+        return true;
+    } else if etag == 11usize {
+        const sub: Integer = ct_expr_sub(grammar, expr_id);
+        let saved = ctx.pos.*;
+        if not (exec_named_capture_tree(grammar, sub, ridx, skip_ws, ctx, tr, frame)!) {
+            ctx.pos.* = saved;
+        }
+        return true;
+    } else {
+        return exec_expr_check(grammar, expr_id, ridx, skip_ws, false, ctx, tr);
+    }
+}
+
+pub fn parse_peg(
+    comptime grammar: str,
+    input: str,
+    comptime .start: Symbol = DEFAULT_START_RULE,
+    .budget: PegBudget = PegBudget.default_budget(),
+) -> &input !PegErr PegOutputTypeAt(grammar, start)
+where
+    requires peg_is_valid(grammar),
+{
+    const ridx: Integer = ct_require_start_rule(grammar, start);
+    const body_id: Integer = ct_rule_body(grammar, ridx);
+    const body_tag: usize = ct_expr_tag(grammar, body_id);
+    const is_atomic: bool = ct_rule_is_atomic(grammar, ridx);
+    const skip_ws: bool = ct_rule_skip_ws(grammar, ridx);
+    const mode_tag: usize = ct_layout_mode_tag(grammar, start);
+    const raw_k: usize = ct_output_slot_count(grammar, .start = start);
+    const K: usize = if raw_k == 0usize { 1usize } else { raw_k }
+
+    var ctx = PegCtx.new(input, budget);
+    var tr = PegTraceCtx.new();
+    var frame = PegCaptureFrame<K>.new();
+
+    inline if skip_ws {
+        skip_trivia_check(grammar, false, ctx.ref, tr.ref)!;
+    }
+
+    inline if mode_tag == 0usize {
+        if not (exec_rule_check(grammar, ridx, false, ctx.ref, tr.ref)!) {
+            return error PegErr.UnexpectedEof while ctx.pos >= ctx.len;
+            return error PegErr.UnexpectedToken;
+        }
+    } else if mode_tag == 4usize {
+        -- Named-field struct extraction (supports nested `(':' ty:ident)?` optional groups)
+        if not (exec_named_capture_tree<K>(grammar, body_id, ridx, skip_ws, ctx.ref, tr.ref, frame.ref)!) {
+            return error PegErr.UnexpectedEof while ctx.pos >= ctx.len;
+            return error PegErr.UnexpectedToken;
+        }
+    } else if is_atomic {
+        let s0 = ctx.pos;
+        if not (exec_rule_check(grammar, ridx, false, ctx.ref, tr.ref)!) {
+            return error PegErr.UnexpectedEof while ctx.pos >= ctx.len;
+            return error PegErr.UnexpectedToken;
+        }
+        frame.starts[0usize].* = s0;
+        frame.ends[0usize].* = ctx.pos;
+        frame.sets[0usize].* = true;
+    } else if body_tag == 7usize {
+        const clen: Integer = ct_expr_child_len(grammar, body_id);
+        let saved = ctx.pos;
+        var did_cut = false;
+        inline for i in 0..clen {
+            const child: Integer = ct_expr_child_at(grammar, body_id, i);
+            inline if ct_expr_tag(grammar, child) == 5usize {
+                did_cut = true;
+            } else {
+                inline if skip_ws and i > 0 and ct_expr_tag(grammar, child) != 9usize and ct_expr_tag(grammar, child) != 10usize {
+                    skip_trivia_check(grammar, false, ctx.ref, tr.ref)!;
+                }
+                inline if ct_seq_slot_has(grammar, ridx, i) {
+                    const slot_idx: usize = ct_seq_slot_idx(grammar, ridx, i);
+                    const inner_expr: Integer = ct_seq_inner_expr(grammar, child);
+                    inline if ct_expr_tag(grammar, inner_expr) == 11usize {
+                        const opt_sub: Integer = ct_expr_sub(grammar, inner_expr);
+                        let s0 = ctx.pos;
+                        if (exec_expr_check(grammar, opt_sub, ridx, skip_ws, false, ctx.ref, tr.ref)!) {
+                            frame.starts[slot_idx].* = s0;
+                            frame.ends[slot_idx].* = ctx.pos;
+                            frame.sets[slot_idx].* = true;
+                        } else {
+                            ctx.pos = s0;
+                            frame.sets[slot_idx].* = false;
+                        }
+                    } else {
+                        let s0 = ctx.pos;
+                        if not (exec_expr_check(grammar, inner_expr, ridx, skip_ws, false, ctx.ref, tr.ref)!) {
+                            return error PegErr.CutFailure while did_cut;
+                            ctx.pos = saved;
+                            return error PegErr.UnexpectedEof while ctx.pos >= ctx.len;
+                            return error PegErr.UnexpectedToken;
+                        }
+                        frame.starts[slot_idx].* = s0;
+                        frame.ends[slot_idx].* = ctx.pos;
+                        frame.sets[slot_idx].* = true;
+                    }
+                } else {
+                    if not (exec_expr_check(grammar, child, ridx, skip_ws, false, ctx.ref, tr.ref)!) {
+                        return error PegErr.CutFailure while did_cut;
+                        ctx.pos = saved;
+                        return error PegErr.UnexpectedEof while ctx.pos >= ctx.len;
+                        return error PegErr.UnexpectedToken;
+                    }
+                }
+            }
+        }
+    } else if body_tag == 11usize {
+        const opt_sub: Integer = ct_expr_sub(grammar, body_id);
+        let s0 = ctx.pos;
+        if (exec_expr_check(grammar, opt_sub, ridx, skip_ws, false, ctx.ref, tr.ref)!) {
+            frame.starts[0usize].* = s0;
+            frame.ends[0usize].* = ctx.pos;
+            frame.sets[0usize].* = true;
+        } else {
+            ctx.pos = s0;
+            frame.sets[0usize].* = false;
+        }
+    } else {
+        let s0 = ctx.pos;
+        if not (exec_rule_check(grammar, ridx, false, ctx.ref, tr.ref)!) {
+            return error PegErr.UnexpectedEof while ctx.pos >= ctx.len;
+            return error PegErr.UnexpectedToken;
+        }
+        frame.starts[0usize].* = s0;
+        frame.ends[0usize].* = ctx.pos;
+        frame.sets[0usize].* = true;
+    }
+
+    inline if skip_ws {
+        skip_trivia_check(grammar, false, ctx.ref, tr.ref)!;
+    }
+    return error PegErr.TrailingInput while ctx.pos < ctx.len;
+    materialize_peg_output_typed<K>(grammar, start, input, frame.ref)
+}
+
+-- ============================================================================
+-- 4. Layer A Streaming Engine (`scan_peg_stream` via `#on_peg_token`)
+-- ============================================================================
+fn exec_rule_stream(
+    comptime grammar: str,
+    comptime rule_idx: Integer,
+    ctx: *PegCtx,
+    tr: *PegTraceCtx,
+    emit_enabled: bool,
+) -> #on_peg_token !PegErr bool {
+    const is_silent: bool = ct_rule_is_silent(grammar, rule_idx);
+    const is_atomic: bool = ct_rule_is_atomic(grammar, rule_idx);
+    const body_id: Integer = ct_rule_body(grammar, rule_idx);
+    const skip_ws: bool = ct_rule_skip_ws(grammar, rule_idx);
+
+    ctx.enter_rule_depth()!;
+    let start_pos = ctx.pos.*;
+    let cur_depth = ctx.depth.*;
+    let child_emit = emit_enabled and not is_silent and not is_atomic;
+    let ok = exec_expr_stream(grammar, body_id, rule_idx, skip_ws, ctx, tr, child_emit)!;
+    ctx.leave_rule_depth();
+
+    if ok and emit_enabled and not is_silent {
+        let flags: u16 = if is_atomic { builtin.math.bit_or(PEG_TOKEN_ATOMIC, PEG_TOKEN_EXIT) } else { PEG_TOKEN_EXIT }
+        let rid = PegRuleId.new(rule_idx.as(usize)).unwrap();
+        let tok = PegTokenSpan.new(rid, flags, cur_depth.as(u16), start_pos, ctx.pos.* - start_pos);
+        on_peg_token(tok)#;
+    }
+    ok
+}
+
+fn exec_climb_stream(
+    comptime grammar: str,
+    comptime expr_id: Integer,
+    comptime rule_idx: Integer,
+    comptime skip_ws: bool,
+    ctx: *PegCtx,
+    tr: *PegTraceCtx,
+    min_prec: usize,
+    emit_enabled: bool,
+) -> #on_peg_token !PegErr bool {
+    const atom_expr: Integer = ct_climb_atom(grammar, expr_id);
+    const tier_count: Integer = ct_climb_tier_count(grammar, expr_id);
+
+    ctx.enter_rule_depth()!;
+    let lhs_start = ctx.pos.*;
+    var has_lhs = false;
+
+    inline for ti in 0..tier_count {
+        const fixity: usize = ct_climb_tier_fixity_tag(grammar, expr_id, ti);
+        inline if fixity == 3usize {
+            const t_prec: usize = ct_climb_tier_prec(grammar, expr_id, ti);
+            const t_op: Integer = ct_climb_tier_op(grammar, expr_id, ti);
+            if not has_lhs {
+                let p_save = ctx.pos.*;
+                if (exec_expr_stream(grammar, t_op, rule_idx, skip_ws, ctx, tr, emit_enabled)!) {
+                    inline if skip_ws {
+                        skip_trivia_check(grammar, false, ctx, tr)!;
+                    }
+                    if (exec_climb_stream(grammar, expr_id, rule_idx, skip_ws, ctx, tr, t_prec, emit_enabled)!) {
+                        has_lhs = true;
+                        if emit_enabled {
+                            let rid = PegRuleId.new(rule_idx.as(usize)).unwrap();
+                            on_peg_token(PegTokenSpan.new(rid, PEG_TOKEN_CLIMB_PREFIX, ctx.depth.*.as(u16), lhs_start, ctx.pos.* - lhs_start))#;
+                        }
+                    } else {
+                        ctx.pos.* = p_save;
+                        ctx.count_backtrack()!;
+                    }
+                } else {
+                    ctx.pos.* = p_save;
+                }
+            }
+        }
+    }
+    if not has_lhs {
+        if not (exec_expr_stream(grammar, atom_expr, rule_idx, skip_ws, ctx, tr, emit_enabled)!) {
+            ctx.leave_rule_depth();
+            return false;
+        }
+    }
+
+    var non_assoc_locked: ?usize = null;
+    while true {
+        let before_op = ctx.pos.*;
+        inline if skip_ws {
+            skip_trivia_check(grammar, false, ctx, tr)!;
+        }
+        var matched_any = false;
+        inline for ti in 0..tier_count {
+            const fixity: usize = ct_climb_tier_fixity_tag(grammar, expr_id, ti);
+            inline if fixity != 3usize {
+                const t_prec: usize = ct_climb_tier_prec(grammar, expr_id, ti);
+                const t_op: Integer = ct_climb_tier_op(grammar, expr_id, ti);
+                if not matched_any and t_prec >= min_prec {
+                    let blocked = non_assoc_locked match {
+                        lp? => lp == t_prec,
+                        null => false,
+                    }
+                    if not blocked {
+                        let op_start = ctx.pos.*;
+                        if (exec_expr_stream(grammar, t_op, rule_idx, skip_ws, ctx, tr, emit_enabled)!) {
+                            inline if fixity == 4usize {
+                                matched_any = true;
+                                if emit_enabled {
+                                    let rid = PegRuleId.new(rule_idx.as(usize)).unwrap();
+                                    on_peg_token(
+                                        PegTokenSpan.new(rid, PEG_TOKEN_CLIMB_POSTFIX, ctx.depth.*.as(u16), lhs_start, ctx.pos.* - lhs_start),
+                                    )#;
+                                }
+                            } else {
+                                inline if skip_ws {
+                                    skip_trivia_check(grammar, false, ctx, tr)!;
+                                }
+                                const next_min: usize = if fixity == 1usize { t_prec } else { t_prec + 1usize }
+                                if (exec_climb_stream(grammar, expr_id, rule_idx, skip_ws, ctx, tr, next_min, emit_enabled)!) {
+                                    matched_any = true;
+                                    if emit_enabled {
+                                        let rid = PegRuleId.new(rule_idx.as(usize)).unwrap();
+                                        on_peg_token(
+                                            PegTokenSpan.new(rid, PEG_TOKEN_CLIMB_INFIX, ctx.depth.*.as(u16), lhs_start, ctx.pos.* - lhs_start),
+                                        )#;
+                                    }
+                                    inline if fixity == 2usize {
+                                        non_assoc_locked = t_prec;
+                                    } else {
+                                        non_assoc_locked = null;
+                                    }
+                                } else {
+                                    ctx.pos.* = op_start;
+                                    ctx.count_backtrack()!;
+                                }
+                            }
+                        } else {
+                            ctx.pos.* = op_start;
+                        }
+                    }
+                }
+            }
+        }
+        if not matched_any {
+            ctx.pos.* = before_op;
+            break;
+        }
+    }
+    ctx.leave_rule_depth();
+    true
+}
+
+fn exec_expr_stream(
+    comptime grammar: str,
+    comptime expr_id: Integer,
+    comptime rule_idx: Integer,
+    comptime skip_ws: bool,
+    ctx: *PegCtx,
+    tr: *PegTraceCtx,
+    emit_enabled: bool,
+) -> #on_peg_token !PegErr bool {
+    const opt_tag: usize = ct_expr_opt_tag(grammar, expr_id);
+    const etag: usize = ct_expr_tag(grammar, expr_id);
+
+    inline if opt_tag == 1usize {
+        return match_simd_ws_run(ctx, tr, ct_expr_opt_min_one(grammar, expr_id), false);
+    } else if opt_tag == 2usize {
+        return match_simd_neg1_run(ctx, tr, ct_expr_opt_b0(grammar, expr_id), ct_expr_opt_min_one(grammar, expr_id), false);
+    } else if opt_tag == 3usize {
+        return match_simd_neg2_run(
+            ctx,
+            tr,
+            ct_expr_opt_b0(grammar, expr_id),
+            ct_expr_opt_b1(grammar, expr_id),
+            ct_expr_opt_min_one(grammar, expr_id),
+            false,
+        );
+    } else if opt_tag == 4usize {
+        return match_simd_delim_ctrl_run(
+            ctx,
+            tr,
+            ct_expr_opt_b0(grammar, expr_id),
+            ct_expr_opt_b1(grammar, expr_id),
+            ct_expr_opt_b2(grammar, expr_id),
+            ct_expr_opt_min_one(grammar, expr_id),
+            false,
+        );
+    } else if opt_tag == 5usize {
+        return match_byte_class_run(ctx, tr, ct_expr_opt_class(grammar, expr_id), ct_expr_opt_min_one(grammar, expr_id), false);
+    } else if opt_tag == 6usize {
+        return match_keyword_cluster_fast(ctx, tr, grammar, ct_expr_opt_cluster_idx(grammar, expr_id), false);
+    }
+
+    inline if etag == 0usize {
+        return match_literal_fast(ctx, tr, ct_expr_lit_str(grammar, expr_id), ct_expr_lit_ci(grammar, expr_id), false);
+    } else if etag == 1usize {
+        return match_char_class_fast(ctx, tr, ct_expr_class(grammar, expr_id), false);
+    } else if etag == 2usize {
+        return match_any_utf8(ctx, tr, false);
+    } else if etag == 3usize {
+        return ctx.pos.* == 0usize;
+    } else if etag == 4usize {
+        return ctx.pos.* == ctx.len.*;
+    } else if etag == 5usize {
+        return true;
+    } else if etag == 6usize {
+        return exec_rule_stream(grammar, ct_expr_target_rule(grammar, expr_id), ctx, tr, emit_enabled);
+    } else if etag == 13usize {
+        return exec_expr_stream(grammar, ct_expr_sub(grammar, expr_id), rule_idx, skip_ws, ctx, tr, emit_enabled);
+    } else if etag == 9usize {
+        let saved = ctx.pos.*;
+        let ok = exec_expr_check(grammar, ct_expr_sub(grammar, expr_id), rule_idx, skip_ws, false, ctx, tr)!;
+        ctx.pos.* = saved;
+        return ok;
+    } else if etag == 10usize {
+        let saved = ctx.pos.*;
+        let ok = exec_expr_check(grammar, ct_expr_sub(grammar, expr_id), rule_idx, skip_ws, false, ctx, tr)!;
+        ctx.pos.* = saved;
+        return not ok;
+    } else if etag == 11usize {
+        let saved = ctx.pos.*;
+        if not (exec_expr_stream(grammar, ct_expr_sub(grammar, expr_id), rule_idx, skip_ws, ctx, tr, emit_enabled)!) {
+            ctx.pos.* = saved;
+        }
+        return true;
+    } else if etag == 12usize {
+        const sub: Integer = ct_expr_sub(grammar, expr_id);
+        const min_v: usize = ct_expr_rep_min(grammar, expr_id);
+        const has_max: bool = ct_expr_rep_has_max(grammar, expr_id);
+        const max_v: usize = ct_expr_rep_max(grammar, expr_id);
+        let saved_all = ctx.pos.*;
+        var count: usize = 0usize;
+        while true {
+            inline if has_max {
+                break while count >= max_v;
+            }
+            let iter_save = ctx.pos.*;
+            inline if skip_ws {
+                if count > 0usize {
+                    skip_trivia_check(grammar, false, ctx, tr)!;
+                }
+            }
+            if not (exec_expr_stream(grammar, sub, rule_idx, skip_ws, ctx, tr, emit_enabled)!) {
+                ctx.pos.* = iter_save;
+                break;
+            }
+            count += 1usize;
+            break while ctx.pos.* == iter_save;
+        }
+        if count < min_v {
+            ctx.pos.* = saved_all;
+            return false;
+        }
+        return true;
+    } else if etag == 7usize {
+        const clen: Integer = ct_expr_child_len(grammar, expr_id);
+        let saved = ctx.pos.*;
+        var did_cut = false;
+        inline for i in 0..clen {
+            const child: Integer = ct_expr_child_at(grammar, expr_id, i);
+            inline if ct_expr_tag(grammar, child) == 5usize {
+                did_cut = true;
+            } else {
+                inline if skip_ws and i > 0 and ct_expr_tag(grammar, child) != 9usize and ct_expr_tag(grammar, child) != 10usize {
+                    skip_trivia_check(grammar, false, ctx, tr)!;
+                }
+                if not (exec_expr_stream(grammar, child, rule_idx, skip_ws, ctx, tr, emit_enabled)!) {
+                    return error PegErr.CutFailure while did_cut;
+                    ctx.pos.* = saved;
+                    return false;
+                }
+            }
+        }
+        return true;
+    } else if etag == 8usize {
+        const clen: Integer = ct_expr_child_len(grammar, expr_id);
+        inline if opt_tag == 7usize {
+            let pos = ctx.pos.*;
+            const last_arm: Integer = ct_expr_child_at(grammar, expr_id, clen - 1);
+            if pos >= ctx.len.* {
+                inline if ct_expr_may_match_eoi(grammar, last_arm) {
+                    return exec_expr_stream(grammar, last_arm, rule_idx, skip_ws, ctx, tr, emit_enabled);
+                } else {
+                    return false;
+                }
+            }
+            let b = unsafe { ctx.ptr.*.padding_add(pos).* }
+            inline for i in 0..clen {
+                const arm: Integer = ct_expr_child_at(grammar, expr_id, i);
+                const af: CtByteSet = ct_expr_first_set(grammar, arm);
+                if byte_in_mask(b, af.w0, af.w1, af.w2, af.w3) {
+                    return exec_expr_stream(grammar, arm, rule_idx, skip_ws, ctx, tr, emit_enabled);
+                }
+            }
+            inline if ct_expr_is_nullable(grammar, last_arm) or ct_expr_may_match_eoi(grammar, last_arm) {
+                return exec_expr_stream(grammar, last_arm, rule_idx, skip_ws, ctx, tr, emit_enabled);
+            } else {
+                return false;
+            }
+        } else {
+            let saved = ctx.pos.*;
+            inline for i in 0..clen {
+                const arm: Integer = ct_expr_child_at(grammar, expr_id, i);
+                if (exec_expr_stream(grammar, arm, rule_idx, skip_ws, ctx, tr, emit_enabled)!) {
+                    return true;
+                }
+                ctx.pos.* = saved;
+                inline if i + 1 < clen {
+                    ctx.count_backtrack()!;
+                }
+            }
+            return false;
+        }
+    } else if etag == 14usize {
+        return exec_climb_stream(grammar, expr_id, rule_idx, skip_ws, ctx, tr, 0usize, emit_enabled);
+    }
+    false
+}
+
+pub fn scan_peg_stream(
+    comptime grammar: str,
+    input: str,
+    comptime .start: Symbol = DEFAULT_START_RULE,
+    .budget: PegBudget = PegBudget.default_budget(),
+) -> #on_peg_token !PegErr void
+where
+    requires peg_is_valid(grammar),
+{
+    const ridx: Integer = ct_require_start_rule(grammar, start);
+    const skip_ws: bool = ct_rule_skip_ws(grammar, ridx);
+    var ctx = PegCtx.new(input, budget);
+    var tr = PegTraceCtx.new();
+    inline if skip_ws {
+        skip_trivia_check(grammar, false, ctx.ref, tr.ref)!;
+    }
+    if not (exec_rule_stream(grammar, ridx, ctx.ref, tr.ref, true)!) {
+        return error PegErr.UnexpectedEof while ctx.pos >= ctx.len;
+        return error PegErr.UnexpectedToken;
+    }
+    inline if skip_ws {
+        skip_trivia_check(grammar, false, ctx.ref, tr.ref)!;
+    }
+    return error PegErr.TrailingInput while ctx.pos < ctx.len;
+}
+
+-- ============================================================================
+-- 5. Layer C: Compact 16B Flat Arena CST Engine (`parse_peg_doc` / `_into`)
+-- ============================================================================
+struct PendingField {
+    child: PegNodeId,
+    name_idx: u32,
+}
+
+derive Clone, Copy, Eq for PendingField;
+
+struct DocCheckpoint {
+    pos: usize,
+    nodes_len: usize,
+    children_len: usize,
+    fields_len: usize,
+    large_len: usize,
+    stack_len: usize,
+    pfields_len: usize,
+}
+
+derive Clone, Copy, Eq for DocCheckpoint;
+
+struct DocBuilder
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    doc: *PegDoc<.A = A, .allocator = allocator>,
+    child_stack: Vec<PegNodeId, .A = A, .allocator = allocator>,
+    pending_fields: Vec<PendingField, .A = A, .allocator = allocator>,
+}
+
+impl DocBuilder<.A = A, .allocator = allocator>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote allocator: lift *A,
+{
+    fn new(doc: *PegDoc<.A = A, .allocator = allocator>) -> &doc Self {
+        DocBuilder<.A = A, .allocator = allocator> {
+            doc: doc,
+            child_stack: Vec<PegNodeId, .A = A, .allocator = allocator>.new(),
+            pending_fields: Vec<PendingField, .A = A, .allocator = allocator>.new(),
+        }
+    }
+
+    ^inline_always
+    fn checkpoint(*self, pos: usize) -> DocCheckpoint {
+        let d = self.doc.*;
+        DocCheckpoint {
+            pos: pos,
+            nodes_len: d.node_count(),
+            children_len: d.children_len(),
+            fields_len: d.fields_len(),
+            large_len: d.large_counts_len(),
+            stack_len: self.child_stack.len(),
+            pfields_len: self.pending_fields.len(),
+        }
+    }
+
+    ^inline_always
+    fn rollback(*self, ctx: *PegCtx, cp: DocCheckpoint) {
+        ctx.pos.* = cp.pos;
+        self.doc.*.truncate_state(cp.nodes_len, cp.children_len, cp.fields_len, cp.large_len);
+        self.child_stack.truncate(cp.stack_len);
+        self.pending_fields.truncate(cp.pfields_len);
+    }
+
+    fn finish_node(
+        *self,
+        ctx: *PegCtx,
+        rule_idx: u16,
+        kind: u16,
+        start: usize,
+        end: usize,
+        stack_base: usize,
+        pfields_base: usize,
+    ) -> ![AllocErr, PegErr] PegNodeId {
+        let d = self.doc.*;
+        return error PegErr.BacktrackLimitExceeded while d.node_count() >= ctx.max_nodes.*;
+        let child_start = d.children_len();
+        let stack_len = self.child_stack.len();
+        let child_count = if stack_len >= stack_base { stack_len - stack_base } else { 0usize }
+        for i in stack_base..stack_len {
+            if self.child_stack.get(i) is cid? do {
+                d.try_push_child(cid)!;
+            }
+        }
+        self.child_stack.truncate(stack_base);
+
+        let nid = d.try_push_node(rule_idx, kind, start, if end >= start { end - start } else { 0usize }, child_start, child_count)!;
+        let pf_len = self.pending_fields.len();
+        for i in pfields_base..pf_len {
+            if self.pending_fields.get(i) is pf? do {
+                d.try_push_field(nid, pf.child, pf.name_idx)!;
+            }
+        }
+        self.pending_fields.truncate(pfields_base);
+        nid
+    }
+}
+
+fn exec_rule_doc(
+    comptime grammar: str,
+    comptime rule_idx: Integer,
+    ctx: *PegCtx,
+    tr: *PegTraceCtx,
+    builder: *DocBuilder<.A = A, .allocator = allocator>,
+) -> ![AllocErr, PegErr] bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote allocator: lift *A,
+{
+    const is_silent: bool = ct_rule_is_silent(grammar, rule_idx);
+    const is_atomic: bool = ct_rule_is_atomic(grammar, rule_idx);
+    const body_id: Integer = ct_rule_body(grammar, rule_idx);
+    const skip_ws: bool = ct_rule_skip_ws(grammar, rule_idx);
+
+    inline if is_silent {
+        return exec_rule_check(grammar, rule_idx, false, ctx, tr);
+    }
+
+    inline if is_atomic {
+        let start = ctx.pos.*;
+        if not (exec_rule_check(grammar, rule_idx, false, ctx, tr)!) {
+            return false;
+        }
+        let d = builder.doc.*;
+        return error PegErr.BacktrackLimitExceeded while d.node_count() >= ctx.max_nodes.*;
+        let nid = d.try_push_node(rule_idx.as(u16), NODE_KIND_ATOMIC, start, ctx.pos.* - start, d.children_len(), 0usize)!;
+        builder.child_stack.try_push(nid)!;
+        return true;
+    }
+
+    ctx.enter_rule_depth()!;
+    let start = ctx.pos.*;
+    let cp = builder.checkpoint(start);
+    let ok = exec_expr_doc(grammar, body_id, rule_idx, skip_ws, ctx, tr, builder)!;
+    ctx.leave_rule_depth();
+
+    if not ok {
+        builder.rollback(ctx, cp);
+        return false;
+    }
+    let nid = builder.finish_node(ctx, rule_idx.as(u16), NODE_KIND_NORMAL, start, ctx.pos.*, cp.stack_len, cp.pfields_len)!;
+    builder.child_stack.try_push(nid)!;
+    true
+}
+
+fn exec_climb_doc(
+    comptime grammar: str,
+    comptime expr_id: Integer,
+    comptime rule_idx: Integer,
+    comptime skip_ws: bool,
+    ctx: *PegCtx,
+    tr: *PegTraceCtx,
+    builder: *DocBuilder<.A = A, .allocator = allocator>,
+    min_prec: usize,
+) -> ![AllocErr, PegErr] bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote allocator: lift *A,
+{
+    const atom_expr: Integer = ct_climb_atom(grammar, expr_id);
+    const tier_count: Integer = ct_climb_tier_count(grammar, expr_id);
+
+    ctx.enter_rule_depth()!;
+    let lhs_start = ctx.pos.*;
+    let stack_base = builder.child_stack.len();
+    let pfields_base = builder.pending_fields.len();
+    var has_lhs = false;
+
+    inline for ti in 0..tier_count {
+        const fixity: usize = ct_climb_tier_fixity_tag(grammar, expr_id, ti);
+        inline if fixity == 3usize {
+            const t_prec: usize = ct_climb_tier_prec(grammar, expr_id, ti);
+            const t_op: Integer = ct_climb_tier_op(grammar, expr_id, ti);
+            if not has_lhs {
+                let cp = builder.checkpoint(ctx.pos.*);
+                let op_start = ctx.pos.*;
+                if (exec_expr_check(grammar, t_op, rule_idx, skip_ws, false, ctx, tr)!) {
+                    let op_end = ctx.pos.*;
+                    let d = builder.doc.*;
+                    let op_nid = d.try_push_node(rule_idx.as(u16), NODE_KIND_CLIMB_OP, op_start, op_end - op_start, d.children_len(), 0usize)!;
+                    builder.child_stack.try_push(op_nid)!;
+                    inline if skip_ws {
+                        skip_trivia_check(grammar, false, ctx, tr)!;
+                    }
+                    if (exec_climb_doc(grammar, expr_id, rule_idx, skip_ws, ctx, tr, builder, t_prec)!) {
+                        let nid = builder.finish_node(ctx, rule_idx.as(u16), NODE_KIND_CLIMB_PREFIX, lhs_start, ctx.pos.*, stack_base, pfields_base)!;
+                        builder.child_stack.try_push(nid)!;
+                        has_lhs = true;
+                    } else {
+                        builder.rollback(ctx, cp);
+                        ctx.count_backtrack()!;
+                    }
+                } else {
+                    builder.rollback(ctx, cp);
+                }
+            }
+        }
+    }
+    if not has_lhs {
+        if not (exec_expr_doc(grammar, atom_expr, rule_idx, skip_ws, ctx, tr, builder)!) {
+            ctx.leave_rule_depth();
+            return false;
+        }
+    }
+
+    var non_assoc_locked: ?usize = null;
+    while true {
+        let before_op = ctx.pos.*;
+        inline if skip_ws {
+            skip_trivia_check(grammar, false, ctx, tr)!;
+        }
+        var matched_any = false;
+        inline for ti in 0..tier_count {
+            const fixity: usize = ct_climb_tier_fixity_tag(grammar, expr_id, ti);
+            inline if fixity != 3usize {
+                const t_prec: usize = ct_climb_tier_prec(grammar, expr_id, ti);
+                const t_op: Integer = ct_climb_tier_op(grammar, expr_id, ti);
+                if not matched_any and t_prec >= min_prec {
+                    let blocked = non_assoc_locked match {
+                        lp? => lp == t_prec,
+                        null => false,
+                    }
+                    if not blocked {
+                        let op_cp = builder.checkpoint(ctx.pos.*);
+                        let op_start = ctx.pos.*;
+                        if (exec_expr_check(grammar, t_op, rule_idx, skip_ws, false, ctx, tr)!) {
+                            let op_end = ctx.pos.*;
+                            let d = builder.doc.*;
+                            let op_nid =
+                                d.try_push_node(rule_idx.as(u16), NODE_KIND_CLIMB_OP, op_start, op_end - op_start, d.children_len(), 0usize)!;
+                            builder.child_stack.try_push(op_nid)!;
+                            inline if fixity == 4usize {
+                                let nid =
+                                    builder
+                                        .finish_node(ctx, rule_idx.as(u16), NODE_KIND_CLIMB_POSTFIX, lhs_start, ctx.pos.*, stack_base, pfields_base)!;
+                                builder.child_stack.try_push(nid)!;
+                                matched_any = true;
+                            } else {
+                                inline if skip_ws {
+                                    skip_trivia_check(grammar, false, ctx, tr)!;
+                                }
+                                const next_min: usize = if fixity == 1usize { t_prec } else { t_prec + 1usize }
+                                if (exec_climb_doc(grammar, expr_id, rule_idx, skip_ws, ctx, tr, builder, next_min)!) {
+                                    let nid =
+                                        builder
+                                            .finish_node(
+                                                ctx,
+                                                rule_idx.as(u16),
+                                                NODE_KIND_CLIMB_INFIX,
+                                                lhs_start,
+                                                ctx.pos.*,
+                                                stack_base,
+                                                pfields_base,
+                                            )!;
+                                    builder.child_stack.try_push(nid)!;
+                                    matched_any = true;
+                                    inline if fixity == 2usize {
+                                        non_assoc_locked = t_prec;
+                                    } else {
+                                        non_assoc_locked = null;
+                                    }
+                                } else {
+                                    builder.rollback(ctx, op_cp);
+                                    ctx.count_backtrack()!;
+                                }
+                            }
+                        } else {
+                            builder.rollback(ctx, op_cp);
+                        }
+                    }
+                }
+            }
+        }
+        if not matched_any {
+            ctx.pos.* = before_op;
+            break;
+        }
+    }
+
+    ctx.leave_rule_depth();
+    true
+}
+
+fn exec_expr_doc(
+    comptime grammar: str,
+    comptime expr_id: Integer,
+    comptime rule_idx: Integer,
+    comptime skip_ws: bool,
+    ctx: *PegCtx,
+    tr: *PegTraceCtx,
+    builder: *DocBuilder<.A = A, .allocator = allocator>,
+) -> ![AllocErr, PegErr] bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote allocator: lift *A,
+{
+    const opt_tag: usize = ct_expr_opt_tag(grammar, expr_id);
+    const etag: usize = ct_expr_tag(grammar, expr_id);
+
+    inline if opt_tag == 1usize {
+        return match_simd_ws_run(ctx, tr, ct_expr_opt_min_one(grammar, expr_id), false);
+    } else if opt_tag == 2usize {
+        return match_simd_neg1_run(ctx, tr, ct_expr_opt_b0(grammar, expr_id), ct_expr_opt_min_one(grammar, expr_id), false);
+    } else if opt_tag == 3usize {
+        return match_simd_neg2_run(
+            ctx,
+            tr,
+            ct_expr_opt_b0(grammar, expr_id),
+            ct_expr_opt_b1(grammar, expr_id),
+            ct_expr_opt_min_one(grammar, expr_id),
+            false,
+        );
+    } else if opt_tag == 4usize {
+        return match_simd_delim_ctrl_run(
+            ctx,
+            tr,
+            ct_expr_opt_b0(grammar, expr_id),
+            ct_expr_opt_b1(grammar, expr_id),
+            ct_expr_opt_b2(grammar, expr_id),
+            ct_expr_opt_min_one(grammar, expr_id),
+            false,
+        );
+    } else if opt_tag == 5usize {
+        return match_byte_class_run(ctx, tr, ct_expr_opt_class(grammar, expr_id), ct_expr_opt_min_one(grammar, expr_id), false);
+    } else if opt_tag == 6usize {
+        return match_keyword_cluster_fast(ctx, tr, grammar, ct_expr_opt_cluster_idx(grammar, expr_id), false);
+    }
+
+    inline if etag == 0usize {
+        return match_literal_fast(ctx, tr, ct_expr_lit_str(grammar, expr_id), ct_expr_lit_ci(grammar, expr_id), false);
+    } else if etag == 1usize {
+        return match_char_class_fast(ctx, tr, ct_expr_class(grammar, expr_id), false);
+    } else if etag == 2usize {
+        return match_any_utf8(ctx, tr, false);
+    } else if etag == 3usize {
+        return ctx.pos.* == 0usize;
+    } else if etag == 4usize {
+        return ctx.pos.* == ctx.len.*;
+    } else if etag == 5usize {
+        return true;
+    } else if etag == 6usize {
+        return exec_rule_doc(grammar, ct_expr_target_rule(grammar, expr_id), ctx, tr, builder);
+    } else if etag == 13usize {
+        const fidx: u32 = ct_expr_field_idx(grammar, expr_id);
+        let before_stack = builder.child_stack.len();
+        let ok = exec_expr_doc(grammar, ct_expr_sub(grammar, expr_id), rule_idx, skip_ws, ctx, tr, builder)!;
+        if ok and builder.child_stack.len() > before_stack {
+            if builder.child_stack.get(before_stack) is cid? do {
+                builder.pending_fields.try_push(PendingField { child: cid, name_idx: fidx })!;
+            }
+        }
+        return ok;
+    } else if etag == 9usize {
+        let saved = ctx.pos.*;
+        let ok = exec_expr_check(grammar, ct_expr_sub(grammar, expr_id), rule_idx, skip_ws, false, ctx, tr)!;
+        ctx.pos.* = saved;
+        return ok;
+    } else if etag == 10usize {
+        let saved = ctx.pos.*;
+        let ok = exec_expr_check(grammar, ct_expr_sub(grammar, expr_id), rule_idx, skip_ws, false, ctx, tr)!;
+        ctx.pos.* = saved;
+        return not ok;
+    } else if etag == 11usize {
+        let cp = builder.checkpoint(ctx.pos.*);
+        if not (exec_expr_doc(grammar, ct_expr_sub(grammar, expr_id), rule_idx, skip_ws, ctx, tr, builder)!) {
+            builder.rollback(ctx, cp);
+        }
+        return true;
+    } else if etag == 12usize {
+        const sub: Integer = ct_expr_sub(grammar, expr_id);
+        const min_v: usize = ct_expr_rep_min(grammar, expr_id);
+        const has_max: bool = ct_expr_rep_has_max(grammar, expr_id);
+        const max_v: usize = ct_expr_rep_max(grammar, expr_id);
+        let cp_all = builder.checkpoint(ctx.pos.*);
+        var count: usize = 0usize;
+        while true {
+            inline if has_max {
+                break while count >= max_v;
+            }
+            let cp_iter = builder.checkpoint(ctx.pos.*);
+            inline if skip_ws {
+                if count > 0usize {
+                    skip_trivia_check(grammar, false, ctx, tr)!;
+                }
+            }
+            if not (exec_expr_doc(grammar, sub, rule_idx, skip_ws, ctx, tr, builder)!) {
+                builder.rollback(ctx, cp_iter);
+                break;
+            }
+            count += 1usize;
+            break while ctx.pos.* == cp_iter.pos;
+        }
+        if count < min_v {
+            builder.rollback(ctx, cp_all);
+            return false;
+        }
+        return true;
+    } else if etag == 7usize {
+        const clen: Integer = ct_expr_child_len(grammar, expr_id);
+        let cp = builder.checkpoint(ctx.pos.*);
+        var did_cut = false;
+        inline for i in 0..clen {
+            const child: Integer = ct_expr_child_at(grammar, expr_id, i);
+            inline if ct_expr_tag(grammar, child) == 5usize {
+                did_cut = true;
+            } else {
+                inline if skip_ws and i > 0 and ct_expr_tag(grammar, child) != 9usize and ct_expr_tag(grammar, child) != 10usize {
+                    skip_trivia_check(grammar, false, ctx, tr)!;
+                }
+                if not (exec_expr_doc(grammar, child, rule_idx, skip_ws, ctx, tr, builder)!) {
+                    if did_cut {
+                        return error PegErr.CutFailure;
+                    }
+                    builder.rollback(ctx, cp);
+                    return false;
+                }
+            }
+        }
+        return true;
+    } else if etag == 8usize {
+        const clen: Integer = ct_expr_child_len(grammar, expr_id);
+        inline if opt_tag == 7usize {
+            let pos = ctx.pos.*;
+            const last_arm: Integer = ct_expr_child_at(grammar, expr_id, clen - 1);
+            if pos >= ctx.len.* {
+                inline if ct_expr_may_match_eoi(grammar, last_arm) {
+                    return exec_expr_doc(grammar, last_arm, rule_idx, skip_ws, ctx, tr, builder);
+                } else {
+                    return false;
+                }
+            }
+            let b = unsafe { ctx.ptr.*.padding_add(pos).* }
+            inline for i in 0..clen {
+                const arm: Integer = ct_expr_child_at(grammar, expr_id, i);
+                const af: CtByteSet = ct_expr_first_set(grammar, arm);
+                if byte_in_mask(b, af.w0, af.w1, af.w2, af.w3) {
+                    return exec_expr_doc(grammar, arm, rule_idx, skip_ws, ctx, tr, builder);
+                }
+            }
+            inline if ct_expr_is_nullable(grammar, last_arm) or ct_expr_may_match_eoi(grammar, last_arm) {
+                return exec_expr_doc(grammar, last_arm, rule_idx, skip_ws, ctx, tr, builder);
+            } else {
+                return false;
+            }
+        } else {
+            let cp = builder.checkpoint(ctx.pos.*);
+            inline for i in 0..clen {
+                const arm: Integer = ct_expr_child_at(grammar, expr_id, i);
+                if (exec_expr_doc(grammar, arm, rule_idx, skip_ws, ctx, tr, builder)!) {
+                    return true;
+                }
+                builder.rollback(ctx, cp);
+                inline if i + 1 < clen {
+                    ctx.count_backtrack()!;
+                }
+            }
+            return false;
+        }
+    } else if etag == 14usize {
+        return exec_climb_doc(grammar, expr_id, rule_idx, skip_ws, ctx, tr, builder, 0usize);
+    }
+    false
+}
+
+private fn populate_doc_metadata(comptime grammar: str, doc: *PegDoc<.A = A, .allocator = allocator>) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote allocator: lift *A,
+{
+    const rcount: Integer = ct_rule_count(grammar);
+    inline for r in 0..rcount {
+        const rname: str = ct_rule_name(grammar, r);
+        doc.try_push_rule_name(rname)!;
+    }
+    const fcount: Integer = ct_field_name_count(grammar);
+    inline for f in 0..fcount {
+        const fname: str = ct_field_name(grammar, f);
+        doc.try_push_field_name(fname)!;
+    }
+}
+
+private fn parse_peg_doc_into_alloc(
+    comptime grammar: str,
+    input: str,
+    doc: *PegDoc<.A = A, .allocator = allocator>,
+    comptime start: Symbol,
+    budget: PegBudget,
+) -> ![AllocErr, PegErr] PegNodeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote allocator: lift *A,
+    outcomes modify(doc) and read(input) and alloc_effect(allocator) and kill(doc.buffers_view(), .external),
+{
+    const ridx: Integer = ct_require_start_rule(grammar, start);
+    const skip_ws: bool = ct_rule_skip_ws(grammar, ridx);
+
+    doc.clear();
+    populate_doc_metadata(grammar, doc)!;
+
+    var ctx = PegCtx.new(input, budget);
+    var tr = PegTraceCtx.new();
+    var builder = DocBuilder<.A = A, .allocator = allocator>.new(doc);
+
+    inline if skip_ws {
+        skip_trivia_check(grammar, false, ctx.ref, tr.ref)!;
+    }
+    if not (exec_rule_doc(grammar, ridx, ctx.ref, tr.ref, builder.ref)!) {
+        return error PegErr.UnexpectedEof while ctx.pos >= ctx.len;
+        return error PegErr.UnexpectedToken;
+    }
+    inline if skip_ws {
+        skip_trivia_check(grammar, false, ctx.ref, tr.ref)!;
+    }
+    return error PegErr.TrailingInput while ctx.pos < ctx.len;
+
+    let root = builder.child_stack.get(0usize) match {
+        nid? => nid,
+        null => doc.try_push_node(ridx.as(u16), NODE_KIND_NORMAL, 0usize, ctx.pos, 0usize, 0usize)!,
+    }
+    doc.set_root(root);
+    root
+}
+
+pub fn parse_peg_doc_into(
+    comptime grammar: str,
+    input: str,
+    doc: *PegDoc<.A = A, .allocator = allocator>,
+    comptime .start: Symbol = DEFAULT_START_RULE,
+    .budget: PegBudget = PegBudget.default_budget(),
+) -> !DecideAllocErr(allocator) !PegErr PegNodeId
+where
+    requires peg_is_valid(grammar),
+    A: Type,
+    requires A :- Allocator,
+    quote allocator: lift *A,
+    outcomes modify(doc) and read(input) and alloc_effect(allocator) and kill(doc.buffers_view(), .external),
+{
+    parse_peg_doc_into_alloc(grammar, input, doc, start, budget) match {
+        root! => root,
+        error AllocErr.OutOfMemory => deliver_alloc<allocator>(error AllocErr.OutOfMemory),
+        error AllocErr.InvalidLayout => deliver_alloc<allocator>(error AllocErr.InvalidLayout),
+        error PegErr.UnexpectedToken => error PegErr.UnexpectedToken,
+        error PegErr.UnexpectedEof => error PegErr.UnexpectedEof,
+        error PegErr.TrailingInput => error PegErr.TrailingInput,
+        error PegErr.CutFailure => error PegErr.CutFailure,
+        error PegErr.RecursionLimitExceeded => error PegErr.RecursionLimitExceeded,
+        error PegErr.BacktrackLimitExceeded => error PegErr.BacktrackLimitExceeded,
+        error PegErr.InvalidUtf8 => error PegErr.InvalidUtf8,
+    }
+}
+
+fn try_parse_peg_doc(
+    comptime grammar: str,
+    input: str,
+    comptime .start: Symbol = DEFAULT_START_RULE,
+    .budget: PegBudget = PegBudget.default_budget(),
+) -> ![AllocErr, PegErr] PegDoc<.A = A, .allocator = allocator>
+where
+    requires peg_is_valid(grammar),
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var doc = PegDoc<.A = A, .allocator = allocator>.new();
+    let _ = parse_peg_doc_into_alloc(grammar, input, doc.ref, start, budget)!;
+    doc
+}
+
+pub fn parse_peg_doc(
+    comptime grammar: str,
+    input: str,
+    comptime .start: Symbol = DEFAULT_START_RULE,
+    .budget: PegBudget = PegBudget.default_budget(),
+) -> !DecideAllocErr(allocator) !PegErr PegDoc<.A = A, .allocator = allocator>
+where
+    requires peg_is_valid(grammar),
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var doc = PegDoc<.A = A, .allocator = allocator>.new();
+    let _ = parse_peg_doc_into(grammar, input, doc.ref, .start = start, .budget = budget)!;
+    doc
+}
+
+-- ============================================================================
+-- 6. Multi-Error Recovery (`parse_peg_recovering` via `#emit_item<PegDiagnostic>`)
+-- ============================================================================
+private fn next_sync_offset(input: str, from: usize) -> usize {
+    let n = input.len();
+    return n while from >= n;
+    let p = unsafe { input.ptr() }
+    var pos = from;
+    while pos < n {
+        let b = unsafe { p.padding_add(pos).* }
+        if b == 0x0Au8 or b == 0x3Bu8 {
+            return pos + 1usize;
+        }
+        pos += 1usize;
+    }
+    n
+}
+
+private fn shift_diagnostic(diag: PegDiagnostic, full_input: str, base_offset: usize) -> &(full_input, diag) PegDiagnostic {
+    return diag while base_offset == 0usize;
+    let fstart = diag.fault_span.start_byte() + base_offset;
+    let fend = diag.fault_span.end_byte() + base_offset;
+    let shifted_fault = ParseSpan.new(fstart, fend);
+    let shifted_loc = TextLocation.at(full_input, fstart);
+    let shifted_open: ?ParseSpan = diag.committed_open_span match {
+        os? => ParseSpan.new(os.start_byte() + base_offset, os.end_byte() + base_offset),
+        null => null,
+    }
+    let found_s: ?str = if fend > fstart { full_input.slice(fstart.as(u64), fend.as(u64)) } else { null }
+    PegDiagnostic.new(diag.err, shifted_loc, shifted_fault, diag.committed_rule, shifted_open, diag.expected, diag.expected_len, found_s)
+}
+
+pub inline fn parse_peg_recovering(
+    comptime grammar: str,
+    input: str,
+    comptime .start: Symbol = DEFAULT_START_RULE,
+    .budget: PegBudget = PegBudget.default_budget(),
+    .max_errors: usize = 16usize,
+) -> #emit_item<PegDiagnostic> ?ParseSpan
+where
+    requires peg_is_valid(grammar),
+{
+    if is_peg_match(grammar, input, .start = start, .budget = budget) {
+        return ParseSpan.new(0usize, input.len());
+    }
+    var offset: usize = 0usize;
+    var emitted: usize = 0usize;
+    let total = input.len();
+    while offset < total and emitted < max_errors {
+        let sub? = input.slice(offset.as(u64), total.as(u64)) else { break; }
+        if is_peg_match(grammar, sub, .start = start, .budget = budget) {
+            break;
+        }
+        if diagnose_peg(grammar, sub, .start = start, .budget = budget) is d? do {
+            let shifted = shift_diagnostic(d, input, offset);
+            emit_item(shifted)#;
+            emitted += 1usize;
+            let fault_abs = shifted.fault_span.start_byte();
+            let sync = next_sync_offset(input, if fault_abs > offset { fault_abs } else { offset });
+            offset = if sync > offset { sync } else { offset + 1usize }
+        } else {
+            break;
+        }
+    }
+    null
+}

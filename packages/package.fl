@@ -82,6 +82,7 @@ pub const UMBRELLA = {
         "csv_kit",
         "lz_compress",
         "regex_engine",
+        "peg_kit",
         "glob_match",
         "diff_kit",
         "semver_kit",
