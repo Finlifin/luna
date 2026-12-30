@@ -82,8 +82,11 @@ impl VariadicCollector for Options {
                             o.sorts.push(item);
                         } else {
                             inline if item'type == Ordering {
-                                var src = item.items;
-                                o.sorts.append(src.ref);
+                                if o.sorts.is_empty() {
+                                    o.sorts = item.items;
+                                } else {
+                                    o.sorts.extend_from_slice(item.items.as_slice());
+                                }
                             } else {
                                 meta.compilation.err("unsupported SQL clause")
                             }
@@ -103,4 +106,23 @@ test order_by_preserves_direction_and_argument_order {
     std.panic.assert(not clauses.items[1usize].descending.*);
     std.panic.assert_eq(clauses.items[0usize].key.*, "created");
     std.panic.assert_eq(clauses.items[1usize].key.*, "id");
+}
+
+fn collect_options(...clauses: Options) -> &clauses Options = clauses;
+
+test options_preserve_grouped_and_individual_sort_keys {
+    let options = collect_options(
+        order_by(desc(.created), asc(.name)),
+        limit(3i64),
+        asc(.id),
+        order_by(desc(.score)),
+    );
+    std.panic.assert(not options.invalid);
+    std.panic.assert_eq(options.count.unwrap(), 3i64);
+    std.panic.assert_eq(options.sorts.len(), 4usize);
+    std.panic.assert_eq(options.sorts[0usize].key.*, "created");
+    std.panic.assert_eq(options.sorts[1usize].key.*, "name");
+    std.panic.assert_eq(options.sorts[2usize].key.*, "id");
+    std.panic.assert_eq(options.sorts[3usize].key.*, "score");
+    std.panic.assert(options.sorts[3usize].descending.*);
 }
