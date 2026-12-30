@@ -74,6 +74,13 @@ where
     }
 }
 
+#[derive(Clone, Copy)]
+enum DriveMode {
+    Wait,
+    WaitAllowCycle,
+    DeferBusyRoot,
+}
+
 /// Tiny thread-affine execution handle passed down the elaboration/verification call stack.
 ///
 /// Exact size: **64 bytes** (1 CPU cache line). Zero cloning of global `Fcu` tables.
@@ -138,15 +145,28 @@ impl<'fcu> PerThread<'fcu> {
     /// Drive single-flight execution of `unit` with automatic cycle detection, cooperative
     /// work-stealing, unwind-safe poisoning, and `DepGraph` edge flushing.
     pub fn drive_unit<E: UnitExecutor>(&mut self, unit: AnalUnit, exec: &E) -> ElabResult<u32> {
-        self.drive_unit_inner(unit, exec, true)
+        self.drive_unit_inner(unit, exec, DriveMode::Wait)
+            .expect("blocking queries never defer")
+    }
+
+    /// Drive a root unless another worker already owns it. A deferred root
+    /// must be retried with `drive_unit` before completing the wave. Nested
+    /// dependencies still wait, including when called through this entry.
+    pub fn try_drive_root<E: UnitExecutor>(
+        &mut self,
+        unit: AnalUnit,
+        exec: &E,
+    ) -> Option<ElabResult<u32>> {
+        self.drive_unit_inner(unit, exec, DriveMode::DeferBusyRoot)
     }
 
     fn drive_unit_inner<E: UnitExecutor>(
         &mut self,
         unit: AnalUnit,
         exec: &E,
-        record_cycle_diag: bool,
-    ) -> ElabResult<u32> {
+        mode: DriveMode,
+    ) -> Option<ElabResult<u32>> {
+        let record_cycle_diag = !matches!(mode, DriveMode::WaitAllowCycle);
         // SAFETY: `PerThread` has exclusive thread-affine access to `self.scratch`.
         let slot_idx = unsafe { self.scratch.get_or_alloc_unit_slot(&self.fcu.units, unit) };
         let slot = self.fcu.units.slot(slot_idx);
@@ -156,25 +176,25 @@ impl<'fcu> PerThread<'fcu> {
             match slot.load_decoded() {
                 DecodedState::Done { handle, .. } => {
                     self.stats.units_hit_fast += 1;
-                    return Ok(handle);
+                    return Some(Ok(handle));
                 }
                 DecodedState::Failed { diag } => {
                     self.stats.units_hit_fast += 1;
-                    return Err(ElabError::Failed(diag));
+                    return Some(Err(ElabError::Failed(diag)));
                 }
                 DecodedState::TransitiveFail => {
                     self.stats.units_hit_fast += 1;
-                    return Err(ElabError::TransitiveFail);
+                    return Some(Err(ElabError::TransitiveFail));
                 }
                 DecodedState::Poisoned => {
-                    return Err(ElabError::Poisoned);
+                    return Some(Err(ElabError::Poisoned));
                 }
                 DecodedState::Unstarted => {
                     // 2. Attempt atomic single-flight claim.
                     let generation = self.fcu.units.next_generation();
                     match slot.try_claim(self.tid, generation) {
                         Ok(_) => {
-                            return self.execute_claimed_unit(unit, slot_idx, exec);
+                            return Some(self.execute_claimed_unit(unit, slot_idx, exec));
                         }
                         Err(_) => continue,
                     }
@@ -195,7 +215,20 @@ impl<'fcu> PerThread<'fcu> {
                         if record_cycle_diag {
                             let _diag = self.fcu.diags.record_cycle_once(u_min, &cycle);
                         }
-                        return Err(ElabError::Cycle(cycle));
+                        return Some(Err(ElabError::Cycle(cycle)));
+                    }
+
+                    // Only a contended root can defer. Check after the claim
+                    // loop so a lost CAS follows the same path, and before
+                    // registering an edge for a worker that will keep running.
+                    if matches!(mode, DriveMode::DeferBusyRoot)
+                        && self.active_unit.is_none()
+                        && self.dep_sink.is_null()
+                    {
+                        // SAFETY: Thread-affine access to this worker's scratch.
+                        if unsafe { self.scratch.active_stack() }.is_empty() {
+                            return None;
+                        }
                     }
 
                     // 3b. Cross-thread WaitGraph cycle check (slow path only).
@@ -244,7 +277,7 @@ impl<'fcu> PerThread<'fcu> {
                             if record_cycle_diag {
                                 let _diag = self.fcu.diags.record_cycle_once(u_min, &cycle);
                             }
-                            return Err(ElabError::Cycle(cycle));
+                            return Some(Err(ElabError::Cycle(cycle)));
                         }
                         WaitDecision::Registered => {
                             // 4. Cooperative work-stealing + intrusive parking wait loop.
@@ -260,11 +293,11 @@ impl<'fcu> PerThread<'fcu> {
                             match wait_res {
                                 Ok(terminal) => {
                                     if let Some(res) = terminal_state_to_result(terminal) {
-                                        return res;
+                                        return Some(res);
                                     }
                                     continue;
                                 }
-                                Err(cycle_err) => return Err(cycle_err),
+                                Err(cycle_err) => return Some(Err(cycle_err)),
                             }
                         }
                     }
@@ -1025,7 +1058,9 @@ impl<'fcu> PerThread<'fcu> {
         exec: &E,
     ) -> ElabResult<BodyIrHandle> {
         let unit = AnalUnit::open_instance(id);
-        let handle = self.drive_unit_inner(unit, exec, false)?;
+        let handle = self
+            .drive_unit_inner(unit, exec, DriveMode::WaitAllowCycle)
+            .expect("blocking queries never defer")?;
         Ok(BodyIrHandle(handle))
     }
 

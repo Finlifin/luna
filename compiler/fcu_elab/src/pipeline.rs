@@ -102,6 +102,20 @@ impl ClosedWave {
         let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.roots.get(i).map(|w| w.unit)
     }
+
+    fn drain(&self, pt: &mut fcu::PerThread<'_>, exec: &impl fcu::UnitExecutor) {
+        let mut deferred = Vec::new();
+        while let Some(unit) = self.claim() {
+            if pt.try_drive_root(unit, exec).is_none() {
+                deferred.push(unit);
+            }
+        }
+        // A closed wave never gains roots. Once all are claimed, wait
+        // normally for each outstanding owner without polling or requeueing.
+        for unit in deferred {
+            let _ = pt.drive_unit(unit, exec);
+        }
+    }
 }
 
 struct AnalysisLane {
@@ -142,9 +156,7 @@ impl AnalysisTeam<'_, '_> {
                             // A callee waiting on another lane must never steal
                             // its own caller and report a spurious query cycle.
                             pt.steal_depth = u16::MAX;
-                            while let Some(unit) = wave.claim() {
-                                let _ = pt.drive_unit(unit, exec);
-                            }
+                            wave.drain(&mut pt, exec);
                             pt.stats
                         };
                         drop(wave);
@@ -3572,6 +3584,61 @@ mod tests {
         ContractBoundary, DeclFlags, DeclMeta, ExtraSlice, FileHir, FileHirBacking, FileHirItem,
         FileId, ModuleId, OpenInstanceKey, OptDeclId, SourceSpan, StableDefHash128, TermId,
     };
+
+    #[test]
+    fn busy_root_yields_to_ready_work_then_observes_the_owners_failure() {
+        use fcu::{ElabError, PerThread};
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+
+        let fcu = Fcu::new(2);
+        let caller = AnalUnit::const_val(DeclId(1));
+        let busy = AnalUnit::const_val(DeclId(2));
+        let ready = AnalUnit::const_val(DeclId(3));
+        let wave = ClosedWave::new(vec![
+            WeightedUnit::new(busy, 2),
+            WeightedUnit::new(ready, 1),
+        ]);
+        let (entered, started) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let (published, done) = mpsc::channel();
+        let released = Mutex::new(released);
+        let done = Mutex::new(done);
+        // Channels establish the order. The timeout only bounds regressions
+        // that park on the busy root before starting the independent one.
+        let timeout = Duration::from_secs(10);
+        std::thread::scope(|scope| {
+            let owner = scope.spawn(|| {
+                let mut pt = fcu.per_thread(ThreadId(1));
+                let result = pt.drive_unit(caller, &|pt: &mut PerThread<'_>, _: AnalUnit| {
+                    pt.drive_unit(busy, &|_: &mut PerThread<'_>, _: AnalUnit| {
+                        entered.send(()).unwrap();
+                        released.lock().unwrap().recv_timeout(timeout).unwrap();
+                        Err(ElabError::TransitiveFail)
+                    })
+                });
+                published.send(()).unwrap();
+                result
+            });
+
+            started.recv_timeout(timeout).unwrap();
+            let mut pt = fcu.per_thread(ThreadId::MAIN);
+            pt.steal_depth = u16::MAX;
+            wave.drain(&mut pt, &|pt: &mut PerThread<'_>, unit: AnalUnit| {
+                assert_eq!(unit, ready);
+                assert!(pt.fcu.wait_graph.lock().waiting_on[pt.tid.index()].is_none());
+                release.send(()).unwrap();
+                done.lock().unwrap().recv_timeout(timeout).unwrap();
+                Ok(unit.id)
+            });
+            assert_eq!(owner.join().unwrap(), Err(ElabError::TransitiveFail));
+            assert_eq!(pt.stats.units_executed, 1);
+            assert_eq!(pt.stats.parks, 0);
+            // Publication preceded the retry, so exactly one fast hit proves
+            // the failed root was revisited before this lane completed.
+            assert_eq!(pt.stats.units_hit_fast, 1);
+        });
+    }
 
     #[test]
     fn closed_waves_claim_heavy_roots_first_and_exactly_once() {

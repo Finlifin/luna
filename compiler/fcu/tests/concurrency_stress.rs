@@ -68,6 +68,40 @@ fn single_flight_16_threads_1000_tasks_10_units_computed_exactly_once() {
 }
 
 #[test]
+fn root_probe_preserves_cycles_failed_slots_and_poison() {
+    let fcu = Fcu::new(1);
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let cycle = AnalUnit::const_val(DeclId(1));
+    let poison = AnalUnit::const_val(DeclId(2));
+    let unexpected = |_: &mut PerThread<'_>, _: AnalUnit| -> ElabResult<u32> {
+        panic!("claimed units must never be executed twice")
+    };
+    let result = pt.try_drive_root(cycle, &|pt: &mut PerThread<'_>, unit: AnalUnit| {
+        pt.try_drive_root(unit, &unexpected)
+            .expect("recursive queries cannot defer")
+    });
+    assert_eq!(result, Some(Err(ElabError::Cycle(vec![cycle]))));
+    assert!(matches!(
+        pt.try_drive_root(cycle, &unexpected),
+        Some(Err(ElabError::Failed(_)))
+    ));
+    let diagnostics = fcu.diags.sorted_diagnostics();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].code, Some(9001));
+
+    assert_eq!(
+        pt.try_drive_root(poison, &|_: &mut PerThread<'_>, _: AnalUnit| Err(
+            ElabError::Poisoned
+        )),
+        Some(Err(ElabError::Poisoned))
+    );
+    assert_eq!(
+        pt.try_drive_root(poison, &unexpected),
+        Some(Err(ElabError::Poisoned))
+    );
+}
+
+#[test]
 fn cross_thread_three_way_cycle_a_b_c_a_detected_deterministically_without_deadlock() {
     // 3 threads claim ConstVal(10), ConstVal(20), ConstVal(30) simultaneously,
     // wait at a barrier so all 3 slots are InProgress owned by distinct threads,
