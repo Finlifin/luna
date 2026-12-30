@@ -1,4 +1,4 @@
-"""Capture one host leaf, its committed columns and the ELF from the same run."""
+"""Capture one host leaf, its committed columns and the executable from the same run."""
 from collections import deque
 from pathlib import Path
 import argparse
@@ -80,7 +80,7 @@ def product(rows):
     return bytes(values)
 
 
-def render(trace, binary, symbol, arch, group=None):
+def render(trace, binary, symbol, arch, group=None, system="linux"):
     if not re.fullmatch('[a-zA-Z_][a-zA-Z_0-9]*', symbol):
         raise ValueError('expected a plain symbol name')
     records = sections(trace)
@@ -122,8 +122,16 @@ def render(trace, binary, symbol, arch, group=None):
         suffix = group + '.' + suffix
     ns = 'Flurry.Neo.Recorded.' + suffix
     decls = '\n\n'.join(f'def {ref} : Mach.Raw.MachFunc :=\n  {expr}' for expr, ref in images.items())
+    if system == 'macos' and arch == 'aarch64':
+        reader = 'MachORead'
+        fetch = f'Hydrate.MachORead.fetch image "_{symbol}" code.length'
+    elif system == 'linux':
+        reader = 'ELFRead'
+        fetch = f'Hydrate.ELFRead.fetch .{arch} image "{symbol}"'
+    else:
+        raise ValueError('unsupported readback target')
     return f'''import Flurry.Neo.Flow.Capture
-import Flurry.Neo.Hydrate.ELFRead
+import Flurry.Neo.Hydrate.{reader}
 import Flurry.Neo.Pipeline.Capture
 
 -- Generated from a single compiler invocation by formal/capture/record.py.
@@ -153,13 +161,14 @@ def image : Hydrate.ELFRead.Image :=
 
 def code : Hydrate.Bytes := [{", ".join(hex(v) for v in text)}]
 
-theorem fetched : Hydrate.ELFRead.fetch .{arch} image "{symbol}" = some code := by decide
+theorem fetched : {fetch} = some code := by decide
 
 end {ns}
 '''
 
 
-def record(compiler, source, symbol, arch, backend, level, group=None, sysroot_cache=None):
+def record(compiler, source, symbol, arch, backend, level, group=None, sysroot_cache=None,
+           system="linux"):
     (ROOT / 'formal/.lake').mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="neo-record-", dir=ROOT / 'formal/.lake') as tmp:
         # Project receipts can bypass the instrumented code generator.
@@ -170,19 +179,19 @@ def record(compiler, source, symbol, arch, backend, level, group=None, sysroot_c
             for item in sysroot_cache.iterdir():
                 if item.name.endswith(('.up.flimg', '.up.flres', '.sysroot.flst')):
                     shutil.copyfile(item, cache / item.name)
-        dest = Path(tmp) / 'program'
+        dest = Path(tmp) / f'{system}-{backend}-{level}'
         log = Path(tmp) / 'trace'
         with log.open('wb') as stream:
             try:
                 guarded(compiler, ['build', source, '-Z', f'backend={backend}', '-O', str(level),
-                        '-j', '1', '--target', arch + '-linux', '--sysroot', ROOT / 'library',
+                        '-j', '1', '--target', arch + '-' + system, '--sysroot', ROOT / 'library',
                         '--cache-dir', cache, '-o', dest], stderr=stream)
             finally:
                 import sys
                 for line in log.read_text().splitlines():
                     if not line.startswith('NEO '):
                         print(line, file=sys.stderr)
-        return render(log.read_text(), dest.read_bytes(), symbol, arch, group)
+        return render(log.read_text(), dest.read_bytes(), symbol, arch, group, system)
 
 
 if __name__ == '__main__':
@@ -191,6 +200,7 @@ if __name__ == '__main__':
     parser.add_argument('source', type=Path)
     parser.add_argument('symbol')
     parser.add_argument('arch', choices=ARCHES)
+    parser.add_argument('--system', choices=('linux', 'macos'), default='linux')
     parser.add_argument('--backend', choices=('max-opt', 'tpde'), default='max-opt')
     parser.add_argument('-O', type=int, choices=range(4), default=1)
     parser.add_argument('--sysroot-cache', type=Path)
@@ -198,4 +208,4 @@ if __name__ == '__main__':
     args = parser.parse_args()
     print(record(args.compiler.resolve(), args.source.resolve(), args.symbol,
                  args.arch, args.backend, args.O,
-                 args.group, args.sysroot_cache), end='')
+                 args.group, args.sysroot_cache, args.system), end='')

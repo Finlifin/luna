@@ -97,3 +97,11 @@ python3 -B formal/capture/test_record.py
 [Unoptimized.verified](Flurry/Neo/Recorded/Unoptimized/Proof.lean) 使用另一次真实编译。零优化下中端为空，因此可以检查完整的 Snapshot.check 和 replay。它通过最终字节相等复用目标执行证明。两个拒绝例覆盖缺失 Mach 路径与截断函数体。
 
 采集器限制为受支持的单元和单代码段、无重定位的函数。模式表、带类型实参的特化和部分环境投递仍会被拒绝。采集器和编译器本身不在 Lean 的可信证明范围内。函数调用约定、入口参数和符号体有明确边界，以上结论不覆盖完整进程启动或任意源程序。
+
+## Darwin ARM64 实测
+
+采集时用 `aarch64 --system macos --group Darwin`。零优化变体使用 `--group DarwinO0 -O 0`，直接发码使用 `--group DarwinDirect --backend tpde -O 0`。三个组的程序均在 ARM64 Darwin 真机验签并执行，退出码为 42。Linux AArch64 文件仅计入 Lean 检查。
+
+[MachORead.origin](Flurry/Neo/Hydrate/MachORead.lean) 通过 LC_SEGMENT_64、LC_SYMTAB 和 nlist_64 追溯唯一外部符号在可执行节中的文件字节。符号没有长度字段，读取长度由单次发码的产品提供。解析器限定为首两段是无节段和单节 __TEXT 的布局，核对权限、页对齐和范围。它不证明加载器、代码签名或后续动态修补正确。
+
+[Darwin.verified](Flurry/Neo/Recorded/Darwin/Proof.lean) 覆盖三个实测 Mach-O 的 _identity。shared 证明其采集列与 Linux 同配置的列完全相同，generation 对两个优化后端请求按 Darwin ABI 重新发码。[直接发码](Flurry/Neo/Recorded/Direct/Arm.lean) 额外执行了到返回块的跳转。完整进程验收与叶函数精化的证明范围不同。[重名反例](../tmp/neo-formal-issues/macho-entry.md) 记录了 _main 按名称查找的歧义。

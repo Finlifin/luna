@@ -30,3 +30,4 @@ import Flurry.Neo.Flow.Capture
 import Flurry.Neo.Hydrate.ELFRead
 import Flurry.Neo.Recorded.Proof
 import Flurry.Neo.Recorded.Unoptimized.Proof
+import Flurry.Neo.Recorded.Darwin.Proof

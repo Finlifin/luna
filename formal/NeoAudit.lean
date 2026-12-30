@@ -48,3 +48,7 @@ run_cmd do
 #print axioms Flurry.Neo.Recorded.verified
 #print axioms Flurry.Neo.Pipeline.RecordedMach.elided_virtual_blocks
 #print axioms Flurry.Neo.Recorded.Unoptimized.verified
+#print axioms Flurry.Neo.Hydrate.MachORead.origin
+#print axioms Flurry.Neo.Recorded.Direct.verified_arm
+#print axioms Flurry.Neo.Recorded.Darwin.verified
+#print axioms Flurry.Neo.Recorded.Darwin.reject_ambiguous
