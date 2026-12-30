@@ -3,12 +3,11 @@
 源码目录与待实现领域见 [六包结构](../STRUCTURE.md)。
 
 `abi(name: Symbol) -> Object` 是普通的 `pure comptime fn`，返回含 `__flurry_abi`
-属性的 Object，并保留 Symbol 值及其类型。`comptime_phase` 是包含
-`__flurry_comptime_phase: true` 的 Object 常量，条目保留 Bool 类型。
+属性的 Object，并保留 Symbol 值及其类型。
 `metadata(data: Object) -> Object` 将用户自定义元数据包装为 `{ __flurry_metadata: data }`。
 `stable_since(version: str) -> Object`（不稳定）将版本锚点包装为
 `{ __flurry_stable_since: version }`，用于后续 ABI `type_id` 的规范版本固定。
-`attrs.prelude` 导出 `abi`、`comptime_phase`、`metadata` 和 `stable_since`。
+`attrs.prelude` 导出 `abi`、`metadata` 和 `stable_since`。
 
 命名子模块另提供：
 - `attrs.packed.byte` 与 `attrs.packed.bit`：分别产生 `{ __flurry_packed_mode: .byte }` 与 `{ __flurry_packed_mode: .bit }`，对应字节级紧凑布局（`align = 1`）与直接翻译为 `BitVec<W>` 并复用 `bitvec_opt` 的位级紧凑布局（`attrs.packed.bit` 总位宽超过 256 位时发出非致命编译警告）。
@@ -30,11 +29,6 @@
 - `attrs.derivation.default`：产生 `{ __flurry_derivation_default: true }`，标记可在无 `.use(...)` 时参与可见默认策略选择的 `derive fn`。
 
 `attrs/bindings.fl` 集中绑定属性构造所需的六个编译器原语类型别名（`Object`、`Symbol`、`Type`、`bool`、`str`、`usize`），使 `attrs` 作为无依赖根包位于严格无环的 sysroot DAG 最底层（`attrs <- verification <- builtin <- meta <- build <- std`）；这些透明类型别名与 `verification`/`builtin`/`meta` 的对应绑定共享完全相同的底层编译器类型身份。
-
-需要逐成员指定阶段的混合 trait 可以复用 `^attrs.comptime_phase`，不重复写属性
-Object。只包含 comptime 内容的协议使用 `pure comptime trait`；例如 meta 的
-`ComptimeListPatternView`，其方法与 builtin 的 runtime 列表模式协议同名。
-
 
 ```flurry
 use attrs.abi;
@@ -58,34 +52,5 @@ python3 -B development/cargo.py run -p luna -- \
 
 检查属性对象可使用上述两个入口。普通 NIR 编译会将 `attrs.abi(.c | .system | .stdcall | .win64 | .sysv64)` 应用于 runtime 函数，host 在支持的签名上生成对应调用约定入口。
 
-trait 成员可以使用普通属性值及别名：
-
-```flurry
-use attrs.comptime_phase as staged;
-
-trait Code {
-    ^staged
-    comptime fn value() -> bool;
-}
-```
-
-成员 phase 校验器检查最终选中条目的目标和 Bool 域，并在接口构造前应用。
-属性的 trait phase 含义与函数的 `comptime` 关键字分别处理。例如：
-
-```flurry
-struct Subject {}
-
-comptime impl Code for Subject {
-    comptime fn value() -> bool { true }
-}
-
-comptime fn run() -> bool {
-    Subject.as(Code).value()
-}
-```
-
-单个 comptime 实现、泛型主体及该相可用的默认方法已有源码调用路径。
-同一关系的普通与 comptime 源码实现支持方法和关联项的合并，包括泛型参数改名。
-关联项按成员 phase 检查；共享值必须一致，泛型初始化程序目前要求替换参数后的
-结构一致。默认派生标记、紧凑布局、直接传递效应和用户元数据分别由相应的编译阶段消费。
+默认派生标记、紧凑布局、直接传递效应和用户元数据分别由相应的编译阶段消费。
 `attrs.stable_since(version)` 把版本字符串附到声明。对范式实例求 `'attribute` 会读到其头声明上的版本。

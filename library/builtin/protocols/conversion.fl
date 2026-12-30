@@ -1,5 +1,5 @@
 -- Explicit conversion protocols, independent of formatting and allocation.
-use bindings.lang_literal_into;
+use bindings.{lang_comptime_literal_into, lang_literal_into}
 use numeric.comparison.Eq;
 use primitives.{Symbol, Type, bool, void}
 use protocols.formatting.debug.Debug;
@@ -159,7 +159,9 @@ impl AsMut<T> for T where T {
 ^lang_literal_into
 pub trait LiteralInto where suffix: Symbol, R: Type {
     pure fn literal_into(comptime value: Self) -> R;
+}
 
-    ^attrs.comptime_phase
-    pure comptime fn comptime_literal_into(comptime value: Self) -> R;
+^lang_comptime_literal_into
+pub comptime trait ComptimeLiteralInto where suffix: Symbol, R: Type {
+    pure comptime fn literal_into(comptime value: Self) -> R;
 }

@@ -7,25 +7,43 @@ pub derive fn visual_eq for Eq
 where
     requires Type.predicates.is_struct(Self),
 {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
+        const fields = Self.fields(.include_private = true);
+        var effects: MemoryEffect = read(self) and read(other);
+        inline for i in 0..fields.len() {
+            const field = fields.get(i) match {
+                item? => item,
+                null => meta.compilation.err("visual_eq field index out of bounds"),
+            }
+            const F = field.Type();
+            -- Only the total float comparisons are local reads. Other fields
+            -- delegate to the selected Eq implementation, including its effects.
+            inline if F != f32 and F != ?f32 {
+                effects = effects and F.as(Eq).eq_effect(field.ptr(self), field.ptr(other));
+            }
+        }
+        effects
+    }
 
     fn eq(*self, other: *Self) -> bool {
         const names = meta.reflection.struct_field_names(Self);
         inline for i in 0..names.len() {
             const name: Symbol = names[i];
             const F = meta.structs.FieldType(Self, name);
-            let a = meta.structs.field_ptr(self, name);
-            let b = meta.structs.field_ptr(other, name);
+            let a: *F = meta.structs.field_ptr(self, name);
+            let b: *F = meta.structs.field_ptr(other, name);
             inline if F == f32 {
                 return false while not (a.*.total_cmp(b.*) matches .equal);
             } else {
                 inline if F == ?f32 {
-                    a.* match {
+                    let left: ?f32 = a.*;
+                    let right: ?f32 = b.*;
+                    left match {
                         x? => {
-                            let y? = b.* else { return false; }
+                            let y? = right else { return false; }
                             return false while not (x.total_cmp(y) matches .equal);
                         },
-                        null => return false while b.*.is_some(),
+                        null => return false while right.is_some(),
                     }
                 } else {
                     return false while not a.as(Eq).eq(b);

@@ -16,8 +16,8 @@ Adding more `requires` constraints never makes an implementation more specific, 
 ## Syntax
 
 ```text
-impl_trait_def -> comptime? unsafe? final? impl not? expr for expr clauses? { (assoc_decl | definition | statement)* }
-impl_def -> comptime? impl expr clauses? { (definition | statement)* }
+impl_trait_def -> comptime? unsafe? final? impl (':' id)? not? expr for expr clauses? { (assoc_decl | definition | statement)* }
+impl_def -> comptime? impl (':' id)? expr clauses? { (definition | statement)* }
 requires_clause -> requires expr
 normal_form_head_application -> expr<argument*>
 ```
@@ -30,7 +30,7 @@ An implementation query consists of four components:
 
 1. A **subject type** (normalized to its legal observable form);
 2. A **complete trait instance** (declaration identity plus semantic arguments, some of which may still be inference variables);
-3. A **required phase** (`runtime` or `comptime`);
+3. The implementation kind specified by the selected declaration, independently of the calling context.
 4. The **legal implementation environment** (visible implementation world plus local generic bounds).
 
 Resolution matches each candidate implementation's head against the query's known structure, then checks parameter relations and `requires` clauses. Quantified parameters belonging to the enclosing generic definition remain **rigid** (cannot be unified arbitrarily), whereas fresh inference variables created for the current query may be solved.
@@ -122,7 +122,7 @@ Allowing structural-specificity specialization introduces a classic soundness ha
 
 Structural specificity operates strictly **within** a single already-identified trait source. If two distinct traits both define a method named `describe`, a more specific implementation head on `TraitA` never defeats a less specific head on `TraitB` during unqualified lookup.
 
-In compile-time contexts, unqualified member lookup first applies the `pure comptime trait` source-priority layer defined in [Two-Phase Traits](../comptime/the-comptime-phases-of-traits.md). That layer is a cross-source phase rule, not a cross-trait specificity comparison: it never mixes a coarse `pure comptime trait` implementation and a fine ordinary trait implementation into one structural specificity ordering. Once the interface source is fixed, all pending, missing-phase, and conflict rules of this chapter apply normally. Receiver view and dereference adaptation order are specified in [Receiver Adaptation](../type/receiver-adaptation.md).
+[Member lookup](../comptime/the-comptime-phases-of-traits.md) selects a complete source first. For example, if a runtime call finds a runtime `fn` in a comptime trait, its implementation query needs a `comptime impl`. Filtering implementations by the caller’s stage would incorrectly discard this witness.
 
 ## Common Examples
 
@@ -513,12 +513,12 @@ test {
 Recursive trait queries track active `(goal, substitution)` states to detect cycles. Encountering an identical goal in progress is not a valid proof; unbounded generation of fresh goals is capped by a search budget whose exhaustion yields `Pending` or a diagnostic, never "does not implement."
 
 - **Cost**: Precomputed structural keys share immutable subtrees and hashes to avoid re-copying trees per depth. Concrete queries visit `O(h)` depth layers and `k` retrieved candidates (excluding full matching/solving costs); queries with open inference variables may visit many compatible descendants and can degrade to scanning all candidates in the worst case.
-- **Caching**: Candidate caches depend on the implementation world and normalized head; full selection caches additionally depend on interface arguments, phase, active constraints, and substitution. Adding candidates, altering associated items, or binding inference variables invalidates affected cache entries. Cache lookup equality (`Eq`/`Hash`) must never replace formal logical equality.
+- **Caching**: Candidate caches depend on the implementation world and normalized head; full selection caches additionally depend on interface arguments, declaration kind, active constraints, and substitution. Adding candidates, altering associated items, or binding inference variables invalidates affected cache entries. Cache lookup equality (`Eq`/`Hash`) must never replace formal logical equality.
 
 | Cache Layer | Key Inputs | Mandatory Invalidation Triggers |
 |---|---|---|
 | **Candidate retrieval cache** | Implementation world ID, normalized subject structural key, trait declaration ID | New/mounted `impl` or `derive` in world, `impl use` change, structural metadata change |
-| **Selection decision cache** | Candidate key + complete trait args, required phase, active PTC constraint set, substitution | Inference variable binding, associated-item update, constraint set change, `meta.List<Type>` metadata change |
+| **Selection decision cache** | Candidate key + complete trait args, declaration kind, active PTC constraint set, substitution | Inference variable binding, associated-item update, constraint set change, `meta.List<Type>` metadata change |
 | **Evidence replay verification** | Pinned impl identity, substituted args, target context domain equalities | Context equality loss, phase mismatch, or revoked representation metadata |
 
 ### Value Parameters of Generic Callers and Inherent Methods

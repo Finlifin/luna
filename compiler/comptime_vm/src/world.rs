@@ -19,6 +19,7 @@ use semantic_pool::{
     DeclId, GlobalRuntimeId, NormalFormRole, RawTag, SemanticPool, SymId, TargetData, TermData,
     TermId, ThreadId,
 };
+use smallvec::SmallVec;
 
 use crate::bytecode::BytecodeCache;
 use crate::cont::{HostObserve, HostRequest};
@@ -110,6 +111,12 @@ pub trait ComptimeHost {
     }
 
     fn ensure_decl_attrs(&mut self, decl: DeclId) -> VmResult<DeclAttrBits>;
+
+    /// Combine synthetic metadata with checked source or image attributes.
+    fn checked_decl_flags(&mut self, decl: DeclId) -> VmResult<fcu::DeclFlags> {
+        let meta = self.ensure_decl_meta(decl)?;
+        Ok(self.ensure_decl_attrs(decl)?.function_flags(meta.flags))
+    }
 
     fn ensure_comptime_body(&mut self, decl: DeclId) -> VmResult<Arc<BodyIr>>;
 
@@ -222,12 +229,16 @@ pub trait ComptimeHost {
         false
     }
 
-    fn decl_attr_object(&self, _decl: DeclId) -> Option<TermId> {
-        None
+    fn decl_attr_object(&self, decl: DeclId) -> Option<TermId> {
+        self.fcu()?
+            .decls
+            .attributes
+            .get(decl.0)
+            .map(|entry| entry.0)
     }
 
-    fn member_attr_objects(&self, _decl: DeclId) -> Option<Vec<TermId>> {
-        None
+    fn member_attr_objects(&self, decl: DeclId) -> Option<Vec<TermId>> {
+        self.fcu()?.decls.member_attributes.get(decl.0).cloned()
     }
 
     fn member_default_values(&self, _decl: DeclId) -> Option<Vec<Option<TermId>>> {
@@ -261,129 +272,89 @@ pub trait ComptimeHost {
         HostObserve::Suspend(request.clone())
     }
 
-    /// Resolve a trait method implementation `DeclId` for `(interface, member, subject)`.
+    /// Resolve a closed instance once. Body availability is never evidence
+    /// for a different implementation.
+    fn resolve_trait_instance(
+        &mut self,
+        interface: DeclId,
+        subject: TermId,
+        args: &[TermId],
+    ) -> VmResult<Option<(ImplHeaderData, SmallVec<[TermId; 4]>)>> {
+        let raw_head = type_head_key_for_term(self.pool(), subject);
+        let head = self
+            .fcu()
+            .map_or(raw_head, |f| f.canonicalize_type_head(raw_head));
+        let mut candidates = self.ensure_impl_bucket(interface, head)?;
+        if let Some(fcu) = self.fcu() {
+            candidates.extend(fcu.impl_index.lookup_blankets(interface));
+        }
+        let mut exact = None;
+        for decl in candidates {
+            let header = self.ensure_impl_header(decl)?;
+            if self.fcu().is_none()
+                && header.trait_decl == interface
+                && header.subject == subject
+                && args.is_empty()
+                && header.clauses.is_empty()
+                && header.named_impl.is_none()
+            {
+                if exact.replace(header).is_some() {
+                    return Ok(None);
+                }
+            }
+        }
+        let Some(fcu) = self.fcu() else {
+            return Ok(exact.map(|hdr| (hdr, SmallVec::new())));
+        };
+        let Some((selected, bindings)) =
+            fcu.closed_trait_witness(self.tid(), interface, subject, args)
+        else {
+            return Ok(None);
+        };
+        Ok(Some((self.ensure_impl_header(selected)?, bindings)))
+    }
+
     fn resolve_trait_method(
         &mut self,
         interface: DeclId,
         member: DeclId,
         subject: TermId,
-    ) -> VmResult<Option<DeclId>> {
-        let raw_head = type_head_key_for_term(self.pool(), subject);
-        let head = self
-            .fcu()
-            .map_or(raw_head, |f| f.canonicalize_type_head(raw_head));
-        let candidates = self.ensure_impl_bucket(interface, head)?;
-        let member_name = self.ensure_decl_meta(member).ok().map(|m| m.name);
-
-        let mut matched_impl = false;
-        let mut fallback_method: Option<DeclId> = None;
-        for impl_decl in candidates {
-            let hdr = self.ensure_impl_header(impl_decl)?;
-            if hdr.trait_decl != interface {
-                continue;
-            }
-            let subject_matches = hdr.subject == subject
-                || hdr.subject == TermId::ANY_TYPE
-                || matches!(
-                    (self.pool().view(hdr.subject), self.pool().view(subject)),
-                    (
-                        TermData::Nominal { decl: d1, .. },
-                        TermData::Nominal { decl: d2, .. }
-                    ) if d1 == d2
-                )
-                || matches!(
-                    (self.pool().view(hdr.subject), self.pool().view(subject)),
-                    (
-                        TermData::NormalForm { head: h1, .. },
-                        TermData::NormalForm { head: h2, .. }
-                    ) if h1 == h2
-                )
-                || matches!(
-                    (self.pool().view(hdr.subject), self.pool().view(subject)),
-                    (
-                        TermData::NormalForm { head: h1, .. },
-                        TermData::Primitive(semantic_pool::Primitive::BitVec(_))
-                    ) if self.fcu().is_some_and(|f| f.decls.is_builtin_bitvec(h1))
-                );
-            if !subject_matches {
-                continue;
-            }
-            matched_impl = true;
-            let methods: Vec<u32> = self.pool().extra_slice(hdr.methods).to_vec();
-            for m_raw in methods {
-                let m_decl = DeclId(m_raw);
-                let name_matches = m_decl == member
-                    || member_name.is_some_and(|expected_name| {
-                        self.ensure_decl_meta(m_decl)
-                            .is_ok_and(|meta| meta.name == expected_name)
-                    });
-                if !name_matches {
-                    continue;
-                }
-                // In two-phase traits (`impl` + `comptime impl`), prefer the comptime-callable
-                // implementation over a runtime-only sibling impl.
-                if self.ensure_comptime_body(m_decl).is_ok() {
-                    return Ok(Some(m_decl));
-                }
-                if fallback_method.is_none() {
-                    fallback_method = Some(m_decl);
-                }
+        args: &[TermId],
+    ) -> VmResult<Option<(DeclId, SmallVec<[TermId; 4]>)>> {
+        let Some((hdr, bindings)) = self.resolve_trait_instance(interface, subject, args)? else {
+            return Ok(None);
+        };
+        let member_name = self.ensure_decl_meta(member)?.name;
+        let methods = self.pool().extra_slice(hdr.methods).to_vec();
+        for raw in methods {
+            let method = DeclId(raw);
+            if self.ensure_decl_meta(method)?.name == member_name {
+                return Ok(Some((method, bindings)));
             }
         }
-        if let Some(m_decl) = fallback_method {
-            return Ok(Some(m_decl));
-        }
-        // If a matching `impl` was found for `(interface, subject)` and `member` was not
-        // overridden, inherit the trait's default method implementation!
-        if matched_impl && self.ensure_comptime_body(member).is_ok() {
-            return Ok(Some(member));
-        }
-        Ok(None)
+        // An inherited body is scoped to the interface itself. Its clause
+        // slots are bound by the requested instance, not the impl pattern.
+        Ok(self
+            .ensure_comptime_body(member)
+            .is_ok()
+            .then(|| (member, SmallVec::from_slice(args))))
     }
 
-    /// Resolve an associated value (`Op::AssociatedValue`) for `(interface, member, subject)`.
     fn resolve_associated_value(
         &mut self,
         interface: DeclId,
         member: DeclId,
         subject: TermId,
+        args: &[TermId],
     ) -> VmResult<Option<AssociatedRecipeData>> {
-        let raw_head = type_head_key_for_term(self.pool(), subject);
-        let head = self
-            .fcu()
-            .map_or(raw_head, |f| f.canonicalize_type_head(raw_head));
-        let candidates = self.ensure_impl_bucket(interface, head)?;
-        for impl_decl in candidates {
-            let hdr = self.ensure_impl_header(impl_decl)?;
-            if hdr.trait_decl != interface {
-                continue;
-            }
-            let subject_matches = hdr.subject == subject
-                || hdr.subject == TermId::ANY_TYPE
-                || matches!(
-                    (self.pool().view(hdr.subject), self.pool().view(subject)),
-                    (
-                        TermData::Nominal { decl: d1, .. },
-                        TermData::Nominal { decl: d2, .. }
-                    ) if d1 == d2
-                )
-                || matches!(
-                    (self.pool().view(hdr.subject), self.pool().view(subject)),
-                    (
-                        TermData::NormalForm { head: h1, .. },
-                        TermData::Primitive(semantic_pool::Primitive::BitVec(_))
-                    ) if self.fcu().is_some_and(|f| f.decls.is_builtin_bitvec(h1))
-                );
-            if !subject_matches {
-                continue;
-            }
-            let recipes: Vec<u32> = self.pool().extra_slice(hdr.assoc_recipes).to_vec();
-            for r_raw in recipes {
-                let recipe_decl = DeclId(r_raw);
-                let recipe = self.ensure_trait_assoc(recipe_decl)?;
-                if recipe.member_decl == member {
-                    return Ok(Some(recipe));
-                }
+        let Some((hdr, _)) = self.resolve_trait_instance(interface, subject, args)? else {
+            return Ok(None);
+        };
+        let recipes = self.pool().extra_slice(hdr.assoc_recipes).to_vec();
+        for raw in recipes {
+            let recipe = self.ensure_trait_assoc(DeclId(raw))?;
+            if recipe.member_decl == member {
+                return Ok(Some(recipe));
             }
         }
         Ok(None)
@@ -687,7 +658,8 @@ impl<E: UnitExecutor> ComptimeHost for FcuComptimeHost<'_, '_, E> {
     }
 
     fn ensure_decl_attrs(&mut self, decl: DeclId) -> VmResult<DeclAttrBits> {
-        self.tap_dep(Dependee::DeclSig(decl));
+        self.tap_dep(Dependee::SrcHeaderHash(decl));
+        self.tap_dep(Dependee::DeclAttributes(decl));
         Ok(self.pt.ensure_decl_attrs(decl, self.exec)?)
     }
 
@@ -984,11 +956,23 @@ impl<E: UnitExecutor> ComptimeHost for FcuComptimeHost<'_, '_, E> {
     }
 
     fn decl_attr_object(&self, decl: DeclId) -> Option<TermId> {
-        self.services.and_then(|s| s.decl_attr_object(decl))
+        self.pt
+            .fcu
+            .decls
+            .attributes
+            .get(decl.0)
+            .map(|entry| entry.0)
+            .or_else(|| self.services.and_then(|s| s.decl_attr_object(decl)))
     }
 
     fn member_attr_objects(&self, decl: DeclId) -> Option<Vec<TermId>> {
-        self.services.and_then(|s| s.member_attr_objects(decl))
+        self.pt
+            .fcu
+            .decls
+            .member_attributes
+            .get(decl.0)
+            .cloned()
+            .or_else(|| self.services.and_then(|s| s.member_attr_objects(decl)))
     }
 
     fn member_default_values(&self, decl: DeclId) -> Option<Vec<Option<TermId>>> {

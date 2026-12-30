@@ -20,6 +20,6 @@ pub trait StructuredField {
     fn record_fields(*self, sink: *S) where S :- LogFieldSink;
 }
 
-pub pure comptime trait ComptimeLogScalar {
+pub comptime trait ComptimeLogScalar {
     comptime fn to_log_scalar(self) -> FieldScalar;
 }

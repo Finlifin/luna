@@ -199,23 +199,21 @@ impl:custom_tag Tag for u32 {
 - `Counter.bump` 在 `UnitElab::comptime_slots` 上以索引化可变槽执行，不需要任何跨线程共享指针；
 - `impl:custom_tag` 不会污染全局 `FrozenImplIndex` 桶，仅在作用域内显式挂载至 `UnitElab::local_defs.mounted_named_impls` 时生效。
 
-#### 两相协议 Trait 与代数效应在三层架构中的落点
+#### 独立协议与代数效应
 
-Flurry 的另外两项标志性语言特性——**单 Trait 两相协议**（`^attrs.comptime_phase` + `impl` / `comptime impl`）与**代数效应**（`effect`、`^attrs.effects.direct_passing`、`expr# { ... }`）——同样直接映射进三层架构，零特判：
+声明种类与方法执行阶段分开保存。每个完整接口实例只在自己的定义中选择实现。
 
 ```flurry
--- 4. 两相协议 Trait：成员阶段（Runtime / Comptime / Both）以 2-bit 存在 DeclMeta.flags，
---    ImplHeaderData.impl_phase 区分 `impl` 与 `comptime impl`，单桶按上下文阶段选择。
+-- 按独立定义绑定同名操作。
 trait FoldStep where T {
     fn step(*self, acc: T) -> T;
-
-    ^attrs.comptime_phase
-    comptime fn step_ct(self, acc: T) -> T;
 }
 
--- 5. 代数效应与直接传递：DIRECT_PASSING_EFFECT 存于 DeclMeta.flags，
---    处理器的活跃操作集与 resume 期望类型完全收拢于 UnitElab.effects 栈中。
-^attrs.effects.direct_passing
+comptime trait FoldAtCompileTime where T {
+    comptime fn step(self, acc: T) -> T;
+}
+
+-- 代数效应有独立的操作签名。
 effect emit_token(code: u32) -> bool;
 
 fn produce_pair() -> #emit_token u32 {
@@ -240,8 +238,8 @@ fn consume_pair() -> u32 {
 ```
 
 在 `Fcu` 中：
-- `FoldStep` 的成员阶段标志直接编码在 `DenseDeclTable::meta[member_decl].flags` 的 2 位域中，查询单次命中热缓存行；
-- `emit_token` 的 `DIRECT_PASSING_EFFECT` 标志同样存放在 1 位 `DeclMeta::flags` 中，而 `consume_pair` 细化处理器块期间的活跃效应操作栈与 `resume` 类型约束 100% 局限于 `UnitElab::effects`，试探回滚时通过 `UndoOp::RestoreEffect` 瞬时恢复，不泄露到其他并发任务。
+- `FoldStep` 与 `FoldAtCompileTime` 具有独立声明身份。对应的 `step` 方法各自记录执行阶段。
+- `emit_token` 带一个参数，使用普通效应调用。`consume_pair` 的处理器栈与 `resume` 约束保留在 `UnitElab::effects` 内，候选试探回滚时一并恢复。
 
 ---
 
@@ -512,7 +510,7 @@ impl<T> ChunkedOnceSlab<T> {
 | `sigs` | `DeclId` | `DeclSigData { sig: TermId, type_params: SliceId, normal_params: SliceId, param_domains: SliceId, capabilities: SliceId, requirements: SliceId, result_guarantees: SliceId, defaults: SliceId, lexical_plan: Option<LexicalPlanId>, attrs: DeclAttrBits }` | `AnalUnit::DeclSig` | **热（Hot）** |
 | `nominals` | `DeclId` | `NominalHeaderData`（`StructHeader` / `EnumHeader` / `NewtypeHeader`，字段/变体 `TermId` 切片、`PackedMode`、显式对齐、`volatile` 标志） | `AnalUnit::NominalHeader` | **热（Hot）** |
 | `layouts` | `DeclId` | `NominalLayoutData`（具体/参数化布局元数据、位打包校验状态） | `AnalUnit::NominalLayout` | **热（Hot）** |
-| `traits` | `DeclId` | `TraitHeaderData`（`self` 参数、类型参数、成员 `DeclId` 切片、成员阶段 `Runtime/Comptime/Both`、超 Trait 能力） | `AnalUnit::TraitHeader` | **热（Hot）** |
+| `traits` | `DeclId` | `TraitHeaderData`（`self` 参数、类型参数、成员 `DeclId` 切片、声明种类和各方法执行阶段、超 Trait 能力） | `AnalUnit::TraitHeader` | **热（Hot）** |
 | `impls` | `DeclId` | `ImplHeaderData`（Trait `DeclId`、主体 `TermId`、类型参数、子句、`ImplPhase`、可选 `impl:name` `SymId`、关联配方、方法 `DeclId` 切片） | `AnalUnit::ImplHeader` | **热（Hot）** |
 | `assoc_recipes` | `DeclId` | `AssociatedRecipeData`（关联类型等式或关联常量初始化器 `TermId` / `BodyIrRef`） | `AnalUnit::TraitAssoc` | **温（Warm）** |
 | `consts` | `DeclId` | `ConstValData { ty: TermId, val: TermId }` | `AnalUnit::ConstVal` | **热（Hot）** |
@@ -616,9 +614,8 @@ resolve_trait_impl(trait_id, subject):
       ├─ 记录 `Dependee::ImplSet { trait_id, head }` 与 `Dependee::BlanketImplSet(trait_id)`
       ├─ 调用 `pt.ensure_impl_bucket(trait_id, head)`（单飞构建或直接命中 `.flimg` SwissTable）
       └─ 将命中候选与 `BlanketList(trait_id)` 合并送入候选求解器（见 `candidate-solving.md`）
-  [4] 两相阶段筛选
-      └─ 若处于 `comptime` 求值上下文：优先匹配 `comptime impl`（或 `pure comptime trait Comptime*`），
-         若处于 `runtime` 上下文：仅匹配 runtime `impl` 阶段实现。
+  [4] 固定来源后核对实现种类
+      └─ 依据目标声明选择实现，调用处再核对方法的执行阶段。
 ```
 
 | 边界情形 | 触发条件 | 确定性处置规则 |
@@ -1344,7 +1341,7 @@ pub enum AnalUnitKind {
     NominalHeader     = 3, // Struct / Enum / Newtype 望远镜、字段、变体、repr 属性（payload = DeclId）
     NominalLayout     = 4, // 具体/参数化布局、对齐、位打包合法性校验（payload = DeclId）
     AliasDef          = 5, // 类型别名契约、作用域、抽象性、类型视图（payload = DeclId）
-    TraitHeader       = 6, // Trait self 参数、类型参数、成员列表与两相阶段（payload = DeclId）
+    TraitHeader       = 6, // Trait self 参数、类型参数、成员列表与方法执行阶段（payload = DeclId）
     TraitAssoc        = 7, // 关联类型等式或关联常量初始化配方（payload = DeclId）
     ImplHeader        = 8, // Impl 头部、目标 Trait、子句、合法性检查（payload = DeclId）
     ImplBucket        = 9, // 按需构建的 (TraitId, TypeHeadKey) 桶 + 一致性校验（payload = BucketId）
@@ -1989,7 +1986,7 @@ pub enum Dependee {
     StaticDecl(DeclId),
     /// 类型别名经细化后的契约与作用域。
     AliasDef(DeclId),
-    /// Trait 头部、成员列表与两相阶段（runtime / comptime / both）。
+    /// Trait 头部、成员列表与各方法执行阶段。
     TraitHeader(DeclId),
     /// 关联类型等式或关联常量初始化器配方。
     TraitAssoc(DeclId),

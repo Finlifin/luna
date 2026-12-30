@@ -1,4 +1,4 @@
-use alg_098.{Call, ChannelOp, HistoryErr, Linearization, MapOp, Mapping, Queue, Register, RegisterOp, SequentialSpec, Slots, Stack}
+use alg_098.{Call, ChannelOp, HistoryErr, Linearization, MapOp, Mapping, Queue, Register, RegisterOp, ComptimeSequentialSpec, Slots, Stack}
 use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
 use meta;
 use prng.Random;
@@ -22,7 +22,7 @@ pure comptime fn reference() -> u64 {
             let b = CASE[j];
             let c = CASE[k];
             continue while b.resp_t < a.invoke_t or c.resp_t < a.invoke_t or c.resp_t < b.invoke_t;
-            if Register.as(SequentialSpec<u64, RegisterOp, ?u64>).accepts(0u64, [a, b, c]) {
+            if Register.as(ComptimeSequentialSpec<u64, RegisterOp, ?u64>).accepts(0u64, [a, b, c]) {
                 let labels: meta.List<u64> = [1, 2, 3];
                 return 100u64 * labels[i] + 10u64 * labels[j] + labels[k];
             }

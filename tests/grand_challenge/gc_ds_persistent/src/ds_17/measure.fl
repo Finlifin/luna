@@ -8,8 +8,9 @@ pub trait Measure where T, V {
     pure fn singleton(value: T) -> V;
     pure fn combine(left: V, right: V) -> V;
     pure fn reaches(prefix: V, key: u64, right: bool) -> bool;
+}
 
-    ^attrs.comptime_phase
+pub comptime trait ComptimeMeasure where T, V {
     pure comptime fn fold(values: meta.List<T>) -> V;
 }
 
@@ -41,7 +42,7 @@ impl Measure<u64, usize> for Length {
     pure fn reaches(prefix: usize, key: u64, right: bool) -> bool = prefix.as(u64) > key;
 }
 
-comptime impl Measure<u64, usize> for Length {
+comptime impl ComptimeMeasure<u64, usize> for Length {
     pure comptime fn fold(values: meta.List<u64>) -> usize = values.len().as(usize);
 }
 
@@ -52,7 +53,7 @@ impl Measure<u64, u64> for Priority {
     pure fn reaches(prefix: u64, key: u64, right: bool) -> bool = prefix >= key;
 }
 
-comptime impl Measure<u64, u64> for Priority {
+comptime impl ComptimeMeasure<u64, u64> for Priority {
     pure comptime fn fold(values: meta.List<u64>) -> u64 {
         var maximum = 0u64;
         for x in values {
@@ -77,7 +78,7 @@ impl Measure<u64, Last> for Ordered {
     }
 }
 
-comptime impl Measure<u64, Last> for Ordered {
+comptime impl ComptimeMeasure<u64, Last> for Ordered {
     pure comptime fn fold(values: meta.List<u64>) -> Last {
         let n = values.len();
         Last { key: if n == 0 { 0u64 } else { values[n - 1] }, present: n != 0 }
@@ -97,7 +98,7 @@ impl Measure<Interval, Interval> for Intervals {
     }
 }
 
-comptime impl Measure<Interval, Interval> for Intervals {
+comptime impl ComptimeMeasure<Interval, Interval> for Intervals {
     pure comptime fn fold(values: meta.List<Interval>) -> Interval {
         var lo = 0u64;
         var hi = 0u64;

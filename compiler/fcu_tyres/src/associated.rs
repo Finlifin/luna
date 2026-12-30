@@ -517,7 +517,7 @@ fn project_associated_inner<E: UnitExecutor>(
         },
         ImplSelection::BudgetExhausted => AssocResolution::BudgetExhausted,
         ImplSelection::ElabError(e) => AssocResolution::ElabError(e),
-        ImplSelection::NotFound | ImplSelection::MissingPhase { .. } => {
+        ImplSelection::NotFound => {
             // If subject contains a rigid/bound generic parameter (e.g. `T.as(Iter).Item`),
             // retaining the canonical residual `AssociatedType` / `AssociatedValue` is legal!
             if contains_symbolic_param(&pt.fcu.pool, query.subject.core) {

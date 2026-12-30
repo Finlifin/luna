@@ -26,27 +26,27 @@ use builtin.{
 use numeric.bindings;
 
 -- Checked and infallible conversions for comptime contexts.
-pub pure comptime trait ComptimeFrom where Source {
+pub comptime trait ComptimeFrom where Source {
     pure comptime fn from(source: Source) -> Self;
 }
 
-pub pure comptime trait ComptimeInto where Target {
+pub comptime trait ComptimeInto where Target {
     pure comptime fn into(self) -> Target;
 }
 
-pub pure comptime trait ComptimeTryInto where Target {
+pub comptime trait ComptimeTryInto where Target {
     assoc Err: Type;
 
     pure comptime fn try_into(self) -> !Err Target;
 }
 
-pub pure comptime trait ComptimeTryFrom where Source {
+pub comptime trait ComptimeTryFrom where Source {
     assoc Err: Type;
 
     pure comptime fn try_from(source: Source) -> !Err Self;
 }
 
-pub pure comptime trait ComptimeDefault {
+pub comptime trait ComptimeDefault {
     pure comptime fn default() -> Self;
 }
 

@@ -29,12 +29,13 @@ where
     Res :- Copy;
 
 -- The transition is deterministic: null rejects the observed return.
--- Equal states must have identical future behavior. The compile-time
--- phase checks small serial witnesses without a runtime event list.
+-- Equal states must have identical future behavior. The comptime
+-- protocol checks small serial witnesses without a runtime event list.
 pub trait SequentialSpec where State, Op, Res {
     fn step(state: State, op: Op, res: Res) -> ?State;
+}
 
-    ^attrs.comptime_phase
+pub comptime trait ComptimeSequentialSpec where State, Op, Res {
     pure comptime fn accepts(initial: State, serial: meta.List<Call<Op, Res>>) -> bool;
 }
 

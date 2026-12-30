@@ -1,18 +1,16 @@
-use bindings.{Object, str}
+use bindings.{Object, bool, official_entry, str}
 
-pub const intrinsic_enum = { __flurry_intrinsic_enum: true }
-pub const pipeline = { __flurry_pipeline: true }
-pub const inline_always = { __flurry_inline_always: true }
-pub const inline_never = { __flurry_inline_never: true }
-pub const cold = { __flurry_cold: true }
+pub const intrinsic_enum: Object = official_entry(bool, .__flurry_intrinsic_enum, true);
+pub const pipeline: Object = official_entry(bool, .__flurry_pipeline, true);
+pub const inline_always: Object = official_entry(bool, .__flurry_inline_always, true);
+pub const inline_never: Object = official_entry(bool, .__flurry_inline_never, true);
+pub const cold: Object = official_entry(bool, .__flurry_cold, true);
 
 pub pure comptime fn target_feature(features: str) -> Object {
-    let attr = { __flurry_target_feature: features }
-    attr
+    official_entry(str, .__flurry_target_feature, features)
 }
 
 {- Route a `fn`, `static`, or `mod` onto an explicit compilation projection protocol. -}
 pub pure comptime fn project(protocol: T) -> Object where T {
-    let attr = { __flurry_pipeline_projection: protocol }
-    attr
+    official_entry(T, .__flurry_pipeline_projection, protocol)
 }

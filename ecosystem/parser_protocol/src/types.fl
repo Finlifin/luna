@@ -128,7 +128,7 @@ impl DiagnosticCursor for ParseCursor {
     }
 }
 
-pub pure comptime trait ComptimeParseCursor {
+pub comptime trait ComptimeParseCursor {
     comptime fn source(self) -> str;
     comptime fn offset(self) -> usize;
     comptime fn with_offset(self, byte_offset: usize) -> Self;

@@ -185,24 +185,24 @@ pub trait Gt where .Rhs: Type = Self, postfix: str {
 
 #### Compile-Time Protocol Declarations (`meta.ops`)
 
-Compile-time operator protocols use `pure comptime trait` (see [Two-Phase Traits](../comptime/the-comptime-phases-of-traits.md)):
+Compile-time operator protocols use `comptime trait` (see [Independent comptime traits](../comptime/the-comptime-phases-of-traits.md)):
 
 ```flurry
 -- meta.ops
-pub pure comptime trait ComptimeAdd where .Rhs: Type = Self, .postfix: str = "" {
+pub comptime trait ComptimeAdd where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     pure comptime fn add(self, rhs: Rhs) -> Output;
 }
 -- ComptimeSub, ComptimeMul, ComptimeDiv, and ComptimeRem have the identical shape
 
-pub pure comptime trait ComptimeLt where .Rhs: Type = Self, postfix: str {
+pub comptime trait ComptimeLt where .Rhs: Type = Self, postfix: str {
     assoc Output: Type;
 
     pure comptime fn lt(self, rhs: Rhs) -> Output;
 }
 
-pub pure comptime trait ComptimeGt where .Rhs: Type = Self, postfix: str {
+pub comptime trait ComptimeGt where .Rhs: Type = Self, postfix: str {
     assoc Output: Type;
 
     pure comptime fn gt(self, rhs: Rhs) -> Output;

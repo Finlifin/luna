@@ -166,7 +166,7 @@ pub struct StagedTraitDef {
     pub staged_id: DeclId,
     pub key: SynthDeclKey,
     pub name: SymId,
-    pub is_pure_comptime: bool,
+    pub is_comptime: bool,
     pub supertraits: Vec<TermId>,
     pub assoc_items: Vec<StagedTraitAssocSpec>,
     pub methods: Vec<StagedMethodDef>,
@@ -649,7 +649,14 @@ impl StagedSynthDefs {
         if is_staged_decl(trait_decl) {
             if let Some(st) = self.lookup_trait(trait_decl) {
                 for tm in &st.methods {
-                    if tm.body_source.is_none() && !methods.iter().any(|m| m.name == tm.name) {
+                    if let Some(m) = methods.iter().find(|m| m.name == tm.name) {
+                        if tm.is_comptime != m.is_comptime
+                            || tm.is_unsafe != m.is_unsafe
+                            || (tm.is_pure && !m.is_pure)
+                        {
+                            return false;
+                        }
+                    } else if tm.body_source.is_none() {
                         return false;
                     }
                 }
@@ -711,7 +718,8 @@ impl StagedSynthDefs {
             {
                 return false;
             }
-            if !self.target_fields_satisfy_copy(pool, fcu, target_ty, trait_decl, drop_tr, linear_tr, 0)
+            if !self
+                .target_fields_satisfy_copy(pool, fcu, target_ty, trait_decl, drop_tr, linear_tr, 0)
             {
                 return false;
             }
@@ -768,15 +776,8 @@ impl StagedSynthDefs {
             return false;
         };
         {
-            let trait_is_comptime_only = trait_meta.flags.contains(DeclFlags::IS_COMPTIME);
-            let members = fcu.pool.extra_slice(th.members);
-            let phases = fcu.pool.extra_slice(th.member_phases);
-            for (idx, &raw_member) in members.iter().enumerate() {
+            for &raw_member in fcu.pool.extra_slice(th.members) {
                 let member = DeclId(raw_member);
-                let phase = phases.get(idx).copied().unwrap_or(ImplPhase::Runtime as u32);
-                if !trait_is_comptime_only && phase == ImplPhase::Comptime as u32 {
-                    continue;
-                }
                 let Some(tm_meta) = fcu.decls.meta(member).copied() else {
                     continue;
                 };
@@ -788,6 +789,9 @@ impl StagedSynthDefs {
                             return false;
                         }
                         if let Some(m) = provided {
+                            if tm_meta.flags.contains(DeclFlags::IS_COMPTIME) != m.is_comptime {
+                                return false;
+                            }
                             if tm_meta.flags.contains(DeclFlags::IS_PURE) && !m.is_pure {
                                 return false;
                             }
@@ -924,7 +928,9 @@ impl StagedSynthDefs {
         };
         for raw_fty in fields {
             let fty = match pool.view(raw_fty) {
-                TermData::Bound { index, .. } => env.get(index as usize).copied().unwrap_or(raw_fty),
+                TermData::Bound { index, .. } => {
+                    env.get(index as usize).copied().unwrap_or(raw_fty)
+                }
                 _ => raw_fty,
             };
             if let Some(dt) = drop_tr
@@ -978,7 +984,9 @@ impl StagedSynthDefs {
         };
         for raw_fty in fields {
             let fty = match pool.view(raw_fty) {
-                TermData::Bound { index, .. } => env.get(index as usize).copied().unwrap_or(raw_fty),
+                TermData::Bound { index, .. } => {
+                    env.get(index as usize).copied().unwrap_or(raw_fty)
+                }
                 _ => raw_fty,
             };
             if matches!(pool.view(fty), TermData::Pointer(_)) {
@@ -1258,7 +1266,7 @@ impl StagedSynthDefs {
         &mut self,
         pool: &SemanticPool,
         name: SymId,
-        is_pure_comptime: bool,
+        is_comptime: bool,
         supertraits: Vec<TermId>,
         assoc_items: Vec<StagedTraitAssocSpec>,
         methods: Vec<StagedMethodDef>,
@@ -1287,7 +1295,7 @@ impl StagedSynthDefs {
         let mut h1 = StableHasher::new(0x5359_4E54_4854_5231);
         let mut h2 = StableHasher::new(0x5359_4E54_4854_5232);
         h1.write_u64(pool.sym_hash(name));
-        h2.write_u8(is_pure_comptime as u8);
+        h2.write_u8(is_comptime as u8);
         h1.write_u32(supertraits.len() as u32);
         for &st in &supertraits {
             h1.write_u64(pool.stable_hash(st));
@@ -1303,6 +1311,14 @@ impl StagedSynthDefs {
         h1.write_u32(methods.len() as u32);
         for m in &methods {
             h1.write_u64(pool.sym_hash(m.name));
+            h2.write_u8(m.is_comptime as u8);
+            h2.write_u8(m.is_pure as u8);
+            h2.write_u8(m.is_unsafe as u8);
+            h2.write_u32(m.params.len() as u32);
+            for &(name, ty) in &m.params {
+                h1.write_u64(pool.sym_hash(name));
+                h2.write_u64(pool.stable_hash(ty));
+            }
             h2.write_u64(pool.stable_hash(m.return_type));
         }
         let canonical_hash =
@@ -1320,7 +1336,7 @@ impl StagedSynthDefs {
             staged_id,
             key,
             name,
-            is_pure_comptime,
+            is_comptime,
             supertraits,
             assoc_items,
             methods,
@@ -1653,8 +1669,8 @@ impl StagedSynthDefs {
                 tr.key.canonical_hash,
             );
             let mut tr_flags = DeclFlags::IS_SYNTHETIC | DeclFlags::IS_PUBLIC;
-            if tr.is_pure_comptime {
-                tr_flags |= DeclFlags::IS_COMPTIME | DeclFlags::IS_PURE;
+            if tr.is_comptime {
+                tr_flags |= DeclFlags::IS_COMPTIME;
             }
             let tr_meta = DeclMeta {
                 pkg: self.pkg,
@@ -1705,7 +1721,7 @@ impl StagedSynthDefs {
                     },
                 );
                 member_ids.push(assoc_decl.0);
-                member_phases.push(u32::from(tr.is_pure_comptime));
+                member_phases.push(ImplPhase::Runtime as u32);
             }
             for (mi, m) in tr.methods.iter().enumerate() {
                 let mut mh = StableHasher::new(0x5359_4E54_4854_4D45);
@@ -1715,10 +1731,10 @@ impl StagedSynthDefs {
                 let m_hash =
                     StableDefHash128::from_u128((mh.finish() as u128) | ((base_hash >> 64) << 64));
                 let mut m_flags = DeclFlags::IS_SYNTHETIC | DeclFlags::IS_PUBLIC;
-                if m.is_comptime || tr.is_pure_comptime {
+                if m.is_comptime {
                     m_flags |= DeclFlags::IS_COMPTIME;
                 }
-                if m.is_pure || tr.is_pure_comptime {
+                if m.is_pure {
                     m_flags |= DeclFlags::IS_PURE;
                 }
                 let method_decl = fcu.decls.intern_synth_decl(
@@ -1740,7 +1756,7 @@ impl StagedSynthDefs {
                     },
                 );
                 member_ids.push(method_decl.0);
-                member_phases.push(u32::from(m.is_comptime || tr.is_pure_comptime));
+                member_phases.push(u32::from(m.is_comptime));
             }
             let remapped_supers: Vec<TermId> = tr
                 .supertraits
@@ -2422,7 +2438,10 @@ impl StagedSynthDefs {
                     .is_some_and(|tm| tm.flags.contains(DeclFlags::IS_COMPTIME))
             {
                 ImplPhase::Comptime
-            } else if !imp.methods.is_empty() && imp.methods.iter().all(|m| m.is_comptime) {
+            } else if trait_decl == DeclId(u32::MAX)
+                && !imp.methods.is_empty()
+                && imp.methods.iter().all(|m| m.is_comptime)
+            {
                 ImplPhase::Comptime
             } else {
                 ImplPhase::Runtime
@@ -2888,7 +2907,11 @@ fn is_required_trait_member(fcu: &Fcu, member: DeclId, meta: &DeclMeta) -> bool 
     !fcu.decls.synth_methods.read().contains_key(&member)
 }
 
-pub(crate) fn extract_trait_decl(pool: &SemanticPool, fcu: Option<&Fcu>, ty: TermId) -> Option<DeclId> {
+pub(crate) fn extract_trait_decl(
+    pool: &SemanticPool,
+    fcu: Option<&Fcu>,
+    ty: TermId,
+) -> Option<DeclId> {
     let decl = match pool.view(ty) {
         TermData::TraitObject { interface, .. } => interface,
         TermData::Nominal { decl, .. } | TermData::NormalForm { head: decl, .. } => decl,

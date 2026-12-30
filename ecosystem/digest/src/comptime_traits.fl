@@ -9,7 +9,7 @@ use meta.List;
     Uses Flurry's comptime value-reference `self` semantics (zero comptime
     pointers) and keeps exact method names matching `Digest`.
 -}
-pub pure comptime trait ComptimeDigest where alg: Symbol {
+pub comptime trait ComptimeDigest where alg: Symbol {
     assoc DIGEST_BYTES: usize;
     assoc BLOCK_BYTES: usize;
 
@@ -29,7 +29,7 @@ pub pure comptime trait ComptimeDigest where alg: Symbol {
     Compile-time dual of `ExtendableOutput<alg: Symbol>`.
     Produces `output_len` squeezed bytes as a `meta.List<u8>` without pointers.
 -}
-pub pure comptime trait ComptimeExtendableOutput where alg: Symbol {
+pub comptime trait ComptimeExtendableOutput where alg: Symbol {
     comptime fn new_xof() -> Self;
     comptime fn absorb(self, data: List<u8>);
     comptime fn squeeze(self, output_len: usize) -> !DigestErr List<u8>;

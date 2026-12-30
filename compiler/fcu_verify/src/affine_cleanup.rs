@@ -5188,9 +5188,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         op_args: &[TermId],
     ) -> Option<TermId> {
         let meta = self.pt.fcu.decls.meta(op_decl)?;
-        if meta.kind != fcu::DeclKind::EffectOp
-            || !meta.flags.contains(fcu::DeclFlags::IS_DIRECT_PASSING)
-        {
+        if meta.kind != fcu::DeclKind::EffectOp || !self.pt.fcu.decls.is_direct_passing(op_decl) {
             return None;
         }
         let sig = self.provider.resolve_decl_sig(self.pt, op_decl)?;
@@ -5258,13 +5256,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 break;
             };
             for op in effects {
-                if !self
-                    .pt
-                    .fcu
-                    .decls
-                    .meta(op.decl)
-                    .is_some_and(|meta| meta.flags.contains(fcu::DeclFlags::IS_DIRECT_PASSING))
-                {
+                if !self.pt.fcu.decls.is_direct_passing(op.decl) {
                     may_abort = true;
                 } else if let Some(ret_ty) = self.direct_passing_op_return_ty(op.decl, &op.args)
                     && ret_ty != TermId::VOID
@@ -7446,7 +7438,7 @@ pub fn verify_affine_and_cleanup(
         for (op_decl, op_args) in dp_ops {
             if let Some(meta) = pt.fcu.decls.meta(op_decl)
                 && meta.kind == fcu::DeclKind::EffectOp
-                && meta.flags.contains(fcu::DeclFlags::IS_DIRECT_PASSING)
+                && pt.fcu.decls.is_direct_passing(op_decl)
                 && let Some(op_sig) = provider.resolve_decl_sig(pt, op_decl)
                 && let Some(raw_ret) = extract_effect_op_ret_ty(pt.fcu, op_sig.sig)
             {

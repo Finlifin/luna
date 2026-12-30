@@ -4,7 +4,7 @@
 //!   `if node is do { ... }` without `_` fallback.
 //! - Verifies LLVM `-O0` IR emits a genuine `switch` + `dag_arm` Decision DAG (no `arm_test` fallback),
 //!   single-observation tag caching, and lazy SoA field extraction (omitted `...` fields never read).
-//! - Verifies open `Tag = Symbol` views, comptime phase (`comptime impl VariantPatternView`),
+//! - Verifies open `Tag = Symbol` views, comptime phase (`comptime impl ComptimeVariantPatternView`),
 //!   impure fallback, and compile-time rejections (non-symbol heads, missing variants, unknown tags,
 //!   arity mismatches, non-implementing types).
 
@@ -429,15 +429,15 @@ impl VariantPatternView for DynEvent {
 
 unsafe impl StableVariantPatternView for DynEvent {}
 
-comptime impl VariantPatternView for DynEvent {
-    assoc TagComptime: Type = Symbol;
-    assoc ViewComptime: pure comptime fn(Symbol) -> Type = dyn_event_view;
+comptime impl ComptimeVariantPatternView for DynEvent {
+    assoc Tag: Type = Symbol;
+    assoc View: pure comptime fn(Symbol) -> Type = dyn_event_view;
 
-    comptime fn variant_pattern_view_tag_comptime(self) -> Symbol {
+    comptime fn variant_pattern_view_tag(self) -> Symbol {
         self.kind
     }
 
-    comptime fn variant_pattern_view_payload_comptime(self, tag: Symbol) -> ViewComptime(tag) {
+    comptime fn variant_pattern_view_payload(self, tag: Symbol) -> View(tag) {
         tag match {
             .header => HeaderData { id: self.a, flag: self.b != 0i32 },
             .pair => (self.a, self.b),

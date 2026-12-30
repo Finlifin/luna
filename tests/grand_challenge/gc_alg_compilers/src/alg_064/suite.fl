@@ -1,4 +1,4 @@
-use alg_064.{FlowNode, Front, Micro, Reach, Slot, Table, Transfer}
+use alg_064.{FlowNode, Front, ComptimeMicro, Reach, Slot, Table, Transfer}
 use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
 use prng.Random;
 use property_test.TestErr;
@@ -7,10 +7,10 @@ use std.prelude.*;
 -- The recursive caller has both a direct initialized return and a
 -- recursive continuation which forgets that initialization.
 pure comptime fn reference() -> u64 {
-    let direct = Transfer.as(Micro).evaluate(.initialize, true);
-    let nested = Transfer.as(Micro).evaluate(.forget, direct);
-    let caller = Transfer.as(Micro).evaluate(.keep, direct or nested);
-    let alternate = Transfer.as(Micro).evaluate(.initialize, direct or nested);
+    let direct = Transfer.as(ComptimeMicro).evaluate(.initialize, true);
+    let nested = Transfer.as(ComptimeMicro).evaluate(.forget, direct);
+    let caller = Transfer.as(ComptimeMicro).evaluate(.keep, direct or nested);
+    let alternate = Transfer.as(ComptimeMicro).evaluate(.initialize, direct or nested);
     let x = if caller { 1u64 } else { 0u64 }
     let y = if alternate { 1u64 } else { 0u64 }
     100u64 * x + 10u64 * y + 2u64

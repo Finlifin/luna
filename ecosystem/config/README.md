@@ -20,7 +20,7 @@ Official Tier 2 thin protocol package defining format-parameterized configuratio
 |---|---|---|
 | `ConfigErr` | `enum` | `KeyNotFound`, `ParseFailed`, `TypeMismatch`, `SourceUnavailable`, `IoFailed(IoErr)`, `AllocFailed` |
 | `ConfigLoad<format: Symbol>` | `trait` | Allocator-parameterized configuration loader (`load_config(bytes: Slice<u8>)`) |
-| `ComptimeConfigLoad<format: Symbol>` | `pure comptime trait` | Compile-time dual (`load_config(bytes: List<u8>)`) with value semantics |
+| `ComptimeConfigLoad<format: Symbol>` | `comptime trait` | Compile-time dual (`load_config(bytes: List<u8>)`) with value semantics |
 | `ConfigSource` | `trait` | Layered key/value source (`source_name`, `get_raw`) |
 | `config_get` | `effect` | `pub effect config_get(key: str) -> ?str;` |
 | `config_require` | `effect` | `pub effect config_require(key: str) -> !ConfigErr str;` |

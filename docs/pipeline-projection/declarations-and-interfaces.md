@@ -336,7 +336,7 @@ When a launch interface submits work asynchronously, runtime library authors mus
 Projection attributes are resolved and evaluated as ordinary compile-time expressions producing a structured `Object`. A library-provided attribute such as `^cuda.global` simply constructs an `Object` carrying the callback field expected by the compiler's pipeline projection hook. The explicit equivalent of `^cuda.global` is:
 
 ```flurry
-^{ __flurry_pipeline_projection: cuda.pipelines.global }
+^attrs.compilation.project(cuda.pipelines.global)
 unsafe fn add_kernel_explicit(left: *f32, right: *f32, output: *f32) {
     output.* = left.* + right.*;
 }

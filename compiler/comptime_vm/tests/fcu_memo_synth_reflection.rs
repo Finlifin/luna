@@ -171,6 +171,66 @@ fn cross_thread_memoized_call_dedup_and_dep_graph_recording() {
     }
     assert!(fcu.pool.stats().memo_entries >= 1);
 
+    let tag = {
+        let mut pt = fcu.per_thread(ThreadId::MAIN);
+        let host = FcuComptimeHost::new(&mut pt, exec.as_ref());
+        comptime_vm::ComptimeHost::target_tag(&host)
+    };
+    let cached = fcu
+        .pool
+        .get_memoized_call(pure_fn, &[arg_val], tag, 0)
+        .unwrap();
+    assert!(cached.steps_spent > 0);
+    for with_evidence in [true, false] {
+        for remaining in [
+            cached.steps_spent - 1,
+            cached.steps_spent,
+            cached.steps_spent + 1,
+        ] {
+            let mut pt = fcu.per_thread(ThreadId::MAIN);
+            let mut host = if with_evidence {
+                FcuComptimeHost::with_services(&mut pt, exec.as_ref(), &services)
+            } else {
+                FcuComptimeHost::new(&mut pt, exec.as_ref())
+            };
+            let mut staged =
+                StagedSynthDefs::new(AnalUnit::NONE, PackageId(0), FileId(0), ModuleId(0));
+            let mut diags = Vec::new();
+            let mut vm = ComptimeVm::new(
+                &mut host,
+                AnalUnit::NONE,
+                VmBudget::with_steps(remaining.into()),
+                &mut staged,
+                &mut diags,
+            );
+            let result = vm.call_decl(pure_fn, &[VmVal::term(arg_val)]);
+            if remaining < cached.steps_spent {
+                assert_eq!(result, Err(VmError::BudgetExhausted));
+            } else {
+                assert_eq!(result, Ok(expected));
+            }
+            assert_eq!(
+                vm.budget.steps_spent,
+                u64::from(remaining.min(cached.steps_spent))
+            );
+        }
+        let mut pt = fcu.per_thread(ThreadId::MAIN);
+        let mut host = if with_evidence {
+            FcuComptimeHost::with_services(&mut pt, exec.as_ref(), &services)
+        } else {
+            FcuComptimeHost::new(&mut pt, exec.as_ref())
+        };
+        let mut staged = StagedSynthDefs::new(AnalUnit::NONE, PackageId(0), FileId(0), ModuleId(0));
+        let mut diags = Vec::new();
+        let mut budget = VmBudget::default();
+        budget.max_call_depth = 0;
+        let mut vm = ComptimeVm::new(&mut host, AnalUnit::NONE, budget, &mut staged, &mut diags);
+        assert_eq!(
+            vm.call_decl(pure_fn, &[VmVal::term(arg_val)]),
+            Err(VmError::CallDepthExceeded { limit: 0 })
+        );
+    }
+
     // Now run 3 worker threads concurrently hitting the memoized call!
     std::thread::scope(|s| {
         for tid_raw in 1..4u16 {
@@ -231,7 +291,34 @@ fn cross_thread_memoized_call_dedup_and_dep_graph_recording() {
         target_tag: 0,
         custom_hash: 0xDEAD_BEEF,
     };
+    custom_table.insert(ckey.clone(), vec![arg_val], cached);
+    // Equal custom hashes and equality do not erase representation differences.
+    assert!(
+        custom_table
+            .probe(&ckey, &[expected], |_, _| Ok(true))
+            .is_none()
+    );
+    assert!(
+        custom_table
+            .probe(&ckey, &[arg_val], |_, b| {
+                b.charge(u64::MAX)?;
+                Ok(true)
+            })
+            .is_none()
+    );
+    assert_eq!(
+        custom_table
+            .probe(&ckey, &[arg_val], |_, _| Ok(true))
+            .unwrap()
+            .result,
+        expected
+    );
     let _guard = custom_table.try_enter_forming(ckey.clone()).unwrap();
+    assert!(
+        custom_table
+            .probe(&ckey, &[arg_val], |_, _| Ok(true))
+            .is_none()
+    );
     assert!(custom_table.try_enter_forming(ckey).is_err());
 }
 

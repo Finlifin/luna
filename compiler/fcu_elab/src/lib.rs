@@ -10,7 +10,9 @@
 //! - `docs/compilation/fcu-architecture/03-body-ir-and-comptime.md`
 //! - `AGENTS.md` §5
 
+mod attributes;
 pub mod cmtt_elab;
+mod comptime_purity;
 pub mod executor;
 pub mod exprs;
 pub mod flimg_codec;

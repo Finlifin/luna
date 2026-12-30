@@ -110,7 +110,7 @@ Flurry 的语言架构围绕以下八个相互支撑的核心维度展开。每�
 | [检查 comptime 函数的纯度（提案 0022）](proposal/0022-checked-comptime-purity.md) | 局部修改、受管理输入与缓存命中时的可观察行为 |
 | [Comptime 块与 inline 控制流](comptime/inlining-comptime-code.md) | 分支检查、编译时选择、静态展开与 runtime 主体交互 |
 | [跨阶段值传递](comptime/quoting-and-splicing.md) | Splice、同名 proxy、`quote` / `lift` 阶段边界 |
-| [Trait 两相](comptime/the-comptime-phases-of-traits.md) | phase 归属与执行阶段、共享 coherence、`Eq` / `Hash` 与 Splice |
+| [独立的 comptime trait](comptime/the-comptime-phases-of-traits.md) | 声明种类、执行阶段、独立的一致性检查、`Eq` / `Hash` 与 Splice |
 | [静态形状的张量加法](comptime/static-shaped-tensors.md) | 静态形状广播与分阶段执行的端到端案例 |
 | [属性系统](comptime/attribute.md) | 编译时元数据 Object、configuration 与属性读取 |
 | [属性求值与消费（提案 0021）](proposal/0021-attribute-evaluation-and-consumption.md) | 本地反射、契约检查和编译阶段共享查询 |
@@ -297,7 +297,7 @@ Flurry 提供三级共存的安全体系：日常代码处于默认的 `safe` �
 | `Once` / `Clone` / `Copy` / `Linear` / `Drop` | 资源管理 | [Once / Clone / Copy](resource-management/once-clone-copy.md)、[移动与初始化](resource-management/moves-and-initialization.md)、[自动清理](resource-management/drop-elaboration.md) |
 | `*T`、`&reach T`、内存视图与六级纯度（P0–P5） | 资源管理 | [指针](resource-management/pointers.md)、[可达依赖](resource-management/reachability.md)、[内存视图](resource-management/memory-views.md)、[运行时纯度](resource-management/runtime-purity.md) |
 | `U₁` / `U₀`、`quote` / `lift` / `splice` | 编译时计算 / 类型系统 | [跨阶段值传递](comptime/quoting-and-splicing.md)、[两级类型论](type/2-level-type.md)、[两阶段计算与冻结](compilation/staging-and-freezing.md) |
-| `pure comptime trait` 与 Trait 两相 | 编译时计算 / Trait | [Trait 两相](comptime/the-comptime-phases-of-traits.md)、[Trait 与 implementation](traits/index.md) |
+| `comptime trait` 与成员查找 | 编译时计算 / Trait | [独立的 comptime trait](comptime/the-comptime-phases-of-traits.md)、[Trait 与 implementation](traits/index.md) |
 | 运行时依赖类型与 `Allocator` 范式 | 类型系统 / 标准库 | [运行时依赖类型](type/runtime-dependent-type.md)、[替换与依赖交付](type/substitution-inference.md)、[运行时依赖类型的表示](compilation/runtime-dependent-types.md) |
 | `PTC`（命题类型约束）与 Occurrence Typing | 类型系统 | [PTC 总览](type/propositional-constraints/index.md)、[Occurrence Typing](type/propositional-constraints/occurrence-typing.md) |
 | `< Γ \|- T >`、`< S -\| x: T >`、`unsafe < Ψ \|- R >` | 元编程（CMTT） | [CMTT 总览](cmtt/index.md)、[上下文与替换](cmtt/contexts-and-substitution.md)、[模式与 quoted arm](cmtt/patterns-and-arms.md) |
@@ -385,7 +385,7 @@ Flurry 语言规范与六个内置 sysroot 包协同演进；除 `std` 外，其
 
 ### 3. 编写编译期元程序、自定义派生或领域构造宏
 
-1. **两级类型论与阶段边界**：[编译时计算总览](comptime/index.md)、[跨阶段值传递](comptime/quoting-and-splicing.md)、[Trait 两相](comptime/the-comptime-phases-of-traits.md)
+1. **两级类型论与阶段边界**：[编译时计算总览](comptime/index.md)、[跨阶段值传递](comptime/quoting-and-splicing.md)、[独立的 comptime trait](comptime/the-comptime-phases-of-traits.md)
 2. **前端宏与属性系统**：[模板宏](macro/template-macro.md)、[构造宏](macro/construction-macro.md)、[属性系统](comptime/attribute.md)、[官方属性键集中规范](comptime/official-attribute-keys.md)
 3. **类型安全代码组装（CMTT）**：[CMTT 总览](cmtt/index.md)、[上下文与替换](cmtt/contexts-and-substitution.md)、[组装有限程序](cmtt/program-construction.md)
 4. **自定义派生策略**：[派生与策略](traits/derivation.md)

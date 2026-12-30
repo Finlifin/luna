@@ -1,6 +1,6 @@
 {-
     Parameterized color space, direct conversion, gamut mapping, and
-    compile-time dual-phase color space protocols.
+    compile-time color space protocols.
 
     Canonical space symbols include `.srgb`, `.linear_srgb`, `.oklch`,
     `.oklab`, `.display_p3`, `.bt2020`, and `.aces_cg`.
@@ -29,10 +29,10 @@ pub trait ColorConvert where from_space: Symbol, to_space: Symbol {
 }
 
 {-
-    Compile-time dual-phase color space protocol using `self` value-reference
+    Compile-time color space protocol using `self` value-reference
     semantics (no `*self`, `.ref`, or `.*`) and identical method names.
 -}
-pub pure comptime trait ComptimeColorSpace where space: Symbol {
+pub comptime trait ComptimeColorSpace where space: Symbol {
     assoc CHANNELS: usize;
 
     comptime fn to_linear_xyz(self, channels: Array<f32, CHANNELS>) -> Array<f32, 3usize>;

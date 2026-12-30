@@ -13,8 +13,8 @@
 ## 语法
 
 ~~~text
-impl_trait_def -> comptime? unsafe? final? impl not? expr for expr clauses? { (assoc_decl | definition | statement)* }
-impl_def -> comptime? impl expr clauses? { (definition | statement)* }
+impl_trait_def -> comptime? unsafe? final? impl (':' id)? not? expr for expr clauses? { (assoc_decl | definition | statement)* }
+impl_def -> comptime? impl (':' id)? expr clauses? { (definition | statement)* }
 requires_clause -> requires expr
 normal_form_head_application -> expr<argument*>
 ~~~
@@ -23,7 +23,7 @@ normal_form_head_application -> expr<argument*>
 
 ### 匹配与适用性
 
-一次实现查询由四要素组成：**归一化主体类型**、**完整 trait 实例**（允许含待求解推断变量）、**所需 phase**（runtime 或 comptime）以及**合法实现世界**。查询按两步检验每个候选：首先将候选的实现头与查询主体的已知归一化形态进行结构匹配，随后在匹配出的替换下检查参数关系、`requires` 约束以及父接口义务。
+一次实现查询由四要素组成：**归一化主体类型**、**完整 trait 实例**（允许含待求解推断变量）、**所选声明要求的实现种类**以及**合法实现世界**。查询按两步检验每个候选：首先将候选的实现头与查询主体的已知归一化形态进行结构匹配，随后在匹配出的替换下检查参数关系、`requires` 约束以及父接口义务。
 
 在匹配过程中，必须区分两类变量的刚性：
 - **定义端量化参数（刚性）**：外层泛型定义所引入的类型或值参数在定义端检查时保持刚性，查询不能为了凑合某个实现而擅自把泛型参数 `T` 绑定成 `i32`。
@@ -107,9 +107,9 @@ Pair<Box<T>, i32>               Pair<Box<◇>, i32>               2
 
 ### 名称来源
 
-结构精度只在**接口来源已经固定**的前提下比较候选实现。当两个不同的 trait 都提供了同名方法时，即使其中一份实现头写得更加具体，也不按结构精度替调用者选出赢家；跨 trait 同名消歧始终要求显式 `.as(TraitExpr)` 视角。
+结构精度只在接口来源固定后比较同一实例的候选实现。同组多个不同来源适用时须显式消歧。
 
-对于未限定的 comptime 成员查找，编译器先依据[pure comptime 来源优先级](../comptime/the-comptime-phases-of-traits.md#同名方法的-comptime-来源优先级)确定接口来源：这是一条跨来源的阶段分层规则，先在 `pure comptime trait` 层寻找唯一来源，不会把较粗的 `pure comptime trait` 实现头与另一普通 trait 的较精确实现头混进同一个结构精度排序中比较。一旦接口来源通过该阶段规则固定下来，本章关于未决阻塞、缺相检查与同精度冲突的全部规则照常适用。关于接收者视角切换与自动解引用路径的次序，见[接收者适配](../type/receiver-adaptation.md)。
+[成员查找](../comptime/the-comptime-phases-of-traits.md)先固定完整来源。例如运行时调用在 comptime trait 中找到运行时 `fn` 后，仍需要 `comptime impl` 兑现该接口。按调用者阶段筛选实现会错误地丢失这份证据。
 
 ## 常见示例
 
@@ -500,7 +500,7 @@ fn only(value: T) -> T where T :- SingleBool { value }
 | 缓存层级 | 缓存键核心维度 | 必须触发失效的事件 |
 |---|---|---|
 | 候选集合缓存 | 实现世界版本、目标 trait 声明（或开放标记）、归一化主体结构键 | 新增/移除 `impl` 或 `impl use` 挂载、新增 `derive` 产物、`meta.List<Type>` 表示元数据变化 |
-| 实现选择缓存 | 完整归一化接口实例、目标 phase、主体形态、上下文类型等式与 `requires` 约束、替换状态 | 上述全部事件、关联项定义变更、查询推断变量获得新赋值、特化可覆盖性状态改变 |
+| 实现选择缓存 | 完整归一化接口实例、声明种类、主体形态、上下文类型等式与 `requires` 约束、替换状态 | 上述全部事件、关联项定义变更、查询推断变量获得新赋值、特化可覆盖性状态改变 |
 
 - **结构哈希不替代逻辑相等**：缓存查表可以使用 `Eq`/`Hash` 加速定位，但不能用语法或哈希相等替代类型系统定义的逻辑等式判定。
 

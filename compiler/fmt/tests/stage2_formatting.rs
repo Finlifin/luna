@@ -30,7 +30,7 @@ fn canonical_modifiers_and_attributes() {
 ^align(16)
 inline pure pub unsafe fn compute(x:i32)->i32{x + 1}
 
-pub pure comptime trait MetaTrait {
+pub comptime trait MetaTrait {
     assoc Out: Type;
 }
 
@@ -44,7 +44,7 @@ pub pure inline unsafe fn compute(x: i32) -> i32 {
     x + 1
 }
 
-pub pure comptime trait MetaTrait {
+pub comptime trait MetaTrait {
     assoc Out: Type;
 }
 

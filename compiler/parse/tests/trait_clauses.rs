@@ -128,10 +128,10 @@ fn infix_spacing_diagnostics_preserve_prefix_types_and_statement_boundaries() {
 }
 
 #[test]
-fn comptime_only_trait_is_a_paired_declaration_modifier() {
+fn trait_kind_and_safety_are_independent_of_purity() {
     for source in [
-        "pure comptime trait Stage {}",
-        "pub pure comptime trait Stage :- Parent + Other where T { comptime fn run(self)->T; }",
+        "comptime trait Stage {}",
+        "pub comptime trait Stage :- Parent + Other where T { comptime fn run(self)->T; }",
     ] {
         let (ast, mut root) = declaration(source).unwrap();
         if ast.get_node_kind(root) == Some(NodeKind::Pub) {
@@ -141,8 +141,16 @@ fn comptime_only_trait_is_a_paired_declaration_modifier() {
         let inner = ast.get_children(root)[1];
         assert_eq!(ast.get_node_kind(inner), Some(NodeKind::TraitDef));
     }
+    let (ast, root) = declaration("comptime unsafe trait Marker {}").unwrap();
+    let inner = ast.get_children(root)[1];
+    assert_eq!(
+        ast.get_node_kind(ast.get_children(inner)[1]),
+        Some(NodeKind::TraitDef)
+    );
     for source in [
-        "comptime trait Stage {}",
+        "pure comptime trait Stage {}",
+        "comptime comptime trait Stage {}",
+        "comptime unsafe unsafe trait Stage {}",
         "pure trait Stage {}",
         "comptime pure trait Stage {}",
         "pure pure comptime trait Stage {}",

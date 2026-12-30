@@ -2398,7 +2398,44 @@ fn lower_unop(op: hir::UnOp) -> OwnedUnOp {
 /// ignoring absolute source byte offsets so whitespace/comment edits preserve Early Cutoff.
 pub fn hash_owned_item(file: &OwnedFileHir, item: &OwnedItem) -> ([u8; 16], [u8; 16], u32) {
     let mut hh = Sha256::new();
-    hh.update(b"fcu-src-header-v1:");
+    hh.update(b"fcu-src-header-v2:");
+    let mut hash_attrs = |attrs: &[OwnedAttr]| {
+        hh.update(&(attrs.len() as u32).to_le_bytes());
+        for attr in attrs {
+            let key = attr.config_key.as_deref().unwrap_or_default();
+            hh.update(&(key.len() as u32).to_le_bytes());
+            hh.update(key.as_bytes());
+            hash_expr(&mut hh, file, attr.value);
+        }
+    };
+    if let Some(attrs) = file
+        .decl_to_item
+        .get(&item.decl_id)
+        .and_then(|idx| file.item_attrs.get(idx))
+    {
+        hash_attrs(attrs);
+    }
+    match &item.kind {
+        OwnedItemKind::Struct(s) | OwnedItemKind::Union(s) => {
+            for f in &s.fields {
+                hash_attrs(
+                    file.member_attrs
+                        .get(&(item.owner_raw, f.local_id))
+                        .map_or(&[], Vec::as_slice),
+                );
+            }
+        }
+        OwnedItemKind::Enum(e) => {
+            for v in &e.variants {
+                hash_attrs(
+                    file.member_attrs
+                        .get(&(item.owner_raw, v.local_id))
+                        .map_or(&[], Vec::as_slice),
+                );
+            }
+        }
+        _ => {}
+    }
     hh.update(item.name.as_bytes());
     hh.update(&[item.is_public as u8]);
     for wu in &item.where_uses {
@@ -2818,6 +2855,28 @@ fn hash_expr(h: &mut Sha256, file: &OwnedFileHir, id: OwnedExprId) -> u32 {
                     h.update(s.as_bytes());
                 }
             }
+        }
+        OwnedExprKind::Object(entries) => {
+            h.update(&[0xf1]);
+            h.update(&(entries.len() as u32).to_le_bytes());
+            for entry in entries {
+                let (key, value) = match entry {
+                    OwnedObjectEntry::Property(key, value, _) => (key.as_str(), value),
+                    OwnedObjectEntry::Value(value) => ("", value),
+                };
+                h.update(&(key.len() as u32).to_le_bytes());
+                h.update(key.as_bytes());
+                w += hash_expr(h, file, *value);
+            }
+        }
+        OwnedExprKind::Attributed(prefix, target) => {
+            h.update(&[0xf2]);
+            w += hash_expr(h, file, *prefix);
+            w += hash_expr(h, file, *target);
+        }
+        OwnedExprKind::TakeAttribute(target) => {
+            h.update(&[0xf3]);
+            w += hash_expr(h, file, *target);
         }
         OwnedExprKind::Unit => h.update(&[2]),
         OwnedExprKind::Null => h.update(&[3]),

@@ -17,7 +17,7 @@
 
 2. **禁止裸附官方 key（含定义作用域 `.id expr` configuration），必须经 `attrs` 包装**：
    - 定义作用域内的 `configuration`（`.id expr`，例如早期结构体内部的 `.packed true` 写法）本质上是裸键附着语法；因此，**所有官方属性一律不再使用定义作用域 `.id expr`（configuration）或 `^{ __flurry_...: ... }` 裸对象形式直接定义或附着**。
-   - 所有官方属性必须通过内置包 `attrs` 暴露的公开常量或 `pure comptime fn` 构造器附着，例如 `^attrs.abi(.c)`、`^attrs.packed.byte`、`^attrs.packed.bit`、`^attrs.comptime_phase`、`^attrs.effects.direct_passing`、`^attrs.metadata(...)`、`^attrs.stable_since(...)`。
+   - 所有官方属性必须通过内置包 `attrs` 暴露的公开常量或 `pure comptime fn` 构造器附着，例如 `^attrs.abi(.c)`、`^attrs.packed.byte`、`^attrs.packed.bit`、`^attrs.effects.direct_passing`、`^attrs.metadata(...)`、`^attrs.stable_since(...)`。
    - 通过 `attrs` 包封装带来两项直接收益：构造器在编译期即可完成参数类型检查与合法值构造；同时，社区代码依赖的是稳定公开 API，而非编译器内部的私有键拼写。
    - **唯一例外**：仅 `library/attrs/` 的内部实现模块与编译器对应的属性消费者允许直接引用 `__flurry_*` 内部键名。
 
@@ -63,14 +63,22 @@
 | `__flurry_align` | `attrs.layout.align(bytes: usize)` | `usize`（2 的幂，且 `<= 2^29`） | 为结构体、枚举、`newtype` 或结构体字段指定最小对齐字节数（不得与紧凑布局混用，不得使用配置点语法） |
 | `__flurry_volatile` | `attrs.mem.volatile`、`attrs.volatile` | `bool` | 易失内存／MMIO 访问控制（`struct`/`newtype`/字段级 `load volatile`/`store volatile` 与纯度 P0 降级；禁止安全区投影逃逸普通 `*T`，见下文 DR-0015） |
 
-### Trait 相、效应、ABI 与纯度
+### 构造与组合
+
+版本化注册表为每个公开保留键指定唯一的 builtin ID 和载荷契约。只有受控绑定可以创建官方条目。拒绝经字面量、配置、动态键、具名实参收集、记录转换、生成代码以及 `set`、`replaced` 等对象编辑写入保留键。读取键名不授予写权限。复制、切片、拼接、移除和转发完整条目保留幸存值。替换条目须通过构造器，在新目标上重新检查。位置不参与值身份。独占的声明绑定不进入反射对象。
+
+先检查每次出现，再组合结果。每个目标上，官方单值与标记只允许出现一次，经别名重复也要标明两处报错。元数据遵循普通本地覆盖。目标特性累积并检查蕴含与冲突。规则、pass 和调度器按定义作用域与源码顺序追加，保留重复。例如依次书写前缀 A、B，执行顺序为 A、B，反射则对同键只保留 A。
+
+仅指定的策略沿包、外层模块、内层模块、定义继承。模块默认值仅对适用的子项生效。导入、调用、挂载和泛型使用点不转移策略。不支持的目标能力明确报错。验收产物时核实实际栈帧大小，以及裸函数无自动序言与尾声的要求。
+
+### 接收者、效应、ABI 与纯度
 
 | 规范内部键名 | `attrs` 公开包装入口 | 值域 | 消费方与现状 |
 | --- | --- | --- | --- |
-| `__flurry_comptime_phase` | `attrs.comptime_phase`（`attrs.prelude`） | `bool` | trait 成员阶段检查（单 trait 两相策略中标注 comptime phase 成员） |
+| `__flurry_value_receiver` | `attrs.purity.value_receiver` | `bool` | 将运行时 trait 中 `pure fn` 的 `*self` 直接内容视作只读值输入。实现继承此义务，调用者计入该读取，跟随所存指针另需证据。 |
 | `__flurry_direct_passing` | `attrs.effects.direct_passing` | `bool` | 零参非 `async` 直接传递效应检查 |
 | `__flurry_effect_strategy` | `attrs.effects.stack_strategy(mode: Symbol)` | `Symbol`（`.bounded_pool` \| `.guarded_pool` \| `.inline_frame`） | 效应或函数的栈分配与内联策略声明 |
-| `__flurry_abi` | `attrs.abi(name: Symbol)`（`attrs.prelude`） | `Symbol` | 函数调用约定（如 `^attrs.abi(.c)`，含 C wrapper/trampoline 降码） |
+| `__flurry_abi` | `attrs.abi(name: Symbol)` | `Symbol` | 目标平台支持的运行时函数与函数类型约定，或结构体与联合体的 `.c` 表示。 |
 | `__flurry_purity` | `attrs.purity.{p0, p1, p2, p3, p4, p5}` | `Symbol`（`.p0` \| `.p1` \| `.p2` \| `.p3` \| `.p4` \| `.p5`） | 运行时函数纯度层级约束（P0–P5 编译期纯度与终止／无 trap 检查） |
 
 ### 编译提示、流水线投影与代码生成
@@ -108,8 +116,8 @@
 
 | 组合策略 | 典型属性 | 语义规则 |
 | --- | --- | --- |
-| 单值覆写（`package -> mod -> item`） | `project`、`profile`、`joint_ra_sched`、`hydrate_group`、`section`、`align_section` | 更内层的声明替换外层设置；同一声明上重复互斥投影（如同时标注两个 `project`）报 `E8301` |
-| 有序追加（`package -> mod -> item`） | `with_rules`、`with_pass`、`schedule` | 外层项在前、内层项在后形成有序管线清单，并纳入缓存与增量构建哈希（如 `augment_hash`） |
+| 单值覆写（`package -> mod -> item`） | `project`、`profile`、`joint_ra_sched`、`multiversion`、`hydrate_group`、`section`、`align_section` | 更内层的声明替换外层设置；同一声明上重复互斥投影（如同时标注两个 `project`）报 `E8301` |
+| 有序追加（`package -> mod -> item`） | `with_rules`、`with_pass`、`schedule` | 外层项在前、内层项在后，同层按源码顺序保留重复项形成有序管线清单，并纳入缓存与增量构建哈希（如 `augment_hash`） |
 | 单调收紧（`mod -> item` 交集） | `codegen.max_frame` | 内层只能维持或收紧外层给出的上界；试图在内层放宽栈帧上限报 `E8306` |
 
 ---

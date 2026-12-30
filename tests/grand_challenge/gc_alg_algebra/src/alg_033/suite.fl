@@ -1,4 +1,4 @@
-use alg_033.{Extrapolate, MOD, Recurrence, RecurrenceErr, Solver}
+use alg_033.{ComptimeExtrapolate, Extrapolate, MOD, Recurrence, RecurrenceErr, Solver}
 use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
 use meta;
 use prng.Random;

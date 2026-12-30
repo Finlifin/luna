@@ -8,7 +8,7 @@
 |---|---|---|
 | builtin | `primitives.fl`、`bindings.fl`、`types/`、`protocols/`、`numeric/`、`text_impl/` | `mem/`、`protocols/capabilities/` |
 | meta | `data/`、`definitions/`、`numeric/` | `reflection/`、`ast/`、`macros/`、`code/`、`types/`、`compilation/`、`runtime/`、`diagnostics/` |
-| attrs | `calling_convention/`、`staging/` | `layout/`、`effects/`、`compilation/`、`derivation/`、`quote_fn_template/` |
+| attrs | `calling_convention/` | `layout/`、`effects/`、`compilation/`、`derivation/`、`quote_fn_template/` |
 | build | `info/` | `package/`、`targets/`、`tasks/`、`generated/`、`util/` |
 | std | 根与显式 prelude、`io_impl/`、`fmt_impl/`、`fs_impl/`、`mem_impl/`、`collections_impl/`、`string_impl/`、`time_impl/`、`process_impl/`、`platform/` | `runtime/`、`sync/`（含高级构建/时钟/进程扩展） |
 | verification | `bindings.fl`、`memory.fl`、`contracts.fl`、`lib.fl` | 高级 OSL 证明库与引理辅助，见该包 README |
@@ -32,7 +32,7 @@
   `meta/types/bindings.fl` 提供独立于这些操作的基础域绑定；Object 在此绑定一次，
   attrs 与 build 均通过公开 `meta.Object` 导入。
   Object、整数操作、StructBuilder、EnumBuilder 的根入口保持可用。
-- `attrs.abi`、`attrs.comptime_phase` 由领域实现再导出；build 的 mode、target、
+- `attrs.abi` 由领域实现再导出；build 的 mode、target、
   package_metadata 及相应类型由 `info/` 再导出。
 - 非 std 包的 prelude 默认导入规则不变，std.prelude 仍需显式导入。
 

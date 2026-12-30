@@ -39,7 +39,7 @@ use numeric.ordering.ComptimeTotalOrd;
     explicitly and still validate equality after hash collisions.
 -}
 ^lang_comptime_eq
-pub pure comptime trait ComptimeEq where .Rhs: Type = Self {
+pub comptime trait ComptimeEq where .Rhs: Type = Self {
     comptime fn eq(self, other: Rhs) -> bool;
     comptime fn ne(self, other: Rhs) -> bool = not self.as(ComptimeEq<.Rhs = Rhs>).eq(other);
 }
@@ -49,113 +49,113 @@ where
     T: builtin.Type,
     requires builtin.Type.predicates.is_integer(T),
 {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self == other
     }
 }
 
 comptime impl ComptimeEq for u8 {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self == other
     }
 }
 
 comptime impl ComptimeEq for u16 {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self == other
     }
 }
 
 comptime impl ComptimeEq for u32 {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self == other
     }
 }
 
 comptime impl ComptimeEq for u64 {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self == other
     }
 }
 
 comptime impl ComptimeEq for u128 {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self == other
     }
 }
 
 comptime impl ComptimeEq for i8 {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self == other
     }
 }
 
 comptime impl ComptimeEq for i16 {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self == other
     }
 }
 
 comptime impl ComptimeEq for i32 {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self == other
     }
 }
 
 comptime impl ComptimeEq for i64 {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self == other
     }
 }
 
 comptime impl ComptimeEq for i128 {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self == other
     }
 }
 
 comptime impl ComptimeEq for void {
-    comptime fn eq(self, other: Self) -> bool = true;
+    pure comptime fn eq(self, other: Self) -> bool = true;
 }
 
 comptime impl ComptimeEq for bool {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self == other
     }
 }
 
 comptime impl ComptimeEq for char {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self == other
     }
 }
 
 comptime impl ComptimeEq for Symbol {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self == other
     }
 }
 
 comptime impl ComptimeEq for usize {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self == other
     }
 }
 
 comptime impl ComptimeEq for isize {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self == other
     }
 }
 
 comptime impl ComptimeEq for str {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self == other
     }
 }
 
 comptime impl ComptimeEq for Integer {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self == other
     }
 }
@@ -194,7 +194,7 @@ comptime impl ComptimeEq for Bound<T> where T :- ComptimeEq {
 }
 
 comptime impl ComptimeEq for RangeFull {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         true
     }
 }

@@ -185,7 +185,7 @@ pub use reflection_items.{
     ModuleInfo,
     ParamInfo,
     TraitInfo,
-    TraitPhaseKind,
+    TraitKind,
     TupleInfo,
     UnionFieldInfo,
     UnionInfo,

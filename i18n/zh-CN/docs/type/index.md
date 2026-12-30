@@ -60,7 +60,7 @@ refinement_type -> refines { expr } expr
 | 编译器具体能证明什么？ | [原子目录](propositional-constraints/atoms.md)、[理论求解器](propositional-constraints/theory-solvers.md)、[组合与诊断](propositional-constraints/solver-protocol.md) | 可判定理论片段、三值结果（成立/否定/Unknown）与预算诊断 |
 | 类型模式能够观察什么？ | [类型模式](type-patterns.md)、[出现位置事实](propositional-constraints/occurrence-typing.md) | 保留范式头解构、单引号表达式匹配、流敏感事实细化 |
 | 字段、大小与表示怎样查询？ | [类型反射与布局](reflection-and-layout.md) | 结构查询图与表示查询图分离、事务性构造、按值环检测 |
-| 成员从哪里来，三个反身代词指什么？ | [成员投影与来源](member-projection.md)、[Self / Itself / itself](self-reference.md) | 定义端来源固定、`pure comptime trait` 优先级与三代词精确指称 |
+| 成员从哪里来，三个反身代词指什么？ | [成员投影与来源](member-projection.md)、[Self / Itself / itself](self-reference.md) | 定义端来源固定、`comptime trait` 优先级与三代词精确指称 |
 | 为什么有些调用会自动取址或转换？ | [接收者适配与隐式转换](receiver-adaptation.md) | 视角—解引用—实现精度三层次序、字段指针与 `Copy` 目标引导读取 |
 | 实现参数如何恢复，运行时依赖如何交付？ | [替换与运行时依赖交付](substitution-inference.md)、[Trait 总览](../traits/index.md) | 替换来源一致性、开放实现视角绑定与环境取得计划 |
 | 怎样定义数据？ | [struct](user-defined-types/structs.md)、[enum](user-defined-types/enums.md)、[union](user-defined-types/unions.md)、[newtype 与 alias](user-defined-types/newtype-and-typealias.md) | 名义记录、标签联合、无标签联合及表示透明/隔离包装 |

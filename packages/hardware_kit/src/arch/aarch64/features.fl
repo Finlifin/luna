@@ -1,5 +1,5 @@
 -- LLVM 21.1.8 processor data. See LICENSE-LLVM.
-use model.feature_set.{FeatureSet, close}
+use model.feature_set.{FeatureDependencies, FeatureSet, close}
 use std.prelude.*;
 
 -- Declaration order follows the MC feature enumeration. String spellings
@@ -1220,6 +1220,10 @@ impl Flag {
             _ => [],
         }
     }
+}
+
+comptime impl FeatureDependencies for Flag {
+    pure comptime fn dependencies(self) -> meta.List<Self> = self.implies();
 }
 
 pub pure comptime fn flags(selected: meta.List<Flag>) -> FeatureSet = close<Flag>(selected);

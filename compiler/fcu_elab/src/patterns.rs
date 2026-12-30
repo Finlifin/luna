@@ -12,8 +12,8 @@ use body_ir::{
 };
 use comptime_vm::decode_nominal_variants;
 use fcu::{
-    DeclFlags, DeclId, DeclKind, ElabError, ElabResult, OptDeclId, OptSymId, OptTermId, PurityTier,
-    SourceSpan, TermId, TypeRef,
+    BuiltinAttrId as Anchor, DeclFlags, DeclId, DeclKind, ElabError, ElabResult, OptDeclId,
+    OptSymId, OptTermId, PurityTier, SourceSpan, TermId, TypeRef,
 };
 use pattern_automata::{
     BitSegmentPattern, BitValue, BitVecPattern, CompileBudget, DagNode, DecisionDag, EnumType,
@@ -358,7 +358,7 @@ fn with_place_step<R>(
 }
 
 /// Returns `true` iff `decl` is statically declared pure / read-only observation-stable
-/// (`pure fn`, `pure case`, `comptime fn`, `TermData::PureFunction`, or declared
+/// (`pure fn`, `pure case`, `TermData::PureFunction`, or declared
 /// `PurityTier >= P3` via `^attrs.purity.p3..p5`). `fcu_verify` enforces that every such
 /// declaration actually satisfies its declared tier (`P3` readonly argument memory with zero
 /// writes/globals/I/O/effects, or `P4`/`P5` value-pure).
@@ -368,7 +368,7 @@ pub(crate) fn is_decl_pure_for_pattern_view(
     decl: DeclId,
 ) -> bool {
     if let Some(meta) = elab.pt.fcu.decls.meta(decl) {
-        if meta.flags.contains(DeclFlags::IS_PURE) || meta.flags.contains(DeclFlags::IS_COMPTIME) {
+        if meta.flags.contains(DeclFlags::IS_PURE) {
             return true;
         }
     }
@@ -383,7 +383,8 @@ pub(crate) fn is_decl_pure_for_pattern_view(
         let mut cur = sig.sig;
         for _ in 0..8 {
             match elab.pool().view(cur) {
-                TermData::PureFunction(_) | TermData::ComptimeFunction(_) => return true,
+                TermData::PureFunction(_) => return true,
+                TermData::ComptimeFunction(inner) => cur = inner,
                 TermData::UnsafeFunction(inner)
                 | TermData::AbiFunction { inner, .. }
                 | TermData::NormalFormFunction { inner, .. } => cur = inner,
@@ -6049,64 +6050,38 @@ fn find_protocol_impl(
     want_comptime: bool,
     required_method: &str,
 ) -> Option<(DeclId, fcu::ImplHeaderData, SmallVec<[TermId; 8]>, DeclId)> {
-    if target_ty == TermId::ANY_TYPE
-        || matches!(
-            elab.pool().view(target_ty),
-            TermData::Bound { .. } | TermData::Rigid { .. }
-        )
-    {
-        return None;
-    }
+    let selected = select_view_impl(exec, elab, trait_decl, target_ty, want_comptime)?;
+    let hdr = elab
+        .pt
+        .ensure_impl_header(selected.impl_decl, exec)
+        .ok()
+        .copied()?;
+    let method = find_impl_method(elab, &hdr, required_method)?;
+    let matched = selected.subst_args.iter().map(|tr| tr.core).collect();
+    Some((selected.impl_decl, hdr, matched, method))
+}
+
+/// View methods and their stability witnesses both pass through the ordinary
+/// capability solver. Scanning a bucket would miss constraints and mounts.
+fn select_view_impl(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    trait_decl: DeclId,
+    target_ty: TermId,
+    comptime: bool,
+) -> Option<fcu_tyres::SelectedImpl> {
     let subj_core = match elab.pool().view(target_ty) {
         TermData::Pointer(inner) => inner,
         _ => target_ty,
     };
-    let head = elab
-        .pt
-        .fcu
-        .canonicalize_type_head(fcu_tyres::type_head_key_of_term(elab.pool(), subj_core));
-    let mut cands = elab.pt.fcu.impl_index.lookup_bucket(trait_decl, head);
-    for b in elab.pt.fcu.impl_index.lookup_blankets(trait_decl) {
-        if !cands.contains(&b) {
-            cands.push(b);
-        }
+    if subj_core == TermId::ANY_TYPE {
+        return None;
     }
-    let mut fallback: Option<(DeclId, fcu::ImplHeaderData, SmallVec<[TermId; 8]>, DeclId)> = None;
-    for impl_decl in cands {
-        if elab.pt.fcu.decls.is_negative_impl(impl_decl) {
-            continue;
-        }
-        let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec).copied() else {
-            continue;
-        };
-        let phase_ok = if want_comptime {
-            matches!(hdr.phase, fcu::ImplPhase::Comptime | fcu::ImplPhase::Both)
-        } else {
-            matches!(hdr.phase, fcu::ImplPhase::Runtime | fcu::ImplPhase::Both)
-        };
-        let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
-        let subj_ok = hdr.subject == subj_core
-            || crate::sigs::match_impl_subject_pattern_sigs(
-                elab.pt.fcu,
-                elab.tid(),
-                hdr.subject,
-                subj_core,
-                &mut matched,
-            );
-        if !subj_ok {
-            continue;
-        }
-        let Some(m_decl) = find_impl_method(elab, &hdr, required_method) else {
-            continue;
-        };
-        if phase_ok {
-            return Some((impl_decl, hdr, matched, m_decl));
-        }
-        if fallback.is_none() {
-            fallback = Some((impl_decl, hdr, matched, m_decl));
-        }
+    let subject = elab.inf.frozen(TypeRef::from_closed(subj_core));
+    match crate::exprs::select_protocol_impl(exec, elab, trait_decl, subject, &[], comptime) {
+        fcu_tyres::ImplSelection::Selected(s) => Some(s),
+        _ => None,
     }
-    fallback
 }
 
 fn has_marker_trait_impl(
@@ -6115,40 +6090,8 @@ fn has_marker_trait_impl(
     marker_trait: Option<DeclId>,
     target_ty: TermId,
 ) -> bool {
-    let Some(tr) = marker_trait else {
-        return false;
-    };
-    let subj_core = match elab.pool().view(target_ty) {
-        TermData::Pointer(inner) => inner,
-        _ => target_ty,
-    };
-    let head = elab
-        .pt
-        .fcu
-        .canonicalize_type_head(fcu_tyres::type_head_key_of_term(elab.pool(), subj_core));
-    let mut cands = elab.pt.fcu.impl_index.lookup_bucket(tr, head);
-    cands.extend(elab.pt.fcu.impl_index.lookup_blankets(tr));
-    for impl_decl in cands {
-        if elab.pt.fcu.decls.is_negative_impl(impl_decl) {
-            continue;
-        }
-        let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec).copied() else {
-            continue;
-        };
-        let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
-        if hdr.subject == subj_core
-            || crate::sigs::match_impl_subject_pattern_sigs(
-                elab.pt.fcu,
-                elab.tid(),
-                hdr.subject,
-                subj_core,
-                &mut matched,
-            )
-        {
-            return true;
-        }
-    }
-    false
+    let comptime = in_comptime_pattern_ctx(elab);
+    marker_trait.is_some_and(|tr| select_view_impl(exec, elab, tr, target_ty, comptime).is_some())
 }
 
 fn resolve_impl_assoc_type(
@@ -6157,31 +6100,21 @@ fn resolve_impl_assoc_type(
     impl_hdr: &fcu::ImplHeaderData,
     matched_args: &[TermId],
     scrutinee_ty: TypeRef,
-    primary_name: &str,
-    fallback_name: Option<&str>,
+    name: &str,
     default_ty: TermId,
 ) -> TermId {
     let assoc_decls = fcu_tyres::decode_decl_slice(elab.pool(), impl_hdr.assoc_recipes);
-    let names = [Some(primary_name), fallback_name];
-    for name_opt in names {
-        let Some(name) = name_opt else { continue };
-        let sym = elab.intern_sym(name);
-        for &ad in &assoc_decls {
-            if elab.pt.fcu.decls.meta(ad).is_some_and(|m| m.name == sym) {
-                if let Ok(recipe) = elab.pt.ensure_trait_assoc(ad, exec) {
-                    if let Some(mut eq) = recipe.equation_term.get() {
-                        if !matched_args.is_empty() {
-                            eq = semantic_pool::subst_term(
-                                elab.pool(),
-                                elab.tid(),
-                                eq,
-                                0,
-                                matched_args,
-                            );
-                        }
-                        if eq != TermId::ANY_TYPE {
-                            return eq;
-                        }
+    let sym = elab.intern_sym(name);
+    for &ad in &assoc_decls {
+        if elab.pt.fcu.decls.meta(ad).is_some_and(|m| m.name == sym) {
+            if let Ok(recipe) = elab.pt.ensure_trait_assoc(ad, exec) {
+                if let Some(mut eq) = recipe.equation_term.get() {
+                    if !matched_args.is_empty() {
+                        eq =
+                            semantic_pool::subst_term(elab.pool(), elab.tid(), eq, 0, matched_args);
+                    }
+                    if eq != TermId::ANY_TYPE {
+                        return eq;
                     }
                 }
             }
@@ -6222,36 +6155,6 @@ fn build_pattern_recv(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
-fn eval_pattern_view_field_type(
-    exec: &FcuElabExecutor,
-    elab: &mut UnitElab<'_, '_, '_>,
-    impl_decl: DeclId,
-    impl_hdr: &fcu::ImplHeaderData,
-    matched_args: &[TermId],
-    scrutinee_ty: TypeRef,
-    field_sym: fcu::SymId,
-    is_comptime: bool,
-) -> ElabResult<Option<TermId>> {
-    let (primary, fallback) = if is_comptime {
-        ("FieldTypeComptime", "FieldType")
-    } else {
-        ("FieldType", "FieldTypeComptime")
-    };
-    eval_pattern_view_symbol_type_fn(
-        exec,
-        elab,
-        impl_decl,
-        impl_hdr,
-        matched_args,
-        scrutinee_ty,
-        field_sym,
-        primary,
-        fallback,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 fn eval_pattern_view_symbol_type_fn(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -6260,22 +6163,13 @@ fn eval_pattern_view_symbol_type_fn(
     matched_args: &[TermId],
     scrutinee_ty: TypeRef,
     field_sym: fcu::SymId,
-    primary_assoc: &str,
-    fallback_assoc: &str,
+    assoc_name: &str,
 ) -> ElabResult<Option<TermId>> {
-    let assoc_decls = fcu_tyres::decode_decl_slice(elab.pool(), impl_hdr.assoc_recipes);
-    let target_names: [&str; 2] = [primary_assoc, fallback_assoc];
-    let mut found_assoc: Option<DeclId> = None;
-    'outer: for name in target_names {
-        let sym = elab.intern_sym(name);
-        for &ad in &assoc_decls {
-            if elab.pt.fcu.decls.meta(ad).is_some_and(|m| m.name == sym) {
-                found_assoc = Some(ad);
-                break 'outer;
-            }
-        }
-    }
-    let Some(assoc_decl) = found_assoc else {
+    let sym = elab.intern_sym(assoc_name);
+    let Some(assoc_decl) = fcu_tyres::decode_decl_slice(elab.pool(), impl_hdr.assoc_recipes)
+        .into_iter()
+        .find(|&ad| elab.pt.fcu.decls.meta(ad).is_some_and(|m| m.name == sym))
+    else {
         return Ok(None);
     };
     let Some((a_file, a_item)) = exec.load_decl_hir(elab.pt.fcu, assoc_decl) else {
@@ -6500,8 +6394,9 @@ fn try_elaborate_list_pattern_view(
     }
     let in_ct = in_comptime_pattern_ctx(elab);
 
-    // 1. Check finite `ListPatternView` (or comptime `ComptimeListPatternView` for `meta.List<T>`).
+    // Check only the finite protocol selected for this pattern context.
     let mut finite_match: Option<(
+        DeclId,
         fcu::ImplHeaderData,
         SmallVec<[TermId; 8]>,
         DeclId,
@@ -6511,20 +6406,16 @@ fn try_elaborate_list_pattern_view(
         bool,
     )> = None;
 
-    if let Some(lp_trait) = elab.pt.fcu.protocols.list_pattern_trait {
-        let (len_name, elem_name, rest_name) = if in_ct {
-            (
-                "list_pattern_view_get_len_comptime",
-                "list_pattern_view_get_element_comptime",
-                "list_pattern_view_rest_comptime",
-            )
-        } else {
-            (
-                "list_pattern_view_get_len",
-                "list_pattern_view_get_element",
-                "list_pattern_view_rest",
-            )
-        };
+    if let Some(lp_trait) = elab.pt.fcu.protocols.trait_decl(if in_ct {
+        Anchor::LangComptimeListPatternView
+    } else {
+        Anchor::LangListPatternView
+    }) {
+        let (len_name, elem_name, rest_name) = (
+            "list_pattern_view_get_len",
+            "list_pattern_view_get_element",
+            "list_pattern_view_rest",
+        );
         if let Some((_imp_d, hdr, matched, len_m)) =
             find_protocol_impl(exec, elab, lp_trait, scrutinee_ty.core, in_ct, len_name)
         {
@@ -6533,48 +6424,23 @@ fn try_elaborate_list_pattern_view(
                 let is_stable = has_marker_trait_impl(
                     exec,
                     elab,
-                    elab.pt.fcu.protocols.stable_list_pattern_trait,
+                    elab.pt.fcu.protocols.trait_decl(if in_ct {
+                        Anchor::LangComptimeStableListPatternView
+                    } else {
+                        Anchor::LangStableListPatternView
+                    }),
                     scrutinee_ty.core,
                 );
-                finite_match = Some((hdr, matched, len_m, elem_m, rest_m, in_ct, is_stable));
-            }
-        }
-    }
-
-    // Comptime fallback: `meta.ComptimeListPatternView` (e.g. `meta.List<T>`) uses value-self
-    // `list_pattern_view_get_len` / `list_pattern_view_get_element` / `list_pattern_view_rest`.
-    if finite_match.is_none() && in_ct {
-        let len_sym = elab.intern_sym("list_pattern_view_get_len");
-        let target_inf = elab.inf.frozen(scrutinee_ty);
-        if let Some(len_m) =
-            crate::exprs::find_trait_method_for_receiver(exec, elab, target_inf, len_sym)
-        {
-            if let Some(imp_d) = elab.pt.fcu.decls.meta(len_m).and_then(|m| m.parent.get())
-                && let Ok(hdr) = elab.pt.ensure_impl_header(imp_d, exec).copied()
-            {
-                let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
-                let subj_core = match elab.pool().view(scrutinee_ty.core) {
-                    TermData::Pointer(inner) => inner,
-                    _ => scrutinee_ty.core,
-                };
-                let _ = crate::sigs::match_impl_subject_pattern_sigs(
-                    elab.pt.fcu,
-                    elab.tid(),
-                    hdr.subject,
-                    subj_core,
-                    &mut matched,
-                );
-                if let Some(elem_m) = find_impl_method(elab, &hdr, "list_pattern_view_get_element")
-                {
-                    let rest_m = find_impl_method(elab, &hdr, "list_pattern_view_rest");
-                    finite_match = Some((hdr, matched, len_m, elem_m, rest_m, true, true));
-                }
+                finite_match = Some((
+                    lp_trait, hdr, matched, len_m, elem_m, rest_m, in_ct, is_stable,
+                ));
             }
         }
     }
 
     // 2. Otherwise check `ListPatternViewEndless`.
     let mut endless_match: Option<(
+        DeclId,
         fcu::ImplHeaderData,
         SmallVec<[TermId; 8]>,
         DeclId,
@@ -6583,16 +6449,13 @@ fn try_elaborate_list_pattern_view(
         bool,
     )> = None;
     if finite_match.is_none()
-        && let Some(endless_trait) = elab.pt.fcu.protocols.list_pattern_endless_trait
-    {
-        let (elem_name, rest_name) = if in_ct {
-            (
-                "list_pattern_view_get_element_comptime",
-                "list_pattern_view_rest_comptime",
-            )
+        && let Some(endless_trait) = elab.pt.fcu.protocols.trait_decl(if in_ct {
+            Anchor::LangComptimeListPatternViewEndless
         } else {
-            ("list_pattern_view_get_element", "list_pattern_view_rest")
-        };
+            Anchor::LangListPatternViewEndless
+        })
+    {
+        let (elem_name, rest_name) = ("list_pattern_view_get_element", "list_pattern_view_rest");
         if let Some((_imp_d, hdr, matched, elem_m)) = find_protocol_impl(
             exec,
             elab,
@@ -6605,10 +6468,22 @@ fn try_elaborate_list_pattern_view(
             let is_stable = has_marker_trait_impl(
                 exec,
                 elab,
-                elab.pt.fcu.protocols.stable_list_pattern_endless_trait,
+                elab.pt.fcu.protocols.trait_decl(if in_ct {
+                    Anchor::LangComptimeStableListPatternViewEndless
+                } else {
+                    Anchor::LangStableListPatternViewEndless
+                }),
                 scrutinee_ty.core,
             );
-            endless_match = Some((hdr, matched, elem_m, rest_m, in_ct, is_stable));
+            endless_match = Some((
+                endless_trait,
+                hdr,
+                matched,
+                elem_m,
+                rest_m,
+                in_ct,
+                is_stable,
+            ));
         }
     }
 
@@ -6625,22 +6500,9 @@ fn try_elaborate_list_pattern_view(
         rest_m_opt,
         is_value_self,
         is_stable_marker,
-    ) = if let Some((h, m, lm, em, rm, ivs, st)) = finite_match {
-        (
-            elab.pt
-                .fcu
-                .protocols
-                .list_pattern_trait
-                .unwrap_or(DeclId(0)),
-            h,
-            m,
-            Some(lm),
-            em,
-            rm,
-            ivs,
-            st,
-        )
-    } else if let Some((h, m, em, rm, ivs, st)) = endless_match {
+    ) = if let Some((d, h, m, lm, em, rm, ivs, st)) = finite_match {
+        (d, h, m, Some(lm), em, rm, ivs, st)
+    } else if let Some((d, h, m, em, rm, ivs, st)) = endless_match {
         if rest.is_none() {
             if !elab.undo.in_speculative_probe() {
                 let ty_str = elab.format_type_ref(scrutinee_ty);
@@ -6655,20 +6517,7 @@ fn try_elaborate_list_pattern_view(
             }
             return Err(ElabError::TransitiveFail);
         }
-        (
-            elab.pt
-                .fcu
-                .protocols
-                .list_pattern_endless_trait
-                .unwrap_or(DeclId(0)),
-            h,
-            m,
-            None,
-            em,
-            rm,
-            ivs,
-            st,
-        )
+        (d, h, m, None, em, rm, ivs, st)
     } else {
         return Ok(None);
     };
@@ -6678,9 +6527,7 @@ fn try_elaborate_list_pattern_view(
     let len_is_pure = len_m_opt.map_or(true, |lm| is_decl_pure_for_pattern_view(exec, elab, lm));
     let elem_is_pure = is_decl_pure_for_pattern_view(exec, elab, elem_m);
     let rest_is_pure = rest_m_opt.map_or(false, |rm| is_decl_pure_for_pattern_view(exec, elab, rm));
-    let obs_mode = if in_ct {
-        Some(ListObservationMode::Comptime)
-    } else if is_stable_marker {
+    let obs_mode = if is_stable_marker {
         Some(ListObservationMode::StableProtocol)
     } else if len_is_pure && elem_is_pure && (!uses_named_rest || rest_is_pure) {
         Some(ListObservationMode::PureMethods)
@@ -6694,12 +6541,7 @@ fn try_elaborate_list_pattern_view(
         &hdr,
         &matched,
         scrutinee_ty,
-        if is_value_self {
-            "ElementComptime"
-        } else {
-            "Element"
-        },
-        Some("Element"),
+        "Element",
         TermId::ANY_TYPE,
     );
     let rest_ty_core = resolve_impl_assoc_type(
@@ -6708,12 +6550,7 @@ fn try_elaborate_list_pattern_view(
         &hdr,
         &matched,
         scrutinee_ty,
-        if is_value_self {
-            "RestComptime"
-        } else {
-            "Rest"
-        },
-        Some("Rest"),
+        "Rest",
         TermId::ANY_TYPE,
     );
 
@@ -6943,18 +6780,18 @@ fn try_elaborate_range_pattern_view(
     pat_span: SourceSpan,
     span: SourceRange,
 ) -> ElabResult<Option<ElabPattern>> {
-    let Some(range_trait) = elab.pt.fcu.protocols.range_pattern_trait else {
+    let in_ct = in_comptime_pattern_ctx(elab);
+    let Some(range_trait) = elab.pt.fcu.protocols.trait_decl(if in_ct {
+        Anchor::LangComptimeRangePatternView
+    } else {
+        Anchor::LangRangePatternView
+    }) else {
         return Ok(None);
     };
     let Some(range_end_decl) = elab.pt.fcu.protocols.range_end_type else {
         return Ok(None);
     };
-    let in_ct = in_comptime_pattern_ctx(elab);
-    let m_name = if in_ct {
-        "range_pattern_view_contains_comptime"
-    } else {
-        "range_pattern_view_contains"
-    };
+    let m_name = "range_pattern_view_contains";
     let Some((_imp_d, hdr, matched, contains_m)) =
         find_protocol_impl(exec, elab, range_trait, scrutinee_ty.core, in_ct, m_name)
     else {
@@ -6967,8 +6804,7 @@ fn try_elaborate_range_pattern_view(
         &hdr,
         &matched,
         scrutinee_ty,
-        if in_ct { "BoundComptime" } else { "Bound" },
-        Some("Bound"),
+        "Bound",
         TermId::ANY_TYPE,
     );
     let bound_ty = TypeRef::new(bound_core, scrutinee_ty.env);
@@ -7030,14 +6866,16 @@ fn try_elaborate_range_pattern_view(
         pat_span,
     )?;
     let pat_ir = elab.body.pat_guard(obs, cond_e, span);
-    let is_stable = in_ct
-        || has_marker_trait_impl(
-            exec,
-            elab,
-            elab.pt.fcu.protocols.stable_range_pattern_trait,
-            scrutinee_ty.core,
-        )
-        || is_decl_pure_for_pattern_view(exec, elab, contains_m);
+    let is_stable = has_marker_trait_impl(
+        exec,
+        elab,
+        elab.pt.fcu.protocols.trait_decl(if in_ct {
+            Anchor::LangComptimeStableRangePatternView
+        } else {
+            Anchor::LangStableRangePatternView
+        }),
+        scrutinee_ty.core,
+    ) || is_decl_pure_for_pattern_view(exec, elab, contains_m);
     if is_stable && let Some(coll) = elab.match_view_collector.as_mut() {
         let start_key = start.and_then(|e| canonical_lit_expr_key(file, e));
         let end_key = end.and_then(|e| canonical_lit_expr_key(file, e));
@@ -7106,7 +6944,12 @@ fn elaborate_concat_pattern_view(
     pat_span: SourceSpan,
     span: SourceRange,
 ) -> ElabResult<ElabPattern> {
-    let Some(concat_trait) = elab.pt.fcu.protocols.concat_pattern_trait else {
+    let in_ct = in_comptime_pattern_ctx(elab);
+    let Some(concat_trait) = elab.pt.fcu.protocols.trait_decl(if in_ct {
+        Anchor::LangComptimeConcatPatternView
+    } else {
+        Anchor::LangConcatPatternView
+    }) else {
         let diag = elab.emit_error(
             pat_span,
             Some(2202),
@@ -7114,18 +6957,10 @@ fn elaborate_concat_pattern_view(
         );
         return Err(ElabError::Failed(diag));
     };
-    let in_ct = in_comptime_pattern_ctx(elab);
-    let (prefix_name, suffix_name) = if in_ct {
-        (
-            "concat_pattern_view_strip_prefix_comptime",
-            "concat_pattern_view_strip_suffix_comptime",
-        )
-    } else {
-        (
-            "concat_pattern_view_strip_prefix",
-            "concat_pattern_view_strip_suffix",
-        )
-    };
+    let (prefix_name, suffix_name) = (
+        "concat_pattern_view_strip_prefix",
+        "concat_pattern_view_strip_suffix",
+    );
     let Some((_imp_d, hdr, matched, prefix_m)) = find_protocol_impl(
         exec,
         elab,
@@ -7152,8 +6987,7 @@ fn elaborate_concat_pattern_view(
         &hdr,
         &matched,
         scrutinee_ty,
-        if in_ct { "PartComptime" } else { "Part" },
-        Some("Part"),
+        "Part",
         TermId::ANY_TYPE,
     );
     let rest_core = resolve_impl_assoc_type(
@@ -7162,8 +6996,7 @@ fn elaborate_concat_pattern_view(
         &hdr,
         &matched,
         scrutinee_ty,
-        if in_ct { "RestComptime" } else { "Rest" },
-        Some("Rest"),
+        "Rest",
         TermId::ANY_TYPE,
     );
     let part_ty = TypeRef::new(part_core, scrutinee_ty.env);
@@ -7229,14 +7062,16 @@ fn elaborate_concat_pattern_view(
         }
         _ => rest_ty,
     };
-    let is_stable = in_ct
-        || has_marker_trait_impl(
-            exec,
-            elab,
-            elab.pt.fcu.protocols.stable_concat_pattern_trait,
-            scrutinee_ty.core,
-        )
-        || is_decl_pure_for_pattern_view(exec, elab, strip_m);
+    let is_stable = has_marker_trait_impl(
+        exec,
+        elab,
+        elab.pt.fcu.protocols.trait_decl(if in_ct {
+            Anchor::LangComptimeStableConcatPatternView
+        } else {
+            Anchor::LangStableConcatPatternView
+        }),
+        scrutinee_ty.core,
+    ) || is_decl_pure_for_pattern_view(exec, elab, strip_m);
     let concat_case_id = if is_stable {
         elab.match_view_collector.as_mut().map(|coll| {
             let part_key = canonical_lit_expr_key(file, part_expr_id);
@@ -7315,22 +7150,22 @@ fn has_struct_or_map_pattern_view_impl(
     target_ty: TermId,
 ) -> bool {
     let in_ct = in_comptime_pattern_ctx(elab);
-    if let Some(st) = elab.pt.fcu.protocols.struct_pattern_trait {
-        let m_name = if in_ct {
-            "struct_pattern_view_get_comptime"
-        } else {
-            "struct_pattern_view_get"
-        };
+    if let Some(st) = elab.pt.fcu.protocols.trait_decl(if in_ct {
+        Anchor::LangComptimeStructPatternView
+    } else {
+        Anchor::LangStructPatternView
+    }) {
+        let m_name = "struct_pattern_view_get";
         if find_protocol_impl(exec, elab, st, target_ty, in_ct, m_name).is_some() {
             return true;
         }
     }
-    if let Some(mt) = elab.pt.fcu.protocols.map_pattern_trait {
-        let m_name = if in_ct {
-            "map_pattern_view_get_comptime"
-        } else {
-            "map_pattern_view_get"
-        };
+    if let Some(mt) = elab.pt.fcu.protocols.trait_decl(if in_ct {
+        Anchor::LangComptimeMapPatternView
+    } else {
+        Anchor::LangMapPatternView
+    }) {
+        let m_name = "map_pattern_view_get";
         if find_protocol_impl(exec, elab, mt, target_ty, in_ct, m_name).is_some() {
             return true;
         }
@@ -7363,24 +7198,24 @@ fn try_elaborate_struct_or_map_pattern_view(
         fcu::ImplHeaderData,
         SmallVec<[TermId; 8]>,
         DeclId,
-    )> = if let Some(st) = elab.pt.fcu.protocols.struct_pattern_trait {
-        let m_name = if in_ct {
-            "struct_pattern_view_get_comptime"
-        } else {
-            "struct_pattern_view_get"
-        };
+    )> = if let Some(st) = elab.pt.fcu.protocols.trait_decl(if in_ct {
+        Anchor::LangComptimeStructPatternView
+    } else {
+        Anchor::LangStructPatternView
+    }) {
+        let m_name = "struct_pattern_view_get";
         find_protocol_impl(exec, elab, st, scrutinee_ty.core, in_ct, m_name)
             .map(|(id, h, m, md)| (false, id, h, m, md))
     } else {
         None
     }
     .or_else(|| {
-        let mt = elab.pt.fcu.protocols.map_pattern_trait?;
-        let m_name = if in_ct {
-            "map_pattern_view_get_comptime"
+        let mt = elab.pt.fcu.protocols.trait_decl(if in_ct {
+            Anchor::LangComptimeMapPatternView
         } else {
-            "map_pattern_view_get"
-        };
+            Anchor::LangMapPatternView
+        })?;
+        let m_name = "map_pattern_view_get";
         find_protocol_impl(exec, elab, mt, scrutinee_ty.core, in_ct, m_name)
             .map(|(id, h, m, md)| (true, id, h, m, md))
     });
@@ -7389,18 +7224,24 @@ fn try_elaborate_struct_or_map_pattern_view(
         return Ok(None);
     };
 
-    let is_stable = in_ct
-        || has_marker_trait_impl(
-            exec,
-            elab,
-            if is_map_view {
-                elab.pt.fcu.protocols.stable_map_pattern_trait
+    let is_stable = has_marker_trait_impl(
+        exec,
+        elab,
+        if is_map_view {
+            elab.pt.fcu.protocols.trait_decl(if in_ct {
+                Anchor::LangComptimeStableMapPatternView
             } else {
-                elab.pt.fcu.protocols.stable_struct_pattern_trait
-            },
-            scrutinee_ty.core,
-        )
-        || is_decl_pure_for_pattern_view(exec, elab, get_m);
+                Anchor::LangStableMapPatternView
+            })
+        } else {
+            elab.pt.fcu.protocols.trait_decl(if in_ct {
+                Anchor::LangComptimeStableStructPatternView
+            } else {
+                Anchor::LangStableStructPatternView
+            })
+        },
+        scrutinee_ty.core,
+    ) || is_decl_pure_for_pattern_view(exec, elab, get_m);
 
     let s_loc = elab.alloc_local(
         scrutinee_ty,
@@ -7416,7 +7257,7 @@ fn try_elaborate_struct_or_map_pattern_view(
 
     for fp in fields {
         let field_sym = elab.intern_sym(&fp.name);
-        let field_ty_opt = eval_pattern_view_field_type(
+        let field_ty_opt = eval_pattern_view_symbol_type_fn(
             exec,
             elab,
             impl_decl,
@@ -7424,7 +7265,7 @@ fn try_elaborate_struct_or_map_pattern_view(
             &matched,
             scrutinee_ty,
             field_sym,
-            in_ct,
+            "FieldType",
         )?;
         if let Some(ft) = field_ty_opt {
             if ft == TermId::NEVER {
@@ -7585,15 +7426,15 @@ fn has_variant_pattern_view_impl(
     elab: &mut UnitElab<'_, '_, '_>,
     target_ty: TermId,
 ) -> bool {
-    let Some(vt) = elab.pt.fcu.protocols.variant_pattern_trait else {
+    let in_ct = in_comptime_pattern_ctx(elab);
+    let Some(vt) = elab.pt.fcu.protocols.trait_decl(if in_ct {
+        Anchor::LangComptimeVariantPatternView
+    } else {
+        Anchor::LangVariantPatternView
+    }) else {
         return false;
     };
-    let in_ct = in_comptime_pattern_ctx(elab);
-    let m_name = if in_ct {
-        "variant_pattern_view_tag_comptime"
-    } else {
-        "variant_pattern_view_tag"
-    };
+    let m_name = "variant_pattern_view_tag";
     find_protocol_impl(exec, elab, vt, target_ty, in_ct, m_name).is_some()
 }
 
@@ -7775,20 +7616,16 @@ fn try_elaborate_variant_pattern_view(
     if scrutinee_ty.core == TermId::ANY_TYPE {
         return Ok(None);
     }
-    let Some(vt) = elab.pt.fcu.protocols.variant_pattern_trait else {
+    let in_ct = in_comptime_pattern_ctx(elab);
+    let Some(vt) = elab.pt.fcu.protocols.trait_decl(if in_ct {
+        Anchor::LangComptimeVariantPatternView
+    } else {
+        Anchor::LangVariantPatternView
+    }) else {
         return Ok(None);
     };
-    let in_ct = in_comptime_pattern_ctx(elab);
-    let tag_m_name = if in_ct {
-        "variant_pattern_view_tag_comptime"
-    } else {
-        "variant_pattern_view_tag"
-    };
-    let payload_m_name = if in_ct {
-        "variant_pattern_view_payload_comptime"
-    } else {
-        "variant_pattern_view_payload"
-    };
+    let tag_m_name = "variant_pattern_view_tag";
+    let payload_m_name = "variant_pattern_view_payload";
     let Some((impl_decl, hdr, matched, tag_m)) =
         find_protocol_impl(exec, elab, vt, scrutinee_ty.core, in_ct, tag_m_name)
     else {
@@ -7802,8 +7639,7 @@ fn try_elaborate_variant_pattern_view(
         &hdr,
         &matched,
         scrutinee_ty,
-        if in_ct { "TagComptime" } else { "Tag" },
-        Some(if in_ct { "Tag" } else { "TagComptime" }),
+        "Tag",
         TermId::ANY_TYPE,
     );
     let tag_sym = elab.intern_sym(tag_name);
@@ -7858,11 +7694,6 @@ fn try_elaborate_variant_pattern_view(
     };
 
     // 2. Evaluate `View(tag_sym)` and reject `NoReturn` statically.
-    let (primary_view, fallback_view) = if in_ct {
-        ("ViewComptime", "View")
-    } else {
-        ("View", "ViewComptime")
-    };
     let view_ty_opt = eval_pattern_view_symbol_type_fn(
         exec,
         elab,
@@ -7871,8 +7702,7 @@ fn try_elaborate_variant_pattern_view(
         &matched,
         scrutinee_ty,
         tag_sym,
-        primary_view,
-        fallback_view,
+        "View",
     )?;
     if let Some(vt_ty) = view_ty_opt
         && vt_ty == TermId::NEVER
@@ -7930,16 +7760,18 @@ fn try_elaborate_variant_pattern_view(
         }
     };
 
-    let is_stable = in_ct
-        || has_marker_trait_impl(
-            exec,
-            elab,
-            elab.pt.fcu.protocols.stable_variant_pattern_trait,
-            scrutinee_ty.core,
-        )
-        || (is_decl_pure_for_pattern_view(exec, elab, tag_m)
-            && (!needs_payload_call
-                || payload_m_opt.is_some_and(|pm| is_decl_pure_for_pattern_view(exec, elab, pm))));
+    let is_stable = has_marker_trait_impl(
+        exec,
+        elab,
+        elab.pt.fcu.protocols.trait_decl(if in_ct {
+            Anchor::LangComptimeStableVariantPatternView
+        } else {
+            Anchor::LangStableVariantPatternView
+        }),
+        scrutinee_ty.core,
+    ) || (is_decl_pure_for_pattern_view(exec, elab, tag_m)
+        && (!needs_payload_call
+            || payload_m_opt.is_some_and(|pm| is_decl_pure_for_pattern_view(exec, elab, pm))));
 
     // 3. Emit observe local + `variant_pattern_view_tag(*self)` call.
     let s_loc = elab.alloc_local(

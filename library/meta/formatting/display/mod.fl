@@ -10,7 +10,7 @@ use numeric.bindings.{isize_representation as comptime_isize_representation, usi
     Comptime-only human-facing formatting protocol. Shares the `fmt` method name
     with `builtin.fmt.Display` and produces a compile-time `str` directly.
 -}
-pub pure comptime trait ComptimeDisplay {
+pub comptime trait ComptimeDisplay {
     comptime fn fmt(self, .format: str = "") -> str;
 }
 

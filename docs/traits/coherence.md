@@ -83,8 +83,8 @@ Different implementation forms participate in ownership and overlap checking acc
 | Negative `impl not Tr for S` | Identical to positive `impl` | Must be disjoint from **every** positive `impl` regardless of specificity | Yes (negative evidence) |
 | `derive Tr for S` | Applied to generated `impl` (plus default-strategy registration rules) | Identical to hand-written `impl` | Yes (after full check) |
 | Unmounted `impl:name` / `derive:name` | Defining package constraints on named impls | Checked at named-impl scope; does not collide with unrelated canonical impls | No (explicit `.as(name)` only) |
-| Mounted `impl use path;` | Module-subtree orphan check at mount site (plus enclosing type match in `struct`/`enum`) | Full canonical first-order, specialization, two-phase, and overlap check | Yes (promoted, removed from named table) |
-| Two-phase `comptime impl Tr for S` | Identical to runtime `impl` | Shares one unified coherence relation with runtime `impl` of `Tr` | Yes (comptime phase slot) |
+| Mounted `impl use path;` | Module-subtree orphan check at mount site (plus enclosing type match in `struct`/`enum`) | Full canonical first-order, specialization and overlap check | Yes (promoted, removed from named table) |
+| `comptime impl Tr for S` | Same ownership rules as `impl` | Coherence within the selected comptime trait definition | Yes |
 
 ### Visible World, Overlap, and Conflicts
 
@@ -93,7 +93,7 @@ The active **implementation world** is determined jointly by the legal dependenc
 - Ordinary `use` imports control lexical name access only. Importing or not importing a module never hides a conflict that exists in the implementation world, and import ordering never changes implementation priority.
 - Two independent implementations at the **same structural specificity** for the same subject and complete interface instance must prove that their common applicability domain is empty. If disjointness cannot be proved, the compiler rejects the implementation world rather than accepting it because "no counterexample has been found yet."
 - Implementations at **different structural specificities** follow the ranking and overridability rules in [Implementation Resolution and Structural Indexing](implementation-resolution.md).
-- Both phases of a two-phase trait (`runtime` and `comptime`) participate in a single shared coherence relation; see [Two-Phase Traits](../comptime/the-comptime-phases-of-traits.md).
+- Apply coherence independently to each definition. See [independent comptime traits](../comptime/the-comptime-phases-of-traits.md).
 
 #### Explicit Negative Implementations and Open-World Stability (DR-0013 A1 & DR-0014)
 
@@ -126,7 +126,7 @@ Four strict rules govern `impl use`:
    - Once mounted, the implementation can no longer be selected explicitly via `.as(name)`.
 3. **Promotion to canonical implementation with full checks**:
    - Each named implementation may be mounted **at most once**.
-   - Mounting removes it from the named-implementation table and inserts it into the global `ImplSlot` / `InherentIndex`, where it participates in full first-order resolution, structural specialization, two-phase merging, and overlap checking.
+   - Mounting removes it from the named-implementation table and inserts it into the global `ImplSlot` / `InherentIndex`, where it participates in full first-order resolution, structural specialization and overlap checking.
    - Module-subtree orphan rules are evaluated at the **mount site's module**. When `impl use` appears directly inside a `struct` or `enum` body, the mounted implementation must additionally target that enclosing type.
 4. **Automatic downstream export and incremental early cutoff**:
    - An implementation mounted via `impl use` in an upstream package is exported automatically to downstream packages as a canonical implementation attached to its type or trait.

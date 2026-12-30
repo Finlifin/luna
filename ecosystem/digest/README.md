@@ -20,8 +20,8 @@ Official Tier 2 thin protocol package defining keyless cryptographic hash digest
 | `DigestErr` | `enum` | `InvalidLength`, `AlreadyFinalized`, `OutputTooSmall`, `UnsupportedAlgorithm` |
 | `Digest<alg: Symbol>` | `trait` | Streaming & one-shot fixed-length cryptographic digest (`DIGEST_BYTES`, `BLOCK_BYTES`, `new`, `update`, `finalize`, `reset`, `digest_once`) |
 | `ExtendableOutput<alg: Symbol>` | `trait` | Streaming & one-shot XOF absorb/squeeze protocol (`new_xof`, `absorb`, `squeeze`, `reset`, `xof_once`) |
-| `ComptimeDigest<alg: Symbol>` | `pure comptime trait` | Compile-time dual of `Digest` with identical method names and value-reference `self` |
-| `ComptimeExtendableOutput<alg: Symbol>` | `pure comptime trait` | Compile-time dual of `ExtendableOutput` returning `meta.List<u8>` |
+| `ComptimeDigest<alg: Symbol>` | `comptime trait` | Compile-time dual of `Digest` with identical method names and value-reference `self` |
+| `ComptimeExtendableOutput<alg: Symbol>` | `comptime trait` | Compile-time dual of `ExtendableOutput` returning `meta.List<u8>` |
 
 ## Tier 3 Implementation & Usage Sketch
 

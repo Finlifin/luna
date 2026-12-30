@@ -1,4 +1,4 @@
-use alg_015.{Compile, Compiler}
+use alg_015.{ComptimeCompile, Compiler}
 use meta;
 use std.prelude.*;
 
@@ -28,7 +28,7 @@ pure comptime fn longest(prefixes: meta.List<meta.List<u8>>, text: meta.List<u8>
     transition and one transition per alphabet byte. Targets are absolute
     row offsets so the scan never searches the alphabet or a failure chain.
 -}
-comptime impl Compile for Compiler {
+comptime impl ComptimeCompile for Compiler {
     pure comptime fn bake(patterns: meta.List<str>) -> meta.List<usize> {
         var alphabet: meta.List<u8> = [];
         var prefixes: meta.List<meta.List<u8>> = [[]];

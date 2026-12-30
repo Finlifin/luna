@@ -8,8 +8,9 @@ use std.prelude.*;
 -}
 pub trait MatroidOracle where Item {
     fn independent(items: Slice<Item>, selected: Slice<bool>, scratch: Slice<usize>) -> bool;
+}
 
-    ^attrs.comptime_phase
+pub comptime trait ComptimeMatroidOracle where Item {
     pure comptime fn accepts(items: meta.List<Item>, selected: meta.List<bool>) -> bool;
 }
 
@@ -98,7 +99,7 @@ impl MatroidOracle<u128> for Binary {
 
 -- The compile-time witnesses deliberately use different independence
 -- tests from the runtime DSU and Gaussian elimination.
-comptime impl MatroidOracle<Edge> for Graphic {
+comptime impl ComptimeMatroidOracle<Edge> for Graphic {
     pure comptime fn accepts(items: meta.List<Edge>, selected: meta.List<bool>) -> bool {
         for i in 0..items.len() {
             continue while not selected[i];
@@ -124,7 +125,7 @@ comptime impl MatroidOracle<Edge> for Graphic {
     }
 }
 
-comptime impl MatroidOracle<usize> for Rainbow {
+comptime impl ComptimeMatroidOracle<usize> for Rainbow {
     pure comptime fn accepts(items: meta.List<usize>, selected: meta.List<bool>) -> bool {
         var used: meta.List<usize> = [];
         for i in 0..items.len() {
@@ -136,7 +137,7 @@ comptime impl MatroidOracle<usize> for Rainbow {
     }
 }
 
-comptime impl MatroidOracle<u128> for Binary {
+comptime impl ComptimeMatroidOracle<u128> for Binary {
     pure comptime fn accepts(items: meta.List<u128>, selected: meta.List<bool>) -> bool {
         var span: meta.List<u128> = [0u128];
         for i in 0..items.len() {

@@ -13,7 +13,7 @@ fn bytes() -> bool {
 字节计数，越界返回 null，包括空字符串的任何索引。它们不解码 Unicode 字符。
 
 comptime 对应协议为 meta.ComptimeTextBytes，使用相同方法名，从 meta.prelude
-默认导入。它是 pure comptime trait，在 comptime 上下文优先选择；方法的 pure
+默认导入。它是 comptime trait，在 comptime 上下文优先选择；方法的 pure
 仍表示函数纯度，trait 上的 pure 表示只包含 comptime 内容。显式指定 runtime
 协议不会绕过阶段检查。旧的 text.byte、text.byte_length、comptime_byte 和
 comptime_byte_length 自由函数已移除，调用方迁为接收者方法或 str 上的关联调用。

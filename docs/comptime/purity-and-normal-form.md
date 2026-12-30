@@ -45,17 +45,18 @@ Syntactic distinctions to note:
 
 ### The `pure` Commitment on `comptime` Functions
 
-Prefixing a compile-time function with `pure` (`pure comptime fn`) establishes an **author-supplied trust commitment** about result reproducibility:
+A `pure comptime fn` must deliver a result determined by its complete inputs with no other observable change. The compiler checks this contract even when reuse is disabled. Managed reads such as feature lookups record the selected value or its absence. Changing a caller's receiver, capture or alias is forbidden, even if later restored. A fresh list or closure may be updated locally. Returning a frozen result preserves internal sharing and isolates separate materializations.
 
-- **What `pure` promises:** The declared inputs participating in result reuse completely determine the returned result. The implementation must not hide undeclared mutable environmental dependencies behind a `pure` marker.
-- **Not compiler-verified:** Unlike runtime purity tiers (`P0`–`P5`, checked by the compiler's runtime purity analyzer), `pure` on a `comptime fn` is a trusted contract provided by the developer; the compiler does not prove the body pure.
-- **Distinct from PTC logic:** Trusting a function's `pure` marker permits query-level result reuse when inputs match; it never allows users to inject arbitrary axioms into PTC.
-- **Not a universal requirement:** `comptime` functions are **not** required in general to be `pure`, total, or terminating. Compile-time code may emit programmatic diagnostics or interact with permitted compile-time facilities; whether a computation is eligible for memoization cannot be inferred merely from the fact that it runs at compile time.
+Check all permitted paths without executing unselected effects. Summarize reads, writes, failures, outward actions and callback invocations relative to parameters and captures. Substitute actual arguments at each call. A checked helper can update fresh local state even if it has no independent reuse privilege. Storing a callback checks capture initialization. Invoking it needs a sufficient contract or a concrete checked target. Unknown host operations remain opaque. Solve recursive groups conservatively and discharge residual obligations before relying on a specialization. A required but unproved promise is an error.
+
+Check the function body on prepared inputs. When checking a call expression, also account for domain formation, arguments, defaults and cleanup in the required order. Resume a suspended preparation at its next operation. A new call prepares fresh state. Check generators and splice operands at comptime, preserving the obligations of quoted runtime code. Check default methods, overrides and generated implementations against the selected contract without restarting lookup.
+
+Ordinary error results are answers. Required failures such as division by zero remain observable even when a result is unused. Emitting warnings, publishing definitions or invoking an external tool requires ordinary `comptime fn`. Discarded candidate trials cannot publish these actions. Purity supplies neither termination nor new PTC axioms.
 
 | Property | Guaranteed by `pure comptime fn`? | Notes |
 |---|---|---|
 | Executes at `comptime` | Yes | Determined by `comptime fn`, not by `pure`. |
-| Result determined by cacheable inputs | Assumed (author commitment) | Compiler trusts the annotation for query reuse. |
+| Deterministic result | Checked | Account for managed inputs as well as explicit arguments. |
 | Termination / totality | **No** | General recursion is allowed; resource budgets bound execution. |
 | Permission to unfold normal-form head | **No** | Normal-form opacity is invariant regardless of `pure`. |
 | Adds logical axioms to PTC | **No** | PTC accepts only well-formed propositional contracts. |
@@ -86,7 +87,7 @@ Because both forms start with `pure comptime fn` and may return `Type`, their se
 | Type equality | Two calls returning `i32` both equal `i32`. | `Head<i32>` equals `Head<i32>` only; `Head<i32> != i32` even if `Head`'s body returns `i32`. |
 | Effect of `typealias A = ...` | Aliases the returned `Type` value. | Aliases the preserved `Head<args>` application without unfolding `Head`. |
 | Pattern matching (`inline if T is ...`) | Matches against the returned `Type`'s structure. | Matches against `Head` declaration identity and explicit arguments (`Head<X, Y>`). |
-| Role of `pure` | Author trust commitment permitting memoization across identical inputs. | Required syntactically on normal-form heads; does **not** grant permission to unfold the body. |
+| Role of `pure` | Checked determinism and absence of outward actions. | Required syntactically on normal-form heads; does **not** grant permission to unfold the body. |
 
 ```flurry
 -- 1. Normal-form head: preserves opaque head identity `Wrapper<i32>`.
@@ -294,7 +295,7 @@ Both `RecordRow` and `Tuple` bind `Fields`/`Es` as ordinary `meta.List<Type>` co
 
 | Language | Comparable Mechanism and Key Architectural Difference |
 |---|---|
-| Rust | `const fn` bodies are constrained to constant-expression rules verified by the compiler; Flurry's `pure` on `comptime fn` is an explicit author trust commitment for memoization, separate from execution stage. ([Rust `const fn`](https://doc.rust-lang.org/reference/const_eval.html#const-functions)) |
+| Rust | `const fn` bodies are constrained to constant-expression rules verified by the compiler; Flurry's `pure` on `comptime fn` is a checked contract for deterministic results, separate from execution stage. ([Rust `const fn`](https://doc.rust-lang.org/reference/const_eval.html#const-functions)) |
 | Zig | Ordinary functions can be invoked at compile time via `comptime` calls; Flurry explicitly separates `comptime fn` from `runtime` `fn` and adds opaque normal-form heads. ([Zig Compile-Time Expressions](https://ziglang.org/documentation/master/#Compile-Time-Expressions)) |
 | C11 | Lacks type-returning compile-time functions; type construction relies on `typedef`, macros, or external code generators. ([C11 Draft §6.7.8, §6.10](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)) |
 | C++ | Type computations use alias templates and member types inside templates; Flurry's `comptime` functions return first-class `Type` values and preserve normal-form heads explicitly. ([C++ Alias Templates](https://eel.is/c++draft/temp.alias)) |
@@ -348,37 +349,13 @@ Compile-time values participating in query memoization must have comptime-phase 
 
 These are architectural invariants rather than a mandate for a single physical key layout. Queries containing impure steps cannot be cached globally merely because their return type implements equality and hashing; doing so would suppress required side effects or diagnostics.
 
-#### Query Lookup Flow and Failure Classification
+#### Query lookup and logical cost
 
-```text
-lookup_or_eval_pure_query(query_id, args):
-    -- 1. Build cache key via non-reentrant ComptimeHash (charged to budget).
-    h = internal_comptime_hash(query_id, args)
-
-    -- 2. Probe bucket and resolve any hash collision via internal ComptimeEq.
-    for entry in cache.bucket(h):
-        if internal_comptime_eq(entry.key, (query_id, args)):
-            replay_diagnostics(entry.diagnostics)
-            return entry.result
-
-    -- 3. Cache miss: execute comptime invocation under execution budget.
-    outcome = invoke_comptime(query_id, args)
-    match outcome:
-        Success(val, diags) =>
-            cache.insert(h, (query_id, args), val, diags)
-            return Success(val, diags)
-        WaitingForInput(dep) =>
-            -- Never cache incomplete waiting states as final results.
-            return WaitingForInput(dep)
-        CompileError(err) | BudgetExhausted(err) =>
-            -- Never poison the cache with a fabricated success.
-            return Failure(err)
-```
-
-Notice two critical safeguards in this lookup protocol:
-
-- **Impure queries bypass global memoization:** A `comptime fn` without `pure` (or a query whose execution invokes an impure helper) does not share results via `lookup_or_eval_pure_query`, ensuring required diagnostics and compile-time effects are never silently dropped.
-- **Budget accounting includes key operations:** User-defined `ComptimeHash` and `ComptimeEq` implementations execute arbitrary compile-time code and therefore draw from the same invocation budget as the query body itself.
+1. Validate the declaration, formed signature, substitutions, selected witnesses, context, limits and observed dependencies. Validate controlling reads first and abandon the old path on change. Replace observations even if the answer stays equal. A missing record cannot certify an empty read set.
+2. Use the bound `ComptimeHash` and `ComptimeEq` only with ready checked implementations on isolated snapshots. Give optional probes a separate bounded compiler budget. On re-entry, waiting, probe failure or exhaustion, discard the probe and evaluate normally. Probes may publish no effects or waits. Explicit source calls incur ordinary costs and failures.
+3. Require indistinguishable frozen inputs, including order, binding identities and sharing. Two maps with the same entries in reverse insertion order may compare equal yet return different `keys()`. Narrow the comparison only with proof covering results, dependencies, failures and cost.
+4. Charge each logical invocation once as on an uncached run. For a ten-step body, nine steps fail and ten succeed regardless of bucket contents. If remaining depth, memory or steps may change the first failure, evaluate directly unless exact replay is possible.
+5. Publish an answer together with fresh observations, including child dependencies on hits. Rebind diagnostics per use. Cancellation of one reader leaves other readers running. A task hit must restore the requested artifacts, associations, conformance evidence and dependencies after checking authorization. A check alone cannot satisfy a build. Discard partial outputs on failure. Apply these requirements through enclosing queries, resident requests and versioned package images.
 
 ### Budgets and Failure Paths
 
@@ -388,4 +365,4 @@ The executor must distinguish three non-success outcomes:
 2. **Programmatic compile error:** Must fail compilation and never enter the cache as a valid result.
 3. **Resource budget exhaustion:** Must fail compilation with diagnostic context and never enter the cache or fall back to runtime execution.
 
-Bytecode execution cost scales with executed steps and has no uniform static upper bound in the presence of general recursion. Time spent computing `eq` and `hash` for cache keys must also be charged against execution budgets rather than assumed $O(1)$.
+General recursion has no uniform finite execution bound. A failure confined to optional optimization never becomes a source-level budget error.

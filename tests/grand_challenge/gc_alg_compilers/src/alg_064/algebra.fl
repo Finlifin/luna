@@ -6,8 +6,9 @@ pub trait Micro {
     pure fn identity() -> Self;
     pure fn then(self, b: Self) -> Self;
     pure fn join(self, b: Self) -> Self;
+}
 
-    ^attrs.comptime_phase
+pub comptime trait ComptimeMicro {
     pure comptime fn evaluate(f: Self, x: bool) -> bool;
 }
 
@@ -21,7 +22,7 @@ impl Micro for Reach {
     pure fn join(self, b: Self) -> Self = Self {}
 }
 
-comptime impl Micro for Reach {
+comptime impl ComptimeMicro for Reach {
     pure comptime fn evaluate(f: Self, x: bool) -> bool = x;
 }
 
@@ -55,7 +56,7 @@ impl Micro for Transfer {
     }
 }
 
-comptime impl Micro for Transfer {
+comptime impl ComptimeMicro for Transfer {
     pure comptime fn evaluate(f: Self, x: bool) -> bool {
         f match {
             .keep => x,

@@ -3717,7 +3717,7 @@ pub fn effect_decl_abi(fcu: &Fcu, op_decl: DeclId) -> EffectAbi {
         if meta.flags.contains(fcu::DeclFlags::IS_ASYNC_EFFECT) {
             return EffectAbi::Async;
         }
-        if meta.flags.contains(fcu::DeclFlags::IS_DIRECT_PASSING) {
+        if fcu.decls.is_direct_passing(op_decl) {
             return EffectAbi::DirectPassing;
         }
     }

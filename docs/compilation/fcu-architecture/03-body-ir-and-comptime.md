@@ -893,7 +893,7 @@ Every pattern across `match`/`when` arms, `let` destructuring (`LetPattern`), al
 
 1. **Zero package-level match-plan lookup**: Every `Op::Match` stores its `MatchPlanIdx` directly in `extra[0]` (or `MatchPlanIdx::NONE` if the match is deferred to a comptime/type-level fallback). Downstream passes (`FnVerify`, `ComptimeBc` lowering, and `Iir` lowering) read `body.match_plans[plan_idx]` in O(1) without hashing a `MatchPlanKey` or touching a global `BTreeMap`.
 2. **Or-pattern binding consistency**: When Flurry matches an `or` alternative such as `ErrKind.Timeout or ErrKind.Reset => ...`, `0x12 Or` and `0x15 Remap` ensure that every branch binds the exact same set of `LocalIdx` slots with identical `TypeRef`s, enabling `CompactMatchPlan` to emit a single shared leaf jump target.
-3. **Pattern views (`list_views`, `case_views`)**: Custom pattern-view protocol hooks (implemented via single-trait two-phase protocols with `^attrs.comptime_phase`) resolve their view call targets during elaboration and store compact `DeclId`/`TermId` descriptors inside `CompactMatchPlan.list_views` and `CompactMatchPlan.case_views`. Both `ComptimeVm` and `Iir` consume the exact same compiled decision DAG.
+3. **Pattern views (`list_views`, `case_views`)**: Custom pattern-view protocol hooks (bound independently by builtin ID for each supported context) resolve their view call targets during elaboration and store compact `DeclId`/`TermId` descriptors inside `CompactMatchPlan.list_views` and `CompactMatchPlan.case_views`. Both `ComptimeVm` and `Iir` consume the exact same compiled decision DAG.
 
 ---
 
@@ -2173,7 +2173,7 @@ pub struct MemoizedCallEntry {
 
 #### 3.7.2 Strict Purity and Cache Admission Gate
 
-A call may read from and insert into `MemoizedCall` **if and only if all six conditions hold simultaneously**:
+Cache admission first requires [checked purity and equivalent replay](../../comptime/purity-and-normal-form.md). The following additional guards describe a conservative implementation.
 
 1. **Declared purity (`pure comptime fn`)**: The target `func` MUST be declared `pure comptime fn`. Non-pure `comptime fn` invocations **never** consult or populate `MemoizedCall`, obeying [staging-and-freezing.md](../staging-and-freezing.md): an invocation whose execution is semantically observable cannot be elided merely because a previous invocation returned an identical value.
 2. **Closed, freezable arguments**: Every argument MUST freeze cleanly via `freeze_to_term` into a canonical `TermId`—meaning zero `IMM_SLOT_REF` references (no mutable value-reference parameters), zero `IMM_CODE` handles, zero `IMM_ABSTRACT_PARAM` placeholders, and zero unsubstituted free `MetaId` inference variables.
@@ -2182,37 +2182,11 @@ A call may read from and insert into `MemoizedCall` **if and only if all six con
 5. **Clean, freezable return**: The callee exits normally without error (`Ok(val)`), and `freeze_to_term` succeeds in canonicalizing `val` to a closed `TermId`.
 6. **Automatic target-sensitivity tagging**: If the callee executes `TypeLayout` (`size_of`, `align_of`, `stride_of`, `bit_width_of`, `field_offset_of`) or any target-width-dependent `usize`/`isize` conversion, the VM sets `target_sensitive = true` and publishes the entry under `target_tag = fcu.target_tag()`. Otherwise `target_tag = 0`, allowing target-independent pure computations (such as mathematical constants, lookup tables, or structural type computations) to be shared across cross-compilation targets.
 
-#### 3.7.3 Seamless Compatibility with Custom `ComptimeEq` / `ComptimeHash` Types
+#### 3.7.3 Custom equality and hashing
 
-One rationale for the legacy standalone `comptime_executor` crate was that a compiler cannot blindly substitute Rust structural equality when a user type defines a custom `pure comptime trait ComptimeEq` and `ComptimeHash` (for example, a rational number type where `2/4 == 1/2` or a canonicalized set). `ComptimeVm v2` handles this cleanly with a two-level lookup inside `comptime_vm::memo` (~80 LOC), allowing `comptime_executor` to be deleted completely:
+Use the independent builtin IDs of `ComptimeHash` and `ComptimeEq`. Their results locate candidates and check collisions. Neither a matching hash nor user equality proves a hit safe. For example, equivalent rationals `2/4` and `1/2` can expose different numerators. Check complete frozen inputs and observations, including sharing and logical cost. A canonical term ID suffices only for the distinctions it preserves.
 
-- **Fast path (>99.9% of all calls)**: For every built-in type (`Type`, fixed-width scalars, `Integer`, `Float`, `BitVec`, `str`, `Symbol`, `Tuple`, `meta.List`, and ordinary nominal aggregates whose `ComptimeEq` is structural), `ComptimeEq` coincides exactly with canonical `TermId` identity in `SemanticPool`. Lookups resolve in O(1) via `Key::MemoizedCall { func, args, target_tag, flags }` with **zero VM re-entry**.
-- **Custom-equivalence slow path (triggered only when an argument type implements non-derived custom `ComptimeEq`)**:
-  - By reflexivity of `ComptimeEq`, structural `TermId` identity strictly implies custom equivalence (`a ==_struct b => a ==_ComptimeEq b`), so a Level-1 `TermId` hit is **always sound**;
-  - Only when Level 1 misses *and* at least one parameter type carries a custom `ComptimeEq` implementation does `comptime_vm::memo` compute `ComptimeHash` to probe a secondary bucket and invoke `ComptimeVm` to test `ComptimeEq` against bucket candidates;
-  - To prevent infinite recursion if a user's `ComptimeEq` or `ComptimeHash` implementation transitively calls back into the same memoized function, `comptime_vm::memo` guards the secondary lookup with a thread-local `forming_key` re-entrancy set; re-entrant probes bypass memoization cleanly.
-
-```flurry
--- Example of a user type with custom compile-time equivalence (pointer-free `self`).
-struct Rational {
-    num: i64,
-    den: i64,
-}
-
-pure comptime trait ComptimeEq {
-    pure comptime fn eq(self, other: Self) -> bool;
-}
-
-comptime impl ComptimeEq for Rational {
-    pure comptime fn eq(self, other: Rational) -> bool {
-        self.num * other.den == other.num * self.den
-    }
-}
-
--- `scale_unit(Rational { num: 1, den: 2 })` hits Level 1 in O(1) on repeat calls with `(1, 2)`.
--- Calling with `(2, 4)` misses Level 1, probes Level 2 via ComptimeHash + ComptimeEq,
--- matches `(1, 2)`, replays `steps_spent` + `deps`, and reuses the canonical TermId.
-```
+Run optional probes in isolation with a separate bounded budget. Discard a recursive or incomplete attempt and evaluate the original call. Charge the logical body once on a hit. When reduced limits could expose an earlier failure, evaluate directly unless exact replay is possible.
 
 #### 3.7.4 Synergy with Flurry's Runtime-Dependent Allocator Paradigm
 

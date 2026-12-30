@@ -6,7 +6,7 @@
 
 - Runtime algebraic hierarchy: `Semigroup`, `Monoid`, `Group`, `AbelianGroup`, `Ring`, `CommutativeRing`, `EuclideanDomain`, `Field`, `OrderedField`, `RealField`.
 - Linear and metric spaces: `Module`, `VectorSpace`, `InnerProductSpace`, `NormedSpace`, `MetricSpace`, `LinearMap`.
-- Compile-time dual-phase protocols (`pure comptime trait` using `self` value-reference semantics and identical method names): `ComptimeSemigroup`, `ComptimeMonoid`, `ComptimeGroup`, `ComptimeAbelianGroup`, `ComptimeRing`, `ComptimeCommutativeRing`, `ComptimeField`, `ComptimeVectorSpace`, `ComptimeInnerProductSpace`, `ComptimeNormedSpace`.
+- Compile-time dual-phase protocols (`comptime trait` using `self` value-reference semantics and identical method names): `ComptimeSemigroup`, `ComptimeMonoid`, `ComptimeGroup`, `ComptimeAbelianGroup`, `ComptimeRing`, `ComptimeCommutativeRing`, `ComptimeField`, `ComptimeVectorSpace`, `ComptimeInnerProductSpace`, `ComptimeNormedSpace`.
 - Unified domain error enum: `NumericErr`.
 
 ## Explicitly Excluded (Tier 1 / Tier 3 Boundary)

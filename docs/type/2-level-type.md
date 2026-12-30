@@ -74,7 +74,7 @@ The full interaction between universe membership and execution stage is captured
 | Type Universe \ Execution Stage | Inside `comptime` Stage | Inside `runtime` Stage | Crossing `comptime` $\to$ `runtime` |
 |---|---|---|---|
 | **Comptime-only** (e.g., `Type`, `meta.List<Type>`) | Valid values, parameters, local variables, and returns | **Rejected** (cannot inhabit runtime variables, fields, or registers) | **Rejected** (no universal runtime proxy for `Type`) |
-| **Dual-stage / runtime-representable** (e.g., `u32`, `bool`, `str`, pure value structs) | Valid values; operations use compile-time semantics (`pure comptime trait` where dual-staged) | Valid values with concrete target ABI layout | Valid via constant materialization or generated code |
+| **Dual-stage / runtime-representable** (e.g., `u32`, `bool`, `str`, pure value structs) | Valid values; operations use compile-time semantics (`comptime trait` where dual-staged) | Valid values with concrete target ABI layout | Valid via constant materialization or generated code |
 | **Runtime-dependent** (e.g., `NodeIndex<storage.ref>`, `Vec<T, .allocator = a>`) | Type itself is a valid `Type` value carrying runtime identity; contents unreadable | Valid runtime value paired with verified environment delivery plan | Type resolves at `comptime`; runtime object identity binds strictly at `runtime` |
 
 ### Checking Modes and Obligation Discharge

@@ -1,6 +1,9 @@
 use bindings.{
     lang_add,
     lang_add_assign,
+    lang_comptime_extended_variadic_collector,
+    lang_comptime_try_variadic_collector,
+    lang_comptime_variadic_collector,
     lang_div,
     lang_div_assign,
     lang_extended_variadic_collector,
@@ -14,6 +17,7 @@ use bindings.{
     lang_not,
     lang_rem,
     lang_rem_assign,
+    lang_space_apply,
     lang_sub,
     lang_sub_assign,
     lang_try_variadic_collector,
@@ -109,6 +113,7 @@ pub trait Index where Idx {
     fn index(*self, idx: Idx) -> &Self.as(Index<Idx>).index_view(self) *Output;
 }
 
+^lang_space_apply
 pub trait SpaceApply {
     assoc CollectTo: Type;
     assoc Target: Type;
@@ -160,9 +165,11 @@ pub trait VariadicCollector {
     where
         S,
         outcomes modify(tmp) and modify(args'reach) and heap_effect() and move(args'cell) and connect(args'reach, tmp);
+}
 
-    ^attrs.comptime_phase
-    comptime fn comptime_variadic_collect(args: S) -> Self where S;
+^lang_comptime_variadic_collector
+pub comptime trait ComptimeVariadicCollector {
+    comptime fn variadic_collect(args: S) -> Self where S;
 }
 
 ^lang_extended_variadic_collector
@@ -171,9 +178,11 @@ pub trait ExtendedVariadicCollector {
 
     fn extended_variadic_init() -> Tmp<Ps> where Ps;
     fn extended_variadic_collect(tmp: *Tmp<Ps>, properties: Ps) -> &properties Self where Ps;
+}
 
-    ^attrs.comptime_phase
-    comptime fn comptime_extended_variadic_collect(properties: Ps) -> Self where Ps;
+^lang_comptime_extended_variadic_collector
+pub comptime trait ComptimeExtendedVariadicCollector {
+    comptime fn extended_variadic_collect(properties: Ps) -> Self where Ps;
 }
 
 ^lang_try_variadic_collector
@@ -183,9 +192,13 @@ pub trait TryVariadicCollector {
 
     fn try_variadic_init() -> Tmp(S) where S;
     fn try_variadic_collect(tmp: *Tmp(S), args: S) -> &args !Err Self where S;
+}
 
-    ^attrs.comptime_phase
-    comptime fn comptime_try_variadic_collect(args: S) -> !Err Self where S;
+^lang_comptime_try_variadic_collector
+pub comptime trait ComptimeTryVariadicCollector {
+    assoc Err: Type;
+
+    comptime fn try_variadic_collect(args: S) -> !Err Self where S;
 }
 
 -- ── Deref / DerefMut / Reference ──────────────────────────────────────────

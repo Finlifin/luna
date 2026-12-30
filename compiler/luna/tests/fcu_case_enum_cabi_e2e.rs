@@ -497,6 +497,63 @@ fn main() -> i32 {
 }
 
 #[test]
+fn abi_objects_flow_through_wrappers_into_types_layout_and_reflection() {
+    let valid = r#"
+pure comptime fn foreign() -> meta.Object {
+    meta.Object.empty().concat(attrs.abi(.c))
+}
+const layout = foreign();
+^layout
+struct Pair { a: i32, b: i32 }
+^layout
+union Word { u: u32, f: f32 }
+
+^foreign()
+pub fn sum(p: Pair) -> i32 { p.a + p.b }
+^layout
+pub fn invoke(cb: ^layout fn(Pair) -> i32, p: Pair) -> i32 { cb(p) }
+
+pure comptime fn abi(s: Symbol) -> meta.Object { { note: s } }
+fn ordinary(cb: ^abi(.c) fn(?i32) -> i32) -> i32 { cb(null) }
+
+pure comptime fn check_layout() -> bool {
+    meta.reflect_union(Word) match {
+        info! => info.is_c_abi(),
+        error _ => false,
+    }
+}
+const layout_verified: bool = check_layout();
+fn main() -> i32 {
+    if layout_verified { invoke(sum, Pair { a: 40i32, b: 2i32 }) } else { 1i32 }
+}
+"#;
+    let report = check_source("abi_object_forwarding", valid);
+    assert_eq!(report.error_count, 0, "{}", report.diagnostics.join("\n"));
+    assert_eq!(
+        build_and_run_exit_code("abi_object_forwarding_run", valid, OptimizationLevel::O0),
+        42
+    );
+    for (label, bad_type) in [
+        ("abi_forwarded_invalid_input", "^foreign fn(?i32) -> i32"),
+        (
+            "abi_duplicate_type",
+            "^foreign ^attrs.abi(.c) fn(i32) -> i32",
+        ),
+        ("abi_comptime_type", "^foreign comptime fn(i32) -> i32"),
+        (
+            "abi_invalid_convention",
+            "^attrs.abi(.missing) fn(i32) -> i32",
+        ),
+    ] {
+        let source = format!(
+            "const foreign = attrs.abi(.c);\nfn f(cb: {bad_type}) {{}}\nfn main() -> i32 {{ 0i32 }}"
+        );
+        let report = check_source(label, &source);
+        assert!(report.error_count > 0, "{label} unexpectedly accepted");
+    }
+}
+
+#[test]
 fn contextual_grouped_variants_keep_the_complete_path() {
     let src = r#"
 enum Event { a.{ ready, inner.{ data(i32) } }, ab.{ ready }, stop }
@@ -532,7 +589,7 @@ fn intrinsic_marker_checks_the_evaluated_object_and_attachment() {
         ),
         (
             "^{ __flurry_intrinsic_enum: 1 } enum Bad { a, b }",
-            "requires a bool",
+            "reserved attribute key",
         ),
     ] {
         let report = check_source("invalid_marker", src);

@@ -24,7 +24,7 @@ Official Tier 2 thin protocol package defining pseudo-random number generator tr
 | `RngExt` | `trait` | Thin convenience extension (`sample_with`, `gen_bool`) |
 | `Distribution<T>` | `trait` | Generic distribution sampler (`sample`) |
 | `Uniform<T>` | `struct` | Pure `[low, high_exclusive)` range descriptor (`new`, `new_unchecked`, `low`, `high_exclusive`) |
-| `ComptimeRngCore` | `pure comptime trait` | Compile-time dual (`next_u32`, `next_u64`) using value-reference `self` |
+| `ComptimeRngCore` | `comptime trait` | Compile-time dual (`next_u32`, `next_u64`) using value-reference `self` |
 | `random_bytes` | `effect` | `pub effect random_bytes(output: Slice<u8>) -> !RngErr void;` |
 | `random_u64` | `effect` | `pub effect random_u64() -> !RngErr u64;` |
 

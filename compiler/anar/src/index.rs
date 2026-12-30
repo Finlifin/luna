@@ -252,6 +252,8 @@ pub struct LiteralSignature {
 #[derive(Debug, Clone, Default)]
 pub struct SymbolIndex {
     pub literal_impls: BTreeMap<LiteralSignature, SymbolKey>,
+    /// Original literal protocols, retained when a sysroot index is reused.
+    literal_traits: BTreeMap<DefId, bool>,
     pub symbols: BTreeMap<SymbolKey, SymbolInfo>,
     /// Per-file top-level outline roots in source order.
     pub file_roots: BTreeMap<PathBuf, Vec<SymbolKey>>,
@@ -756,6 +758,35 @@ impl<'a> IndexBuilder<'a> {
             }
         }
 
+        // The declaration identity survives aliases and re-exports. A similarly
+        // named user trait must never redirect a cached literal navigation.
+        let mut literal_bindings = BTreeMap::new();
+        for pkg in packages {
+            for (owner, info) in pkg.hir_pkg.owners() {
+                if let ItemKind::Const(_, init) = &info.node.expect_item().kind
+                    && let ExprKind::Builtin(symbol) = &init.kind
+                    && let Some(id) = pkg.hir_pkg.owner_definition(owner)
+                {
+                    let comptime = match symbol.as_str() {
+                        "lang_literal_into" => false,
+                        "lang_comptime_literal_into" => true,
+                        _ => continue,
+                    };
+                    literal_bindings.insert(id, comptime);
+                }
+            }
+        }
+        for pkg in packages {
+            for attr in &pkg.hir_pkg.definition_attributes {
+                if let hir::AttributeTarget::Definition(owner) = attr.target
+                    && let Some(id) = pkg.hir_pkg.owner_definition(owner)
+                    && let Some(binding) = extract_head_def_id(attr.value)
+                    && let Some(&comptime) = literal_bindings.get(&binding)
+                {
+                    self.index.literal_traits.insert(id, comptime);
+                }
+            }
+        }
         for pkg in packages {
             self.index_package_items(pkg);
         }
@@ -935,7 +966,13 @@ impl<'a> IndexBuilder<'a> {
             if let ItemKind::Impl(imp) = &item.kind
                 && let Some(tr) = imp.trait_ref
                 && let ExprKind::NFApplication(head, args) = &tr.kind
-                && format_expr_compact(head, self.source_map) == "LiteralInto"
+                && let Some(id) = extract_head_def_id(head)
+                && let Some(&comptime) = self
+                    .index
+                    .literal_traits
+                    .get(&id)
+                    .or_else(|| self.index.base.as_ref()?.literal_traits.get(&id))
+                && comptime == matches!(imp.phase, ImplementationPhase::Comptime)
                 && let [Arg::Positional(tag), Arg::Positional(result)] = *args
                 && let ExprKind::Lit(lit) = &tag.kind
                 && let hir::common::LitKind::Symbol(suffix) = lit.kind
@@ -946,7 +983,7 @@ impl<'a> IndexBuilder<'a> {
                         subject: format_expr_compact(imp.self_ty, self.source_map),
                         suffix: suffix.as_str().to_owned(),
                         result: format_expr_compact(result, self.source_map),
-                        comptime: matches!(imp.phase, ImplementationPhase::Comptime),
+                        comptime,
                     },
                     key,
                 );
@@ -3290,10 +3327,11 @@ pub fn format_item_signature(
             (format!("enum {name}{clauses}"), Vec::new())
         }
         ItemKind::Trait(tdef) => {
-            let prefix = if tdef.comptime_only {
-                "pure comptime trait"
-            } else {
-                "trait"
+            let prefix = match (tdef.comptime_only, tdef.is_unsafe) {
+                (true, true) => "comptime unsafe trait",
+                (true, false) => "comptime trait",
+                (false, true) => "unsafe trait",
+                (false, false) => "trait",
             };
             let clauses = format_clause_list(tdef.clause_params, source_map);
             let sup = tdef

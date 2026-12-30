@@ -100,7 +100,8 @@ pub fn elaborate_and_check_fcu_with_executor(
     for &unit in roots {
         let wu = WeightedUnit::new(unit, estimate_unit_weight(fcu, unit));
         match unit.kind {
-            fcu::AnalUnitKind::PackageAttributes
+            fcu::AnalUnitKind::DeclAttributes
+            | fcu::AnalUnitKind::PackageAttributes
             | fcu::AnalUnitKind::ModuleExports
             | fcu::AnalUnitKind::AliasDef
             | fcu::AnalUnitKind::TraitHeader
@@ -314,6 +315,11 @@ pub fn collect_package_check_roots(fcu: &Fcu, target_pkg: PackageId) -> Vec<Anal
         if meta.pkg != target_pkg {
             continue;
         }
+        if fcu.decls.attribute_targets.get(decl.0).is_some()
+            && fcu.decls.attributes.get(decl.0).is_none()
+        {
+            roots.push(AnalUnit::decl_attributes(decl));
+        }
         match meta.kind {
             DeclKind::Function | DeclKind::Method | DeclKind::Test => {
                 roots.push(AnalUnit::decl_sig(decl));
@@ -330,7 +336,7 @@ pub fn collect_package_check_roots(fcu: &Fcu, target_pkg: PackageId) -> Vec<Anal
                 roots.push(AnalUnit::decl_sig(decl));
                 roots.push(AnalUnit::static_decl(decl));
             }
-            DeclKind::Struct | DeclKind::Enum | DeclKind::Newtype => {
+            DeclKind::Struct | DeclKind::Union | DeclKind::Enum | DeclKind::Newtype => {
                 roots.push(AnalUnit::decl_sig(decl));
                 roots.push(AnalUnit::nominal_header(decl));
                 roots.push(AnalUnit::nominal_layout(decl));
@@ -620,70 +626,6 @@ fn verify_trait_impls_and_coherence(
                             Some(2601),
                             format!("{conflict}"),
                         );
-                    }
-                    // Cross-phase consistency check for two-phase traits: shared associated
-                    // types defined in both `impl` (Runtime) and `comptime impl` (Comptime)
-                    // for the same `(trait, subject, trait_args)` must resolve identically.
-                    for i in 0..impls.len() {
-                        if fcu.decls.is_negative_impl(impls[i]) {
-                            continue;
-                        }
-                        let Some(ha) = fcu.decls.impls.get(impls[i].0).copied() else {
-                            continue;
-                        };
-                        for &ib in &impls[(i + 1)..] {
-                            if fcu.decls.is_negative_impl(ib) {
-                                continue;
-                            }
-                            let Some(hb) = fcu.decls.impls.get(ib.0).copied() else {
-                                continue;
-                            };
-                            if ha.phase == hb.phase
-                                || ha.subject != hb.subject
-                                || ha.named_impl != hb.named_impl
-                            {
-                                continue;
-                            }
-                            let aa = decode_decl_slice(&fcu.pool, ha.assoc_recipes);
-                            let ab = decode_decl_slice(&fcu.pool, hb.assoc_recipes);
-                            for &da in &aa {
-                                let Some(ma) = fcu.decls.meta(da).copied() else {
-                                    continue;
-                                };
-                                for &db in &ab {
-                                    let Some(mb) = fcu.decls.meta(db).copied() else {
-                                        continue;
-                                    };
-                                    if ma.name != mb.name {
-                                        continue;
-                                    }
-                                    let Ok(ra) = pt.ensure_trait_assoc(da, exec).copied() else {
-                                        continue;
-                                    };
-                                    let Ok(rb) = pt.ensure_trait_assoc(db, exec).copied() else {
-                                        continue;
-                                    };
-                                    if ra.equation_term != rb.equation_term {
-                                        let aname = fcu.pool.sym_str(ma.name).to_string();
-                                        let bfile =
-                                            fcu.decls.meta(db).map_or(impl_file, |m| m.file);
-                                        let bspan = exec
-                                            .load_decl_hir(fcu, db)
-                                            .map_or(impl_span, |(_, it)| it.span);
-                                        fcu.diags.emit(
-                                            unit,
-                                            bfile,
-                                            bspan,
-                                            Severity::Error,
-                                            Some(2602),
-                                            format!(
-                                                "associated type `{aname}` disagrees between runtime `impl` and `comptime impl`"
-                                            ),
-                                        );
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             }

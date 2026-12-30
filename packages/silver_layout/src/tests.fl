@@ -1,3 +1,4 @@
+use equality.visual_eq;
 use geometry.{Affine2D, CornerRadii, Dimension, LogicalInsets, Rect, Size, Vec2, f32_abs, snap_rect_to_device_pixels, snap_to_device_pixel}
 use scene.{LayoutScene, NodeDirtyFlags, NodeFlags, NodeId}
 use silver_i18n.Direction;
@@ -23,6 +24,10 @@ test silver_layout_packed_flags_niche_and_literal_units {
     check(Type.size_of(?NodeId) == 4usize);
 
     -- LiteralInto<.px/.pct> unit suffixes with zero C sentinels
+    const fixed: Dimension = 12.5px;
+    const ratio: Dimension = 25pct;
+    check_near(fixed.unwrap_px_or(0.0f32), 12.5f32, 0.001f32);
+    check_near(ratio.resolve(80.0f32).unwrap_or(0.0f32), 20.0f32, 0.001f32);
     let w: Dimension = 320px;
     let half: Dimension = 50pct;
     check_near(
@@ -469,4 +474,51 @@ test overlapping_wrapping_and_baseline_placement {
         _ => builtin.control.runtime_abort(),
     }
     check(scene.computed_rect(b).unwrap().y == 6.0f32);
+}
+
+struct VisualSample {
+    offset: f32,
+    width: ?f32,
+    layer: u16,
+}
+
+derive Eq.use(visual_eq) for VisualSample;
+
+fn same_sample(a: *VisualSample, b: *VisualSample) -> bool
+where
+    outcomes read(a) and read(b),
+{
+    a.as(Eq).eq(b)
+}
+
+-- Retain Eq's default contract, which permits system effects.
+struct PaletteSlot {
+    code: u32,
+}
+
+impl Eq for PaletteSlot {
+    fn eq(*self, other: *Self) -> bool = self.code.* % 16u32 == other.code.* % 16u32;
+}
+
+struct PaletteSample {
+    slot: PaletteSlot,
+}
+
+derive Eq.use(visual_eq) for PaletteSample;
+
+test visual_equality_preserves_float_bits_and_delegated_contracts {
+    let nan = f32.from_bits(0x7FC00001u32);
+    let a = VisualSample { offset: nan, width: 0.0f32, layer: 1u16 }
+    let b = VisualSample { offset: nan, width: f32.from_bits(0x80000000u32), layer: 1u16 }
+    let c = VisualSample { offset: nan, width: null, layer: 1u16 }
+    let d = VisualSample { offset: nan, width: null, layer: 2u16 }
+    check(same_sample(a.ref, a.ref));
+    check(not same_sample(a.ref, b.ref));
+    check(not same_sample(a.ref, c.ref));
+    check(not same_sample(c.ref, d.ref));
+    let x = PaletteSample { slot: PaletteSlot { code: 1u32 } }
+    let y = PaletteSample { slot: PaletteSlot { code: 17u32 } }
+    let z = PaletteSample { slot: PaletteSlot { code: 2u32 } }
+    check(x == y);
+    check(x != z);
 }

@@ -136,8 +136,9 @@ trait Compile {
         ends: Slice<usize>,
         begin: usize,
     ) -> !AllocErr Table<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A;
+}
 
-    ^attrs.comptime_phase
+comptime trait ComptimeCompile {
     pure comptime fn bake(patterns: meta.List<str>) -> meta.List<usize>;
 }
 

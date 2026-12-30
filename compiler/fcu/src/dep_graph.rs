@@ -39,12 +39,14 @@ pub enum Dependee {
     BuildConfigKey { pkg: PackageId, key: SymId },
     OpenCandidates(DeclId),
     MacroClosure(DeclId),
+    DeclAttributes(DeclId),
 }
 
 impl Dependee {
     /// Returns the canonical `Dependee` produced by `unit`, if `unit` maps 1:1 to a `Dependee`.
     pub fn produced_by_unit(unit: AnalUnit) -> Option<Self> {
         match unit.kind {
+            AnalUnitKind::DeclAttributes => Some(Self::DeclAttributes(DeclId(unit.id))),
             AnalUnitKind::DeclSig => Some(Self::DeclSig(DeclId(unit.id))),
             AnalUnitKind::NominalHeader => Some(Self::NominalHeader(DeclId(unit.id))),
             AnalUnitKind::NominalLayout => Some(Self::NominalLayout(DeclId(unit.id))),
@@ -85,6 +87,7 @@ impl Dependee {
             Self::BuildConfigKey { pkg, key } => [16, pkg.0 as u32, key.0, 0],
             Self::OpenCandidates(d) => [17, d.0, 0, 0],
             Self::MacroClosure(d) => [18, d.0, 0, 0],
+            Self::DeclAttributes(d) => [19, d.0, 0, 0],
         }
     }
 
@@ -145,6 +148,7 @@ impl Dependee {
             }),
             17 => Some(Self::OpenCandidates(DeclId(words[1]))),
             18 => Some(Self::MacroClosure(DeclId(words[1]))),
+            19 => Some(Self::DeclAttributes(DeclId(words[1]))),
             _ => None,
         }
     }

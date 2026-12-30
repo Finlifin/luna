@@ -99,10 +99,7 @@ fn canonical_node_fingerprint(
             }
             NodeKind::AttributeSetTrue => {
                 let name = decode_id_raw(&parsed.ast, ch[0]);
-                if name == "__flurry_kw_comptime_only_trait" {
-                    kw_mods.push("__flurry_kw_pure".to_string());
-                    kw_mods.push("__flurry_kw_comptime".to_string());
-                } else if name.starts_with("__flurry_kw_") {
+                if name.starts_with("__flurry_kw_") {
                     kw_mods.push(name);
                 } else {
                     attrs.push(format!("(AttrSetTrue {name:?})"));

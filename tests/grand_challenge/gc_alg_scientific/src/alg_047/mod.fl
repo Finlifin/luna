@@ -14,7 +14,7 @@ pub trait DualOps {
     pure fn times(self, rhs: Self) -> Self;
 }
 
-pub pure comptime trait ComptimeDualOps {
+pub comptime trait ComptimeDualOps {
     pure comptime fn plus(self, rhs: Self) -> Self;
     pure comptime fn times(self, rhs: Self) -> Self;
 }

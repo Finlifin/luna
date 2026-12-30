@@ -1,5 +1,5 @@
 -- The same subject selects distinct associated types by trait argument.
-pure comptime trait Project where Key {
+comptime trait Project where Key {
     assoc Output: Type;
 }
 
@@ -40,4 +40,62 @@ test associated_types_resolve_in_expressions_and_contracts {
     inline if square != 49 {
         std.process.abort();
     }
+}
+
+derive Clone, Copy for Record;
+
+trait Printed {
+    fn code(self) -> u32;
+    comptime fn size(self) -> u32;
+}
+
+comptime trait Describe {
+    comptime fn code(self) -> u32;
+    fn stamp(self) -> u32;
+}
+
+impl Printed for Record {
+    fn code(self) -> u32 = 1u32;
+    comptime fn size(self) -> u32 = 4u32;
+}
+
+comptime impl Describe for Record {
+    comptime fn code(self) -> u32 = 2u32;
+    fn stamp(self) -> u32 = 3u32;
+}
+
+test lookup_prefers_context_and_keeps_the_selected_member_stage {
+    let item = Record {}
+    std.panic.assert(item.code() == 1u32);
+    const code = (Record {}).code();
+    const size = (Record {}).size();
+    std.panic.assert(code == 2u32 and size == 4u32);
+    std.panic.assert(item.stamp() == 3u32);
+    std.panic.assert(item.as(Describe).stamp() == 3u32);
+    std.panic.assert(item.code() == 1u32);
+}
+
+test independent_builtin_views_use_value_receivers {
+    const length = comptime {
+        let words: meta.List<u32> = [5u32, 7u32];
+        words.as(meta.ComptimeListPatternView).list_pattern_view_get_len()
+    }
+    const stripped = comptime {
+        let word = "left/right";
+        word.as(ComptimeConcatPatternView).concat_pattern_view_strip_prefix("left/")
+    }
+    std.panic.assert(length == 2usize);
+    std.panic.assert(stripped.unwrap_or("") == "right");
+}
+
+pure comptime fn observe_values() -> bool {
+    let items: meta.List<u32> = [19u32, 23u32];
+    let second = items.as(meta.ComptimeListPatternView).list_pattern_view_get_element(1usize);
+    let comparison = second.as(ComptimeOrd).cmp(19u32);
+    second.as(ComptimeEq).eq(23u32) and (comparison matches .greater)
+}
+
+test pure_use_of_concrete_protocol_implementations {
+    const result = observe_values();
+    std.panic.assert(result);
 }

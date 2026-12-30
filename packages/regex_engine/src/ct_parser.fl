@@ -234,7 +234,7 @@ impl CtParser {
         }
     }
 
-    pure comptime fn fail(self, msg: str) -> usize {
+    comptime fn fail(self, msg: str) -> usize {
         if self.ok {
             self.ok = false;
             self.err_msg = msg;
@@ -257,26 +257,26 @@ impl CtParser {
         self.src.byte(idx)
     }
 
-    pure comptime fn bump(self) -> ?u8 {
+    comptime fn bump(self) -> ?u8 {
         let b? = self.peek() else { return null; }
         self.pos += 1u64;
         b
     }
 
-    pure comptime fn push_node(self, node: CtAstNode) -> usize {
+    comptime fn push_node(self, node: CtAstNode) -> usize {
         let id = self.nodes.len().as(usize);
         self.nodes.push(node);
         id
     }
 
-    pure comptime fn push_class(self, ranges: List<CtByteRange>) -> usize {
+    comptime fn push_class(self, ranges: List<CtByteRange>) -> usize {
         let norm = normalize_ranges(ranges);
         let id = self.classes.len().as(usize);
         self.classes.push(CtClass { ranges: norm });
         id
     }
 
-    pure comptime fn parse_alt(self, depth: usize) -> usize {
+    comptime fn parse_alt(self, depth: usize) -> usize {
         if not self.ok {
             return 0usize;
         }
@@ -307,7 +307,7 @@ impl CtParser {
         self.push_node(CtAstNode.alt(start, count))
     }
 
-    pure comptime fn parse_concat(self, depth: usize) -> usize {
+    comptime fn parse_concat(self, depth: usize) -> usize {
         if not self.ok {
             return 0usize;
         }
@@ -336,7 +336,7 @@ impl CtParser {
         self.push_node(CtAstNode.concat(start, count))
     }
 
-    pure comptime fn parse_quantified(self, depth: usize) -> usize {
+    comptime fn parse_quantified(self, depth: usize) -> usize {
         var atom = self.parse_atom(depth);
         if not self.ok {
             return 0usize;
@@ -368,7 +368,7 @@ impl CtParser {
         atom
     }
 
-    pure comptime fn consume_greedy(self) -> bool {
+    comptime fn consume_greedy(self) -> bool {
         let next? = self.peek() else { return true; }
         if next == ASCII_QUESTION {
             self.pos += 1u64;
@@ -378,7 +378,7 @@ impl CtParser {
         }
     }
 
-    pure comptime fn parse_uint(self) -> ?usize {
+    comptime fn parse_uint(self) -> ?usize {
         var saw = false;
         var acc: usize = 0usize;
         while true {
@@ -395,7 +395,7 @@ impl CtParser {
         if saw { acc } else { null }
     }
 
-    pure comptime fn parse_brace_quantifier(self, atom: usize) -> usize {
+    comptime fn parse_brace_quantifier(self, atom: usize) -> usize {
         self.pos += 1u64;
         let min_v? = self.parse_uint() else { return self.fail("invalid regex brace quantifier: expected minimum count"); }
         let next? = self.peek() else { return self.fail("unclosed regex brace quantifier `{`"); }
@@ -426,7 +426,7 @@ impl CtParser {
         self.push_node(CtAstNode.repeat(atom, min_v, max_v, greedy))
     }
 
-    pure comptime fn parse_atom(self, depth: usize) -> usize {
+    comptime fn parse_atom(self, depth: usize) -> usize {
         let b? = self.peek() else { return self.fail("unexpected end of regex pattern"); }
         when {
             b == ASCII_LPAREN => {
@@ -493,7 +493,7 @@ impl CtParser {
         }
     }
 
-    pure comptime fn parse_escape_atom(self) -> usize {
+    comptime fn parse_escape_atom(self) -> usize {
         self.pos += 1u64;
         let esc? = self.bump() else { return self.fail("trailing backslash `\\` in regex pattern"); }
         if shorthand_ranges_for_escape(esc) is rs? do {
@@ -504,7 +504,7 @@ impl CtParser {
         self.push_node(CtAstNode.byte_range(lit, lit))
     }
 
-    pure comptime fn parse_char_class(self) -> usize {
+    comptime fn parse_char_class(self) -> usize {
         self.pos += 1u64;
         let first_b? = self.peek() else { return self.fail("unclosed character class `[` in regex pattern"); }
         var negated = false;

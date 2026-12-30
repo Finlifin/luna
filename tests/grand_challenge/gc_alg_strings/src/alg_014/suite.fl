@@ -15,8 +15,9 @@ const SEED: str = "banana";
 
 trait SmallWord {
     fn evaluate(bytes: Slice<u8>) -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A;
+}
 
-    ^attrs.comptime_phase
+comptime trait ComptimeSmallWord {
     pure comptime fn bake(input: str) -> u64;
 }
 
@@ -64,7 +65,7 @@ pure comptime fn first(input: str, start: u64, reverse: bool) -> Tuple<u64, u64>
     (j - k, k)
 }
 
-comptime impl SmallWord for Suite {
+comptime impl ComptimeSmallWord for Suite {
     pure comptime fn bake(input: str) -> u64 {
         let n = input.byte_length();
         if n > 6u64 or not input.is_ascii() {

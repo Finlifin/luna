@@ -1,9 +1,9 @@
-use bindings.{Object, Symbol}
+use bindings.{Object, Symbol, official_entry}
 
 {-
     Attribute constructors produce ordinary comptime Objects. Consumers check
     the target and supported values before applying metadata to generated code.
 -}
 pub pure comptime fn abi(name: Symbol) -> Object {
-    { __flurry_abi: name }
+    official_entry(Symbol, .__flurry_abi, name)
 }

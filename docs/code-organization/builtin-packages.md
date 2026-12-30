@@ -53,7 +53,7 @@ Key placement and semantic boundaries across the six packages:
 4. **`build`**:
    - Provides immutable read-only views of the defining package's active build instance (`build.mode`, `build.target`, `build.package_metadata(...)`) as well as typed engineering configuration interfaces consumed by `package.fl` and `luna`.
 5. **`attrs`**:
-   - Provides typed attribute constructors used with `^expr` (such as `^attrs.abi(.c)`, `^attrs.effects.direct_passing`, `^attrs.layout.base_type(u8)`, `^attrs.derivation.default`, and `^attrs.comptime_phase`).
+   - Provides typed attribute constructors used with `^expr` (such as `^attrs.abi(.c)`, `^attrs.effects.direct_passing`, `^attrs.layout.base_type(u8)`, and `^attrs.derivation.default`).
    - Attributes are ordinary typed `comptime` expressions validated against the attribute system's `Object` contract rather than untyped textual pragmas.
 6. **`verification`**:
    - Provides specification-level mathematical types and helpers (such as `Set`, `Map`) for Flurry's program-verification layer.

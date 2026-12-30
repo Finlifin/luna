@@ -239,7 +239,7 @@ pure comptime fn ct_rule_is_skip_ws(plan: CtPegPlan, rule_idx: Integer) -> bool 
 }
 
 impl CtEvalState {
-    pure comptime fn skip_trivia(self) -> ?PegErr {
+    comptime fn skip_trivia(self) -> ?PegErr {
         if self.plan.trivia_rule is ws_idx? do {
             let r = self.eval_rule(ws_idx);
             if r.err is e? do {
@@ -249,7 +249,7 @@ impl CtEvalState {
         null
     }
 
-    pure comptime fn push_node(self, rule_name: str, start: Integer, end: Integer, children: List<Integer>, fields: List<CtPegFieldEdge>) -> Integer {
+    comptime fn push_node(self, rule_name: str, start: Integer, end: Integer, children: List<Integer>, fields: List<CtPegFieldEdge>) -> Integer {
         let idx = self.nodes.len();
         self
             .nodes
@@ -267,7 +267,7 @@ impl CtEvalState {
         idx
     }
 
-    pure comptime fn eval_rule(self, rule_idx: Integer) -> CtEvalOutcome {
+    comptime fn eval_rule(self, rule_idx: Integer) -> CtEvalOutcome {
         if self.depth >= 256 {
             return ct_hard_err(PegErr.RecursionLimitExceeded);
         }
@@ -289,7 +289,7 @@ impl CtEvalState {
         ct_ok([nid], [])
     }
 
-    pure comptime fn eval_climb(self, expr_id: Integer, rule_idx: Integer, skip_ws: bool, min_prec: Integer) -> CtEvalOutcome {
+    comptime fn eval_climb(self, expr_id: Integer, rule_idx: Integer, skip_ws: bool, min_prec: Integer) -> CtEvalOutcome {
         let (atom_expr, tstart, tlen) = self.plan.exprs[expr_id] match {
             .climb(a, ts, tl) => (a, ts, tl),
             _ => return ct_fail(),
@@ -409,7 +409,7 @@ impl CtEvalState {
         ct_ok(cur_children, [])
     }
 
-    pure comptime fn eval_expr(self, expr_id: Integer, rule_idx: Integer, skip_ws: bool) -> CtEvalOutcome {
+    comptime fn eval_expr(self, expr_id: Integer, rule_idx: Integer, skip_ws: bool) -> CtEvalOutcome {
         self.plan.exprs[expr_id] match {
             .literal(lidx) => {
                 let lit = self.plan.literals[lidx];

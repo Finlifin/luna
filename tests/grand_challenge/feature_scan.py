@@ -280,7 +280,7 @@ def _features(nodes: dict[str, list[_Node]]) -> set[str]:
                     and c.children[0].children[1].name() == "Continuation" for c in nodes["CatchParam"])):
         found.add("F10")
     if (nodes["ComptimeBlock"] or "comptime" in attributes["Function"]
-            or ("attrs.comptime_phase" in attributes["Function"]
+            or ("comptime" in attributes["TraitDef"]
                 and "comptime" in attributes["ImplTraitDef"])
             or (nodes["QuoteExpr"] and nodes["ContextualExprType"])
             or any(c.children[0].path().startswith("meta.reflection.") for c in calls)):

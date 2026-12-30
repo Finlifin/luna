@@ -10,21 +10,16 @@
 //!   `Pair<A, B>`, both precision 1) are rejected with `COHERENCE_OVERLAP`.
 //! - Two implementations with strictly ordered structural precision (e.g., `Sample<i32>` precision 2
 //!   vs `Sample<T>` precision 1) are legal Flurry specializations.
-//! - Runtime and comptime phases (`ImplPhase::Runtime` vs `ImplPhase::Comptime`) of a trait share
-//!   the same implementation world, structural precision order, and overlap coherence check:
-//!   equal-precision overlap across phases is legal ONLY when both impls share the exact same
-//!   normalized head and applicability conditions as complementary phase parts.
+//! - Each trait definition owns one independent coherence domain.
 
 use fcu::{DeclFlags, DeclId, Fcu, ModuleId, PackageId, RuntimeEnvId, TermId, ThreadId, TypeRef};
 use semantic_pool::{
-    BumpArena, InferTerm, InferTermId, InferenceArena, MetaId, SemanticPool, TermData, subst_term,
+    BumpArena, InferTerm, InferTermId, InferenceArena, MetaId, SemanticPool, TermData,
 };
 use smallvec::SmallVec;
 
-use crate::codec::{
-    ClauseItem, DecodedImplClauses, ParamDecl, decode_impl_clauses, decode_param_decls,
-};
-use crate::error::{Budget, COHERENCE_OVERLAP_CODE, CoherenceConflict, OwnershipError, QueryPhase};
+use crate::codec::{ClauseItem, decode_impl_clauses, decode_param_decls};
+use crate::error::{Budget, COHERENCE_OVERLAP_CODE, CoherenceConflict, OwnershipError};
 use crate::matching::{compute_impl_head_precision, is_builtin_type_head, type_head_key_of_term};
 use crate::ptc_bridge::PtcOracle;
 use crate::unify::{UnifyOptions, freeze_type_ref, unify_with_ptc};
@@ -516,13 +511,6 @@ fn find_local_identity(
 pub enum PairAssessment {
     /// Different traits.
     SeparateDomain,
-    /// Same trait with complementary phases (`Runtime` vs `Comptime`) sharing the exact same
-    /// normalized head and applicability conditions.
-    ComplementaryPhases {
-        impl_a: DeclId,
-        impl_b: DeclId,
-        precision: u32,
-    },
     /// Heads cannot unify under any valid substitution.
     Disjoint,
     /// Heads unify, and one has strictly higher Flurry structural precision (legal specialization).
@@ -710,7 +698,6 @@ pub fn check_bucket_coherence(
             let neg_b = fcu.decls.is_negative_impl(decl_b);
             let neg_pos_disjoint = unified
                 && neg_a != neg_b
-                && QueryPhase::phases_overlap(hdr_a.phase, hdr_b.phase)
                 && clauses_mutually_contradictory(
                     pool,
                     tid,
@@ -725,24 +712,16 @@ pub fn check_bucket_coherence(
             } else {
                 None
             };
-            let complementary_same_relation = unified
-                && neg_a == neg_b
-                && prec_a == prec_b
-                && !QueryPhase::phases_overlap(hdr_a.phase, hdr_b.phase)
-                && complementary_heads_and_conditions_equivalent(
-                    pool, tid, &arena, &params_a, &metas_a, &clauses_a, &params_b, &metas_b,
-                    &clauses_b,
-                );
             arena.rollback(cp);
 
             if !unified || neg_pos_disjoint {
                 report
                     .assessments
                     .push((decl_a, decl_b, PairAssessment::Disjoint));
-            } else if neg_a != neg_b && QueryPhase::phases_overlap(hdr_a.phase, hdr_b.phase) {
+            } else if neg_a != neg_b {
                 // DR-0013 A1 (`docs/traits/coherence.md:52`): an explicit negative impl
                 // (`impl not C for T`) conflicts with ANY overlapping positive impl in the
-                // same phase regardless of structural precision (e.g. `impl not Send for Rc<T>`
+                // same definition regardless of structural precision (e.g. `impl not Send for Rc<T>`
                 // statically blocks `unsafe impl Send for Rc<Local>`).
                 report.assessments.push((
                     decl_a,
@@ -784,16 +763,6 @@ pub fn check_bucket_coherence(
                         low_precision: prec_a,
                     },
                 ));
-            } else if complementary_same_relation {
-                report.assessments.push((
-                    decl_a,
-                    decl_b,
-                    PairAssessment::ComplementaryPhases {
-                        impl_a: decl_a,
-                        impl_b: decl_b,
-                        precision: prec_a,
-                    },
-                ));
             } else {
                 report.assessments.push((
                     decl_a,
@@ -818,6 +787,34 @@ pub fn check_bucket_coherence(
     }
 
     report
+}
+
+fn resolve_to_unbound_meta(
+    pool: &SemanticPool,
+    arena: &InferenceArena<'_>,
+    mut id: InferTermId,
+) -> Option<MetaId> {
+    for _ in 0..64 {
+        match arena.term(id) {
+            InferTerm::Meta(m) => match arena.assigned(m) {
+                Some(next) => id = next,
+                None => return Some(m),
+            },
+            InferTerm::Instantiate { template, args, .. } => {
+                if let TermData::Bound {
+                    depth: 0, index, ..
+                } = pool.view(template)
+                    && let Some(&next) = args.get(index as usize)
+                {
+                    id = next;
+                } else {
+                    return None;
+                }
+            }
+            InferTerm::Frozen(_) => return None,
+        }
+    }
+    None
 }
 
 fn same_unified_clause_term(
@@ -953,205 +950,6 @@ fn clauses_mutually_contradictory(
         }
     }
     false
-}
-
-fn resolve_to_unbound_meta(
-    pool: &SemanticPool,
-    arena: &InferenceArena<'_>,
-    mut id: InferTermId,
-) -> Option<MetaId> {
-    for _ in 0..64 {
-        match arena.term(id) {
-            InferTerm::Meta(m) => match arena.assigned(m) {
-                Some(next) => id = next,
-                None => return Some(m),
-            },
-            InferTerm::Instantiate { template, args, .. } => {
-                if let TermData::Bound {
-                    depth: 0, index, ..
-                } = pool.view(template)
-                    && let Some(&next) = args.get(index as usize)
-                {
-                    id = next;
-                } else {
-                    return None;
-                }
-            }
-            InferTerm::Frozen(_) => return None,
-        }
-    }
-    None
-}
-
-fn remap_clause_item(
-    pool: &SemanticPool,
-    tid: ThreadId,
-    item: &ClauseItem,
-    remap: &[TermId],
-) -> ClauseItem {
-    let sub = |t: TermId| {
-        if remap.is_empty() {
-            t
-        } else {
-            subst_term(pool, tid, t, 0, remap)
-        }
-    };
-    match item {
-        ClauseItem::TraitArg(t) => ClauseItem::TraitArg(sub(*t)),
-        ClauseItem::TraitBound {
-            subject,
-            trait_id,
-            trait_args,
-        } => ClauseItem::TraitBound {
-            subject: sub(*subject),
-            trait_id: *trait_id,
-            trait_args: trait_args.iter().map(|&a| sub(a)).collect(),
-        },
-        ClauseItem::NotTraitBound {
-            subject,
-            trait_id,
-            trait_args,
-        } => ClauseItem::NotTraitBound {
-            subject: sub(*subject),
-            trait_id: *trait_id,
-            trait_args: trait_args.iter().map(|&a| sub(a)).collect(),
-        },
-        ClauseItem::TypeEq { left, right } => ClauseItem::TypeEq {
-            left: sub(*left),
-            right: sub(*right),
-        },
-        ClauseItem::TypeNeq { left, right } => ClauseItem::TypeNeq {
-            left: sub(*left),
-            right: sub(*right),
-        },
-        ClauseItem::Subtype { sub: s, sup } => ClauseItem::Subtype {
-            sub: sub(*s),
-            sup: sub(*sup),
-        },
-        ClauseItem::ComptimePred { expr, expected } => ClauseItem::ComptimePred {
-            expr: sub(*expr),
-            expected: *expected,
-        },
-        ClauseItem::TypePred {
-            pred,
-            subject,
-            expected,
-        } => ClauseItem::TypePred {
-            pred: *pred,
-            subject: sub(*subject),
-            expected: *expected,
-        },
-    }
-}
-
-fn clause_items_equivalent(a: &ClauseItem, b: &ClauseItem) -> bool {
-    if a == b {
-        return true;
-    }
-    match (a, b) {
-        (
-            ClauseItem::TypeEq {
-                left: l1,
-                right: r1,
-            },
-            ClauseItem::TypeEq {
-                left: l2,
-                right: r2,
-            },
-        )
-        | (
-            ClauseItem::TypeNeq {
-                left: l1,
-                right: r1,
-            },
-            ClauseItem::TypeNeq {
-                left: l2,
-                right: r2,
-            },
-        ) => l1 == r2 && r1 == l2,
-        _ => false,
-    }
-}
-
-/// Returns `true` iff two already-unified impl heads (`metas_a` and `metas_b` unified inside
-/// `arena`) represent the exact same normalized head and applicability conditions up to
-/// alpha-renaming of bound clause parameters.
-#[allow(clippy::too_many_arguments)]
-fn complementary_heads_and_conditions_equivalent(
-    pool: &SemanticPool,
-    tid: ThreadId,
-    arena: &InferenceArena<'_>,
-    params_a: &[ParamDecl],
-    metas_a: &[InferTermId],
-    clauses_a: &DecodedImplClauses,
-    params_b: &[ParamDecl],
-    metas_b: &[InferTermId],
-    clauses_b: &DecodedImplClauses,
-) -> bool {
-    if params_a.len() != params_b.len()
-        || clauses_a.trait_args.len() != clauses_b.trait_args.len()
-        || clauses_a.requirements.len() != clauses_b.requirements.len()
-    {
-        return false;
-    }
-
-    let n = params_a.len();
-    let mut roots_a: SmallVec<[MetaId; 4]> = SmallVec::with_capacity(n);
-    for &ma in metas_a {
-        let Some(r) = resolve_to_unbound_meta(pool, arena, ma) else {
-            return false;
-        };
-        if roots_a.contains(&r) {
-            return false;
-        }
-        roots_a.push(r);
-    }
-
-    let mut roots_b: SmallVec<[MetaId; 4]> = SmallVec::with_capacity(n);
-    for &mb in metas_b {
-        let Some(r) = resolve_to_unbound_meta(pool, arena, mb) else {
-            return false;
-        };
-        if roots_b.contains(&r) {
-            return false;
-        }
-        roots_b.push(r);
-    }
-
-    // Build bijection from A's parameters to B's parameters (matching unified meta roots & sorts).
-    let mut remap_a: SmallVec<[TermId; 4]> = SmallVec::with_capacity(n);
-    for (i, &ra) in roots_a.iter().enumerate() {
-        let Some(j) = roots_b.iter().position(|&rb| rb == ra) else {
-            return false;
-        };
-        if params_a[i].sort != params_b[j].sort {
-            return false;
-        }
-        remap_a.push(pool.intern_term(
-            tid,
-            &semantic_pool::TermKey::Bound {
-                depth: 0,
-                index: j as u32,
-                sort: params_b[j].sort,
-            },
-        ));
-    }
-
-    // Check applicability requirements match 1-to-1 under the alpha-renaming bijection.
-    let mut used_b: SmallVec<[bool; 8]> = smallvec::smallvec![false; clauses_b.requirements.len()];
-    for req_a in &clauses_a.requirements {
-        let remapped = remap_clause_item(pool, tid, req_a, &remap_a);
-        let Some(j) = clauses_b
-            .requirements
-            .iter()
-            .enumerate()
-            .position(|(j, req_b)| !used_b[j] && clause_items_equivalent(&remapped, req_b))
-        else {
-            return false;
-        };
-        used_b[j] = true;
-    }
-    true
 }
 
 /// Helper to check whether two `TermId` heads overlap structurally in `pool`.

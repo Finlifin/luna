@@ -116,6 +116,16 @@ typealias VersionedU32 = AnnotatedType<SCHEMA_META>;
 4. **Standard lexical name resolution:** Attribute expressions resolve names through [Scope and Paths](../code-organization/scope-and-paths.md). The built-in `attrs` package provides Flurry's official attribute constructors—referenced either by qualified path (`^attrs.abi(.c)`) or imported via `use attrs.abi;` (`^abi(.c)`). Attribute position performs **no** magic lookup bias toward `attrs`, and the spelling `attrs` is never treated as a special bypass around normal lexical scoping.
 5. **Official key governance:** All official compiler/standard-library keys carry the `__flurry_*` prefix and must be constructed through `attrs.*` wrappers rather than raw keys; see [Official Attribute Key Registry](./official-attribute-keys.md).
 
+### One evaluation per attachment
+
+For a fixed semantic request, evaluate each reached attachment once with its target, substitution, lexical bindings and build inputs. Two occurrences constitute two evaluations. Aliases and re-exports preserve values without duplicating attachments. Check even unread or overridden entries. Apply file configuration before prefixes on the corresponding module declaration. Honor ordinary call evaluation order, moves, cleanup and branch selection.
+
+Retain ordered entries and origins for the local target. Only top-level entries attach. Reflection and official checks use this same sequence for different purposes.
+
+- `target'attribute` returns a local snapshot. Retain every positional entry and only the last occurrence of each named entry, in surviving order. Thus `a₁, b, a₂` yields `b, a₂`. Parents and inferred defaults stay out of the snapshot. Reattaching it transfers only the surviving entries.
+- Check each official contract once against the complete occurrences and applicable parent facts. Publish the result for verification, layout, calls, optimization and emission. Each downstream reader consumes those facts. For example, a module frame cap of 128 and a local cap of 64 give an effective cap of 64. A local cap of 256 is invalid even before code generation.
+- Keep generic obligations until substitution and settle them before publishing the instance. Record dependencies on executed bodies, actual reads, parent policies and capability versions. A prefix that asks for a layout depending on its own result creates a diagnostic cycle. Waiting, cancellation and failure never mean an empty object. Only committed work publishes diagnostics or effects.
+
 ### Supported Attachment Targets and `multi_element` Granularity
 
 Because `multi_element` applies uniformly across list-bearing grammar positions without fixed nesting depth, prefix attributes attach cleanly to both declarations and sub-declaration items:
@@ -206,8 +216,8 @@ Tracing `merge_attributes` step by step:
 | Step | Source Applied | Resulting Map State |
 |---|---|---|
 | 1 | Internal configuration `.tier 3, .owner .inner_cfg, .base true` | `{ tier: 3, owner: .inner_cfg, base: true }` |
-| 2 | Innermost prefix `^{ tier: 2, owner: .middle }` | `{ tier: 2, owner: .middle, base: true }` |
-| 3 | Outermost prefix `^{ tier: 1, tag: .outer }` | `{ tier: 1, owner: .middle, base: true, tag: .outer }` |
+| 2 | Innermost prefix `^{ tier: 2, owner: .middle }` | `{ base: true, tier: 2, owner: .middle }` |
+| 3 | Outermost prefix `^{ tier: 1, tag: .outer }` | `{ base: true, owner: .middle, tier: 1, tag: .outer }` |
 
 Every key defined solely by an inner layer (`base: true`, `owner: .middle`) survives intact, while conflicting keys (`tier`) take the outermost prefix value (`1`).
 
@@ -224,7 +234,7 @@ fn identity(value: u32) -> u32 {
 }
 ```
 
-`attrs.abi` is an ordinary `pure comptime fn(name: Symbol) -> meta.Object` returning an object with the internal `__flurry_abi` key, and may be aliased via standard `use`. Elaboration verifies that the target is a `runtime` function, that the calling convention is `.c`, and that its effect row is empty. The LLVM backend generates a C-callable entry wrapper for supported concrete signatures, trapping on any unhandled control transfer at the FFI boundary (see [Definitions, Calls, and Returns](../functions/calls-and-returns.md)).
+`attrs.abi` constructs an official entry through a normal comptime call. Runtime functions and function types accept target-supported conventions, subject to empty effect rows and FFI representability. Structs and unions accept only `.c` representation. Check aggregate layout separately.
 
 ### Attaching and Reading User-Defined Metadata
 
@@ -375,9 +385,9 @@ All attribute evaluation and merging occur strictly at compile time. The runtime
 
 1. **Structured AST-to-HIR capture:** When parsing `^expr`, record the target element, expression, lexical owner, and span; when parsing `configuration`, record the enclosing definition/module and key-value expression. Keep `configuration` semantically distinct from `property` (definition metadata vs. named object/call entry).
 2. **Order preservation:** Preserve the exact lexical nesting order of prefix attributes; never sort attributes by key name during collection.
-3. **Comptime evaluation:** Evaluate each attribute expression under standard `comptime` rules; emit a compile error if the result is not `meta.Object` or if evaluation fails.
-4. **Deterministic merging:** Merge configuration entries and prefix attribute objects to produce the final attribute map exposed to `target'attribute` and compiler consumers.
-5. **Consumer-side validation with dual provenance:** Each compiler consumer validates the keys it owns (allowed target kinds, value types, mutual exclusions, and safety contracts) and reports diagnostics pointing to **both** the attribute source expression and the annotated target element.
+3. **Evaluation**. Check each prefix as a comptime expression returning `meta.Object`.
+4. **Reflection**. Assemble the local snapshot from ordered occurrences.
+5. **Contract checks**. Validate each group once and share the result, retaining the target and occurrence spans for diagnostics.
 
 ### Module-Level and Directory `mod.fl` Configuration
 
@@ -405,31 +415,35 @@ Similarly, for an inline nested module `mod tcp { .rfc 9293; ... }` that also ca
 
 ### Consumer Validation Checklist
 
-Every compiler pass or reflection tool consuming merged attributes should verify five checks in order:
+The owner of each official contract validates its occurrences before publishing facts.
 
 1. **Key ownership:** Read only keys belonging to that consumer's contract (official passes read registered `__flurry_*` keys exclusively; user tools read documented domain keys).
-2. **Target compatibility:** Confirm the annotated element kind is allowed (e.g., `^attrs.abi(.c)` applies to runtime functions, not structs or `comptime fn`).
-3. **Value type and domain validation:** Verify exact entry type and value constraints (e.g., alignment is a power of two `<= 2^29`; ABI symbol is `.c`).
+2. **Target compatibility**. For example, a comptime function cannot specify a runtime ABI.
+3. **Value domain**. Check alignment as a power of two up to `2^29` and check ABI support against the target.
 4. **Mutual-exclusion & composition checks:** Reject incompatible combinations on the same target (e.g., `^attrs.packed.byte` combined with `^attrs.layout.align(...)`, or `^attrs.compilation.inline_always` combined with extra `target_feature`).
 5. **Dual-span diagnostics:** Emit errors citing both the offending attribute expression and the target declaration.
 
 ### Attribute Merging Algorithm
 
-Given `configuration` (base key-value map from internal `.id expr` entries) and `objects` (sequence of prefix `meta.Object` values ordered **outermost-to-innermost** as written in source):
+Process configuration in source order, then prefix objects from closest to farthest, preserving order within each object.
 
 ```text
 merge_attributes(configuration, objects):
-    result = copy_map(configuration)
-    for object in reverse(objects):
-        for (key, value) in object.entries:
-            result[key] = value
-    return result
+    entries = concat(configuration, flatten(reverse(objects)))
+    seen = set()
+    retained = []
+    for entry in reverse(entries):
+        if entry.positional or entry.key not in seen:
+            retained.append(entry)
+            if entry.named:
+                seen.add(entry.key)
+    return reverse(retained)
 ```
 
 This specification defines merge precedence only; it does not mandate a single scheduling order for evaluating independent attribute expressions.
 
 - **Postcondition:** Any key present in at least one prefix attribute takes the value from the **outermost** prefix attribute containing that key (and within a single object with duplicate keys, the later entry in source order wins); keys absent from all prefix attributes retain their `configuration` value.
-- **Complexity:** For $K$ total key-value entries across `configuration` and `objects`, hash-map merging runs in $O(K)$ expected time and space proportional to the number of distinct keys, excluding the cost of evaluating the attribute expressions themselves.
+- **Complexity:** For $K$ entries including positional elements, the expected time and space are $O(K)$, excluding expression evaluation.
 - **Dependency, cycle, and budget failure handling:** When attribute reading (`target'attribute`) interacts with layout or type queries, the query graph must record exact dependency edges and states. If a cycle or resource-budget exhaustion occurs, diagnostics must point directly to the offending attribute computation—the compiler must **never** return a fabricated empty `meta.Object` to let downstream checks pass spuriously.
 
 ### Query Graph Integration Summary

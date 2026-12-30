@@ -85,14 +85,9 @@ fn swap_columns(cols: *TupleSoa<u64, u64>) {
 }
 ```
 
-### 同理适用于 Comptime / Runtime 双相协议选择
+### 独立协议
 
-不要为所有 trait 机械套用同一种 comptime/runtime 两相形态，而应严格依据**用户是否会直接调用其方法**做二分选择：
-
-| 协议形态 | 适用判断标准 | 实现机制 | 典型例子 |
-|---|---|---|---|
-| **双轨 Trait**（runtime `Trait` + `pure comptime trait ComptimeTrait`） | 同一类型同时存在于 runtime 与 comptime，且**用户代码会直接调用同名方法** | 分别提供 runtime trait 与 `pure comptime trait`，方法名保持完全一致（**不加 `comptime_` 前缀**），comptime 上下文自动优先解析后者 | `Eq`、`Hash`、`Ord`、`OptionalOps`、`Display` |
-| **单 Trait 两相**（`^attrs.comptime_phase`） | **编译器内部协议**，方法由编译器语法糖或协议展开隐式驱动，用户不直接手写调用 | 在同一个 trait 上通过 `^attrs.comptime_phase` 声明 comptime phase 成员，分别用 `impl` 兑现 runtime phase、用 `comptime impl` 兑现 comptime phase，由编译器按求值阶段自动选择 | 模式视图 `ListView` / `RangeView`、变参收集器 `VariadicCollector` |
+运行时与编译期有不同操作或接收者语义时，分别声明独立接口。对应方法保持同名，编译期方法接收值引用 `self`。
 
 ```flurry
 -- 双轨示例：用户会直接调用 eq，方法名保持完全一致（不加 comptime_ 前缀）
@@ -100,21 +95,12 @@ pub trait Eq {
     fn eq(*self, other: *Self) -> bool;
 }
 
-pub pure comptime trait ComptimeEq {
+pub comptime trait ComptimeEq {
     pure comptime fn eq(self, other: Self) -> bool;
 }
-
--- 单 trait 两相示例：编译器内部协议使用 ^attrs.comptime_phase 统一承载两相
--- （同一 trait 内 runtime phase 与 comptime phase 成员使用不同名称）
-pub trait RangeView {
-    assoc Bound: Type;
-
-    fn start(*self) -> Self.as(RangeView).Bound;
-
-    ^attrs.comptime_phase
-    pure comptime fn start_comptime(self) -> Self.as(RangeView).Bound;
-}
 ```
+
+编译器协议同样遵循这一规则。`VariadicCollector` 需要运行时临时存储，`ComptimeVariadicCollector` 直接接收实参包。每个支持的上下文绑定独立的 builtin ID。详见[独立的 comptime trait](../comptime/the-comptime-phases-of-traits.md)。
 
 ---
 
@@ -263,7 +249,7 @@ Flurry 将整个标准与生态包体系清晰划分为三个职责正交的层�
 | 生态层级 | 物理位置 | 职责范围 | 严格禁止事项 |
 |---|---|---|---|
 | **Tier 1（六个内置包）** | `library/{builtin,meta,build,attrs,std,verification}` | 仅承载与编译器直接耦合的语言原语、集中绑定层、元编程设施、官方 `^attrs.*`（`__flurry_*`）、构建脚本接口与核心标准库（`math` 归入 `builtin`） | 不引入重型高层应用框架；不在集中绑定层外散落 `.symbol'builtin` |
-| **Tier 2（官方薄协议包）** | `ecosystem/*` | 只定义参数化 trait、双相/双轨 comptime 契约、薄 `effect` 声明、领域 `*Err` 枚举、纯值描述符与域前缀属性（例如 `{ serialization_rename: ... }`） | **禁止占用 `__flurry_*` 命名空间**；**不夹带具体引擎、状态机、查表驱动或隐式全局堆分配** |
+| **Tier 2（官方薄协议包）** | `ecosystem/*` | 只定义参数化 trait、独立的 comptime 契约、薄 `effect` 声明、领域 `*Err` 枚举、纯值描述符与域前缀属性（例如 `{ serialization_rename: ... }`） | **禁止占用 `__flurry_*` 命名空间**；**不夹带具体引擎、状态机、查表驱动或隐式全局堆分配** |
 | **Tier 3（具体实现包）** | `packages/*` 及社区第三方包 | 提供极致优化的编解码引擎、具名派生策略、SIMD 向量内核、异步运行器与具体效应 handler | **零编译器特权**，与用户业务代码地位完全平等，仅通过公开 API 与 Tier 1/2 交互 |
 
 坚持 Tier 1 / 2 / 3 的清晰分层，确保生态中可以同时存在多套面向不同权衡（零分配流式、SIMD 极限吞吐、最小代码体积）的 Tier 3 实现，而所有库仍可通过 Tier 2 薄协议无缝互操作。
@@ -274,6 +260,6 @@ Flurry 将整个标准与生态包体系清晰划分为三个职责正交的层�
 
 - [包归属与实现一致性](../traits/coherence.md) — 孤儿规则、有序本地身份与 `impl use` 挂载语义
 - [代码组织](../code-organization/index.md) — 包清单、模块映射、导入导出与可见性规则
-- [Trait 两相](../comptime/the-comptime-phases-of-traits.md) — `^attrs.comptime_phase` 与 `pure comptime trait`
+- [独立的 comptime trait](../comptime/the-comptime-phases-of-traits.md)
 - [派生系统](../traits/derivation.md) — `^attrs.derivation.default` 与具名派生策略 `.use(...)`
 - [惯用代码风格](idiomatic-code.md) — 参数调用、错误处理与命名规范

@@ -41,7 +41,7 @@ Keeping the three execution domains clearly separated eliminates ambiguity about
 
 | Domain | Execution Environment | Access to Compiler IIR | Primary Outputs |
 |---|---|---|---|
-| **Pipeline callback (`^attrs.compilation.pipeline`)** | Compile-time evaluator (`pure comptime fn`) | Holds opaque `meta.compilation.IIR.Func` handle; passes scoped accessor via `IIR.access(ir)`. | Bridges inputs to host backend, emits diagnostics, returns `void`. |
+| **Pipeline callback (`^attrs.compilation.pipeline`)** | Compile-time evaluator (`comptime fn`) | Holds opaque `meta.compilation.IIR.Func` handle; passes scoped accessor via `IIR.access(ir)`. | Bridges inputs to host backend, emits diagnostics, returns `void`. |
 | **Host backend (`cuda_compile.compile_kernel`)** | Native runtime Flurry code on the compiler's host machine | Reads compiler-managed IIR directly through the task-scoped accessor without deep cloning. | Target machine code / PTX / object files, entry-point bindings, structured diagnostics. |
 | **Projected target artifact** | Target hardware (GPU, DSP, embedded core, or host ISA) at program runtime | None (compilation is finished; IR handles no longer exist). | Runtime computation results delivered through the target library's launch/wait API. |
 
@@ -105,7 +105,7 @@ The following example shows the callback shape of `cuda.pipelines.global`, where
 use cuda_compile;
 
 ^attrs.compilation.pipeline
-pub pure comptime fn global(ir: meta.compilation.IIR.Func) -> void {
+pub comptime fn global(ir: meta.compilation.IIR.Func) -> void {
     meta.runtime.invoke(
         cuda_compile.compile_kernel,
         meta.compilation.IIR.access(ir),
@@ -145,7 +145,7 @@ use cuda;
 use cuda_compile;
 
 ^attrs.compilation.pipeline
-pub pure comptime fn global_checked(ir: meta.compilation.IIR.Func) -> void {
+pub comptime fn global_checked(ir: meta.compilation.IIR.Func) -> void {
     const features = build.package_metadata("cuda").features;
     const arch = features.get(.target_arch, cuda.config.TargetArch) match {
         resolved? => resolved,

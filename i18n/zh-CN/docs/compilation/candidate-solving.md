@@ -13,7 +13,7 @@
 ## 语法
 
 ```text
-impl_trait_def -> comptime? impl expr for expr clauses? { (assoc_decl | definition | statement)* }
+impl_trait_def -> comptime? unsafe? final? impl (':' id)? not? expr for expr clauses? { (assoc_decl | definition | statement)* }
 requires_clause -> requires expr
 trait_bound_decl_clause -> id :- expr
 ```

@@ -4,7 +4,7 @@
 
 `collections_ext` provides the official Tier 2 thin protocol contracts for extended data structures deliberately excluded from Tier 1 `std.collections` (per Flurry's three-tier ecosystem boundary and WL-10 §3.17 / Q3):
 
-- **Persistent / Structural-Sharing Collections**: `PersistentSeq`, `PersistentMap`, `PersistentSet` (with Flurry's runtime-dependent allocator clause on allocating updates and zero-allocation push iteration via `builtin.iterator.emit_item`), plus compile-time `pure comptime trait` duals `ComptimePersistentSeq` and `ComptimePersistentMap` (`self` value-reference semantics, identical method names).
+- **Persistent / Structural-Sharing Collections**: `PersistentSeq`, `PersistentMap`, `PersistentSet` (with Flurry's runtime-dependent allocator clause on allocating updates and zero-allocation push iteration via `builtin.iterator.emit_item`), plus compile-time `comptime trait` duals `ComptimePersistentSeq` and `ComptimePersistentMap` (`self` value-reference semantics, identical method names).
 - **Graph Protocols**: `GraphView`, `DirectedGraphView`, `MutGraph`, `EdgeDirection` (push-based neighbor iteration via `#emit_item<Tuple<EdgeId, NodeId>>`).
 - **DOD / ECS Protocols**: `GenerationKey`, `GenerationalArena`, `SoaTable`, `SoaColumnView<column: Symbol>` (using `builtin.Slice`, no `MutSlice`).
 - **Domain Metadata Attributes (`attrs`)**: `soa_column`, `soa_align`, `hot_column`, `cold_column` (domain-prefixed keys, never `__flurry_*`).

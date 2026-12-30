@@ -597,10 +597,6 @@ impl<'a> ExtractCtx<'a> {
                         match kw.as_str() {
                             "__flurry_kw_pure" => kw_modifiers.push("pure"),
                             "__flurry_kw_comptime" => kw_modifiers.push("comptime"),
-                            "__flurry_kw_comptime_only_trait" => {
-                                kw_modifiers.push("pure");
-                                kw_modifiers.push("comptime");
-                            }
                             "__flurry_kw_inline" => kw_modifiers.push("inline"),
                             "__flurry_kw_unsafe" => kw_modifiers.push("unsafe"),
                             "__flurry_kw_spec" => kw_modifiers.push("spec"),
@@ -1210,17 +1206,11 @@ impl<'a> ExtractCtx<'a> {
     }
 }
 
-fn detect_phase(kw_modifiers: &[&str], attributes: &[String], kind: NodeKind) -> &'static str {
+fn detect_phase(kw_modifiers: &[&str], _attributes: &[String], kind: NodeKind) -> &'static str {
     if kw_modifiers.contains(&"comptime")
         || matches!(kind, NodeKind::NormalFormHeadDef | NodeKind::DeriverDef)
     {
         return "comptime";
-    }
-    if attributes
-        .iter()
-        .any(|a| a.contains("comptime_phase") || a.contains("pure_comptime"))
-    {
-        return "comptime_phase";
     }
     "runtime"
 }
@@ -1288,8 +1278,10 @@ pub enum ParseErr {
 
 pub trait Display {
     fn fmt(self) -> str;
-    ^attrs.comptime_phase
-    comptime fn fmt_ct(self) -> str;
+}
+
+pub comptime trait Describe {
+    comptime fn fmt(self) -> str;
 }
 
 impl Point {
@@ -1325,7 +1317,7 @@ fn private_top() -> i32 {
         assert!(rendered.contains("pub enum ParseErr"));
         assert!(rendered.contains("UnexpectedEof"));
         assert!(rendered.contains("pub trait Display"));
-        assert!(rendered.contains("^attrs.comptime_phase"));
+        assert!(rendered.contains("pub comptime trait Describe"));
         assert!(rendered.contains("pub fn add(self, other: Point) -> Point"));
         assert!(rendered.contains("pub pure comptime fn double(x: i32) -> i32"));
         // Function body MUST be completely stripped!

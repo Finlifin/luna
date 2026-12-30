@@ -16,21 +16,21 @@ use text.bindings as text_bindings;
     semantics (zero pointers).
 -}
 ^lang_comptime_into_iterator
-pub pure comptime trait ComptimeIntoIterator {
+pub comptime trait ComptimeIntoIterator {
     assoc Item: Type;
     assoc Iter: Type;
 
     comptime fn into_iter(self) -> Iter;
 }
 
-pub pure comptime trait ComptimeFromIterator where T {
+pub comptime trait ComptimeFromIterator where T {
     comptime fn from_iter(iter: I) -> Self
     where
         I :- ComptimeIterator,
         requires I.Item == T;
 }
 
-pub pure comptime trait ComptimeExtend where T {
+pub comptime trait ComptimeExtend where T {
     comptime fn extend_from(self, iter: I)
     where
         I :- ComptimeIterator,
@@ -41,14 +41,14 @@ pub pure comptime trait ComptimeExtend where T {
     }
 }
 
-pub pure comptime trait ComptimeSum where .A: Type = Self {
+pub comptime trait ComptimeSum where .A: Type = Self {
     comptime fn sum(iter: I) -> Self
     where
         I :- ComptimeIterator,
         requires I.Item == A;
 }
 
-pub pure comptime trait ComptimeProduct where .A: Type = Self {
+pub comptime trait ComptimeProduct where .A: Type = Self {
     comptime fn product(iter: I) -> Self
     where
         I :- ComptimeIterator,
@@ -56,7 +56,7 @@ pub pure comptime trait ComptimeProduct where .A: Type = Self {
 }
 
 ^lang_comptime_iterator
-pub pure comptime trait ComptimeIterator {
+pub comptime trait ComptimeIterator {
     assoc Item: Type;
 
     comptime fn next(self) -> ?Item;

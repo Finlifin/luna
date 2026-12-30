@@ -10,7 +10,7 @@ use text.bindings;
     a total order.
 -}
 ^lang_comptime_ord
-pub pure comptime trait ComptimeOrd :- ComptimeEq {
+pub comptime trait ComptimeOrd :- ComptimeEq {
     comptime fn cmp(self, other: Self) -> Order;
     comptime fn lt(self, other: Self) -> bool =
         self.as(ComptimeOrd).cmp(other) match {
@@ -52,7 +52,7 @@ pub pure comptime trait ComptimeOrd :- ComptimeEq {
 }
 
 comptime impl ComptimeOrd for u8 {
-    comptime fn cmp(self, other: Self) -> Order {
+    pure comptime fn cmp(self, other: Self) -> Order {
         if self < other {
             .less
         } else if self == other {
@@ -64,7 +64,7 @@ comptime impl ComptimeOrd for u8 {
 }
 
 comptime impl ComptimeOrd for u16 {
-    comptime fn cmp(self, other: Self) -> Order {
+    pure comptime fn cmp(self, other: Self) -> Order {
         if self < other {
             .less
         } else if self == other {
@@ -76,7 +76,7 @@ comptime impl ComptimeOrd for u16 {
 }
 
 comptime impl ComptimeOrd for u32 {
-    comptime fn cmp(self, other: Self) -> Order {
+    pure comptime fn cmp(self, other: Self) -> Order {
         if self < other {
             .less
         } else if self == other {
@@ -88,7 +88,7 @@ comptime impl ComptimeOrd for u32 {
 }
 
 comptime impl ComptimeOrd for u64 {
-    comptime fn cmp(self, other: Self) -> Order {
+    pure comptime fn cmp(self, other: Self) -> Order {
         if self < other {
             .less
         } else if self == other {
@@ -100,7 +100,7 @@ comptime impl ComptimeOrd for u64 {
 }
 
 comptime impl ComptimeOrd for u128 {
-    comptime fn cmp(self, other: Self) -> Order {
+    pure comptime fn cmp(self, other: Self) -> Order {
         if self < other {
             .less
         } else if self == other {
@@ -112,7 +112,7 @@ comptime impl ComptimeOrd for u128 {
 }
 
 comptime impl ComptimeOrd for i8 {
-    comptime fn cmp(self, other: Self) -> Order {
+    pure comptime fn cmp(self, other: Self) -> Order {
         if self < other {
             .less
         } else if self == other {
@@ -124,7 +124,7 @@ comptime impl ComptimeOrd for i8 {
 }
 
 comptime impl ComptimeOrd for i16 {
-    comptime fn cmp(self, other: Self) -> Order {
+    pure comptime fn cmp(self, other: Self) -> Order {
         if self < other {
             .less
         } else if self == other {
@@ -136,7 +136,7 @@ comptime impl ComptimeOrd for i16 {
 }
 
 comptime impl ComptimeOrd for i32 {
-    comptime fn cmp(self, other: Self) -> Order {
+    pure comptime fn cmp(self, other: Self) -> Order {
         if self < other {
             .less
         } else if self == other {
@@ -148,7 +148,7 @@ comptime impl ComptimeOrd for i32 {
 }
 
 comptime impl ComptimeOrd for i64 {
-    comptime fn cmp(self, other: Self) -> Order {
+    pure comptime fn cmp(self, other: Self) -> Order {
         if self < other {
             .less
         } else if self == other {
@@ -160,7 +160,7 @@ comptime impl ComptimeOrd for i64 {
 }
 
 comptime impl ComptimeOrd for i128 {
-    comptime fn cmp(self, other: Self) -> Order {
+    pure comptime fn cmp(self, other: Self) -> Order {
         if self < other {
             .less
         } else if self == other {
@@ -172,7 +172,7 @@ comptime impl ComptimeOrd for i128 {
 }
 
 comptime impl ComptimeOrd for usize {
-    comptime fn cmp(self, other: Self) -> Order {
+    pure comptime fn cmp(self, other: Self) -> Order {
         if self < other {
             .less
         } else if self == other {
@@ -184,7 +184,7 @@ comptime impl ComptimeOrd for usize {
 }
 
 comptime impl ComptimeOrd for isize {
-    comptime fn cmp(self, other: Self) -> Order {
+    pure comptime fn cmp(self, other: Self) -> Order {
         if self < other {
             .less
         } else if self == other {
@@ -196,7 +196,7 @@ comptime impl ComptimeOrd for isize {
 }
 
 comptime impl ComptimeOrd for Integer {
-    comptime fn cmp(self, other: Self) -> Order {
+    pure comptime fn cmp(self, other: Self) -> Order {
         if self < other {
             .less
         } else if self == other {
@@ -208,7 +208,7 @@ comptime impl ComptimeOrd for Integer {
 }
 
 comptime impl ComptimeOrd for char {
-    comptime fn cmp(self, other: Self) -> Order {
+    pure comptime fn cmp(self, other: Self) -> Order {
         if self < other {
             .less
         } else if self == other {
@@ -220,7 +220,7 @@ comptime impl ComptimeOrd for char {
 }
 
 comptime impl ComptimeOrd for bool {
-    comptime fn cmp(self, other: Self) -> Order {
+    pure comptime fn cmp(self, other: Self) -> Order {
         if self == other {
             .equal
         } else if self {
@@ -279,7 +279,7 @@ comptime impl ComptimeOrd for Symbol {
     }
 }
 
-pub pure comptime trait ComptimeTotalOrd {
+pub comptime trait ComptimeTotalOrd {
     pure comptime fn total_cmp(self, other: Self) -> Order;
 
     pure comptime fn total_lt(self, other: Self) -> bool =

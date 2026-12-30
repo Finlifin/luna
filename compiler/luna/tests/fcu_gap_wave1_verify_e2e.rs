@@ -1463,6 +1463,50 @@ where
 }
 
 #[test]
+fn delegated_trait_effects_relocate_quotes_after_interface_parameters() {
+    let source = r#"pub trait Emit where format: Symbol, Element: Type {
+    fn put(value: Element) -> void
+    where
+        use std.mem.alloc_params,
+        outcomes std.mem.alloc_effect(allocator);
+}
+
+pub trait Encode {
+    fn encode(value: u8) -> void
+    where
+        use std.mem.alloc_binding,
+        outcomes heap_effect();
+}
+
+impl Encode for T where T :- Emit<.binary, u8> {
+    fn encode(value: u8) -> void
+    where use std.mem.alloc_binding
+    {
+        T.as(Emit<.binary, u8>).put(value);
+    }
+}
+"#;
+    let implicit = check_source("effect_split_default", source);
+    assert_eq!(implicit.error_count, 0, "{:?}", implicit.diagnostics);
+
+    let custom = source.replace(".put(value);", ".put<.A = A, .allocator = alloc>(value);");
+    let invalid = check_source("effect_split_unbound", &custom);
+    assert_has_error_code(
+        &invalid,
+        7308,
+        "an explicit allocator's state still requires permission",
+    );
+    let bound = check_source(
+        "effect_split_bound",
+        &custom.replace(
+            "outcomes heap_effect()",
+            "outcomes std.mem.alloc_effect(alloc)",
+        ),
+    );
+    assert_eq!(bound.error_count, 0, "{:?}", bound.diagnostics);
+}
+
+#[test]
 fn delegated_trait_effects_follow_another_trait_bound() {
     let source = r#"pub trait Sink {
     spec fn usage(*self) -> MemoryEffect {

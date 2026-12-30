@@ -40,7 +40,8 @@ normal_form_head_application -> expr<argument*>
 带后缀字面量（如 `32px`、`500ms`、`"abc"re`）将字面量基础主体 `S`、后缀 `Symbol`（例如 `.px`）以及期望结果类型 `R` 共同组成协议查询：
 
 ~~~text
-LiteralInto<suffix, R> for S
+runtime     LiteralInto<suffix, R> for S
+comptime    ComptimeLiteralInto<suffix, R> for S
 ~~~
 
 字面量转换遵循以下规则：
@@ -252,7 +253,7 @@ test {
 }
 ~~~
 
-输出 `32 320`。`LiteralInto<.px, Pixel>` 与 `LiteralInto<.px, ScaledPixel>` 是两个不同的完整接口实例，因此在同一实现世界中完全可以共存。第一条绑定由上下文提供 `R = Pixel`，第二条绑定提供 `R = ScaledPixel`，两者的后缀均为 `.px`、字面量基础主体均为 `Integer`。注意：`literal_into` 是 runtime phase 的普通函数，只是其形参 `comptime value: Integer` 在编译期参与实例化，`Pixel.new(...)` 仍按方法实际阶段执行。若同一作用域同时存在上述两份实现，而使用点又未给出目标类型上下文，编译器会明确报告歧义：
+输出 `32 320`。`LiteralInto<.px, Pixel>` 与 `LiteralInto<.px, ScaledPixel>` 是两个不同的完整接口实例，因此在同一实现世界中完全可以共存。第一条绑定由上下文提供 `R = Pixel`，第二条绑定提供 `R = ScaledPixel`，两者的后缀均为 `.px`、字面量基础主体均为 `Integer`。注意：`literal_into` 是普通运行时函数，只是其形参 `comptime value: Integer` 在编译期参与实例化，`Pixel.new(...)` 仍按方法实际阶段执行。若同一作用域同时存在上述两份实现，而使用点又未给出目标类型上下文，编译器会明确报告歧义：
 
 ~~~flurry
 -- 拒绝：缺少目标类型上下文且 .px 存在多个适用结果类型 R，报告字面量后缀歧义。
@@ -425,7 +426,7 @@ test {
 
 ### 编译期算术与后缀协议的对等性
 
-在 `comptime` 求值上下文中，7 个空白分隔二元算符与一元算符沿用完全相同的词法、后缀解析与优先级规则，只是将协议查询自动路由至编译期对应的 `pure comptime trait`（`ComptimeAdd`、`ComptimeSub`、`ComptimeMul`、`ComptimeDiv`、`ComptimeRem`、`ComptimeLt`、`ComptimeGt` 等），并同样传递 `.postfix: str` 参数。具体阶段选择优先级遵循[Trait 两相](../comptime/the-comptime-phases-of-traits.md)的规定：未限定的编译期操作优先解析到 `pure comptime trait`，不会把普通 runtime 运算符实现误当作编译期可求值入口，也不为编译期运算符另造一套词法规则。
+运算符、模式视图、变参收集和字面量转换按表达式上下文使用独立绑定的 builtin ID。编译期运算符沿用普通词法、后缀和优先级规则，按完整实参查询 `ComptimeAdd`、`ComptimeSub` 等对应协议。显式调用同名方法遵循[独立的 comptime trait](../comptime/the-comptime-phases-of-traits.md)中的成员查找规则。
 
 ## 与 Rust / Zig / C / C++ 的关键差异
 

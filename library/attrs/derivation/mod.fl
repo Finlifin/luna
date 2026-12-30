@@ -1,5 +1,7 @@
+use bindings.{Object, bool, official_entry}
+
 {-
     Default derivation strategy marker consumed by the compiler's derivation
     pre-expansion (`{ __flurry_derivation_default: bool }`).
 -}
-pub const default = { __flurry_derivation_default: true }
+pub const default: Object = official_entry(bool, .__flurry_derivation_default, true);

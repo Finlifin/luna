@@ -1,11 +1,11 @@
-use bindings.{Object, Symbol}
+use bindings.{Object, Symbol, bool, official_entry}
 
-pub const direct_passing = { __flurry_direct_passing: true }
+pub const direct_passing: Object = official_entry(bool, .__flurry_direct_passing, true);
 
 {-
     Select the stack allocation strategy for an effectful function or handler
     (`.bounded_pool`, `.guarded_pool`, or `.inline_frame`).
 -}
 pub pure comptime fn stack_strategy(mode: Symbol) -> Object {
-    { __flurry_effect_strategy: mode }
+    official_entry(Symbol, .__flurry_effect_strategy, mode)
 }

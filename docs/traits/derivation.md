@@ -32,9 +32,9 @@ A **deriver** (`derive fn`) is a compile-time definition that constructs associa
 
 Four core rules govern strategies and their outputs:
 
-1. **Generator stage vs. generated member phase**: Executing the strategy at compile time does **not** make the generated methods belong to the comptime phase or execute at compile time. Ordinary `derive` generates runtime-phase implementations; `comptime derive` generates comptime-phase implementations.
+1. **Generation and implementation**. Execute the strategy at compile time. The target trait determines the implementation kind. Each method declares its own execution stage.
 2. **Strategy parameter rules**: A `derive fn` may declare parameters following the exact same rules as `comptime fn` (see [Compile-Time Functions](../functions/comptime_fn.md)). Parameters may depend on clause parameters and earlier parameters in declaration order, supporting optional defaults, `implicit` parameters, `quote` inputs, `lambda` post-`do` callbacks, and variadic collection. These inputs serve compile-time generation only; they never become runtime parameters of the generated methods.
-3. **Strategy identity is erased from the generated implementation**: The strategy used to generate an implementation does not become part of the implementation's interface identity. Applying two different strategies to the same subject, complete trait instance, and phase at the same structural specificity still produces a coherence conflict.
+3. **Strategy identity is erased from the generated implementation**: The strategy used to generate an implementation does not become part of the implementation's interface identity. Applying two different strategies to the same subject and complete trait instance at the same structural specificity still produces a coherence conflict.
 4. **Full ordinary implementation checking**: Every generated product must pass the complete standard implementation checking pipeline—package ownership, coherence/overlap, associated items, method contracts, phase consistency, and runtime dependency delivery—before becoming a usable fact in the implementation world. A strategy can never bypass language checks under the guise of code generation.
 
 #### Strategy Preconditions and Postconditions
@@ -69,11 +69,11 @@ Contract checking for strategies obeys strict boundaries:
 
 | Aspect | Owned by `derive fn` (Generator Stage) | Owned by Generated `impl` (Product Stage) |
 |---|---|---|
-| Execution stage | Always runs at compile time | Runtime phase (`derive`) or comptime phase (`comptime derive`) |
+| Execution stage | Always runs at compile time | Each method follows its own signature |
 | Parameters | `comptime fn` parameter rules (`implicit`, `.opt = default`, `lambda`, variadic) | Method signatures declared by the target trait |
 | Preconditions (`requires`) | Guards whether generation may proceed | Guards individual method invocations (must satisfy trait contract) |
 | Side effects & allocations | Compile-time evaluation within budget | Runtime allocations, environments, error rows, and algebraic effects |
-| Identity in impl world | Erased after generation | Full nominal `(TraitInstance, Subject, Phase)` identity checked by coherence |
+| Implementation identity | Erased after generation | Complete trait instance and subject |
 
 ### Explicit vs. Default Strategy Selection
 
@@ -110,7 +110,7 @@ Registering a strategy with `^attrs.derivation.default` requires a local ownersh
 
 - **Foreign trait + foreign subject via local adapter**: When a foreign trait and foreign subject cannot satisfy orphan rules directly, define a local nominal type (such as a `newtype`), derive the implementation on that local type, and access it through an explicit receiver view. The view does not register a global implementation on the underlying foreign type.
 - **Deriving an `unsafe trait`**: Deriving an [unsafe trait](declarations.md#implementer-assumed-invariants) requires `unsafe derive` to assume the trait's safety invariants explicitly. This requirement is checked independently for each target trait across explicit `.use(...)`, default selection, and multi-trait lists. The existence of a strategy—or the satisfaction of its own preconditions—never proves that the target type's representation satisfies the unsafe trait's invariants, and generated members must still respect the trait's safety and purity boundaries.
-- **Two-phase derivation**: `comptime derive` generates a comptime-phase implementation (`comptime impl`), whereas ordinary `derive` generates a runtime-phase implementation (`impl`). Both share the exact same product verification pipeline.
+- **Declaration kind**. `derive` produces an `impl` for an ordinary trait. `comptime derive` produces a `comptime impl` for a comptime trait. Diagnose a mismatch at the request.
 
 ## Common Examples
 
@@ -335,10 +335,10 @@ mod internal {
 }
 ```
 
-For `pure comptime trait` interfaces or the comptime phase of two-phase traits, use `comptime derive`:
+Use `comptime derive` for a `comptime trait`.
 
 ```flurry
-pure comptime trait StaticTag {
+comptime trait StaticTag {
     comptime fn tag() -> str;
 }
 
@@ -350,7 +350,7 @@ derive fn default_static_tag for StaticTag {
 struct Config {}
 
 comptime derive StaticTag for Config;
--- Rejected: ordinary `derive` cannot generate an implementation for a `pure comptime trait`.
+-- Rejected: ordinary `derive` cannot generate an implementation for a `comptime trait`.
 -- derive StaticTag for Config;
 ```
 
@@ -467,7 +467,7 @@ The runtime retains only the generated methods and their actual runtime dependen
 Derivation elaboration executes in seven steps:
 
 1. **Parse interface expression**: Extract any explicit strategy identity from `.use(...)` operands (expanding multi-trait anonymous `derive` lists into independent per-trait derivation requests).
-2. **Resolve subject and phase**: Resolve the target subject type and target phase (`runtime` vs. `comptime`); if no explicit strategy is specified, query legally visible default registrations.
+2. **Resolve subject and declaration kind**. Check the request against the target trait and look up visible default strategies when no strategy was selected.
 3. **Isolate strategy selection**: Run isolated candidate inference over matching default strategies, verifying uniqueness and checking open constraints.
 4. **Instantiate strategy**: Execute the selected strategy under `Self`, complete interface arguments, strategy arguments, and the legal reflection environment, checking strategy preconditions and postconditions.
 5. **Run full implementation verification**: Attach generation provenance to the produced items and execute the entire ordinary implementation checker (ownership, coherence, associated items, contracts, phase, dependency delivery).

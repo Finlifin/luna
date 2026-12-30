@@ -11,9 +11,9 @@ Trait 声明向调用者承诺一组稳定、可静态验证的能力：方法�
 ## 语法
 
 ~~~text
-trait_def -> (unsafe | pure comptime)? trait id (:- expr)? clauses? { (assoc_decl | definition | statement)* }
+trait_def -> comptime? unsafe? trait id (:- expr)? clauses? { (assoc_decl | definition | statement)* }
 assoc_decl -> final? assoc id: expr (= default)? clauses?
-impl_trait_def -> comptime? unsafe? final? impl not? expr for expr clauses? { (assoc_decl | definition | statement)* }
+impl_trait_def -> comptime? unsafe? final? impl (':' id)? not? expr for expr clauses? { (assoc_decl | definition | statement)* }
 trait_bound_decl_clause -> id :- expr
 normal_form_head_application -> expr<argument*>
 for_type -> for<parameter_type*> expr
@@ -23,8 +23,8 @@ for_type -> for<parameter_type*> expr
 
 | 语法形式 | 语义角色 | 关键约束与合法边界 |
 |---|---|---|
-| `unsafe trait` | 声明携带未机械化安全不变量的接口 | 实现必须写 `unsafe impl`（comptime phase 写 `comptime unsafe impl`）；普通 trait 禁止写 `unsafe impl` |
-| `pure comptime trait` | 声明仅存在于 comptime phase 的接口 | `pure` 在此处表示 **only**（仅编译期），不表示方法纯度；实现仍写 `comptime impl` |
+| `unsafe trait` | 声明实现者必须承担的不变量 | 要求 `unsafe impl` |
+| `comptime trait` | 声明独立的编译期接口 | 要求 `comptime impl`，每个方法自行声明执行阶段 |
 | `:- expr` | 声明父接口或 trait bound | 右侧 `expr` 支持正向合取 `A + B + C`；不接受否定约束 |
 | `final? assoc id: expr (= default)? clauses?` | 声明关联项 | 唯一合法形式；不存在 `assoc id<parameter*>: expr`；`final` 禁止更高精度特化覆盖该关联项 |
 | `for<parameter_type*> expr` | 泛型关联项或高阶纯编译期函数类型糖 | 等价于 `pure comptime fn<parameter_type*> -> expr`，可用于签名、类型、表达式及关联项 |
@@ -33,7 +33,7 @@ for_type -> for<parameter_type*> expr
 
 ### `unsafe trait` 与方法安全性边界
 
-`unsafe trait` 声明需要实现者额外保证的不变量。兑现此类接口时，实现头部必须写成 `unsafe impl`，在编译期阶段则写成 `comptime unsafe impl`。具名实现（`impl:name`）在自身定义处承担 `unsafe` 义务，通过 `impl use` 挂载为规范实现时沿用该义务。普通安全接口则必须使用普通 `impl`，不得滥加 `unsafe`。
+`unsafe trait` 要求 `unsafe impl`，`comptime unsafe trait` 要求 `comptime unsafe impl`。具名实现在定义处承担安全义务，挂载时保留该义务。安全接口禁止添加 `unsafe` 实现修饰。
 
 需要特别区分**实现安全性**与**调用安全性**：调用接口方法时，是否需要 `unsafe` 块只取决于该方法签名自身是否标注为 `unsafe fn`。`unsafe impl` 不会把实现体内部的方法体自动变成不安全上下文，也不会迫使调用者在调用该接口上的安全方法时书写 `unsafe`。
 
@@ -43,22 +43,18 @@ for_type -> for<parameter_type*> expr
 
 `for<parameter*> type_expr` 是 `pure comptime fn<parameter*> -> type_expr` 的语法糖，可统一用于函数签名、类型位置、表达式位置以及关联项声明中，例如 `assoc Tmp: for<S: Type> Type` 或 `assoc View: for<T: Type> Type`。这样关联项仍保持“具名且带显式类型的普通关联值”的单一正交模型，无需为泛型关联项另造一套语法规则。
 
-### 方法签名、默认主体与 `pure comptime trait`
+### 方法签名、默认主体与 `comptime trait`
 
-Trait 内没有默认主体的方法只写签名并以分号结尾；带有默认主体的方法采用与普通函数一致的函数体语法。关于同一接口上 runtime phase 与 comptime phase 成员的组织、属性标注与阶段选择规则，见[Trait 两相](../comptime/the-comptime-phases-of-traits.md)。
+没有默认主体的方法以分号结尾。带默认主体的方法使用普通函数定义语法。两类接口均可包含 `fn` 和 `comptime fn`。方法分别规定执行阶段、调用安全与纯度。
 
-`pure comptime trait` 将整个接口限定为 comptime phase。需要注意：**`pure` 在此处表示 only（仅限于 comptime），并不表示接口内的每个方法都是纯函数（无副作用）**。在 `pure comptime trait` 内部，关联项、方法与默认成员都不必逐项添加 `^attrs.comptime_phase` 属性；实现该接口时仍统一写 `comptime impl`，而需要在编译期执行的方法签名仍须显式声明为 `comptime fn`。普通 trait 与 `pure comptime trait` 可以分别为同一类型提供同名方法；在 comptime 上下文中进行未限定成员查找时，编译器优先选择 `pure comptime trait` 的合法实现来源，完整规则与限制见上述两相章节。
+使用 `comptime trait` 声明独立的实现集合，获得[编译期查找优先级](../comptime/the-comptime-phases-of-traits.md)。普通接口和编译期接口都按各自的完整定义检查。
 
-下表对比了三类 trait 声明形态在修饰符、实现写法、阶段标注与查找优先级上的全部差异：
-
-| 维度 | 普通 `trait`（支持单 trait 两相） | `pure comptime trait` | `unsafe trait` |
-|---|---|---|---|
-| 声明头部 | `trait Name { ... }` | `pure comptime trait Name { ... }` | `unsafe trait Name { ... }` |
-| Runtime phase 实现 | `impl Name for T { ... }` | 不存在 runtime phase | `unsafe impl Name for T { ... }` |
-| Comptime phase 实现 | `comptime impl Name for T { ... }` | `comptime impl Name for T { ... }` | `comptime unsafe impl Name for T { ... }` |
-| 成员 phase 标注 | comptime 成员标注 `^attrs.comptime_phase` | 整接口限定 comptime，无需逐项标属性 | 与普通 trait 相同，两相分别检查安全边界 |
-| 未限定 comptime 查找 | 第二层（无合法且无未决 `pure comptime trait` 来源时回退） | **第一层优先来源**（同层唯一即选定） | 按其所属阶段层参与查找 |
-| 调用端 `unsafe` 要求 | 仅调用 `unsafe fn` 成员时需要 | 仅调用 `unsafe fn` 成员时需要 | 仅调用 `unsafe fn` 成员时需要（不因 `unsafe trait` 感染安全方法） |
+| 声明 | 实现 | 派生请求 |
+|---|---|---|
+| `trait Tr` | `impl Tr for T` | `derive` |
+| `unsafe trait Tr` | `unsafe impl Tr for T` | `unsafe derive` |
+| `comptime trait Tr` | `comptime impl Tr for T` | `comptime derive` |
+| `comptime unsafe trait Tr` | `comptime unsafe impl Tr for T` | `comptime unsafe derive` |
 
 ### `where` 子句中的变量声明与约束写法
 
@@ -107,7 +103,7 @@ Implementation 的主体必须是允许用户实现的类型值，包括满足�
 具名实现、包内局部实现以及跨包实现都按解析后的真实 trait 声明身份执行 `unsafe` 匹配检查：
 - 实现 `unsafe trait` 时漏写 `unsafe impl` 必须报错；
 - 为普通安全 trait 或普通固有 `impl` 书写 `unsafe impl` 同样必须报错；
-- `unsafe impl` 只承担接口级不变量，不改变各成员原有的安全与纯度边界：成员仍按各自签名检查，调用者只需在调用 `unsafe fn` 成员时满足其安全前提；实现既不能把接口声明的安全方法擅自改为 `unsafe fn`，也不能把接口承诺的 `pure fn` 退化为非纯函数。对于两相接口，runtime phase 与 comptime phase 分别独立检查对应阶段成员的安全与纯度边界。
+- `unsafe impl` 只承担接口级不变量，不改变各成员原有的安全与纯度边界：成员仍按各自签名检查，调用者只需在调用 `unsafe fn` 成员时满足其安全前提；实现既不能把接口声明的安全方法擅自改为 `unsafe fn`，也不能把接口承诺的 `pure fn` 退化为非纯函数。
 
 标准库中所有要求实现者承担底层安全不变量的协议均统一采用 `unsafe trait` / `unsafe impl` 机制，代表性协议包括：
 
@@ -123,7 +119,7 @@ Implementation 的主体必须是允许用户实现的类型值，包括满足�
 
 关于默认值、必需项与特化隔离，关联项遵循以下规则：
 
-1. **默认值与必需项**：带有 `= default` 的关联项可由具体实现覆盖，未覆盖时采用接口默认值；没有默认值的关联项是必需项，每个实现都必须显式提供，不能借用另一个 phase 或另一个 trait 中的同名成员来补齐。
+1. **默认值与必需项**：带有 `= default` 的关联项可由具体实现覆盖，未覆盖时采用接口默认值；没有默认值的关联项是必需项，每个实现都必须显式提供，不能借用另一个 trait 中的同名成员来补齐。
 2. **特化下的符号化隔离（DR-0013 B1）**：在支持按结构精度特化的体系中，若某份通配或低精度实现的关联类型在后续实例化时仍可能被更高精度实现覆盖，则该关联类型在泛型定义端的 `ordinary` 归一化中必须保持为抽象符号 `T.as(Tr).Assoc`，不得提前归约为该通配实现的右端定义；只有当该实现或对应关联项显式标记为 `final`（或主体类型本身已完全闭合、不再存在更高精度特化空间）时，才允许在归一化中直接展开其定义：
 
 ~~~flurry
@@ -367,16 +363,16 @@ where T :- NonZeroTag
 }
 ~~~
 
-### `pure comptime trait` 与普通 runtime trait 同名共存
+### `comptime trait` 与普通 runtime trait 同名共存
 
-当同一类型既需要在运行时调用某方法，又需要在编译期执行同名操作时，可分别提供普通 trait 与 `pure comptime trait`。编译期方法接收值引用 `self`（comptime 中没有指针，不使用 `*self`）：
+当同一类型既需要在运行时调用某方法，又需要在编译期执行同名操作时，可分别提供普通 trait 与 `comptime trait`。编译期方法接收值引用 `self`（comptime 中没有指针，不使用 `*self`）：
 
 ~~~flurry
 trait SameTag {
     fn same_tag(*self, other: *Self) -> bool;
 }
 
-pure comptime trait ComptimeSameTag {
+comptime trait ComptimeSameTag {
     comptime fn same_tag(self, other: Self) -> bool;
 }
 
@@ -399,12 +395,12 @@ comptime impl ComptimeSameTag for Version {
 comptime fn check_comptime() -> bool {
     let a = Version { major: 1 }
     let b = Version { major: 1 }
-    -- 未限定 comptime 查找优先选择 pure comptime trait ComptimeSameTag。
+    -- 未限定 comptime 查找优先选择 comptime trait ComptimeSameTag。
     a.same_tag(b)
 }
 ~~~
 
-在 `check_comptime` 中，未限定的 `a.same_tag(b)` 优先命中 `ComptimeSameTag`；而在运行时函数中对 `*Version` 调用 `a.same_tag(b.ref)` 则命中 runtime trait `SameTag`。若存在第二个 `pure comptime trait` 同样提供 `same_tag`，同层不再唯一，调用方必须使用 `.as(...)` 显式消歧。
+在 `check_comptime` 中，未限定的 `a.same_tag(b)` 优先命中 `ComptimeSameTag`；而在运行时函数中对 `*Version` 调用 `a.same_tag(b.ref)` 则命中 runtime trait `SameTag`。若存在第二个 `comptime trait` 同样提供 `same_tag`，同层不再唯一，调用方必须使用 `.as(...)` 显式消歧。
 
 ### 关联项依赖图与循环定义拒绝
 
@@ -536,7 +532,7 @@ where flag: bool, T :- NeedsFlag<flag>
 
 Rust 同样提供默认方法、关联项、supertrait 与 `unsafe trait`；区别在于 Rust 将关联类型（`type Item;`）与关联常量（`const N: usize;`）分为不同声明形式，而 Flurry 统一通过 `assoc id: type_expr` 直接给出关联值的类型，并用 `for<...>` 承载参数化关联项，同时把编译期值求值与 `final` 特化边界纳入统一规则。[Rust traits](https://doc.rust-lang.org/reference/items/traits.html)
 
-Zig 可以在 `comptime` 代码中检查类型是否包含指定声明或常量；C 通常把相关常量与函数指针表打包进结构体一并传递；C++ 的 concepts 检查表达式合法性，由类模板及其特化提供成员类型与实现。这些机制各有其组织方式，但均不等同于 Flurry 中“一份名义 trait implementation 作为关联项、契约与两相成员统一来源”的模型。[Zig comptime](https://ziglang.org/documentation/master/#comptime)、[C11 §6.7.6.3](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)、[C++ constraints](https://eel.is/c++draft/temp.constr)
+Zig 可以在 `comptime` 代码中检查类型是否包含指定声明或常量；C 通常把相关常量与函数指针表打包进结构体一并传递；C++ 的 concepts 检查表达式合法性，由类模板及其特化提供成员类型与实现。这些机制各有其组织方式，但均不等同于 Flurry 中“一份名义 trait implementation 作为关联项、契约与方法的统一来源”的模型。[Zig comptime](https://ziglang.org/documentation/master/#comptime)、[C11 §6.7.6.3](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)、[C++ constraints](https://eel.is/c++draft/temp.constr)
 
 ## 运行时实现设计引导
 
@@ -549,7 +545,7 @@ Zig 可以在 `comptime` 代码中检查类型是否包含指定声明或常量�
 
 实现 trait 声明与契约检查时，前端按以下六步推进：
 
-1. **建立接口声明表**：为每个 trait 建立唯一声明身份、参数上下文、父接口列表、`unsafe`/`pure comptime` 标志与成员表，分别记录每个成员的 phase（runtime / comptime）与执行阶段。
+1. **建立接口声明表**。分别记录声明身份、声明种类、参数上下文、父接口列表和方法执行阶段。
 2. **定义端检查默认项与关联依赖图**：在 trait 声明自身的要求上下文下检查所有关联项默认值与默认方法主体，同时构建关联项依赖图以尽早发现循环依赖。
 3. **成员匹配与补全**：针对每份 `impl`，将实现成员与接口成员逐一配对，补入未覆盖的默认关联项与默认方法，并严格诊断缺项、重复项、非法 `unsafe` 标注以及不属于目标接口的多余项。
 4. **代入与全契约验证**：将具体 `Self`、接口实参与关联项代入签名后，验证全部成员的参数类型、返回类型、执行阶段、纯度、安全边界、错误行、效应行以及前置/后置条件。在特化可覆盖边界上保留 DR-0013 B1 的符号化隔离。

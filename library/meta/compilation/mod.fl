@@ -389,8 +389,12 @@ pub comptime fn emit_at(span: SourceSpan, level: DiagnosticLevel, message: str) 
 }
 
 pub comptime fn err_at(span: SourceSpan, message: str) -> NoReturn {
-    emit_at(span, DiagnosticLevel.err, message);
-    bindings.compile_error(message)
+    -- Fatal failure is one operation. It cannot also return a warning.
+    if span.is_synthetic() {
+        builtin.compiler.compile_error_at(message, "", 0usize, 0usize)
+    } else {
+        builtin.compiler.compile_error_at(message, span.file(), span.start(), span.end())
+    }
 }
 
 pub comptime fn warn_at(span: SourceSpan, message: str) -> void {

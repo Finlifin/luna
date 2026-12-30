@@ -1,5 +1,5 @@
 use alg_033.ntt.power;
-use alg_033.{Extrapolate, MAX_ORDER, MOD, Solver}
+use alg_033.{ComptimeExtrapolate, MAX_ORDER, MOD, Solver}
 use meta;
 use std.prelude.*;
 
@@ -75,7 +75,7 @@ pure comptime fn transform(values: meta.List<u64>, root: u64) -> meta.List<u64> 
     low ++ high
 }
 
-comptime impl Extrapolate for Solver {
+comptime impl ComptimeExtrapolate for Solver {
     pure comptime fn bake(sample: meta.List<u64>, index: u64) -> u64 {
         if sample.len() == 0 {
             meta.compilation.err("a prefix is required");

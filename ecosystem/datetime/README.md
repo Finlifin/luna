@@ -27,8 +27,8 @@ Official Tier 2 thin protocol package defining calendar-system conversions, time
 | `Calendar<system: Symbol>` | `trait` | Calendar conversions (`to_epoch_days`, `from_epoch_days`, `days_in_month`, `is_leap_year`, `weekday_of`) |
 | `TimeZone` | `trait` | Zone name, UTC-to-offset lookup, and local-to-UTC resolution |
 | `DateTimeFormat<fmt: Symbol>` | `trait` | Zero-allocation `ByteWriter` formatting (`format_timestamp`) and `parse_timestamp` |
-| `ComptimeCalendar<system: Symbol>` | `pure comptime trait` | Compile-time dual of `Calendar` with identical method names and value-reference `self` |
-| `ComptimeDateTimeFormat<fmt: Symbol>` | `pure comptime trait` | Compile-time dual for static `parse_timestamp` |
+| `ComptimeCalendar<system: Symbol>` | `comptime trait` | Compile-time dual of `Calendar` with identical method names and value-reference `self` |
+| `ComptimeDateTimeFormat<fmt: Symbol>` | `comptime trait` | Compile-time dual for static `parse_timestamp` |
 | `system_clock` | `effect` | `pub effect system_clock() -> SystemTime;` |
 | `local_timezone` | `effect` | `pub effect local_timezone() -> str;` |
 

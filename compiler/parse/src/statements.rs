@@ -1090,26 +1090,6 @@ impl Parser<'_> {
     /// Parse a definition prefixed by keyword modifiers (pure, comptime, inline, unsafe, etc.)
     /// These become AttributeSetTrue nodes wrapping the inner definition.
     pub fn try_keyword_modified_definition(&mut self) -> ParseResult {
-        // This paired declaration modifier records interface phase identity,
-        // independently of the keyword modifiers on its member functions.
-        if self.peek(&[TokenKind::Pure, TokenKind::Comptime, TokenKind::Trait]) {
-            return self.scoped(|p| {
-                p.eat_tokens(2);
-                let inner = p.try_trait()?;
-                let sym = lex::Symbol::intern("__flurry_kw_comptime_only_trait");
-                let (hi, lo) = sym.to_raw_parts();
-                let marker = NodeBuilder::new(NodeKind::Id, p.current_span())
-                    .add_single_child(hi)
-                    .add_single_child(lo)
-                    .build(&mut p.ast);
-                Ok(
-                    NodeBuilder::new(NodeKind::AttributeSetTrue, p.current_span())
-                        .add_single_child(marker)
-                        .add_single_child(inner)
-                        .build(&mut p.ast),
-                )
-            });
-        }
         if self.peek(&[
             TokenKind::Pure,
             TokenKind::Comptime,
@@ -1121,6 +1101,11 @@ impl Parser<'_> {
         }
         self.scoped(|p| {
             let token = p.peek_next_token();
+            // Safety and trait source kind are independent. Reject duplicate
+            // modifiers, function-only modifiers and noncanonical ordering.
+            let trait_prefix = p.peek(&[TokenKind::Unsafe, TokenKind::Trait])
+                || p.peek(&[TokenKind::Comptime, TokenKind::Trait])
+                || p.peek(&[TokenKind::Comptime, TokenKind::Unsafe, TokenKind::Trait]);
             let attr_name = match token.kind {
                 TokenKind::Pure => "__flurry_kw_pure",
                 TokenKind::KwQuote => "__flurry_kw_quote",
@@ -1149,11 +1134,9 @@ impl Parser<'_> {
             while p.ast.get_node_kind(declaration) == Some(NodeKind::AttributeSetTrue) {
                 declaration = p.ast.get_children(declaration)[1];
             }
-            if p.ast.get_node_kind(declaration) == Some(NodeKind::TraitDef)
-                && !(token.kind == TokenKind::Unsafe && declaration == inner)
-            {
+            if p.ast.get_node_kind(declaration) == Some(NodeKind::TraitDef) && !trait_prefix {
                 return Err(ParseError::invalid_syntax(
-                    "trait modifiers must use `unsafe` or the paired `pure comptime` prefix".into(),
+                    "expected `[comptime] [unsafe] trait`".into(),
                     token.kind,
                     p.current_span(),
                 ));

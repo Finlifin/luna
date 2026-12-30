@@ -530,7 +530,10 @@ pure comptime fn initial() -> i32 { 3i32 }
     let builtin_src = fs::read_to_string(&literals).unwrap();
     for (row, header) in [
         (2, "impl LiteralInto<.i32, i32> for Integer {"),
-        (8, "comptime impl LiteralInto<.i32, i32> for Integer {"),
+        (
+            8,
+            "comptime impl ComptimeLiteralInto<.i32, i32> for Integer {",
+        ),
     ] {
         let column = src.lines().nth(row).unwrap().rfind("i32").unwrap();
         let pos = LspPosition::new(row as u32, column as u32);
@@ -550,12 +553,15 @@ pure comptime fn initial() -> i32 { 3i32 }
         assert_eq!(builtin_src.lines().nth(target as usize), Some(header));
     }
     let impls = analyzer.implementations(&path, LspPosition::new(1, 8));
-    for header in ["impl LiteralInto<.i32", "comptime impl LiteralInto<.i32"] {
+    for (header, expected) in [
+        ("impl LiteralInto<.i32", true),
+        ("comptime impl ComptimeLiteralInto<.i32", false),
+    ] {
         let row = builtin_src
             .lines()
             .position(|l| l.starts_with(header))
             .unwrap();
-        assert!(
+        assert_eq!(
             impls.iter().any(
                 |loc| loc.get_str("uri") == Some(path_to_uri(&literals).as_str())
                     && loc
@@ -566,7 +572,8 @@ pure comptime fn initial() -> i32 { 3i32 }
                         .get_i64("line")
                         == Some(row as i64)
             ),
-            "missing {header}"
+            expected,
+            "wrong implementation set for LiteralInto at {header}"
         );
     }
     for (column, expected) in [

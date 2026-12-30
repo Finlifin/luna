@@ -9,3 +9,8 @@ pub typealias Type = .Type'builtin;
 pub typealias bool = .bool'builtin;
 pub typealias str = .str'builtin;
 pub typealias usize = .usize'builtin;
+
+-- Only the binding layer can create a reserved entry. Composition is the
+-- ordinary Object operation and retains order and payload domains.
+const official_entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin;
+const join: pure comptime fn(Object, Object) -> Object = .object_concat'builtin;

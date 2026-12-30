@@ -1,4 +1,4 @@
-pub use measure.{Interval, Intervals, Last, Length, Measure, Ordered, Priority}
+pub use measure.{Interval, Intervals, Last, Length, ComptimeMeasure, Measure, Ordered, Priority}
 pub use suite.{EXPECTED, run}
 use shape.{Boundary, Buffer, Divide, Link, Row}
 use std.mem.{alloc_effect, deliver_domain_alloc}

@@ -1502,17 +1502,17 @@ fn same_pair(value: Repeated) -> bool {
 
 #### 协议注册、默认 Sysroot 绑定与索引宽度校验
 
-| 配置入口 | 用途 | 默认 Sysroot 绑定 |
-|----------|------|-------------------|
-| `Protocols.list_pattern` / `Selectors.list_pattern` / `list-pattern-protocol` | 运行时有限列表视图协议 | `builtin.ListPatternView`（经 `builtin.prelude` 导出，长度与索引类型为 `usize`） |
-| `--stable-list-pattern-protocol` / `stable-list-pattern-protocol` | 稳定列表视图标记协议 | `builtin.StableListPatternView` |
-| `Protocols.comptime_list_pattern` / `Selectors.comptime_list_pattern` / `comptime-list-pattern-protocol` / `--comptime-list-pattern-protocol` | 编译期列表视图协议 | `meta.ComptimeListPatternView`（经 `meta.prelude` 导出） |
+| 授权绑定 | 用途 | 默认 Sysroot 导出 |
+|---|---|---|
+| 运行时视图 ID | 有限列表视图 | `builtin.ListPatternView` |
+| 运行时稳定标记 ID | 列表视图稳定性 | `builtin.StableListPatternView` |
+| 编译期视图 ID | 编译期列表视图 | `meta.ComptimeListPatternView` |
 
 核心注册与类型校验约束：
 
-- **显式身份绑定**：仅仅将某个用户 trait 命名为 `ListPatternView` 并**不会**自动将其注册为列表模式协议；必须通过 sysroot 配置或驱动绑定显式指定声明身份。
+- **显式身份绑定**。只有受控 builtin ID 绑定建立协议身份，名称或驱动路径本身都不能注册协议。
 - **签名核验**：类型检查器在协议绑定处核验关联类型 `Element`、两个方法的接收者形态以及索引参数类型。完整 sysroot 已默认绑定并导出 `builtin.ListPatternView`（长度与索引统一采用 `usize`，由主机编译目标提供真实指针宽度），普通用户只需为自己的容器实现 `builtin.ListPatternView`，无需重复声明协议或手动传入 CLI 参数。
-- **自定义替代协议约束**：当驱动显式绑定替代协议时，长度返回值与索引参数必须使用同一个受支持的无符号整数类型，编译器生成编译期索引常量时严格按该类型检查范围；若编译上下文缺失目标平台宽度依据，编译器不凭空猜测 `usize` 布局。
+- **索引宽度**。运行时协议的长度与索引使用相同的受支持无符号整数类型。按实际目标签名检查生成的编译期常量，禁止猜测 `usize` 布局。
 
 #### `unsafe fn` 元素提取前提与 `Stable*PatternView` 标记契约
 
@@ -1532,7 +1532,7 @@ fn same_pair(value: Repeated) -> bool {
 
 #### 编译期列表模式：`meta.ComptimeListPatternView` 与 `Integer` 协议
 
-编译期上下文中的列表模式使用独立的 `pure comptime trait` —— `meta.ComptimeListPatternView`（由 `meta.prelude` 默认导入）：
+编译期上下文中的列表模式使用独立的 `comptime trait` —— `meta.ComptimeListPatternView`（由 `meta.prelude` 默认导入）：
 
 - **同名同关联类型、按阶段路由**：运行时 `builtin.ListPatternView` 与编译期 `meta.ComptimeListPatternView` 的方法名与关联类型名（`Element`）完全一致，阶段与结果域由所选 trait 身份决定，不再使用 `ElementComptime` 或 `_comptime` 后缀变体区分。
 - **接收者与索引语义差异**：编译期方法的 `self` 严格遵循编译期值引用语义（不使用 `*self` 指针），索引参数是普通编译期值；运行时方法仍使用 `*self` 指针观察主语并显式接收 `comptime index`。在编译期函数中构造的 `quoted` 运行时代码（以及 `quoted pattern`）始终选用**运行时协议**，不会把将来在运行时执行的提取器错误变成编译期调用。
@@ -1542,6 +1542,14 @@ struct PairView { value: bool }
 
 comptime impl ComptimeListPatternView for PairView {
     assoc Element: Type = Integer;
+    assoc Rest: Type = meta.List<Integer>;
+
+    comptime fn list_pattern_view_rest(self, start: usize) -> meta.List<Integer> {
+        var rest: meta.List<Integer> = [];
+        if start == 0usize { rest.push(self.list_pattern_view_get_element(0usize)); }
+        if start < 2usize { rest.push(self.list_pattern_view_get_element(1usize)); }
+        rest
+    }
 
     comptime fn list_pattern_view_get_len(self) -> usize { 2 }
 
@@ -1560,18 +1568,18 @@ comptime fn inspect(value: PairView) -> bool {
 
 多阶段与 `meta.List<T>` 细则：
 
-1. **双阶段独立实现**：同一个类型可以同时分别实现运行时与编译期两个协议，甚至在两阶段返回互不相同的 `Element` 类型；仅实现其中一方不自动授予另一阶段的列表匹配能力。显式绑定的编译期协议在模式实际使用前即完成方法签名校验；未单独绑定编译期协议的驱动仍兼容既有的单相或混合协议绑定。
-2. **`meta.List<T>` 内置实现**：完整 sysroot 在 `meta` 包内为 `meta.List<T>` 实现了 `ComptimeListPatternView`，元素类型为 `T`，长度与索引通过 `meta.to_usize` / `meta.from_usize` 执行精确无截断转换（负数或超出目标 `usize` 范围一律失败，无目标宽度依据时不猜测 `usize` 布局）。该实现不会赋予 `meta.List<T>` 运行时内存表示，也不混淆 `Integer` 与 `usize` 两种类型。
-3. **`Integer` 长度与索引的编译期协议**：编译期协议也支持直接使用任意精度 `Integer` 作为长度与索引类型（与 `meta.List.len` 及编译期列表索引域天然一致，编译器生成的长度与索引恒为非负）；运行时协议仍强制要求无符号机器大小类型。如下所示，提取结果可以是 `Type` 并直接参与后续类型级计算：
+1. **独立实现**。同一个类型可以实现两个协议，并分别返回不同的 `Element` 类型。分别检查两个定义的绑定、签名和实现，在需要它们的使用点诊断缺失的证据。
+2. **`meta.List<T>` 内置实现**：完整 sysroot 在 `meta` 包内为 `meta.List<T>` 实现了 `ComptimeListPatternView`，元素类型为 `T`，长度与索引通过 `.as(usize)` / `.as(Integer)` 转换，先验证范围（负数或超出目标 `usize` 范围一律失败，无目标宽度依据时不猜测 `usize` 布局）。该实现不会赋予 `meta.List<T>` 运行时内存表示，也不混淆 `Integer` 与 `usize` 两种类型。
+3. **`Integer` 长度与索引**。授权的 sysroot 可以绑定使用 `Integer` 长度与索引的独立编译期协议，编译器生成非负值。下例展示绑定层内的契约，仅凭声明不能取得语言协议身份。
 
 ```flurry
-trait ComptimeListView {
+comptime trait ComptimeListView {
     assoc Element: Type;
     comptime fn list_pattern_view_get_len(self) -> Integer;
     comptime fn list_pattern_view_get_element(self, comptime index: Integer) -> Element;
 }
 
-impl ComptimeListView for meta.List<T> where T {
+comptime impl ComptimeListView for meta.List<T> where T {
     assoc Element: Type = T;
     comptime fn list_pattern_view_get_len(self) -> Integer { self.len() }
     comptime fn list_pattern_view_get_element(self, comptime index: Integer) -> T {
@@ -1588,14 +1596,14 @@ comptime fn First(types: meta.List<Type>) -> Type {
 ```
 
    上例中 `meta.List<T>` 的用户实现资格来自已绑定的内置 `List` 契约，编译器不展开其函数体，也不使其他返回 `List` 的不透明工厂函数自动获得该资格。编译期列表观察采用不可变快照语义，不向运行时授予 `Copy`；嵌套列表（如 `meta.List<meta.List<Type>>`）逐层递归调用同一协议，每一层均遵循“先验长度、再取元素”的顺序。
-4. **单协议两方法同阶段约束**：同一个协议中的 `list_pattern_view_get_len` 与 `list_pattern_view_get_element` 必须属于同一个执行阶段；若需要单个绑定同时服务编译期与运行时两个阶段，则通过双相协议策略（`^attrs.comptime_phase` / `comptime impl`）分别兑现。
+4. **独立协议**。同一协议的长度与元素方法遵循对应的执行阶段。运行时与编译期各自按 builtin ID 绑定协议。重用观察要求所选方法及其调用（含元素相等）具备稳定证据，否则按顺序重新观察并据此检查覆盖性。
 
 ##### 三类列表模式协议签名与阶段能力对照表
 
 | 协议形态 | 默认声明身份 | 长度与索引类型 | 接收者与索引签名 | 适用阶段与特殊约束 |
 |----------|--------------|----------------|------------------|--------------------|
 | 运行时标准协议 | `builtin.ListPatternView` | `usize`（自定义替代协议可用其他受支持无符号整数） | `*self`；`get_element` 为 `unsafe fn(*self, comptime index: usize)` | 运行时 `match` 及 `quoted pattern`；调用者须保证 `index < len` |
-| 编译期标准协议 | `meta.ComptimeListPatternView` | `usize`（`meta.List<T>` 经 `meta.to_usize`/`from_usize` 精确无截断转换） | 值引用 `self`；`index: usize` 普通值参数 | 编译期求值；不要求 runtime `Copy`/`Clone` |
+| 编译期标准协议 | `meta.ComptimeListPatternView` | `usize`（`meta.List<T>` 经 `.as(usize)`/`.as(Integer)` 精确无截断转换） | 值引用 `self`；`index: usize` 普通值参数 | 编译期求值；不要求 runtime `Copy`/`Clone` |
 | 编译期 `Integer` 协议 | 显式绑定替代协议（如 `ComptimeListView`） | 任意精度 `Integer`（编译器生成非负长度与索引） | 值引用 `self`；`comptime index: Integer` | 编译期类型/元数据列表匹配；支持提取 `Type` 参与后续类型计算 |
 
 ```flurry
@@ -1614,6 +1622,12 @@ impl ListPatternView for DualSeq {
 
 comptime impl ComptimeListPatternView for DualSeq {
     assoc Element: Type = Type;
+    assoc Rest: Type = meta.List<Type>;
+
+    comptime fn list_pattern_view_rest(self, start: usize) -> meta.List<Type> {
+        if start == 0usize { [self.list_pattern_view_get_element(0usize)] } else { [] }
+    }
+
     comptime fn list_pattern_view_get_len(self) -> usize { 1usize }
     comptime fn list_pattern_view_get_element(self, index: usize) -> Type {
         if self.tag { u32 } else { bool }
@@ -1757,13 +1771,13 @@ fn head_and_tail_len(xs: Slice<i32>) -> usize {
 
 | 分级类别 | 判定条件 | 适用对象与验证契约 |
 |----------|----------|--------------------|
-| `Comptime` | 实现编译期视图协议的编译期匹配 | 如 `meta.ComptimeListPatternView`（含 `meta.List<T>` 等所有编译期集合视图） |
+| `Comptime` | 已检查所选方法及其调用的稳定性 | 包含元素相等在内的全部观察都需要证据，编译期执行本身不提供稳定保证 |
 | `PureMethods` | 实际参与当次匹配的视图方法均满足静态可验证纯度等级 **`PurityTier >= P3`** | 由 `fcu_verify` 强制核验，伪造纯度标注触发错误 **`E7501`**：<br>• 接收 `*self` 只读观察的方法可标注 `^attrs.purity.p3`（仅限只读参数内存 `ArgMemRead`，无写副作用、无全局状态修改、无 I/O 或代数效应）；<br>• 按值接收 `self` 且无指针解引用的方法可声明为 `pure fn` / `pure case`（达到 P4 / P5）。 |
 | `StableProtocol` | 运行时类型显式实现对应的 `Stable*PatternView` 标记 trait | 涵盖全部六类标记接口：`StableListPatternView`、`StableListPatternViewEndless`、`StableRangePatternView`、`StableConcatPatternView`、`StableMapPatternView`、`StableStructPatternView`（包括 `Slice<T>`、`Array<T, N>`、`Vec<T>`、`HashMap`、`str` 以及用户通过 `unsafe impl` 声明的稳定视图），用于为底层含 `unsafe` 指针操作但对外只读观察稳定的容器提供稳定契约。 |
 
 ##### 二、不纯（Tainted）自定义视图的严格保守隔离
 
-若某个自定义视图既未实现对应的 `Stable*PatternView` 标记协议，其必需方法中又存在纯度低于 `P3` 的成员，则该观察位置会被标记为**不纯（tainted）**：
+编译期视图缺少稳定性证据，或运行时视图既无稳定标记又不能证明所需方法纯度时，必须保留顺序观察。
 
 - **禁止缓存与去重**：不纳入单次观察缓存表；
 - **强制要求 `_` 兜底臂**：在 `pattern_automata` 中建模为唯一的不可穷尽分支，缺失 `_` 后备臂时直接触发诊断 **`E2301`**；

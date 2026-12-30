@@ -52,7 +52,7 @@ For exact numeric and string literal conversion rules, see [Literals](../basics/
 
 ### `Splice.splice` Is an Ordinary Runtime Method
 
-A critical semantic point is that `Splice` belongs to the default **runtime phase** of traits, and `Splice.splice` is an **ordinary runtime method** taking a `comptime` parameter:
+A critical semantic point is that `Splice` is an ordinary trait, and `Splice.splice` is an **ordinary runtime method** taking a `comptime` parameter:
 
 1. **Instantiation vs. execution:** When a compile-time value `v: S` crosses into runtime, the compiler instantiates `S.as(Splice).splice(v)` with the concrete `comptime` value `v`, producing a specialized runtime function `() -> RuntimeTarget`, and emits a runtime call to that instance.
 2. **Do not conflate instantiation with full compile-time evaluation:** Finishing instantiation of `splice` does **not** mean the compiler already executed `splice`'s entire runtime body at compile time.

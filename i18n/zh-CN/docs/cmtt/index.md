@@ -111,7 +111,7 @@ fn generated() -> bool {
 
 关于 `pure` 与普通 `comptime fn` 的精确语义分界：
 
-- `pure` 继续严格按照[编译期纯性与范式规则](../comptime/purity-and-normal-form.md)作为可信的纯性承诺处理（例如用于类型位置或范式头构造）；编译器不能把“未标注 `pure`”当作拒绝代码生成的理由。
+- `pure` 继续严格按照[编译期纯性与范式规则](../comptime/purity-and-normal-form.md)检查纯度契约（例如用于类型位置或范式头构造）；编译器不能把“未标注 `pure`”当作拒绝代码生成的理由。
 - 定义检查阶段不会实际执行生成器主体；每次实际代码构造调用都必须完成输入数据求值与代码结果交付，并严格遵守阶段边界、程序契约与构造预算。
 - **去掉 `pure` 不会放宽阶段隔离**：非 `pure` 生成器同样不得读取 quoted runtime 上下文中的值、不得开放 runtime 函数调用，也不会把 `quote fn` 变成 `comptime fn`。
 - 生成器方法统一遵循 comptime `self` 值引用语义（无源语言指针类型）。
@@ -3845,7 +3845,7 @@ test directional_pair {
 | **`ComptimeSlots` 与 `self` 值引用** | comptime 生成器及方法使用的无指针局部/接收者槽位机制；直接更新原槽位并支持失败原子回滚，禁止 `*self`/`.ref`/`.*` | 本章、[编译时计算](../comptime/index.md) |
 | **抽象值 Invocation（`AbstractValueUnresolved`）** | 定义期允许对未具现化值子句做透明搬运、记录组装与已知左侧布尔短路；遇具体值观测立即报 `AbstractValueUnresolved` | 本章、[范式与纯性](../comptime/purity-and-normal-form.md) |
 | **静态类型信息预检** | 在不重排实参求值次序、不调用生产函数的前提下，提前读取后续实参中已静态确定的类型与布局证据以辅助前序回调与字面量检查 | 本章、[渐进依赖类型](../type/comptime-gradual-dependent-type.md) |
-| **`Splice` 协议** | 普通数据值从 `comptime` 转换至 `runtime` 的默认 runtime phase trait 协议，与 CMTT 代码接入 `~<...>` 职责正交 | [跨阶段值传递](../comptime/quoting-and-splicing.md) |
+| **`Splice` 协议** | 普通数据值从 `comptime` 转换至 `runtime` 的普通运行时协议，与 CMTT 代码接入 `~<...>` 职责正交 | [跨阶段值传递](../comptime/quoting-and-splicing.md) |
 | **构造预算（Construction Budget）** | 统一计量生成器递归、循环展开（`inline for` 单范围上限 `100,000`）、快照复制、`quote fn` 展开与契约证明的资源上限 | 本章 |
 
 #### 跨主题关联规范导航

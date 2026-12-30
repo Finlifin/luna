@@ -27,7 +27,7 @@ Per Tier 2 thin-protocol rules (`WL-10` §1.3 & §3.2), this package contains **
 
 - **Errors** (`src/errors.fl`): `TelemetryErr` (`SinkUnavailable`, `BufferFull`, `InvalidSpan`, `ExportFailed`)
 - **Types** (`src/types.fl`): `Severity` (`trace`, `debug`, `info`, `warn`, `err`, `fatal`), `SpanId`, `FieldScalar`, `LogField`
-- **Traits** (`src/traits.fl`): `LogFieldSink`, `LogValue`, `StructuredField`, `ComptimeLogScalar` (`pure comptime trait` using `self` value-reference semantics)
+- **Traits** (`src/traits.fl`): `LogFieldSink`, `LogValue`, `StructuredField`, `ComptimeLogScalar` (`comptime trait` using `self` value-reference semantics)
 - **Algebraic Effects** (`src/effects.fl`): `effect enum Log`, `effect enum Trace`, `effect enum Metric`
 - **Domain Attributes** (`telemetry.attrs`, implemented in `src/attrs_impl.fl`): `redact`, `field_name(name: str)`
 

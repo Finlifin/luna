@@ -41,10 +41,10 @@ use semantic_pool::{
 };
 use smallvec::SmallVec;
 
-use crate::ingest::{IngestReport, register_protocol_if_match};
+use crate::ingest::IngestReport;
 
 /// Invalidate images when semantic metadata layout changes (`template where` persistence).
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4B43; // "FCU_FLKC"
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4B44; // "FCU_FLKD"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSMA`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
@@ -118,6 +118,8 @@ const PRES_BUILTIN_ARB_INT: u32 = 1 << 23;
 
 /// Closed `'builtin` declaration anchor (`BuiltinAttrId::code()`, 4-byte `u32` payload).
 const PRES_BUILTIN_ANCHOR: u32 = 1 << 24;
+const PRES_ATTRIBUTES: u32 = 1 << 25;
+const PRES_MEMBER_ATTRIBUTES: u32 = 1 << 26;
 
 // ── TermSection Compact Codec Tags ──────────────────────────────────────────
 
@@ -2393,6 +2395,8 @@ enum RawExpandedClauseEntry {
 }
 
 struct RawDeclMetaRec {
+    attributes: Option<(u32, u32, u64)>,
+    member_attributes: Option<Vec<u32>>,
     parent_disk: u32,
     module_rel: u32,
     sig_extras: Option<RawSigExtras>,
@@ -2771,6 +2775,24 @@ fn decode_semantic_meta_blob(
         } else {
             0
         };
+        let attributes = if mask & PRES_ATTRIBUTES != 0 {
+            Some((r.get_u32()?, r.get_u32()?, r.get_u64()?))
+        } else {
+            None
+        };
+        let member_attributes = if mask & PRES_MEMBER_ATTRIBUTES != 0 {
+            let count = r.get_u32()? as usize;
+            if count > bytes.len() / 4 {
+                return Err(FlimgError::CorruptSection("member attributes size"));
+            }
+            Some(
+                (0..count)
+                    .map(|_| r.get_u32())
+                    .collect::<Result<Vec<_>, _>>()?,
+            )
+        } else {
+            None
+        };
         let where_template = if (mask & PRES_WHERE_TEMPLATE) != 0 {
             let span_lo = r.get_u32()?;
             let span_hi = r.get_u32()?;
@@ -2863,6 +2885,8 @@ fn decode_semantic_meta_blob(
             None
         };
         out.push(RawDeclMetaRec {
+            attributes,
+            member_attributes,
             parent_disk,
             module_rel,
             sig_extras,
@@ -3278,6 +3302,14 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
             if catch_slot.is_some() {
                 mask |= PRES_EFFECT_CATCH;
             }
+            let attrs = fcu.decls.attributes.get(decl.0);
+            let member_attrs = fcu.decls.member_attributes.get(decl.0);
+            if attrs.is_some() {
+                mask |= PRES_ATTRIBUTES;
+            }
+            if member_attrs.is_some() {
+                mask |= PRES_MEMBER_ATTRIBUTES;
+            }
             let where_template_opt = fcu.decls.where_templates.get(decl.0);
             if where_template_opt.is_some() {
                 mask |= PRES_WHERE_TEMPLATE;
@@ -3541,6 +3573,17 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
             }
             if decl_builtin_anchor != 0 {
                 meta_blob.put_u32(decl_builtin_anchor);
+            }
+            if let Some(&(local, ordered, bits)) = attrs {
+                meta_blob.put_u32(encoder.encode_term(local, 0));
+                meta_blob.put_u32(encoder.encode_term(ordered, 0));
+                meta_blob.put_u64(bits.bits());
+            }
+            if let Some(members) = member_attrs {
+                meta_blob.put_u32(members.len() as u32);
+                for &object in members {
+                    meta_blob.put_u32(encoder.encode_term(object, 0));
+                }
             }
             if let Some(wt) = where_template_opt {
                 meta_blob.put_u32(wt.span.start);
@@ -3977,19 +4020,6 @@ pub fn mount_upstream_flimg(
         if decl_flags.contains(DeclFlags::IS_LOCAL_IMPL) {
             continue;
         }
-        register_protocol_if_match(fcu, name, &name_str, kind, decl_id);
-        if fcu.protocols.default_allocator_decl == Some(decl_id) {
-            let _ = fcu
-                .runtime_origins
-                .get_or_intern(GlobalRuntimeOrigin::DefaultAllocator);
-            let digest = flurry_hash::Sha256::digest(b"flurry:std.mem.DefaultAllocator.default");
-            let _ = fcu.pool.register_global_runtime(GlobalRuntimeDescriptor {
-                owner: decl_id,
-                field_path: vec![0],
-                digest,
-                label: "std.mem.DefaultAllocator.default".to_string(),
-            });
-        }
         if parent.is_none() {
             if !matches!(kind, DeclKind::Impl | DeclKind::Module) {
                 fcu.modules.insert_export(root_mod, name_sym, decl_id);
@@ -4019,6 +4049,41 @@ pub fn mount_upstream_flimg(
     // `BitVec<N>` impls canonicalize to `PrimitiveBitVec(0)` regardless of declaration order.
     if let Some(recs) = meta_recs.as_ref() {
         for (&decl_id, rec) in decl_ids.iter().zip(recs.iter()) {
+            let load_object = |idx: u32| {
+                let object = term_table
+                    .get(idx as usize)
+                    .copied()
+                    .ok_or(FlimgError::CorruptSection("attribute object index"))?;
+                let TermData::ValRecord(entries) = fcu.pool.view(object) else {
+                    return Err(FlimgError::CorruptSection("expected attribute object"));
+                };
+                for (key, _) in entries {
+                    let name = fcu.pool.sym_str(key);
+                    if name.starts_with("__flurry_")
+                        && !comptime_vm::reflection::OFFICIAL_ATTRIBUTE_KEYS.contains(&name)
+                    {
+                        return Err(FlimgError::CorruptSection("unknown reserved attribute"));
+                    }
+                }
+                Ok(object)
+            };
+            if let Some((local, ordered, raw_bits)) = rec.attributes {
+                let bits = DeclAttrBits::from_bits(raw_bits)
+                    .ok_or(FlimgError::CorruptSection("attribute facts"))?;
+                let local = load_object(local)?;
+                let ordered = load_object(ordered)?;
+                fcu.decls
+                    .attributes
+                    .publish(decl_id.0, (local, ordered, bits));
+            }
+            if let Some(members) = &rec.member_attributes {
+                let objects = members
+                    .iter()
+                    .copied()
+                    .map(load_object)
+                    .collect::<Result<Vec<_>, _>>()?;
+                fcu.decls.member_attributes.publish(decl_id.0, objects);
+            }
             if rec.is_builtin_bitvec {
                 fcu.decls.register_builtin_bitvec(decl_id);
             }
@@ -4067,6 +4132,7 @@ pub fn mount_upstream_flimg(
                 .map_err(|_| FlimgError::CorruptSection("missing effect request signature"))?;
             if slot as usize > params.len()
                 || params.len() != se.param_domains.len()
+                || fcu.decls.is_direct_passing(decl_id)
                 || !fcu.decls.meta(decl_id).is_some_and(|m| {
                     matches!(m.kind, DeclKind::Effect | DeclKind::EffectOp)
                         && !m

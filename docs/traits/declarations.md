@@ -15,9 +15,9 @@ The more precisely a trait states its contract, the less generic code needs to a
 ## Syntax
 
 ```text
-trait_def -> (unsafe | pure comptime)? trait id (:- expr)? clauses? { (assoc_decl | definition | statement)* }
+trait_def -> comptime? unsafe? trait id (:- expr)? clauses? { (assoc_decl | definition | statement)* }
 assoc_decl -> final? assoc id: expr (= default)? clauses?
-impl_trait_def -> comptime? unsafe? final? impl not? expr for expr clauses? { (assoc_decl | definition | statement)* }
+impl_trait_def -> comptime? unsafe? final? impl (':' id)? not? expr for expr clauses? { (assoc_decl | definition | statement)* }
 trait_bound_decl_clause -> id :- expr
 normal_form_head_application -> expr<argument*>
 for_type -> for<parameter_type*> expr
@@ -27,7 +27,7 @@ for_type -> for<parameter_type*> expr
 
 1. **Unsafe traits and implementations**:
    - `unsafe trait` declares an interface whose contract includes invariants that the compiler cannot prove from member signatures alone.
-   - Implementing an `unsafe trait` requires `unsafe impl` (or `comptime unsafe impl` for the comptime phase). Named implementations (`impl:name`) assume this obligation at their definition site and carry it forward when mounted. Ordinary safe traits use ordinary `impl`.
+   - Use `unsafe impl` for an `unsafe trait` and `comptime unsafe impl` for a `comptime unsafe trait`. Named implementations assume this obligation at their definition site and retain it when mounted.
    - Method invocation safety depends solely on the method's own signature. Writing `unsafe impl` neither makes its method bodies implicit `unsafe` blocks nor requires callers to use `unsafe` when invoking safe methods declared on the trait.
 
 2. **Associated item syntax (`assoc`)**:
@@ -36,12 +36,10 @@ for_type -> for<parameter_type*> expr
 
 3. **Abstract vs. default methods**:
    - Required methods without a default body end with a semicolon (`;`).
-   - Methods with a default body use ordinary function definition syntax. Phase attributes and execution-stage rules are detailed in [Two-Phase Traits](../comptime/the-comptime-phases-of-traits.md).
+   - A default method follows the same function syntax and stage rules as a required method.
 
-4. **Comptime-only traits (`pure comptime trait`)**:
-   - `pure comptime trait` restricts the entire interface to the comptime phase. Here `pure` means **only** (comptime-phase only), **not** mathematical purity or absence of side effects.
-   - Associated items, methods, and default members inside a `pure comptime trait` do not need per-item phase attributes. Implementations are still written `comptime impl`, and methods intended to execute at compile time must still explicitly declare `comptime fn`.
-   - An ordinary trait and a `pure comptime trait` may independently provide identically named methods for the same type. Unqualified comptime member lookup prioritizes legal sources from `pure comptime trait`; full rules and boundaries appear in [Two-Phase Traits](../comptime/the-comptime-phases-of-traits.md).
+4. **Independent comptime traits**
+   - Declare `comptime trait` when a contract requires a distinct implementation set with [comptime lookup priority](../comptime/the-comptime-phases-of-traits.md). Its members still declare their own modifiers.
 
 5. **Supertrait and bound conjunctions (`+`)**:
    - The expression on the right-hand side of `:-` in both supertrait declarations and trait bounds accepts `+` to combine multiple positive interface requirements: `trait Report :- Reading + Named` and `where T :- Reading + Named`.
@@ -57,11 +55,14 @@ for_type -> for<parameter_type*> expr
 
 The table below summarizes how trait-level modifiers pair with valid `impl` headers and member-level modifiers:
 
-| Trait Declaration | Required `impl` Form | Member Phases Permitted | Effect on Method `unsafe fn` / `pure fn` |
-|---|---|---|---|
-| `trait Tr` | `impl Tr for T` (runtime), `comptime impl Tr for T` (comptime) | Runtime phase by default; `^attrs.comptime_phase` for comptime phase | Each method independently enforces its own `unsafe fn` and `pure fn` contract |
-| `unsafe trait Tr` | `unsafe impl Tr for T` (runtime), `comptime unsafe impl Tr for T` (comptime) | Runtime phase by default; `^attrs.comptime_phase` for comptime phase | `unsafe impl` discharges only trait invariants; method `unsafe fn` / `pure fn` boundaries remain unchanged |
-| `pure comptime trait Tr` | `comptime impl Tr for T` | Comptime phase only (runtime-phase members forbidden) | `pure` means comptime-phase **only**, not method purity; methods running at comptime still declare `comptime fn` |
+| Declaration | Required implementation | Derivation |
+|---|---|---|
+| `trait Tr` | `impl Tr for T` | `derive` |
+| `unsafe trait Tr` | `unsafe impl Tr for T` | `unsafe derive` |
+| `comptime trait Tr` | `comptime impl Tr for T` | `comptime derive` |
+| `comptime unsafe trait Tr` | `comptime unsafe impl Tr for T` | `comptime unsafe derive` |
+
+Each method declares its own execution stage, safety and purity. Either kind of trait can contain both `fn` and `comptime fn`.
 
 ## Formal Definition
 
@@ -127,7 +128,7 @@ An `unsafe trait` declares semantic invariants that safe callers may rely on, bu
 - Every member inside the implementation is still checked against its own declared signature.
 - Callers only need an `unsafe` block when invoking a method declared `unsafe fn`, regardless of whether the enclosing trait is `unsafe trait`.
 - An implementation cannot add or remove `unsafe fn` on a method relative to the trait declaration, nor can it drop a `pure fn` purity promise made by the trait.
-- For two-phase traits, runtime-phase and comptime-phase members are verified independently against their respective phase contracts.
+- Check the entire definition, including its default members, against one implementation.
 
 #### Standard Library Protocols Using `unsafe trait`
 
@@ -153,7 +154,7 @@ An `assoc` declaration may have **any legal type**, not only `Type`—`assoc Ele
 #### Defaults, Required Items, and Specialization Overridability (DR-0013 B1)
 
 - An associated item with a default definition (`= default_expr`) may be overridden by an implementation; if omitted, the default is used.
-- An associated item without a default is mandatory and must be provided by the implementation. A missing item cannot be filled by a same-named member from another phase or another trait.
+- An associated item without a default is mandatory and must be provided by the implementation. A missing item cannot be filled by a same-named member from another trait.
 - **Specialization overridability (DR-0013 B1)**: Under structural-specificity specialization, if a wildcard or lower-specificity implementation can still be overridden by a more specific implementation, its associated type **remains an abstract symbol** `T.as(Tr).Assoc` during generic definition-site `ordinary` normalization. It is **not** eagerly reduced to the wildcard implementation's right-hand side unless the implementation or the specific `assoc` item is explicitly marked `final` (or the subject itself is closed and cannot be specialized further).
 
 #### Generic Associated Value Initializers
@@ -264,7 +265,7 @@ Every method in an `impl` must fulfill the contract declared by the trait across
 | Effect row (`#E`) | Row `R_eff` | Subset of `R_eff` (fewer or same effects) | Introducing any effect operation outside `R_eff` |
 | Purity (`pure fn`) | `pure fn` | Must remain `pure fn` | Dropping `pure` on a trait-promised pure method |
 | Safety (`unsafe fn`) | `unsafe fn` vs. safe `fn` | Exact match with trait method safety | Adding `unsafe` to a safe trait method or mismatching the boundary |
-| Phase (`runtime` vs. `comptime`) | Member's declared phase | Must reside in matching `impl` / `comptime impl` | Filling a missing phase member from the other phase |
+| Execution stage | `fn` or `comptime fn` | Preserve the method signature | Inferring a method stage from the implementation header |
 | Signature adaptation | Trait signature | Differences backed by defined adaptation rules | Arbitrary parameter contravariance or return-type covariance |
 
 Any permitted difference between trait and implementation signatures must come from an explicitly defined adaptation rule; Flurry does not open arbitrary parameter contravariance or return-type covariance here.
@@ -546,7 +547,7 @@ Zig can inspect declarations on a type during `comptime`; C passes related const
 
 Trait declaration and implementation checking proceeds in six stages:
 
-1. **Build trait schema**: Assign declaration identity, parameter context, and member table; record each member's trait phase and function execution stage independently.
+1. **Build trait schema**. Record declaration identity, declaration kind, parameters and per-method execution stage separately.
 2. **Validate defaults and dependencies**: Type-check default associated-item values and default method bodies under the trait's own obligations; construct the associated-item dependency graph.
 3. **Match implementation members**: Pair implementation members against trait requirements, inject defaults for omitted defaulted items, and diagnose missing required items or duplicate definitions.
 4. **Substitute and verify contracts**: Substitute resolved associated items, then verify all types, phases, safety/purity modifiers, preconditions, postconditions, error rows, and effect rows.

@@ -559,9 +559,7 @@ impl Iterator for Utf8CodePoints {
     }
 }
 
-fn push_utf8_codepoint_alloc(out: *String<.A = A, .allocator = alloc>, cp: u32) -> !AllocErr bool
-where use mem.allocator.alloc_binding
-{
+fn push_utf8_codepoint_alloc(out: *String<.A = A, .allocator = alloc>, cp: u32) -> !AllocErr bool where use mem.allocator.alloc_binding {
     let ch? = char.from_u32(cp) else { return false; }
     out.try_push_char(ch)!;
     true

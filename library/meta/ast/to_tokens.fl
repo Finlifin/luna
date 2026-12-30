@@ -30,7 +30,7 @@ use builtin.{Integer, Symbol, bool, i128, i16, i32, i64, i8, isize, str, u128, u
     Negative integers tokenize as two tokens (`.minus` followed immediately by an
     integer magnitude) to match Flurry's lexical specification.
 -}
-pub pure comptime trait ToTokens {
+pub comptime trait ToTokens {
     pure comptime fn to_tokens(self) -> TokenBuffer;
 }
 

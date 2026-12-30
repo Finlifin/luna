@@ -13,10 +13,10 @@ Trait 是 Flurry 的名义接口抽象机制，吸收了 Haskell 类型类与 Ru
 ## 语法
 
 ~~~text
-trait_def -> (pure comptime)? trait id (:- expr)? clauses? { (assoc_decl | definition | statement)* }
-impl_trait_def -> comptime? impl expr for expr clauses? { (assoc_decl | definition | statement)* }
-impl_def -> comptime? impl expr clauses? { (definition | statement)* }
-derive_def -> comptime? derive (':' id)? expr (',' expr)* ','? for expr clauses?
+trait_def -> comptime? unsafe? trait id (:- expr)? clauses? { (assoc_decl | definition | statement)* }
+impl_trait_def -> comptime? unsafe? final? impl (':' id)? not? expr for expr clauses? { (assoc_decl | definition | statement)* }
+impl_def -> comptime? impl (':' id)? expr clauses? { (definition | statement)* }
+derive_def -> comptime? unsafe? derive (':' id)? expr (',' expr)* ','? for expr clauses?
 trait_bound_decl_clause -> id :- expr
 type_cast -> expr.as(expr)
 dyn_cast -> expr.dyn(expr)
@@ -26,8 +26,8 @@ dyn_cast -> expr.dyn(expr)
 
 | 产生式 | 语法角色 | 典型写法与边界 |
 |---|---|---|
-| `trait_def` | 声明名义接口 | `trait Reading { ... }`、`pure comptime trait ComptimeEq { ... }`；父接口写在 `:-` 右侧，参数与约束写在 `where` 子句中 |
-| `impl_trait_def` | 为主体类型兑现接口 | `impl Reading for Gauge { ... }`；`comptime impl` 用于兑现 comptime phase |
+| `trait_def` | 声明名义接口 | `trait Reading { ... }`、`comptime trait ComptimeEq { ... }`；父接口写在 `:-` 右侧，参数与约束写在 `where` 子句中 |
+| `impl_trait_def` | 为主体类型兑现接口 | `impl Reading for Gauge { ... }`；`comptime impl` 用于兑现 comptime trait |
 | `impl_def` | 为类型声明固有实现 | `impl Gauge { ... }`；不引入外部接口身份，归属主体名义类型的定义包 |
 | `derive_def` | 通过策略派生实现 | `derive Copy, Eq for Point;` 或 `derive FormatLabel<.json>.use(json_label) for Record;` |
 | `trait_bound_decl_clause` | 声明并约束泛型参数 | `where T :- Reading` 或 `where T :- Reading + Named` |
@@ -55,7 +55,7 @@ dyn_cast -> expr.dyn(expr)
 1. **名义身份隔离**：两个 trait 声明即使成员名称、签名和契约完全一致，也不因此成为同一个接口。为 `Gauge` 实现 `ReadingA` 不自动满足对 `ReadingB` 的要求。
 2. **参数区分接口实例**：同一个参数化 trait 声明在传入不同语义实参时构成不同的完整接口实例。例如 `Encode<.json>` 与 `Encode<.cbor>` 是两个独立的完整接口实例，同一类型可以同时为两者提供互不冲突的实现。
 3. **实现适用不等于依赖已交付**：一次实现查询确定的是“哪一条 `impl` 声明适用以及其参数替换是什么”，这并不自动意味着该实现在运行时所需的一切依赖对象（例如特定 allocator 或句柄环境）都已在调用点就绪。编译器先通过实现查询固定声明与替换，随后再依据[替换与依赖交付](../type/substitution-inference.md)的规则从显式输入和作用域环境中建立依赖取得计划。
-4. **阶段正交性**：同一个完整接口实例可以在 runtime phase 与 comptime phase 分别拥有对应的实现成员；两相之间的选择与一致性边界由[Trait 两相](../comptime/the-comptime-phases-of-traits.md)统一规定。
+4. **阶段正交性**。接口声明决定实现种类，成员签名决定其执行阶段。
 
 ### 阅读路线
 
@@ -68,7 +68,7 @@ dyn_cast -> expr.dyn(expr)
 | 哪个包可以添加实现，哪些重叠会冲突？ | [包归属与一致性](coherence.md) |
 | 实现依赖运行时对象时怎样绑定和传递？ | [替换与依赖交付](../type/substitution-inference.md) |
 | 成员怎样选择来源和适配接收者？ | [成员投影](../type/member-projection.md)、[接收者适配](../type/receiver-adaptation.md) |
-| Trait 两相、pure comptime trait 与同名方法的阶段优先级是什么？ | [Trait 两相](../comptime/the-comptime-phases-of-traits.md) |
+| 上下文如何影响未限定成员查找？ | [独立的 comptime trait](../comptime/the-comptime-phases-of-traits.md) |
 | 怎样定义、指定和检查派生策略？ | [派生与策略](derivation.md) |
 | 怎样隐藏具体类型并保留可调用接口？ | [动态接口](dynamic-interfaces.md) |
 | 运算、字面量和 handler 怎样使用 trait？ | [语法协议与能力入口](protocols.md) |
@@ -86,8 +86,8 @@ Trait 系统的核心不变量是**可替换性（substitutability）与来源�
 
 1. **接口契约兑现**：只要调用者满足 trait 声明所规定的全部前提条件、参数契约与效应/错误处理义务，就应当能够合法调用该接口的任意成员。具体实现不得擅自增加接口未要求调用者提供的前提条件、额外的错误分支或未声明的代数效应处理要求，也不得削弱接口承诺的结果保证、纯度或安全边界。若实现体内部需要额外依赖（例如辅助状态或分配器），该依赖必须要么在实现内部合法封闭，要么通过接口签名已经表达的环境关系合法取得。
 2. **成员来源在定义端固定**：当泛型函数体在定义端完成类型检查时，每次方法调用或关联项投影所绑定的 trait 来源即被永久固定。后续单态化或实例化阶段只负责为该已固定来源查明具体实现、代入关联项并验证具体约束，不重新搜索作用域并改选另一个恰好同名且签名碰巧兼容的接口。这确保泛型代码的行为不会因为调用点或下游包新增了无关的同名 trait 而发生静默劫持。
-3. **结构精度不跨接口竞争**：[实现选择与结构索引](implementation-resolution.md)中定义的结构精度排序，只在同一完整接口实例的候选实现集合内部决定胜者。当一个类型同时实现了两个不同 trait 且两者都声明了同名方法时，即便其中一个实现头写得更具体（例如针对具体类型而非泛型参数），也不能按结构精度替调用者选出赢家；调用者必须通过 `.as(TraitExpr)` 显式消歧。
-4. **未限定 comptime 成员查找的阶段优先级**：在 comptime 上下文中进行未限定的成员查找时，存在一条独立的声明级阶段规则：优先考察 `pure comptime trait` 提供的合法实现来源，且仅当该层内来源唯一时才选定；仅当该优先层既无合法来源也无未决竞争者时，再回退考察普通 trait 的合法来源。这条规则属于跨阶段分层，不改变显式 `.as(...)` 接口查询的语义，也不允许在同层的两个不同 trait 之间按结构精度裁决胜者。完整细则见[Trait 两相](../comptime/the-comptime-phases-of-traits.md)。
+3. **结构精度不跨接口竞争**：[实现选择与结构索引](implementation-resolution.md)中定义的结构精度排序，只在同一完整接口实例的候选实现集合内部决定胜者。当同一优先组内两个不同 trait 的同名方法都适用时，即便其中一个实现头写得更具体（例如针对具体类型而非泛型参数），也不能按结构精度替调用者选出赢家；调用者必须通过 `.as(TraitExpr)` 显式消歧。
+4. **未限定成员查找**。运行时先查普通 trait，再查 comptime trait，编译期顺序相反。第一组存在适用或未决来源时不进入第二组。同组多个适用来源构成歧义，唯一来源在调用检查前锁定。显式投影直接固定来源。详见[独立的 comptime trait](../comptime/the-comptime-phases-of-traits.md)。
 
 ## 常见示例
 
@@ -262,7 +262,7 @@ test {
 
 | 语言 | 对应机制与设计差异 |
 |---|---|
-| Rust | `trait`/`impl` 是最直接的对应物；Flurry 在此基础上支持携带运行时依赖的实现、基于归一化类型结构的统一深度结构精度选择，以及同 trait 两相 / `pure comptime trait` 分层。[Rust trait](https://doc.rust-lang.org/reference/items/traits.html) |
+| Rust | `trait`/`impl` 是最直接的对应物；Flurry 在此基础上支持携带运行时依赖的实现、基于归一化类型结构的统一深度结构精度选择，以及按声明种类分层的同名成员查找。[Rust trait](https://doc.rust-lang.org/reference/items/traits.html) |
 | Zig | 通过 `comptime` 参数与声明检查组织泛型接口，不设独立的名义 trait 实现注册与全局一致性体系；Flurry 采用名义接口，在泛型定义端即可完成契约验证。[Zig comptime](https://ziglang.org/documentation/master/#comptime) |
 | C | 无内建名义接口机制；通常通过结构体携带函数指针表与显式上下文指针表达运行时多态，静态分派由开发者手动组织。Flurry 将静态分派与动态接口统一在同一名义契约模型下。[C11 草案 §6.7.6.3](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf) |
 | C++ | 使用 concepts 约束模板参数、模板特化组织静态分派、继承与虚函数组织动态多态；Flurry 将接口契约与数据类型定义分离，通过独立的 `impl` 声明兑现名义接口，并由统一深度精度与包归属规则管理多实现协作。[C++ constraints](https://eel.is/c++draft/temp.constr)、[virtual](https://eel.is/c++draft/class.virtual) |
@@ -279,7 +279,7 @@ test {
 
 无论调用来源于普通方法投影、显式 `.as(TraitExpr)` 视角、动态封装还是语法协议，编译器中的接口使用都沿同一条六步检查管线传递语义证据：
 
-1. **解析声明与完整接口实例**：解析目标 trait 声明及其全部显式与待推断语义实参，确定归一化主体形态与本次查询所需的执行阶段（runtime phase 或 comptime phase）。
+1. **解析声明与完整接口实例**。记录接口声明与全部语义实参。声明种类确定所需实现种类。
 2. **检索合法实现世界中的候选**：在当前可见依赖图与静态作用域构成的合法实现世界中，通过[结构索引](implementation-resolution.md)检索所有可能匹配的候选实现，完整保留每个候选的归一化主体头、开放参数与 `requires` 义务。
 3. **隔离推断并按结构精度裁决**：为每个候选建立独立的推断回退点，检查主体用户实现资格与类型命题要求，将候选分为“已适用 / 已排除 / 未决”三类，按结构精度从高到低裁决唯一胜者，并严谨处理未决阻塞与同精度冲突。
 4. **校验关联项、默认成员与接口契约**：代入选定实现的 `Self`、接口实参与关联项映射，补齐未覆盖的默认成员，验证签名、安全边界、纯度、错误行、效应行以及前置/后置契约均合法兑现接口要求。

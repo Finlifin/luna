@@ -1,4 +1,4 @@
-use alg_006.{Binary, Edge, Goal, Graphic, Intersection, MatroidErr, MatroidOracle, Rainbow, Score}
+use alg_006.{Binary, Edge, Goal, Graphic, Intersection, MatroidErr, ComptimeMatroidOracle, Rainbow, Score}
 use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
 use meta;
 use prng.Random;
@@ -12,14 +12,14 @@ const LEFT: meta.List<u128> = [1, 2, 1, 2, 4];
 const RIGHT: meta.List<u128> = [1, 2, 2, 4, 1];
 const WEIGHTS: meta.List<i64> = [9, 8, 6, 5, 4];
 
--- Check all subsets at compile time using the oracle's second phase.
+-- Check all subsets at compile time using the comptime oracle.
 -- The packed seed uses two decimal digits for each nonnegative sum.
 pure comptime fn optimum(left: meta.List<X>, right: meta.List<Y>, weights: meta.List<i64>) -> u64
 where
     X,
     Y,
-    L :- MatroidOracle<X>,
-    R :- MatroidOracle<Y>,
+    L :- ComptimeMatroidOracle<X>,
+    R :- ComptimeMatroidOracle<Y>,
 {
     var limit = 1;
     for item in weights {
@@ -42,7 +42,7 @@ where
             }
         }
         continue while size < best_size or (size == best_size and sum <= best_sum);
-        if L.as(MatroidOracle<X>).accepts(left, selected) and R.as(MatroidOracle<Y>).accepts(right, selected) {
+        if L.as(ComptimeMatroidOracle<X>).accepts(left, selected) and R.as(ComptimeMatroidOracle<Y>).accepts(right, selected) {
             best_size = size;
             best_sum = sum;
         }

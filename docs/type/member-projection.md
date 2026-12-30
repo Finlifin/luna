@@ -54,23 +54,12 @@ Once the checker binds `expr.id` to a specific origin (for example, `WireCode.co
 
 When candidate capabilities point to distinct origins, Flurry resolves competition in two steps:
 
-1. **Stage-based origin tier:** For unqualified lookup inside a `comptime` evaluation stage, valid implementations of `pure comptime trait` take priority over ordinary traits (detailed below).
+1. **Declaration kind**. Search the group preferred by the current expression context first.
 2. **Explicit disambiguation within the same tier:** If multiple candidates remain in the same priority tier, the compiler reports an ambiguity error. The caller must disambiguate explicitly using an **implementation view** (`expr.as(TraitExpr)`) or a tighter refinement requirement. Because the argument to `.as(...)` is a general expression, it directly accepts fully parameterized trait instances such as `expr.as(Encode<.json>)`.
 
-### Comptime-Only Interface Origin Selection (`pure comptime trait`)
+### Choosing a trait source
 
-A `pure comptime trait` contains exclusively `comptime`-phase members (`pure` here means *comptime-only*, not "side-effect-free"). For types that exist in both runtime and compile-time stages (such as `str`, primitives, optional types, and error-qualified types), dual-stage libraries often provide same-named methods—such as `Eq`, `Hash`, or `OptionalOps`—via an ordinary trait for runtime and a `pure comptime trait` for compile-time contexts.
-
-| Rule | Normative Specification |
-|---|---|
-| **Priority tier in unqualified `comptime` lookup** | Within the set of trait origins permitted by standard member lookup, unqualified lookup evaluated in a `comptime` expression prioritizes valid `pure comptime trait` origins. |
-| **Attributed `comptime` methods on ordinary traits** | Marking a member of an ordinary trait with a `comptime`-phase attribute (e.g., `^attrs.comptime_phase`) does **not** promote that trait into the declaration-level `pure comptime trait` priority tier. |
-| **Same-tier ambiguity** | Two distinct `pure comptime trait` origins providing the same member name still produce a same-tier ambiguity error requiring explicit `.as(...)` disambiguation. |
-| **Pending competitors wait** | If a higher-priority `pure comptime trait` candidate is still `Unknown` (pending symbolic resolution), lookup **waits** rather than falling back to a lower-tier ordinary trait; a failed proof or failed call is never treated as a fallback signal. |
-| **Unaffected lookups** | Explicit `.as(Trait)` views, already-fixed member origins, and syntax protocols bound to a specific trait never re-enter unqualified origin competition. Fields, inherent members, and ordinary lexical name lookup tiers are unchanged, and instantiation never switches traits. |
-| **Actual expression stage** | Priority is determined by the **actual evaluation stage of the expression** performing the lookup—not merely whether an enclosing declaration contains the `comptime` keyword (for instance, a runtime `fn` nested inside a `comptime` block is still in the runtime stage). |
-
-For the complete specification of two-phase traits and stage priority, see [Comptime Phases of Traits](../comptime/the-comptime-phases-of-traits.md).
+Runtime searches ordinary traits first and comptime traits second. Comptime reverses this order. A pending or applicable source blocks the second group. Lock the unique source before checking the call. An explicit projection fixes its source directly. See [independent comptime traits](../comptime/the-comptime-phases-of-traits.md).
 
 ### Parameterized Interface Members
 
@@ -216,27 +205,27 @@ record.as(Encode<.json>)<.buffer = buf.ref>.encode(header)
 
 Each layer is validated against its own declaration: `.json` checks against `Encode`'s parameter clause, `.buffer = buf.ref` checks against the selected `impl`'s `quote` dependency clause, and `header` checks against `encode`'s method parameter list.
 
-### Stage-Sensitive Priority for `pure comptime trait`
+### Stage-Sensitive Priority for `comptime trait`
 
-When a dual-stage type implements both an ordinary runtime trait and a `pure comptime trait` exposing a method of the same name:
+When a dual-stage type implements both an ordinary runtime trait and a `comptime trait` exposing a method of the same name:
 
 ```flurry
 trait RuntimeEq {
     fn equals(*self, other: *Self) -> bool;
 }
 
-pure comptime trait ComptimeEq {
-    fn equals(self, other: Self) -> bool;
+comptime trait ComptimeEq {
+    comptime fn equals(self, other: Self) -> bool;
 }
 ```
 
-- Inside a `runtime` expression (`fn f(...)`), unqualified `a.equals(b)` selects `RuntimeEq.equals` (since `pure comptime trait` members cannot execute at runtime).
+- In a runtime expression, unqualified `a.equals(b.ref)` selects `RuntimeEq.equals` because the ordinary group has an applicable source.
 - Inside a `comptime` expression (`comptime { ... }` or `comptime fn`), unqualified `a.equals(b)` prioritizes `ComptimeEq.equals` over `RuntimeEq.equals`.
-- Inside an explicit view `a.as(RuntimeEq).equals(b)`, priority tiering does not apply—lookup goes strictly to `RuntimeEq`.
+- Inside an explicit view `a.as(RuntimeEq).equals(b.ref)`, priority tiering does not apply—lookup goes strictly to `RuntimeEq`.
 
 ## Key Differences from Rust, Zig, C, and C++
 
-- **Rust:** Rust uses fully qualified paths (`<Status as WireCode>::code(&status)`) to disambiguate trait methods and follows a fixed inherent-then-trait method lookup order. Flurry uses postfix expression views (`status.as(WireCode).code()`) and integrates `pure comptime trait` stage tiering and definition-site origin locking. See [Rust Reference: Qualified Paths](https://doc.rust-lang.org/reference/paths.html#qualified-paths) and [Rust Reference: Method-Call Expressions](https://doc.rust-lang.org/reference/expressions/method-call-expr.html).
+- **Rust:** Rust uses fully qualified paths (`<Status as WireCode>::code(&status)`) to disambiguate trait methods and follows a fixed inherent-then-trait method lookup order. Flurry uses postfix expression views (`status.as(WireCode).code()`) and integrates `comptime trait` stage tiering and definition-site origin locking. See [Rust Reference: Qualified Paths](https://doc.rust-lang.org/reference/paths.html#qualified-paths) and [Rust Reference: Method-Call Expressions](https://doc.rust-lang.org/reference/expressions/method-call-expr.html).
 - **C++:** C++ combines qualified names (`Base::f`), two-phase template name lookup, and ADL. Flurry replaces ADL and instantiation-time overload re-resolution with definition-site origin stability so instantiation never alters which interface a generic call targets.
 - **C and Zig:** C dispatches explicitly through named functions or struct function-pointer fields; Zig selects declarations through explicit namespaces and struct scopes. Flurry builds nominal trait views and origin tracking directly into member projection.
 
@@ -253,7 +242,7 @@ Every resolved member projection must produce a rich resolution record rather th
 | Record Field | Contents |
 |---|---|
 | `subject` | The receiver value or target type expression |
-| `origin_kind` | Struct field, inherent `impl`, trait `impl`, `pure comptime trait`, or module re-export |
+| `origin_kind` | Struct field, inherent `impl`, trait `impl`, `comptime trait`, or module re-export |
 | `decl_id` | Nominal declaration identity of the member and its owning container/trait |
 | `instance_args` | Complete semantic arguments of the owning type/trait instance |
 | `signature` | Instantiated parameter/return signature and required stage |
@@ -266,7 +255,7 @@ Execute member resolution in six deterministic stages:
 
 1. **Collect candidate origins:** Gather all origins permitted by the syntactic form (type-side vs. value-side, explicit `.as(...)` view vs. open lookup).
 2. **Filter by lexical scope and PTC evidence:** Verify visibility, active trait bounds, and propositional facts.
-3. **Apply stage priority tiering:** For unqualified `comptime` trait lookups, partition candidates with `pure comptime trait` in the priority tier; pause if a higher-tier candidate is pending (`Unknown`), commit only on a unique winner, and report same-tier ambiguity. Other origins follow standard lookup order.
+3. **Apply source priority**. Preserve the expression context and all pending competitors. Deduplicate by complete instance and record the absence of first-group candidates when using the second group.
 4. **Lock origin and emit call obligations:** Permanently fix the winning origin on the HIR/typed IR node and emit argument/effect/resource checks.
 5. **Fulfill without re-competing at instantiation:** Instantiation resolves the concrete `impl` for the locked origin only; never re-run open name selection.
 6. **Verify unified ABI evidence:** Confirm that associated-type substitutions and lowered call targets consume the exact same implementation evidence.

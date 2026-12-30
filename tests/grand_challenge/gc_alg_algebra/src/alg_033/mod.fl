@@ -186,8 +186,9 @@ pub trait Extrapolate {
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default;
+}
 
-    ^attrs.comptime_phase
+pub comptime trait ComptimeExtrapolate {
     pure comptime fn bake(sample: meta.List<u64>, index: u64) -> u64;
 }
 

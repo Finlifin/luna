@@ -748,10 +748,7 @@ fn classify_leaves_aggregate(
 
 /// Returns `true` if `decl` is an aggregate nominal annotated with `^attrs.abi(.c)`.
 pub fn is_c_abi_nominal_struct(fcu: &Fcu, decl: DeclId) -> bool {
-    let Some(meta) = fcu.decls.meta(decl) else {
-        return false;
-    };
-    if !meta.flags.contains(DeclFlags::C_ABI) {
+    if !fcu.decls.checked_flags(decl).contains(DeclFlags::C_ABI) {
         return false;
     }
     let Some(hdr) = fcu.decls.nominals.get(decl.0) else {

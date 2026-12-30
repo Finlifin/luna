@@ -1,4 +1,4 @@
-use ds_35.{Action, Beats, Edit, Statistics, Track}
+use ds_35.{ComptimeAction, Beats, Edit, Statistics, Track}
 use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
 use meta;
 use prng.Random;
@@ -20,9 +20,9 @@ pure comptime fn reference() -> u64 {
     for a in ops {
         for b in ops {
             for c in ops {
-                let ab = Track.as(Action).join(a, b);
-                let bc = Track.as(Action).join(b, c);
-                if not equal(Track.as(Action).join(ab, c), Track.as(Action).join(a, bc)) {
+                let ab = Track.as(ComptimeAction).join(a, b);
+                let bc = Track.as(ComptimeAction).join(b, c);
+                if not equal(Track.as(ComptimeAction).join(ab, c), Track.as(ComptimeAction).join(a, bc)) {
                     meta.compilation.err("non-associative history action")
                 }
             }

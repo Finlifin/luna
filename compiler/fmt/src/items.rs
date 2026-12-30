@@ -580,10 +580,6 @@ impl<'a> Formatter<'a> {
                 NodeKind::AttributeSetTrue => {
                     let kw_name = self.decode_id(ch[0], cursor);
                     match kw_name.as_str() {
-                        "__flurry_kw_comptime_only_trait" => {
-                            mods.is_pure = true;
-                            mods.is_comptime = true;
-                        }
                         "__flurry_kw_pure" => mods.is_pure = true,
                         "__flurry_kw_quote" => mods.is_quote = true,
                         "__flurry_kw_comptime" => mods.is_comptime = true,

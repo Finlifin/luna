@@ -1,4 +1,4 @@
-pub use algebra.{Micro, Reach, Transfer}
+pub use algebra.{ComptimeMicro, Micro, Reach, Transfer}
 use soa_kit.{SoaRecord, SoaVec}
 use std.mem.{Id, alloc_effect}
 use std.prelude.*;

@@ -521,7 +521,7 @@ defer_expr -> defer expr
 | 2 | [Comptime 函数、纯性与范式](./purity-and-normal-form.md) | 如何编写 `comptime fn`？`pure` 承诺与不展开的范式头边界是什么？ |
 | 3 | [Comptime 块与 inline 控制流](./inlining-comptime-code.md) | 如何在编译时选择分支、匹配类型模式并按结构展开循环？ |
 | 4 | [跨阶段值传递](./quoting-and-splicing.md) | comptime 值如何通过 `Splice` 进入 runtime？它与 `quote` / `lift` 的边界何在？ |
-| 5 | [Trait 的 comptime/runtime 两相](./the-comptime-phases-of-traits.md) | 成员归属哪一相？`pure comptime trait` 与两相 trait 如何解析与保持 coherence？ |
+| 5 | [独立的 comptime trait](./the-comptime-phases-of-traits.md) | 上下文如何决定查找顺序？哪个定义决定实现种类？ |
 | 6 | [案例：静态形状的张量加法](./static-shaped-tensors.md) | 形状计算、PTC 契约、诊断放置与运行时元素计算如何协同工作？ |
 
 此外，[属性系统](./attribute.md)阐述如何用编译时 `meta.Object` 表达式描述元数据，[官方属性键集中规范](./official-attribute-keys.md)集中登记所有 `__flurry_*` 官方属性键与安全契约，[编译流水线](../compilation/phases.md)给出各编译阶段的输入输出总览。

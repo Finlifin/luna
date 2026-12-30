@@ -490,7 +490,7 @@ impl CtParserState {
         }
     }
 
-    pure comptime fn fail(self, kind: PegGrammarErr, offset: Integer, msg: str) {
+    comptime fn fail(self, kind: PegGrammarErr, offset: Integer, msg: str) {
         if self.ok {
             self.ok = false;
             self.err = PegGrammarDiagnostic.from_parts(kind, ct_text_loc(self.src, offset), self.current_rule, msg);
@@ -505,7 +505,7 @@ impl CtParserState {
         ct_byte_at(self.src, self.pos + delta)
     }
 
-    pure comptime fn skip_ws_and_comments(self) {
+    comptime fn skip_ws_and_comments(self) {
         while self.pos < self.len {
             let b = ct_byte_at(self.src, self.pos).unwrap_or(0u8);
             if is_ws_byte(b) {
@@ -526,14 +526,14 @@ impl CtParserState {
         }
     }
 
-    pure comptime fn push_expr(self, expr: CtExpr, offset: Integer) -> Integer {
+    comptime fn push_expr(self, expr: CtExpr, offset: Integer) -> Integer {
         let idx = self.exprs.len();
         self.exprs.push(expr);
         self.expr_offsets.push(offset.as(usize));
         idx
     }
 
-    pure comptime fn intern_field_name(self, name: str) -> Integer {
+    comptime fn intern_field_name(self, name: str) -> Integer {
         var i: Integer = 0;
         while i < self.field_names.len() {
             if self.field_names[i] == name {
@@ -546,7 +546,7 @@ impl CtParserState {
         idx
     }
 
-    pure comptime fn read_ident(self) -> ?str {
+    comptime fn read_ident(self) -> ?str {
         let b0? = self.peek() else { return null; }
         if not is_ident_start(b0) {
             return null;
@@ -563,7 +563,7 @@ impl CtParserState {
         ct_slice(self.src, start, self.pos)
     }
 
-    pure comptime fn read_uint(self) -> ?Integer {
+    comptime fn read_uint(self) -> ?Integer {
         let b0? = self.peek() else { return null; }
         if not is_digit(b0) {
             return null;
@@ -580,7 +580,7 @@ impl CtParserState {
         acc
     }
 
-    pure comptime fn parse_escape_byte(self, start_pos: Integer) -> ?u8 {
+    comptime fn parse_escape_byte(self, start_pos: Integer) -> ?u8 {
         if self.pos >= self.len {
             self.fail(PegGrammarErr.InvalidEscape, start_pos, "unterminated escape sequence");
             return null;
@@ -637,7 +637,7 @@ impl CtParserState {
         null
     }
 
-    pure comptime fn parse_quoted_string(self) -> ?str {
+    comptime fn parse_quoted_string(self) -> ?str {
         let start = self.pos;
         let delim? = self.peek() else { return null; }
         if delim != B_SQUOTE and delim != B_DQUOTE {
@@ -683,7 +683,7 @@ impl CtParserState {
         null
     }
 
-    pure comptime fn parse_char_class(self) -> ?Integer {
+    comptime fn parse_char_class(self) -> ?Integer {
         let start = self.pos;
         self.pos += 1;
         var negated = false;
@@ -819,7 +819,7 @@ impl CtParserState {
         p + 1 < self.len and ct_byte_at(self.src, p).unwrap_or(0u8) == B_LT and ct_byte_at(self.src, p + 1).unwrap_or(0u8) == B_DASH
     }
 
-    pure comptime fn parse_climb(self, start: Integer) -> ?Integer {
+    comptime fn parse_climb(self, start: Integer) -> ?Integer {
         self.skip_ws_and_comments();
         if self.peek().unwrap_or(0u8) != B_LPAREN {
             self.fail(PegGrammarErr.InvalidClimbSpec, self.pos, "expected `(` after `@climb`");
@@ -906,7 +906,7 @@ impl CtParserState {
         self.push_expr(CtExpr.climb(atom, tier_start, local_tiers.len()), start)
     }
 
-    pure comptime fn parse_primary(self) -> ?Integer {
+    comptime fn parse_primary(self) -> ?Integer {
         self.skip_ws_and_comments();
         let start = self.pos;
         let b? = self.peek() else { return null; }
@@ -992,7 +992,7 @@ impl CtParserState {
         null
     }
 
-    pure comptime fn parse_postfix(self) -> ?Integer {
+    comptime fn parse_postfix(self) -> ?Integer {
         var expr? = self.parse_primary() else { return null; }
         while self.ok {
             let op_pos = self.pos;
@@ -1046,7 +1046,7 @@ impl CtParserState {
         expr
     }
 
-    pure comptime fn parse_prefix(self) -> ?Integer {
+    comptime fn parse_prefix(self) -> ?Integer {
         self.skip_ws_and_comments();
         let start = self.pos;
         let b? = self.peek() else { return null; }
@@ -1069,7 +1069,7 @@ impl CtParserState {
         self.parse_postfix()
     }
 
-    pure comptime fn parse_seq_item(self) -> ?Integer {
+    comptime fn parse_seq_item(self) -> ?Integer {
         self.skip_ws_and_comments();
         let start = self.pos;
         let b? = self.peek() else { return null; }
@@ -1111,7 +1111,7 @@ impl CtParserState {
         self.parse_prefix()
     }
 
-    pure comptime fn parse_seq(self) -> ?Integer {
+    comptime fn parse_seq(self) -> ?Integer {
         self.skip_ws_and_comments();
         let start = self.pos;
         var items: List<Integer> = [];
@@ -1138,7 +1138,7 @@ impl CtParserState {
         self.push_expr(CtExpr.seq(cstart, items.len()), start)
     }
 
-    pure comptime fn parse_choice(self) -> ?Integer {
+    comptime fn parse_choice(self) -> ?Integer {
         self.skip_ws_and_comments();
         let start = self.pos;
         let first? = self.parse_seq() else { return null; }
@@ -1167,7 +1167,7 @@ impl CtParserState {
         self.push_expr(CtExpr.choice(cstart, alts.len()), start)
     }
 
-    pure comptime fn parse_rule(self) {
+    comptime fn parse_rule(self) {
         self.skip_ws_and_comments();
         let start = self.pos;
         let b0? = self.peek() else { return; }

@@ -356,10 +356,7 @@ pub(crate) fn discharge_trait_goal_inner<E: UnitExecutor>(
     // 2. Check lexical `requires` assumptions (including expanded super-traits).
     let expanded = caps.expand_super_traits(pt);
     for (idx, assumed, via_super) in &expanded {
-        if assumed.trait_id == goal.trait_id
-            && assumed.trait_args.len() == goal.trait_args.len()
-            && assumed.phase == goal.phase
-        {
+        if assumed.trait_id == goal.trait_id && assumed.trait_args.len() == goal.trait_args.len() {
             let subj_eq = assumed.subject == goal.subject
                 || same_self_projection(pt, assumed.subject, goal.subject)
                 || matches!(
@@ -520,9 +517,7 @@ pub(crate) fn discharge_trait_goal_inner<E: UnitExecutor>(
             candidates,
         },
         ImplSelection::BudgetExhausted => CapabilityOutcome::BudgetExhausted,
-        ImplSelection::NotFound
-        | ImplSelection::MissingPhase { .. }
-        | ImplSelection::ElabError(_) => CapabilityOutcome::Unsatisfied,
+        ImplSelection::NotFound | ImplSelection::ElabError(_) => CapabilityOutcome::Unsatisfied,
     }
 }
 
@@ -668,7 +663,9 @@ fn prove_negative_trait_bound_inner<E: UnitExecutor>(
                     None => continue,
                 },
             };
-            if hdr.trait_decl != trait_id || !phase.satisfied_by(hdr.phase) {
+            if hdr.trait_decl != trait_id
+                || !crate::impl_select::impl_matches_trait(pt, trait_id, hdr.phase)
+            {
                 continue;
             }
             let params = decode_param_decls(&pt.fcu.pool, hdr.type_params);

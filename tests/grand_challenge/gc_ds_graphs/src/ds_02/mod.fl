@@ -9,8 +9,9 @@ use std.prelude.*;
 pub trait Monoid {
     pure fn zero() -> u64;
     pure fn join(x: u64, y: u64) -> u64;
+}
 
-    ^attrs.comptime_phase
+pub comptime trait ComptimeMonoid {
     pure comptime fn fold(data: meta.List<u64>) -> u64;
 }
 
@@ -21,7 +22,7 @@ impl Monoid for Total {
     pure fn join(x: u64, y: u64) -> u64 = x + y;
 }
 
-comptime impl Monoid for Total {
+comptime impl ComptimeMonoid for Total {
     pure comptime fn fold(data: meta.List<u64>) -> u64 {
         var sum = 0u64;
         for x in data {

@@ -7,7 +7,7 @@ use builtin.{u32, u64}
     Uses Flurry's comptime value-reference `self` semantics (zero comptime
     pointers) and keeps exact method names matching `RngCore`.
 -}
-pub pure comptime trait ComptimeRngCore {
+pub comptime trait ComptimeRngCore {
     comptime fn next_u32(self) -> u32;
     comptime fn next_u64(self) -> u64;
 }

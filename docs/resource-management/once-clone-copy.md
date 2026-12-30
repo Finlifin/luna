@@ -19,7 +19,7 @@ This chapter defines the formal hierarchy connecting `Linear`, `Once`, `Clone`, 
 
 ```text
 trait_bound_decl_clause -> id :- expr
-impl_trait_def -> impl expr for expr clauses? { (assoc_decl | definition | statement)* }
+impl_trait_def -> comptime? unsafe? final? impl (':' id)? not? expr for expr clauses? { (assoc_decl | definition | statement)* }
 derive_def -> derive expr for expr clauses?
 clone_call -> expr.clone()
 ```
@@ -85,7 +85,7 @@ Key semantic invariants of these carrier operations:
 3. **Normal callback capture cleanup**: any values captured by the callback itself are cleaned up according to standard resource rules regardless of whether the callback executed.
 4. **Pointer non-escape**: operations performed through the pointer passed to the callback must obey Flurry's memory contracts; the callback cannot smuggle the address of the local payload into a longer-lived location.
 
-Optional values (`?T`) provide their runtime methods analogously through `OptionalOps<T>`. At compile time, `meta` provides `ComptimeOptionalOps<T>` and `ComptimeErrorResultOps<T, E>` as `pure comptime trait` counterparts. Their method names remain identical (`map`, `inspect`, `is_some`, `is_ok`, and so on) with **no `comptime_` prefix**: comptime evaluation selects the `Comptime*` trait automatically. Because comptime has no pointers, comptime callbacks receive values directly and receivers follow comptime value-reference semantics rather than runtime `*T` pointers.
+Optional values (`?T`) provide their runtime methods analogously through `OptionalOps<T>`. At compile time, `meta` provides `ComptimeOptionalOps<T>` and `ComptimeErrorResultOps<T, E>` as `comptime trait` counterparts. Their method names remain identical (`map`, `inspect`, `is_some`, `is_ok`, and so on) with **no `comptime_` prefix**: comptime evaluation selects the `Comptime*` trait automatically. Because comptime has no pointers, comptime callbacks receive values directly and receivers follow comptime value-reference semantics rather than runtime `*T` pointers.
 
 | Carrier Type | Runtime Trait (`builtin`) | Comptime Trait (`meta`) | Callback Argument Form | Receiver Semantics |
 |---|---|---|---|---|

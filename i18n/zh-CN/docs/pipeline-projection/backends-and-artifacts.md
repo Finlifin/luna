@@ -106,7 +106,7 @@ Pipeline 回调返回 `void`，仅表示此次函数调用本身不向调用表�
 use cuda_compile;
 
 ^attrs.compilation.pipeline
-pub pure comptime fn global(ir: meta.compilation.IIR.Func) -> void {
+pub comptime fn global(ir: meta.compilation.IIR.Func) -> void {
     meta.runtime.invoke(
         cuda_compile.compile_kernel,
         meta.compilation.IIR.access(ir),
@@ -149,7 +149,7 @@ use cuda;
 use cuda_compile;
 
 ^attrs.compilation.pipeline
-pub pure comptime fn global_checked(ir: meta.compilation.IIR.Func) -> void {
+pub comptime fn global_checked(ir: meta.compilation.IIR.Func) -> void {
     const features = build.package_metadata("cuda").features;
     const arch_opt: ?cuda.config.TargetArch =
         features.get(.target_arch, cuda.config.TargetArch);

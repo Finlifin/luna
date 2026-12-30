@@ -89,7 +89,7 @@ pub enum BuiltinAttrId {
     LangDivAssign = 269,
     LangRemAssign = 270,
 
-    // ── Comptime Dual Traits (280..=299) ────────────────────────────────────
+    // ── Comptime Traits (280..=299) ────────────────────────────────────
     LangComptimeEq = 280,
     LangComptimeOrd = 281,
     LangComptimeAdd = 282,
@@ -162,6 +162,28 @@ pub enum BuiltinAttrId {
     LangRepeatable = 361,
     LangNonescapingArgs = 362,
     LangReturnsOnly = 363,
+
+    // Independent protocol identities, shared with Neo.
+    LangComptimeListPatternView = 380,
+    LangComptimeStableListPatternView = 381,
+    LangComptimeListPatternViewEndless = 382,
+    LangComptimeStableListPatternViewEndless = 383,
+    LangComptimeRangePatternView = 384,
+    LangComptimeStableRangePatternView = 385,
+    LangComptimeConcatPatternView = 386,
+    LangComptimeStableConcatPatternView = 387,
+    LangComptimeMapPatternView = 388,
+    LangComptimeStableMapPatternView = 389,
+    LangComptimeStructPatternView = 390,
+    LangComptimeStableStructPatternView = 391,
+    LangComptimeVariantPatternView = 392,
+    LangComptimeStableVariantPatternView = 393,
+    LangComptimeVariadicCollector = 394,
+    LangComptimeExtendedVariadicCollector = 395,
+    LangComptimeTryVariadicCollector = 396,
+    LangComptimeLiteralInto = 397,
+    LangComptimeHash = 398,
+    LangSpaceApply = 399,
 }
 
 impl BuiltinAttrId {
@@ -248,7 +270,7 @@ impl BuiltinAttrId {
             "lang_div_assign" => Some(Self::LangDivAssign),
             "lang_rem_assign" => Some(Self::LangRemAssign),
 
-            // Comptime dual traits (280..=299)
+            // Comptime traits (280..=299)
             "lang_comptime_eq" => Some(Self::LangComptimeEq),
             "lang_comptime_ord" => Some(Self::LangComptimeOrd),
             "lang_comptime_add" => Some(Self::LangComptimeAdd),
@@ -321,6 +343,43 @@ impl BuiltinAttrId {
             "lang_repeatable" => Some(Self::LangRepeatable),
             "lang_nonescaping_args" => Some(Self::LangNonescapingArgs),
             "lang_returns_only" => Some(Self::LangReturnsOnly),
+
+            "lang_comptime_list_pattern_view" => Some(Self::LangComptimeListPatternView),
+            "lang_comptime_stable_list_pattern_view" => {
+                Some(Self::LangComptimeStableListPatternView)
+            }
+            "lang_comptime_list_pattern_view_endless" => {
+                Some(Self::LangComptimeListPatternViewEndless)
+            }
+            "lang_comptime_stable_list_pattern_view_endless" => {
+                Some(Self::LangComptimeStableListPatternViewEndless)
+            }
+            "lang_comptime_range_pattern_view" => Some(Self::LangComptimeRangePatternView),
+            "lang_comptime_stable_range_pattern_view" => {
+                Some(Self::LangComptimeStableRangePatternView)
+            }
+            "lang_comptime_concat_pattern_view" => Some(Self::LangComptimeConcatPatternView),
+            "lang_comptime_stable_concat_pattern_view" => {
+                Some(Self::LangComptimeStableConcatPatternView)
+            }
+            "lang_comptime_map_pattern_view" => Some(Self::LangComptimeMapPatternView),
+            "lang_comptime_stable_map_pattern_view" => Some(Self::LangComptimeStableMapPatternView),
+            "lang_comptime_struct_pattern_view" => Some(Self::LangComptimeStructPatternView),
+            "lang_comptime_stable_struct_pattern_view" => {
+                Some(Self::LangComptimeStableStructPatternView)
+            }
+            "lang_comptime_variant_pattern_view" => Some(Self::LangComptimeVariantPatternView),
+            "lang_comptime_stable_variant_pattern_view" => {
+                Some(Self::LangComptimeStableVariantPatternView)
+            }
+            "lang_comptime_variadic_collector" => Some(Self::LangComptimeVariadicCollector),
+            "lang_comptime_extended_variadic_collector" => {
+                Some(Self::LangComptimeExtendedVariadicCollector)
+            }
+            "lang_comptime_try_variadic_collector" => Some(Self::LangComptimeTryVariadicCollector),
+            "lang_comptime_literal_into" => Some(Self::LangComptimeLiteralInto),
+            "lang_comptime_hash" => Some(Self::LangComptimeHash),
+            "lang_space_apply" => Some(Self::LangSpaceApply),
 
             _ => None,
         }
@@ -475,6 +534,27 @@ impl BuiltinAttrId {
             362 => Some(Self::LangNonescapingArgs),
             363 => Some(Self::LangReturnsOnly),
 
+            380 => Some(Self::LangComptimeListPatternView),
+            381 => Some(Self::LangComptimeStableListPatternView),
+            382 => Some(Self::LangComptimeListPatternViewEndless),
+            383 => Some(Self::LangComptimeStableListPatternViewEndless),
+            384 => Some(Self::LangComptimeRangePatternView),
+            385 => Some(Self::LangComptimeStableRangePatternView),
+            386 => Some(Self::LangComptimeConcatPatternView),
+            387 => Some(Self::LangComptimeStableConcatPatternView),
+            388 => Some(Self::LangComptimeMapPatternView),
+            389 => Some(Self::LangComptimeStableMapPatternView),
+            390 => Some(Self::LangComptimeStructPatternView),
+            391 => Some(Self::LangComptimeStableStructPatternView),
+            392 => Some(Self::LangComptimeVariantPatternView),
+            393 => Some(Self::LangComptimeStableVariantPatternView),
+            394 => Some(Self::LangComptimeVariadicCollector),
+            395 => Some(Self::LangComptimeExtendedVariadicCollector),
+            396 => Some(Self::LangComptimeTryVariadicCollector),
+            397 => Some(Self::LangComptimeLiteralInto),
+            398 => Some(Self::LangComptimeHash),
+            399 => Some(Self::LangSpaceApply),
+
             _ => None,
         }
     }
@@ -498,31 +578,10 @@ impl BuiltinAttrId {
         c >= 200 && c < 400
     }
 
-    /// For a `Comptime*` dual trait anchor, return the paired runtime trait anchor.
-    pub const fn comptime_dual_runtime(self) -> Option<Self> {
-        match self {
-            Self::LangComptimeEq => Some(Self::LangEq),
-            Self::LangComptimeOrd => Some(Self::LangOrd),
-            Self::LangComptimeAdd => Some(Self::LangAdd),
-            Self::LangComptimeSub => Some(Self::LangSub),
-            Self::LangComptimeMul => Some(Self::LangMul),
-            Self::LangComptimeDiv => Some(Self::LangDiv),
-            Self::LangComptimeRem => Some(Self::LangRem),
-            Self::LangComptimeLt => Some(Self::LangLt),
-            Self::LangComptimeGt => Some(Self::LangGt),
-            Self::LangComptimeNeg => Some(Self::LangNeg),
-            Self::LangComptimeNot => Some(Self::LangNot),
-            Self::LangComptimeImplies => Some(Self::LangImplies),
-            Self::LangComptimeIndex => Some(Self::LangIndex),
-            Self::LangComptimeIterator => Some(Self::LangIterator),
-            Self::LangComptimeIntoIterator => Some(Self::LangIntoIterator),
-            Self::LangComptimeAddAssign => Some(Self::LangAddAssign),
-            Self::LangComptimeSubAssign => Some(Self::LangSubAssign),
-            Self::LangComptimeMulAssign => Some(Self::LangMulAssign),
-            Self::LangComptimeDivAssign => Some(Self::LangDivAssign),
-            Self::LangComptimeRemAssign => Some(Self::LangRemAssign),
-            _ => None,
-        }
+    /// The kind of a protocol declaration is independent of its methods'
+    /// execution stages. No pairing is inferred from another binding.
+    pub const fn is_comptime_trait(self) -> bool {
+        matches!(self.code(), 280..=299 | 380..=398)
     }
 
     /// Canonical host-pipeline family name for an intrinsic-family `BuiltinAttrId`.
@@ -691,6 +750,54 @@ impl BuiltinAttrId {
             Self::LangRepeatable => "lang_repeatable",
             Self::LangNonescapingArgs => "lang_nonescaping_args",
             Self::LangReturnsOnly => "lang_returns_only",
+
+            Self::LangComptimeListPatternView => "lang_comptime_list_pattern_view",
+            Self::LangComptimeStableListPatternView => "lang_comptime_stable_list_pattern_view",
+            Self::LangComptimeListPatternViewEndless => "lang_comptime_list_pattern_view_endless",
+            Self::LangComptimeStableListPatternViewEndless => {
+                "lang_comptime_stable_list_pattern_view_endless"
+            }
+            Self::LangComptimeRangePatternView => "lang_comptime_range_pattern_view",
+            Self::LangComptimeStableRangePatternView => "lang_comptime_stable_range_pattern_view",
+            Self::LangComptimeConcatPatternView => "lang_comptime_concat_pattern_view",
+            Self::LangComptimeStableConcatPatternView => "lang_comptime_stable_concat_pattern_view",
+            Self::LangComptimeMapPatternView => "lang_comptime_map_pattern_view",
+            Self::LangComptimeStableMapPatternView => "lang_comptime_stable_map_pattern_view",
+            Self::LangComptimeStructPatternView => "lang_comptime_struct_pattern_view",
+            Self::LangComptimeStableStructPatternView => "lang_comptime_stable_struct_pattern_view",
+            Self::LangComptimeVariantPatternView => "lang_comptime_variant_pattern_view",
+            Self::LangComptimeStableVariantPatternView => {
+                "lang_comptime_stable_variant_pattern_view"
+            }
+            Self::LangComptimeVariadicCollector => "lang_comptime_variadic_collector",
+            Self::LangComptimeExtendedVariadicCollector => {
+                "lang_comptime_extended_variadic_collector"
+            }
+            Self::LangComptimeTryVariadicCollector => "lang_comptime_try_variadic_collector",
+            Self::LangComptimeLiteralInto => "lang_comptime_literal_into",
+            Self::LangComptimeHash => "lang_comptime_hash",
+            Self::LangSpaceApply => "lang_space_apply",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BuiltinAttrId;
+
+    #[test]
+    fn independent_protocol_ids_round_trip_across_image_boundaries() {
+        for code in 380..=399 {
+            let id = BuiltinAttrId::from_code(code).unwrap();
+            assert_eq!(id.code(), code);
+            assert_eq!(BuiltinAttrId::from_builtin_sym(id.sym_name()), Some(id));
+            assert_eq!(id.is_comptime_trait(), code != 399);
+        }
+        assert!(!BuiltinAttrId::LangListPatternView.is_comptime_trait());
+        assert_eq!(
+            BuiltinAttrId::from_builtin_sym("ComptimeListPatternView"),
+            None
+        );
+        assert_eq!(BuiltinAttrId::from_builtin_sym("lang_comptime_phase"), None);
     }
 }

@@ -11,7 +11,7 @@ Object 的查询与编辑定义在固有 `impl Object` 中，可以通过接收�
 
 `ComptimeTextBytes` 为 str 提供 `byte_length()` 与 `byte(index)`，使用
 与 builtin.TextBytes 相同的方法名，索引与长度均为 u64 字节数；越界返回 null。
-该 pure comptime trait 经 meta.prelude 默认导入，在 comptime 上下文优先选择。
+该 comptime trait 经 meta.prelude 默认导入，在 comptime 上下文优先选择。
 实现位于 `data/text.fl`，编译器操作集中绑定在 `text/bindings.fl`。
 
 包入口只保留 `List` 类型工厂和公开导出；保持 `meta.List` 的 normal-form
@@ -89,11 +89,11 @@ comptime fn signed_division() -> bool {
 它们不为 Integer 的 `/` 或 `%` 安装默认协议，也不引入 runtime Integer 表示。
 需要其他舍入方式时不能把这两个函数当作对应操作。
 
-完整 sysroot 已为 `List<T>` 提供 `pure comptime trait ComptimeListPatternView` 的实现。
+完整 sysroot 已为 `List<T>` 提供 `comptime trait ComptimeListPatternView` 的实现。
 `[a, b]`、`[a, ..._]` 与 `[]` 可直接用于编译期列表，提取的元素保持 T 的身份；
 列表自身仍没有 runtime 表示或 runtime 迭代承诺。
-模式展开通过 `comptime-list-pattern-protocol` 选择 meta 协议；runtime 使用独立的
-`list-pattern-protocol`。两者的方法同名，阶段由协议身份区分。
+模式展开通过 `lang_comptime_list_pattern_view` 选择 meta 协议；runtime 使用独立的
+`lang_list_pattern_view`。两者的方法同名，阶段由协议身份区分。
 长度和索引经上述接口转换，使用主机 pipeline 时目标依据由驱动提供。
 例子见 [sysroot-meta-list-patterns.fl](../../development/examples/sysroot-meta-list-patterns.fl)，
 通过 `python3 -B development/library_check.py --release --stage sysroot-meta-patterns` 检查。

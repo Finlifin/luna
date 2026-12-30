@@ -503,6 +503,9 @@ impl UnitExecutor for FcuElabExecutor {
                 elaborate_package_attributes(self, pt, PackageId(unit.id as u16))
             }
             AnalUnitKind::ModuleExports => elaborate_module_exports(self, pt, ModuleId(unit.id)),
+            AnalUnitKind::DeclAttributes => {
+                crate::attributes::evaluate_decl(self, pt, DeclId(unit.id))
+            }
             AnalUnitKind::DeclSig => elaborate_decl_sig(self, pt, DeclId(unit.id)),
             AnalUnitKind::NominalHeader => elaborate_nominal_header(self, pt, DeclId(unit.id)),
             AnalUnitKind::NominalLayout => elaborate_nominal_layout(self, pt, DeclId(unit.id)),
@@ -630,6 +633,23 @@ impl FcuElabExecutor {
             && let crate::hir_repr::OwnedExprKind::Builtin(bname) = &file.expr(*init).kind
         {
             let builtin_pkgs = &pt.fcu.protocols.builtin_implementation_packages;
+            if bname == "official_entry"
+                && (!builtin_pkgs.contains(&file.pkg)
+                    || item.is_public
+                    || !pt
+                        .fcu
+                        .packages
+                        .package_name(file.pkg)
+                        .is_some_and(|name| pt.fcu.pool.sym_str(name) == "attrs"))
+            {
+                return Err(crate::sigs::sig_error(
+                    pt.fcu,
+                    unit,
+                    file.file_id,
+                    file.expr(*init).span,
+                    "official_entry is a package-local binding of the attrs sysroot package",
+                ));
+            }
             if !builtin_pkgs.is_empty() && !builtin_pkgs.contains(&file.pkg) {
                 return Err(crate::sigs::sig_error(
                     pt.fcu,
@@ -1058,33 +1078,10 @@ impl FcuElabExecutor {
             TermId::ANY_TYPE
         };
 
-        let mut volatile = pt
-            .fcu
-            .decls
-            .meta(decl)
-            .is_some_and(|m| m.flags.contains(DeclFlags::VOLATILE));
-        let item_idx = file.decl_to_item.get(&decl).copied().unwrap_or(0);
-        if let Some(attrs) = file.item_attrs.get(&item_idx)
-            && !attrs.is_empty()
-        {
-            crate::sigs::validate_item_attrs(self, pt, &file, decl, item_idx, &item)?;
-            let obj = crate::nominals::eval_attr_list_to_object(
-                self,
-                pt,
-                &file,
-                Some(decl),
-                attrs,
-                &scope,
-            )?;
-            if crate::nominals::attr_object_has_true_bool(&pt.fcu.pool, obj, "__flurry_volatile") {
-                volatile = true;
-            }
-        }
-        let is_c_abi = pt
-            .fcu
-            .decls
-            .meta(decl)
-            .is_some_and(|m| m.flags.contains(DeclFlags::C_ABI));
+        crate::attributes::ensure(self, pt, &file, decl)?;
+        let flags = pt.fcu.decls.checked_flags(decl);
+        let volatile = flags.contains(DeclFlags::VOLATILE);
+        let is_c_abi = flags.contains(DeclFlags::C_ABI);
         let is_mut = *explicit_var || init.is_none() || volatile || is_c_abi;
 
         // DR-0016 (`docs/resource-management/bindings.md:45`): default immutable `static`
@@ -2406,9 +2403,9 @@ impl FcuElabExecutor {
         let _ = elab.drive_comptime_continuations(self);
         elab.validate_and_emit_freeze_boundary()?;
         elab.flush_warnings();
-        let _synth_commit = elab.staged_synth.commit_to_fcu(elab.pt.fcu, elab.pt.tid);
-
         let body_ir = elab.body.finish(root_expr);
+        crate::comptime_purity::check(self, elab.pt, file.file_id, &body_ir, fn_sig)?;
+        let _synth_commit = elab.staged_synth.commit_to_fcu(elab.pt.fcu, elab.pt.tid);
         if let Some(requirement) = file.context_requirement(item.owner_raw) {
             let _ = requirement.set(body_ir.ops.iter().enumerate().any(|(i, op)| {
                 if *op != body_ir::RawOp::INTRINSIC {
@@ -3037,9 +3034,9 @@ impl FcuElabExecutor {
         let _ = elab.drive_comptime_continuations(self);
         elab.validate_and_emit_freeze_boundary()?;
         elab.flush_warnings();
-        let _synth_commit = elab.staged_synth.commit_to_fcu(elab.pt.fcu, elab.pt.tid);
-
         let body_ir = Arc::new(elab.body.finish(root_expr));
+        crate::comptime_purity::check(self, elab.pt, file.file_id, &body_ir, fn_sig)?;
+        let _synth_commit = elab.staged_synth.commit_to_fcu(elab.pt.fcu, elab.pt.tid);
         let handle = elab.pt.fcu.body_store.insert(body_ir);
         Ok(handle.0)
     }
@@ -4173,8 +4170,9 @@ impl FcuElabExecutor {
         }
         let _ = elab.drive_comptime_continuations(self);
         elab.validate_and_emit_freeze_boundary()?;
-        let _synth_commit = elab.staged_synth.commit_to_fcu(elab.pt.fcu, elab.pt.tid);
         let body_ir = Arc::new(elab.body.finish(root_expr));
+        crate::comptime_purity::check(self, elab.pt, file.file_id, &body_ir, fn_sig)?;
+        let _synth_commit = elab.staged_synth.commit_to_fcu(elab.pt.fcu, elab.pt.tid);
         Ok(Some(body_ir))
     }
 

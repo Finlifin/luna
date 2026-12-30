@@ -137,24 +137,24 @@ pub trait Gt where .Rhs: Type = Self, postfix: str {
 }
 ```
 
-对应的编译期协议定义在 `meta.ops` 中，使用 `pure comptime trait`（两相协议的设计原则见 [Trait 的 comptime/runtime 两相](../comptime/the-comptime-phases-of-traits.md)）：
+对应的编译期协议定义在 `meta.ops` 中，使用 `comptime trait`（协议身份与上下文规则见 [独立的 comptime trait](../comptime/the-comptime-phases-of-traits.md)）：
 
 ```flurry
 -- meta.ops
-pub pure comptime trait ComptimeAdd where .Rhs: Type = Self, .postfix: str = "" {
+pub comptime trait ComptimeAdd where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     pure comptime fn add(self, rhs: Rhs) -> Output;
 }
 -- ComptimeSub、ComptimeMul、ComptimeDiv、ComptimeRem 同形
 
-pub pure comptime trait ComptimeLt where .Rhs: Type = Self, postfix: str {
+pub comptime trait ComptimeLt where .Rhs: Type = Self, postfix: str {
     assoc Output: Type;
 
     pure comptime fn lt(self, rhs: Rhs) -> Output;
 }
 
-pub pure comptime trait ComptimeGt where .Rhs: Type = Self, postfix: str {
+pub comptime trait ComptimeGt where .Rhs: Type = Self, postfix: str {
     assoc Output: Type;
 
     pure comptime fn gt(self, rhs: Rhs) -> Output;
@@ -318,7 +318,7 @@ fn bit_mask_matches(flags: u32, bit: u32) -> bool {
 
 ---
 
-## 进阶示例：两相自定义后缀与 CMTT 边界消歧
+## 进阶示例：跨阶段自定义后缀与 CMTT 边界消歧
 
 ### 同时为编译期与运行时实现自定义算符后缀
 
@@ -545,7 +545,7 @@ pub trait Rem where .Rhs: Type = Self, .postfix: str = "" {
 }
 ```
 
-编译期对应协议 `ComptimeSub`、`ComptimeMul`、`ComptimeDiv`、`ComptimeRem` 均声明为 `pure comptime trait`，其方法均为 `pure comptime fn` 并使用值引用 `self`（不使用 `*self` 指针）。
+编译期对应协议 `ComptimeSub`、`ComptimeMul`、`ComptimeDiv`、`ComptimeRem` 均声明为 `comptime trait`，其方法均为 `pure comptime fn` 并使用值引用 `self`（不使用 `*self` 指针）。
 
 ---
 

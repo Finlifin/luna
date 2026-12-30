@@ -69,7 +69,7 @@ impl ImplicitPassing<.__src__> for SourceSpan {
 }
 
 comptime impl ComptimeEq for SourceSpan {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self.file == other.file and self.start == other.start and self.end == other.end and self.expansion_id == other.expansion_id
     }
 }

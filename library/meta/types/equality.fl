@@ -7,7 +7,7 @@ use numeric.equality.ComptimeEq;
     normal-form heads are never unfolded to make this protocol decide.
 -}
 comptime impl ComptimeEq for Type {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self == other
     }
 }

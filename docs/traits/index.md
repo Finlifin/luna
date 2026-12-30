@@ -13,10 +13,10 @@ For developers coming from C, a trait can be understood initially as a named set
 ## Syntax
 
 ```text
-trait_def -> (pure comptime)? trait id (:- expr)? clauses? { (assoc_decl | definition | statement)* }
-impl_trait_def -> comptime? impl expr for expr clauses? { (assoc_decl | definition | statement)* }
-impl_def -> comptime? impl expr clauses? { (definition | statement)* }
-derive_def -> comptime? derive (':' id)? expr (',' expr)* ','? for expr clauses?
+trait_def -> comptime? unsafe? trait id (:- expr)? clauses? { (assoc_decl | definition | statement)* }
+impl_trait_def -> comptime? unsafe? final? impl (':' id)? not? expr for expr clauses? { (assoc_decl | definition | statement)* }
+impl_def -> comptime? impl (':' id)? expr clauses? { (definition | statement)* }
+derive_def -> comptime? unsafe? derive (':' id)? expr (',' expr)* ','? for expr clauses?
 trait_bound_decl_clause -> id :- expr
 type_cast -> expr.as(expr)
 dyn_cast -> expr.dyn(expr)
@@ -63,7 +63,7 @@ The trait subsystem is organized across the following specification chapters:
 | Which package may declare an implementation, how does `impl use` work, and which overlaps conflict? | [Package Ownership and Coherence](coherence.md) |
 | How are runtime-dependent implementations bound and delivered across calls? | [Substitution and Dependency Delivery](../type/substitution-inference.md) |
 | How do member expressions pick an interface source and adapt receivers? | [Member Projection](../type/member-projection.md), [Receiver Adaptation](../type/receiver-adaptation.md) |
-| How do two-phase traits, `pure comptime trait`, and same-named method phase priorities work? | [Two-Phase Traits](../comptime/the-comptime-phases-of-traits.md) |
+| How does context order member lookup? | [Independent comptime traits](../comptime/the-comptime-phases-of-traits.md) |
 | How are derivation strategies defined, selected, and verified? | [Derivation and Strategies](derivation.md) |
 | How are concrete types erased while preserving callable interfaces and environments? | [Dynamic Interfaces and Environments](dynamic-interfaces.md) |
 | How do operators, literal suffixes, pattern views, and handlers connect to traits? | [Syntax Protocols and Capability Entry Points](protocols.md) |
@@ -89,18 +89,9 @@ The interface source of every member access is fixed during definition checking,
 - Later monomorphization or instantiation determines *which implementation* of `Reading` applies to the concrete `T` and resolves its associated items, but it **never** re-searches and switches to a different identically named trait (for example, an unrelated `Stream.read` that happens to be implemented for the concrete type).
 - Structural specificity compares competing implementations *within* a single resolved trait query; it is never used to resolve name ambiguity *across* two different traits.
 
-#### 3. Comptime Unqualified Lookup Priority
+#### 3. Unqualified lookup
 
-Unqualified member lookup in a compile-time evaluation context obeys an additional declaration-level layering rule:
-
-- Legal implementation sources from `pure comptime trait` declarations form a priority layer ahead of ordinary traits.
-- A source in the priority layer is selected only when it is unique within that layer; multiple competing `pure comptime trait` sources remain ambiguous and require disambiguation.
-- This rule never alters explicit interface queries (`value.as(Trait).method()`), and it never uses implementation structural specificity to pick a winner between two distinct traits.
-
-| Lookup Context | Explicit Source (`x.as(Tr).m()`) | Unqualified Lookup (`x.m()`) |
-|---|---|---|
-| Runtime expression | Uses `Tr` directly (runtime phase) | Searches legal runtime sources; ambiguity across distinct traits is rejected |
-| Comptime expression | Uses `Tr` directly (comptime phase / execution stage) | Checks `pure comptime trait` layer first; falls back to ordinary traits only if the priority layer has no legal or pending source |
+Runtime searches ordinary traits first and comptime traits second. Comptime reverses this order. A pending or applicable source blocks the second group. Lock the unique source before checking the call. An explicit projection fixes its source directly. See [independent comptime traits](../comptime/the-comptime-phases-of-traits.md).
 
 ## Common Examples
 
@@ -258,7 +249,7 @@ Conversely, avoiding per-object vtables does **not** mean an operation needs no 
 
 Every trait usage flows through a single, unified elaboration and checking pipeline:
 
-1. **Parse and resolve interface identity**: Resolve the trait declaration and all semantic arguments to form a complete interface instance, identifying the subject type and required phase (`runtime` or `comptime`).
+1. **Resolve interface identity**. Record the declaration and all semantic arguments. Its declaration kind fixes the required implementation kind.
 2. **Retrieve candidates**: Query the legal implementation world for applicable candidates, preserving each candidate's normalized subject head, `requires` clauses, and open parameters.
 3. **Solve and rank candidates**: Isolate per-candidate inference transactions, rank applicable candidates by normalized structural specificity, and handle pending (`Unknown`) candidates or conflicts without premature commitment.
 4. **Verify interface contracts**: Validate associated items, default member substitutions, safety/purity boundaries, and precondition/postcondition/effect/error obligations.

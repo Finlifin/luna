@@ -87,8 +87,8 @@ impl LiteralInto<.px, Dimension> for Integer {
     }
 }
 
-comptime impl LiteralInto<.px, Dimension> for Integer {
-    pure comptime fn comptime_literal_into(comptime value: Integer) -> Dimension {
+comptime impl ComptimeLiteralInto<.px, Dimension> for Integer {
+    pure comptime fn literal_into(comptime value: Integer) -> Dimension {
         Dimension.px(int_to_f32(value))
     }
 }
@@ -99,8 +99,8 @@ impl LiteralInto<.px, Dimension> for Float {
     }
 }
 
-comptime impl LiteralInto<.px, Dimension> for Float {
-    pure comptime fn comptime_literal_into(comptime value: Float) -> Dimension {
+comptime impl ComptimeLiteralInto<.px, Dimension> for Float {
+    pure comptime fn literal_into(comptime value: Float) -> Dimension {
         Dimension.px(flt_to_f32(value))
     }
 }
@@ -111,8 +111,8 @@ impl LiteralInto<.pct, Dimension> for Integer {
     }
 }
 
-comptime impl LiteralInto<.pct, Dimension> for Integer {
-    pure comptime fn comptime_literal_into(comptime value: Integer) -> Dimension {
+comptime impl ComptimeLiteralInto<.pct, Dimension> for Integer {
+    pure comptime fn literal_into(comptime value: Integer) -> Dimension {
         Dimension.percent(int_to_f32(value))
     }
 }
@@ -123,8 +123,8 @@ impl LiteralInto<.pct, Dimension> for Float {
     }
 }
 
-comptime impl LiteralInto<.pct, Dimension> for Float {
-    pure comptime fn comptime_literal_into(comptime value: Float) -> Dimension {
+comptime impl ComptimeLiteralInto<.pct, Dimension> for Float {
+    pure comptime fn literal_into(comptime value: Float) -> Dimension {
         Dimension.percent(flt_to_f32(value))
     }
 }

@@ -600,13 +600,13 @@ comptime fn verify_five_builders() -> bool {
     }
 
     -- 3. TraitBuilder: assoc items + method sig + to_source() + Build() -> UnsupportedDeclaration.
-    var tb = TraitBuilder.new(.Measurable, .is_pure_comptime = true);
+    var tb = TraitBuilder.new(.Measurable, .is_comptime = true);
     tb.set_visibility(Visibility.public);
     tb.add_assoc_item(AssocItemSpec.assoc_type(.Unit));
     var m = FunctionBuilder.new(.measure, u64);
     tb.add_method(m);
     let trait_src = tb.to_source()! { _ => return false, };
-    if not trait_src.as(ComptimeTextBytes).contains("pure comptime trait Measurable") {
+    if not trait_src.as(ComptimeTextBytes).contains("comptime trait Measurable") {
         return false;
     }
     let BuiltTrait = tb.Build()! { _ => return false, };

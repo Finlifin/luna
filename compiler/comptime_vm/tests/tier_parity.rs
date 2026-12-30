@@ -1013,6 +1013,68 @@ fn parity_deep_recursion_and_auto_tier_up() {
 }
 
 #[test]
+fn reflected_field_entries_preserve_exact_domains_in_both_tiers() {
+    let fcu = Fcu::new(1);
+    let exec = BodyMapExec::default();
+    let tid = ThreadId::MAIN;
+    let op = fcu.pool.intern_sym(tid, "comptime_field_entry");
+    let seven = fcu.pool.intern_term(tid, &TermKey::ValIntI32(7));
+    for builtin in [false, true] {
+        for name in ["flag", "__flurry_reserved"] {
+            let key = fcu.pool.intern_sym(tid, name);
+            let decl = alloc_fn_decl(&fcu, "field_entry", true);
+            let mut b = BodyIrBuilder::new(
+                body_ir::AnalUnitId(0),
+                decl,
+                FunctionPhase::Comptime,
+                SafetyLevel::Safe,
+                ContractBoundary::Public,
+                SPAN,
+            );
+            let object = TypeRef::from_closed(TermId::OBJECT);
+            let rec = fcu
+                .pool
+                .intern_term(tid, &TermKey::ValRecord(&[(key, seven)]));
+            let rec_ty = fcu
+                .pool
+                .intern_term(tid, &TermKey::Record(&[(key, TermId::I32)]));
+            let source = b.emit_lit_term(rec, TypeRef::from_closed(rec_ty), SPAN);
+            let field = b.emit_lit_sym(key, TypeRef::from_closed(TermId::SYMBOL), SPAN);
+            let domain = b.emit_type_value(
+                TypeRef::from_closed(TermId::I32),
+                TypeRef::from_closed(TermId::TYPE),
+                SPAN,
+            );
+            let entry = if builtin {
+                b.emit_intrinsic(
+                    DeclId(0x4249_4C54),
+                    op.0,
+                    None,
+                    &[source, field, domain],
+                    object,
+                    SPAN,
+                )
+            } else {
+                b.emit_comptime_field_entry(source, field, domain, object, SPAN)
+            };
+            let body = Arc::new(b.finish(entry));
+            if name == "flag" {
+                let expected = fcu
+                    .pool
+                    .intern_term(tid, &TermKey::ValTypedRecord(&[(key, TermId::I32, seven)]));
+                assert_tier_parity(&fcu, &exec, &body, &[], expected);
+            } else {
+                for result in eval_both_tiers(&fcu, &exec, &body, &[]) {
+                    assert!(
+                        matches!(result, Err(VmError::InvalidOperation(msg)) if msg.contains("reserved attribute key"))
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn parity_comptime_integer_div_rem_and_named_intrinsics() {
     let fcu = Fcu::new(1);
     let exec = BodyMapExec::default();

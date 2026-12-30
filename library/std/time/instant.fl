@@ -151,13 +151,13 @@ impl Splice for Instant {
 derive Clone, Copy, Eq, Ord, Hash for Instant;
 
 comptime impl ComptimeEq for Instant {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self.raw_secs == other.raw_secs and self.raw_nanos == other.raw_nanos
     }
 }
 
 comptime impl ComptimeOrd for Instant {
-    comptime fn cmp(self, other: Self) -> Order {
+    pure comptime fn cmp(self, other: Self) -> Order {
         when {
             self.raw_secs < other.raw_secs => .less,
             self.raw_secs > other.raw_secs => .greater,

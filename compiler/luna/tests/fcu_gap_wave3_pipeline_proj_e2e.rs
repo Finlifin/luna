@@ -238,7 +238,7 @@ pub comptime fn emit_custom_ir(ir: IIR.Func) -> !CompileErr void {
     tok.emit_artifact("custom-ir", "vector_step.cir", backend_out.stdout())!;
 }
 
-const custom_target = { __flurry_pipeline_projection: emit_custom_ir };
+const custom_target = attrs.compilation.project(emit_custom_ir);
 
 ^custom_target
 fn vector_step(lhs: f32, rhs: f32) -> f32 {
@@ -313,7 +313,7 @@ comptime fn not_a_pipeline(ir: IIR.Func) -> void {
     let _ = ir.name();
 }
 
-^{ __flurry_pipeline_projection: not_a_pipeline }
+^attrs.compilation.project(not_a_pipeline)
 fn bad_target(x: i32) -> i32 { x + 1i32 }
 
 pub fn main() -> i32 { bad_target(1i32) }
@@ -337,7 +337,7 @@ pub comptime fn failing_pipeline(ir: IIR.Func) -> !CompileErr void {
     error CompileErr.Failed
 }
 
-^{ __flurry_pipeline_projection: failing_pipeline }
+^attrs.compilation.project(failing_pipeline)
 fn target_fn(x: i32) -> i32 { x }
 
 pub fn main() -> i32 { target_fn(0i32) }
@@ -383,7 +383,7 @@ pub comptime fn tool_pipeline(ir: IIR.Func) -> !CompileErr void {
     tok.emit_artifact("tool-out", "piped.sexpr", out.stdout())!;
 }
 
-^{ __flurry_pipeline_projection: tool_pipeline }
+^attrs.compilation.project(tool_pipeline)
 fn sample_kernel(x: i32) -> i32 { x * 2i32 }
 
 pub fn main() -> i32 { sample_kernel(21i32) - 42i32 }
@@ -469,7 +469,7 @@ comptime fn test_all_five_builders() -> i32 {
     }
 
     -- 2. TraitBuilder.Build(): real trait type synthesis with assoc items & methods
-    var tb = TraitBuilder.new(.CustomCodec, .is_pure_comptime = false);
+    var tb = TraitBuilder.new(.CustomCodec, .is_comptime = false);
     tb.set_visibility(Visibility.public);
     tb.add_assoc_item(AssocItemSpec.assoc_type(.Output));
     var encode_m = FunctionBuilder.new(.encode, usize);

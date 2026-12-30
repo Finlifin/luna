@@ -416,7 +416,7 @@ pub struct OnceSlot<T> {
 | `sigs` | `DeclId` | `DeclSigData { sig: TermId, type_params: SliceId, normal_params: SliceId, param_domains: SliceId, capabilities: SliceId, requirements: SliceId, result_guarantees: SliceId, defaults: SliceId, lexical_plan: Option<LexicalPlanId>, attrs: DeclAttrBits }` | `AnalUnit::DeclSig` | **Hot** |
 | `nominals` | `DeclId` | `NominalHeaderData` (`StructHeader` / `EnumHeader` / `NewtypeHeader`, field/variant `TermId` slices, `PackedMode`, alignment, volatile flags) | `AnalUnit::NominalHeader` | **Hot** |
 | `layouts` | `DeclId` | `NominalLayoutData` (concrete/parametric layout metadata, bit-packed validation state) | `AnalUnit::NominalLayout` | **Hot** |
-| `traits` | `DeclId` | `TraitHeaderData` (self param, type params, member `DeclId`s, member phases `Runtime/Comptime/Both`, super-capabilities) | `AnalUnit::TraitHeader` | **Hot** |
+| `traits` | `DeclId` | `TraitHeaderData` (self param, type params, member `DeclId`s, trait kind and method stages, super-capabilities) | `AnalUnit::TraitHeader` | **Hot** |
 | `impls` | `DeclId` | `ImplHeaderData` (trait `DeclId`, subject `TermId`, type params, clauses, `ImplPhase`, optional `impl:name` `SymId`, associated recipes, method `DeclId`s) | `AnalUnit::ImplHeader` | **Hot** |
 | `assoc_recipes` | `DeclId` | `AssociatedRecipeData` (associated type equation / const initializer `TermId` / `BodyIrRef`) | `AnalUnit::TraitAssoc` | **Warm** |
 | `consts` | `DeclId` | `ConstValData { ty: TermId, val: TermId }` | `AnalUnit::ConstVal` | **Hot** |
@@ -1938,7 +1938,7 @@ pub enum Dependee {
     StaticDecl(DeclId),
     /// Elaborated type alias contract and scope.
     AliasDef(DeclId),
-    /// Elaborated trait header, member list, and phases.
+    /// Elaborated trait header, member list, and declaration kind.
     TraitHeader(DeclId),
     /// Elaborated associated type equation / const initializer.
     TraitAssoc(DeclId),

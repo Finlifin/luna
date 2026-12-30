@@ -16,8 +16,9 @@ derive Clone, Copy, Eq for Track;
 
 pub trait Action {
     pure fn then(self, b: Self) -> Self;
+}
 
-    ^attrs.comptime_phase
+pub comptime trait ComptimeAction {
     pure comptime fn join(a: Self, b: Self) -> Self;
 }
 
@@ -65,7 +66,7 @@ impl Action for Track {
     }
 }
 
-comptime impl Action for Track {
+comptime impl ComptimeAction for Track {
     pure comptime fn join(a: Self, b: Self) -> Self {
         var c = a;
         if b.fixed {

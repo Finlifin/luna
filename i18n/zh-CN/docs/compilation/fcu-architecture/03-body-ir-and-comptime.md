@@ -2347,7 +2347,7 @@ pub struct MemoizedCallEntry {
 
 #### 7.2 严格的纯度与缓存准入栅栏
 
-仅当以下**全部条件**同时满足时，才查询并写入 `MemoizedCall`：
+首先要求[通过纯度检查且可以等价重放](../../comptime/purity-and-normal-form.md)。以下是保守实现可选的附加准入条件。
 1. `func` 声明为 `pure comptime fn`（非纯 `comptime fn` 不走记忆化，遵循[阶段冻结与求值边界](../staging-and-freezing.md)：“需要发生的调用不能因上次返回了相同值而跳过”）；
 2. 全部实参均可经 `freeze_to_term` 冻结为规范 `TermId`（无 `SlotRef`、无 `Code`、无 `AbstractParam`、无未替换的自由 `MetaId`）；
 3. `implicit_call_site.is_none()`（不依赖调用方行号/文件/Span）；
@@ -2370,74 +2370,15 @@ pub struct MemoizedCallEntry {
 
 **缓存命中时的三步严格重放协议**：
 当 `MemoizedCall` 在无锁并发分片表中命中 `entry: &MemoizedCallEntry` 时，VM 并非简单地“直接返回 `entry.result`”，而是必须原子地完成以下三步：
-1. **步数预算同步扣减**：`vm.budget.consume_steps(entry.steps_spent)?`；若调用方剩余步数不足，立即报 `VmError::StepBudgetExhausted`——由此保证无论某次调用是冷执行还是热命中，程序是否越过 `max_steps` 预算完全确定，不因并行线程调度先后（谁先预热缓存）产生非确定性通过/失败！
+1. **步数预算**。按无缓存的实际成本计费一次。剩余预算不足时，除非能精确重放直至首次失败，否则独立求值。
 2. **传递依赖批量注入**：`pt.record_dep_slice(owner_unit, entry.deps)`，将该纯调用内部访问过的全部 `Dependee` 边完整并入当前 `owner_unit` 的 `DepGraph`；
 3. **目标敏感性向上传播**：若命中的条目具有 `target_tag != 0`，同时将当前外层正在执行的父调用也标记为 target-sensitive，防止外层纯函数错误地以 `target_tag = 0` 缓存目标相关结果。
 
-#### 7.3 自定义 `ComptimeEq` / `ComptimeHash` 类型的无痛兼容
+#### 7.3 自定义相等与哈希
 
-原 `comptime_executor` crate 的存在理由之一是“不能盲目用 Rust 相等替代用户自定义的 `pure comptime trait ComptimeEq`/`ComptimeHash`”。在新架构中：
-- **快速路径（>99.9% 调用）**：所有内置类型（`Type`、标量、`Integer`、`Float`、`BitVec`、`str`、`Symbol`、`Tuple`、`meta.List`、普通结构化名义类型）的 `ComptimeEq` 与 `SemanticPool` 的规范化 `TermId` 结构相等一致——直接 O(1) 命中 `Key::MemoizedCall { func, args, target_tag }`，**完全无需重入 VM**！
-- **自定义等价慢路径（仅当某实参类型实现了非派生自定义 `ComptimeEq`）**：`TermId` 相等严格强于等价关系（自反性保证 `a ==_struct b => a ==_ComptimeEq b`），因此 `TermId` 命中**永远安全**；仅当 `TermId` 未命中且用户显式要求按自定义 `ComptimeEq` 合并缓存桶时，才在 `comptime_vm::memo` 内按 `ComptimeHash` 查二级桶并调用 `ComptimeVm` 比对 `ComptimeEq`（附带 `forming_key` 重入保护，彻底取代独立的 `comptime_executor` crate）。
+使用 `ComptimeHash` 和 `ComptimeEq` 的独立 builtin ID 定位候选和检查碰撞。哈希相同或用户定义相等都不能单独证明可复用。例如等价的有理数 `2/4` 和 `1/2` 可以暴露不同的分子。检查完整冻结输入和观测，包括共享关系和逻辑成本。规范化项 ID 只能证明其保留的区别。
 
-**`forming_key` 重入保护细节**：
-当 `ComptimeEq` 或 `ComptimeHash` 的自定义实现内部又递归调用了同一族 `pure comptime fn` 时，若不对正在构造的键设置重入保护，二级桶查找会陷入无限递归。`comptime_vm::memo` 在当前 `PerThread` 栈上维护轻量 `SmallVec<[(DeclId, u64); 8]>` 的 `forming_keys` 集合：在执行 `ComptimeHash` / `ComptimeEq` 比对期间，若发现重入同一 `(func, hash)`，立即跳过二级桶合并并直接执行求值，既保证终止性又保持 100% 线程局部零锁。
-
-**二级查表与重入保护参考流程（`comptime_vm::memo`）**：
-
-```rust
-pub fn lookup_or_eval_pure(
-    vm: &mut ComptimeVm<'_, '_>,
-    func: DeclId,
-    frozen_args: SliceId,
-    has_custom_comptime_eq: bool,
-) -> Result<ComptimeVal, VmError> {
-    let target_tag = vm.pt.fcu.target_tag();
-
-    // 1) 快速路径（>99.9% 调用）：先查目标无关 (tag=0)，再查目标相关 (tag=target_tag)
-    if let Some(entry) = vm.pt.fcu.memo.get_fast(func, frozen_args, 0)
-        .or_else(|| vm.pt.fcu.memo.get_fast(func, frozen_args, target_tag))
-    {
-        vm.budget.consume_steps(entry.steps_spent)?;
-        vm.pt.record_dep_slice(vm.owner_unit, entry.deps);
-        if entry.target_sensitive {
-            vm.mark_target_sensitive();
-        }
-        return Ok(ComptimeVal::term(entry.result));
-    }
-
-    // 2) 自定义 ComptimeEq/ComptimeHash 慢路径（附带线程局部 forming_keys 重入守卫）
-    if has_custom_comptime_eq {
-        let custom_hash = vm.eval_comptime_hash_args(frozen_args)?;
-        if vm.pt.enter_forming_key(func, custom_hash) {
-            let _guard = FormingKeyGuard::new(vm.pt, func, custom_hash);
-            if let Some(entry) = vm.lookup_custom_eq_bucket(func, custom_hash, frozen_args)? {
-                vm.budget.consume_steps(entry.steps_spent)?;
-                vm.pt.record_dep_slice(vm.owner_unit, entry.deps);
-                return Ok(ComptimeVal::term(entry.result));
-            }
-        }
-    }
-
-    // 3) 未命中：开启子依赖与步数窗口执行纯求值，出口按准入栅栏原子发布
-    vm.eval_and_publish_memo(func, frozen_args, has_custom_comptime_eq)
-}
-```
-
-```flurry
--- 示例：仅当实参类型提供非派生自定义 ComptimeEq/ComptimeHash 时，才进入二级慢路径
-struct Rational {
-    num: i64,
-    den: i64,
-}
-
--- 例如 1/2 与 2/4 拥有不同的规范 TermId，但自定义 ComptimeEq 将二者视为等价
-pure comptime fn normalize_ratio(r: Rational) -> i64 {
-    r.num / r.den
-}
-```
-
-上述双层查表机制在 `TermId` 命中时做到 **~15 ns 零 VM 重入**，又在极少数自定义语义等价类型上完整保留用户定义的 `ComptimeEq`/`ComptimeHash` 契约，从而以约 80 行模块代码彻底取代旧的 274 行单线程 `comptime_executor` crate。
+在隔离快照上以独立、有界的预算运行可选探测。重入或证据不完整时丢弃试探，按正常路径执行。即使命中缓存也要计入函数体的逻辑成本。
 
 #### 7.4 与 Allocator 运行时依赖范式的协同效应
 

@@ -14,7 +14,7 @@
 |---|---|---|
 | [惯用代码风格](idiomatic-code.md) | 错误处理（`! { ... }` / `.use(handler)`）、守卫返回与压平控制流、`?T`/`!E T` 工具方法、`do { ... }` 与 `{}` 语义区分、直接点调用（消除冗余 `.as(Trait)`）、语法与命名卫生底线 | 所有 Flurry 开发者；日常业务、库实现与代码评审 |
 | [高性能与 SOTA 系统级优化模式](performance-patterns.md) | 寄存器提升原始游标、编译期 SWAR `u64` 帧打包与 LUT、一次性前置预留与缓冲区复用、推测式 SIMD/SWAR 快慢路径隔离、无分支分派与零 `libc` 纪律、运行时依赖 Allocator 与 `DecideAllocErr` | 编写编解码器、解析器、容器、SIMD 内核与低延迟系统的开发者 |
-| [API 设计与模块组织原则](api-and-modules.md) | 必传位置类型参数 vs 子句参数、正交概念分离（Struct SoA vs Tuple SoA、双轨 vs 单 trait 两相）、固有方法与 `newtype` 视角、模块拆分、`impl use` 挂载与分层生态边界（Tier 1 / 2 / 3） | 设计公开库接口、协议包（`ecosystem/*`）与大型工程架构的开发者 |
+| [API 设计与模块组织原则](api-and-modules.md) | 必传位置类型参数 vs 子句参数、正交概念分离（Struct SoA vs Tuple SoA、普通 trait 与 comptime trait）、固有方法与 `newtype` 视角、模块拆分、`impl use` 挂载与分层生态边界（Tier 1 / 2 / 3） | 设计公开库接口、协议包（`ecosystem/*`）与大型工程架构的开发者 |
 
 ---
 
@@ -46,7 +46,7 @@
 
 ### 5. 概念正交则接口分离
 
-- 当两种抽象在寻址方式、类型变换规则或内存所有权形态上本质正交时（如 Struct SoA 与 Tuple SoA，或用户直调双轨 trait 与编译器内部单 trait 两相协议），各自提供清晰独立的一等接口，不为追求表面“大一统”而牺牲人体工学与类型推导质量。
+- 当两种抽象在寻址方式、类型变换规则或内存所有权形态上本质正交时（如 Struct SoA 与 Tuple SoA，或普通 trait 与 comptime trait），各自提供清晰独立的一等接口，不为追求表面“大一统”而牺牲人体工学与类型推导质量。
 - 每个模块、每个 `.fl` 文件与每个 `impl use` 挂载块都应承担清晰、单一的语义职责，兼顾人类可读性与编译器增量早停效果。
 
 ---
@@ -71,5 +71,5 @@
 - [错误与 catch](../algebraic-effect-and-delimited-continuation/error-handling.md) — 错误行、消除块与 `HandleError` 能力
 - [包归属与实现一致性](../traits/coherence.md) — 孤儿规则、`newtype` 视角与 `impl use` 显式挂载
 - [代码组织](../code-organization/index.md) — 包结构、模块映射与可见性规则
-- [Trait 两相](../comptime/the-comptime-phases-of-traits.md) — 单 trait 两相（`^attrs.comptime_phase`）与双轨 `pure comptime trait`
+- [独立的 comptime trait](../comptime/the-comptime-phases-of-traits.md)
 - [安全等级](../program-verification/safety.md) — `safe` / `unsafe` / `verified` 边界与 `unsafe` 门禁规范

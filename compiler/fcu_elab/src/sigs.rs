@@ -195,9 +195,8 @@ pub fn elaborate_decl_sig(
         return Ok(decl.0);
     };
 
-    let item_idx = file.decl_to_item.get(&decl).copied().unwrap_or(0);
-    validate_item_attrs(exec, pt, &file, decl, item_idx, &item)?;
-    let attrs = eval_item_attr_bits(exec, pt, &file, decl, item_idx);
+    let attrs =
+        crate::attributes::ensure(exec, pt, &file, decl)?.map_or(DeclAttrBits::empty(), |a| a.2);
     check_target_feature_inline_conflict(
         pt.fcu,
         AnalUnit::decl_sig(decl),
@@ -211,11 +210,10 @@ pub fn elaborate_decl_sig(
             .fcu
             .decls
             .meta(decl)
+            .filter(|m| !m.flags.contains(DeclFlags::IS_COMPTIME))
             .and_then(|m| m.parent.get())
             .and_then(|parent| pt.fcu.decls.meta(parent))
-            .is_some_and(|m| {
-                m.kind == DeclKind::Trait && !m.flags.contains(DeclFlags::IS_COMPTIME)
-            });
+            .is_some_and(|m| m.kind == DeclKind::Trait);
         if !trait_method
             || !matches!(
                 item.kind,
@@ -1046,17 +1044,8 @@ fn elaborate_fn_sig_data(
             crate::hir_repr::OwnedEffectModifiers::default(),
         ),
     };
-    let is_direct_passing = eff_mods.is_direct_passing
-        || file
-            .decl_to_item
-            .get(&decl)
-            .and_then(|idx| file.item_attrs.get(idx))
-            .is_some_and(|as_| {
-                as_.iter().any(|a| {
-                    a.expression.contains("direct_passing")
-                        || a.config_key.as_deref() == Some("direct_passing")
-                })
-            });
+    let is_direct_passing =
+        eff_mods.is_direct_passing || attrs.contains(DeclAttrBits::DIRECT_PASSING);
     let item_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
     let sig_unit = AnalUnit::decl_sig(decl);
 
@@ -4109,194 +4098,14 @@ pub fn eval_type_expr(
                 },
             ))
         }
-        OwnedExprKind::Attributed(attr_expr, target_expr) => {
-            if let Some(abi) = extract_type_abi_attr(file, *attr_expr) {
-                let target = *target_expr;
-                let mut variadic = false;
-                let inner_ty = match &file.expr(target).kind {
-                    OwnedExprKind::TyFnArrow(lhs, rhs)
-                        if matches!(&file.expr(*lhs).kind, OwnedExprKind::TyFn { .. }) =>
-                    {
-                        if let OwnedExprKind::TyFn {
-                            is_comptime,
-                            is_pure,
-                            is_unsafe,
-                            is_nf,
-                            params,
-                        } = &file.expr(*lhs).kind
-                        {
-                            let mut fn_scope = scope.shifted_by(pool, tid, 1);
-                            let mut specs = SmallVec::<[ParamSpec; 8]>::with_capacity(params.len());
-                            for (i, p) in params.iter().enumerate() {
-                                if i + 1 == params.len()
-                                    && matches!(p.kind, OwnedTyParamKind::Variadic(..))
-                                {
-                                    variadic = true;
-                                    continue;
-                                }
-                                let (ty, sort) = elaborate_ty_param(exec, pt, file, p, &fn_scope)?;
-                                specs.push(ParamSpec { ty, sort });
-                                let dep_name = match &p.kind {
-                                    OwnedTyParamKind::PositionalDependencyCatched(n, _)
-                                    | OwnedTyParamKind::Optional(n, _, _)
-                                    | OwnedTyParamKind::Variadic(n, _) => Some(n.as_str()),
-                                    _ => None,
-                                };
-                                if let Some(n) = dep_name {
-                                    let bterm = pool.intern_term(
-                                        tid,
-                                        &TermKey::Bound {
-                                            depth: 0,
-                                            index: i as u32,
-                                            sort,
-                                        },
-                                    );
-                                    fn_scope.params.push((n.to_string(), None, bterm, ty, sort));
-                                }
-                            }
-                            let ret = eval_type_expr(exec, pt, file, *rhs, &fn_scope)?;
-                            let mut t = pool.intern_term(
-                                tid,
-                                &TermKey::Function {
-                                    params: &specs,
-                                    result: ret,
-                                },
-                            );
-                            if *is_nf {
-                                t = pool.intern_term(
-                                    tid,
-                                    &TermKey::NormalFormFunction {
-                                        inner: t,
-                                        collector_index: None,
-                                    },
-                                );
-                            } else if *is_comptime {
-                                t = pool.intern_term(tid, &TermKey::ComptimeFunction(t));
-                            }
-                            if *is_pure {
-                                t = pool.intern_term(tid, &TermKey::PureFunction(t));
-                            }
-                            if *is_unsafe {
-                                t = pool.intern_term(tid, &TermKey::UnsafeFunction(t));
-                            }
-                            t
-                        } else {
-                            eval_type_expr(exec, pt, file, target, scope)?
-                        }
-                    }
-                    OwnedExprKind::TyFn {
-                        is_comptime,
-                        is_pure,
-                        is_unsafe,
-                        is_nf,
-                        params,
-                    } => {
-                        let fn_scope = scope.shifted_by(pool, tid, 1);
-                        let mut specs = SmallVec::<[ParamSpec; 8]>::with_capacity(params.len());
-                        for (i, p) in params.iter().enumerate() {
-                            if i + 1 == params.len()
-                                && matches!(p.kind, OwnedTyParamKind::Variadic(..))
-                            {
-                                variadic = true;
-                                continue;
-                            }
-                            let (ty, sort) = elaborate_ty_param(exec, pt, file, p, &fn_scope)?;
-                            specs.push(ParamSpec { ty, sort });
-                        }
-                        let mut t = pool.intern_term(
-                            tid,
-                            &TermKey::Function {
-                                params: &specs,
-                                result: TermId::VOID,
-                            },
-                        );
-                        if *is_nf {
-                            t = pool.intern_term(
-                                tid,
-                                &TermKey::NormalFormFunction {
-                                    inner: t,
-                                    collector_index: None,
-                                },
-                            );
-                        } else if *is_comptime {
-                            t = pool.intern_term(tid, &TermKey::ComptimeFunction(t));
-                        }
-                        if *is_pure {
-                            t = pool.intern_term(tid, &TermKey::PureFunction(t));
-                        }
-                        if *is_unsafe {
-                            t = pool.intern_term(tid, &TermKey::UnsafeFunction(t));
-                        }
-                        t
-                    }
-                    _ => eval_type_expr(exec, pt, file, target, scope)?,
-                };
-                let mut base = inner_ty;
-                let mut fn_parts: Option<(SmallVec<[ParamSpec; 8]>, TermId)> = None;
-                loop {
-                    match pt.fcu.pool.view(base) {
-                        TermData::PureFunction(inner)
-                        | TermData::UnsafeFunction(inner)
-                        | TermData::ComptimeFunction(inner)
-                        | TermData::AbiFunction { inner, .. }
-                        | TermData::NormalFormFunction { inner, .. } => base = inner,
-                        TermData::Function { params, result, .. } => {
-                            fn_parts = Some((params.iter().copied().collect(), result));
-                            break;
-                        }
-                        _ => break,
-                    }
-                }
-                if let Some((param_list, result)) = fn_parts {
-                    let stripped = check_foreign_result(
-                        pt.fcu,
-                        pt.active_unit,
-                        file.file_id,
-                        expr.span,
-                        result,
-                    )?;
-                    for p in &param_list {
-                        if p.sort != Sort::Runtime {
-                            return Err(sig_error(
-                                pt.fcu,
-                                pt.active_unit,
-                                file.file_id,
-                                expr.span,
-                                "C ABI function pointer cannot take comptime parameters",
-                            ));
-                        }
-                        check_foreign_abi_type(
-                            exec,
-                            pt,
-                            pt.active_unit,
-                            file.file_id,
-                            expr.span,
-                            p.ty,
-                            false,
-                            0,
-                        )?;
-                    }
-                    check_foreign_abi_type(
-                        exec,
-                        pt,
-                        pt.active_unit,
-                        file.file_id,
-                        expr.span,
-                        stripped,
-                        true,
-                        0,
-                    )?;
-                }
-                return Ok(pt.fcu.pool.intern_term(
-                    tid,
-                    &TermKey::AbiFunction {
-                        abi,
-                        variadic,
-                        inner: inner_ty,
-                    },
-                ));
+        OwnedExprKind::Attributed(..) => {
+            let (target, abi) =
+                crate::attributes::attributed_target(exec, pt, file, expr_id, scope)?;
+            if let Some(abi) = abi {
+                eval_foreign_fn_type(exec, pt, file, target, scope, expr.span, abi)
+            } else {
+                eval_type_expr(exec, pt, file, target, scope)
             }
-            eval_type_expr(exec, pt, file, *target_expr, scope)
         }
         OwnedExprKind::ContextualExprType(ctx, result)
         | OwnedExprKind::UnsafeContextualExprType(ctx, result) => {
@@ -5442,7 +5251,16 @@ pub fn eval_type_expr(
                 SmallVec::with_capacity(entries.len());
             for ent in entries {
                 let (ksym, ve) = match ent {
-                    crate::hir_repr::OwnedObjectEntry::Property(k, ve, _) => {
+                    crate::hir_repr::OwnedObjectEntry::Property(k, ve, span) => {
+                        comptime_vm::reflection::check_object_write(k).map_err(|err| {
+                            sig_error(
+                                pt.fcu,
+                                pt.active_unit,
+                                file.file_id,
+                                *span,
+                                crate::type_display::format_vm_error(pt.fcu, &err),
+                            )
+                        })?;
                         (pt.fcu.pool.intern_sym(pt.tid, k), *ve)
                     }
                     crate::hir_repr::OwnedObjectEntry::Value(ve) => (fcu::SymId::EMPTY, *ve),
@@ -5497,22 +5315,10 @@ pub fn eval_type_expr(
         }
         OwnedExprKind::TakeAttribute(target) => {
             if let Some(td) = resolve_expr_to_decl(pt, file, *target) {
-                if crate::nominals::is_attr_eval_active(td) {
-                    let name = pt
-                        .fcu
-                        .decls
-                        .meta(td)
-                        .map(|m| pt.fcu.pool.sym_str(m.name).to_string())
-                        .unwrap_or_else(|| format!("decl#{}", td.0));
-                    return Err(sig_error(
-                        pt.fcu,
-                        pt.active_unit,
-                        file.file_id,
-                        expr.span,
-                        format!("attribute evaluation cycle involving `{name}`"),
-                    ));
+                pt.ensure_decl_attrs(td, exec)?;
+                if let Some(&(local, _, _)) = pt.fcu.decls.attributes.get(td.0) {
+                    return Ok(local);
                 }
-                let _ = pt.ensure_nominal_header(td, exec)?;
                 if let Some(obj) = exec.comptime_services.decl_attr_object(td) {
                     return Ok(obj);
                 }
@@ -8450,9 +8256,7 @@ fn check_nominal_formation(
             trait_id, subject, ..
         } = goal
         {
-            if fcu_tyres::is_pure_comptime_trait(pt, *trait_id)
-                || fcu_tyres::is_two_phase_protocol_trait(pt, *trait_id)
-            {
+            if fcu_tyres::is_comptime_trait(pt, *trait_id) {
                 phase = QueryPhase::Comptime;
             }
             let name = pt
@@ -10077,52 +9881,79 @@ pub(crate) fn eval_inherent_comptime_method_call(
             return Some(val);
         }
     }
-    // Also check `pure comptime trait` implementations first (two-phase comptime priority,
-    // e.g., `ComptimeTextBytes.byte_length`), before falling back to runtime `pure` methods.
+    // Resolve the source before executing a body. A failed computation
+    // cannot trigger a second implementation from a different definition.
     let mut traits: SmallVec<[DeclId; 16]> = SmallVec::new();
     pt.fcu.modules.for_each_all_exported_trait(|t| {
         if !traits.contains(&t) {
             traits.push(t);
         }
     });
-    for require_comptime in [true, false] {
+    let local = fcu_tyres::LocalImplOverlay::new();
+    let named = fcu_tyres::MountedNamedImpls::new();
+    let qctx = fcu_tyres::ImplQueryContext::new(&local, &named);
+    let caps = fcu_tyres::CapabilityEnv::new();
+    let bump = semantic_pool::BumpArena::new();
+    let mut arena = semantic_pool::InferenceArena::new(&bump);
+    let subject = arena.frozen(fcu::TypeRef::from_closed(subject_ty));
+    let stack = fcu_ptc::LocalPtcStack::new();
+    let mut world = fcu_ptc::FcuPtcWorld::new(pt.fcu);
+    let mut oracle = fcu_tyres::FcuPtcAdapter::new(&stack, &mut world, pt.tid);
+    let mut budget = fcu_tyres::Budget::default();
+    for group in [true, false] {
+        let mut winner = None;
         for &trait_id in &traits {
-            let Ok(tr_hdr) = pt.ensure_trait_header(trait_id, exec).copied() else {
+            if fcu_tyres::is_comptime_trait(pt, trait_id) != group {
+                continue;
+            }
+            let Ok(header) = pt.ensure_trait_header(trait_id, exec).copied() else {
                 continue;
             };
-            let has_method = fcu_tyres::decode_decl_slice(&pt.fcu.pool, tr_hdr.members)
+            let named_member = |m: &DeclId| {
+                pt.fcu
+                    .decls
+                    .meta(*m)
+                    .is_some_and(|meta| meta.name == method_sym)
+            };
+            if !fcu_tyres::decode_decl_slice(&pt.fcu.pool, header.members)
                 .iter()
-                .any(|&m| {
-                    pt.fcu
-                        .decls
-                        .meta(m)
-                        .is_some_and(|meta| meta.name == method_sym)
-                });
-            if !has_method {
+                .any(named_member)
+            {
                 continue;
             }
-            let mut impls = pt.fcu.impl_index.lookup_bucket(trait_id, head_key);
-            impls.extend(pt.fcu.impl_index.lookup_blankets(trait_id));
-            for impl_decl in impls {
-                if pt.fcu.decls.is_negative_impl(impl_decl) {
-                    continue;
-                }
-                let Ok(hdr) = pt.ensure_impl_header(impl_decl, exec).copied() else {
-                    continue;
-                };
-                for m_decl in fcu_tyres::decode_decl_slice(&pt.fcu.pool, hdr.methods) {
-                    if pt
-                        .fcu
-                        .decls
-                        .meta(m_decl)
-                        .is_some_and(|meta| meta.name == method_sym)
-                    {
-                        if let Some(val) = try_eval_method(pt, m_decl, require_comptime) {
-                            return Some(val);
-                        }
-                    }
-                }
+            let selected = match fcu_tyres::impl_select::select_member_impl_driving(
+                pt,
+                exec,
+                &mut arena,
+                &qctx,
+                &caps,
+                trait_id,
+                subject,
+                &[],
+                fcu_tyres::QueryPhase::Comptime,
+                &mut oracle,
+                &mut budget,
+            ) {
+                fcu_tyres::ImplSelection::NotFound => continue,
+                fcu_tyres::ImplSelection::Selected(selected) => selected,
+                _ => return None,
+            };
+            if winner.is_some() {
+                return None;
             }
+            let hdr = *pt.ensure_impl_header(selected.impl_decl, exec).ok()?;
+            let method = fcu_tyres::decode_decl_slice(&pt.fcu.pool, hdr.methods)
+                .into_iter()
+                .find(|m| {
+                    pt.fcu
+                        .decls
+                        .meta(*m)
+                        .is_some_and(|meta| meta.name == method_sym)
+                })?;
+            winner = Some(method);
+        }
+        if let Some(method) = winner {
+            return try_eval_method(pt, method, true);
         }
     }
     None
@@ -10576,6 +10407,55 @@ pub fn elaborate_alias_def(
     Ok(decl.0)
 }
 
+/// Protocol contracts constrain the members invoked by language syntax.
+/// Only a closed anchor can enter this table. Other traits remain free to
+/// choose the execution stage of each member separately.
+fn protocol_methods(anchor: fcu::BuiltinAttrId) -> &'static [(&'static str, usize)] {
+    use fcu::BuiltinAttrId::*;
+    match anchor {
+        LangListPatternView | LangComptimeListPatternView => &[
+            ("list_pattern_view_get_len", 1),
+            ("list_pattern_view_get_element", 2),
+            ("list_pattern_view_rest", 2),
+        ],
+        LangListPatternViewEndless | LangComptimeListPatternViewEndless => &[
+            ("list_pattern_view_get_element", 2),
+            ("list_pattern_view_rest", 2),
+        ],
+        LangRangePatternView | LangComptimeRangePatternView => {
+            &[("range_pattern_view_contains", 3)]
+        }
+        LangConcatPatternView | LangComptimeConcatPatternView => &[
+            ("concat_pattern_view_strip_prefix", 2),
+            ("concat_pattern_view_strip_suffix", 2),
+        ],
+        LangMapPatternView | LangComptimeMapPatternView => &[("map_pattern_view_get", 2)],
+        LangStructPatternView | LangComptimeStructPatternView => &[("struct_pattern_view_get", 2)],
+        LangVariantPatternView | LangComptimeVariantPatternView => &[
+            ("variant_pattern_view_tag", 1),
+            ("variant_pattern_view_payload", 2),
+        ],
+        LangLiteralInto | LangComptimeLiteralInto => &[("literal_into", 1)],
+        LangVariadicCollector => &[("variadic_init", 0), ("variadic_collect", 2)],
+        LangTryVariadicCollector => &[("try_variadic_init", 0), ("try_variadic_collect", 2)],
+        LangExtendedVariadicCollector => &[
+            ("extended_variadic_init", 0),
+            ("extended_variadic_collect", 2),
+        ],
+        LangComptimeVariadicCollector => &[("variadic_collect", 1)],
+        LangComptimeTryVariadicCollector => &[("try_variadic_collect", 1)],
+        LangComptimeExtendedVariadicCollector => &[("extended_variadic_collect", 1)],
+        LangEq | LangComptimeEq => &[("eq", 2)],
+        LangOrd | LangComptimeOrd => &[("cmp", 2)],
+        LangNeg | LangComptimeNeg => &[("neg", 1)],
+        LangNot | LangComptimeNot => &[("invert", 1)],
+        LangIndex | LangComptimeIndex => &[("index", 2)],
+        LangSpaceApply => &[("space_apply", 2)],
+        LangComptimeHash => &[("hash", 2)],
+        _ => &[],
+    }
+}
+
 pub fn elaborate_trait_header(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -10590,6 +10470,70 @@ pub fn elaborate_trait_header(
     let OwnedItemKind::Trait(tr) = &item.kind else {
         return Err(ElabError::MissingData(AnalUnit::trait_header(decl)));
     };
+
+    if let Some(anchor) = pt.fcu.decls.builtin_anchor(decl) {
+        if pt.fcu.protocols.trait_decl(anchor) != Some(decl) {
+            return Err(sig_error(
+                pt.fcu,
+                AnalUnit::trait_header(decl),
+                file.file_id,
+                item.span,
+                format!(
+                    "conflicting declarations for builtin protocol `{}`",
+                    anchor.sym_name()
+                ),
+            ));
+        }
+        if anchor.is_comptime_trait() != tr.comptime_only {
+            let kind = if anchor.is_comptime_trait() {
+                "comptime trait"
+            } else {
+                "trait"
+            };
+            return Err(sig_error(
+                pt.fcu,
+                AnalUnit::trait_header(decl),
+                file.file_id,
+                item.span,
+                format!(
+                    "builtin protocol `{}` requires a `{kind}` declaration",
+                    anchor.sym_name()
+                ),
+            ));
+        }
+        for &(name, arity) in protocol_methods(anchor) {
+            let member = tr.items.iter().find_map(|id| {
+                let meta = pt.fcu.decls.meta(*id)?;
+                if pt.fcu.pool.sym_str(meta.name) != name {
+                    return None;
+                }
+                let member = &file.items[*file.decl_to_item.get(id)? as usize];
+                match &member.kind {
+                    OwnedItemKind::Fn(sig, _) | OwnedItemKind::FnDeclaration(sig) => Some(sig),
+                    _ => None,
+                }
+            });
+            if !member.is_some_and(|sig| {
+                sig.params.len() == arity && sig.modifiers.is_comptime == anchor.is_comptime_trait()
+            }) {
+                let stage = if anchor.is_comptime_trait() {
+                    "comptime fn"
+                } else {
+                    "fn"
+                };
+                return Err(sig_error(
+                    pt.fcu,
+                    AnalUnit::trait_header(decl),
+                    file.file_id,
+                    item.span,
+                    format!(
+                        "builtin protocol `{}` requires `{stage} {name}` with {arity} arguments",
+                        anchor.sym_name()
+                    ),
+                ));
+            }
+        }
+    }
 
     let self_param = pt.fcu.pool.intern_term(
         pt.tid,
@@ -10620,19 +10564,23 @@ pub fn elaborate_trait_header(
         collect_super_traits(exec, pt, &file, st, self_param, &scope, &mut super_caps)?;
     }
 
-    let mut member_phases: SmallVec<[ImplPhase; 8]> = SmallVec::with_capacity(tr.items.len());
-    for &m_decl in &tr.items {
-        let m_idx = file.decl_to_item.get(&m_decl).copied().unwrap_or(0);
-        let m_attrs = eval_item_attr_bits(exec, pt, &file, m_decl, m_idx);
-        let phase = if tr.comptime_only {
-            ImplPhase::Comptime
-        } else if m_attrs.contains(DeclAttrBits::COMPTIME_PHASE) {
-            ImplPhase::Both
-        } else {
-            ImplPhase::Runtime
-        };
-        member_phases.push(phase);
-    }
+    // Member stages describe signatures, never subsets of a trait.
+    let member_phases: SmallVec<[ImplPhase; 8]> = tr
+        .items
+        .iter()
+        .map(|&member| {
+            if pt
+                .fcu
+                .decls
+                .meta(member)
+                .is_some_and(|m| m.flags.contains(DeclFlags::IS_COMPTIME))
+            {
+                ImplPhase::Comptime
+            } else {
+                ImplPhase::Runtime
+            }
+        })
+        .collect();
 
     let data = TraitHeaderData {
         self_param,
@@ -11031,15 +10979,8 @@ pub fn elaborate_impl_header(
                     }
                 }
             }
-            // `pure comptime trait` has only a comptime phase; ordinary `impl` / `derive`
-            // cannot implement it (`docs/comptime/the-comptime-phases-of-traits.md`).
-            let trait_is_pure_comptime = fcu_tyres::is_pure_comptime_trait(pt, tid_decl)
-                || pt
-                    .fcu
-                    .decls
-                    .meta(tid_decl)
-                    .is_some_and(|m| m.flags.contains(DeclFlags::IS_COMPTIME));
-            if trait_is_pure_comptime && !is_comptime_phase {
+            let comptime_trait = fcu_tyres::is_comptime_trait(pt, tid_decl);
+            if comptime_trait != is_comptime_phase {
                 let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
                 let target_name = pt
                     .fcu
@@ -11047,15 +10988,16 @@ pub fn elaborate_impl_header(
                     .meta(tid_decl)
                     .map(|m| pt.fcu.pool.sym_str(m.name).to_string())
                     .unwrap_or_else(|| format!("trait#{}", tid_decl.0));
-                let msg = if matches!(item.kind, OwnedItemKind::Derive { .. }) {
-                    format!(
-                        "cannot use ordinary `derive` for `pure comptime trait {target_name}`; use `comptime derive`"
-                    )
+                let form = if matches!(item.kind, OwnedItemKind::Derive { .. }) {
+                    "derive"
                 } else {
-                    format!(
-                        "cannot use ordinary `impl` for `pure comptime trait {target_name}`; use `comptime impl`"
-                    )
+                    "impl"
                 };
+                let expected = if comptime_trait { "comptime " } else { "" };
+                let actual = if is_comptime_phase { "comptime " } else { "" };
+                let msg = format!(
+                    "cannot use `{actual}{form}` for `{expected}trait {target_name}`; use `{expected}{form}`"
+                );
                 return Err(sig_error(
                     pt.fcu,
                     AnalUnit::impl_header(decl),
@@ -11646,11 +11588,6 @@ pub fn elaborate_impl_header(
                     }
                 }
             }
-            let trait_is_comptime_only = pt
-                .fcu
-                .decls
-                .meta(trait_decl)
-                .is_some_and(|m| m.flags.contains(DeclFlags::IS_COMPTIME));
             let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
             let trait_name = pt
                 .fcu
@@ -11662,22 +11599,9 @@ pub fn elaborate_impl_header(
                 let Some(tm_meta) = pt.fcu.decls.meta(tm).copied() else {
                     continue;
                 };
-                let Some((tm_file, tm_item)) = exec.load_decl_hir(pt.fcu, tm) else {
+                let Some((_, tm_item)) = exec.load_decl_hir(pt.fcu, tm) else {
                     continue;
                 };
-                let member_is_comptime_phase = tm_file
-                    .decl_to_item
-                    .get(&tm)
-                    .and_then(|item_idx| tm_file.item_attrs.get(item_idx))
-                    .is_some_and(|attrs| {
-                        attrs.iter().any(|a| {
-                            a.expression.contains("comptime_phase")
-                                || a.config_key.as_deref() == Some("comptime_phase")
-                        })
-                    });
-                if !trait_is_comptime_only && member_is_comptime_phase != is_comptime_phase {
-                    continue;
-                }
                 let is_required = match &tm_item.kind {
                     OwnedItemKind::FnDeclaration(_) => true,
                     OwnedItemKind::Associated(a) => a.default.is_none(),
@@ -11729,16 +11653,12 @@ pub fn elaborate_impl_header(
         ImplPhase::Runtime
     };
 
-    // Only the selected phase contributes obligations. Check generated
+    // All required members contribute obligations. Check generated
     // methods after resolving the strategy, before publishing any evidence.
     if trait_decl != DeclId(u32::MAX) {
         let th = *pt.ensure_trait_header(trait_decl, exec)?;
         let members = fcu_tyres::decode_decl_slice(&pt.fcu.pool, th.members);
-        let phases = fcu_tyres::decode_phase_slice(&pt.fcu.pool, th.member_phases);
-        for (member, required_phase) in members.into_iter().zip(phases) {
-            if required_phase != ImplPhase::Both && required_phase != phase {
-                continue;
-            }
+        for member in members {
             let Some(required) = pt.fcu.decls.meta(member) else {
                 continue;
             };
@@ -11757,12 +11677,19 @@ pub fn elaborate_impl_header(
                     .unwrap_or_else(|| format!("trait#{}", trait_decl.0));
                 let name = pt.fcu.pool.sym_str(actual.name).to_string();
                 let actual_is_pure = actual.flags.contains(DeclFlags::IS_PURE)
-                    || file.decl_to_item.get(&method).is_some_and(|&method_idx| {
-                        eval_item_attr_bits(exec, pt, &file, method, method_idx)
-                            .intersects(DeclAttrBits::PURITY_P4 | DeclAttrBits::PURITY_P5)
-                    });
-                let (code, msg) = if required.flags.contains(DeclFlags::IS_PURE) && !actual_is_pure
+                    || pt
+                        .ensure_decl_attrs(method, exec)?
+                        .intersects(DeclAttrBits::PURITY_P4 | DeclAttrBits::PURITY_P5);
+                let (code, msg) = if required.flags.contains(DeclFlags::IS_COMPTIME)
+                    != actual.flags.contains(DeclFlags::IS_COMPTIME)
                 {
+                    (
+                        Some(2266),
+                        format!(
+                            "method `{name}` must preserve its execution stage from trait `{trait_name}`"
+                        ),
+                    )
+                } else if required.flags.contains(DeclFlags::IS_PURE) && !actual_is_pure {
                     (
                         Some(2202),
                         format!(
@@ -12084,46 +12011,7 @@ pub fn elaborate_package_attributes(
 
 // ── Shared Lookup & Fingerprint Helpers ─────────────────────────────────────
 
-const KNOWN_RESERVED_ATTR_KEYS: &[&str] = &[
-    "__flurry_abi",
-    "__flurry_align",
-    "__flurry_cold",
-    "__flurry_comptime_phase",
-    "__flurry_deprecated",
-    "__flurry_deprecated_reason",
-    "__flurry_deprecated_since",
-    "__flurry_derivation_default",
-    "__flurry_direct_passing",
-    "__flurry_effect_strategy",
-    "__flurry_enum_base_type",
-    "__flurry_enum_discrete_tag",
-    "__flurry_enum_dst",
-    "__flurry_enum_width",
-    "__flurry_experimental",
-    "__flurry_export",
-    "__flurry_inline_always",
-    "__flurry_inline_never",
-    "__flurry_intrinsic_enum",
-    "__flurry_macro_grammar",
-    "__flurry_macro_kind",
-    "__flurry_macro_variadic",
-    "__flurry_metadata",
-    "__flurry_packed_mode",
-    "__flurry_pattern_stable",
-    "__flurry_pipeline",
-    "__flurry_pipeline_profile",
-    "__flurry_pipeline_projection",
-    "__flurry_purity",
-    "__flurry_value_receiver",
-    "__flurry_quote_fn_template_allow_non_exhaustive_instance",
-    "__flurry_quote_fn_template_for_match_arms",
-    "__flurry_stable",
-    "__flurry_stable_since",
-    "__flurry_target_feature",
-    "__flurry_volatile",
-];
-
-fn extract_target_feature_strings(
+pub(crate) fn extract_target_feature_strings(
     pool: &semantic_pool::SemanticPool,
     term: TermId,
     out: &mut Vec<String>,
@@ -12416,7 +12304,7 @@ pub(crate) fn is_known_target_feature_for_arch(arch: &str, feat: &str) -> bool {
     }
 }
 
-fn expand_target_feature_implications(
+pub(crate) fn expand_target_feature_implications(
     arch: &str,
     feat: &str,
     out: &mut rustc_hash::FxHashSet<String>,
@@ -12555,149 +12443,184 @@ fn extract_pipeline_projection_decl(
     }
 }
 
-pub(crate) fn validate_item_attrs(
-    exec: &FcuElabExecutor,
-    pt: &mut PerThread<'_>,
+pub(crate) fn validate_evaluated_attributes(
+    pt: &PerThread<'_>,
     file: &OwnedFileHir,
     decl: DeclId,
-    item_idx: u32,
     item: &crate::hir_repr::OwnedItem,
+    entries: &[(fcu::SymId, TermId, TermId)],
+    spans: &[SourceSpan],
 ) -> ElabResult<()> {
-    let Some(attrs) = file.item_attrs.get(&item_idx) else {
-        return Ok(());
+    let unit = AnalUnit::decl_attributes(decl);
+    let has = |key: &str| {
+        entries
+            .iter()
+            .any(|&(name, _, _)| pt.fcu.pool.sym_str(name) == key)
     };
-    let unit = AnalUnit::decl_sig(decl);
-    let is_builtin_pkg = pt
-        .fcu
-        .protocols
-        .builtin_implementation_packages
-        .contains(&file.pkg);
-    for attr in attrs {
-        match &file.expr(attr.value).kind {
-            OwnedExprKind::UnresolvedIdent(name) => {
-                return Err(sig_error(
-                    pt.fcu,
-                    unit,
-                    file.file_id,
-                    attr.span,
-                    format!("unresolved attribute `{name}`"),
+    for (&(ksym, _, vterm), &span) in entries.iter().zip(spans) {
+        let k = pt.fcu.pool.sym_str(ksym);
+        let reject = |msg: &str| sig_error(pt.fcu, unit, file.file_id, span, msg);
+        let runtime_fn = matches!(&item.kind, OwnedItemKind::Fn(sig, _) | OwnedItemKind::FnDeclaration(sig) if !sig.modifiers.is_comptime);
+        let module = matches!(item.kind, OwnedItemKind::Mod { .. });
+        let data = matches!(item.kind, OwnedItemKind::Static { .. });
+        match k {
+            "__flurry_intrinsic_enum" if !matches!(item.kind, OwnedItemKind::Enum(_)) => {
+                return Err(reject("intrinsic_enum is only valid on enum declarations"));
+            }
+            "__flurry_direct_passing" if !matches!(item.kind, OwnedItemKind::Effect(..)) => {
+                return Err(reject("direct_passing is only valid on effect operations"));
+            }
+            "__flurry_volatile"
+                if !data
+                    && !matches!(
+                        item.kind,
+                        OwnedItemKind::Struct(_) | OwnedItemKind::Newtype { .. }
+                    ) =>
+            {
+                return Err(reject(
+                    "volatile is only valid on structs, newtypes, fields or statics",
                 ));
             }
-            OwnedExprKind::Lit(_)
-            | OwnedExprKind::Unit
-            | OwnedExprKind::Null
-            | OwnedExprKind::Tuple(_)
-            | OwnedExprKind::List(_) => {
-                return Err(sig_error(
-                    pt.fcu,
-                    unit,
-                    file.file_id,
-                    attr.span,
-                    "attribute expression must evaluate to an `Object`",
+            "__flurry_inline_always"
+            | "__flurry_inline_never"
+            | "__flurry_cold"
+            | "__flurry_target_feature"
+                if !runtime_fn =>
+            {
+                return Err(reject(
+                    "compilation attribute is only valid on runtime function declarations",
+                ));
+            }
+            "__flurry_inline_always" if has("__flurry_inline_never") => {
+                return Err(reject(
+                    "inline_always and inline_never are mutually exclusive",
+                ));
+            }
+            "__flurry_stable_since" if !matches!(pt.fcu.pool.view(vterm), TermData::ValString(s) if comptime_vm::reflection::is_valid_semver(pt.fcu.pool.sym_str(s))) =>
+            {
+                return Err(reject("stable_since requires a valid SemVer string"));
+            }
+            "__flurry_experimental" if has("__flurry_stable") || has("__flurry_stable_since") => {
+                return Err(reject(
+                    "experimental and stable attributes are mutually exclusive",
+                ));
+            }
+            "__flurry_deprecated_since" | "__flurry_deprecated_reason"
+                if !has("__flurry_deprecated") =>
+            {
+                return Err(reject("deprecation details require a deprecated marker"));
+            }
+            "__flurry_enum_base_type"
+            | "__flurry_enum_width"
+            | "__flurry_enum_discrete_tag"
+            | "__flurry_enum_dst"
+                if !matches!(item.kind, OwnedItemKind::Enum(_)) =>
+            {
+                return Err(reject(
+                    "enum representation attributes require an enum declaration",
+                ));
+            }
+            "__flurry_codegen_max_frame"
+                if (!module && !runtime_fn)
+                    || !matches!(pt.fcu.pool.view(vterm), TermData::ValInt(big) if big.to_u64().is_some_and(|v| v > 0)) =>
+            {
+                return Err(reject(
+                    "max_frame requires a positive byte limit on a runtime function or module",
+                ));
+            }
+            "__flurry_naked" if !matches!(&item.kind, OwnedItemKind::Fn(sig, _) | OwnedItemKind::FnDeclaration(sig) if sig.modifiers.is_unsafe && !sig.modifiers.is_comptime) =>
+            {
+                return Err(reject("naked requires an unsafe runtime function"));
+            }
+            "__flurry_pipeline_hydrate_group"
+            | "__flurry_pipeline_section"
+            | "__flurry_pipeline_align_section"
+                if !runtime_fn && !data && !module =>
+            {
+                return Err(reject(
+                    "placement requires a runtime function, static or module",
+                ));
+            }
+            "__flurry_pipeline_align_section" if !matches!(pt.fcu.pool.view(vterm), TermData::ValInt(big) if big.to_u64().is_some_and(|v| v.is_power_of_two() && v <= 1<<29)) =>
+            {
+                return Err(reject(
+                    "align_section requires power-of-two alignment in 1..=2^29",
+                ));
+            }
+            "__flurry_pipeline_schedule"
+            | "__flurry_pipeline_with_pass"
+            | "__flurry_pipeline_with_rules"
+            | "__flurry_pipeline_joint_ra_sched"
+            | "__flurry_pipeline_multiversion"
+                if !runtime_fn && !module =>
+            {
+                return Err(reject(
+                    "pipeline request requires a runtime function or module",
                 ));
             }
             _ => {}
         }
-        if let Some(ref k) = attr.config_key {
-            if k == "__flurry_value_receiver" {
+        if k == "__flurry_packed_mode" {
+            if !matches!(item.kind, OwnedItemKind::Struct(_)) {
                 return Err(sig_error(
                     pt.fcu,
                     unit,
                     file.file_id,
-                    attr.span,
-                    "use `^attrs.purity.value_receiver` on a trait method instead of a configuration key",
+                    span,
+                    "packed layout attribute is only valid on struct declarations",
                 ));
             }
-            if k.starts_with("__flurry_") && !KNOWN_RESERVED_ATTR_KEYS.contains(&k.as_str()) {
+            let mode_ok = matches!(
+                pt.fcu.pool.view(vterm),
+                TermData::ValSymbol(s)
+                    if matches!(pt.fcu.pool.sym_str(s), "byte" | "bit")
+            );
+            if !mode_ok {
                 return Err(sig_error(
                     pt.fcu,
                     unit,
                     file.file_id,
-                    attr.span,
-                    format!("unknown reserved attribute key `{k}`"),
+                    span,
+                    "unsupported `__flurry_packed_mode` value (expected `.byte` or `.bit`)",
                 ));
             }
-            if !is_builtin_pkg && matches!(k.as_str(), "__flurry_volatile" | "volatile") {
+        }
+        if k == "__flurry_align" {
+            const MAX_ALIGN_BYTES: u64 = 1u64 << 29;
+            let is_nominal = matches!(
+                item.kind,
+                OwnedItemKind::Struct(_)
+                    | OwnedItemKind::Enum(_)
+                    | OwnedItemKind::Union(_)
+                    | OwnedItemKind::Newtype { .. }
+            );
+            if !is_nominal {
                 return Err(sig_error(
                     pt.fcu,
                     unit,
                     file.file_id,
-                    attr.span,
-                    "`__flurry_volatile` cannot be attached as a configuration key; use `^attrs.mem.volatile` or `^attrs.volatile`",
+                    span,
+                    "`^attrs.layout.align(...)` is only valid on struct, enum, union, or newtype declarations",
+                ));
+            }
+            let align_ok = matches!(
+                pt.fcu.pool.view(vterm),
+                TermData::ValInt(big)
+                    if big.to_u64().is_some_and(|v| {
+                        v > 0 && v.is_power_of_two() && v <= MAX_ALIGN_BYTES
+                    })
+            );
+            if !align_ok {
+                return Err(sig_error(
+                    pt.fcu,
+                    unit,
+                    file.file_id,
+                    span,
+                    "`^attrs.layout.align(...)` requires a power-of-two byte alignment in `1..=2^29`",
                 ));
             }
         }
-        if let OwnedExprKind::Object(entries) = &file.expr(attr.value).kind {
-            for ent in entries {
-                if let crate::hir_repr::OwnedObjectEntry::Property(k, _, _) = ent {
-                    if k.starts_with("__flurry_") && !KNOWN_RESERVED_ATTR_KEYS.contains(&k.as_str())
-                    {
-                        return Err(sig_error(
-                            pt.fcu,
-                            unit,
-                            file.file_id,
-                            attr.span,
-                            format!("unknown reserved attribute key `{k}`"),
-                        ));
-                    }
-                    if k == "__flurry_value_receiver" {
-                        return Err(sig_error(
-                            pt.fcu,
-                            unit,
-                            file.file_id,
-                            attr.span,
-                            "bare `__flurry_value_receiver` key is forbidden; use `^attrs.purity.value_receiver`",
-                        ));
-                    }
-                    if !is_builtin_pkg && k == "__flurry_volatile" {
-                        return Err(sig_error(
-                            pt.fcu,
-                            unit,
-                            file.file_id,
-                            attr.span,
-                            "bare `__flurry_volatile` key is forbidden; use `^attrs.mem.volatile` or `^attrs.volatile`",
-                        ));
-                    }
-                    if k == "__flurry_packed_mode" && !matches!(item.kind, OwnedItemKind::Struct(_))
-                    {
-                        return Err(sig_error(
-                            pt.fcu,
-                            unit,
-                            file.file_id,
-                            attr.span,
-                            "packed layout attribute is only valid on struct declarations",
-                        ));
-                    }
-                    if k == "__flurry_pipeline"
-                        && !matches!(
-                            &item.kind,
-                            OwnedItemKind::Fn(sig, _) | OwnedItemKind::FnDeclaration(sig)
-                                if sig.modifiers.is_comptime
-                        )
-                    {
-                        return Err(sig_error(
-                            pt.fcu,
-                            unit,
-                            file.file_id,
-                            attr.span,
-                            "`^attrs.compilation.pipeline` attribute is only valid on `comptime fn` declarations",
-                        ));
-                    }
-                }
-            }
-        }
-        if attr.config_key.as_deref() == Some("__flurry_packed_mode")
-            && !matches!(item.kind, OwnedItemKind::Struct(_))
-        {
-            return Err(sig_error(
-                pt.fcu,
-                unit,
-                file.file_id,
-                attr.span,
-                "packed layout attribute is only valid on struct declarations",
-            ));
-        }
-        if attr.config_key.as_deref() == Some("__flurry_pipeline")
+        if k == "__flurry_pipeline"
             && !matches!(
                 &item.kind,
                 OwnedItemKind::Fn(sig, _) | OwnedItemKind::FnDeclaration(sig)
@@ -12708,359 +12631,149 @@ pub(crate) fn validate_item_attrs(
                 pt.fcu,
                 unit,
                 file.file_id,
-                attr.span,
+                span,
                 "`^attrs.compilation.pipeline` attribute is only valid on `comptime fn` declarations",
             ));
         }
-
-        // Evaluate attribute expressions in comptime and verify `Object` result +
-        // official consumer rules strictly via evaluated `__flurry_*` keys (zero raw
-        // source substring matching!).
-        if !is_builtin_pkg && !crate::nominals::is_attr_eval_active(decl) {
-            let inf_bump = semantic_pool::BumpArena::new();
-            let (ct_body, attr_ty, mut staged) = {
-                let decl_module = pt.fcu.decls.meta(decl).map_or(file.module, |m| m.module);
-                let mut elab = crate::unit_elab::UnitElab::new(
-                    pt,
-                    &inf_bump,
-                    unit,
-                    decl,
-                    file.pkg,
-                    file.file_id,
-                    decl_module,
-                    body_ir::FunctionPhase::Comptime,
-                    body_ir::SafetyLevel::Safe,
-                    body_ir::ContractBoundary::Private,
-                    crate::unit_elab::UnitElab::to_range(attr.span),
-                );
-                let (root_e, ty) = crate::exprs::elaborate_expr(
-                    exec,
-                    &mut elab,
-                    file,
-                    attr.value,
-                    Some(fcu::TypeRef::from_closed(TermId::OBJECT)),
-                )?;
-                let staged = std::mem::replace(
-                    &mut elab.staged_synth,
-                    comptime_vm::StagedSynthDefs::new(unit, file.pkg, file.file_id, file.module),
-                );
-                (std::sync::Arc::new(elab.body.finish(root_e)), ty, staged)
-            };
-            let is_object_ty = attr_ty.core == TermId::OBJECT
-                || attr_ty.core == TermId::ANY_TYPE
-                || matches!(pt.fcu.pool.view(attr_ty.core), TermData::Record(_));
-            if !is_object_ty {
+        if k == "__flurry_abi" {
+            let is_runtime_fn = matches!(
+                &item.kind,
+                OwnedItemKind::Fn(sig, _) | OwnedItemKind::FnDeclaration(sig)
+                    if !sig.modifiers.is_comptime
+            );
+            let is_struct_or_union = matches!(
+                &item.kind,
+                OwnedItemKind::Struct(_) | OwnedItemKind::Union(_)
+            );
+            if !is_runtime_fn && !is_struct_or_union {
                 return Err(sig_error(
                     pt.fcu,
                     unit,
                     file.file_id,
-                    attr.span,
-                    "attribute expression must evaluate to an `Object`",
+                    span,
+                    "`^attrs.abi` attribute is only valid on runtime function, struct, or union declarations",
                 ));
             }
-            let mut host =
-                comptime_vm::FcuComptimeHost::with_services(pt, exec, &exec.comptime_services);
-            let mut diags = Vec::new();
-            let mut vm = comptime_vm::ComptimeVm::new(
-                &mut host,
-                unit,
-                comptime_vm::VmBudget::default(),
-                &mut staged,
-                &mut diags,
-            );
-            let val = match vm.eval_body(&ct_body, &[]) {
-                Ok(v) => v,
-                Err(vm_err) => {
-                    let msg = crate::type_display::format_vm_error(pt.fcu, &vm_err);
-                    return Err(sig_error(
-                        pt.fcu,
-                        unit,
-                        file.file_id,
-                        attr.span,
-                        format!("attribute evaluation failed: {msg}"),
-                    ));
-                }
-            };
-            let rec_val = match pt.fcu.pool.view(val) {
-                TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
-                _ => val,
-            };
-            if let TermData::ValRecord(entries) = pt.fcu.pool.view(rec_val) {
-                let pairs: SmallVec<[(fcu::SymId, TermId); 8]> = entries.into_iter().collect();
-                for (ksym, vterm) in pairs {
-                    let k = pt.fcu.pool.sym_str(ksym);
-                    if k.starts_with("__flurry_") && !KNOWN_RESERVED_ATTR_KEYS.contains(&k) {
-                        return Err(sig_error(
-                            pt.fcu,
-                            unit,
-                            file.file_id,
-                            attr.span,
-                            format!("unknown reserved attribute key `{k}`"),
-                        ));
-                    }
-                    if k == "__flurry_packed_mode" {
-                        if !matches!(item.kind, OwnedItemKind::Struct(_)) {
-                            return Err(sig_error(
-                                pt.fcu,
-                                unit,
-                                file.file_id,
-                                attr.span,
-                                "packed layout attribute is only valid on struct declarations",
-                            ));
-                        }
-                        let mode_ok = matches!(
-                            pt.fcu.pool.view(vterm),
-                            TermData::ValSymbol(s)
-                                if matches!(pt.fcu.pool.sym_str(s), "byte" | "bit")
-                        );
-                        if !mode_ok {
-                            return Err(sig_error(
-                                pt.fcu,
-                                unit,
-                                file.file_id,
-                                attr.span,
-                                "unsupported `__flurry_packed_mode` value (expected `.byte` or `.bit`)",
-                            ));
-                        }
-                    }
-                    if k == "__flurry_align" {
-                        const MAX_ALIGN_BYTES: u64 = 1u64 << 29;
-                        let is_nominal = matches!(
-                            item.kind,
-                            OwnedItemKind::Struct(_)
-                                | OwnedItemKind::Enum(_)
-                                | OwnedItemKind::Union(_)
-                                | OwnedItemKind::Newtype { .. }
-                        );
-                        if !is_nominal {
-                            return Err(sig_error(
-                                pt.fcu,
-                                unit,
-                                file.file_id,
-                                attr.span,
-                                "`^attrs.layout.align(...)` is only valid on struct, enum, union, or newtype declarations",
-                            ));
-                        }
-                        let align_ok = matches!(
-                            pt.fcu.pool.view(vterm),
-                            TermData::ValInt(big)
-                                if big.to_u64().is_some_and(|v| {
-                                    v > 0 && v.is_power_of_two() && v <= MAX_ALIGN_BYTES
-                                })
-                        );
-                        if !align_ok {
-                            return Err(sig_error(
-                                pt.fcu,
-                                unit,
-                                file.file_id,
-                                attr.span,
-                                "`^attrs.layout.align(...)` requires a power-of-two byte alignment in `1..=2^29`",
-                            ));
-                        }
-                    }
-                    if k == "__flurry_pipeline"
-                        && !matches!(
-                            &item.kind,
-                            OwnedItemKind::Fn(sig, _) | OwnedItemKind::FnDeclaration(sig)
-                                if sig.modifiers.is_comptime
-                        )
-                    {
-                        return Err(sig_error(
-                            pt.fcu,
-                            unit,
-                            file.file_id,
-                            attr.span,
-                            "`^attrs.compilation.pipeline` attribute is only valid on `comptime fn` declarations",
-                        ));
-                    }
-                    if k == "__flurry_abi" {
-                        let is_runtime_fn = matches!(
-                            &item.kind,
-                            OwnedItemKind::Fn(sig, _) | OwnedItemKind::FnDeclaration(sig)
-                                if !sig.modifiers.is_comptime
-                        );
-                        let is_struct_or_union = matches!(
-                            &item.kind,
-                            OwnedItemKind::Struct(_) | OwnedItemKind::Union(_)
-                        );
-                        if !is_runtime_fn && !is_struct_or_union {
-                            return Err(sig_error(
-                                pt.fcu,
-                                unit,
-                                file.file_id,
-                                attr.span,
-                                "`^attrs.abi` attribute is only valid on runtime function, struct, or union declarations",
-                            ));
-                        }
-                        let abi_ok = match pt.fcu.pool.view(vterm) {
-                            TermData::ValSymbol(asym) => {
-                                let name = pt.fcu.pool.sym_str(asym);
-                                if is_struct_or_union {
-                                    name == "c"
-                                } else {
-                                    matches!(name, "c" | "system" | "stdcall" | "win64" | "sysv64")
-                                }
-                            }
-                            _ => false,
-                        };
-                        if !abi_ok {
-                            return Err(sig_error(
-                                pt.fcu,
-                                unit,
-                                file.file_id,
-                                attr.span,
-                                if is_struct_or_union {
-                                    "unsupported layout ABI in `^attrs.abi` on struct/union (expected `.c`)"
-                                } else {
-                                    "unsupported calling convention in `^attrs.abi` (expected `.c`, `.system`, `.stdcall`, `.win64`, or `.sysv64`)"
-                                },
-                            ));
-                        }
-                    }
-                    if k == "__flurry_target_feature" {
-                        let is_fn = matches!(
-                            &item.kind,
-                            OwnedItemKind::Fn(_, _) | OwnedItemKind::FnDeclaration(_)
-                        );
-                        if !is_fn {
-                            return Err(sig_error(
-                                pt.fcu,
-                                unit,
-                                file.file_id,
-                                attr.span,
-                                "`^attrs.compilation.target_feature` attribute is only valid on function declarations",
-                            ));
-                        }
-                        let mut feats = Vec::new();
-                        if !extract_target_feature_strings(&pt.fcu.pool, vterm, &mut feats)
-                            || feats.is_empty()
-                        {
-                            return Err(sig_error(
-                                pt.fcu,
-                                unit,
-                                file.file_id,
-                                attr.span,
-                                "`__flurry_target_feature` value must be a non-empty `str` or list of `str` feature names",
-                            ));
-                        }
-                        let arch = pt.fcu.target_arch.as_str();
-                        for raw in &feats {
-                            match normalize_target_feature_name(raw) {
-                                Ok((name, _)) if is_known_target_feature_for_arch(arch, name) => {}
-                                _ => {
-                                    return Err(sig_error(
-                                        pt.fcu,
-                                        unit,
-                                        file.file_id,
-                                        attr.span,
-                                        format!(
-                                            "unknown or unsupported target feature `{raw}` for target architecture `{arch}`"
-                                        ),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    if k == "__flurry_pipeline_profile" {
-                        let is_fn = matches!(
-                            &item.kind,
-                            OwnedItemKind::Fn(_, _) | OwnedItemKind::FnDeclaration(_)
-                        );
-                        if !is_fn {
-                            return Err(sig_error(
-                                pt.fcu,
-                                unit,
-                                file.file_id,
-                                attr.span,
-                                "`__flurry_pipeline_profile` attribute is only valid on function declarations",
-                            ));
-                        }
-                        let valid_profile = matches!(
-                            pt.fcu.pool.view(vterm),
-                            TermData::ValSymbol(psym)
-                                if matches!(
-                                    pt.fcu.pool.sym_str(psym),
-                                    "debug" | "o1" | "release_safe" | "max_opt" | "release_small"
-                                )
-                        );
-                        if !valid_profile {
-                            return Err(sig_error(
-                                pt.fcu,
-                                unit,
-                                file.file_id,
-                                attr.span,
-                                "`__flurry_pipeline_profile` value must be one of `.debug`, `.o1`, `.release_safe`, `.max_opt`, or `.release_small`",
-                            ));
-                        }
-                    }
-                    if k == "__flurry_pipeline_projection" {
-                        let is_fn = matches!(
-                            &item.kind,
-                            OwnedItemKind::Fn(_, _) | OwnedItemKind::FnDeclaration(_)
-                        );
-                        if !is_fn {
-                            return Err(sig_error(
-                                pt.fcu,
-                                unit,
-                                file.file_id,
-                                attr.span,
-                                "`__flurry_pipeline_projection` attribute is only valid on function declarations",
-                            ));
-                        }
-                        let cb_ok = extract_pipeline_projection_decl(&pt.fcu.pool, vterm).is_some()
-                            || matches!(
-                                pt.fcu.pool.view(vterm),
-                                TermData::ValClosure { .. } | TermData::ValClosureSnapshot { .. }
-                            );
-                        if !cb_ok {
-                            return Err(sig_error(
-                                pt.fcu,
-                                unit,
-                                file.file_id,
-                                attr.span,
-                                "`__flurry_pipeline_projection` value must be a function callback",
-                            ));
-                        }
-                    }
-                    if k == "__flurry_export" {
-                        let is_exportable = matches!(
-                            &item.kind,
-                            OwnedItemKind::Fn(sig, _) | OwnedItemKind::FnDeclaration(sig)
-                                if !sig.modifiers.is_comptime
-                        ) || matches!(&item.kind, OwnedItemKind::Const { .. });
-                        if !is_exportable {
-                            return Err(sig_error(
-                                pt.fcu,
-                                unit,
-                                file.file_id,
-                                attr.span,
-                                "`__flurry_export` attribute is only valid on runtime functions or constants",
-                            ));
-                        }
-                        let export_ok = matches!(
-                            pt.fcu.pool.view(vterm),
-                            TermData::ValBool(_) | TermData::ValString(_) | TermData::ValSymbol(_)
-                        );
-                        if !export_ok {
-                            return Err(sig_error(
-                                pt.fcu,
-                                unit,
-                                file.file_id,
-                                attr.span,
-                                "`__flurry_export` value must be a `bool`, `str`, or `Symbol`",
-                            ));
-                        }
+            let abi_ok = match pt.fcu.pool.view(vterm) {
+                TermData::ValSymbol(asym) => {
+                    let name = pt.fcu.pool.sym_str(asym);
+                    if is_struct_or_union {
+                        name == "c"
+                    } else {
+                        matches!(name, "c" | "system" | "stdcall" | "win64" | "sysv64")
                     }
                 }
-            } else if matches!(pt.fcu.pool.view(rec_val), TermData::ValBuiltinAttr { .. }) {
-                // Closed compiler-recognized `'builtin` attribute / declaration anchor.
-            } else if rec_val != TermId::ANY_TYPE {
+                _ => false,
+            };
+            if !abi_ok {
                 return Err(sig_error(
                     pt.fcu,
                     unit,
                     file.file_id,
-                    attr.span,
-                    "attribute expression must evaluate to an `Object`",
+                    span,
+                    if is_struct_or_union {
+                        "unsupported layout ABI in `^attrs.abi` on struct/union (expected `.c`)"
+                    } else {
+                        "unsupported calling convention in `^attrs.abi` (expected `.c`, `.system`, `.stdcall`, `.win64`, or `.sysv64`)"
+                    },
+                ));
+            }
+        }
+        if k == "__flurry_target_feature" {
+            let is_fn = matches!(
+                &item.kind,
+                OwnedItemKind::Fn(_, _) | OwnedItemKind::FnDeclaration(_)
+            );
+            if !is_fn {
+                return Err(sig_error(
+                    pt.fcu,
+                    unit,
+                    file.file_id,
+                    span,
+                    "`^attrs.compilation.target_feature` attribute is only valid on applicable runtime declarations",
+                ));
+            }
+            let mut feats = Vec::new();
+            if !extract_target_feature_strings(&pt.fcu.pool, vterm, &mut feats) || feats.is_empty()
+            {
+                return Err(sig_error(
+                    pt.fcu,
+                    unit,
+                    file.file_id,
+                    span,
+                    "`__flurry_target_feature` value must be a non-empty `str` or list of `str` feature names",
+                ));
+            }
+            let arch = pt.fcu.target_arch.as_str();
+            for raw in &feats {
+                match normalize_target_feature_name(raw) {
+                    Ok((name, _)) if is_known_target_feature_for_arch(arch, name) => {}
+                    _ => {
+                        return Err(sig_error(
+                            pt.fcu,
+                            unit,
+                            file.file_id,
+                            span,
+                            format!(
+                                "unknown or unsupported target feature `{raw}` for target architecture `{arch}`"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        if k == "__flurry_pipeline_profile" {
+            let is_fn = runtime_fn || module;
+            if !is_fn {
+                return Err(sig_error(
+                    pt.fcu,
+                    unit,
+                    file.file_id,
+                    span,
+                    "`__flurry_pipeline_profile` attribute is only valid on applicable runtime declarations",
+                ));
+            }
+            let valid_profile = matches!(
+                pt.fcu.pool.view(vterm),
+                TermData::ValSymbol(psym)
+                    if matches!(
+                        pt.fcu.pool.sym_str(psym),
+                        "debug" | "o1" | "release_safe" | "max_opt" | "release_small"
+                    )
+            );
+            if !valid_profile {
+                return Err(sig_error(
+                    pt.fcu,
+                    unit,
+                    file.file_id,
+                    span,
+                    "`__flurry_pipeline_profile` value must be one of `.debug`, `.o1`, `.release_safe`, `.max_opt`, or `.release_small`",
+                ));
+            }
+        }
+        if k == "__flurry_pipeline_projection" {
+            let is_fn = runtime_fn || module || data;
+            if !is_fn {
+                return Err(sig_error(
+                    pt.fcu,
+                    unit,
+                    file.file_id,
+                    span,
+                    "`__flurry_pipeline_projection` attribute is only valid on applicable runtime declarations",
+                ));
+            }
+            let cb_ok = extract_pipeline_projection_decl(&pt.fcu.pool, vterm).is_some()
+                || matches!(
+                    pt.fcu.pool.view(vterm),
+                    TermData::ValClosure { .. } | TermData::ValClosureSnapshot { .. }
+                );
+            if !cb_ok {
+                return Err(sig_error(
+                    pt.fcu,
+                    unit,
+                    file.file_id,
+                    span,
+                    "`__flurry_pipeline_projection` value must be a function callback",
                 ));
             }
         }
@@ -13068,29 +12781,8 @@ pub(crate) fn validate_item_attrs(
     Ok(())
 }
 
-/// Evaluate an item's attached attributes into canonical [`DeclAttrBits`] strictly from
-/// evaluated official `__flurry_*` keys (`ValRecord`), eliminating raw source substring checks.
-pub fn eval_item_attr_bits(
-    exec: &FcuElabExecutor,
-    pt: &mut PerThread<'_>,
-    file: &OwnedFileHir,
-    decl: DeclId,
-    item_idx: u32,
-) -> DeclAttrBits {
+pub(crate) fn attribute_bits(pt: &PerThread<'_>, decl: DeclId, obj: TermId) -> DeclAttrBits {
     let mut bits = DeclAttrBits::empty();
-    let Some(attrs) = file.item_attrs.get(&item_idx) else {
-        return bits;
-    };
-    if attrs.is_empty() || crate::nominals::is_attr_eval_active(decl) {
-        return bits;
-    }
-    let scope = TypeEvalScope::new();
-    let Ok(obj) =
-        crate::nominals::eval_attr_list_to_object(exec, pt, file, Some(decl), attrs, &scope)
-    else {
-        return bits;
-    };
-    exec.comptime_services.register_decl_attr_object(decl, obj);
     if let TermData::ValRecord(entries) = pt.fcu.pool.view(obj) {
         let pairs: SmallVec<[(fcu::SymId, TermId); 8]> = entries.into_iter().collect();
         for (ksym, vterm) in pairs {
@@ -13134,11 +12826,6 @@ pub fn eval_item_attr_bits(
                     }
                     _ => {}
                 },
-                "__flurry_comptime_phase" => {
-                    if matches!(pt.fcu.pool.view(vterm), TermData::ValBool(true)) {
-                        bits |= DeclAttrBits::COMPTIME_PHASE;
-                    }
-                }
                 "__flurry_deprecated" => {
                     if matches!(pt.fcu.pool.view(vterm), TermData::ValBool(true)) {
                         bits |= DeclAttrBits::DEPRECATED;
@@ -13154,14 +12841,8 @@ pub fn eval_item_attr_bits(
                         bits |= DeclAttrBits::PIPELINE;
                     }
                 }
-                "__flurry_target_feature" => {
-                    let mut feats = Vec::new();
-                    if extract_target_feature_strings(&pt.fcu.pool, vterm, &mut feats)
-                        && !feats.is_empty()
-                    {
-                        pt.fcu.decls.set_target_features(decl, feats.join(","));
-                    }
-                }
+                "__flurry_direct_passing" => bits |= DeclAttrBits::DIRECT_PASSING,
+                "__flurry_volatile" => bits |= DeclAttrBits::VOLATILE,
                 "__flurry_pipeline_projection" => {
                     if let Some(cb_decl) = extract_pipeline_projection_decl(&pt.fcu.pool, vterm) {
                         pt.fcu.decls.set_pipeline_projection(decl, cb_decl);
@@ -16574,10 +16255,7 @@ fn storage_receiver_env(
         }
         Index(base, args) if args.len() == 1 => {
             let (ty, _) = storage_receiver_env(exec, pt, env, *base, budget - 1)?;
-            let tr = pt.fcu.protocols.index_trait.or_else(|| {
-                let sym = pt.fcu.pool.intern_sym(pt.tid, "Index");
-                lookup_module_or_prelude_export(pt, env.file.module, env.file.pkg, sym)
-            })?;
+            let tr = pt.fcu.protocols.trait_decl(fcu::BuiltinAttrId::LangIndex)?;
             let hdr = pt.ensure_trait_header(tr, exec).ok().copied()?;
             let member = fcu_tyres::decode_decl_slice(&pt.fcu.pool, hdr.members)
                 .into_iter()
@@ -17625,51 +17303,137 @@ pub fn is_type_linear(fcu: &Fcu, ty: TermId, _depth: u32) -> bool {
     fcu.requires_exact_use(ty, &[])
 }
 
-/// Extract an [`semantic_pool::AbiKind`] from a type-level attribute expression such as
-/// `attrs.abi(.c)`, `abi(.system)`, or `attrs.abi.c`.
-pub(crate) fn extract_type_abi_attr(
+/// Build and validate a foreign function type once the attribute expression
+/// has been evaluated by the same path used for declaration attachments.
+pub(crate) fn eval_foreign_fn_type(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
     file: &OwnedFileHir,
-    attr_expr: OwnedExprId,
-) -> Option<semantic_pool::AbiKind> {
-    match &file.expr(attr_expr).kind {
-        OwnedExprKind::Application(callee, args)
-        | OwnedExprKind::ExtendedApplication(callee, args)
-            if args.len() == 1 =>
-        {
-            let is_abi_callee = match &file.expr(*callee).kind {
-                OwnedExprKind::Projection(_, name)
-                | OwnedExprKind::UnresolvedIdent(name)
-                | OwnedExprKind::ResolvedDef { name, .. } => name == "abi",
-                OwnedExprKind::Path { segments: segs, .. } => {
-                    segs.last().is_some_and(|s| s.name == "abi")
-                }
-                _ => false,
-            };
-            if is_abi_callee && let OwnedArg::Positional(arg_e) = args[0] {
-                if let OwnedExprKind::Lit(OwnedLit::Symbol(s)) = &file.expr(arg_e).kind {
-                    return semantic_pool::AbiKind::from_sym_str(s);
-                }
+    target: OwnedExprId,
+    scope: &TypeEvalScope,
+    span: SourceSpan,
+    abi: semantic_pool::AbiKind,
+) -> ElabResult<TermId> {
+    let pool = &pt.fcu.pool;
+    let tid = pt.tid;
+    // A foreign variadic tail belongs to the call ABI, not to the fixed
+    // parameter list. Other function types use ordinary type elaboration.
+    let (head, result) = match &file.expr(target).kind {
+        OwnedExprKind::TyFnArrow(lhs, rhs) => (*lhs, Some(*rhs)),
+        _ => (target, None),
+    };
+    let (inner_ty, variadic) = if let OwnedExprKind::TyFn {
+        is_comptime: false,
+        is_nf: false,
+        is_pure,
+        is_unsafe,
+        params,
+    } = &file.expr(head).kind
+        && let Some((tail, fixed)) = params.split_last()
+        && matches!(tail.kind, OwnedTyParamKind::Variadic(..))
+    {
+        let mut fn_scope = scope.shifted_by(pool, tid, 1);
+        let mut specs = SmallVec::<[ParamSpec; 8]>::with_capacity(fixed.len());
+        for (i, param) in fixed.iter().enumerate() {
+            let (ty, sort) = elaborate_ty_param(exec, pt, file, param, &fn_scope)?;
+            specs.push(ParamSpec { ty, sort });
+            if let OwnedTyParamKind::PositionalDependencyCatched(name, _)
+            | OwnedTyParamKind::Optional(name, _, _) = &param.kind
+            {
+                let term = pool.intern_term(
+                    tid,
+                    &TermKey::Bound {
+                        depth: 0,
+                        index: i as u32,
+                        sort,
+                    },
+                );
+                fn_scope.params.push((name.clone(), None, term, ty, sort));
             }
-            None
         }
-        OwnedExprKind::Projection(base, name) => {
-            let is_abi_base = match &file.expr(*base).kind {
-                OwnedExprKind::Projection(_, bname)
-                | OwnedExprKind::UnresolvedIdent(bname)
-                | OwnedExprKind::ResolvedDef { name: bname, .. } => bname == "abi",
-                OwnedExprKind::Path { segments: segs, .. } => {
-                    segs.last().is_some_and(|s| s.name == "abi")
-                }
-                _ => false,
-            };
-            if is_abi_base {
-                return semantic_pool::AbiKind::from_sym_str(name);
+        let result = match result {
+            Some(rhs) => eval_type_expr(exec, pt, file, rhs, &fn_scope)?,
+            None => TermId::VOID,
+        };
+        let mut ty = pool.intern_term(
+            tid,
+            &TermKey::Function {
+                params: &specs,
+                result,
+            },
+        );
+        if *is_pure {
+            ty = pool.intern_term(tid, &TermKey::PureFunction(ty));
+        }
+        if *is_unsafe {
+            ty = pool.intern_term(tid, &TermKey::UnsafeFunction(ty));
+        }
+        (ty, true)
+    } else {
+        (eval_type_expr(exec, pt, file, target, scope)?, false)
+    };
+    let mut base = inner_ty;
+    let mut fn_parts: Option<(SmallVec<[ParamSpec; 8]>, TermId)> = None;
+    loop {
+        match pt.fcu.pool.view(base) {
+            TermData::PureFunction(inner) | TermData::UnsafeFunction(inner) => base = inner,
+            TermData::AbiFunction { .. } => {
+                return Err(sig_error(
+                    pt.fcu,
+                    pt.active_unit,
+                    file.file_id,
+                    span,
+                    "duplicate ABI annotation on function type",
+                ));
             }
-            None
+            TermData::Function { params, result, .. } => {
+                fn_parts = Some((params.iter().copied().collect(), result));
+                break;
+            }
+            _ => break,
         }
-        OwnedExprKind::ResolvedDef { name, .. } => semantic_pool::AbiKind::from_sym_str(name),
-        _ => None,
     }
+    if let Some((param_list, result)) = fn_parts {
+        let stripped = check_foreign_result(pt.fcu, pt.active_unit, file.file_id, span, result)?;
+        for p in &param_list {
+            if p.sort != Sort::Runtime {
+                return Err(sig_error(
+                    pt.fcu,
+                    pt.active_unit,
+                    file.file_id,
+                    span,
+                    "C ABI function pointer cannot take comptime parameters",
+                ));
+            }
+            check_foreign_abi_type(exec, pt, pt.active_unit, file.file_id, span, p.ty, false, 0)?;
+        }
+        check_foreign_abi_type(
+            exec,
+            pt,
+            pt.active_unit,
+            file.file_id,
+            span,
+            stripped,
+            true,
+            0,
+        )?;
+    } else {
+        return Err(sig_error(
+            pt.fcu,
+            pt.active_unit,
+            file.file_id,
+            span,
+            "ABI attribute requires a runtime function type",
+        ));
+    }
+    return Ok(pt.fcu.pool.intern_term(
+        tid,
+        &TermKey::AbiFunction {
+            abi,
+            variadic,
+            inner: inner_ty,
+        },
+    ));
 }
 
 /// Foreign entry points and function pointers have no Flurry evidence slots.
@@ -17933,11 +17697,7 @@ fn check_foreign_abi_type(
                                 "zero-sized struct cannot be passed or returned by value across C ABI",
                             )
                         } else if field_tys.len() > 1
-                            && !pt
-                                .fcu
-                                .decls
-                                .meta(decl)
-                                .is_some_and(|m| m.flags.contains(DeclFlags::C_ABI))
+                            && !pt.fcu.decls.checked_flags(decl).contains(DeclFlags::C_ABI)
                         {
                             reject(
                                 pt.fcu,

@@ -268,10 +268,10 @@ impl FunctionInfo {
     }
 }
 
-pub enum TraitPhaseKind {
-    runtime_only,
-    pure_comptime_only,
-    dual_phase_member,
+-- Each member keeps its own FunctionStage, independently of implementation syntax.
+pub enum TraitKind {
+    ordinary,
+    comptime_trait,
 }
 
 pub enum AssocItemKind {
@@ -312,7 +312,7 @@ impl AssocItemInfo {
 pub struct TraitInfo {
     raw_subject: Type,
     raw_visibility: Visibility,
-    raw_phase_kind: TraitPhaseKind,
+    raw_kind: TraitKind,
     raw_clauses: List<ClauseInfo>,
     raw_supertraits: List<Type>,
     raw_assoc_items: List<AssocItemInfo>,
@@ -330,8 +330,8 @@ impl TraitInfo {
         self.raw_visibility
     }
 
-    pub pure comptime fn phase_kind(self) -> TraitPhaseKind {
-        self.raw_phase_kind
+    pub pure comptime fn kind(self) -> TraitKind {
+        self.raw_kind
     }
 
     pub pure comptime fn clauses(self) -> List<ClauseInfo> {

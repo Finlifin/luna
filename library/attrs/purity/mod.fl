@@ -1,10 +1,12 @@
+use bindings.{Object, Symbol, bool, official_entry}
+
 {- Official runtime purity tier attributes (`__flurry_purity: Symbol`). -}
-pub const p0 = { __flurry_purity: .p0 }
-pub const p1 = { __flurry_purity: .p1 }
-pub const p2 = { __flurry_purity: .p2 }
-pub const p3 = { __flurry_purity: .p3 }
-pub const p4 = { __flurry_purity: .p4 }
-pub const p5 = { __flurry_purity: .p5 }
+pub const p0: Object = official_entry(Symbol, .__flurry_purity, .p0);
+pub const p1: Object = official_entry(Symbol, .__flurry_purity, .p1);
+pub const p2: Object = official_entry(Symbol, .__flurry_purity, .p2);
+pub const p3: Object = official_entry(Symbol, .__flurry_purity, .p3);
+pub const p4: Object = official_entry(Symbol, .__flurry_purity, .p4);
+pub const p5: Object = official_entry(Symbol, .__flurry_purity, .p5);
 
 {- Include the direct, read-only contents of *self among a trait method's value inputs. -}
-pub const value_receiver = { __flurry_value_receiver: true }
+pub const value_receiver: Object = official_entry(bool, .__flurry_value_receiver, true);

@@ -503,7 +503,7 @@ impl ComptimeBc {
     }
 }
 
-/// Thread-safe per-`DeclId` Tier-1 bytecode cache (`Send + Sync`, compiled at most once per decl).
+/// Thread-safe per-`DeclId` Tier-1 bytecode cache (`Send + Sync`, validated against the immutable body snapshot).
 pub struct BytecodeCache {
     entries: RwLock<FxHashMap<DeclId, Arc<ComptimeBc>>>,
 }
@@ -532,12 +532,22 @@ impl BytecodeCache {
         pool: &SemanticPool,
         tid: ThreadId,
     ) -> VmResult<Arc<ComptimeBc>> {
-        if let Some(existing) = self.entries.read().get(&decl).cloned() {
-            return Ok(existing);
+        if let Some(existing) = self.entries.read().get(&decl)
+            && Arc::ptr_eq(body, &existing.source_body)
+        {
+            return Ok(Arc::clone(existing));
         }
         let compiled = Arc::new(compile_body_ir(Arc::clone(body), pool, tid)?);
         let mut guard = self.entries.write();
-        Ok(Arc::clone(guard.entry(decl).or_insert(compiled)))
+        // Another worker may have published a different generation of the
+        // same declaration while we compiled. Always return our generation.
+        if let Some(existing) = guard.get(&decl)
+            && Arc::ptr_eq(body, &existing.source_body)
+        {
+            return Ok(Arc::clone(existing));
+        }
+        guard.insert(decl, Arc::clone(&compiled));
+        Ok(compiled)
     }
 
     pub fn len(&self) -> usize {

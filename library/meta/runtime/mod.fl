@@ -145,7 +145,7 @@ pub pure comptime fn cache_key(target_name: str, input_bytes: List<u8>) -> str {
 }
 
 {- Invoke a Flurry function across the Proposal 0002 Tier-1 deterministic flat-value boundary.
-   Freezes `input` into `FLV1`, checks the SHA-256 Early Cutoff cache, executes under a strict
+   Freezes `input` into `FLV1`, executes each request under its current
    fuel budget, and decodes the `FLV1` result into `Out`. -}
 pub comptime fn invoke_fn(target_fn: F, input: In, comptime Out: Type, .max_fuel: Integer = 1000000) -> !HostInvokeErr Out where F: Type, In: Type {
     let (status, out_bytes, msg) = bindings.runtime_invoke_fn(target_fn, input, max_fuel, Out);
@@ -162,7 +162,7 @@ pub comptime fn invoke_fn(target_fn: F, input: In, comptime Out: Type, .max_fuel
 }
 
 {- Invoke a Flurry runtime backend function with a compiler-issued verified `IIR.AccessToken`
-   across the Proposal 0002 Tier-1 deterministic fuel-bounded sandbox and SHA-256 Early Cutoff cache.
+   in the Proposal 0002 Tier-1 sandbox using the fuel supplied for this invocation.
    The target function accepts either `str` (the frozen IIR S-expr) or `meta.compilation.IIR.FuncSnapshot`
    and returns `str`, `void`, or `HostOutput`. -}
 pub comptime fn invoke(target_fn: F, access: IIR.AccessToken, .max_fuel: Integer = 1000000) -> !HostInvokeErr HostOutput where F: Type {

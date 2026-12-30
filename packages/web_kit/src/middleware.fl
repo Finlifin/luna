@@ -11,13 +11,13 @@
 use builtin.atomics.atomic_fetch_add;
 use std.prelude.*;
 
-^attrs.effects.direct_passing
 pub effect enum TraceOps {
+    ^attrs.effects.direct_passing
     trace_id() -> u64,
 }
 
-^attrs.effects.direct_passing
 pub effect enum AuthOps {
+    ^attrs.effects.direct_passing
     current_principal() -> str,
 }
 

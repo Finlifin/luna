@@ -62,7 +62,6 @@ pub use jit::{
 };
 pub use memo::{
     CustomEqBucketKey, CustomEqMemoTable, FormingKeyGuard, MemoDepStore, is_memo_eligible,
-    lookup_pure_memo, publish_pure_memo,
 };
 pub use reflection::HostLayoutWorld;
 pub use slots::{

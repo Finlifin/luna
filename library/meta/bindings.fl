@@ -639,6 +639,9 @@ pub pure comptime fn pattern_input_constant_as_raw(comptime T: Type, session_id:
 
 -- Package-private language-item declaration anchors (never re-exported).
 const lang_tuple_pattern_view: Object = .lang_tuple_pattern_view'builtin;
+const lang_comptime_list_pattern_view: Object = .lang_comptime_list_pattern_view'builtin;
+const lang_comptime_stable_list_pattern_view: Object = .lang_comptime_stable_list_pattern_view'builtin;
+const lang_comptime_hash: Object = .lang_comptime_hash'builtin;
 const lang_comptime_eq: Object = .lang_comptime_eq'builtin;
 const lang_comptime_ord: Object = .lang_comptime_ord'builtin;
 const lang_comptime_add: Object = .lang_comptime_add'builtin;

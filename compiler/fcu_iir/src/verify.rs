@@ -840,8 +840,8 @@ impl<'a> VerifyCtx<'a> {
                             && !self
                                 .fcu
                                 .decls
-                                .meta(decl)
-                                .is_some_and(|m| m.flags.contains(fcu::DeclFlags::C_ABI))
+                                .checked_flags(decl)
+                                .contains(fcu::DeclFlags::C_ABI)
                         {
                             return false;
                         }

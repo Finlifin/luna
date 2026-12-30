@@ -9,6 +9,6 @@ use meta.List;
     Uses Flurry's comptime value semantics (zero comptime pointers) and keeps
     the exact method name `load_config`.
 -}
-pub pure comptime trait ComptimeConfigLoad where format: Symbol {
+pub comptime trait ComptimeConfigLoad where format: Symbol {
     comptime fn load_config(bytes: List<u8>) -> !ConfigErr Self;
 }

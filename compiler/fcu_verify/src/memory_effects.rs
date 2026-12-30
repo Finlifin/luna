@@ -44,6 +44,13 @@ type ViewInputs = Vec<(ViewRoot<usize>, Projection)>;
 
 type ViewMemo = FxHashMap<(DeclId, SmallVec<[TermId; 2]>), Option<ViewInputs>>;
 
+/// Coordinates of a logical quote in the contract being consumed.
+struct QuoteArgument {
+    index: usize,
+    term: TermId,
+    signature: TermId,
+}
+
 struct SpecIrFrame<'a> {
     body: BodyIrRef<'a>,
     parent: Option<&'a SpecIrFrame<'a>>,
@@ -12254,6 +12261,68 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    // A contract numbers quotes among runtime parameters only. The member
+    // signature numbers all enclosing binders first, then the method's own
+    // parameters. Body IR stores the two groups separately and excludes Self.
+    fn quote_argument(
+        &self,
+        caller: BodyIrRef<'_>,
+        callee: ExprId,
+        decl: DeclId,
+        slot: usize,
+    ) -> Option<QuoteArgument> {
+        let fcu = self.pt.fcu;
+        let pool = &fcu.pool;
+        let sig = fcu.decls.sigs.get(decl.0)?;
+        let (index, _) = fcu_tyres::decode_param_decls(pool, sig.type_params)
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.sort == fcu::Sort::Runtime)
+            .nth(slot)?;
+        let term = match caller.expr_view(callee) {
+            ExprView::FunctionInstance {
+                declaration,
+                arguments,
+            } if declaration == decl => *pool.term_slice(arguments).get(index)?,
+            ExprView::TraitMethod {
+                interface,
+                member,
+                interface_arguments,
+                method_arguments,
+                subject,
+            } => {
+                let inputs = pool.term_slice(interface_arguments);
+                let witness;
+                let prefix = if member == decl {
+                    inputs.as_slice()
+                } else {
+                    // Ground dispatch can use an override's contract. Its
+                    // enclosing impl binders need not match the interface.
+                    let (owner, bindings) =
+                        fcu.closed_trait_witness(self.pt.tid, interface, subject.core, &inputs)?;
+                    if fcu.decls.meta(decl)?.parent.get() != Some(owner) {
+                        return None;
+                    }
+                    witness = bindings;
+                    witness.as_slice()
+                };
+                if let Some(&arg) = prefix.get(index) {
+                    arg
+                } else {
+                    *pool
+                        .term_slice(method_arguments)
+                        .get(index - prefix.len())?
+                }
+            }
+            _ => return None,
+        };
+        Some(QuoteArgument {
+            index,
+            term,
+            signature: sig.sig,
+        })
+    }
+
     fn rigid_env_slot(&self, decl: DeclId) -> Option<u32> {
         self.rigid_env_slot_for(self.body.header.decl, decl)
     }
@@ -13245,16 +13314,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                     let env_idx = idx - callee_param_count;
                     let pool = &self.pt.fcu.pool;
-                    if let ExprView::FunctionInstance { arguments, .. } =
-                        self.body.expr_view(callee_expr)
-                        && let Some(sig) = self.pt.fcu.decls.sigs.get(callee_decl.0)
-                        && let Some((tp_index, _)) =
-                            fcu_tyres::decode_param_decls(pool, sig.type_params)
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, p)| p.sort == fcu::Sort::Runtime)
-                                .nth(env_idx)
-                        && let Some(&term) = pool.term_slice(arguments).get(tp_index)
+                    if let Some(QuoteArgument {
+                        index: tp_index,
+                        term,
+                        signature,
+                    }) = self.quote_argument(self.body, callee_expr, callee_decl, env_idx)
                     {
                         match pool.view(term) {
                             semantic_pool::TermData::Rigid {
@@ -13275,7 +13339,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 sort: fcu::Sort::Runtime,
                             } => {
                                 let formals =
-                                    crate::provider::inspect_fn_signature(self.pt.fcu, sig.sig).0;
+                                    crate::provider::inspect_fn_signature(self.pt.fcu, signature).0;
                                 if let Some(caller_env) =
                                     formals.iter().zip(arg_exprs).find_map(|(&formal, &arg)| {
                                         self.carried_rigid_slot(
@@ -14523,26 +14587,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     // compact list of physical holes, possibly shared or elided.
                     let mut relocated = fp.clone();
                     let pool = &self.pt.fcu.pool;
-                    // Trait members store the same canonical clause inputs as
-                    // function instances. The receiver is not a clause input.
-                    let arguments = match self.body.expr_view(callee_expr) {
-                        ExprView::FunctionInstance { arguments, .. } => Some(arguments),
-                        ExprView::TraitMethod {
-                            member,
-                            method_arguments,
-                            ..
-                        } if member == callee_decl => Some(method_arguments),
-                        _ => None,
-                    };
-                    if let Some(arguments) = arguments
-                        && let Some(sig) = self.pt.fcu.decls.sigs.get(callee_decl.0)
-                        && let Some((index, _)) =
-                            fcu_tyres::decode_param_decls(pool, sig.type_params)
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, p)| p.sort == fcu::Sort::Runtime)
-                                .nth(fp.slot as usize)
-                        && let Some(&term) = pool.term_slice(arguments).get(index)
+                    if let Some(QuoteArgument {
+                        index,
+                        term,
+                        signature,
+                    }) =
+                        self.quote_argument(self.body, callee_expr, callee_decl, fp.slot as usize)
                     {
                         match pool.view(term) {
                             semantic_pool::TermData::Rigid {
@@ -14568,7 +14618,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 sort: fcu::Sort::Runtime,
                             } => {
                                 let formals =
-                                    crate::provider::inspect_fn_signature(self.pt.fcu, sig.sig).0;
+                                    crate::provider::inspect_fn_signature(self.pt.fcu, signature).0;
                                 if let Some(slot) =
                                     formals.iter().zip(arg_exprs).find_map(|(&formal, &arg)| {
                                         self.carried_rigid_slot(
@@ -16075,17 +16125,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     let mut resolved_deps = DepSet::new();
                     let mut resolved_from_term = false;
                     let mut physical_env_slot = edge.param_slot;
-                    if let ExprView::FunctionInstance { arguments, .. } =
-                        self.body.expr_view(callee_expr)
-                        && let Some(sig) = self.pt.fcu.decls.sigs.get(callee_decl.0)
-                        && let Some((index, _)) =
-                            fcu_tyres::decode_param_decls(&self.pt.fcu.pool, sig.type_params)
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, p)| p.sort == fcu::Sort::Runtime)
-                                .nth(edge.param_slot as usize)
-                        && let Some(&term) = self.pt.fcu.pool.term_slice(arguments).get(index)
-                    {
+                    if let Some(QuoteArgument { term, .. }) = self.quote_argument(
+                        self.body,
+                        callee_expr,
+                        callee_decl,
+                        edge.param_slot as usize,
+                    ) {
                         match self.pt.fcu.pool.view(term) {
                             semantic_pool::TermData::RuntimeGlobal(gid) => {
                                 resolved_from_term = true;
@@ -21755,21 +21800,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         args: &[(usize, ExprId)],
         slot: u32,
     ) -> Option<ViewRoot<ExprId>> {
-        let ExprView::FunctionInstance {
-            declaration,
-            arguments,
-        } = caller.expr_view(callee)
-        else {
-            return None;
-        };
         let fcu = self.pt.fcu;
-        let sig = fcu.decls.sigs.get(declaration.0)?;
-        let (index, _) = fcu_tyres::decode_param_decls(&fcu.pool, sig.type_params)
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.sort == fcu::Sort::Runtime)
-            .nth(slot as usize)?;
-        let term = *fcu.pool.term_slice(arguments).get(index)?;
+        let declaration = extract_direct_callee_decl(caller, callee)?;
+        let QuoteArgument {
+            index,
+            term,
+            signature,
+        } = self.quote_argument(caller, callee, declaration, slot as usize)?;
         match fcu.pool.view(term) {
             semantic_pool::TermData::RuntimeGlobal(gid) => Some(ViewRoot::GlobalStatic(
                 fcu.pool.global_runtime_info(gid)?.owner,
@@ -21789,7 +21826,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 {
                     return Some(ViewRoot::Input(actual));
                 }
-                let formals = crate::provider::inspect_fn_signature(fcu, sig.sig).0;
+                let formals = crate::provider::inspect_fn_signature(fcu, signature).0;
                 args.iter()
                     .find_map(|&(i, e)| {
                         self.carried_rigid_slot(
@@ -23188,7 +23225,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             self.resolve_trait_effect_spec_target(callee_expr, callee_decl, trait_effect_ord)?;
 
         let mut visiting = FxHashSet::default();
-        let mut acc = self.eval_ground_spec_effect_fn(spec_decl, &spec_type_args, &mut visiting, 0);
+        let mut acc = self.eval_ground_spec_effect_fn(spec_decl, &spec_type_args, &mut visiting);
         acc.bind_trait_effect(
             self.pt.fcu.pool.extra_slice(sig_data.result_guarantees),
             trait_effect_ord,
@@ -23611,9 +23648,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         spec_decl: DeclId,
         type_args: &[TermId],
         visiting: &mut FxHashSet<(DeclId, SmallVec<[TermId; 4]>)>,
-        depth: u32,
     ) -> SpecEffectAcc {
-        if depth > 12 {
+        // The active specialization chain limits nested calls. Expression
+        // nesting is local to each body: blocks and joins in a caller must
+        // not consume the budget of a delegated field or payload contract.
+        if visiting.len() > 12 {
             return SpecEffectAcc::system();
         }
         let key: (DeclId, SmallVec<[TermId; 4]>) = (spec_decl, type_args.into());
@@ -23661,7 +23700,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             &mut local_effects,
             &mut local_origins,
             visiting,
-            depth,
+            0,
         );
         visiting.remove(&key);
         res
@@ -24141,25 +24180,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 callee, arguments, ..
             } => {
                 let args: SmallVec<[ExprId; 4]> = arguments.iter().map(|a| a.value).collect();
-                self.eval_spec_effect_call(
-                    spec_body,
-                    callee,
-                    &args,
-                    local_origins,
-                    visiting,
-                    depth + 1,
-                )
+                self.eval_spec_effect_call(spec_body, callee, &args, local_origins, visiting)
             }
             ExprView::CallSimple { callee, arguments } => {
                 let args: SmallVec<[ExprId; 4]> = arguments.iter().collect();
-                self.eval_spec_effect_call(
-                    spec_body,
-                    callee,
-                    &args,
-                    local_origins,
-                    visiting,
-                    depth + 1,
-                )
+                self.eval_spec_effect_call(spec_body, callee, &args, local_origins, visiting)
             }
             _ => SpecEffectAcc::system(),
         }
@@ -24172,7 +24197,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         args: &[ExprId],
         local_origins: &FxHashMap<LocalIdx, SmallVec<[SpecViewOrigin; 2]>>,
         visiting: &mut FxHashSet<(DeclId, SmallVec<[TermId; 4]>)>,
-        depth: u32,
     ) -> SpecEffectAcc {
         let fcu = self.pt.fcu;
         // 1. Built-in `verification` atomic effect constructors (`read`, `write`, `modify`, ...).
@@ -24398,7 +24422,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             _ => return SpecEffectAcc::system(),
         };
 
-        let sub_acc = self.eval_ground_spec_effect_fn(sub_decl, &sub_type_args, visiting, depth);
+        let sub_acc = self.eval_ground_spec_effect_fn(sub_decl, &sub_type_args, visiting);
         if sub_acc.has_system {
             return SpecEffectAcc::system();
         }
@@ -25292,7 +25316,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     .find(|&m| fcu.decls.meta(m).is_some_and(|meta| meta.name == name))
                     .unwrap_or(tr_member);
                 let mut visiting = FxHashSet::default();
-                let mut acc = self.eval_ground_spec_effect_fn(spec_decl, &[], &mut visiting, 0);
+                let mut acc = self.eval_ground_spec_effect_fn(spec_decl, &[], &mut visiting);
                 if acc.bind_trait_effect(words, ord).is_none() {
                     acc = SpecEffectAcc::empty();
                 }
@@ -25369,7 +25393,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     smallvec::smallvec![self_ty]
                 };
                 let mut visiting = FxHashSet::default();
-                let acc = self.eval_ground_spec_effect_fn(spec_decl, &spec_args, &mut visiting, 0);
+                let acc = self.eval_ground_spec_effect_fn(spec_decl, &spec_args, &mut visiting);
                 self.declared_trait_effect = Some(acc);
                 self.declared_trait_effect_spec_decl = Some(spec_decl);
             }

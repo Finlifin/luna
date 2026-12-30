@@ -1,5 +1,6 @@
+use bindings.{Object, official_entry}
+
 {- Attribute values are ordinary comptime data checked by their consumers. -}
-use bindings.Object;
 
 pub mod codegen;
 pub mod compilation;
@@ -15,12 +16,10 @@ pub mod version;
 
 pub use calling_convention.constructors.abi;
 pub use mem.volatile;
-pub use staging.phase.comptime_phase;
 pub use version.{deprecated, experimental, stable, stable_since}
 
 pub pure comptime fn metadata(data: Object) -> Object {
-    let wrapper = { __flurry_metadata: data }
-    wrapper
+    official_entry(Object, .__flurry_metadata, data)
 }
 
 pub mod packed {
@@ -28,12 +27,13 @@ pub mod packed {
 }
 
 pub mod pattern {
-    pub const stable = { __flurry_pattern_stable: true }
+    use .bindings.{Object, bool, official_entry}
+
+    pub const stable: Object = official_entry(bool, .__flurry_pattern_stable, true);
 }
 
 pub mod prelude {
     pub use .abi;
-    pub use .comptime_phase;
     pub use .deprecated;
     pub use .experimental;
     pub use .metadata;

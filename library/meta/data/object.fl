@@ -19,7 +19,7 @@ use bindings.{
     type_name,
 }
 use builtin.{
-    ExtendedVariadicCollector,
+    ComptimeExtendedVariadicCollector,
     Integer,
     Range,
     RangeFrom,
@@ -622,8 +622,8 @@ impl Object {
     }
 }
 
-comptime impl ExtendedVariadicCollector for Object {
-    comptime fn comptime_extended_variadic_collect(properties: Ps) -> Object where Ps {
+comptime impl ComptimeExtendedVariadicCollector for Object {
+    comptime fn extended_variadic_collect(properties: Ps) -> Object where Ps {
         if Ps == Object {
             return properties;
         }

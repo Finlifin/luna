@@ -1,4 +1,16 @@
 use bindings.{
+    lang_comptime_concat_pattern_view,
+    lang_comptime_list_pattern_view_endless,
+    lang_comptime_map_pattern_view,
+    lang_comptime_range_pattern_view,
+    lang_comptime_stable_concat_pattern_view,
+    lang_comptime_stable_list_pattern_view_endless,
+    lang_comptime_stable_map_pattern_view,
+    lang_comptime_stable_range_pattern_view,
+    lang_comptime_stable_struct_pattern_view,
+    lang_comptime_stable_variant_pattern_view,
+    lang_comptime_struct_pattern_view,
+    lang_comptime_variant_pattern_view,
     lang_concat_pattern_view,
     lang_list_pattern_view,
     lang_list_pattern_view_endless,
@@ -44,21 +56,6 @@ pub trait ListPatternView {
     unsafe fn list_pattern_view_get_element(*self, comptime index: usize) -> Element;
 
     fn list_pattern_view_rest(*self, comptime start: usize) -> &Self.as(ListPatternView).rest_view(self) Rest;
-
-    ^attrs.comptime_phase
-    assoc ElementComptime: Type;
-
-    ^attrs.comptime_phase
-    assoc RestComptime: Type = Self;
-
-    ^attrs.comptime_phase
-    comptime fn list_pattern_view_get_len_comptime(self) -> usize;
-
-    ^attrs.comptime_phase
-    comptime fn list_pattern_view_get_element_comptime(self, index: usize) -> ElementComptime;
-
-    ^attrs.comptime_phase
-    comptime fn list_pattern_view_rest_comptime(self, start: usize) -> RestComptime;
 }
 
 {-
@@ -87,18 +84,16 @@ pub trait ListPatternViewEndless {
     fn list_pattern_view_get_element(*self, comptime index: usize) -> Element;
 
     fn list_pattern_view_rest(*self, comptime start: usize) -> &Self.as(ListPatternViewEndless).rest_view(self) Rest;
+}
 
-    ^attrs.comptime_phase
-    assoc ElementComptime: Type;
+^lang_comptime_list_pattern_view_endless
+pub comptime trait ComptimeListPatternViewEndless {
+    assoc Element: Type;
+    assoc Rest: Type = Self;
 
-    ^attrs.comptime_phase
-    assoc RestComptime: Type = Self;
+    comptime fn list_pattern_view_get_element(self, index: usize) -> Element;
 
-    ^attrs.comptime_phase
-    comptime fn list_pattern_view_get_element_comptime(self, index: usize) -> ElementComptime;
-
-    ^attrs.comptime_phase
-    comptime fn list_pattern_view_rest_comptime(self, start: usize) -> RestComptime;
+    comptime fn list_pattern_view_rest(self, start: usize) -> Rest;
 }
 
 {-
@@ -108,6 +103,9 @@ pub trait ListPatternViewEndless {
 -}
 ^lang_stable_list_pattern_view_endless
 pub unsafe trait StableListPatternViewEndless :- ListPatternViewEndless {}
+
+^lang_comptime_stable_list_pattern_view_endless
+pub comptime unsafe trait ComptimeStableListPatternViewEndless :- ComptimeListPatternViewEndless {}
 
 {-
     Unified range endpoint descriptor used by `RangePatternView` to cover all
@@ -122,23 +120,24 @@ pub enum RangeEnd where T {
 }
 
 {-
-    Range pattern view protocol (single-trait two-phase).
+    Range pattern view protocol.
     Runtime context invokes `range_pattern_view_contains` with `*self` and
     `RangeEnd<Bound>`; comptime context invokes
-    `range_pattern_view_contains_comptime` with `self` and
-    `RangeEnd<BoundComptime>`.
+    `range_pattern_view_contains` with `self` and
+    `RangeEnd<Bound>`.
 -}
 ^lang_range_pattern_view
 pub trait RangePatternView {
     assoc Bound: Type = Self;
 
     fn range_pattern_view_contains(*self, start: RangeEnd<Bound>, end: RangeEnd<Bound>) -> bool;
+}
 
-    ^attrs.comptime_phase
-    assoc BoundComptime: Type = Self;
+^lang_comptime_range_pattern_view
+pub comptime trait ComptimeRangePatternView {
+    assoc Bound: Type = Self;
 
-    ^attrs.comptime_phase
-    comptime fn range_pattern_view_contains_comptime(self, start: RangeEnd<BoundComptime>, end: RangeEnd<BoundComptime>) -> bool;
+    comptime fn range_pattern_view_contains(self, start: RangeEnd<Bound>, end: RangeEnd<Bound>) -> bool;
 }
 
 {-
@@ -150,9 +149,12 @@ pub trait RangePatternView {
 ^lang_stable_range_pattern_view
 pub unsafe trait StableRangePatternView :- RangePatternView {}
 
+^lang_comptime_stable_range_pattern_view
+pub comptime unsafe trait ComptimeStableRangePatternView :- ComptimeRangePatternView {}
+
 {-
     Sequence concatenation (`++`) pattern view. Supports prefix and suffix
-    splitting on borrowed receivers in both runtime and comptime phases.
+    splitting with runtime borrowing or comptime value references.
 -}
 ^lang_concat_pattern_view
 pub trait ConcatPatternView {
@@ -165,18 +167,16 @@ pub trait ConcatPatternView {
 
     fn concat_pattern_view_strip_prefix(*self, part: Part) -> &Self.as(ConcatPatternView).rest_view(self) ?Rest;
     fn concat_pattern_view_strip_suffix(*self, part: Part) -> &Self.as(ConcatPatternView).rest_view(self) ?Rest;
+}
 
-    ^attrs.comptime_phase
-    assoc PartComptime: Type;
+^lang_comptime_concat_pattern_view
+pub comptime trait ComptimeConcatPatternView {
+    assoc Part: Type;
+    assoc Rest: Type = Self;
 
-    ^attrs.comptime_phase
-    assoc RestComptime: Type = Self;
+    comptime fn concat_pattern_view_strip_prefix(self, part: Part) -> ?Rest;
 
-    ^attrs.comptime_phase
-    comptime fn concat_pattern_view_strip_prefix_comptime(self, part: PartComptime) -> ?RestComptime;
-
-    ^attrs.comptime_phase
-    comptime fn concat_pattern_view_strip_suffix_comptime(self, part: PartComptime) -> ?RestComptime;
+    comptime fn concat_pattern_view_strip_suffix(self, part: Part) -> ?Rest;
 }
 
 {-
@@ -185,6 +185,9 @@ pub trait ConcatPatternView {
 -}
 ^lang_stable_concat_pattern_view
 pub unsafe trait StableConcatPatternView :- ConcatPatternView {}
+
+^lang_comptime_stable_concat_pattern_view
+pub comptime unsafe trait ComptimeStableConcatPatternView :- ComptimeConcatPatternView {}
 
 pure comptime fn comptime_matches_bytes_at(haystack: str, needle: str, start: u64, needle_length: u64) -> bool {
     let length = str_byte_length_comptime(haystack);
@@ -246,11 +249,11 @@ impl ConcatPatternView for str {
 
 unsafe impl StableConcatPatternView for str {}
 
-comptime impl ConcatPatternView for str {
-    assoc PartComptime: Type = str;
-    assoc RestComptime: Type = str;
+comptime impl ComptimeConcatPatternView for str {
+    assoc Part: Type = str;
+    assoc Rest: Type = str;
 
-    comptime fn concat_pattern_view_strip_prefix_comptime(self, part: str) -> ?str {
+    pure comptime fn concat_pattern_view_strip_prefix(self, part: str) -> ?str {
         let total = str_byte_length_comptime(self);
         let plen = str_byte_length_comptime(part);
         if plen > total or not comptime_matches_bytes_at(self, part, 0, plen) {
@@ -259,7 +262,7 @@ comptime impl ConcatPatternView for str {
         str_slice_comptime(self, plen, total)
     }
 
-    comptime fn concat_pattern_view_strip_suffix_comptime(self, part: str) -> ?str {
+    pure comptime fn concat_pattern_view_strip_suffix(self, part: str) -> ?str {
         let total = str_byte_length_comptime(self);
         let plen = str_byte_length_comptime(part);
         if plen > total {
@@ -273,7 +276,7 @@ comptime impl ConcatPatternView for str {
     }
 }
 
-comptime unsafe impl StableConcatPatternView for str {}
+comptime unsafe impl ComptimeStableConcatPatternView for str {}
 
 {-
     Open/dynamic key-value map pattern view.
@@ -287,12 +290,13 @@ pub trait MapPatternView {
     assoc FieldType: pure comptime fn(Symbol) -> Type;
 
     fn map_pattern_view_get(*self, comptime property: Symbol) -> ?FieldType(property);
+}
 
-    ^attrs.comptime_phase
-    assoc FieldTypeComptime: pure comptime fn(Symbol) -> Type;
+^lang_comptime_map_pattern_view
+pub comptime trait ComptimeMapPatternView {
+    assoc FieldType: pure comptime fn(Symbol) -> Type;
 
-    ^attrs.comptime_phase
-    comptime fn map_pattern_view_get_comptime(self, property: Symbol) -> ?FieldTypeComptime(property);
+    comptime fn map_pattern_view_get(self, property: Symbol) -> ?FieldType(property);
 }
 
 {-
@@ -301,6 +305,9 @@ pub trait MapPatternView {
 -}
 ^lang_stable_map_pattern_view
 pub unsafe trait StableMapPatternView :- MapPatternView {}
+
+^lang_comptime_stable_map_pattern_view
+pub comptime unsafe trait ComptimeStableMapPatternView :- ComptimeMapPatternView {}
 
 {-
     Fixed-schema structure pattern view where every valid field is guaranteed
@@ -311,12 +318,13 @@ pub trait StructPatternView {
     assoc FieldType: pure comptime fn(Symbol) -> Type;
 
     fn struct_pattern_view_get(*self, comptime field: Symbol) -> FieldType(field);
+}
 
-    ^attrs.comptime_phase
-    assoc FieldTypeComptime: pure comptime fn(Symbol) -> Type;
+^lang_comptime_struct_pattern_view
+pub comptime trait ComptimeStructPatternView {
+    assoc FieldType: pure comptime fn(Symbol) -> Type;
 
-    ^attrs.comptime_phase
-    comptime fn struct_pattern_view_get_comptime(self, field: Symbol) -> FieldTypeComptime(field);
+    comptime fn struct_pattern_view_get(self, field: Symbol) -> FieldType(field);
 }
 
 {-
@@ -326,8 +334,11 @@ pub trait StructPatternView {
 ^lang_stable_struct_pattern_view
 pub unsafe trait StableStructPatternView :- StructPatternView {}
 
+^lang_comptime_stable_struct_pattern_view
+pub comptime unsafe trait ComptimeStableStructPatternView :- ComptimeStructPatternView {}
+
 {-
-    Tagged / virtual-variant pattern view protocol (single-trait two-phase).
+    Tagged / virtual-variant pattern view protocol.
     Enables data-oriented handles (e.g. `NodeIndex<quote ir: *IR>`) and custom
     tagged representations to be destructured with `.tag`, `.tag(p0, p1, ...)`,
     and `.tag { field: pat, ... }` syntax without requiring an AoS enum layout.
@@ -351,18 +362,16 @@ pub trait VariantPatternView {
 
     fn variant_pattern_view_tag(*self) -> Tag;
     fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag);
+}
 
-    ^attrs.comptime_phase
-    assoc TagComptime: Type;
+^lang_comptime_variant_pattern_view
+pub comptime trait ComptimeVariantPatternView {
+    assoc Tag: Type;
+    assoc View: pure comptime fn(Symbol) -> Type;
 
-    ^attrs.comptime_phase
-    assoc ViewComptime: pure comptime fn(Symbol) -> Type;
+    comptime fn variant_pattern_view_tag(self) -> Tag;
 
-    ^attrs.comptime_phase
-    comptime fn variant_pattern_view_tag_comptime(self) -> TagComptime;
-
-    ^attrs.comptime_phase
-    comptime fn variant_pattern_view_payload_comptime(self, tag: Symbol) -> ViewComptime(tag);
+    comptime fn variant_pattern_view_payload(self, tag: Symbol) -> View(tag);
 }
 
 {-
@@ -373,6 +382,9 @@ pub trait VariantPatternView {
 -}
 ^lang_stable_variant_pattern_view
 pub unsafe trait StableVariantPatternView :- VariantPatternView {}
+
+^lang_comptime_stable_variant_pattern_view
+pub comptime unsafe trait ComptimeStableVariantPatternView :- ComptimeVariantPatternView {}
 
 {-
     Zero-overhead optional niche protocol (`OptionCase`).

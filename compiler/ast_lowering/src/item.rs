@@ -242,14 +242,6 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
 
             // Attribute-wrapped definitions
             NodeKind::Attribute | NodeKind::AttributeSetTrue => {
-                if kind == NodeKind::AttributeSetTrue
-                    && self.ast.get_node_kind(children[0]) == Some(NodeKind::Id)
-                    && self.node_to_ident(children[0]).name.as_str()
-                        == "__flurry_kw_comptime_only_trait"
-                    && self.ast.get_node_kind(children[1]) == Some(NodeKind::TraitDef)
-                {
-                    return self.lower_trait_def(children[1], true, false);
-                }
                 // Keyword modifiers are syntax. Attribute expressions retain
                 // their lexical owner and go through ordinary evaluation below.
                 let mut cursor = node;
@@ -287,10 +279,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                         ImplementationPhase::Runtime
                     };
                     match self.ast.get_node_kind(cursor) {
-                        Some(NodeKind::TraitDef)
-                            if modifiers.is_unsafe && !modifiers.is_comptime =>
-                        {
-                            return self.lower_trait_def(cursor, false, true);
+                        Some(NodeKind::TraitDef) => {
+                            return self.lower_trait_def(
+                                cursor,
+                                modifiers.is_comptime,
+                                modifiers.is_unsafe,
+                            );
                         }
                         Some(NodeKind::DeriveDef | NodeKind::NamedDeriveDef) => {
                             return self.lower_derive_request(cursor, phase, modifiers.is_unsafe);

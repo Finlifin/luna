@@ -9,8 +9,7 @@
 //!    and equal-precision ambiguity rejection (`COHERENCE_OVERLAP` on `Pair<T, T>` vs `Pair<A, B>`).
 //! 4. Builtin-package impl exemption (`PackageFlags::BUILTIN_IMPL_EXEMPT`) vs user-package orphan
 //!    rejection, plus non-exempt duplicate overlap rejection in builtin packages.
-//! 5. Two-phase protocol trait (`^attrs.comptime_phase`) comptime/runtime selection & missing-phase
-//!    detection, plus `pure comptime trait` cross-source priority in comptime context.
+//! 5. Bidirectional trait source priority and independent implementation selection.
 //! 6. `LocalImplOverlay`, `MountedNamedImpls`, and `DepGraph` `Dependee::ImplSet` / `BlanketImplSet`
 //!    / `InherentSet` / `TraitAssoc` edge recording on `PerThread`.
 //! 7. Runtime-dependent `quote .allocator` default (`DefaultAllocator.default` -> `RuntimeGlobal(0)`)
@@ -892,88 +891,16 @@ fn builtin_package_impl_exemption_and_user_orphan_rejection() {
     ));
 }
 
-// ── Test 5: Two-Phase Protocol Traits & `pure comptime trait` Priority ──────
+// ── Test 5: Independent trait identity and bidirectional priority ──
 
 #[test]
-fn two_phase_protocol_trait_and_pure_comptime_trait_priority() {
+fn independent_traits_prefer_matching_group_and_fall_back_both_ways() {
     let fcu = Fcu::new(1);
     let (pkg, root_mod) = add_pkg(&fcu, "std", PackageFlags::BUILTIN_IMPL_EXEMPT);
     let tid = ThreadId::MAIN;
-
-    // A. Single trait with `^attrs.comptime_phase`: separate Runtime and Comptime impls!
-    let trait_view = add_decl(
-        &fcu,
-        pkg,
-        root_mod,
-        DeclKind::Trait,
-        DeclFlags::empty(),
-        "PatternView",
-    );
-    fcu.decls.sigs.publish(
-        trait_view.0,
-        empty_sig(TermId::TYPE, DeclAttrBits::COMPTIME_PHASE),
-    );
-
-    let impl_view_rt = add_decl(
-        &fcu,
-        pkg,
-        root_mod,
-        DeclKind::Impl,
-        DeclFlags::empty(),
-        "impl_view_rt",
-    );
-    fcu.decls.impls.publish(
-        impl_view_rt.0,
-        ImplHeaderData {
-            trait_decl: trait_view,
-            subject: TermId::STR,
-            type_params: ExtraSlice::EMPTY,
-            clauses: ExtraSlice::EMPTY,
-            phase: ImplPhase::Runtime,
-            named_impl: OptSymId::NONE,
-            assoc_recipes: ExtraSlice::EMPTY,
-            methods: ExtraSlice::EMPTY,
-        },
-    );
-    let impl_view_ct = add_decl(
-        &fcu,
-        pkg,
-        root_mod,
-        DeclKind::Impl,
-        DeclFlags::IS_COMPTIME,
-        "impl_view_ct",
-    );
-    fcu.decls.impls.publish(
-        impl_view_ct.0,
-        ImplHeaderData {
-            trait_decl: trait_view,
-            subject: TermId::STR,
-            type_params: ExtraSlice::EMPTY,
-            clauses: ExtraSlice::EMPTY,
-            phase: ImplPhase::Comptime,
-            named_impl: OptSymId::NONE,
-            assoc_recipes: ExtraSlice::EMPTY,
-            methods: ExtraSlice::EMPTY,
-        },
-    );
-
     let str_head = type_head_key_of_term(&fcu.pool, TermId::STR);
-    fcu.impl_index
-        .publish_bucket(trait_view, str_head, vec![impl_view_rt, impl_view_ct]);
-    fcu.impl_index.freeze();
-
-    // Runtime + Comptime impls on the SAME type do NOT overlap!
     let mut no_ptc = NoPtcOracle;
     let mut budget = Budget::default();
-    let coh = check_bucket_coherence(
-        &fcu,
-        tid,
-        &[impl_view_rt, impl_view_ct],
-        &mut no_ptc,
-        &mut budget,
-    );
-    assert!(coh.is_coherent());
-
     let mut pt = fcu.per_thread(tid);
     let bump = BumpArena::new();
     let mut arena = InferenceArena::new(&bump);
@@ -982,40 +909,6 @@ fn two_phase_protocol_trait_and_pure_comptime_trait_priority() {
     let qctx = ImplQueryContext::new(&overlay, &named);
     let caps = CapabilityEnv::new();
     let q_str = arena.frozen(TypeRef::from_closed(TermId::STR));
-
-    // Runtime query selects `impl_view_rt`; Comptime query selects `impl_view_ct`!
-    match select_impl(
-        &mut pt,
-        &mut arena,
-        &qctx,
-        &caps,
-        trait_view,
-        q_str,
-        &[],
-        QueryPhase::Runtime,
-        &mut no_ptc,
-        &mut budget,
-    ) {
-        ImplSelection::Selected(s) => assert_eq!(s.impl_decl, impl_view_rt),
-        other => panic!("expected runtime phase impl, got {other:?}"),
-    }
-    match select_impl(
-        &mut pt,
-        &mut arena,
-        &qctx,
-        &caps,
-        trait_view,
-        q_str,
-        &[],
-        QueryPhase::Comptime,
-        &mut no_ptc,
-        &mut budget,
-    ) {
-        ImplSelection::Selected(s) => assert_eq!(s.impl_decl, impl_view_ct),
-        other => panic!("expected comptime phase impl, got {other:?}"),
-    }
-
-    // B. `pure comptime trait ComptimeEq` preferred over runtime `Eq` in comptime context!
     let trait_eq_rt = add_decl(
         &fcu,
         pkg,
@@ -1033,12 +926,12 @@ fn two_phase_protocol_trait_and_pure_comptime_trait_priority() {
         pkg,
         root_mod,
         DeclKind::Trait,
-        DeclFlags::IS_COMPTIME | DeclFlags::IS_PURE,
-        "ComptimeEq",
+        DeclFlags::IS_COMPTIME,
+        "Describe",
     );
     fcu.decls.sigs.publish(
         trait_eq_ct.0,
-        empty_sig(TermId::TYPE, DeclAttrBits::PURE_COMPTIME),
+        empty_sig(TermId::TYPE, DeclAttrBits::empty()),
     );
 
     let impl_eq_rt = add_decl(
@@ -1056,7 +949,7 @@ fn two_phase_protocol_trait_and_pure_comptime_trait_priority() {
             subject: TermId::STR,
             type_params: ExtraSlice::EMPTY,
             clauses: ExtraSlice::EMPTY,
-            phase: ImplPhase::Both,
+            phase: ImplPhase::Runtime,
             named_impl: OptSymId::NONE,
             assoc_recipes: ExtraSlice::EMPTY,
             methods: ExtraSlice::EMPTY,
@@ -1089,7 +982,27 @@ fn two_phase_protocol_trait_and_pure_comptime_trait_priority() {
         .publish_bucket(trait_eq_ct, str_head, vec![impl_eq_ct]);
     fcu.impl_index.freeze();
 
-    // Comptime unqualified lookup prefers `ComptimeEq` over `Eq`!
+    for (context, source, expected) in [
+        (QueryPhase::Runtime, trait_eq_ct, impl_eq_ct),
+        (QueryPhase::Comptime, trait_eq_rt, impl_eq_rt),
+    ] {
+        let result = select_member_trait_source(
+            &mut pt,
+            &mut arena,
+            &qctx,
+            &caps,
+            &[source, source],
+            q_str,
+            context,
+            &mut no_ptc,
+            &mut budget,
+        );
+        assert!(
+            matches!(result, MemberSourceSelection::Selected { trait_id, selected } if trait_id == source && selected.impl_decl == expected)
+        );
+    }
+
+    // Comptime lookup prefers Describe over Eq.
     match select_member_trait_source(
         &mut pt,
         &mut arena,
@@ -2088,7 +2001,7 @@ fn local_overlay_named_mounts_parameter_routing_and_super_trait_capabilities() {
 }
 
 #[test]
-fn issue_0025_two_phase_shared_coherence_missing_phase_and_closure_subject() {
+fn independent_specialization_coherence_and_closure_subject() {
     let fcu = Fcu::new(1);
     let (pkg, root_mod) = add_pkg(&fcu, "app", PackageFlags::empty());
     let tid = ThreadId::MAIN;
@@ -2164,7 +2077,7 @@ fn issue_0025_two_phase_shared_coherence_missing_phase_and_closure_subject() {
     );
     let one_ty_param = encode_param_decls(pool, tid, &[ParamDecl::ty()]);
 
-    // C25-A: Cross-phase equal-precision overlap `Pair<TagA, T>` (Runtime) vs `Pair<U, TagB>` (Comptime).
+    // Equal precision overlap inside one declaration is still a conflict.
     let impl_a_rt = add_decl(
         &fcu,
         pkg,
@@ -2186,22 +2099,22 @@ fn issue_0025_two_phase_shared_coherence_missing_phase_and_closure_subject() {
             methods: ExtraSlice::EMPTY,
         },
     );
-    let impl_b_ct = add_decl(
+    let impl_b_rt = add_decl(
         &fcu,
         pkg,
         root_mod,
         DeclKind::Impl,
-        DeclFlags::IS_COMPTIME,
-        "impl_pair_b_ct",
+        DeclFlags::empty(),
+        "impl_pair_b_rt",
     );
     fcu.decls.impls.publish(
-        impl_b_ct.0,
+        impl_b_rt.0,
         ImplHeaderData {
             trait_decl: trait_dual,
             subject: pair_u_b,
             type_params: one_ty_param,
             clauses: ExtraSlice::EMPTY,
-            phase: ImplPhase::Comptime,
+            phase: ImplPhase::Runtime,
             named_impl: OptSymId::NONE,
             assoc_recipes: ExtraSlice::EMPTY,
             methods: ExtraSlice::EMPTY,
@@ -2209,13 +2122,21 @@ fn issue_0025_two_phase_shared_coherence_missing_phase_and_closure_subject() {
     );
     let mut no_ptc = NoPtcOracle;
     let mut budget = Budget::default();
-    let coh = check_bucket_coherence(&fcu, tid, &[impl_a_rt, impl_b_ct], &mut no_ptc, &mut budget);
+    let coh = check_bucket_coherence(&fcu, tid, &[impl_a_rt, impl_b_rt], &mut no_ptc, &mut budget);
     assert!(
         !coh.is_coherent(),
-        "cross-phase equal-precision overlap `Pair<TagA, T>` vs `Pair<U, TagB>` must conflict"
+        "equal-precision overlap `Pair<TagA, T>` vs `Pair<U, TagB>` must conflict"
     );
 
-    // Complementary same-head phases `impl Dual for T` + `comptime impl Dual for T` are coherent.
+    let other_trait = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Trait,
+        DeclFlags::IS_COMPTIME,
+        "Describe",
+    );
+    // Same head under a different definition has independent coherence.
     let impl_blanket_rt = add_decl(
         &fcu,
         pkg,
@@ -2248,7 +2169,7 @@ fn issue_0025_two_phase_shared_coherence_missing_phase_and_closure_subject() {
     fcu.decls.impls.publish(
         impl_blanket_ct.0,
         ImplHeaderData {
-            trait_decl: trait_dual,
+            trait_decl: other_trait,
             subject: bound0,
             type_params: one_ty_param,
             clauses: ExtraSlice::EMPTY,
@@ -2267,11 +2188,10 @@ fn issue_0025_two_phase_shared_coherence_missing_phase_and_closure_subject() {
     );
     assert!(
         coh_ok.is_coherent(),
-        "complementary same-head phases must be coherent"
+        "separate definitions must be coherent"
     );
 
-    // C25-B: Specialized runtime `impl Dual for i32` lacks comptime phase -> MUST return
-    // `MissingPhase` rather than falling back to blanket `comptime impl Dual for T`.
+    // An ordinary specialization has no effect on another definition.
     let impl_i32_rt = add_decl(
         &fcu,
         pkg,
@@ -2299,7 +2219,9 @@ fn issue_0025_two_phase_shared_coherence_missing_phase_and_closure_subject() {
         vec![impl_i32_rt],
     );
     fcu.impl_index
-        .publish_blankets(trait_dual, vec![impl_blanket_rt, impl_blanket_ct]);
+        .publish_blankets(trait_dual, vec![impl_blanket_rt]);
+    fcu.impl_index
+        .publish_blankets(other_trait, vec![impl_blanket_ct]);
     fcu.impl_index.freeze();
 
     let mut pt = fcu.per_thread(tid);
@@ -2311,30 +2233,26 @@ fn issue_0025_two_phase_shared_coherence_missing_phase_and_closure_subject() {
     let caps = CapabilityEnv::new();
     let q_i32 = arena.frozen(TypeRef::from_closed(TermId::I32));
 
-    let sel = select_impl(
-        &mut pt,
-        &mut arena,
-        &qctx,
-        &caps,
-        trait_dual,
-        q_i32,
-        &[],
-        QueryPhase::Comptime,
-        &mut no_ptc,
-        &mut budget,
-    );
-    assert!(
-        matches!(
-            sel,
-            ImplSelection::MissingPhase {
-                matching_impl,
-                required: QueryPhase::Comptime,
-                available: ImplPhase::Runtime,
-                ..
-            } if matching_impl == impl_i32_rt
-        ),
-        "expected MissingPhase for specialized `impl Dual for i32`, got {sel:?}"
-    );
+    for (definition, expected) in [(trait_dual, impl_i32_rt), (other_trait, impl_blanket_ct)] {
+        for phase in [QueryPhase::Comptime, QueryPhase::Runtime] {
+            let sel = select_impl(
+                &mut pt,
+                &mut arena,
+                &qctx,
+                &caps,
+                definition,
+                q_i32,
+                &[],
+                phase,
+                &mut no_ptc,
+                &mut budget,
+            );
+            assert!(
+                matches!(&sel, ImplSelection::Selected(s) if s.impl_decl == expected),
+                "{sel:?}"
+            );
+        }
+    }
 
     // C25-D: Closure types cannot be the subject of user impls AND user blanket impls are
     // excluded when queried on a closure subject.

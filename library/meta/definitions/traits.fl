@@ -36,14 +36,14 @@ pure comptime fn format_assoc_item(item: AssocItemSpec) -> str {
 }
 
 {-
-    Transactional draft builder for runtime and `pure comptime` traits.
+    Transactional draft builder for ordinary and `comptime` traits.
     Publishes structured associated items and method signatures directly through
     `bindings.BuildTrait`. `to_source()` renders display text only.
 -}
 pub struct TraitBuilder {
     name: Symbol,
     visibility: Visibility,
-    is_pure_comptime: bool,
+    is_comptime: bool,
     clauses: List<ClauseSpec>,
     supertraits: List<Type>,
     assoc_items: List<AssocItemSpec>,
@@ -52,11 +52,11 @@ pub struct TraitBuilder {
 }
 
 impl TraitBuilder {
-    pub pure comptime fn new(name: Symbol, .is_pure_comptime: bool = false) -> Self {
+    pub pure comptime fn new(name: Symbol, .is_comptime: bool = false) -> Self {
         Self {
             name: name,
             visibility: Visibility.package,
-            is_pure_comptime: is_pure_comptime,
+            is_comptime: is_comptime,
             clauses: [],
             supertraits: [],
             assoc_items: [],
@@ -70,7 +70,7 @@ impl TraitBuilder {
 
     pub pure comptime fn visibility(self) -> Visibility = self.visibility;
 
-    pub pure comptime fn is_pure_comptime(self) -> bool = self.is_pure_comptime;
+    pub pure comptime fn is_comptime(self) -> bool = self.is_comptime;
 
     pub pure comptime fn supertraits(self) -> List<Type> = self.supertraits;
 
@@ -211,10 +211,10 @@ impl TraitBuilder {
         return error BuildErr.DuplicateMethod while has_duplicate_symbols(method_names);
     }
 
-    {- Render a validated `trait` or `pure comptime trait` declaration as canonical Flurry display source. -}
+    {- Render a validated `trait` or `comptime trait` declaration as canonical Flurry display source. -}
     pub pure comptime fn to_source(self) -> !BuildErr str {
         self.validate()!;
-        let stage_kw = if self.is_pure_comptime { "pure comptime " } else { "" }
+        let stage_kw = if self.is_comptime { "comptime " } else { "" }
         var body = "";
         for item in self.assoc_items {
             body = body ++ format_assoc_item(item);
@@ -235,7 +235,7 @@ impl TraitBuilder {
 
     pub comptime fn TryBuild(self) -> !BuildErr Type {
         self.validate()!;
-        bindings.BuildTrait(self.name, self.is_pure_comptime, self.supertraits, self.assoc_items, self.method_sigs)
+        bindings.BuildTrait(self.name, self.is_comptime, self.supertraits, self.assoc_items, self.method_sigs)
     }
 
     pub comptime fn Build(self) -> !BuildErr Type {

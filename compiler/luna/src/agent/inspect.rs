@@ -1936,7 +1936,6 @@ fn decl_attrs_to_strings(attrs: DeclAttrBits) -> Vec<&'static str> {
         (DeclAttrBits::COLD, "cold"),
         (DeclAttrBits::NO_MANGLE, "no_mangle"),
         (DeclAttrBits::EXPORT_C, "export_c"),
-        (DeclAttrBits::COMPTIME_PHASE, "comptime_phase"),
         (DeclAttrBits::PURE_COMPTIME, "pure_comptime"),
         (DeclAttrBits::VERIFIED, "verified"),
         (DeclAttrBits::TRACK_CALLER, "track_caller"),

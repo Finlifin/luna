@@ -14,8 +14,8 @@ use std.os.linux;
 use std.prelude.*;
 use sys.{LinuxErrno, UringErr}
 
-^attrs.effects.direct_passing
 pub effect enum UringContextOps {
+    ^attrs.effects.direct_passing
     reactor_ctx() -> usize,
 }
 

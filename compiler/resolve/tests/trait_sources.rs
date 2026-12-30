@@ -93,7 +93,7 @@ fn ordinary_declarations_and_live_locals_shadow_outer_trait_names() {
 #[test]
 fn explicit_reexports_and_globs_preserve_identity_and_do_not_duplicate_names() {
     with_source(
-        "mod provider {pub pure comptime trait Protocol {}} mod bridge {pub use provider.Protocol;} mod client {use provider.*; use bridge.*;}",
+        "mod provider {pub comptime trait Protocol {}} mod bridge {pub use provider.Protocol;} mod client {use provider.*; use bridge.*;}",
         |resolver, client| {
             let plan = resolver.visible_trait_sources(client, DUMMY_SP);
             assert_eq!(plan.names.len(), 1);

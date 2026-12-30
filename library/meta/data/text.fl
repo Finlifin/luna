@@ -39,13 +39,13 @@ use numeric.bindings as num_bindings;
     consistent target-independent `u64` byte-length / offset / count domain
     aligned with `builtin.TextBytes` across all methods.
 -}
-pub pure comptime trait ComptimeFromStr {
+pub comptime trait ComptimeFromStr {
     assoc Err: Type;
 
     comptime fn from_str(input: str) -> !Err Self;
 }
 
-pub pure comptime trait ComptimeTextBytes {
+pub comptime trait ComptimeTextBytes {
     pure comptime fn byte_length(self) -> u64;
     pure comptime fn len(self) -> u64;
     pure comptime fn byte(self, index: u64) -> ?u8;

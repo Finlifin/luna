@@ -16,7 +16,7 @@ use bitflags::bitflags;
 use body_ir::{BodyIr, BodyIrBudget};
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
-use semantic_pool::{OpenInstanceKey, SemanticPool};
+use semantic_pool::{BuiltinAttrId, OpenInstanceKey, SemanticPool};
 use smallvec::SmallVec;
 
 use crate::decl_table::ChunkedOnceSlab;
@@ -1479,11 +1479,13 @@ impl Default for RefinementPool {
 /// Immutable language-item and protocol bindings resolved during `Fcu` initialization.
 #[derive(Clone, Debug, Default)]
 pub struct Protocols {
+    // A conflict cannot be resolved by a later registration or a different
+    // mounting order. Aliases of one declaration are idempotent.
+    trait_anchors: FxHashMap<BuiltinAttrId, Option<DeclId>>,
     pub iterator_trait: Option<DeclId>,
     pub into_iterator_trait: Option<DeclId>,
     pub comptime_iterator_trait: Option<DeclId>,
     pub comptime_into_iterator_trait: Option<DeclId>,
-    pub index_trait: Option<DeclId>,
     pub union_view: Option<DeclId>,
     pub empty_view: Option<DeclId>,
     pub carried_view: Option<DeclId>,
@@ -1496,27 +1498,10 @@ pub struct Protocols {
     pub send_trait: Option<DeclId>,
     pub sync_trait: Option<DeclId>,
     pub option_case_trait: Option<DeclId>,
-    pub variadic_collector_trait: Option<DeclId>,
-    pub extended_variadic_collector_trait: Option<DeclId>,
-    pub try_variadic_collector_trait: Option<DeclId>,
     pub implicit_passing_trait: Option<DeclId>,
     pub call_context_type: Option<DeclId>,
     pub call_description_type: Option<DeclId>,
-    pub list_pattern_trait: Option<DeclId>,
-    pub stable_list_pattern_trait: Option<DeclId>,
-    pub list_pattern_endless_trait: Option<DeclId>,
-    pub stable_list_pattern_endless_trait: Option<DeclId>,
     pub range_end_type: Option<DeclId>,
-    pub range_pattern_trait: Option<DeclId>,
-    pub stable_range_pattern_trait: Option<DeclId>,
-    pub concat_pattern_trait: Option<DeclId>,
-    pub stable_concat_pattern_trait: Option<DeclId>,
-    pub map_pattern_trait: Option<DeclId>,
-    pub stable_map_pattern_trait: Option<DeclId>,
-    pub struct_pattern_trait: Option<DeclId>,
-    pub stable_struct_pattern_trait: Option<DeclId>,
-    pub variant_pattern_trait: Option<DeclId>,
-    pub stable_variant_pattern_trait: Option<DeclId>,
     pub tuple_pattern_trait: Option<DeclId>,
     pub code_binding_type: Option<DeclId>,
     pub expr_code_type: Option<DeclId>,
@@ -1563,6 +1548,40 @@ pub struct Protocols {
     pub comptime_ord_trait: Option<DeclId>,
     pub comptime_eq_trait: Option<DeclId>,
     pub builtin_implementation_packages: BTreeSet<PackageId>,
+}
+
+impl Protocols {
+    pub fn bind_trait(&mut self, id: BuiltinAttrId, decl: DeclId) {
+        let binding = self.trait_anchors.entry(id).or_insert(Some(decl));
+        if *binding != Some(decl) {
+            *binding = None;
+        }
+    }
+
+    pub fn trait_decl(&self, id: BuiltinAttrId) -> Option<DeclId> {
+        self.trait_anchors.get(&id).copied().flatten()
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+
+    #[test]
+    fn independent_trait_bindings_keep_aliases_and_reject_conflicting_owners() {
+        let mut p = Protocols::default();
+        let rt = BuiltinAttrId::LangListPatternView;
+        let ct = BuiltinAttrId::LangComptimeListPatternView;
+        p.bind_trait(rt, DeclId(1));
+        assert_eq!(p.trait_decl(ct), None);
+        p.bind_trait(ct, DeclId(2));
+        p.bind_trait(ct, DeclId(2));
+        assert_eq!(p.trait_decl(ct), Some(DeclId(2)));
+        p.bind_trait(ct, DeclId(3));
+        p.bind_trait(ct, DeclId(2));
+        assert_eq!(p.trait_decl(ct), None);
+        assert_eq!(p.trait_decl(rt), Some(DeclId(1)));
+    }
 }
 
 /// Exact integer domain kind preserved by [`BuildFeatureValue`] across configuration

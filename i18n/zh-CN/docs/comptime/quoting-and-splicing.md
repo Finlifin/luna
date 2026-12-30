@@ -58,7 +58,7 @@ lift_type -> lift expr
 
 ### `Splice` 是普通的 runtime 方法
 
-理解 Flurry 跨阶段值传递最关键的一点在于：**`Splice.splice` 属于默认 runtime phase 的普通 runtime 方法**，而非 `comptime fn`。
+理解 Flurry 跨阶段值传递最关键的一点在于：**`Splice.splice` 属于普通 trait 的运行时方法**，而非 `comptime fn`。
 
 ```flurry
 trait Splice {
@@ -120,7 +120,7 @@ trait Splice {
 | 维度 | 普通值 `Splice` | CMTT 代码引用与拼接（`'(...)` / `~<...>`） |
 | --- | --- | --- |
 | 源值性质 | 编译期数据值（数值、字符串、配置结构体等） | 带上下文类型 `<Γ \|- T>` 的程序片段 |
-| 转换协议 | 名义 `trait Splice`（runtime phase 方法） | 内置模态类型规则与上下文替换 |
+| 转换协议 | 名义 `trait Splice`（运行时方法） | 内置模态类型规则与上下文替换 |
 | 表面语法 | 出现在 runtime 值位置时按协议接入 | 显式引用 `'(...)` 与显式拼接 `~<...>` |
 | 典型用途 | 把编译期算出的查找表、常量、配置对象交付给运行时 | 生成带绑定、控制流或特化表达式的目标代码 |
 
@@ -216,7 +216,7 @@ impl Splice for CounterInit {
 | 关联规范 | 交互关系 |
 | --- | --- |
 | [字面量](../basics/literals.md) | 规定 `Integer`、`Float` 与字符串字面量在两阶段中的形成规则与目标数值域推导 |
-| [Trait 的 comptime/runtime 两相](./the-comptime-phases-of-traits.md) | 阐明为何 `Splice` 属于默认 runtime phase，即使其形参带有 `comptime data: Self` |
+| [独立的 comptime trait](./the-comptime-phases-of-traits.md) | 阐明为何 `Splice.splice` 是普通运行时方法，即使其形参带有 `comptime data: Self` |
 | [CMTT](../cmtt/index.md) | 规定带上下文模态类型 `<Γ \|- T>` 的代码引用 `'(...)` 与拼接 `~<...>`，独立于普通值 `Splice` |
 | [Inline 与 quote fn](../functions/inline-and-quote.md) | 规定参数化代码接入与 `implicit quote` 上下文捕获，不将 `quote fn` 混同为 `comptime fn` |
 

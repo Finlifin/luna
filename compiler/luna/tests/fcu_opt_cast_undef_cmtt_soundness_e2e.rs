@@ -1129,6 +1129,52 @@ fn main() -> i32 { run(true) + run(false) }
 }
 
 #[test]
+fn generator_resolves_dependent_payload_types_before_checking_quotes() {
+    let source = r#"use std.prelude.*;
+
+enum Message { empty, pair(i32, i32) }
+
+fn sum(m: *Message) -> i32 {
+    const variant = Message.variant(.pair) match {
+        v? => v,
+        null => meta.compilation.err("missing variant"),
+    }
+    const code: < src: *Message |- i32 > = do {
+        const fields = variant.fields();
+        var acc: < src: *Message |- i32 > = '(0i32);
+        inline for i in 0..fields.len() {
+            const field = fields.get(i) match {
+                f? => f,
+                null => meta.compilation.err("missing field"),
+            }
+            let prev: < src: *Message |- i32 > = acc;
+            acc = '(~[src = src]<prev> + (field.ptr(src) match {
+                p? => p.*,
+                null => 0i32,
+            }));
+        }
+        acc
+    }
+    ~[src = m]<code>
+}
+
+pub fn main() -> i32 {
+    let a = Message.empty;
+    let b = Message.pair(4i32, 9i32);
+    sum(a.ref) + sum(b.ref)
+}
+"#;
+    for level in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("payload_fragment", source, level), 13);
+    }
+    assert_check_rejects(
+        "non_optional_fragment",
+        &source.replace("field.ptr(src) match", "0i32 match"),
+        &["E2236"],
+    );
+}
+
+#[test]
 fn generator_selects_open_fragment_at_specialization() {
     let source = r#"use std.prelude.*;
 
@@ -1884,6 +1930,9 @@ pub fn main() -> i32 {
 }
 "#;
     for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
-        assert_eq!(build_and_run_opt("quote_inner_closure_return", positive, opt), 42);
+        assert_eq!(
+            build_and_run_opt("quote_inner_closure_return", positive, opt),
+            42
+        );
     }
 }

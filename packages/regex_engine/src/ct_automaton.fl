@@ -75,7 +75,7 @@ impl CtNfaBuilder {
         CtNfaBuilder { nodes: parsed.nodes, children: parsed.children, insts: [], ok: parsed.ok, err_msg: parsed.err_msg }
     }
 
-    pure comptime fn emit(self, inst: CtNfaInst) -> usize {
+    comptime fn emit(self, inst: CtNfaInst) -> usize {
         let pc = self.insts.len().as(usize);
         if pc >= CT_MAX_NFA_INSTS {
             if self.ok {
@@ -88,7 +88,7 @@ impl CtNfaBuilder {
         pc
     }
 
-    pure comptime fn patch(self, pc: usize, inst: CtNfaInst) {
+    comptime fn patch(self, pc: usize, inst: CtNfaInst) {
         if self.ok and pc < self.insts.len().as(usize) {
             self.insts.set(pc.as(Integer), inst) match {
                 _! => {},
@@ -97,7 +97,7 @@ impl CtNfaBuilder {
         }
     }
 
-    pure comptime fn emit_node(self, node_id: usize) {
+    comptime fn emit_node(self, node_id: usize) {
         if not self.ok {
             return;
         }

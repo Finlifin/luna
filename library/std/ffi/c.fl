@@ -623,7 +623,7 @@ pure comptime fn format_arg_list(count: Integer) -> str {
     - Weak symbols (`.weak = true`) use `ExternalWeakLinkage` and expose a safe
       nullable function-pointer accessor returning `?FnTy`.
 -}
-pub pure comptime fn StaticLink(...paths: meta.List<str>, ...symbols: meta.Map<Symbol, Any>) -> !LinkErr Type {
+pub comptime fn StaticLink(...paths: meta.List<str>, ...symbols: meta.Map<Symbol, Any>) -> !LinkErr Type {
     return error LinkErr.InvalidDescriptor while paths.len() == 0;
     for lib_path in paths {
         meta.link_library(lib_path);
@@ -749,7 +749,7 @@ pub pure comptime fn StaticLink(...paths: meta.List<str>, ...symbols: meta.Map<S
     - Return types of `c.Ptr<T>` / `c.ConstPtr<T>` are wrapped in `?c.Ptr<T>` /
       `?c.ConstPtr<T>` with automatic null checks by default.
 -}
-pub pure comptime fn DynamicLink(..._ignore: Tuple<>, ...symbols: meta.Map<Symbol, Any>) -> !LinkErr Type {
+pub comptime fn DynamicLink(..._ignore: Tuple<>, ...symbols: meta.Map<Symbol, Any>) -> !LinkErr Type {
     let entries = symbols.entries();
     var descs: meta.List<FunctionDescriptor> = [];
     var sym_names: meta.List<str> = [];

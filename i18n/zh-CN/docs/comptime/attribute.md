@@ -103,8 +103,18 @@ comptime fn reused_metadata() -> meta.Object {
    - `configuration`（`.id expr`）始终属于**直接容纳它的外层定义或模块**，而不属于紧随其后的某个字段、变体或子定义。
    - 以 `multi` 规则解析的列表（例如参数列表、结构体字段列表、枚举变体列表）在每个元素前都接受任意层数的属性链，嵌套列表独立应用此规则，没有固定的属性前缀层数上限。每一层前缀都修饰同一个紧随其后的元素，而非整份列表。具体解析边界与实参示例见[源码准备、解析与 HIR](../compilation/syntax-and-hir.md)。
 3. **前端 HIR 保留契约**：前端为定义、函数参数、struct 字段、enum variant（含子 enum）及 record variant 字段上的多层前缀属性保留结构化 HIR 表达式、源码范围、目标定义与词法 owner，并在 HIR 中按同一目标的应用顺序记录。文件模块、嵌套模块和定义体内的 `configuration` 同样保留配置键、完整值表达式和所属目标；`configuration` 不建立运行时字段或子定义，且同一目标的内部配置在记录顺序上先于前缀属性。成员属性不会误附着到其所属外层类型，载荷与声明顺序也不会因属性包装而丢失。
-4. **普通词法名称解析**：属性表达式严格遵循[普通名称解析](../code-organization/scope-and-paths.md)。表达式中的标识符按原词法作用域绑定。内置包 `attrs` 提供官方属性构造接口，用户既可以写完整路径（如 `^attrs.abi(.c)`），也可以经普通 `use` 引入局部别名（如 `use attrs.comptime_phase;` 后写 `^comptime_phase`）。属性位置不会为 `attrs` 开设额外的隐式优先搜索路径，也不会把 `attrs` 的拼写当作绕过名称解析的特殊指令。
+4. **普通词法名称解析**：属性表达式严格遵循[普通名称解析](../code-organization/scope-and-paths.md)。表达式中的标识符按原词法作用域绑定。内置包 `attrs` 提供官方属性构造接口，用户既可以写完整路径（如 `^attrs.abi(.c)`），也可以经普通 `use` 引入局部别名（如 `use attrs.abi;` 后写 `^abi(.c)`）。属性位置不会为 `attrs` 开设额外的隐式优先搜索路径，也不会把 `attrs` 的拼写当作绕过名称解析的特殊指令。
 5. **结构与语义分离**：生成一个带有某个键的 `meta.Object`，不会凭空赋予该键影响布局、优化或代码生成的能力。每个键允许附着的目标种类、合法值域以及生效语义，均由对应消费功能的契约明确规定。所有 Flurry 官方属性键的 `__flurry_*` 前缀规范、集中登记与禁止裸附规则见[官方属性键集中规范](./official-attribute-keys.md)。
+
+### 每处附着求值一次
+
+在固定语义请求中，按目标、替换、词法绑定和构建输入，对每个到达的附着点求值一次。两个书写位置分别求值。别名和再导出保持值，不复制附着。未被读取或被覆盖的条目也必须通过检查。跨文件模块先应用文件配置，再应用模块声明的前缀。遵循普通调用的求值顺序、移动、清理和分支选择规则。
+
+保存目标的有序条目及其来源，只有顶层条目参与附着。反射和官方检查共用这份序列。
+
+- `target'attribute` 返回本地快照。保留全部位置条目和每个具名键的最后一次出现，维持幸存项的相对顺序。因此 `a₁, b, a₂` 得到 `b, a₂`。快照排除父级策略和推断的默认值，再次附着只传递幸存条目。
+- 每个官方契约依据全部出现位置和适用的父级事实检查一次，供验证、布局、调用、优化与发码共用。例如模块栈帧上限为 128 时，局部上限 64 合法，最终上限为 64。局部上限 256 在生成代码前即报错。
+- 泛型残余义务在替换后、发布实例前完成检查。追踪实际执行的函数体、读取项、父级策略和目标能力版本。若前缀请求依赖自身结果的布局，报告依赖环。等待、取消和失败均不能解释为空对象。仅提交成功的事务可以发布诊断和效应。
 
 ### 多个前缀属性的应用顺序
 
@@ -121,7 +131,7 @@ comptime fn reused_metadata() -> meta.Object {
 fn annotated() {}
 ```
 
-应用过程分为两步：先应用内侧对象得到 `{ some_attr: 2, note: "inner" }`，再应用外侧对象覆盖 `some_attr` 并保留 `note`，最终合并结果为 `{ some_attr: 1, note: "inner", tag: "outer" }`。这一方向让“外层包装或宏注入的覆写属性”自然优先生效，而内层声明的默认元数据作为基础保留。
+应用过程分为两步：先应用内侧对象得到 `{ some_attr: 2, note: "inner" }`，再应用外侧对象覆盖 `some_attr` 并保留 `note`，最终合并结果为 `{ note: "inner", some_attr: 1, tag: "outer" }`。这一方向让“外层包装或宏注入的覆写属性”自然优先生效，而内层声明的默认元数据作为基础保留。
 
 ### Configuration、合并优先级与属性读取
 
@@ -171,7 +181,7 @@ fn identity(value: u32) -> u32 {
 
 `attrs.abi(.c)` 为运行时函数附着 C 调用约定属性（函数声明与 ABI 契约详见[定义、调用与返回](../functions/calls-and-returns.md#函数-abi)）。
 
-该构造器本身只是 `attrs` 包中一个普通的 `pure comptime fn`，接收 `Symbol` 参数并返回携带 `__flurry_abi` 键的 `meta.Object`。用户可以像普通函数一样通过 `use` 为其建立别名。Elaboration 阶段消费该键时，校验目标必须为 runtime 函数、约定符号为 `.c` 且效应行为空；LLVM 后端随后为受支持的具体签名生成 C 入口，并在跨语言边界对未处理的控制转移触发 trap。
+`attrs.abi` 通过普通编译期调用构造官方条目。运行时函数和函数类型可指定目标平台支持的约定，须检查空效应行与 FFI 可表示性。结构体和联合体仅接受 `.c` 表示，聚合布局单独检查。
 
 ### 直接提供并读取用户自定义元数据
 
@@ -269,7 +279,7 @@ fn log_event(^{ redact: false } code: u32) -> u32 {
 ```
 
 在上述声明中：
-- `AuditRecord` 合并后的元数据为 `{ schema_ver: 2, domain: "billing" }`（外侧前缀属性覆盖内部 `.schema_ver 1`，保留 `.domain "billing"`）；
+- `AuditRecord` 合并后的元数据为 `{ domain: "billing", schema_ver: 2 }`（外侧前缀属性覆盖内部 `.schema_ver 1`，保留 `.domain "billing"`）；
 - `^{ pii: true }` 与 `^{ masked: true }` 仅附着到 `account_id` 字段，不会泄漏到 `AuditRecord` 或 `amount_cents`；
 - `Event.failed` 变体携带 `severity: 3`，而其内部字段 `code` 独立携带 `indexed: true`。
 
@@ -387,27 +397,27 @@ fn bad_runtime_object(obj: meta.Object) -> meta.Object {
 2. **保序保留**：严格保持同一目标上各前缀属性的源码嵌套次序（以及每个对象字面量内部条目的原始顺序），禁止在收集阶段按键名排序或提前去重。
 3. **独立作用域绑定**：属性表达式按所在词法位置执行普通名称解析，不把成员属性误归属到外层容器，也不为 `attrs` 插入特权查找逻辑。
 4. **编译时求值与类型检查**：按 comptime 求值规则计算每个属性表达式。若求值失败、遇到非冻结错误或结果类型不是 `meta.Object`，立即报告编译错误。
-5. **合并与交付**：将内部 `configuration` 与前缀属性对象序列交付给合并操作，把最终合并映射提供给 `'attribute` 反射查询及各官方／用户消费者。
-6. **消费者校验与双源诊断**：各属性消费者独立验证自己负责的键的值域、目标种类和互斥约束，再驱动后续分析。诊断信息须同时指向属性附着位置与受影响的目标声明。
+5. **反射**。从有序条目生成本地快照。
+6. **契约检查**。各域集中检查一次并共享结果，保留附着来源与目标位置供诊断使用。
 
 实现中必须保持 `configuration` 与普通 `property` 的语义区分：前者写入所属外层定义的元数据表，后者只是当前对象字面量或命名调用中的键值对。
 
 ### 属性合并算法
 
-合并算法的输入为两部分：一是目标内部 `configuration` 已求值生成的映射表 `configuration`，二是按源码从外到内排列的前缀属性对象序列 `objects`。以下伪代码仅规定最终映射的应用与覆盖语义，不额外限定各属性表达式本身的调度顺序：
+配置按源码顺序排列，前缀对象按从内到外排列，每个对象内部维持原始次序。反向标记胜者后恢复原序，散列表实现的期望时间和空间均为 $O(K)$，其中 $K$ 为条目总数。
 
 ```text
 merge_attributes(configuration, objects):
-    result = copy_map(configuration)
-    for object in reverse(objects):
-        for (key, value) in object.entries:
-            result[key] = value
-    return result
+    entries = concat(configuration, flatten(reverse(objects)))
+    seen = set()
+    retained = []
+    for entry in reverse(entries):
+        if entry.positional or entry.key not in seen:
+            retained.append(entry)
+            if entry.named:
+                seen.add(entry.key)
+    return reverse(retained)
 ```
-
-- **单对象内重复键**：由于对象内 `entries` 按源码顺序保存，内层循环从前向后写入，同一对象内后出现的同名键覆盖先出现的同名键。
-- **跨前缀属性**：外层循环通过 `reverse(objects)` 从最内侧属性走向最外侧属性，确保源码中最外侧提供该键的对象胜出；未被任何前缀属性覆盖的键保留 `configuration` 提供的初始值。
-- **时间与空间复杂度**：若 `configuration` 与所有前缀属性对象的条目总数为 $K$，采用散列表实现时合并的期望时间复杂度为 $O(K)$，结果占用空间与去重后的不同键数量成正比；各属性表达式自身的 comptime 求值代价另行计入执行预算。
 
 ### 诊断要求与边界检查清单
 

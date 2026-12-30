@@ -85,14 +85,9 @@ fn scale_weights(rows: *TupleSoa<u64, f32>, factor: f32) {
 }
 ```
 
-### 2.2 Applying the Same Principle to Comptime / Runtime Two-Phase Protocols
+### 2.2 Independent protocols
 
-Do not force every trait into a single two-phase pattern. Choose the representation based on **whether users invoke the trait's methods directly**:
-
-- **User-facing methods called directly in both stages** (such as `Eq`, `Hash`, `Ord`, `OptionalOps`, and `Display`):
-  - Provide a **dual-track** design: a runtime `Trait` paired with a `pure comptime trait ComptimeTrait`.
-  - Keep method names identical across both tracks (never invent `comptime_` prefixes). In comptime contexts, member resolution automatically prioritizes the `pure comptime trait` implementation.
-  - Because `comptime` has no pointers, `pure comptime trait` methods take `self` by value-reference semantics rather than `*self`.
+Separate runtime and comptime contracts when they require different operations or receiver semantics. Keep corresponding method names identical. Comptime methods receive `self` by value reference.
 
   ```flurry
   -- Runtime track
@@ -101,25 +96,12 @@ Do not force every trait into a single two-phase pattern. Choose the representat
   }
 
   -- Comptime track: same method name, value-reference `self`
-  pub pure comptime trait ComptimeEq {
+  pub comptime trait ComptimeEq {
       comptime fn eq(self, other: Self) -> bool;
   }
   ```
 
-- **Compiler-internal protocols not called directly by users** (such as pattern views `ListView` / `RangeView` or variadic collectors `VariadicCollector`):
-  - Prefer a **single-trait two-phase** design: declare comptime-phase members on the same trait using `^attrs.comptime_phase`, fulfilled separately by runtime `impl` and compile-time `comptime impl`. The compiler automatically dispatches to the phase matching the evaluation context.
-
-  ```flurry
-  pub trait RangeView {
-      assoc Elem: Type;
-      fn contains(*self, value: *Elem) -> bool;
-
-      ^attrs.comptime_phase
-      comptime fn contains_comptime(self, value: Elem) -> bool;
-  }
-  ```
-
-See [Two-Phase Traits](../comptime/the-comptime-phases-of-traits.md) for the complete resolution and coherence rules of both strategies.
+The same rule applies to compiler protocols. `VariadicCollector` needs runtime temporary storage while `ComptimeVariadicCollector` receives a pack directly. Bind a separate builtin ID for each supported context. See [independent comptime traits](../comptime/the-comptime-phases-of-traits.md).
 
 ---
 
@@ -244,7 +226,7 @@ Before stabilizing a public module or package interface, verify five quick check
 | --- | --- |
 | Parameter placement | Are all mandatory, non-inferable types declared as positional `comptime T: Type` parameters instead of `<T>` clauses? |
 | Concept orthogonality | Do distinct indexing or reflection models have separate first-class types rather than one overloaded interface? |
-| Phase selection | Do user-called dual-stage traits use dual-track `pure comptime trait`, and compiler-internal protocols use `^attrs.comptime_phase`? |
+| Stage selection | Do implementation and derivation kinds match their trait, with an explicit execution stage for each method? |
 | Coherence and derivation | Are external types adapted via `newtype` + `.as(View)`, and do open `Symbol` protocols avoid global default derives? |
 | Incremental build boundary | Are heavy `impl` bodies separated via package-private `impl:name` + `impl use`, and is `lib.fl` limited to re-exports? |
 
@@ -257,7 +239,7 @@ Flurry's package ecosystem is deliberately stratified into three layers with str
 | Tier | Location | Permitted Contents | Prohibited Contents |
 | --- | --- | --- | --- |
 | **Tier 1 (Six Builtin Packages)** | `library/{builtin, meta, build, attrs, std, verification}` | Compiler-coupled primitives, metaprogramming core, official `^attrs.*` (`__flurry_*`), build interfaces, and the core standard library | Unrelated high-level protocol engines or domain-specific codecs |
-| **Tier 2 (Official Thin Protocol Packages)** | `ecosystem/*` | Parameterized traits, two-phase / dual-track comptime contracts, thin `effect` declarations, domain `*Err` enums, pure value descriptors, and domain-prefixed attributes (e.g., `{ serialization_rename: ... }`) | Concrete engines, state machines, lookup-table drivers, implicit global allocation, or occupying reserved `__flurry_*` keys |
+| **Tier 2 (Official Thin Protocol Packages)** | `ecosystem/*` | Parameterized traits, independent comptime contracts, thin `effect` declarations, domain `*Err` enums, pure value descriptors, and domain-prefixed attributes (e.g., `{ serialization_rename: ... }`) | Concrete engines, state machines, lookup-table drivers, implicit global allocation, or occupying reserved `__flurry_*` keys |
 | **Tier 3 (Concrete Implementation Packages)** | `packages/*` and community packages | High-throughput engines, named derivation strategies, SIMD kernels, and algebraic effect handlers | Any compiler privilege (strictly zero special-casing; equal footing with user code) |
 
 ### Practical Boundary Example: Tier 2 Protocol vs. Tier 3 Engine

@@ -135,7 +135,7 @@ impl Float {
 }
 
 comptime impl ComptimeEq for Float {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self.bits_f64 == other.bits_f64
     }
 }

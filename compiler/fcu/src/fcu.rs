@@ -1218,15 +1218,27 @@ impl Fcu {
             .copied()
     }
 
+    /// The definition fixes the implementation form independently of the
+    /// calling expression and each member's function signature.
+    pub fn trait_impl_kind(&self, trait_decl: DeclId) -> crate::ImplPhase {
+        if self.decls.meta(trait_decl).is_some_and(|m| {
+            m.kind == crate::DeclKind::Trait && m.flags.contains(crate::DeclFlags::IS_COMPTIME)
+        }) {
+            crate::ImplPhase::Comptime
+        } else {
+            crate::ImplPhase::Runtime
+        }
+    }
+
     /// Match `impl_decl`'s `hdr.subject` against a closed target type `ty`, returning the
-    /// bound ground substitution arguments if the subject matches (skipping named / comptime impls).
+    /// bound ground substitution arguments if the subject matches (skipping named and mismatched impls).
     pub(crate) fn match_impl_subject_closed(
         &self,
         impl_decl: DeclId,
         ty: TermId,
     ) -> Option<smallvec::SmallVec<[TermId; 4]>> {
         let hdr = self.decls.impls.get(impl_decl.0)?;
-        if hdr.named_impl.is_some() || hdr.phase == crate::decl_table::ImplPhase::Comptime {
+        if hdr.named_impl.is_some() || hdr.phase != self.trait_impl_kind(hdr.trait_decl) {
             return None;
         }
         let mut subst = smallvec::SmallVec::<[Option<EnvBinding<'_>>; 4]>::new();
@@ -1361,6 +1373,35 @@ impl Fcu {
             &mut visited,
         )
         .map(|(decl, _)| decl)
+    }
+
+    /// Resolve a closed trait call and preserve the bindings of the selected
+    /// impl. Its parameters can differ in both number and order from those of
+    /// the interface, including parameters inferred solely from the subject.
+    pub fn closed_trait_witness(
+        &self,
+        tid: ThreadId,
+        interface: DeclId,
+        subject: TermId,
+        args: &[TermId],
+    ) -> Option<(DeclId, smallvec::SmallVec<[TermId; 4]>)> {
+        let inputs: smallvec::SmallVec<[_; 4]> =
+            args.iter().copied().map(EnvBinding::Closed).collect();
+        let (decl, bindings) = self.resolve_trait_impl_rec(
+            interface,
+            EnvBinding::Closed(subject),
+            &inputs,
+            &[],
+            &[],
+            &[],
+            0,
+            &mut smallvec::SmallVec::new(),
+        )?;
+        let terms = bindings
+            .into_iter()
+            .map(|value| value.map(|v| materialize_env_binding(&self.pool, tid, v, 0)))
+            .collect::<Option<_>>()?;
+        Some((decl, terms))
     }
 
     /// Canonicalize a `TypeHeadKey` so polymorphic `NormalForm(bitvec_decl, ...)` shares the
@@ -1946,7 +1987,7 @@ impl Fcu {
                 }
                 continue;
             };
-            if hdr.named_impl.is_some() || hdr.phase == crate::decl_table::ImplPhase::Comptime {
+            if hdr.named_impl.is_some() || hdr.phase != self.trait_impl_kind(hdr.trait_decl) {
                 continue;
             }
             let mut subst = smallvec::SmallVec::<[Option<EnvBinding<'a>>; 4]>::new();

@@ -7,7 +7,7 @@ use numeric.conversions.ComptimeDefault;
 use numeric.equality.ComptimeEq;
 use numeric.ordering.ComptimeOrd;
 
-pub pure comptime trait ComptimeErrorResultOps where T, E {
+pub comptime trait ComptimeErrorResultOps where T, E {
     comptime fn is_ok(self) -> bool;
     comptime fn is_err(self) -> bool;
     comptime fn is_ok_and(self, lambda pred: %c comptime fn(T) -> bool) -> bool where c: Type.vars.Closure;
@@ -57,7 +57,7 @@ pub pure comptime trait ComptimeErrorResultOps where T, E {
         requires T == NoReturn;
 }
 
-pub pure comptime trait ComptimeErrorResultUnwrap :- ComptimeErrorResultOps<T, E> where T, E {
+pub comptime trait ComptimeErrorResultUnwrap :- ComptimeErrorResultOps<T, E> where T, E {
     comptime fn unwrap(self) -> T;
     comptime fn expect(self, message: str) -> T;
     comptime fn unwrap_err(self) -> E;

@@ -3,73 +3,110 @@
 //! and custom `ComptimeEq`/`ComptimeHash` secondary bucket support
 //! (`03-body-ir-and-comptime.md` §三.5).
 
+use body_ir::{BodyIr, ExprId, ExprView};
 use fcu::Dependee;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 use semantic_pool::{DeclId, DepSliceId, MemoizedCallEntry, SemanticPool, TermId, ThreadId};
+use std::sync::{Arc, Weak};
 
 use crate::error::{VmBudget, VmError, VmResult};
 
-/// Concurrent append-only store mapping [`DepSliceId`] to sorted deduplicated transitive
-/// [`Dependee`] slices for memoized pure comptime calls.
-///
-/// Guarantees that hitting `SemanticPool::get_memoized_call` from another unit or worker
-/// thread still replays every transitive dependency into the caller's `DepGraph`!
-pub struct MemoDepStore {
-    slices: RwLock<Vec<Box<[Dependee]>>>,
+/// Evidence for a hit is local to a compiler session. A semantic pool may
+/// outlive its owner, so an unrecognized index must never mean "no reads".
+struct Observation {
+    body: Weak<BodyIr>,
+    args: Box<[TermId]>,
+    limits: Limits,
+    deps: Box<[Dependee]>,
 }
 
-impl Default for MemoDepStore {
-    fn default() -> Self {
-        Self::new()
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Limits {
+    arena: usize,
+    slots: usize,
+    depth: u32,
+    limbs: usize,
+    synth_defs: usize,
+}
+
+impl From<&VmBudget> for Limits {
+    fn from(b: &VmBudget) -> Self {
+        Self {
+            arena: b.max_arena_bytes,
+            slots: b.max_slots,
+            depth: b.max_call_depth,
+            limbs: b.max_limbs,
+            synth_defs: b.max_synth_defs,
+        }
     }
+}
+
+/// Only reuse closed value computations whose complete input is represented
+/// by the body, target and immutable argument terms. Calls, deferred demands,
+/// callbacks, host reads and mutable snapshots require additional evidence.
+/// This is an optimization gate, independent of language purity checking.
+pub(crate) fn closed_computation(body: &BodyIr) -> bool {
+    body.ops.iter().enumerate().all(|(i, _)| {
+        matches!(
+            body.expr_view(ExprId(i as u32)),
+            ExprView::Unit
+                | ExprView::LitBool(_)
+                | ExprView::LitChar(_)
+                | ExprView::LitI64(_)
+                | ExprView::LitU64(_)
+                | ExprView::LitSym(_)
+                | ExprView::LitStr(_)
+                | ExprView::LitTerm(_)
+                | ExprView::TypeValue(_)
+                | ExprView::ComptimeValue(_)
+                | ExprView::Local(_)
+                | ExprView::Let { .. }
+                | ExprView::AssignLocal { .. }
+                | ExprView::If { .. }
+                | ExprView::Block { .. }
+                | ExprView::Discard(_)
+                | ExprView::Return(_)
+                | ExprView::IntNeg(_)
+                | ExprView::IntBinary { .. }
+                | ExprView::Not(_)
+                | ExprView::And(..)
+                | ExprView::Or(..)
+                | ExprView::TypeEqual(..)
+                | ExprView::ScalarEq(..)
+                | ExprView::ScalarLt(..)
+                | ExprView::ScalarLe(..)
+                | ExprView::ScalarGt(..)
+                | ExprView::ScalarGe(..)
+                | ExprView::OptionalPresent(_)
+                | ExprView::OptionalAbsent
+                | ExprView::Tuple(_)
+                | ExprView::Array(_)
+                | ExprView::TypeList(_)
+                | ExprView::Record { .. }
+                | ExprView::Field { .. }
+                | ExprView::Variant { .. }
+                | ExprView::VariantUnit { .. }
+        )
+    })
+}
+
+#[derive(Default)]
+pub struct MemoDepStore {
+    observations: RwLock<Vec<Observation>>,
 }
 
 impl MemoDepStore {
     pub fn new() -> Self {
-        // Reserve `DepSliceId::EMPTY` (0) as the empty slice.
-        Self {
-            slices: RwLock::new(vec![Box::new([])]),
-        }
+        Self::default()
     }
 
-    /// Record a transitive dependee slice (sorted and deduplicated) and return its handle.
-    pub fn push(&self, deps: &[Dependee]) -> DepSliceId {
-        if deps.is_empty() {
-            return DepSliceId::EMPTY;
-        }
-        let mut sorted: Vec<Dependee> = deps.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
-        let mut guard = self.slices.write();
-        let id = DepSliceId(guard.len() as u32);
-        guard.push(sorted.into_boxed_slice());
-        id
-    }
-
-    /// Read the transitive dependees recorded under `id` and pass them to `f`.
-    pub fn replay_with(&self, id: DepSliceId, mut f: impl FnMut(Dependee)) {
-        if id == DepSliceId::EMPTY {
-            return;
-        }
-        let guard = self.slices.read();
-        if let Some(slice) = guard.get(id.0 as usize) {
-            for &dep in slice.iter() {
-                f(dep);
-            }
-        }
-    }
-
-    /// Snapshot the dependees stored at `id` (for diagnostics/tests).
-    pub fn get(&self, id: DepSliceId) -> Vec<Dependee> {
-        if id == DepSliceId::EMPTY {
-            return Vec::new();
-        }
-        self.slices
+    pub fn get(&self, id: DepSliceId) -> Option<Vec<Dependee>> {
+        let index = id.0.checked_sub(1)?;
+        self.observations
             .read()
-            .get(id.0 as usize)
-            .map(|s| s.to_vec())
-            .unwrap_or_default()
+            .get(index as usize)
+            .map(|o| o.deps.to_vec())
     }
 }
 
@@ -84,70 +121,80 @@ pub fn is_memo_eligible(
     is_pure_comptime && all_closed_terms && !has_implicit_call_site && allow_memoize
 }
 
-/// Probe `SemanticPool::get_memoized_call` (checking target-independent `target_tag = 0` first,
-/// then target-sensitive `target_tag = host_target_tag`).
-///
-/// On cache hit:
-/// 1. Deducts `entry.steps_spent` from `budget` (preserving deterministic budget semantics!).
-/// 2. Replays every transitive `Dependee` from `dep_store` into `record_dep`!
-pub fn lookup_pure_memo(
+/// A smaller fuel budget must execute down to the original failure point.
+/// Missing observations, stale bodies and incompatible limits are misses.
+pub(crate) fn lookup_pure_memo(
     pool: &SemanticPool,
     dep_store: Option<&MemoDepStore>,
     budget: &mut VmBudget,
-    func: DeclId,
+    body: &Arc<BodyIr>,
     args: &[TermId],
-    host_target_tag: u16,
+    target_tag: u16,
     flags: u16,
     mut record_dep: impl FnMut(Dependee),
-) -> VmResult<Option<TermId>> {
-    // Try target-independent entry first (`target_tag = 0`), then target-sensitive entry.
-    let entry = pool.get_memoized_call(func, args, 0, flags).or_else(|| {
-        if host_target_tag != 0 {
-            pool.get_memoized_call(func, args, host_target_tag, flags)
-        } else {
-            None
-        }
-    });
-
-    let Some(entry) = entry else {
-        return Ok(None);
-    };
-
-    // Preserve deterministic fuel accounting even on memo hits.
-    budget.charge(entry.steps_spent as u64)?;
-    if let Some(store) = dep_store {
-        store.replay_with(entry.deps, &mut record_dep);
+) -> Option<TermId> {
+    let entry = pool.get_memoized_call(body.header.decl, args, target_tag, flags)?;
+    let index = entry.deps.0.checked_sub(1)?;
+    let observations = dep_store?.observations.read();
+    let evidence = observations.get(index as usize)?;
+    if !Weak::ptr_eq(&evidence.body, &Arc::downgrade(body))
+        || &*evidence.args != args
+        || evidence.limits != Limits::from(&*budget)
+        || budget.remaining_steps < u64::from(entry.steps_spent)
+    {
+        return None;
     }
-    Ok(Some(entry.result))
+    budget.charge(u64::from(entry.steps_spent)).ok()?;
+    for &dep in &evidence.deps {
+        record_dep(dep);
+    }
+    Some(entry.result)
 }
 
-/// Publish a completed pure comptime call result into `SemanticPool::put_memoized_call`
-/// along with its transitive `Dependee` slice.
-#[allow(clippy::too_many_arguments)]
-pub fn publish_pure_memo(
+/// Never truncate a logical charge or publish without replay evidence.
+pub(crate) fn publish_pure_memo(
     pool: &SemanticPool,
     dep_store: Option<&MemoDepStore>,
     tid: ThreadId,
-    func: DeclId,
+    body: &Arc<BodyIr>,
     args: &[TermId],
-    target_sensitive: bool,
-    host_target_tag: u16,
+    target_tag: u16,
     flags: u16,
     result: TermId,
     steps_spent: u64,
     deps: &[Dependee],
-) -> MemoizedCallEntry {
-    let target_tag = if target_sensitive { host_target_tag } else { 0 };
-    let dep_slice = dep_store.map(|s| s.push(deps)).unwrap_or(DepSliceId::EMPTY);
+    budget: &VmBudget,
+) {
+    let (Some(store), Ok(steps_spent)) = (dep_store, u32::try_from(steps_spent)) else {
+        return;
+    };
+    let func = body.header.decl;
+    if pool
+        .get_memoized_call(func, args, target_tag, flags)
+        .is_some()
+    {
+        return;
+    }
+    let mut observations = store.observations.write();
+    let Ok(id) = u32::try_from(observations.len() + 1) else {
+        return;
+    };
+    observations.push(Observation {
+        body: Arc::downgrade(body),
+        args: args.into(),
+        limits: Limits::from(budget),
+        deps: deps.into(),
+    });
+    drop(observations);
     let entry = MemoizedCallEntry {
         result,
-        steps_spent: u32::try_from(steps_spent).unwrap_or(u32::MAX),
-        deps: dep_slice,
+        steps_spent,
+        deps: DepSliceId(id),
     };
-    pool.put_memoized_call(tid, func, args, target_tag, flags, entry)
+    pool.put_memoized_call(tid, func, args, target_tag, flags, entry);
 }
 
-/// Secondary bucket key for user types implementing custom `pure comptime trait ComptimeEq`
+/// Secondary bucket key for user types implementing custom `comptime trait ComptimeEq`
 /// and `ComptimeHash` (`03-body-ir-and-comptime.md` §三.5.3).
 ///
 /// Replaces the legacy single-threaded `comptime_executor` crate while keeping `TermId`
@@ -201,28 +248,33 @@ impl CustomEqMemoTable {
         })
     }
 
-    /// Probe bucket `key` using caller-supplied `comptime_eq(&stored_args, &query_args)`.
+    /// Secondary equality is only a filter. An optional probe cannot replace
+    /// structural identity, consume source fuel or propagate a probe failure.
+    /// The supplied probe must already have a checked, isolated implementation.
     pub fn probe<F>(
         &self,
         key: &CustomEqBucketKey,
+        args: &[TermId],
         mut comptime_eq: F,
-    ) -> VmResult<Option<MemoizedCallEntry>>
+    ) -> Option<MemoizedCallEntry>
     where
-        F: FnMut(&[TermId]) -> VmResult<bool>,
+        F: FnMut(&[TermId], &mut VmBudget) -> VmResult<bool>,
     {
-        let candidates: Vec<CustomEqEntry> = {
+        let _forming = self.try_enter_forming(key.clone()).ok()?;
+        let mut budget = VmBudget::with_steps(4096);
+        let candidate = {
             let guard = self.buckets.read();
-            match guard.get(key) {
-                Some(entries) => entries.clone(),
-                None => return Ok(None),
+            let mut found = None;
+            for candidate in guard.get(key)? {
+                budget.charge(1 + candidate.args.len() as u64).ok()?;
+                if candidate.args == args {
+                    found = Some(candidate.entry);
+                    break;
+                }
             }
+            found?
         };
-        for cand in &candidates {
-            if comptime_eq(&cand.args)? {
-                return Ok(Some(cand.entry));
-            }
-        }
-        Ok(None)
+        comptime_eq(args, &mut budget).ok()?.then_some(candidate)
     }
 
     /// Insert an entry into bucket `key`.

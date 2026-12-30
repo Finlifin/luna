@@ -8,7 +8,7 @@ trait Ordinary where flag: bool {
     comptime fn read() -> bool;
 }
 
-pure comptime trait Preferred {
+comptime trait Preferred {
     comptime fn read() -> bool;
 }
 

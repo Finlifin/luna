@@ -479,7 +479,7 @@ Different function modifiers express distinct behavioral guarantees; none should
 | Executable `spec fn` | Commits to **P3 stable observation**, determinism, and **totality (finite completion)** on valid entry | Restricted to specification-safe finite operations |
 | `verified fn` | Undertakes full implementation proof for its declared contract (`requires` / `ensures` / `decreases` / `outcomes`) | Does not upgrade callers to `verified` |
 | `unsafe fn` | Requires an explicit `unsafe` boundary at call sites to assume responsibility for unchecked contract obligations | Does not waive well-formedness of types or non-unsafe checks |
-| `comptime pure fn` | Follows the compile-time purity and trusted-commitment policy | Governed by compile-time policy, distinct from runtime P4 |
+| `pure comptime fn` | Follows checked compile-time purity rules | Governed by compile-time policy, distinct from runtime P4 |
 
 For the complete purity hierarchy (`P1`–`P4`), see [Runtime Purity](../resource-management/runtime-purity.md). ABI attributes and `inline` attributes never substitute for behavioral commitments.
 

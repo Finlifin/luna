@@ -81,7 +81,7 @@ impl SchemaFieldOps for SchemaField {
     }
 }
 
-pub pure comptime trait ComptimeSchemaFieldOps {
+pub comptime trait ComptimeSchemaFieldOps {
     pure comptime fn new(wire_name: str, required: bool, type_name: str) -> Self;
     pure comptime fn wire_name(self) -> str;
     pure comptime fn is_required(self) -> bool;

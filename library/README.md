@@ -14,7 +14,7 @@
 |---|---|---|---|
 | **`builtin`** | 是 | 基础原始类型（`bool`、`char`、`u8`–`u128`/`i8`–`i128`/`usize`/`isize`、`f16`/`bf16`/`f32`/`f64`、`str`、`BitVec<N>`、`Array<T, N>`、`Slice<T>`、`Tuple<...Es>`）、原生 `?T` / `!E T` 辅助协议（`OptionalOps`、`ErrorResultOps`）、资源协议（`Once`/`Clone`/`Copy`/`Drop`）、运算符/比较/转换/哈希/模式视图协议、内联效应迭代器（`Iterator`/`emit_item`）、`builtin.fmt`（`Display`/`Debug`/`ByteWriter`）、`builtin.text` 与运行时数学库 `builtin.math`（LLVM intrinsic 泛型包装） | [`builtin/README.md`](builtin/README.md) |
 | **`meta`** | 是 | 编译期数据结构与计算：`meta.List<T>`、`meta.Object`、任意精度 `Integer`/`Float` 辅助、`meta.math`（编译期数学）、结构/枚举反射与动态类型构造器（`StructBuilder`、`EnumBuilder`、`BuildSymbol`/`BuildBits`）、同类同名编译期协议（`ComptimeEq`、`ComptimeHash`、`ComptimeDisplay`、`ComptimeListPatternView`、`ComptimeTextBytes`）、CMTT 代码构造与宏辅助接口 | [`meta/README.md`](meta/README.md) |
-| **`attrs`** | 是 | 官方 `__flurry_*` 属性键的公开包装入口：`abi`、`comptime_phase`、`metadata`、`stable_since`、`attrs.packed.{byte,bit}`、`attrs.layout.align`、`attrs.mem.volatile`、`attrs.purity.{p0..p5}`、`attrs.effects.{direct_passing,stack_strategy}`、`attrs.macros.*`、`attrs.compilation.{intrinsic_enum,pipeline}`、`attrs.derivation.default`、`attrs.quote_fn_template.*` | [`attrs/README.md`](attrs/README.md) |
+| **`attrs`** | 是 | 官方 `__flurry_*` 属性键的公开包装入口：`abi`、`metadata`、`stable_since`、`attrs.packed.{byte,bit}`、`attrs.layout.align`、`attrs.mem.volatile`、`attrs.purity.{p0..p5}`、`attrs.effects.{direct_passing,stack_strategy}`、`attrs.macros.*`、`attrs.compilation.{intrinsic_enum,pipeline}`、`attrs.derivation.default`、`attrs.quote_fn_template.*` | [`attrs/README.md`](attrs/README.md) |
 | **`build`** | 是 | 按声明归属包解析的编译期构建上下文：`build.mode`、`build.target`（`arch`/`os`/`pointer_bits`/`features`）及直接依赖的 `build.package_metadata(alias)` | [`build/README.md`](build/README.md) |
 | **`std`** | **否（显式）** | 宿主运行时标准库（当前原生实现面向 x86_64 Linux）：运行时依赖分配器（`Allocator`、`SystemAllocator`、`DefaultAllocator`、`FixedBufferAllocator`、`ArenaAllocator`）、`Box`/`Vec`/`VecDeque`/`HashMap`/`HashSet`、`String`、`std.fmt`（编译期校验变参 `format`/`println`）、`std.io`、`std.fs`、`std.time`、`std.process`、`std.sync`、`std.net`、`std.runtime`、`std.os.{linux,unix}` | [`std/README.md`](std/README.md) |
 | **`verification`** | 是 | 内存规格、视图格代数与回调契约原语（`MemoryView`、`MemoryEffect`、`AsCell`、`read`/`write`/`kill`/`move`/`connect`/`system`、`modify`/`empty_effect`/`empty_view`/`union_view`、`sub_view`/`separated`、`reach_subset`/`reach_static`、`repeatable`/`nonescaping_args`、`ptr_from_addr`/`spec_ptr_cast`）；位于无环 sysroot DAG 第二层（`attrs <- verification <- builtin <- meta <- build <- std`），高级形式化 OSL 证明库后续在此扩展 | [`verification/README.md`](verification/README.md) |
@@ -26,11 +26,11 @@
 1. **没有 `Option` / `Result` 枚举**：可选值使用语言原生 `?T`（`null`、`x?`）与 `OptionalOps<T>`，错误结果使用独立 ABI 的原生 `!E T` / `![...] T`（`error e`、`x!`、`catch`）与 `ErrorResultOps<T, E>`，不引入包装枚举。
 2. **错误类型命名规范**：错误类型采用 `PascalCase` 并以 `Err` 结尾（如 `IoErr`、`AllocErr`、`ReallocErr`、`Utf8Err`、`NetErr`），错误枚举变体采用 `PascalCase`；普通枚举变体保持 `snake_case`。
 3. **运行时依赖分配器范式**：`Box`、`Vec`、`VecDeque`、`HashMap`、`HashSet`、`String` 与 `std.fmt.format` 等均通过可选类型参数与运行时依赖参数接收分配器（`where .A: Type = DefaultAllocator, requires A :- Allocator, quote .allocator: lift *A = DefaultAllocator.default`），默认全局分配器零存储开销，自定义分配器按身份静态区分并在方法与 `Drop` 间安全传递。
-4. **Trait 两相与编译期值引用**：
-   - 仅用户不会直接调用方法的协议 trait（如模式视图、变参收集器）优先采用单 trait 两相（`^attrs.comptime_phase` + `comptime impl`）。
-   - 同时存在 runtime 与 comptime 同名方法且由用户直接调用的协议（如 `Eq`/`ComptimeEq`、`Hash`/`ComptimeHash`、`Display`/`ComptimeDisplay`）分别提供普通 trait 与 `pure comptime trait`，不加 `comptime_` 方法名前缀。
+4. **独立 trait 与编译期值引用**：
+   - 普通 `trait` 使用 `impl` 或 `derive`，`comptime trait` 使用 `comptime impl` 或 `comptime derive`。成员的执行阶段和纯度由各自的函数签名决定。
+   - 同名方法按表达式上下文优先查找相应种类的 trait；显式 `.as(Trait)` 锁定定义。语法协议通过独立的内置绑定选择，包括模式视图、变参收集器和字面量转换。
    - `comptime` 阶段不存在源码指针，所有编译期接收者方法（如 `meta.List`、`meta.Object`、`StructBuilder`、`EnumBuilder`）使用值引用 `self` 语义。
-5. **集中绑定层与语言项映射**：原始编译器符号（`.symbol'builtin`）只允许出现在各内置包的集中绑定文件（如 `builtin/primitives.fl`、`builtin/bindings.fl`、`meta/bindings.fl`）中，其余库代码和用户代码统一经公开具名绑定使用；[`language-items.conf`](language-items.conf) 使用真实声明路径绑定语言协议与 LLVM scalar math intrinsics。
+5. **集中绑定层与语言项映射**：原始编译器符号（`.symbol'builtin`）只允许出现在各内置包的集中绑定文件（如 `builtin/primitives.fl`、`builtin/bindings.fl`、`meta/bindings.fl`）中，其余库代码和用户代码统一经公开具名绑定使用；语言协议声明通过集中绑定附加各自的内置身份，导入和再导出均保留该身份。
 6. **通用化类型与内置类型豁免**：`Tuple` 通过通用绑定 `pub const Tuple: pure comptime fn<...Es: meta.List<Type>> -> Type = .Tuple'builtin;` 提供，保留 normal-form 头；六个内置包允许为编译器内置类型编写固有与 trait `impl`（不触发孤儿规则限制），`math` 归属 `builtin.math` / `meta.math`，不另立第七个内置包。
 
 ---

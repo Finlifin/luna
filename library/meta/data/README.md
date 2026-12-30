@@ -42,12 +42,12 @@ comptime fn same_lists() -> bool {
 
 ## 可选值与错误限定值
 
-`ComptimeOptionalOps` 与 `ComptimeErrorResultOps` 已采用 `pure comptime trait`，
-成员无需逐项标注 phase。方法仍显式声明 `comptime fn`；接口限定不承诺无副作用。
+`ComptimeOptionalOps` 与 `ComptimeErrorResultOps` 已采用 `comptime trait`，
+方法仍显式声明 `comptime fn`；接口限定不承诺无副作用。
 它们与 builtin 的 runtime 协议保留相同方法名，且拥有各自独立的接口身份。
 
-泛型约束同时提供两份接口时，comptime 正文优先选择仅限 comptime 的接口，
-runtime 正文采用普通接口；显式 `.as(Trait)` 保留指定来源。具体接收者的自动
+泛型约束同时提供两份接口时，comptime 正文优先选择comptime trait，
+runtime 正文优先选择普通接口；显式 `.as(Trait)` 保留指定来源。具体接收者的自动
 可见接口搜索已接通，可以直接调用这里的可选值与错误限定值方法；泛型 impl 的
 接口实参从接收者推导，并继续检查完整实现契约。
 真实 sysroot 用例见 `development/examples/sysroot-qualified-phases.fl`。

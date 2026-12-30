@@ -18,7 +18,7 @@
 
 ~~~text
 trait_bound_decl_clause -> id :- expr
-impl_trait_def -> impl expr for expr clauses? { (assoc_decl | definition | statement)* }
+impl_trait_def -> comptime? unsafe? final? impl (':' id)? not? expr for expr clauses? { (assoc_decl | definition | statement)* }
 derive_def -> derive expr for expr clauses?
 clone_call -> expr.clone()
 ~~~
@@ -96,7 +96,7 @@ fn check(value: !Failure Ticket) -> !Failure Ticket {
 
 #### Runtime 与 Comptime 同名双 Trait 策略
 
-可选类型 `?T` 同样在 runtime 侧通过 `OptionalOps<T>` 提供对应方法。在编译期（`comptime`）上下文中，`meta` 内置包提供对应的 `pure comptime trait`：`ComptimeOptionalOps<T>` 与 `ComptimeErrorResultOps<T, E>`：
+可选类型 `?T` 同样在 runtime 侧通过 `OptionalOps<T>` 提供对应方法。在编译期（`comptime`）上下文中，`meta` 内置包提供对应的 `comptime trait`：`ComptimeOptionalOps<T>` 与 `ComptimeErrorResultOps<T, E>`：
 
 | 特性维度 | Runtime 侧（`OptionalOps<T>` / `ErrorResultOps<T, E>`） | Comptime 侧（`ComptimeOptionalOps<T>` / `ComptimeErrorResultOps<T, E>`） |
 |---|---|---|

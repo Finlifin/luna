@@ -2357,10 +2357,13 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     }
                     construct_agg_sub::COMPTIME_FIELD_ENTRY => {
                         let base = bc.wide_descs[d + 1] as usize;
-                        let v = self.materialize_val(local_slots[base])?;
-                        let f = self.materialize_val(local_slots[base + 1])?;
-                        let t = self.materialize_val(local_slots[base + 2])?;
-                        regs[dst] = self.arena.alloc_tuple(vec![f, t, v])?;
+                        let v =
+                            self.freeze_to_term(local_slots[base], FreezeMode::MaterializeClosed)?;
+                        let f = self
+                            .freeze_to_term(local_slots[base + 1], FreezeMode::MaterializeClosed)?;
+                        let t = self
+                            .freeze_to_term(local_slots[base + 2], FreezeMode::MaterializeClosed)?;
+                        regs[dst] = ComptimeVal::term(self.comptime_field_entry(v, f, t)?);
                     }
                     _ => return Err(VmError::UnsupportedOp(RawOp::CONSTRUCT_STRUCT)),
                 }

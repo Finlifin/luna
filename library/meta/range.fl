@@ -3,7 +3,7 @@ use numeric.equality.ComptimeEq;
 use numeric.ordering.ComptimeOrd;
 
 {- Comptime range boundary query protocol (value-based without pointers). -}
-pub pure comptime trait ComptimeRangeBounds where T: Type {
+pub comptime trait ComptimeRangeBounds where T: Type {
     pure comptime fn start_bound(self) -> Bound<T>;
     pure comptime fn end_bound(self) -> Bound<T>;
 

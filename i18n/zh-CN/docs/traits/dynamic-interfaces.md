@@ -229,7 +229,6 @@ fn bad_compare(a: *dyn SameKindCompare, b: *dyn SameKindCompare) -> bool {
 ~~~flurry
 trait Inspectable {
     fn runtime_tag(*self) -> u32;
-    ^attrs.comptime_phase
     comptime fn static_name(self) -> str;
 }
 

@@ -6,7 +6,7 @@
 //!    `trait_self_stack`.
 //! 3. issue 0440: positional `T: Type` parameters constrained by
 //!    `requires T :- Trait<X>` dispatch both qualified `TraitMethod` and `NamedField` (`T.accepts`)
-//!    to the `comptime impl` of two-phase traits.
+//!    to the matching `comptime impl` with the full interface arguments.
 //! 4. issue 0437: `materialize_captured_comptime_locals` aligns mirrored fragment
 //!    locals accurately even when `enclosing_body.locals` contains skipped unreachable synthetic
 //!    loop temporaries.
@@ -402,7 +402,7 @@ fn gc_matroid_comptime_positional_type_param_qualified_and_named_field_dispatch(
     let trait_decl = alloc_decl(
         &fcu,
         DeclKind::Trait,
-        DeclFlags::empty(),
+        DeclFlags::IS_COMPTIME,
         "Choice",
         OptDeclId::NONE,
     );
@@ -427,11 +427,11 @@ fn gc_matroid_comptime_positional_type_param_qualified_and_named_field_dispatch(
             args: &[],
         },
     );
-    let rt_impl = alloc_decl(
+    let other_impl = alloc_decl(
         &fcu,
         DeclKind::Impl,
-        DeclFlags::empty(),
-        "rt_choice",
+        DeclFlags::IS_COMPTIME,
+        "other_choice",
         OptDeclId::NONE,
     );
     let ct_impl = alloc_decl(
@@ -461,24 +461,32 @@ fn gc_matroid_comptime_positional_type_param_qualified_and_named_field_dispatch(
         trait_decl.0,
         TraitHeaderData {
             self_param: self_rigid,
-            type_params: ExtraSlice::EMPTY,
+            type_params: fcu.pool.alloc_extra(
+                tid,
+                &[
+                    Sort::Type.as_u32(),
+                    TermId::TYPE.0,
+                    TermId::ANY_TYPE.0,
+                    OptSymId::NONE.0,
+                ],
+            ),
             super_capabilities: ExtraSlice::EMPTY,
             members: tr_members,
             member_phases: ExtraSlice::EMPTY,
         },
     );
-    // Register BOTH runtime impl (no comptime body) and comptime impl in the same bucket.
+    // Put a distinct Choice<u32> before Choice<u8> in the same bucket.
     fcu.decls.impls.publish(
-        rt_impl.0,
+        other_impl.0,
         ImplHeaderData {
             trait_decl,
             subject: positive_ty,
             type_params: ExtraSlice::EMPTY,
-            clauses: ExtraSlice::EMPTY,
+            clauses: fcu.pool.alloc_extra(tid, &[1, TermId::U32.0]),
             methods: ExtraSlice::EMPTY,
             assoc_recipes: ExtraSlice::EMPTY,
             named_impl: OptSymId::NONE,
-            phase: ImplPhase::Runtime,
+            phase: ImplPhase::Comptime,
         },
     );
     let ct_methods = fcu.pool.alloc_extra(tid, &[ct_accepts.0]);
@@ -488,7 +496,7 @@ fn gc_matroid_comptime_positional_type_param_qualified_and_named_field_dispatch(
             trait_decl,
             subject: positive_ty,
             type_params: ExtraSlice::EMPTY,
-            clauses: ExtraSlice::EMPTY,
+            clauses: fcu.pool.alloc_extra(tid, &[1, TermId::U8.0]),
             methods: ct_methods,
             assoc_recipes: ExtraSlice::EMPTY,
             named_impl: OptSymId::NONE,
@@ -497,7 +505,7 @@ fn gc_matroid_comptime_positional_type_param_qualified_and_named_field_dispatch(
     );
     let head = comptime_vm::type_head_key_for_term(&fcu.pool, positive_ty);
     fcu.impl_index
-        .publish_bucket(trait_decl, head, vec![rt_impl, ct_impl]);
+        .publish_bucket(trait_decl, head, vec![other_impl, ct_impl]);
 
     // `comptime impl Choice<u8> for Positive { pure comptime fn accepts(x: u8) -> bool = x > 0u8; }`
     {
@@ -615,7 +623,7 @@ fn gc_matroid_comptime_positional_type_param_qualified_and_named_field_dispatch(
             eb.emit_trait_method(
                 trait_decl,
                 accepts_member,
-                ExtraSlice::EMPTY,
+                fcu.pool.alloc_term_slice(tid, &[bound_x]),
                 ExtraSlice::EMPTY,
                 TypeRef::from_closed(TermId::TYPE),
                 TypeRef::from_closed(TermId::ANY_TYPE),

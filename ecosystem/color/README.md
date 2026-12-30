@@ -4,7 +4,7 @@
 
 `color` provides the official Tier 2 thin protocol contracts for color spaces, gamut mapping, and pixel memory layouts (serving graphics/UI frameworks and `lang.flurry.media` without pulling color math or codecs into Tier 1):
 
-- **Parameterized Color Protocols**: `ColorSpace<space: Symbol>`, `ColorConvert<from_space: Symbol, to_space: Symbol>`, `GamutMap<strategy: Symbol>`, and the compile-time dual `ComptimeColorSpace<space: Symbol>` (`pure comptime trait`, `self` value-reference semantics, identical method names).
+- **Parameterized Color Protocols**: `ColorSpace<space: Symbol>`, `ColorConvert<from_space: Symbol, to_space: Symbol>`, `GamutMap<strategy: Symbol>`, and the compile-time dual `ComptimeColorSpace<space: Symbol>` (`comptime trait`, `self` value-reference semantics, identical method names).
 - **Pixel & Color Descriptors**: `PixelLayout` (`rgba8_unorm`, `bgra8_unorm`, `rgb8_unorm`, `rgba16_unorm`, `rgba16_float`, `rgba32_float`, `r8_unorm`, `rg8_unorm`, `yuv420_planar`, `yuv422_planar`, `yuv444_planar`, `nv12_biplanar`), `AlphaMode`, `TransferFunction`, `ColorPrimaries`, `Chromaticity`, `WhitePoint`, `ColorSpaceDescriptor`, `LinearXyz`, `Rgba8`.
 - **Domain Error**: `ColorErr`.
 

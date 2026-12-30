@@ -499,8 +499,25 @@ impl<'fcu> PerThread<'fcu> {
         decl: DeclId,
         exec: &E,
     ) -> ElabResult<DeclAttrBits> {
-        let sig = self.ensure_decl_sig(decl, exec)?;
-        Ok(sig.attrs)
+        // Reflection on a nominal, module or trait must never manufacture a
+        // function signature, nor demand a body before its attributes are ready.
+        self.record_dep(Dependee::SrcHeaderHash(decl));
+        self.record_dep(Dependee::DeclAttributes(decl));
+        if self.fcu.decls.attribute_targets.get(decl.0).is_some() {
+            self.drive_unit(AnalUnit::decl_attributes(decl), exec)?;
+        }
+        if let Some(attrs) = self.fcu.decls.attributes.get(decl.0) {
+            return Ok(attrs.2);
+        }
+        if self.fcu.decls.meta(decl).is_none() {
+            return Err(ElabError::MissingData(AnalUnit::decl_attributes(decl)));
+        }
+        Ok(self
+            .fcu
+            .decls
+            .sigs
+            .get(decl.0)
+            .map_or(DeclAttrBits::empty(), |sig| sig.attrs))
     }
 
     pub fn ensure_nominal_header<E: UnitExecutor>(

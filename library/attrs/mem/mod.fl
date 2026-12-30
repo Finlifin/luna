@@ -1,2 +1,4 @@
+use bindings.{Object, bool, official_entry}
+
 {- Official volatile memory / MMIO access attribute (`__flurry_volatile: bool`). -}
-pub const volatile = { __flurry_volatile: true }
+pub const volatile: Object = official_entry(bool, .__flurry_volatile, true);

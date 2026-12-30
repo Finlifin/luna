@@ -256,7 +256,7 @@ impl Splice for Duration {
 
 derive Clone, Copy, Eq, Ord, Hash for Duration;
 
-pub pure comptime trait ComptimeDuration {
+pub comptime trait ComptimeDuration {
     pure comptime fn from_secs(secs: u64) -> Self;
     pure comptime fn from_millis(millis: u64) -> Self;
     pure comptime fn from_micros(micros: u64) -> Self;
@@ -297,13 +297,13 @@ comptime impl ComptimeDuration for Duration {
 }
 
 comptime impl ComptimeEq for Duration {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self.raw_secs == other.raw_secs and self.raw_nanos == other.raw_nanos
     }
 }
 
 comptime impl ComptimeOrd for Duration {
-    comptime fn cmp(self, other: Self) -> Order {
+    pure comptime fn cmp(self, other: Self) -> Order {
         when {
             self.raw_secs < other.raw_secs => .less,
             self.raw_secs > other.raw_secs => .greater,

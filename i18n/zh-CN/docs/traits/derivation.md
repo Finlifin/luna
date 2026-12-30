@@ -29,7 +29,7 @@ attr_def -> ^expr definition
 | `derive TraitExpr.use(strategy) for TypeExpr clauses?;` | 显式指定策略生成实现 | 复用 `.use(...)` 语法，不在成员投影中引入特殊参数槽 |
 | `derive T1, T2.use(s2), T3, for TypeExpr clauses?;` | 单条匿名多目标派生 | 逗号分隔多个接口表达式（支持可选尾逗号），共享同一目标类型与 `where` 子句，按独立派生实现依次展开 |
 | `derive:name TraitExpr for TypeExpr clauses?;` | 具名派生实现 | 对应单个具名实现，只接受单个接口表达式（可配合 `impl use` 挂载） |
-| `comptime derive ...` / `unsafe derive ...` | 阶段与安全不变量修饰 | 分别用于生成 comptime phase 实现与承担 `unsafe trait` 的不变量责任 |
+| `comptime derive ...` / `unsafe derive ...` | 阶段与安全不变量修饰 | 分别用于生成 comptime trait 实现与承担 `unsafe trait` 的不变量责任 |
 
 用 `^attrs.derivation.default` 标记默认策略。显式选择写成 `derive TraitExpr.use(strategy) for TypeExpr`；该形式直接复用 `.use(...)`，不会在普通成员投影文法中引入特殊参数位置。单条匿名 `derive` 可以用逗号列出多个接口表达式（支持可选尾逗号），例如 `derive Copy, Eq, Clone, Debug for DeserializeErr;`；其中每一项都可以独立使用默认策略或 `.use(strategy)`，共享同一个目标类型与 `where` 子句，并按独立派生实现依次展开检查。带有具名标识的 `derive:name` 对应单个具名实现，因此只接受单个接口表达式。
 
@@ -37,7 +37,7 @@ attr_def -> ^expr definition
 
 ### 策略与产物
 
-Deriver 是专门用于构造 trait implementation 的编译期定义。它在给定完整接口实例与目标主体的上下文中构造所需的关联项与方法；目标主体在策略体内部作为 `Self` 使用。需要严格区分**生成阶段**与**产物阶段**：策略的构造逻辑总是执行在编译期，但这并不意味着生成的方法自动属于 comptime phase 或只能在编译期调用——普通 `derive` 生成的是标准的 runtime phase 实现，只有 `comptime derive` 生成 comptime phase 实现。
+派生策略在编译期为给定完整接口实例和主体生成关联项与方法。策略体内以 `Self` 表示目标主体。目标接口决定实现种类，生成的方法各自声明执行阶段。
 
 #### 策略参数规则
 
@@ -60,7 +60,7 @@ Deriver 可以声明形参列表，其参数种类、修饰符与求值规则与
 
 #### 产物身份与全套实现检查
 
-策略身份**不会**进入生成物的接口身份。对于同一个目标主体、同一个完整 trait 实例和同一个 phase，使用两种不同策略分别派生得到的实现，如果产生同精度重叠，仍然构成一致性冲突——策略名不能充当绕过重叠检查的命名空间。
+策略身份**不会**进入生成物的接口身份。对于同一个目标主体和同一个完整 trait 实例，使用两种不同策略分别派生得到的实现，如果产生同精度重叠，仍然构成一致性冲突——策略名不能充当绕过重叠检查的命名空间。
 
 派生产物必须先完整通过普通 `impl` 的全套检查，才能登记为实现世界中可依赖的事实。这套检查包括且不限于：
 - [包归属与一致性](coherence.md)（孤儿规则与重叠/负实现冲突）；
@@ -155,16 +155,16 @@ derive DiagnosticCode.use(from_code(true)) for Sensor;
 - 策略本身在作用域中可用且前置条件通过，**并不自动证明**目标类型的内存表示满足接口不变量（编译器结构性验证的内建派生除外，详见 `Send`/`Sync` 规范）；
 - 生成的成员仍必须严格满足接口声明的安全边界（`unsafe fn`）与纯度（`pure fn`）要求。
 
-#### 两相派生与派生修饰符矩阵
+#### 派生请求与声明种类
 
-`comptime derive` 指示生成目标接口的 comptime phase 实现，普通 `derive` 指示生成 runtime phase 实现。两者复用同一套策略选择、实例化与产物一致性检查管线，只是最终将产物登记到对应 phase 的实现槽位中。下表汇总四类常见 `derive` 头部修饰的语义组合：
+派生请求必须与目标接口种类匹配。所有产物都须通过实现契约与一致性检查。
 
-| 派生头部 | 生成目标 phase | 允许接口数量 | 登记位置与责任 |
+| 派生头部 | 目标接口 | 允许接口数量 | 登记位置与责任 |
 |---|---|---|---|
-| `derive T1, T2 for S;` | runtime phase | 1 个或多个（逗号分隔，支持尾逗号） | 按独立规范实现分别检查并登记 |
-| `comptime derive T1, T2 for S;` | comptime phase | 1 个或多个 | 登记到 comptime phase 实现槽位 |
-| `unsafe derive U for S;` | runtime phase（可叠加 `comptime`） | 1 个或多个（逐项校验 `unsafe` 义务） | 显式承担目标 `unsafe trait` 的不变量责任 |
-| `derive:name T for S;` | runtime phase（可叠加 `comptime` / `unsafe`） | **仅允许 1 个** | 登记为具名实现，可用 `.as(name)` 或在同包内用 `impl use` 挂载 |
+| `derive T1, T2 for S;` | 普通 trait | 1 个或多个 | 分别检查并登记 |
+| `comptime derive T1, T2 for S;` | comptime trait | 1 个或多个 | 分别登记 `comptime impl` |
+| `unsafe derive U for S;` | unsafe trait | 1 个或多个 | 显式承担不变量责任，`comptime unsafe trait` 要求 `comptime unsafe derive` |
+| `derive:name T for S;` | 修饰符与目标接口一致 | 仅 1 个 | 可用 `.as(name)` 或在同包内用 `impl use` 挂载 |
 
 ## 常见示例
 
@@ -364,12 +364,12 @@ fn print_id(raw: u32.as(DisplayId)) {
 
 此处派生产物归属于本地名义类型 `DisplayId` 的定义包，满足包归属检查，且不会向全局所有 `u32` 注入 `ExternalShow` 实现。
 
-### `comptime derive` 生成编译期阶段实现
+### 为 comptime trait 派生实现
 
-当目标接口声明了 comptime phase（包括 `pure comptime trait`）时，使用 `comptime derive` 将策略产物登记到 comptime phase：
+对 `comptime trait` 使用 `comptime derive`。
 
 ~~~flurry
-pure comptime trait ComptimeTag {
+comptime trait ComptimeTag {
     comptime fn tag_name(self) -> str;
 }
 
@@ -462,7 +462,7 @@ C 没有语言内建派生机制，常通过外部代码生成器或预处理器
 派生请求在前端按以下七步流水线展开与校验：
 
 1. **解析接口列表与显式策略**：解析 `derive` 中的接口表达式列表（对 `derive:name` 限制为单个接口）；对带有 `.use(...)` 的项提取显式策略身份与策略实参。
-2. **确定主体、阶段与策略来源**：解析目标归一化主体与目标 phase（runtime 或 comptime）；检查 `unsafe derive` 与目标 trait 的匹配性；未指定 `.use(...)` 时在可见默认注册表中检索候选策略。
+2. **确定主体与策略来源**。核对目标接口种类与 `unsafe` 修饰。未指定 `.use(...)` 时在可见默认注册表中检索候选策略。
 3. **隔离候选推断与唯一性验证**：为每个默认策略候选建立独立回退点，检查接口匹配与开放要求，验证存在唯一适用策略且无未决竞争者。
 4. **实例化并求值策略**：建立包含 `Self`、完整接口实参、策略输入参数以及合法编译期反射能力的求值环境，先校验策略前置条件，再执行策略体构造，最后校验策略后置条件。
 5. **保留生成溯源并执行全套 impl 检查**：为生成物附带“源 `derive` 位置 + 策略声明”的溯源元数据，随即送入与手写 `impl` 完全相同的归属、重叠、关联项、方法契约、阶段与依赖交付检查流水线。
@@ -480,7 +480,7 @@ C 没有语言内建派生机制，常通过外部代码生成器或预处理器
 | 归一化目标主体类型 | 字段增删、变体调整或泛型实参变更 | 改变 `Self` 与生成成员的签名和布局 |
 | 实际观察到的反射结构视图 | 字段属性、可见性或布局标注变化 | 依赖反射的策略可能生成不同编码/比较逻辑 |
 | 完整接口实参 | 例如 `.json` 变为 `.cbor` | 目标完整 trait 实例与关联项发生变化 |
-| 目标 phase | `derive` 与 `comptime derive` 切换 | 产物登记槽位与允许的阶段操作完全不同 |
+| 目标声明种类 | `derive` 与 `comptime derive` 切换 | 必须重新检查请求与接口种类是否一致 |
 | 相关实现世界摘要 | 字段类型的依赖实现新增或移除 | 策略内对字段执行的 trait bound 或默认选择可能变化 |
 
 - **三点溯源诊断与去重边界**：派生产物检查失败时，诊断必须同时指向 `derive` 使用点、策略定义处以及失败的具体生成成员。编译器对同一条 `derive` 请求的重复求值可以按请求身份去重，但两条**独立** `derive` 声明产生的重叠实现，不能因为生成的源码文本碰巧一模一样就静默合并去重——它们在语义上仍属于冲突实现。

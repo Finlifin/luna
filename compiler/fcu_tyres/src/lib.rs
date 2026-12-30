@@ -12,7 +12,7 @@
 //!   non-root module-subtree locality, and pairwise bucket `COHERENCE_OVERLAP` checking.
 //! - [`impl_select`]: O(1) SwissTable `FrozenImplIndex` & `FrozenInherentIndex` lookup with automatic
 //!   `DepGraph` (`Dependee::ImplSet` / `BlanketImplSet` / `InherentSet`) recording, `LocalImplOverlay`,
-//!   `MountedNamedImpls`, precision ordering, and two-phase / `pure comptime trait` priority.
+//!   `MountedNamedImpls`, precision ordering, and contextual trait priority.
 //! - [`capabilities`]: Lexical `requires T :- Trait` discharge, super-trait closure, cycle & fuel guards.
 //! - [`obligations`]: Unit-local rollback-capable [`ObligationQueue`] with fixpoint solver.
 //! - [`calls`]: Cooperative sibling-argument bidirectional lambda inference, source-order eval plan,
@@ -70,7 +70,7 @@ pub use error::{
 };
 pub use impl_select::{
     ImplQueryContext, ImplSelection, ImplSource, LocalImplOverlay, MemberSourceSelection,
-    MountedNamedImpls, NoExec, SelectedImpl, is_pure_comptime_trait, is_two_phase_protocol_trait,
+    MountedNamedImpls, NoExec, SelectedImpl, impl_matches_trait, is_comptime_trait,
     resolve_inherent_members, select_impl, select_impl_driving, select_member_trait_source,
 };
 pub use matching::{

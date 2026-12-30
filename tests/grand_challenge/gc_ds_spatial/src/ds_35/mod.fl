@@ -1,4 +1,4 @@
-pub use action.{Action, Track}
+pub use action.{ComptimeAction, Action, Track}
 use soa_kit.{SoaRecord, SoaVec}
 use std.prelude.*;
 pub use suite.{EXPECTED, run}

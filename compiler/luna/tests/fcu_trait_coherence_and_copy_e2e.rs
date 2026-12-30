@@ -1,7 +1,6 @@
 //! End-to-end regression suite for:
-//! - Issue 0025: two-phase shared coherence (C25-A), specialized impl missing phase must not
-//!   fall back to blanket impl (C25-B), `pure comptime trait` rejects ordinary `impl`/`derive`
-//!   (C25-C), and user impls forbid closure subjects (C25-D).
+//! - Independent implementation selection, contextual member lookup, stage
+//!   checking and the prohibition of closure subjects in user impls.
 //! - Issue 0029: `impl Copy`, `derive Copy`, and `derive Clone` recursively verify struct fields,
 //!   enum variant payloads, nested compounds, transitive `Drop`, and generic `where T :- Copy`.
 
@@ -104,27 +103,24 @@ fn main() -> i32 {
 // ── Issue 0025 ────────────────────────────────────────────────────────────────
 
 #[test]
-fn issue_0025_c25a_cross_phase_overlap_rejected_and_complementary_accepted() {
+fn overlap_is_checked_within_each_trait_definition() {
     let overlap_src = r#"
-use attrs.comptime_phase;
-
 trait Dual {
     fn rt(*self) -> i32;
-    ^comptime_phase
-    comptime fn ct(self) -> i32;
 }
 
 struct Pair where A, B { a: A, b: B }
 struct TagA {}
 struct TagB {}
 
-impl Dual for Pair<TagA, T> where T {
+impl Dual for Pair<TagA, T> where T
+{
     fn rt(*self) -> i32 { 1i32 }
 }
 
-comptime impl Dual for Pair<U, TagB> where U {
-    ^comptime_phase
-    comptime fn ct(self) -> i32 { 2i32 }
+impl Dual for Pair<U, TagB> where U
+{
+    fn rt(*self) -> i32 { 2i32 }
 }
 
 fn main() -> i32 { 0i32 }
@@ -132,7 +128,7 @@ fn main() -> i32 { 0i32 }
     let rep = check_source("0025_c25a_overlap", overlap_src);
     assert!(
         rep.error_count > 0,
-        "C25-A cross-phase equal-precision overlap must be rejected"
+        "C25-A same-definition equal-precision overlap must be rejected"
     );
     let combined = rep.diagnostics.join("\n");
     assert!(
@@ -140,47 +136,44 @@ fn main() -> i32 { 0i32 }
         "C25-A expected coherence overlap diagnostic, got:\n{combined}"
     );
 
-    // Legal complementary same-head phases (blanket + concrete) must both pass.
+    // Two independent definitions may specialize the same receiver.
     let complementary_ok = r#"
-use attrs.comptime_phase;
-
 trait Dual {
-    fn rt(*self) -> i32;
-    ^comptime_phase
-    comptime fn ct(self) -> i32;
+    fn code(*self) -> i32;
+}
+comptime trait Describe {
+    comptime fn code(self) -> i32;
 }
 
-struct DeviceTag { code: i32 }
+struct DeviceTag { number: i32 }
 
 impl Dual for T where T {
-    fn rt(*self) -> i32 { 1i32 }
+    fn code(*self) -> i32 { 1i32 }
 }
 
-comptime impl Dual for T where T {
-    ^comptime_phase
-    comptime fn ct(self) -> i32 { 10i32 }
+comptime impl Describe for T where T {
+    comptime fn code(self) -> i32 { 10i32 }
 }
 
 impl Dual for DeviceTag {
-    fn rt(*self) -> i32 { self.code.* }
+    fn code(*self) -> i32 { self.number.* }
 }
 
-comptime impl Dual for DeviceTag {
-    ^comptime_phase
-    comptime fn ct(self) -> i32 { self.code }
+comptime impl Describe for DeviceTag {
+    comptime fn code(self) -> i32 { self.number }
 }
 
-const C: i32 = comptime { (DeviceTag { code: 42i32 }).ct() };
+const C: i32 = comptime { (DeviceTag { number: 42i32 }).code() };
 fn main() -> i32 {
-    let d = DeviceTag { code: 7i32 };
-    d.rt() + C
+    let d = DeviceTag { number: 7i32 };
+    d.code() + C
 }
 "#;
     let rep_ok = check_source("0025_c25a_complementary_ok", complementary_ok);
     assert_eq!(
         rep_ok.error_count,
         0,
-        "complementary two-phase impls must pass, got:\n{}",
+        "independent impls must pass, got:\n{}",
         rep_ok.diagnostics.join("\n")
     );
     let code = build_and_run_exit_code(
@@ -192,113 +185,105 @@ fn main() -> i32 {
 }
 
 #[test]
-fn issue_0025_c25b_specialized_missing_phase_does_not_fallback_to_blanket() {
-    let missing_phase_src = r#"
-use attrs.comptime_phase;
+fn trait_kind_is_independent_of_specialization_and_execution_stage() {
+    let source = r#"
+trait Printed { fn code(self) -> i32; }
+comptime trait Describe { comptime fn code(self) -> i32; }
+comptime trait Stamp { fn stamp(self) -> i32; }
+trait Measure { comptime fn count(self) -> i32; }
 
-trait Dual {
-    fn rt(*self) -> i32;
-    ^comptime_phase
-    comptime fn ct(self) -> i32;
+struct Tag {}
+impl Printed for T where T {
+    fn code(self) -> i32 { 1i32 }
 }
-
-impl Dual for T where T {
-    fn rt(*self) -> i32 { 1i32 }
+impl Printed for Tag { fn code(self) -> i32 { 2i32 } }
+comptime impl Describe for T where T {
+    comptime fn code(self) -> i32 { 10i32 }
 }
+comptime impl Stamp for Tag { fn stamp(self) -> i32 { 3i32 } }
+impl Measure for Tag { comptime fn count(self) -> i32 { 4i32 } }
 
-comptime impl Dual for T where T {
-    ^comptime_phase
-    comptime fn ct(self) -> i32 { 10i32 }
-}
-
-impl Dual for i32 {
-    fn rt(*self) -> i32 { 2i32 }
-}
-
-const C: i32 = comptime { (5i32).ct() };
-fn main() -> i32 { C }
+const C: i32 = comptime { (Tag {}).code() + (Tag {}).count() };
+fn main() -> i32 { (Tag {}).code() + (Tag {}).stamp() + C }
 "#;
-    let rep = check_source("0025_c25b_missing_phase", missing_phase_src);
-    assert!(
-        rep.error_count > 0,
-        "C25-B specialized `impl Dual for i32` missing comptime phase must NOT fall back to blanket"
+    assert_eq!(
+        build_and_run_exit_code("independent_traits", source, OptimizationLevel::O0),
+        19
     );
-
-    // Explicit `.as(Dual).ct()` must also be rejected for missing comptime phase.
-    let explicit_missing_src = r#"
-use attrs.comptime_phase;
-
-trait Dual {
-    fn rt(*self) -> i32;
-    ^comptime_phase
-    comptime fn ct(self) -> i32;
-}
-
-impl Dual for T where T {
-    fn rt(*self) -> i32 { 1i32 }
-}
-
-comptime impl Dual for T where T {
-    ^comptime_phase
-    comptime fn ct(self) -> i32 { 10i32 }
-}
-
-impl Dual for i32 {
-    fn rt(*self) -> i32 { 2i32 }
-}
-
-const C: i32 = comptime { (5i32).as(Dual).ct() };
-fn main() -> i32 { C }
-"#;
-    let rep_exp = check_source("0025_c25b_explicit_missing", explicit_missing_src);
-    assert!(
-        rep_exp.error_count > 0,
-        "C25-B explicit `.as(Dual).ct()` on missing comptime phase must be rejected"
-    );
-
-    // Adding `comptime impl Dual for i32` makes it succeed and hit the specialized `i32` impl (25)!
-    let complete_src = r#"
-use attrs.comptime_phase;
-
-trait Dual {
-    fn rt(*self) -> i32;
-    ^comptime_phase
-    comptime fn ct(self) -> i32;
-}
-
-impl Dual for T where T {
-    fn rt(*self) -> i32 { 1i32 }
-}
-
-comptime impl Dual for T where T {
-    ^comptime_phase
-    comptime fn ct(self) -> i32 { 10i32 }
-}
-
-impl Dual for i32 {
-    fn rt(*self) -> i32 { 2i32 }
-}
-
-comptime impl Dual for i32 {
-    ^comptime_phase
-    comptime fn ct(self) -> i32 { 25i32 }
-}
-
-const C: i32 = comptime { (5i32).ct() };
-fn main() -> i32 { C }
-"#;
-    let code = build_and_run_exit_code(
-        "0025_c25b_complete_run",
-        complete_src,
-        OptimizationLevel::O0,
-    );
-    assert_eq!(code, 25);
 }
 
 #[test]
-fn issue_0025_c25c_pure_comptime_trait_requires_comptime_impl_and_derive() {
+fn comptime_map_dispatches_defaulted_equality_for_distinct_keys() {
+    let source = r#"
+use std.ffi.c;
+
+comptime fn lookup() -> i32 {
+    var m = meta.Map<Symbol, i32>.empty();
+    let _ = m.insert(.alpha, 7i32);
+    let _ = m.insert(.beta, 13i32);
+    let _ = m.insert(.alpha, 23i32);
+    m.get(.alpha) match {
+        v? => v,
+        null => 0i32,
+    }
+}
+
+const Answer: i32 = lookup();
+const Api: Type = c.DynamicLink {
+    alpha: fn(i32) -> i32,
+    beta: fn(i32) -> i32,
+} match {
+    t! => t,
+    error _ => c.void,
+};
+
+fn main() -> i32 {
+    if Type.size_of(Api) == 0usize { return 1i32; }
+    Answer
+}
+"#;
+    assert_eq!(
+        build_and_run_exit_code("comptime_map_witness", source, OptimizationLevel::O0),
+        23
+    );
+}
+
+#[test]
+fn independent_traits_reject_wrong_kind_ambiguous_source_and_stage() {
+    for (label, source) in [
+        (
+            "wrong_impl",
+            "trait A {} struct S {} comptime impl A for S {}",
+        ),
+        (
+            "wrong_derive",
+            "trait A {} struct S {} comptime derive A for S;",
+        ),
+        (
+            "wrong_member",
+            "trait A { fn f(self); } struct S {} impl A for S { comptime fn f(self) {} }",
+        ),
+        (
+            "ambiguous",
+            r#"
+            trait A { fn f(self) -> i32; }
+            trait B { fn f(self) -> i32; }
+            struct S {}
+            impl A for S { fn f(self) -> i32 { 1i32 } }
+            impl B for S { fn f(self) -> i32 { 2i32 } }
+            fn test_member() -> i32 { (S {}).f() }
+        "#,
+        ),
+    ] {
+        let rep = check_source(label, &format!("{source}\nfn main() -> i32 {{ 0i32 }}"));
+        assert!(rep.error_count > 0, "{label} unexpectedly accepted");
+    }
+}
+
+#[test]
+fn comptime_trait_requires_comptime_impl_and_derive() {
     let bad_impl = r#"
-pure comptime trait OnlyCt {
+comptime trait OnlyCt {
     comptime fn val(self) -> i32;
 }
 
@@ -313,11 +298,11 @@ fn main() -> i32 { 0i32 }
     let rep_bad = check_source("0025_c25c_bad_impl", bad_impl);
     assert!(
         rep_bad.error_count > 0,
-        "C25-C ordinary `impl` for `pure comptime trait` must be rejected"
+        "C25-C ordinary `impl` for `comptime trait` must be rejected"
     );
 
     let bad_derive = r#"
-pure comptime trait OnlyCt {
+comptime trait OnlyCt {
     comptime fn val(self) -> i32 { 1i32 }
 }
 
@@ -330,11 +315,11 @@ fn main() -> i32 { 0i32 }
     let rep_bad_d = check_source("0025_c25c_bad_derive", bad_derive);
     assert!(
         rep_bad_d.error_count > 0,
-        "C25-C ordinary `derive` for `pure comptime trait` must be rejected"
+        "C25-C ordinary `derive` for `comptime trait` must be rejected"
     );
 
     let good_impl = r#"
-pure comptime trait OnlyCt {
+comptime trait OnlyCt {
     comptime fn val(self) -> i32;
 }
 
@@ -753,6 +738,54 @@ fn main() -> i32 { let a = Count { n: 21 }; a.twice() }
     for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
         assert_eq!(build_and_run_exit_code("default_origin", src, opt), 42);
     }
+}
+
+#[test]
+fn default_method_defers_comptime_associated_calls_until_self_is_known() {
+    let src = r#"
+struct Descriptor { code: i32 }
+trait Describe {
+    pure comptime fn describe() -> Descriptor;
+    fn read() -> i32 {
+        let local = Self.describe();
+        local.code
+    }
+}
+
+struct First {}
+struct Second {}
+impl Describe for First {
+    pure comptime fn describe() -> Descriptor { Descriptor { code: 11i32 } }
+}
+impl Describe for Second {
+    pure comptime fn describe() -> Descriptor { Descriptor { code: 31i32 } }
+}
+impl First {
+    pure comptime fn describe() -> Descriptor { Descriptor { code: 1i32 } }
+}
+
+fn main() -> i32 { First.read() + Second.read() }
+"#;
+    assert_eq!(
+        build_and_run_exit_code("deferred_associated_call", src, OptimizationLevel::O0),
+        42
+    );
+}
+
+#[test]
+fn open_trait_witness_does_not_make_runtime_inputs_comptime() {
+    let src = r#"
+trait Describe {
+    pure comptime fn describe(n: i32) -> i32;
+    fn read(n: i32) -> i32 { Self.describe(n) }
+}
+fn main() -> i32 { 0i32 }
+"#;
+    let report = check_source("open_witness_runtime_input", src);
+    assert!(
+        report.error_count > 0,
+        "runtime input accepted by comptime method"
+    );
 }
 
 #[test]

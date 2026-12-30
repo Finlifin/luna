@@ -15,13 +15,12 @@
 //!   higher-precision candidates (`Sample<?M>` vs `Sample<i32>`) yield `Pending`.
 //! - Equal-precision ambiguity detection (`COHERENCE_OVERLAP`).
 //! - Builtin-package impl exemption (`PackageFlags::BUILTIN_IMPL_EXEMPT`).
-//! - Two-phase protocol trait selection (`AGENTS.md` §3: single trait with
-//!   `DeclAttrBits::COMPTIME_PHASE` selects comptime impl in comptime context & runtime impl in
-//!   runtime context; `pure comptime trait` preferred in comptime unqualified member lookup!).
+//! - The trait definition fixes the implementation kind. Only unqualified source lookup
+//!   prioritizes definitions by expression context.
 
 use fcu::{
-    DeclAttrBits, DeclFlags, DeclId, Dependee, ElabError, ImplHeaderData, ImplPhase, ModuleId,
-    PerThread, SymId, TypeHeadKey, TypeHeadKind, TypeRef, UnitExecutor,
+    DeclId, Dependee, ElabError, ImplHeaderData, ImplPhase, ModuleId, PerThread, SymId,
+    TypeHeadKey, TypeHeadKind, TypeRef, UnitExecutor,
 };
 use semantic_pool::{InferTermId, InferenceArena, MetaId};
 use smallvec::SmallVec;
@@ -199,14 +198,6 @@ pub enum ImplSelection {
         candidates: SmallVec<[DeclId; 4]>,
         code: &'static str,
     },
-    /// A matching implementation relationship exists, but NOT for the requested phase
-    /// (e.g. runtime-only impl queried in comptime context on a `^attrs.comptime_phase` trait).
-    MissingPhase {
-        trait_id: DeclId,
-        matching_impl: DeclId,
-        required: QueryPhase,
-        available: ImplPhase,
-    },
     /// Selection cannot commit yet because a candidate at >= highest applicable precision is
     /// blocked on unresolved inference variables (`Sample<?M>` vs `Sample<i32>`).
     Pending {
@@ -309,13 +300,13 @@ pub fn candidate_headers<E: UnitExecutor>(
     qctx: &ImplQueryContext<'_>,
     trait_id: DeclId,
     head: TypeHeadKey,
-    phase: QueryPhase,
+    _phase: QueryPhase,
 ) -> Result<Vec<ImplHeaderData>, ElabError> {
     let mut headers = Vec::new();
     for candidate in collect_candidates(pt, Some(exec), qctx, trait_id, head)? {
         if let Some(header) = fetch_impl_header(pt, Some(exec), candidate.decl)?
             && header.trait_decl == trait_id
-            && phase.satisfied_by(header.phase)
+            && impl_matches_trait(pt, trait_id, header.phase)
         {
             headers.push(header);
         }
@@ -415,13 +406,157 @@ pub fn select_impl_driving<'bump, E: UnitExecutor>(
     )
 }
 
+/// Select an implementation when a member projection omits some trait
+/// arguments. Derive complete instance candidates from the receiver and
+/// explicit prefix, then discharge *all* their requirements through the
+/// ordinary solver. A fresh omitted argument is local to this search,
+/// unlike an unresolved metavariable supplied by the caller.
+#[allow(clippy::too_many_arguments)]
+pub fn select_member_impl_driving<E: UnitExecutor>(
+    pt: &mut PerThread<'_>,
+    exec: &E,
+    arena: &mut InferenceArena<'_>,
+    qctx: &ImplQueryContext<'_>,
+    caps: &CapabilityEnv,
+    trait_id: DeclId,
+    subject: InferTermId,
+    prefix: &[InferTermId],
+    phase: QueryPhase,
+    ptc: &mut dyn PtcOracle,
+    budget: &mut Budget,
+) -> ImplSelection {
+    select_member_impl_driving_with_success(
+        pt, exec, arena, qctx, caps, trait_id, subject, prefix, None, phase, ptc, budget,
+    )
+}
+
+/// When the caller preserves a computation's success value, constrain the
+/// success component of the omitted final argument. Keep each candidate's
+/// actual error row for the full selection and capability checks below.
+#[allow(clippy::too_many_arguments)]
+pub fn select_member_impl_driving_with_success<E: UnitExecutor>(
+    pt: &mut PerThread<'_>,
+    exec: &E,
+    arena: &mut InferenceArena<'_>,
+    qctx: &ImplQueryContext<'_>,
+    caps: &CapabilityEnv,
+    trait_id: DeclId,
+    subject: InferTermId,
+    prefix: &[InferTermId],
+    success: Option<TypeRef>,
+    phase: QueryPhase,
+    ptc: &mut dyn PtcOracle,
+    budget: &mut Budget,
+) -> ImplSelection {
+    let header = match pt.ensure_trait_header(trait_id, exec) {
+        Ok(h) => *h,
+        Err(e) => return ImplSelection::ElabError(e),
+    };
+    let params = decode_param_decls(&pt.fcu.pool, header.type_params);
+    if prefix.len() >= params.len() || prefix.is_empty() {
+        let result = select_impl_driving(
+            pt, exec, arena, qctx, caps, trait_id, subject, prefix, phase, ptc, budget,
+        );
+        if prefix.len() >= params.len() || !matches!(result, ImplSelection::NotFound) {
+            return result;
+        }
+    }
+    let head = type_head_key_of_infer(arena, &pt.fcu.pool, subject);
+    let candidates = match candidate_headers(pt, exec, qctx, trait_id, head, phase) {
+        Ok(headers) => headers,
+        Err(e) => return ImplSelection::ElabError(e),
+    };
+    let mut instances = Vec::<SmallVec<[TypeRef; 4]>>::new();
+    let mut winner: Option<SelectedImpl> = None;
+    for candidate in candidates {
+        let pool = &pt.fcu.pool;
+        let args = decode_impl_clauses(pool, candidate.clauses).trait_args;
+        if args.len() != params.len() {
+            continue;
+        }
+        let binders = decode_param_decls(pool, candidate.type_params);
+        let mut pattern = SmallVec::<[_; 4]>::from_slice(&args[..prefix.len()]);
+        let mut inputs = SmallVec::<[_; 4]>::from_slice(prefix);
+        if let Some(success) = success
+            && args.len() == prefix.len() + 1
+        {
+            let output = args[prefix.len()];
+            let value = match pool.view(output) {
+                semantic_pool::TermData::ErrorResult { result, .. }
+                | semantic_pool::TermData::DeferredErrorResult { result, .. } => result,
+                _ => output,
+            };
+            // Diverging handlers can serve any success type.
+            if value != fcu::TermId::NEVER {
+                pattern.push(value);
+                inputs.push(arena.frozen(success));
+            }
+        }
+        let subst = match match_impl_head(
+            arena,
+            pool,
+            pt.tid,
+            &binders,
+            candidate.subject,
+            &pattern,
+            subject,
+            &inputs,
+            ptc,
+            budget,
+        ) {
+            HeadMatchResult::Matched { subst_args, .. } => subst_args,
+            HeadMatchResult::Pending { blocked_on, .. } => {
+                return ImplSelection::Pending {
+                    trait_id,
+                    blocked_on,
+                };
+            }
+            HeadMatchResult::Excluded(crate::error::UnifyError::BudgetExhausted) => {
+                return ImplSelection::BudgetExhausted;
+            }
+            HeadMatchResult::Excluded(_) => continue,
+        };
+        let mut tail = SmallVec::<[TypeRef; 4]>::new();
+        // Compose the complete runtime environments as well as the cores.
+        // A result-only binder can itself carry runtime dependencies.
+        let frozen: SmallVec<[_; 4]> = subst.iter().map(|&ty| arena.frozen(ty)).collect();
+        for &arg in &args[prefix.len()..] {
+            let inst = arena.instantiate(arg, fcu::RuntimeEnvId::EMPTY, &frozen);
+            let ty = crate::unify::freeze_type_ref(arena, pool, pt.tid, inst)
+                .expect("an instance of already frozen substitutions is closed");
+            tail.push(ty);
+        }
+        if instances.contains(&tail) {
+            continue;
+        }
+        let mut complete = SmallVec::<[InferTermId; 4]>::from_slice(prefix);
+        complete.extend(tail.iter().map(|&ty| arena.frozen(ty)));
+        instances.push(tail);
+        match select_impl_driving(
+            pt, exec, arena, qctx, caps, trait_id, subject, &complete, phase, ptc, budget,
+        ) {
+            ImplSelection::Selected(selected) => {
+                if let Some(first) = winner {
+                    // Precision orders implementations within an instance,
+                    // never distinct trait arguments.
+                    return ImplSelection::Ambiguous {
+                        trait_id,
+                        precision: first.precision,
+                        candidates: smallvec::smallvec![first.impl_decl, selected.impl_decl],
+                        code: COHERENCE_OVERLAP_CODE,
+                    };
+                }
+                winner = Some(selected);
+            }
+            ImplSelection::NotFound => {}
+            other => return other,
+        }
+    }
+    winner.map_or(ImplSelection::NotFound, ImplSelection::Selected)
+}
+
 enum TrialOutcome {
     Applicable(SelectedImpl),
-    WrongPhase {
-        precision: u32,
-        decl: DeclId,
-        available: ImplPhase,
-    },
     Pending {
         precision: u32,
         blocked_on: SmallVec<[MetaId; 4]>,
@@ -461,7 +596,6 @@ pub(crate) fn select_impl_with_caps<'bump, E: UnitExecutor>(
 
     let mut applicable: Vec<SelectedImpl> = Vec::new();
     let mut pending: Vec<(u32, SmallVec<[MetaId; 4]>)> = Vec::new();
-    let mut wrong_phase: Vec<(u32, DeclId, ImplPhase)> = Vec::new();
 
     for cand in candidates {
         let hdr = match fetch_impl_header(pt, exec, cand.decl) {
@@ -491,11 +625,6 @@ pub(crate) fn select_impl_with_caps<'bump, E: UnitExecutor>(
 
         match outcome {
             TrialOutcome::Applicable(selected) => applicable.push(selected),
-            TrialOutcome::WrongPhase {
-                precision,
-                decl,
-                available,
-            } => wrong_phase.push((precision, decl, available)),
             TrialOutcome::Pending {
                 precision,
                 blocked_on,
@@ -505,23 +634,11 @@ pub(crate) fn select_impl_with_caps<'bump, E: UnitExecutor>(
         }
     }
 
-    // Determine the highest precision across the unified implementation world
-    // (`applicable ∪ pending ∪ wrong_phase`) per `docs/comptime/the-comptime-phases-of-traits.md`:
-    // both phases share structural precision ordering, and a more-specific relationship that lacks
-    // the requested phase MUST diagnose `MissingPhase` instead of falling back to a coarser impl.
     let max_app_prec = applicable.iter().map(|s| s.precision).max();
     let max_pend_prec = pending.iter().map(|(p, _)| *p).max();
-    let max_wrong_prec = wrong_phase.iter().map(|(p, _, _)| *p).max();
-    let max_resolved_prec = match (max_app_prec, max_wrong_prec) {
-        (Some(a), Some(w)) => Some(a.max(w)),
-        (Some(a), None) => Some(a),
-        (None, Some(w)) => Some(w),
-        (None, None) => None,
-    };
-
     // Flurry candidate-solving rule (`docs/compilation/candidate-solving.md`):
     // NEVER commit a broader candidate if a more-specific or equal-precision candidate is Pending!
-    match (max_resolved_prec, max_pend_prec) {
+    match (max_app_prec, max_pend_prec) {
         (Some(rp), Some(pp)) if pp >= rp => {
             let mut blocked = SmallVec::new();
             for (p, ms) in &pending {
@@ -553,23 +670,6 @@ pub(crate) fn select_impl_with_caps<'bump, E: UnitExecutor>(
             };
         }
         _ => {}
-    }
-
-    // If the most-specific matching implementation relationship exists ONLY in the OTHER phase,
-    // immediately report `MissingPhase` — NEVER fall back to a lower-precision `applicable` impl!
-    if let Some(wp) = max_wrong_prec
-        && max_app_prec.is_none_or(|ap| wp > ap)
-    {
-        let (_, matching_impl, available) = wrong_phase
-            .into_iter()
-            .max_by_key(|(p, _, _)| *p)
-            .expect("wrong_phase non-empty");
-        return ImplSelection::MissingPhase {
-            trait_id,
-            matching_impl,
-            required: phase,
-            available,
-        };
     }
 
     if let Some(best_prec) = max_app_prec {
@@ -623,9 +723,7 @@ fn evaluate_candidate<'bump, E: UnitExecutor>(
     let type_params = decode_param_decls(pool, hdr.type_params);
     let clauses = decode_impl_clauses(pool, hdr.clauses);
 
-    // 0. Reject runtime impls of `pure comptime trait`s and user impls matching closure subjects
-    //    (`docs/comptime/the-comptime-phases-of-traits.md` & `docs/type/qualified-types/closure-type.md`).
-    if is_pure_comptime_trait(pt, hdr.trait_decl) && hdr.phase != ImplPhase::Comptime {
+    if !impl_matches_trait(pt, hdr.trait_decl, hdr.phase) {
         return TrialOutcome::Excluded;
     }
     let impl_is_builtin = pt
@@ -690,27 +788,9 @@ fn evaluate_candidate<'bump, E: UnitExecutor>(
         HeadMatchResult::Excluded(_) => return TrialOutcome::Excluded,
     };
 
-    // 3. Discharge `requires` clauses of this impl before reporting applicability or `WrongPhase`,
-    //    so a conditional impl in the other phase whose requirements fail is cleanly `Excluded`
-    //    rather than blocking selection with a false `MissingPhase`.
-    let phase_matches = phase.satisfied_by(hdr.phase);
-    let check_phase = if phase_matches {
-        phase
-    } else {
-        match hdr.phase {
-            ImplPhase::Comptime => QueryPhase::Comptime,
-            ImplPhase::Runtime | ImplPhase::Both => QueryPhase::Runtime,
-        }
-    };
-
+    // Member execution is checked after selection. The expression context
+    // cannot change the definition named by a bound or projection.
     if clauses.requirements.is_empty() {
-        if !phase_matches {
-            return TrialOutcome::WrongPhase {
-                precision,
-                decl: cand.decl,
-                available: hdr.phase,
-            };
-        }
         return TrialOutcome::Applicable(SelectedImpl {
             impl_decl: cand.decl,
             trait_id: hdr.trait_decl,
@@ -729,30 +809,20 @@ fn evaluate_candidate<'bump, E: UnitExecutor>(
         caps,
         &clauses.requirements,
         &subst_args,
-        check_phase,
+        phase,
         active_goals,
         ptc,
         budget,
     ) {
-        Ok(witnesses) => {
-            if !phase_matches {
-                TrialOutcome::WrongPhase {
-                    precision,
-                    decl: cand.decl,
-                    available: hdr.phase,
-                }
-            } else {
-                TrialOutcome::Applicable(SelectedImpl {
-                    impl_decl: cand.decl,
-                    trait_id: hdr.trait_decl,
-                    phase: hdr.phase,
-                    subst_args,
-                    precision,
-                    source: cand.source,
-                    witnesses,
-                })
-            }
-        }
+        Ok(witnesses) => TrialOutcome::Applicable(SelectedImpl {
+            impl_decl: cand.decl,
+            trait_id: hdr.trait_decl,
+            phase: hdr.phase,
+            subst_args,
+            precision,
+            source: cand.source,
+            witnesses,
+        }),
         Err(CapabilityOutcome::Pending(blocked_on)) => TrialOutcome::Pending {
             precision,
             blocked_on,
@@ -762,30 +832,14 @@ fn evaluate_candidate<'bump, E: UnitExecutor>(
     }
 }
 
-// ── Two-Phase & `pure comptime trait` Cross-Source Priority (`AGENTS.md` §3) ─
-
-/// Returns true if `trait_decl` is declared as a `pure comptime trait` (e.g. `ComptimeEq`).
-pub fn is_pure_comptime_trait(pt: &PerThread<'_>, trait_decl: DeclId) -> bool {
-    if let Some(sig) = pt.fcu.decls.sigs.get(trait_decl.0) {
-        if sig.attrs.contains(DeclAttrBits::PURE_COMPTIME) {
-            return true;
-        }
-    }
-    if let Some(meta) = pt.fcu.decls.meta(trait_decl) {
-        if meta.flags.contains(DeclFlags::IS_COMPTIME) && meta.flags.contains(DeclFlags::IS_PURE) {
-            return true;
-        }
-    }
-    false
+/// The declaration kind is independent of the purity and execution stage
+/// of any of the trait's methods.
+pub fn is_comptime_trait(pt: &PerThread<'_>, trait_decl: DeclId) -> bool {
+    pt.fcu.trait_impl_kind(trait_decl) == ImplPhase::Comptime
 }
 
-/// Returns true if `trait_decl` is a single-trait two-phase protocol trait (`^attrs.comptime_phase`).
-pub fn is_two_phase_protocol_trait(pt: &PerThread<'_>, trait_decl: DeclId) -> bool {
-    pt.fcu
-        .decls
-        .sigs
-        .get(trait_decl.0)
-        .is_some_and(|sig| sig.attrs.contains(DeclAttrBits::COMPTIME_PHASE))
+pub fn impl_matches_trait(pt: &PerThread<'_>, trait_decl: DeclId, phase: ImplPhase) -> bool {
+    pt.fcu.trait_impl_kind(trait_decl) == phase
 }
 
 /// Result of selecting a trait source for an unqualified member call (e.g. `x.eq(y)`) across
@@ -799,20 +853,14 @@ pub enum MemberSourceSelection {
     },
     /// Ambiguous across multiple distinct traits (never broken by structural precision!).
     AmbiguousTraits(SmallVec<[DeclId; 4]>),
-    /// A single trait matched, but its impl selection was ambiguous / missing-phase / pending.
+    /// A single trait matched, but its impl selection was ambiguous or pending.
     TraitSelection(DeclId, ImplSelection),
     /// No trait in scope supplies this member for `subject`.
     NotFound,
 }
 
-/// Unqualified trait-member source selection implementing `AGENTS.md` §3 &
-/// `docs/traits/implementation-resolution.md` §名称来源:
-/// - In `QueryPhase::Comptime`, `pure comptime trait` sources (`Comptime*`) take priority over
-///   runtime traits supplying the same member name!
-/// - In `QueryPhase::Runtime`, `pure comptime trait` sources are excluded.
-/// - Two-phase protocol traits (`^attrs.comptime_phase`) automatically dispatch to their
-///   `ImplPhase::Comptime` impl in comptime context and `ImplPhase::Runtime` impl in runtime context.
-/// - Distinct traits NEVER compete by structural precision.
+/// Search the preferred group first. A pending or failed probe cannot
+/// establish absence, even if another source is immediately applicable.
 #[allow(clippy::too_many_arguments)]
 pub fn select_member_trait_source<'bump>(
     pt: &mut PerThread<'_>,
@@ -825,68 +873,45 @@ pub fn select_member_trait_source<'bump>(
     ptc: &mut dyn PtcOracle,
     budget: &mut Budget,
 ) -> MemberSourceSelection {
-    // Partition candidate traits by pure-comptime status.
-    let mut pure_comptime_matches: Vec<(DeclId, SelectedImpl)> = Vec::new();
-    let mut regular_matches: Vec<(DeclId, SelectedImpl)> = Vec::new();
-    let mut non_not_found: Vec<(DeclId, ImplSelection)> = Vec::new();
-
-    for &trait_id in candidate_traits {
-        let is_pure_ct = is_pure_comptime_trait(pt, trait_id);
-        if phase == QueryPhase::Runtime && is_pure_ct {
-            continue;
-        }
-        let sel = select_impl(
-            pt,
-            arena,
-            qctx,
-            caps,
-            trait_id,
-            query_subject,
-            &[],
-            phase,
-            ptc,
-            budget,
-        );
-        match sel {
-            ImplSelection::Selected(s) => {
-                if is_pure_ct {
-                    pure_comptime_matches.push((trait_id, s));
-                } else {
-                    regular_matches.push((trait_id, s));
-                }
+    let comptime = phase == QueryPhase::Comptime;
+    for group in [comptime, !comptime] {
+        let mut winners = SmallVec::<[DeclId; 4]>::new();
+        let mut sole = None;
+        for (i, &trait_id) in candidate_traits.iter().enumerate() {
+            if candidate_traits[..i].contains(&trait_id) || is_comptime_trait(pt, trait_id) != group
+            {
+                continue;
             }
-            ImplSelection::NotFound => {}
-            other => non_not_found.push((trait_id, other)),
+            match select_impl(
+                pt,
+                arena,
+                qctx,
+                caps,
+                trait_id,
+                query_subject,
+                &[],
+                phase,
+                ptc,
+                budget,
+            ) {
+                ImplSelection::Selected(s) => {
+                    winners.push(trait_id);
+                    sole = Some(s);
+                }
+                ImplSelection::NotFound => {}
+                other => return MemberSourceSelection::TraitSelection(trait_id, other),
+            }
+        }
+        if winners.len() > 1 {
+            return MemberSourceSelection::AmbiguousTraits(winners);
+        }
+        if let Some(selected) = sole {
+            return MemberSourceSelection::Selected {
+                trait_id: selected.trait_id,
+                selected,
+            };
         }
     }
-
-    // In comptime context, `pure comptime trait` sources win unconditionally over runtime traits!
-    if phase == QueryPhase::Comptime && !pure_comptime_matches.is_empty() {
-        return if pure_comptime_matches.len() == 1 {
-            let (trait_id, selected) = pure_comptime_matches.into_iter().next().unwrap();
-            MemberSourceSelection::Selected { trait_id, selected }
-        } else {
-            MemberSourceSelection::AmbiguousTraits(
-                pure_comptime_matches.into_iter().map(|(t, _)| t).collect(),
-            )
-        };
-    }
-
-    if !regular_matches.is_empty() {
-        return if regular_matches.len() == 1 {
-            let (trait_id, selected) = regular_matches.into_iter().next().unwrap();
-            MemberSourceSelection::Selected { trait_id, selected }
-        } else {
-            MemberSourceSelection::AmbiguousTraits(
-                regular_matches.into_iter().map(|(t, _)| t).collect(),
-            )
-        };
-    }
-
-    if let Some((trait_id, other)) = non_not_found.into_iter().next() {
-        return MemberSourceSelection::TraitSelection(trait_id, other);
-    }
-
     MemberSourceSelection::NotFound
 }
 

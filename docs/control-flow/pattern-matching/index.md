@@ -1512,27 +1512,27 @@ fn same_pair(value: Repeated) -> bool {
 
 #### Driver Binding, Safety Preconditions, and Sysroot Defaults
 
-- **Driver registration:** The driver binds the protocol trait identity via `Protocols.list_pattern` or package-qualified `Selectors.list_pattern`; the sysroot configuration key is `list-pattern-protocol`. Merely naming a trait `ListPatternView` never registers it automatically.
+- **Registration**. Only a controlled builtin ID binding establishes protocol identity. Names and driver path selectors alone cannot register a protocol.
 - **Signature validation:** The checker verifies `assoc Element: Type`, `*self` reference receivers on both methods, and the `comptime` index parameter.
-- **Built-in sysroot default:** Full sysroot provides and binds `builtin.ListPatternView` by default (re-exported via `builtin.prelude`) using `usize` for length and index, with actual target pointer width supplied by the host compilation path. User types simply `impl ListPatternView` without redeclaring the protocol or passing driver flags. Explicit driver overrides may select an alternative protocol provided length and index share the same supported unsigned integer type (range-checked against that type; `usize` layout is never guessed when target width evidence is absent).
+- **Sysroot binding**. `builtin.ListPatternView`, exported through `builtin.prelude`, uses the target `usize` for length and index. A user container implements this trait. Validate generated indices against the selected signature and actual target width.
 - **`unsafe fn list_pattern_view_get_element` precondition:** On finite lists, `list_pattern_view_get_element` is `unsafe fn`. Callers must uphold `index < self.list_pattern_view_get_len()` at extraction time. List pattern lowering guarantees this precondition by extracting elements **only inside the branch where the length test succeeded**; direct manual calls must discharge the precondition inside `unsafe`. Infinite sequences (`ListPatternViewEndless`) have no length precondition.
-- **Seven `unsafe trait` stability markers:** All seven stable-view marker protocols are declared as `unsafe trait`. Writing `unsafe impl` promises that, while relevant state is unchanged, repeated observations return identical results and perform no observable side effects. Views whose required methods all achieve verified purity `>= P3` also qualify for single-observation optimization.
+- **Runtime stability markers**. Runtime stable-view markers are declared as `unsafe trait`. Writing `unsafe impl` promises that, while relevant state is unchanged, repeated observations return identical results and perform no observable side effects. Views whose required methods all achieve verified purity `>= P3` also qualify for single-observation optimization.
 - **`CompactViewCall` single-observation cache boundary:** Single-observation caching may span only unguarded arms or guards proven to have purity `>= P3`. If a guard that may perform writes fails, subsequent candidates **must** re-observe length and elements (or the compiler falls back to sequential per-candidate evaluation for the entire `match`).
 - **Resource checking and impure fallback:** View methods remain ordinary checked calls. Resource checking verifies known pointer provenance for candidate inputs, forbids caller-memory writes or unverified cleanup in the callee memory summary, and forbids swallowing specification rejections as "pattern mismatch". Subjects remain valid after candidate failure and drop normally upon arm exit. For general impure `ListPatternView` implementations, coverage analysis never assumes cross-candidate idempotence, preserves per-candidate re-observation, and requires a `_` fallback arm.
 - **Default rest slicing and standard library implementations (`builtin.protocols.patterns`):**
   - `builtin.ListPatternView` declares `assoc Rest: Type = Self;` and a default diverging `fn list_pattern_view_rest(*self, comptime start: usize) -> Rest`. Implementations supporting named `...rest` override this method to return a tail view; implementations used only with wildcard `..._` need not override it.
   - `std.collections.Slice<T>` (also exported via `std.prelude`) and `std.collections.Vec<T, .A, .allocator>` (for both default and custom allocators) implement `ListPatternView` when `T :- Copy`, setting `assoc Rest = Slice<T>` and returning an immutable slice starting at `start`.
-  - `builtin.StableListPatternView` (`pub unsafe trait StableListPatternView :- ListPatternView {}`, sysroot key `stable-list-pattern-protocol`, CLI flag `--stable-list-pattern-protocol`) certifies side-effect-free cross-arm stability; both `Slice<T>` and `Vec<T, .A, .allocator>` implement it by default.
+  - `builtin.StableListPatternView` (`pub unsafe trait StableListPatternView :- ListPatternView {}`) certifies side-effect-free cross-arm stability; both `Slice<T>` and `Vec<T, .A, .allocator>` implement it by default.
   - A full end-to-end example using the default sysroot protocol lives in [sysroot-list-patterns.fl](../../../development/examples/sysroot-list-patterns.fl) (run via `python3 -B development/library_check.py --release --stage sysroot-patterns`), covering exact lengths, `..._` prefixes, prior bindings in subsequent guards, empty lists, failed-candidate retries, and single drop of affine subjects with `Drop`. Implementing `ListPatternView` does not automatically grant `Copy` to the subject or elements, nor does it imply that unimplemented tuple/map/string view protocols are already available.
 
 ---
 
-### Compile-Time `meta.ComptimeListPatternView` and Two-Phase Rules
+### Compile-time `meta.ComptimeListPatternView`
 
-Compile-time list patterns use the dedicated `pure comptime trait` **`meta.ComptimeListPatternView`**, imported automatically via `meta.prelude`:
+Compile-time list patterns use the dedicated `comptime trait` **`meta.ComptimeListPatternView`**, imported automatically via `meta.prelude`:
 
-- **Driver binding:** `Protocols.comptime_list_pattern` / `Selectors.comptime_list_pattern`; sysroot key `comptime-list-pattern-protocol`; CLI option `--comptime-list-pattern-protocol`.
-- **Two-phase symmetry without name mangling:** Runtime and compile-time protocols share identical method names (`list_pattern_view_get_len`, `list_pattern_view_get_element`) and associated type name (`Element`). Phase and result domain are selected purely by trait identity—never by `_comptime` method suffixes or `ElementComptime`.
+- **Protocol identity**. Bind the compile-time protocol by its own builtin ID. Re-exports preserve this identity.
+- **Members**. The definitions use the same names for corresponding operations and project their own `Element` and `Rest`.
 - **Receiver and index differences:**
   - Compile-time methods use **value-reference `self`** semantics (no compile-time pointers) and an ordinary value `index` parameter; reading elements requires no runtime `Copy` / `Clone` evidence (while still checking input and output domains).
   - Runtime methods observe the subject via `*self` and receive `comptime index`.
@@ -1543,6 +1543,14 @@ struct PairView { value: bool }
 
 comptime impl ComptimeListPatternView for PairView {
     assoc Element: Type = Integer;
+    assoc Rest: Type = meta.List<Integer>;
+
+    comptime fn list_pattern_view_rest(self, start: usize) -> meta.List<Integer> {
+        var rest: meta.List<Integer> = [];
+        if start == 0usize { rest.push(self.list_pattern_view_get_element(0usize)); }
+        if start < 2usize { rest.push(self.list_pattern_view_get_element(1usize)); }
+        rest
+    }
 
     comptime fn list_pattern_view_get_len(self) -> usize { 2 }
 
@@ -1561,8 +1569,8 @@ comptime fn inspect(value: PairView) -> bool {
 
 #### Additional Compile-Time, Generic, Aggregate, and Rest Rules
 
-1. **Independent phase implementations:** One type may implement both `ListPatternView` and `ComptimeListPatternView` (even with different `Element` types). Implementing one phase never grants the other. Explicitly bound compile-time protocols have their signatures validated prior to pattern use. Drivers without a separate compile-time binding may continue using supported single-phase or hybrid bindings; full sysroot uses two distinct protocol identities with no `ElementComptime` or `_comptime` suffixes.
-2. **`meta.List<T>` built-in implementation:** Full sysroot implements `ComptimeListPatternView` for `meta.List<T>` inside `meta` with `Element = T`, converting lengths and indices accurately via `meta.to_usize` / `meta.from_usize`. Negative values or values exceeding target `usize` range fail cleanly without truncation, and `usize` width is never guessed without target evidence. This gives `meta.List<T>` no runtime layout and never conflates `Integer` with `usize`.
+1. **Independent implementations**. One type may implement both `ListPatternView` and `ComptimeListPatternView` with different `Element` types. Each definition needs its own binding and witness. Check both signatures independently and diagnose missing evidence at the use requiring it.
+2. **`meta.List<T>` built-in implementation:** Full sysroot implements `ComptimeListPatternView` for `meta.List<T>` inside `meta` with `Element = T`, checking length and index ranges before converting via `.as(usize)` / `.as(Integer)`. Negative values or values exceeding target `usize` range fail cleanly without truncation, and `usize` width is never guessed without target evidence. This gives `meta.List<T>` no runtime layout and never conflates `Integer` with `usize`.
 3. **Internal subject observation isolation:** The internal subject observation binding created for a list pattern is scoped strictly to that candidate match and is never exported as a user variable. This lets `or`-patterns try branches independently while unifying only user bindings, across nested tuples, `as whole`, and `inline` / `quote` expansions. The internal subject's address may never escape via extracted bindings, and candidate failure never drops the original subject.
 4. **Generic functions over list views:**
 
@@ -1580,16 +1588,16 @@ comptime fn inspect(value: PairView) -> bool {
 
    Distinct implementations instantiate their own `Element` types independently; extraction still requires appropriate `Copy` evidence.
 5. **Interaction with `pure`:** `pure` checking never skips implicit pattern view calls. Purity analysis checks both length and element extractors within candidate scope; currently, extractors carrying independent `P4` evidence are accepted, while read-only pointer access alone does not constitute `P4` and cross-function propagation of private target provenance remains conservatively bounded.
-6. **`Integer`-indexed compile-time list views:** Compile-time list protocols may also use `Integer` for length and index (matching `meta.List.len` and indexing; compiler-generated lengths and indices are always non-negative), whereas runtime protocols require an unsigned machine-sized integer type:
+6. **`Integer` indices**. An authorized sysroot can bind an independent comptime protocol with `Integer` length and index. The compiler generates non-negative values. The example sketches the contract in the binding layer. The declaration alone would confer no protocol privileges.
 
    ```flurry
-   trait ComptimeListView {
+   comptime trait ComptimeListView {
        assoc Element: Type;
        comptime fn list_pattern_view_get_len(self) -> Integer;
        comptime fn list_pattern_view_get_element(self, comptime index: Integer) -> Element;
    }
 
-   impl ComptimeListView for meta.List<T> where T {
+   comptime impl ComptimeListView for meta.List<T> where T {
        assoc Element: Type = T;
 
        comptime fn list_pattern_view_get_len(self) -> Integer { self.len() }
@@ -1607,7 +1615,7 @@ comptime fn inspect(value: PairView) -> bool {
    }
    ```
 
-   `meta.List<T>` derives user-implementation eligibility from its bound built-in `List` contract without unfolding its body and without transferring eligibility to opaque type factories that happen to return `List`. Element observation uses an immutable snapshot (never conferring runtime `Copy` on `List`), and nested lists invoke the protocol recursively layer by layer (length check before element extraction at every layer). Both protocol methods must belong to the same execution phase; when a single trait binding must serve both phases, use the two-phase trait mechanism with `^attrs.comptime_phase` / phase-annotated members.
+   `meta.List<T>` derives user-implementation eligibility from its bound built-in `List` contract without unfolding its body and without transferring eligibility to opaque type factories that happen to return `List`. Element observation uses an immutable snapshot (never conferring runtime `Copy` on `List`), and nested lists invoke the protocol recursively layer by layer (length check before element extraction at every layer). Both methods follow the selected protocol’s execution stage. Runtime and comptime protocols use independent bindings.
 
    **Nested Compile-Time List Matching Example**
 
@@ -1690,16 +1698,15 @@ fn inspect_nested(rows: Slice<Tuple<Item, bool>>) -> u32 {
 
 | Property | Runtime (`builtin.ListPatternView`) | Comptime (`meta.ComptimeListPatternView`) |
 |----------|-------------------------------------|-------------------------------------------|
-| Trait kind | `trait` (runtime) | `pure comptime trait` (in `meta.prelude`) |
-| Driver / Sysroot key | `Protocols.list_pattern` / `list-pattern-protocol` | `Protocols.comptime_list_pattern` / `comptime-list-pattern-protocol` |
-| CLI flag | `--list-pattern-protocol` | `--comptime-list-pattern-protocol` |
-| Stability marker | `builtin.StableListPatternView` (`unsafe trait`, `--stable-list-pattern-protocol`) | Inherently `Comptime` tier (pure & deterministic) |
+| Trait kind | `trait` (runtime) | `comptime trait` (in `meta.prelude`) |
+| Protocol identity | Runtime list-view builtin ID | Comptime list-view builtin ID |
+| Shared observations | Require stability evidence for the selected runtime view | Require evidence for the selected methods and calls, including equality. Otherwise observe sequentially and check coverage under re-observation |
 | Receiver on methods | `*self` (borrowed pointer) | `self` (compile-time value reference; no pointers) |
 | Length / index type | `usize` (or unified unsigned integer type on override) | `usize` (or `Integer` on custom `ComptimeListView`) |
 | `get_element` safety | `unsafe fn` (precondition `index < len`) | Safe `comptime fn` |
 | Element `Copy` requirement | Required for extracted runtime elements | Not required (value-ref snapshot in `U₁`) |
 | Selected inside `'(...)` | **Runtime protocol** (never turned into comptime call) | N/A |
-| Standard sysroot impls | `Slice<T>`, `Vec<T, .A, .allocator>` (`T :- Copy`) | `meta.List<T>` (via `meta.to_usize`/`meta.from_usize`) |
+| Standard sysroot impls | `Slice<T>`, `Vec<T, .A, .allocator>` (`T :- Copy`) | `meta.List<T>` (via `.as(usize)`/`.as(Integer)`) |
 
 ---
 
@@ -1711,13 +1718,13 @@ fn inspect_nested(rows: Slice<Tuple<Item, bool>>) -> u32 {
 
 | Tier | Qualification Criteria |
 |------|------------------------|
-| **`Comptime`** | Compile-time pattern matching via a compile-time view protocol (such as `meta.ComptimeListPatternView`, including `meta.List<T>`). |
+| **`Comptime`** | Verify stability of the selected view methods and every invoked operation, including element equality. Running at compile time alone supplies no evidence. |
 | **`PureMethods`** | Every view method actually invoked during matching satisfies compiler-verified purity **`PurityTier >= P3`** (enforced by `fcu_verify`; forged purity annotations trigger diagnostic **`E7501`**):<br>• Methods observing `*self` read-only may carry `^attrs.purity.p3` (`ArgMemRead` only—no writes, global state mutations, I/O, or algebraic effects).<br>• By-value `self` methods with no pointer dereferences may be declared `pure fn` / `pure case` (`P4` / `P5`). |
 | **`StableProtocol`** | Runtime types implementing the corresponding `Stable*PatternView` marker trait (`StableListPatternView`, `StableListPatternViewEndless`, `StableRangePatternView`, `StableConcatPatternView`, `StableMapPatternView`, `StableStructPatternView`—including `Slice<T>`, `Array<T, N>`, `Vec<T>`, `HashMap`, `str`, and user-certified stable views), certifying observation stability even when internal operations use `unsafe` pointers. |
 
 #### 2. Impure (Tainted) Custom Views
 
-If a custom view neither implements its corresponding `Stable*PatternView` marker nor achieves `PurityTier >= P3` across all required methods, that observation site is marked **impure (tainted)**:
+A comptime view without checked stability, or a runtime view without either a stability marker or sufficient verified method purity, requires sequential observation.
 
 - Excluded from single-observation caching and deduplication.
 - Modeled in `pattern_automata` as a unique non-exhaustive branch to enforce a `_` fallback arm (missing `_` triggers **`E2301`**).

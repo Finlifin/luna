@@ -253,7 +253,7 @@ unsafe fn invalid_host_call(left: *f32, right: *f32, output: *f32) {
 
 ```flurry
 -- 拒绝例：__flurry_pipeline_projection 字段值不是合法的管线回调协议对象
-^{ __flurry_pipeline_projection: 42u32 }
+^attrs.compilation.project(42u32)
 unsafe fn bad_projection_attr(output: *f32) {
     output.* = 1.0;
 }
@@ -336,7 +336,7 @@ comptime fn host_arch_only() -> build.TargetArch {
 投影属性本质上是普通编译时表达式：编译器先按常规名称解析与作用域规则解析属性表达式，并求值得到对应的 `Object`。像 `^cuda.global` 这样的库封装属性，本质上是将所选的管线回调编码进编译器协议约定的属性字段中。下面展示了与 `^cuda.global` 等价的显式底层写法：
 
 ```flurry
-^{ __flurry_pipeline_projection: cuda.pipelines.global }
+^attrs.compilation.project(cuda.pipelines.global)
 unsafe fn add_kernel_explicit(left: *f32, right: *f32, output: *f32) {
     output.* = left.* + right.*;
 }

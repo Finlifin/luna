@@ -525,16 +525,7 @@ impl PtcQueryWorld for FcuPtcWorld<'_> {
         }
         let head = type_head_key(&self.fcu.pool, subject);
         let is_closure_subject = head.kind == fcu::TypeHeadKind::Closure;
-        let trait_is_pure_comptime = self
-            .fcu
-            .decls
-            .sigs
-            .get(interface.0)
-            .is_some_and(|s| s.attrs.contains(fcu::DeclAttrBits::PURE_COMPTIME))
-            || self.fcu.decls.meta(interface).is_some_and(|m| {
-                m.flags.contains(fcu::DeclFlags::IS_COMPTIME)
-                    && m.flags.contains(fcu::DeclFlags::IS_PURE)
-            });
+        let required_kind = self.fcu.trait_impl_kind(interface);
         let mut candidates = self.fcu.impl_index.lookup_bucket(interface, head);
         candidates.extend(self.fcu.impl_index.lookup_blankets(interface));
 
@@ -545,7 +536,7 @@ impl PtcQueryWorld for FcuPtcWorld<'_> {
             if header.trait_decl != interface || header.named_impl.is_some() {
                 continue;
             }
-            if trait_is_pure_comptime && header.phase != fcu::ImplPhase::Comptime {
+            if header.phase != required_kind {
                 continue;
             }
             if is_closure_subject {

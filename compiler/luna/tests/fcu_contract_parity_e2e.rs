@@ -2451,6 +2451,26 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn pillar8_leading_catch_preserves_ordinary_result() {
+    // The leading hook observes the error. Without a trailing catch, the
+    // matching ordinary arm supplies the value (error-handling.md).
+    build_and_run_ok(
+        "p8_leading_catch",
+        r#"
+enum MyErr { Fail }
+fn prod() -> !MyErr bool { error MyErr.Fail }
+fn recover() -> bool {
+    prod()! {
+        catch _ => true,
+        _ => false,
+    }
+}
+pub fn main() -> i32 { if recover() { 1i32 } else { 0i32 } }
+"#,
+    );
+}
+
+#[test]
 fn pillar8_errors_vs_effects_separation_and_contract_rejections() {
     with_reject_batch("pillar8", || {
         // 1. Error row mismatches: wrong error type, error in plain fn, dropping unhandled label.
@@ -2506,22 +2526,31 @@ pub fn main() -> i32 { 0i32 }
             &["mismatch", "AllocErr", "error"],
         );
 
-        // 3. Invalid `catch` positions/counts and leaking catch binding.
-        assert_rejects_any(
-            "p8_invalid_catch_position",
-            r#"
-enum MyErr { Fail }
-fn prod() -> !MyErr bool { error MyErr.Fail }
-fn bad() -> bool {
-    prod()! {
-        catch _ => true,
-        _ => false,
-    }
-}
-pub fn main() -> i32 { 0i32 }
-"#,
-            &["catch"],
-        );
+        // 3. A leading and a trailing catch are each optional, at most once.
+        for (tag, arms) in [
+            (
+                "p8_invalid_catch_position",
+                "MyErr.Fail => false, catch _ => true, MyErr.Other => true,",
+            ),
+            (
+                "p8_duplicate_leading_catch",
+                "catch _ => {}, catch _ => {}, _ => false,",
+            ),
+            (
+                "p8_duplicate_trailing_catch",
+                "_ => false, catch _ => true, catch _ => false,",
+            ),
+        ] {
+            let source = format!(
+                r#"
+enum MyErr {{ Fail, Other }}
+fn prod() -> !MyErr bool {{ error MyErr.Fail }}
+fn bad() -> bool {{ prod()! {{ {arms} }} }}
+pub fn main() -> i32 {{ 0i32 }}
+"#
+            );
+            assert_rejects_any(tag, &source, &["at most one leading catch"]);
+        }
 
         // 4. `HandleError.use(...)` rejections: non-error operand and missing impl.
         assert_rejects_semantic(
@@ -3770,7 +3799,7 @@ fn issue_0009_dual_variadic_and_c_abi_struct_e2e() {
 use std.prelude.*;
 use std.ffi.c;
 
--- #4: C-ABI struct layout (`^attrs.abi(.c)` on `struct`) + `__flurry_export` reserved key
+-- #4: C-ABI struct layout (`^attrs.abi(.c)` on `struct`) + forwarded ABI constructor
 ^attrs.abi(.c)
 struct CNode {
     tag: u8,
@@ -3778,7 +3807,7 @@ struct CNode {
     flag: u8,
 }
 
-const my_export_attr = { __flurry_export: true };
+const my_export_attr = attrs.abi(.c);
 
 ^my_export_attr
 fn exported_helper(x: i32) -> i32 {
@@ -4588,7 +4617,8 @@ pub fn main() -> i32 {
         error _ => 0,
     }
 }
-"#.replace("ARGS", args);
+"#
+        .replace("ARGS", args);
         assert_rejects_semantic(tag, &source, &["E2236"]);
     }
 
@@ -6986,6 +7016,52 @@ fn main() -> i32 { if OK { 0i32 } else { 1i32 } }
 }
 
 #[test]
+fn handler_result_binder_preserves_success_and_maps_error() {
+    build_and_run_ok(
+        "handler_success_binder",
+        r#"
+enum ReadErr { Invalid }
+enum DecodeErr { Syntax }
+struct Translate {}
+impl HandleError<ReadErr, !DecodeErr T> for Translate where T {
+    fn handle_error(*self, value: ReadErr) -> !DecodeErr T {
+        error DecodeErr.Syntax
+    }
+}
+fn read(ok: bool) -> !ReadErr i32 {
+    if ok { 23i32 } else { error ReadErr.Invalid }
+}
+fn translate(ok: bool) -> !DecodeErr i32 {
+    read(ok).use(Translate {})
+}
+pub fn main() -> i32 {
+    let success = translate(true)! { DecodeErr.Syntax => return 1i32, };
+    let failure = translate(false)! { DecodeErr.Syntax => 19i32, };
+    success + failure - 42i32
+}
+"#,
+    );
+}
+
+#[test]
+fn ordinary_type_arguments_capture_nested_runtime_quotes() {
+    build_and_run_ok(
+        "ordinary_type_nested_runtime_quotes",
+        r#"
+struct Token where quote key: lift *u32 { n: u32, }
+struct Container where T { item: T, }
+fn pass(comptime Dst: Type, dst: *Dst) -> &dst *Dst = dst;
+pub fn main() -> i32 {
+    var key = 0u32;
+    var box_value = Container<Token<key.ref>> { item: Token<key.ref> { n: 17u32 } }
+    let result = pass(Container<Token<key.ref>>, box_value.ref);
+    if result.item.n.* == 17u32 { 0i32 } else { 1i32 }
+}
+"#,
+    );
+}
+
+#[test]
 fn ordinary_type_arguments_retain_runtime_identity_in_open_instances() {
     build_and_run_ok(
         "ordinary_type_identity",
@@ -7091,7 +7167,10 @@ fn forward(src: *Frame, dst: *u64, next: *u32) {
     // the loaded pointer must not discharge that second requirement.
     let both = source
         .replace("src: Source", "src: Source, data: u64")
-        .replace("where\n", "where\n    requires separated(src, dst'reach),\n");
+        .replace(
+            "where\n",
+            "where\n    requires separated(src, dst'reach),\n",
+        );
     assert_rejects_semantic("updated_pointer_and_root", &both, &["E7307"]);
     for (name, ty) in [("overlap", "u64"), ("raw", "u8"), ("nested", "Outer")] {
         let invalid = source.replace("u32", ty).replace(
@@ -7271,4 +7350,91 @@ pub fn main() {
 "#,
         &["E7307"],
     );
+}
+
+#[test]
+fn shared_attribute_evaluation_and_reserved_writes() {
+    build_and_run_ok(
+        "attrs_ordered_object",
+        r#"
+const direct_passing = { label: true }
+^direct_passing
+effect ordinary(x: u32) -> u32;
+
+pure comptime fn forwarded() -> meta.Object {
+    let alignment = attrs.layout.align(64usize);
+    alignment
+}
+
+^{ note: .outer }
+^{ note: .inner, revision: 2u32 }
+^forwarded()
+struct Header {
+    .revision 1u32,
+    ^{ wire: .little }
+    count: u32,
+}
+
+comptime fn checked() -> bool {
+    let data = Header'attribute;
+    data.len() == 3
+        and (data.key(0) matches .__flurry_align?)
+        and (data.key(1) matches .revision?)
+        and (data.key(2) matches .note?)
+        and (data.value(1, u32) matches 2u32?)
+        and (data.get(.note, Symbol) matches .outer?)
+        and not data.has_key(.wire)
+}
+const good: bool = checked();
+pub fn main() -> i32 {
+    if good and Type.align_of(Header) == 64usize { 0i32 } else { 1i32 }
+}
+"#,
+    );
+    with_reject_batch("attribute contracts", || {
+        for (name, declaration, reason) in [
+            (
+                "duplicate",
+                "const a = attrs.layout.align(8usize); ^a ^a struct Bad { x: u8 }",
+                "duplicate official attribute",
+            ),
+            ("non_object", "^1u32 struct Bad {}", "attribute expression"),
+            (
+                "reserved",
+                "const forged: meta.Object = { __flurry_abi: .c }",
+                "reserved attribute key",
+            ),
+            (
+                "append_reserved",
+                "const forged = meta.Object.empty().appended(true, .key = .__flurry_volatile);",
+                "reserved attribute key",
+            ),
+            (
+                "edit_reserved",
+                "const forged = attrs.layout.align(8usize).replaced(0, 32usize);",
+                "reserved attribute key",
+            ),
+            (
+                "conflict",
+                "^attrs.compilation.inline_always ^attrs.compilation.inline_never fn bad() {}",
+                "mutually exclusive",
+            ),
+            (
+                "effect_alias",
+                "const a = attrs.effects.direct_passing; ^a effect bad(x: u32) -> u32;",
+                "direct passing",
+            ),
+            (
+                "frame_limit",
+                "^attrs.codegen.max_frame(64usize) mod m { ^attrs.codegen.max_frame(128usize) fn bad() {} }",
+                "inherited limit",
+            ),
+        ] {
+            assert_rejects_semantic(
+                name,
+                &format!("{declaration}\npub fn main() -> i32 {{ 0i32 }}"),
+                &[reason],
+            );
+        }
+    });
 }

@@ -53,7 +53,7 @@ impl ParseStep<T> where T: Type {
 }
 
 {- Comptime parsing protocol converting a `TokenBuffer` into a structured AST value. -}
-pub pure comptime trait Parse {
+pub comptime trait Parse {
     pure comptime fn parse(input: TokenBuffer) -> !ParseErr ParseStep<Self>;
 }
 

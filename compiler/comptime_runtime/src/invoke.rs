@@ -1,10 +1,8 @@
 //! Proposal 0002: `meta.runtime.invoke` layered trust model, content-addressed
-//! invocation cache, and capability-gated host command execution.
+//! request identities, and capability-gated host command execution.
 
-use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use flurry_hash::Sha256;
@@ -104,27 +102,6 @@ impl InvokeCacheKey {
             let _ = write!(&mut s, "{b:02x}");
         }
         s
-    }
-}
-
-/// Process-wide deterministic early-cutoff cache for `meta.runtime.invoke`.
-static GLOBAL_INVOKE_CACHE: OnceLock<Mutex<BTreeMap<InvokeCacheKey, Vec<u8>>>> = OnceLock::new();
-
-fn cache_map() -> &'static Mutex<BTreeMap<InvokeCacheKey, Vec<u8>>> {
-    GLOBAL_INVOKE_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-pub fn invoke_cache_get(key: InvokeCacheKey) -> Option<Vec<u8>> {
-    cache_map().lock().ok()?.get(&key).cloned()
-}
-
-pub fn invoke_cache_put(key: InvokeCacheKey, flv1_output: Vec<u8>) {
-    if let Ok(mut guard) = cache_map().lock() {
-        // Bound in-memory cache to 4096 entries to prevent unbounded growth.
-        if guard.len() >= 4096 {
-            guard.clear();
-        }
-        guard.insert(key, flv1_output);
     }
 }
 

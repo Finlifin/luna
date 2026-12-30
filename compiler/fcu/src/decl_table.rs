@@ -498,7 +498,6 @@ bitflags! {
         const COLD            = 1 << 2;
         const NO_MANGLE       = 1 << 3;
         const EXPORT_C        = 1 << 4;
-        const COMPTIME_PHASE  = 1 << 5;
         const PURE_COMPTIME   = 1 << 6;
         const VERIFIED        = 1 << 7;
         const TRACK_CALLER    = 1 << 8;
@@ -539,6 +538,8 @@ bitflags! {
         /// The complete return view is a single, unprojected formal.
         /// Reach(slot, []) alone can summarize a wider target union.
         const SOLE_PARAMETER_REACH = 1 << 34;
+        const DIRECT_PASSING = 1 << 35;
+        const VOLATILE = 1 << 36;
     }
 }
 
@@ -553,6 +554,8 @@ impl DeclAttrBits {
             (Self::ABI_WIN64, DeclFlags::WIN64_ABI),
             (Self::ABI_SYSV64, DeclFlags::SYSV64_ABI),
             (Self::ABI_VARIADIC, DeclFlags::C_VARIADIC),
+            (Self::DIRECT_PASSING, DeclFlags::IS_DIRECT_PASSING),
+            (Self::VOLATILE, DeclFlags::VOLATILE),
         ] {
             if self.contains(attr) {
                 flags |= flag;
@@ -1110,6 +1113,14 @@ pub struct DenseDeclTable {
 
     pub meta: ChunkedOnceSlab<DeclMeta>,
     pub sigs: ChunkedOnceSlab<DeclSigData>,
+    /// Source declarations with explicit attachment edges. Absent on synthesized
+    /// and mounted declarations, whose available snapshots are already published.
+    pub attribute_targets: ChunkedOnceSlab<()>,
+    /// Local reflection snapshot, ordered unmerged entries and checked contract flags.
+    pub attributes: ChunkedOnceSlab<(TermId, TermId, DeclAttrBits)>,
+    pub member_attributes: ChunkedOnceSlab<Vec<TermId>>,
+    /// Lexical modules with local policy attachments, registered before queries begin.
+    pub module_attributes: RwLock<FxHashMap<semantic_pool::ModuleId, DeclId>>,
     /// Source position of the control-supplied parameter. Published before
     /// the operation's requester signature, which excludes this parameter.
     pub effect_catch_slots: ChunkedOnceSlab<u32>,
@@ -1169,6 +1180,10 @@ impl DenseDeclTable {
             stable_hash_map: RwLock::new(FxHashMap::default()),
             meta: ChunkedOnceSlab::new(),
             sigs: ChunkedOnceSlab::new(),
+            attribute_targets: ChunkedOnceSlab::new(),
+            attributes: ChunkedOnceSlab::new(),
+            member_attributes: ChunkedOnceSlab::new(),
+            module_attributes: RwLock::new(FxHashMap::default()),
             effect_catch_slots: ChunkedOnceSlab::new(),
             nominals: ChunkedOnceSlab::new(),
             nominal_volatile: ChunkedOnceSlab::new(),
@@ -1221,6 +1236,20 @@ impl DenseDeclTable {
     #[inline]
     pub fn is_builtin_arb_int(&self, decl: DeclId) -> bool {
         self.builtin_arb_int_decls.read().contains(&decl)
+    }
+
+    /// Synthetic declarations carry flags directly. Source declarations and
+    /// mounted images use the same checked attribute summary.
+    pub fn checked_flags(&self, decl: DeclId) -> DeclFlags {
+        let flags = self.meta(decl).map_or(DeclFlags::empty(), |m| m.flags);
+        self.attributes
+            .get(decl.0)
+            .map_or(flags, |a| a.2.function_flags(flags))
+    }
+
+    pub fn is_direct_passing(&self, decl: DeclId) -> bool {
+        self.checked_flags(decl)
+            .contains(DeclFlags::IS_DIRECT_PASSING)
     }
 
     /// Mark `decl` as an `^attrs.compilation.intrinsic_enum` declaration.

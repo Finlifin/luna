@@ -1,6 +1,6 @@
 use std.prelude.*;
 
-pub use oracles.{Binary, Edge, Graphic, MatroidOracle, Rainbow}
+pub use oracles.{Binary, Edge, Graphic, ComptimeMatroidOracle, MatroidOracle, Rainbow}
 pub use suite.{EXPECTED, run}
 
 pub enum Goal {

@@ -10,7 +10,7 @@ use numeric.bindings as num_bindings;
     Comptime developer-facing representation formatting using value-reference
     `self` semantics (no comptime pointers).
 -}
-pub pure comptime trait ComptimeDebug {
+pub comptime trait ComptimeDebug {
     comptime fn fmt(self, .format: str = "") -> str;
 }
 

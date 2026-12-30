@@ -1385,7 +1385,7 @@ fn subtype_compatible_has_field_not_sized_matches_and_traits() {
             subject: TermId::U32,
             type_params: ExtraSlice::EMPTY,
             clauses: ExtraSlice::EMPTY,
-            phase: ImplPhase::Both,
+            phase: ImplPhase::Runtime,
             named_impl: OptSymId::NONE,
             assoc_recipes: ExtraSlice::EMPTY,
             methods: ExtraSlice::EMPTY,

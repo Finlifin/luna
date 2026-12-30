@@ -14,7 +14,7 @@ For formal grammar productions, lexical tokens, operator precedence, and whitesp
 | --- | --- |
 | [Idiomatic Flurry](idiomatic-code.md) | Error elimination with `! { ... }` and reusable `HandleError` adapters (`.use(handler)!`); guard returns (`return expr while cond;`) and flat control flow; `?T` and `!E T` utility methods; `{}` as empty `meta.Object` vs. `do { ... }` and `comptime { ... }`; direct method calls without redundant `.as(Trait)`; syntax and naming hygiene |
 | [High-Performance Systems Patterns](performance-patterns.md) | Register-promoted raw cursors (`JsonRawSink` / `JsonRawReader`) with comptime specialization; comptime SWAR `u64` framing and static lookup tables (LUTs); single upfront reserve and `*_into` buffer reuse; hybrid SWAR/SIMD fast paths and cold slow-path isolation; branchless dispatch and zero-`libc` syscall/numeric kernels; runtime-dependent allocators and `DecideAllocErr` |
-| [API Design and Module Organization](api-and-modules.md) | Required positional `comptime T: Type` vs. clause parameters (`where` / `<...>`); separating orthogonal concepts (Struct SoA vs. Tuple SoA, dual-track vs. single-trait two-phase protocols); inherent methods, `newtype` views, and named derivation strategies; module layout; decoupling large implementations with `impl use`; Tier 1 / Tier 2 / Tier 3 ecosystem boundaries |
+| [API Design and Module Organization](api-and-modules.md) | Required positional `comptime T: Type` vs. clause parameters (`where` / `<...>`); separating orthogonal concepts (Struct SoA vs. Tuple SoA, ordinary and comptime protocols); inherent methods, `newtype` views, and named derivation strategies; module layout; decoupling large implementations with `impl use`; Tier 1 / Tier 2 / Tier 3 ecosystem boundaries |
 
 ---
 
@@ -62,7 +62,7 @@ Use this lookup table to jump directly to the relevant engineering convention:
 ## Choosing Where to Start
 
 - **Writing everyday library or application logic**: Start with [Idiomatic Flurry](idiomatic-code.md) to internalize Flurry's control flow, error elimination, optional/error helpers, and naming conventions.
-- **Designing public packages, traits, or multi-file modules**: Read [API Design and Module Organization](api-and-modules.md) before locking down parameter positions, trait phases, `impl use` boundaries, or Tier 2/Tier 3 splits.
+- **Designing public packages, traits, or multi-file modules**: Read [API Design and Module Organization](api-and-modules.md) before locking down parameter positions, trait kinds, `impl use` boundaries, or Tier 2/Tier 3 splits.
 - **Optimizing parsers, codecs, containers, or runtime kernels**: Study [High-Performance Systems Patterns](performance-patterns.md) for register cursors, comptime SWAR framing, SIMD dispatch, and allocator-parametric zero-overhead APIs.
 
 ---
@@ -73,4 +73,4 @@ Use this lookup table to jump directly to the relevant engineering convention:
 - [Error Handling and `catch`](../algebraic-effect-and-delimited-continuation/error-handling.md) — error rows, elimination blocks, and the `HandleError` capability
 - [Package Ownership and Implementation Coherence](../traits/coherence.md) — orphan rules, `newtype` views, and explicit `impl use` mounting
 - [Code Organization](../code-organization/index.md) — package manifests, module-to-file mapping, and visibility rules
-- [Two-Phase Traits](../comptime/the-comptime-phases-of-traits.md) — single-trait two-phase (`^attrs.comptime_phase`) vs. dual-track `pure comptime trait`
+- [Independent comptime traits](../comptime/the-comptime-phases-of-traits.md)

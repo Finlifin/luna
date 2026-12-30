@@ -1,4 +1,4 @@
-use alg_015.{Class, Compile, Compiler, Dfa, Online, State, table_size}
+use alg_015.{Class, ComptimeCompile, Compile, Compiler, Dfa, Online, State, table_size}
 use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
 use meta;
 use prng.Random;

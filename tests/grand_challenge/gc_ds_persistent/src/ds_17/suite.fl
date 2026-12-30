@@ -1,4 +1,4 @@
-use ds_17.{FingerEdit, FingerErr, FingerTree, Interval, Intervals, Last, Length, Measure, Ordered, Priority, Versions}
+use ds_17.{FingerEdit, FingerErr, FingerTree, Interval, Intervals, Last, Length, ComptimeMeasure, Measure, Ordered, Priority, Versions}
 use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
 use meta;
 use prng.Random;
@@ -10,9 +10,9 @@ const VALUES: meta.List<u64> = [9, 4, 2, 9, 0, 7, 4, 8, 1, 3, 6, 4];
 const SORTED: meta.List<u64> = [0, 1, 2, 3, 4, 4, 4, 6, 7, 8, 9, 9];
 
 pure comptime fn reference() -> u64 {
-    let n = Length.as(Measure<u64, usize>).fold(VALUES);
-    let peak = Priority.as(Measure<u64, u64>).fold(VALUES);
-    let last = Ordered.as(Measure<u64, Last>).fold(SORTED);
+    let n = Length.as(ComptimeMeasure<u64, usize>).fold(VALUES);
+    let peak = Priority.as(ComptimeMeasure<u64, u64>).fold(VALUES);
+    let last = Ordered.as(ComptimeMeasure<u64, Last>).fold(SORTED);
     var intervals: meta.List<Interval> = [];
     var copies = 0u64;
     var trace = 0u64;
@@ -24,7 +24,7 @@ pure comptime fn reference() -> u64 {
         }
         trace = trace *% 17u64 +% VALUES[(i + 5) % VALUES.len()];
     }
-    let span = Intervals.as(Measure<Interval, Interval>).fold(intervals);
+    let span = Intervals.as(ComptimeMeasure<Interval, Interval>).fold(intervals);
     let summary: meta.List<u64> = [n.as(u64), peak, last.key, copies, span.lo, span.hi];
     for term in summary {
         trace = trace *% 17u64 +% term;

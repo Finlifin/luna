@@ -1,4 +1,4 @@
-//! Exact 8-byte `AnalUnit` taxonomy (all 24 kinds), `VerifyKey`, and `ElabError`.
+//! Exact 8-byte `AnalUnit` taxonomy (all kinds), `VerifyKey`, and `ElabError`.
 //!
 //! Aligned with `02-fcu-and-concurrency.md` §4.1 and `04-downstream-no-package.md` §2.1.
 
@@ -8,7 +8,7 @@ use crate::handles::{
     BucketId, CguId, DeclId, DiagId, ModuleId, OpenInstanceId, PackageId, TermId,
 };
 
-/// All 24 demand-driven compilation activity kinds in `Fcu`.
+/// All demand-driven compilation activity kinds in `Fcu`.
 #[repr(u16)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum AnalUnitKind {
@@ -43,10 +43,11 @@ pub enum AnalUnitKind {
     // ── Downstream Streaming Verification & Codegen Units (04-downstream) ─────
     FnVerify = 22,
     CodegenUnit = 23,
+    DeclAttributes = 24,
 }
 
 impl AnalUnitKind {
-    pub const COUNT: usize = 24;
+    pub const COUNT: usize = 25;
 
     #[inline]
     pub const fn from_u16(raw: u16) -> Option<Self> {
@@ -75,6 +76,7 @@ impl AnalUnitKind {
             21 => Some(Self::OpenInstance),
             22 => Some(Self::FnVerify),
             23 => Some(Self::CodegenUnit),
+            24 => Some(Self::DeclAttributes),
             _ => None,
         }
     }
@@ -124,6 +126,7 @@ impl AnalUnitKind {
             Self::OpenInstance => "open-instance",
             Self::FnVerify => "fn-verify",
             Self::CodegenUnit => "codegen-unit",
+            Self::DeclAttributes => "decl-attributes",
         }
     }
 }
@@ -247,6 +250,11 @@ impl AnalUnit {
     }
 
     #[inline(always)]
+    pub const fn decl_attributes(decl: DeclId) -> Self {
+        Self::new(AnalUnitKind::DeclAttributes, 0, decl.0)
+    }
+
+    #[inline]
     pub const fn decl_sig(decl: DeclId) -> Self {
         Self::new(AnalUnitKind::DeclSig, 0, decl.0)
     }

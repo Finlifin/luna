@@ -42,25 +42,9 @@ application -> expr(argument*)
    PTC 中仅表达存在性的原子事实（例如“某类型具有某名称的槽位”或“实现了某 trait”）不能替代完整的成员选择与调用检查。
 3. **显式视角与参数化接口消歧**：当多个候选能力指向不同来源时，先应用当前阶段的来源优先规则（见下节）；若同一优先层内仍存在多个竞争来源，必须通过显式实现视角（`.as(Trait)`）或更精确的精化要求消歧。`.as(...)` 的参数是普通编译期表达式，因而可以直接写出完整的参数化 trait 实例（例如 `value.as(Serialize<.json>)`）。
 
-### comptime-only 接口的来源选择
+### 接口来源选择
 
-在两阶段类型系统中，部分类型（例如 `str`、原生可选类型 `?T`、错误限定类型 `!E T` 以及两阶段基础类型）同时存在于 runtime 与 comptime。为了让用户在两个阶段都可以调用自然且同名的操作（如 `Eq`、`Hash`、`OptionalOps`）而不必发明冗长的 `comptime_` 前缀，Flurry 提供了声明级的 `pure comptime trait` 机制：
-
-- **`pure` 的含义**：在 `pure comptime trait` 中，`pure` 表示 **only**（即该 trait 仅包含 comptime phase 成员，专用于 comptime 阶段），并不表示其中的方法没有编译期可变状态或副作用。
-- **两阶段分置策略**：对于同时存在于 runtime 与 comptime 的类型，其 runtime 同名方法与 comptime 同名方法可以分别通过普通 trait 与 `pure comptime trait` 的实现提供。
-- **未限定 comptime 查找的优先层规则**：
-  1. 在原有成员查找允许的 trait 来源范围内，当表达式实际处于 **comptime 执行阶段**且未通过显式视角限定来源时，编译器优先考虑 `pure comptime trait` 的合法实现来源。
-  2. 普通 trait 中仅靠成员级属性（如 `^attrs.comptime_phase`）标记的 comptime 方法**不取得**这一声明级优先权。
-  3. 同一优先层内若存在两个不同的 `pure comptime trait` 提供同名方法，仍然构成同级歧义并报错。
-  4. **未决竞争者等待原则**：若高优先层（`pure comptime trait` 层）中存在尚未解决的候选竞争者（例如依赖未知参数），编译器必须等待求解推进，**禁止**把求解未决、约束不满足或调用检查失败当作信号自动回退到普通 trait 层。
-- **不参与重新选择的边界**：以下四类场景不受上述优先层重新选择影响：
-  - 已经通过 `.as(Trait)` 显式限定接口来源的投影；
-  - 在参数化定义端已经固定下来的成员来源；
-  - 绑定到特定协议接口的语言语法协议（如模式视图、变参收集器等单 trait 两相协议）；
-  - 字段、固有成员与词法名称的既有查找层次。
-- **按表达式实际阶段判定**：判断某次投影是否适用 comptime 来源优先层时，依据的是**该投影所在表达式的实际求值阶段**，而不能粗糙地只看外围函数或块声明里是否出现了 `comptime` 关键字（例如 `comptime` 块内构造的 runtime 函数体仍属于 runtime 阶段）。
-
-完整两相协议与优先级规范见 [Trait 的编译时阶段](../comptime/the-comptime-phases-of-traits.md#同名方法的-comptime-来源优先级)。
+运行时先查普通 trait，再查 comptime trait，编译期顺序相反。第一组存在适用或未决来源时不进入第二组。同组多个适用来源构成歧义，唯一来源在调用检查前锁定。显式投影直接固定来源。详见[独立的 comptime trait](../comptime/the-comptime-phases-of-traits.md)。
 
 ### 参数化接口成员与开放实现绑定
 
@@ -171,17 +155,17 @@ where
 
 在已知 `MyPtr :- Deref` 的环境中，`MyPtr.as(Deref).Target` 唯一指向 `Deref` 实例的关联类型；如果 `MyPtr` 同时实现了另一个恰好也声明了 `assoc Target: Type;` 的 trait，两个同名的关联类型不会自动合并或相互覆盖。
 
-### 两阶段同名方法与 `pure comptime trait` 优先层示例
+### 两阶段同名方法与 `comptime trait` 优先层示例
 
-下面的示例直观展示当同一个类型在 runtime 与 comptime 两个阶段都提供同名 `tag` 方法时，`pure comptime trait` 如何在未限定 comptime 上下文中获得声明级优先权，而显式视角与 runtime 阶段保持各自边界：
+下面的示例直观展示当同一个类型在 runtime 与 comptime 两个阶段都提供同名 `tag` 方法时，`comptime trait` 如何在未限定 comptime 上下文中获得声明级优先权，而显式视角与 runtime 阶段保持各自边界：
 
 ~~~flurry
 trait RuntimeTag {
     fn tag(*self) -> u32;
 }
 
-pure comptime trait ComptimeTag {
-    fn tag(self) -> u32;
+comptime trait ComptimeTag {
+    comptime fn tag(self) -> u32;
 }
 
 struct Packet {
@@ -195,14 +179,14 @@ impl RuntimeTag for Packet {
 }
 
 comptime impl ComptimeTag for Packet {
-    fn tag(self) -> u32 {
+    comptime fn tag(self) -> u32 {
         self.kind + 1000
     }
 }
 
 comptime fn static_tag() -> u32 {
     let p = Packet { kind: 7 }
-    -- 未限定 comptime 查找优先命中 pure comptime trait ComptimeTag
+    -- 未限定 comptime 查找优先命中 comptime trait ComptimeTag
     p.tag()
 }
 
@@ -217,7 +201,7 @@ test {
 运行输出 `runtime: 7, comptime: 1007`。注意两点细节：
 
 1. 在 `comptime impl ComptimeTag for Packet` 中，comptime 方法的接收者写作 `self`（采用值引用语义），不使用 `*self`（comptime 阶段没有源语言指针）；
-2. 在 `static_tag()` 中，`p.tag()` 处在 comptime 执行阶段且未写显式视角，因此优先选择 `ComptimeTag.tag`；而在 `test` 的 runtime 语句中，`p.tag()` 处在 runtime 执行阶段，自然命中 `RuntimeTag.tag`。若再增加第二个同名的 `pure comptime trait AltComptimeTag` 并为 `Packet` 实现，则 `static_tag()` 中的 `p.tag()` 会在优先层内部发生同级歧义并报错，不会静默回退到 `RuntimeTag`。
+2. 在 `static_tag()` 中，`p.tag()` 处在 comptime 执行阶段且未写显式视角，因此优先选择 `ComptimeTag.tag`；而在 `test` 的 runtime 语句中，`p.tag()` 处在 runtime 执行阶段，自然命中 `RuntimeTag.tag`。若再增加第二个同名的 `comptime trait AltComptimeTag` 并为 `Packet` 实现，则 `static_tag()` 中的 `p.tag()` 会在优先层内部发生同级歧义并报错，不会静默回退到 `RuntimeTag`。
 
 ### 参数化接口成员与开放实现绑定的语法分辨
 
@@ -234,9 +218,9 @@ test {
 
 | 语言机制 | 对应能力 | 与 Flurry 成员投影与来源规则的关键差异 |
 |---|---|---|
-| Rust 限定路径（UFCS）与方法查找 | `<T as Trait>::method(x)` 消歧、`<T as Deref>::Target` 读取关联类型 | Rust 的方法查找与 UFCS 是理解 Flurry 来源稳定性的好参照；Flurry 统一采用点语法 `x.as(Trait).method()` 与 `T.as(Trait).Assoc`，并额外引入了面向两阶段类型的 `pure comptime trait` 声明级优先级以及开放实现的 `value.as(Trait)<.dep = obj>` 环境绑定。[Rust 限定路径](https://doc.rust-lang.org/reference/paths.html#qualified-paths)、[Rust 方法查找](https://doc.rust-lang.org/reference/expressions/method-call-expr.html) |
+| Rust 限定路径（UFCS）与方法查找 | `<T as Trait>::method(x)` 消歧、`<T as Deref>::Target` 读取关联类型 | Rust 的方法查找与 UFCS 是理解 Flurry 来源稳定性的好参照；Flurry 统一采用点语法 `x.as(Trait).method()` 与 `T.as(Trait).Assoc`，并额外引入了面向两阶段类型的 `comptime trait` 声明级优先级以及开放实现的 `value.as(Trait)<.dep = obj>` 环境绑定。[Rust 限定路径](https://doc.rust-lang.org/reference/paths.html#qualified-paths)、[Rust 方法查找](https://doc.rust-lang.org/reference/expressions/method-call-expr.html) |
 | C++ 限定名与模板两阶段名称查找 | 通过 `Base::f()` 消歧，模板内部区分依赖名与非依赖名 | C++ 模板中的依赖名在实例化点执行 ADL 重新查找，可能被实例化环境中的新声明劫持；Flurry 在定义端即固定成员来源，实例化不改选其他同名接口 |
-| C 与 Zig | C 使用显式函数名或函数指针表，Zig 使用显式命名空间或结构体声明函数 | 二者均不存在基于 trait 能力上下文的隐式成员来源固定机制与 `pure comptime trait` 分层选择规则 |
+| C 与 Zig | C 使用显式函数名或函数指针表，Zig 使用显式命名空间或结构体声明函数 | 二者均不存在基于 trait 能力上下文的隐式成员来源固定机制与 `comptime trait` 分层选择规则 |
 
 ## 运行时实现设计引导
 
@@ -249,7 +233,7 @@ test {
 成员投影解析产出的结果不能压缩成“是否存在”的布尔值，而应当是一个结构化的 `MemberResolution` 记录，至少包含以下字段：
 
 - **主体与接收者形态**：原始主体、选定视角与适配后形态；
-- **来源种类与声明身份**：字段、固有成员、普通 trait 成员或 `pure comptime trait` 成员及其精确 `DefId`；
+- **来源种类与声明身份**：字段、固有成员、普通 trait 成员或 `comptime trait` 成员及其精确 `DefId`；
 - **完整实例参数与替换表**：trait 实例实参、开放 `impl` 绑定与关联项替换；
 - **签名与未决义务**：方法签名、阶段契约、`requires` 前提以及接收者取址/解引用动作；
 - **运行时环境计划**：当涉及运行时依赖时，附带对应的实现证据与环境取得计划。
@@ -258,7 +242,7 @@ test {
 
 1. **收集候选来源**：依据当前是类型侧还是值侧查找，收集规则允许的全部候选来源（字段、固有成员、当前作用域及上下文能力中的 trait 成员）。
 2. **核验可用性与上下文证据**：结合词法作用域可见性与 PTC 能力事实，筛选具备合法依据的候选集合。
-3. **应用阶段优先层与唯一性判断**：对于未限定的 comptime trait 查找，先筛选 `pure comptime trait` 优先层；若该层存在未决竞争者则挂起等待（不回退普通层）；确定唯一来源或在同层存在多个合法来源时报告精确歧义。其余来源沿用常规查找顺序。
+3. **应用来源优先级**。保留表达式上下文和所有未决竞争者，按完整实例去重。使用第二组时记录第一组无候选的依赖。
 4. **固定成员来源并生成调用义务**：将选定来源写入定义端语义表示，生成实参类型、资源、效应与约束检查义务。
 5. **实例化定向兑现**：实例化阶段仅针对已固定的来源查找并兑现具体 `impl` 与关联项，禁止触发跨接口的重新竞争。
 6. **证据一致性校验**：在代码生成前核验关联类型展开结果与最终调用入口指向同一份实现证据。

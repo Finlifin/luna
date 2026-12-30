@@ -8,7 +8,7 @@ Literals are fixed constant values written directly in Flurry source code and se
 
 Every literal has a well-defined native type in Flurry's type system (for example, integer literals have compile-time type `Integer`, floating-point literals have type `Float`, and string literals have type `str`). How each literal's type inhabits the compile-time universe (`U₁`) or runtime universe (`U₀`), and how compile-time literal values **splice** into runtime representations, follows Flurry's general cross-stage rules described in [Primitive Types](./primitives.md) and [Cross-Stage Value Passing](../comptime/quoting-and-splicing.md). When an unsuffixed numeric literal enters a runtime context and bidirectional inference cannot determine a narrower or wider fixed-width type, integer literals default to `i32` and floating-point literals default to `f64`.
 
-Integer, floating-point, character, and string literals may carry an immediately adjacent identifier **suffix**, such as `23u32`, `1.5f32`, `"msg"c`, or `"data"b`. Suffixes are resolved through the general trait protocol `LiteralInto<suffix, Result>`; the target result type is inferred jointly from surrounding type context and candidate implementations (see [Syntax Protocols](../traits/protocols.md)).
+Integer, floating-point, character, and string literals may carry an immediately adjacent identifier **suffix**, such as `23u32`, `1.5f32`, `"msg"c`, or `"data"b`. Runtime suffixes use `LiteralInto<suffix, Result>` and comptime suffixes use `ComptimeLiteralInto<suffix, Result>`. In both contexts, the target result type is inferred jointly from surrounding type context and candidate implementations (see [Syntax Protocols](../traits/protocols.md)).
 
 Syntactic constructs that are often searched alongside literals—`()`, `null`, `_`, and `undefined`—are not literals and are specified in [Unit, `null`, Wildcard, and `undefined`](./unit-null-undefined.md).
 
@@ -113,11 +113,11 @@ let readable = 1_234.567_89;
 
 ### Literal Suffixes (`LiteralInto`)
 
-Literal suffixes provide a single, trait-driven protocol for both built-in typed literals (`23u32`, `2.718f32`) and library/user-defined literal conversions (`"path"c`, `"data"b`, domain units):
+Built-in typed literals and custom suffixes follow the same rules. The examples below use the runtime protocol. At compile time, query the independently bound `ComptimeLiteralInto` with the same arguments. A missing witness for one definition cannot be supplied by the other.
 
 - **Applicable literal kinds:** Suffixes may be attached to **integer**, **floating-point**, **character**, and **string** literals. (Boolean and symbol literals do not take literal suffixes.)
-- **Protocol resolution:** A suffixed literal `lit id` uses the literal's native type `S` (`Integer`, `Float`, `char`, or `str`) as the subject type, queries the trait implementation `LiteralInto<.id, R> for S`, and invokes the selected `literal_into` method.
-- **Target type inference and ambiguity:** The result type `R` is inferred jointly from the surrounding expected type context and the available `LiteralInto<.id, R>` candidates.
+- **Protocol resolution:** A suffixed literal `lit id` uses the literal's native type `S` (`Integer`, `Float`, `char`, or `str`) as the subject type, queries `LiteralInto<.id, R> for S` at runtime or `ComptimeLiteralInto<.id, R> for S` at compile time, and invokes the selected `literal_into` method.
+- **Target type inference and ambiguity:** The result type `R` is inferred jointly from the surrounding expected type context and the selected protocol's candidates.
   - If no unique valid solution exists, the compiler reports an ambiguity error.
   - Pending (unresolved) candidates must **never** be treated as non-existent; resolution suspends or reports incompleteness according to Flurry's candidate-solving rules.
 - **Single-layer suffix rule:** A literal accepts **at most one** suffix identifier. For example, `100u32px` is lexed as the integer `100` with the single suffix identifier `u32px`, **not** as two chained suffixes `u32` followed by `px`.
@@ -135,9 +135,9 @@ let bytes = "data"b;      -- LiteralInto<.b, ...> for str
 When the elaborator encounters a suffixed literal `lit id`:
 
 1. **Determine native literal subject type `S`:** `Integer` for integers, `Float` for floats, `char` for characters, or `str` for strings.
-2. **Form the protocol query:** Create a fresh inference variable `R` (constrained by any expected type from the enclosing expression, annotation, or function parameter) and query `LiteralInto<.id, R> for S`.
+2. **Form the protocol query:** Create a fresh inference variable `R` (constrained by any expected type from the enclosing expression, annotation, or function parameter) and query the context's protocol for `S` with arguments `.id` and `R`.
 3. **Probe candidates in isolation:**
-   - If exactly one `LiteralInto<.id, R>` implementation matches, commit that candidate and elaborate `lit id` into its `literal_into` call.
+   - If exactly one implementation of the selected protocol matches, commit that candidate and elaborate `lit id` into its `literal_into` call.
    - If multiple distinct `R` implementations match and the enclosing context does not disambiguate them, emit an **ambiguity diagnostic**.
    - If one or more candidates remain **pending** (waiting on unresolved inference variables or sibling arguments), suspend rather than treating pending candidates as absent.
 4. **Enforce single-suffix lexing:** Because `100u32px` lexes as `(100, .u32px)`, it queries `LiteralInto<.u32px, R> for Integer` directly rather than chaining `LiteralInto<.u32, ...>` and `LiteralInto<.px, ...>`.

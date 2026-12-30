@@ -109,6 +109,7 @@ pub use ops.{
     DerefMut,
     Div,
     DivAssign,
+    ComptimeExtendedVariadicCollector,
     ExtendedVariadicCollector,
     Gt,
     Implies,
@@ -124,26 +125,40 @@ pub use ops.{
     SpaceApply,
     Sub,
     SubAssign,
+    ComptimeTryVariadicCollector,
     TryVariadicCollector,
+    ComptimeVariadicCollector,
     VariadicCollector,
 }
 pub use optional_ops.{OptionalOps, OptionalUnwrap}
 pub use patterns.{
+    ComptimeConcatPatternView,
     ConcatPatternView,
     ListPatternView,
+    ComptimeListPatternViewEndless,
     ListPatternViewEndless,
+    ComptimeMapPatternView,
     MapPatternView,
     OptionCase,
     RangeEnd,
+    ComptimeRangePatternView,
     RangePatternView,
+    ComptimeStableConcatPatternView,
     StableConcatPatternView,
     StableListPatternView,
+    ComptimeStableListPatternViewEndless,
     StableListPatternViewEndless,
+    ComptimeStableMapPatternView,
     StableMapPatternView,
+    ComptimeStableRangePatternView,
     StableRangePatternView,
+    ComptimeStableStructPatternView,
     StableStructPatternView,
+    ComptimeStableVariantPatternView,
     StableVariantPatternView,
+    ComptimeStructPatternView,
     StructPatternView,
+    ComptimeVariantPatternView,
     VariantPatternView,
 }
 pub use primitives.{
@@ -251,6 +266,7 @@ pub use traits.{
     InfallibleErr,
     Into,
     Linear,
+    ComptimeLiteralInto,
     LiteralInto,
     Once,
     Ord,
@@ -267,6 +283,7 @@ pub mod compiler {
     pub use bindings.{
         bounded_stack_bytes,
         compile_error,
+        compile_error_at,
         emit_diagnostic,
         float_to_bf16,
         float_to_f16,
@@ -443,7 +460,7 @@ pub mod hash {
 }
 
 pub mod convert {
-    pub use conversion.{AsMut, AsRef, ConversionErr, From, InfallibleErr, Into, LiteralInto, TryFrom, TryInto}
+    pub use conversion.{AsMut, AsRef, ConversionErr, From, InfallibleErr, Into, ComptimeLiteralInto, LiteralInto, TryFrom, TryInto}
     pub use traits.Default;
 }
 
@@ -760,6 +777,7 @@ pub mod prelude {
         DerefMut,
         Div,
         DivAssign,
+        ComptimeExtendedVariadicCollector,
         ExtendedVariadicCollector,
         Gt,
         Implies,
@@ -775,26 +793,40 @@ pub mod prelude {
         SpaceApply,
         Sub,
         SubAssign,
+        ComptimeTryVariadicCollector,
         TryVariadicCollector,
+        ComptimeVariadicCollector,
         VariadicCollector,
     }
     pub use optional_ops.{OptionalOps, OptionalUnwrap}
     pub use patterns.{
+        ComptimeConcatPatternView,
         ConcatPatternView,
         ListPatternView,
+        ComptimeListPatternViewEndless,
         ListPatternViewEndless,
+        ComptimeMapPatternView,
         MapPatternView,
         OptionCase,
         RangeEnd,
+        ComptimeRangePatternView,
         RangePatternView,
+        ComptimeStableConcatPatternView,
         StableConcatPatternView,
         StableListPatternView,
+        ComptimeStableListPatternViewEndless,
         StableListPatternViewEndless,
+        ComptimeStableMapPatternView,
         StableMapPatternView,
+        ComptimeStableRangePatternView,
         StableRangePatternView,
+        ComptimeStableStructPatternView,
         StableStructPatternView,
+        ComptimeStableVariantPatternView,
         StableVariantPatternView,
+        ComptimeStructPatternView,
         StructPatternView,
+        ComptimeVariantPatternView,
         VariantPatternView,
     }
     pub use primitives.{
@@ -854,6 +886,7 @@ pub mod prelude {
         InfallibleErr,
         Into,
         Linear,
+        ComptimeLiteralInto,
         LiteralInto,
         Once,
         Ord,

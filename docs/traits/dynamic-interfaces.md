@@ -238,7 +238,6 @@ Members that lack a deliverable runtime calling convention cannot be dispatched 
 trait MixedProtocol {
     fn runtime_id(*self) -> u32;
 
-    ^attrs.comptime_phase
     comptime fn schema_name() -> str;
 
     fn echo(*self, value: U) -> U where U;
@@ -251,9 +250,6 @@ struct Device {
 impl MixedProtocol for Device {
     fn runtime_id(*self) -> u32 { self.id.* }
     fn echo(*self, value: U) -> U where U { value }
-}
-
-comptime impl MixedProtocol for Device {
     comptime fn schema_name() -> str { "device" }
 }
 

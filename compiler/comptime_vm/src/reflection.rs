@@ -289,8 +289,8 @@ impl<H: ComptimeHost + ?Sized> LayoutWorld for HostLayoutWorld<'_, H> {
             return false;
         }
         self.host
-            .ensure_decl_meta(decl)
-            .is_ok_and(|m| m.flags.contains(fcu::DeclFlags::C_ABI))
+            .checked_decl_flags(decl)
+            .is_ok_and(|flags| flags.contains(fcu::DeclFlags::C_ABI))
     }
 
     fn declaration_alignment(&mut self, decl: DeclId) -> Option<u64> {
@@ -508,29 +508,14 @@ impl<H: ComptimeHost + ?Sized> TypeIdWorld for HostLayoutWorld<'_, H> {
         if is_staged_decl(decl) {
             return Ok(None);
         }
-        let attr_obj = match self.host.decl_attr_object(decl) {
-            Some(obj) => obj,
-            None => {
-                if let Ok(meta) = self.host.ensure_decl_meta(decl) {
-                    match meta.kind {
-                        DeclKind::Struct
-                        | DeclKind::SyntheticStruct
-                        | DeclKind::Union
-                        | DeclKind::Enum
-                        | DeclKind::SyntheticEnum
-                        | DeclKind::Newtype => {
-                            let _ = self.host.ensure_nominal_header(decl);
-                        }
-                        _ => {
-                            let _ = self.host.ensure_decl_sig(decl);
-                        }
-                    }
-                }
-                let Some(obj) = self.host.decl_attr_object(decl) else {
-                    return Ok(None);
-                };
-                obj
-            }
+        self.host
+            .ensure_decl_attrs(decl)
+            .map_err(|err| TypeIdError::InvalidStableSince {
+                decl: Some(decl),
+                detail: format!("cannot evaluate declaration attributes: {err:?}"),
+            })?;
+        let Some(attr_obj) = self.host.decl_attr_object(decl) else {
+            return Ok(None);
         };
         let TermData::ValRecord(entries) = self.host.pool().view(attr_obj) else {
             return Ok(None);
@@ -998,6 +983,7 @@ pub fn eval_reflect_unary<H: ComptimeHost + ?Sized>(
                         .as_ref()
                         .and_then(|ns| ns.get(fi).copied())
                         .unwrap_or(SymId::EMPTY);
+                    check_object_write(host.pool().sym_str(key))?;
                     entries.push((key, fval));
                 }
                 Ok(host.pool().intern_term(tid, &TermKey::ValRecord(&entries)))
@@ -1009,18 +995,13 @@ pub fn eval_reflect_unary<H: ComptimeHost + ?Sized>(
         },
         ReflectUnaryOp::DefinitionAttributes => {
             match host.pool().view(operand) {
-                TermData::Nominal { decl, .. } if !is_staged_decl(decl) => {
-                    let _ = host.ensure_nominal_header(decl);
-                    if let Some(obj) = host.decl_attr_object(decl) {
-                        return Ok(obj);
-                    }
-                }
-                TermData::ValFunction { decl, .. }
+                TermData::Nominal { decl, .. }
+                | TermData::ValFunction { decl, .. }
                 | TermData::NormalForm { head: decl, .. }
                 | TermData::TraitObject {
                     interface: decl, ..
                 } if !is_staged_decl(decl) => {
-                    let _ = host.ensure_decl_sig(decl);
+                    host.ensure_decl_attrs(decl)?;
                     if let Some(obj) = host.decl_attr_object(decl) {
                         return Ok(obj);
                     }
@@ -1096,7 +1077,7 @@ pub fn eval_reflect_unary<H: ComptimeHost + ?Sized>(
             }
             let fields = nominal_or_record_fields(host, staged, operand)?;
             if !is_staged_decl(decl) {
-                let _ = host.ensure_nominal_header(decl);
+                host.ensure_nominal_header(decl)?;
                 if let Some(objs) = host.member_attr_objects(decl) {
                     return Ok(host.pool().intern_term(
                         tid,
@@ -1187,7 +1168,7 @@ pub fn eval_reflect_unary<H: ComptimeHost + ?Sized>(
             }
             let variants = resolve_enum_variants(host, staged, decl)?;
             if !is_staged_decl(decl) {
-                let _ = host.ensure_nominal_header(decl);
+                host.ensure_nominal_header(decl)?;
                 if let Some(objs) = host.member_attr_objects(decl) {
                     return Ok(host.pool().intern_term(
                         tid,
@@ -2055,10 +2036,69 @@ pub fn eval_variant_field_type<H: ComptimeHost + ?Sized>(
         .ok_or(VmError::UnknownField(field_sym))
 }
 
+/// The registry is shared by the official-entry primitive and attachment checking.
+/// IDs start at one as in Neo. Append new keys without renumbering the old IDs.
+/// Exclusive declaration identities are never Object entries.
+pub const OFFICIAL_ATTRIBUTE_KEYS: &[&str] = &[
+    "__flurry_abi",
+    "__flurry_align",
+    "__flurry_codegen_max_frame",
+    "__flurry_cold",
+    "__flurry_deprecated",
+    "__flurry_deprecated_reason",
+    "__flurry_deprecated_since",
+    "__flurry_derivation_default",
+    "__flurry_direct_passing",
+    "__flurry_effect_strategy",
+    "__flurry_enum_base_type",
+    "__flurry_enum_discrete_tag",
+    "__flurry_enum_dst",
+    "__flurry_enum_width",
+    "__flurry_experimental",
+    "__flurry_inline_always",
+    "__flurry_inline_never",
+    "__flurry_intrinsic_enum",
+    "__flurry_macro_grammar",
+    "__flurry_macro_kind",
+    "__flurry_macro_variadic",
+    "__flurry_metadata",
+    "__flurry_naked",
+    "__flurry_packed_mode",
+    "__flurry_pattern_stable",
+    "__flurry_pipeline",
+    "__flurry_pipeline_align_section",
+    "__flurry_pipeline_hydrate_group",
+    "__flurry_pipeline_joint_ra_sched",
+    "__flurry_pipeline_multiversion",
+    "__flurry_pipeline_profile",
+    "__flurry_pipeline_projection",
+    "__flurry_pipeline_schedule",
+    "__flurry_pipeline_section",
+    "__flurry_pipeline_with_pass",
+    "__flurry_pipeline_with_rules",
+    "__flurry_purity",
+    "__flurry_quote_fn_template_allow_non_exhaustive_instance",
+    "__flurry_quote_fn_template_for_match_arms",
+    "__flurry_stable",
+    "__flurry_stable_since",
+    "__flurry_target_feature",
+    "__flurry_value_receiver",
+    "__flurry_volatile",
+];
+
+pub fn check_object_write(key: &str) -> VmResult<()> {
+    if key.starts_with("__flurry_") {
+        return Err(VmError::InvalidOperation(format!(
+            "reserved attribute key `{key}` cannot be written directly, use an attrs constructor"
+        )));
+    }
+    Ok(())
+}
+
 /// Extract ordered `(key, entry_type, value)` triples from a `ValTypedRecord` or legacy
 /// untyped `ValRecord`. The second return value is `true` iff the record carried exact
 /// stored entry types (`RawTag::VAL_TYPED_RECORD`).
-pub(crate) fn extract_object_entries(
+pub fn extract_object_entries(
     pool: &SemanticPool,
     tid: ThreadId,
     rec_term: TermId,
@@ -2233,6 +2273,7 @@ pub fn eval_object_edit(
                     TermData::ValOptional { value: Some(v), .. } => extract_sym(pool, v)?,
                     _ => extract_sym(pool, args[1])?,
                 };
+                check_object_write(pool.sym_str(key))?;
                 let ety = infer_value_type_basic(pool, tid, args[2]);
                 entries.push((key, ety, args[2]));
             } else {
@@ -2255,6 +2296,7 @@ pub fn eval_object_edit(
                     len: entries.len(),
                 });
             }
+            check_object_write(pool.sym_str(entries[idx].0))?;
             entries[idx].1 = infer_value_type_basic(pool, tid, args[2]);
             entries[idx].2 = args[2];
             Ok(pool.intern_term(tid, &TermKey::ValTypedRecord(&entries)))
@@ -2411,7 +2453,7 @@ fn instantiate_term<H: ComptimeHost + ?Sized>(host: &H, term: TermId, args: &[Te
 }
 
 /// Validate strict SemVer 2.0.0 syntax (`MAJOR.MINOR.PATCH[-prerelease][+build]`).
-pub(crate) fn is_valid_semver(raw: &str) -> bool {
+pub fn is_valid_semver(raw: &str) -> bool {
     if raw.is_empty() || !raw.is_ascii() {
         return false;
     }

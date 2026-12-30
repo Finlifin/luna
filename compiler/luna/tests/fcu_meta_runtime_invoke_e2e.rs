@@ -1,6 +1,6 @@
 //! End-to-end tests for Proposal 0002 (`meta.runtime.invoke`):
 //! - `meta.runtime.encode_flat` / `decode_flat` / `cache_key` (`FLV1` + SHA-256)
-//! - `meta.runtime.invoke_fn` Tier 1 deterministic fuel-bounded sandbox + Early Cutoff cache
+//! - `meta.runtime.invoke_fn` Tier 1 deterministic fuel-bounded sandbox
 //! - `meta.runtime.invoke_host_command` Tier 2 default-deny capability policy, stdout capture,
 //!   and `OutputTooLarge` enforcement.
 
@@ -119,7 +119,18 @@ comptime fn verify_all_proposal_0002() -> i32 {
     if r1 != 42i32 {
         return 8i32;
     }
-    -- Second call hits SHA-256 Early Cutoff cache with identical output
+    -- The same snapshot must still honor a smaller fuel budget.
+    let reduced = invoke_fn(
+        runtime_affine_pass,
+        PassInput { base: 10i32, scale: 4i32, bias: 8i32 },
+        i32,
+        .max_fuel = 1,
+    ) match {
+        error HostInvokeErr.TimeoutExceeded => true,
+        _ => false,
+    }
+    return 17i32 while not reduced;
+    -- A failed call must leave the outer budget and sandbox usable.
     let r2 = invoke_fn(
         runtime_affine_pass,
         PassInput { base: 10i32, scale: 4i32, bias: 8i32 },

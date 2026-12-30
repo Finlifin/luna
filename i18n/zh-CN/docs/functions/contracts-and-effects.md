@@ -474,7 +474,7 @@ fn invalid_resurrect(r: Resource) -> u32 {
 | 可执行 `spec fn` | 承诺 **P3 稳定观测、确定性及合法入口下全定义（有限完成）** | 不允许任意修改外部状态或发散 |
 | `verified fn` | 对其声明的 `requires`／`ensures` 等契约在 instantiated IR 承担完整实现证明 | 不把调用方强制升级为 `verified` |
 | `unsafe fn` | 契约中存在超出安全检查自动验证范围的前提，由显式 `unsafe` 调用边界承担责任 | 不免除类型检查或接口签名一致性 |
-| `comptime pure fn` | 编译时纯性遵循其独立的编译期可信承诺与规范化政策 | 不直接套用 runtime P3／P4 的内存与副作用模型 |
+| `pure comptime fn` | 遵循编译期纯度检查与规范化规则 | 不直接套用 runtime P3／P4 的内存与副作用模型 |
 
 完整的纯度等级（P0–P4）定义详见[运行时纯度](../resource-management/runtime-purity.md)。此外，ABI 属性（例如 `^attrs.abi(.c)`）与 `inline` 修饰符只影响调用约定或代码展开策略，**不代替**上述任何行为、纯度或验证承诺。
 

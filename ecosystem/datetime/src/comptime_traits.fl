@@ -7,7 +7,7 @@ use types.{CivilDate, UtcOffset, Weekday}
     Uses Flurry's comptime value-reference `self` semantics (zero comptime
     pointers) and exact matching method names.
 -}
-pub pure comptime trait ComptimeCalendar where system: Symbol {
+pub comptime trait ComptimeCalendar where system: Symbol {
     comptime fn to_epoch_days(self, date: CivilDate) -> !DateTimeErr i64;
     comptime fn from_epoch_days(self, epoch_days: i64) -> !DateTimeErr CivilDate;
     comptime fn days_in_month(self, year: i32, month: u8) -> !DateTimeErr u8;
@@ -19,6 +19,6 @@ pub pure comptime trait ComptimeCalendar where system: Symbol {
     Compile-time dual of `DateTimeFormat<fmt: Symbol>` for parsing static
     timestamp literals at compile time.
 -}
-pub pure comptime trait ComptimeDateTimeFormat where fmt: Symbol {
+pub comptime trait ComptimeDateTimeFormat where fmt: Symbol {
     comptime fn parse_timestamp(self, input: str) -> !DateTimeErr Tuple<i128, UtcOffset>;
 }

@@ -33,7 +33,7 @@ Every protocol-backed syntax operation first constructs a standard trait query c
 
 Associated items returned by a protocol implementation may inform subsequent type checking (for example, `Output` for an arithmetic operator), but an ordinary user `impl` can **never** fabricate trusted compiler proofs of type equality, error/effect row elimination, or memory validity.
 
-Ordinary member shorthand follows the exact same resolution pipeline:
+Ordinary member shorthand first selects its visible source. After that, it uses the same implementation query.
 
 - In `student.serialize<.json>()`, member projection resolves the interface source to parameterized `Serialize`, normal-form head application applies `.json` to `Serialize`'s open parameter, and the call invokes `serialize`.
 - If the method itself declares additional clause parameters, those follow the method's own contract.
@@ -44,7 +44,8 @@ Ordinary member shorthand follows the exact same resolution pipeline:
 A suffixed literal—composed of literal subject `S` (such as `Integer`, `Float`, `Char`, or `Str`), suffix symbol `suffix` (such as `.px`), and target result type `R`—forms the query:
 
 ```text
-LiteralInto<suffix, R> for S
+runtime     LiteralInto<suffix, R> for S
+comptime    ComptimeLiteralInto<suffix, R> for S
 ```
 
 - `R` may come from the surrounding expected-type context or be introduced as a fresh inference variable for the current expression.
@@ -409,16 +410,9 @@ fn read_wrapped(w: *Wrapper) -> u32 {
 
 A custom `Deref` implementation supplies the target type and dereference entry point, but cannot bypass reachability checking, return a dangling pointer to a temporary, or mutate through an illegal memory view.
 
-### Single-Trait Two-Phase Protocols vs. Dual-Track Comptime Protocols
+### Independent protocol bindings
 
-Compiler protocols and user-facing operator protocols organize runtime and comptime phases according to whether users invoke their methods directly:
-
-| Protocol Category | Phase Architecture | Examples |
-|---|---|---|
-| **User-facing dual-track protocols** | Separate runtime `trait` and `pure comptime trait` (same method names, no `comptime_` prefix; comptime lookup prioritizes `pure comptime trait`) | `Add` / `ComptimeAdd`, `Sub` / `ComptimeSub`, `Eq` / `ComptimeEq`, `Hash` / `ComptimeHash` |
-| **Compiler-driven internal protocols** | Single trait with `^attrs.comptime_phase` members fulfilled via `impl` (runtime) and `comptime impl` (comptime) | Pattern views, variadic collectors, internal syntax-lowering hooks |
-
-In both architectures, binding a syntactic construct to a protocol fixes its exact trait identity in the compiler environment—resolution never swaps between two distinct traits merely because their methods share a name.
+Operators, pattern views, variadic collectors and literal conversions use a separate builtin ID for each supported context. Bind each exact declaration independently. Syntax such as `a == b` requires its designated protocol even when an unrelated visible trait supplies an `eq` method. A call written `a.eq(b)` follows [member lookup](../comptime/the-comptime-phases-of-traits.md).
 
 ### Rejected Example: No Generic Fallback on Missing Protocol
 

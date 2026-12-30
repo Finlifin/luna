@@ -1,9 +1,9 @@
-use bindings.{Object, str}
+use bindings.{Object, bool, join, official_entry, str}
 
 {-
     Marks an API or protocol surface as experimental.
 -}
-pub const experimental: Object = { __flurry_experimental: true }
+pub const experimental: Object = official_entry(bool, .__flurry_experimental, true);
 
 {-
     Marks an API or declaration as stable, optionally pinning a canonical
@@ -11,8 +11,8 @@ pub const experimental: Object = { __flurry_experimental: true }
 -}
 pub pure comptime fn stable(.since: ?str = null) -> Object {
     since match {
-        v? => { __flurry_stable_since: v },
-        null => { __flurry_stable: true },
+        v? => official_entry(str, .__flurry_stable_since, v),
+        null => official_entry(bool, .__flurry_stable, true),
     }
 }
 
@@ -20,12 +20,15 @@ pub pure comptime fn stable(.since: ?str = null) -> Object {
     ABI-stability anchor for `type_id` canonical version pinning.
 -}
 pub pure comptime fn stable_since(version: str) -> Object {
-    { __flurry_stable_since: version }
+    official_entry(str, .__flurry_stable_since, version)
 }
 
 {-
     Marks an API or declaration as deprecated, with optional `reason` and `since` version.
 -}
 pub pure comptime fn deprecated(.reason: ?str = null, .since: ?str = null) -> Object {
-    { __flurry_deprecated: true, __flurry_deprecated_reason: reason, __flurry_deprecated_since: since }
+    let marker = official_entry(bool, .__flurry_deprecated, true);
+    let detail = official_entry(?str, .__flurry_deprecated_reason, reason);
+    let version = official_entry(?str, .__flurry_deprecated_since, since);
+    join(join(marker, detail), version)
 }

@@ -1,5 +1,5 @@
 {-
-    Compile-time dual-phase algebraic protocols (`pure comptime trait`).
+    Compile-time algebraic protocols (`comptime trait`).
 
     All methods use Flurry comptime `self` value-reference semantics (no `*self`,
     `.ref`, or `.*`) and share identical method names with their runtime trait
@@ -7,15 +7,15 @@
 -}
 use errors.NumericErr;
 
-pub pure comptime trait ComptimeSemigroup {
+pub comptime trait ComptimeSemigroup {
     comptime fn op_combine(self, rhs: Self) -> Self;
 }
 
-pub pure comptime trait ComptimeMonoid :- ComptimeSemigroup {
+pub comptime trait ComptimeMonoid :- ComptimeSemigroup {
     comptime fn identity() -> Self;
 }
 
-pub pure comptime trait ComptimeGroup :- ComptimeMonoid {
+pub comptime trait ComptimeGroup :- ComptimeMonoid {
     comptime fn inverse(self) -> Self;
 
     comptime fn op_diff(self, rhs: Self) -> Self {
@@ -23,9 +23,9 @@ pub pure comptime trait ComptimeGroup :- ComptimeMonoid {
     }
 }
 
-pub pure comptime trait ComptimeAbelianGroup :- ComptimeGroup {}
+pub comptime trait ComptimeAbelianGroup :- ComptimeGroup {}
 
-pub pure comptime trait ComptimeRing {
+pub comptime trait ComptimeRing {
     comptime fn zero() -> Self;
     comptime fn one() -> Self;
     comptime fn ring_add(self, rhs: Self) -> Self;
@@ -37,9 +37,9 @@ pub pure comptime trait ComptimeRing {
     }
 }
 
-pub pure comptime trait ComptimeCommutativeRing :- ComptimeRing {}
+pub comptime trait ComptimeCommutativeRing :- ComptimeRing {}
 
-pub pure comptime trait ComptimeField :- ComptimeCommutativeRing {
+pub comptime trait ComptimeField :- ComptimeCommutativeRing {
     comptime fn try_recip(self) -> !NumericErr Self;
 
     comptime fn field_div(self, rhs: Self) -> !NumericErr Self {
@@ -48,7 +48,7 @@ pub pure comptime trait ComptimeField :- ComptimeCommutativeRing {
     }
 }
 
-pub pure comptime trait ComptimeVectorSpace where Scalar :- ComptimeField {
+pub comptime trait ComptimeVectorSpace where Scalar :- ComptimeField {
     comptime fn vadd(self, rhs: Self) -> Self;
     comptime fn vscale(self, scalar: Scalar) -> Self;
 
@@ -57,10 +57,10 @@ pub pure comptime trait ComptimeVectorSpace where Scalar :- ComptimeField {
     }
 }
 
-pub pure comptime trait ComptimeInnerProductSpace where Scalar :- ComptimeField {
+pub comptime trait ComptimeInnerProductSpace where Scalar :- ComptimeField {
     comptime fn dot(self, rhs: Self) -> Scalar;
 }
 
-pub pure comptime trait ComptimeNormedSpace where Scalar :- ComptimeField {
+pub comptime trait ComptimeNormedSpace where Scalar :- ComptimeField {
     comptime fn norm(self) -> Scalar;
 }

@@ -1,9 +1,11 @@
 use List;
-use builtin.{ConcatPatternView, Integer, StableConcatPatternView, Type, usize}
+use bindings.{lang_comptime_list_pattern_view, lang_comptime_stable_list_pattern_view}
+use builtin.{ComptimeConcatPatternView, Integer, ComptimeStableConcatPatternView, Type, usize}
 use numeric.equality.ComptimeEq;
 
 {- List patterns observe comptime values through ordinary value-reference self. -}
-pub pure comptime trait ComptimeListPatternView {
+^lang_comptime_list_pattern_view
+pub comptime trait ComptimeListPatternView {
     assoc Element: Type;
     assoc Rest: Type = Self;
 
@@ -13,23 +15,24 @@ pub pure comptime trait ComptimeListPatternView {
     comptime fn list_pattern_view_rest(self, start: usize) -> Rest;
 }
 
-pub pure comptime trait ComptimeStableListPatternView :- ComptimeListPatternView {}
+^lang_comptime_stable_list_pattern_view
+pub comptime unsafe trait ComptimeStableListPatternView :- ComptimeListPatternView {}
 
 comptime impl ComptimeListPatternView for List<T> where T {
     assoc Element: Type = T;
     assoc Rest: Type = Self;
 
-    comptime fn list_pattern_view_get_len(self) -> usize {
+    pure comptime fn list_pattern_view_get_len(self) -> usize {
         self.len().as(usize)
     }
 
-    comptime fn list_pattern_view_get_element(self, index: usize) -> T {
+    pure comptime fn list_pattern_view_get_element(self, index: usize) -> T {
         -- A local index lets the VM copy only the selected element.
         let position = index.as(Integer);
         self[position]
     }
 
-    comptime fn list_pattern_view_rest(self, start: usize) -> List<T> {
+    pure comptime fn list_pattern_view_rest(self, start: usize) -> List<T> {
         self.sliced(start.as(Integer), self.len()) match {
             rest! => rest,
             error _ => [],
@@ -37,13 +40,13 @@ comptime impl ComptimeListPatternView for List<T> where T {
     }
 }
 
-comptime impl ComptimeStableListPatternView for List<T> where T {}
+comptime unsafe impl ComptimeStableListPatternView for List<T> where T {}
 
-comptime impl ConcatPatternView for List<T> where T :- ComptimeEq {
-    assoc PartComptime: Type = Self;
-    assoc RestComptime: Type = Self;
+comptime impl ComptimeConcatPatternView for List<T> where T :- ComptimeEq {
+    assoc Part: Type = Self;
+    assoc Rest: Type = Self;
 
-    comptime fn concat_pattern_view_strip_prefix_comptime(self, part: List<T>) -> ?List<T> {
+    comptime fn concat_pattern_view_strip_prefix(self, part: List<T>) -> ?List<T> {
         let plen = part.len();
         let slen = self.len();
         if plen > slen {
@@ -62,7 +65,7 @@ comptime impl ConcatPatternView for List<T> where T :- ComptimeEq {
         }
     }
 
-    comptime fn concat_pattern_view_strip_suffix_comptime(self, part: List<T>) -> ?List<T> {
+    comptime fn concat_pattern_view_strip_suffix(self, part: List<T>) -> ?List<T> {
         let plen = part.len();
         let slen = self.len();
         if plen > slen {
@@ -83,4 +86,4 @@ comptime impl ConcatPatternView for List<T> where T :- ComptimeEq {
     }
 }
 
-comptime unsafe impl StableConcatPatternView for List<T> where T :- ComptimeEq {}
+comptime unsafe impl ComptimeStableConcatPatternView for List<T> where T :- ComptimeEq {}

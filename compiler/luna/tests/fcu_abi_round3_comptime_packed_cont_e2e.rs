@@ -1,6 +1,6 @@
 //! End-to-end regression suite for Round 3 ABI/VM/Codegen fixes:
 //! - Issue 0027: Comptime `self` value-reference mutation writeback (inherent `comptime fn`,
-//!   `pure comptime trait`, nested fields, forwarded `self.sub.inc()`), immutable `let` rejection
+//!   `comptime trait`, nested fields, forwarded `self.sub.inc()`), immutable `let` rejection
 //!   for mutating comptime methods while allowing read-only `self` methods, and `E2210` control.
 //! - Issue 0044: `E2211` rejection of auto-ref `*self` method calls and nested `.ref` on
 //!   `^attrs.packed.byte` and `^attrs.packed.bit` fields, whole-struct `*self` control, and
@@ -120,7 +120,7 @@ fn emit_llvm_ir(tag: &str, source: &str, opt: OptimizationLevel) -> String {
 #[test]
 fn issue_0027_comptime_self_value_reference_writeback_and_immutable_rejection() {
     let ok_src = r#"
-pure comptime trait Bump {
+comptime trait Bump {
     comptime fn bump(self);
 }
 
@@ -372,16 +372,16 @@ pub fn main() -> i32 {
 ^attrs.packed.bit
 struct Inner {
     flag: bool,
-    code: u3,
+    code: BitVec<3>,
     fn read_code(*self) -> i32 { self.code.*.as(i32) }
 }
 ^attrs.packed.bit
 struct Outer {
-    pad: u3,
+    pad: BitVec<3>,
     inner: Inner,
 }
 pub fn main() -> i32 {
-    let o = Outer { pad: 5u3, inner: Inner { flag: true, code: 6u3 } };
+    let o = Outer { pad: 5u8'bitvec[0..3], inner: Inner { flag: true, code: 6u8'bitvec[0..3] } };
     o.inner.read_code()
 }
 "#;

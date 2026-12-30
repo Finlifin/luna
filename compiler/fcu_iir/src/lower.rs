@@ -131,12 +131,20 @@ impl comptime_vm::ComptimeHost for IirComptimeHost<'_> {
     }
 
     fn ensure_decl_attrs(&mut self, decl: DeclId) -> comptime_vm::VmResult<fcu::DeclAttrBits> {
-        self.fcu
+        if let Some(attrs) = self.fcu.decls.attributes.get(decl.0) {
+            return Ok(attrs.2);
+        }
+        if self.fcu.decls.meta(decl).is_none()
+            || self.fcu.decls.attribute_targets.get(decl.0).is_some()
+        {
+            return Err(comptime_vm::VmError::UnresolvedDecl(decl));
+        }
+        Ok(self
+            .fcu
             .decls
             .sigs
             .get(decl.0)
-            .map(|s| s.attrs)
-            .ok_or(comptime_vm::VmError::UnresolvedDecl(decl))
+            .map_or(fcu::DeclAttrBits::empty(), |sig| sig.attrs))
     }
 
     fn ensure_comptime_body(
@@ -445,8 +453,8 @@ impl LayoutWorld for FcuLayoutWorld<'_> {
     fn is_c_abi_nominal(&mut self, decl: DeclId) -> bool {
         self.fcu
             .decls
-            .meta(decl)
-            .is_some_and(|m| m.flags.contains(DeclFlags::C_ABI))
+            .checked_flags(decl)
+            .contains(DeclFlags::C_ABI)
     }
 
     fn has_option_case_impl(&mut self, ty: TermId) -> bool {

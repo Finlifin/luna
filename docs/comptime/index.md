@@ -533,7 +533,7 @@ Flurry avoids overlapping ad-hoc metaprogramming hacks by giving each layer a sh
 |---|---|---|---|
 | **Template Macros** ([`template-macro.md`](../macro/template-macro.md)) | Pre-parse lexical | Raw tokens -> raw tokens | File-local token substitution (`define`, `$macro`). |
 | **Construction Macros** ([`construction-macro.md`](../macro/construction-macro.md)) | Frontend parse-time (`comptime` handler) | AST / PEG / `TokenBuffer` / raw `str` -> `TokenBuffer` | Structured syntax extension and embedded DSLs (`@define_macro1/2`, `^macro3/4`). |
-| **Semantic `comptime`** (this section) | Elaboration & `ComptimeVm` | Typed values, `Type`, `meta.List<T>`, `meta.Object` | Type-level computation, attributes, trait phases, `inline` control flow, PTC. |
+| **Semantic `comptime`** (this section) | Elaboration & `ComptimeVm` | Typed values, `Type`, `meta.List<T>`, `meta.Object` | Type-level computation, attributes, trait kinds, `inline` control flow, PTC. |
 | **CMTT** ([`cmtt/index.md`](../cmtt/index.md)) | Staged typed code (`comptime` values describing `runtime` code) | Contextual `<Γ \|- T>` code, patterns, arms | Hygienic, context-checked code quotation (`'(...)`) and splicing (`~<...>`). |
 | **`Splice` Protocol** ([`quoting-and-splicing.md`](./quoting-and-splicing.md)) | `comptime` input -> `runtime` method | Comptime value `Self` -> `RuntimeTarget` | Explicit, safe value conversion crossing into target executable data flow. |
 
@@ -595,7 +595,7 @@ Normative formation rules:
 | 2 | [Comptime Functions, Purity, and Normal Forms](./purity-and-normal-form.md) | How are `comptime` functions written? What does `pure` promise? Why do normal-form heads stay opaque? |
 | 3 | [Comptime Blocks and Inline Control Flow](./inlining-comptime-code.md) | How are branches selected and loops unrolled at compile time while retaining runtime bodies? |
 | 4 | [Cross-Stage Value Passing](./quoting-and-splicing.md) | How do `comptime` values cross into runtime via `Splice`, and where do `quote` and `lift` stop? |
-| 5 | [Comptime and Runtime Phases of Traits](./the-comptime-phases-of-traits.md) | How do `^attrs.comptime_phase`, `pure comptime trait`, and shared coherence dispatch across phases? |
+| 5 | [Independent comptime traits](./the-comptime-phases-of-traits.md) | How does context order lookup and which declaration determines the implementation? |
 | 6 | [Case Study: Statically Shaped Tensor Addition](./static-shaped-tensors.md) | How do shapes, PTC predicates, broadcasting contracts, and runtime element arithmetic compose? |
 
 Related specifications:

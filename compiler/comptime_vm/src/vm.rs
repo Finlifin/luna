@@ -1590,7 +1590,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     /// Call a `comptime fn` declaration by `DeclId` with automatic `PerThread::ensure_comptime_body`,
     /// `DepGraph` edge tracking, Tier-0/Tier-1 dispatch, and `SemanticPool` `MemoizedCall` caching!
     pub fn call_decl(&mut self, decl: DeclId, args: &[VmVal]) -> VmResult<TermId> {
-        let val = self.call_decl_val(decl, args)?;
+        let val = self.call_decl_impl(decl, args, true)?;
         let term = self.freeze_to_term(val, FreezeMode::StrictClosed)?;
         if self.frames.is_empty() {
             self.reset_arena();
@@ -1601,6 +1601,15 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     /// Call a `comptime fn` declaration by `DeclId`, returning raw [`VmVal`] (supports
     /// `ComptimeReference*` arguments and CMTT `Code` returns).
     pub fn call_decl_val(&mut self, decl: DeclId, args: &[VmVal]) -> VmResult<VmVal> {
+        self.call_decl_impl(decl, args, false)
+    }
+
+    fn call_decl_impl(
+        &mut self,
+        decl: DeclId,
+        args: &[VmVal],
+        frozen_result: bool,
+    ) -> VmResult<VmVal> {
         // Check if `decl` is a `const` rather than a callable function.
         if let Ok(meta) = self.host.ensure_decl_meta(decl) {
             if meta.kind == fcu::DeclKind::Const {
@@ -1724,66 +1733,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             })
             .unwrap_or(false);
 
-        // Extract closed `TermId`s if all arguments can be closed cleanly (no `SlotRef`/`Code`/`AbstractParam`).
-        // Notice: pure memo lookup is one of the 3 sanctioned `freeze_to_term` boundaries!
-        let mut closed_args: SmallVec<[TermId; 8]> = SmallVec::with_capacity(args.len());
-        let has_tracked_build_arg = args
-            .iter()
-            .any(|&a| self.find_provenance_on_val(a).is_some());
-        let mut all_closed = is_pure_comptime_decl
-            && !has_tracked_build_arg
-            && self.call_type_args.is_empty()
-            && self.implicit_call_site.is_none()
-            && self.allow_memoize;
-        if all_closed {
-            for &a in args {
-                if a.is_slot_ref()
-                    || a.is_code()
-                    || a.is_uninit()
-                    || a.as_abstract_param().is_some()
-                {
-                    all_closed = false;
-                    break;
-                }
-                match self.freeze_to_term(a, FreezeMode::StrictClosed) {
-                    Ok(t) => closed_args.push(t),
-                    Err(_) => {
-                        all_closed = false;
-                        break;
-                    }
-                }
-            }
-        }
-
-        let can_try_memo = is_memo_eligible(
-            is_pure_comptime_decl,
-            all_closed,
-            self.implicit_call_site.is_some(),
-            self.allow_memoize,
-        );
-
-        // 1. Fast lock-free cross-thread `SemanticPool::get_memoized_call` probe!
-        if can_try_memo {
-            let host_tag = self.host.target_tag();
-            let mut replayed_deps: SmallVec<[Dependee; 8]> = SmallVec::new();
-            let hit = lookup_pure_memo(
-                self.host.pool(),
-                self.host.memo_dep_store(),
-                &mut self.budget,
-                decl,
-                &closed_args,
-                host_tag,
-                0,
-                |dep| replayed_deps.push(dep),
-            )?;
-            if let Some(result_term) = hit {
-                for dep in replayed_deps {
-                    self.record_dep(dep);
-                }
-                return Ok(VmVal::term(result_term));
-            }
-        }
-
+        // Load the body before consulting a memo. Signature formation, phase
+        // validation and all preparation work are required on a hit as well.
         // 2. Load `BodyIr` on-demand via `ComptimeHost` (`pt.ensure_comptime_body`),
         //    specialized generic comptime body when concrete `call_type_args` are active,
         //    or staged `PublishLocalDef` (falling back to template body + binding captures).
@@ -1843,39 +1794,6 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
         };
 
-        let body_is_pure_comptime = !is_staged_decl(decl)
-            && (is_pure_comptime_decl
-                || (body.header.phase() == Some(FunctionPhase::Comptime)
-                    && body.header.flags.contains(BodyFlags::PURE)));
-        let memo_eligible_body = is_memo_eligible(
-            body_is_pure_comptime,
-            all_closed,
-            self.implicit_call_site.is_some(),
-            self.allow_memoize,
-        );
-
-        // Re-check memo if purity came from `BodyFlags::PURE`.
-        if memo_eligible_body && !can_try_memo {
-            let host_tag = self.host.target_tag();
-            let mut replayed_deps: SmallVec<[Dependee; 8]> = SmallVec::new();
-            let hit = lookup_pure_memo(
-                self.host.pool(),
-                self.host.memo_dep_store(),
-                &mut self.budget,
-                decl,
-                &closed_args,
-                host_tag,
-                0,
-                |dep| replayed_deps.push(dep),
-            )?;
-            if let Some(result_term) = hit {
-                for dep in replayed_deps {
-                    self.record_dep(dep);
-                }
-                return Ok(VmVal::term(result_term));
-            }
-        }
-
         // Track call count and decide Tier 0 vs Tier 1.
         let count = self.call_counts.entry(decl).or_insert(0);
         *count = count.saturating_add(1);
@@ -1888,6 +1806,60 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 body.header.flags.contains(BodyFlags::HAS_LOOPS) || call_count >= tier1_threshold
             }
         };
+
+        // Reuse requires a clean materialization boundary. A live arena may
+        // carry sharing, caller slots or a smaller remaining memory budget.
+        // Never freeze a key speculatively: freezing can record observations.
+        let mut closed_args: SmallVec<[TermId; 8]> = SmallVec::new();
+        let memo_eligible_body = frozen_result
+            && !is_staged_decl(decl)
+            && !is_specialized_body
+            && self.frames.is_empty()
+            && self.call_type_args.is_empty()
+            && self.slots.cell_count() == 0
+            && self.budget.call_depth == 0
+            && self.arena.live_bytes() == 0
+            && self.arena.max_bytes() == self.budget.max_arena_bytes
+            && self.host.memo_dep_store().is_some()
+            && body.header.decl == decl
+            && body.header.phase() == Some(FunctionPhase::Comptime)
+            && body.header.flags.contains(BodyFlags::PURE)
+            && is_memo_eligible(
+                is_pure_comptime_decl,
+                args.iter().all(|&a| {
+                    if let Some(t) = a.as_term()
+                        && self.find_provenance_on_val(a).is_none()
+                    {
+                        closed_args.push(t);
+                        true
+                    } else {
+                        false
+                    }
+                }),
+                self.implicit_call_site.is_some(),
+                self.allow_memoize,
+            )
+            && crate::memo::closed_computation(&body);
+        let memo_flags = u16::from(use_tier1);
+        if memo_eligible_body {
+            let mut replayed_deps: SmallVec<[Dependee; 8]> = SmallVec::new();
+            let hit = lookup_pure_memo(
+                self.host.pool(),
+                self.host.memo_dep_store(),
+                &mut self.budget,
+                &body,
+                &closed_args,
+                self.host.target_tag(),
+                memo_flags,
+                |dep| replayed_deps.push(dep),
+            );
+            if let Some(result_term) = hit {
+                for dep in replayed_deps {
+                    self.record_dep(dep);
+                }
+                return Ok(VmVal::term(result_term));
+            }
+        }
 
         // Snapshot purity/target-sensitivity/steps/deps for memo publication.
         let outer_allow_memo = self.allow_memoize;
@@ -1937,17 +1909,20 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             false
         };
 
+        // Bytecode preparation can fail before the first instruction. Funnel
+        // it through the same exit as execution so probe and dependency stacks
+        // are balanced even if this VM is reused after a failed call.
         let eval_res = if use_tier1 {
             let tid = self.host.tid();
             let bc = if !is_staged_decl(decl)
                 && !is_specialized_body
                 && let Some(cache) = self.host.bytecode_cache()
             {
-                cache.get_or_compile(decl, &body, self.host.pool(), tid)?
+                cache.get_or_compile(decl, &body, self.host.pool(), tid)
             } else {
-                Arc::new(compile_body_ir(Arc::clone(&body), self.host.pool(), tid)?)
+                compile_body_ir(Arc::clone(&body), self.host.pool(), tid).map(Arc::new)
             };
-            self.exec_bytecode_val_with_captures(&bc, exec_args, &staged_captures)
+            bc.and_then(|bc| self.exec_bytecode_val_with_captures(&bc, exec_args, &staged_captures))
         } else {
             self.eval_body_tier0_val_with_captures(&body, exec_args, &staged_captures)
         };
@@ -2054,14 +2029,14 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     self.host.pool(),
                     self.host.memo_dep_store(),
                     tid,
-                    decl,
+                    &body,
                     &closed_args,
-                    call_target_sens,
                     host_tag,
-                    0,
+                    memo_flags,
                     closed_res,
                     steps,
                     &collected_deps,
+                    &self.budget,
                 );
             }
         }
@@ -3325,13 +3300,13 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     .into_iter()
                     .map(|t| self.resolve_active_type_term(t))
                     .collect();
-                let mut resolved_decl_opt =
+                let mut resolved_method =
                     self.host
-                        .resolve_trait_method(interface, member, resolved_subject)?;
+                        .resolve_trait_method(interface, member, resolved_subject, &i_args)?;
                 // When a positional `T: Type` parameter is constrained by `requires T :- Trait<...>`
                 // and invoked via `T.as(Trait<...>).method(...)`, `subject` may arrive as `Type` or
                 // `Any`. Recover the concrete type bound to `interface` from active frame capabilities.
-                if resolved_decl_opt.is_none()
+                if resolved_method.is_none()
                     && (resolved_subject == TermId::TYPE
                         || resolved_subject == TermId::ANY_TYPE
                         || matches!(
@@ -3339,14 +3314,14 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                             TermData::Rigid { .. } | TermData::Bound { .. }
                         ))
                 {
-                    if let Some((cand_subj, cand_decl)) =
-                        self.resolve_trait_method_from_active_capabilities(interface, member)?
+                    if let Some((cand_subj, cand_decl)) = self
+                        .resolve_trait_method_from_active_capabilities(interface, member, &i_args)?
                     {
                         resolved_subject = cand_subj;
-                        resolved_decl_opt = Some(cand_decl);
+                        resolved_method = Some(cand_decl);
                     }
                 }
-                if let Some(resolved_decl) = resolved_decl_opt {
+                if let Some((resolved_decl, mut bindings)) = resolved_method {
                     // If `resolve_trait_method` fell back to the trait's default method, keep
                     // `ValMethod` with the resolved concrete `subject` so `call_vm_value` pushes
                     // `trait_self_stack` `(interface, resolved_subject)` while running the default body!
@@ -3360,17 +3335,18 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                 interface,
                                 member,
                                 subject: resolved_subject,
-                                interface_args: &i_args,
+                                interface_args: &bindings,
                                 method_args: &m_args,
                             },
                         );
                         Ok(EvalFlow::Value(VmVal::term(term)))
                     } else {
+                        bindings.extend_from_slice(&m_args);
                         let term = self.pool().intern_term(
                             tid,
                             &TermKey::ValFunction {
                                 decl: resolved_decl,
-                                args: &m_args,
+                                args: &bindings,
                             },
                         );
                         Ok(EvalFlow::Value(VmVal::term(term)))
@@ -3393,12 +3369,18 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 interface,
                 member,
                 subject,
-                ..
+                interface_arguments,
             } => {
                 let resolved_subject = self.resolve_active_type_term(subject.core);
+                let i_args: SmallVec<[TermId; 4]> = self
+                    .pool()
+                    .term_slice(interface_arguments)
+                    .into_iter()
+                    .map(|t| self.resolve_active_type_term(t))
+                    .collect();
                 let recipe = self
                     .host
-                    .resolve_associated_value(interface, member, resolved_subject)?
+                    .resolve_associated_value(interface, member, resolved_subject, &i_args)?
                     .ok_or(VmError::UnresolvedDecl(member))?;
                 if let Some(eq_term) = recipe.equation_term.get() {
                     return Ok(EvalFlow::Value(VmVal::term(eq_term)));
@@ -4632,14 +4614,17 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 let res = eval_variant_field_type(self.host, self.staged_synth, s, var, f)?;
                 Ok(EvalFlow::Value(VmVal::term(res)))
             }
-            ExprView::ComptimeFieldEntry { value, field, .. } => {
+            ExprView::ComptimeFieldEntry { value, field, ty } => {
                 let (v, f) = match self.eval_pair_terms(body, value, field)? {
                     Ok(p) => p,
                     Err(flow) => return Ok(flow),
                 };
-                let sym = crate::reflection::extract_sym(self.pool(), f)?;
-                let res = self.read_named_field_resolved(v, sym)?;
-                Ok(EvalFlow::Value(VmVal::term(res)))
+                let domain = match self.eval_expr_tier0(body, ty)? {
+                    EvalFlow::Value(t) => self.freeze_to_term(t, FreezeMode::MaterializeClosed)?,
+                    flow => return Ok(flow),
+                };
+                let entry = self.comptime_field_entry(v, f, domain)?;
+                Ok(EvalFlow::Value(VmVal::term(entry)))
             }
             ExprView::CompileError(msg_e) => {
                 self.allow_memoize = false;
@@ -5262,6 +5247,43 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         }
     }
 
+    /// Enter the declaration with its own ordered clause parameters. Both
+    /// direct function values and late trait dispatch use this frame layout.
+    fn call_bound_decl(
+        &mut self,
+        decl: DeclId,
+        b_args: SmallVec<[TermId; 4]>,
+        args: &[VmVal],
+    ) -> VmResult<VmVal> {
+        let is_const_builtin = self
+            .host
+            .ensure_decl_meta(decl)
+            .is_ok_and(|m| m.kind == fcu::DeclKind::Const);
+        let body_expects_only_ordinary = self
+            .host
+            .ensure_comptime_body(decl)
+            .is_ok_and(|b| args.len() >= b.header.param_count as usize);
+        let pushed_ty_args = !b_args.is_empty();
+        if pushed_ty_args {
+            self.call_type_args.push((decl, b_args.clone()));
+        }
+        let call_res = if b_args.is_empty() || is_const_builtin || body_expects_only_ordinary {
+            self.call_decl_val(decl, args)
+        } else {
+            let mut combined: SmallVec<[VmVal; 8]> =
+                SmallVec::with_capacity(b_args.len() + args.len());
+            for t in b_args {
+                combined.push(VmVal::term(t));
+            }
+            combined.extend_from_slice(args);
+            self.call_decl_val(decl, &combined)
+        };
+        if pushed_ty_args {
+            self.call_type_args.pop();
+        }
+        call_res
+    }
+
     pub(crate) fn call_vm_value(&mut self, callee: VmVal, args: &[VmVal]) -> VmResult<VmVal> {
         let callee_term = self.freeze_to_term(callee, FreezeMode::MaterializeClosed)?;
         match self.pool().view(callee_term) {
@@ -5310,46 +5332,23 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     }
                     return self.eval_build_package_metadata_call(captured_sem, &mat_args, ret_ty);
                 }
-                let is_const_builtin = self
-                    .host
-                    .ensure_decl_meta(decl)
-                    .is_ok_and(|m| m.kind == fcu::DeclKind::Const);
-                let body_expects_only_ordinary = self
-                    .host
-                    .ensure_comptime_body(decl)
-                    .is_ok_and(|b| args.len() >= b.header.param_count as usize);
-                let pushed_ty_args = !b_args.is_empty();
-                if pushed_ty_args {
-                    self.call_type_args.push((decl, b_args.clone()));
-                }
-                let call_res =
-                    if b_args.is_empty() || is_const_builtin || body_expects_only_ordinary {
-                        self.call_decl_val(decl, args)
-                    } else {
-                        let mut combined: SmallVec<[VmVal; 8]> =
-                            SmallVec::with_capacity(b_args.len() + args.len());
-                        for t in b_args {
-                            combined.push(VmVal::term(t));
-                        }
-                        combined.extend_from_slice(args);
-                        self.call_decl_val(decl, &combined)
-                    };
-                if pushed_ty_args {
-                    self.call_type_args.pop();
-                }
-                call_res
+                self.call_bound_decl(decl, b_args, args)
             }
             TermData::ValMethod {
                 interface,
                 member,
                 subject,
                 method_args,
-                ..
+                interface_args,
             } => {
+                let i_args: SmallVec<[TermId; 4]> = interface_args
+                    .into_iter()
+                    .map(|t| self.resolve_active_type_term(t))
+                    .collect();
                 let mut concrete_subject = self.resolve_active_type_term(subject);
                 let mut resolved_opt =
                     self.host
-                        .resolve_trait_method(interface, member, concrete_subject)?;
+                        .resolve_trait_method(interface, member, concrete_subject, &i_args)?;
                 // Inside default trait methods (e.g. `ComptimeOrd.lt`, `PureComptimeIterator.all`),
                 // `subject` may still be the trait's abstract `Rigid(Self)`. Recover the concrete
                 // receiver type from `args[0]` (reading through `SlotRef` when passed by comptime
@@ -5363,33 +5362,26 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                     interface,
                                     member,
                                     concrete_subject,
+                                    &i_args,
                                 )?;
                             }
                         }
                     }
                 }
-                let resolved = resolved_opt.ok_or(VmError::UnresolvedDecl(member))?;
+                let (resolved, mut bindings) =
+                    resolved_opt.ok_or(VmError::UnresolvedDecl(member))?;
+                bindings.extend(
+                    method_args
+                        .into_iter()
+                        .map(|t| self.resolve_active_type_term(t)),
+                );
                 let pushed_trait_self = resolved == member
                     && !matches!(self.pool().view(concrete_subject), TermData::Rigid { .. })
                     && concrete_subject != TermId::ANY_TYPE;
                 if pushed_trait_self {
                     self.trait_self_stack.push((interface, concrete_subject));
                 }
-                let body_expects_only_ordinary = self
-                    .host
-                    .ensure_comptime_body(resolved)
-                    .is_ok_and(|b| args.len() >= b.header.param_count as usize);
-                let call_res = if method_args.is_empty() || body_expects_only_ordinary {
-                    self.call_decl_val(resolved, args)
-                } else {
-                    let mut combined: SmallVec<[VmVal; 8]> =
-                        SmallVec::with_capacity(method_args.len() + args.len());
-                    for t in method_args {
-                        combined.push(VmVal::term(self.resolve_active_type_term(t)));
-                    }
-                    combined.extend_from_slice(args);
-                    self.call_decl_val(resolved, &combined)
-                };
+                let call_res = self.call_bound_decl(resolved, bindings, args);
                 if pushed_trait_self {
                     self.trait_self_stack.pop();
                 }
@@ -7797,19 +7789,24 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     .unwrap_or_else(|| "compile_error".to_string());
                 Err(VmError::CompileError(msg))
             }
-            "emit_diagnostic" => {
+            "emit_diagnostic" | "compile_error_at" => {
+                let fatal = bname == "compile_error_at";
+                let offset = usize::from(!fatal);
                 self.allow_memoize = false;
-                let level = args
-                    .first()
-                    .and_then(|&t| term_to_usize(self.pool(), t).ok())
-                    .unwrap_or(0);
+                let level = if fatal {
+                    0
+                } else {
+                    args.first()
+                        .and_then(|&t| term_to_usize(self.pool(), t).ok())
+                        .unwrap_or(0)
+                };
                 let severity = match level {
                     0 => crate::error::DiagnosticSeverity::Error,
                     1 => crate::error::DiagnosticSeverity::Warning,
                     _ => crate::error::DiagnosticSeverity::Note,
                 };
                 let message = args
-                    .get(1)
+                    .get(offset)
                     .and_then(|&t| match self.pool().view(t) {
                         TermData::ValString(s) | TermData::ValSymbol(s) => {
                             Some(self.pool().sym_str(s).to_string())
@@ -7818,12 +7815,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     })
                     .unwrap_or_default();
                 let start = args
-                    .get(3)
+                    .get(offset + 2)
                     .and_then(|&t| term_to_usize(self.pool(), t).ok())
                     .and_then(|n| u32::try_from(n).ok())
                     .unwrap_or(0);
                 let end = args
-                    .get(4)
+                    .get(offset + 3)
                     .and_then(|&t| term_to_usize(self.pool(), t).ok())
                     .and_then(|n| u32::try_from(n).ok())
                     .unwrap_or(0);
@@ -7834,10 +7831,14 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 };
                 self.diagnostics.push(crate::error::EmittedDiagnostic {
                     severity,
-                    message,
+                    message: message.clone(),
                     span,
                 });
-                Ok(TermId::VAL_UNIT)
+                if fatal {
+                    Err(VmError::CompileError(message))
+                } else {
+                    Ok(TermId::VAL_UNIT)
+                }
             }
             "list_length" => {
                 if let Some(&list_term) = args.last() {
@@ -8883,33 +8884,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     if let Some(staged) = self.staged_synth.lookup_nominal(decl) {
                         staged.is_c_abi
                     } else {
-                        let _ = self.host.ensure_nominal_header(decl);
                         self.host
-                            .decl_attr_object(decl)
-                            .and_then(|obj| {
-                                if let TermData::ValRecord(entries) = self.pool().view(obj) {
-                                    for (k, v) in entries {
-                                        let ks = self.pool().sym_str(k);
-                                        if matches!(ks, "__flurry_c_abi" | "__flurry_repr_c") {
-                                            if let TermData::ValBool(b) = self.pool().view(v) {
-                                                return Some(b);
-                                            }
-                                        } else if ks == "__flurry_abi"
-                                            && let TermData::ValSymbol(s) = self.pool().view(v)
-                                            && self.pool().sym_str(s) == "c"
-                                        {
-                                            return Some(true);
-                                        }
-                                    }
-                                }
-                                None
-                            })
-                            .unwrap_or(false)
-                            || self
-                                .host
-                                .fcu()
-                                .and_then(|f| f.decls.meta(decl))
-                                .is_some_and(|m| m.flags.contains(fcu::DeclFlags::C_ABI))
+                            .checked_decl_flags(decl)?
+                            .contains(fcu::DeclFlags::C_ABI)
                     }
                 } else {
                     false
@@ -9482,6 +9459,24 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     .pool()
                     .intern_term(tid, &TermKey::ValTypedRecord(&entries)))
             }
+            "official_entry" => {
+                let [domain, key, value] = args else {
+                    return Err(VmError::InvalidOperation(
+                        "official_entry expects (Type, Symbol, T)".into(),
+                    ));
+                };
+                let key = crate::reflection::extract_sym(self.pool(), *key)?;
+                let name = self.pool().sym_str(key);
+                if !crate::reflection::OFFICIAL_ATTRIBUTE_KEYS.contains(&name) {
+                    return Err(VmError::InvalidOperation(format!(
+                        "unknown reserved attribute key `{name}`"
+                    )));
+                }
+                let domain = self.resolve_active_type_term(*domain);
+                Ok(self
+                    .pool()
+                    .intern_term(tid, &TermKey::ValTypedRecord(&[(key, domain, *value)])))
+            }
             "object_append" => {
                 // `(comptime T, Object, ?Symbol, T) -> Object` or `(Object, ?Symbol, T) -> Object`.
                 let (ty_arg, obj_arg, key_arg, val_arg) = if args.len() >= 4 {
@@ -9518,6 +9513,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     .unwrap_or_else(|| {
                         crate::reflection::infer_value_type_basic(self.pool(), tid, val_arg)
                     });
+                crate::reflection::check_object_write(self.pool().sym_str(key))?;
                 entries.push((key, ety, val_arg));
                 Ok(self
                     .pool()
@@ -9559,6 +9555,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     .unwrap_or_else(|| {
                         crate::reflection::infer_value_type_basic(self.pool(), tid, val_arg)
                     });
+                crate::reflection::check_object_write(self.pool().sym_str(entries[idx].0))?;
                 entries[idx].1 = ety;
                 entries[idx].2 = val_arg;
                 Ok(self
@@ -9640,16 +9637,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 ))
             }
             "comptime_field_entry" => {
-                if args.len() < 2 {
+                let [value, field, domain] = args else {
                     return Err(VmError::InvalidOperation(
                         "comptime_field_entry expects (value, Symbol, Type)".into(),
                     ));
-                }
-                let sym = crate::reflection::extract_sym(self.pool(), args[1])?;
-                let field_val = self.read_named_field_resolved(args[0], sym)?;
-                Ok(self
-                    .pool()
-                    .intern_term(tid, &TermKey::ValRecord(&[(sym, field_val)])))
+                };
+                self.comptime_field_entry(*value, *field, *domain)
             }
             "build_struct" => {
                 self.allow_memoize = false;
@@ -12121,7 +12114,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         }
 
         // 2. Lexical trait capabilities (`requires T :- Trait<...>`) on active call frames.
-        let mut candidate_traits: SmallVec<[DeclId; 8]> = SmallVec::new();
+        let mut candidate_traits: SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 8]> = SmallVec::new();
         let frame_decls: SmallVec<[DeclId; 8]> = self.frames.iter().rev().map(|f| f.decl).collect();
         for fn_decl in frame_decls {
             let Ok(sig) = self.host.ensure_decl_sig(fn_decl) else {
@@ -12143,9 +12136,15 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         pos = pos.saturating_add(4 + arg_count);
                         if tag == 2 {
                             let resolved_bound = self.resolve_active_type_term(bound_subj);
-                            if resolved_bound == subj_ty && !candidate_traits.contains(&trait_decl)
-                            {
-                                candidate_traits.push(trait_decl);
+                            if resolved_bound == subj_ty && pos <= words.len() {
+                                let args = words[pos - arg_count..pos]
+                                    .iter()
+                                    .map(|&w| self.resolve_active_type_term(TermId(w)))
+                                    .collect();
+                                let candidate = (trait_decl, args);
+                                if !candidate_traits.contains(&candidate) {
+                                    candidate_traits.push(candidate);
+                                }
                             }
                         }
                     }
@@ -12158,7 +12157,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         // Expand super-traits transitively (bounded).
         let mut ci = 0usize;
         while ci < candidate_traits.len() && candidate_traits.len() < 32 {
-            let trait_decl = candidate_traits[ci];
+            let (trait_decl, trait_args) = candidate_traits[ci].clone();
             ci += 1;
             let Ok(tr_hdr) = self.host.ensure_trait_header(trait_decl) else {
                 continue;
@@ -12173,9 +12172,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 if !matches_name {
                     continue;
                 }
-                if let Some(resolved_decl) = self
-                    .host
-                    .resolve_trait_method(trait_decl, m_decl, subj_ty)?
+                if let Some((resolved_decl, bindings)) =
+                    self.host
+                        .resolve_trait_method(trait_decl, m_decl, subj_ty, &trait_args)?
                 {
                     if resolved_decl == m_decl {
                         let term = self.pool().intern_term(
@@ -12184,7 +12183,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                 interface: trait_decl,
                                 member: m_decl,
                                 subject: subj_ty,
-                                interface_args: &[],
+                                interface_args: &trait_args,
                                 method_args: &[],
                             },
                         );
@@ -12194,7 +12193,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         tid,
                         &TermKey::ValFunction {
                             decl: resolved_decl,
-                            args: &[],
+                            args: &bindings,
                         },
                     );
                     return Ok(Some(ComptimeVal::term(fn_term)));
@@ -12214,8 +12213,23 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         let st_decl = DeclId(super_words[spos + 2]);
                         let scount = super_words[spos + 3] as usize;
                         spos = spos.saturating_add(4 + scount);
-                        if stag == 2 && !candidate_traits.contains(&st_decl) {
-                            candidate_traits.push(st_decl);
+                        if stag == 2 && spos <= super_words.len() {
+                            let args = super_words[spos - scount..spos]
+                                .iter()
+                                .map(|&word| {
+                                    semantic_pool::subst_term(
+                                        self.pool(),
+                                        tid,
+                                        TermId(word),
+                                        0,
+                                        &trait_args,
+                                    )
+                                })
+                                .collect();
+                            let candidate = (st_decl, args);
+                            if !candidate_traits.contains(&candidate) {
+                                candidate_traits.push(candidate);
+                            }
                         }
                     }
                     3 | 4 | 5 | 7 => spos = spos.saturating_add(3),
@@ -12301,13 +12315,14 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         None
     }
 
-    /// Resolve `(concrete_subject, impl_method_decl)` for `(interface, member)` using active
+    /// Resolve `(concrete_subject, (method, bindings))` for `(interface, member)` using active
     /// frame `requires T :- Trait<...>` capabilities when `T: Type` is a positional parameter.
     fn resolve_trait_method_from_active_capabilities(
         &mut self,
         interface: DeclId,
         member: DeclId,
-    ) -> VmResult<Option<(TermId, DeclId)>> {
+        args: &[TermId],
+    ) -> VmResult<Option<(TermId, (DeclId, SmallVec<[TermId; 4]>))>> {
         let frame_decls: SmallVec<[DeclId; 8]> = self.frames.iter().rev().map(|f| f.decl).collect();
         for fn_decl in frame_decls {
             let Ok(sig) = self.host.ensure_decl_sig(fn_decl) else {
@@ -12327,7 +12342,25 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         let trait_decl = DeclId(words[pos + 2]);
                         let arg_count = words[pos + 3] as usize;
                         pos = pos.saturating_add(4 + arg_count);
-                        if tag == 2 && self.trait_matches_or_super(trait_decl, interface) {
+                        if tag == 2
+                            && pos <= words.len()
+                            && self.trait_matches_or_super(trait_decl, interface)
+                        {
+                            let bound_args: SmallVec<[TermId; 4]> = words[pos - arg_count..pos]
+                                .iter()
+                                .map(|&w| self.resolve_active_type_term(TermId(w)))
+                                .collect();
+                            if trait_decl == interface
+                                && !args.is_empty()
+                                && args != bound_args.as_slice()
+                            {
+                                continue;
+                            }
+                            let inputs = if trait_decl == interface {
+                                bound_args.as_slice()
+                            } else {
+                                args
+                            };
                             let resolved = self.resolve_active_type_term(bound_subj);
                             if resolved != TermId::TYPE
                                 && resolved != TermId::ANY_TYPE
@@ -12336,11 +12369,11 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                     TermData::Rigid { .. } | TermData::Bound { .. }
                                 )
                             {
-                                if let Some(m_decl) = self
+                                if let Some(method) = self
                                     .host
-                                    .resolve_trait_method(interface, member, resolved)?
+                                    .resolve_trait_method(interface, member, resolved, inputs)?
                                 {
-                                    return Ok(Some((resolved, m_decl)));
+                                    return Ok(Some((resolved, method)));
                                 }
                             }
                         }
@@ -12396,6 +12429,44 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
         }
         false
+    }
+
+    /// Record-to-Object conversion preserves the reflected field domain. A
+    /// frozen scalar alone cannot distinguish i32, usize and Integer.
+    pub(crate) fn comptime_field_entry(
+        &mut self,
+        record: TermId,
+        field: TermId,
+        domain: TermId,
+    ) -> VmResult<TermId> {
+        let key = crate::reflection::extract_sym(self.pool(), field)?;
+        crate::reflection::check_object_write(self.pool().sym_str(key))?;
+        let domain = self.resolve_active_type_term(domain);
+        let value = self.read_named_field_resolved(record, key)?;
+        let stored = if let Some(entries) = self.pool().view_typed_record(record) {
+            entries
+                .into_iter()
+                .rev()
+                .find(|&(k, _, _)| k == key)
+                .map(|(_, ty, _)| ty)
+        } else if let TermData::ValNominal { ty, .. } = self.pool().view(record) {
+            Some(eval_field_type(self.host, self.staged_synth, ty, field)?)
+        } else {
+            None
+        };
+        if let Some(actual) = stored
+            && actual != TermId::ANY_TYPE
+            && actual != domain
+        {
+            return Err(VmError::TypeMismatch {
+                expected: "reflected field type",
+                detail: format!("field has type {actual:?}, requested {domain:?}"),
+            });
+        }
+        Ok(self.pool().intern_term(
+            self.host.tid(),
+            &TermKey::ValTypedRecord(&[(key, domain, value)]),
+        ))
     }
 
     fn read_named_field_resolved(&mut self, value: TermId, name: SymId) -> VmResult<TermId> {

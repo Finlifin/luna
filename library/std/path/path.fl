@@ -438,14 +438,14 @@ impl Display for Path {
 }
 
 comptime impl ComptimeEq for Path {
-    comptime fn eq(self, other: Self) -> bool = self.raw == other.raw;
+    pure comptime fn eq(self, other: Self) -> bool = self.raw == other.raw;
 }
 
 comptime impl ComptimeOrd for Path {
     comptime fn cmp(self, other: Self) -> Order = self.raw.as(ComptimeOrd).cmp(other.raw);
 }
 
--- ── Two-Phase `ConcatPatternView` for `Path` ─────────────────────────────────
+-- Runtime and comptime concatenation views for Path.
 impl ConcatPatternView for Path {
     assoc Part: Type = str;
     assoc Rest: Type = Path;
@@ -474,25 +474,25 @@ impl ConcatPatternView for Path {
 
 unsafe impl StableConcatPatternView for Path {}
 
-comptime impl ConcatPatternView for Path {
-    assoc PartComptime: Type = str;
-    assoc RestComptime: Type = Path;
+comptime impl ComptimeConcatPatternView for Path {
+    assoc Part: Type = str;
+    assoc Rest: Type = Path;
 
-    comptime fn concat_pattern_view_strip_prefix_comptime(self, part: str) -> ?Path {
-        let rest? = self.raw.as(ConcatPatternView).concat_pattern_view_strip_prefix_comptime(part) else { return null; }
+    pure comptime fn concat_pattern_view_strip_prefix(self, part: str) -> ?Path {
+        let rest? = self.raw.as(ComptimeConcatPatternView).concat_pattern_view_strip_prefix(part) else { return null; }
         Path { raw: rest }
     }
 
-    comptime fn concat_pattern_view_strip_suffix_comptime(self, part: str) -> ?Path {
-        let rest? = self.raw.as(ConcatPatternView).concat_pattern_view_strip_suffix_comptime(part) else { return null; }
+    pure comptime fn concat_pattern_view_strip_suffix(self, part: str) -> ?Path {
+        let rest? = self.raw.as(ComptimeConcatPatternView).concat_pattern_view_strip_suffix(part) else { return null; }
         Path { raw: rest }
     }
 }
 
-comptime unsafe impl StableConcatPatternView for Path {}
+comptime unsafe impl ComptimeStableConcatPatternView for Path {}
 
 -- ── Two-Phase Comptime Lexical Operations (`ComptimePath`) ───────────────────
-pub pure comptime trait ComptimePath {
+pub comptime trait ComptimePath {
     pure comptime fn new(text: str) -> Self;
     pure comptime fn as_str(self) -> str;
     pure comptime fn len(self) -> u64;

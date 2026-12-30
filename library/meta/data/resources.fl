@@ -29,7 +29,7 @@ use builtin.{
 {-
     Comptime cloning protocol using value-reference `self` semantics (no comptime pointers).
 -}
-pub pure comptime trait ComptimeClone {
+pub comptime trait ComptimeClone {
     pure comptime fn clone(self) -> Self;
 }
 

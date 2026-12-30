@@ -277,33 +277,6 @@ pub fn ingest_packages_into(
                         }
                     }
 
-                    let mut c_abi_owners: FxHashSet<u32> = FxHashSet::default();
-                    let mut volatile_owners: FxHashSet<u32> = FxHashSet::default();
-                    let mut direct_passing_owners: FxHashSet<u32> = FxHashSet::default();
-                    for attr in &file_in.hir.definition_attributes {
-                        if let hir::AttributeTarget::Definition(def_ow) = attr.target {
-                            let s = attr.expression.as_str();
-                            if (s.contains("abi(")
-                                && (s.contains(".c")
-                                    || s.contains(".system")
-                                    || s.contains(".stdcall")
-                                    || s.contains(".win64")
-                                    || s.contains(".sysv64")))
-                                || s.contains("abi.c")
-                                || s.contains("abi.export")
-                                || s.contains("export_c")
-                            {
-                                c_abi_owners.insert(def_ow.def_id.raw());
-                            }
-                            if s.contains("attrs.mem.volatile") || s.contains("attrs.volatile") {
-                                volatile_owners.insert(def_ow.def_id.raw());
-                            }
-                            if s.contains("direct_passing") {
-                                direct_passing_owners.insert(def_ow.def_id.raw());
-                            }
-                        }
-                    }
-
                     // Assign distinct child `ModuleId`s to inline `mod foo { ... }` blocks and
                     // propagate each owner's lexical module to its nested impl/trait/struct/fn
                     // children so `private` visibility boundaries work identically for inline
@@ -404,22 +377,6 @@ pub fn ingest_packages_into(
                         {
                             flags |= DeclFlags::IS_LOCAL_IMPL;
                         }
-                        // Function conventions are determined by the evaluated
-                        // attribute object when the signature is published.
-                        if !matches!(
-                            item.kind,
-                            hir::ItemKind::Fn(..) | hir::ItemKind::FnDeclaration(_)
-                        ) && c_abi_owners.contains(&ow.def_id.raw())
-                        {
-                            flags |= DeclFlags::C_ABI;
-                        }
-                        if volatile_owners.contains(&ow.def_id.raw()) {
-                            flags |= DeclFlags::VOLATILE;
-                        }
-                        if direct_passing_owners.contains(&ow.def_id.raw()) {
-                            flags |= DeclFlags::IS_DIRECT_PASSING;
-                        }
-
                         let parent_decl = owner_parent_raw
                             .get(&ow.def_id.raw())
                             .and_then(|p| local_owner_to_decl.get(p).copied());
@@ -507,9 +464,6 @@ pub fn ingest_packages_into(
                                 }
                             }
                         }
-
-                        // Detect well-known language-item protocols automatically.
-                        register_protocol_if_match(fcu, &pkg_in.name, &name_str, kind, decl_id);
                     }
 
                     // Reserve the FileId slot in HirStore immediately so file IDs stay aligned.
@@ -628,50 +582,56 @@ pub fn ingest_packages_into(
                 }
             }
         }
-        // Build quick package-local lookup by name for `^bindings.lang_*` / `^lang_*` attrs.
-        let mut pkg_const_anchors: FxHashMap<(PackageId, String), fcu::BuiltinAttrId> =
-            FxHashMap::default();
-        for (&decl_id, &aid) in &builtin_attr_consts {
-            if let Some(meta) = fcu.decls.meta(decl_id) {
-                let cname = fcu.pool.sym_str(meta.name).to_string();
-                pkg_const_anchors.insert((meta.pkg, cname), aid);
-            }
-        }
-        for &(_, pkg, _, _, ref owned) in &lowered_files {
-            let in_builtin_pkg = is_six_builtin_pkg(fcu, pkg);
+        // Resolve only references to the original constant. Deferred names,
+        // arbitrary applications and projections with an unrelated owner may
+        // not acquire privileges by spelling the final segment like a binding.
+        for (_, _, _, _, owned) in &lowered_files {
             for (item_idx, item) in owned.items.iter().enumerate() {
                 let Some(attrs) = owned.item_attrs.get(&(item_idx as u32)) else {
                     continue;
                 };
                 for attr in attrs {
-                    let resolved_anchor =
-                        resolve_syntactic_decl(owned, attr.value, &report.name_to_decl, pkg)
-                            .and_then(|d| builtin_attr_consts.get(&d).copied())
-                            .or_else(|| {
-                                if !in_builtin_pkg {
-                                    return None;
-                                }
-                                match &owned.expr(attr.value).kind {
-                                    OwnedExprKind::Projection(_, field) => {
-                                        pkg_const_anchors.get(&(pkg, field.clone())).copied()
-                                    }
-                                    OwnedExprKind::UnresolvedIdent(n) => {
-                                        pkg_const_anchors.get(&(pkg, n.clone())).copied()
-                                    }
-                                    OwnedExprKind::Path { segments, .. } => {
-                                        segments.last().and_then(|s| {
-                                            pkg_const_anchors.get(&(pkg, s.name.clone())).copied()
-                                        })
-                                    }
-                                    _ => None,
-                                }
-                            });
-                    if let Some(aid) = resolved_anchor {
-                        fcu.decls.set_builtin_anchor(item.decl_id, aid);
-                        if let Some(meta) = fcu.decls.meta(item.decl_id).copied() {
-                            register_protocol_by_anchor(fcu, aid, meta.kind, item.decl_id);
-                        }
+                    if attr.config_key.is_some() || attr.value.is_none() {
+                        continue;
                     }
+                    let reference = match &owned.expr(attr.value).kind {
+                        OwnedExprKind::ResolvedDef { def_id, .. }
+                        | OwnedExprKind::Path {
+                            res: Some(def_id), ..
+                        } => *def_id,
+                        _ => continue,
+                    };
+                    let Some(&aid) = owned
+                        .resolve_def(reference.0, reference.1)
+                        .and_then(|d| builtin_attr_consts.get(&d))
+                    else {
+                        continue;
+                    };
+                    let Some(meta) = fcu.decls.meta(item.decl_id).copied() else {
+                        continue;
+                    };
+                    let trait_anchor = matches!(aid.code(), 200..=299 | 380..=399);
+                    if trait_anchor != (meta.kind == DeclKind::Trait)
+                        || fcu
+                            .decls
+                            .builtin_anchor(item.decl_id)
+                            .is_some_and(|previous| previous != aid)
+                    {
+                        fcu.diags.emit(
+                            fcu::AnalUnit::decl_sig(item.decl_id),
+                            owned.file_id,
+                            attr.span,
+                            fcu::Severity::Error,
+                            Some(2001),
+                            format!(
+                                "incompatible builtin binding `{}` on this declaration",
+                                aid.sym_name()
+                            ),
+                        );
+                        continue;
+                    }
+                    fcu.decls.set_builtin_anchor(item.decl_id, aid);
+                    register_protocol_by_anchor(fcu, aid, meta.kind, item.decl_id);
                 }
             }
         }
@@ -865,6 +825,21 @@ pub fn ingest_packages_into(
         for (item_idx, item) in owned.items.iter().enumerate() {
             let (header_hash, body_hash, body_weight) = hash_owned_item(&owned, item);
             let decl = item.decl_id;
+            if owned
+                .item_attrs
+                .get(&(item_idx as u32))
+                .is_some_and(|attrs| !attrs.is_empty())
+            {
+                fcu.decls.attribute_targets.publish(decl.0, ());
+                if let Some(meta) = fcu.decls.meta(decl)
+                    && meta.kind == DeclKind::Module
+                {
+                    fcu.decls
+                        .module_attributes
+                        .write()
+                        .insert(meta.module, decl);
+                }
+            }
 
             // Record source fingerprints in DepGraph for Early Cutoff!
             fcu.deps.set_fingerprint(
@@ -1184,7 +1159,6 @@ fn mount_flimg_into_fcu(
         }
 
         if !flags.contains(DeclFlags::IS_LOCAL_IMPL) {
-            register_protocol_if_match(fcu, pkg_name, &name_str, kind, decl_id);
             fcu.modules.insert_export(root_mod, name_sym, decl_id);
             report.name_to_decl.insert((pkg_id, name_str), decl_id);
         }
@@ -1587,7 +1561,7 @@ fn classify_hir_item(
         hir::ItemKind::Trait(t) => {
             flags.set(DeclFlags::IS_UNSAFE, t.is_unsafe);
             if t.comptime_only {
-                flags |= DeclFlags::IS_COMPTIME | DeclFlags::IS_PURE;
+                flags |= DeclFlags::IS_COMPTIME;
             }
             if !t.clause_params.is_empty() {
                 flags |= DeclFlags::IS_GENERIC;
@@ -1669,10 +1643,12 @@ pub(crate) fn register_protocol_by_anchor(
     decl: DeclId,
 ) {
     use fcu::BuiltinAttrId as A;
+    if kind == DeclKind::Trait {
+        fcu.protocols.bind_trait(anchor, decl);
+    }
     match (anchor, kind) {
         (A::LangIterator, DeclKind::Trait) => fcu.protocols.iterator_trait = Some(decl),
         (A::LangIntoIterator, DeclKind::Trait) => fcu.protocols.into_iterator_trait = Some(decl),
-        (A::LangIndex, DeclKind::Trait) => fcu.protocols.index_trait = Some(decl),
         (A::LangComptimeIterator, DeclKind::Trait) => {
             fcu.protocols.comptime_iterator_trait = Some(decl)
         }
@@ -1691,15 +1667,6 @@ pub(crate) fn register_protocol_by_anchor(
         (A::LangSend, DeclKind::Trait) => fcu.protocols.send_trait = Some(decl),
         (A::LangSync, DeclKind::Trait) => fcu.protocols.sync_trait = Some(decl),
         (A::LangOptionCase, DeclKind::Trait) => fcu.protocols.option_case_trait = Some(decl),
-        (A::LangVariadicCollector, DeclKind::Trait) => {
-            fcu.protocols.variadic_collector_trait = Some(decl)
-        }
-        (A::LangExtendedVariadicCollector, DeclKind::Trait) => {
-            fcu.protocols.extended_variadic_collector_trait = Some(decl)
-        }
-        (A::LangTryVariadicCollector, DeclKind::Trait) => {
-            fcu.protocols.try_variadic_collector_trait = Some(decl)
-        }
         (A::LangImplicitPassing, DeclKind::Trait) => {
             fcu.protocols.implicit_passing_trait = Some(decl)
         }
@@ -1707,45 +1674,7 @@ pub(crate) fn register_protocol_by_anchor(
         (A::LangCallDescription, DeclKind::Struct) => {
             fcu.protocols.call_description_type = Some(decl)
         }
-        (A::LangListPatternView, DeclKind::Trait) => fcu.protocols.list_pattern_trait = Some(decl),
-        (A::LangStableListPatternView, DeclKind::Trait) => {
-            fcu.protocols.stable_list_pattern_trait = Some(decl)
-        }
-        (A::LangListPatternViewEndless, DeclKind::Trait) => {
-            fcu.protocols.list_pattern_endless_trait = Some(decl)
-        }
-        (A::LangStableListPatternViewEndless, DeclKind::Trait) => {
-            fcu.protocols.stable_list_pattern_endless_trait = Some(decl)
-        }
         (A::LangRangeEnd, DeclKind::Enum) => fcu.protocols.range_end_type = Some(decl),
-        (A::LangRangePatternView, DeclKind::Trait) => {
-            fcu.protocols.range_pattern_trait = Some(decl)
-        }
-        (A::LangStableRangePatternView, DeclKind::Trait) => {
-            fcu.protocols.stable_range_pattern_trait = Some(decl)
-        }
-        (A::LangConcatPatternView, DeclKind::Trait) => {
-            fcu.protocols.concat_pattern_trait = Some(decl)
-        }
-        (A::LangStableConcatPatternView, DeclKind::Trait) => {
-            fcu.protocols.stable_concat_pattern_trait = Some(decl)
-        }
-        (A::LangMapPatternView, DeclKind::Trait) => fcu.protocols.map_pattern_trait = Some(decl),
-        (A::LangStableMapPatternView, DeclKind::Trait) => {
-            fcu.protocols.stable_map_pattern_trait = Some(decl)
-        }
-        (A::LangStructPatternView, DeclKind::Trait) => {
-            fcu.protocols.struct_pattern_trait = Some(decl)
-        }
-        (A::LangStableStructPatternView, DeclKind::Trait) => {
-            fcu.protocols.stable_struct_pattern_trait = Some(decl)
-        }
-        (A::LangVariantPatternView, DeclKind::Trait) => {
-            fcu.protocols.variant_pattern_trait = Some(decl)
-        }
-        (A::LangStableVariantPatternView, DeclKind::Trait) => {
-            fcu.protocols.stable_variant_pattern_trait = Some(decl)
-        }
         (A::LangTuplePatternView, DeclKind::Trait) => {
             fcu.protocols.tuple_pattern_trait = Some(decl)
         }
@@ -1822,47 +1751,6 @@ pub(crate) fn register_protocol_by_anchor(
         }
         (A::LangNfList, DeclKind::Const | DeclKind::NormalFormHead) => {
             fcu.protocols.list_nf_decl = Some(decl)
-        }
-        _ => {}
-    }
-}
-
-pub(crate) fn register_protocol_if_match(
-    fcu: &mut Fcu,
-    pkg_name: &str,
-    name: &str,
-    kind: DeclKind,
-    decl: DeclId,
-) {
-    // Sysroot protocols are registered strictly by closed `'builtin` anchors
-    // (`register_protocol_by_anchor`). Retain only the standalone no-sysroot
-    // fallback for synthetic single-file Rust unit tests when no anchored
-    // protocol is present.
-    if matches!(
-        pkg_name,
-        "builtin" | "meta" | "build" | "attrs" | "std" | "verification"
-    ) || crate::ptc_bridge::is_builtin_package_decl(fcu, decl)
-    {
-        return;
-    }
-    match (name, kind) {
-        ("Copy", DeclKind::Trait) if fcu.protocols.copy_trait.is_none() => {
-            fcu.protocols.copy_trait = Some(decl);
-        }
-        ("Clone", DeclKind::Trait) if fcu.protocols.clone_trait.is_none() => {
-            fcu.protocols.clone_trait = Some(decl);
-        }
-        ("Drop", DeclKind::Trait) if fcu.protocols.drop_trait.is_none() => {
-            fcu.protocols.drop_trait = Some(decl);
-        }
-        ("Once", DeclKind::Trait) if fcu.protocols.once_trait.is_none() => {
-            fcu.protocols.once_trait = Some(decl);
-        }
-        ("Linear", DeclKind::Trait) if fcu.protocols.linear_trait.is_none() => {
-            fcu.protocols.linear_trait = Some(decl);
-        }
-        ("DefaultAllocator", _) if fcu.protocols.default_allocator_decl.is_none() => {
-            fcu.protocols.default_allocator_decl = Some(decl);
         }
         _ => {}
     }

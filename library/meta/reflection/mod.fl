@@ -12,7 +12,7 @@ pub use items.{
     ModuleInfo,
     ParamInfo,
     TraitInfo,
-    TraitPhaseKind,
+    TraitKind,
     TupleInfo,
     UnionFieldInfo,
     UnionInfo,

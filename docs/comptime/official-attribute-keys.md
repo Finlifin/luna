@@ -13,9 +13,17 @@ Flurry's attribute system allows any `comptime` expression evaluating to `meta.O
 1. **Uniform `__flurry_` prefix:** Every official reserved attribute key recognized or consumed by compiler phases, built-in packages, or the official macro system **must begin with `__flurry_`**. Introducing any unprefixed official key (such as bare `packed`, `abi`, or `flurry_macro_kind`) is strictly forbidden.
 2. **No bare keys or `.id expr` configuration for official attributes; always wrap in `attrs`:**
    - Definition-body `configuration` syntax (`.id expr`, such as legacy `.packed true`) uses bare unprefixed key syntax. Consequently, official attributes **must never** be written with `.id expr` configuration syntax or bare `^{ __flurry_...: ... }` / `^{ key: value }` objects.
-   - Every official attribute must be exposed as a public constant or `pure comptime fn` constructor in the `attrs` package—for example `^attrs.abi(.c)`, `^attrs.packed.byte`, `^attrs.packed.bit`, `^attrs.comptime_phase`, `^attrs.effects.direct_passing`, `^attrs.metadata(...)`, or `^attrs.stable_since(...)`. This guarantees static type checking of attribute arguments and prevents ecosystem code from coupling to raw internal key spellings.
+   - Every official attribute must be exposed as a public constant or `pure comptime fn` constructor in the `attrs` package—for example `^attrs.abi(.c)`, `^attrs.packed.byte`, `^attrs.packed.bit`, `^attrs.effects.direct_passing`, `^attrs.metadata(...)`, or `^attrs.stable_since(...)`. This guarantees static type checking of attribute arguments and prevents ecosystem code from coupling to raw internal key spellings.
    - **Exclusivity of `__flurry_*`:** Only internal implementation modules inside `library/attrs/` and their corresponding compiler attribute consumers may reference `__flurry_*` internal key names directly.
 3. **Open namespace for user-defined metadata:** Outside the reserved `__flurry_*` prefix, the attribute system remains completely open to user-defined domain metadata. Users may attach arbitrary non-`__flurry_*` top-level keys directly via `^{ ... }` or internal `.id expr` configuration, merged by top-level key. `^attrs.metadata({ ... })` is provided purely as an optional helper wrapper and is **not** required for user metadata.
+
+### Creation and composition
+
+A versioned registry pairs each public reserved key with one stable builtin ID and payload contract. Only controlled bindings can create official entries. Reject reserved writes through literals, configuration, dynamic keys, named argument collection, record conversion, generation and Object edits, including `set` and `replaced`. Reading the key grants no write access. Copying, slicing, concatenating, removing and forwarding whole entries preserves surviving values. Supply a replacement through the constructor and recheck the destination. Locations stay out of value identity. Exclusive declaration bindings never appear in reflected Objects.
+
+Check every occurrence before combining them. An official scalar or marker may occur once per target, even through aliases. Diagnose duplicates at both sites. Metadata follows the ordinary local override rule. Target features accumulate with implication and conflict checks. Append rules, passes and schedules in definition scope and source order, preserving duplicates. For example, prefixes A then B schedule A then B while reflection of their shared key retains A.
+
+Only declared policies inherit along package, enclosing modules and definition. A child replaces projection, profile, joint scheduling, multiversion and placement options individually. Frame limits can stay equal or tighten. Apply module defaults only to eligible descendants. Imports, calls, mounts and generic use sites do not transfer policy. Reject unsupported capabilities explicitly. Verify artifact obligations, including actual frame size and the absence of automatic entry and exit code for naked functions.
 
 ---
 
@@ -48,10 +56,10 @@ Flurry's attribute system allows any `comptime` expression evaluating to `meta.O
 
 | Canonical Internal Key | Public `attrs` Wrapper | Value Domain | Consumer & Semantics |
 |---|---|---|---|
-| `__flurry_comptime_phase` | `attrs.comptime_phase` (`attrs.prelude`) | `bool` | Trait member phase classification (marks comptime-phase members in single-trait two-phase protocols). |
+| `__flurry_value_receiver` | `attrs.purity.value_receiver` | `bool` | Treat the direct contents of `*self` on a runtime trait’s `pure fn` as a read-only value input. Implementations inherit this obligation. Callers account for the read. Following stored pointers requires separate evidence. |
 | `__flurry_direct_passing` | `attrs.effects.direct_passing` | `bool` | Checks zero-parameter non-`async` direct-passing effect contracts. |
 | `__flurry_effect_strategy` | `attrs.effects.stack_strategy(mode: Symbol)` | `Symbol` (`.bounded_pool` \| `.guarded_pool` \| `.inline_frame`) | Declares stack allocation and inlining strategy for an effect or function. |
-| `__flurry_abi` | `attrs.abi(name: Symbol)` (`attrs.prelude`) | `Symbol` | Function calling convention (e.g., `^attrs.abi(.c)` with C wrapper/trampoline lowering). |
+| `__flurry_abi` | `attrs.abi(name: Symbol)` | `Symbol` | Target-supported runtime function or function type convention, or `.c` struct or union representation. |
 | `__flurry_purity` | `attrs.purity.{p0, p1, p2, p3, p4, p5}` | `Symbol` (`.p0` \| `.p1` \| `.p2` \| `.p3` \| `.p4` \| `.p5`) | Runtime function purity tier constraint (`P0`–`P5` compile-time purity, termination, and no-trap verification). |
 | `__flurry_derivation_default` | `attrs.derivation.default` | `bool` | Marks the default trait derivation strategy. |
 | `__flurry_metadata` | `attrs.metadata(data: Object)` (`attrs.prelude`) | `Object` | Optional helper wrapper for user-defined metadata. |

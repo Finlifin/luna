@@ -2,9 +2,14 @@
 -- private to the compiled representation of the named flag declarations.
 pub typealias FeatureSet = Array<u64, 6>;
 
+-- The closure algorithm needs a checked edge query for every flag type.
+pub comptime trait FeatureDependencies {
+    pure comptime fn dependencies(self) -> meta.List<Self>;
+}
+
 -- Resolve each graph independently. Mark before following outgoing edges
 -- so cycles and shared prerequisites enqueue no further work on revisits.
-pub pure comptime fn close(selected: meta.List<F>) -> FeatureSet where F: Type {
+pub pure comptime fn close(selected: meta.List<F>) -> FeatureSet where F :- FeatureDependencies {
     if meta.enum_variant_paths(F).len() > 384 {
         meta.compilation.err("hardware_kit: LLVM feature set exceeds six words");
     }
@@ -23,7 +28,7 @@ pub pure comptime fn close(selected: meta.List<F>) -> FeatureSet where F: Type {
             _! => {},
             error _ => meta.compilation.err("hardware_kit: invalid feature word"),
         }
-        pending.extend_with(flag.implies());
+        pending.extend_with(flag.as(FeatureDependencies).dependencies());
     }
     Array<u64, 6>.from_comptime_list(words)
 }

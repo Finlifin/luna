@@ -1,6 +1,6 @@
 {-
     Immutable / structural-sharing persistent sequence, map, and set protocols,
-    plus their compile-time `pure comptime trait` duals.
+    plus their compile-time `comptime trait` duals.
 
     Runtime structural-sharing operations accept Flurry's runtime-dependent
     allocator clause and support zero-allocation push traversal via
@@ -84,10 +84,10 @@ pub trait PersistentSet {
 }
 
 {-
-    Compile-time dual-phase persistent protocols using `self` value-reference
+    Compile-time persistent protocols using `self` value-reference
     semantics (no `*self`, `.ref`, or `.*`) and identical method names.
 -}
-pub pure comptime trait ComptimePersistentSeq {
+pub comptime trait ComptimePersistentSeq {
     assoc Element: Type;
 
     comptime fn len(self) -> usize;
@@ -96,7 +96,7 @@ pub pure comptime trait ComptimePersistentSeq {
     comptime fn update_persistent(self, index: usize, value: Element) -> !GraphErr Self;
 }
 
-pub pure comptime trait ComptimePersistentMap {
+pub comptime trait ComptimePersistentMap {
     assoc Key: Type;
     assoc Value: Type;
 

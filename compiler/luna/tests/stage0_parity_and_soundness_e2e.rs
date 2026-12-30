@@ -253,6 +253,39 @@ pub fn main() -> i32 {
         0
     );
 
+    // Each derived layer delegates the comparison of an optional field.
+    // The nested matches, loops and joins must not count as additional calls.
+    let nested = r#"
+struct Leaf { pub value: u32 }
+struct Row { pub leaf: ?Leaf }
+struct Card { pub row: ?Row }
+derive Eq for Leaf;
+derive Eq for Row;
+derive Eq for Card;
+
+pub pure fn same(a: Card, b: Card) -> bool = a == b;
+"#;
+    let (errs, diags) = check_case(&dir, "nested_optional_eq", nested);
+    assert_eq!(errs, 0, "nested read-only contracts: {diags}");
+
+    let nested_system = r#"
+struct Leaf { pub value: u32 }
+impl Eq for Leaf {
+    fn eq(*self, other: *Self) -> bool = self.value.* == other.value.*;
+}
+struct Row { pub leaf: ?Leaf }
+struct Card { pub row: ?Row }
+derive Eq for Row;
+derive Eq for Card;
+
+pub pure fn same(a: Card, b: Card) -> bool = a == b;
+"#;
+    let (errs, diags) = check_case(&dir, "nested_optional_system", nested_system);
+    assert!(
+        errs > 0 && diags.contains("E7501"),
+        "expected the default Eq system effect to survive all layers: {diags}"
+    );
+
     // Soundness: an `impl Eq` without pure `eq_effect` (defaulting to `system()`) MUST be rejected
     // inside `pure fn` (E7501) and `assumes` (E7504) directly, inside `?Impure`, and inside derived wrappers!
     let bad_direct = r#"
@@ -343,16 +376,19 @@ fn bug3_sized_int_eq_clone_copy_and_comptime_eq() {
     let ok_src = r#"
 use std.prelude.*;
 
-pub pure fn check_opt_u4(x: ?u4) -> bool = x == 1u4;
-pub pure fn check_opt_i12(x: ?i12) -> bool = x == -3i12;
+typealias u4 = ArbitraryWidthInteger<4>;
+typealias i12 = ArbitraryWidthInteger<12, .signed = true>;
 
-const CT_EQ: bool = 5u4 == 5u4 and 5u4 != 6u4 and -2i12 == -2i12;
+pub pure fn check_opt_u4(x: ?u4) -> bool = x == 1u8.as(u4);
+pub pure fn check_opt_i12(x: ?i12) -> bool = x == (-3i16).as(i12);
+
+const CT_EQ: bool = 5u8.as(u4) == 5u8.as(u4) and 5u8.as(u4) != 6u8.as(u4) and (-2i16).as(i12) == (-2i16).as(i12);
 
 pub fn main() -> i32 {
-    let a: u4 = 1u4;
+    let a: u4 = 1u8.as(u4);
     let b: u4 = a;
     let c: u4 = a.as(Clone).clone();
-    if CT_EQ and check_opt_u4(b) and check_opt_u4(c) and check_opt_i12(-3i12) {
+    if CT_EQ and check_opt_u4(b) and check_opt_u4(c) and check_opt_i12((-3i16).as(i12)) {
         0
     } else {
         1
@@ -372,6 +408,7 @@ pub fn main() -> i32 {
     let bad_no_eq = r#"
 use std.prelude.*;
 
+typealias u4 = ArbitraryWidthInteger<4>;
 struct NoEq { pub x: u4 }
 
 pub fn bad(a: ?NoEq, b: NoEq) -> bool = a == b;
@@ -1518,8 +1555,6 @@ pub fn main() -> i32 {
 #[test]
 fn bug11_at_package_path_rejected_while_at_macros_intact() {
     let dir = fresh_temp_dir("s0-bug11-no-at-path");
-    let sysroot = repo_root().join("library");
-    let cache_dir = common::shared_cache_dir();
 
     for (name, bad_src) in [
         ("use_at_path", "use @foo.bar;\npub fn main() -> i32 { 0 }\n"),
@@ -1528,13 +1563,13 @@ fn bug11_at_package_path_rejected_while_at_macros_intact() {
             "mod m { impl:part S {} }\nstruct S { impl use @m.part; }\n",
         ),
     ] {
-        let path = dir.join(format!("{name}.fl"));
-        fs::write(&path, bad_src).unwrap();
-        let err = check_path_fcu(&path, &sysroot, cache_dir, 2)
-            .expect_err(&format!("expected parse failure for `{name}`"));
+        let (errors, diagnostics) = check_case(&dir, name, bad_src);
         assert!(
-            err.contains("reserved for macros"),
-            "expected parser rejection mentioning `@` reserved for macros for `{name}`, got:\n{err}"
+            errors > 0
+                && diagnostics.lines().any(|line| {
+                    line.contains("E2002") && line.contains("`@` is reserved for macros")
+                }),
+            "expected E2002 rejecting the package prefix in `{name}`, got:\n{diagnostics}"
         );
     }
 

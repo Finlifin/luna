@@ -145,7 +145,7 @@ fn generated() -> bool {
 }
 ```
 
-Purity follows the [comptime purity and normal-form rules](../comptime/purity-and-normal-form.md) as a trusted promise rather than a prerequisite for code generation:
+Purity follows the [comptime purity and normal-form rules](../comptime/purity-and-normal-form.md) whenever `pure` is declared.
 
 - Omitting `pure` is **never** a reason to reject a code generator.
 - Definition-site checking validates types, contracts, and stage boundaries without executing the generator body.

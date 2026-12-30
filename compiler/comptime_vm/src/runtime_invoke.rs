@@ -1,6 +1,6 @@
 //! Proposal 0002 (`meta.runtime.invoke`) bridge inside [`ComptimeVm`]:
 //! - `FLV1` flat versioned binary codec (`TermId <-> FlatValue`)
-//! - Content-addressed SHA-256 Early Cutoff cache (`InvokeCacheKey`)
+//! - Content-addressed request identity (`InvokeCacheKey`)
 //! - Tier 1 deterministic fuel-bounded sandbox for Flurry runtime functions
 //! - Tier 2 default-deny capability-gated host command execution
 
@@ -9,7 +9,7 @@ use comptime_runtime::flat_value::{
 };
 use comptime_runtime::invoke::{
     ExecutionTier, HostCapabilityKind, HostCommandError, HostInvokePolicy, InvokeCacheKey,
-    invoke_cache_get, invoke_cache_put, run_host_command_with_sandbox,
+    run_host_command_with_sandbox,
 };
 use fcu::{DeclKind, SymId};
 use semantic_pool::{BigIntData, NormalFormRole, Primitive, TermData, TermId, TermKey};
@@ -959,6 +959,29 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
         Ok(pool.intern_term(tid, &TermKey::ValTuple(&[s_code, e_code, out_t, err_t])))
     }
 
+    /// FLV1 encodes the returned value only. A previous byte stream supplies
+    /// neither the transitive reads nor the fuel and failure trace required
+    /// by this invocation. Both Tier 1 entry points must run the task with
+    /// the current caller's remaining budget (proposal 0022).
+    fn invoke_sandboxed(
+        &mut self,
+        target_decl: fcu::DeclId,
+        input: TermId,
+        max_fuel: u64,
+    ) -> VmResult<TermId> {
+        self.allow_memoize = false;
+        let saved_steps = self.budget.remaining_steps;
+        let sandbox_budget = max_fuel.min(saved_steps);
+        self.budget.remaining_steps = sandbox_budget;
+        let was_sandbox = self.host.is_runtime_invoke_sandbox();
+        self.host.set_runtime_invoke_sandbox(true);
+        let call_res = self.call_decl(target_decl, &[VmVal::term(input)]);
+        self.host.set_runtime_invoke_sandbox(was_sandbox);
+        let spent = sandbox_budget.saturating_sub(self.budget.remaining_steps);
+        self.budget.remaining_steps = saved_steps.saturating_sub(spent);
+        call_res
+    }
+
     /// `.meta_runtime_invoke_fn'builtin(target_fn, input, max_fuel[, in_ty, out_ty])`
     /// -> `Tuple<i32, List<u8>, str>` (status_code, flv1_output_bytes, diagnostic_msg)
     pub(crate) fn eval_meta_runtime_invoke_fn(&mut self, args: &[TermId]) -> VmResult<TermId> {
@@ -1128,26 +1151,7 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
             Err(e) => return Ok(make_result(self.pool(), 2, &[], &e)),
         };
 
-        // 2. Content-addressed SHA-256 Early Cutoff cache lookup (Proposal 0002 §3.4).
-        let fn_hash = self.host.decl_code_hash(target_decl);
-        let pol_hash = HostInvokePolicy::default().policy_hash();
-        let cache_key =
-            InvokeCacheKey::compute(ExecutionTier::Tier1Sandbox, &fn_hash, &flv1_in, &pol_hash);
-        if let Some(cached_flv1_out) = invoke_cache_get(cache_key) {
-            return Ok(make_result(self.pool(), 0, &cached_flv1_out, ""));
-        }
-
-        // 3. Execute `target_decl` in Tier-1 fuel-bounded sandbox (preserving outer sandbox state).
-        let saved_steps = self.budget.remaining_steps;
-        let sandbox_budget = max_fuel.min(saved_steps);
-        self.budget.remaining_steps = sandbox_budget;
-        let was_sandbox = self.host.is_runtime_invoke_sandbox();
-        self.host.set_runtime_invoke_sandbox(true);
-        let call_res = self.call_decl(target_decl, &[VmVal::term(sandbox_in_term)]);
-        self.host.set_runtime_invoke_sandbox(was_sandbox);
-        let spent = sandbox_budget.saturating_sub(self.budget.remaining_steps);
-        self.budget.remaining_steps = saved_steps.saturating_sub(spent);
-
+        let call_res = self.invoke_sandboxed(target_decl, sandbox_in_term, max_fuel);
         let raw_out_term = match call_res {
             Ok(t) => t,
             Err(VmError::BudgetExhausted) => {
@@ -1168,7 +1172,7 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
             }
         };
 
-        // 4. Encode output into FLV1, verify it conforms to target return type, and cache.
+        // Encode output into FLV1 and verify it conforms to the target return type.
         let flat_out = match self.term_to_flat_value(raw_out_term, 0) {
             Ok(v) => v,
             Err(e) => return Ok(make_result(self.pool(), 2, &[], &e)),
@@ -1180,7 +1184,6 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
             Ok(b) => b,
             Err(e) => return Ok(make_result(self.pool(), 2, &[], &e.to_string())),
         };
-        invoke_cache_put(cache_key, flv1_out.clone());
         Ok(make_result(self.pool(), 0, &flv1_out, ""))
     }
 
@@ -1446,7 +1449,7 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
     /// -> `Tuple<i32, isize, str, str>` (status_code, exit_code, stdout, stderr/diagnostic)
     ///
     /// Bridges a compiler-issued `IIR.AccessToken` handle to a Flurry runtime backend
-    /// function across the deterministic Tier-1 fuel-bounded sandbox + Early Cutoff cache.
+    /// function across the deterministic Tier-1 fuel-bounded sandbox.
     pub(crate) fn eval_meta_runtime_invoke_pipeline(
         &mut self,
         args: &[TermId],
@@ -1614,31 +1617,7 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
             Err(e) => return Ok(self.make_host_tuple(2, -1, "", &e)),
         };
 
-        // Early Cutoff cache check.
-        let fn_hash = self.host.decl_code_hash(target_decl);
-        let pol_hash = HostInvokePolicy::default().policy_hash();
-        let cache_key =
-            InvokeCacheKey::compute(ExecutionTier::Tier1Sandbox, &fn_hash, &flv1_in, &pol_hash);
-        if let Some(cached_bytes) = invoke_cache_get(cache_key)
-            && let Ok(FlatValue::Tuple(items)) = decode_flat_value(&cached_bytes)
-            && items.len() == 3
-            && let (FlatValue::I64(ec), FlatValue::Str(out), FlatValue::Str(err)) =
-                (&items[0], &items[1], &items[2])
-        {
-            return Ok(self.make_host_tuple(0, *ec, out, err));
-        }
-
-        // Execute target in Tier-1 fuel-bounded sandbox (blocking host commands & item synthesis).
-        let saved_steps = self.budget.remaining_steps;
-        let sandbox_budget = max_fuel.min(saved_steps);
-        self.budget.remaining_steps = sandbox_budget;
-        let was_sandbox = self.host.is_runtime_invoke_sandbox();
-        self.host.set_runtime_invoke_sandbox(true);
-        let call_res = self.call_decl(target_decl, &[VmVal::term(sandbox_in_term)]);
-        self.host.set_runtime_invoke_sandbox(was_sandbox);
-        let spent = sandbox_budget.saturating_sub(self.budget.remaining_steps);
-        self.budget.remaining_steps = saved_steps.saturating_sub(spent);
-
+        let call_res = self.invoke_sandboxed(target_decl, sandbox_in_term, max_fuel);
         let raw_out_term = match call_res {
             Ok(t) => t,
             Err(VmError::BudgetExhausted) => {
@@ -1700,14 +1679,6 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
             }
         };
 
-        let cached_val = FlatValue::Tuple(vec![
-            FlatValue::I64(exit_code),
-            FlatValue::Str(stdout.clone()),
-            FlatValue::Str(stderr.clone()),
-        ]);
-        if let Ok(bytes) = encode_flat_value(&cached_val) {
-            invoke_cache_put(cache_key, bytes);
-        }
         Ok(self.make_host_tuple(0, exit_code, &stdout, &stderr))
     }
 

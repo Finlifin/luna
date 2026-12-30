@@ -1,4 +1,4 @@
-use alg_098.{Call, SequentialSpec}
+use alg_098.{Call, ComptimeSequentialSpec, SequentialSpec}
 use meta;
 use std.prelude.*;
 
@@ -24,7 +24,7 @@ impl SequentialSpec<u64, RegisterOp, ?u64> for Register {
     }
 }
 
-comptime impl SequentialSpec<u64, RegisterOp, ?u64> for Register {
+comptime impl ComptimeSequentialSpec<u64, RegisterOp, ?u64> for Register {
     pure comptime fn accepts(initial: u64, serial: meta.List<Call<RegisterOp, ?u64>>) -> bool {
         var current = initial;
         for call in serial {

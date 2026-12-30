@@ -73,7 +73,7 @@ impl fmt::Display for BudgetExhausted {
 
 impl std::error::Error for BudgetExhausted {}
 
-/// Execution / resolution phase of a query (`AGENTS.md` §3 two-phase trait selection).
+/// Expression context. Trait declarations determine implementation kind separately.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum QueryPhase {

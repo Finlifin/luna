@@ -114,7 +114,7 @@ Compile-time computation determines values, types, and program structure before 
 | [Checked Comptime Purity (Proposal 0022)](proposal/0022-checked-comptime-purity.md) | Local mutation, tracked inputs and observable behavior across cache hits |
 | [Comptime Blocks and `inline` Control Flow](comptime/inlining-comptime-code.md) | Branch checking, compile-time selection, unrolling, and runtime bodies |
 | [Cross-Stage Value Passing](comptime/quoting-and-splicing.md) | Splice, proxy types, and `quote` / `lift` boundaries |
-| [Two-Phase Traits](comptime/the-comptime-phases-of-traits.md) | Phase ownership and execution stage, shared coherence, `Eq` / `Hash`, and `Splice` |
+| [Independent comptime traits](comptime/the-comptime-phases-of-traits.md) | Declaration kind, execution stage, independent coherence, `Eq` / `Hash`, and `Splice` |
 | [Statically Shaped Tensor Addition](comptime/static-shaped-tensors.md) | Case study in shape broadcasting and staged execution |
 | [Attribute System](comptime/attribute.md) | Compile-time metadata, objects, and configuration |
 | [Attribute Evaluation and Consumption (Proposal 0021)](proposal/0021-attribute-evaluation-and-consumption.md) | Local reflection, checked contracts and shared compiler queries |
@@ -390,7 +390,7 @@ Follow this path to write safe, idiomatic, high-performance Flurry applications 
 Follow this path when designing generic containers, allocator-parametric APIs, custom traits, or compile-time metaprograms:
 
 1. [Traits and Implementations](traits/index.md), [Implementation Resolution](traits/implementation-resolution.md), and [Derivation and Strategies](traits/derivation.md) — design coherent, composable interfaces.
-2. [Compile-Time Computation Overview](comptime/index.md), [Normalization and Instantiation](comptime/normalization-and-instantiation.md), and [Two-Phase Traits](comptime/the-comptime-phases-of-traits.md) — build generic libraries checked at definition time.
+2. [Compile-Time Computation Overview](comptime/index.md), [Normalization and Instantiation](comptime/normalization-and-instantiation.md), and [Independent comptime traits](comptime/the-comptime-phases-of-traits.md) — build generic libraries checked at definition time.
 3. [Parameter Stages and Clauses](functions/comptime_fn.md) and [Runtime Dependencies and Environments](type/runtime-dependent-type.md) — use `quote` runtime-dependent parameters (such as allocator identity) with zero default overhead.
 4. [CMTT Overview](cmtt/index.md), [Template Macros](macro/template-macro.md), [Construction Macros](macro/construction-macro.md), and [Attribute System](comptime/attribute.md) — choose the right metaprogramming layer for each task.
 5. [Built-in Packages](code-organization/builtin-packages.md), [Visibility](code-organization/visibility.md), and [API Design and Module Organization](style/api-and-modules.md).
@@ -426,7 +426,7 @@ Flurry ships with **six built-in sysroot packages** that form the foundation of 
 | `builtin` | Yes (`builtin.prelude`) | Primitive type bindings (`i8`..`usize`, `f32`/`f64`, `bool`, `char`, `void`, `str`, `Symbol`), `Tuple`, `math` intrinsics, `Once`/`Clone`/`Copy`/`Drop`, core operator and pattern protocols, `Iterator` / `IntoIterator` |
 | `meta` | Yes (`meta.prelude`) | Compile-time values and collections (`meta.List<T>`), `Type` reflection, `Comptime*` operator and pattern protocols, CMTT helpers |
 | `build` | Yes (`build.prelude`) | Compile-time build scripts, target queries, package and artifact configuration |
-| `attrs` | Yes (`attrs.prelude`) | Official typed attribute constructors (`^attrs.layout.*`, `^attrs.purity.*`, `^attrs.abi(...)`, `^attrs.effects.*`, `^attrs.comptime_phase`, etc.) |
+| `attrs` | Yes (`attrs.prelude`) | Official typed attribute constructors (`^attrs.layout.*`, `^attrs.purity.*`, `^attrs.abi(...)`, `^attrs.effects.*`, etc.) |
 | `verification` | Yes (`verification.prelude`) | Specification predicates, outcomes, and verification protocol hooks |
 | `std` | **No** (explicit `use std.prelude.*;`) | Runtime collections (`Vec`, `String`, `Slice`, `Box`, `HashMap`), `std.mem` allocator protocols (`DefaultAllocator`, `DecideAllocErr`, `Id`), `std.io`, `std.fmt`, OS and runtime services |
 
