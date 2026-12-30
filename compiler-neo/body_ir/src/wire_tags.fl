@@ -185,6 +185,9 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where use std.mem.alloc_bindin
                     }
 
                     mark(tags, at + 2usize, .ty)!;
+                    if op matches .associated_value {
+                        series(tags, at + 4usize, self.number(at + 1usize)!, 2usize, .ty)!;
+                    }
                     if op matches .dyn_cast {
                         let env = self.number(at + 5usize)!;
                         series(tags, at + 6usize + env, env, 1usize, .term)!;
