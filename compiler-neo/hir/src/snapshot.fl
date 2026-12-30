@@ -324,20 +324,20 @@ fn take_kind(code: u32) -> ?HirTakeViewKind {
 
 fn decode_modifiers(word: u32) -> FnModifiers {
     FnModifiers {
-        is_pure: word'bitvec[0..1].as(u1) != 0u1,
-        is_comptime: word'bitvec[1..2].as(u1) != 0u1,
-        is_inline: word'bitvec[2..3].as(u1) != 0u1,
-        is_unsafe: word'bitvec[3..4].as(u1) != 0u1,
-        is_spec: word'bitvec[4..5].as(u1) != 0u1,
-        is_verified: word'bitvec[5..6].as(u1) != 0u1,
-        is_atomic: word'bitvec[6..7].as(u1) != 0u1,
-        is_async: word'bitvec[7..8].as(u1) != 0u1,
-        is_quote: word'bitvec[8..9].as(u1) != 0u1,
-        is_open: word'bitvec[9..10].as(u1) != 0u1,
-        is_mutable: word'bitvec[10..11].as(u1) != 0u1,
-        is_negative: word'bitvec[11..12].as(u1) != 0u1,
-        is_final: word'bitvec[12..13].as(u1) != 0u1,
-        _reserved: word'bitvec[13..16].as(u3),
+        is_pure: word'bitvec[0..1].bool(),
+        is_comptime: word'bitvec[1..2].bool(),
+        is_inline: word'bitvec[2..3].bool(),
+        is_unsafe: word'bitvec[3..4].bool(),
+        is_spec: word'bitvec[4..5].bool(),
+        is_verified: word'bitvec[5..6].bool(),
+        is_atomic: word'bitvec[6..7].bool(),
+        is_async: word'bitvec[7..8].bool(),
+        is_quote: word'bitvec[8..9].bool(),
+        is_open: word'bitvec[9..10].bool(),
+        is_mutable: word'bitvec[10..11].bool(),
+        is_negative: word'bitvec[11..12].bool(),
+        is_final: word'bitvec[12..13].bool(),
+        _reserved: word'bitvec[13..16],
     }
 }
 

@@ -79,8 +79,8 @@ impl VmBudget {
 -- 32-bit 定宽寄存器字节码指令（NSBC 风格：op:8, mode:2, payload:22）
 ^attrs.packed.bit
 pub struct BcInst {
-    pub payload: u22,
-    pub mode: u2,
+    pub payload: BitVec<22>,
+    pub mode: BitVec<2>,
     pub op: u8,
 }
 

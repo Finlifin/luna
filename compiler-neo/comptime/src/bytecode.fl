@@ -51,12 +51,12 @@ derive Clone, Copy for Inst;
 
 fn word(bits: u32) -> BcInst =
     BcInst {
-        op: bits'bitvec[24..32].as(u8),
-        mode: bits'bitvec[22..24].as(u2),
-        payload: bits'bitvec[0..22].as(u22),
+        op: bits'bitvec[24..32].u8(),
+        mode: bits'bitvec[22..24],
+        payload: bits'bitvec[0..22],
     }
 
-fn raw(w: BcInst) -> u32 = (w.op'bitvec ++ w.mode'bitvec ++ w.payload'bitvec).as(u32);
+fn raw(w: BcInst) -> u32 = (w.op'bitvec ++ w.mode ++ w.payload).u32();
 
 fn create(owner: DeclId) -> ComptimeBc {
     ComptimeBc {
@@ -71,7 +71,7 @@ fn create(owner: DeclId) -> ComptimeBc {
 fn emit(bc: *ComptimeBc, op: Inst, tail: Slice<u32>) -> !ComptimeErr void {
     return error ComptimeErr.BodyTooLarge while op.dst >= engine.MAX_COMPTIME_FRAME_SLOTS.as(u32)
         or bc.code.len() + tail.len() + 5usize >= u32.MAX.as(usize);
-    bc.code.push(BcInst { op: op.op, mode: 0u2, payload: op.dst.as(u22) });
+    bc.code.push(BcInst { op: op.op, mode: 0, payload: op.dst'bitvec[0..22] });
     bc.code.push(word(op.x));
     bc.code.push(word(op.y));
     bc.code.push(word(op.ty.raw_u32()));

@@ -2085,14 +2085,14 @@ test wasm_natural_align_and_exact_simd_lanes {
     body.mem_op(WasmMemOp.i64_store(Align8.a8), 16u32);
     body.simd_mem(WasmSimdMemOp.v128_store(Align16.a16), 32u32);
 
-    -- Exact-width SIMD lanes: u4 (0..15), u3 (0..7), u2 (0..3), u1 (0..1), ShuffleLanes (16 x u5)
-    body.simd_lane16(WasmSimdLane16Op.i8x16_extract_lane_u, 15u4);
-    body.simd_lane8(WasmSimdLane8Op.i16x8_extract_lane_s, 7u3);
-    body.simd_lane4(WasmSimdLane4Op.i32x4_replace_lane, 3u2);
-    body.simd_lane2(WasmSimdLane2Op.f64x2_extract_lane, 1u1);
+    -- Exact-width SIMD lanes: BitVec<4> (0..15), BitVec<3> (0..7), BitVec<2> (0..3), BitVec<1> (0..1), ShuffleLanes (16 x BitVec<5>)
+    body.simd_lane16(WasmSimdLane16Op.i8x16_extract_lane_u, 15);
+    body.simd_lane8(WasmSimdLane8Op.i16x8_extract_lane_s, 7);
+    body.simd_lane4(WasmSimdLane4Op.i32x4_replace_lane, 3);
+    body.simd_lane2(WasmSimdLane2Op.f64x2_extract_lane, 1);
 
     let shuf: ShuffleLanes =
-        [0u5, 1u5, 2u5, 3u5, 4u5, 5u5, 6u5, 7u5, 16u5, 17u5, 18u5, 19u5, 20u5, 21u5, 22u5, 31u5];
+        [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 31];
     body.simd_shuffle(WasmSimdShuffleOp.i8x16_shuffle, shuf);
 
     let vconst = Array<u8, 16usize>.from_repeat(0xAAu8);

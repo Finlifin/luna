@@ -273,19 +273,19 @@ fn param_accessed(accessed: Slice<u32>, ordinal: u32) -> bool {
 
 fn ptr_attrs(pointer: bool, contract: ?u32, noalias: bool) -> PointerParamAttrs {
     let facts = contract.unwrap_or(15u32);
-    let read = facts'bitvec[0..1].as(u1) != 0u1;
-    let write = facts'bitvec[1..2].as(u1) != 0u1;
+    let read = facts'bitvec[0..1].bool();
+    let write = facts'bitvec[1..2].bool();
 
     -- A missing connection says nothing about disjointness on entry.
-    let independent = facts'bitvec[3..4].as(u1) == 0u1;
+    let independent = not facts'bitvec[3..4].bool();
     PointerParamAttrs {
         noalias: pointer and independent and noalias,
         readonly: pointer and independent and not write,
         writeonly: pointer and independent and write and not read,
-        nocapture: pointer and independent and facts'bitvec[2..3].as(u1) == 0u1,
+        nocapture: pointer and independent and not facts'bitvec[2..3].bool(),
         nonnull: false,
         dereferenceable: false,
-        _pad: 0u2,
+        _pad: 0,
     }
 }
 

@@ -87,7 +87,7 @@ pub struct SplNodeFlags {
     pub reach_c: bool,
     pub is_cold: bool,
     pub has_labeled_jump: bool,
-    pub _reserved: u3,
+    pub _reserved: BitVec<3>,
 }
 
 impl Clone for SplNodeFlags {
@@ -120,7 +120,7 @@ impl SplNodeFlags {
         reach_c: false,
         is_cold: false,
         has_labeled_jump: false,
-        _reserved: 0u3,
+        _reserved: 0,
     }
 }
 
@@ -373,7 +373,7 @@ where
             reach_c: hl.flags.reach_c or (hl.flags.reach_t and hr.flags.reach_c),
             is_cold: hl.flags.is_cold and hr.flags.is_cold,
             has_labeled_jump: hl.flags.has_labeled_jump or hr.flags.has_labeled_jump,
-            _reserved: 0u3,
+            _reserved: 0,
         }
         let bounds = SplBoundaryRow { v_s: v_s, v_t: v_t, v_b: v_b, v_c: v_c, v_mid: v_mid }
         self
@@ -419,7 +419,7 @@ where
             reach_c: hl.flags.reach_c or hr.flags.reach_c,
             is_cold: hl.flags.is_cold and hr.flags.is_cold,
             has_labeled_jump: hl.flags.has_labeled_jump or hr.flags.has_labeled_jump,
-            _reserved: 0u3,
+            _reserved: 0,
         }
         self
             .try_push_raw(
@@ -459,7 +459,7 @@ where
             reach_c: false,
             is_cold: hb.flags.is_cold,
             has_labeled_jump: hb.flags.has_labeled_jump,
-            _reserved: 0u3,
+            _reserved: 0,
         }
         let kind = if is_theta { SplNodeKind.loop_theta } else { SplNodeKind.loop_while }
         self

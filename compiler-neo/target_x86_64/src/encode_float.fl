@@ -349,14 +349,14 @@ where
         when {
             width_bits == 8u32 => {
                 self.try_movzx_r64_r8(Gpr64.r11, src)!;
-                self.try_shl_ri8(Gpr64.r11, 24u6)!;
+                self.try_shl_ri8(Gpr64.r11, 24)!;
                 self.try_or_ri32(Gpr64.r11, 0x0080_0000i32)!;
                 self.try_bsr_rr32(dst, Gpr64.r11)!;
                 self.try_xor_ri32(dst, 31i32)!;
             },
             width_bits == 16u32 => {
                 self.try_movzx_r64_r16(Gpr64.r11, src)!;
-                self.try_shl_ri8(Gpr64.r11, 16u6)!;
+                self.try_shl_ri8(Gpr64.r11, 16)!;
                 self.try_or_ri32(Gpr64.r11, 0x8000i32)!;
                 self.try_bsr_rr32(dst, Gpr64.r11)!;
                 self.try_xor_ri32(dst, 31i32)!;
@@ -400,7 +400,7 @@ where
         self.bind_label(loop_lbl)!;
         self.try_test_rr64(bits, bits)!;
         self.try_jcc_label(CondCode.e, done_lbl)!;
-        self.try_shr_ri8(bits, 1u6)!;
+        self.try_shr_ri8(bits, 1)!;
         self.try_jcc_label(CondCode.ae, loop_lbl)!; -- JNC: skip increment when shifted-out bit == 0
         self.try_add_ri32(dst, 1i32)!;
         self.try_jmp_label(loop_lbl)!;
@@ -432,7 +432,7 @@ where
         self.try_cmp_ri8(Gpr64.rcx, 64u8)!;
         self.try_jcc_label(CondCode.ae, zero_lbl)!;
         self.try_shr_cl(Gpr64.r11)!;
-        self.try_shr_ri8(Gpr64.rcx, 8u6)!;
+        self.try_shr_ri8(Gpr64.rcx, 8)!;
         self.try_cmp_ri8(Gpr64.rcx, 0u8)!;
         self.try_jcc_label(CondCode.e, zero_lbl)!;
         self.try_cmp_ri8(Gpr64.rcx, 64u8)!;
@@ -504,7 +504,7 @@ where
             self.try_jcc_label(CondCode.e, done_lbl)!;
 
             -- `abs >= 2^52` <=> `(abs >> 52) >= 0x433` (includes Inf 0x7FF & NaN)
-            self.try_shr_ri8(Gpr64.r11, 52u6)!;
+            self.try_shr_ri8(Gpr64.r11, 52)!;
             self.try_cmp_ri32(Gpr64.r11, 0x433i32)!;
             self.try_jcc_label(CondCode.ae, done_lbl)!;
         }
@@ -580,18 +580,18 @@ where
                     self.try_movq_rx(Gpr64.r11, x14)!;
 
                     -- Clear sign bit by shifting left 1 then right 1, then compare with 0.5f64
-                    self.try_shl_ri8(Gpr64.r11, 1u6)!;
-                    self.try_shr_ri8(Gpr64.r11, 1u6)!;
+                    self.try_shl_ri8(Gpr64.r11, 1)!;
+                    self.try_shr_ri8(Gpr64.r11, 1)!;
 
                     -- `|x - t| >= 0.5` <=> `(abs >> 52) >= 0x3FE`
-                    self.try_shr_ri8(Gpr64.r11, 52u6)!;
+                    self.try_shr_ri8(Gpr64.r11, 52)!;
                     self.try_cmp_ri32(Gpr64.r11, 0x3FEi32)!;
                     self.try_jcc_label(CondCode.b, adj_done)!;
 
                     -- copysign(1.0f64, orig_dst): `(dst >> 63 << 63) | 0x3FF0_0000_0000_0000`
                     self.try_mov_rr64(Gpr64.r11, dst)!;
-                    self.try_shr_ri8(Gpr64.r11, 63u6)!;
-                    self.try_shl_ri8(Gpr64.r11, 63u6)!;
+                    self.try_shr_ri8(Gpr64.r11, 63)!;
+                    self.try_shl_ri8(Gpr64.r11, 63)!;
 
                     -- Store `1.0f64` via `or` with bit 52..61? Use `x14` scratch:
                     let sign_pos = self.try_alloc_label()!;
@@ -616,8 +616,8 @@ where
             self.try_or_rr32(dst, Gpr64.r11)!;
         } else {
             self.try_mov_rr64(Gpr64.r11, dst)!;
-            self.try_shr_ri8(Gpr64.r11, 63u6)!;
-            self.try_shl_ri8(Gpr64.r11, 63u6)!;
+            self.try_shr_ri8(Gpr64.r11, 63)!;
+            self.try_shl_ri8(Gpr64.r11, 63)!;
             self.try_movq_rx(dst, x15)!;
             self.try_or_rr64(dst, Gpr64.r11)!;
         }
@@ -651,7 +651,7 @@ where
                 if is_f32 {
                     self.try_xor_ri32_w32(dst, 0x8000_0000u32'bitvec.as(i32))!;
                 } else {
-                    self.try_btc_ri8(dst, 63u6)!;
+                    self.try_btc_ri8(dst, 63)!;
                 }
             },
             .sqrt => {
@@ -675,15 +675,15 @@ where
         *self,
         value: Gpr64,
         exponent: Gpr64,
-        fraction: u6,
+        fraction: BitVec<6>,
     ) -> ![AllocErr, X86EncodeErr] void {
         let denorm = self.try_alloc_label()!;
         let ready = self.try_alloc_label()!;
-        self.try_shl_ri8(value, (64u32 - fraction.as(u32)).as(u6))!;
+        self.try_shl_ri8(value, (64u32 - fraction.u32())'bitvec[0..6])!;
         self.try_cmp_ri32_w32(exponent, 64i32)!;
         self.try_jcc_label(CondCode.e, denorm)!;
-        self.try_shr_ri8(value, 1u6)!;
-        self.try_btc_ri8(value, 63u6)!;
+        self.try_shr_ri8(value, 1)!;
+        self.try_btc_ri8(value, 63)!;
         self.try_jmp_label(ready)!;
         self.bind_label(denorm)!;
         self.try_test_rr64(value, value)!;
@@ -705,9 +705,9 @@ where
         rhs: Gpr64,
         single: bool,
     ) -> ![AllocErr, X86EncodeErr] void {
-        let fraction = if single { 23u6 } else { 52u6 }
-        let sign = if single { 31u6 } else { 63u6 }
-        let clear = if single { 33u6 } else { 1u6 }
+        let fraction: BitVec<6> = if single { 23 } else { 52 }
+        let sign: BitVec<6> = if single { 31 } else { 63 }
+        let clear: BitVec<6> = if single { 33 } else { 1 }
         let inf = if single { 0x7F80_0000u64 } else { 0x7FF0_0000_0000_0000u64 }
         let x = dst;
         let y = scalar_scratch(dst);
@@ -755,7 +755,7 @@ where
         let positive = self.try_alloc_label()!;
         self.try_cmp_rr64(x, ex)!;
         self.try_jcc_label(CondCode.e, positive)!;
-        self.try_btc_ri8(ey, 63u6)!;
+        self.try_btc_ri8(ey, 63)!;
         self.bind_label(positive)!;
         self.try_mov_rr64(x, ex)!;
         self.try_shr_ri8(ex, fraction)!;
@@ -800,15 +800,15 @@ where
         self.try_jmp_label(pack)!;
         self.bind_label(right)!;
         self.try_add_ri32(ex, 1i32)!;
-        self.try_shr_ri8(x, 1u6)!;
+        self.try_shr_ri8(x, 1)!;
         self.try_jmp_label(pack)!;
         self.bind_label(encode)!;
         self.try_sub_ri32(ex, 65i32)!;
         self.try_shl_ri8(ex, fraction)!;
-        self.try_shr_ri8(x, 63u6 - fraction)!;
+        self.try_shr_ri8(x, (63u32 - fraction.u32())'bitvec[0..6])!;
         self.try_add_rr64(x, ex)!;
         self.bind_label(restore_sign)!;
-        self.try_shr_ri8(ey, 63u6)!;
+        self.try_shr_ri8(ey, 63)!;
         self.try_shl_ri8(ey, sign)!;
         self.try_or_rr64(x, ey)!;
         self.try_jmp_label(done)!;
@@ -1026,7 +1026,7 @@ where
                     if scratch != src {
                         self.try_mov_rr64(scratch, src)!;
                     }
-                    self.try_shr_ri8(scratch, 1u6)!;
+                    self.try_shr_ri8(scratch, 1)!;
                     let even = self.try_alloc_label()!;
                     self.try_jcc_label(CondCode.ae, even)!;
                     self.try_or_ri32(scratch, 1i32)!;
@@ -1034,7 +1034,7 @@ where
                     scratch
                 } else {
                     self.try_mov_rr64(Gpr64.r11, src)!;
-                    self.try_shr_ri8(Gpr64.r11, 1u6)!;
+                    self.try_shr_ri8(Gpr64.r11, 1)!;
                     if scratch != src {
                         self.try_mov_rr64(scratch, src)!;
                     }
@@ -1178,7 +1178,7 @@ where
 
                 -- Restore the high bit in place. A spill may assign dst
                 -- to r11, so loading an XOR mask there loses the result.
-                self.try_btc_ri8(dst, 63u6)!;
+                self.try_btc_ri8(dst, 63)!;
                 self.bind_label(done_lbl)!;
             },
             _ => return error X86EncodeErr.InvalidRegisterForEncoding,

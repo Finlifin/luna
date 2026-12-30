@@ -288,7 +288,7 @@ fn summary_words_ro(s: FnVerificationSummary, extra: Slice<u32>, index: usize) -
 fn purity_from_summary(summary: ?FnVerificationSummary, unit: *IirUnit) -> PurityTier {
     if summary is s? do {
         let clamped = if s.purity > 5u8 { 5u8 } else { s.purity }
-        return purity_from_u3(clamped'bitvec[0..3].as(u3));
+        return purity_from_u3(clamped'bitvec[0..3]);
     }
     if unit.behavior.readnone_mem.* {
         return .p5;
@@ -514,8 +514,8 @@ where
                     if contracts_opt is cw? do {
                         for pi in 0usize..param_count {
                             if cw.get(formal_ords[pi].*.as(usize)) is bits? do {
-                                let write_bit = bits'bitvec[1..2].as(u1) != 0u1;
-                                let conn_bit = bits'bitvec[3..4].as(u1) != 0u1;
+                                let write_bit = bits'bitvec[1..2].bool();
+                                let conn_bit = bits'bitvec[3..4].bool();
                                 if conn_bit {
                                     param_connected.set(pi, true);
                                 }
@@ -1672,7 +1672,7 @@ test ho_dosl_decodes_summary_extra_separated_facts_and_callsite_behaviors {
         nocapture: false,
         nonnull: false,
         dereferenceable: false,
-        _pad: 0u2,
+        _pad: 0,
     }
 
     -- 1. Two mutable pointer params with `noalias: false` on IIR, proven separated via `summary_extra`.

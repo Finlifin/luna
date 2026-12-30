@@ -1157,6 +1157,8 @@ pub struct DenseDeclTable {
     pub pipeline_projections: RwLock<FxHashMap<DeclId, DeclId>>,
     /// Declarations that are concentrated `.BitVec'builtin` type-constructor bindings.
     builtin_bitvec_decls: RwLock<rustc_hash::FxHashSet<DeclId>>,
+    /// Declarations that are concentrated `.ArbitraryWidthInteger'builtin` type-constructor bindings.
+    builtin_arb_int_decls: RwLock<rustc_hash::FxHashSet<DeclId>>,
 }
 
 impl DenseDeclTable {
@@ -1195,6 +1197,7 @@ impl DenseDeclTable {
             target_features: RwLock::new(FxHashMap::default()),
             pipeline_projections: RwLock::new(FxHashMap::default()),
             builtin_bitvec_decls: RwLock::new(rustc_hash::FxHashSet::default()),
+            builtin_arb_int_decls: RwLock::new(rustc_hash::FxHashSet::default()),
         }
     }
 
@@ -1207,6 +1210,17 @@ impl DenseDeclTable {
     #[inline]
     pub fn is_builtin_bitvec(&self, decl: DeclId) -> bool {
         self.builtin_bitvec_decls.read().contains(&decl)
+    }
+
+    /// Register `decl` as a concentrated `.ArbitraryWidthInteger'builtin` type-constructor binding.
+    pub fn register_builtin_arb_int(&self, decl: DeclId) {
+        self.builtin_arb_int_decls.write().insert(decl);
+    }
+
+    /// Returns `true` iff `decl` is a registered `.ArbitraryWidthInteger'builtin` binding.
+    #[inline]
+    pub fn is_builtin_arb_int(&self, decl: DeclId) -> bool {
+        self.builtin_arb_int_decls.read().contains(&decl)
     }
 
     /// Mark `decl` as an `^attrs.compilation.intrinsic_enum` declaration.

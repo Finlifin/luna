@@ -1288,8 +1288,8 @@ test phase1_rip_rel_alignment_and_bit_ops_byte_exact {
     code.andn_rrr64(Gpr64.rax, Gpr64.rcx, Gpr64.rdx);
 
     -- `rol rax, 7` & `ror rax, 7`
-    code.rol_ri8(Gpr64.rax, 7u6);
-    code.ror_ri8(Gpr64.rax, 7u6);
+    code.rol_ri8(Gpr64.rax, 7);
+    code.ror_ri8(Gpr64.rax, 7);
 
     -- `mov byte ptr [rdi], sil` (forces REX 0x40 so `sil` != `dh`)
     code.mov_mr8(MemAddr.base(Gpr64.rdi), Gpr64.rsi);
@@ -2337,7 +2337,7 @@ test wave3_new_encoders_intel_sdm_byte_exact {
 
     -- vextracti128 xmm15, ymm2, 1 -> C4 C3 7D 39 D7 01
     code.clear();
-    code.try_vextracti128_xyi(xmm15, ymm2, 1u1)! {
+    code.try_vextracti128_xyi(xmm15, ymm2, 1)! {
         _ => std.panic.panic("try_vextracti128_xyi failed"),
     }
     assert_bytes_eq(
@@ -2347,7 +2347,7 @@ test wave3_new_encoders_intel_sdm_byte_exact {
 
     -- vpextrb eax, xmm15, 3 -> C4 63 79 14 F8 03
     code.clear();
-    code.try_vpextrb_rxi(Gpr64.rax, xmm15, 3u4)! {
+    code.try_vpextrb_rxi(Gpr64.rax, xmm15, 3)! {
         _ => std.panic.panic("try_vpextrb_rxi failed"),
     }
     assert_bytes_eq(
@@ -2357,7 +2357,7 @@ test wave3_new_encoders_intel_sdm_byte_exact {
 
     -- vpinsrb xmm0, xmm1, edi, 5 -> C4 E3 71 20 C7 05
     code.clear();
-    code.try_vpinsrb_xxri(xmm0, xmm1, Gpr64.rdi, 5u4)! {
+    code.try_vpinsrb_xxri(xmm0, xmm1, Gpr64.rdi, 5)! {
         _ => std.panic.panic("try_vpinsrb_xxri failed"),
     }
     assert_bytes_eq(
@@ -4768,7 +4768,7 @@ test wave7_narrow32_vex_and_bmi_encoders {
     code.try_lea32(Gpr64.rax, MemAddr.indexed(Gpr64.rdi, IndexReg.rsi, Scale.x4, 0i32))! {
         _ => std.panic.panic("lea32"),
     }
-    code.try_shr_ri8_w32(Gpr64.rax, 3u5)! {
+    code.try_shr_ri8_w32(Gpr64.rax, 3)! {
         _ => std.panic.panic("shr_ri8_w32"),
     }
     code.try_neg_r32(Gpr64.rax)! {
@@ -9012,16 +9012,16 @@ test avx2_vec_alu_shift_minmax_interleave_sdm_encodings {
     code.try_vpshufd_yyi(y1, y2, 0xB1u8)! {
         _ => std.panic.panic("vpshufd failed"),
     }
-    code.try_vpinsrq_xxri(x1, x2, Gpr64.rax, 1u1)! {
+    code.try_vpinsrq_xxri(x1, x2, Gpr64.rax, 1)! {
         _ => std.panic.panic("vpinsrq lo failed"),
     }
-    code.try_vpinsrq_xxri(x9, x10, Gpr64.r11, 1u1)! {
+    code.try_vpinsrq_xxri(x9, x10, Gpr64.r11, 1)! {
         _ => std.panic.panic("vpinsrq hi failed"),
     }
-    code.try_vinserti128_yyxi(y1, y2, x3, 1u1)! {
+    code.try_vinserti128_yyxi(y1, y2, x3, 1)! {
         _ => std.panic.panic("vinserti128 lo failed"),
     }
-    code.try_vinserti128_yyxi(y9, y10, x11, 1u1)! {
+    code.try_vinserti128_yyxi(y9, y10, x11, 1)! {
         _ => std.panic.panic("vinserti128 hi failed"),
     }
     assert_bytes_eq(
@@ -14013,7 +14013,7 @@ test wave10_sibling_tail_call_direct_indirect_and_negative_safety_e2e {
     }
     let st = [StateChainId.root_io];
     var tail_flags = FlowNodeFlags.STATEFUL_PACKET;
-    tail_flags._reserved = 1u4;
+    tail_flags._reserved = 1;
 
     -- A. Direct sibling tail call (`apply_direct` with bit 0 of `_reserved` set, 3 args -> `jmp_sym`, 0 `call_sym`, 0 `ret`).
     var g_dir = FlowGraph.new(key.physical, SymId.empty);
@@ -19232,10 +19232,10 @@ test evex_disp8_scale_masks_capability_tokens_and_exact_width_immediates {
     let x1 = XmmReg.from_u8(1u8).unwrap();
     let y0 = YmmReg.from_u8(0u8).unwrap();
     var imm_buf = CodeBuffer.new();
-    imm_buf.shl_ri8(Gpr64.rax, 63u6);
-    imm_buf.try_shl_ri8_w32(Gpr64.rax, 31u5).unwrap();
-    imm_buf.try_vextracti128_xyi(x0, y0, 0u1).unwrap();
-    imm_buf.try_vpextrb_rxi(Gpr64.rax, x1, 15u4).unwrap();
+    imm_buf.shl_ri8(Gpr64.rax, 63);
+    imm_buf.try_shl_ri8_w32(Gpr64.rax, 31).unwrap();
+    imm_buf.try_vextracti128_xyi(x0, y0, 0).unwrap();
+    imm_buf.try_vpextrb_rxi(Gpr64.rax, x1, 15).unwrap();
     assert_bytes_eq(
         imm_buf.finish().unwrap().as_bytes(),
         [

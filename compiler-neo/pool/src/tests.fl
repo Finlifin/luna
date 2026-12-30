@@ -2016,6 +2016,14 @@ test primitive_family_preserves_open_widths_and_normalizes_after_substitution {
             pool.primitive_type(.signed_integer, unusual).unwrap(),
             pool.integer_type(37u16, true).unwrap(),
         );
+    let signed_slot = pool.try_bound(0u32, 1u32, 1u32).unwrap();
+    let arb = pool.arbitrary_integer_type(slot, signed_slot).unwrap();
+    std.panic.assert_eq(pool.tag_of(arb), RawTermTag.primitive_application);
+    std.panic.assert_eq(pool.primitive_family(arb), constructors.PrimitiveFamily.arbitrary_integer);
+    let u32_args = [TypeRef.pure_core(n), TypeRef.pure_core(TermId.val_false)];
+    let i32_args = [TypeRef.pure_core(n), TypeRef.pure_core(TermId.val_true)];
+    std.panic.assert_eq(pool.try_instantiate(TypeRef.pure_core(arb), u32_args.as_slice()).unwrap().core, TermId.ty_u32);
+    std.panic.assert_eq(pool.try_instantiate(TypeRef.pure_core(arb), i32_args.as_slice()).unwrap().core, TermId.ty_i32);
     let zero = pool.alloc_term(.val_int, 0u32);
     std
         .panic

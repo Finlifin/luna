@@ -47,7 +47,7 @@ pub struct TuningFlags {
     pub enable_select_opt: bool = false,
     pub use_postra_scheduler: bool = false,
     pub prefer_512_bit: bool = false,
-    pub _reserved: u36 = 0u36,
+    pub _reserved: BitVec<36> = 0,
 }
 
 impl Clone for TuningFlags {

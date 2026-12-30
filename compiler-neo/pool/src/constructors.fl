@@ -27,6 +27,7 @@ pub enum PrimitiveFamily {
     bitvec,
     unsigned_integer,
     signed_integer,
+    arbitrary_integer,
 }
 
 derive Clone, Copy, Eq, Debug for PrimitiveFamily;
@@ -37,6 +38,7 @@ impl PrimitiveFamily {
             .bitvec => 0u32,
             .unsigned_integer => 1u32,
             .signed_integer => 2u32,
+            .arbitrary_integer => 3u32,
         }
 
     fn decode(code: u32) -> ?Self =
@@ -44,6 +46,7 @@ impl PrimitiveFamily {
             0u32 => .bitvec,
             1u32 => .unsigned_integer,
             2u32 => .signed_integer,
+            3u32 => .arbitrary_integer,
             _ => null,
         }
 
@@ -158,6 +161,19 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         self.intern_checked(RawTermTag.primitive_application, 0u32, words.as_slice(), .local = local)
     }
 
+    pub fn arbitrary_integer_type(
+        *self,
+        width: TermId,
+        signed: TermId,
+        .local: ?*PoolLocal = null,
+    ) -> !DecideAllocErr(alloc) !PoolErr TermId
+    where
+        outcomes self.intern_local_outcomes(alloc, local),
+    {
+        let words = [PrimitiveFamily.arbitrary_integer.code(), width.raw_u32(), signed.raw_u32()];
+        self.intern_checked(RawTermTag.primitive_application, 0u32, words.as_slice(), .local = local)
+    }
+
     pub fn open_width_argument(*self, id: TermId) -> ?TermId {
         return null while not self.contains(id) or self.tag_of(id) != RawTermTag.primitive_application;
         TermId.from_raw(self.extra_word(id, 1usize)?)
@@ -244,8 +260,48 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         words: Slice<u32>,
         local: ?*PoolLocal,
     ) -> ![AllocErr, PoolErr] TermId {
-        return error PoolErr.InvalidPayload while words.len() != 2usize;
+        return error PoolErr.InvalidPayload while words.len() < 2usize or words.len() > 3usize;
         let family = PrimitiveFamily.decode(words[0usize].*).ok_or(PoolErr.InvalidPayload)!;
+        if family == .arbitrary_integer {
+            return error PoolErr.InvalidPayload while words.len() != 3usize;
+            let width_arg = TermId.from_raw(words[1usize].*).ok_or(PoolErr.InvalidReference)!;
+            let signed_arg = TermId.from_raw(words[2usize].*).ok_or(PoolErr.InvalidReference)!;
+            if signed_arg == TermId.val_false or signed_arg == TermId.val_true {
+                let resolved_family = if signed_arg == TermId.val_true {
+                    PrimitiveFamily.signed_integer
+                } else {
+                    PrimitiveFamily.unsigned_integer
+                }
+                let narrowed = [resolved_family.code(), width_arg.raw_u32()];
+                return self.insert_primitive(narrowed.as_slice(), local);
+            }
+            let width_ok = self.tag_of(width_arg) match {
+                .val_int => self.data_of(width_arg) > 0u32 and self.data_of(width_arg) <= u16.MAX.as(u32),
+                .val_int_big => false,
+                .bound
+                or .bound_large
+                or .rigid_value
+                or .normal_argument
+                or .val_builtin_attr
+                or .associated_value
+                or .normal_form_value
+                or .comptime_call => self.sort(width_arg) == .comptime_val,
+                _ => false,
+            }
+            let signed_ok = self.tag_of(signed_arg) match {
+                .bound
+                or .bound_large
+                or .rigid_value
+                or .normal_argument
+                or .associated_value
+                or .normal_form_value
+                or .comptime_call => self.sort(signed_arg) == .comptime_val,
+                _ => false,
+            }
+            return error PoolErr.InvalidPayload while not width_ok or not signed_ok;
+            return self.insert_ordered(RawTermTag.primitive_application, 0u32, words, local);
+        }
+        return error PoolErr.InvalidPayload while words.len() != 2usize;
         let arg = TermId.from_raw(words[1usize].*).ok_or(PoolErr.InvalidReference)!;
         let width = self.tag_of(arg) match {
             .val_int => {

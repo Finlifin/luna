@@ -377,7 +377,7 @@ impl Lower {
             readonly_mem: summary.memory_effect == 1u8 or summary.memory_effect == 3u8,
             readnone_mem: summary.memory_effect == 0u8,
             has_capturing_effect: body_flags.has_capturing_effect or body_flags.has_async_effect,
-            _pad: 0u1,
+            _pad: 0,
         }
 
         self.parameters(summary)!;

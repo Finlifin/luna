@@ -16,6 +16,7 @@ use mem.raw;
 use numeric.comparison.Eq;
 use numeric.math_ext;
 use numeric.math_intrinsics;
+use primitives;
 use primitives.{BitVec, Integer, Type, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, u128, u16, u32, u64, u8, usize, void}
 use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
@@ -519,8 +520,31 @@ impl Clone for BitVec<N> where N: Integer {
 impl Copy for BitVec<N> where N: Integer {}
 
 impl Eq for BitVec<N> where N: Integer {
-    fn eq(*self, other: *Self) -> bool {
-        self.* == other.*
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
+        read(self) and read(other)
+    }
+
+    fn eq(*self, other: *Self) -> bool
+    where
+        outcomes read(self) and read(other),
+    {
+        inline if N <= 8 {
+            self.*.as(u8) == other.*.as(u8)
+        } else {
+            inline if N <= 16 {
+                self.*.as(u16) == other.*.as(u16)
+            } else {
+                inline if N <= 32 {
+                    self.*.as(u32) == other.*.as(u32)
+                } else {
+                    inline if N <= 64 {
+                        self.*.as(u64) == other.*.as(u64)
+                    } else {
+                        self.*.as(u128) == other.*.as(u128)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -549,6 +573,100 @@ impl Hash for BitVec<N> where N: Integer {
 impl Debug for BitVec<N> where N: Integer {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         write_bitvec_debug(self.*.as(u128), N.as(usize), output)
+    }
+}
+
+-- Ergonomic scalar conversions on arbitrary-width `BitVec<N>`.
+-- Unsigned conversions zero-extend (`N <= target_bits`); signed/float
+-- conversions (`i8..i128`, `f32`, `f64`) reinterpret exact bit widths, while
+-- `sext_i*` perform explicit two's-complement sign extension.
+impl BitVec<N> where N: Integer {
+    pub pure fn bool(self) -> primitives.bool where requires N == 1 {
+        self.as(primitives.u8) != 0u8
+    }
+
+    pub pure fn u8(self) -> primitives.u8 where requires N <= 8 {
+        self.as(primitives.u8)
+    }
+
+    pub pure fn u16(self) -> primitives.u16 where requires N <= 16 {
+        self.as(primitives.u16)
+    }
+
+    pub pure fn u32(self) -> primitives.u32 where requires N <= 32 {
+        self.as(primitives.u32)
+    }
+
+    pub pure fn u64(self) -> primitives.u64 where requires N <= 64 {
+        self.as(primitives.u64)
+    }
+
+    pub pure fn u128(self) -> primitives.u128 where requires N <= 128 {
+        self.as(primitives.u128)
+    }
+
+    pub pure fn usize(self) -> primitives.usize where requires N <= 64 {
+        self.as(primitives.usize)
+    }
+
+    pub pure fn i8(self) -> primitives.i8 where requires N == 8 {
+        self.as(primitives.i8)
+    }
+
+    pub pure fn i16(self) -> primitives.i16 where requires N == 16 {
+        self.as(primitives.i16)
+    }
+
+    pub pure fn i32(self) -> primitives.i32 where requires N == 32 {
+        self.as(primitives.i32)
+    }
+
+    pub pure fn i64(self) -> primitives.i64 where requires N == 64 {
+        self.as(primitives.i64)
+    }
+
+    pub pure fn i128(self) -> primitives.i128 where requires N == 128 {
+        self.as(primitives.i128)
+    }
+
+    pub pure fn isize(self) -> primitives.isize where requires N == 64 {
+        self.as(primitives.isize)
+    }
+
+    pub pure fn f32(self) -> primitives.f32 where requires N == 32 {
+        self.as(primitives.f32)
+    }
+
+    pub pure fn f64(self) -> primitives.f64 where requires N == 64 {
+        self.as(primitives.f64)
+    }
+
+    pub pure fn sext_i8(self) -> primitives.i8 where requires N >= 1 and N <= 8 {
+        sign_extend_u128_to_i128(self.as(primitives.u128), N.as(primitives.u32)).as(primitives.i8)
+    }
+
+    pub pure fn sext_i16(self) -> primitives.i16 where requires N >= 1 and N <= 16 {
+        sign_extend_u128_to_i128(self.as(primitives.u128), N.as(primitives.u32)).as(primitives.i16)
+    }
+
+    pub pure fn sext_i32(self) -> primitives.i32 where requires N >= 1 and N <= 32 {
+        sign_extend_u128_to_i128(self.as(primitives.u128), N.as(primitives.u32)).as(primitives.i32)
+    }
+
+    pub pure fn sext_i64(self) -> primitives.i64 where requires N >= 1 and N <= 64 {
+        sign_extend_u128_to_i128(self.as(primitives.u128), N.as(primitives.u32)).as(primitives.i64)
+    }
+
+    pub pure fn sext_i128(self) -> primitives.i128 where requires N >= 1 and N <= 128 {
+        sign_extend_u128_to_i128(self.as(primitives.u128), N.as(primitives.u32))
+    }
+
+    pub pure fn is_zero(self) -> primitives.bool where requires N <= 128 {
+        self.as(primitives.u128) == 0u128
+    }
+
+    pub pure fn is_nonzero(self) -> primitives.bool where requires N <= 128 {
+        self.as(primitives.u128) != 0u128
     }
 }
 

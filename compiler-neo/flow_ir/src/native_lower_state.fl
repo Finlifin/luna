@@ -1336,8 +1336,8 @@ impl:state FlowLowerer {
         let st_slice = if stateful {
             flags.has_state_edge = true;
             flags.no_trap = false;
-            if flags.purity_bits > 1u3 {
-                flags.purity_bits = 1u3;
+            if flags.purity_bits.u8() > 1u8 {
+                flags.purity_bits = 1;
             }
             collected.as_slice()
         } else {

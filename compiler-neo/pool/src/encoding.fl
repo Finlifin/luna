@@ -276,7 +276,7 @@ fn role(tag: RawTermTag, i: usize, second: u32) -> Word {
                 i == 1usize => .term,
                 else => .scalar,
             },
-        .primitive_application => i == 1usize,
+        .primitive_application => i >= 1usize,
         .val_builtin_attr => i == 1usize,
         .runtime_field => i == 0usize,
         .nominal
@@ -419,7 +419,8 @@ fn valid_shape(tag: RawTermTag, n: usize, a: u32, b: u32, c: u32, d: u32, e: u32
     let second = b.as(usize);
     let expected = tag match {
         .normal_argument => return n == 4usize and c != u32.MAX and d <= 2u32,
-        .primitive_application => return n == 2usize and constructors.PrimitiveFamily.decode(a).is_some(),
+        .primitive_application =>
+            return (n == 2usize and a <= 2u32) or (n == 3usize and a == 3u32),
         .val_builtin_attr => return n == 2usize and luna_base.BuiltinAttrId.from_code(a).is_some(),
         .contextual_closure
         or .field_type

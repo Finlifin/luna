@@ -113,6 +113,9 @@ const PRES_WHERE_TEMPLATE: u32 = 1 << 21;
 /// Expanded host clause bindings (`ExpandedHostClauses`).
 const PRES_EXPANDED_CLAUSES: u32 = 1 << 22;
 
+/// Concentrated `.ArbitraryWidthInteger'builtin` type-constructor binding marker (zero payload bytes).
+const PRES_BUILTIN_ARB_INT: u32 = 1 << 23;
+
 // ── TermSection Compact Codec Tags ──────────────────────────────────────────
 
 const TTAG_ANY: u8 = 0;
@@ -232,6 +235,10 @@ const TTAG_COMPUTATION_LAYERED: u8 = 56;
 const TTAG_VAL_TYPED_RECORD: u8 = 57;
 
 const TTAG_VAL_BUILTIN_ATTR: u8 = 58;
+
+const TTAG_VAL_BITVEC: u8 = 59;
+
+const TTAG_VAL_DECIMAL: u8 = 60;
 
 struct TermFlimgEncoder<'a> {
     fcu: &'a Fcu,
@@ -817,6 +824,23 @@ impl<'a> TermFlimgEncoder<'a> {
                     self.builder.term_extra.push(id.code());
                     self.builder.term_extra.push(ep);
                     self.push_node(TTAG_VAL_BUILTIN_ATTR, off)
+                }
+                TermData::ValBitVec(bv) => {
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(bv.width);
+                    self.builder.term_extra.push(bv.words.len() as u32);
+                    self.builder.term_extra.extend_from_slice(&bv.words);
+                    self.push_node(TTAG_VAL_BITVEC, off)
+                }
+                TermData::ValDecimal(dec) => {
+                    let digits = self.encode_sym(dec.digits);
+                    let flags = u32::from(dec.negative) | (u32::from(dec.exp_negative) << 1);
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(digits);
+                    self.builder.term_extra.push(flags);
+                    self.builder.term_extra.push(dec.exp_limbs.len() as u32);
+                    self.builder.term_extra.extend_from_slice(&dec.exp_limbs);
+                    self.push_node(TTAG_VAL_DECIMAL, off)
                 }
                 TermData::ClosureContextValue(elems) => {
                     let encoded: Vec<u32> = elems
@@ -1788,6 +1812,47 @@ fn decode_flimg_term_table(
                     TermId::ANY_TYPE
                 }
             }
+            TTAG_VAL_BITVEC => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let width = extra[off];
+                    let len = extra[off + 1] as usize;
+                    let words = if off + 2 + len <= extra.len() {
+                        &extra[off + 2..off + 2 + len]
+                    } else {
+                        &[]
+                    };
+                    pool.intern_term(ThreadId::MAIN, &TermKey::ValBitVec { width, words })
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_VAL_DECIMAL => {
+                let off = d as usize;
+                if off + 3 <= extra.len() {
+                    let digits = intern_flimg_str(str_pool, pool, sym_cache, extra[off]);
+                    let flags = extra[off + 1];
+                    let negative = (flags & 1) != 0;
+                    let exp_negative = (flags & 2) != 0;
+                    let len = extra[off + 2] as usize;
+                    let exp_limbs = if off + 3 + len <= extra.len() {
+                        &extra[off + 3..off + 3 + len]
+                    } else {
+                        &[]
+                    };
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::ValDecimal {
+                            digits,
+                            negative,
+                            exp_negative,
+                            exp_limbs,
+                        },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
             TTAG_CLOSURE_CTX_VAL => {
                 let off = d as usize;
                 if off < extra.len() {
@@ -2347,6 +2412,7 @@ struct RawDeclMetaRec {
     symbol_enum_syms: Option<Vec<u32>>,
     member_default_terms: Option<Vec<u32>>,
     is_builtin_bitvec: bool,
+    is_builtin_arb_int: bool,
     where_template: Option<RawWhereTemplateRec>,
     expanded_clauses: Option<Vec<RawExpandedClauseEntry>>,
 }
@@ -2695,6 +2761,7 @@ fn decode_semantic_meta_blob(
             None
         };
         let is_builtin_bitvec = (mask & PRES_BUILTIN_BITVEC) != 0;
+        let is_builtin_arb_int = (mask & PRES_BUILTIN_ARB_INT) != 0;
         let where_template = if (mask & PRES_WHERE_TEMPLATE) != 0 {
             let span_lo = r.get_u32()?;
             let span_hi = r.get_u32()?;
@@ -2809,6 +2876,7 @@ fn decode_semantic_meta_blob(
             symbol_enum_syms,
             member_default_terms,
             is_builtin_bitvec,
+            is_builtin_arb_int,
             where_template,
             expanded_clauses,
         });
@@ -3185,6 +3253,9 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
             }
             if fcu.decls.is_builtin_bitvec(decl) {
                 mask |= PRES_BUILTIN_BITVEC;
+            }
+            if fcu.decls.is_builtin_arb_int(decl) {
+                mask |= PRES_BUILTIN_ARB_INT;
             }
             let catch_slot = fcu.decls.effect_catch_slots.get(decl.0).copied();
             if catch_slot.is_some() {
@@ -3930,6 +4001,9 @@ pub fn mount_upstream_flimg(
         for (&decl_id, rec) in decl_ids.iter().zip(recs.iter()) {
             if rec.is_builtin_bitvec {
                 fcu.decls.register_builtin_bitvec(decl_id);
+            }
+            if rec.is_builtin_arb_int {
+                fcu.decls.register_builtin_arb_int(decl_id);
             }
         }
     }

@@ -303,7 +303,7 @@ test logical_not_supports_wide_bitvec_widths {
                         nocapture: false,
                         nonnull: false,
                         dereferenceable: false,
-                        _pad: 0u2,
+                        _pad: 0,
                     },
                     by_move: false,
                 },

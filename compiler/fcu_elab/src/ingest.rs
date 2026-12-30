@@ -623,8 +623,12 @@ pub fn ingest_packages_into(
                         if is_raw_builtin_bitvec_target(owned, *target) {
                             fcu.decls.register_builtin_bitvec(item.decl_id);
                             Some(TypeHeadKey::new(TypeHeadKind::PrimitiveBitVec, 0))
+                        } else if is_raw_builtin_arb_int_target(owned, *target) {
+                            fcu.decls.register_builtin_arb_int(item.decl_id);
+                            None
                         } else {
                             syntactic_type_head(
+                                fcu,
                                 owned,
                                 *target,
                                 &report.name_to_decl,
@@ -791,6 +795,7 @@ pub fn ingest_packages_into(
             } = item.kind
             {
                 let self_head = syntactic_type_head(
+                    fcu,
                     &owned,
                     self_ty,
                     &report.name_to_decl,
@@ -811,6 +816,7 @@ pub fn ingest_packages_into(
             } else if let OwnedItemKind::Impl(ref imp) = item.kind {
                 let is_named = owned.named_impls.contains_key(&(item_idx as u32));
                 let self_head = syntactic_type_head(
+                    fcu,
                     &owned,
                     imp.self_ty,
                     &report.name_to_decl,
@@ -1808,6 +1814,7 @@ fn resolve_syntactic_decl(
 }
 
 fn syntactic_type_head(
+    fcu: &fcu::Fcu,
     file: &OwnedFileHir,
     expr_id: OwnedExprId,
     name_to_decl: &FxHashMap<(PackageId, String), DeclId>,
@@ -1874,12 +1881,73 @@ fn syntactic_type_head(
             }
             None
         }
+        OwnedExprKind::Application(head, args)
+        | OwnedExprKind::ExtendedApplication(head, args)
+        | OwnedExprKind::NFApplication(head, args) => {
+            let is_arb_int = matches!(&file.expr(*head).kind, OwnedExprKind::Builtin(b) if b == "ArbitraryWidthInteger")
+                || resolve_syntactic_decl(file, *head, name_to_decl, pkg)
+                    .is_some_and(|d| fcu.decls.is_builtin_arb_int(d));
+            if is_arb_int {
+                if let Some(prim) = syntactic_arb_int_primitive(file, args) {
+                    return prim.fixed_id().map(TypeHeadKey::primitive);
+                }
+                return None;
+            }
+            syntactic_type_head(fcu, file, *head, name_to_decl, pkg, typealias_heads)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn syntactic_arb_int_primitive(
+    file: &OwnedFileHir,
+    args: &[crate::hir_repr::OwnedArg],
+) -> Option<semantic_pool::Primitive> {
+    use crate::hir_repr::{OwnedArg, OwnedLit};
+    let mut width: Option<u16> = None;
+    let mut signed: Option<bool> = None;
+    for arg in args {
+        match arg {
+            OwnedArg::Positional(e) | OwnedArg::Implicit(e) => {
+                if width.is_none()
+                    && let OwnedExprKind::Lit(OwnedLit::Integer(s)) = &file.expr(*e).kind
+                {
+                    let cleaned = s.replace('_', "");
+                    width = cleaned.parse::<u16>().ok();
+                }
+            }
+            OwnedArg::Named(name, e) if name == "width" => {
+                if let OwnedExprKind::Lit(OwnedLit::Integer(s)) = &file.expr(*e).kind {
+                    let cleaned = s.replace('_', "");
+                    width = cleaned.parse::<u16>().ok();
+                }
+            }
+            OwnedArg::Named(name, e) if name == "signed" => {
+                if let OwnedExprKind::Lit(OwnedLit::Bool(b)) = &file.expr(*e).kind {
+                    signed = Some(*b);
+                }
+            }
+            _ => {}
+        }
+    }
+    let w = u8::try_from(width?).ok()?;
+    semantic_pool::Primitive::fixed_integer(signed.unwrap_or(false), w)
+}
+
+/// Returns `true` iff `expr` is a direct concentrated `.ArbitraryWidthInteger'builtin`
+/// or `.ArbitraryWidthInteger'builtin<...>` binding target.
+fn is_raw_builtin_arb_int_target(file: &OwnedFileHir, expr: OwnedExprId) -> bool {
+    match &file.expr(expr).kind {
+        OwnedExprKind::Builtin(b) => b == "ArbitraryWidthInteger",
         OwnedExprKind::Application(head, _)
         | OwnedExprKind::ExtendedApplication(head, _)
         | OwnedExprKind::NFApplication(head, _) => {
-            syntactic_type_head(file, *head, name_to_decl, pkg, typealias_heads)
+            matches!(
+                &file.expr(*head).kind,
+                OwnedExprKind::Builtin(b) if b == "ArbitraryWidthInteger"
+            )
         }
-        _ => None,
+        _ => false,
     }
 }
 
@@ -1937,12 +2005,16 @@ pub fn builtin_name_to_primitive(name: &str) -> Option<semantic_pool::Primitive>
         "Continuation" => P::Continuation,
         "MemoryView" => P::MemoryView,
         "MemoryEffect" => P::MemoryEffect,
-        _ if name.starts_with(['i', 'u'])
-            && !name[1..].starts_with('0')
-            && name[1..].bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            return P::fixed_integer(name.starts_with('i'), name[1..].parse().ok()?);
-        }
+        "i8" => P::I8,
+        "i16" => P::I16,
+        "i32" => P::I32,
+        "i64" => P::I64,
+        "i128" => P::I128,
+        "u8" => P::U8,
+        "u16" => P::U16,
+        "u32" => P::U32,
+        "u64" => P::U64,
+        "u128" => P::U128,
         "isize" => P::Isize,
         "usize" => P::Usize,
         "f16" => P::F16,

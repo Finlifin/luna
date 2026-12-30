@@ -412,7 +412,7 @@ pub struct PointerParamAttrs {
     pub nocapture: bool,
     pub nonnull: bool,
     pub dereferenceable: bool,
-    pub _pad: u2,
+    pub _pad: BitVec<2>,
 }
 
 impl Clone for PointerParamAttrs {
@@ -439,7 +439,7 @@ pub struct BehaviorAttributes {
     pub readonly_mem: bool,
     pub readnone_mem: bool,
     pub has_capturing_effect: bool,
-    pub _pad: u1,
+    pub _pad: BitVec<1>,
 }
 
 impl Clone for BehaviorAttributes {
@@ -466,7 +466,7 @@ impl BehaviorAttributes {
         readonly_mem: false,
         readnone_mem: false,
         has_capturing_effect: false,
-        _pad: 0u1,
+        _pad: 0,
     }
 }
 

@@ -679,8 +679,6 @@ impl:binders Binder {
 
         if head.view is view? do {
             if view.kind == .builtin_sym {
-                return error ElabErr.InvalidCall while not names.is_empty();
-
                 let key =
                     self
                         .input
@@ -690,7 +688,13 @@ impl:binders Binder {
                         .unwrap()
                         .name
                         .ok_or(ElabErr.InvalidCall)!;
-                return self.primitive_application(id, key, args.as_slice());
+                return self.primitive_application(
+                    id,
+                    key,
+                    args.as_slice(),
+                    names.as_slice(),
+                    named.as_slice(),
+                );
             }
         }
 

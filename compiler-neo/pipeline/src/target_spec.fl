@@ -47,7 +47,7 @@ pub struct IsaFeatureMask {
     pub sve2: bool = false,
     pub bti: bool = false,
     pub pauth: bool = false,
-    pub _reserved: u33 = 0u33,
+    pub _reserved: BitVec<33> = 0,
 }
 
 impl Clone for IsaFeatureMask {
@@ -275,7 +275,7 @@ pub struct DomainCapabilities {
     pub allows_inline_asm: bool,
     pub requires_structured_cf: bool,
     pub allows_unaligned_access: bool,
-    pub _reserved: u10,
+    pub _reserved: BitVec<10>,
 }
 
 impl Clone for DomainCapabilities {
@@ -309,7 +309,7 @@ impl DomainCapabilities {
         allows_inline_asm: true,
         requires_structured_cf: false,
         allows_unaligned_access: true,
-        _reserved: 0u10,
+        _reserved: 0,
     }
 
     pub const WASM_PLUGIN: Self = Self {
@@ -319,7 +319,7 @@ impl DomainCapabilities {
         allows_inline_asm: false,
         requires_structured_cf: true,
         allows_unaligned_access: true,
-        _reserved: 0u10,
+        _reserved: 0,
     }
 
     pub pure fn bits(self) -> u16 = self'bitvec.as(u16);

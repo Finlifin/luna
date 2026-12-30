@@ -1902,7 +1902,7 @@ where
             let tested = preserve_flags and try_emit_zero_test(func, inst_slice, pos, code)!;
             if deferred_shift is (sop, sreg, total)? do {
                 scratch = ScalarScratch {}
-                let cnt = total'bitvec[0..6].as(u6);
+                let cnt = total'bitvec[0..6];
                 if sop == .shr_ri8 {
                     code.try_shr_ri8(sreg, cnt)!;
                 } else {

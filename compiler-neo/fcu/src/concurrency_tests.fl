@@ -1437,7 +1437,7 @@ test dirty_epoch_exhaustion_is_a_cold_miss {
     let fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let unit = key(83u32);
     let cell = fc.ref.units.at(unit);
-    cell.word.store(slot.state(2u3, slot.MAX_SLOT_EPOCH - 1u32, 0u32), .release);
+    cell.word.store(slot.state(2, slot.MAX_SLOT_EPOCH - 1u32, 0u32), .release);
     std.panic.assert(fc.ref.units.reset(cell));
     var pt = PerThread<fc.ref>.new(0u16);
     let before = Observation.new(.src_header_hash, 14u64, Digest128.ZERO);

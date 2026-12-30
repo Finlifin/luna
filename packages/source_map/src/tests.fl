@@ -121,14 +121,14 @@ test source_span_boundaries {
 test source_span_snapshot_identity {
     var map = SourceMap.new();
     let a = map.add("v", "old");
-    let eof = SourceSpan<map.ref, a> { start: 3u34, len: 0u30 }
+    let eof = SourceSpan<map.ref, a> { start: 3, len: 0 }
     let old_end? = eof.global() else { fail() }
     std.panic.assert(map.get(old_end).unwrap_or("?") == "");
 
     let empty = map.add("empty", "");
     let blank? = map.span<map.ref>(empty, 0usize, 0usize) else { fail() }
     let b = map.add("v", "new");
-    let local = SourceSpan<map.ref, b> { start: 1u34, len: 2u30 }
+    let local = SourceSpan<map.ref, b> { start: 1, len: 2 }
     asserts local.start_offset() == 1u64 and local.end_offset() == 3u64;
     std.panic.assert(local.text().unwrap_or("") == "ew");
     std.panic.assert(map.get_file(local).unwrap_or("") == "ew");
@@ -148,7 +148,7 @@ test source_span_snapshot_identity {
 test source_span_raw_limits {
     var map = SourceMap.new();
     let file = map.add("x", "abc");
-    let high = SourceSpan<map.ref, file> { start: 17_179_869_183u34, len: 1_073_741_823u30 }
+    let high = SourceSpan<map.ref, file> { start: 17_179_869_183, len: 1_073_741_823 }
     asserts high.start_offset() == 17_179_869_183u64;
     asserts high.len_bytes() == 1_073_741_823usize;
     std.panic.assert(high.text() == null and high.global() == null);
@@ -239,7 +239,7 @@ test source_many_snapshots_and_custom_allocator {
         std.panic.assert(map.latest("v").contains(next));
     }
     std.panic.assert(map.text(first).unwrap_or("") == "original");
-    let original = SourceSpan<map.ref, first, .A = std.mem.ArenaAllocator, .allocator = arena.ref> { start: 1u34, len: 3u30 }
+    let original = SourceSpan<map.ref, first, .A = std.mem.ArenaAllocator, .allocator = arena.ref> { start: 1, len: 3 }
     std.panic.assert(original.text().unwrap_or("") == "rig");
 }
 

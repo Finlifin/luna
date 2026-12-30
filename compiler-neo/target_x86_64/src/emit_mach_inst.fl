@@ -1168,7 +1168,7 @@ where
         .shl_ri8_w32 or .shr_ri8_w32 => {
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
-            let cnt = ops[2usize].*.payload'bitvec[0..5].as(u5);
+            let cnt = ops[2usize].*.payload'bitvec[0..5];
             if dst != lhs {
                 code.try_mov_rr32(dst, lhs)!;
             }
@@ -1182,7 +1182,7 @@ where
         .shl_ri8 or .shr_ri8 or .sar_ri8 or .rol_ri8 or .ror_ri8 => {
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
-            let cnt = ops[2usize].*.payload'bitvec[0..6].as(u6);
+            let cnt = ops[2usize].*.payload'bitvec[0..6];
             if dst != lhs {
                 code.try_mov_rr64(dst, lhs)!;
             }
@@ -1900,8 +1900,8 @@ where
                 return true;
             }
             code.try_vmovq_xr(dst.as_xmm(), lo)!;
-            code.try_vpinsrq_xxri(dst.as_xmm(), dst.as_xmm(), hi, 1u1)!;
-            code.try_vinserti128_yyxi(dst, dst, dst.as_xmm(), 1u1)!;
+            code.try_vpinsrq_xxri(dst.as_xmm(), dst.as_xmm(), hi, 1)!;
+            code.try_vinserti128_yyxi(dst, dst, dst.as_xmm(), 1)!;
             true
         },
         .vpxor_zero_x => {
@@ -2227,20 +2227,20 @@ where
             }
             if not use_vex {
                 return error X86CodegenErr.UnsupportedMachOpcode while lane >= 16u8;
-                let word_lane = (lane / 2u8)'bitvec[0..3].as(u3);
+                let word_lane = (lane / 2u8)'bitvec[0..3];
                 code.try_pextrw_rxi(dst, src.as_xmm(), word_lane)!;
                 if builtin.math.bit_and(lane, 1u8) != 0u8 {
-                    code.try_shr_ri8_w32(dst, 8u5)!;
+                    code.try_shr_ri8_w32(dst, 8)!;
                 }
                 code.try_movzx_r64_r8(dst, dst)!;
                 return true;
             }
             if lane >= 16u8 {
                 let x15 = XmmReg.from_u8(15u8).unwrap();
-                code.try_vextracti128_xyi(x15, src, 1u1)!;
-                code.try_vpextrb_rxi(dst, x15, (lane - 16u8)'bitvec[0..4].as(u4))!;
+                code.try_vextracti128_xyi(x15, src, 1)!;
+                code.try_vpextrb_rxi(dst, x15, (lane - 16u8)'bitvec[0..4])!;
             } else {
-                code.try_vpextrb_rxi(dst, src.as_xmm(), lane'bitvec[0..4].as(u4))!;
+                code.try_vpextrb_rxi(dst, src.as_xmm(), lane'bitvec[0..4])!;
             }
             true
         },
@@ -2291,8 +2291,8 @@ where
                     2u32 => {
                         code.try_movzx_r64_m16(Gpr64.rax, z_addr)!;
                         if is_signed {
-                            code.try_shl_ri8(Gpr64.rax, 48u6)!;
-                            code.try_sar_ri8(Gpr64.rax, 48u6)!;
+                            code.try_shl_ri8(Gpr64.rax, 48)!;
+                            code.try_sar_ri8(Gpr64.rax, 48)!;
                         }
                     },
                     4u32 => {
@@ -2327,8 +2327,8 @@ where
                 2u32 => {
                     code.try_movzx_r64_m16(Gpr64.rdx, elem_a)!;
                     if is_signed {
-                        code.try_shl_ri8(Gpr64.rdx, 48u6)!;
-                        code.try_sar_ri8(Gpr64.rdx, 48u6)!;
+                        code.try_shl_ri8(Gpr64.rdx, 48)!;
+                        code.try_sar_ri8(Gpr64.rdx, 48)!;
                     }
                 },
                 4u32 => {
@@ -2413,7 +2413,7 @@ where
             code.bind_label(skip_lbl)! {
                 e => return error X86CodegenErr.EncodeFailure(e),
             }
-            code.try_shr_ri8(Gpr64.rdx, 1u6)!;
+            code.try_shr_ri8(Gpr64.rdx, 1)!;
             code.try_add_ri32(Gpr64.rcx, 1i32)!;
             code.try_cmp_ri32(Gpr64.rcx, lanes.as(i32))!;
             map_enc(code.try_jcc_label(CondCode.b, loop_lbl))!;
@@ -2820,15 +2820,15 @@ where
                 0u8
             }
             let y15 = YmmReg.from_u8(15u8).unwrap();
-            let half: u1 = if lane >= 32u8 { 1u1 } else { 0u1 }
+            let half: BitVec<1> = if lane >= 32u8 { 1 } else { 0 }
             let sub_lane = if lane >= 32u8 { lane - 32u8 } else { lane }
             code.try_vextracti64x4_yzi(y15, src, half)!;
             if sub_lane >= 16u8 {
                 let x15 = XmmReg.from_u8(15u8).unwrap();
-                code.try_vextracti128_xyi(x15, y15, 1u1)!;
-                code.try_vpextrb_rxi(dst, x15, (sub_lane - 16u8)'bitvec[0..4].as(u4))!;
+                code.try_vextracti128_xyi(x15, y15, 1)!;
+                code.try_vpextrb_rxi(dst, x15, (sub_lane - 16u8)'bitvec[0..4])!;
             } else {
-                code.try_vpextrb_rxi(dst, y15.as_xmm(), sub_lane'bitvec[0..4].as(u4))!;
+                code.try_vpextrb_rxi(dst, y15.as_xmm(), sub_lane'bitvec[0..4])!;
             }
             true
         },

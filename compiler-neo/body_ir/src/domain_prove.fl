@@ -881,7 +881,7 @@ where
                 return while int_terms.get(k).unwrap().term == term;
             }
             let head? = pool.extra_word(term, 0usize) else { return; }
-            let neg = head'bitvec[31..32].as(u1) == 1u1;
+            let neg = head'bitvec[31..32].bool();
             let count = head'bitvec[0..31].as(usize);
             return while count == 0usize or count > 4usize;
             var mag = 0u128;

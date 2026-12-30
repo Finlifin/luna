@@ -745,7 +745,7 @@ where
             self.code.try_and_ri32(Gpr64.r11, 1i32)!;
         } else if domain.width <= 32u32 {
             if domain.signed and domain.width < 32u32 {
-                let count = (64u32 - domain.width).as(u6);
+                let count = (64u32 - domain.width)'bitvec[0..6];
                 self.code.try_shl_ri8(Gpr64.r11, count)!;
                 self.code.try_sar_ri8(Gpr64.r11, count)!;
             }
@@ -1065,7 +1065,7 @@ where
             let disp = off.min(bytes - 8u32);
             self.code.try_mov_rm64(reg, MemAddr.disp(Gpr64.r11, disp.as(i32)))!;
             if off != disp {
-                self.code.try_shr_ri8(reg, ((off - disp) * 8u32)'bitvec[0..6].as(u6))!;
+                self.code.try_shr_ri8(reg, ((off - disp) * 8u32)'bitvec[0..6])!;
             }
         }
     }

@@ -285,7 +285,7 @@ test layer2_safety_scan_and_target_string_attributes {
         readnone_mem: true,
         readonly_mem: true,
         has_capturing_effect: false,
-        _pad: 0u1,
+        _pad: 0,
     }
 
     let make_unit = |decl_idx: u32, ret: TypeId| -> IirUnit {
@@ -330,7 +330,7 @@ test layer2_safety_scan_and_target_string_attributes {
                     nocapture: false,
                     nonnull: false,
                     dereferenceable: false,
-                    _pad: 0u2,
+                    _pad: 0,
                 },
                 by_move: false,
             },
@@ -1473,7 +1473,7 @@ test aapcs64_hfa_hva_and_packed_non_hfa_abi_classification {
                     nocapture: false,
                     nonnull: false,
                     dereferenceable: false,
-                    _pad: 0u2,
+                    _pad: 0,
                 },
                 by_move: false,
             },
@@ -1539,7 +1539,7 @@ test aapcs64_sret_thunks_and_darwin_small_int_extensions {
         nocapture: false,
         nonnull: false,
         dereferenceable: false,
-        _pad: 0u2,
+        _pad: 0,
     }
     u
         .params
@@ -1819,7 +1819,7 @@ test ir_quality_attributes_alignment_float_minmax_and_effect_fast_path {
                 nocapture: false,
                 nonnull: false,
                 dereferenceable: false,
-                _pad: 0u2,
+                _pad: 0,
             },
             by_move: false,
         },

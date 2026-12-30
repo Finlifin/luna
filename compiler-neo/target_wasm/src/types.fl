@@ -996,4 +996,4 @@ impl WasmSimdShuffleOp {
     pub pure fn code(self) -> u32 = self'bitvec.as(u32);
 }
 
-pub typealias ShuffleLanes = Array<u5, 16usize>;
+pub typealias ShuffleLanes = Array<BitVec<5>, 16usize>;

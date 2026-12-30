@@ -218,26 +218,26 @@ fn build_flags(
         .int_binary => {
             -- 整数二元默认保留 checked_trap 契约（除非前端已证 elided_proven）
             base.no_trap = false;
-            base.purity_bits = 4u3;
+            base.purity_bits = 4;
         },
         .runtime_check => {
             base.no_trap = false;
             base.is_cold = true;
-            base.purity_bits = 1u3;
+            base.purity_bits = 1;
         },
         .loop_op => {
             base.terminates = false;
-            base.purity_bits = 3u3;
+            base.purity_bits = 3;
         },
         .effect_request or .effect_handle or .effect_resume => {
-            base.purity_bits = 1u3;
+            base.purity_bits = 1;
             base.has_state_edge = true;
         },
         .intrinsic_op => {
             base.no_trap = false;
             base.terminates = false;
             base.has_state_edge = true;
-            base.purity_bits = 0u3;
+            base.purity_bits = 0;
         },
         .call_direct or .call_indirect or .dyn_call or .host_op or .builtin_op => {
             if call_flags is cf? do {
@@ -245,9 +245,9 @@ fn build_flags(
                     base.no_trap = cf.no_trap_or_unwind;
                     base.terminates = cf.terminates;
                     if cf.is_pure and cf.no_sync and cf.no_free and not cf.has_non_direct_effect {
-                        base.purity_bits = 4u3;
+                        base.purity_bits = 4;
                     } else if cf.no_sync and cf.no_free and not cf.has_non_direct_effect {
-                        base.purity_bits = 2u3;
+                        base.purity_bits = 2;
                     }
                 }
             }

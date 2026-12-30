@@ -181,7 +181,7 @@ where
             )
     }
 
-    pub fn try_pextrw_rxi(*self, dst: Gpr64, src: XmmReg, lane: u3) -> !AllocErr void
+    pub fn try_pextrw_rxi(*self, dst: Gpr64, src: XmmReg, lane: BitVec<3>) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -936,7 +936,7 @@ where
     }
 
     -- Intel SDM: `VEX.256.66.0F3A.W0 39 /r ib` (`VEXTRACTI128 xmm/m128, ymm, lane: u1`).
-    pub fn try_vextracti128_xyi(*self, dst: XmmReg, src: YmmReg, lane: u1) -> !AllocErr void
+    pub fn try_vextracti128_xyi(*self, dst: XmmReg, src: YmmReg, lane: BitVec<1>) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -955,7 +955,7 @@ where
     }
 
     -- Intel SDM: `VEX.128.66.0F3A.W0 14 /r ib` (`VPEXTRB r32/m8, xmm, lane: u4`).
-    pub fn try_vpextrb_rxi(*self, dst: Gpr64, src: XmmReg, lane: u4) -> !AllocErr void
+    pub fn try_vpextrb_rxi(*self, dst: Gpr64, src: XmmReg, lane: BitVec<4>) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -974,7 +974,7 @@ where
     }
 
     -- Intel SDM: `VEX.128.66.0F3A.W0 20 /r ib` (`VPINSRB xmm1, xmm2, r32/m8, lane: u4`).
-    pub fn try_vpinsrb_xxri(*self, dst: XmmReg, src1: XmmReg, gpr: Gpr64, lane: u4) -> !AllocErr void
+    pub fn try_vpinsrb_xxri(*self, dst: XmmReg, src1: XmmReg, gpr: Gpr64, lane: BitVec<4>) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -1550,7 +1550,7 @@ where
     }
 
     -- Intel SDM: `VEX.128.66.0F3A.W1 22 /r ib` (`VPINSRQ xmm1, xmm2, r64, lane: u1`).
-    pub fn try_vpinsrq_xxri(*self, dst: XmmReg, src1: XmmReg, gpr: Gpr64, lane: u1) -> !AllocErr void
+    pub fn try_vpinsrq_xxri(*self, dst: XmmReg, src1: XmmReg, gpr: Gpr64, lane: BitVec<1>) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -1571,7 +1571,7 @@ where
     }
 
     -- Intel SDM: `VEX.256.66.0F3A.W0 38 /r ib` (`VINSERTI128 ymm1, ymm2, xmm3, lane: u1`).
-    pub fn try_vinserti128_yyxi(*self, dst: YmmReg, src1: YmmReg, src2: XmmReg, lane: u1) -> !AllocErr void
+    pub fn try_vinserti128_yyxi(*self, dst: YmmReg, src1: YmmReg, src2: XmmReg, lane: BitVec<1>) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -2113,7 +2113,7 @@ where
         self.try_avx512_zzz(VexMap.map_0f3a, 0x43u8, dst, s1, s2, mask, .w = 1, .imm = InstImm.imm8(imm8));
 
     -- Intel SDM: `EVEX.512.66.0F3A.W1 3B /r ib` (`VEXTRACTI64X4 ymm1, zmm2, imm8`).
-    fn try_vextracti64x4_yzi(*self, dst: YmmReg, src: ZmmReg, lane: u1) -> !AllocErr void {
+    fn try_vextracti64x4_yzi(*self, dst: YmmReg, src: ZmmReg, lane: BitVec<1>) -> !AllocErr void {
         self
             .try_emit_evex_unchecked(
                 EvexInst {

@@ -2447,7 +2447,7 @@ test native_lower_wires_ho_dosl_state_chains_for_loads_stores_and_call_clobbers 
         nocapture: false,
         nonnull: false,
         dereferenceable: false,
-        _pad: 0u2,
+        _pad: 0,
     }
 
     -- Build IIR body:

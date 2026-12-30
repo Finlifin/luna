@@ -343,19 +343,19 @@ impl FlowOpKind {
     }
 }
 
-pub pure fn purity_to_u3(p: PurityTier) -> u3 {
+pub pure fn purity_to_u3(p: PurityTier) -> BitVec<3> {
     p match {
-        .p0 => 0u3,
-        .p1 => 1u3,
-        .p2 => 2u3,
-        .p3 => 3u3,
-        .p4 => 4u3,
-        .p5 => 5u3,
+        .p0 => 0,
+        .p1 => 1,
+        .p2 => 2,
+        .p3 => 3,
+        .p4 => 4,
+        .p5 => 5,
     }
 }
 
-pub pure fn purity_from_u3(bits: u3) -> PurityTier {
-    bits.as(u8) match {
+pub pure fn purity_from_u3(bits: BitVec<3>) -> PurityTier {
+    bits.u8() match {
         0u8 => .p0,
         1u8 => .p1,
         2u8 => .p2,
@@ -376,7 +376,7 @@ pub pure fn purity_name(p: PurityTier) -> str {
     }
 }
 
-pub pure fn purity_rank(p: PurityTier) -> u8 = purity_to_u3(p).as(u8);
+pub pure fn purity_rank(p: PurityTier) -> u8 = purity_to_u3(p).u8();
 
 pub pure fn purity_min(a: PurityTier, b: PurityTier) -> PurityTier {
     if purity_rank(a) <= purity_rank(b) { a } else { b }
@@ -393,7 +393,7 @@ derive Clone, Copy, Eq, Debug for FlowCallAbi;
 
 ^attrs.packed.bit
 pub struct FlowNodeFlags {
-    pub purity_bits: u3,
+    pub purity_bits: BitVec<3>,
     pub is_packet: bool,
     pub has_state_edge: bool,
     pub no_trap: bool,
@@ -403,7 +403,7 @@ pub struct FlowNodeFlags {
     pub is_vector_hint: bool,
     pub has_dialect_ext: bool,
     pub is_dead: bool,
-    pub _reserved: u4,
+    pub _reserved: BitVec<4>,
 }
 
 impl Clone for FlowNodeFlags {
@@ -431,7 +431,7 @@ unsafe impl Sync for FlowNodeFlags {}
 
 impl FlowNodeFlags {
     pub const PURE_INLINE: Self = Self {
-        purity_bits: 5u3,
+        purity_bits: 5,
         is_packet: false,
         has_state_edge: false,
         no_trap: true,
@@ -441,11 +441,11 @@ impl FlowNodeFlags {
         is_vector_hint: false,
         has_dialect_ext: false,
         is_dead: false,
-        _reserved: 0u4,
+        _reserved: 0,
     }
 
     pub const PURE_PACKET: Self = Self {
-        purity_bits: 5u3,
+        purity_bits: 5,
         is_packet: true,
         has_state_edge: false,
         no_trap: true,
@@ -455,11 +455,11 @@ impl FlowNodeFlags {
         is_vector_hint: false,
         has_dialect_ext: false,
         is_dead: false,
-        _reserved: 0u4,
+        _reserved: 0,
     }
 
     pub const STATEFUL_PACKET: Self = Self {
-        purity_bits: 1u3,
+        purity_bits: 1,
         is_packet: true,
         has_state_edge: true,
         no_trap: false,
@@ -469,7 +469,7 @@ impl FlowNodeFlags {
         is_vector_hint: false,
         has_dialect_ext: false,
         is_dead: false,
-        _reserved: 0u4,
+        _reserved: 0,
     }
 
     pub pure fn purity(self) -> PurityTier = purity_from_u3(self.purity_bits);
@@ -496,26 +496,26 @@ impl FlowNodeFlags {
         var out = self;
         out.is_volatile = vol;
         if vol {
-            out.purity_bits = 0u3;
+            out.purity_bits = 0;
             out.has_state_edge = true;
         }
         out
     }
 
-    pub pure fn is_tail_call(self) -> bool = builtin.math.bit_and(self._reserved.as(u8), 1u8) != 0u8;
+    pub pure fn is_tail_call(self) -> bool = builtin.math.bit_and(self._reserved.u8(), 1u8) != 0u8;
 
     pub pure fn with_tail_call(self, v: bool) -> Self {
         var out = self;
-        let bits = self._reserved.as(u8);
+        let bits = self._reserved.u8();
         let next = if v { builtin.math.bit_or(bits, 1u8) } else { builtin.math.bit_and(bits, 0xFEu8) }
-        out._reserved = next'bitvec[0..4].as(u4);
+        out._reserved = next'bitvec[0..4];
         out
     }
 
     -- Keep the callee convention on the packet across graph rewrites.
     -- The low bits still encode tail position and explicit sret.
     pub pure fn call_abi(self) -> FlowCallAbi {
-        builtin.math.bit_and(self._reserved.as(u8), 12u8) match {
+        builtin.math.bit_and(self._reserved.u8(), 12u8) match {
             4u8 => .platform,
             8u8 => .flurry_fast,
             12u8 => .cold_cc,
@@ -531,18 +531,18 @@ impl FlowNodeFlags {
             .flurry_fast => 8u8,
             .cold_cc => 12u8,
         }
-        let next = builtin.math.bit_or(builtin.math.bit_and(self._reserved.as(u8), 3u8), high);
-        out._reserved = next'bitvec[0..4].as(u4);
+        let next = builtin.math.bit_or(builtin.math.bit_and(self._reserved.u8(), 3u8), high);
+        out._reserved = next'bitvec[0..4];
         out
     }
 
-    pub pure fn has_explicit_sret(self) -> bool = builtin.math.bit_and(self._reserved.as(u8), 2u8) != 0u8;
+    pub pure fn has_explicit_sret(self) -> bool = builtin.math.bit_and(self._reserved.u8(), 2u8) != 0u8;
 
     pub pure fn with_explicit_sret(self, v: bool) -> Self {
         var out = self;
-        let bits = self._reserved.as(u8);
+        let bits = self._reserved.u8();
         let next = if v { builtin.math.bit_or(bits, 2u8) } else { builtin.math.bit_and(bits, 0xFDu8) }
-        out._reserved = next'bitvec[0..4].as(u4);
+        out._reserved = next'bitvec[0..4];
         out
     }
 

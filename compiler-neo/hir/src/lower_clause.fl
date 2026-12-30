@@ -54,7 +54,7 @@ pub struct ParameterFlags {
     pub is_variadic: bool,
     pub by_pointer: bool,
     pub trait_bound: bool,
-    reserved: u5,
+    reserved: BitVec<5>,
 }
 
 impl Clone for ParameterFlags {
@@ -89,7 +89,7 @@ impl ParameterFlags {
         is_variadic: false,
         by_pointer: false,
         trait_bound: false,
-        reserved: 0u5,
+        reserved: 0,
     }
 
     pub pure fn from_u16(bits: u16) -> Self = bits'bitvec.as(Self);
