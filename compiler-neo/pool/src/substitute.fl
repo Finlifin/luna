@@ -4,13 +4,13 @@
     inherited environment slots to the type root. Neither may capture an
     intervening function's parameters. Name resolution is the caller's job.
 -}
-use encoding.{Roles, Word, data_is_term}
+use encoding.{PayloadRow, Roles, Word, data_is_term}
 use luna_base.{DeclId, ExtraSlice}
 use pool.SemanticPool;
 use runtime_env.{OpenInstanceKey, RuntimeAtom}
 use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
-use storage.PoolLocal;
+use storage.{PoolLocal, REWRITE_ALWAYS, REWRITE_BOUND, REWRITE_HOLES, REWRITE_RECEIVER, REWRITE_RIGID}
 use term_ids.{RawTermTag, RuntimeEnvId, TermId, TypeRef}
 
 -- The third word of a reachability refinement is a path relative
@@ -79,7 +79,13 @@ impl Rewrite<A, alloc> where use std.mem.alloc_binding {
         .path: bool = false,
     ) -> !AllocErr TermId {
         let id = ty.core;
-        let row = pool.lookup(id).unwrap();
+        return id while id.is_preinterned();
+        var active = REWRITE_ALWAYS;
+        if not args.is_empty() { active = builtin.math.bit_or(active, REWRITE_BOUND); }
+        if receiver.is_some() { active = builtin.math.bit_or(active, REWRITE_RECEIVER); }
+        if not ty.env.is_empty() { active = builtin.math.bit_or(active, REWRITE_HOLES); }
+        if self.abstract_rigid.* { active = builtin.math.bit_or(active, REWRITE_RIGID); }
+        let row? = pool.rewrite_row(id, active) else { return id; }
         let tag = row.tag;
         let data = row.data;
 
@@ -106,7 +112,7 @@ impl Rewrite<A, alloc> where use std.mem.alloc_binding {
         }
 
         if tag matches .bound or .bound_large {
-            let (level, index, sort) = pool.bound_parts(id);
+            let (level, index, sort) = pool.decode_bound(id, row);
             return id while args.is_empty() or level < depth or (path and sort == 2u32);
 
             if level == depth {
@@ -149,7 +155,7 @@ impl Rewrite<A, alloc> where use std.mem.alloc_binding {
         var spill = Vec<u32, .A = A, .allocator = alloc>.new();
         let buf: Slice<u32> = if n <= 16usize {
             let dst = inline_all.slice(0usize, n).unwrap();
-            let _ = pool.copy_extra_words(id, row, dst);
+            let _ = pool.copy_payload_words(id, row, dst);
             dst
         } else {
             spill.try_reserve(n)!;
@@ -157,7 +163,7 @@ impl Rewrite<A, alloc> where use std.mem.alloc_binding {
                 spill.try_push(0u32)!;
             }
             let dst = spill.as_slice();
-            let _ = pool.copy_extra_words(id, row, dst);
+            let _ = pool.copy_payload_words(id, row, dst);
             dst
         }
         let is_reach_refinement =
@@ -282,15 +288,31 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where use std.mem.al
         deliver_alloc<alloc>(self.try_runtime_hole(index, .local = local))
     }
 
-    pub fn bound_parts(*self, id: TermId) -> Tuple<u32, u32, u32> {
-        if self.tag_of(id) == RawTermTag.bound_large {
-            return (
-                self.extra_word(id, 0usize).unwrap(),
-                self.extra_word(id, 1usize).unwrap(),
-                self.extra_word(id, 2usize).unwrap(),
-            );
+    -- Only local rows carry a summary. Mounted rows still go through
+    -- authenticated lookup and use the original operand relocation map.
+    ^attrs.compilation.inline_always
+    fn rewrite_row(*self, id: TermId, active: ?u8) -> ?PayloadRow {
+        return self.lookup(id).unwrap().payload() while not id.is_local();
+        let row = self.local.entry_at(id).unwrap();
+        if active is mask? do {
+            return null while builtin.math.bit_and(row.rewrites, mask) == 0u8;
         }
-        let d = self.data_of(id);
+        PayloadRow { tag: row.tag, data: row.data, len: row.len }
+    }
+
+    pub fn bound_parts(*self, id: TermId) -> Tuple<u32, u32, u32> {
+        self.decode_bound(id, self.rewrite_row(id, null).unwrap())
+    }
+
+    ^attrs.compilation.inline_always
+    fn decode_bound(*self, id: TermId, row: PayloadRow) -> Tuple<u32, u32, u32> {
+        if row.tag == RawTermTag.bound_large {
+            var parts = [0u32, 0u32, 0u32];
+            let count = self.copy_payload_words(id, row, parts.as_slice());
+            std.panic.assert_eq(count, 3usize);
+            return (parts[0usize].*, parts[1usize].*, parts[2usize].*);
+        }
+        let d = row.data;
         (d'bitvec[14..30].as(u32), d'bitvec[0..14].as(u32), d'bitvec[30..32].as(u32))
     }
 
@@ -363,11 +385,12 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where use std.mem.al
         .path: bool = false,
         .local: ?*PoolLocal = null,
     ) -> !AllocErr ?TermId {
-        return id while amount == 0u32;
-        let row = self.lookup(id).unwrap();
+        return id while amount == 0u32 or id.is_preinterned();
+        let active = builtin.math.bit_or(REWRITE_ALWAYS, REWRITE_BOUND);
+        let row? = self.rewrite_row(id, active) else { return id; }
         let tag = row.tag;
         if tag matches .bound or .bound_large {
-            let (level, index, sort) = self.bound_parts(id);
+            let (level, index, sort) = self.decode_bound(id, row);
             return id while level < depth or (path and sort == 2u32);
             if lower {
                 return null while level - depth < amount;
@@ -399,7 +422,7 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where use std.mem.al
         var spill = Vec<u32, .A = A, .allocator = alloc>.new();
         let buf: Slice<u32> = if n <= 16usize {
             let dst = inline_all.slice(0usize, n).unwrap();
-            let _ = self.copy_extra_words(id, row, dst);
+            let _ = self.copy_payload_words(id, row, dst);
             dst
         } else {
             spill.try_reserve(n)!;
@@ -407,7 +430,7 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where use std.mem.al
                 spill.try_push(0u32)!;
             }
             let dst = spill.as_slice();
-            let _ = self.copy_extra_words(id, row, dst);
+            let _ = self.copy_payload_words(id, row, dst);
             dst
         }
         let is_reach_refinement =
@@ -477,6 +500,7 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where use std.mem.al
     where
         outcomes self.substitute_outcomes(alloc, local),
     {
+        return TypeRef.pure_core(ty.core) while ty.core.is_preinterned();
         var map = Rewrite<A, alloc>.new(false, .local = local);
 
         -- An outer callable without its own generic frame uses the caller's

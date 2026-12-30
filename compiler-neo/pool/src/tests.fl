@@ -2,7 +2,7 @@ use inference.InferTermId;
 use inference.{InferTerm, InferenceArena, MetaId}
 use luna_base.ItemRelSpan;
 use pool.{CODE_EXPR_UNSAFE_BIT, SemanticPool}
-use std.mem.DefaultAllocator;
+use std.mem.{AllocErr, DefaultAllocator}
 use std.prelude.*;
 use term_ids.{RawTermTag, RuntimeEnvId, Sort, TermId, TypeRef}
 use views.TermView;
@@ -969,7 +969,7 @@ test empty_enum_and_nested_product_concatenation_layout {
 }
 
 use slice_table.SliceTable;
-use std.mem.DefaultAllocator;
+use std.mem.{AllocErr, DefaultAllocator}
 
 fn intern_collision(
     table: *SliceTable<RuntimeAtom, DefaultAllocator, DefaultAllocator.default>,
@@ -2203,4 +2203,85 @@ test proposal_0017_modal_identities_and_effect_layering {
             .unwrap()
             .core;
     std.panic.assert_eq(inst_empty, fn_ty);
+}
+
+test closed_wide_subtrees_keep_their_identity_and_do_not_grow_scratch {
+    var arena = ArenaAllocator.new();
+    var pool = SemanticPool<.A = ArenaAllocator, .allocator = arena.ref>.try_new().unwrap();
+    var worker = PoolLocal.new();
+    let head = DeclId.new(9u32).unwrap();
+    let fields = Array<TermId, 40usize>.from_repeat(TermId.ty_u32);
+    let wide = pool.try_application(.nominal, head, fields.as_slice(), .local = worker.ref).unwrap();
+    let closed = pool.try_alloc_term(.pointer, wide.raw_u32()).unwrap();
+    let unused = pool.try_intern_env([RuntimeAtom.local_slot(7u32)].as_slice()).unwrap();
+    let args = [TypeRef.pure_core(TermId.ty_u16)];
+    let before = arena.total_allocated();
+    let result = pool.try_instantiate(TypeRef.with_env(closed, unused), args.as_slice()).unwrap();
+    std.panic.assert_eq(result, TypeRef.pure_core(closed));
+    std.panic.assert_eq(pool.try_lift_under_binders(closed, 2u32).unwrap(), closed);
+    std.panic.assert_eq(arena.total_allocated(), before);
+}
+
+test substitution_preserves_independent_rewrite_kinds_under_a_shared_parent {
+    var pool = SemanticPool.new();
+    let head = DeclId.new(4u32).unwrap();
+    let formal = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let large = pool.try_bound(65536u32, 17000u32, 1u32).unwrap();
+    let receiver = pool.alloc_term(.rigid_type, head.raw_u32());
+    let rigid = pool.alloc_term(.rigid_runtime, 17u32);
+    let hole = pool.runtime_hole(0u16);
+    let parts = [formal, large, receiver, rigid, hole];
+    let core = pool.application(.nominal, head, parts.as_slice());
+    let arg = TypeRef.pure_core(TermId.ty_bool);
+    let env = pool.intern_env([RuntimeAtom.local_slot(3u32)].as_slice());
+    let applied = pool
+        .try_instantiate(TypeRef.with_env(core, env), [arg].as_slice(), .receiver = (head, arg))
+        .unwrap();
+    let lowered = pool.try_bound(65535u32, 17000u32, 1u32).unwrap();
+    let expected = [TermId.ty_bool, lowered, TermId.ty_bool, rigid, hole];
+    std.panic.assert_eq(applied.core, pool.application(.nominal, head, expected.as_slice()));
+    std.panic.assert_eq(applied.env, env);
+
+    let empty = Slice<TypeRef>.empty();
+    let (key, bindings) =
+        pool.canonicalize_open_key(head, empty, Slice<?TypeRef>.empty(), applied, empty);
+    let abstracted = [TermId.ty_bool, lowered, TermId.ty_bool, hole, pool.runtime_hole(1u16)];
+    std.panic.assert_eq(key.signature, pool.application(.nominal, head, abstracted.as_slice()));
+    std.panic.assert(pool.env_atom(bindings, 0usize).unwrap().kind == .rigid_param);
+    std.panic.assert_eq(pool.env_atom(bindings, 1usize).unwrap(), RuntimeAtom.local_slot(3u32));
+}
+
+test empty_substitution_still_normalizes_contexts_and_checks_binder_depth {
+    var pool = SemanticPool.new();
+    let signature = pool.intern(.function, 0u32, [TermId.ty_bool.raw_u32(), 0u32].as_slice());
+    let pair = [TermId.val_empty_closure_ctx.raw_u32(), signature.raw_u32()];
+    let closure = pool.intern(.contextual_closure, 0u32, pair.as_slice());
+    let nested = pool.alloc_term(.optional, closure.raw_u32());
+    let empty = Slice<TypeRef>.empty();
+    let result = pool.subst_term(nested, empty);
+    std.panic.assert_eq(result.core, pool.alloc_term(.optional, signature.raw_u32()));
+    std.panic.assert(
+        pool.try_instantiate(TypeRef.pure_core(nested), empty, .under = u32.MAX)
+            matches error AllocErr.InvalidLayout,
+    );
+}
+
+test local_substitution_crosses_a_mounted_parent_with_a_local_import {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        var pool = SemanticPool.new();
+        var imports = Vec<TermId>.new();
+        imports.push(pool.try_bound(0u32, 0u32, 0u32).unwrap());
+        let lane =
+            ReadonlyLane.new(image(0x8000_0000u32), 66usize, 3usize, imports, .decl_base = 2u32).unwrap();
+        let mounted = pool.mount_readonly_image(lane)! {
+            _ => std.panic.panic("mount"),
+        }
+        let head = pool.mapped_term_in(mounted.image_id, 65u32).unwrap();
+        let wrapped = pool.alloc_term(.optional, head.raw_u32());
+        let result = pool.subst_term(wrapped, [TypeRef.pure_core(TermId.ty_u16)].as_slice());
+        let inner = TermId.from_raw(pool.data_of(result.core)).unwrap();
+        std.panic.assert_eq(pool.tag_of(inner), RawTermTag.normal_form_type);
+        std.panic.assert_eq(pool.extra_word(inner, 0usize), 5u32);
+        std.panic.assert_eq(pool.extra_word(inner, 2usize), TermId.ty_u16.raw_u32());
+    }
 }

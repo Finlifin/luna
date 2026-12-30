@@ -20,6 +20,15 @@ pub enum PoolErr {
 
 derive Clone, Copy, Eq, Debug for PoolErr;
 
+-- Structural walkers need the row location but not its canonical digest.
+struct PayloadRow {
+    tag: RawTermTag,
+    data: u32,
+    len: u32,
+}
+
+derive Clone, Copy for PayloadRow;
+
 pub struct Info {
     pub tag: RawTermTag,
     pub data: u32,
@@ -30,6 +39,9 @@ pub struct Info {
 derive Clone, Copy for Info;
 
 impl Info {
+    ^attrs.compilation.inline_always
+    fn payload(self) -> PayloadRow = PayloadRow { tag: self.tag, data: self.data, len: self.len }
+
     ^attrs.compilation.inline_always
     fn range(self) -> ExtraSlice {
         if self.len == 0u32 { ExtraSlice.EMPTY } else { ExtraSlice.new(self.data, self.len).unwrap() }

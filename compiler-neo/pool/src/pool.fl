@@ -8,6 +8,7 @@
 -}
 use encoding.{
     Info,
+    PayloadRow,
     PoolErr,
     Roles,
     Word,
@@ -440,6 +441,11 @@ impl SemanticPool<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
 
     ^attrs.compilation.inline_always
     pub fn copy_extra_words(*self, id: TermId, r: Info, dest: Slice<u32>) -> usize {
+        self.copy_payload_words(id, r.payload(), dest)
+    }
+
+    ^attrs.compilation.inline_always
+    fn copy_payload_words(*self, id: TermId, r: PayloadRow, dest: Slice<u32>) -> usize {
         return 0usize while r.len == 0u32 or id.is_preinterned();
         return self.local.copy_words_in(id, r, dest) while not id.is_mounted();
         let (_, image)? = self.mounted.find_by_term(id.raw_u32()) else { return 0usize; }

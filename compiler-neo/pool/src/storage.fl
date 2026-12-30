@@ -5,7 +5,7 @@
     unbounded mounted readonly image directory with O(1) 64K-block lookup and
     monotonic declaration-range binary search.
 -}
-use encoding.Info;
+use encoding.{Info, PayloadRow, Roles, data_is_term}
 use luna_base.{Digest128, ExtraSlice}
 use pages.Pages;
 use readonly.ReadonlyLane;
@@ -46,7 +46,16 @@ const MOUNT_DIR_L2_LEN: usize = 1024usize;
 const MOUNT_DIR_L2_MASK: usize = 1023usize;
 const MOUNT_DIR_MAX_BLOCKS: usize = 32768usize;
 
--- Keep all 5 fields of a term row in a single 32-byte entry so every lookup
+-- A local row summarizes which rewrites can affect its subtree. Stored
+-- alongside the immutable tag, these bits never enter the canonical hash
+-- or the wire format. A mounted child has no summary, so always visit it.
+const REWRITE_BOUND: u8 = 1u8;
+const REWRITE_RECEIVER: u8 = 2u8;
+const REWRITE_HOLES: u8 = 4u8;
+const REWRITE_RIGID: u8 = 8u8;
+const REWRITE_ALWAYS: u8 = 16u8;
+
+-- Keep all fields of a term row in a single 32-byte entry so every lookup
 -- touches one cache line instead of four separate arrays.
 struct RowEntry {
     hash: Digest128,
@@ -54,6 +63,7 @@ struct RowEntry {
     len: u32,
     chain: ?TermId,
     tag: RawTermTag,
+    rewrites: u8 = 0u8,
 }
 
 derive Clone, Copy for RowEntry;
@@ -388,7 +398,7 @@ impl LocalSlab<A, alloc> where use std.mem.alloc_binding {
     }
 
     ^attrs.compilation.inline_always
-    fn copy_words_in(*self, id: TermId, r: Info, dest: Slice<u32>) -> usize {
+    fn copy_words_in(*self, id: TermId, r: PayloadRow, dest: Slice<u32>) -> usize {
         return 0usize while r.len == 0u32 or dest.is_empty();
         let chunk_id = id.raw_u32().wrapping_shr(CHUNK_SHIFT);
         let chunk? = self.chunk_at(chunk_id) else { return 0usize; }
@@ -445,11 +455,47 @@ impl LocalSlab<A, alloc> where use std.mem.alloc_binding {
         ptr
     }
 
+    fn child_rewrites(*self, raw: u32) -> u8 {
+        let id? = TermId.from_raw(raw) else { return REWRITE_ALWAYS; }
+        return 0u8 while id.is_preinterned();
+        return REWRITE_ALWAYS while id.is_mounted();
+        let row? = self.entry_at(id) else { return REWRITE_ALWAYS; }
+        row.rewrites
+    }
+
+    fn rewrite_mask(*self, tag: RawTermTag, data: u32, words: Slice<u32>) -> u8 {
+        -- Even an empty substitution normalizes empty closure contexts
+        -- and checks the depth increment on entering a nested binder.
+        return REWRITE_ALWAYS while tag == .contextual_closure or tag.opens_binder();
+        if words.is_empty() {
+            return self.child_rewrites(data) while data_is_term(tag);
+            return tag match {
+                .bound or .bound_large => REWRITE_BOUND,
+                .rigid_type => REWRITE_RECEIVER,
+                .hole => REWRITE_HOLES,
+                .rigid_runtime => REWRITE_RIGID,
+                _ => 0u8,
+            }
+        }
+        return REWRITE_BOUND while tag == .bound_large;
+        var roles = Roles.new(tag);
+        var mask = 0u8;
+        for i in 0usize..words.len() {
+            let word = words[i].*;
+            continue while roles.step(i, word) != .term;
+            let child = self.child_rewrites(word);
+            return REWRITE_ALWAYS while child == REWRITE_ALWAYS;
+            mask = builtin.math.bit_or(mask, child);
+        }
+        mask
+    }
+
     fn append_into_cursor(
         *self,
         chunk_id_slot: *u32,
         cursor_slot: *u32,
         limit_slot: *u32,
+        rewrites: u8,
         tag: RawTermTag,
         data: u32,
         words: Slice<u32>,
@@ -490,9 +536,14 @@ impl LocalSlab<A, alloc> where use std.mem.alloc_binding {
                     error e => return error e,
                 }
             }
-            chunk_ptr
-                .row(offset.as(usize))
-                .* = RowEntry { hash: hash, data: d, len: words.len().as(u32), chain: prev, tag: tag }
+            chunk_ptr.row(offset.as(usize)).* = RowEntry {
+                hash: hash,
+                data: d,
+                len: words.len().as(u32),
+                chain: prev,
+                tag: tag,
+                rewrites: rewrites,
+            }
             cursor_slot.* = offset + 1u32;
             chunk_ptr.published.store(offset + 1u32, .release);
             return id;
@@ -518,7 +569,8 @@ impl LocalSlab<A, alloc> where use std.mem.alloc_binding {
             -- rather than corrupting another pool's chunk.
             return self.append_shared(tag, data, words, hash, prev);
         }
-        self.append_into_cursor(local.chunk_id, local.cursor, local.limit, tag, data, words, hash, prev)
+        let mask = self.rewrite_mask(tag, data, words);
+        self.append_into_cursor(local.chunk_id, local.cursor, local.limit, mask, tag, data, words, hash, prev)
     }
 
     fn append_shared(
@@ -529,9 +581,10 @@ impl LocalSlab<A, alloc> where use std.mem.alloc_binding {
         hash: Digest128,
         prev: ?TermId,
     ) -> !AllocErr TermId {
+        let mask = self.rewrite_mask(tag, data, words);
         let guard = self.shared_writer.lock();
         let state = guard.as_ptr();
-        self.append_into_cursor(state.chunk_id, state.cursor, state.limit, tag, data, words, hash, prev)
+        self.append_into_cursor(state.chunk_id, state.cursor, state.limit, mask, tag, data, words, hash, prev)
     }
 
     fn collect_local_terms(*self, out: *Vec<TermId>)

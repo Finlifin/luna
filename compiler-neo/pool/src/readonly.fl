@@ -4,7 +4,7 @@
     checked handle validates reachable anchors before publishing them.
     Raw lane providers retain eager validation of all rows and slots.
 -}
-use encoding.{Info, PoolErr, Roles, Word, data_is_decl, data_is_symbol, data_is_term, valid_shape}
+use encoding.{Info, PayloadRow, PoolErr, Roles, Word, data_is_decl, data_is_symbol, data_is_term, valid_shape}
 use luna_base.{DeclId, Digest128, DiskHandle, ExtraSlice, SymId}
 use mapped_bytes.MappedBytes;
 use mmap_kit.Mapping;
@@ -506,7 +506,7 @@ impl ReadonlyLane {
         self.relocate_word(raw, kind)
     }
 
-    fn copy_relocated_words(*self, row: Info, dest: Slice<u32>) -> usize {
+    fn copy_relocated_words(*self, row: PayloadRow, dest: Slice<u32>) -> usize {
         let n = row.len.as(usize).min(dest.len());
         return 0usize while n == 0usize;
         var roles = Roles { tag: row.tag }
