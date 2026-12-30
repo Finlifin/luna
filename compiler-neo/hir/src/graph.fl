@@ -156,13 +156,14 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where use std.mem.alloc_bin
     fn push_link(*self, node: HirNode) -> !AllocErr void {
         return error AllocErr.OutOfMemory while HirNodeId.from_index(self.nodes.len()).is_none();
         var cold: ?ColdLinkId = null;
-        var pushed_view = false;
-        var pushed_span = false;
+        -- Reserve the hot row before publishing either cold column.
+        -- A failed cold append leaves all three lengths unchanged. The
+        -- final Link fits even if the allocator rejects any further growth.
+        self.nodes.try_reserve(1usize)!;
         if node.view is view? do {
             let cid? = ColdLinkId.from_index(self.views.len()) else { return error AllocErr.OutOfMemory; }
             cold = cid;
             self.views.try_push(view)!;
-            pushed_view = true;
         } else {
             node.element match {
                 .expr(_) or .pattern(_) => {},
@@ -172,7 +173,6 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where use std.mem.alloc_bin
                     }
                     cold = cid;
                     self.other_spans.try_push(node.span)!;
-                    pushed_span = true;
                 },
             }
         }
@@ -188,17 +188,7 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where use std.mem.alloc_bin
                     flags: node.flags,
                     cold: cold,
                 },
-            )! {
-            _ as e => {
-                if pushed_view {
-                    self.views.truncate(cold.unwrap().index());
-                }
-                if pushed_span {
-                    self.other_spans.truncate(cold.unwrap().index());
-                }
-                return error e;
-            },
-        }
+            )!;
     }
 
     ^attrs.compilation.inline_always
