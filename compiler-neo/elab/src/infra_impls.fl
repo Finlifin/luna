@@ -982,8 +982,8 @@ fn is_builtin_target_type(b: *Binder, subject: TermId) -> bool {
     let head? = luna_resolution.nominal_head(fc, subject) else { return false; }
     if fc.pool.dispatch_tag(subject) matches .normal_form_type or .normal_form_value or .normal_form_runtime {
         if fc.metadata(head) is meta! do {
-            return true while meta.builtin_callable.is_some()
-                or (meta.builtin_anchor
+            return true while (meta.kind matches .array or .product or .vector or .shared_storage)
+                or (meta.builtin_id
                     matches .lang_nf_array?
                         or .lang_nf_tuple?
                         or .lang_nf_pointer?
@@ -1105,7 +1105,7 @@ fn is_structural_marker_in_overlay(
         return send_id == trait_id or sync_id == trait_id;
     }
     if fc.metadata(trait_id) is meta! do {
-        return meta.builtin_anchor matches .lang_send? or .lang_sync?;
+        return meta.builtin_id matches .lang_send? or .lang_sync?;
     }
     false
 }

@@ -32,16 +32,16 @@ derive Clone, Copy for Projection;
 
 -- A user package may declare a structurally identical type or even give
 -- it the same qualified spelling. Only a closed `'builtin` language-item
--- declaration anchor (`BuiltinAttrId`) grants compiler seal authority.
+-- declaration identity (`BuiltinId`) grants compiler seal authority.
 fn compiler_decl(
     fc: *Fcu,
     input: luna_elab.UnitInput,
     ty: TermId,
-    expected: luna_base.BuiltinAttrId,
+    expected: luna_base.BuiltinId,
 ) -> ?DeclId {
     return null while fc.pool.tag_of(ty) != RawTermTag.nominal_nullary;
     let d = DeclId.new(fc.pool.data_of(ty))?;
-    return null while luna_elab.decl_builtin_anchor(fc, input, d) != expected;
+    return null while luna_elab.decl_builtin_id(fc, input, d) != expected;
     d
 }
 
@@ -428,7 +428,8 @@ fn needs_upstream_syntax(
                     let meta = fc.metadata(id)! {
                         _ => return true,
                     }
-                    return true while meta.is_static or meta.builtin_callable.is_some();
+                    return true while meta.is_static
+                        or (if meta.builtin_id is bid? do { bid.is_callable_or_hook() } else { false });
                     let constant = fc.const_value(id)! {
                         _ => return true,
                     }

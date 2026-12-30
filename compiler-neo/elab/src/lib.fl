@@ -25,7 +25,7 @@ pub use freeze.{
     elaborate_instance_with_result,
     elaborate_verified_instance,
 }
-pub use infra_attrs.{PipelineAttrs, decl_builtin_anchor, macro_grammar, pipeline_attributes, resolve_builtin_attr}
+pub use infra_attrs.{PipelineAttrs, decl_builtin_id, macro_grammar, pipeline_attributes, resolve_builtin_attr}
 pub use infra_binders.standalone_arguments;
 pub use infra_contracts.body_assumptions;
 pub use infra_headers.{
@@ -38,7 +38,7 @@ pub use infra_headers.{
 }
 pub use infra_impls.collect_impls;
 pub use infra_methods.{SignatureObligation, validate_methods}
-pub use ingest.{LanguageItems, builtin_anchor_decl, compiler_symbol, ingest_file, protocol_overlay}
+pub use ingest.{LanguageItems, builtin_id_decl, compiler_symbol, ingest_file, protocol_overlay}
 pub use input.{NameColumn, UnitInput}
 pub use luna_comptime.ComptimeMemo;
 pub use scheduler.{

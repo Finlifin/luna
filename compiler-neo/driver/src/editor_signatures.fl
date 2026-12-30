@@ -662,7 +662,7 @@ fn help(
 }
 
 -- Register resource/option protocols on a fresh ImplOverlay strictly by
--- observing closed `'builtin` declaration anchors (`BuiltinAttrId`).
+-- observing closed `'builtin` declaration identities (`BuiltinId`).
 -- When no anchored resource traits exist (standalone mode), enable standalone
 -- primitive resource classification without guessing user trait impls.
 fn build_resource_overlay(fc: *Fcu, _tree: *ModuleTree) -> ImplOverlay {
@@ -674,7 +674,7 @@ fn build_resource_overlay(fc: *Fcu, _tree: *ModuleTree) -> ImplOverlay {
         let meta = fc.metadata(d)! {
             _ => continue,
         }
-        let anchor? = meta.builtin_anchor else { continue; }
+        let anchor? = meta.builtin_id else { continue; }
         let proto: ?Protocol = anchor match {
             .lang_copy => Protocol.resource(.copy),
             .lang_clone => Protocol.resource(.clone),

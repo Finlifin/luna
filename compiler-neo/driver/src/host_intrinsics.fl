@@ -1,6 +1,6 @@
 {-
     Host pipeline intrinsic bindings, populated strictly by observing closed
-    `'builtin` declaration anchors (`BuiltinAttrId`). Never selects declarations
+    `'builtin` declaration identities (`BuiltinId`). Never selects declarations
     by package name, module path, `sysroot_count`, or enum spelling.
 -}
 use luna_base.DeclId;
@@ -50,7 +50,7 @@ fn collect_into(fc: *Fcu, input: luna_elab.UnitInput) {
             let owner = owners[j].*;
             continue while owner.item_tag != .enum_def;
             let decl = DeclId.new(ranges[i].start() + j.as(u32)).unwrap();
-            let anchor? = luna_elab.decl_builtin_anchor(fc, input, decl) else { continue; }
+            let anchor? = luna_elab.decl_builtin_id(fc, input, decl) else { continue; }
             let family? = anchor.intrinsic_family_name() else { continue; }
             let _ = leaves(fc, file, decl, family, owner.node, "", 0u32);
         }

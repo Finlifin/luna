@@ -951,7 +951,7 @@ fn declared_protocol(
         return null;
     }
     -- Primary path: observe closed `'builtin` verification contract anchors.
-    if infra_attrs.decl_builtin_anchor(fc, input, decl) is anchor? do {
+    if infra_attrs.decl_builtin_id(fc, input, decl) is anchor? do {
         if anchor.verification_contract_name() is operation? do {
             return operation;
         }

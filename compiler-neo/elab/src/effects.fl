@@ -927,8 +927,8 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     }
 
     -- These ABI bridges are anchored via closed `'builtin` language-item IDs.
-    fn pool_anchor(*self, anchor: luna_base.BuiltinAttrId) -> !ElabErr DeclId {
-        ingest.builtin_anchor_decl(fc, self.input.*, anchor).ok_or(ElabErr.InvalidCall)
+    fn pool_anchor(*self, anchor: luna_base.BuiltinId) -> !ElabErr DeclId {
+        ingest.builtin_id_decl(fc, self.input.*, anchor).ok_or(ElabErr.InvalidCall)
     }
 
     fn pool_bridge_decl(*self, acquiring: bool) -> !ElabErr DeclId {

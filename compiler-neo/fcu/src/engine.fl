@@ -567,14 +567,13 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
     -- Mounted contracts reconstruct only the portable subset.
     pub fn declaration_digest(*self, id: DeclId, core: TermId) -> !flimg.FlimgErr luna_base.Digest128 {
         var h = Blake3Hasher.new();
-        h.write_str("luna.decl-signature.v11");
+        h.write_str("luna.decl-signature.v12");
         hash_key(h.ref, self.pool.canonical_decl_key(id));
         hash_key(h.ref, self.pool.canonical_term_digest(core));
         let published = self.decls.published.get(id);
         let m = if published is r? do { r.meta.* } else { self.metadata(id)! }
         hash_symbol(h.ref, self.strings, m.name)!;
         hash_symbol(h.ref, self.strings, m.abi)!;
-        hash_symbol(h.ref, self.strings, m.builtin_callable)!;
         let flags = [
             m.exported,
             m.transparent,
@@ -597,7 +596,7 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
             mask = mask * 2u32 + flag.select(1u32, 0u32);
         }
         h.write_u32(mask);
-        h.write_u32(if m.builtin_anchor is a? do { a.code() } else { 0u32 });
+        h.write_u32(if m.builtin_id is b? do { b.code() } else { 0u32 });
         h.write_u32(if m.operation_abi is abi? do { abi.as(u32) } else { u32.MAX });
         h
             .write_u32(

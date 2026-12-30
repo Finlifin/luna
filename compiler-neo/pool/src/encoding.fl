@@ -421,7 +421,8 @@ fn valid_shape(tag: RawTermTag, n: usize, a: u32, b: u32, c: u32, d: u32, e: u32
         .normal_argument => return n == 4usize and c != u32.MAX and d <= 2u32,
         .primitive_application =>
             return (n == 2usize and a <= 2u32) or (n == 3usize and a == 3u32),
-        .val_builtin_attr => return n == 2usize and luna_base.BuiltinAttrId.from_code(a).is_some(),
+        .val_builtin_attr => return n == 2usize
+            and (if luna_base.BuiltinId.from_code(a) is bid? do { bid.is_declaration_anchor() } else { false }),
         .contextual_closure
         or .field_type
         or .runtime_field

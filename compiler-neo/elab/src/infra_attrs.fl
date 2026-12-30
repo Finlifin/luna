@@ -467,7 +467,7 @@ struct Attributes {
     abi: ?SymId = null,
     value_receiver: bool = false,
     intrinsic_enum: bool = false,
-    builtin_anchor: ?luna_base.BuiltinAttrId = null,
+    builtin_id: ?luna_base.BuiltinId = null,
     enum_base: ?TermId = null,
     enum_width: ?u32 = null,
     discrete: bool = false,
@@ -1313,7 +1313,7 @@ pub fn resolve_builtin_attr(
     fc: *Fcu,
     input: UnitInput,
     expr: HirNodeId,
-) -> ?luna_base.BuiltinAttrId {
+) -> ?luna_base.BuiltinId {
     var current: ?DeclId = input.resolved(expr);
     if current.is_none() {
         let kind? = tag(input, expr) else { return null; }
@@ -1329,12 +1329,14 @@ pub fn resolve_builtin_attr(
             if ok_val is frozen? do {
                 let term = frozen.term();
                 if fc.pool.tag_of(term) == RawTermTag.val_builtin_attr {
-                    return luna_base.BuiltinAttrId.from_code(fc.pool.extra_word(term, 0usize)?);
+                    let id = luna_base.BuiltinId.from_code(fc.pool.extra_word(term, 0usize)?)?;
+                    return id while id.is_declaration_anchor();
+                    return null;
                 }
             }
         }
         if ingest.compiler_symbol(input, decl) is sym? do {
-            return luna_base.BuiltinAttrId.from_builtin_sym(fc.strings.get(sym)?);
+            return luna_base.BuiltinId.from_attr_sym(fc.strings.get(sym)?);
         }
         let source? = input.for_decl(decl) else { return null; }
         let owner? = source.owner(decl) else { return null; }
@@ -1355,16 +1357,16 @@ pub fn resolve_builtin_attr(
     null
 }
 
--- Observe a declaration's `'builtin` anchor directly from published/mounted
+-- Observe a declaration's unified `'builtin` identity directly from published/mounted
 -- metadata or its unresolved HIR prefix attributes. Never checks package or path.
-pub fn decl_builtin_anchor(
+pub fn decl_builtin_id(
     fc: *Fcu,
     input: UnitInput,
     decl: DeclId,
-) -> ?luna_base.BuiltinAttrId {
+) -> ?luna_base.BuiltinId {
     if fc.metadata(decl) is meta! do {
-        if meta.builtin_anchor is anchor? do {
-            return anchor;
+        if meta.builtin_id is bid? do {
+            return bid;
         }
     }
     let source? = input.for_decl(decl) else { return null; }
@@ -1395,16 +1397,16 @@ fn apply_builtin_attr(
     if id.is_intrinsic_family() {
         return error ElabErr.InvalidDeclaration while called
             or fn_type
-            or attributes.builtin_anchor.*.is_some()
+            or attributes.builtin_id.*.is_some()
             or owner.item_tag != .enum_def;
-        attributes.builtin_anchor.* = id;
+        attributes.builtin_id.* = id;
         return true;
     }
     if id.is_language_item() {
         return error ElabErr.InvalidDeclaration while called
             or fn_type
-            or attributes.builtin_anchor.*.is_some();
-        attributes.builtin_anchor.* = id;
+            or attributes.builtin_id.*.is_some();
+        attributes.builtin_id.* = id;
         return true;
     }
     false

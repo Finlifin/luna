@@ -1190,13 +1190,13 @@ pub fn effective_cache_dir(req: SemanticRequest, opts: SessionOptions) -> ?Strin
     default_flimg_cache_dir()
 }
 
-fn hir_builtin_anchor_sym(fc: *Fcu, file: *luna_hir.FileHir, owner: luna_hir.HirOwnerRecord) -> ?luna_base.BuiltinAttrId {
+fn hir_builtin_anchor_sym(fc: *Fcu, file: *luna_hir.FileHir, owner: luna_hir.HirOwnerRecord) -> ?luna_base.BuiltinId {
     return null while owner.lexical_parent.is_some() or owner.item_tag != .const_def;
     let body = owner.body?;
     let view = file.node(body)?.view?;
     return null while view.kind != .builtin_sym;
     let sym = file.node(file.child(body, 0usize)?)?.name?;
-    luna_base.BuiltinAttrId.from_builtin_sym(fc.strings.get(sym)?)
+    luna_base.BuiltinId.from_attr_sym(fc.strings.get(sym)?)
 }
 
 fn collect_structural_markers(
@@ -1264,8 +1264,8 @@ fn mounted_structural_markers(
     links: Slice<?DeclId>,
 ) -> Vec<DeclId> {
     var out = Vec<DeclId>.new();
-    let send_code = luna_base.BuiltinAttrId.lang_send.code();
-    let sync_code = luna_base.BuiltinAttrId.lang_sync.code();
+    let send_code = luna_base.BuiltinId.lang_send.code();
+    let sync_code = luna_base.BuiltinId.lang_sync.code();
     for i in 0usize..item_records.len() {
         let (kind, _, fcu_decl, aux) = item_records[i].*;
         let is_marker =
@@ -1293,13 +1293,13 @@ fn mounted_structural_markers(
     return out while not out.is_empty();
 
     -- Fallback for mounted images without flres protocol records: observe
-    -- persisted `BuiltinAttrId` anchors directly on mounted FCU metadata.
+    -- persisted `BuiltinId` identities directly on mounted FCU metadata.
     for idx in 0usize..links.len() {
         let decl? = links[idx].* else { continue; }
         let meta = fc.metadata(decl)! {
             _ => continue,
         }
-        if meta.builtin_anchor matches .lang_send? or .lang_sync? {
+        if meta.builtin_id matches .lang_send? or .lang_sync? {
             if DeclId.new(idx.as(u32)) is res_decl? do {
                 out.push(res_decl);
             }

@@ -302,7 +302,7 @@ pub enum RawTermTag {
     -- A shape proof can precede the subject's concrete application.
     normal_argument = 75,
 
-    -- [BuiltinAttrId code, payload term]. Produced strictly by `.sym'builtin`.
+    -- [BuiltinId code, payload term]. Produced strictly by `.sym'builtin`.
     val_builtin_attr = 76,
 }
 

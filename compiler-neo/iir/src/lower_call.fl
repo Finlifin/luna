@@ -307,12 +307,12 @@ impl:calls Lower {
         let meta = self.fc.*.metadata(decl)! {
             _ => return error IirVerifyErr.InvalidControlTarget,
         }
-        let symbol? = meta.builtin_callable else { return null; }
-        let name = self.fc.*.strings.get(symbol).ok_or(IirVerifyErr.InvalidControlTarget)!;
+        let bid? = meta.builtin_id else { return null; }
+        let op_code? = bid.runtime_op_code() else { return null; }
         let op =
             luna_body_ir
                 .BuiltinOperation
-                .from_names("builtin", name)
+                .from_code(op_code)
                 .ok_or(IirVerifyErr.UnverifiedSafety)!;
         (decl, op)
     }

@@ -4,7 +4,7 @@
     Builtin protocol spellings are interpreted only in the package identified by the supplied root.
 -}
 use input.UnitInput;
-use luna_base.{BuiltinAttrId, DeclId, ExtraSlice, PackageId, SymId}
+use luna_base.{BuiltinId, DeclId, ExtraSlice, PackageId, SymId}
 use luna_fcu.Fcu;
 use luna_hir.FileHir;
 use luna_resolution.{ImplOverlay, Protocol}
@@ -256,7 +256,7 @@ impl LanguageItems {
 
     pub fn is_record(kind: u32) -> bool = kind >= RECORD_SYMBOL and kind <= RECORD_ANCHOR;
 
-    pub fn anchor_decl(*self, id: BuiltinAttrId) -> ?DeclId = self.anchors.get(id.code())?;
+    pub fn anchor_decl(*self, id: BuiltinId) -> ?DeclId = self.anchors.get(id.code())?;
 
     -- One trusted runtime entry may install a child with the parent's
     -- evidence. The same spelling in a different package has no authority.
@@ -397,7 +397,7 @@ impl LanguageItems {
         var saw_anchor = false;
 
         -- Primary path: discover every compiler-recognized language item strictly
-        -- by observing closed `'builtin` declaration anchors (`BuiltinAttrId`),
+        -- by observing closed `'builtin` declaration identities (`BuiltinId`),
         -- never by package name, module path, declaration spelling, or prefix.
         for i in 0usize..count {
             let file = if input.files is files? do { files[i] } else { input.hir }
@@ -414,7 +414,7 @@ impl LanguageItems {
                     }
                 }
 
-                let anchor? = infra_attrs.decl_builtin_anchor(fc, input, id) else { continue; }
+                let anchor? = infra_attrs.decl_builtin_id(fc, input, id) else { continue; }
                 continue while not anchor.is_language_item();
                 saw_anchor = true;
                 record_u32(result.ref.anchors, result.ref.anchor_keys, anchor.code(), id);
@@ -441,7 +441,7 @@ impl LanguageItems {
         for i in 0usize..result.anchor_keys.len() {
             let code = result.anchor_keys.get(i).unwrap();
             let id? = result.anchors.get(code).unwrap_or(null) else { continue; }
-            let anchor? = BuiltinAttrId.from_code(code) else { continue; }
+            let anchor? = BuiltinId.from_code(code) else { continue; }
 
             if anchor.canonical_trait_name() is tname? do {
                 if protocol(tname) is key? do {
@@ -513,7 +513,7 @@ impl LanguageItems {
     }
 }
 
-pub fn builtin_anchor_decl(fc: *Fcu, input: UnitInput, id: BuiltinAttrId) -> ?DeclId {
+pub fn builtin_id_decl(fc: *Fcu, input: UnitInput, id: BuiltinId) -> ?DeclId {
     if input.language_items is index? do {
         return index.anchor_decl(id);
     }
@@ -522,8 +522,8 @@ pub fn builtin_anchor_decl(fc: *Fcu, input: UnitInput, id: BuiltinAttrId) -> ?De
 }
 
 fn builtin_record(fc: *Fcu, input: UnitInput, name: str) -> ?DeclId {
-    if BuiltinAttrId.from_canonical_record_name(name) is anchor? do {
-        if builtin_anchor_decl(fc, input, anchor) is decl? do {
+    if BuiltinId.from_canonical_record_name(name) is anchor? do {
+        if builtin_id_decl(fc, input, anchor) is decl? do {
             return decl;
         }
     }
@@ -536,8 +536,8 @@ fn builtin_record(fc: *Fcu, input: UnitInput, name: str) -> ?DeclId {
 }
 
 fn builtin_trait(fc: *Fcu, input: UnitInput, name: str) -> ?DeclId {
-    if BuiltinAttrId.from_canonical_trait_name(name) is anchor? do {
-        if builtin_anchor_decl(fc, input, anchor) is decl? do {
+    if BuiltinId.from_canonical_trait_name(name) is anchor? do {
+        if builtin_id_decl(fc, input, anchor) is decl? do {
             return decl;
         }
     }

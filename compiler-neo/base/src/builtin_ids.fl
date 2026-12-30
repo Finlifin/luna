@@ -1,10 +1,15 @@
 {-
-    Closed compiler-recognized `'builtin` identity tags for host/comptime
-    intrinsic enum families and language-item declaration anchors.
+    Closed compiler-recognized `'builtin` declaration identities across Neo.
 
-    Wire codes match Stage-0 (`compiler/semantic_pool/src/builtin_ids.rs`):
-    - `1..=99`   : Host / comptime intrinsic enum identities
-    - `200..=399`: Builtin language-item declaration anchors
+    Every privileged declaration identity (whether attached via `^anchor`
+    attribute or bound directly via `= .sym'builtin`) is represented by ONE
+    closed `BuiltinId` persisted on `DeclMeta.builtin_id` and serialized in
+    bits 8..=31 of `.flimg` declaration `flags`:
+
+    - `1..=99`   : Host / comptime intrinsic enum identities (matches Stage-0)
+    - `200..=399`: Builtin language-item declaration anchors (matches Stage-0)
+    - `400..=499`: Runtime builtin callable operations (lowered to `RawIirOp.builtin_op`)
+    - `500..=599`: Contextual `build.*` package hooks (evaluated per consumer package)
 -}
 use std.prelude.*;
 use std.sync.{Send, Sync}
@@ -12,7 +17,7 @@ use std.sync.{Send, Sync}
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
-pub enum BuiltinAttrId {
+pub enum BuiltinId {
     -- Host & Comptime Intrinsic Enum Identities (1..=99)
     host_intrinsic_scalar = 1,
     host_intrinsic_memory = 2,
@@ -166,16 +171,29 @@ pub enum BuiltinAttrId {
     lang_repeatable = 361,
     lang_nonescaping_args = 362,
     lang_returns_only = 363,
+
+    -- Runtime Builtin Callable Operations (400..=499)
+    rt_str_byte_length = 400,
+    rt_str_byte = 401,
+    rt_str_slice = 402,
+    rt_try_integer_convert = 403,
+    rt_integer_representation = 404,
+
+    -- Contextual `build.*` Package Hooks (500..=599)
+    build_mode = 500,
+    build_target = 501,
+    build_features = 502,
+    build_package_metadata = 503,
 }
 
-derive Clone, Copy, Eq, Ord, Hash, Debug for BuiltinAttrId;
+derive Clone, Copy, Eq, Ord, Hash, Debug for BuiltinId;
 
-unsafe impl Send for BuiltinAttrId {}
+unsafe impl Send for BuiltinId {}
 
-unsafe impl Sync for BuiltinAttrId {}
+unsafe impl Sync for BuiltinId {}
 
-impl BuiltinAttrId {
-    pub fn from_builtin_sym(name: str) -> ?Self {
+impl BuiltinId {
+    pub fn from_attr_sym(name: str) -> ?Self {
         name match {
             "host_intrinsic_scalar" => Self.host_intrinsic_scalar,
             "host_intrinsic_memory" => Self.host_intrinsic_memory,
@@ -326,6 +344,28 @@ impl BuiltinAttrId {
         }
     }
 
+    pub fn from_callable_sym(name: str) -> ?Self {
+        name match {
+            "str_byte_length" => Self.rt_str_byte_length,
+            "str_byte" => Self.rt_str_byte,
+            "str_slice" => Self.rt_str_slice,
+            "try_integer_convert" => Self.rt_try_integer_convert,
+            "integer_representation" => Self.rt_integer_representation,
+            "build_mode" => Self.build_mode,
+            "build_target" => Self.build_target,
+            "build_features" => Self.build_features,
+            "build_package_metadata" => Self.build_package_metadata,
+            _ => null,
+        }
+    }
+
+    pub fn from_builtin_sym(name: str) -> ?Self {
+        if Self.from_attr_sym(name) is attr? do {
+            return attr;
+        }
+        Self.from_callable_sym(name)
+    }
+
     pub pure fn code(self) -> u32 = self'bitvec.as(u32);
 
     pub fn from_code(raw: u32) -> ?Self = Self.try_from(raw);
@@ -333,6 +373,41 @@ impl BuiltinAttrId {
     pub pure fn is_intrinsic_family(self) -> bool = self.code() < 100u32;
 
     pub pure fn is_language_item(self) -> bool = self.code() >= 200u32 and self.code() < 400u32;
+
+    pub pure fn is_declaration_anchor(self) -> bool = self.code() < 400u32;
+
+    pub pure fn is_runtime_callable(self) -> bool = self.code() >= 400u32 and self.code() < 500u32;
+
+    pub pure fn is_build_hook(self) -> bool = self.code() >= 500u32 and self.code() < 600u32;
+
+    pub pure fn is_callable_or_hook(self) -> bool = self.code() >= 400u32 and self.code() < 600u32;
+
+    -- Wire opcode in `luna_body_ir.BuiltinOperation` for runtime builtin callables.
+    pub pure fn runtime_op_code(self) -> ?u32 {
+        self match {
+            .rt_str_byte_length => 39u32,
+            .rt_str_byte => 40u32,
+            .rt_str_slice => 41u32,
+            .rt_try_integer_convert => 73u32,
+            .rt_integer_representation => 341u32,
+            _ => null,
+        }
+    }
+
+    pub fn callable_sym_name(self) -> ?str {
+        self match {
+            .rt_str_byte_length => "str_byte_length",
+            .rt_str_byte => "str_byte",
+            .rt_str_slice => "str_slice",
+            .rt_try_integer_convert => "try_integer_convert",
+            .rt_integer_representation => "integer_representation",
+            .build_mode => "build_mode",
+            .build_target => "build_target",
+            .build_features => "build_features",
+            .build_package_metadata => "build_package_metadata",
+            _ => null,
+        }
+    }
 
     pub pure fn is_comptime_intrinsic_family(self) -> bool {
         self matches .comptime_intrinsic_scalar or .host_intrinsic_scalar
@@ -590,4 +665,47 @@ impl BuiltinAttrId {
             _ => null,
         }
     }
+}
+
+test builtin_id_unifies_anchors_callables_and_build_hooks {
+    let callables = [
+        BuiltinId.rt_str_byte_length,
+        .rt_str_byte,
+        .rt_str_slice,
+        .rt_try_integer_convert,
+        .rt_integer_representation,
+        .build_mode,
+        .build_target,
+        .build_features,
+        .build_package_metadata,
+    ];
+    for i in 0usize..callables.len() {
+        let id = callables[i].*;
+        let sym = id.callable_sym_name().unwrap();
+        std.panic.assert_eq(BuiltinId.from_code(id.code()), id);
+        std.panic.assert_eq(BuiltinId.from_callable_sym(sym), id);
+        std.panic.assert_eq(BuiltinId.from_builtin_sym(sym), id);
+        std.panic.assert(BuiltinId.from_attr_sym(sym).is_none());
+        std.panic.assert(not id.is_declaration_anchor());
+        std.panic.assert(id.is_callable_or_hook());
+        std.panic.assert(id.is_runtime_callable() != id.is_build_hook());
+        std.panic.assert(id.runtime_op_code().is_some() == id.is_runtime_callable());
+    }
+    let anchors = [
+        BuiltinId.host_intrinsic_scalar,
+        .host_intrinsic_x86,
+        .lang_copy,
+        .lang_eq,
+        .lang_stack_pool_receipt,
+    ];
+    for i in 0usize..anchors.len() {
+        let id = anchors[i].*;
+        std.panic.assert_eq(BuiltinId.from_code(id.code()), id);
+        std.panic.assert(id.is_declaration_anchor());
+        std.panic.assert(not id.is_callable_or_hook());
+        std.panic.assert(id.runtime_op_code().is_none());
+    }
+    std.panic.assert(BuiltinId.from_code(0u32).is_none());
+    std.panic.assert(BuiltinId.from_code(999u32).is_none());
+    std.panic.assert(BuiltinId.from_builtin_sym("BitVec").is_none());
 }
