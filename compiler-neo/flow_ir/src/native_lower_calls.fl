@@ -9,8 +9,8 @@
     Invariants:
     - Error-row ops (`err_wrap`/`err_elim`) and algebraic effect ops (`handle_scope`/
       `eff_request`/`eff_resume`) remain strictly disjoint opcodes and ABIs.
-    - Capturing/async `eff_request` increments `osdc_suspend_count` and targets
-      `flurry_ctx_switch` for Proposal 0004 static call-closure truncation.
+    - Capturing requests and their forwarding edges increment `osdc_suspend_count`.
+      Async requests return a handle without suspending the caller.
 -}
 use luna_base.{DeclId, ExtraSlice, ItemRelSpan, SymId}
 use errors.LoweringErr;
@@ -1824,6 +1824,15 @@ impl:calls FlowLowerer {
 
         let arm_ret_bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, arm_ret_ty.term());
         let is_cap = slot.abi.captures_continuation();
+        -- Only the catch formal owns the dispatcher's continuation. Other
+        -- continuation values travel in the ordinary request argument vector.
+        let catch_index: ?usize = if is_cap {
+            luna_body_ir
+                .handler_catch_index(self.fc.*.pool, slot.signature.core, slot.abi_word)
+                .ok_or(LoweringErr.InvalidLowering)!
+        } else {
+            null
+        }
         let word_argument = self.direct_argument(slot).is_some();
 
         var child =
@@ -1898,7 +1907,7 @@ impl:calls FlowLowerer {
                         .extra_word(slot.signature.core, 2usize + pi)
                         .ok_or(LoweringErr.InvalidLowering)!;
                 let term = TermId.from_raw(term_raw).ok_or(LoweringErr.InvalidLowering)!;
-                if term == TermId.ty_continuation and is_cap {
+                if catch_index == pi {
                     let k_val =
                         child.ref.emit_mem_load(crid, cont_arg, 0i32, child.ty_u64, false, span, origin);
                     child
@@ -2002,7 +2011,15 @@ impl:calls FlowLowerer {
                 let _ =
                     child
                         .ref
-                        .emit_apply_direct(crid, forward, child.ty_unit, args.as_slice(), span, origin);
+                        .emit_apply_direct(
+                            crid,
+                            forward,
+                            child.ty_unit,
+                            args.as_slice(),
+                            span,
+                            origin,
+                            .compiler_rt = true,
+                        );
                 child.ref.finish_resumption(crid, cont_arg, span, origin);
             } else {
                 child.ref.emit_runtime_trap(crid, span, origin);
@@ -4390,17 +4407,29 @@ fn partial_handler_forwarding(abi: u32, suspensions: usize) {
     let e = luna_pool.RuntimeEnvId.empty;
     let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
     let sig = fc.pool.intern(.function, 0u32, [TermId.ty_u32.raw_u32(), 0u32].as_slice()).raw_u32();
-    let pat = u.append_pattern(RawPatOp.tuple, 0u64, s).raw_u32();
+    -- The request is nullary in both cases. Only a capturing handler
+    -- receives an additional catch formal, ignored by these arms.
+    let (arm_abi, arm_sig, pat) = if abi == 2u32 {
+        let handler = [TermId.ty_u32.raw_u32(), 1u32, TermId.ty_continuation.raw_u32()];
+        let signature = fc.pool.intern(.function, 0u32, handler.as_slice()).raw_u32();
+        let role = luna_body_ir.handler_abi_word(abi, 0usize).unwrap();
+        let wild = u.append_pattern(RawPatOp.wild, 0u64, s).raw_u32();
+        let start = u.append_pattern_words([wild].as_slice());
+        let tuple = u.append_pattern(RawPatOp.tuple, luna_body_ir.pack2(1u32, start), s);
+        (role, signature, tuple.raw_u32())
+    } else {
+        (abi, sig, u.append_pattern(RawPatOp.tuple, 0u64, s).raw_u32())
+    }
     let request = [op, abi, 0u32, 0u32, sig, 0u32];
     let data = u.encode(Slice<IirInstId>.empty(), request.as_slice());
     let ask = u.append(.effect_request, data, number, e, s);
     let guard = u.append(.lit_bool, 0u64, flag, e, s);
     let inner_value = u.append(.lit_u64, 17u64, number, e, s);
-    let partial = [1u32, 1u32, op, 0u32, abi, 0u32, sig, 0u32, 1u32, pat, 1u32, 2u32, op, 0u32];
+    let partial = [1u32, 1u32, op, 0u32, arm_abi, 0u32, arm_sig, 0u32, 1u32, pat, 1u32, 2u32, op, 0u32];
     let inner_data = u.encode([ask, guard, inner_value].as_slice(), partial.as_slice());
     let inner = u.append(.effect_handle, inner_data, number, e, s);
     let answer = u.append(.lit_u64, 42u64, number, e, s);
-    let complete = [1u32, 0u32, op, 0u32, abi, u32.MAX, sig, 0u32, 1u32, pat, u32.MAX, 1u32];
+    let complete = [1u32, 0u32, op, 0u32, arm_abi, u32.MAX, arm_sig, 0u32, 1u32, pat, u32.MAX, 1u32];
     let outer_data = u.encode([inner, answer].as_slice(), complete.as_slice());
     u.root = u.append(.effect_handle, outer_data, number, e, s);
     u.non_direct_effect_verified = true;
