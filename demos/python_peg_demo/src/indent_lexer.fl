@@ -1,0 +1,322 @@
+use parser_protocol.{ParseSpan, TextLocation}
+use peg_kit.PegDiagnostic;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+pub const MARK_DEDENT: u8 = 0x1Cu8;
+pub const MARK_INDENT: u8 = 0x1Du8;
+pub const MARK_NEWLINE: u8 = 0x1Eu8;
+
+pub enum IndentLexErr {
+    InconsistentDedent,
+    MixedTabsAndSpaces,
+    UnterminatedString,
+}
+
+derive Clone, Copy, Eq, Debug for IndentLexErr;
+
+impl IndentLexErr {
+    pub pure fn message(self) -> str {
+        self match {
+            .InconsistentDedent => "unindent does not match any outer indentation level",
+            .MixedTabsAndSpaces => "inconsistent use of tabs and spaces in indentation",
+            .UnterminatedString => "unterminated string literal",
+        }
+    }
+}
+
+{-
+    Canonicalized Python byte stream with a 1-to-1 byte-offset map back to the
+    original Python source (`orig_offsets[i]` is the exact byte index in the
+    original source for byte `i` of `canonical`).
+-}
+pub struct IndentedPython
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    canonical: Vec<u8, .A = A, .allocator = allocator>,
+    orig_offsets: Vec<usize, .A = A, .allocator = allocator>,
+    source_len: usize,
+}
+
+impl IndentedPython<.A = A, .allocator = allocator>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote allocator: lift *A,
+{
+    pub spec fn canonical_view(*self) -> MemoryView = self.canonical.live_view();
+
+    pub fn as_str(*self) -> &self.canonical_view() str {
+        let s = self.canonical.as_slice();
+        unsafe { builtin.text.from_utf8_unchecked(s.ref) }
+    }
+
+    pub fn map_offset(*self, canon_pos: usize) -> usize {
+        let n = self.orig_offsets.len();
+        if n == 0usize {
+            return 0usize;
+        }
+        if canon_pos < n { self.orig_offsets.get(canon_pos).unwrap_or(self.source_len.*) } else { self.source_len.* }
+    }
+
+    pub fn map_span(*self, canon_span: ParseSpan) -> ParseSpan {
+        let s = self.map_offset(canon_span.start_byte());
+        var e = self.map_offset(canon_span.end_byte());
+        if e < s {
+            e = s;
+        }
+        if e == s and s < self.source_len.* {
+            e = s + 1usize;
+        }
+        ParseSpan.new(s, e)
+    }
+
+    pub fn map_diagnostic(*self, diag: *PegDiagnostic, orig_src: str) -> &diag.committed_rule &diag.expected &orig_src PegDiagnostic {
+        let orig_fault = self.map_span(diag.fault_span.*);
+        let orig_loc = TextLocation.at(orig_src, orig_fault.start_byte());
+        let orig_commit: ?ParseSpan = diag.committed_open_span.* match {
+            sp? => self.map_span(sp),
+            null => null,
+        }
+        let found: ?str = if orig_fault.start_byte() < orig_src.len() {
+            let end_b = if orig_fault.end_byte() <= orig_src.len() { orig_fault.end_byte() } else { orig_src.len() }
+            orig_src.slice(orig_fault.start_byte().as(u64), end_b.as(u64))
+        } else {
+            null
+        }
+        PegDiagnostic {
+            err: diag.err.*,
+            location: orig_loc,
+            fault_span: orig_fault,
+            committed_rule: diag.committed_rule.*,
+            committed_open_span: orig_commit,
+            expected: diag.expected.*,
+            expected_len: diag.expected_len.*,
+            found_slice: found,
+        }
+    }
+}
+
+fn push_mapped(
+    buf: *Vec<u8, .A = A, .allocator = allocator>,
+    offsets: *Vec<usize, .A = A, .allocator = allocator>,
+    byte: u8,
+    orig_pos: usize,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote allocator: lift *A,
+{
+    buf.try_push(byte)!;
+    offsets.try_push(orig_pos)!;
+}
+
+pure fn byte_at(source: str, idx: usize) -> u8 {
+    source.byte(idx.as(u64)).unwrap_or(0u8)
+}
+
+fn lex_python_indentation_inner(source: str) -> ![AllocErr, IndentLexErr] IndentedPython<.A = A, .allocator = allocator>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote allocator: lift *A,
+{
+    let n = source.len();
+    var out = Vec<u8, .A = A, .allocator = allocator>.new();
+    var offsets = Vec<usize, .A = A, .allocator = allocator>.new();
+    var indent_stack = Vec<usize, .A = A, .allocator = allocator>.new();
+    indent_stack.try_push(0usize)!;
+
+    var pos: usize = 0usize;
+    var paren_depth: usize = 0usize;
+    var at_line_start = true;
+    var has_stmt_tokens = false;
+
+    while pos < n {
+        if at_line_start and paren_depth == 0usize {
+            -- Scan leading indentation and detect blank/comment-only lines
+            let line_start = pos;
+            var spaces: usize = 0usize;
+            var saw_space = false;
+            var saw_tab = false;
+            while pos < n {
+                let b = byte_at(source, pos);
+                if b == 32u8 {
+                    saw_space = true;
+                    spaces += 1usize;
+                    pos += 1usize;
+                } else if b == 9u8 {
+                    saw_tab = true;
+                    spaces += 4usize;
+                    pos += 1usize;
+                } else {
+                    break;
+                }
+            }
+
+            if pos >= n {
+                break;
+            }
+            let first = byte_at(source, pos);
+            if first == 10u8 {
+                pos += 1usize;
+                continue;
+            }
+            if first == 13u8 {
+                pos += 1usize;
+                if pos < n and byte_at(source, pos) == 10u8 {
+                    pos += 1usize;
+                }
+                continue;
+            }
+            if first == 35u8 {
+                -- Comment-only line: skip without affecting indentation stack
+                while pos < n and byte_at(source, pos) != 10u8 and byte_at(source, pos) != 13u8 {
+                    pos += 1usize;
+                }
+                if pos < n and byte_at(source, pos) == 13u8 {
+                    pos += 1usize;
+                }
+                if pos < n and byte_at(source, pos) == 10u8 {
+                    pos += 1usize;
+                }
+                continue;
+            }
+            if saw_space and saw_tab {
+                return error IndentLexErr.MixedTabsAndSpaces;
+            }
+
+            let top = indent_stack.get(indent_stack.len() - 1usize).unwrap_or(0usize);
+            if spaces > top {
+                indent_stack.try_push(spaces)!;
+                push_mapped(out.ref, offsets.ref, MARK_INDENT, line_start)!;
+            } else if spaces < top {
+                while indent_stack.len() > 1usize {
+                    let cur = indent_stack.get(indent_stack.len() - 1usize).unwrap_or(0usize);
+                    break while cur <= spaces;
+                    let _ = indent_stack.pop();
+                    push_mapped(out.ref, offsets.ref, MARK_DEDENT, line_start)!;
+                }
+                let final_top = indent_stack.get(indent_stack.len() - 1usize).unwrap_or(0usize);
+                if final_top != spaces {
+                    return error IndentLexErr.InconsistentDedent;
+                }
+            }
+            at_line_start = false;
+            has_stmt_tokens = false;
+        }
+
+        let b = byte_at(source, pos);
+
+        -- Line continuation inside `()[]{}` turns newlines into spaces
+        if b == 10u8 or b == 13u8 {
+            let nl_pos = pos;
+            if b == 13u8 {
+                pos += 1usize;
+                if pos < n and byte_at(source, pos) == 10u8 {
+                    pos += 1usize;
+                }
+            } else {
+                pos += 1usize;
+            }
+            if paren_depth > 0usize {
+                push_mapped(out.ref, offsets.ref, 32u8, nl_pos)!;
+            } else {
+                if has_stmt_tokens {
+                    push_mapped(out.ref, offsets.ref, MARK_NEWLINE, nl_pos)!;
+                }
+                at_line_start = true;
+                has_stmt_tokens = false;
+            }
+            continue;
+        }
+
+        -- Inline `#` comment: preserve up to EOL so PEG `_ws` SIMD scan handles it
+        if b == 35u8 {
+            while pos < n and byte_at(source, pos) != 10u8 and byte_at(source, pos) != 13u8 {
+                push_mapped(out.ref, offsets.ref, byte_at(source, pos), pos)!;
+                pos += 1usize;
+            }
+            continue;
+        }
+
+        -- String literal `'...'` or `"..."` (preserving escapes verbatim)
+        if b == 34u8 or b == 39u8 {
+            let delim = b;
+            has_stmt_tokens = true;
+            push_mapped(out.ref, offsets.ref, b, pos)!;
+            pos += 1usize;
+            var closed = false;
+            while pos < n {
+                let sb = byte_at(source, pos);
+                if sb == 92u8 {
+                    push_mapped(out.ref, offsets.ref, sb, pos)!;
+                    pos += 1usize;
+                    if pos < n {
+                        push_mapped(out.ref, offsets.ref, byte_at(source, pos), pos)!;
+                        pos += 1usize;
+                    }
+                } else if sb == delim {
+                    push_mapped(out.ref, offsets.ref, sb, pos)!;
+                    pos += 1usize;
+                    closed = true;
+                    break;
+                } else if sb == 10u8 or sb == 13u8 {
+                    break;
+                } else {
+                    push_mapped(out.ref, offsets.ref, sb, pos)!;
+                    pos += 1usize;
+                }
+            }
+            if not closed {
+                return error IndentLexErr.UnterminatedString;
+            }
+            continue;
+        }
+
+        -- Track bracket nesting for implicit multi-line expressions
+        if b == 40u8 or b == 91u8 or b == 123u8 {
+            paren_depth += 1usize;
+        } else if (b == 41u8 or b == 93u8 or b == 125u8) and paren_depth > 0usize {
+            paren_depth -= 1usize;
+        }
+
+        if b != 32u8 and b != 9u8 {
+            has_stmt_tokens = true;
+        }
+        push_mapped(out.ref, offsets.ref, b, pos)!;
+        pos += 1usize;
+    }
+
+    -- Close any trailing statement and remaining open indentation blocks at EOF
+    if has_stmt_tokens {
+        push_mapped(out.ref, offsets.ref, MARK_NEWLINE, n)!;
+    }
+    while indent_stack.len() > 1usize {
+        let _ = indent_stack.pop();
+        push_mapped(out.ref, offsets.ref, MARK_DEDENT, n)!;
+    }
+    offsets.try_push(n)!;
+
+    IndentedPython<.A = A, .allocator = allocator> { canonical: out, orig_offsets: offsets, source_len: n }
+}
+
+pub fn lex_python_indentation(source: str) -> !DecideAllocErr(allocator) !IndentLexErr IndentedPython<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    lex_python_indentation_inner(source, .A = A, .allocator = allocator) match {
+        ok! => ok,
+        error AllocErr.OutOfMemory => deliver_alloc<allocator>(error AllocErr.OutOfMemory),
+        error AllocErr.InvalidLayout => deliver_alloc<allocator>(error AllocErr.InvalidLayout),
+        error IndentLexErr.InconsistentDedent => error IndentLexErr.InconsistentDedent,
+        error IndentLexErr.MixedTabsAndSpaces => error IndentLexErr.MixedTabsAndSpaces,
+        error IndentLexErr.UnterminatedString => error IndentLexErr.UnterminatedString,
+    }
+}

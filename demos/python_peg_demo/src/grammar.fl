@@ -1,0 +1,112 @@
+@use builtin.str.raw_aligned;
+
+{-
+    Python PEG grammar authored via Flurry's raw-aligned string macro
+    (`@builtin.str.raw_aligned { ... }`).
+
+    Structural tokens emitted by `indent_lexer`:
+    - `\x1e` : logical `NEWLINE`
+    - `\x1d` : `INDENT`
+    - `\x1c` : `DEDENT`
+
+    Curly braces inside `@raw_aligned { ... }` are written as `\x7b` / `\x7d`
+    so the raw-string delimiter scanner sees balanced braces throughout.
+-}
+pub const PYTHON_GRAMMAR =
+@raw_aligned {
+    -- Silent horizontal whitespace + `#` line comments (vectorized via `simd.lex`)
+    _ws <- ( [ \t]+ / '#' (!'\x1e' .)* )*
+
+    module <- stmt+ EOI
+
+    stmt <- compound_stmt / simple_stmt
+
+    compound_stmt <- decorated_def / func_def / class_def / if_stmt / while_stmt / for_stmt
+
+    decorated_def "decorated definition" <- decorator+ (func_def / class_def)
+    decorator "decorator" <- '@' ^ dotted_name ('(' arg_list? ')')? nl
+
+    func_def "function definition" <- 'def' !id_c ^ name:ident '(' param_list? ')' ('->' ret:expr)? ':' suite
+    class_def "class definition" <- 'class' !id_c ^ name:ident ('(' arg_list? ')')? ':' suite
+
+    if_stmt "if statement" <- 'if' !id_c ^ cond:expr ':' suite elif_clause* else_clause?
+    elif_clause "elif clause" <- 'elif' !id_c ^ cond:expr ':' suite
+    else_clause "else clause" <- 'else' !id_c ^ ':' suite
+
+    while_stmt "while loop" <- 'while' !id_c ^ cond:expr ':' suite else_clause?
+    for_stmt "for loop" <- 'for' !id_c ^ target:target_list 'in' !id_c iter:expr ':' suite else_clause?
+
+    suite "indented suite" <- nl indent stmt+ dedent / simple_stmt
+
+    simple_stmt <- small_stmt (';' small_stmt)* ';'? nl
+    small_stmt <- return_stmt / import_stmt / from_import_stmt / pass_stmt / break_stmt / continue_stmt / aug_assign_stmt / assign_stmt / expr_stmt
+
+    return_stmt "return statement" <- 'return' !id_c expr_list?
+    pass_stmt <- 'pass' !id_c
+    break_stmt <- 'break' !id_c
+    continue_stmt <- 'continue' !id_c
+
+    import_stmt "import statement" <- 'import' !id_c ^ import_item (',' import_item)*
+    import_item <- dotted_name ('as' !id_c ident)?
+    from_import_stmt "from-import statement" <- 'from' !id_c ^ dotted_name 'import' !id_c ('*' / import_name (',' import_name)*)
+    import_name <- ident ('as' !id_c ident)?
+
+    aug_assign_stmt "augmented assignment" <- postfix_expr aug_op ^ expr
+    @aug_op <- '+=' / '-=' / '*=' / '//=' / '/=' / '%=' / '**='
+    assign_stmt "assignment" <- postfix_expr (':' expr)? '=' !'=' expr
+    expr_stmt <- expr
+
+    param_list <- param (',' param)* ','?
+    param "parameter" <- ('**' / '*')? name:ident (':' ty:expr)? ('=' default:expr)?
+    arg_list <- arg (',' arg)* ','?
+    arg <- kw_arg / star_arg / expr
+    kw_arg <- name:ident '=' !'=' value:expr
+    star_arg <- ('**' / '*') expr
+    target_list <- ident (',' ident)*
+    dotted_name <- ident ('.' ident)*
+    expr_list <- expr (',' expr)* ','?
+
+    -- Full Python expression precedence via flat iterative `@climb`
+    expr "expression" <- @climb(postfix_expr) {
+        10 left:    'or' !id_c,
+        20 left:    'and' !id_c,
+        30 prefix:  'not' !id_c,
+        40 left:    '==' / '!=' / '<=' / '>=' / '<' / '>' / ('not' !id_c 'in' !id_c) / 'in' !id_c / ('is' !id_c 'not' !id_c) / 'is' !id_c,
+        50 left:    '|',
+        60 left:    '^',
+        70 left:    '&',
+        80 left:    '<<' / '>>',
+        90 left:    '+' / '-',
+        100 left:   '//' / '*' / '/' / '%' / '@',
+        110 prefix: '+' / '-' / '~',
+        120 right:  '**',
+    }
+
+    postfix_expr <- primary (call_suffix / index_suffix / attr_suffix)*
+    call_suffix "call arguments" <- '(' ^ arg_list? ')'
+    index_suffix "subscript" <- '[' ^ slice_item (',' slice_item)* ']'
+    slice_item <- expr? ':' expr? (':' expr?)? / expr
+    attr_suffix <- '.' ^ ident
+
+    primary <- paren_expr / list_lit / dict_lit / fstring_lit / string_lit / float_lit / int_lit / bool_lit / none_lit / ident
+    paren_expr "parenthesized expression" <- '(' ^ (expr (',' expr)* ','?)? ')'
+    list_lit "list literal" <- '[' ^ (expr (',' expr)* ','?)? ']'
+    dict_lit "dict literal" <- '\x7b' ^ (dict_entry (',' dict_entry)* ','?)? '\x7d'
+    dict_entry <- expr ':' ^ expr
+
+    @nl "end of line" <- '\x1e'
+    @indent "indented block" <- '\x1d'
+    @dedent "dedent" <- '\x1c'
+
+    -- Keyword cluster (compiled to `staged_lookup.pext_hash` O(1) lookup)
+    @keyword <- 'False' !id_c / 'None' !id_c / 'True' !id_c / 'and' !id_c / 'as' !id_c / 'break' !id_c / 'class' !id_c / 'continue' !id_c / 'def' !id_c / 'elif' !id_c / 'else' !id_c / 'for' !id_c / 'from' !id_c / 'if' !id_c / 'import' !id_c / 'in' !id_c / 'is' !id_c / 'not' !id_c / 'or' !id_c / 'pass' !id_c / 'return' !id_c / 'while' !id_c
+
+    @ident "identifier" <- !keyword [a-zA-Z_][a-zA-Z0-9_]*
+    @id_c <- [a-zA-Z0-9_]
+    @bool_lit <- ('True' / 'False') !id_c
+    @none_lit <- 'None' !id_c
+    @float_lit <- [0-9]+ '.' [0-9]+ ([eE] [+-]? [0-9]+)?
+    @int_lit <- '0x' [0-9a-fA-F_]+ / '0b' [01_]+ / [0-9][0-9_]*
+    @fstring_lit <- ('f' / 'F') ('"' ([^"\\\x00-\x1f]+ / '\\' .)* '"' / "'" ([^'\\\x00-\x1f]+ / '\\' .)* "'")
+    @string_lit <- '"' ([^"\\\x00-\x1f]+ / '\\' .)* '"' / "'" ([^'\\\x00-\x1f]+ / '\\' .)* "'"
+};

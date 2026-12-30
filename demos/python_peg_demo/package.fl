@@ -1,0 +1,14 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.demos",
+    name: "python_peg_demo",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        peg_kit: { path: "../../packages/peg_kit" },
+        parser_protocol: { namespace: "lang.flurry", path: "../../ecosystem/parser_protocol" },
+        source_map: { path: "../../packages/source_map" },
+        diagnostic: { path: "../../packages/diagnostic" },
+    },
+}

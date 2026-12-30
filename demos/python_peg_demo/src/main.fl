@@ -1,0 +1,338 @@
+@use builtin.str.raw_aligned;
+
+use diagnostic.Config;
+use grammar.PYTHON_GRAMMAR;
+use indent_lexer.{IndentLexErr, IndentedPython, lex_python_indentation}
+use peg_kit.{PegDoc, PegErr, PegNodeId, diagnose_peg, is_peg_match, parse_peg_doc, peg_is_valid, peg_opt_summary}
+use source_map.SourceMap;
+use std.prelude.*;
+
+const SAMPLE_PYTHON_PROGRAM =
+@raw_aligned {
+    # Real multi-line indented Python showcase
+    import math
+    from collections import deque as Queue
+
+    @cached(maxsize=128)
+    class Vector2D(BaseModel):
+        def __init__(self, x: float, y: float = 0.0) -> None:
+            self.x = x
+            self.y = y
+
+        def norm_sq(self) -> float:
+            # Precedence test: unary, power, multiplication, addition
+            return self.x ** 2 + self.y ** 2
+
+        def describe(self, label: str = "vec") -> str:
+            if self.x == 0 and self.y == 0:
+                return f"{label}: origin"
+            elif self.x > 0 or not self.y < 0:
+                return f"{label}: ({self.x}, {self.y})"
+            else:
+                return "negative"
+
+    def compute(items: list, limit: int = 10) -> dict:
+        total = 0
+        window = items[1:limit]
+        for item in window:
+            if item <= 0:
+                continue
+            total += item * 2 + 1
+            if total >= 100:
+                break
+        while total > 50:
+            total -= 5
+        return {"total": total, "items": [1, 2, 3], "ok": True, "extra": None}
+};
+
+const BAD_DEF_MISSING_COLON =
+@raw_aligned {
+    def compute(x: int, y: int) -> int
+        return x + y
+};
+
+const BAD_UNCLOSED_PAREN =
+@raw_aligned {
+    def area(r: float) -> float:
+        return 3.14 * (r ** 2 + 1
+};
+
+fn write_indent(out: *String, depth: usize) {
+    var i: usize = 0usize;
+    while i < depth {
+        out.push_str("  ");
+        i += 1usize;
+    }
+}
+
+fn format_cst_summary(doc: *PegDoc, node: PegNodeId, canon: str, depth: usize, max_depth: usize, out: *String) {
+    let rname = doc.rule_name(node).unwrap_or("?");
+
+    -- Show structural statements, definitions, and climb expressions concisely
+    let interesting =
+        rname == "module"
+            or rname == "decorated_def"
+            or rname == "decorator"
+            or rname == "class_def"
+            or rname == "func_def"
+            or rname == "if_stmt"
+            or rname == "elif_clause"
+            or rname == "else_clause"
+            or rname == "for_stmt"
+            or rname == "while_stmt"
+            or rname == "return_stmt"
+            or rname == "import_stmt"
+            or rname == "from_import_stmt"
+            or rname == "aug_assign_stmt"
+            or rname == "assign_stmt"
+            or rname == "param"
+            or doc.is_climb_infix(node)
+            or doc.is_climb_prefix(node);
+
+    if interesting and depth <= max_depth {
+        write_indent(out, depth);
+        if doc.is_climb_infix(node) {
+            out.push_str("climb_infix(");
+            let kids = doc.children(node);
+            if kids.len() >= 2usize {
+                let op_id = kids.get(1usize).unwrap();
+                out.push_str(doc.text(op_id, canon).unwrap_or("?"));
+            }
+            out.push_str(")");
+        } else if doc.is_climb_prefix(node) {
+            out.push_str("climb_prefix(");
+            let kids = doc.children(node);
+            if kids.len() >= 1usize {
+                let op_id = kids.get(0usize).unwrap();
+                out.push_str(doc.text(op_id, canon).unwrap_or("?"));
+            }
+            out.push_str(")");
+        } else {
+            out.push_str(rname);
+            if doc.field_by_name(node, "name") is name_id? do {
+                out.push_str(" name=");
+                out.push_str(doc.text(name_id, canon).unwrap_or("?"));
+            }
+        }
+        out.push_str("\n");
+    }
+
+    let next_depth = if interesting { depth + 1usize } else { depth }
+    let kids = doc.children(node);
+    var i: usize = 0usize;
+    while i < kids.len() {
+        if kids.get(i) is cid? do {
+            format_cst_summary(doc, cid, canon, next_depth, max_depth, out);
+        }
+        i += 1usize;
+    }
+}
+
+fn render_python_error(filename: str, orig_src: str) -> String {
+    let lexed = lex_python_indentation(orig_src)! {
+        e => {
+            var s = String.new();
+            s.push_str("IndentLexErr: ");
+            s.push_str(e.message());
+            return s;
+        },
+    }
+    let diag? = diagnose_peg(PYTHON_GRAMMAR, lexed.ref.as_str()) else {
+        var ok = String.new();
+        ok.push_str("(no syntax error)");
+        return ok;
+    }
+    let mapped = lexed.ref.map_diagnostic(diag.ref, orig_src);
+    var sources = SourceMap.new();
+    let fid = sources.add(filename, orig_src);
+    mapped.ref.render_report(sources.ref, fid, .config = Config.new(.color = .never, .char_set = .ascii, .index_type = .byte))
+}
+
+pub fn main() {
+    var stdout = std.io.stdout();
+    const opt = peg_opt_summary(PYTHON_GRAMMAR);
+
+    let _ = stdout.write_str("=== Python Parser PEG Demo (packages/peg_kit) ===\n");
+    let header =
+        std
+            .fmt
+            .format(
+                "Compile-time optimizations: simd_neg={}, byte_class_runs={}, swar_lits={}, pext_kw_clusters={}, disjoint_choices={}, climb_loops={}\n\n",
+                opt.simd_neg_count,
+                opt.byte_class_run_count,
+                opt.swar_literal_count,
+                opt.keyword_cluster_count,
+                opt.disjoint_choice_count,
+                opt.climb_count,
+            );
+    let _ = stdout.write_str(header.as_str());
+
+    -- 1. Parse real multi-line indented Python program into 16B flat-arena `PegDoc`
+    let lexed = lex_python_indentation(SAMPLE_PYTHON_PROGRAM)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let doc = parse_peg_doc(PYTHON_GRAMMAR, lexed.ref.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let stats = std.fmt.format("Parsed Python module successfully: {} CST nodes (16B each).\n\n", doc.node_count());
+    let _ = stdout.write_str(stats.as_str());
+
+    var tree_out = String.new();
+    if doc.root_id() is root? do {
+        format_cst_summary(doc.ref, root, lexed.ref.as_str(), 0usize, 4usize, tree_out.ref);
+    }
+    let _ = stdout.write_str("CST Structural Overview:\n");
+    let _ = stdout.write_str(tree_out.as_str());
+
+    -- 2. Render Ariadne multi-label syntax error reports against original Python source
+    let _ = stdout.write_str("\n--- Diagnostic Demo 1: Missing ':' in function definition ---\n");
+    let rep1 = render_python_error("compute.py", BAD_DEF_MISSING_COLON);
+    let _ = stdout.write_str(rep1.as_str());
+
+    let _ = stdout.write_str("\n--- Diagnostic Demo 2: Unclosed '(' after `^` cut ---\n");
+    let rep2 = render_python_error("geometry.py", BAD_UNCLOSED_PAREN);
+    let _ = stdout.write_str(rep2.as_str());
+}
+
+-- ============================================================================
+-- Tests
+-- ============================================================================
+fn expect(cond: bool) {
+    if not cond {
+        builtin.control.runtime_abort();
+    }
+}
+
+fn find_first_climb_infix(doc: *PegDoc, node: PegNodeId) -> ?PegNodeId {
+    return node while doc.is_climb_infix(node);
+    let kids = doc.children(node);
+    var i: usize = 0usize;
+    while i < kids.len() {
+        if kids.get(i) is cid? do {
+            if find_first_climb_infix(doc, cid) is found? do {
+                return found;
+            }
+        }
+        i += 1usize;
+    }
+    null
+}
+
+test python_grammar_is_valid_and_optimized {
+    const valid = peg_is_valid(PYTHON_GRAMMAR);
+    expect(valid);
+
+    const opt = peg_opt_summary(PYTHON_GRAMMAR);
+    expect(opt.simd_neg_count >= 2usize);
+    expect(opt.byte_class_run_count >= 2usize);
+    expect(opt.swar_literal_count >= 2usize);
+    expect(opt.keyword_cluster_count >= 1usize);
+    expect(opt.climb_count >= 1usize);
+}
+
+test python_full_module_parse_and_named_fields {
+    let lexed = lex_python_indentation(SAMPLE_PYTHON_PROGRAM)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let canon = lexed.ref.as_str();
+    expect(is_peg_match(PYTHON_GRAMMAR, canon));
+
+    let doc = parse_peg_doc(PYTHON_GRAMMAR, canon)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let root = doc.root_id().unwrap();
+    expect(doc.rule_name(root).unwrap_or("") == "module");
+    expect(doc.node_count() >= 100usize);
+
+    var summary = String.new();
+    format_cst_summary(doc.ref, root, canon, 0usize, 4usize, summary.ref);
+    expect(summary.as_str().contains("class_def name=Vector2D"));
+    expect(summary.as_str().contains("func_def name=__init__"));
+    expect(summary.as_str().contains("func_def name=norm_sq"));
+    expect(summary.as_str().contains("func_def name=describe"));
+    expect(summary.as_str().contains("func_def name=compute"));
+}
+
+test python_climb_precedence_and_multiline_parens {
+    -- Verify `1 + 2 * 3 ** 2` parses as `1 + (2 * (3 ** 2))`
+    let expr_src = "x = 1 + 2 * 3 ** 2\n";
+    let lex1 = lex_python_indentation(expr_src)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let c1 = lex1.ref.as_str();
+    let doc1 = parse_peg_doc(PYTHON_GRAMMAR, c1)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let add = find_first_climb_infix(doc1.ref, doc1.root_id().unwrap()).unwrap();
+    let add_kids = doc1.children(add);
+    expect(doc1.text(add_kids.get(0usize).unwrap(), c1).unwrap_or("") == "1");
+    expect(doc1.text(add_kids.get(1usize).unwrap(), c1).unwrap_or("") == "+");
+    let mul = add_kids.get(2usize).unwrap();
+    expect(doc1.is_climb_infix(mul));
+    let mul_kids = doc1.children(mul);
+    expect(doc1.text(mul_kids.get(0usize).unwrap(), c1).unwrap_or("") == "2");
+    expect(doc1.text(mul_kids.get(1usize).unwrap(), c1).unwrap_or("") == "*");
+    let pow = mul_kids.get(2usize).unwrap();
+    expect(doc1.is_climb_infix(pow));
+    let pow_kids = doc1.children(pow);
+    expect(doc1.text(pow_kids.get(0usize).unwrap(), c1).unwrap_or("") == "3");
+    expect(doc1.text(pow_kids.get(1usize).unwrap(), c1).unwrap_or("") == "**");
+    expect(doc1.text(pow_kids.get(2usize).unwrap(), c1).unwrap_or("") == "2");
+
+    -- Verify logical precedence `not a and b or c` parses as `((not a) and b) or c`
+    let logic_src = "flag = not a and b or c\n";
+    let lex2 = lex_python_indentation(logic_src)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let c2 = lex2.ref.as_str();
+    let doc2 = parse_peg_doc(PYTHON_GRAMMAR, c2)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let or_node = find_first_climb_infix(doc2.ref, doc2.root_id().unwrap()).unwrap();
+    let or_kids = doc2.children(or_node);
+    expect(doc2.text(or_kids.get(1usize).unwrap(), c2).unwrap_or("") == "or");
+    expect(doc2.text(or_kids.get(2usize).unwrap(), c2).unwrap_or("") == "c");
+    let and_node = or_kids.get(0usize).unwrap();
+    expect(doc2.is_climb_infix(and_node));
+    let and_kids = doc2.children(and_node);
+    expect(doc2.text(and_kids.get(1usize).unwrap(), c2).unwrap_or("") == "and");
+    expect(doc2.is_climb_prefix(and_kids.get(0usize).unwrap()));
+
+    -- Multi-line parenthesized call + dict + list literals
+    let multi =
+@raw_aligned {
+        result = call(
+            alpha,
+            beta=1 + 2,
+        )
+        mapping = {
+            "a": [1, 2, 3],
+            "b": items[0:5:2],
+        }
+    };
+    let lex3 = lex_python_indentation(multi)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    expect(is_peg_match(PYTHON_GRAMMAR, lex3.ref.as_str()));
+}
+
+test python_indentation_errors_and_ariadne_diagnostics {
+    -- Indentation lexer catches inconsistent dedent
+    let bad_indent = "if True:\n    x = 1\n  y = 2\n";
+    let bad_res = lex_python_indentation(bad_indent);
+    expect(bad_res matches error IndentLexErr.InconsistentDedent);
+
+    -- Missing `:` after `def compute(...) -> int` reports exact original line & committed `def`
+    let rep1 = render_python_error("compute.py", BAD_DEF_MISSING_COLON);
+    expect(rep1.as_str().contains("compute.py"));
+    expect(rep1.as_str().contains("function definition"));
+    expect(rep1.as_str().contains("expected ':'"));
+    expect(rep1.as_str().contains("committed here"));
+
+    -- Unclosed `(` commits via `^` and points to both the opening `(` and missing `)`
+    let rep2 = render_python_error("geometry.py", BAD_UNCLOSED_PAREN);
+    expect(rep2.as_str().contains("geometry.py"));
+    expect(rep2.as_str().contains("parenthesized expression"));
+    expect(rep2.as_str().contains("expected ')'"));
+    expect(rep2.as_str().contains("committed here"));
+}
