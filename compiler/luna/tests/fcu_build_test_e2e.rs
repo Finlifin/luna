@@ -4,7 +4,7 @@
 //!
 //! 1. `hello_std_native`: Real Flurry program using `std.prelude.*` (`println`, `Vec`, `String`,
 //!    `DefaultAllocator`) built via `build_path_fcu`, executed natively, verifying exact stdout & exit 0.
-//! 2. `soa_kit_tests_native`: Real `packages/soa_kit` (7/7 tests) built & executed natively via
+//! 2. `soa_kit_tests_native`: Real `packages/soa_kit` built & executed natively via
 //!    `test_path_fcu` against real `library/` sysroot.
 //! 3. `json_kit_tests_native`: Real `packages/json_kit` (25/25 tests) built & executed natively via
 //!    `test_path_fcu`, PLUS warm re-run after editing 1 test proving `.flobj` + `.so` cache reuse!
@@ -159,11 +159,30 @@ fn soa_kit_tests_native() {
         }
     }
 
-    assert_eq!(report.total_tests, 10, "soa_kit must have 10 tests");
-    assert_eq!(
-        report.passed_tests, 10,
-        "all 10/10 soa_kit tests must pass natively"
-    );
+    let expected = [
+        "column_reads_preserve_the_allocator_state",
+        "soa_allocation_counts_column_padding_once_per_block",
+        "soa_cache_locality_benchmark",
+        "soa_drops_whole_rows_and_reverse_fields",
+        "soa_gathered_rows_keep_their_external_targets",
+        "soa_generated_column_names_beyond_sixteen",
+        "soa_layout_overflow_preserves_live_rows",
+        "soa_tuple_vec_arities_and_fixed_buffer_oom",
+        "soa_tuple_vec_columns_and_struct_of_tuple",
+        "soa_tuple_vec_non_copy_drop_and_arena",
+        "soa_vec_arena_allocator_and_fixed_buffer_oom",
+        "soa_vec_non_copy_strings_zst_and_drop_safety",
+        "soa_vec_struct_layout_and_columns",
+    ];
+    let mut executed: Vec<_> = report
+        .cases
+        .iter()
+        .map(|case| case.name.rsplit('.').next().unwrap())
+        .collect();
+    executed.sort_unstable();
+    assert_eq!(executed, expected);
+    assert_eq!(report.total_tests, expected.len());
+    assert_eq!(report.passed_tests, expected.len());
     assert_eq!(report.failed_tests, 0);
 }
 
