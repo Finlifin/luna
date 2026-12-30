@@ -133,48 +133,70 @@ pub struct Instance {
 
 derive Clone, Copy, Eq, Debug for Instance;
 
+-- Preserve first-occurrence order across arguments and quote parameters.
+-- Small environments need only the vector. A wide signature builds its
+-- lookup table once, without changing the order used for caller delivery.
+const INLINE_ORIGINS: usize = 8usize;
+
+struct Origins {
+    atoms: Vec<RuntimeAtom> = Vec<RuntimeAtom>.new(),
+    indices: HashMap<RuntimeAtom, usize> = HashMap<RuntimeAtom, usize>.new(),
+}
+
+impl Origins {
+    fn position(*self, atom: RuntimeAtom, existing: bool) -> !MonoErr usize {
+        let n = self.atoms.len();
+        if n <= INLINE_ORIGINS {
+            for i in 0usize..n {
+                return i while self.atoms.get(i) == atom;
+            }
+        } else if self.indices.get(atom) is index? do {
+            return index;
+        }
+        return error MonoErr.DanglingEnvironment while existing;
+        if n == INLINE_ORIGINS {
+            for i in 0usize..n {
+                let _ = self.indices.insert(self.atoms.get(i).unwrap(), i);
+            }
+        }
+        if n >= INLINE_ORIGINS {
+            let _ = self.indices.insert(atom, n);
+        }
+        self.atoms.push(atom);
+        n
+    }
+}
+
 struct Shape {
     decl: DeclId,
-    atoms: Vec<RuntimeAtom> = Vec<RuntimeAtom>.new(),
+    origins: Origins = Origins {},
     physical: Vec<TypeRef> = Vec<TypeRef>.new(),
     has_value: bool = false,
 }
 
 impl Shape {
+    fn bind_origin(*self, atom: RuntimeAtom, existing: bool) -> !MonoErr RuntimeAtom {
+        return atom while atom.is_global();
+        let index = self.origins.position(atom, existing)!;
+        RuntimeAtom {
+            kind: .rigid_param,
+            payload_a: self.decl.*.raw_u32(),
+            payload_b: index.as(u32),
+        }
+    }
+
     fn normalize(
         *self,
         env: RuntimeEnvId,
         .existing: bool = false,
     ) -> !MonoErr RuntimeEnvId where quote fc: *Fcu {
+        return env while env.is_empty();
         let pool = fc.pool;
         return error MonoErr.DanglingEnvironment while not pool.has_env(env);
-        var result = Vec<RuntimeAtom>.new();
-
-        for i in 0usize..pool.env_len(env) {
-            let atom = pool.env_atom(env, i).unwrap();
-            if atom.is_global() {
-                result.push(atom);
-                continue;
-            }
-
-            var index = 0usize;
-            while index < self.atoms.len() and self.atoms.get(index) != atom {
-                index += 1usize;
-            }
-
-            if index == self.atoms.len() {
-                return error MonoErr.DanglingEnvironment while existing;
-                self.atoms.push(atom);
-            }
-
-            result
-                .push(
-                    RuntimeAtom {
-                        kind: .rigid_param,
-                        payload_a: self.decl.*.raw_u32(),
-                        payload_b: index.as(u32),
-                    },
-                );
+        let count = pool.env_len(env);
+        var result = Vec<RuntimeAtom>.with_capacity(count);
+        for i in 0usize..count {
+            result.push(self.bind_origin(pool.env_atom(env, i).unwrap(), existing)!);
         }
         pool.intern_env(result.as_slice())
     }
@@ -191,14 +213,14 @@ impl Shape {
         var folded = t;
         for i in 0usize..n {
             continue while not pool.env_atom(t.env, i).unwrap().is_global();
-            var inputs = Vec<RuntimeAtom>.new();
+            var inputs = Origins {}
             for j in 0usize..n {
                 let atom = pool.env_atom(t.env, j).unwrap();
-                if not atom.is_global() and not inputs.as_slice().contains(atom.ref) {
-                    inputs.push(atom);
+                if not atom.is_global() {
+                    let _ = inputs.position(atom, false)!;
                 }
             }
-            folded = pool.try_rebase_runtime(t, inputs.as_slice())! {
+            folded = pool.try_rebase_runtime(t, inputs.atoms.as_slice())! {
                 _ => return error MonoErr.InvalidArgument,
             }
             break;
@@ -420,7 +442,7 @@ fn physical_with_facts(
         env_hash(abi.ref, fc.pool, args[i].env.*);
     }
 
-    abi.write_u64(shape.atoms.len().as(u64));
+    abi.write_u64(shape.origins.atoms.len().as(u64));
     for i in 0usize..shape.physical.len() {
         let carrier = shape.physical.get(i).unwrap();
         abi_term(abi.ref, fc.pool, carrier.core, erase);
@@ -440,7 +462,7 @@ fn physical_with_facts(
         facts.witness_dispatch
     }
     let kind: EnvAbiKind = when {
-        shape.atoms.is_empty() => .empty_env,
+        shape.origins.atoms.is_empty() => .empty_env,
         shape.has_value.* => .value_slots,
         else => .pointer_slots,
     }
@@ -464,6 +486,15 @@ struct CallerLink {
 
 derive Clone, Copy for CallerLink;
 
+-- The logical key has exactly one location. A physical cache hit owns
+-- no local delivery range and must never become a caller in this queue.
+enum InstanceSlot {
+    queued(usize),
+    cached(usize),
+}
+
+derive Clone, Copy for InstanceSlot;
+
 pub struct MonoQueue where quote fc: *Fcu {
     impl use discovery.expansion;
 
@@ -475,11 +506,11 @@ pub struct MonoQueue where quote fc: *Fcu {
     slots: Vec<TypeRef> = Vec<TypeRef>.new(),
     lists: HashMap<Digest128, ExtraSlice> = HashMap<Digest128, ExtraSlice>.new(),
     shapes: HashMap<Digest128, RuntimeEnvShapeId> = HashMap<Digest128, RuntimeEnvShapeId>.new(),
-    seen: HashMap<MonoKey, usize> = HashMap<MonoKey, usize>.new(),
+    seen: HashMap<MonoKey, InstanceSlot> = HashMap<MonoKey, InstanceSlot>.new(),
+    last_caller: ?usize = null,
     heights: HashMap<TermId, usize> = HashMap<TermId, usize>.new(),
     body_facts: HashMap<DeclId, DeclMonoFacts> = HashMap<DeclId, DeclMonoFacts>.new(),
     skipped: Vec<Instance> = Vec<Instance>.new(),
-    seen_skipped: HashMap<MonoKey, usize> = HashMap<MonoKey, usize>.new(),
     skip_physical: HashMap<PhysicalCodegenKey, u8> = HashMap<PhysicalCodegenKey, u8>.new(),
     limit: usize,
 }
@@ -532,7 +563,6 @@ impl MonoQueue<fc> where quote fc: *Fcu {
             self.heights.buffer(),
             self.body_facts.buffer(),
             self.skipped.buffer(),
-            self.seen_skipped.buffer(),
             self.skip_physical.buffer(),
         );
 
@@ -656,6 +686,18 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         }
     }
 
+    -- Calls from a single lowered body are usually contiguous. The index
+    -- stays valid when the queue grows. Compare the complete logical key,
+    -- since even instances sharing one physical ABI can differ in authority.
+    fn caller_index(*self, key: MonoKey) -> ?usize {
+        if self.last_caller.* is index? do {
+            return index while self.pending[index].key.* == key;
+        }
+        let .queued(index)? = self.seen.get(key) else { return null; }
+        self.last_caller.* = index;
+        index
+    }
+
     fn enqueue(
         *self,
         body: *BodyIr,
@@ -667,7 +709,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         .carriers: ?Slice<TypeRef> = null,
         .origins: ?*Vec<RuntimeAtom> = null,
     ) -> !MonoErr Instance {
-        let instance =
+        let slot =
             self
                 .intern_instance(
                     body,
@@ -679,22 +721,22 @@ impl MonoQueue<fc> where quote fc: *Fcu {
                     .carriers = carriers,
                     .origins = origins,
                 )!;
-        let child? = self.seen.get(instance.key) else { return instance; }
-        while self.caller_heads.len() <= child {
-            self.caller_heads.push(null);
+        let child = slot match {
+            .queued(index) => index,
+            .cached(index) => return self.skipped.get(index).unwrap(),
         }
-        let from = if parent is p? do { self.seen.get(p.key) } else { null }
+        let from = if parent is p? do { self.caller_index(p.key) } else { null }
         let link = CallerLink { caller: from, previous: self.caller_heads.get(child).unwrap() }
         self.caller_heads.set(child, self.callers.len());
         self.callers.push(link);
-        instance
+        self.pending.get(child).unwrap()
     }
 
     -- A root or an untracked (e.g. dynamic) caller cannot discharge an
     -- access obligation. Preserve that edge even alongside known calls.
     pub fn incoming(*self, key: MonoKey) -> Vec<?MonoKey> {
         var out = Vec<?MonoKey>.new();
-        let child? = self.seen.get(key) else { return out; }
+        let .queued(child)? = self.seen.get(key) else { return out; }
         var head = self.caller_heads.get(child).unwrap_or(null);
         while head is row? do {
             let link = self.callers.get(row).unwrap();
@@ -715,6 +757,21 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         return error MonoErr.RecursionLimitExceeded while depth > MAX_MONO_TYPE_DEPTH;
     }
 
+    fn record_cached(*self, row: Instance) -> InstanceSlot {
+        let slot = InstanceSlot.cached(self.skipped.len());
+        let _ = self.seen.insert(row.key, slot);
+        self.skipped.push(row);
+        slot
+    }
+
+    fn record_pending(*self, row: Instance) -> InstanceSlot {
+        let slot = InstanceSlot.queued(self.pending.len());
+        let _ = self.seen.insert(row.key, slot);
+        self.pending.push(row);
+        self.caller_heads.push(null);
+        slot
+    }
+
     fn intern_instance(
         *self,
         body: *BodyIr,
@@ -725,7 +782,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         .receiver: ?MethodReceiver = null,
         .carriers: ?Slice<TypeRef> = null,
         .origins: ?*Vec<RuntimeAtom> = null,
-    ) -> !MonoErr Instance {
+    ) -> !MonoErr InstanceSlot {
         let decl = body.owner.*;
 
         -- Zero-allocation fast path for plain monomorphic calls (no type args,
@@ -743,11 +800,8 @@ impl MonoQueue<fc> where quote fc: *Fcu {
                 type_args: ExtraSlice.EMPTY,
                 env_shape: RuntimeEnvShapeId.empty,
             }
-            if self.seen.get(key) is i? do {
-                return self.pending.get(i).unwrap();
-            }
-            if self.seen_skipped.get(key) is i? do {
-                return self.skipped.get(i).unwrap();
+            if self.seen.get(key) is slot? do {
+                return slot;
             }
             let (facts, store_facts) = if self.body_facts.get(decl) is cached? do {
                 (cached, false)
@@ -766,14 +820,10 @@ impl MonoQueue<fc> where quote fc: *Fcu {
                 runtime: RuntimeEnvId.empty,
             }
             if not self.skip_physical.is_empty() and self.skip_physical.contains_key(phys) {
-                let _ = self.seen_skipped.insert(key, self.skipped.len());
-                self.skipped.push(row);
-                return row;
+                return self.record_cached(row);
             }
             return error MonoErr.InstanceBudgetExceeded while self.pending.len() >= self.limit.*;
-            let _ = self.seen.insert(key, self.pending.len());
-            self.pending.push(row);
-            return row;
+            return self.record_pending(row);
         }
 
         -- Fast path for env-free generic calls (no runtime env atoms on args,
@@ -801,11 +851,8 @@ impl MonoQueue<fc> where quote fc: *Fcu {
                 type_args: self.intern_list(inputs)!,
                 env_shape: RuntimeEnvShapeId.empty,
             }
-            if self.seen.get(key) is i? do {
-                return self.pending.get(i).unwrap();
-            }
-            if self.seen_skipped.get(key) is i? do {
-                return self.skipped.get(i).unwrap();
+            if self.seen.get(key) is slot? do {
+                return slot;
             }
             let (facts, store_facts) = if self.body_facts.get(decl) is cached? do {
                 (cached, false)
@@ -830,14 +877,10 @@ impl MonoQueue<fc> where quote fc: *Fcu {
                 runtime: RuntimeEnvId.empty,
             }
             if not self.skip_physical.is_empty() and self.skip_physical.contains_key(phys) {
-                let _ = self.seen_skipped.insert(key, self.skipped.len());
-                self.skipped.push(row);
-                return row;
+                return self.record_cached(row);
             }
             return error MonoErr.InstanceBudgetExceeded while self.pending.len() >= self.limit.*;
-            let _ = self.seen.insert(key, self.pending.len());
-            self.pending.push(row);
-            return row;
+            return self.record_pending(row);
         }
 
         var shape = Shape { decl: decl }
@@ -858,7 +901,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
             binding = (r.iface, subject);
         }
 
-        let type_carriers = shape.atoms.len().as(u32);
+        let type_carriers = shape.origins.atoms.len().as(u32);
         let params = body.env_params_slice();
         return error MonoErr.DanglingEnvironment while not env.is_empty()
             and params.len() != fc.pool.env_len(env);
@@ -872,23 +915,27 @@ impl MonoQueue<fc> where quote fc: *Fcu {
                 } else {
                     fc.pool.env_atom(env, i).ok_or(MonoErr.DanglingEnvironment)!
                 }
-                atoms.push(atom);
+                atoms.push(shape.bind_origin(atom, false)!);
             }
-            let actual = fc.pool.intern_env(atoms.as_slice());
-            shape.normalize<fc>(actual)!
+            fc.pool.intern_env(atoms.as_slice())
         }
 
         -- A carrier can depend on other arguments of this same call. Rename
         -- outer origins only after all supplied slots are known. Never add a
         -- physical argument without a matching delivery at the call site.
-        for i in 0usize..shape.atoms.len() {
-            let atom = shape.atoms.get(i).unwrap();
+        -- New quote slots appear in increasing first-use order. Skip
+        -- globals and aliases once instead of restarting for each slot.
+        var param_index = 0usize;
+        for i in 0usize..shape.origins.atoms.len() {
+            let atom = shape.origins.atoms.get(i).unwrap();
             if i >= type_carriers.as(usize) {
-                var j = 0usize;
-                while j < atoms.len() and atoms.get(j) != atom {
-                    j += 1usize;
+                while param_index < atoms.len() {
+                    let origin = atoms.get(param_index).unwrap();
+                    break while origin.kind == .rigid_param and origin.payload_b.as(usize) == i;
+                    param_index += 1usize;
                 }
-                let entry = params.get(j).ok_or(MonoErr.DanglingEnvironment)!;
+                let entry = params.get(param_index).ok_or(MonoErr.DanglingEnvironment)!;
+                param_index += 1usize;
                 let local =
                     body.locals_slice().get(entry.local.index()).ok_or(MonoErr.DanglingEnvironment)!;
                 let origins = discovery.rename_origins<fc>(local.ty.env, decl, runtime, args.as_slice())!;
@@ -921,7 +968,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         -- Keep the actual caller origins on the edge, including cache hits.
         -- An instance shared by two callers retains only the normalized ABI.
         if origins is slots? do {
-            slots.extend_from_slice(shape.atoms.as_slice());
+            slots.extend_from_slice(shape.origins.atoms.as_slice());
         }
         let key = MonoKey {
             decl: decl,
@@ -930,11 +977,8 @@ impl MonoQueue<fc> where quote fc: *Fcu {
             env_shape: self.shape_id(runtime, shape.physical.as_slice())!,
         }
 
-        if self.seen.get(key) is i? do {
-            return self.pending.get(i).unwrap();
-        }
-        if self.seen_skipped.get(key) is i? do {
-            return self.skipped.get(i).unwrap();
+        if self.seen.get(key) is slot? do {
+            return slot;
         }
 
         let (facts, store_facts) = if self.body_facts.get(decl) is cached? do {
@@ -956,9 +1000,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
                 transport: transport,
                 runtime: runtime,
             }
-            let _ = self.seen_skipped.insert(key, self.skipped.len());
-            self.skipped.push(skipped_row);
-            return skipped_row;
+            return self.record_cached(skipped_row);
         }
 
         return error MonoErr.InstanceBudgetExceeded while self.pending.len() >= self.limit.*;
@@ -979,9 +1021,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
             runtime: runtime,
         }
 
-        let _ = self.seen.insert(key, self.pending.len());
-        self.pending.push(row);
-        row
+        self.record_pending(row)
     }
 
     pub fn root(
@@ -1057,6 +1097,113 @@ test logical_pointer_instances_share_abi_but_work_is_bounded {
     std.panic.assert_eq(q.next(), x);
     std.panic.assert_eq(q.next(), y);
     std.panic.assert(q.next().is_none());
+}
+
+test incoming_edges_keep_logical_callers_duplicates_and_untracked_roots {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    var q = MonoQueue<fc.ref>.new();
+    var b = BodyIr.new(fc.decls.add());
+    b.root = b.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit), luna_base.ItemRelSpan.SYNTHETIC);
+    let ptr = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u64.raw_u32());
+    let a = [TypeRef.pure_core(TermId.ty_ptr_u8)];
+    let c = [TypeRef.pure_core(ptr)];
+    let x = q.enqueue(b.ref, a.as_slice(), RuntimeEnvId.empty).unwrap();
+    let y = q.enqueue(b.ref, c.as_slice(), RuntimeEnvId.empty).unwrap();
+    std.panic.assert(x.key != y.key and x.physical == y.physical);
+
+    let empty = Slice<TypeRef>.empty();
+    let target = BodyIr.new(fc.decls.add());
+    let cached = BodyIr.new(fc.decls.add());
+    var cold = MonoQueue<fc.ref>.new();
+    let old = cold.enqueue(cached.ref, empty, RuntimeEnvId.empty).unwrap();
+    q.add_skip_physical(old.physical);
+    let hit = q.enqueue(cached.ref, empty, RuntimeEnvId.empty, .parent = x).unwrap();
+    std.panic.assert(q.incoming(hit.key).is_empty());
+    let root = q.enqueue(target.ref, empty, RuntimeEnvId.empty).unwrap();
+    for parent in [x, x, y, hit, x] {
+        let edge = q.enqueue(target.ref, empty, RuntimeEnvId.empty, .parent = parent).unwrap();
+        std.panic.assert_eq(edge, root);
+    }
+    let calls = q.incoming(root.key);
+    std.panic.assert_eq(calls.len(), 6usize);
+    std.panic.assert_eq(calls.get(0usize).unwrap().unwrap(), x.key);
+    std.panic.assert(calls.get(1usize).unwrap().is_none());
+    std.panic.assert_eq(calls.get(2usize).unwrap().unwrap(), y.key);
+    std.panic.assert_eq(calls.get(3usize).unwrap().unwrap(), x.key);
+    std.panic.assert_eq(calls.get(4usize).unwrap().unwrap(), x.key);
+    std.panic.assert(calls.get(5usize).unwrap().is_none());
+    std.panic.assert_eq(q.len(), 3usize);
+    std.panic.assert_eq(q.skipped_count(), 1usize);
+}
+
+test wide_quote_aliases_keep_order_across_type_and_parameter_slots {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let d = fc.decls.add();
+    var builder = luna_body_ir.BodyIrBuilder.new(d);
+    let ptr = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u64.raw_u32());
+    let global = RuntimeAtom.global_addr(luna_base.GlobalRuntimeId.new(18u32).unwrap());
+    var actual = Vec<RuntimeAtom>.new();
+    -- Every triple contains a global, a new origin and its alias. The
+    -- first local is already carried by the type argument.
+    for i in 0u16..48u16 {
+        let group = i / 3u16;
+        let ty = if group % 2u16 == 0u16 { TermId.ty_ptr_u8 } else { ptr }
+        let local =
+            builder
+                .push_local(
+                    luna_body_ir.LocalMeta {
+                        name: luna_base.SymId.empty,
+                        ty: TypeRef.pure_core(ty),
+                        is_comptime: false,
+                        is_env_param: true,
+                        is_param: true,
+                        is_mutable: false,
+                    },
+                )
+                .unwrap();
+        builder
+            .push_env_param(
+                luna_body_ir.RuntimeEnvParam { local: local, hole_index: i, by_pointer: true, ty: ty },
+            )
+            .unwrap();
+        if i % 3u16 == 0u16 {
+            actual.push(global);
+        } else {
+            actual.push(RuntimeAtom.local_slot(group.as(u32)));
+        }
+    }
+    let root = builder.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit));
+    let body = builder.finish(root).unwrap();
+    let env = fc.pool.intern_env(actual.as_slice());
+    let first = fc.pool.intern_env([RuntimeAtom.local_slot(0u32)].as_slice());
+    let t = TypeRef.with_env(fc.pool.runtime_hole(0u16), first);
+    let supplied = [TypeRef.pure_core(TermId.ty_ptr_u8)];
+    var q = MonoQueue<fc.ref>.new();
+    var origins = Vec<RuntimeAtom>.new();
+    let inst =
+        q
+            .enqueue(
+                body.ref,
+                [t].as_slice(),
+                env,
+                .carriers = supplied.as_slice(),
+                .origins = origins.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(inst.type_carriers, 1u32);
+    std.panic.assert_eq(origins.len(), 16usize);
+    let slots = q.carriers(inst).unwrap();
+    std.panic.assert_eq(slots.len(), 16usize);
+    for i in 0usize..16usize {
+        let expected = if i % 2usize == 0usize { TermId.ty_ptr_u8 } else { ptr }
+        std.panic.assert_eq(slots[i].core.*, expected);
+        std.panic.assert_eq(origins.get(i).unwrap(), RuntimeAtom.local_slot(i.as(u32)));
+        let base = i * 3usize;
+        let rigid = RuntimeAtom { kind: .rigid_param, payload_a: d.raw_u32(), payload_b: i.as(u32) }
+        std.panic.assert_eq(fc.pool.env_atom(inst.runtime, base), global);
+        std.panic.assert_eq(fc.pool.env_atom(inst.runtime, base + 1usize), rigid);
+        std.panic.assert_eq(fc.pool.env_atom(inst.runtime, base + 2usize), rigid);
+    }
 }
 
 test canonical_slots_preserve_aliases_and_do_not_charge_singletons {
