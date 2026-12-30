@@ -2778,6 +2778,10 @@ pub(crate) fn eval_attr_list_to_object(
                         if let Some(d) = owner_decl {
                             pt.fcu.decls.set_builtin_anchor(d, id);
                         }
+                    } else if id.is_language_item() {
+                        if let Some(d) = owner_decl {
+                            pt.fcu.decls.set_builtin_anchor(d, id);
+                        }
                     }
                 }
                 TermData::ValRecord(entries) => {

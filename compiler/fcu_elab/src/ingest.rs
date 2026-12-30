@@ -574,6 +574,109 @@ pub fn ingest_packages_into(
         lowered_files.push((pf.file_id, pf.pkg, pf.module, pf.file_path, owned));
     }
 
+    // Pass 2b: Resolve closed `'builtin` declaration anchors (`const x = .lang_*'builtin` /
+    // `.host_intrinsic_*'builtin` strictly inside the 6 builtin packages) and attach them to
+    // items carrying `^x` / `^bindings.x`, registering compiler protocols by `BuiltinAttrId`.
+    {
+        let mut builtin_attr_consts: FxHashMap<DeclId, fcu::BuiltinAttrId> = FxHashMap::default();
+        for raw_decl in 0..fcu.decls.decl_count() {
+            let decl_id = DeclId(raw_decl);
+            if let Some(cv) = fcu.decls.consts.get(raw_decl)
+                && let semantic_pool::TermData::ValBuiltinAttr { id, .. } = fcu.pool.view(cv.val)
+            {
+                builtin_attr_consts.insert(decl_id, id);
+            }
+        }
+        let is_six_builtin_pkg = |fcu: &Fcu, pkg: PackageId| -> bool {
+            fcu.packages
+                .package_name(pkg)
+                .and_then(|s| fcu.pool.try_sym_str(s))
+                .is_some_and(|n| {
+                    matches!(
+                        n,
+                        "builtin" | "meta" | "build" | "attrs" | "std" | "verification"
+                    )
+                })
+        };
+        for &(_, pkg, _, _, ref owned) in &lowered_files {
+            if !is_six_builtin_pkg(fcu, pkg) {
+                continue;
+            }
+            for item in &owned.items {
+                if let OwnedItemKind::Const { init, .. } = &item.kind
+                    && !init.is_none()
+                    && let OwnedExprKind::Builtin(b) = &owned.expr(*init).kind
+                {
+                    if let Some(aid) = fcu::BuiltinAttrId::from_builtin_sym(b) {
+                        builtin_attr_consts.insert(item.decl_id, aid);
+                    }
+                    let nf_anchor = match b.as_str() {
+                        "Array" => Some(fcu::BuiltinAttrId::LangNfArray),
+                        "Tuple" => Some(fcu::BuiltinAttrId::LangNfTuple),
+                        "Pointer" => Some(fcu::BuiltinAttrId::LangNfPointer),
+                        "Optional" => Some(fcu::BuiltinAttrId::LangNfOptional),
+                        "ErrorQualified" => Some(fcu::BuiltinAttrId::LangNfErrorQualified),
+                        "List" => Some(fcu::BuiltinAttrId::LangNfList),
+                        _ => None,
+                    };
+                    if let Some(nf_aid) = nf_anchor {
+                        fcu.decls.set_builtin_anchor(item.decl_id, nf_aid);
+                        if let Some(meta) = fcu.decls.meta(item.decl_id).copied() {
+                            register_protocol_by_anchor(fcu, nf_aid, meta.kind, item.decl_id);
+                        }
+                    }
+                }
+            }
+        }
+        // Build quick package-local lookup by name for `^bindings.lang_*` / `^lang_*` attrs.
+        let mut pkg_const_anchors: FxHashMap<(PackageId, String), fcu::BuiltinAttrId> =
+            FxHashMap::default();
+        for (&decl_id, &aid) in &builtin_attr_consts {
+            if let Some(meta) = fcu.decls.meta(decl_id) {
+                let cname = fcu.pool.sym_str(meta.name).to_string();
+                pkg_const_anchors.insert((meta.pkg, cname), aid);
+            }
+        }
+        for &(_, pkg, _, _, ref owned) in &lowered_files {
+            let in_builtin_pkg = is_six_builtin_pkg(fcu, pkg);
+            for (item_idx, item) in owned.items.iter().enumerate() {
+                let Some(attrs) = owned.item_attrs.get(&(item_idx as u32)) else {
+                    continue;
+                };
+                for attr in attrs {
+                    let resolved_anchor =
+                        resolve_syntactic_decl(owned, attr.value, &report.name_to_decl, pkg)
+                            .and_then(|d| builtin_attr_consts.get(&d).copied())
+                            .or_else(|| {
+                                if !in_builtin_pkg {
+                                    return None;
+                                }
+                                match &owned.expr(attr.value).kind {
+                                    OwnedExprKind::Projection(_, field) => {
+                                        pkg_const_anchors.get(&(pkg, field.clone())).copied()
+                                    }
+                                    OwnedExprKind::UnresolvedIdent(n) => {
+                                        pkg_const_anchors.get(&(pkg, n.clone())).copied()
+                                    }
+                                    OwnedExprKind::Path { segments, .. } => {
+                                        segments.last().and_then(|s| {
+                                            pkg_const_anchors.get(&(pkg, s.name.clone())).copied()
+                                        })
+                                    }
+                                    _ => None,
+                                }
+                            });
+                    if let Some(aid) = resolved_anchor {
+                        fcu.decls.set_builtin_anchor(item.decl_id, aid);
+                        if let Some(meta) = fcu.decls.meta(item.decl_id).copied() {
+                            register_protocol_by_anchor(fcu, aid, meta.kind, item.decl_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Seed `typealias_heads` from any already-mounted upstream `.flimg` aliases, then iterate
     // newly ingested `TypeAlias` and builtin-type `Const` (e.g. `Tuple`) items to fixpoint.
     let mut typealias_heads: FxHashMap<DeclId, TypeHeadKey> = FxHashMap::default();
@@ -1559,6 +1662,171 @@ fn apply_fn_modifiers(flags: &mut DeclFlags, m: &hir::item::FnModifiers, has_cla
     }
 }
 
+pub(crate) fn register_protocol_by_anchor(
+    fcu: &mut Fcu,
+    anchor: fcu::BuiltinAttrId,
+    kind: DeclKind,
+    decl: DeclId,
+) {
+    use fcu::BuiltinAttrId as A;
+    match (anchor, kind) {
+        (A::LangIterator, DeclKind::Trait) => fcu.protocols.iterator_trait = Some(decl),
+        (A::LangIntoIterator, DeclKind::Trait) => fcu.protocols.into_iterator_trait = Some(decl),
+        (A::LangIndex, DeclKind::Trait) => fcu.protocols.index_trait = Some(decl),
+        (A::LangComptimeIterator, DeclKind::Trait) => {
+            fcu.protocols.comptime_iterator_trait = Some(decl)
+        }
+        (A::LangComptimeIntoIterator, DeclKind::Trait) => {
+            fcu.protocols.comptime_into_iterator_trait = Some(decl)
+        }
+        (A::LangCarriedView, DeclKind::Function) => fcu.protocols.carried_view = Some(decl),
+        (A::LangUnionView, DeclKind::Function) => fcu.protocols.union_view = Some(decl),
+        (A::LangEmptyView, DeclKind::Function) => fcu.protocols.empty_view = Some(decl),
+        (A::LangAsCell, DeclKind::Trait) => fcu.protocols.as_cell_trait = Some(decl),
+        (A::LangCopy, DeclKind::Trait) => fcu.protocols.copy_trait = Some(decl),
+        (A::LangClone, DeclKind::Trait) => fcu.protocols.clone_trait = Some(decl),
+        (A::LangDrop, DeclKind::Trait) => fcu.protocols.drop_trait = Some(decl),
+        (A::LangOnce, DeclKind::Trait) => fcu.protocols.once_trait = Some(decl),
+        (A::LangLinear, DeclKind::Trait) => fcu.protocols.linear_trait = Some(decl),
+        (A::LangSend, DeclKind::Trait) => fcu.protocols.send_trait = Some(decl),
+        (A::LangSync, DeclKind::Trait) => fcu.protocols.sync_trait = Some(decl),
+        (A::LangOptionCase, DeclKind::Trait) => fcu.protocols.option_case_trait = Some(decl),
+        (A::LangVariadicCollector, DeclKind::Trait) => {
+            fcu.protocols.variadic_collector_trait = Some(decl)
+        }
+        (A::LangExtendedVariadicCollector, DeclKind::Trait) => {
+            fcu.protocols.extended_variadic_collector_trait = Some(decl)
+        }
+        (A::LangTryVariadicCollector, DeclKind::Trait) => {
+            fcu.protocols.try_variadic_collector_trait = Some(decl)
+        }
+        (A::LangImplicitPassing, DeclKind::Trait) => {
+            fcu.protocols.implicit_passing_trait = Some(decl)
+        }
+        (A::LangCallContext, DeclKind::Struct) => fcu.protocols.call_context_type = Some(decl),
+        (A::LangCallDescription, DeclKind::Struct) => {
+            fcu.protocols.call_description_type = Some(decl)
+        }
+        (A::LangListPatternView, DeclKind::Trait) => fcu.protocols.list_pattern_trait = Some(decl),
+        (A::LangStableListPatternView, DeclKind::Trait) => {
+            fcu.protocols.stable_list_pattern_trait = Some(decl)
+        }
+        (A::LangListPatternViewEndless, DeclKind::Trait) => {
+            fcu.protocols.list_pattern_endless_trait = Some(decl)
+        }
+        (A::LangStableListPatternViewEndless, DeclKind::Trait) => {
+            fcu.protocols.stable_list_pattern_endless_trait = Some(decl)
+        }
+        (A::LangRangeEnd, DeclKind::Enum) => fcu.protocols.range_end_type = Some(decl),
+        (A::LangRangePatternView, DeclKind::Trait) => {
+            fcu.protocols.range_pattern_trait = Some(decl)
+        }
+        (A::LangStableRangePatternView, DeclKind::Trait) => {
+            fcu.protocols.stable_range_pattern_trait = Some(decl)
+        }
+        (A::LangConcatPatternView, DeclKind::Trait) => {
+            fcu.protocols.concat_pattern_trait = Some(decl)
+        }
+        (A::LangStableConcatPatternView, DeclKind::Trait) => {
+            fcu.protocols.stable_concat_pattern_trait = Some(decl)
+        }
+        (A::LangMapPatternView, DeclKind::Trait) => fcu.protocols.map_pattern_trait = Some(decl),
+        (A::LangStableMapPatternView, DeclKind::Trait) => {
+            fcu.protocols.stable_map_pattern_trait = Some(decl)
+        }
+        (A::LangStructPatternView, DeclKind::Trait) => {
+            fcu.protocols.struct_pattern_trait = Some(decl)
+        }
+        (A::LangStableStructPatternView, DeclKind::Trait) => {
+            fcu.protocols.stable_struct_pattern_trait = Some(decl)
+        }
+        (A::LangVariantPatternView, DeclKind::Trait) => {
+            fcu.protocols.variant_pattern_trait = Some(decl)
+        }
+        (A::LangStableVariantPatternView, DeclKind::Trait) => {
+            fcu.protocols.stable_variant_pattern_trait = Some(decl)
+        }
+        (A::LangTuplePatternView, DeclKind::Trait) => {
+            fcu.protocols.tuple_pattern_trait = Some(decl)
+        }
+        (A::LangCodeBinding, DeclKind::Struct) => fcu.protocols.code_binding_type = Some(decl),
+        (A::LangExprCode, DeclKind::Struct) => fcu.protocols.expr_code_type = Some(decl),
+        (A::LangPatternShape, DeclKind::Enum) => fcu.protocols.pattern_shape_type = Some(decl),
+        (A::LangPatternInput, DeclKind::Struct) => fcu.protocols.pattern_input_type = Some(decl),
+        (A::LangMatchPreparation, DeclKind::Struct) => {
+            fcu.protocols.match_preparation_type = Some(decl)
+        }
+        (A::LangTuplePatternPrefix, DeclKind::Struct) => {
+            fcu.protocols.tuple_pattern_prefix_type = Some(decl)
+        }
+        (A::LangTuplePatternStart, DeclKind::Struct) => {
+            fcu.protocols.tuple_pattern_start_type = Some(decl)
+        }
+        (A::LangTuplePatternSlot, DeclKind::Struct) => {
+            fcu.protocols.tuple_pattern_slot_type = Some(decl)
+        }
+        (A::LangRuntimeAbort, DeclKind::Function) => fcu.protocols.runtime_abort_fn = Some(decl),
+        (A::LangAwait, DeclKind::Trait) => fcu.protocols.await_trait = Some(decl),
+        (A::LangAsyncRuntime, DeclKind::Trait) => fcu.protocols.async_runtime_trait = Some(decl),
+        (A::LangAsyncHandle, DeclKind::Struct) => fcu.protocols.async_handle_type = Some(decl),
+        (A::LangAsyncScopeGuard, DeclKind::Struct) => {
+            fcu.protocols.async_scope_guard_type = Some(decl)
+        }
+        (A::LangAsyncRuntimeOps, DeclKind::Effect) => {
+            fcu.protocols.async_runtime_ops_effect = Some(decl)
+        }
+        (A::LangAsyncSpawnTask, DeclKind::Function) => {
+            fcu.protocols.async_spawn_task_fn = Some(decl)
+        }
+        (A::LangHandleError, DeclKind::Trait) => fcu.protocols.handle_error_trait = Some(decl),
+        (A::LangStackPool, DeclKind::Trait) => fcu.protocols.stack_pool_trait = Some(decl),
+        (A::LangStackPoolVtableAcquire, DeclKind::Function) => {
+            fcu.protocols.stack_pool_vtable_acquire_fn = Some(decl)
+        }
+        (A::LangStackPoolVtableRelease, DeclKind::Function) => {
+            fcu.protocols.stack_pool_vtable_release_fn = Some(decl)
+        }
+        (A::LangAdd, DeclKind::Trait) => fcu.protocols.add_trait = Some(decl),
+        (A::LangSub, DeclKind::Trait) => fcu.protocols.sub_trait = Some(decl),
+        (A::LangMul, DeclKind::Trait) => fcu.protocols.mul_trait = Some(decl),
+        (A::LangDiv, DeclKind::Trait) => fcu.protocols.div_trait = Some(decl),
+        (A::LangRem, DeclKind::Trait) => fcu.protocols.rem_trait = Some(decl),
+        (A::LangLt, DeclKind::Trait) => fcu.protocols.lt_trait = Some(decl),
+        (A::LangGt, DeclKind::Trait) => fcu.protocols.gt_trait = Some(decl),
+        (A::LangOrd, DeclKind::Trait) => fcu.protocols.ord_trait = Some(decl),
+        (A::LangEq, DeclKind::Trait) => fcu.protocols.eq_trait = Some(decl),
+        (A::LangComptimeAdd, DeclKind::Trait) => fcu.protocols.comptime_add_trait = Some(decl),
+        (A::LangComptimeSub, DeclKind::Trait) => fcu.protocols.comptime_sub_trait = Some(decl),
+        (A::LangComptimeMul, DeclKind::Trait) => fcu.protocols.comptime_mul_trait = Some(decl),
+        (A::LangComptimeDiv, DeclKind::Trait) => fcu.protocols.comptime_div_trait = Some(decl),
+        (A::LangComptimeRem, DeclKind::Trait) => fcu.protocols.comptime_rem_trait = Some(decl),
+        (A::LangComptimeLt, DeclKind::Trait) => fcu.protocols.comptime_lt_trait = Some(decl),
+        (A::LangComptimeGt, DeclKind::Trait) => fcu.protocols.comptime_gt_trait = Some(decl),
+        (A::LangComptimeOrd, DeclKind::Trait) => fcu.protocols.comptime_ord_trait = Some(decl),
+        (A::LangComptimeEq, DeclKind::Trait) => fcu.protocols.comptime_eq_trait = Some(decl),
+        (A::LangDefaultAllocator, _) => fcu.protocols.default_allocator_decl = Some(decl),
+        (A::LangNfArray, DeclKind::Const | DeclKind::NormalFormHead) => {
+            fcu.protocols.array_nf_decl = Some(decl)
+        }
+        (A::LangNfTuple, DeclKind::Const | DeclKind::NormalFormHead) => {
+            fcu.protocols.tuple_nf_decl = Some(decl)
+        }
+        (A::LangNfPointer, DeclKind::Const | DeclKind::NormalFormHead) => {
+            fcu.protocols.pointer_nf_decl = Some(decl)
+        }
+        (A::LangNfOptional, DeclKind::Const | DeclKind::NormalFormHead) => {
+            fcu.protocols.optional_nf_decl = Some(decl)
+        }
+        (A::LangNfErrorQualified, DeclKind::Const | DeclKind::NormalFormHead) => {
+            fcu.protocols.error_qualified_nf_decl = Some(decl)
+        }
+        (A::LangNfList, DeclKind::Const | DeclKind::NormalFormHead) => {
+            fcu.protocols.list_nf_decl = Some(decl)
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn register_protocol_if_match(
     fcu: &mut Fcu,
     pkg_name: &str,
@@ -1566,216 +1834,34 @@ pub(crate) fn register_protocol_if_match(
     kind: DeclKind,
     decl: DeclId,
 ) {
-    match (pkg_name, name, kind) {
-        ("builtin", "Iterator", DeclKind::Trait) => fcu.protocols.iterator_trait = Some(decl),
-        ("builtin", "IntoIterator", DeclKind::Trait) => {
-            fcu.protocols.into_iterator_trait = Some(decl)
-        }
-        ("builtin", "Index", DeclKind::Trait) => fcu.protocols.index_trait = Some(decl),
-        ("meta", "ComptimeIterator", DeclKind::Trait) => {
-            fcu.protocols.comptime_iterator_trait = Some(decl)
-        }
-        ("meta", "ComptimeIntoIterator", DeclKind::Trait) => {
-            fcu.protocols.comptime_into_iterator_trait = Some(decl)
-        }
-        ("verification", "carried_view", DeclKind::Function) => {
-            fcu.protocols.carried_view = Some(decl)
-        }
-        ("verification" | "builtin", "union_view", DeclKind::Function) => {
-            fcu.protocols.union_view = Some(decl)
-        }
-        ("verification" | "builtin", "empty_view", DeclKind::Function) => {
-            fcu.protocols.empty_view = Some(decl)
-        }
-        ("verification" | "builtin", "AsCell", DeclKind::Trait) => {
-            fcu.protocols.as_cell_trait = Some(decl)
-        }
-        ("builtin", "Copy", DeclKind::Trait) => fcu.protocols.copy_trait = Some(decl),
-        ("builtin", "Clone", DeclKind::Trait) => fcu.protocols.clone_trait = Some(decl),
-        ("builtin", "Drop", DeclKind::Trait) => fcu.protocols.drop_trait = Some(decl),
-        ("builtin", "Once", DeclKind::Trait) => fcu.protocols.once_trait = Some(decl),
-        ("builtin", "Linear", DeclKind::Trait) => fcu.protocols.linear_trait = Some(decl),
-        ("std", "Send", DeclKind::Trait) => fcu.protocols.send_trait = Some(decl),
-        ("std", "Sync", DeclKind::Trait) => fcu.protocols.sync_trait = Some(decl),
-        ("builtin", "OptionCase", DeclKind::Trait) => fcu.protocols.option_case_trait = Some(decl),
-        ("builtin", "VariadicCollector", DeclKind::Trait) => {
-            fcu.protocols.variadic_collector_trait = Some(decl);
-        }
-        ("builtin", "ExtendedVariadicCollector", DeclKind::Trait) => {
-            fcu.protocols.extended_variadic_collector_trait = Some(decl);
-        }
-        ("builtin", "TryVariadicCollector", DeclKind::Trait) => {
-            fcu.protocols.try_variadic_collector_trait = Some(decl);
-        }
-        ("builtin", "ImplicitPassing", DeclKind::Trait) => {
-            fcu.protocols.implicit_passing_trait = Some(decl);
-        }
-        ("builtin", "Context", DeclKind::Struct) => {
-            fcu.protocols.call_context_type = Some(decl);
-        }
-        ("builtin", "CallDescription", DeclKind::Struct) => {
-            fcu.protocols.call_description_type = Some(decl);
-        }
-        ("builtin", "ListPatternView", DeclKind::Trait) => {
-            fcu.protocols.list_pattern_trait = Some(decl);
-        }
-        ("builtin", "StableListPatternView", DeclKind::Trait) => {
-            fcu.protocols.stable_list_pattern_trait = Some(decl);
-        }
-        ("builtin", "ListPatternViewEndless", DeclKind::Trait) => {
-            fcu.protocols.list_pattern_endless_trait = Some(decl);
-        }
-        ("builtin", "StableListPatternViewEndless", DeclKind::Trait) => {
-            fcu.protocols.stable_list_pattern_endless_trait = Some(decl);
-        }
-        ("builtin", "RangeEnd", DeclKind::Enum) => {
-            fcu.protocols.range_end_type = Some(decl);
-        }
-        ("builtin", "RangePatternView", DeclKind::Trait) => {
-            fcu.protocols.range_pattern_trait = Some(decl);
-        }
-        ("builtin", "StableRangePatternView", DeclKind::Trait) => {
-            fcu.protocols.stable_range_pattern_trait = Some(decl);
-        }
-        ("builtin", "ConcatPatternView", DeclKind::Trait) => {
-            fcu.protocols.concat_pattern_trait = Some(decl);
-        }
-        ("builtin", "StableConcatPatternView", DeclKind::Trait) => {
-            fcu.protocols.stable_concat_pattern_trait = Some(decl);
-        }
-        ("builtin", "MapPatternView", DeclKind::Trait) => {
-            fcu.protocols.map_pattern_trait = Some(decl);
-        }
-        ("builtin", "StableMapPatternView", DeclKind::Trait) => {
-            fcu.protocols.stable_map_pattern_trait = Some(decl);
-        }
-        ("builtin", "StructPatternView", DeclKind::Trait) => {
-            fcu.protocols.struct_pattern_trait = Some(decl);
-        }
-        ("builtin", "StableStructPatternView", DeclKind::Trait) => {
-            fcu.protocols.stable_struct_pattern_trait = Some(decl);
-        }
-        ("builtin", "VariantPatternView", DeclKind::Trait) => {
-            fcu.protocols.variant_pattern_trait = Some(decl);
-        }
-        ("builtin", "StableVariantPatternView", DeclKind::Trait) => {
-            fcu.protocols.stable_variant_pattern_trait = Some(decl);
-        }
-        ("meta", "TuplePatternView", DeclKind::Trait) => {
-            fcu.protocols.tuple_pattern_trait = Some(decl);
-        }
-        ("meta", "CodeBinding", DeclKind::Struct) => {
-            fcu.protocols.code_binding_type = Some(decl);
-        }
-        ("meta", "ExprCode", DeclKind::Struct) => {
-            fcu.protocols.expr_code_type = Some(decl);
-        }
-        ("meta", "PatternShape", DeclKind::Enum) => {
-            fcu.protocols.pattern_shape_type = Some(decl);
-        }
-        ("meta", "PatternInput", DeclKind::Struct) => {
-            fcu.protocols.pattern_input_type = Some(decl);
-        }
-        ("meta", "MatchPreparation", DeclKind::Struct) => {
-            fcu.protocols.match_preparation_type = Some(decl);
-        }
-        ("meta", "TuplePatternPrefix", DeclKind::Struct) => {
-            fcu.protocols.tuple_pattern_prefix_type = Some(decl);
-        }
-        ("meta", "TuplePatternStart", DeclKind::Struct) => {
-            fcu.protocols.tuple_pattern_start_type = Some(decl);
-        }
-        ("meta", "TuplePatternSlot", DeclKind::Struct) => {
-            fcu.protocols.tuple_pattern_slot_type = Some(decl);
-        }
-        ("builtin", "runtime_abort", DeclKind::Function) => {
-            fcu.protocols.runtime_abort_fn = Some(decl);
-        }
-        ("builtin", "Await", DeclKind::Trait) => {
-            fcu.protocols.await_trait = Some(decl);
-        }
-        ("builtin", "AsyncRuntime", DeclKind::Trait) => {
-            fcu.protocols.async_runtime_trait = Some(decl);
-        }
-        ("builtin", "AsyncHandle", DeclKind::Struct) => {
-            fcu.protocols.async_handle_type = Some(decl);
-        }
-        ("builtin", "AsyncScopeGuard", DeclKind::Struct) => {
-            fcu.protocols.async_scope_guard_type = Some(decl);
-        }
-        ("builtin", "AsyncRuntimeOps", DeclKind::Effect) => {
-            fcu.protocols.async_runtime_ops_effect = Some(decl);
-        }
-        ("builtin", "async_spawn_task", DeclKind::Function) => {
-            fcu.protocols.async_spawn_task_fn = Some(decl);
-        }
-        ("builtin", "HandleError", DeclKind::Trait) => {
-            fcu.protocols.handle_error_trait = Some(decl);
-        }
-        ("std", "StackPool", DeclKind::Trait) => {
-            fcu.protocols.stack_pool_trait = Some(decl);
-        }
-        ("std", "stack_pool_vtable_acquire", DeclKind::Function) => {
-            fcu.protocols.stack_pool_vtable_acquire_fn = Some(decl);
-        }
-        ("std", "stack_pool_vtable_release", DeclKind::Function) => {
-            fcu.protocols.stack_pool_vtable_release_fn = Some(decl);
-        }
-        ("builtin", "Array", DeclKind::Const | DeclKind::NormalFormHead) => {
-            fcu.protocols.array_nf_decl = Some(decl);
-        }
-        ("builtin", "Tuple", DeclKind::Const | DeclKind::NormalFormHead) => {
-            fcu.protocols.tuple_nf_decl = Some(decl);
-        }
-        ("builtin", "Pointer", DeclKind::Const | DeclKind::NormalFormHead) => {
-            fcu.protocols.pointer_nf_decl = Some(decl);
-        }
-        ("builtin", "Optional", DeclKind::Const | DeclKind::NormalFormHead) => {
-            fcu.protocols.optional_nf_decl = Some(decl);
-        }
-        ("builtin", "ErrorQualified", DeclKind::Const | DeclKind::NormalFormHead) => {
-            fcu.protocols.error_qualified_nf_decl = Some(decl);
-        }
-        ("meta", "List", DeclKind::Const | DeclKind::NormalFormHead) => {
-            fcu.protocols.list_nf_decl = Some(decl);
-        }
-        ("builtin", "Add", DeclKind::Trait) => fcu.protocols.add_trait = Some(decl),
-        ("builtin", "Sub", DeclKind::Trait) => fcu.protocols.sub_trait = Some(decl),
-        ("builtin", "Mul", DeclKind::Trait) => fcu.protocols.mul_trait = Some(decl),
-        ("builtin", "Div", DeclKind::Trait) => fcu.protocols.div_trait = Some(decl),
-        ("builtin", "Rem", DeclKind::Trait) => fcu.protocols.rem_trait = Some(decl),
-        ("builtin", "Lt", DeclKind::Trait) => fcu.protocols.lt_trait = Some(decl),
-        ("builtin", "Gt", DeclKind::Trait) => fcu.protocols.gt_trait = Some(decl),
-        ("builtin", "Ord", DeclKind::Trait) => fcu.protocols.ord_trait = Some(decl),
-        ("builtin", "Eq", DeclKind::Trait) => fcu.protocols.eq_trait = Some(decl),
-        ("meta", "ComptimeAdd", DeclKind::Trait) => fcu.protocols.comptime_add_trait = Some(decl),
-        ("meta", "ComptimeSub", DeclKind::Trait) => fcu.protocols.comptime_sub_trait = Some(decl),
-        ("meta", "ComptimeMul", DeclKind::Trait) => fcu.protocols.comptime_mul_trait = Some(decl),
-        ("meta", "ComptimeDiv", DeclKind::Trait) => fcu.protocols.comptime_div_trait = Some(decl),
-        ("meta", "ComptimeRem", DeclKind::Trait) => fcu.protocols.comptime_rem_trait = Some(decl),
-        ("meta", "ComptimeLt", DeclKind::Trait) => fcu.protocols.comptime_lt_trait = Some(decl),
-        ("meta", "ComptimeGt", DeclKind::Trait) => fcu.protocols.comptime_gt_trait = Some(decl),
-        ("meta", "ComptimeOrd", DeclKind::Trait) => fcu.protocols.comptime_ord_trait = Some(decl),
-        ("meta", "ComptimeEq", DeclKind::Trait) => fcu.protocols.comptime_eq_trait = Some(decl),
-        ("std", "DefaultAllocator", _) => {
-            fcu.protocols.default_allocator_decl = Some(decl);
-        }
-        (_, "Copy", DeclKind::Trait) if fcu.protocols.copy_trait.is_none() => {
+    // Sysroot protocols are registered strictly by closed `'builtin` anchors
+    // (`register_protocol_by_anchor`). Retain only the standalone no-sysroot
+    // fallback for synthetic single-file Rust unit tests when no anchored
+    // protocol is present.
+    if matches!(
+        pkg_name,
+        "builtin" | "meta" | "build" | "attrs" | "std" | "verification"
+    ) || crate::ptc_bridge::is_builtin_package_decl(fcu, decl)
+    {
+        return;
+    }
+    match (name, kind) {
+        ("Copy", DeclKind::Trait) if fcu.protocols.copy_trait.is_none() => {
             fcu.protocols.copy_trait = Some(decl);
         }
-        (_, "Clone", DeclKind::Trait) if fcu.protocols.clone_trait.is_none() => {
+        ("Clone", DeclKind::Trait) if fcu.protocols.clone_trait.is_none() => {
             fcu.protocols.clone_trait = Some(decl);
         }
-        (_, "Drop", DeclKind::Trait) if fcu.protocols.drop_trait.is_none() => {
+        ("Drop", DeclKind::Trait) if fcu.protocols.drop_trait.is_none() => {
             fcu.protocols.drop_trait = Some(decl);
         }
-        (_, "Once", DeclKind::Trait) if fcu.protocols.once_trait.is_none() => {
+        ("Once", DeclKind::Trait) if fcu.protocols.once_trait.is_none() => {
             fcu.protocols.once_trait = Some(decl);
         }
-        (_, "Linear", DeclKind::Trait) if fcu.protocols.linear_trait.is_none() => {
+        ("Linear", DeclKind::Trait) if fcu.protocols.linear_trait.is_none() => {
             fcu.protocols.linear_trait = Some(decl);
         }
-        (_, "DefaultAllocator", _) if fcu.protocols.default_allocator_decl.is_none() => {
+        ("DefaultAllocator", _) if fcu.protocols.default_allocator_decl.is_none() => {
             fcu.protocols.default_allocator_decl = Some(decl);
         }
         _ => {}

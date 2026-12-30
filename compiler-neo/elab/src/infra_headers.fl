@@ -704,6 +704,9 @@ fn header(
 
     let tail = if owner.item_tag == .fn_decl { binder.ref.c_tail(owner.node, attrs.abi)! } else { null }
     return error ElabErr.InvalidDeclaration while tail.is_some() and not fc.decls.set_c_variadic(decl);
+    if attrs.builtin_anchor is anchor? do {
+        return error ElabErr.InvalidDeclaration while not fc.decls.set_builtin_anchor(decl, anchor);
+    }
     owner.item_tag match {
         .fn_def
         or .fn_decl
@@ -726,9 +729,6 @@ fn header(
             let nominal = fields(binder.ref, attrs.layout, encoding, attrs.alignment.unwrap_or(1u32))!;
             return error ElabErr.InvalidDeclaration while attrs.intrinsic_enum
                 and not fc.decls.mark_intrinsic_enum(decl);
-            if attrs.builtin_anchor is anchor? do {
-                return error ElabErr.InvalidDeclaration while not fc.decls.set_builtin_anchor(decl, anchor);
-            }
             members(fc, input, decl, .local = local)!;
             nominal
         },

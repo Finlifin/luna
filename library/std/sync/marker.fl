@@ -1,3 +1,4 @@
+use bindings.{lang_send, lang_sync}
 use builtin.mem.NonNull;
 use collections.binary_heap.BinaryHeap;
 use collections.hash_map.HashMap;
@@ -41,8 +42,10 @@ use time.duration.Duration;
     Note: `hal.fd.{RawFd, BorrowedFd, OwnedFd}` and `mem.shared_ref.SharedRef<T>`
     define their `Send`/`Sync` implementations alongside their definitions.
 -}
+^lang_send
 pub unsafe trait Send {}
 
+^lang_sync
 pub unsafe trait Sync {}
 
 -- ── Primitive Scalars & Builtin Types ────────────────────────────────────────

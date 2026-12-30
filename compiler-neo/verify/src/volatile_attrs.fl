@@ -131,16 +131,12 @@ fn hir_expr_is_volatile_attr(fc: *Fcu, hir: *FileHir, id: HirNodeId, depth: u32)
                         if DeclId.new(raw.as(u32)) is decl? do {
                             if fc.const_value(decl) is found! do {
                                 if found is cv? do {
-                                    return true while val_record_has_volatile(fc, cv.term());
+                                    return val_record_has_volatile(fc, cv.term());
                                 }
-                            }
-                            if fc.metadata(decl) is meta! do {
-                                return true while sym_str(fc, meta.name) == "volatile";
                             }
                         }
                     }
-                    let label = sym_str(fc, node.name);
-                    label == "volatile"
+                    false
                 },
                 .object_expr => {
                     for i in 0usize..node.children.len_usize() {

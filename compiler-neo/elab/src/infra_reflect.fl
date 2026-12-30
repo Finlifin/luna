@@ -432,11 +432,12 @@ fn decl_stable_since(fc: *Fcu, file: UnitInput, owner: luna_hir.HirOwnerRecord) 
         let row? = h.edge(owner.configs, i) else { continue; }
         let key? = h.node(row)?.name else { continue; }
         let ks = fc.strings.get(key).unwrap_or("");
-        continue while ks != "stable_since" and ks != "__flurry_stable_since";
+        continue while ks != "__flurry_stable_since";
         let val_node? = h.child(row, 0usize) else { continue; }
         let tok? = h.node(val_node)?.token else { continue; }
         return fc.strings.get(tok);
     }
+    let attrs_pkg = infra_attrs.package_for(file);
     for i in 0usize..owner.attrs.len_usize() {
         let row? = h.edge(owner.attrs, i) else { continue; }
         let expr? = h.child(row, 0usize) else { continue; }
@@ -448,6 +449,11 @@ fn decl_stable_since(fc: *Fcu, file: UnitInput, owner: luna_hir.HirOwnerRecord) 
             let name? = h.node(head)?.name else { continue; }
             let ns = fc.strings.get(name).unwrap_or("");
             continue while ns != "stable_since";
+            if attrs_pkg is apkg? do {
+                let resolved? = sigs.reference(fc, file, head, name) else { continue; }
+                let src? = file.for_decl(resolved) else { continue; }
+                continue while src.hir.pkg.* != apkg;
+            }
             let arg? = h.child(expr, 1usize) else { continue; }
             let tok? = h.node(arg)?.token else { continue; }
             return fc.strings.get(tok);
@@ -456,7 +462,7 @@ fn decl_stable_since(fc: *Fcu, file: UnitInput, owner: luna_hir.HirOwnerRecord) 
                 let f? = h.child(expr, j) else { continue; }
                 let fname? = h.node(f)?.name else { continue; }
                 let fs = fc.strings.get(fname).unwrap_or("");
-                continue while fs != "stable_since" and fs != "__flurry_stable_since";
+                continue while fs != "__flurry_stable_since";
                 let rhs? = h.child(f, 0usize) else { continue; }
                 let tok? = h.node(rhs)?.token else { continue; }
                 return fc.strings.get(tok);

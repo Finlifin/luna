@@ -1220,6 +1220,92 @@ fn field_alignment(b: *Binder, id: HirNodeId, kind: NominalKind) -> !ElabErr ?u3
     found.alignment
 }
 
+pub fn is_direct_passing_attr(fc: *Fcu, input: UnitInput, expr: HirNodeId) -> bool {
+    let pkg = package_for(input);
+    if pkg is attrs_pkg? do {
+        if attrs_bool_key(fc, input, attrs_pkg, expr, "__flurry_direct_passing") is flag? do {
+            return flag;
+        }
+    }
+    -- Allow direct evaluated `{ __flurry_direct_passing: true }` or standalone test `^direct_passing`.
+    if tag(input, expr) == .object_expr {
+        if input.hir.node(expr) is node? do {
+            for i in 0usize..node.children.len_usize() {
+                let prop? = input.hir.child(expr, i) else { continue; }
+                let pnode? = input.hir.node(prop) else { continue; }
+                continue while not (pnode.element matches .clause(.property));
+                let key = if pnode.name is s? do { fc.strings.get(s).unwrap_or("") } else { "" }
+                continue while key != "__flurry_direct_passing";
+                let val? = input.hir.child(prop, 0usize) else { return false; }
+                return input.hir.node(val).and_then(|n| n.token).and_then(|t| fc.strings.get(t)) == "true";
+            }
+        }
+        return false;
+    }
+    -- Standalone no-sysroot unit tests may attach bare `^direct_passing`.
+    if input.sysroot_count == 0usize and pkg.is_none() {
+        if input.hir.node(expr) is n? do {
+            if n.name is key? do {
+                return fc.strings.get(key) == "direct_passing";
+            }
+        }
+    }
+    false
+}
+
+fn attrs_bool_key(
+    fc: *Fcu,
+    input: UnitInput,
+    attrs_pkg: PackageId,
+    expr: HirNodeId,
+    expected_key: str,
+) -> ?bool {
+    var current: ?DeclId = input.resolved(expr);
+    if current.is_none() {
+        let kind? = tag(input, expr) else { return null; }
+        if kind matches .resolved_def or .path {
+            if input.hir.node(expr)?.name is sym? do {
+                current = sigs.reference(fc, input, expr, sym);
+            }
+        }
+    }
+    let decl = current?;
+    if fc.const_value(decl) is ok_val! do {
+        if ok_val is frozen? do {
+            let term = frozen.term();
+            if fc.pool.tag_of(term) == RawTermTag.val_record {
+                let count = fc.pool.extra_word(term, 0usize)?.as(usize);
+                for i in 0usize..count {
+                    let kraw = fc.pool.extra_word(term, 1usize + 2usize * i)?;
+                    let vraw = fc.pool.extra_word(term, 2usize + 2usize * i)?;
+                    let ksym? = luna_base.SymId.new(kraw) else { continue; }
+                    continue while fc.strings.get(ksym) != expected_key;
+                    let vterm = luna_pool.TermId.from_raw(vraw)?;
+                    return vterm == luna_pool.TermId.val_true
+                        or (fc.pool.tag_of(vterm) == RawTermTag.val_bool and fc.pool.data_of(vterm) != 0u32);
+                }
+            }
+        }
+    }
+    let source = input.for_decl(decl)?;
+    return null while source.hir.pkg.* != attrs_pkg;
+    let owner = source.owner(decl)?;
+    return null while owner.item_tag != .const_def;
+    let body = owner.body?;
+    return null while tag(source, body) != .object_expr;
+    let bnode = source.hir.node(body)?;
+    for i in 0usize..bnode.children.len_usize() {
+        let prop? = source.hir.child(body, i) else { continue; }
+        let pnode? = source.hir.node(prop) else { continue; }
+        continue while not (pnode.element matches .clause(.property));
+        let key = if pnode.name is s? do { fc.strings.get(s).unwrap_or("") } else { "" }
+        continue while key != expected_key;
+        let val? = source.hir.child(prop, 0usize) else { return false; }
+        return source.hir.node(val).and_then(|n| n.token).and_then(|t| fc.strings.get(t)) == "true";
+    }
+    null
+}
+
 -- Resolve an attribute expression strictly through `'builtin` bindings
 -- (`RawTermTag.val_builtin_attr` or a `.sym'builtin` const chain). Never inspects
 -- package names, module paths, or raw `__flurry_*` keys.
@@ -1287,9 +1373,7 @@ pub fn decl_builtin_anchor(
         let attr = source.hir.edge(owner.attrs, i)?;
         let expr = source.hir.child(attr, 0usize)?;
         if resolve_builtin_attr(fc, source, expr) is id? do {
-            if id.is_intrinsic_family() {
-                return id;
-            }
+            return id;
         }
     }
     null
@@ -1313,6 +1397,13 @@ fn apply_builtin_attr(
             or fn_type
             or attributes.builtin_anchor.*.is_some()
             or owner.item_tag != .enum_def;
+        attributes.builtin_anchor.* = id;
+        return true;
+    }
+    if id.is_language_item() {
+        return error ElabErr.InvalidDeclaration while called
+            or fn_type
+            or attributes.builtin_anchor.*.is_some();
         attributes.builtin_anchor.* = id;
         return true;
     }

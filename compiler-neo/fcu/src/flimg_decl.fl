@@ -147,14 +147,16 @@ fn check_roles(raw_attributes: u32, flags: u32, abi_sym: u32, fields: u32) -> !F
         let other = base % STATIC_STORAGE;
         return error FlimgErr.InvalidRecord while not has_static
             or (other != 0u32 and other != PACKAGE_SOURCE)
-            or flags > 1u32
+            or base_flags > 1u32
+            or raw_anchor != 0u32
             or fields != 0u32;
     } else if base >= MODULE {
         -- A module may carry package provenance, but never a storage
         -- role, an operation ABI, a symbol payload or any runtime fields.
         let other = base % MODULE;
         return error FlimgErr.InvalidRecord while (other != 0u32 and other != PACKAGE_SOURCE)
-            or flags > 1u32
+            or base_flags > 1u32
+            or raw_anchor != 0u32
             or has_sym
             or fields != 0u32;
     } else if base >= INTRINSIC_ENUM {

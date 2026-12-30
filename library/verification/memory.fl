@@ -11,6 +11,14 @@ use bindings.{
     MemoryEffect,
     MemoryView,
     bool,
+    lang_as_cell,
+    lang_carried_view,
+    lang_empty_view,
+    lang_reach_static,
+    lang_reach_subset,
+    lang_separated,
+    lang_sub_view,
+    lang_union_view,
     mem_addr_ptr,
     mem_connect,
     mem_empty_effect,
@@ -36,6 +44,7 @@ use bindings.{
 -- heap containers such as `Vec<T>` / `String`) do NOT silently fall back to
 -- `'cell`; callers must write `e'cell`, `e'reach`, or invoke a named `spec fn`
 -- view explicitly.
+^lang_as_cell
 pub trait AsCell {
     spec fn as_cell(self) -> MemoryView;
 }
@@ -99,10 +108,12 @@ pub spec fn empty_effect() -> MemoryEffect {
     mem_empty_effect()
 }
 
+^lang_empty_view
 pub spec fn empty_view() -> MemoryView {
     mem_empty_view()
 }
 
+^lang_union_view
 pub spec fn union_view(...views: MemoryView) -> MemoryView {
     mem_union_view(views)
 }
@@ -132,23 +143,27 @@ pub spec fn slot_store_effect(slot: MemoryView, value_reach: MemoryView, value_c
 }
 
 -- Unified HO-DOSL view containment (`sub ⊆ sup`).
+^lang_sub_view
 pub spec fn sub_view(sub: MemoryView, sup: MemoryView) -> bool {
     mem_sub_view(sub, sup)
 }
 
 -- Unified HO-DOSL view disjointness (`a ⊥ b`).
+^lang_separated
 pub spec fn separated(a: MemoryView, b: MemoryView) -> bool {
     mem_separated(a, b)
 }
 
 -- Pure library sugar: all external dependencies of `value` survive the current
 -- stack frame (`value'reach ⊆ .immortal`).
+^lang_reach_static
 pub spec fn reach_static(value: T) -> bool where T {
     sub_view(value'reach, .immortal)
 }
 
 -- Pure library sugar: the external dependencies carried by `value` are covered
 -- by those carried by `bound` (`value'reach ⊆ bound'reach`).
+^lang_reach_subset
 pub spec fn reach_subset(value: T, bound: U) -> bool where T, U {
     sub_view(value'reach, bound'reach)
 }
@@ -162,6 +177,7 @@ pub spec fn spec_ptr_cast(ptr: *From) -> &ptr *To where From, To {
 }
 
 -- Compatibility for existing contracts. All new contracts use the projection.
+^lang_carried_view
 pub spec fn carried_view(value: T) -> MemoryView where T {
     value'reach
 }

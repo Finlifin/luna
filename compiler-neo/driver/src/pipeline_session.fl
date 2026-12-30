@@ -31,16 +31,17 @@ struct Projection {
 derive Clone, Copy for Projection;
 
 -- A user package may declare a structurally identical type or even give
--- it the same qualified spelling. Only the registered sysroot can supply
--- the private seal of a projection callback.
-fn compiler_decl(fc: *Fcu, input: luna_elab.UnitInput, ty: TermId, module: str, name: str) -> ?DeclId {
+-- it the same qualified spelling. Only a closed `'builtin` language-item
+-- declaration anchor (`BuiltinAttrId`) grants compiler seal authority.
+fn compiler_decl(
+    fc: *Fcu,
+    input: luna_elab.UnitInput,
+    ty: TermId,
+    expected: luna_base.BuiltinAttrId,
+) -> ?DeclId {
     return null while fc.pool.tag_of(ty) != RawTermTag.nominal_nullary;
     let d = DeclId.new(fc.pool.data_of(ty))?;
-    let file = input.for_decl(d)?;
-    return null while file.hir.pkg.*.index() >= file.sysroot_count;
-    return null while fc.strings.get(file.package_name?) != "meta"
-        or fc.strings.get(file.module_name?) != module;
-    return null while fc.strings.get(file.owner(d)?.name) != name;
+    return null while luna_elab.decl_builtin_anchor(fc, input, d) != expected;
     d
 }
 
@@ -69,11 +70,11 @@ fn callback_signature(
             or pool.extra_word(result, 0usize) != TermId.ty_void.raw_u32()
             or pool.extra_word(result, 1usize) != 1u32;
         let failure = TermId.from_raw(pool.extra_word(result, 2usize)?)?;
-        let _ = compiler_decl(fc, input, failure, "meta.compilation", "CompileErr")?;
+        let _ = compiler_decl(fc, input, failure, .lang_compile_err)?;
     }
 
     let handle = TermId.from_raw(pool.extra_word(sig, 2usize)?)?;
-    let d = compiler_decl(fc, input, handle, "meta.compilation.IIR", "Func")?;
+    let d = compiler_decl(fc, input, handle, .lang_iir_func)?;
     let fields = [TermId.ty_usize, TermId.ty_str, TermId.ty_usize, TermId.ty_bool];
     return null while fc.field_count(d) != fields.len() + 1usize;
 
@@ -82,7 +83,7 @@ fn callback_signature(
     }
 
     let seal = fc.field_type(d, fields.len())?;
-    let witness = compiler_decl(fc, input, seal, "meta.compilation.IIR", "Seal")?;
+    let witness = compiler_decl(fc, input, seal, .lang_iir_seal)?;
     return null while fc.field_count(witness) != 0usize;
 
     let file = input.for_decl(target)?;

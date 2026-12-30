@@ -23,3 +23,17 @@ pub const mem_sub_view = .mem_sub_view'builtin;
 pub const mem_separated = .mem_separated'builtin;
 pub const mem_str_view = .mem_str_view'builtin;
 pub const mem_addr_ptr = .mem_addr_ptr'builtin;
+
+-- Package-private language-item declaration anchors (never re-exported).
+typealias BuiltinAttrObject = .Object'builtin;
+const lang_as_cell: BuiltinAttrObject = .lang_as_cell'builtin;
+const lang_carried_view: BuiltinAttrObject = .lang_carried_view'builtin;
+const lang_union_view: BuiltinAttrObject = .lang_union_view'builtin;
+const lang_empty_view: BuiltinAttrObject = .lang_empty_view'builtin;
+const lang_sub_view: BuiltinAttrObject = .lang_sub_view'builtin;
+const lang_separated: BuiltinAttrObject = .lang_separated'builtin;
+const lang_reach_static: BuiltinAttrObject = .lang_reach_static'builtin;
+const lang_reach_subset: BuiltinAttrObject = .lang_reach_subset'builtin;
+const lang_repeatable: BuiltinAttrObject = .lang_repeatable'builtin;
+const lang_nonescaping_args: BuiltinAttrObject = .lang_nonescaping_args'builtin;
+const lang_returns_only: BuiltinAttrObject = .lang_returns_only'builtin;

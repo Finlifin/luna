@@ -636,3 +636,39 @@ pub pure comptime fn tuple_pat_prep_test_raw(expr_session: u64, expr_handle: u32
 pub pure comptime fn pattern_input_constant_as_raw(comptime T: Type, session_id: u64, input_id: u32) -> ?T {
     .pattern_input_constant_as'builtin(T, session_id, input_id)
 }
+
+-- Package-private language-item declaration anchors (never re-exported).
+const lang_tuple_pattern_view: Object = .lang_tuple_pattern_view'builtin;
+const lang_comptime_eq: Object = .lang_comptime_eq'builtin;
+const lang_comptime_ord: Object = .lang_comptime_ord'builtin;
+const lang_comptime_add: Object = .lang_comptime_add'builtin;
+const lang_comptime_sub: Object = .lang_comptime_sub'builtin;
+const lang_comptime_mul: Object = .lang_comptime_mul'builtin;
+const lang_comptime_div: Object = .lang_comptime_div'builtin;
+const lang_comptime_rem: Object = .lang_comptime_rem'builtin;
+const lang_comptime_lt: Object = .lang_comptime_lt'builtin;
+const lang_comptime_gt: Object = .lang_comptime_gt'builtin;
+const lang_comptime_neg: Object = .lang_comptime_neg'builtin;
+const lang_comptime_not: Object = .lang_comptime_not'builtin;
+const lang_comptime_implies: Object = .lang_comptime_implies'builtin;
+const lang_comptime_index: Object = .lang_comptime_index'builtin;
+const lang_comptime_iterator: Object = .lang_comptime_iterator'builtin;
+const lang_comptime_into_iterator: Object = .lang_comptime_into_iterator'builtin;
+const lang_comptime_add_assign: Object = .lang_comptime_add_assign'builtin;
+const lang_comptime_sub_assign: Object = .lang_comptime_sub_assign'builtin;
+const lang_comptime_mul_assign: Object = .lang_comptime_mul_assign'builtin;
+const lang_comptime_div_assign: Object = .lang_comptime_div_assign'builtin;
+const lang_comptime_rem_assign: Object = .lang_comptime_rem_assign'builtin;
+const lang_code_binding: Object = .lang_code_binding'builtin;
+const lang_expr_code: Object = .lang_expr_code'builtin;
+const lang_code_seal: Object = .lang_code_seal'builtin;
+const lang_pattern_shape: Object = .lang_pattern_shape'builtin;
+const lang_pattern_seal: Object = .lang_pattern_seal'builtin;
+const lang_pattern_input: Object = .lang_pattern_input'builtin;
+const lang_match_preparation: Object = .lang_match_preparation'builtin;
+const lang_tuple_pattern_prefix: Object = .lang_tuple_pattern_prefix'builtin;
+const lang_tuple_pattern_start: Object = .lang_tuple_pattern_start'builtin;
+const lang_tuple_pattern_slot: Object = .lang_tuple_pattern_slot'builtin;
+const lang_compile_err: Object = .lang_compile_err'builtin;
+const lang_iir_func: Object = .lang_iir_func'builtin;
+const lang_iir_seal: Object = .lang_iir_seal'builtin;

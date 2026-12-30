@@ -1,4 +1,26 @@
-use bindings.{str_byte_comptime, str_byte_length, str_byte_length_comptime, str_slice, str_slice_comptime}
+use bindings.{
+    lang_concat_pattern_view,
+    lang_list_pattern_view,
+    lang_list_pattern_view_endless,
+    lang_map_pattern_view,
+    lang_option_case,
+    lang_range_end,
+    lang_range_pattern_view,
+    lang_stable_concat_pattern_view,
+    lang_stable_list_pattern_view,
+    lang_stable_list_pattern_view_endless,
+    lang_stable_map_pattern_view,
+    lang_stable_range_pattern_view,
+    lang_stable_struct_pattern_view,
+    lang_stable_variant_pattern_view,
+    lang_struct_pattern_view,
+    lang_variant_pattern_view,
+    str_byte_comptime,
+    str_byte_length,
+    str_byte_length_comptime,
+    str_slice,
+    str_slice_comptime,
+}
 use primitives.{Type, bool, str, u64}
 use text.bytes.TextBytes;
 
@@ -7,6 +29,7 @@ use text.bytes.TextBytes;
     Extraction returns Element by value; borrowing the receiver does not grant
     Copy to its payload. Ordinary call and resource contracts remain required.
 -}
+^lang_list_pattern_view
 pub trait ListPatternView {
     assoc Element: Type;
     assoc Rest: Type = Self;
@@ -43,6 +66,7 @@ pub trait ListPatternView {
     are referentially stable across match arms without side effects, authorizing
     single-observation decision DAGs and length-interval exhaustiveness proofs.
 -}
+^lang_stable_list_pattern_view
 pub unsafe trait StableListPatternView :- ListPatternView {}
 
 {-
@@ -50,6 +74,7 @@ pub unsafe trait StableListPatternView :- ListPatternView {}
     Declares no length query; every endless list pattern arm must end with
     `..._` or `...rest`.
 -}
+^lang_list_pattern_view_endless
 pub trait ListPatternViewEndless {
     assoc Element: Type;
     assoc Rest: Type = Self;
@@ -81,6 +106,7 @@ pub trait ListPatternViewEndless {
     referentially stable across match arms without side effects, authorizing
     single-observation decision DAGs and prefix exhaustiveness proofs.
 -}
+^lang_stable_list_pattern_view_endless
 pub unsafe trait StableListPatternViewEndless :- ListPatternViewEndless {}
 
 {-
@@ -88,6 +114,7 @@ pub unsafe trait StableListPatternViewEndless :- ListPatternViewEndless {}
     five bounded and half-bounded range pattern forms (`..hi`, `..=hi`,
     `lo..`, `lo..hi`, `lo..=hi`).
 -}
+^lang_range_end
 pub enum RangeEnd where T {
     unbounded,
     inclusive(T),
@@ -101,6 +128,7 @@ pub enum RangeEnd where T {
     `range_pattern_view_contains_comptime` with `self` and
     `RangeEnd<BoundComptime>`.
 -}
+^lang_range_pattern_view
 pub trait RangePatternView {
     assoc Bound: Type = Self;
 
@@ -119,12 +147,14 @@ pub trait RangePatternView {
     authorizing decision-DAG deduplication when endpoints are static
     constants.
 -}
+^lang_stable_range_pattern_view
 pub unsafe trait StableRangePatternView :- RangePatternView {}
 
 {-
     Sequence concatenation (`++`) pattern view. Supports prefix and suffix
     splitting on borrowed receivers in both runtime and comptime phases.
 -}
+^lang_concat_pattern_view
 pub trait ConcatPatternView {
     assoc Part: Type;
     assoc Rest: Type = Self;
@@ -153,6 +183,7 @@ pub trait ConcatPatternView {
     Marker protocol guaranteeing that concat prefix/suffix splitting is
     referentially stable without side effects.
 -}
+^lang_stable_concat_pattern_view
 pub unsafe trait StableConcatPatternView :- ConcatPatternView {}
 
 pure comptime fn comptime_matches_bytes_at(haystack: str, needle: str, start: u64, needle_length: u64) -> bool {
@@ -251,6 +282,7 @@ comptime unsafe impl StableConcatPatternView for str {}
     `map_pattern_view_get` returns `?FieldType(property)`: outer `null` means
     the key is absent and the candidate arm fails; outer `v?` means present.
 -}
+^lang_map_pattern_view
 pub trait MapPatternView {
     assoc FieldType: pure comptime fn(Symbol) -> Type;
 
@@ -267,12 +299,14 @@ pub trait MapPatternView {
     Marker protocol guaranteeing that map key lookups are referentially stable
     across match arms without side effects.
 -}
+^lang_stable_map_pattern_view
 pub unsafe trait StableMapPatternView :- MapPatternView {}
 
 {-
     Fixed-schema structure pattern view where every valid field is guaranteed
     to exist (no outer `?` wrapper). Unknown fields should map to `NoReturn`.
 -}
+^lang_struct_pattern_view
 pub trait StructPatternView {
     assoc FieldType: pure comptime fn(Symbol) -> Type;
 
@@ -289,6 +323,7 @@ pub trait StructPatternView {
     Marker protocol guaranteeing that struct view field reads are referentially
     stable across match arms without side effects.
 -}
+^lang_stable_struct_pattern_view
 pub unsafe trait StableStructPatternView :- StructPatternView {}
 
 {-
@@ -309,6 +344,7 @@ pub unsafe trait StableStructPatternView :- StructPatternView {}
       `variant_pattern_view_tag` matches `tag`, and is skipped for bare unit
       `.tag` patterns.
 -}
+^lang_variant_pattern_view
 pub trait VariantPatternView {
     assoc Tag: Type;
     assoc View: pure comptime fn(Symbol) -> Type;
@@ -335,6 +371,7 @@ pub trait VariantPatternView {
     authorizing single-observation tag `switch` decision DAGs and closed-`Tag`
     exhaustiveness proofs.
 -}
+^lang_stable_variant_pattern_view
 pub unsafe trait StableVariantPatternView :- VariantPatternView {}
 
 {-
@@ -349,6 +386,7 @@ pub unsafe trait StableVariantPatternView :- VariantPatternView {}
     absent and may only inhabit optional storage. Inspection must be pure,
     deterministic and valid for both representations, including during Drop.
 -}
+^lang_option_case
 pub unsafe trait OptionCase {
     ^attrs.purity.value_receiver
     pure fn option_case_is_some(*self) -> bool;

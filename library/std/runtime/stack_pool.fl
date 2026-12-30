@@ -1,3 +1,9 @@
+use bindings.{
+    lang_stack_pool,
+    lang_stack_pool_receipt,
+    lang_stack_pool_vtable_acquire,
+    lang_stack_pool_vtable_release,
+}
 use builtin.fmt.Debug;
 use collections.vec.Vec;
 use hal;
@@ -83,6 +89,7 @@ impl StackSlot {
 
 unsafe impl Send for StackSlot {}
 
+^lang_stack_pool
 pub unsafe trait StackPool {
     -- Scratch storage whose entries may be retired while acquiring or
     -- releasing a stack. This never includes outstanding rented stacks.
@@ -101,12 +108,14 @@ pub unsafe trait StackPool {
     Together with the stack base and size it preserves the entire StackSlot,
     even for pools whose token is independent of the base address.
 -}
+^lang_stack_pool_receipt
 pub struct StackPoolReceipt {
     top: usize,
     owner: u64,
     token: usize,
 }
 
+^lang_stack_pool_vtable_acquire
 ^attrs.abi(.c)
 pub unsafe fn stack_pool_vtable_acquire(ctx: *P, req_bytes: usize, out_bytes: *usize, receipt: *StackPoolReceipt) -> *u8
 where
@@ -148,6 +157,7 @@ where
     }
 }
 
+^lang_stack_pool_vtable_release
 ^attrs.abi(.c)
 pub unsafe fn stack_pool_vtable_release(ctx: *P, base: *u8, bytes: usize, receipt: *StackPoolReceipt) -> void
 where

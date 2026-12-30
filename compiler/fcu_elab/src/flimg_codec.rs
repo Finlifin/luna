@@ -116,6 +116,9 @@ const PRES_EXPANDED_CLAUSES: u32 = 1 << 22;
 /// Concentrated `.ArbitraryWidthInteger'builtin` type-constructor binding marker (zero payload bytes).
 const PRES_BUILTIN_ARB_INT: u32 = 1 << 23;
 
+/// Closed `'builtin` declaration anchor (`BuiltinAttrId::code()`, 4-byte `u32` payload).
+const PRES_BUILTIN_ANCHOR: u32 = 1 << 24;
+
 // ── TermSection Compact Codec Tags ──────────────────────────────────────────
 
 const TTAG_ANY: u8 = 0;
@@ -2413,6 +2416,7 @@ struct RawDeclMetaRec {
     member_default_terms: Option<Vec<u32>>,
     is_builtin_bitvec: bool,
     is_builtin_arb_int: bool,
+    builtin_anchor: u32,
     where_template: Option<RawWhereTemplateRec>,
     expanded_clauses: Option<Vec<RawExpandedClauseEntry>>,
 }
@@ -2762,6 +2766,11 @@ fn decode_semantic_meta_blob(
         };
         let is_builtin_bitvec = (mask & PRES_BUILTIN_BITVEC) != 0;
         let is_builtin_arb_int = (mask & PRES_BUILTIN_ARB_INT) != 0;
+        let builtin_anchor = if (mask & PRES_BUILTIN_ANCHOR) != 0 {
+            r.get_u32()?
+        } else {
+            0
+        };
         let where_template = if (mask & PRES_WHERE_TEMPLATE) != 0 {
             let span_lo = r.get_u32()?;
             let span_hi = r.get_u32()?;
@@ -2877,6 +2886,7 @@ fn decode_semantic_meta_blob(
             member_default_terms,
             is_builtin_bitvec,
             is_builtin_arb_int,
+            builtin_anchor,
             where_template,
             expanded_clauses,
         });
@@ -3257,6 +3267,13 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
             if fcu.decls.is_builtin_arb_int(decl) {
                 mask |= PRES_BUILTIN_ARB_INT;
             }
+            let decl_builtin_anchor = fcu
+                .decls
+                .builtin_anchor(decl)
+                .map_or(0u32, fcu::BuiltinAttrId::code);
+            if decl_builtin_anchor != 0 {
+                mask |= PRES_BUILTIN_ANCHOR;
+            }
             let catch_slot = fcu.decls.effect_catch_slots.get(decl.0).copied();
             if catch_slot.is_some() {
                 mask |= PRES_EFFECT_CATCH;
@@ -3521,6 +3538,9 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
                     let encoded = d.map_or(u32::MAX, |t| encoder.encode_term(t, 0));
                     meta_blob.put_u32(encoded);
                 }
+            }
+            if decl_builtin_anchor != 0 {
+                meta_blob.put_u32(decl_builtin_anchor);
             }
             if let Some(wt) = where_template_opt {
                 meta_blob.put_u32(wt.span.start);
@@ -4004,6 +4024,25 @@ pub fn mount_upstream_flimg(
             }
             if rec.is_builtin_arb_int {
                 fcu.decls.register_builtin_arb_int(decl_id);
+            }
+            if let Some(anchor) = fcu::BuiltinAttrId::from_code(rec.builtin_anchor) {
+                fcu.decls.set_builtin_anchor(decl_id, anchor);
+                if let Some(meta) = fcu.decls.meta(decl_id).copied() {
+                    crate::ingest::register_protocol_by_anchor(fcu, anchor, meta.kind, decl_id);
+                }
+                if fcu.protocols.default_allocator_decl == Some(decl_id) {
+                    let _ = fcu
+                        .runtime_origins
+                        .get_or_intern(GlobalRuntimeOrigin::DefaultAllocator);
+                    let digest =
+                        flurry_hash::Sha256::digest(b"flurry:std.mem.DefaultAllocator.default");
+                    let _ = fcu.pool.register_global_runtime(GlobalRuntimeDescriptor {
+                        owner: decl_id,
+                        field_path: vec![0],
+                        digest,
+                        label: "std.mem.DefaultAllocator.default".to_string(),
+                    });
+                }
             }
         }
     }

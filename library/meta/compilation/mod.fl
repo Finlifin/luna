@@ -1,9 +1,11 @@
 use ast.span.SourceSpan;
 use bindings;
+use bindings.lang_compile_err;
 use builtin.{Integer, NoReturn, Symbol, Type, bool, str, usize, void}
 use diagnostics.{Diagnostic, DiagnosticLevel}
 
 {- Errors returned by comptime compilation control, fuel, and IIR access helpers. -}
+^lang_compile_err
 pub enum CompileErr {
     Failed,
     UnsupportedTarget,
@@ -96,11 +98,13 @@ impl FuelCounter {
 pub mod IIR {
     use ..List;
     use ..bindings;
+    use ..bindings.{lang_iir_func, lang_iir_seal}
     use ..numeric.equality.ComptimeEq;
     use .CompileErr;
     use builtin.{bool, str, usize, void}
 
     {- Private capability witness: unnameable and unconstructible outside `IIR`. -}
+    ^lang_iir_seal
     private struct Seal {}
 
     {- Plain runtime-compatible read-only snapshot of a lowered function's frozen IIR.
@@ -147,6 +151,7 @@ pub mod IIR {
 
     {- Frozen function IIR descriptor delivered to `^attrs.compilation.pipeline` callbacks
        and GPU/backend projection traits (e.g. `GpuProjection.compile_entry`). -}
+    ^lang_iir_func
     pub struct Func {
         raw_id: usize,
         raw_name: str,

@@ -1,4 +1,5 @@
 -- Explicit conversion protocols, independent of formatting and allocation.
+use bindings.lang_literal_into;
 use numeric.comparison.Eq;
 use primitives.{Symbol, Type, bool, void}
 use protocols.formatting.debug.Debug;
@@ -155,6 +156,7 @@ impl AsMut<T> for T where T {
     }
 }
 
+^lang_literal_into
 pub trait LiteralInto where suffix: Symbol, R: Type {
     pure fn literal_into(comptime value: Self) -> R;
 

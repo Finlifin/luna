@@ -4139,9 +4139,15 @@ fn unquoted_view_protocol(fc: *luna_fcu.Fcu, decl: DeclId) -> bool {
             let tmeta = fc.metadata(entry.trait_decl)! {
                 _ => continue,
             }
-            let tname = fc.strings.get(tmeta.name);
-            if tname == "AsCell" or tname == "MemoryView" or tname == "AsRange" {
+            if tmeta.builtin_anchor matches .lang_as_cell? or .lang_memory_view_trait? or .lang_as_range? {
                 return true;
+            }
+            -- Standalone no-sysroot unit-test fallback only when no upstream images are mounted.
+            if fc.mounted_image_count() == 0usize and tmeta.builtin_anchor.is_none() {
+                let tname = fc.strings.get(tmeta.name);
+                if tname == "AsCell" or tname == "MemoryView" or tname == "AsRange" {
+                    return true;
+                }
             }
         }
     }

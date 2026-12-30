@@ -1213,8 +1213,17 @@ fn view_one(
                                     }
                                     -- Fallback for concrete single-argument `AsCell.as_cell`
                                     -- implementations whose contract reduces to their input view.
+                                    let is_as_cell_trait = if unit.metadata(witness.trait_decl) is tmeta! do {
+                                        tmeta.builtin_anchor == .lang_as_cell
+                                            or (unit.mounted_image_count() == 0usize
+                                                and tmeta.builtin_anchor.is_none()
+                                                and unit.strings.get(tmeta.name) == "AsCell")
+                                    } else {
+                                        false
+                                    }
                                     if
-                                        unit.strings.get(member_meta.name) == "as_cell"
+                                        is_as_cell_trait
+                                            and unit.strings.get(member_meta.name) == "as_cell"
                                             and body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core
                                                 == TermId.ty_memory_view
                                     {

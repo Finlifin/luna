@@ -1,4 +1,5 @@
 use bindings;
+use bindings.{lang_range, lang_range_from, lang_range_full, lang_range_inclusive, lang_range_to, lang_range_to_inclusive}
 use mem.raw as raw_mem;
 use numeric.comparison.{Eq, Ord}
 use primitives.{Type, bool, i128, i16, i32, i64, i8, isize, u128, u16, u32, u64, u8, usize, void}
@@ -77,6 +78,7 @@ where
 }
 
 {- An unbounded range (`..`). -}
+^lang_range_full
 pub struct RangeFull {}
 
 impl Clone for RangeFull {
@@ -100,6 +102,7 @@ impl Debug for RangeFull {
 }
 
 {- A range only bounded inclusively below (`start..`). -}
+^lang_range_from
 pub struct RangeFrom where Idx: Type {
     pub start: Idx,
 }
@@ -130,6 +133,7 @@ impl Debug for RangeFrom<Idx> where Idx :- Debug {
 }
 
 {- A range only bounded exclusively above (`..end`). -}
+^lang_range_to
 pub struct RangeTo where Idx: Type {
     pub end: Idx,
 }
@@ -160,6 +164,7 @@ impl Debug for RangeTo<Idx> where Idx :- Debug {
 }
 
 {- A range only bounded inclusively above (`..=end`). -}
+^lang_range_to_inclusive
 pub struct RangeToInclusive where Idx: Type {
     pub end: Idx,
 }
@@ -190,6 +195,7 @@ impl Debug for RangeToInclusive<Idx> where Idx :- Debug {
 }
 
 {- A half-open range (`start..end`). -}
+^lang_range
 pub struct Range where Idx: Type {
     pub start: Idx,
     pub end: Idx,
@@ -238,6 +244,7 @@ impl Debug for Range<Idx> where Idx :- Debug {
 }
 
 {- A closed range (`start..=end`). Tracks `exhausted` separately so full-width ranges such as `0u8..=255u8` never require `end + 1`. -}
+^lang_range_inclusive
 pub struct RangeInclusive where Idx: Type {
     start: Idx,
     end: Idx,

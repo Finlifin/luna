@@ -1,3 +1,4 @@
+use bindings.{lang_async_runtime, lang_await, lang_handle_capturing_effect, lang_handle_effect}
 use primitives.{Continuation, Type}
 use runtime.continuation.{AsyncHandle, AsyncRuntimeOps}
 
@@ -6,6 +7,7 @@ use runtime.continuation.{AsyncHandle, AsyncRuntimeOps}
     Handlers answer one operation request with arguments `Args` and deliver
     the operation result `Output` in the outer environment.
 -}
+^lang_handle_effect
 pub trait HandleEffect where Args, Output {
     fn handle_effect(*self, args: Args) -> Output;
 }
@@ -16,6 +18,7 @@ pub trait HandleEffect where Args, Output {
     delimited continuation `Continuation` and produce the overall handler
     boundary result `BodyOutput`.
 -}
+^lang_handle_capturing_effect
 pub trait HandleCapturingEffect where Args, BodyOutput {
     fn handle_capturing_effect(*self, args: Args, continuation: Continuation) -> BodyOutput;
 }
@@ -26,6 +29,7 @@ pub trait HandleCapturingEffect where Args, BodyOutput {
     (timers, channels, I/O handles, `std.runtime.Future<T>`) implement `Await`
     to plug seamlessly into `.await`.
 -}
+^lang_await
 pub trait Await {
     assoc Output: Type;
 
@@ -45,6 +49,7 @@ impl Await for AsyncHandle<T> where T {
     An `AsyncRuntime` installs handlers for `AsyncRuntimeOps` around `body`
     and drives its cooperative scheduler until `body` completes.
 -}
+^lang_async_runtime
 pub trait AsyncRuntime {
     fn run_async(*self, body: %c fn() -> #AsyncRuntimeOps R) -> &body R where R, c: Type.vars.Closure;
 }

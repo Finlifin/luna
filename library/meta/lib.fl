@@ -468,7 +468,18 @@ pub mod patterns {
         DisallowedContextEscape,
     }
 
+    use bindings.{
+        lang_match_preparation,
+        lang_pattern_input,
+        lang_pattern_seal,
+        lang_pattern_shape,
+        lang_tuple_pattern_prefix,
+        lang_tuple_pattern_slot,
+        lang_tuple_pattern_start,
+        lang_tuple_pattern_view,
+    }
     {- Structural classification of a pattern slot supplied to custom pattern views. -}
+    ^lang_pattern_shape
     pub enum PatternShape {
         wildcard,
         binding,
@@ -485,10 +496,12 @@ pub mod patterns {
     use builtin.{Any, Integer, Symbol, bool, u32, u64, usize, void}
     use code_types.{CodeBinding, ExprCode}
 
+    ^lang_pattern_seal
     private struct PatternSeal {}
 
     {- Read-only compile-time description of one sub-pattern slot passed to
        `TuplePatternView.tuple_pattern_view_next`. -}
+    ^lang_pattern_input
     pub struct PatternInput {
         raw_session: u64,
         raw_input_id: u32,
@@ -514,6 +527,7 @@ pub mod patterns {
 
     {- Finite, compiler-checked preparation sequence for `TuplePatternView`.
        Only three checked step constructors exist: `bind`, `try_bind`, and `check`. -}
+    ^lang_match_preparation
     pub struct MatchPreparation {
         raw_session: u64,
         raw_steps: List<u32>,
@@ -557,6 +571,7 @@ pub mod patterns {
     {- Read-only prefix state supplied by the compiler to each `TuplePatternView` step.
        Retains internal element handles `elements[0..index]` even when a prior sub-pattern
        was a wildcard `_`. -}
+    ^lang_tuple_pattern_prefix
     pub struct TuplePatternPrefix where S: Type {
         raw_subject: CodeBinding<S>,
         raw_arity: usize,
@@ -584,6 +599,7 @@ pub mod patterns {
     }
 
     {- Return payload of `TuplePatternView.tuple_pattern_view_begin`. -}
+    ^lang_tuple_pattern_start
     pub struct TuplePatternStart where P: Type {
         prepare: MatchPreparation,
         plan: P,
@@ -596,6 +612,7 @@ pub mod patterns {
     }
 
     {- Return payload of `TuplePatternView.tuple_pattern_view_next`. -}
+    ^lang_tuple_pattern_slot
     pub struct TuplePatternSlot where P: Type {
         prepare: MatchPreparation,
         value: ExprCode<Any>,
@@ -611,6 +628,7 @@ pub mod patterns {
     {- Dependent, left-to-right tuple pattern view protocol.
        Hooks execute at compile time and emit checked runtime code fragments observed
        by the general pattern elaborator (`begin -> next * arity -> finish`). -}
+    ^lang_tuple_pattern_view
     pub trait TuplePatternView {
         assoc Plan: Type;
 

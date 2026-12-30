@@ -1097,16 +1097,10 @@ fn is_structural_marker_in_overlay(
     if send_id.is_some() or sync_id.is_some() {
         return send_id == trait_id or sync_id == trait_id;
     }
-    let src? = fc.decls.source(trait_id) else { return false; }
-    return false while src.owner.item_tag != .trait_def
-        or not src.owner.modifiers.is_unsafe
-        or src.owner.lexical_parent.is_some();
-    let name? = fc.strings.get(src.owner.name) else { return false; }
-    return false while name != "Send" and name != "Sync";
-    let meta = fc.metadata(trait_id)! {
-        _ => return false,
+    if fc.metadata(trait_id) is meta! do {
+        return meta.builtin_anchor matches .lang_send? or .lang_sync?;
     }
-    meta.associated.is_empty()
+    false
 }
 
 fn is_structural_marker_trait(input: UnitInput, trait_id: DeclId) -> bool where quote fc: *Fcu {

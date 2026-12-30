@@ -1,4 +1,4 @@
-use bindings.{compile_error, host_intrinsic_memory, usize_representation}
+use bindings.{compile_error, host_intrinsic_memory, lang_memory_view_trait, usize_representation}
 use mem.manually_drop.ManuallyDropStorage;
 use mem.maybe_uninit.MaybeUninitStorage;
 use numeric.math_ext;
@@ -685,6 +685,7 @@ pub pure fn addresses_disjoint(a_addr: usize, a_bytes: usize, b_addr: usize, b_b
     if a_addr <= b_addr { (b_addr - a_addr) >= a_bytes } else { (a_addr - b_addr) >= b_bytes }
 }
 
+^lang_memory_view_trait
 pub trait MemoryView {
     assoc Element: Type;
 

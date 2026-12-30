@@ -1,5 +1,11 @@
 use atomics.{atomic_cmpxchg, atomic_fetch_sub, atomic_load, atomic_store, atomic_swap}
-use bindings.host_intrinsic_continuation;
+use bindings.{
+    host_intrinsic_continuation,
+    lang_async_handle,
+    lang_async_runtime_ops,
+    lang_async_scope_guard,
+    lang_async_spawn_task,
+}
 use control.runtime_abort;
 use mem.maybe_uninit.MaybeUninit;
 use mem.raw as raw;
@@ -389,6 +395,7 @@ impl AsyncSlotHeader {
     this scope; early exit (`return`, `break`, error propagation) triggers `Drop`,
     which cancels and drains all child tasks before handler captures are released.
 -}
+^lang_async_scope_guard
 pub struct AsyncScopeGuard {
     scope_id: usize,
     rt_ctx: usize,
@@ -439,6 +446,7 @@ pub enum TaskSuspension {
     sleep(u64),
 }
 
+^lang_async_runtime_ops
 pub effect enum AsyncRuntimeOps {
     scope_enter() -> AsyncScopeGuard,
     scope_spawn(scope_id: usize, entry_fn: fn(usize) -> #AsyncRuntimeOps void, ctx_addr: usize) -> u64,
@@ -542,6 +550,7 @@ pub fn async_slot_cancel(slot_addr: usize) {
     Affine async effect completion handle delivered by an `async effect`
     request `op(args)#` and consumed by `.await` to yield `T`.
 -}
+^lang_async_handle
 pub struct AsyncHandle where T {
     slot_addr: usize,
 }
@@ -678,6 +687,7 @@ fn run_async_task_box(box_addr: usize) -> #AsyncRuntimeOps void where Y, c: Type
     async_slot_complete<Y>(slot_addr, result);
 }
 
+^lang_async_spawn_task
 pub fn async_spawn_task(scope_id: usize, work: %c fn() -> #AsyncRuntimeOps Y) -> #AsyncRuntimeOps AsyncHandle<Y> where Y, c: Type.vars.Closure {
     let slot_addr = async_slot_alloc<Y>()#;
     let box_size = raw.size_of(AsyncTaskBox<Y, %c fn() -> #AsyncRuntimeOps Y>);
