@@ -457,3 +457,4 @@ Proposals under `docs/proposal/` document major compiler, ABI, concurrency, veri
 | [0017 · A Calculus of Modal Types for Flurry](proposal/0017-modal-types.md) | Discussion draft on modal judgments, reductions and interactions |
 | [0018 · Hardware Descriptions and Optimization Costs in Flurry](proposal/0018-hardware-database.md) | Discussion draft on hardware data, versioned costs and reproducible optimization decisions |
 | [0019 · Flurry Project Configuration and Incremental Builds](proposal/0019-project-configuration-and-incremental-builds.md) | Discussion draft on comptime configuration, build instances and dependency tracking |
+| [0020 · Independent Comptime Traits](proposal/0020-independent-comptime-traits.md) | Discussion draft on context-sensitive lookup, builtin protocol identities and migration from two-phase traits |

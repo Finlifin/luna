@@ -238,6 +238,7 @@ Flurry 提供三级共存的安全体系：日常代码处于默认的 `safe` �
 | [Luna Agent CLI、语义查询与原生 MCP（提案）](proposal/0011-luna-agent-cli-and-mcp.md) | 结构化诊断、新版 `luna test` 输出、虚拟覆盖、语义查询/检视/求值/重构与 `luna mcp` |
 | [用 Flurry 描述硬件与优化成本（提案 0018）](proposal/0018-hardware-database.md) | 纯 Flurry 硬件模型、目标能力、调优与测量证据 |
 | [Flurry 工程配置与增量构建（提案 0019）](proposal/0019-project-configuration-and-incremental-builds.md) | 类型化清单、逐次构建挂载与缓存复验 |
+| [移除双相 trait，独立声明 comptime trait（提案 0020）](proposal/0020-independent-comptime-traits.md) | 双向成员查找、builtin 协议身份与库迁移 |
 
 ---
 
@@ -426,6 +427,7 @@ Flurry 语言规范与六个内置 sysroot 包协同演进；除 `std` 外，其
 | [0017](proposal/0017-modal-types.md) | Flurry 的模态类型演算 | 讨论稿 |
 | [0018](proposal/0018-hardware-database.md) | 用 Flurry 描述硬件与优化成本 | 讨论稿 |
 | [0019](proposal/0019-project-configuration-and-incremental-builds.md) | Flurry 工程配置与增量构建 | 讨论稿 |
+| [0020](proposal/0020-independent-comptime-traits.md) | 移除双相 trait，独立声明 comptime trait | 讨论稿 |
 
 ---
 
