@@ -402,7 +402,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         requires separated(union_view(args, params), self.unit.*.scheduler'reach),
     {
         var call_env = initial;
-        let owner = if decl is target? do { self.input.*.for_call(decl).owner(target) } else { null }
+        let source = self.input.*.for_call(decl);
+        let owner = if decl is target? do { source.owner(target) } else { null }
+        let hir = source.hir;
 
         -- A nullary associated function still owns a declaration. Its
         -- specialized result can mention caller binders, which must not be
@@ -413,29 +415,31 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let count = fc.pool.extra_word(sig, 1usize).ok_or(ElabErr.InvalidCall)!.as(usize);
         var values = Vec<bool>.new();
 
-        for _ in 0usize..count {
-            values.push(false);
-        }
-
-        if declared {
-            self.value_positions(self.signature_term(sig, 0usize)!, first, 0u32, values.ref)!;
-            for i in 0usize..count {
-                self.value_positions(self.signature_term(sig, 2usize + i)!, first, 0u32, values.ref)!;
-            }
-        }
-
         -- First-class functions and annotated operation constants carry
         -- their parameter domains in the signature, without HIR formals.
         for i in 0usize..count {
             if declared {
                 return error ElabErr.InvalidCall while i >= params.len() or owner.is_none();
 
-                let p = self.input.*.for_call(decl).hir.node(params[i].*).unwrap();
+                let p = hir.node(params[i].*).unwrap();
                 continue while not owner.unwrap().modifiers.is_comptime and not has(p.flags, 3u16);
             }
 
             var actual: ?TermId = null;
             let is_type = self.signature_term(sig, 2usize + i)! == TermId.ty_type;
+            -- Only a non-type static formal consults the dependency map.
+            -- Ordinary runtime calls need neither the bitmap nor a traversal
+            -- of every term under the signature's nested binders.
+            if declared and not is_type and values.is_empty() {
+                values.reserve(count);
+                for _ in 0usize..count {
+                    values.push(false);
+                }
+                self.value_positions(self.signature_term(sig, 0usize)!, first, 0u32, values.ref)!;
+                for j in 0usize..count {
+                    self.value_positions(self.signature_term(sig, 2usize + j)!, first, 0u32, values.ref)!;
+                }
+            }
             if is_type or values.get(positions.len()).unwrap_or(false) {
                 any = true;
 
@@ -1555,17 +1559,13 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
     -- Function values and declaration-backed calls use the same
     -- signature. Syntax-only consumers have the original formal list.
-    fn collects_at(
-        *self,
-        signature: ?TermId,
-        input: UnitInput,
-        params: Slice<HirNodeId>,
-        index: usize,
-    ) -> bool {
+    fn collects_at(*self, signature: ?TermId, clauses: *Clauses, index: usize) -> bool {
         if signature is sig? do {
             return fc.pool.is_collector(sig, index);
         }
-        index < params.len() and has(input.hir.node(params[index].*).unwrap().flags, 256u16)
+        return false while index >= clauses.params.len();
+        let param = clauses.params.get(index).unwrap();
+        has(clauses.source(self.input.*).hir.node(param).unwrap().flags, 256u16)
     }
 
     -- Classify a candidate without evaluating any argument or committing
@@ -1796,7 +1796,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         var reserved = Vec<bool>.new();
         for i in 0usize..count {
-            if self.collects_at(signature, clauses.source(self.input.*), clauses.params.as_slice(), i) {
+            if self.collects_at(signature, clauses, i) {
                 reserved =
                     self
                         .reserved_parameters(
@@ -1826,15 +1826,14 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             null
         }
 
+        -- The reservation column exists only for signatures containing
+        -- collectors. Ordinary calls skip all further collector probes.
         var has_positional_collector = false;
-        for i in 0usize..count {
-            if
-                ext_variadic != i
-                    and reserved.get(i) != true
-                    and self
-                        .collects_at(signature, clauses.source(self.input.*), clauses.params.as_slice(), i)
-            {
+        for i in 0usize..reserved.len() {
+            continue while ext_variadic == i or reserved[i].*;
+            if self.collects_at(signature, clauses, i) {
                 has_positional_collector = true;
+                break;
             }
         }
         var remaining = Vec<usize>.new();
@@ -1856,6 +1855,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         )!;
             }
         }
+        -- Collector trials have joined. Only the immutable HIR is needed
+        -- for names, implicit modes and the default expression positions.
+        let hir = clauses.source(self.input.*).hir;
         var next = 0usize;
         for i in 1usize..n.children.len_usize() {
             let written = self.child(n, i)!;
@@ -1907,10 +1909,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             if arg.element matches .clause(.named_argument) {
                 index = count;
                 for j in 0usize..clauses.params.len() {
-                    if
-                        clauses.source(self.input.*).hir.node(clauses.params.as_slice()[j].*).unwrap().name
-                            == arg.name
-                    {
+                    if hir.node(clauses.params.as_slice()[j].*).unwrap().name == arg.name {
                         index = j;
                         break;
                     }
@@ -1922,28 +1921,12 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     if
                         ext_variadic == index or reserved.get(index) == true
                             or (index < clauses.params.len()
-                                and has(
-                                    clauses
-                                        .source(self.input.*)
-                                        .hir
-                                        .node(clauses.params.as_slice()[index].*)
-                                        .unwrap()
-                                        .flags,
-                                    4u16,
-                                ))
+                                and has(hir.node(clauses.params.as_slice()[index].*).unwrap().flags, 4u16))
                     {
                         index += 1usize;
                         continue;
                     }
-                    if
-                        self
-                            .collects_at(
-                                signature,
-                                clauses.source(self.input.*),
-                                clauses.params.as_slice(),
-                                index,
-                            )
-                    {
+                    if has_positional_collector and self.collects_at(signature, clauses, index) {
                         -- A named whole value bypasses collection. A C
                         -- ellipsis, if present, follows every fixed parameter.
                         if remaining.get(index) == 0usize {
@@ -1964,16 +1947,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     continue;
                 }
 
-                if
-                    index < count
-                        and self
-                            .collects_at(
-                                signature,
-                                clauses.source(self.input.*),
-                                clauses.params.as_slice(),
-                                index,
-                            )
-                {
+                if index < count and has_positional_collector and self.collects_at(signature, clauses, index) {
                     if remaining.get(index) is available? do {
                         remaining.set(index, available - 1usize);
                     }
@@ -2027,7 +2001,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         for i in 0usize..count {
             continue while parameter_at(args.as_slice(), i);
-            if self.collects_at(signature, clauses.source(self.input.*), clauses.params.as_slice(), i) {
+            if not reserved.is_empty() and self.collects_at(signature, clauses, i) {
                 let source = if i < clauses.params.len() {
                     clauses.params.as_slice()[i].*
                 } else {
@@ -2045,7 +2019,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 continue;
             }
             return error ElabErr.InvalidCall while i >= clauses.params.len();
-            let param = clauses.source(self.input.*).hir.node(clauses.params.as_slice()[i].*).unwrap();
+            let param = hir.node(clauses.params.as_slice()[i].*).unwrap();
             if has(param.flags, 4u16) {
                 args
                     .push(
@@ -2058,11 +2032,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             args
                 .push(
                     Argument {
-                        source: clauses
-                            .source(self.input.*)
-                            .hir
-                            .child(clauses.params.as_slice()[i].*, 1usize)
-                            .unwrap(),
+                        source: hir.child(clauses.params.as_slice()[i].*, 1usize).unwrap(),
                         index: i,
                         defaulted: true,
                     },
@@ -2751,12 +2721,13 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         if self.phase() == .runtime_phase {
             if target_decl is d? do {
-                if clauses.source(self.input.*).owner(invoke.contract.unwrap_or(d)) is owner? do {
+                let source = clauses.source(self.input.*);
+                if source.owner(invoke.contract.unwrap_or(d)) is owner? do {
                     if not owner.modifiers.is_comptime and not owner.modifiers.is_quote {
                         for j in 0usize..args.len() {
                             let a = args.get(j).unwrap();
                             continue while a.index >= params.len();
-                            let param = clauses.source(self.input.*).hir.node(params[a.index].*).unwrap();
+                            let param = source.hir.node(params[a.index].*).unwrap();
                             args[j].static_input.* = has(param.flags, 2u16);
                         }
                     }
@@ -2901,8 +2872,16 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let uninit_mark = self.unit.*.uninitialized.len();
         let issues_mark = self.tx.issues.len();
 
-        let gathered =
-            self.gather(sig, clauses.metas.ref, env, clauses.owner, target_decl, args.ref, delayed);
+        let gathered = self.gather(
+            sig,
+            clauses.metas.ref,
+            env,
+            clauses.owner,
+            target_decl,
+            args.ref,
+            delayed,
+            comptime_call,
+        );
         gathered match {
             error err => {
                 var unsolved_packs = Vec<usize>.new();
@@ -2959,13 +2938,22 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
 
                 let retry_region = self.unit.*.scheduler.checkpoint();
-                self.gather(sig, clauses.metas.ref, env, clauses.owner, target_decl, args.ref, delayed)! {
-                    retry_err => {
-                        self.unit.*.scheduler.rollback(retry_region);
-
-                        return error retry_err;
-                    },
-                }
+                self
+                    .gather(
+                        sig,
+                        clauses.metas.ref,
+                        env,
+                        clauses.owner,
+                        target_decl,
+                        args.ref,
+                        delayed,
+                        comptime_call,
+                    )! {
+                        retry_err => {
+                            self.unit.*.scheduler.rollback(retry_region);
+                            return error retry_err;
+                        },
+                    }
                 self.unit.*.scheduler.rollback(retry_region);
             },
             _! => {
@@ -3205,11 +3193,31 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         call
     }
 
+    -- Supplied arguments use the caller's expression scope and need
+    -- only the formal's identity for diagnostics. Resolve the interface
+    -- file again only when entering a supplier or a static call trial.
+    fn check_packet_argument(
+        *self,
+        arg: Argument,
+        expected: ?TypeRef,
+        owner: ?DeclId,
+    ) -> !ElabErr ExprId {
+        if arg.defaulted or arg.static_input {
+            return self.check_bound_argument(arg, expected, self.input.*.for_call(owner));
+        }
+        let origin = diagnostics.ArgumentOrigin { owner: owner, index: arg.index }
+        self.check(arg.source, expected, .argument = origin)
+    }
+
     fn check_argument(*self, arg: Argument, expected: ?TypeRef, source: UnitInput) -> !ElabErr ExprId {
+        if arg.defaulted or arg.static_input {
+            return self.check_bound_argument(arg, expected, source);
+        }
+        self.check_packet_argument(arg, expected, source.default_owner)
+    }
+
+    fn check_bound_argument(*self, arg: Argument, expected: ?TypeRef, source: UnitInput) -> !ElabErr ExprId {
         let origin = diagnostics.ArgumentOrigin { owner: source.default_owner, index: arg.index }
-        return self
-            .check(arg.source, expected, .argument = origin) while not arg.defaulted
-            and not arg.static_input;
         let previous = self.input.default_owner.*;
         let site = self.site.*;
         let mark = self.scope_start.*;
@@ -3402,6 +3410,22 @@ test nullary_members_keep_the_callers_rigid_type_arguments {
         "-> Cell<T> where T { Cell<T>.new() }";
     let made = expr_tests.program(inherent, code.ref).unwrap();
     std.panic.assert(expr_tests.contains(made.ref, RawOp.call_simple));
+}
+
+test positional_value_dependencies_after_a_type_argument_keep_their_index {
+    var code = 0u16;
+    let same =
+        "pure comptime fn Family(S: Type, k: Symbol) -> Type { S } "
+        "pure comptime fn read(comptime S: Type, k: Symbol) -> Family(S, k); "
+        "pure comptime fn relay(key: Symbol) -> Family(u32, key) { read(u32, key) }";
+    let _ = expr_tests.program(same, code.ref)! {
+        err => std.panic.panic("missing positional dependency {} {}", err'tag_name, code),
+    }
+    let different =
+        "pure comptime fn Family(S: Type, k: Symbol) -> Type { S } "
+        "pure comptime fn read(comptime S: Type, k: Symbol) -> Family(S, k); "
+        "pure comptime fn relay(key: Symbol, other: Symbol) -> Family(u32, key) { read(u32, other) }";
+    std.panic.assert(expr_tests.program(different, code.ref).is_err());
 }
 
 test dependent_results_substitute_value_positions_and_keep_their_identity {

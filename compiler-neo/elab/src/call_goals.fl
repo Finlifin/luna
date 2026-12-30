@@ -456,6 +456,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         target: ?DeclId,
         args: *Vec<Argument>,
         delayed: ?calls.ResultHint,
+        staged: bool,
     ) -> !ElabErr void
     where
         requires separated(union_view(args, metas), self.unit.*.scheduler.state_view()),
@@ -463,9 +464,10 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     {
         let first = self.unit.*.scheduler.answers.len();
 
-        let staged = self.comptime_callee(self.input.*.for_call(default_owner), target);
-        if target is d? do {
-            self.schedule_bounds(self.input.*.for_call(default_owner), d, metas)!;
+        if not metas.is_empty() {
+            if target is d? do {
+                self.schedule_bounds(self.input.*.for_call(default_owner), d, metas)!;
+            }
         }
 
         -- Keep packet order. Gather independent evidence before defaulting
@@ -508,7 +510,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let a = args.get(i).unwrap();
             continue while a.value.is_some() or a.via_protocol;
             if a.c_argument {
-                let v = self.check_argument(a, null, self.input.*.for_call(default_owner))!;
+                let v = self.check_packet_argument(a, null, default_owner)!;
                 let input = self.value_type(v).core;
                 let promoted = when {
                     input == TermId.ty_f32 => TermId.ty_f64,
@@ -665,7 +667,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
                 self.staging.* = closed;
             }
-            let result = self.check_argument(a, expected, self.input.*.for_call(default_owner));
+            let result = self.check_packet_argument(a, expected, default_owner);
             self.tx.default_params.truncate(default_mark);
             self.staging.* = previous;
             self.result_context.* = old;
