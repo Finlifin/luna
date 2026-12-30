@@ -1189,6 +1189,10 @@ impl Default for FrozenInherentIndex {
 
 const OPEN_SHARDS: usize = 64;
 
+// A digest selects candidates, never identity. Keep the common single
+// candidate inline and store the full key just once in the publication slab.
+type OpenInstanceIndex = FxHashMap<u64, SmallVec<[OpenInstanceId; 1]>>;
+
 /// Content-addressed canonical open-function specialization table (`01` §5.2 & `02` §2.2.4).
 ///
 /// Maps Hole-canonical `OpenInstanceKey` -> `OpenInstanceId(u32)` across 64 sharded buckets
@@ -1196,7 +1200,7 @@ const OPEN_SHARDS: usize = 64;
 /// Structural comparison uses `SemanticPool` slice contents so distinct worker lanes'
 /// `ExtraSlice`s for identical argument lists deduplicate to the exact same `OpenInstanceId`.
 pub struct OpenInstanceTable {
-    shards: Box<[RwLock<Vec<(u64, OpenInstanceKey, OpenInstanceId)>>]>,
+    shards: Box<[RwLock<OpenInstanceIndex>]>,
     next_id: AtomicU32,
     keys: ChunkedOnceSlab<OpenInstanceKey>,
 }
@@ -1205,7 +1209,7 @@ impl OpenInstanceTable {
     pub fn new() -> Self {
         let mut shards = Vec::with_capacity(OPEN_SHARDS);
         for _ in 0..OPEN_SHARDS {
-            shards.push(RwLock::new(Vec::new()));
+            shards.push(RwLock::new(OpenInstanceIndex::default()));
         }
         Self {
             shards: shards.into_boxed_slice(),
@@ -1248,49 +1252,47 @@ impl OpenInstanceTable {
     /// Lane-independent content-addressed interning using `SemanticPool` for structural
     /// hashing and equality across worker lanes.
     pub fn get_or_intern_in(&self, pool: &SemanticPool, key: OpenInstanceKey) -> OpenInstanceId {
-        let hash = key.stable_hash(pool);
-        let shard_idx = (hash as usize) & (OPEN_SHARDS - 1);
-        {
-            let shard = self.shards[shard_idx].read();
-            for &(h, ref existing, id) in shard.iter() {
-                if h == hash && Self::structural_eq(pool, existing, &key) {
-                    return id;
-                }
-            }
-        }
-        let mut shard = self.shards[shard_idx].write();
-        for &(h, ref existing, id) in shard.iter() {
-            if h == hash && Self::structural_eq(pool, existing, &key) {
-                return id;
-            }
-        }
-        let id = OpenInstanceId(self.next_id.fetch_add(1, Ordering::AcqRel));
-        self.keys.publish(id.0, key);
-        shard.push((hash, key, id));
-        id
+        self.intern(key.stable_hash(pool), key, |other| {
+            Self::structural_eq(pool, other, &key)
+        })
     }
 
     /// Direct content-addressed interning when `ExtraSlice`s are empty or already canonical.
     pub fn get_or_intern(&self, key: OpenInstanceKey) -> OpenInstanceId {
-        let hash = Self::raw_key_hash(&key);
-        let shard_idx = (hash as usize) & (OPEN_SHARDS - 1);
-        {
-            let shard = self.shards[shard_idx].read();
-            for &(h, ref existing, id) in shard.iter() {
-                if h == hash && *existing == key {
-                    return id;
-                }
-            }
+        self.intern(Self::raw_key_hash(&key), key, |other| *other == key)
+    }
+
+    fn intern(
+        &self,
+        hash: u64,
+        key: OpenInstanceKey,
+        matches: impl Fn(&OpenInstanceKey) -> bool,
+    ) -> OpenInstanceId {
+        let shard = &self.shards[(hash as usize) & (OPEN_SHARDS - 1)];
+        // The shard already consumes the low bits. Feed the remaining
+        // bits to the per-shard map so they can select independent buckets.
+        let bucket = hash >> OPEN_SHARDS.trailing_zeros();
+        let lookup = |index: &OpenInstanceIndex| {
+            index.get(&bucket)?.iter().copied().find(|id| {
+                matches(
+                    self.keys
+                        .get(id.0)
+                        .expect("indexed instance must be published"),
+                )
+            })
+        };
+        if let Some(id) = lookup(&shard.read()) {
+            return id;
         }
-        let mut shard = self.shards[shard_idx].write();
-        for &(h, ref existing, id) in shard.iter() {
-            if h == hash && *existing == key {
-                return id;
-            }
+        let mut index = shard.write();
+        // A racing lane may have won after the shared lookup. Publish the
+        // immutable key before making its ID visible in this bucket.
+        if let Some(id) = lookup(&index) {
+            return id;
         }
         let id = OpenInstanceId(self.next_id.fetch_add(1, Ordering::AcqRel));
         self.keys.publish(id.0, key);
-        shard.push((hash, key, id));
+        index.entry(bucket).or_default().push(id);
         id
     }
 
@@ -1308,6 +1310,28 @@ impl OpenInstanceTable {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+#[cfg(test)]
+#[test]
+fn open_instance_hash_collision_preserves_key_equality() {
+    let table = OpenInstanceTable::new();
+    let insert = |owner| {
+        let key = OpenInstanceKey {
+            owner: DeclId(owner),
+            decl_inputs: ExtraSlice::EMPTY,
+            ordinary_inputs: ExtraSlice::EMPTY,
+            signature: TermId::VOID,
+            hole_domains: ExtraSlice::EMPTY,
+        };
+        table.intern(42, key, |other| *other == key)
+    };
+    let ids: Vec<_> = (0..9).map(insert).collect();
+    for (owner, id) in ids.into_iter().enumerate().rev() {
+        assert_eq!(insert(owner as u32), id);
+        assert_eq!(table.key(id).unwrap().owner, DeclId(owner as u32));
+    }
+    assert_eq!(table.len(), 9);
 }
 
 impl Default for OpenInstanceTable {

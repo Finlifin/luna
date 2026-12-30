@@ -363,6 +363,49 @@ fn determinism_threads_1_vs_threads_8_bit_identical() {
 }
 
 #[test]
+fn open_instance_parallel_publication_preserves_every_specialization() {
+    const LANES: usize = 32;
+    const OWNERS: u32 = 32768;
+    let fcu = Fcu::new(LANES);
+    let start = Barrier::new(LANES);
+    let published = std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for lane in 0..LANES {
+            let (start, fcu) = (&start, &fcu);
+            workers.push(scope.spawn(move || {
+                let inputs = fcu
+                    .pool
+                    .alloc_term_slice(ThreadId(lane as u16), &[TermId::U8, TermId::BOOL]);
+                start.wait();
+                (0..OWNERS)
+                    .map(|owner| {
+                        let key = OpenInstanceKey {
+                            owner: DeclId(owner),
+                            decl_inputs: inputs,
+                            ordinary_inputs: fcu::ExtraSlice::EMPTY,
+                            signature: TermId::VOID,
+                            hole_domains: fcu::ExtraSlice::EMPTY,
+                        };
+                        let id = fcu.open_instances.get_or_intern_in(&fcu.pool, key);
+                        let actual = fcu.open_instances.key(id).unwrap();
+                        assert!(actual.semantic_eq(&key, &fcu.pool));
+                        id
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        }
+        workers
+            .into_iter()
+            .map(|w| w.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(fcu.open_instances.len(), OWNERS);
+    for ids in &published[1..] {
+        assert_eq!(ids, &published[0]);
+    }
+}
+
+#[test]
 fn open_instance_table_deduplicates_across_worker_pool_lanes() {
     let fcu = Fcu::new(4);
     let slice_t0 = fcu
