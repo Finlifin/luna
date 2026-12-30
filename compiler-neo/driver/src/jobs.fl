@@ -4,7 +4,7 @@
 -}
 use luna_base.{DeclId, emit_diag}
 use luna_elab.UnitInput;
-use luna_fcu.{Fcu, ImplIndexBuilder, PerThread}
+use luna_fcu.{Fcu, ImplIndexBuilder, PerThread, WorkerScratch}
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use providers.{ensure_decl_sig, ensure_fn_body, ensure_impl_bucket, kind_for}
 use requests.DriverErr;
@@ -99,13 +99,20 @@ enum Stage {
 
 derive Clone, Copy for Stage;
 
-struct UnitJob {
+-- The coordinator owns wave storage until dispatch joins, even on cancellation.
+struct UnitWave {
+    inputs: Slice<UnitInput>,
     root: *Fcu,
-    source: UnitInput,
-    decl: DeclId,
     stage: Stage,
     failed: Failures,
-    cancel: ?*cancellation.Token = null,
+    scratch: Slice<?WorkerScratch>,
+    cancel: ?*cancellation.Token,
+}
+
+struct UnitJob {
+    wave: *UnitWave,
+    source: usize,
+    decl: DeclId,
 }
 
 struct Pending {
@@ -231,6 +238,20 @@ struct Slot {
 derive Clone, Copy for Slot;
 
 fn order_slots(slots: Slice<Slot>) {
+    -- Signature and registration waves usually arrive in declaration
+    -- order with equal weights. Check the full ordering before sorting.
+    return while slots.len() < 2usize;
+    var ordered = true;
+    for i in 1usize..slots.len() {
+        let prev = slots[i - 1usize].*;
+        let next = slots[i].*;
+        if prev.weight < next.weight
+            or (prev.weight == next.weight and prev.decl.raw_u32() > next.decl.raw_u32()) {
+            ordered = false;
+            break;
+        }
+    }
+    return while ordered;
     slots
         .sort_unstable_by(
             |a, b| {
@@ -248,7 +269,8 @@ fn order_slots(slots: Slice<Slot>) {
 -- through their active PerThread and never re-enter the pool while waiting.
 fn dispatch(pool: ?*ThreadPool<Job>, group: TaskGroup<Job>, count: usize) -> bool {
     let stats = if pool is threads? do {
-        threads.run(group, .ranked = true)! {
+        var jobs = group;
+        threads.run_batch(jobs.ref, .ranked = true)! {
             _ => return false,
         }
     } else {
@@ -298,15 +320,17 @@ fn assumptions_wave(
     fc: *Fcu,
     inputs: Slice<UnitInput>,
     batch: Slice<Pending>,
-    results: verify_units.AssumptionsResults,
+    slots: Slice<verify_units.AssumptionsSlot>,
 ) -> bool {
     var group = TaskGroup<Job>.new();
     for i in 0usize..batch.len() {
         let item = batch[i].*;
-        var src = inputs[item.source].*;
-        src.synth_decls = fc.decls;
-        let task = verify_units
-            .AssumptionsTask { fc: fc, input: src, decl: item.decl, results: results.share(), index: i }
+        let task = verify_units.AssumptionsTask {
+            fc: fc,
+            input: inputs[item.source],
+            decl: item.decl,
+            result: slots[i],
+        }
         group.push(Job.assumptions { task: task, cancel: cancel });
     }
     let stats = pool.run(group, .ranked = true)! {
@@ -317,98 +341,118 @@ fn assumptions_wave(
 
 impl UnitJob {
     fn run(self, worker: usize) -> Control {
-        return Control.cancel while cancellation.stopped(self.cancel);
-        let fc = self.root;
-        var pt = PerThread<fc>.new(worker.as(u16));
-        let result = self.stage match {
-            .signatures => ensure_decl_sig(pt.ref, self.source, self.decl),
-            .spec_views or .contracts => {
-                let view_phase = self.stage matches .spec_views;
-                let before = timings.analysis_start();
-                verify_units.register(pt.ref, self.source, self.decl, .view_phase = view_phase)! {
-                    _ => {
-                        let is_spec = self.source.owner(self.decl).unwrap().modifiers.is_spec;
-                        self
-                            .failed
-                            .report(
-                                .pkg = self.source.hir.pkg.*.index(),
-                                .file = if view_phase or is_spec {
-                                    null
-                                } else {
-                                    self.source.hir.file.*.index()
-                                },
-                            );
-                    },
-                }
-                if before.is_some() {
-                    let phase = if view_phase { "spec_view" } else { "contract" }
-                    timings
-                        .analysis_unit(
-                            phase,
-                            timings.PhaseTimings.elapsed_us(before),
-                            fc,
-                            self.source,
-                            self.decl,
-                        );
-                }
-                return Control.proceed;
-            },
-            .bodies => ensure_fn_body(pt.ref, self.source, self.decl),
-            .verify_public(publication) => {
-                let inputs = [self.source];
-                let batch =
-                    [Pending { source: 0usize, module: self.source.hir.module.*.index(), decl: self.decl }];
-                verify_units
-                    .publish(
-                        pt.ref,
-                        inputs.as_slice(),
-                        batch.as_slice(),
-                        false,
-                        publication.discard,
-                        .replay = publication.replay,
-                        .cancel = self.cancel,
-                    )! {
-                    _ => self.failed.report(),
-                }
-                return Control.proceed;
-            },
-            .body_and_verify_public(publication) => {
-                let _ = ensure_fn_body(pt.ref, self.source, self.decl)! {
-                    _ => {
-                        self.failed.report();
-                        return Control.proceed;
-                    },
-                }
-                if not fc.decls.has_cached_body(self.decl) {
-                    self.failed.report();
-                    return Control.proceed;
-                }
-                let inputs = [self.source];
-                let batch =
-                    [Pending { source: 0usize, module: self.source.hir.module.*.index(), decl: self.decl }];
-                verify_units
-                    .publish(
-                        pt.ref,
-                        inputs.as_slice(),
-                        batch.as_slice(),
-                        false,
-                        publication.discard,
-                        .replay = publication.replay,
-                        .cancel = self.cancel,
-                    )! {
-                    _ => self.failed.report(),
-                }
-                return Control.proceed;
-            },
-        }
-        let _ = result! {
-            _ => {
-                self.failed.report();
-                return Control.proceed;
-            },
-        }
-        Control.proceed
+        let UnitJob { wave, source, decl } = self;
+        let root = wave.root.*;
+        let cancel = wave.cancel.*;
+        return Control.cancel while cancellation.stopped(cancel);
+        -- The pool never runs two tasks on one lane at a time. Inline uses lane 0.
+        let lane = wave.scratch.*[worker];
+        var pt = PerThread<root>.from_scratch(worker.as(u16), lane.take());
+        let result = run_unit(pt.ref, wave.inputs.*[source].*, decl, wave.stage.*, wave.failed, cancel);
+        let _ = lane.replace(pt.retire());
+        result
     }
+}
+
+fn run_unit(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    decl: DeclId,
+    stage: Stage,
+    failed: *Failures,
+    cancel: ?*cancellation.Token,
+) -> Control where quote fc: *Fcu {
+    var source = input;
+    if stage matches .signatures or .bodies or .verify_public(_) or .body_and_verify_public(_) {
+        source.synth_decls = fc.decls;
+    }
+    let result = stage match {
+        .signatures => ensure_decl_sig(pt, source, decl),
+        .spec_views or .contracts => {
+            let view_phase = stage matches .spec_views;
+            let before = timings.analysis_start();
+            verify_units.register(pt, source, decl, .view_phase = view_phase)! {
+                _ => {
+                    let is_spec = source.owner(decl).unwrap().modifiers.is_spec;
+                    failed
+                        .report(
+                            .pkg = source.hir.pkg.*.index(),
+                            .file = if view_phase or is_spec {
+                                null
+                            } else {
+                                source.hir.file.*.index()
+                            },
+                        );
+                },
+            }
+            if before.is_some() {
+                let phase = if view_phase { "spec_view" } else { "contract" }
+                timings
+                    .analysis_unit(
+                        phase,
+                        timings.PhaseTimings.elapsed_us(before),
+                        fc,
+                        source,
+                        decl,
+                    );
+            }
+            return Control.proceed;
+        },
+        .bodies => ensure_fn_body(pt, source, decl),
+        .verify_public(publication) => {
+            let inputs = [source];
+            let batch =
+                [Pending { source: 0usize, module: source.hir.module.*.index(), decl: decl }];
+            verify_units
+                .publish(
+                    pt,
+                    inputs.as_slice(),
+                    batch.as_slice(),
+                    false,
+                    publication.discard,
+                    .replay = publication.replay,
+                    .cancel = cancel,
+                )! {
+                _ => failed.report(),
+            }
+            return Control.proceed;
+        },
+        .body_and_verify_public(publication) => {
+            let _ = ensure_fn_body(pt, source, decl)! {
+                _ => {
+                    failed.report();
+                    return Control.proceed;
+                },
+            }
+            if not fc.decls.has_cached_body(decl) {
+                failed.report();
+                return Control.proceed;
+            }
+            let inputs = [source];
+            let batch =
+                [Pending { source: 0usize, module: source.hir.module.*.index(), decl: decl }];
+            verify_units
+                .publish(
+                    pt,
+                    inputs.as_slice(),
+                    batch.as_slice(),
+                    false,
+                    publication.discard,
+                    .replay = publication.replay,
+                    .cancel = cancel,
+                )! {
+                _ => failed.report(),
+            }
+            return Control.proceed;
+        },
+    }
+    let _ = result! {
+        _ => {
+            failed.report();
+            return Control.proceed;
+        },
+    }
+    Control.proceed
 }
 
 fn run_units(
@@ -422,35 +466,70 @@ fn run_units(
 ) -> !DriverErr void {
     cancellation.checkpoint(cancel)!;
     return while batch.is_empty();
+    -- Only the coordinator enters this path after the previous wave joined.
+    if batch.len() == 1usize {
+        let item = batch[0usize].*;
+        var pt = PerThread<fc>.new(0u16);
+        let _ = run_unit(pt.ref, inputs[item.source].*, item.decl, stage, failed.ref, cancel);
+        return;
+    }
+    let started = timings.analysis_start();
     var slots = Vec<Slot>.with_capacity(batch.len());
     for i in 0usize..batch.len() {
         slots.push(Slot { weight: batch[i].weight.*, decl: batch[i].decl.*, index: i });
     }
     order_slots(slots.as_slice());
 
+    let lanes = if pool is threads? do { threads.workers() } else { 1usize }
+    var storage = Vec<?WorkerScratch>.with_capacity(lanes);
+    for _ in 0usize..lanes {
+        storage.push(null);
+    }
+    let wave = UnitWave {
+        inputs: inputs,
+        root: fc,
+        stage: stage,
+        failed: failed,
+        scratch: storage.as_slice(),
+        cancel: cancel,
+    }
+    dispatch_unit_wave(wave.ref, pool, batch, slots.as_slice(), started)
+}
+
+-- The descriptor and the scratch table stay in the caller's frame.
+-- Workers share the failure sink and borrow one input per declaration.
+fn dispatch_unit_wave(
+    wave: *UnitWave,
+    pool: ?*ThreadPool<Job>,
+    batch: Slice<Pending>,
+    slots: Slice<Slot>,
+    started: ?std.time.Instant,
+) -> !DriverErr void
+where
+    outcomes modify(wave, pool'reach) and kill(pool'reach) and read(batch, slots, started'cell) and io_effect(),
+{
+    let stage = wave.stage.*;
+    let lanes = wave.scratch.*.len();
     var group = TaskGroup<Job>.new();
     for i in 0usize..slots.len() {
         let item = batch[slots[i].index.*].*;
-        var source = inputs[item.source].*;
-        if stage matches .signatures or .bodies or .verify_public(_) or .body_and_verify_public(_) {
-            source.synth_decls = fc.decls;
-        }
-        group
-            .push(
-                Job
-                    .unit(
-                        UnitJob {
-                            root: fc,
-                            source: source,
-                            decl: item.decl,
-                            stage: stage,
-                            failed: failed.share(),
-                            cancel: cancel,
-                        },
-                    ),
-            );
+        group.push(Job.unit(UnitJob { wave: wave, source: item.source, decl: item.decl }));
     }
-    return error DriverErr.CompilationFailed while not dispatch(pool, group, batch.len());
+    let setup_us = timings.PhaseTimings.elapsed_us(started);
+    let ok = dispatch(pool, group, batch.len());
+    if started.is_some() {
+        let elapsed = timings.PhaseTimings.elapsed_us(started);
+        eprintln(
+            "[analysis] wave={} count={} workers={} setup_us={} dispatch_us={} joined={}",
+            stage'tag_name,
+            batch.len(),
+            lanes,
+            setup_us,
+            elapsed.saturating_sub(setup_us),
+            ok,
+        )! { _ => {}, }
+    }
+    return error DriverErr.CompilationFailed while not ok;
 }
 
 fn include_test_pkg(test_roots: ?Slice<luna_base.PackageId>, pkg: luna_base.PackageId) -> bool {
@@ -758,40 +837,26 @@ fn elaborate_skipped_bodies(
 ) -> !DriverErr void {
     return while decls.is_empty();
     let failed = Failures.new();
-    var group = TaskGroup<Job>.new();
-    var count = 0usize;
+    var inputs = Vec<UnitInput>.new();
+    var batch = Vec<Pending>.new();
     for i in 0usize..decls.len() {
         let id = decls[i].*;
         continue while fc.decls.has_cached_body(id);
         let input? = srcs.input(id) else { continue; }
-        var src = input;
-        src.synth_decls = fc.decls;
-        group
-            .push(
-                Job
-                    .unit(
-                        UnitJob {
-                            root: fc,
-                            source: src,
-                            decl: id,
-                            stage: .bodies,
-                            failed: failed.share(),
-                        },
-                    ),
-            );
-        count += 1usize;
+        batch.push(Pending { source: inputs.len(), module: input.hir.module.*.index(), decl: id });
+        inputs.push(input);
     }
-    return while count == 0usize;
-    let workers = requests.effective_workers(jobs)!.min(count);
-    let ok = if workers <= 1usize {
-        dispatch(null, group, count)
+    return while batch.is_empty();
+    let workers = requests.effective_workers(jobs)!.min(batch.len());
+    if workers <= 1usize {
+        run_units(fc, inputs.as_slice(), null, null, batch.as_slice(), .bodies, failed.share())!;
     } else {
         var threads = ThreadPool<Job>.new(workers, .stack_size = ANALYSIS_STACK_BYTES)! {
             _ => return error DriverErr.CompilationFailed,
         }
-        dispatch(threads.ref, group, count)
+        run_units(fc, inputs.as_slice(), threads.ref, null, batch.as_slice(), .bodies, failed.share())!;
     }
-    return error DriverErr.CompilationFailed while not ok or failed.any();
+    return error DriverErr.CompilationFailed while failed.any();
 }
 
 -- Stage-level timings also cover failing checks. The last started

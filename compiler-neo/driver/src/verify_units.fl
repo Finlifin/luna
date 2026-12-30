@@ -13,7 +13,6 @@ use luna_verify.run_verification;
 use parallel_kit.ThreadPool;
 use requests.DriverErr;
 use std.prelude.*;
-use std.sync.{Arc, Mutex, Send}
 
 -- Apply a trait's own contract to this implementation. Substitution may
 -- change a Self-associated effect, but may never adopt the implementing
@@ -437,58 +436,29 @@ struct AssumptionsSlot {
     diag: ?luna_base.CompilerDiag = null,
 }
 
--- Both payloads own their storage and only contain declaration/term
--- identities. No worker state or FCU reference is stored in a result.
-unsafe impl Send for AssumptionsSlot {}
-
--- Each job owns a share of the result buffer until publication. Compute
--- outside the lock and commit only the assigned slot, in batch order.
-struct AssumptionsResults {
-    slots: Arc<Mutex<Vec<AssumptionsSlot>>>,
-}
-
-impl AssumptionsResults {
-    fn new(count: usize) -> Self {
-        var batch = Vec<AssumptionsSlot>.with_capacity(count);
-        for _ in 0usize..count {
-            batch.push(AssumptionsSlot {});
-        }
-        Self { slots: Arc<Mutex<Vec<AssumptionsSlot>>>.new(Mutex<Vec<AssumptionsSlot>>.new(batch)) }
-    }
-
-    fn share(*self) -> Self = Self { slots: Arc<Mutex<Vec<AssumptionsSlot>>>.as(Clone).clone(self.slots) }
-
-    fn publish(*self, index: usize, slot: AssumptionsSlot) {
-        let cell = self.slots.as_ref();
-        let guard = cell.lock();
-        guard.as_ptr().set(index, slot);
-    }
-}
-
+-- Each task has exclusive access to its preallocated result slot. The
+-- coordinator never resizes the slot array or reads it before joining.
 struct AssumptionsTask {
     fc: *Fcu,
-    input: UnitInput,
+    input: *UnitInput,
     decl: DeclId,
-    results: AssumptionsResults,
-    index: usize,
+    result: *AssumptionsSlot,
 }
-
-unsafe impl std.sync.Send for AssumptionsTask {}
 
 impl AssumptionsTask {
     fn run(self, _worker: usize) {
-        let AssumptionsTask { fc, input, decl, results, index } = self;
-        let facts = luna_elab.body_assumptions<fc>(input, decl)! {
+        let fc = self.fc;
+        var input = self.input.*;
+        input.synth_decls = fc.decls;
+        let facts = luna_elab.body_assumptions<fc>(input, self.decl)! {
             err => {
-                if input.owner(decl) is row? do {
-                    results
-                        .ref
-                        .publish(index, AssumptionsSlot { diag: err.diagnostic(input.span(row.node)) });
+                if input.owner(self.decl) is row? do {
+                    self.result.diag.* = err.diagnostic(input.span(row.node));
                 }
                 return;
             },
         }
-        results.ref.publish(index, AssumptionsSlot { facts: facts });
+        self.result.facts.* = facts;
     }
 }
 
@@ -512,13 +482,13 @@ fn certify(
         let _ = providers.ensure_fn_body(pt, inputs[job.source].*, job.decl)!;
     }
     if private_group and batch.len() > 1usize and pool.is_some() {
-        let results = AssumptionsResults.new(batch.len());
+        var slots = Vec<AssumptionsSlot>.with_capacity(batch.len());
+        for _ in 0usize..batch.len() {
+            slots.push(AssumptionsSlot {});
+        }
         return error QueryErr.Failed while not jobs
-            .assumptions_wave(pool.unwrap(), cancel, fc, inputs, batch, results.share());
-        -- A successful join retires every worker's share. Consume the
-        -- buffer before delivering diagnostics, outside any mutex guard.
-        let cell? = results.slots.into_inner() else { return error QueryErr.Failed; }
-        var slots = cell.into_inner();
+            .assumptions_wave(pool.unwrap(), cancel, fc, inputs, batch, slots.as_slice());
+        -- Merge in declaration order, including the first diagnostic.
         slots.reverse();
         for i in 0usize..batch.len() {
             let slot = slots.pop().unwrap();
