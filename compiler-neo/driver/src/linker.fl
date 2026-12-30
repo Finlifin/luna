@@ -235,6 +235,21 @@ fn run_link_command(
     }
 }
 
+-- Use object names for both native and ThinLTO link inputs. Clang treats
+-- a .bc argument as source and runs cc1 on every module before invoking
+-- the linker. LLD recognizes the pre-link bitcode from its contents.
+fn stage_objects(folder: str, objects: *Vec<Vec<u8>>) -> !DriverErr Vec<String> {
+    var input_paths = Vec<String>.with_capacity(objects.len());
+    for i in 0usize..objects.len() {
+        let path = std.fmt.format("{}/{}.o", folder, i);
+        std.fs.write_slice(path.as_str(), objects[i].as_slice())! {
+            _ => return error DriverErr.IoFailed,
+        }
+        input_paths.push(path);
+    }
+    input_paths
+}
+
 fn link(
     req: SemanticRequest,
     objects: *Vec<Vec<u8>>,
@@ -257,14 +272,7 @@ fn link(
     }
 
     let result = join_paths(folder, "program");
-    var input_paths = Vec<String>.with_capacity(objects.len());
-    for i in 0usize..objects.len() {
-        let path = std.fmt.format("{}/{}.{}", folder, i, if thin { "bc" } else { "o" });
-        std.fs.write_slice(path.as_str(), objects[i].as_slice())! {
-            _ => return error DriverErr.IoFailed,
-        }
-        input_paths.push(path);
-    }
+    let input_paths = stage_objects(folder, objects)!;
     var dispatch_storage = String.new();
     let dispatch_path: ?str = if not tests.is_empty() {
         let path = join_paths(folder, "dispatch.c");
@@ -441,4 +449,30 @@ fn run_test_binary(path: str, timeout_ms: u64, .ordinal: ?usize = null) -> !Driv
         stdout: String.from_utf8_lossy(report.stdout_bytes()),
         stderr: String.from_utf8_lossy(report.stderr_bytes()),
     }
+}
+
+test thin_objects_go_directly_to_lld {
+    let opts = requests.SessionOptions.default_options();
+    let flags = ["-###"];
+    let req = SemanticRequest { path: "main.fl", link_args: flags.as_slice() }
+    return while not supports_thin_lto(req, opts.target);
+
+    -- Inspect Clang's planned jobs without running any tools or requiring
+    -- a target-specific object fixture.
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    var objects = Vec<Vec<u8>>.new();
+    objects.push(Vec<u8>.new());
+    objects.push(Vec<u8>.new());
+    let paths = stage_objects(scratch.path.as_str(), objects.ref).unwrap();
+    let result = join_paths(scratch.path.as_str(), "app");
+    var log = String.new();
+    let report = run_link_command(
+        "clang", result.as_str(), paths.as_slice(), null, req, opts.target,
+        true, true, 2u16, "", 3u8, "", log.ref,
+    ).unwrap();
+    std.panic.assert(report.status.success());
+    let plan = report.stderr_str().unwrap();
+    std.panic.assert(plan.contains("ld.lld") and not plan.contains("-cc1"));
+    std.panic.assert(plan.contains(paths[0usize].as_str()) and plan.contains(paths[1usize].as_str()));
 }
