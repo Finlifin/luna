@@ -489,8 +489,11 @@ where
     -- borrowed. Publish them only after the batch has succeeded.
     var pending = callbacks.CallbackChecks.new();
     let sink = if checks.is_some() { pending.ref } else { null }
+    -- Finish reading all borrowed member slots before the coordinator
+    -- grows its query observations. Preserve the reverse pop order.
+    var observations = Vec<luna_fcu.Observation>.new();
     let outputs = do {
-        var slots = Vec<Member>.new();
+        var slots = Vec<Member>.with_capacity(bodies.len());
         for i in 0usize..bodies.len() {
             let scope = if assumptions is scopes? do { scopes[i] } else { null }
             let source = inline if T == *BodyIr {
@@ -501,13 +504,16 @@ where
             slots.push(Member { source: source, facts: scope });
         }
         verify_members(fc, overlay, slots.as_slice(), hir, hirs, sink, multi_package)#!;
-        var outputs = Vec<VerifyOutput>.new();
+        var outputs = Vec<VerifyOutput>.with_capacity(bodies.len());
         while slots.pop() is slot? do {
             let proof? = slot.proof else { return error VerifyErr.CfgMalformed; }
-            proof.ref.comptime_proof.observe(pt);
+            observations.extend_from_slice(proof.ref.comptime_proof.reads.as_slice());
             outputs.push(slot.output.ok_or(VerifyErr.CfgMalformed)!);
         }
         outputs
+    }
+    for i in 0usize..observations.len() {
+        pt.observe(observations.get(i).unwrap());
     }
     if checks is target? do {
         target.append(pending.ref);
