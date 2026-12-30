@@ -105,3 +105,9 @@ python3 -B formal/capture/test_record.py
 [MachORead.origin](Flurry/Neo/Hydrate/MachORead.lean) 通过 LC_SEGMENT_64、LC_SYMTAB 和 nlist_64 追溯唯一外部符号在可执行节中的文件字节。符号没有长度字段，读取长度由单次发码的产品提供。解析器限定为首两段是无节段和单节 __TEXT 的布局，核对权限、页对齐和范围。它不证明加载器、代码签名或后续动态修补正确。
 
 [Darwin.verified](Flurry/Neo/Recorded/Darwin/Proof.lean) 覆盖三个实测 Mach-O 的 _identity。shared 证明其采集列与 Linux 同配置的列完全相同，generation 对两个优化后端请求按 Darwin ABI 重新发码。[直接发码](Flurry/Neo/Recorded/Direct/Arm.lean) 额外执行了到返回块的跳转。完整进程验收与叶函数精化的证明范围不同。[重名反例](../tmp/neo-formal-issues/macho-entry.md) 记录了 _main 按名称查找的歧义。
+
+## x86-64 私有栈帧
+
+[PrivateStack](Flurry/Neo/X86/PrivateStack.lean) 在调用者已经提供返回地址、私有栈可用的前提下执行无前缀通用寄存器压栈和弹栈。保存槽记录地址、值和来源。弹栈核对栈顶地址，返回要求栈为空。该视图拒绝显式内存寻址，不能证明任意堆栈别名、跨调用访问或系统级栈溢出行为。
+
+[Direct.frame_run](Flurry/Neo/Recorded/Direct/X86Frame.lean) 证明了从 Linux TPDE 产物读回的全部七条指令，包括经过跳转的帧恢复。对所有 64 位初始寄存器值、至少留有 8 字节的栈地址、任意合法 u64 参数和可见内存，RSP、RBP 和内存恢复原值。以 `x86_64 --group Direct --backend tpde -O 0` 重新采集。直接发码证明从实测列和 ELF 字节分别出发，现有无帧 directBytes 仍无法复建这个帧。

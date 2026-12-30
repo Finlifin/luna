@@ -52,3 +52,5 @@ run_cmd do
 #print axioms Flurry.Neo.Recorded.Direct.verified_arm
 #print axioms Flurry.Neo.Recorded.Darwin.verified
 #print axioms Flurry.Neo.Recorded.Darwin.reject_ambiguous
+#print axioms Flurry.Neo.Recorded.Direct.verified_x86
+#print axioms Flurry.Neo.Recorded.Direct.frame_run
