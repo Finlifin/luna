@@ -1417,3 +1417,51 @@ pub const PACKAGE = Package {
     );
     assert_eq!(recovered.total_units_executed, 0);
 }
+
+#[test]
+fn project_discovery_consumes_each_manifest_once_and_refreshes_on_edit() {
+    let dir = TempDir::new("manifest-wave");
+    let root = dir.path().join("ws");
+    let opts = ConfigEvalOptions::new(sysroot_dir(), dir.path().join("cache"));
+    write_file(
+        &root.join("umbrella.fl"),
+        r#"pub const UMBRELLA = {
+            name: "wave",
+            members: ["dep", "app"],
+            default_members: ["app"],
+        }"#,
+    );
+    let app = root.join("app/package.fl");
+    let dep = root.join("dep/package.fl");
+    write_file(
+        &app,
+        r#"pub const PACKAGE = {
+            name: "app",
+            version: "0.1.0",
+            dependencies: { dep: { path: "../dep" } },
+        }"#,
+    );
+    write_file(&root.join("app/src/lib.fl"), "pub fn app() -> void {}");
+    write_file(&root.join("dep/src/lib.fl"), "pub fn dep() -> void {}");
+    write_file(
+        &dep,
+        r#"pub const PACKAGE = { name: "dep", version: "0.1.0" }"#,
+    );
+    let cold = evaluate_project_config(&app, &opts).unwrap();
+    assert_eq!((cold.config_evaluations, cold.config_cache_hits), (3, 0));
+    assert_eq!(cold.nodes.len(), 2);
+    assert_eq!(cold.nodes[0].config.name, "dep");
+    assert_eq!(cold.primary_node().config.name, "app");
+    let warm = evaluate_project_config(&app, &opts).unwrap();
+    assert_eq!((warm.config_evaluations, warm.config_cache_hits), (0, 3));
+    write_file(
+        &dep,
+        r#"pub const PACKAGE = { name: "dep", version: "0.1.1" }"#,
+    );
+    let edited = evaluate_project_config(&app, &opts).unwrap();
+    assert_eq!(
+        (edited.config_evaluations, edited.config_cache_hits),
+        (1, 2)
+    );
+    assert_eq!(edited.nodes[0].config.version.as_deref(), Some("0.1.1"));
+}

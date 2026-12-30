@@ -6481,6 +6481,7 @@ fn discover_fcu_package_graph(
     })
 }
 
+#[derive(Clone)]
 struct FileSourceRec {
     rel_path: PathBuf,
     full_path: PathBuf,
@@ -6488,6 +6489,7 @@ struct FileSourceRec {
     sha256: [u8; 32],
 }
 
+#[derive(Clone)]
 struct PackageSources {
     directory: PathBuf,
     directories: Vec<PathBuf>,
@@ -6926,11 +6928,68 @@ fn probe_revalidated_flimg_candidate(
     CandidateProbeOutcome::Miss { evicted_corrupt }
 }
 
+/// A graph evaluation reads one immutable input generation. Only source
+/// data is shared. Each manifest still owns its FCU, target observations,
+/// declarations and diagnostics. A fully warm graph never loads the inputs.
+#[derive(Default)]
+pub(crate) struct ConfigBootstrap(std::cell::OnceCell<Result<ConfigInputs, String>>);
+
+struct ConfigInputs {
+    packages: Vec<SourcePackage>,
+    sources: Vec<PackageSources>,
+    digests: Vec<[u8; 32]>,
+    lang_items_digest: Option<[u8; 32]>,
+}
+
+impl ConfigInputs {
+    fn discover(sysroot: &Path, jobs: usize) -> Result<Self, String> {
+        let _timer = crate::timings::phase("config.discover_sysroot");
+        if !crate::pkg::sysroot::is_valid_minimal_sysroot_dir(sysroot) {
+            return Err(format!(
+                "invalid sysroot '{}': expected a directory containing builtin/",
+                sysroot.display()
+            ));
+        }
+
+        let mut packages: Vec<SourcePackage> = Vec::with_capacity(6);
+        for name in CONFIG_EVAL_SYSROOT_ORDER {
+            let dir = sysroot.join(name);
+            if !dir.exists() && dir.symlink_metadata().is_err() && name != "builtin" {
+                continue;
+            }
+            let lib_entry = dir.join("lib.fl");
+            if !lib_entry.is_file() {
+                return Err(format!(
+                    "sysroot package '{name}' requires '{}'",
+                    lib_entry.display()
+                ));
+            }
+            let res_id = packages.len() as u32;
+            packages.push(SourcePackage {
+                resolution_id: res_id,
+                identity: fcu_elab::ingest::stable_pkg_semantic_id(name),
+                name: name.to_string(),
+                entry: lib_entry,
+            });
+        }
+
+        let sources = parallel_map_ordered(&packages, jobs, discover_single_package_sources)?;
+        let digests = sources.iter().map(hash_pkg_files_digest).collect();
+        Ok(Self {
+            packages,
+            sources,
+            digests,
+            lang_items_digest: hash_language_items_conf(sysroot),
+        })
+    }
+}
+
 /// Bootstrap an isolated 5-base-package `Fcu` (`attrs`, `verification`, `builtin`, `meta`, `build`;
 /// strictly NO `std`!) to evaluate a `package.fl` or `umbrella.fl` configuration through the real
 /// Stage-0 frontend and `comptime_vm` (Proposal 0019 §§1–3).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_config_eval_session(
+    bootstrap: &ConfigBootstrap,
     manifest_path: &Path,
     config_files: Vec<(PathBuf, PathBuf, String)>,
     sysroot: &Path,
@@ -6940,13 +6999,12 @@ pub(crate) fn prepare_config_eval_session(
     req_instance: fcu::BuildInstance,
 ) -> Result<ConfigEvalSession, String> {
     let effective_jobs = jobs.clamp(1, fcu::MAX_THREADS);
-    if !crate::pkg::sysroot::is_valid_minimal_sysroot_dir(sysroot) {
-        return Err(format!(
-            "invalid sysroot '{}': expected a directory containing builtin/",
-            sysroot.display()
-        ));
-    }
-
+    let _timer = crate::timings::phase("config.prepare");
+    let inputs = bootstrap
+        .0
+        .get_or_init(|| ConfigInputs::discover(sysroot, effective_jobs))
+        .as_ref()
+        .map_err(Clone::clone)?;
     let flimg_dir = cache_dir.join("flimg");
     let flimg_objects_dir = flimg_dir.join("objects");
     fs::create_dir_all(&flimg_objects_dir).map_err(|e| {
@@ -6957,33 +7015,13 @@ pub(crate) fn prepare_config_eval_session(
     })?;
 
     // 1. Build 5-base-package + `__flurry_config` graph (NO `std`!).
-    let mut packages: Vec<SourcePackage> = Vec::with_capacity(6);
-    let mut preludes: Vec<u32> = Vec::with_capacity(5);
-    let mut name_to_id: BTreeMap<String, u32> = BTreeMap::new();
-    for name in CONFIG_EVAL_SYSROOT_ORDER {
-        let dir = sysroot.join(name);
-        if !dir.exists() && dir.symlink_metadata().is_err() && name != "builtin" {
-            continue;
-        }
-        let lib_entry = dir.join("lib.fl");
-        if !lib_entry.is_file() {
-            return Err(format!(
-                "sysroot package '{name}' requires '{}'",
-                lib_entry.display()
-            ));
-        }
-        let res_id = packages.len() as u32;
-        packages.push(SourcePackage {
-            resolution_id: res_id,
-            identity: fcu_elab::ingest::stable_pkg_semantic_id(name),
-            name: name.to_string(),
-            entry: lib_entry,
-        });
-        name_to_id.insert(name.to_string(), res_id);
-        preludes.push(res_id);
-    }
+    let mut packages = inputs.packages.clone();
     let sysroot_count = packages.len();
-    let builtin_res_id = name_to_id.get("builtin").copied();
+    let preludes = packages.iter().map(|pkg| pkg.resolution_id).collect();
+    let builtin_res_id = packages
+        .iter()
+        .find(|pkg| pkg.name == "builtin")
+        .map(|pkg| pkg.resolution_id);
     let config_res_id = packages.len() as u32;
     let config_pkg_sem_id = req_instance.pkg_semantic_id;
     packages.push(SourcePackage {
@@ -7024,12 +7062,7 @@ pub(crate) fn prepare_config_eval_session(
         config_early_cutoffs: 0,
     };
 
-    // Discover sources for the 5 base packages, and inject ONLY the explicit config files
-    // for `__flurry_config` (keeping `src/` completely out of configuration evaluation!).
-    let mut pkg_sources: Vec<PackageSources> = Vec::with_capacity(graph.packages.len());
-    for pkg in &graph.packages[..sysroot_count] {
-        pkg_sources.push(discover_single_package_sources(pkg)?);
-    }
+    // The configuration package contains only the selected manifest and helpers.
     let cfg_dir = manifest_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -7046,14 +7079,14 @@ pub(crate) fn prepare_config_eval_session(
             }
         })
         .collect();
-    pkg_sources.push(PackageSources {
+    let cfg_sources = PackageSources {
         directory: cfg_dir,
         files: cfg_files,
         directories: Vec::new(),
-    });
+    };
 
-    let pkg_file_digests: Vec<[u8; 32]> = pkg_sources.iter().map(hash_pkg_files_digest).collect();
-    let lang_items_digest = hash_language_items_conf(sysroot);
+    let pkg_file_digests = &inputs.digests;
+    let lang_items_digest = inputs.lang_items_digest;
     let build_ctx = FlimgBuildContext {
         build_mode: req_instance.mode.clone(),
         ..FlimgBuildContext::default()
@@ -7077,7 +7110,7 @@ pub(crate) fn prepare_config_eval_session(
 
     let sysroot_generation = compute_sysroot_generation_key(
         &graph,
-        &pkg_file_digests,
+        pkg_file_digests,
         requested_target,
         &build_ctx,
         lang_items_digest.as_ref(),
@@ -7175,10 +7208,14 @@ pub(crate) fn prepare_config_eval_session(
         Vec::with_capacity(graph.packages.len() - parse_start_idx);
     let mut upstream_source_end_pos = 0u32;
 
-    for (pkg_idx, src_info) in pkg_sources.into_iter().enumerate() {
-        if pkg_idx < parse_start_idx {
-            continue;
-        }
+    // Clone source text only for packages that need parsing. A mounted
+    // base requires no VFS, SourceMap entries or string copies.
+    let parse_sources = inputs.sources[parse_start_idx..]
+        .iter()
+        .cloned()
+        .chain(std::iter::once(cfg_sources));
+    for (slot, src_info) in parse_sources.enumerate() {
+        let pkg_idx = parse_start_idx + slot;
         let pkg = &graph.packages[pkg_idx];
         let mut vfs = vfs::Vfs::new(&pkg.name, src_info.directory);
         for (file_i, file_rec) in src_info.files.into_iter().enumerate() {
@@ -7262,6 +7299,7 @@ pub(crate) fn prepare_config_eval_session(
 
     let mut vfs_refs: Vec<(u32, &mut vfs::Vfs)> =
         vfs_inputs.iter_mut().map(|(id, v)| (*id, v)).collect();
+    let mut pending_resolve = None;
     let resolved = if let Some(base) = cached_resolve_base {
         resolve::extend_package_set_with_downstream(
             base,
@@ -7303,8 +7341,7 @@ pub(crate) fn prepare_config_eval_session(
             )
         })?;
         if base.tree.errors.is_empty() && !diag_ctx.has_errors() {
-            let encoded = resolve::encode_package_set_base_for_downstream(&base);
-            let _ = write_bytes_atomic(&flres_path, &encoded);
+            pending_resolve = Some(resolve::encode_package_set_base_for_downstream(&base));
         }
         resolve::extend_package_set_with_downstream(
             base,
@@ -7548,12 +7585,10 @@ pub(crate) fn prepare_config_eval_session(
         }
     }
 
-    let is_ephemeral_nocache = cache_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with("luna-nocache-"));
-
-    // Elaborate & cache any uncached base sysroot packages (attrs/verification/builtin/meta/build).
+    // Configuration requests may evaluate many manifests. Even with
+    // --no-cache the request-private CacheDirGuard owns a clean scratch
+    // directory, so verified base images can serve later manifests without
+    // ever consulting or populating the persistent cache.
     for pkg_idx in 0..sysroot_count {
         if upstream_flimg_paths[pkg_idx].is_some() {
             continue;
@@ -7561,9 +7596,10 @@ pub(crate) fn prepare_config_eval_session(
         let Some(fcu_pkg_id) = pkg_idx_to_fcu_id[pkg_idx] else {
             continue;
         };
+        let _timer = crate::timings::phase("config.compile_base");
         let roots = collect_package_check_roots(&fcu, fcu_pkg_id);
         let rep = elaborate_and_check_fcu_with_executor(&fcu, &exec, &roots, effective_jobs);
-        if !rep.has_errors() && !is_ephemeral_nocache {
+        if !rep.has_errors() {
             let slot_key = compute_single_package_slot_key(
                 pkg_idx,
                 &graph,
@@ -7598,6 +7634,20 @@ pub(crate) fn prepare_config_eval_session(
                 let _ = link_or_copy_atomic(&obj_path, &slot_cand_path);
             }
         }
+    }
+
+    // The initial probe uses slot keys for misses. Publish the resolve
+    // index under the final observation-qualified keys the next probe sees.
+    if let Some(encoded) = pending_resolve
+        && !fcu
+            .diags
+            .sorted_diagnostics()
+            .iter()
+            .any(|d| d.severity == fcu::Severity::Error)
+    {
+        let digest = compute_upstream_resolve_key(&graph, &selected_pkg_digests, sysroot_count);
+        let path = flimg_dir.join(format!("{}.flres", flurry_hash::hex_encode(&digest)));
+        let _ = write_bytes_atomic(&path, &encoded);
     }
 
     // Elaborate & verify the configuration package (`package.fl` / `umbrella.fl`).

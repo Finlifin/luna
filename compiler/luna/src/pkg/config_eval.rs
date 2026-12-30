@@ -43,7 +43,9 @@ use pkg_manifest::manifest::{
 };
 use semantic_pool::{DeclId, SymId, TermData, TermId};
 
-use crate::fcu_driver::{ConfigEvalSession, prepare_config_eval_session, release_session_bodies};
+use crate::fcu_driver::{
+    ConfigBootstrap, ConfigEvalSession, prepare_config_eval_session, release_session_bodies,
+};
 
 pub const CONFIG_CACHE_FORMAT_VERSION: u32 = 2;
 
@@ -425,6 +427,14 @@ pub fn evaluate_package_manifest(
     manifest_path: &Path,
     options: &ConfigEvalOptions,
 ) -> Result<EvaluatedPackageConfig, String> {
+    evaluate_package_in_project(manifest_path, options, &ConfigBootstrap::default())
+}
+
+fn evaluate_package_in_project(
+    manifest_path: &Path,
+    options: &ConfigEvalOptions,
+    bootstrap: &ConfigBootstrap,
+) -> Result<EvaluatedPackageConfig, String> {
     let abs_manifest = canonical_or_absolute(manifest_path);
     if !abs_manifest.is_file() {
         return Err(format!(
@@ -477,6 +487,7 @@ pub fn evaluate_package_manifest(
     );
 
     let sess = prepare_config_eval_session(
+        bootstrap,
         &abs_manifest,
         config_files,
         &options.sysroot,
@@ -510,6 +521,14 @@ pub fn evaluate_package_manifest(
 pub fn evaluate_umbrella_manifest(
     manifest_path: &Path,
     options: &ConfigEvalOptions,
+) -> Result<EvaluatedUmbrellaConfig, String> {
+    evaluate_umbrella_in_project(manifest_path, options, &ConfigBootstrap::default())
+}
+
+fn evaluate_umbrella_in_project(
+    manifest_path: &Path,
+    options: &ConfigEvalOptions,
+    bootstrap: &ConfigBootstrap,
 ) -> Result<EvaluatedUmbrellaConfig, String> {
     let abs_manifest = canonical_or_absolute(manifest_path);
     if !abs_manifest.is_file() {
@@ -563,6 +582,7 @@ pub fn evaluate_umbrella_manifest(
     );
 
     let sess = prepare_config_eval_session(
+        bootstrap,
         &abs_manifest,
         config_files,
         &options.sysroot,
@@ -635,7 +655,8 @@ pub fn evaluate_project_config(
     let mut config_early_cutoffs = 0usize;
 
     // Optional enclosing umbrella discovery (recording absent probes cleanly).
-    let umbrella = discover_enclosing_umbrella(&abs_primary, options)?;
+    let bootstrap = ConfigBootstrap::default();
+    let umbrella = discover_enclosing_umbrella(&abs_primary, options, &bootstrap)?;
     if let Some(ref umb) = umbrella {
         if umb.cache_hit {
             config_cache_hits += 1;
@@ -742,6 +763,7 @@ pub fn evaluate_project_config(
 
     // Build member name -> manifest path map if inside an umbrella (expanding globs,
     // respecting `exclude`, and honoring umbrella shared `dependencies`).
+    let mut evaluated_members = BTreeMap::new();
     let mut member_manifests: BTreeMap<String, PathBuf> = BTreeMap::new();
     if let Some(ref umb) = umbrella {
         let mut excluded_dirs: BTreeSet<PathBuf> = BTreeSet::new();
@@ -759,9 +781,11 @@ pub fn evaluate_project_config(
                 }
                 let m_path = member_dir.join("package.fl");
                 if m_path.is_file() {
-                    let m_cfg = evaluate_package_manifest(&m_path, options)?;
+                    let path = canonical_or_absolute(&m_path);
+                    let m_cfg = evaluate_package_in_project(&path, options, &bootstrap)?;
                     account_pkg(&m_cfg);
-                    member_manifests.insert(m_cfg.name.clone(), canonical_or_absolute(&m_path));
+                    member_manifests.insert(m_cfg.name.clone(), path.clone());
+                    evaluated_members.insert(path, m_cfg);
                 }
             }
         }
@@ -783,7 +807,9 @@ pub fn evaluate_project_config(
     }
 
     // Recursive DFS resolution with cycle detection, contract validation, and conflict tracking.
-    struct ResolverState {
+    struct ResolverState<'a> {
+        bootstrap: &'a ConfigBootstrap,
+        evaluated_members: BTreeMap<PathBuf, EvaluatedPackageConfig>,
         by_manifest: BTreeMap<PathBuf, usize>,
         configs: Vec<EvaluatedPackageConfig>,
         edges: Vec<BTreeMap<String, ResolvedDepTarget>>,
@@ -796,6 +822,8 @@ pub fn evaluate_project_config(
     }
 
     let mut state = ResolverState {
+        bootstrap: &bootstrap,
+        evaluated_members,
         by_manifest: BTreeMap::new(),
         configs: Vec::new(),
         edges: Vec::new(),
@@ -813,7 +841,7 @@ pub fn evaluate_project_config(
         options: &ConfigEvalOptions,
         umbrella: Option<&EvaluatedUmbrellaConfig>,
         member_manifests: &BTreeMap<String, PathBuf>,
-        state: &mut ResolverState,
+        state: &mut ResolverState<'_>,
         account_pkg: &mut dyn FnMut(&EvaluatedPackageConfig),
     ) -> Result<usize, String> {
         let canonical = canonical_or_absolute(manifest_path);
@@ -833,8 +861,15 @@ pub fn evaluate_project_config(
         }
 
         state.visiting.push(canonical.clone());
-        let cfg = evaluate_package_manifest(&canonical, options)?;
-        account_pkg(&cfg);
+        // Member discovery already recorded the inputs of this manifest.
+        // Visit its edges once, in dependency order, using that same result.
+        let cfg = if let Some(member) = state.evaluated_members.remove(&canonical) {
+            member
+        } else {
+            let cfg = evaluate_package_in_project(&canonical, options, state.bootstrap)?;
+            account_pkg(&cfg);
+            cfg
+        };
 
         let idx = state.configs.len();
         state.by_manifest.insert(canonical.clone(), idx);
@@ -1229,19 +1264,20 @@ fn validate_and_claim_provider_features(
 fn discover_enclosing_umbrella(
     manifest_path: &Path,
     options: &ConfigEvalOptions,
+    bootstrap: &ConfigBootstrap,
 ) -> Result<Option<EvaluatedUmbrellaConfig>, String> {
     let mut dir = manifest_path.parent().map(Path::to_path_buf);
     while let Some(cur) = dir {
         let umb_fl = cur.join("umbrella.fl");
         if is_umbrella_manifest_candidate(&umb_fl) {
-            return evaluate_umbrella_manifest(&umb_fl, options).map(Some);
+            return evaluate_umbrella_in_project(&umb_fl, options, bootstrap).map(Some);
         }
         let pkg_fl = cur.join("package.fl");
         if pkg_fl.is_file() && canonical_or_absolute(&pkg_fl) != manifest_path {
             if let Ok(txt) = fs::read_to_string(&pkg_fl)
                 && txt.contains("pub const UMBRELLA")
             {
-                return evaluate_umbrella_manifest(&pkg_fl, options).map(Some);
+                return evaluate_umbrella_in_project(&pkg_fl, options, bootstrap).map(Some);
             }
         }
         dir = cur.parent().map(Path::to_path_buf);
