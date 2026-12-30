@@ -17,7 +17,7 @@ def validTy (p : Pool) (u : IirUnit) (t : Ty) : Bool :=
     (t.env == 0 || (p.environments.lookup t.env).any (fun xs => xs.all (Atom.live u false)))
 
 def Op.needsOrigin : Op → Bool
-  | .call_direct | .call_indirect | .intrinsic_op | .dyn_cast | .dyn_call | .int_neg
+  | .call_direct | .call_indirect | .host_op | .intrinsic_op | .builtin_op | .dyn_cast | .dyn_call | .int_neg
   | .int_binary | .bit_index | .bit_slice | .bit_window | .bit_assign | .bit_update
   | .bit_write_ptr | .enum_variant_index | .read_ptr | .write_ptr | .error_wrap
   | .error_elim | .effect_computation | .effect_run | .effect_request | .effect_handle

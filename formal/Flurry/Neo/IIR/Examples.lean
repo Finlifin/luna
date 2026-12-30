@@ -66,11 +66,20 @@ theorem unwind_order :
     validCleanup cleanupUnit (cleanup [2,0]) = false ∧
     validCleanup cleanupUnit (cleanup [0]) = false := by decide
 
+-- The host packet has an extra resolved operation code. A binding or
+-- intrinsic packet cannot be decoded as an already projected host call.
+theorem separate_calls :
+    (Inst.shape {op := .intrinsic_op, aux := [17, 0, 0], ty := ⟨19,0⟩}) = true ∧
+    (Inst.shape {op := .builtin_op, aux := [17, 0, 0], ty := ⟨19,0⟩}) = true ∧
+    (Inst.shape {op := .host_op, aux := [17, 0, 0], ty := ⟨19,0⟩}) = false ∧
+    (Inst.shape {op := .intrinsic_op, aux := [17, 0, 77, 0], ty := ⟨19,0⟩}) = false ∧
+    (Inst.shape {op := .builtin_op, aux := [17, 0, 2], ty := ⟨19,0⟩}) = false := by decide
+
 -- Evaluate service 77 before the body, then query the installed value
 -- twice. Runtime invocation would add two extra observable events.
 def installed : IirUnit where
   body := [
-    {op := .intrinsic_op, aux := [17, 0, 77, 0], ty := ⟨19,0⟩},
+    {op := .host_op, aux := [17, 0, 77, 0], ty := ⟨19,0⟩},
     {op := .effect_request, aux := [11, 1, 0, 0, 64, 0], ty := ⟨19,0⟩},
     {op := .int_binary, inputs := [1,1], aux := [64,0], ty := ⟨19,0⟩},
     {op := .effect_handle, inputs := [2,0],
@@ -86,7 +95,7 @@ def installProgram : Program where
   pool := {types := [(⟨64,0⟩, .function [] ⟨19,0⟩ ⟨47,0⟩ ⟨49,0⟩)]}
   world := {invoke := fun service args m =>
     match service, args with
-    | .intrinsic 77, [] => some ⟨.returned (.bits 8 21), m, [.system 77 []]⟩
+    | .host 77, [] => some ⟨.returned (.bits 8 21), m, [.system 77 []]⟩
     | _, _ => none}
 
 theorem install_once (m : Memory) :

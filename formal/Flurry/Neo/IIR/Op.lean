@@ -11,7 +11,7 @@ inductive Op where
   | const_addr | block | let_local | let_pattern | assign_local
   | assign_place | if_op | match_op | loop_op | break_op
   | continue_op | return_op | discard_op | unsafe_scope | call_direct
-  | call_indirect | intrinsic_op | dyn_cast | dyn_call | tuple
+  | call_indirect | host_op | dyn_cast | dyn_call | tuple
   | array | record | anon_record | variant_unit | variant_op
   | field | anon_field | closure | int_neg | int_binary
   | float_neg | float_binary | scalar_cmp | bit_eq | not_op
@@ -21,7 +21,7 @@ inductive Op where
   | optional_present | optional_absent | error_wrap | error_elim | effect_computation
   | effect_run | effect_request | effect_handle | effect_resume | cleanup_scope
   | drop_call | drop_trait_object | runtime_check | drop_call_ptr | ptr_elem
-  | union_init | effect_using | enum_variant_index
+  | union_init | effect_using | enum_variant_index | intrinsic_op | builtin_op
   deriving Repr, DecidableEq, BEq
 
 def Op.code : Op → Nat
@@ -56,7 +56,7 @@ def Op.code : Op → Nat
   | .unsafe_scope => 28
   | .call_direct => 29
   | .call_indirect => 30
-  | .intrinsic_op => 31
+  | .host_op => 31
   | .dyn_cast => 32
   | .dyn_call => 33
   | .tuple => 34
@@ -108,6 +108,8 @@ def Op.code : Op → Nat
   | .union_init => 81
   | .effect_using => 82
   | .enum_variant_index => 83
+  | .intrinsic_op => 84
+  | .builtin_op => 85
 
 def Op.decode : Nat → Option Op
   | 0 => some .unit
@@ -141,7 +143,7 @@ def Op.decode : Nat → Option Op
   | 28 => some .unsafe_scope
   | 29 => some .call_direct
   | 30 => some .call_indirect
-  | 31 => some .intrinsic_op
+  | 31 => some .host_op
   | 32 => some .dyn_cast
   | 33 => some .dyn_call
   | 34 => some .tuple
@@ -193,6 +195,8 @@ def Op.decode : Nat → Option Op
   | 81 => some .union_init
   | 82 => some .effect_using
   | 83 => some .enum_variant_index
+  | 84 => some .intrinsic_op
+  | 85 => some .builtin_op
   | _ => none
 
 def Op.name : Op → String
@@ -227,7 +231,7 @@ def Op.name : Op → String
   | .unsafe_scope => "unsafe_scope"
   | .call_direct => "call_direct"
   | .call_indirect => "call_indirect"
-  | .intrinsic_op => "intrinsic"
+  | .host_op => "host_call"
   | .dyn_cast => "dyn_cast"
   | .dyn_call => "dyn_call"
   | .tuple => "tuple"
@@ -279,6 +283,8 @@ def Op.name : Op → String
   | .union_init => "union_init"
   | .effect_using => "effect_using"
   | .enum_variant_index => "enum_variant_index"
+  | .intrinsic_op => "intrinsic"
+  | .builtin_op => "builtin_call"
 
 def Op.isPacket : Op → Bool
   | .unit | .lit_bool | .lit_char | .lit_f16 | .lit_bf16 => false
@@ -288,17 +294,17 @@ def Op.isPacket : Op → Bool
   | .const_addr | .block | .let_local | .let_pattern | .assign_local => true
   | .assign_place | .if_op | .match_op | .loop_op | .break_op => true
   | .continue_op | .return_op | .discard_op | .unsafe_scope | .call_direct => true
-  | .call_indirect | .intrinsic_op | .dyn_cast | .dyn_call | .tuple => true
-  | .array | .record | .anon_record | .variant_unit | .variant_op => true
-  | .field | .anon_field | .closure | .int_neg | .int_binary => true
-  | .float_neg | .float_binary | .scalar_cmp | .bit_eq | .not_op => true
-  | .and_op | .or_op | .unary_conv | .bit_index | .bit_concat => true
-  | .bit_slice | .bit_window | .bit_assign | .bit_update | .bit_write_ptr => true
-  | .address_of | .enum_variant_index | .read_ptr | .write_ptr | .ptr_field => true
-  | .ptr_anon_field | .optional_present | .error_wrap | .error_elim | .effect_computation => true
-  | .effect_run | .effect_request | .effect_handle | .effect_resume | .cleanup_scope => true
-  | .drop_call | .drop_trait_object | .runtime_check | .drop_call_ptr | .ptr_elem => true
-  | .union_init | .effect_using => true
+  | .call_indirect | .host_op | .intrinsic_op | .builtin_op | .dyn_cast => true
+  | .dyn_call | .tuple | .array | .record | .anon_record => true
+  | .variant_unit | .variant_op | .field | .anon_field | .closure => true
+  | .int_neg | .int_binary | .float_neg | .float_binary | .scalar_cmp => true
+  | .bit_eq | .not_op | .and_op | .or_op | .unary_conv => true
+  | .bit_index | .bit_concat | .bit_slice | .bit_window | .bit_assign => true
+  | .bit_update | .bit_write_ptr | .address_of | .enum_variant_index | .read_ptr => true
+  | .write_ptr | .ptr_field | .ptr_anon_field | .optional_present | .error_wrap => true
+  | .error_elim | .effect_computation | .effect_run | .effect_request | .effect_handle => true
+  | .effect_resume | .cleanup_scope | .drop_call | .drop_trait_object | .runtime_check => true
+  | .drop_call_ptr | .ptr_elem | .union_init | .effect_using => true
 
 @[simp] theorem Op.roundTrip (op : Op) : Op.decode op.code = some op := by
   cases op <;> rfl

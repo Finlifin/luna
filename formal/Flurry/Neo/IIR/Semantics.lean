@@ -50,7 +50,9 @@ def applyInst (p : Program) (s : State) (u : IirUnit) (id : Nat) (i : Inst)
   | .discard_op => give s .unit
   | .unsafe_scope => give s first
   | .call_direct | .call_indirect | .dyn_call => evalCall p s u id i vs
-  | .intrinsic_op => service p s (.intrinsic (i.a 2)) vs
+  | .host_op => service p s (.host (i.a 2)) vs
+  | .intrinsic_op => service p s (.intrinsic (i.a 0) (i.a 1)) vs
+  | .builtin_op => service p s (.builtin (i.a 0) (i.a 1)) vs
   | .dyn_cast => give s (.aggregate [.symbol (i.a 0), .symbol (i.a 4), .aggregate vs])
   | .tuple | .array | .record | .anon_record | .variant_op | .variant_unit | .union_init =>
     give s (← need .invalidIR (aggregateValue i vs))

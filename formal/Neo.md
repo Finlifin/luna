@@ -46,7 +46,7 @@
 | `driver/src/native_rt.fl`、`pipeline/src/facts.fl` | [Runtime](Flurry/Neo/Runtime.lean) 的效应请求、续延、异步交接、回收、栈布局和界限证书 | 回调实现和合成运行时代码的对应 |
 | `hydrate/src`、`driver/src/native_pipeline_hydrate.fl` | [Hydrate](Flurry/Neo/Hydrate.lean) 的静态符号、GC、ICF、IPRA、布局、重定位与 ELF／Mach-O 装载视图 | 完整文件元数据、动态链接、自动跳板、签名及真实系统加载器 |
 
-IIR、Flow、x86-64 Mach、AArch64 Mach 四张表有 83、65、361、124 个操作标签。[CheckedMul](Flurry/Neo/Mach/CheckedMul.lean) 验证了 AArch64 的 `muls_checked` 按两倍位宽加符号位解包。[发射与执行证明](Flurry/Neo/ARM/CheckedMul.lean) 覆盖 8、16、32、64 位的有符号和无符号乘法。原始指令 `BRK #1` 交付 `abort`，Mach 交付 `overflow`。[raw_refines_iff](Flurry/Neo/ARM/CheckedMulRefinement.lean) 证明该叶函数在原始观察下精化的充要条件是输入域排除溢出。若另有精确的陷阱位置和原因映射，`site_refines` 给出全输入结论。目前没有证明 Neo 实际发布了该映射。未定义的后继、拒绝操作及外部服务是不同边界。完整枚举不能代替操作语义。模型没有对自举编译器自身的构建、宿主系统或实际硬件给出正确性结论。
+IIR、Flow、x86-64 Mach、AArch64 Mach 四张表有 85、65、361、124 个操作标签。IIR 保留 31 作为投影后的宿主操作，84 和 85 分别携带 intrinsic 与 builtin 的绑定。模型校验三种包形状并区分外部服务，具体目标操作的可用性和签名仍由外部世界提供。[CheckedMul](Flurry/Neo/Mach/CheckedMul.lean) 验证了 AArch64 的 `muls_checked` 按两倍位宽加符号位解包。[发射与执行证明](Flurry/Neo/ARM/CheckedMul.lean) 覆盖 8、16、32、64 位的有符号和无符号乘法。原始指令 `BRK #1` 交付 `abort`，Mach 交付 `overflow`。[raw_refines_iff](Flurry/Neo/ARM/CheckedMulRefinement.lean) 证明该叶函数在原始观察下精化的充要条件是输入域排除溢出。若另有精确的陷阱位置和原因映射，`site_refines` 给出全输入结论。目前没有证明 Neo 实际发布了该映射。未定义的后继、拒绝操作及外部服务是不同边界。完整枚举不能代替操作语义。模型没有对自举编译器自身的构建、宿主系统或实际硬件给出正确性结论。
 
 ## 需要核实的差异
 

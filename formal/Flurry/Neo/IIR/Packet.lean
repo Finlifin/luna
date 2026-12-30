@@ -106,7 +106,8 @@ def Inst.shape (i : Inst) : Bool :=
   | .dyn_call =>
     n > 0 && m ≥ 3 + n && i.a 2 ≤ 1 && i.a 3 != 0 && indexOk && i.a 1 != niche
   | .call_direct => indexOk
-  | .intrinsic_op => indexOk && m == 4 && i.a 1 != niche && i.a 3 ≤ 1
+  | .intrinsic_op | .builtin_op => indexOk && m == 3 && i.a 1 != niche && i.a 2 ≤ 1
+  | .host_op => indexOk && m == 4 && i.a 1 != niche && i.a 3 ≤ 1
   | .variant_unit => indexOk && m == 2 && n == 0
   | .variant_op => indexOk && m == 2 && n > 0
   | .union_init => indexOk && m == 1 && n == 1

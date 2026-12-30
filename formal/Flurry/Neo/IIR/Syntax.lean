@@ -256,7 +256,9 @@ Floating point, FFI, target intrinsics, allocator and runtime callbacks
 are separate from recursive calls in the compiled unit set. -/
 inductive Service where
   | foreign (key : PhysicalKey)
-  | intrinsic (op : Nat)
+  | host (op : Nat)
+  | intrinsic (family variant : Nat)
+  | builtin (binding operation : Nat)
   | floating (op : Op) (subop : Nat) (ty : Ty)
   | convert (kind : Nat) (src dst : Ty)
   | drop (witness : Option Nat) (dynamic : Bool) (env : List Atom)
