@@ -3,7 +3,8 @@
     Only owned columns and scalar identities survive detachment. FileId
     selects an immutable snapshot within one SourceMap generation.
 -}
-use ast.{AstColdRow, AstHotRow, AstId, AstTree, Atom, Header, TopLevelEntry}
+use ast.{AstColdRow, AstHotRow, AstId, AstTag, AstTree, Atom, Header, TopLevelEntry}
+use luna_base.SymId;
 use soa_kit.SoaVec;
 use source_map.{FileId, SourceMap}
 use std.prelude.*;
@@ -43,6 +44,31 @@ impl AstSnapshot {
             had_errors: tree.had_errors,
             restored_digest: tree.restored_digest,
         }
+    }
+
+    -- The lexer and parser intern names in encounter order. Rebase their
+    -- owned columns together when a worker's pool joins the session pool.
+    -- Header/body hashes depend only on source bytes and shape.
+    pub fn relocate(self, symbols: Slice<SymId>) -> &self &self.hot &self.cold ?Self {
+        var tree = self;
+        let atoms = tree.atoms.as_slice();
+        for i in 0usize..atoms.len() {
+            if atoms[i].sym.* is sym? do {
+                atoms[i].sym.* = symbols.get(sym.index())?;
+            }
+        }
+        let links = tree.cold.col(.links);
+        let tags = tree.hot.col(.tag);
+        let data = tree.hot.col(.data);
+        for i in 0usize..links.len() {
+            let sym? = links[i].name.* else { continue; }
+            let mapped = symbols.get(sym.index())?;
+            links[i].name.* = mapped;
+            if tags[i].* == AstTag.expr_ident {
+                data[i].* = mapped.raw_u32().as(u64);
+            }
+        }
+        tree
     }
 
     pub fn belongs_to(*self) -> bool

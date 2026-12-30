@@ -468,12 +468,20 @@ impl ModuleTree<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
                 original = expansion.call.file;
             }
         }
+        self.module_for_original_file(original)
+    }
+
+    pub fn module_for_original_file(*self, original: FileId) -> ?ModuleId {
         if self.file_to_module.get(original.index().as(u32)) is cached? do {
             if self.modules.get(cached.index()) is meta? do {
                 if not meta.files.is_empty() and self.files[meta.files.start_usize()].* == original {
                     return cached;
                 }
             }
+        } else if self.file_to_module.len() == self.files.len() {
+            -- A complete index also proves absence. Mounted prefixes are
+            -- routinely queried with IDs belonging to downstream files.
+            return null;
         }
         for i in 0usize..self.modules.len() {
             let meta = self.modules[i].*;

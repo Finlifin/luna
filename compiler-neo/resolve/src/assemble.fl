@@ -64,6 +64,7 @@ fn module_context(diag: CompilerDiag, first: bool) -> CompilerDiag {
 }
 
 struct Context {
+    jobs: u16 = 1u16,
     sources: *SourceMap,
     packages: Slice<PackageSources>,
     vfs: ?*vfs_kit.Vfs = null,
@@ -528,6 +529,7 @@ impl Builder {
     fn process(
         *self,
         previous: *ast_cache.SyntaxCache,
+        batch: *ast_cache.ParseBatch,
         strings: *StringPool,
         module: ModuleId,
         depth: usize,
@@ -541,6 +543,7 @@ impl Builder {
         quote map: *SourceMap,
         quote file: FileId,
         requires separated(self, previous),
+        requires separated(batch, strings),
     {
         var failed = false;
         var diagnosed = false;
@@ -554,9 +557,16 @@ impl Builder {
         let inc_before = previous.incremental_reparses.*;
         let restored = if cacheable { previous.restore<map, file>(strings) } else { null }
         var reused = false;
-        var ast = if restored is prior? do {
+        let available: ?AstTree<map, file> = if restored is prior? do {
             reused = previous.incremental_reparses.* == inc_before;
             prior
+        } else if cacheable {
+            batch.take<map, file>(module, strings)
+        } else {
+            null
+        }
+        var ast = if available is parsed? do {
+            parsed
         } else {
             let submodule = depth == 0usize and not self.tree.get(module).unwrap().is_pkg_root;
             let result = tokenize_file<map, file>(strings, .macro_bindings = bindings)# {
@@ -686,6 +696,7 @@ impl Builder {
         requires separated(previous, ctx.strings.intern_view()),
         requires separated(self, previous),
     {
+        var batch = ast_cache.ParseBatch { workers: ctx.jobs.as(usize).min(8usize) }
         -- Complete one package's identity range before reserving the next
         -- root. Inline modules and file modules then use the same order in
         -- a cold build and in any extension of its frozen prefix.
@@ -722,11 +733,18 @@ impl Builder {
 
                 while true {
                     checkpoint()#!;
+                    if batch.workers > 1usize and depth == 0usize and bindings.is_empty() and i >= batch.next {
+                        batch.ref.prepare(ctx.sources, self.tree, previous, i, end);
+                        if not batch.ready.is_empty() {
+                            checkpoint()#!;
+                        }
+                    }
                     let map = ctx.sources;
                     let file = current;
                     let attempt = self
                         .process<map, file>(
                             previous,
+                            batch.ref,
                             ctx.strings,
                             meta.id,
                             depth,
@@ -861,6 +879,7 @@ fn build_package_set_internal(
         err => return error ResolveErr.MacroFailed(err),
     }
     let ctx = Context {
+        jobs: jobs,
         sources: sources,
         packages: packages,
         strings: strings,
@@ -995,6 +1014,7 @@ pub fn extend_package_set(
     strings: *StringPool,
     .macro_limits: MacroBudget = MacroBudget {},
     .macro_registry: MacroRegistry = MacroRegistry.new(),
+    .jobs: u16 = 1u16,
 ) -> #emit_diag !ResolveErr ResolvedPackageSet
 where
     outcomes strings.intern_io_outcomes() and modify(base, sources, packages) and kill(sources.buffer()),
@@ -1008,6 +1028,7 @@ where
         macro_limits,
         macro_registry,
         false,
+        jobs,
     )# {
         stop_resolution() => false,
     }
@@ -1029,6 +1050,7 @@ pub fn extend_package_set_owned(
     strings: *StringPool,
     .macro_limits: MacroBudget = MacroBudget {},
     .macro_registry: MacroRegistry = MacroRegistry.new(),
+    .jobs: u16 = 1u16,
 ) -> #emit_diag &base !ResolveErr ResolvedPackageSetWithAsts
 where
     outcomes strings.intern_io_outcomes() and modify(sources, packages) and kill(sources.buffer()),
@@ -1040,6 +1062,7 @@ where
         strings,
         .macro_limits = macro_limits,
         .macro_registry = macro_registry,
+        .jobs = jobs,
     )# {
         stop_resolution() => false,
     }
@@ -1052,6 +1075,7 @@ pub fn extend_package_set_observed(
     strings: *StringPool,
     .macro_limits: MacroBudget = MacroBudget {},
     .macro_registry: MacroRegistry = MacroRegistry.new(),
+    .jobs: u16 = 1u16,
 ) -> #[emit_diag, stop_resolution] &base !ResolveErr ResolvedPackageSetWithAsts
 where
     outcomes strings.intern_io_outcomes() and modify(sources, packages) and kill(sources.buffer()),
@@ -1066,6 +1090,7 @@ where
         macro_limits,
         macro_registry,
         true,
+        jobs,
     )#
 }
 
@@ -1078,6 +1103,7 @@ fn extend_package_set_internal(
     macro_limits: MacroBudget,
     macro_registry: MacroRegistry,
     retain_asts: bool,
+    jobs: u16,
 ) -> #[emit_diag, stop_resolution] !ResolveErr ResolvedPackageSetWithAsts {
     var b = Builder.new(initial);
     var cache = ast_cache.SyntaxCache {}
@@ -1087,6 +1113,7 @@ fn extend_package_set_internal(
         err => return error ResolveErr.MacroFailed(err),
     }
     let ctx = Context {
+        jobs: jobs,
         sources: sources,
         packages: packages,
         strings: strings,

@@ -274,6 +274,8 @@ test expand_before_registering_items {
     let module = tree.module_for_file(file).unwrap();
     let generated = tree.expanded_file(file);
     std.panic.assert(generated != file and tree.module_for_file(generated) == module);
+    std.panic.assert(tree.module_for_original_file(file) == module);
+    std.panic.assert(tree.module_for_original_file(generated).is_none());
     std.panic.assert(tree.local(module, sym(strings.ref, "generated")).is_some());
     std.panic.assert(tree.expansions.len() == 2usize);
     std.panic.assert(tree.expansions[0usize].id.* != tree.expansions[1usize].id.*);
@@ -785,6 +787,8 @@ test independent_module_errors_do_not_publish_a_package {
     var package = PackageSources.new(PackageId.new(0u16).unwrap(), sym(pool.ref, "app"), entry);
     package.add_file("a.fl", a).unwrap();
     package.add_file("b.fl", b).unwrap();
+    let valid = map.add("src/valid.fl", "pub const value = 3;");
+    package.add_file("valid.fl", valid).unwrap();
     let packages = [package];
     var diags = Vec<CompilerDiag>.new();
     let result = build_package_set_base(packages.as_slice(), map.ref, pool.ref)# {
@@ -800,6 +804,22 @@ test independent_module_errors_do_not_publish_a_package {
     std.panic.assert_eq(diags[1usize].primary.len.*, 2u32);
     std.panic.assert(diags[1usize].notes[0usize].contains("2"));
     std.panic.assert(diags[1usize].suggestions.is_empty());
+
+    var concurrent = Vec<CompilerDiag>.new();
+    let retried = build_package_set_base_with_asts(
+        packages.as_slice(),
+        map.ref,
+        pool.ref,
+        .jobs = 2u16,
+    )# {
+        emit_diag(d) => record_diag(concurrent.ref, d),
+    }
+    std.panic.assert(retried matches error ResolveErr.ParseFailed);
+    std.panic.assert_eq(concurrent.len(), diags.len());
+    for i in 0usize..diags.len() {
+        std.panic.assert_eq(concurrent[i].code.*, diags[i].code.*);
+        std.panic.assert_eq(concurrent[i].primary.*, diags[i].primary.*);
+    }
 }
 
 test import_spelling_respects_the_position_in_a_path {
@@ -1304,23 +1324,28 @@ test interrupted_resolution_discards_partial_modules_and_restarts_cleanly {
     let helper = map.add("src/helper.fl", "pub const value = 1u32;");
     var package = PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "sample"), entry);
     package.add_file("helper.fl", helper).unwrap();
+    let extra = map.add("src/extra.fl", "pub const extra_value = 2u32;");
+    let tail = map.add("src/tail.fl", "pub const tail_value = 3u32;");
+    package.add_file("extra.fl", extra).unwrap();
+    package.add_file("tail.fl", tail).unwrap();
     var packages = Vec<PackageSources>.new();
     packages.push(package);
     var polls = 0usize;
-    let stopped = build_package_set_observed(packages.as_slice(), map.ref, strings.ref)# {
+    let stopped = build_package_set_observed(packages.as_slice(), map.ref, strings.ref, .jobs = 2u16)# {
         emit_diag(_) => std.panic.panic("unexpected diagnostic"),
         stop_resolution() => {
             polls += 1usize;
-            polls >= 3usize
+            polls >= 4usize
         },
     }
     std.panic.assert(stopped matches error ResolveErr.Cancelled);
-    let fresh = build_package_set_observed(packages.as_slice(), map.ref, strings.ref)# {
+    std.panic.assert(strings.lookup("tail_value").is_none());
+    let fresh = build_package_set_observed(packages.as_slice(), map.ref, strings.ref, .jobs = 2u16)# {
         emit_diag(_) => std.panic.panic("unexpected diagnostic after retry"),
         stop_resolution() => false,
     }
     let built = fresh.unwrap();
-    std.panic.assert_eq(built.asts.retained_count(), 2usize);
+    std.panic.assert_eq(built.asts.retained_count(), 4usize);
 }
 
 test includes_read_overlay_bytes_and_revalidate_the_same_view {
@@ -2007,4 +2032,66 @@ test reverse_order_long_import_chain_converges_and_preserves_diag_order {
     std.panic.assert_eq(ordered_diags[0usize].code.*, diag_codes.E4008);
     std.panic.assert_eq(ordered_diags[1usize].code.*, diag_codes.E4008);
     std.panic.assert(ordered_diags[0usize].primary.start.* < ordered_diags[1usize].primary.start.*);
+}
+
+test cold_worker_syntax_preserves_serial_symbol_and_declaration_order {
+    var map = SourceMap.new();
+    var sequential = StringPool.new();
+    var parallel = StringPool.new();
+    let pkg = PackageId.new(0u16).unwrap();
+    let name = sym(sequential.ref, "sample");
+    std.panic.assert(name == sym(parallel.ref, "sample"));
+    let root = map.add("lib.fl", "pub use part0.entry;");
+    var package = PackageSources.new(pkg, name, root);
+    for i in 0usize..24usize {
+        let path = std.fmt.format("part{}.fl", i);
+        let arg = std.fmt.format("input{}", i);
+        var text = String.from_str("pub fn entry(");
+        text.push_str(arg.as_str());
+        text.push_str(": u32) -> u32 { ");
+        text.push_str(arg.as_str());
+        text.push_str(" + 1u32 }");
+        let file = map.add(path.as_str(), text.as_str());
+        package.add_file(path.as_str(), file).unwrap();
+    }
+    let inputs = [package];
+    let serial = build_package_set_base_with_asts(inputs.as_slice(), map.ref, sequential.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected serial diagnostic"),
+    }
+    let concurrent = build_package_set_base_with_asts(
+        inputs.as_slice(),
+        map.ref,
+        parallel.ref,
+        .jobs = 4u16,
+    )# {
+        emit_diag(_) => std.panic.panic("unexpected parallel diagnostic"),
+    }
+    var left = serial.unwrap();
+    var right = concurrent.unwrap();
+    std.panic.assert_eq(sequential.len(), parallel.len());
+    for i in 0usize..sequential.len() {
+        let id = SymId.new(i.as(u32)).unwrap();
+        std.panic.assert_eq(sequential.get(id).unwrap(), parallel.get(id).unwrap());
+    }
+    for i in 0usize..map.len() {
+        let file = source_map.FileId.from_raw(i.as(u32)).unwrap();
+        let module = left.base.tree.module_for_file(file).unwrap();
+        std.panic.assert(right.base.tree.module_for_file(file) == module);
+        let first = TokenId.new(0u32).unwrap();
+        std.panic.assert(left.base.tree.decl_for_item(file, first) == right.base.tree.decl_for_item(file, first));
+        std.panic.assert(right.asts.cacheable(module) and not right.asts.reused(module));
+        let a = left.asts.take<map.ref, file>(module).unwrap();
+        let b = right.asts.take<map.ref, file>(module).unwrap();
+        std.panic.assert_eq(a.token_count(), b.token_count());
+        for j in 0usize..a.token_count() {
+            let token = TokenId.new(j.as(u32)).unwrap();
+            std.panic.assert(a.token_symbol(token) == b.token_symbol(token));
+        }
+        std.panic.assert_eq(a.len(), b.len());
+        for j in 0usize..a.len() {
+            let node = AstId.new(j.as(u32)).unwrap();
+            std.panic.assert(a.symbol(node) == b.symbol(node));
+            std.panic.assert(a.raw_data(node) == b.raw_data(node));
+        }
+    }
 }

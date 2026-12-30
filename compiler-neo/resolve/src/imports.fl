@@ -21,7 +21,7 @@ use ordered_map.{OrderedMap, OrderedSet}
 use scopes.{BindingTarget, ExportEntry, ExportSlotKey, ImportKind, ModuleTree, PathAnchor, ResolveErr, Slot}
 use source_map.{FileId, SourceMap}
 use std.collections.HashMap;
-use std.mem.{AllocErr, DefaultAllocator, realloc_effect}
+use std.mem.{AllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 struct Import {
@@ -812,14 +812,14 @@ impl ImportLinker {
         SegmentLookup.missing(Missing { key: key, site: site, lexical: false, container: container })
     }
 
-    fn commit_watched(tree: *ModuleTree, caller: ModuleId, name: SymId, watched: Slice<ModuleId>) {
+    fn commit_watched(tree: *ModuleTree, caller: ModuleId, name: SymId, watched: Slice<ModuleId>)
+    where
+        requires separated(watched, union_view(tree.negative_deps.buffer(), tree.negative_deps.positions_view())),
+    {
         for i in 0usize..watched.len() {
-            let _ =
-                luna_base
-                    .deliver_domain_alloc<DefaultAllocator.default>(
-                        ResolveErr,
-                        ModuleTree.watch_absence(tree.negative_deps, caller, watched[i].*, name),
-                    );
+            deliver_alloc<DefaultAllocator.default>(
+                ModuleTree.watch_absence(tree.negative_deps, caller, watched[i].*, name),
+            );
         }
     }
 

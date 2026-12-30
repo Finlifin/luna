@@ -2,9 +2,9 @@
     Each slot owns detached syntax columns. The slot remains available
     after a mismatched probe and can be dropped after the source map.
 -}
-use luna_base.{ModuleId, StringPool, emit_diag, str_as_bytes}
+use luna_base.{ModuleId, StringPool, SymId, emit_diag, str_as_bytes}
 use luna_lex.{TokenKind, TokenStream, tokenize_file}
-use luna_syntax.{AstSnapshot, AstTree, RetainedTokens, RetainedTree, reparse_top_level_range}
+use luna_syntax.{AstSnapshot, AstTree, RetainedTokens, RetainedTree, parse_file, reparse_top_level_range}
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use source_map.{FileId, SourceMap}
 use std.mem.Box;
@@ -130,6 +130,173 @@ pub struct SyntaxCache {
 }
 
 use std.sync.{Arc, Mutex, Send}
+
+-- Only ordinary, diagnostic-free physical files cross this boundary.
+-- Keep their original columns. In particular, a first parse is never a
+-- revision cache hit and need not be serialized, hashed or reparsed.
+struct Fresh {
+    module: ModuleId,
+    tree: AstSnapshot,
+    strings: StringPool,
+}
+
+-- Detached syntax and a private, unlocked string pool are moved once.
+unsafe impl Send for Fresh {}
+
+struct ParseJob {
+    sources: *SourceMap,
+    file: FileId,
+    module: ModuleId,
+    done: Arc<Mutex<Vec<Fresh>>>,
+}
+
+-- The map remains immutable until the whole group joins. No worker
+-- touches the session pool, the macro registry or the diagnostic sink.
+unsafe impl Send for ParseJob {}
+
+-- Quote the job's source identities for the lifetime of the parse.
+-- No stack-local source ID participates in the published columns.
+fn parse_fresh(module: ModuleId) -> ?Fresh
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+{
+    var strings = StringPool.new();
+    var diagnosed = false;
+    let scanned = tokenize_file<map, file>(strings.ref)# {
+        emit_diag(_) => {
+            diagnosed = true;
+        },
+    }
+    let tokens = scanned! {
+        _ => return null,
+    }
+    -- Template substitution precedes parsing and consumes the
+    -- caller's per-file expansion budget. Leave it to the coordinator.
+    let keyword = TokenKind.kw_define;
+    return null while diagnosed or tokens.kinds_slice().contains(keyword.ref);
+    let ast = parse_file(tokens.ref, strings.ref)# {
+        emit_diag(_) => {
+            diagnosed = true;
+        },
+    }
+    return null while diagnosed;
+    let tree = AstSnapshot.detach<map, file>(ast);
+    Fresh { module: module, tree: tree, strings: strings }
+}
+
+impl Task for ParseJob {
+    fn run(self, worker: usize) -> Control {
+        let map = self.sources;
+        let file = self.file;
+        let fresh? = parse_fresh<map, file>(self.module) else { return Control.proceed; }
+        let cell = self.done.as_ref();
+        let guard = cell.lock();
+        guard.as_ptr().push(fresh);
+        Control.proceed
+    }
+}
+
+struct ParseBatch {
+    workers: usize,
+    threads: ?ThreadPool<ParseJob> = null,
+    next: usize = 0usize,
+    ready: Vec<Fresh> = Vec<Fresh>.new(),
+}
+
+impl ParseBatch {
+    -- The caller walks modules in ID order. Scan each window only once,
+    -- even for a warm revision with no work to submit.
+    fn prepare(
+        *self,
+        sources: *SourceMap,
+        tree: *scopes.ModuleTree,
+        previous: *SyntaxCache,
+        start: usize,
+        end: usize,
+    ) {
+        return while self.workers.* < 2usize or start < self.next.* or end - start < 2usize;
+        self.next.* = start;
+        let limit = self.workers.* * 2usize;
+        let out = Arc<Mutex<Vec<Fresh>>>.new(Mutex<Vec<Fresh>>.new(Vec<Fresh>.with_capacity(limit)));
+        var tasks = TaskGroup<ParseJob>.new();
+        var weights = Vec<u32>.with_capacity(limit);
+        let byte_limit = 512usize * 1024usize;
+        var remaining = byte_limit;
+        while self.next.* < end and tasks.len() < limit {
+            let i = self.next.*;
+            self.next.* += 1usize;
+            let meta = tree.modules[i].*;
+            continue while meta.files.is_empty();
+            let file = tree.files[meta.files.start_usize()].*;
+            if previous.trees.get_ref(file.index()) is slot? do {
+                if slot is cached? do { continue; }
+            }
+            let text? = sources.text(file) else { continue; }
+            let bytes = text.len();
+            if bytes > remaining {
+                -- Oversized files run serially. Defer smaller ones to
+                -- the next window when this batch is already full.
+                if tasks.len() != 0usize {
+                    self.next.* = i;
+                }
+                break;
+            }
+            remaining -= bytes;
+            weights.push(bytes.as(u32));
+            tasks.push(ParseJob { sources: sources, file: file, module: meta.id, done: out.clone() });
+        }
+        return while tasks.len() < 2usize;
+        let pool = if self.threads is existing? do {
+            existing
+        } else {
+            -- A new pool costs more than parsing a couple of small files.
+            return while tasks.len() < 4usize and byte_limit - remaining < 4096usize;
+            let count = self.workers.*.min(tasks.len());
+            self.threads.* = ThreadPool<ParseJob>.new(count, .stack_size = 8usize * 1024usize * 1024usize)! {
+                _ => {
+                    self.workers.* = 0usize;
+                    return;
+                },
+            }
+            let created? = self.threads else { return; }
+            created
+        }
+        pool.run_lpt(tasks, weights.as_slice())! {
+            _ => return,
+        }
+        let finished? = out.into_inner() else { return; }
+        var ready = finished.into_inner();
+        ready.as_slice().sort_unstable_by(|a, b| b.module.*.index().cmp(a.module.*.index().ref));
+        self.ready.* = ready;
+    }
+
+    fn take(*self, module: ModuleId, strings: *StringPool) -> ?AstTree<map, file>
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
+        requires separated(self, strings),
+    {
+        let n = self.ready.len();
+        return null while n == 0usize or self.ready[n - 1usize].module.* != module;
+        let fresh = self.ready.pop().unwrap();
+        return null while not fresh.tree.belongs_to<map, file>();
+        -- Replay just the distinct spelling insertions in original order,
+        -- after the preceding file's expansion and declaration side effects.
+        let count = fresh.strings.len();
+        var symbols = Vec<SymId>.with_capacity(count);
+        symbols.push(SymId.empty);
+        for i in 1usize..count {
+            let text = fresh.strings.get(SymId.new(i.as(u32)).unwrap())?;
+            let mapped = strings.intern(text)! {
+                _ => return null,
+            }
+            symbols.push(mapped);
+        }
+        let tree = fresh.tree.relocate(symbols.as_slice())?;
+        tree.restore<map, file>()
+    }
+}
 
 struct Restored {
     file: FileId,
