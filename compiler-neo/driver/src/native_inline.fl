@@ -13,11 +13,9 @@ use luna_flow_ir.native_inline.{
     CALLER_GROWTH_LIMIT,
     EarlyBody,
     has_specializable_argument,
-    inline_graphs_separated,
     region_is_inside_loop,
     site_budget,
     try_specialized_call,
-    try_splice_callee_graph,
     try_splice_callee_graph_ro,
     try_splice_single_call,
 }
@@ -186,226 +184,8 @@ struct InlineRoundResult {
 
 derive Clone, Copy for InlineRoundResult;
 
-fn run_cross_cgu_inlining_round(
-    pool: *SemanticPool,
-    caller: *FlowGraph,
-    caller_imports: *Vec<SymId>,
-    metas: *Vec<native_pipeline_lower.LoweredFlowMeta>,
-    pending: *Vec<SymId>,
-    caller_plan: *AugmentPlan,
-    caller_features: FlowIsaMask,
-    caller_is_cold: bool,
-    caller_frame_est: u32,
-    positions: *std.collections.HashMap<SymId, usize>,
-    changed_at: *Vec<u32>,
-    callee_graphs: *Vec<?FlowGraph>,
-    summaries: *Vec<InlineSummary>,
-    dep_hashes: *Vec<Digest128>,
-    early: *Vec<EarlyBody>,
-    round: u32,
-    .caller_component: ?u32 = null,
-    .previous_end: usize = 0usize,
-    .allow_wrapper: bool = true,
-    .inline_scale: u32 = inline_budget_scale(),
-    .inlined_callees: ?*Vec<usize> = null,
-) -> !DriverErr InlineRoundResult
-where
-    requires
-        separated(union_view(caller, pool, changed_at), early)
-            and separated(changed_at, callee_graphs)
-            and inline_graphs_separated(pool, caller, callee_graphs),
-{
-    let profile = caller_plan.profile.*.unwrap_or(.debug);
-    return InlineRoundResult { inlined: 0u32, frame_est: caller_frame_est } while profile == .debug;
-
-    let scale = inline_scale;
-    var round_inlined: u32 = 0u32;
-    var frame_est = caller_frame_est;
-    let scan_nodes = caller.node_count();
-    var live = 0usize;
-    if profile == .max_opt {
-        for n in 0usize..scan_nodes {
-            let id = FlowNodeId.from_index(n).unwrap();
-            if not caller.flags_of(id).unwrap().is_dead {
-                live += 1usize;
-            }
-        }
-    }
-    for i in 0usize..scan_nodes {
-        let nid = FlowNodeId.from_index(i).unwrap();
-        let hot? = caller.hot_row(nid) else { continue; }
-        continue while hot.flags.is_dead or hot.op != .apply_direct;
-        let pkt? = caller.decode_packet(nid) else { continue; }
-        let imp_idx = caller.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
-        continue while imp_idx >= caller_imports.len();
-        let callee_sym = caller_imports[imp_idx].*;
-        let si? = positions.get(callee_sym) else { continue; }
-        continue while caller_component.is_some() and caller_component == metas[si].component.*;
-
-        -- Only old sites can reuse a rejection from an earlier round.
-        continue while i < previous_end and changed_at.get(si).unwrap() < round;
-        let in_loop = region_is_inside_loop(caller, hot.region);
-        let callee_sum = summaries.get_ref(si).unwrap();
-        continue while callee_sum.callee_key.* == caller.physical_key.*;
-        dep_hashes.push(callee_sum.summary_hash.*);
-        let before = caller.node_count();
-        let tiny_hot = callee_sum.is_tiny_hot_accessor();
-        let discounted =
-            profile == .max_opt
-                and not caller_is_cold
-                and not callee_sum.is_recursive.*
-                and (metas[si].direct_calls.* == 1u32 or has_specializable_argument(caller, nid));
-        var available = if profile == .max_opt {
-            scaled_site_budget(live, in_loop, discounted, scale)
-        } else {
-            DEFAULT_INLINE_COST_BUDGET.wrapping_mul(scale)
-        }
-
-        -- Keep binaries compact outside loops: cap non-loop multi-caller duplication
-        -- for medium/large callees while giving tiny loop-free accessors priority
-        -- at hot loop sites (up to 2x caller growth ceiling).
-        if
-            profile == .max_opt
-                and not in_loop
-                and not tiny_hot
-                and metas[si].direct_calls.* > 1u32
-                and callee_sum.hint.* != .always
-        {
-            let cold_cap = (if discounted { 64u32 } else { 48u32 }).wrapping_mul(scale);
-            if available > cold_cap {
-                available = cold_cap;
-            }
-        }
-        let tiny_priority =
-            profile == .max_opt
-                and tiny_hot
-                and not caller_is_cold
-                and live < 2usize.wrapping_mul(CALLER_GROWTH_LIMIT).wrapping_mul(scale.as(usize))
-                and (in_loop or callee_sum.is_tiny_nonloop_leaf());
-        continue while available == 0u32 and callee_sum.hint.* != .always and not tiny_priority;
-        let cfg = InlineGateConfig {
-            caller_features: caller_features,
-            caller_budget: FrameBudget {
-                current_est_bytes: frame_est,
-                certified_max_bytes: caller_plan.max_frame_bytes.*,
-            },
-            caller_is_cold: caller_is_cold,
-            current_depth: round,
-            cost_budget: available,
-        }
-        var did_splice = false;
-        if si < callee_graphs.len() {
-            callee_graphs.push(null);
-            let _ = callee_graphs.swap(si, callee_graphs.len() - 1usize);
-            if callee_graphs.pop() is cg_slot? do {
-                if cg_slot is cg_val? do {
-                    var callee_flow = cg_val;
-                    let is_always = callee_sum.hint.* == .always;
-                    var splice_res =
-                        try_splice_callee_graph(
-                            pool,
-                            caller,
-                            nid,
-                            callee_flow.ref,
-                            callee_sum,
-                            cfg,
-                            in_loop,
-                            metas[si].import_syms.as_slice(),
-                            caller_imports.as_slice(),
-                            pending,
-                            .allow_wrapper = allow_wrapper or is_always,
-                            .call_limit = (if is_always {
-                                4usize
-                            } else if in_loop {
-                                3usize
-                            } else {
-                                1usize
-                            })
-                                .wrapping_mul(scale.as(usize)),
-                        );
-                    if allow_wrapper and profile == .max_opt {
-                        splice_res match {
-                            ok! => {
-                                if not ok {
-                                    splice_res =
-                                        try_specialized_call(
-                                            pool,
-                                            caller,
-                                            nid,
-                                            callee_flow.ref,
-                                            callee_sum,
-                                            cfg,
-                                            in_loop,
-                                            metas[si].import_syms.as_slice(),
-                                            caller_imports.as_slice(),
-                                            pending,
-                                        );
-                                }
-                            },
-                            error _ => {},
-                        }
-                    }
-                    callee_graphs.push(callee_flow);
-                    let _ = callee_graphs.swap(si, callee_graphs.len() - 1usize);
-                    let _ = callee_graphs.pop();
-                    did_splice = splice_res! {
-                        _ => return error DriverErr.CompilationFailed,
-                    }
-                }
-            }
-        }
-        if not did_splice {
-            did_splice = try_splice_single_call(pool, caller, nid, callee_sum, cfg, in_loop)! {
-                _ => return error DriverErr.CompilationFailed,
-            }
-        }
-        var delta = callee_sum.est_frame_delta_bytes.*;
-        if not did_splice and allow_wrapper and profile == .max_opt {
-            if metas[si].early_idx.* is ei? do {
-                let last = early.len() - 1usize;
-                let _ = early.swap(ei, last);
-                var old = early.pop().unwrap();
-                dep_hashes.push(old.summary.summary_hash);
-
-                -- The splice only reads the body. Guard folding uses
-                -- a nested transaction that rolls back on every path.
-                let attempt =
-                    try_splice_callee_graph(
-                        pool,
-                        caller,
-                        nid,
-                        old.graph.ref,
-                        old.summary.ref,
-                        cfg,
-                        in_loop,
-                        metas[si].import_syms.as_slice(),
-                        caller_imports.as_slice(),
-                        pending,
-                        .call_limit = if in_loop { 3usize } else { 1usize },
-                    );
-                delta = old.summary.est_frame_delta_bytes;
-                early.push(old);
-                let _ = early.swap(ei, last);
-                did_splice = attempt! {
-                    _ => return error DriverErr.CompilationFailed,
-                }
-            }
-        }
-        if did_splice {
-            if inlined_callees is spliced? do {
-                spliced.push(si);
-            }
-            live = live.saturating_add(caller.node_count() - before).saturating_sub(1usize);
-            round_inlined += 1u32;
-            frame_est = frame_est.saturating_add(delta);
-        }
-    }
-    InlineRoundResult { inlined: round_inlined, frame_est: frame_est }
-}
-
--- Thread-safe variant for bottom-up SCC wave parallelism: never mutates shared
--- `callee_graphs` or `early` vectors. Snapshots a callee graph privately ONLY
--- after it passes the profitability/specialization preflight gate.
+-- Both SCC waves and synthesized helpers borrow the same frozen callee
+-- tables. Only a candidate that passes preflight needs a private snapshot.
 fn run_cross_cgu_inlining_round_frozen(
     pool: *SemanticPool,
     caller: *FlowGraph,
@@ -709,6 +489,7 @@ fn optimize_flow_midend(
     .self_sym_raw: ?u32 = null,
     .frame_est_bytes: u32 = 0u32,
     .fc: ?*Fcu = null,
+    .semantic_pool: ?*SemanticPool = null,
     .target: TargetSpec = TargetSpec.host_x86_64_linux(),
     .tuning: ?luna_pipeline.TuningSnapshot = null,
     .err_out: ?*MidendErrInfo = null,
@@ -756,7 +537,7 @@ fn optimize_flow_midend(
         },
     }
 
-    let pool: ?*SemanticPool = if fc is unit? do { unit.pool } else { null }
+    let pool: ?*SemanticPool = if fc is unit? do { unit.pool } else { semantic_pool }
     let snapshot = luna_egraph.IntegerSnapshot.try_capture(graph, pool)! {
         e => return error fail_midend(fc, decl, "integer domains", e'tag_name, .err_out = err_out),
     }

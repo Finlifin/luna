@@ -693,24 +693,27 @@ where
         for _ in 0usize..count {
             results.push(null);
         }
-        var pool = ThreadPool<NativeTestJob>.new(test_workers)! {
-            _ => return error DriverErr.IoFailed,
+        -- Join and retire every output borrow before consuming results.
+        do {
+            var pool = ThreadPool<NativeTestJob>.new(test_workers)! {
+                _ => return error DriverErr.IoFailed,
+            }
+            var tasks = TaskGroup<NativeTestJob>.new();
+            for idx in 0usize..count {
+                tasks
+                    .push(
+                        NativeTestJob {
+                            bin_path: String.from_str(bin_paths[idx].as_str()),
+                            timeout_ms: req.timeout_ms,
+                            output: results[idx],
+                        },
+                    );
+            }
+            let stats = pool.run(tasks)! {
+                _ => return error DriverErr.IoFailed,
+            }
+            return error DriverErr.IoFailed while stats.cancelled() or stats.completed() != count;
         }
-        var tasks = TaskGroup<NativeTestJob>.new();
-        for idx in 0usize..count {
-            tasks
-                .push(
-                    NativeTestJob {
-                        bin_path: String.from_str(bin_paths[idx].as_str()),
-                        timeout_ms: req.timeout_ms,
-                        output: results[idx],
-                    },
-                );
-        }
-        let stats = pool.run(tasks)! {
-            _ => return error DriverErr.IoFailed,
-        }
-        return error DriverErr.IoFailed while stats.cancelled() or stats.completed() != count;
 
         for idx in 0usize..count {
             let (_, name_sym) = selected.get(idx).unwrap();
