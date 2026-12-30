@@ -3273,6 +3273,7 @@ impl PreparedFcuSession {
         cache_dir: &Path,
         config: &FcuCodegenConfig,
     ) -> Result<CompiledSession, String> {
+        let large = self.fcu.body_store.in_flight_bytes() > fcu::BodyStore::DEFAULT_BUDGET_BYTES;
         // No further specialization can run. Volatility analysis in the
         // emitter still walks bodies reachable from the declaration table.
         {
@@ -3282,15 +3283,24 @@ impl PreparedFcuSession {
             self.fcu
                 .body_store
                 .release_except((0..decls.decl_count()).map(|raw| decls.bodies.get(raw)));
+            // LLVM chooses its worker count from available host memory.
+            if large {
+                crate::host::release_allocator_pages();
+            }
         }
         let codegen = compile_cgus_parallel(&self.fcu, &lowered.units, &plan, cache_dir, config)?;
-        Ok(CompiledSession {
+        let compiled = CompiledSession {
             primary_package: self.primary_package,
             mono_units_count: lowered.units.len(),
             drop_glue_units_count: lowered.drop_glue_count,
             cgu_count: plan.cgus.len(),
             codegen,
-        })
+        };
+        drop((self.fcu, lowered, plan));
+        if large {
+            crate::host::release_allocator_pages();
+        }
+        Ok(compiled)
     }
 }
 
