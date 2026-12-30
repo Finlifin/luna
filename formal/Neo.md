@@ -116,7 +116,9 @@ python3 -B formal/capture/test_record.py
 
 [实测输入](capture/sum.fl) 的两个参数均为 u64。[Source](Flurry/Neo/Recorded/Sum/Source.lean) 证明带块尾表达式的 IIR 执行，保留各目标的符号编号。[Flow](Flurry/Neo/Recorded/Sum/Flow.lean) 检查优化前后的整图列和执行。[Mach](Flurry/Neo/Recorded/Sum/Mach.lean) 逐份解释实测快照，寄存器分配后改用物理位置，立即数仍携带检查宽度和符号属性。[Stages](Flurry/Neo/Recorded/Sum/Stages.lean) 检查 Mach 阶段顺序、ABI、分配和发码。x86-64 的 [CheckedLeaf](Flurry/Neo/X86/CheckedLeaf.lean) 逆序计算到共享 UD2 的跳转距离，保留 ADD 产生的标志，并检查完整字节流可解码。
 
-[verified](Flurry/Neo/Recorded/Sum/Verified.lean) 对任意两个 u64 参数和任意初始内存证明了从 IIR 到实测 Mach 各阶段的精化。相加不溢出时结论延伸至从两个 Linux ELF 和 Darwin ARM64 Mach-O 读回的指令。[raw_iff](Flurry/Neo/Recorded/Sum/Proof.lean) 给出了精确终止原因下该范围前提的必要性。[溢出反例](../tmp/neo-formal-issues/checked-add.md) 包含真机复核和降码元数据差异。这里分别验证了实际图与指令的行为，尚未证明 Lower.lower 能重建本例所有元数据。
+[verified](Flurry/Neo/Recorded/Sum/Verified.lean) 对任意两个 u64 参数和任意初始内存证明了从 IIR 到实测 Mach 各阶段的精化。相加不溢出时结论延伸至从两个 Linux ELF 和 Darwin ARM64 Mach-O 读回的指令。[raw_iff](Flurry/Neo/Recorded/Sum/Proof.lean) 给出了精确终止原因下该范围前提的必要性。[溢出反例](../tmp/neo-formal-issues/checked-add.md) 包含真机复核和降码元数据差异。
+
+[Located.lower](Flurry/Neo/Lower/Located.lean) 在原有标量构图器上交付诊断位置和区域纯度，重新检查整图。对于无调用、无内存效应、无资源动作且没有易失访问的运行时标量叶函数，从 P5 起按 [验证器的控制规则](../compiler-neo/verify/src/purity_stack.fl) 限制纯度。该片段依赖 IIR 中已有的行为事实，尚未重建前端验证证书。缺少摘要时的回退规则与使用证书的路径分开建模。[recorded_lower](Flurry/Neo/Recorded/Located.lean) 重建了加法和恒等函数在两个架构上的优化前整图。加法的源位置来自 IIR 第 2 行，根区域为 P4。
 
 要重采集并比较全部受版本控制的样例，可在仓库根目录运行以下命令。可选参数 `--sysroot-cache DIR` 指向一个含各目标配套镜像的只读缓存目录。检查器每次编译使用独立的临时工程缓存。它不会运行生成的程序。
 

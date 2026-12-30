@@ -60,3 +60,7 @@ run_cmd do
 #print axioms Flurry.Neo.Recorded.Sum.verified
 #print axioms Flurry.Neo.Recorded.Sum.verified_darwin
 #print axioms Flurry.Neo.X86.CheckedLeaf.decoded
+#print axioms Flurry.Neo.Lower.Located.four_iff
+#print axioms Flurry.Neo.Lower.Located.sound
+#print axioms Flurry.Neo.Recorded.leaf_located
+#print axioms Flurry.Neo.Recorded.Sum.recorded_lower

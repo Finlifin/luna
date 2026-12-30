@@ -33,3 +33,4 @@ import Flurry.Neo.Recorded.Unoptimized.Proof
 import Flurry.Neo.Recorded.Darwin.Proof
 import Flurry.Neo.Recorded.Direct.X86Frame
 import Flurry.Neo.Recorded.Sum.Verified
+import Flurry.Neo.Recorded.Located

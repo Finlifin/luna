@@ -26,3 +26,7 @@ python3 -B development/luna_safe.py --luna-bin tmp/release-010/luna-neo --timeou
 ## 模型差异
 
 原 x86-64 直线发码器拒绝带跳转的 add_checked。新增 CheckedLeaf 读回了含共享陷阱块的实际字节。原 Lower.lower 对本例计算出合成位置、根区域 purity 为 5，实测是 (70, 5) 和 4。相应中间图保留实测值并直接证明行为。目前没有建立此例的完整 Snapshot.check，也没有放松对冷列或区域的比较。
+
+## 降码复核
+
+[Located.lower](../../formal/Flurry/Neo/Lower/Located.lean) 现将原始构图与 IIR 位置和叶函数控制事实组合。两种架构的加法样例已按全图相等复核，包含冷列 (70, 5) 与 P4。原构图器仍用于不带证书的抽象证明。该修正不改变原始指令陷阱及其反例。
