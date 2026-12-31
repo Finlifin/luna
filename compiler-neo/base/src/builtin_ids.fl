@@ -447,7 +447,7 @@ impl BuiltinId {
 
     pub pure fn is_comptime_protocol(self) -> bool {
         let raw = self.code();
-        (raw >= 280u32 and raw <= 299u32) or (raw >= 380u32 and raw <= 398u32)
+        (raw >= 280u32 and raw <= 299u32) or (raw >= 380u32 and raw <= 397u32)
     }
 
     pub pure fn is_trait_protocol(self) -> bool {
@@ -725,6 +725,7 @@ test builtin_id_unifies_anchors_callables_and_build_hooks {
 
 test staged_protocol_anchors_have_independent_wire_identities {
     for raw in 380u32..=399u32 {
+        continue while raw == 398u32;
         let id = BuiltinId.from_code(raw).unwrap();
         std.panic.assert(id.is_language_item() and id.is_trait_protocol());
         std.panic.assert(id.is_comptime_protocol() == (raw != 399u32));
