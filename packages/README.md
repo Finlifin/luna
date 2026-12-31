@@ -3,6 +3,11 @@
 The `flurry-infra` umbrella groups Tier 3 libraries built on `library/` (Tier 1)
 and `ecosystem/` (Tier 2). Its [manifest](package.fl) lists every member.
 
+[Copper TUI](copper_tui) provides Linux x86-64 terminal applications with
+Silver-style declarative components, pooled controllers and a cell renderer.
+The [Lava editor](../demos/copper) uses the same packages and optional
+[embedded terminal](copper_pty).
+
 ## Quick Start
 
 ```sh

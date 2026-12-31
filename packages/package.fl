@@ -113,5 +113,13 @@ pub const UMBRELLA = {
         "silver_markdown",
         "silver_widgets",
         "silver_charts",
+        "copper_input",
+        "copper_surface",
+        "copper_host",
+        "copper_runtime",
+        "copper_runtime/async",
+        "copper_ui",
+        "copper_tui",
+        "copper_pty",
     ],
 }
