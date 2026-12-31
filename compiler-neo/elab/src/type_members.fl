@@ -56,7 +56,7 @@ fn predicate_axis(s: str) -> ?u32 {
         "is_struct" => 23u32,
         "is_enum" => ENUM_KIND,
         "is_newtype" => 25u32,
-        "is_anonymous_record" => 26u32,
+        "is_anonymous_record" or "is_record" => 26u32,
         "is_union" => 27u32,
         "is_module" => 28u32,
         "is_tuple" => PRODUCT,

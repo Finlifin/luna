@@ -5,5 +5,5 @@ use protocols.resources.{Clone, Copy}
 pub derive fn by_fields for Copy
 where
     requires Self :- Clone,
-    requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self),
+    requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self) or Type.predicates.is_newtype(Self),
 {}
