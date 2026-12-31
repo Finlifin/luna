@@ -87,7 +87,7 @@ pub comptime fn references(target: Definition, key: Symbol) -> Column {
 pub comptime fn index(...keys: meta.List<Symbol>) -> Index = Index { keys: keys }
 
 impl Definition {
-    pub pure comptime fn Row(self) -> Type {
+    pub comptime fn Row(self) -> Type {
         var b = meta.StructBuilder.new(.name = meta.str_to_symbol(concat("Row_", self.name)));
         for key in self.columns.keys() {
             let col = self.columns.get(key, Column).unwrap();
