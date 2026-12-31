@@ -217,6 +217,7 @@ where use std.mem.alloc_params
     providers: Vec<Provider, .A = A, .allocator = allocator>,
     pub expansions: Vec<ExpansionRecord, .A = A, .allocator = allocator>,
     pub negative_deps: OrderedMap<NegativeExportDep, bool, .A = A, .allocator = allocator>,
+    frozen_lookups: bool = false,
 }
 
 impl ModuleTree<.A = A, .allocator = alloc>
@@ -246,6 +247,10 @@ where use std.mem.alloc_binding
     }
 
     pub fn module_count(*self) -> usize = self.modules.len();
+
+    pub fn set_frozen_lookups(*self, frozen: bool) {
+        self.frozen_lookups.* = frozen;
+    }
 
     pub fn get(*self, id: ModuleId) -> ?ModuleMeta {
         self.modules.get(id.index())
@@ -810,7 +815,11 @@ impl ModuleTree<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     }
 
     fn lexical(*self, caller: ModuleId, name: SymId) -> ![AllocErr, ResolveErr] ?Slot {
-        self.find_lexical(caller, name, self.negative_deps)
+        if self.frozen_lookups.* {
+            self.find_lexical(caller, name, null)
+        } else {
+            self.find_lexical(caller, name, self.negative_deps)
+        }
     }
 
     fn find_lexical(

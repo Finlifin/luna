@@ -5,8 +5,9 @@
 -}
 use luna_base.{CompilerDiag, DeclId, DiagSpan, diag_codes, emit_diag}
 use luna_elab.{UnitInput, initializer_dependencies}
-use luna_fcu.{Fcu, PerThread}
+use luna_fcu.{Fcu, PerThread, WorkerScratch}
 use luna_hir.HirNodeId;
+use parallel_kit.{Control, ThreadPool}
 use providers.{ensure_const_val, ensure_fn_body}
 use requests.DriverErr;
 use std.prelude.*;
@@ -14,6 +15,7 @@ use std.prelude.*;
 enum InitState {
     unseen,
     active,
+    planned,
     ready,
     failed,
 }
@@ -120,6 +122,235 @@ fn recover_bodies(
     }
 }
 
+struct DiscoveryResult {
+    roots: Vec<DeclId> = Vec<DeclId>.new(),
+    failed: bool = false,
+}
+
+struct DiscoveryWave {
+    fc: *Fcu,
+    inputs: Slice<UnitInput>,
+    dirty: ?Slice<bool>,
+    width: usize,
+    results: Slice<DiscoveryResult>,
+    scratch: Slice<?WorkerScratch>,
+    cancel: ?*cancellation.Token,
+}
+
+struct EvalResult {
+    ok: bool = false,
+    constant: bool = false,
+    elapsed_us: u64 = 0u64,
+}
+
+derive Clone, Copy for EvalResult;
+
+struct EvalWave {
+    fc: *Fcu,
+    inputs: Slice<UnitInput>,
+    files: Slice<usize>,
+    runnable: Slice<usize>,
+    base: usize,
+    fuel: u64,
+    trace: bool,
+    results: Slice<EvalResult>,
+    scratch: Slice<?WorkerScratch>,
+    cancel: ?*cancellation.Token,
+}
+
+fn discover_file(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    out: *Vec<DeclId>,
+    cancel: ?*cancellation.Token,
+) -> !DriverErr void where quote fc: *Fcu {
+    -- A generator is a compile-time dependency even when its caller
+    -- will only run at runtime. Its body must precede the splice.
+    for k in 0usize..input.hir.node_count() {
+        if k % 1024usize == 0usize {
+            cancellation.checkpoint(cancel)!;
+        }
+        let node = input.hir.node(HirNodeId.new(k).unwrap()).unwrap();
+        let splice = node.element match {
+            .expr(e) => input.hir.expr_tag(e) == .code_splice,
+            .pattern(p) => input.hir.pat_tag(p) == .code_splice,
+            _ => false,
+        }
+
+        continue while not splice or node.children.len_usize() == 0usize;
+        let last = input.hir.edge(node.children, node.children.len_usize() - 1usize).unwrap();
+        let refs = initializer_dependencies(pt, input, last);
+
+        for j in 0usize..refs.len() {
+            out.push(refs.get(j).unwrap());
+        }
+    }
+
+    for j in 0usize..input.range.len_usize() {
+        let row = input.hir.owners_slice()[j].*;
+
+        -- Open projections need their checked generators before
+        -- contract jobs run. Only demand pure comptime dependencies,
+        -- never inspect a runtime implementation to infer its effects.
+        if row.modifiers.is_spec and row.body.is_some() {
+            continue while derivations.template_member(input, row)!;
+            let refs = initializer_dependencies(pt, input, row.body.unwrap(), .owner = input.decl(j));
+            for k in 0usize..refs.len() {
+                let id = refs.get(k).unwrap();
+                let src? = fc.decls.source(id) else { continue; }
+                let callee = src.owner;
+                if
+                    callee.item_tag == .fn_def
+                        and callee.modifiers.is_pure
+                        and callee.modifiers.is_comptime
+                {
+                    out.push(id);
+                }
+            }
+        }
+
+        let method =
+            row.item_tag == .fn_def and row.lexical_parent.is_some() and row.modifiers.is_comptime;
+        if method or (row.item_tag matches .const_def or .static_def) {
+            continue while derivations.template_member(input, row)!;
+            out.push(input.decl(j).unwrap());
+        }
+    }
+}
+
+impl DiscoveryWave {
+    fn run(*self, slot: usize, worker: usize) -> Control {
+        return Control.cancel while cancellation.stopped(self.cancel.*);
+        let fc = self.fc.*;
+        let start = slot * self.width.*;
+        let end = (start + self.width.*).min(self.inputs.*.len());
+        let lane = self.scratch.*[worker];
+        var pt = PerThread<fc>.from_scratch(worker.as(u16), lane.take());
+        var roots = Vec<DeclId>.new();
+        var failed = false;
+        for i in start..end {
+            if cancellation.stopped(self.cancel.*) {
+                let _ = lane.replace(pt.retire());
+                return Control.cancel;
+            }
+            if self.dirty.* is mask? do {
+                continue while not mask[i].*;
+            }
+            var source = self.inputs.*[i].*;
+            source.query_worker = pt.tid;
+            source.synth_decls = fc.decls;
+            discover_file<fc>(pt.ref, source, roots.ref, self.cancel.*)! {
+                _ => {
+                    failed = true;
+                    break;
+                },
+            }
+        }
+        let _ = lane.replace(pt.retire());
+        let res = self.results.*[slot];
+        res.failed.* = failed;
+        res.roots.append(roots.ref);
+        Control.proceed
+    }
+}
+
+impl EvalWave {
+    fn run(*self, slot: usize, worker: usize) -> Control {
+        return Control.cancel while cancellation.stopped(self.cancel.*);
+        let fc = self.fc.*;
+        let idx = self.runnable.*[slot].*;
+        let id = DeclId.from_index(self.base.* + idx).unwrap();
+        let lane = self.scratch.*[worker];
+        var pt = PerThread<fc>.from_scratch(worker.as(u16), lane.take());
+        var input = self.inputs.*[self.files.*[idx].*].*;
+        input.query_worker = pt.tid;
+        input.synth_decls = fc.decls;
+        let owner = input.owner(id).unwrap();
+        let constant = owner.item_tag matches .const_def or .static_def;
+        let before = if self.trace.* { std.time.Instant.now() } else { null }
+        let outcome = if constant {
+            ensure_const_val(pt.ref, input, id, self.fuel.*)
+        } else {
+            ensure_fn_body(pt.ref, input, id)
+        }
+        let elapsed = if before.is_some() { timings.PhaseTimings.elapsed_us(before) } else { 0u64 }
+        if before.is_some() {
+            if constant {
+                timings.analysis_unit("constant", elapsed, fc, input, id);
+            } else {
+                timings.analysis_unit("function", elapsed, fc, input, id);
+            }
+        }
+        let ok = not (outcome matches error _);
+        let _ = lane.replace(pt.retire());
+        let res = self.results.*[slot];
+        res.ok.* = ok;
+        res.constant.* = constant;
+        res.elapsed_us.* = elapsed;
+        Control.proceed
+    }
+}
+
+fn discover_roots(
+    inputs: Slice<UnitInput>,
+    dirty: ?Slice<bool>,
+    pool: ?*ThreadPool<jobs.Job>,
+    cancel: ?*cancellation.Token,
+    pt: *PerThread<fc>,
+) -> !DriverErr Vec<Work> where quote fc: *Fcu {
+    var stack = Vec<Work>.new();
+    if pool is threads? do {
+        if inputs.len() >= 16usize {
+            cancellation.checkpoint(cancel)!;
+            let n = inputs.len();
+            let width = (n / (threads.workers() * 4usize)).max(1usize).min(64usize);
+            let count = 1usize + (n - 1usize) / width;
+            var slots = Vec<DiscoveryResult>.with_capacity(count);
+            for _ in 0usize..count {
+                slots.push(DiscoveryResult {});
+            }
+            let lanes = threads.workers();
+            var scratch = Vec<?WorkerScratch>.with_capacity(lanes);
+            for _ in 0usize..lanes {
+                scratch.push(null);
+            }
+            let wave = DiscoveryWave {
+                fc: fc,
+                inputs: inputs,
+                dirty: dirty,
+                width: width,
+                results: slots.as_slice(),
+                scratch: scratch.as_slice(),
+                cancel: cancel,
+            }
+            let joined = jobs.dispatch_init_discover(threads, wave.ref);
+            cancellation.checkpoint(cancel)!;
+            return error DriverErr.CompilationFailed while not joined;
+            for s in 0usize..count {
+                return error DriverErr.CompilationFailed while slots[s].failed.*;
+                let found = slots[s].roots.as_slice();
+                for r in 0usize..found.len() {
+                    stack.push(Work { id: found[r].* });
+                }
+            }
+            return stack;
+        }
+    }
+    var found = Vec<DeclId>.new();
+    for i in 0usize..inputs.len() {
+        cancellation.checkpoint(cancel)!;
+        if dirty is mask? do {
+            continue while not mask[i].*;
+        }
+        found.clear();
+        discover_file<fc>(pt, inputs[i].*, found.ref, cancel)!;
+        for r in 0usize..found.len() {
+            stack.push(Work { id: found[r].* });
+        }
+    }
+    stack
+}
+
 fn initializers(
     fc: *Fcu,
     inputs: Slice<UnitInput>,
@@ -127,6 +358,7 @@ fn initializers(
     .dirty: ?Slice<bool> = null,
     .analysis: ?*requests.AnalysisProgress = null,
     .cancel: ?*cancellation.Token = null,
+    .pool: ?*ThreadPool<jobs.Job> = null,
 ) -> !DriverErr void {
     let started = timings.analysis_start();
     var traversal_us = 0u64;
@@ -136,101 +368,47 @@ fn initializers(
     var constants = 0usize;
     let base = fc.decls.first_local().as(usize);
     var pt = PerThread<fc>.new(0u16);
-    var state = Vec<InitState>.new();
-    var failed = false;
-    var files = Vec<usize>.new();
-    var stack = Vec<Work>.new();
-
+    var total_owners = 0usize;
     for i in 0usize..inputs.len() {
-        cancellation.checkpoint(cancel)!;
-        let input = inputs[i].*;
-
-        -- Keep the dense owner mapping for dependencies newly referenced by
-        -- edited files. Clean files do not contribute new generator roots.
-        if dirty is mask? do {
-            if not mask[i].* {
-                for _ in 0usize..input.range.len_usize() {
-                    state.push(.unseen);
-                    files.push(i);
-                }
-                continue;
-            }
-        }
-
-        -- A generator is a compile-time dependency even when its caller
-        -- will only run at runtime. Its body must precede the splice.
-        for k in 0usize..input.hir.node_count() {
-            if k % 1024usize == 0usize {
-                cancellation.checkpoint(cancel)!;
-            }
-            let source = inputs[i].*;
-            let node = source.hir.node(HirNodeId.new(k).unwrap()).unwrap();
-            let splice = node.element match {
-                .expr(e) => source.hir.expr_tag(e) == .code_splice,
-                .pattern(p) => source.hir.pat_tag(p) == .code_splice,
-                _ => false,
-            }
-
-            continue while not splice or node.children.len_usize() == 0usize;
-            let last = source.hir.edge(node.children, node.children.len_usize() - 1usize).unwrap();
-            let refs = initializer_dependencies(pt.ref, source, last);
-
-            for j in 0usize..refs.len() {
-                stack.push(Work { id: refs.get(j).unwrap() });
-            }
-        }
-
-        -- Discovering generators may populate the mounted body cache.
-        -- Start the owner scan with a fresh file descriptor.
-        for j in 0usize..inputs[i].range.*.len_usize() {
-            let current = inputs[i].*;
+        total_owners += inputs[i].*.range.len_usize();
+    }
+    var state = Vec<InitState>.with_capacity(total_owners);
+    var files = Vec<usize>.with_capacity(total_owners);
+    for i in 0usize..inputs.len() {
+        let count = inputs[i].*.range.len_usize();
+        for _ in 0usize..count {
             state.push(.unseen);
             files.push(i);
-
-            let row = current.hir.owners_slice()[j].*;
-
-            -- Open projections need their checked generators before
-            -- contract jobs run. Only demand pure comptime dependencies,
-            -- never inspect a runtime implementation to infer its effects.
-            if row.modifiers.is_spec and row.body.is_some() {
-                continue while derivations.template_member(current, row)!;
-                let refs =
-                    initializer_dependencies(pt.ref, current, row.body.unwrap(), .owner = current.decl(j));
-                for k in 0usize..refs.len() {
-                    let id = refs.get(k).unwrap();
-                    let src? = fc.decls.source(id) else { continue; }
-                    let callee = src.owner;
-                    if
-                        callee.item_tag == .fn_def
-                            and callee.modifiers.is_pure
-                            and callee.modifiers.is_comptime
-                    {
-                        stack.push(Work { id: id });
-                    }
-                }
-            }
-
-            let method =
-                row.item_tag == .fn_def and row.lexical_parent.is_some() and row.modifiers.is_comptime;
-            if method or (row.item_tag matches .const_def or .static_def) {
-                continue while derivations.template_member(inputs[i].*, row)!;
-                stack.push(Work { id: inputs[i].*.decl(j).unwrap() });
-            }
         }
     }
+    var failed = false;
+    var stack = discover_roots<fc>(inputs, dirty, pool, cancel, pt.ref)!;
 
     let discovery_us = timings.PhaseTimings.elapsed_us(started);
     let roots = stack.len();
+
+    -- Phase 1: Exact DFS dependency discovery, cycle detection, and topological
+    -- level assignment. Preserves exact cycle diagnostics and failure propagation.
+    var dep_start = Vec<u32>.with_capacity(total_owners);
+    var dep_len = Vec<u32>.with_capacity(total_owners);
+    var level = Vec<u32>.with_capacity(total_owners);
+    for _ in 0usize..total_owners {
+        dep_start.push(0u32);
+        dep_len.push(0u32);
+        level.push(0u32);
+    }
+    var dep_edges = Vec<usize>.new();
+    var planned_indices = Vec<usize>.new();
+    var max_level = 0usize;
+
     while stack.pop() is job? do {
-        -- Stop between declarations. An active evaluator finishes its own
-        -- transaction before a cancelled traversal releases the DFS stack.
         cancellation.checkpoint(cancel)!;
         let id = job.id;
         continue while id.index() < base;
 
         let index = id.index() - base;
         let status = state.get(index).unwrap();
-        continue while status == .ready;
+        continue while status == .planned or status == .ready;
 
         if status == .failed {
             if job.caller is caller? do {
@@ -246,38 +424,37 @@ fn initializers(
         let root? = owner.body else { continue; }
 
         if job.finish {
-            let before = if started.is_some() { std.time.Instant.now() } else { null }
-            let outcome = if constant {
-                ensure_const_val(pt.ref, input, id, fuel)
-            } else {
-                ensure_fn_body(pt.ref, input, id)
-            }
-
-            if before.is_some() {
-                let elapsed = timings.PhaseTimings.elapsed_us(before);
-                if constant {
-                    constants += 1usize;
-                    constants_us += elapsed;
-                    timings.analysis_unit("constant", elapsed, fc, input, id);
-                } else {
-                    methods += 1usize;
-                    methods_us += elapsed;
-                    timings.analysis_unit("function", elapsed, fc, input, id);
+            let ds = dep_start[index].*.as(usize);
+            let dl = dep_len[index].*.as(usize);
+            var lvl = 0u32;
+            var dep_failed = false;
+            for k in 0usize..dl {
+                let dep = dep_edges[ds + k].*;
+                let dstate = state[dep].*;
+                if dstate == .failed {
+                    dep_failed = true;
+                    break;
+                }
+                if dstate == .planned {
+                    let next = level[dep].* + 1u32;
+                    if next > lvl {
+                        lvl = next;
+                    }
                 }
             }
-            let _ = outcome! {
-                _ => {
-                    failed = true;
-                    state[index].* = .failed;
-
-                    if job.caller is caller? do {
-                        state[caller].* = .failed;
-                    }
-                    continue;
-                },
+            if dep_failed {
+                state[index].* = .failed;
+                if job.caller is caller? do {
+                    state[caller].* = .failed;
+                }
+                continue;
             }
-
-            state[index].* = .ready;
+            level[index].* = lvl;
+            if lvl.as(usize) > max_level {
+                max_level = lvl.as(usize);
+            }
+            state[index].* = .planned;
+            planned_indices.push(index);
             continue;
         }
 
@@ -299,8 +476,138 @@ fn initializers(
         let deps = initializer_dependencies(pt.ref, input, root, .owner = id);
         traversal_us += timings.PhaseTimings.elapsed_us(before);
 
+        let edge_start = dep_edges.len().as(u32);
         for k in 0usize..deps.len() {
-            stack.push(Work { id: deps.get(k).unwrap(), caller: index });
+            let target = deps.get(k).unwrap();
+            if target.index() >= base and target.index() - base < state.len() {
+                dep_edges.push(target.index() - base);
+            }
+            stack.push(Work { id: target, caller: index });
+        }
+        dep_start[index].* = edge_start;
+        dep_len[index].* = dep_edges.len().as(u32) - edge_start;
+    }
+
+    -- Phase 2: Evaluate independent initializers concurrently level by level,
+    -- submitting each topological wave in deterministic ascending DeclId order.
+    if not planned_indices.is_empty() {
+        var levels = Vec<Vec<usize>>.with_capacity(max_level + 1usize);
+        for _ in 0usize..(max_level + 1usize) {
+            levels.push(Vec<usize>.new());
+        }
+        for i in 0usize..planned_indices.len() {
+            let idx = planned_indices[i].*;
+            levels[level[idx].*.as(usize)].push(idx);
+        }
+
+        let lanes = if pool is threads? do { threads.workers() } else { 1usize }
+        var eval_scratch = Vec<?WorkerScratch>.with_capacity(lanes);
+        for _ in 0usize..lanes {
+            eval_scratch.push(null);
+        }
+
+        for lvl in 0usize..levels.len() {
+            cancellation.checkpoint(cancel)!;
+            let bucket = levels[lvl].as_slice();
+            var runnable = Vec<usize>.with_capacity(bucket.len());
+            for i in 0usize..bucket.len() {
+                let idx = bucket[i].*;
+                continue while state[idx].* != .planned;
+                let ds = dep_start[idx].*.as(usize);
+                let dl = dep_len[idx].*.as(usize);
+                var dep_failed = false;
+                for k in 0usize..dl {
+                    if state[dep_edges[ds + k].*].* == .failed {
+                        dep_failed = true;
+                        break;
+                    }
+                }
+                if dep_failed {
+                    state[idx].* = .failed;
+                    continue;
+                }
+                runnable.push(idx);
+            }
+            continue while runnable.is_empty();
+            runnable.as_slice().sort_unstable();
+
+            if pool is threads? do {
+                if runnable.len() > 1usize {
+                    var results = Vec<EvalResult>.with_capacity(runnable.len());
+                    for _ in 0usize..runnable.len() {
+                        results.push(EvalResult {});
+                    }
+                    let wave = EvalWave {
+                        fc: fc,
+                        inputs: inputs,
+                        files: files.as_slice(),
+                        runnable: runnable.as_slice(),
+                        base: base,
+                        fuel: fuel,
+                        trace: started.is_some(),
+                        results: results.as_slice(),
+                        scratch: eval_scratch.as_slice(),
+                        cancel: cancel,
+                    }
+                    let joined = jobs.dispatch_init_eval(threads, wave.ref);
+                    cancellation.checkpoint(cancel)!;
+                    return error DriverErr.CompilationFailed while not joined;
+                    for r in 0usize..runnable.len() {
+                        let idx = runnable[r].*;
+                        let res = results[r].*;
+                        if started.is_some() {
+                            if res.constant {
+                                constants += 1usize;
+                                constants_us += res.elapsed_us;
+                            } else {
+                                methods += 1usize;
+                                methods_us += res.elapsed_us;
+                            }
+                        }
+                        if res.ok {
+                            state[idx].* = .ready;
+                        } else {
+                            failed = true;
+                            state[idx].* = .failed;
+                        }
+                    }
+                    continue;
+                }
+            }
+            for r in 0usize..runnable.len() {
+                    cancellation.checkpoint(cancel)!;
+                    let idx = runnable[r].*;
+                    let id = DeclId.from_index(base + idx).unwrap();
+                    let input = inputs[files[idx].*].*;
+                    let owner = input.owner(id).unwrap();
+                    let constant = owner.item_tag matches .const_def or .static_def;
+                    let before = if started.is_some() { std.time.Instant.now() } else { null }
+                    let outcome = if constant {
+                        ensure_const_val(pt.ref, input, id, fuel)
+                    } else {
+                        ensure_fn_body(pt.ref, input, id)
+                    }
+                    if before.is_some() {
+                        let elapsed = timings.PhaseTimings.elapsed_us(before);
+                        if constant {
+                            constants += 1usize;
+                            constants_us += elapsed;
+                            timings.analysis_unit("constant", elapsed, fc, input, id);
+                        } else {
+                            methods += 1usize;
+                            methods_us += elapsed;
+                            timings.analysis_unit("function", elapsed, fc, input, id);
+                        }
+                    }
+                    let _ = outcome! {
+                        _ => {
+                            failed = true;
+                            state[idx].* = .failed;
+                            continue;
+                        },
+                    }
+                    state[idx].* = .ready;
+            }
         }
     }
     if started.is_some() {
@@ -377,4 +684,85 @@ test initializer_members_follow_self_and_selected_inherent_impls {
     std.panic.assert_eq(failed.exit_code, 1i32);
     std.panic.assert_eq(failed.diagnostics.len(), 1usize);
     std.panic.assert_eq(failed.diagnostics[0usize].code.*.number, 9001u16);
+}
+
+test parallel_initializer_dag_matches_serial_cycles_and_levels {
+    let path = std.fmt.format("/tmp/luna-parallel-init-dag-{}.fl", std.process.id());
+    let req = requests.SemanticRequest { path: path.as_str() }
+    let valid =
+        "pure comptime fn mix(a: u32, b: u32) -> u32 { a * 3u32 + b } "
+        "const L0_A: u32 = 1u32; const L0_B: u32 = 2u32; const L0_C: u32 = 3u32; const L0_D: u32 = 4u32; "
+        "const L1_AB: u32 = mix(L0_A, L0_B); const L1_CD: u32 = mix(L0_C, L0_D); "
+        "const L2_ALL: u32 = L1_AB + L1_CD; "
+        "pub fn read_all() -> u32 { L2_ALL }";
+    let cycles =
+        "const A: u32 = A; const B: u32 = B; const OK: u32 = 7u32; pub const C: u32 = A + B + OK;";
+    let workers = [1u16, 4u16];
+    for i in 0usize..workers.len() {
+        var opts = requests.SessionOptions.default_options();
+        opts.jobs = workers[i].*;
+        var driver = engine.DriverEngine.new(opts);
+        driver.set_overlay(req.path, valid).unwrap();
+        let ok = driver.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(ok.exit_code, 0i32);
+        std.panic.assert(ok.diagnostics.is_empty());
+
+        driver.set_overlay(req.path, cycles).unwrap();
+        let bad = driver.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(bad.exit_code, 1i32);
+        std.panic.assert_eq(bad.diagnostics.len(), 2usize);
+        std.panic.assert_eq(bad.diagnostics[0usize].code.*.number, 9001u16);
+        std.panic.assert_eq(bad.diagnostics[1usize].code.*.number, 9001u16);
+    }
+}
+
+test parallel_hir_and_prepare_match_serial_across_files {
+    let root = std.fmt.format("/tmp/luna-parallel-hir-{}", std.process.id());
+    let src = std.fmt.format("{}/src", root.as_str());
+    let manifest = std.fmt.format("{}/package.fl", root.as_str());
+    let entry = std.fmt.format("{}/lib.fl", src.as_str());
+    let m1 = std.fmt.format("{}/m1.fl", src.as_str());
+    let m2 = std.fmt.format("{}/m2.fl", src.as_str());
+    let m3 = std.fmt.format("{}/m3.fl", src.as_str());
+    let m4 = std.fmt.format("{}/m4.fl", src.as_str());
+    std.fs.create_dir_all(src.as_str()).unwrap();
+    std
+        .fs
+        .write_str(
+            manifest.as_str(),
+            "pub const PACKAGE = {name:\"par_hir\",version:\"1.0.0\",entry:\"src/lib.fl\"}",
+        )
+        .unwrap();
+    std.fs.write_str(m1.as_str(), "pub const TAG1: str = \"hello\\n1\"; pub fn f1(x: u32) -> u32 { x + 1u32 }").unwrap();
+    std.fs.write_str(m2.as_str(), "pub const TAG2: str = \"hello\\n2\"; pub fn f2(x: u32) -> u32 { x * 2u32 }").unwrap();
+    std.fs.write_str(m3.as_str(), "pub const TAG3: str = \"hello\\n3\"; pub fn f3(x: u32) -> u32 { x - 1u32 }").unwrap();
+    std.fs.write_str(m4.as_str(), "pub const TAG4: str = \"hello\\n4\"; pub fn f4(x: u32) -> u32 { x + 4u32 }").unwrap();
+    std
+        .fs
+        .write_str(
+            entry.as_str(),
+            "mod m1; mod m2; mod m3; mod m4;\n"
+            "pub const SUM: u32 = 1u32 + 2u32 + 3u32;\n"
+            "pub fn run(x: u32) -> u32 { m1.f1(x) + m2.f2(x) + m3.f3(x) + m4.f4(x) + SUM }\n",
+        )
+        .unwrap();
+    let req = requests.SemanticRequest { path: root.as_str() }
+    let workers = [1u16, 4u16];
+    for i in 0usize..workers.len() {
+        var opts = requests.SessionOptions.default_options();
+        opts.jobs = workers[i].*;
+        opts.no_cache = true;
+        var driver = engine.DriverEngine.new(opts);
+        let ok = driver.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(ok.exit_code, 0i32);
+        std.panic.assert(ok.diagnostics.is_empty());
+    }
+    std.fs.remove_file(m4.as_str()).unwrap();
+    std.fs.remove_file(m3.as_str()).unwrap();
+    std.fs.remove_file(m2.as_str()).unwrap();
+    std.fs.remove_file(m1.as_str()).unwrap();
+    std.fs.remove_file(entry.as_str()).unwrap();
+    std.fs.remove_file(manifest.as_str()).unwrap();
+    std.fs.remove_dir(src.as_str()).unwrap();
+    std.fs.remove_dir(root.as_str()).unwrap();
 }
