@@ -152,6 +152,7 @@ impl InputStream {
 struct Pages {
     a: Screen,
     b: Screen,
+    patch: String = String.new(),
     first: bool = true,
     paint_a: bool = true,
 }
@@ -170,15 +171,16 @@ impl Pages {
         requires separated(terminal, app),
         requires separated(self, terminal),
     {
-        let patch = if self.paint_a.* {
+        self.patch.clear();
+        if self.paint_a.* {
             return while not frame.draw(app, self.a);
-            self.a.ansi(if self.first.* { null } else { self.b })
+            std.mem.deliver_alloc<std.mem.DefaultAllocator.default>(self.a.try_ansi_into(if self.first.* { null } else { self.b }, self.patch));
         } else {
             return while not frame.draw(app, self.b);
-            self.b.ansi(self.a)
+            std.mem.deliver_alloc<std.mem.DefaultAllocator.default>(self.b.try_ansi_into(self.a, self.patch));
         }
-        if not patch.is_empty() {
-            terminal.write(patch.as_str())!;
+        if not self.patch.is_empty() {
+            terminal.write(self.patch.as_str())!;
         }
         self.first.* = false;
         self.paint_a.* = not self.paint_a.*;
@@ -193,7 +195,7 @@ fn geometry(terminal: *Terminal) -> !TermErr Tuple<usize, usize> {
     (width, height)
 }
 
-pub fn run(app: *T) -> !TermErr void where T :- Application {
+pub fn run(app: *T, .initial: str = "") -> !TermErr void where T :- Application {
     var pool = gesture_pool();
     var gesture = Gesture.new();
     let state = gesture.ref;
@@ -203,6 +205,20 @@ pub fn run(app: *T) -> !TermErr void where T :- Application {
     var frame = Frame.new(cols, rows);
     var stream = InputStream.new();
     var pages = Pages.new();
+    -- Mount before injecting startup keys, using the live terminal geometry.
+    if not initial.is_empty() {
+        let events = keys(initial);
+        for i in 0usize..events.len() {
+            pages.present(app, frame.ref, terminal.ref)!;
+            break while frame.finished;
+            let e = events[i].*;
+            if not stack.send(WidgetEvent.input(e)) {
+                builtin.control.runtime_abort();
+            }
+            app.input(e, state, frame.ref);
+            frame.ref.refresh();
+        }
+    }
     let origin = Instant.now();
     while not frame.finished {
         pages.present(app, frame.ref, terminal.ref)!;

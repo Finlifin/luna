@@ -53,3 +53,20 @@ partial output before retrying.
 The regular methods use `DecideAllocErr`. A failed paint preserves complete
 clusters up to the failing one. Public drawing wrappers can compose
 `screen.paint_effect()` with their own input reads and other effects.
+
+## Cell storage
+
+On Linux x86-64 the dense cell array uses **24 bytes per cell**, down from
+40 bytes with inline start and end offsets. This saves 40% of the dense
+array before counting optional storage. A four-byte nullable `TailId`
+selects a suffix for a multi-scalar cluster. A fresh screen displaying only
+single scalars (including double-width CJK) allocates no suffix storage.
+
+Each suffix adds its UTF-8 bytes to one frame-local string and one 64-bit
+end offset to a separate vector. Its start is the preceding end, or zero.
+The renderer compares suffix contents across frames, since IDs are local to
+one frame. Overwriting a cell retains its old suffix until `clear`, which
+resets both lengths and keeps capacity. The end slot is reserved before
+appending bytes, so failure leaves the prior cluster and both logical
+lengths intact. Exhausting the usable ID range returns `AllocErr.InvalidLayout`
+through `try_text`.

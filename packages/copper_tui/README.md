@@ -43,6 +43,11 @@ Escape waits up to 32 ms for a continuation. The live host rejects screens
 larger than 1,048,576 cells with `TermErr.Unsupported` and restores terminal
 settings on return, including error returns.
 
+Use `run(model.ref, .initial = "++")` to inject startup keys after mounting
+at the actual terminal size. These keys go through the live controller
+before the first read. The two screen pages share one reusable ANSI output
+buffer. Identical frames produce no terminal write.
+
 ## Replay and testing
 
 `replay(model.ref, notation, cols, rows)` parses key notation such as

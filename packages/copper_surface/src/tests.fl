@@ -124,3 +124,91 @@ test allocator_and_reusable_output {
     }
     assert(out.as_str().contains("水é"));
 }
+
+struct InlineRangeCell {
+    style: Style,
+    head: char,
+    span: screen.Span,
+    start: u64,
+    end: u64,
+}
+
+test compact_cells {
+    std.panic.assert_eq(Type.size_of(?screen.TailId), 4usize);
+    std.panic.assert_eq(Type.size_of(screen.Cell), 24usize);
+    std.panic.assert_eq(Type.size_of(InlineRangeCell), 40usize);
+    let last = u32.MAX.as(usize) - 1usize;
+    assert(screen.TailId.from_index(last).unwrap().index() == last);
+    assert(screen.TailId.from_index(last + 1usize).is_none());
+    assert(screen.TailId.from_index(usize.MAX).is_none());
+}
+
+test sparse_tails_reuse_frame_storage {
+    let ink = Style.new(0u32, 0u32);
+    var panel = Screen.new(6usize, 1usize, ink);
+    panel.text(0usize, 0usize, 6usize, "ABC 水", ink);
+    assert(panel.ends.capacity() == 0usize and panel.tails.capacity() == 0usize);
+    panel.text(0usize, 0usize, 6usize, "éa👩‍💻水", ink);
+    assert(panel.plain().equals_str("éa👩‍💻水"));
+    assert(panel.ends.len() == 2usize and panel.ends[0usize].* == 2u64);
+    let bytes = panel.tails.capacity();
+    let slots = panel.ends.capacity();
+    panel.clear(ink);
+    assert(panel.ends.is_empty() and panel.tails.is_empty());
+    panel.text(0usize, 0usize, 6usize, "â水   ", ink);
+    assert(panel.plain().equals_str("â水   "));
+    assert(panel.ends.len() == 1usize and panel.ends[0usize].* == 2u64);
+    assert(panel.ends.capacity() == slots and panel.tails.capacity() == bytes);
+}
+
+test failed_tail_growth_preserves_ranges {
+    var bytes = Array<u8, 512>.from_repeat(0u8);
+    var alloc = std.mem.FixedBufferAllocator.from_array(bytes.ref);
+    let ink = Style.new(0u32, 0u32);
+    var panel = Screen<.A = std.mem.FixedBufferAllocator, .allocator = alloc.ref>.new(2usize, 1usize, ink)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let used = alloc.used();
+    panel.try_text(0usize, 0usize, 2usize, "AB", ink)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(alloc.used() == used);
+    panel.try_text(0usize, 0usize, 1usize, "é", ink)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var long = String.from_str("x");
+    for _ in 0usize..512usize {
+        long.push_str("̂");
+    }
+    assert(panel.try_text(0usize, 0usize, 1usize, long.as_str(), ink) matches error std.mem.AllocErr.OutOfMemory);
+    assert(panel.ends.len() == 1usize and panel.tails.len() == 2usize);
+    panel.try_text(1usize, 0usize, 1usize, "â", ink)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var result = String.new();
+    panel.try_plain_into(result.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(result.equals_str("éâ"));
+}
+
+test failed_end_reservation_leaves_cell_intact {
+    -- Two cells consume 48 bytes. Allow up to three extra bytes for
+    -- alignment, leaving too little space for even a single end offset.
+    var bytes = Array<u8, 51>.from_repeat(0u8);
+    var alloc = std.mem.FixedBufferAllocator.from_array(bytes.ref);
+    let ink = Style.new(0u32, 0u32);
+    var panel = Screen<.A = std.mem.FixedBufferAllocator, .allocator = alloc.ref>.new(2usize, 1usize, ink)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    panel.try_text(0usize, 0usize, 2usize, "水", ink)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(panel.try_text(1usize, 0usize, 1usize, "é", ink) matches error std.mem.AllocErr.OutOfMemory);
+    assert(panel.ends.is_empty() and panel.tails.is_empty());
+    var result = String.new();
+    panel.try_plain_into(result.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(result.equals_str("水"));
+}

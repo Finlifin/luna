@@ -14,12 +14,30 @@ enum Span {
 
 derive Clone, Copy, Eq for Span;
 
+-- The unencoded value gives ?TailId a compact null representation.
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum TailId {
+    at: 0..0xFFFF_FFFF,
+}
+
+derive Clone, Copy for TailId;
+
+impl TailId {
+    pure fn from_index(i: usize) -> ?Self {
+        return null while i >= u32.MAX.as(usize);
+        Self.at(i.as(u32))
+    }
+
+    pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
 struct Cell {
     style: Style,
     head: char = ' ',
     span: Span = .single,
-    start: u64 = 0u64,
-    end: u64 = 0u64,
+    tail: ?TailId = null,
 }
 
 derive Clone, Copy for Cell;
@@ -27,8 +45,9 @@ derive Clone, Copy for Cell;
 pub struct Screen where use std.mem.alloc_params {
     cols: usize,
     rows: usize,
-    cells: Vec<Cell, .A = A, .allocator = allocator>,
     tails: String<.A = A, .allocator = allocator>,
+    ends: Vec<u64, .A = A, .allocator = allocator>,
+    cells: Vec<Cell, .A = A, .allocator = allocator>,
 }
 
 impl Screen<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
@@ -38,7 +57,13 @@ impl Screen<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
         for _ in 0usize..size {
             cells.try_push(Cell { style: base })!;
         }
-        Self { cols: w, rows: h, cells: cells, tails: String<.A = A, .allocator = alloc>.new() }
+        Self {
+            cols: w,
+            rows: h,
+            tails: String<.A = A, .allocator = alloc>.new(),
+            ends: Vec<u64, .A = A, .allocator = alloc>.new(),
+            cells: cells,
+        }
     }
 
     pub fn new(w: usize, h: usize, base: Style) -> !DecideAllocErr(alloc) Self {
@@ -61,13 +86,14 @@ impl Screen<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     }
 
     pub spec fn paint_effect(*self) -> MemoryEffect {
-        std.mem.realloc_effect(self, self.tails.buffer(), alloc) and kill(self.tails.live_view())
+        std.mem.realloc_effect(self, self.tails.buffer(), alloc) and kill(self.tails.live_view(), self.ends.buffer(), self.ends.live_view())
     }
 
     pub fn clear(*self, base: Style)
     where
         outcomes self.paint_effect()
     {
+        self.ends.clear();
         self.tails.clear();
         for i in 0usize..self.cells.len() {
             self.cells[i].* = Cell { style: base }
@@ -163,9 +189,13 @@ impl Screen<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
                     cell.span = .wide;
                 }
                 if item.tail != item.end {
-                    cell.start = self.tails.len().as(u64);
+                    let id? = TailId.from_index(self.ends.len()) else { return error AllocErr.InvalidLayout; }
+                    -- Reserve the end slot first. The final push cannot allocate,
+                    -- so allocation failure leaves both lengths unchanged.
+                    self.ends.try_reserve(1usize)!;
                     self.tails.try_push_str(text.slice(item.tail, item.end).unwrap())!;
-                    cell.end = self.tails.len().as(u64);
+                    self.ends.try_push(self.tails.len().as(u64))!;
+                    cell.tail = id;
                 }
                 self.put(start + col, cell);
             }
@@ -174,14 +204,23 @@ impl Screen<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
         }
     }
 
+    fn suffix(*self, id: TailId) -> &self.tails.buffer() str
+    where
+        outcomes read(self, self.ends.buffer(), self.tails.buffer()) and system()
+    {
+        let index = id.index();
+        let start = if index == 0usize { 0u64 } else { self.ends[index - 1usize].* }
+        self.tails.as_str().slice(start, self.ends[index].*).unwrap()
+    }
+
     fn write_cell(*self, out: *String<.A = B, .allocator = b>, cell: Cell) -> !AllocErr void
     where
         use std.mem.alloc_binding as { A = B, alloc = b },
-        outcomes read(self, self.tails.buffer()) and out.grow_effect(b),
+        outcomes read(self, self.ends.buffer(), self.tails.buffer()) and out.grow_effect(b),
     {
         out.try_push_char(cell.head)!;
-        if cell.start != cell.end {
-            out.try_push_str(self.tails.as_str().slice(cell.start, cell.end).unwrap())!;
+        if cell.tail is id? do {
+            out.try_push_str(self.suffix(id))!;
         }
     }
 
@@ -194,7 +233,7 @@ impl Screen<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn try_plain_into(*self, out: *String<.A = B, .allocator = b>) -> !AllocErr void
     where
         use std.mem.alloc_binding as { A = B, alloc = b },
-        outcomes read(self, self.cells.buffer(), self.tails.buffer()) and out.grow_effect(b),
+        outcomes read(self, self.cells.buffer(), self.ends.buffer(), self.tails.buffer()) and out.grow_effect(b),
     {
         return while self.cells.is_empty();
         for y in 0usize..self.height() {
@@ -214,9 +253,9 @@ impl Screen<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
         let prev? = previous else { return false; }
         let old = prev.cells[i].*;
         return false while cell.head != old.head or cell.span != old.span or cell.style != old.style;
-        return false while cell.end - cell.start != old.end - old.start;
-        return true while cell.end == cell.start;
-        self.tails.as_str().slice(cell.start, cell.end).unwrap() == prev.tails.as_str().slice(old.start, old.end).unwrap()
+        let id? = cell.tail else { return old.tail.is_none(); }
+        let previous_id? = old.tail else { return false; }
+        self.suffix(id) == prev.suffix(previous_id)
     }
 
     pub fn ansi(*self, previous: ?*Self) -> !DecideAllocErr(alloc) String<.A = A, .allocator = alloc> {
@@ -228,7 +267,7 @@ impl Screen<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn try_ansi_into(*self, previous: ?*Self, out: *String<.A = B, .allocator = b>) -> !AllocErr void
     where
         use std.mem.alloc_binding as { A = B, alloc = b },
-        outcomes read(self, previous, self.cells.buffer(), self.tails.buffer()) and out.grow_effect(b),
+        outcomes read(self, previous, self.cells.buffer(), self.ends.buffer(), self.tails.buffer()) and out.grow_effect(b),
     {
         var prev = previous;
         if previous is old? do {
