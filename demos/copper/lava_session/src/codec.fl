@@ -4,7 +4,9 @@ use model.{RECENT_LIMIT, Session, SessionErr}
 use std.prelude.*;
 
 -- Length-prefixed UTF-8 paths preserve tabs, spaces, and newlines.
-const HEADER: str = "COPPER-LAVA-1\n";
+const LEGACY_HEADER: str = "COPPER-LAVA-1\n";
+const HEADER: str = "COPPER-LAVA-2\n";
+const MAX_LAYOUT: usize = 262144usize;
 const MAX_ENTRIES: usize = 16384usize;
 const MAX_BYTES: usize = 8usize * 1024usize * 1024usize;
 
@@ -95,14 +97,25 @@ impl:snapshot Session {
         for i in 0usize..self.recent.len() {
             put_path(out.ref, self.recent[i].as_str())!;
         }
+        return error SessionErr.InvalidData while self.active_mark.* >= self.bookmarks.len().max(1usize) or self.layout.len() > MAX_LAYOUT;
+        return error SessionErr.InvalidData while self.mark_scratch.len() != self.bookmarks.len();
+        for i in 0usize..self.mark_scratch.len() {
+            put_number(out.ref, self.mark_scratch[i].*.select(1usize, 0usize));
+        }
+        put_number(out.ref, self.active_mark.*);
+        put_number(out.ref, self.layout.len());
+        for i in 0usize..self.layout.len() {
+            put_number(out.ref, self.layout[i].*);
+        }
         return error SessionErr.InvalidData while out.len() > MAX_BYTES;
         out
     }
 
     -- Decode into a new model. The caller commits it only after EOF.
     fn decode(*self, data: str) -> ?Session {
-        return null while data.len() > MAX_BYTES or not data.starts_with(HEADER);
-        var cursor = Decoder { input: data, offset: HEADER.len() }
+        let legacy = data.starts_with(LEGACY_HEADER);
+        return null while data.len() > MAX_BYTES or not (legacy or data.starts_with(HEADER));
+        var cursor = Decoder { input: data, offset: if legacy { LEGACY_HEADER.len() } else { HEADER.len() } }
         let workspace = cursor.path()?;
         return null while not workspace.equals_str(self.workspace.as_str());
         var next = Session.at(workspace.as_str(), self.root.as_str());
@@ -118,6 +131,20 @@ impl:snapshot Session {
         return null while recent_count > RECENT_LIMIT;
         for _ in 0usize..recent_count {
             next.recent.push(cursor.path()?);
+        }
+        for _ in 0usize..next.bookmarks.len() {
+            let scratch = if legacy { 0usize } else { cursor.number()? }
+            return null while scratch > 1usize;
+            next.mark_scratch.push(scratch == 1usize);
+        }
+        if not legacy {
+            next.active_mark = cursor.number()?;
+            return null while next.active_mark >= next.bookmarks.len().max(1usize);
+            let len = cursor.number()?;
+            return null while len > MAX_LAYOUT;
+            for _ in 0usize..len {
+                next.layout.push(cursor.number()?);
+            }
         }
         return null while cursor.offset != data.len();
         next

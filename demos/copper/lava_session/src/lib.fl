@@ -3,6 +3,11 @@
 mod model;
 mod codec;
 mod storage;
+mod exchange;
+mod legacy;
+
+pub use exchange.{History, history_path}
+
 mod tests;
 
 pub use model.{Session, SessionErr}

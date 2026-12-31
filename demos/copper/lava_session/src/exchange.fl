@@ -1,0 +1,195 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use json_kit_neo.{JsonDecode, JsonEncode, JsonErr, JsonReader, from_json_str, to_json_string}
+use model.{Session, SessionErr}
+use std.prelude.*;
+
+struct Mark {
+    file_path: String,
+    buf_name: String,
+    row: ?i64,
+    col: ?i64,
+}
+
+derive JsonDecode, JsonEncode for Mark;
+
+impl:marks_io Session {
+    fn encode_marks(*self) -> !SessionErr String {
+        let n = self.bookmarks.len();
+        return error SessionErr.InvalidData while n > codec.MAX_ENTRIES
+            or n != self.mark_scratch.len()
+            or n != self.bookmark_lines.len()
+            or n != self.bookmark_columns.len();
+        var out = String.from_str("[\n");
+        for i in 0usize..n {
+            let path = self.bookmarks[i].as_str();
+            let scratch = self.mark_scratch[i].*;
+            return error SessionErr.InvalidData while not codec.valid_path(path);
+            let row = self.bookmark_lines[i].*;
+            let col = self.bookmark_columns[i].*;
+            return error SessionErr.InvalidData while row > i64.MAX.as(usize) or col > i64.MAX.as(usize);
+            let mark = Mark {
+                file_path: String.from_str(if scratch { "" } else { path }),
+                buf_name: String.from_str(if scratch { path } else { std.path.Path.new(path).file_name().unwrap_or(path) }),
+                row: row.as(i64),
+                col: col.as(i64),
+            }
+            let json = to_json_string(mark.ref)! {
+                _ => return error SessionErr.InvalidData,
+            }
+            out.push_str("  ");
+            out.push_str(json.as_str());
+            out.push_str(if i + 1usize == n { "\n" } else { ",\n" });
+            return error SessionErr.InvalidData while out.len() > codec.MAX_BYTES;
+        }
+        out.push_str("]\n");
+        out
+    }
+
+    fn decode_marks(*self, data: str) -> !SessionErr void {
+        let marks = from_json_str(Vec<Mark>, data, .max_depth = 8usize)! {
+            _ => return error SessionErr.InvalidData,
+        }
+        return error SessionErr.InvalidData while marks.len() > codec.MAX_ENTRIES;
+        var next = Session.at(self.workspace.as_str(), self.root.as_str());
+        for i in 0usize..marks.len() {
+            let entry = marks[i];
+            let scratch = entry.file_path.is_empty();
+            let path = if scratch { entry.buf_name.as_str() } else { entry.file_path.as_str() }
+            return error SessionErr.InvalidData while not codec.valid_path(path);
+            next.bookmarks.push(String.from_str(path));
+            next.mark_scratch.push(scratch);
+            next.bookmark_lines.push(entry.row.*.unwrap_or(0i64).max(0i64).as(usize));
+            next.bookmark_columns.push(entry.col.*.unwrap_or(0i64).max(0i64).as(usize));
+        }
+        self.bookmarks.* = next.bookmarks;
+        self.bookmark_lines.* = next.bookmark_lines;
+        self.bookmark_columns.* = next.bookmark_columns;
+        self.mark_scratch.* = next.mark_scratch;
+        self.active_mark.* = 0usize;
+    }
+
+    pub fn save_marks(*self, path: str) -> !SessionErr void {
+        let data = self.encode_marks()!;
+        storage.write_path(path, data.ref)
+    }
+
+    pub fn load_marks(*self, path: str) -> !SessionErr void {
+        let data = storage.read_path(path)!;
+        self.decode_marks(data.as_str())
+    }
+}
+
+pub fn history_path() -> String {
+    if std.env.env_var("LAVA_MINIBUFFER_HISTORY_FILE") is path! do {
+        return String.new() while path.equals_str("off") or path.equals_str("none");
+        return path while not path.is_empty();
+    }
+    if std.env.env_var("LAVA_STATE_DIR") is root! do {
+        if not root.is_empty() {
+            return std.path.join_paths(root.as_str(), "minibuffer_history.json").into_string();
+        }
+    }
+    let root = storage.state_home();
+    return String.new() while root.is_empty();
+    std.path.join_paths(root.as_str(), "copper-lava/minibuffer_history.json").into_string()
+}
+
+pub struct History {
+    pub commands: Vec<String> = Vec<String>.new(),
+    pub search: Vec<String> = Vec<String>.new(),
+    extra: String = String.new(),
+}
+
+fn history_values(reader: *JsonReader) -> !JsonErr Vec<String> {
+    var items = Vec<String>.new();
+    reader.expect_byte('['.as(u8))!;
+    if not reader.try_consume_byte(']'.as(u8)) {
+        while true {
+            let entry = reader.read_string()!;
+            if not entry.is_empty() {
+                if items.len() == 100usize {
+                    let _ = items.remove(0usize);
+                }
+                items.push(entry);
+            }
+            break while reader.try_consume_byte(']'.as(u8));
+            reader.expect_byte(','.as(u8))!;
+        }
+    }
+    items
+}
+
+impl History {
+    fn decode(data: str) -> !JsonErr Self {
+        var reader = JsonReader.from_str(data);
+        var history = History {}
+        reader.expect_byte('{'.as(u8))!;
+        if not reader.try_consume_byte('}'.as(u8)) {
+            while true {
+                let key = reader.read_string()!;
+                reader.expect_byte(':'.as(u8))!;
+                let entries = history_values(reader.ref)!;
+                key.as_str() match {
+                    "ex-command" => history.commands = entries,
+                    "search" => history.search = entries,
+                    _ => {
+                        -- Preserve other Lava prompt kinds when sharing a profile.
+                        history.extra.push_str(",");
+                        history.extra.push_str(to_json_string(key.ref)!.as_str());
+                        history.extra.push_str(":");
+                        history.extra.push_str(to_json_string(entries.ref)!.as_str());
+                    },
+                }
+                break while reader.try_consume_byte('}'.as(u8));
+                reader.expect_byte(','.as(u8))!;
+            }
+        }
+        reader.expect_eof()!;
+        history
+    }
+
+    pub fn load(path: str) -> !SessionErr Self {
+        return History {} while path.is_empty() or not std.fs.path_exists(path);
+        let data = storage.read_path(path)!;
+        Self.decode(data.as_str())! {
+            _ => return error SessionErr.InvalidData,
+        }
+    }
+
+    pub fn save(*self, path: str) -> !SessionErr void
+    where
+        outcomes modify(self) and kill(self.commands.storage_view(), self.search.storage_view()) and read(path) and io_effect()
+    {
+        return while path.is_empty();
+        let parent? = std.path.Path.new(path).parent() else { return error SessionErr.UnsafePath; }
+        if not parent.is_empty() {
+            if parent.parent() is grand? do {
+                if not grand.is_empty() {
+                    std.fs.create_dir_all(grand.as_str())! {
+                        _ as err => return error SessionErr.Io(err),
+                    }
+                }
+            }
+            std.fs.mkdir(parent.as_str(), .mode = 0o700u32)! {
+                _ as err => {
+                    return error SessionErr.Io(err) while not err.is_already_exists();
+                },
+            }
+        }
+        let previous = Self.load(path)!;
+        let commands = to_json_string(self.commands)! {
+            _ => return error SessionErr.InvalidData,
+        }
+        let search = to_json_string(self.search)! {
+            _ => return error SessionErr.InvalidData,
+        }
+        var out = String.from_str("{\"ex-command\":");
+        out.push_str(commands.as_str());
+        out.push_str(",\"search\":");
+        out.push_str(search.as_str());
+        out.push_str(previous.extra.as_str());
+        out.push_str("}\n");
+        storage.write_path(path, out.ref)
+    }
+}

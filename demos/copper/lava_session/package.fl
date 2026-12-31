@@ -6,5 +6,8 @@ pub const PACKAGE = {
     authors: ["Finlifin"],
     entry: "src/lib.fl",
     implicit_prelude: false,
-    dependencies: { std: { namespace: "lang.flurry" } },
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        json_kit_neo: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/json_kit_neo" },
+    },
 }

@@ -20,6 +20,10 @@ pub struct Session {
     pub bookmarks: Vec<String>,
     pub bookmark_lines: Vec<usize>,
     pub bookmark_columns: Vec<usize>,
+    pub mark_scratch: Vec<bool> = Vec<bool>.new(),
+    pub active_mark: usize = 0usize,
+    pub layout: Vec<usize> = Vec<usize>.new(),
+    pub deleted: bool = false,
     pub files: Vec<String>,
     pub lines: Vec<usize>,
     pub columns: Vec<usize>,
@@ -29,6 +33,8 @@ pub struct Session {
 
     impl use storage.disk;
     impl use codec.snapshot;
+    impl use exchange.marks_io;
+    impl use legacy.lava;
 }
 
 fn workspace_key(path: str) -> String {
@@ -58,6 +64,8 @@ impl Session {
             self.bookmarks.storage_view(),
             self.bookmark_lines.storage_view(),
             self.bookmark_columns.storage_view(),
+            self.layout.storage_view(),
+            self.mark_scratch.storage_view(),
         );
 
     pub fn new(workspace: str) -> Self {
@@ -94,33 +102,110 @@ impl Session {
         }
     }
 
-    pub fn toggle(*self, path: str, .line: usize = 0usize, .column: usize = 0usize)
+    pub fn mark_index(*self, path: str) -> ?usize = index(self.bookmarks, path);
+
+    pub spec fn marks(*self) -> MemoryEffect =
+        modify(self)
+            and kill(
+                self.bookmarks.storage_view(),
+                self.bookmark_lines.storage_view(),
+                self.bookmark_columns.storage_view(),
+                self.mark_scratch.storage_view(),
+            )
+            and heap_effect();
+
+    pub fn mark(*self, path: str, line: usize, column: usize, .scratch: bool = false)
     where
-        outcomes
-            modify(self)
-                and read(path)
-                and kill(self.bookmarks.storage_view(), self.bookmark_lines.storage_view(), self.bookmark_columns.storage_view())
-                and heap_effect(),
+        outcomes self.marks() and read(path),
     {
         return while path.is_empty();
         if index(self.bookmarks, path) is i? do {
-            let _ = self.bookmarks.remove(i);
-            let _ = self.bookmark_lines.remove(i);
-            let _ = self.bookmark_columns.remove(i);
+            self.bookmark_lines[i].* = line;
+            self.bookmark_columns[i].* = column;
+            self.mark_scratch[i].* = scratch;
+            self.active_mark.* = i;
             return;
         }
+        self.active_mark.* = self.bookmarks.len();
         self.bookmarks.push(String.from_str(path));
+        self.mark_scratch.push(scratch);
         self.bookmark_lines.push(line);
         self.bookmark_columns.push(column);
     }
 
+    pub fn toggle(*self, path: str, .line: usize = 0usize, .column: usize = 0usize)
+    where
+        outcomes self.marks() and read(path),
+    {
+        if self.mark_index(path) is i? do {
+            let _ = self.remove_entry(i);
+        } else {
+            self.mark(path, line, column);
+        }
+    }
+
+    pub fn remove_entry(*self, i: usize) -> bool
+    where
+        outcomes self.marks(),
+    {
+        return false while i >= self.bookmarks.len();
+        let _ = self.bookmarks.remove(i);
+        let _ = self.mark_scratch.remove(i);
+        let _ = self.bookmark_lines.remove(i);
+        let _ = self.bookmark_columns.remove(i);
+        if self.active_mark.* > i or self.active_mark.* == self.bookmarks.len() {
+            self.active_mark.* = self.active_mark.*.saturating_sub(1usize);
+        }
+        true
+    }
+
+    pub fn move_entry(*self, src: usize, dst: usize) -> bool
+    where
+        outcomes self.marks(),
+    {
+        return false while src >= self.bookmarks.len() or dst >= self.bookmarks.len();
+        return true while src == dst;
+        let path = self.bookmarks.remove(src).unwrap();
+        let scratch = self.mark_scratch.remove(src).unwrap();
+        let line = self.bookmark_lines.remove(src).unwrap();
+        let column = self.bookmark_columns.remove(src).unwrap();
+        let _ = self.bookmarks.insert(dst, path);
+        let _ = self.mark_scratch.insert(dst, scratch);
+        let _ = self.bookmark_lines.insert(dst, line);
+        let _ = self.bookmark_columns.insert(dst, column);
+        let current = self.active_mark.*;
+        if src == current {
+            self.active_mark.* = dst;
+        } else if src < current and current <= dst {
+            self.active_mark.* -= 1usize;
+        } else if dst <= current and current < src {
+            self.active_mark.* += 1usize;
+        }
+        true
+    }
+
+    pub fn clear_marks(*self)
+    where
+        outcomes self.marks(),
+    {
+        self.bookmarks.clear();
+        self.mark_scratch.clear();
+        self.bookmark_lines.clear();
+        self.bookmark_columns.clear();
+        self.active_mark.* = 0usize;
+    }
+
     pub fn clear_files(*self)
     where
-        outcomes modify(self) and kill(self.files.storage_view(), self.lines.storage_view(), self.columns.storage_view()) and heap_effect(),
+        outcomes
+            modify(self)
+                and kill(self.files.storage_view(), self.lines.storage_view(), self.columns.storage_view(), self.layout.storage_view())
+                and heap_effect(),
     {
         self.files.clear();
         self.lines.clear();
         self.columns.clear();
+        self.layout.clear();
         self.selected.* = 0usize;
     }
 
