@@ -863,16 +863,6 @@ impl:intrinsics FlowLowerer {
                     inst,
                 )!;
         }
-        if op == .integer_representation {
-            let source = self.intrinsic_arg_term(call, 0usize);
-            return error LoweringErr.InvalidLowering while args.len() != 1usize
-                or ty.term() != TermId.ty_u128
-                or (source != TermId.ty_usize and source != TermId.ty_isize);
-
-            -- Preserve the pointer-width bit pattern even for signed input.
-            -- Native multiword values are addressed through a frame slot.
-            return self.widen_word(rid, args[0usize].*, false, span, inst);
-        }
         if op == .try_integer_convert and not args.is_empty() {
             return self.try_lower_intrinsic_try_convert(rid, call, args[0usize].*, ty, span, inst)!;
         }

@@ -307,7 +307,6 @@ pub enum HostOperation {
     sys_dealloc = 338,
     sys_write_raw = 339,
     sys_read_raw = 340,
-    integer_representation = 341,
     aarch64_svc0 = 342,
     aarch64_svc1 = 343,
     aarch64_svc2 = 344,
@@ -374,7 +373,7 @@ unsafe impl Send for Binding {}
 
 unsafe impl Sync for Binding {}
 
-static BINDINGS: Array<Binding, 349usize> = [
+static BINDINGS: Array<Binding, 348usize> = [
     Binding { family: "Scalar", member: "ctpop", op: .count_ones },
     Binding { family: "Scalar", member: "ctlz", op: .leading_zeros },
     Binding { family: "Scalar", member: "cttz", op: .trailing_zeros },
@@ -673,7 +672,6 @@ static BINDINGS: Array<Binding, 349usize> = [
     Binding { family: "System", member: "dealloc", op: .sys_dealloc },
     Binding { family: "System", member: "write_raw", op: .sys_write_raw },
     Binding { family: "System", member: "read_raw", op: .sys_read_raw },
-    Binding { family: "builtin", member: "integer_representation", op: .integer_representation },
     Binding { family: "AArch64", member: "svc0", op: .aarch64_svc0 },
     Binding { family: "AArch64", member: "svc1", op: .aarch64_svc1 },
     Binding { family: "AArch64", member: "svc2", op: .aarch64_svc2 },
@@ -755,14 +753,13 @@ impl HostOperation {
             .str_byte_length => .str_byte_length,
             .str_byte => .str_byte,
             .str_slice => .str_slice,
-            .integer_representation => .integer_representation,
             .try_integer_convert => .try_integer_convert,
             _ => null,
         }
     }
 
     pub fn is_runtime_binding(self) -> bool {
-        self matches .str_byte_length or .str_byte or .str_slice or .integer_representation or .try_integer_convert
+        self matches .str_byte_length or .str_byte or .str_slice or .try_integer_convert
     }
 
     pub fn is_aarch64(self) -> bool = self.family() == "AArch64";

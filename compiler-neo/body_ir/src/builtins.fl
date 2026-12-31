@@ -50,7 +50,6 @@ pub enum BuiltinOperation {
     invoke_fn = 307,
     invoke_pipeline = 308,
     invoke_pipeline_tool = 309,
-    integer_representation = 341,
     official_entry = 342,
 }
 
@@ -68,7 +67,7 @@ unsafe impl Send for Binding {}
 
 unsafe impl Sync for Binding {}
 
-static BINDINGS: Array<Binding, 43usize> = [
+static BINDINGS: Array<Binding, 42usize> = [
     Binding { family: "builtin", member: "str_byte_length", op: .str_byte_length },
     Binding { family: "builtin", member: "str_byte", op: .str_byte },
     Binding { family: "builtin", member: "str_slice", op: .str_slice },
@@ -111,7 +110,6 @@ static BINDINGS: Array<Binding, 43usize> = [
     Binding { family: "meta", member: "meta_runtime_invoke_fn", op: .invoke_fn },
     Binding { family: "meta", member: "meta_runtime_invoke_pipeline", op: .invoke_pipeline },
     Binding { family: "meta", member: "meta_runtime_invoke_pipeline_tool", op: .invoke_pipeline_tool },
-    Binding { family: "builtin", member: "integer_representation", op: .integer_representation },
 ];
 
 impl BuiltinOperation {

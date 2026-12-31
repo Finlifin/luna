@@ -145,8 +145,7 @@ fn value_operation(code: ?u32, count: usize, .variant: u32 = 0u32) -> bool {
         .str_byte_length
         or .str_byte
         or .str_slice
-        or .try_integer_convert
-        or .integer_representation => variant == 0u32,
+        or .try_integer_convert => variant == 0u32,
         _ => op.family() == "Scalar" or op.register_operation(),
     }
 }

@@ -195,7 +195,6 @@ pub enum BuiltinId {
     rt_str_byte = 401,
     rt_str_slice = 402,
     rt_try_integer_convert = 403,
-    rt_integer_representation = 404,
 
     -- Contextual `build.*` Package Hooks (500..=599)
     build_mode = 500,
@@ -385,7 +384,6 @@ impl BuiltinId {
             "str_byte" => Self.rt_str_byte,
             "str_slice" => Self.rt_str_slice,
             "try_integer_convert" => Self.rt_try_integer_convert,
-            "integer_representation" => Self.rt_integer_representation,
             "build_mode" => Self.build_mode,
             "build_target" => Self.build_target,
             "build_features" => Self.build_features,
@@ -424,7 +422,6 @@ impl BuiltinId {
             .rt_str_byte => 40u32,
             .rt_str_slice => 41u32,
             .rt_try_integer_convert => 73u32,
-            .rt_integer_representation => 341u32,
             _ => null,
         }
     }
@@ -435,7 +432,6 @@ impl BuiltinId {
             .rt_str_byte => "str_byte",
             .rt_str_slice => "str_slice",
             .rt_try_integer_convert => "try_integer_convert",
-            .rt_integer_representation => "integer_representation",
             .build_mode => "build_mode",
             .build_target => "build_target",
             .build_features => "build_features",
@@ -691,7 +687,6 @@ test builtin_id_unifies_anchors_callables_and_build_hooks {
         .rt_str_byte,
         .rt_str_slice,
         .rt_try_integer_convert,
-        .rt_integer_representation,
         .build_mode,
         .build_target,
         .build_features,
