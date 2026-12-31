@@ -63,14 +63,14 @@ pub fn main() -> i32 {
         _ => return 2i32,
     }
     if args.len() == 3usize and args[1].as_str() == "--keys" {
-        let screen = replay(model.ref, args[2].as_str(), 44usize, 5usize);
+        let screen = replay(model.ref, args[2].as_str(), 44usize, 5usize, .batched = true);
         let image = screen.plain();
         output(image.as_str())! {
             _ => return 1i32,
         }
         return 0i32;
     }
-    run(model.ref)! {
+    run(model.ref, .batched = true)! {
         _ => return 1i32,
     }
     0i32

@@ -63,6 +63,11 @@ def exercise(binary, oversized):
                     child.send_signal(signal.SIGWINCH)
                     out.through(b"\033[2J")
                     out.through("Copper  ·  4".encode())
+                    # Cross multiple reads, including a navigation key amid text.
+                    burst = memoryview(b"+" * 8191 + b"\033[A" + b"+" * 4096)
+                    while burst:
+                        burst = burst[os.write(master, burst):]
+                    out.through(b"12292")
                     os.write(master, b"\033")
                     assert child.wait(timeout=4) == 0
                 out.through(b"\033[?1049l")

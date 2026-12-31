@@ -215,3 +215,24 @@ test unmount_preempts_frame_wait_and_queue_reuse {
     queue.unmount(fresh);
     assert(log == 12u64 and pool.active_slots() == 0usize);
 }
+
+test long_drag_uses_one_stack_slot {
+    var pool = unsafe { Pool.new(1usize) }! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var drag = Gesture.new();
+    drag.dispatch(pool.ref, Event { key: Key.click, x: 7usize, button: 1usize });
+    assert(drag.active and drag.pressed);
+    for x in 0usize..4096usize {
+        drag.dispatch(pool.ref, Event { key: Key.drag, x: x, button: 1usize });
+        assert(not drag.pressed and drag.active and drag.x == x and drag.origin_x == 7usize);
+    }
+    drag.dispatch(pool.ref, Event { key: Key.release, button: 2usize });
+    assert(drag.active and not drag.released);
+    drag.dispatch(pool.ref, Event { key: Key.release, button: 1usize });
+    assert(not drag.active and drag.released);
+    drag.dispatch(pool.ref, Event { key: Key.click, x: 3usize });
+    drag.dispatch(pool.ref, Event { key: Key.focus_out });
+    assert(not drag.active and not drag.pressed and not drag.released);
+    assert(pool.active_slots() == 0usize and pool.total_slots() == 1usize);
+}

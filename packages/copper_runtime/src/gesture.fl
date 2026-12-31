@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: MPL-2.0
 use copper_input.{Event, Key}
 use runtime.{CoroutineStep, WidgetEvent, pull_event, widget_wait}
+use std.runtime.StackPool;
 
 pub struct Gesture {
     pub active: bool = false,
@@ -26,46 +27,62 @@ impl Gesture {
         self.active.* = true;
         self.pressed.* = true;
     }
+
+    -- Keep the complete capture in the model. A turn may run in a mounted
+    -- widget or in a bounded handler whose stack is returned after the turn.
+    fn step(*self) -> #widget_wait bool {
+        let message = pull_event()#;
+        self.pressed.* = false;
+        self.released.* = false;
+        if message matches .unmount {
+            self.active.* = false;
+            return false;
+        }
+        if message matches .focus(false) {
+            self.active.* = false;
+            return true;
+        }
+        let .input(event) = message else { return true; }
+        if event.key == Key.click {
+            -- A fresh press replaces capture even if the release was lost.
+            self.capture(event);
+            return true;
+        }
+        return true while not self.active.*;
+        if event.key == Key.escape or event.key == Key.focus_out {
+            self.active.* = false;
+            return true;
+        }
+        return true while event.button != self.button.*;
+        return true while event.key != Key.drag and event.key != Key.release;
+        self.x.* = event.x;
+        self.y.* = event.y;
+        if event.key == Key.release {
+            self.released.* = true;
+            self.active.* = false;
+        }
+        true
+    }
+
+    -- A synchronous host already owns the input. Supply it via tail resume
+    -- so the next turn never retains a pending resume_raw caller.
+    pub fn dispatch(*self, pool: *P, event: Event)
+    where
+        P: Type,
+        requires P :- StackPool,
+        requires separated(self, pool),
+    {
+        let _ =
+            (self.step()# {
+                widget_wait(_reason, _k) => {
+                    resume WidgetEvent.input(event);
+                },
+            })
+                .use(pool);
+    }
 }
 
 pub fn gesture_controller(state: *Gesture) -> #widget_wait CoroutineStep {
-    while true {
-        let message = pull_event()#;
-        state.pressed.* = false;
-        state.released.* = false;
-        if message matches .unmount {
-            state.active.* = false;
-            return CoroutineStep.done;
-        }
-        let .input(event) = message else { continue; }
-        continue while event.key != Key.click;
-        state.capture(event);
-        while true {
-            let next = pull_event()#;
-            state.pressed.* = false;
-            if next matches .unmount {
-                state.active.* = false;
-                return CoroutineStep.done;
-            }
-            break while next matches .focus(false);
-            let .input(sample) = next else { continue; }
-            break while sample.key == Key.escape or sample.key == Key.focus_out;
-            -- A terminal can lose the previous release during a resize or
-            -- detachment. A fresh down starts a fresh capture immediately.
-            if sample.key == Key.click {
-                state.capture(sample);
-                continue;
-            }
-            continue while sample.button != state.button.*;
-            continue while sample.key != Key.drag and sample.key != Key.release;
-            state.x.* = sample.x;
-            state.y.* = sample.y;
-            if sample.key == Key.release {
-                state.released.* = true;
-                break;
-            }
-        }
-        state.active.* = false;
-    }
+    while (state.step()#) {}
     CoroutineStep.done
 }

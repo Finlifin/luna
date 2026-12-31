@@ -65,3 +65,25 @@ test replay_resumes_the_same_drag_controller {
     assert(screen.width() == 0usize and screen.height() == 0usize);
     assert(model.count == 3usize and model.moved);
 }
+
+test batched_replay_preserves_every_update_and_early_finish {
+    var model = Probe {}
+    let screen = replay(model.ref, "a你hlqxy", 4usize, 1usize, .batched = true);
+    assert(model.count == 5usize and model.ticks == 6usize and model.paints == 2usize);
+    assert(model.fired and screen.plain().as_str() == "5   ");
+}
+
+test batched_pointer_input_uses_the_latest_layout {
+    var model = Probe {}
+    let events = [
+        Event { key: .text, ch: 'a' },
+        Event { key: .right },
+        Event { key: .click, x: 3usize, button: 1usize },
+        Event { key: .release, x: 6usize, button: 1usize },
+        Event { key: .text, ch: 'x' },
+        Event { key: .backspace },
+    ];
+    let screen = replay_events(model.ref, events.as_slice(), 5usize, 1usize, .batched = true);
+    assert(model.count == 6usize and model.ticks == 7usize and model.paints == 5usize);
+    assert(model.moved and model.fired and screen.plain().as_str() == "6    ");
+}

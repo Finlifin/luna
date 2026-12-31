@@ -29,7 +29,7 @@ shows how to combine `State`, a deadline, and a `panel` in one model.
 
 1. `input` receives each decoded event in order. A pooled coroutine tracks
    the pointer from press to release. Read its `Gesture` during the callback.
-2. `update` receives one combined dirty mask before each paint. Bit 0 marks
+2. `update` receives one combined dirty mask per update. Bit 0 marks
    initial display, input, resize, or an explicit `frame.refresh()`. Use bits
    1 through 63 for changes and deadlines. `frame.now` counts milliseconds
    from session start. Set `frame.finished` to end the session.
@@ -37,9 +37,10 @@ shows how to combine `State`, a deadline, and a `panel` in one model.
    The loop compares the two most recent screens and sends only changed
    runs to the terminal. A resize requests a full redraw.
 
-The loop groups events from one read into one update. When idle it sleeps
+By default the loop groups events from one read into one update. When idle it sleeps
 until input, a signal, or the next clock or decoder deadline. A pending
-Escape waits up to 32 ms for a continuation. The live host rejects screens
+Escape expires on an empty poll after 32 ms. Bytes already waiting after
+a slow paint get decoded first. The live host rejects screens
 larger than 1,048,576 cells with `TermErr.Unsupported` and restores terminal
 settings on return, including error returns.
 
@@ -56,6 +57,14 @@ mouse input. Both paint an initial frame, advance virtual time by one
 millisecond per event and return the last painted screen. They skip events
 after the application finishes and leave future deadlines pending. Supply
 bounded dimensions suitable for an in-memory screen.
+
+Pass `.batched = true` to `run`, `replay`, or `replay_events` for long
+input bursts. Input and update still run in order for each key. Consecutive
+text, arrows, Backspace and Delete share a paint. Pointer events, focus
+changes, page navigation, and shortcuts with Ctrl, Alt or Super keep
+separate paints so hit testing sees the latest layout. Live batches stop
+at each terminal read. Use the default replay mode if an application needs
+paint side effects between ordinary keystrokes.
 
 Run unit tests and the optional Python 3.11+ pseudo-terminal check against
 the example binary built above.

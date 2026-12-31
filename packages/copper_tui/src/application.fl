@@ -1,8 +1,8 @@
 -- Copyright (c) 2026 Finlifin
 -- SPDX-License-Identifier: MPL-2.0
 use copper_host.{TermErr, Terminal}
-use copper_input.{Decoder, Event, keys}
-use copper_runtime.{DirtyMask, FrameClock, Gesture, StackInstance, WidgetEvent, WidgetId, gesture_controller}
+use copper_input.{Decoder, Event, Key, keys}
+use copper_runtime.{DirtyMask, FrameClock, Gesture}
 use copper_surface.{Screen, Style}
 use std.prelude.*;
 use std.runtime.BoundedStackPool;
@@ -54,16 +54,26 @@ impl Frame {
         self.refresh();
     }
 
-    fn draw(*self, app: *T, screen: *Screen) -> bool
+    fn advance(*self, app: *T) -> bool
+    where
+        T :- Application,
+        requires separated(self, app),
+    {
+        let pending = self.clock.take(self.now.*);
+        return false while not pending.any_dirty();
+        app.update(self, pending);
+        true
+    }
+
+    fn draw(*self, app: *T, screen: *Screen, .defer_paint: bool = false) -> bool
     where
         T :- Application,
         requires separated(self, app),
         requires separated(app, screen),
         requires separated(self, screen),
     {
-        let pending = self.clock.take(self.now.*);
-        return false while not pending.any_dirty();
-        app.update(self, pending);
+        return false while not self.advance(app);
+        return false while defer_paint and not self.finished.*;
         if screen.width() != self.width.* or screen.height() != self.height.* {
             screen.* = Screen.new(self.width.*, self.height.*, base());
         } else {
@@ -85,13 +95,25 @@ fn gesture_pool() -> BoundedStackPool<65536usize> {
     }
 }
 
+-- Never defer layout across pointer targeting, page movement, commands or
+-- focus changes. The host may merge a run of ordinary text and navigation.
+fn ordinary(e: Event) -> bool {
+    return false while e.ctrl or e.alt or e.super_mod;
+    e.key match {
+        .text or .left or .right or .up or .down or .backspace or .delete => true,
+        _ => false,
+    }
+}
+
+fn continues(events: Slice<Event>, i: usize) -> bool {
+    i + 1usize < events.len() and ordinary(events.get(i).unwrap()) and ordinary(events.get(i + 1usize).unwrap())
+}
+
 -- A deterministic event trace advances one virtual millisecond per input.
--- The controller is unmounted before the pool or the gesture storage expires.
-pub fn replay_events(app: *T, events: Slice<Event>, cols: usize, rows: usize) -> Screen where T :- Application {
+-- Batched playback preserves input and update order while deferring paint.
+pub fn replay_events(app: *T, events: Slice<Event>, cols: usize, rows: usize, .batched: bool = false) -> Screen where T :- Application {
     var pool = gesture_pool();
     var gesture = Gesture.new();
-    let state = gesture.ref;
-    var stack = StackInstance.spawn_on_pool<BoundedStackPool<65536usize>>(WidgetId.from_index(0usize), pool.ref, || gesture_controller(state)#);
     var frame = Frame.new(cols, rows);
     var screen = Screen.new(cols, rows, base());
     let _ = frame.ref.draw(app, screen.ref);
@@ -99,20 +121,17 @@ pub fn replay_events(app: *T, events: Slice<Event>, cols: usize, rows: usize) ->
         break while frame.finished;
         let e = events.get(i).unwrap();
         frame.now += 1u64;
-        if not stack.send(WidgetEvent.input(e)) {
-            builtin.control.runtime_abort();
-        }
-        app.input(e, state, frame.ref);
+        gesture.dispatch(pool.ref, e);
+        app.input(e, gesture.ref, frame.ref);
         frame.ref.refresh();
-        let _ = frame.ref.draw(app, screen.ref);
+        let _ = frame.ref.draw(app, screen.ref, .defer_paint = batched and continues(events, i));
     }
-    stack.unmount();
     screen
 }
 
-pub fn replay(app: *T, notation: str, cols: usize, rows: usize) -> Screen where T :- Application {
+pub fn replay(app: *T, notation: str, cols: usize, rows: usize, .batched: bool = false) -> Screen where T :- Application {
     let events = keys(notation);
-    replay_events(app, events.as_slice(), cols, rows)
+    replay_events(app, events.as_slice(), cols, rows, .batched = batched)
 }
 
 -- Keep the deadline across unrelated resize and animation wakeups. Polling
@@ -136,13 +155,17 @@ impl InputStream {
 
     fn decode(*self, now: u64) {
         self.events.clear();
-        if self.expires.* is until? do {
-            if now >= until {
-                self.decoder.flush_escape(self.events);
-                self.expires.* = null;
+        -- A slow paint can outlast the timeout while a sequence continuation
+        -- is already queued in the TTY. Expire only after an empty poll.
+        if self.bytes.is_empty() {
+            if self.expires.* is until? do {
+                if now >= until {
+                    self.decoder.flush_escape(self.events);
+                    self.expires.* = null;
+                }
             }
+            return;
         }
-        return while self.bytes.is_empty();
         self.decoder.feed(self.bytes.as_slice(), self.events);
         self.expires.* = if self.decoder.pending_escape() { now.saturating_add(ESCAPE_MS) } else { null }
         self.bytes.clear();
@@ -160,6 +183,43 @@ struct Pages {
 impl Pages {
     fn new() -> Self {
         Pages { a: Screen.new(0usize, 0usize, base()), b: Screen.new(0usize, 0usize, base()) }
+    }
+
+    fn dispatch(
+        *self,
+        app: *T,
+        frame: *Frame,
+        terminal: *Terminal,
+        gesture: *Gesture,
+        pool: *BoundedStackPool<65536usize>,
+        events: Slice<Event>,
+        batched: bool,
+        startup: bool,
+    ) -> !TermErr void
+    where
+        T :- Application,
+        requires separated(self, app),
+        requires separated(app, frame),
+        requires separated(self, frame),
+        requires separated(terminal, app),
+        requires separated(self, terminal),
+        requires separated(gesture, pool),
+        requires separated(gesture, app),
+    {
+        for i in 0usize..events.len() {
+            break while frame.finished.*;
+            let e = events.get(i).unwrap();
+            gesture.dispatch(pool, e);
+            app.input(e, gesture, frame);
+            frame.refresh();
+            -- The main loop presents the last frame before the next poll.
+            break while i + 1usize == events.len() or frame.finished.*;
+            if batched and continues(events, i) {
+                let _ = frame.advance(app);
+            } else if startup or batched {
+                self.present(app, frame, terminal)!;
+            }
+        }
     }
 
     fn present(*self, app: *T, frame: *Frame, terminal: *Terminal) -> !TermErr void
@@ -195,11 +255,9 @@ fn geometry(terminal: *Terminal) -> !TermErr Tuple<usize, usize> {
     (width, height)
 }
 
-pub fn run(app: *T, .initial: str = "") -> !TermErr void where T :- Application {
+pub fn run(app: *T, .initial: str = "", .batched: bool = false) -> !TermErr void where T :- Application {
     var pool = gesture_pool();
     var gesture = Gesture.new();
-    let state = gesture.ref;
-    var stack = StackInstance.spawn_on_pool<BoundedStackPool<65536usize>>(WidgetId.from_index(0usize), pool.ref, || gesture_controller(state)#);
     var terminal = Terminal.open()!;
     let (cols, rows) = geometry(terminal.ref)!;
     var frame = Frame.new(cols, rows);
@@ -208,16 +266,8 @@ pub fn run(app: *T, .initial: str = "") -> !TermErr void where T :- Application 
     -- Mount before injecting startup keys, using the live terminal geometry.
     if not initial.is_empty() {
         let events = keys(initial);
-        for i in 0usize..events.len() {
-            pages.present(app, frame.ref, terminal.ref)!;
-            break while frame.finished;
-            let e = events[i].*;
-            if not stack.send(WidgetEvent.input(e)) {
-                builtin.control.runtime_abort();
-            }
-            app.input(e, state, frame.ref);
-            frame.ref.refresh();
-        }
+        pages.present(app, frame.ref, terminal.ref)!;
+        pages.dispatch(app, frame.ref, terminal.ref, gesture.ref, pool.ref, events.as_slice(), batched, true)!;
     }
     let origin = Instant.now();
     while not frame.finished {
@@ -228,19 +278,14 @@ pub fn run(app: *T, .initial: str = "") -> !TermErr void where T :- Application 
         break while not (terminal.read(timeout, stream.bytes.ref)!);
         frame.now = origin.elapsed().as_millis().as(u64);
         let (width, height) = geometry(terminal.ref)!;
-        frame.resize(width, height);
-        stream.decode(frame.now);
-        for i in 0usize..stream.events.len() {
-            let e = stream.events[i].*;
-            if not stack.send(WidgetEvent.input(e)) {
-                builtin.control.runtime_abort();
-            }
-            app.input(e, state, frame.ref);
-            frame.refresh();
+        if width != frame.width or height != frame.height {
+            frame.resize(width, height);
+            pages.present(app, frame.ref, terminal.ref)!;
             break while frame.finished;
         }
+        stream.decode(frame.now);
+        pages.dispatch(app, frame.ref, terminal.ref, gesture.ref, pool.ref, stream.events.as_slice(), batched, false)!;
     }
-    stack.unmount();
 }
 
 test escape_deadline_survives_animation_wakeups {
@@ -263,4 +308,16 @@ test input_burst_and_resize_are_coalesced {
     assert(frame.clock.take(0u64).has(0u8));
     frame.resize(4usize, 5usize);
     assert(frame.clock.timeout_ms(0u64, -1i32) == -1i32);
+}
+
+test queued_input_wins_over_a_late_escape_timeout {
+    var stream = InputStream.new();
+    stream.bytes.push(27u8);
+    stream.bytes.push(91u8);
+    stream.decode(1u64);
+    assert(stream.events.is_empty());
+    stream.bytes.push(65u8);
+    stream.decode(100u64);
+    assert(stream.events.len() == 1usize and stream.events[0].key.* == Key.up);
+    assert(stream.timeout(100u64) == -1i32);
 }
