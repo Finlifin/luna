@@ -223,7 +223,34 @@ pub(crate) fn member(
     attrs: &[OwnedAttr],
     scope: &TypeEvalScope,
 ) -> ElabResult<TermId> {
-    let (entries, _) = evaluate_entries(exec, pt, file, decl, attrs, Some(scope))?;
+    let (entries, spans) = evaluate_entries(exec, pt, file, decl, attrs, Some(scope))?;
+    for (&(key, _, _), &span) in entries.iter().zip(&spans) {
+        let name = pt.fcu.pool.sym_str(key);
+        if name.starts_with("__flurry_")
+            && !matches!(
+                name,
+                "__flurry_metadata"
+                    | "__flurry_volatile"
+                    | "__flurry_align"
+                    | "__flurry_deprecated"
+                    | "__flurry_deprecated_reason"
+                    | "__flurry_deprecated_since"
+                    | "__flurry_experimental"
+                    | "__flurry_stable"
+                    | "__flurry_stable_since"
+            )
+        {
+            return Err(sig_error(
+                pt.fcu,
+                pt.active_unit,
+                file.file_id,
+                span,
+                format!(
+                    "official attribute `{name}` is not valid on a struct field or enum variant"
+                ),
+            ));
+        }
+    }
     Ok(pt.fcu.pool.intern_term(
         pt.tid,
         &TermKey::ValTypedRecord(&reflected_entries(&entries)),

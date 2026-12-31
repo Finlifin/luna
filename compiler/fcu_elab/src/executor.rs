@@ -573,13 +573,25 @@ impl UnitExecutor for FcuElabExecutor {
             AnalUnitKind::DeclAttributes => {
                 crate::attributes::evaluate_decl(self, pt, DeclId(unit.id))
             }
-            AnalUnitKind::DeclSig => elaborate_decl_sig(self, pt, DeclId(unit.id)),
+            AnalUnitKind::DeclSig => {
+                let id = elaborate_decl_sig(self, pt, DeclId(unit.id))?;
+                crate::cmtt_elab::validate_cmtt_types_in_decl_sig(pt, DeclId(unit.id))?;
+                Ok(id)
+            }
             AnalUnitKind::NominalHeader => elaborate_nominal_header(self, pt, DeclId(unit.id)),
             AnalUnitKind::NominalLayout => elaborate_nominal_layout(self, pt, DeclId(unit.id)),
-            AnalUnitKind::AliasDef => elaborate_alias_def(self, pt, DeclId(unit.id)),
+            AnalUnitKind::AliasDef => {
+                let id = elaborate_alias_def(self, pt, DeclId(unit.id))?;
+                crate::cmtt_elab::validate_cmtt_types_in_alias(pt, DeclId(unit.id))?;
+                Ok(id)
+            }
             AnalUnitKind::TraitHeader => elaborate_trait_header(self, pt, DeclId(unit.id)),
             AnalUnitKind::TraitAssoc => elaborate_trait_assoc(self, pt, DeclId(unit.id)),
-            AnalUnitKind::ImplHeader => elaborate_impl_header(self, pt, DeclId(unit.id)),
+            AnalUnitKind::ImplHeader => {
+                let id = elaborate_impl_header(self, pt, DeclId(unit.id))?;
+                self.validate_trait_impl_extra_members(pt, DeclId(unit.id))?;
+                Ok(id)
+            }
             AnalUnitKind::ImplBucket => {
                 let bucket_id = BucketId(unit.id);
                 let out = elaborate_impl_bucket(self, pt, bucket_id)?;
@@ -1376,6 +1388,8 @@ impl FcuElabExecutor {
                             OwnedClauseConstraintKind::Requires(_)
                                 | OwnedClauseConstraintKind::Ensures(_)
                                 | OwnedClauseConstraintKind::Decreases(_)
+                                | OwnedClauseConstraintKind::OutcomeUnconditional(_)
+                                | OwnedClauseConstraintKind::OutcomeCases(_)
                         )
                     }) || fn_sig.params.iter().any(|p| {
                         let mut vr = Vec::new();
@@ -1400,6 +1414,8 @@ impl FcuElabExecutor {
                 OwnedClauseConstraintKind::Requires(_)
                     | OwnedClauseConstraintKind::Ensures(_)
                     | OwnedClauseConstraintKind::Decreases(_)
+                    | OwnedClauseConstraintKind::OutcomeUnconditional(_)
+                    | OwnedClauseConstraintKind::OutcomeCases(_)
             )
         }) || fn_sig.params.iter().any(|p| {
             let mut vr = Vec::new();
@@ -2455,7 +2471,7 @@ impl FcuElabExecutor {
             fn_sig,
             TypeRef::from_closed(inst_ret_ty),
             body_id,
-            !body_id.is_none(),
+            true,
         )?;
 
         let root_expr = if body_id.is_none() {
@@ -2472,6 +2488,7 @@ impl FcuElabExecutor {
         elab.flush_warnings();
         let body_ir = elab.body.finish(root_expr);
         crate::comptime_purity::check(self, elab.pt, file.file_id, &body_ir, fn_sig)?;
+        self.check_spec_and_contract_purity(elab.pt, file.file_id, &body_ir, fn_sig)?;
         let _synth_commit = elab.staged_synth.commit_to_fcu(elab.pt.fcu, elab.pt.tid);
         if let Some(requirement) = file.context_requirement(item.owner_raw) {
             let _ = requirement.set(body_ir.ops.iter().enumerate().any(|(i, op)| {
@@ -4265,12 +4282,27 @@ impl FcuElabExecutor {
             if !reach_targets.is_empty() {
                 let mut entries = Vec::with_capacity(reach_targets.len());
                 for (target_expr, target_span, success_only) in reach_targets {
-                    if let Ok((view, _)) = elaborate_expr(self, elab, file, target_expr, None) {
-                        entries.push(ReachabilityEntry {
-                            view,
-                            source: UnitElab::to_range(target_span),
-                            success_only,
-                        });
+                    let cp = if body_id.is_none() {
+                        Some(elab.begin_attempt(crate::undo::AttemptMode::Probe))
+                    } else {
+                        None
+                    };
+                    match elaborate_expr(self, elab, file, target_expr, None) {
+                        Ok((view, _)) => {
+                            if let Some(cp) = cp {
+                                elab.commit_attempt(cp);
+                            }
+                            entries.push(ReachabilityEntry {
+                                view,
+                                source: UnitElab::to_range(target_span),
+                                success_only,
+                            });
+                        }
+                        Err(_) => {
+                            if let Some(cp) = cp {
+                                elab.rollback_attempt(cp, false);
+                            }
+                        }
                     }
                 }
                 if !entries.is_empty() {
@@ -4352,41 +4384,115 @@ impl FcuElabExecutor {
                     raw_ensures_exprs.push(*e);
                 }
                 OwnedClauseConstraintKind::Decreases(e) => {
-                    if let Ok((ir, _)) = elaborate_expr(self, elab, file, *e, None) {
-                        dec_exprs.push(ir);
+                    match elaborate_expr(self, elab, file, *e, None) {
+                        Ok((ir, ty)) => {
+                            let resolved = ty.core;
+                            if !is_valid_decreases_measure_ty(elab.pt.fcu, resolved, 0) {
+                                let ty_desc =
+                                    crate::type_display::format_term(elab.pt.fcu, resolved);
+                                let diag = elab.emit_error(
+                                    file.expr(*e).span,
+                                    Some(2287),
+                                    format!(
+                                        "`decreases` clause requires an integer or tuple-of-integers measure type, found `{ty_desc}`"
+                                    ),
+                                );
+                                first_error.get_or_insert(ElabError::Failed(diag));
+                            } else {
+                                dec_exprs.push(ir);
+                            }
+                        }
+                        Err(err) => {
+                            first_error.get_or_insert(err);
+                        }
                     }
                 }
                 OwnedClauseConstraintKind::OutcomeUnconditional(e) => {
-                    if include_outcomes
-                        && let Ok((ir, _)) = elaborate_expr(self, elab, file, *e, None)
-                    {
-                        elab.body
-                            .set_outcomes_unconditional(ir, UnitElab::to_range(c.span));
+                    if include_outcomes {
+                        let mem_eff = TypeRef::from_closed(TermId::MEMORY_EFFECT);
+                        let defer_trait_call = body_id.is_none()
+                            && matches!(
+                                file.expr(*e).kind,
+                                OwnedExprKind::Application(..)
+                                    | OwnedExprKind::ExtendedApplication(..)
+                            );
+                        let cp = if defer_trait_call {
+                            Some(elab.begin_attempt(crate::undo::AttemptMode::Probe))
+                        } else {
+                            None
+                        };
+                        match elaborate_expr(self, elab, file, *e, Some(mem_eff)).and_then(
+                            |(ir, ty)| {
+                                crate::exprs::unify_expected(
+                                    elab,
+                                    ty,
+                                    mem_eff,
+                                    file.expr(*e).span,
+                                )?;
+                                Ok(ir)
+                            },
+                        ) {
+                            Ok(ir) => {
+                                if let Some(cp) = cp {
+                                    elab.commit_attempt(cp);
+                                }
+                                elab.body
+                                    .set_outcomes_unconditional(ir, UnitElab::to_range(c.span));
+                            }
+                            Err(err) => {
+                                if let Some(cp) = cp {
+                                    elab.rollback_attempt(cp, false);
+                                } else {
+                                    first_error.get_or_insert(err);
+                                }
+                            }
+                        }
                     }
                 }
                 OwnedClauseConstraintKind::OutcomeCases(cases) => {
                     if !include_outcomes {
                         continue;
                     }
+                    let mem_eff = TypeRef::from_closed(TermId::MEMORY_EFFECT);
                     let mut compact = Vec::with_capacity(cases.len());
                     for oc in cases {
                         let cond = match oc.condition {
-                            Some(ce) => elaborate_expr(self, elab, file, ce, None)
-                                .map_or(ExprId::NONE, |(id, _)| id),
+                            Some(ce) => match elaborate_predicate(self, elab, file, ce) {
+                                Ok(id) => id,
+                                Err(err) => {
+                                    first_error.get_or_insert(err);
+                                    ExprId::NONE
+                                }
+                            },
                             None => ExprId::NONE,
                         };
-                        if let Ok((eff, _)) = elaborate_expr(self, elab, file, oc.effect, None) {
-                            let label = oc
-                                .label
-                                .as_deref()
-                                .map(|l| elab.intern_sym(l))
-                                .map_or(OptSymId::NONE, OptSymId::some);
-                            compact.push(CompactOutcomeCase {
-                                label,
-                                condition: cond,
-                                effect: eff,
-                                source: UnitElab::to_range(oc.span),
-                            });
+                        match elaborate_expr(self, elab, file, oc.effect, Some(mem_eff)).and_then(
+                            |(eff, ty)| {
+                                crate::exprs::unify_expected(
+                                    elab,
+                                    ty,
+                                    mem_eff,
+                                    file.expr(oc.effect).span,
+                                )?;
+                                Ok(eff)
+                            },
+                        ) {
+                            Ok(eff) => {
+                                let label = oc
+                                    .label
+                                    .as_deref()
+                                    .map(|l| elab.intern_sym(l))
+                                    .map_or(OptSymId::NONE, OptSymId::some);
+                                compact.push(CompactOutcomeCase {
+                                    label,
+                                    condition: cond,
+                                    effect: eff,
+                                    source: UnitElab::to_range(oc.span),
+                                });
+                            }
+                            Err(err) => {
+                                first_error.get_or_insert(err);
+                            }
                         }
                     }
                     if !compact.is_empty() {
@@ -4479,6 +4585,614 @@ impl FcuElabExecutor {
         ensure_body_protocol_impl_headers(pt, self, body);
         let provider = ElabVerifyProvider { exec: self };
         fcu_verify::verify_specialized_body_summary(pt, decl, body.as_ref(), &provider)
+    }
+
+    /// Reject extra methods declared inside a trait `impl` that are not members of the trait.
+    fn validate_trait_impl_extra_members(
+        &self,
+        pt: &mut PerThread<'_>,
+        impl_decl: DeclId,
+    ) -> ElabResult<()> {
+        let Some(imp) = pt.fcu.decls.impls.get(impl_decl.0).copied() else {
+            return Ok(());
+        };
+        if imp.trait_decl == DeclId(u32::MAX) {
+            return Ok(());
+        }
+        let th = *pt.ensure_trait_header(imp.trait_decl, self)?;
+        let trait_members = fcu_tyres::decode_decl_slice(&pt.fcu.pool, th.members);
+        let mut allowed_names = rustc_hash::FxHashSet::default();
+        for tm in trait_members {
+            if let Some(meta) = pt.fcu.decls.meta(tm) {
+                allowed_names.insert(meta.name);
+            }
+        }
+        let trait_name = pt
+            .fcu
+            .decls
+            .meta(imp.trait_decl)
+            .map(|m| pt.fcu.pool.sym_str(m.name).to_string())
+            .unwrap_or_else(|| format!("trait#{}", imp.trait_decl.0));
+        let impl_methods: SmallVec<[u32; 8]> = pt
+            .fcu
+            .pool
+            .extra_slice(imp.methods)
+            .iter()
+            .copied()
+            .collect();
+        for raw_m in impl_methods {
+            let method = DeclId(raw_m);
+            let Some(meta) = pt.fcu.decls.meta(method) else {
+                continue;
+            };
+            if meta.flags.contains(DeclFlags::IS_SYNTHETIC) {
+                continue;
+            }
+            let mname = pt.fcu.pool.sym_str(meta.name);
+            if mname.starts_with("__") {
+                continue;
+            }
+            if !allowed_names.contains(&meta.name) {
+                let mname = mname.to_string();
+                let span = pt
+                    .fcu
+                    .decls
+                    .cold_diag
+                    .get(method.0)
+                    .map_or(fcu::SourceSpan::DUMMY, |d| d.span);
+                return Err(crate::sigs::sig_error(
+                    pt.fcu,
+                    AnalUnit::impl_header(impl_decl),
+                    meta.file,
+                    span,
+                    format!("method `{mname}` is not a member of trait `{trait_name}`"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Enforce side-effect freedom on `spec fn` bodies and `requires`/`ensures` contracts.
+    fn check_spec_and_contract_purity(
+        &self,
+        pt: &mut PerThread<'_>,
+        file_id: FileId,
+        body: &BodyIr,
+        fn_sig: &crate::hir_repr::OwnedFnSig,
+    ) -> ElabResult<()> {
+        if fn_sig.modifiers.is_spec && body.root.is_some() {
+            self.check_body_region_purity(pt, file_id, body, body.root, "spec function", false)?;
+        }
+        let pre_r = body.contracts.preconditions;
+        for &raw in &body.extra[pre_r.start as usize..pre_r.start as usize + pre_r.len as usize] {
+            self.check_body_region_purity(pt, file_id, body, ExprId(raw), "`requires` contract", true)?;
+        }
+        let post_r = body.contracts.postconditions;
+        for &raw in &body.extra[post_r.start as usize..post_r.start as usize + post_r.len as usize] {
+            self.check_body_region_purity(pt, file_id, body, ExprId(raw), "`ensures` contract", true)?;
+        }
+        if !fn_sig.modifiers.is_spec && body.header.flags.contains(BodyFlags::HAS_SPEC_OPS) {
+            for idx in 0..body.node_count() {
+                if let body_ir::ExprView::Predicate {
+                    kind: body_ir::PredicateKind::Require,
+                    role: None,
+                    condition,
+                } = body.expr_view(ExprId(idx as u32))
+                {
+                    self.check_body_region_purity(
+                        pt,
+                        file_id,
+                        body,
+                        condition,
+                        "`requires` contract",
+                        true,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_body_region_purity(
+        &self,
+        pt: &mut PerThread<'_>,
+        file_id: FileId,
+        body: &BodyIr,
+        entry: ExprId,
+        context: &str,
+        in_contract: bool,
+    ) -> ElabResult<()> {
+        use body_ir::ExprView;
+        if entry.is_none() {
+            return Ok(());
+        }
+        let param_count = (body.header.param_count as usize) + (body.header.env_param_count as usize);
+        let mut visited = vec![false; body.node_count()];
+        let mut stack: SmallVec<[ExprId; 32]> = smallvec::smallvec![entry];
+        let mut visited_decls = rustc_hash::FxHashSet::default();
+        let reject = |pt: &PerThread<'_>, e: ExprId, msg: String| {
+            let sp = body.span(e);
+            crate::sigs::sig_error(
+                pt.fcu,
+                pt.active_unit,
+                file_id,
+                fcu::SourceSpan::new(sp.start, sp.end),
+                msg,
+            )
+        };
+        while let Some(e) = stack.pop() {
+            if e.is_none() || e.index() >= body.node_count() || visited[e.index()] {
+                continue;
+            }
+            visited[e.index()] = true;
+            match body.expr_view(e) {
+                ExprView::WritePtr { .. } | ExprView::BitWritePtr { .. } => {
+                    return Err(reject(
+                        pt,
+                        e,
+                        format!("{context} cannot perform memory writes"),
+                    ));
+                }
+                ExprView::EffectRequest { .. } | ExprView::EffectRun { .. } => {
+                    return Err(reject(
+                        pt,
+                        e,
+                        format!("{context} cannot perform algebraic effects"),
+                    ));
+                }
+                ExprView::EmitDiagnostic(_) => {
+                    return Err(reject(
+                        pt,
+                        e,
+                        format!("{context} cannot emit diagnostics"),
+                    ));
+                }
+                ExprView::AssignLocal { root, value } => {
+                    if in_contract || root.index() < param_count {
+                        return Err(reject(
+                            pt,
+                            e,
+                            format!("{context} cannot mutate variables or parameters"),
+                        ));
+                    }
+                    stack.push(value);
+                }
+                ExprView::AssignPlace { place, value }
+                | ExprView::BitAssign { place, value, .. }
+                | ExprView::BitUpdate { place, value, .. } => {
+                    if in_contract || place.root.index() < param_count {
+                        return Err(reject(
+                            pt,
+                            e,
+                            format!("{context} cannot mutate external state"),
+                        ));
+                    }
+                    stack.push(value);
+                }
+                ExprView::Call {
+                    callee,
+                    arguments,
+                    env_arguments,
+                    ..
+                } => {
+                    if let Some(callee_decl) = direct_callee_decl_for_purity(body, callee) {
+                        visited_decls.clear();
+                        if self.callee_has_side_effect(pt, callee_decl, &mut visited_decls) {
+                            let cname = pt
+                                .fcu
+                                .decls
+                                .meta(callee_decl)
+                                .map(|m| pt.fcu.pool.sym_str(m.name).to_string())
+                                .unwrap_or_else(|| format!("fn#{}", callee_decl.0));
+                            return Err(reject(
+                                pt,
+                                e,
+                                format!(
+                                    "{context} cannot call impure function `{cname}` with side effects"
+                                ),
+                            ));
+                        }
+                    }
+                    stack.push(callee);
+                    stack.extend(arguments.iter().map(|a| a.value));
+                    stack.extend(env_arguments.iter());
+                }
+                ExprView::CallSimple { callee, arguments } => {
+                    if let Some(callee_decl) = direct_callee_decl_for_purity(body, callee) {
+                        visited_decls.clear();
+                        if self.callee_has_side_effect(pt, callee_decl, &mut visited_decls) {
+                            let cname = pt
+                                .fcu
+                                .decls
+                                .meta(callee_decl)
+                                .map(|m| pt.fcu.pool.sym_str(m.name).to_string())
+                                .unwrap_or_else(|| format!("fn#{}", callee_decl.0));
+                            return Err(reject(
+                                pt,
+                                e,
+                                format!(
+                                    "{context} cannot call impure function `{cname}` with side effects"
+                                ),
+                            ));
+                        }
+                    }
+                    stack.push(callee);
+                    stack.extend(arguments.iter());
+                }
+                ExprView::Block { statements, result }
+                | ExprView::CallPrep { statements, result } => {
+                    stack.push(result);
+                    stack.extend(statements.iter());
+                }
+                ExprView::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                } => {
+                    stack.extend([condition, then_branch, else_branch]);
+                }
+                ExprView::Match {
+                    value, arms_raw, ..
+                } => {
+                    stack.push(value);
+                    for arm in ExprView::match_arms(arms_raw) {
+                        stack.extend([arm.guard, arm.body]);
+                    }
+                }
+                ExprView::LetPattern {
+                    value,
+                    guard,
+                    otherwise,
+                    ..
+                } => {
+                    stack.extend([value, guard, otherwise]);
+                }
+                ExprView::Tuple(xs)
+                | ExprView::Array(xs)
+                | ExprView::AnonRecord(xs)
+                | ExprView::Record { fields: xs, .. }
+                | ExprView::Variant { fields: xs, .. }
+                | ExprView::MemViewUnion(xs) => stack.extend(xs.iter()),
+                ExprView::Discard(v)
+                | ExprView::Return(v)
+                | ExprView::Let { value: v, .. }
+                | ExprView::UnsafeScope(v)
+                | ExprView::Loop { body: v, .. }
+                | ExprView::OptionalPresent(v)
+                | ExprView::ErrorConvert { value: v, .. }
+                | ExprView::Field { value: v, .. }
+                | ExprView::AnonField { value: v, .. }
+                | ExprView::NamedField { value: v, .. }
+                | ExprView::ReadPtr(v)
+                | ExprView::AddressOf(v)
+                | ExprView::PtrField { pointer: v, .. }
+                | ExprView::PtrAnonField { pointer: v, .. }
+                | ExprView::IntNeg(v)
+                | ExprView::FloatNeg(v)
+                | ExprView::Not(v)
+                | ExprView::UnaryConv { operand: v, .. }
+                | ExprView::BitSlice { value: v, .. }
+                | ExprView::Predicate { condition: v, .. } => stack.push(v),
+                ExprView::IntBinary {
+                    left: a, right: b, ..
+                }
+                | ExprView::FloatBinary {
+                    left: a, right: b, ..
+                }
+                | ExprView::ScalarEq(a, b)
+                | ExprView::TemplateEq(a, b)
+                | ExprView::ScalarLe(a, b)
+                | ExprView::ScalarLt(a, b)
+                | ExprView::ScalarGt(a, b)
+                | ExprView::ScalarGe(a, b)
+                | ExprView::BitEq(a, b)
+                | ExprView::And(a, b)
+                | ExprView::Or(a, b)
+                | ExprView::BitIndex(a, b)
+                | ExprView::BitConcat(a, b) => stack.extend([a, b]),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn callee_has_side_effect(
+        &self,
+        pt: &mut PerThread<'_>,
+        callee: DeclId,
+        visited: &mut rustc_hash::FxHashSet<DeclId>,
+    ) -> bool {
+        if !visited.insert(callee) {
+            return false;
+        }
+        let Some(meta) = pt.fcu.decls.meta(callee) else {
+            return false;
+        };
+        if meta.flags.contains(DeclFlags::IS_SPEC) || meta.flags.contains(DeclFlags::IS_PURE) {
+            return false;
+        }
+        if let Some(sig_data) = pt.fcu.decls.sigs.get(callee.0) {
+            let (_, ret_ty) = unpack_fn_sig_types(&pt.fcu.pool, sig_data.sig);
+            if matches!(
+                pt.fcu.pool.view(ret_ty),
+                TermData::Computation { effects, .. } if !effects.is_empty()
+            ) {
+                return true;
+            }
+        }
+        let Some((callee_file, callee_item)) = self.load_decl_hir(pt.fcu, callee) else {
+            return false;
+        };
+        let (callee_sig, callee_body) = match &callee_item.kind {
+            OwnedItemKind::Fn(sig, body) => (sig, *body),
+            OwnedItemKind::FnDeclaration(sig) => (sig, crate::hir_repr::OwnedBodyId::NONE),
+            _ => return false,
+        };
+        if callee_sig.modifiers.is_spec || callee_sig.modifiers.is_pure {
+            return false;
+        }
+        for c in &callee_sig.clause_constraints {
+            match &c.kind {
+                OwnedClauseConstraintKind::OutcomeUnconditional(e) => {
+                    if !hir_outcome_is_readonly(&callee_file, *e) {
+                        return true;
+                    }
+                }
+                OwnedClauseConstraintKind::OutcomeCases(cases) => {
+                    if cases
+                        .iter()
+                        .any(|oc| !hir_outcome_is_readonly(&callee_file, oc.effect))
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !callee_body.is_none() {
+            let root = callee_file.body(callee_body).value;
+            if self.hir_expr_has_side_effect(pt, &callee_file, root, visited) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn hir_expr_has_side_effect(
+        &self,
+        pt: &mut PerThread<'_>,
+        file: &OwnedFileHir,
+        root: OwnedExprId,
+        visited: &mut rustc_hash::FxHashSet<DeclId>,
+    ) -> bool {
+        let mut stack = vec![root];
+        while let Some(eid) = stack.pop() {
+            if eid.is_none() {
+                continue;
+            }
+            match &file.expr(eid).kind {
+                OwnedExprKind::EffectRequest(_) => return true,
+                OwnedExprKind::Assign(lhs, rhs) | OwnedExprKind::AssignOp(_, lhs, rhs) => {
+                    if hir_place_is_external_mutation(pt.fcu, file, *lhs) {
+                        return true;
+                    }
+                    stack.push(*rhs);
+                }
+                OwnedExprKind::Application(callee, args)
+                | OwnedExprKind::ExtendedApplication(callee, args) => {
+                    if let Some(target) = crate::sigs::resolve_expr_to_decl(pt, file, *callee)
+                        && self.callee_has_side_effect(pt, target, visited)
+                    {
+                        return true;
+                    }
+                    stack.push(*callee);
+                    for a in args {
+                        stack.push(owned_arg_expr(a));
+                    }
+                }
+                OwnedExprKind::Block(b) | OwnedExprKind::UnsafeBlock(b) | OwnedExprKind::Loop(b) => {
+                    stack.extend(b.stmts.iter().copied());
+                    if let Some(e) = b.expr {
+                        stack.push(e);
+                    }
+                }
+                OwnedExprKind::If(c, then_b, else_e) => {
+                    stack.push(*c);
+                    stack.extend(then_b.stmts.iter().copied());
+                    if let Some(e) = then_b.expr {
+                        stack.push(e);
+                    }
+                    if let Some(e) = else_e {
+                        stack.push(*e);
+                    }
+                }
+                OwnedExprKind::When(arms) => {
+                    for arm in arms {
+                        if let Some(c) = arm.cond {
+                            stack.push(c);
+                        }
+                        stack.push(arm.body);
+                    }
+                }
+                OwnedExprKind::Match(scrut, arms) => {
+                    stack.push(*scrut);
+                    for arm in arms {
+                        if let Some(g) = arm.guard {
+                            stack.push(g);
+                        }
+                        stack.push(arm.body);
+                    }
+                }
+                OwnedExprKind::Let(ld) => {
+                    if let Some(i) = ld.init {
+                        stack.push(i);
+                    }
+                    if let Some(g) = ld.guard {
+                        stack.push(g);
+                    }
+                    if let Some(o) = ld.otherwise {
+                        stack.push(o);
+                    }
+                }
+                OwnedExprKind::Semi(e)
+                | OwnedExprKind::Unary(_, e)
+                | OwnedExprKind::Ref(e)
+                | OwnedExprKind::Deref(e)
+                | OwnedExprKind::MultiDeref(e)
+                | OwnedExprKind::DstDeref(e)
+                | OwnedExprKind::Projection(e, _)
+                | OwnedExprKind::OptionPropagate(e)
+                | OwnedExprKind::ErrorNew(e)
+                | OwnedExprKind::ErrorPropagate(e) => stack.push(*e),
+                OwnedExprKind::Return(opt) => {
+                    if let Some(e) = opt {
+                        stack.push(*e);
+                    }
+                }
+                OwnedExprKind::Binary(_, l, r) | OwnedExprKind::Cast(l, r) => {
+                    stack.push(*l);
+                    stack.push(*r);
+                }
+                OwnedExprKind::Index(base, args) => {
+                    stack.push(*base);
+                    for a in args {
+                        stack.push(owned_arg_expr(a));
+                    }
+                }
+                OwnedExprKind::Tuple(xs) | OwnedExprKind::List(xs) => {
+                    stack.extend(xs.iter().copied());
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
+fn owned_arg_expr(a: &crate::hir_repr::OwnedArg) -> OwnedExprId {
+    match a {
+        crate::hir_repr::OwnedArg::Positional(e)
+        | crate::hir_repr::OwnedArg::Named(_, e)
+        | crate::hir_repr::OwnedArg::Property(_, e)
+        | crate::hir_repr::OwnedArg::Expand(e)
+        | crate::hir_repr::OwnedArg::Implicit(e)
+        | crate::hir_repr::OwnedArg::PostLambda(e) => *e,
+    }
+}
+
+fn direct_callee_decl_for_purity(body: &BodyIr, callee: ExprId) -> Option<DeclId> {
+    if callee.is_none() || callee.index() >= body.node_count() {
+        return None;
+    }
+    match body.expr_view(callee) {
+        body_ir::ExprView::Function(d)
+        | body_ir::ExprView::FunctionInstance { declaration: d, .. }
+        | body_ir::ExprView::ComptimeFnInstance { declaration: d, .. }
+        | body_ir::ExprView::PlannedFnInstance { declaration: d, .. }
+        | body_ir::ExprView::TraitMethod { member: d, .. } => Some(d),
+        _ => None,
+    }
+}
+
+fn hir_outcome_is_readonly(file: &OwnedFileHir, expr: OwnedExprId) -> bool {
+    if expr.is_none() {
+        return true;
+    }
+    match &file.expr(expr).kind {
+        OwnedExprKind::Binary(_, l, r) => {
+            hir_outcome_is_readonly(file, *l) && hir_outcome_is_readonly(file, *r)
+        }
+        OwnedExprKind::Application(callee, _) | OwnedExprKind::ExtendedApplication(callee, _) => {
+            let name = match &file.expr(*callee).kind {
+                OwnedExprKind::UnresolvedIdent(n) => Some(n.as_str()),
+                OwnedExprKind::ResolvedDef { name, .. } => Some(name.as_str()),
+                OwnedExprKind::Path { segments, .. } => {
+                    segments.last().map(|s| s.name.as_str())
+                }
+                OwnedExprKind::Projection(_, n) => Some(n.as_str()),
+                _ => None,
+            };
+            matches!(name, Some("read" | "empty_effect"))
+        }
+        _ => false,
+    }
+}
+
+fn hir_place_is_external_mutation(fcu: &Fcu, file: &OwnedFileHir, mut lhs: OwnedExprId) -> bool {
+    while !lhs.is_none() {
+        match &file.expr(lhs).kind {
+            OwnedExprKind::Deref(_) | OwnedExprKind::MultiDeref(_) | OwnedExprKind::DstDeref(_) => {
+                return true;
+            }
+            OwnedExprKind::ResolvedDef { def_id, .. } => {
+                let is_static = file
+                    .def_to_decl
+                    .get(def_id)
+                    .and_then(|&d| fcu.decls.meta(d))
+                    .is_some_and(|m| m.kind == fcu::DeclKind::Static);
+                return is_static;
+            }
+            OwnedExprKind::Path { res: Some(def_id), .. } => {
+                let is_static = file
+                    .def_to_decl
+                    .get(def_id)
+                    .and_then(|&d| fcu.decls.meta(d))
+                    .is_some_and(|m| m.kind == fcu::DeclKind::Static);
+                return is_static;
+            }
+            OwnedExprKind::Projection(base, _) | OwnedExprKind::Index(base, _) => {
+                lhs = *base;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn is_valid_decreases_measure_ty(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
+    if depth > 16 || ty == TermId::ANY_TYPE || ty == TermId::NEVER {
+        return true;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Primitive(p) => matches!(
+            p,
+            semantic_pool::Primitive::Integer
+                | semantic_pool::Primitive::I8
+                | semantic_pool::Primitive::I16
+                | semantic_pool::Primitive::I32
+                | semantic_pool::Primitive::I64
+                | semantic_pool::Primitive::I128
+                | semantic_pool::Primitive::U8
+                | semantic_pool::Primitive::U16
+                | semantic_pool::Primitive::U32
+                | semantic_pool::Primitive::U64
+                | semantic_pool::Primitive::U128
+                | semantic_pool::Primitive::Isize
+                | semantic_pool::Primitive::Usize
+                | semantic_pool::Primitive::SizedInt { .. }
+                | semantic_pool::Primitive::Never
+        ),
+        TermData::Tuple(elems) => elems
+            .iter()
+            .all(|&e| is_valid_decreases_measure_ty(fcu, e, depth + 1)),
+        TermData::NormalForm { head, args, .. } if Some(head) == fcu.protocols.tuple_nf_decl => {
+            args.iter().all(|&a| match fcu.pool.view(a) {
+                TermData::ValTuple(elems) => elems
+                    .iter()
+                    .all(|&e| is_valid_decreases_measure_ty(fcu, e, depth + 1)),
+                _ => is_valid_decreases_measure_ty(fcu, a, depth + 1),
+            })
+        }
+        TermData::RefinedTrait { base, .. }
+        | TermData::RefinedCallback { base, .. }
+        | TermData::TypeCore { body: base, .. } => {
+            is_valid_decreases_measure_ty(fcu, base, depth + 1)
+        }
+        TermData::Rigid { .. }
+        | TermData::Bound { .. }
+        | TermData::Hole { .. }
+        | TermData::DomainMarker(semantic_pool::DomainMarker::Any) => true,
+        _ => false,
     }
 }
 

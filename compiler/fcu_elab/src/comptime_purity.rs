@@ -198,6 +198,64 @@ struct ClosureSite {
 
 type Bindings = FxHashMap<LocalIdx, ExprId>;
 
+fn collect_pattern_bindings(
+    body: &BodyIr,
+    pat: body_ir::PatId,
+    value: ExprId,
+    bindings: &mut Bindings,
+) {
+    if pat.is_none() || value.is_none() {
+        return;
+    }
+    let unwrapped = source_expr(body, value, bindings);
+    match body.pat_view(pat) {
+        body_ir::PatView::Binding { local, inner } | body_ir::PatView::Observe { local, inner } => {
+            if !body
+                .local_meta(local)
+                .flags
+                .contains(body_ir::LocalFlags::MUTABLE)
+            {
+                bindings.insert(local, unwrapped);
+            }
+            if inner.is_some() {
+                collect_pattern_bindings(body, inner, unwrapped, bindings);
+            }
+        }
+        body_ir::PatView::Tuple(pats) => {
+            if let ExprView::Tuple(vals) = body.expr_view(unwrapped) {
+                for (p, v) in pats.iter().zip(vals.iter()) {
+                    collect_pattern_bindings(body, p, v, bindings);
+                }
+            }
+        }
+        body_ir::PatView::Record { fields: pats, .. } => {
+            if let ExprView::Record { fields: vals, .. } = body.expr_view(unwrapped) {
+                for (p, v) in pats.iter().zip(vals.iter()) {
+                    collect_pattern_bindings(body, p, v, bindings);
+                }
+            }
+        }
+        body_ir::PatView::Variant { fields: pats, .. } => {
+            if let ExprView::Variant { fields: vals, .. } = body.expr_view(unwrapped) {
+                for (p, v) in pats.iter().zip(vals.iter()) {
+                    collect_pattern_bindings(body, p, v, bindings);
+                }
+            }
+        }
+        body_ir::PatView::OptionalPresent(inner) => {
+            if let ExprView::OptionalPresent(v) = body.expr_view(unwrapped) {
+                collect_pattern_bindings(body, inner, v, bindings);
+            }
+        }
+        body_ir::PatView::ErrorResult { inner, .. } => {
+            if let ExprView::ErrorConvert { value: v, .. } = body.expr_view(unwrapped) {
+                collect_pattern_bindings(body, inner, v, bindings);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn source_expr(body: &BodyIr, mut expr: ExprId, bindings: &Bindings) -> ExprId {
     // A capture initializer can follow its use in the arena. Bound the walk
     // by the number of nodes instead of assuming source-order expression ids.
@@ -592,6 +650,9 @@ impl Check<'_, '_> {
             {
                 bindings.insert(binding, value);
             }
+            if let LetPattern { pattern, value, .. } = node {
+                collect_pattern_bindings(body, pattern, value, &mut bindings);
+            }
             if let Closure { captures, .. } = node {
                 for capture in captures.iter() {
                     if capture.initializer.is_some()
@@ -705,7 +766,11 @@ impl Check<'_, '_> {
                     stack.push(callee);
                     stack.extend(arguments.iter());
                 }
-                Closure { captures, .. } => {
+                Closure {
+                    captures,
+                    body: closure_body,
+                    ..
+                } => {
                     for capture in captures.iter() {
                         let source = if capture.initializer.is_none() {
                             Some(capture.binding)
@@ -720,6 +785,19 @@ impl Check<'_, '_> {
                             );
                         }
                         stack.push(capture.initializer);
+                    }
+                    // A closure literal whose type promises purity (`PureFunction`) must have its
+                    // own body checked rather than being trusted by `promised(pool, ty)` at call
+                    // sites (even if stored in tuples/containers or returned without direct call).
+                    if closure_body.is_some() && promised(&self.pt.fcu.pool, body.ty(e).core) {
+                        self.demands.push(Demand {
+                            entry: Some(closure_body),
+                            depth: self.depth + 1,
+                            subst: subst.clone(),
+                            callee: body.header.decl,
+                            caller_receiver: receiver.is_some(),
+                            origin,
+                        });
                     }
                 }
                 Block { statements, result } | CallPrep { statements, result } => {

@@ -144,6 +144,18 @@ pub fn elaborate_code_quote(
         }
     }
 
+    // Detect an explicit closed code type annotation `< |- R >` so we never silently
+    // capture outer runtime locals into a closed quote's `port_entries` or `capture_entries`.
+    let explicit_closed_expected = expected.is_some_and(|exp| {
+        let core = match elab.pool().view(exp.core) {
+            TermData::ErrorResult { result, .. } => result,
+            _ => exp.core,
+        };
+        matches!(
+            elab.pool().view(core),
+            TermData::CodeExpr { context, .. } if context.is_empty()
+        )
+    });
     // Mirror outer locals into `frag_builder` / `frag_locals` (preserving `LocalExtra` such as
     // `code_handle` and `comptime_const_val`, and registering `FragmentPortEntry` with
     // `default_caller_local` ONLY for outer runtime locals — never for standalone `comptime fn`
@@ -188,6 +200,14 @@ pub fn elaborate_code_quote(
         if shadowed {
             continue;
         }
+        let outer_extra = elab.locals.extra(LocalIdx(outer_idx as u32)).cloned();
+        let has_ct_or_code = !in_loop
+            && outer_extra
+                .as_ref()
+                .is_some_and(|ex| ex.comptime_const_val.is_some() || ex.code_handle.is_some());
+        if explicit_closed_expected && outer_idx < bridge_runtime_local_limit && !has_ct_or_code {
+            continue;
+        }
         let body_idx = frag_builder.push_local(body_ir::LocalMeta::new(
             slot.ty,
             slot.name,
@@ -206,11 +226,6 @@ pub fn elaborate_code_quote(
             fragment_local: body_idx,
             outer_local: LocalIdx(outer_idx as u32),
         });
-        let outer_extra = elab.locals.extra(LocalIdx(outer_idx as u32)).cloned();
-        let has_ct_or_code = !in_loop
-            && outer_extra
-                .as_ref()
-                .is_some_and(|ex| ex.comptime_const_val.is_some() || ex.code_handle.is_some());
         if let Some(mut ex) = outer_extra {
             if in_loop {
                 ex.code_handle = None;
@@ -218,7 +233,8 @@ pub fn elaborate_code_quote(
             }
             *frag_locals.extra_mut(tbl_idx) = ex;
         }
-        if outer_idx < bridge_runtime_local_limit
+        if !explicit_closed_expected
+            && outer_idx < bridge_runtime_local_limit
             && active_scope_outer[outer_idx]
             && !has_ct_or_code
             && slot.ty.core != TermId::ANY_TYPE
@@ -365,6 +381,54 @@ pub fn elaborate_code_quote(
         capture_outer_locals: capture_entries.into_boxed_slice(),
         ir: frag_ir,
     };
+
+    // Validate duplicate port names and recursively reject comptime-only types in runtime code
+    // interfaces before validating against `FcuComptimeHost`.
+    {
+        let mut seen_ports = rustc_hash::FxHashSet::default();
+        for &(port_sym, port_ty) in &code_ctx_pairs {
+            if !seen_ports.insert(port_sym) {
+                if !elab.undo.in_speculative_probe() {
+                    let pname = elab.pool().sym_str(port_sym).to_string();
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2401),
+                        format!("duplicate port `{pname}` in CMTT code type"),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+                return Err(ElabError::TransitiveFail);
+            }
+            if contains_comptime_only_type(elab.pt.fcu, port_ty, 0) {
+                if !elab.undo.in_speculative_probe() {
+                    let ty_desc = crate::type_display::format_term(elab.pt.fcu, port_ty);
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2401),
+                        format!(
+                            "CMTT runtime code interface cannot contain comptime-only type `{ty_desc}`"
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+                return Err(ElabError::TransitiveFail);
+            }
+        }
+        if contains_comptime_only_type(elab.pt.fcu, result_ty.core, 0) {
+            if !elab.undo.in_speculative_probe() {
+                let ty_desc = crate::type_display::format_term(elab.pt.fcu, result_ty.core);
+                let diag = elab.emit_error(
+                    span,
+                    Some(2401),
+                    format!(
+                        "CMTT runtime code interface cannot contain comptime-only type `{ty_desc}`"
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            return Err(ElabError::TransitiveFail);
+        }
+    }
 
     // Validate runtime storage interface directly on `FcuComptimeHost` (ZERO `nir::Package`!).
     {
@@ -1356,4 +1420,299 @@ pub(crate) fn fragment_contains_unsafe(
         }
     }
     false
+}
+
+/// Recursively checks whether `ty` is or contains a comptime-only type (`Object`, `Symbol`,
+/// `Type`, `meta.List<T>`, `CodeExpr`, `ComptimeFunction`, etc.) that cannot cross a CMTT
+/// runtime code interface.
+pub(crate) fn contains_comptime_only_type(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool {
+    if depth > 32 || ty == TermId::ANY_TYPE || ty == TermId::VOID || ty == TermId::UNIT {
+        return false;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Primitive(p) => p.is_comptime_only(),
+        TermData::DomainMarker(d) => d != semantic_pool::DomainMarker::Any,
+        TermData::ComptimeFunction(_)
+        | TermData::NormalFormFunction { .. }
+        | TermData::CodeExpr { .. }
+        | TermData::CodePattern { .. } => true,
+        TermData::Optional(inner)
+        | TermData::Pointer(inner)
+        | TermData::Lift(inner)
+        | TermData::UnsafeFunction(inner)
+        | TermData::PureFunction(inner)
+        | TermData::AbiFunction { inner, .. }
+        | TermData::RefinedTrait { base: inner, .. }
+        | TermData::RefinedCallback { base: inner, .. }
+        | TermData::TypeCore { body: inner, .. }
+        | TermData::DeferredErrorResult { result: inner, .. }
+        | TermData::Computation { result: inner, .. } => {
+            contains_comptime_only_type(fcu, inner, depth + 1)
+        }
+        TermData::ErrorResult { errors, result } => {
+            contains_comptime_only_type(fcu, result, depth + 1)
+                || errors
+                    .iter()
+                    .any(|&e| contains_comptime_only_type(fcu, e, depth + 1))
+        }
+        TermData::Tuple(elems) | TermData::ValTuple(elems) => elems
+            .iter()
+            .any(|&e| contains_comptime_only_type(fcu, e, depth + 1)),
+        TermData::Record(fields) => fields
+            .iter()
+            .any(|&(_, fty)| contains_comptime_only_type(fcu, fty, depth + 1)),
+        TermData::Function { params, result } => {
+            contains_comptime_only_type(fcu, result, depth + 1)
+                || params
+                    .iter()
+                    .any(|p| contains_comptime_only_type(fcu, p.ty, depth + 1))
+        }
+        TermData::Closure {
+            environment,
+            signature,
+        } => {
+            contains_comptime_only_type(fcu, signature, depth + 1)
+                || environment
+                    .iter()
+                    .any(|&e| contains_comptime_only_type(fcu, e, depth + 1))
+        }
+        TermData::ContextualClosure { context, signature } => {
+            contains_comptime_only_type(fcu, context, depth + 1)
+                || contains_comptime_only_type(fcu, signature, depth + 1)
+        }
+        TermData::Nominal { decl, args } => {
+            if fcu
+                .decls
+                .nominals
+                .get(decl.0)
+                .is_some_and(|hdr| hdr.is_comptime_only)
+                || fcu.cold_meta.decl_path(decl).is_some_and(|p| {
+                    p.starts_with("meta.")
+                        && !p.ends_with(".SourceSpan")
+                        && !p.ends_with(".CallerLocation")
+                        && !p.ends_with(".StructInit")
+                        && !p.ends_with(".InPlaceStructInit")
+                        && !p.ends_with(".TupleInit")
+                        && !p.ends_with(".VariantInit")
+                })
+            {
+                return true;
+            }
+            args.iter()
+                .any(|&a| contains_comptime_only_type(fcu, a, depth + 1))
+        }
+        TermData::NormalForm { head, args, .. } => {
+            if fcu
+                .cold_meta
+                .decl_path(head)
+                .is_some_and(|p| p.starts_with("meta."))
+            {
+                return true;
+            }
+            args.iter()
+                .any(|&a| contains_comptime_only_type(fcu, a, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+fn validate_cmtt_code_types_walk(
+    fcu: &fcu::Fcu,
+    unit: fcu::AnalUnit,
+    file_id: fcu::FileId,
+    span: SourceSpan,
+    term: TermId,
+    visited: &mut rustc_hash::FxHashSet<TermId>,
+    depth: u32,
+) -> ElabResult<()> {
+    if depth > 48 || !visited.insert(term) {
+        return Ok(());
+    }
+    match fcu.pool.view(term) {
+        TermData::CodeExpr { context, result } => {
+            let mut seen = rustc_hash::FxHashSet::default();
+            for &(sym, ty) in &context {
+                if !seen.insert(sym) {
+                    let pname = fcu.pool.sym_str(sym);
+                    return Err(crate::sigs::sig_error(
+                        fcu,
+                        unit,
+                        file_id,
+                        span,
+                        format!("duplicate port `{pname}` in CMTT code type"),
+                    ));
+                }
+                if contains_comptime_only_type(fcu, ty, 0) {
+                    let ty_desc = crate::type_display::format_term(fcu, ty);
+                    return Err(crate::sigs::sig_error(
+                        fcu,
+                        unit,
+                        file_id,
+                        span,
+                        format!(
+                            "CMTT runtime code interface cannot contain comptime-only type `{ty_desc}`"
+                        ),
+                    ));
+                }
+            }
+            if contains_comptime_only_type(fcu, result, 0) {
+                let ty_desc = crate::type_display::format_term(fcu, result);
+                return Err(crate::sigs::sig_error(
+                    fcu,
+                    unit,
+                    file_id,
+                    span,
+                    format!(
+                        "CMTT runtime code interface cannot contain comptime-only type `{ty_desc}`"
+                    ),
+                ));
+            }
+        }
+        TermData::CodePattern { subject, context } => {
+            if contains_comptime_only_type(fcu, subject, 0) {
+                let ty_desc = crate::type_display::format_term(fcu, subject);
+                return Err(crate::sigs::sig_error(
+                    fcu,
+                    unit,
+                    file_id,
+                    span,
+                    format!(
+                        "CMTT runtime code interface cannot contain comptime-only type `{ty_desc}`"
+                    ),
+                ));
+            }
+            let mut seen = rustc_hash::FxHashSet::default();
+            for &(sym, ty) in &context {
+                if !seen.insert(sym) {
+                    let pname = fcu.pool.sym_str(sym);
+                    return Err(crate::sigs::sig_error(
+                        fcu,
+                        unit,
+                        file_id,
+                        span,
+                        format!("duplicate port `{pname}` in CMTT code pattern type"),
+                    ));
+                }
+                if contains_comptime_only_type(fcu, ty, 0) {
+                    let ty_desc = crate::type_display::format_term(fcu, ty);
+                    return Err(crate::sigs::sig_error(
+                        fcu,
+                        unit,
+                        file_id,
+                        span,
+                        format!(
+                            "CMTT runtime code interface cannot contain comptime-only type `{ty_desc}`"
+                        ),
+                    ));
+                }
+            }
+        }
+        TermData::Optional(inner)
+        | TermData::Pointer(inner)
+        | TermData::Lift(inner)
+        | TermData::ComptimeFunction(inner)
+        | TermData::UnsafeFunction(inner)
+        | TermData::PureFunction(inner)
+        | TermData::AbiFunction { inner, .. }
+        | TermData::NormalFormFunction { inner, .. }
+        | TermData::RefinedTrait { base: inner, .. }
+        | TermData::RefinedCallback { base: inner, .. }
+        | TermData::TypeCore { body: inner, .. }
+        | TermData::DeferredErrorResult { result: inner, .. }
+        | TermData::Computation { result: inner, .. } => {
+            validate_cmtt_code_types_walk(fcu, unit, file_id, span, inner, visited, depth + 1)?;
+        }
+        TermData::ErrorResult { errors, result } => {
+            validate_cmtt_code_types_walk(fcu, unit, file_id, span, result, visited, depth + 1)?;
+            for e in errors {
+                validate_cmtt_code_types_walk(fcu, unit, file_id, span, e, visited, depth + 1)?;
+            }
+        }
+        TermData::Function { params, result } => {
+            for p in params {
+                validate_cmtt_code_types_walk(fcu, unit, file_id, span, p.ty, visited, depth + 1)?;
+            }
+            validate_cmtt_code_types_walk(fcu, unit, file_id, span, result, visited, depth + 1)?;
+        }
+        TermData::Closure {
+            environment,
+            signature,
+        } => {
+            for e in environment {
+                validate_cmtt_code_types_walk(fcu, unit, file_id, span, e, visited, depth + 1)?;
+            }
+            validate_cmtt_code_types_walk(fcu, unit, file_id, span, signature, visited, depth + 1)?;
+        }
+        TermData::ContextualClosure { context, signature } => {
+            validate_cmtt_code_types_walk(fcu, unit, file_id, span, context, visited, depth + 1)?;
+            validate_cmtt_code_types_walk(fcu, unit, file_id, span, signature, visited, depth + 1)?;
+        }
+        TermData::Tuple(elems) | TermData::ValTuple(elems) => {
+            for e in elems {
+                validate_cmtt_code_types_walk(fcu, unit, file_id, span, e, visited, depth + 1)?;
+            }
+        }
+        TermData::Record(fields) => {
+            for (_, fty) in fields {
+                validate_cmtt_code_types_walk(fcu, unit, file_id, span, fty, visited, depth + 1)?;
+            }
+        }
+        TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => {
+            for a in args {
+                validate_cmtt_code_types_walk(fcu, unit, file_id, span, a, visited, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_cmtt_types_in_decl_sig(pt: &PerThread<'_>, decl: DeclId) -> ElabResult<()> {
+    let Some(sig) = pt.fcu.decls.sigs.get(decl.0) else {
+        return Ok(());
+    };
+    let Some(meta) = pt.fcu.decls.meta(decl) else {
+        return Ok(());
+    };
+    let span = pt
+        .fcu
+        .decls
+        .cold_diag
+        .get(decl.0)
+        .map_or(SourceSpan::DUMMY, |d| d.span);
+    let mut visited = rustc_hash::FxHashSet::default();
+    validate_cmtt_code_types_walk(
+        pt.fcu,
+        pt.active_unit,
+        meta.file,
+        span,
+        sig.sig,
+        &mut visited,
+        0,
+    )
+}
+
+pub(crate) fn validate_cmtt_types_in_alias(pt: &PerThread<'_>, decl: DeclId) -> ElabResult<()> {
+    let Some(alias) = pt.fcu.decls.aliases.get(decl.0) else {
+        return Ok(());
+    };
+    let Some(meta) = pt.fcu.decls.meta(decl) else {
+        return Ok(());
+    };
+    let span = pt
+        .fcu
+        .decls
+        .cold_diag
+        .get(decl.0)
+        .map_or(SourceSpan::DUMMY, |d| d.span);
+    let mut visited = rustc_hash::FxHashSet::default();
+    validate_cmtt_code_types_walk(
+        pt.fcu,
+        pt.active_unit,
+        meta.file,
+        span,
+        alias.target_ty,
+        &mut visited,
+        0,
+    )
 }

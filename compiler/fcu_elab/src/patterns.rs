@@ -256,7 +256,7 @@ impl MatchViewCollector {
         if let Some(&id) = self.case_key_to_id.get(&map_key) {
             return id;
         }
-        let id = self.case_views.len() as u32;
+        let id = (self.case_views.len() as u32) & 0x0FFF_FFFF;
         self.case_key_to_id.insert(map_key, id);
         self.case_views.push(CollectedCaseView {
             id,
@@ -2218,41 +2218,42 @@ fn elaborate_pattern_input(
                     }
                 }
             }
-            // Partial move out of a `Drop` struct or enum using `...`, or out of a custom-`Drop`
-            // enum variant (Issue 0097), is forbidden unless every bound field is `Copy`.
-            // Full struct destructuring without `...` on a custom-`Drop` struct flows into
-            // `fcu_verify::affine_cleanup` so `Drop.drop(*self)` field accesses are checked (`E7408`)
-            // and user `Drop` executes per `docs/resource-management/drop-elaboration.md:117-136`.
-            if *has_rest || is_enum {
-                if let TermData::Nominal { .. } = elab.pool().view(scrutinee_ty.core) {
-                    let has_drop = elab.pt.fcu.protocols.drop_trait.is_some_and(|dt| {
-                        elab.pt
-                            .ensure_trait_impl_headers_for_term(dt, scrutinee_ty.core, exec);
-                        elab.pt.fcu.type_satisfies_trait_impl(dt, scrutinee_ty.core)
-                    });
-                    if has_drop {
-                        for fp in fields {
-                            if matches!(file.pat(fp.pat).kind, OwnedPatternKind::Wild) {
-                                continue;
-                            }
-                            if let Some(&(_, fc)) =
-                                ordered_fields.iter().find(|(n, _)| n == &fp.name)
-                            {
-                                if crate::exprs::is_type_provably_non_copy(exec, elab, fc) {
-                                    let msg = if *has_rest {
-                                        format!(
-                                            "cannot partially move non-Copy field `{}` out of a `Drop` type using `...`",
-                                            fp.name
-                                        )
-                                    } else {
-                                        format!(
-                                            "cannot partially move non-Copy field `{}` out of `Drop` enum variant `{vname}`",
-                                            fp.name
-                                        )
-                                    };
-                                    let diag = elab.emit_error(pat.span, Some(2236), msg);
-                                    return Err(ElabError::Failed(diag));
-                                }
+            // Moving a non-Copy field (directly or nested) out of a custom-`Drop` struct or enum
+            // by value is forbidden (`E2236`), because `Drop.drop(*self)` requires the aggregate
+            // to remain intact and partial moves would either leak `Drop` or double-drop the field.
+            if let TermData::Nominal { .. } = elab.pool().view(scrutinee_ty.core) {
+                let has_drop = elab.pt.fcu.protocols.drop_trait.is_some_and(|dt| {
+                    elab.pt
+                        .ensure_trait_impl_headers_for_term(dt, scrutinee_ty.core, exec);
+                    elab.pt.fcu.type_satisfies_trait_impl(dt, scrutinee_ty.core)
+                });
+                if has_drop {
+                    for fp in fields {
+                        if !pattern_moves_by_value(file, fp.pat, 0) {
+                            continue;
+                        }
+                        if let Some(&(_, fc)) =
+                            ordered_fields.iter().find(|(n, _)| n == &fp.name)
+                        {
+                            if crate::exprs::is_type_provably_non_copy(exec, elab, fc) {
+                                let msg = if *has_rest {
+                                    format!(
+                                        "cannot partially move non-Copy field `{}` out of a `Drop` type using `...`",
+                                        fp.name
+                                    )
+                                } else if is_enum {
+                                    format!(
+                                        "cannot partially move non-Copy field `{}` out of `Drop` enum variant `{vname}`",
+                                        fp.name
+                                    )
+                                } else {
+                                    format!(
+                                        "cannot move non-Copy field `{}` out of `Drop` struct by value",
+                                        fp.name
+                                    )
+                                };
+                                let diag = elab.emit_error(pat.span, Some(2236), msg);
+                                return Err(ElabError::Failed(diag));
                             }
                         }
                     }
@@ -4006,7 +4007,7 @@ fn negate_pa_pattern(inner: &PaPattern, pat_id_raw: u32) -> PaPattern {
             }
             match alts.len() {
                 0 => PaPattern::Case {
-                    id: (pat_id_raw & 0x7FFF_FFFF) | 0x8000_0000,
+                    id: 0x2000_0000 | (pat_id_raw & 0x0FFF_FFFF),
                     is_predicate: true,
                     payload_ty: None,
                     payload: Box::new(PaPattern::Wild),
@@ -4031,7 +4032,7 @@ fn negate_pa_pattern(inner: &PaPattern, pat_id_raw: u32) -> PaPattern {
             }
             match alts.len() {
                 0 => PaPattern::Case {
-                    id: (pat_id_raw & 0x7FFF_FFFF) | 0x8000_0000,
+                    id: 0x2000_0000 | (pat_id_raw & 0x0FFF_FFFF),
                     is_predicate: true,
                     payload_ty: None,
                     payload: Box::new(PaPattern::Wild),
@@ -4066,7 +4067,7 @@ fn negate_pa_pattern(inner: &PaPattern, pat_id_raw: u32) -> PaPattern {
             }
             match alts.len() {
                 0 => PaPattern::Case {
-                    id: (pat_id_raw & 0x7FFF_FFFF) | 0x8000_0000,
+                    id: 0x2000_0000 | (pat_id_raw & 0x0FFF_FFFF),
                     is_predicate: true,
                     payload_ty: None,
                     payload: Box::new(PaPattern::Wild),
@@ -4079,14 +4080,14 @@ fn negate_pa_pattern(inner: &PaPattern, pat_id_raw: u32) -> PaPattern {
             id,
             is_predicate: true,
             ..
-        } => PaPattern::Case {
+        } if (*id & 0x7000_0000) == 0 => PaPattern::Case {
             id: *id ^ 0x8000_0000,
             is_predicate: true,
             payload_ty: None,
             payload: Box::new(PaPattern::Wild),
         },
         _ => PaPattern::Case {
-            id: (pat_id_raw & 0x7FFF_FFFF) | 0x8000_0000,
+            id: 0x2000_0000 | (pat_id_raw & 0x0FFF_FFFF),
             is_predicate: true,
             payload_ty: None,
             payload: Box::new(PaPattern::Wild),
@@ -4119,6 +4120,55 @@ fn pa_pattern_has_synthetic_splice(p: &PaPattern) -> bool {
             VariantPayloadPattern::Record(fs) => fs.values().any(pa_pattern_has_synthetic_splice),
         },
         _ => false,
+    }
+}
+
+fn pattern_moves_by_value(file: &OwnedFileHir, pat_id: OwnedPatId, depth: u32) -> bool {
+    if pat_id.is_none() || depth > 32 {
+        return false;
+    }
+    match &file.pat(pat_id).kind {
+        OwnedPatternKind::Wild
+        | OwnedPatternKind::OptionNull
+        | OwnedPatternKind::Const(_)
+        | OwnedPatternKind::Comptime(_)
+        | OwnedPatternKind::Range { .. }
+        | OwnedPatternKind::Ref(_)
+        | OwnedPatternKind::Invalid => false,
+        OwnedPatternKind::Binding { by_ref, sub, .. } => {
+            !*by_ref || sub.is_some_and(|s| pattern_moves_by_value(file, s, depth + 1))
+        }
+        OwnedPatternKind::Tuple(ps)
+        | OwnedPatternKind::Or(ps)
+        | OwnedPatternKind::AppTuple(_, ps) => ps
+            .iter()
+            .any(|&p| pattern_moves_by_value(file, p, depth + 1)),
+        OwnedPatternKind::Struct { fields, .. } | OwnedPatternKind::AppStruct(_, fields) => fields
+            .iter()
+            .any(|fp| pattern_moves_by_value(file, fp.pat, depth + 1)),
+        OwnedPatternKind::List { elems, rest } => {
+            elems
+                .iter()
+                .any(|&p| pattern_moves_by_value(file, p, depth + 1))
+                || rest.is_some_and(|r| pattern_moves_by_value(file, r, depth + 1))
+        }
+        OwnedPatternKind::OptionSome(inner)
+        | OwnedPatternKind::ErrorOk(inner)
+        | OwnedPatternKind::ErrorErr(inner)
+        | OwnedPatternKind::Not(inner)
+        | OwnedPatternKind::Projection(inner, _)
+        | OwnedPatternKind::Guard(inner, _)
+        | OwnedPatternKind::Typed(inner, _)
+        | OwnedPatternKind::HandlerBind(inner, _)
+        | OwnedPatternKind::Async(inner) => pattern_moves_by_value(file, *inner, depth + 1),
+        OwnedPatternKind::Then(a, _, b) | OwnedPatternKind::Concat(a, b) => {
+            pattern_moves_by_value(file, *a, depth + 1)
+                || pattern_moves_by_value(file, *b, depth + 1)
+        }
+        OwnedPatternKind::NormalForm { args, .. } => args
+            .iter()
+            .any(|(_, p)| pattern_moves_by_value(file, *p, depth + 1)),
+        OwnedPatternKind::BitVec { .. } | OwnedPatternKind::CodeSplice { .. } => true,
     }
 }
 
@@ -4383,6 +4433,7 @@ pub fn compile_match_plan_opts(
                 is_predicate: true,
                 ..
             } = &arm.pattern
+                && (*id & 0x7000_0000) == 0
             {
                 if pred_ids.contains(&(*id ^ 0x8000_0000)) {
                     found = true;
@@ -5546,8 +5597,7 @@ fn try_elaborate_case_view_pattern(
     Ok(Some(ElabPattern::approx(
         then_pat,
         PaPattern::Case {
-            id: 0x8000_0000
-                | (case_decl.0 & 0x3FFF_FFFF) ^ (span.start.wrapping_mul(31) & 0x3FFF_FFFF),
+            id: 0x3000_0000 | ((case_decl.0 ^ span.start.wrapping_mul(31)) & 0x0FFF_FFFF),
             is_predicate: true,
             payload_ty: None,
             payload: Box::new(PaPattern::Wild),
@@ -6793,7 +6843,7 @@ fn try_elaborate_list_pattern_view(
     Ok(Some(ElabPattern::approx(
         cur_pat,
         PaPattern::Case {
-            id: 0x8000_0000 | (pat_id.0 & 0x7FFF_FFFF),
+            id: 0x3000_0000 | (pat_id.0 & 0x0FFF_FFFF),
             is_predicate: true,
             payload_ty: None,
             payload: Box::new(PaPattern::Wild),
@@ -6957,7 +7007,7 @@ fn try_elaborate_range_pattern_view(
     Ok(Some(ElabPattern::approx(
         pat_ir,
         PaPattern::Case {
-            id: 0x8000_0000 | (pat_id.0 & 0x7FFF_FFFF),
+            id: 0x3000_0000 | (pat_id.0 & 0x0FFF_FFFF),
             is_predicate: true,
             payload_ty: None,
             payload: Box::new(PaPattern::Wild),
@@ -7170,7 +7220,7 @@ fn elaborate_concat_pattern_view(
     Ok(ElabPattern::approx(
         pat_ir,
         PaPattern::Case {
-            id: 0x8000_0000 | (pat_id.0 & 0x7FFF_FFFF),
+            id: 0x3000_0000 | (pat_id.0 & 0x0FFF_FFFF),
             is_predicate: true,
             payload_ty: None,
             payload: Box::new(PaPattern::Wild),
@@ -7438,7 +7488,7 @@ fn try_elaborate_struct_or_map_pattern_view(
     Ok(Some(ElabPattern::approx(
         cur_pat,
         PaPattern::Case {
-            id: 0x8000_0000 | (pat_id.0 & 0x7FFF_FFFF),
+            id: 0x3000_0000 | (pat_id.0 & 0x0FFF_FFFF),
             is_predicate: true,
             payload_ty: None,
             payload: Box::new(PaPattern::Wild),
@@ -7569,31 +7619,33 @@ fn elaborate_struct_payload_fields(
             }
         }
     }
-    if has_rest {
-        if let TermData::Nominal { .. } = elab.pool().view(view_ty.core) {
-            let has_drop = elab.pt.fcu.protocols.drop_trait.is_some_and(|dt| {
-                elab.pt
-                    .ensure_trait_impl_headers_for_term(dt, view_ty.core, exec);
-                elab.pt.fcu.type_satisfies_trait_impl(dt, view_ty.core)
-            });
-            if has_drop {
-                for fp in fields {
-                    if matches!(file.pat(fp.pat).kind, OwnedPatternKind::Wild) {
-                        continue;
-                    }
-                    if let Some(&(_, fc)) = ordered_fields.iter().find(|(n, _)| n == &fp.name)
-                        && crate::exprs::is_type_provably_non_copy(exec, elab, fc)
-                    {
-                        let diag = elab.emit_error(
-                            pat_span,
-                            Some(2236),
-                            format!(
-                                "cannot partially move non-Copy field `{}` out of a `Drop` type using `...`",
-                                fp.name
-                            ),
-                        );
-                        return Err(ElabError::Failed(diag));
-                    }
+    if let TermData::Nominal { .. } = elab.pool().view(view_ty.core) {
+        let has_drop = elab.pt.fcu.protocols.drop_trait.is_some_and(|dt| {
+            elab.pt
+                .ensure_trait_impl_headers_for_term(dt, view_ty.core, exec);
+            elab.pt.fcu.type_satisfies_trait_impl(dt, view_ty.core)
+        });
+        if has_drop {
+            for fp in fields {
+                if !pattern_moves_by_value(file, fp.pat, 0) {
+                    continue;
+                }
+                if let Some(&(_, fc)) = ordered_fields.iter().find(|(n, _)| n == &fp.name)
+                    && crate::exprs::is_type_provably_non_copy(exec, elab, fc)
+                {
+                    let msg = if has_rest {
+                        format!(
+                            "cannot partially move non-Copy field `{}` out of a `Drop` type using `...`",
+                            fp.name
+                        )
+                    } else {
+                        format!(
+                            "cannot move non-Copy field `{}` out of `Drop` struct by value",
+                            fp.name
+                        )
+                    };
+                    let diag = elab.emit_error(pat_span, Some(2236), msg);
+                    return Err(ElabError::Failed(diag));
                 }
             }
         }
@@ -7883,7 +7935,7 @@ fn try_elaborate_variant_pattern_view(
         return Ok(Some(ElabPattern::approx(
             cur_pat,
             PaPattern::Case {
-                id: 0x8000_0000 | (pat_id.0 & 0x7FFF_FFFF),
+                id: 0x3000_0000 | (pat_id.0 & 0x0FFF_FFFF),
                 is_predicate: true,
                 payload_ty: None,
                 payload: Box::new(PaPattern::Wild),
@@ -8053,7 +8105,7 @@ fn try_elaborate_variant_pattern_view(
     Ok(Some(ElabPattern::approx(
         cur_pat,
         PaPattern::Case {
-            id: 0x8000_0000 | (pat_id.0 & 0x7FFF_FFFF),
+            id: 0x3000_0000 | (pat_id.0 & 0x0FFF_FFFF),
             is_predicate: true,
             payload_ty: None,
             payload: Box::new(PaPattern::Wild),

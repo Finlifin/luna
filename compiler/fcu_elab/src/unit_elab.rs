@@ -131,6 +131,16 @@ impl HandledEffectEntry {
     }
 }
 
+/// Paired LIFO snapshot for unit-local fields saved by `begin_attempt` and restored by
+/// `rollback_attempt` / popped by `commit_attempt`.
+#[derive(Clone, Debug)]
+struct AttemptSnapshot {
+    uninit_locals: rustc_hash::FxHashSet<LocalIdx>,
+    handled_effect_ops_len: usize,
+    active_effect_mutated_locals_len: usize,
+    expected_return_ty: Option<TypeRef>,
+}
+
 /// Active template test body waiting to be spliced at `~<body>` inside the expanded template.
 #[derive(Clone, Debug)]
 pub struct ActiveTemplateBody {
@@ -248,6 +258,8 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
     pub expected_return_ty: Option<TypeRef>,
     /// Effect operation layers currently handled by enclosing `# { ... }` handlers.
     pub handled_effect_ops: Vec<HandledEffectEntry>,
+    /// Paired LIFO snapshots for `begin_attempt` / `rollback_attempt` / `commit_attempt`.
+    attempt_snapshots: Vec<AttemptSnapshot>,
     /// Clause parameters in scope for the current declaration: `(name, def_id, rigid_term, domain_ty)`.
     pub clause_scope: Vec<(SymId, Option<(u32, u32)>, TermId, TermId)>,
     /// Source declaration spans for rigid clause parameters `(rigid_term, name, span)`.
@@ -343,6 +355,7 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             match_view_collector: None,
             expected_return_ty: None,
             handled_effect_ops: Vec::new(),
+            attempt_snapshots: Vec::new(),
             clause_scope: Vec::new(),
             rigid_param_spans: Vec::new(),
             active_refinements: Vec::new(),
@@ -833,6 +846,12 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
     /// Capture an O(1) unit-local checkpoint for `AttemptMode::{Commit, Probe, RetainCode}`.
     pub fn begin_attempt(&mut self, mode: AttemptMode) -> UndoCheckpoint {
         let (prev_mode, prev_probe_depth) = self.undo.enter_mode(mode);
+        self.attempt_snapshots.push(AttemptSnapshot {
+            uninit_locals: self.uninit_locals.clone(),
+            handled_effect_ops_len: self.handled_effect_ops.len(),
+            active_effect_mutated_locals_len: self.active_effect_mutated_locals.len(),
+            expected_return_ty: self.expected_return_ty,
+        });
         UndoCheckpoint {
             log_pos: self.undo.log_pos(),
             inf_cp: self.inf.checkpoint(),
@@ -933,14 +952,38 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
                 .truncate(cp.address_taken_locals_len);
             self.pending_static_reads
                 .truncate(cp.pending_static_reads_len);
-            while self.code_store.len() > cp.code_store_len {
-                // `CodeStore` is append-only; clearing only if reset to 0, otherwise truncate via clone.
+            if self.code_store.len() > cp.code_store_len {
                 if cp.code_store_len == 0 {
                     self.code_store.clear();
-                    break;
+                } else {
+                    let mut trimmed = CodeStore::new();
+                    for idx in 0..cp.code_store_len {
+                        if let Ok(entry) =
+                            self.code_store.get(comptime_vm::CodeHandleId(idx as u32))
+                        {
+                            match entry {
+                                comptime_vm::CodeWitness::Expr(frag) => {
+                                    trimmed.insert_expr(std::sync::Arc::clone(frag));
+                                }
+                                comptime_vm::CodeWitness::Pattern(frag) => {
+                                    trimmed.insert_pattern(std::sync::Arc::clone(frag));
+                                }
+                            }
+                        }
+                    }
+                    self.code_store = trimmed;
                 }
-                break;
             }
+        }
+        if let Some(snap) = self.attempt_snapshots.pop() {
+            if !retain_body_code {
+                self.uninit_locals = snap.uninit_locals;
+            }
+            self.handled_effect_ops
+                .truncate(snap.handled_effect_ops_len);
+            self.active_effect_mutated_locals
+                .truncate(snap.active_effect_mutated_locals_len);
+            self.expected_return_ty = snap.expected_return_ty;
         }
         self.locals.name_scopes.truncate(cp.name_scopes_len);
         self.locals.scope_depth = cp.scope_depth;
@@ -975,6 +1018,7 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
 
     /// Commit an attempt checkpoint (0 cycles on `inf`/`ptc`/`body`/`slots`/`synth`).
     pub fn commit_attempt(&mut self, cp: UndoCheckpoint) {
+        self.attempt_snapshots.pop();
         self.inf.commit(cp.inf_cp);
         self.undo.restore_mode(cp.prev_mode, cp.prev_probe_depth);
         if self.undo.probe_depth() == 0 {

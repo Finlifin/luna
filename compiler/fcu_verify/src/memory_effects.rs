@@ -2013,6 +2013,9 @@ impl TwoGraphState {
                 top.push(local);
             }
         }
+        if let Some(slot) = self.consumed_locals.get_mut(local.index()) {
+            *slot = false;
+        }
         if let Some(&nid) = self.local_nodes.get(local.index()) {
             if let Some(node) = self.nodes.get_mut(nid.0 as usize) {
                 node.alive = AliveState::Alive;
@@ -2446,6 +2449,9 @@ struct MemoryVerifier<'a, 'fcu> {
         SmallVec<[u32; 4]>,
         u32,
     )>,
+    /// Stack of active handler arm `(arm_scope_depth, continuation_local)` entries for
+    /// enforcing `Linear` consumption (`E7409`) before `EffectResume` exits the arm.
+    active_handler_arm_scopes: Vec<(usize, Option<LocalIdx>)>,
     /// Nesting depth of `unsafe { ... }` blocks.
     unsafe_depth: u32,
     /// Suppress diagnostic emission during intermediate monotone loop fixed-point rounds.
@@ -3368,6 +3374,60 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         for (set, suspended) in &mut self.effect_comp_dep_sets {
             if *suspended {
                 insert_dep(set, dep.clone());
+            }
+        }
+    }
+
+    fn check_linear_locals_at_resume(&mut self, state: &TwoGraphState, resume_expr: ExprId) {
+        let Some((arm_scope_depth, k_local)) = self.active_handler_arm_scopes.last().copied() else {
+            return;
+        };
+        let start = arm_scope_depth.min(state.scopes.len());
+        for scope in state.scopes[start..].iter().rev() {
+            for &local in scope.iter().rev() {
+                if Some(local) == k_local {
+                    continue;
+                }
+                if state
+                    .consumed_locals
+                    .get(local.index())
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let Some(meta) = self.body.locals.get(local.index()) else {
+                    continue;
+                };
+                if meta.flags.contains(body_ir::LocalFlags::COMPTIME_REF) {
+                    continue;
+                }
+                if !self.pt.fcu.requires_exact_use(meta.ty.core, &[]) {
+                    continue;
+                }
+                if let Some(&nid) = state.local_nodes.get(local.index())
+                    && let Some(node) = state.nodes.get(nid.0 as usize)
+                    && node.alive != AliveState::Alive
+                {
+                    continue;
+                }
+                if !self.try_mark_reported(diag_code::LINEAR_NOT_CONSUMED, resume_expr, local.0) {
+                    continue;
+                }
+                let name = meta
+                    .name
+                    .get()
+                    .map(|s| format!("`{}`", self.pt.fcu.pool.sym_str(s)))
+                    .unwrap_or_else(|| format!("%{}", local.0));
+                self.emit_error_with_notes(
+                    resume_expr,
+                    None,
+                    diag_code::LINEAR_NOT_CONSUMED,
+                    format!(
+                        "`Linear` local {name} must be consumed exactly once before `resume` exits the handler arm"
+                    ),
+                    Vec::new(),
+                );
             }
         }
     }
@@ -10723,6 +10783,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             declared_reach_slots.clone(),
                             arm_pre_node_count,
                         ));
+                        self.active_handler_arm_scopes
+                            .push((pre_state.scopes.len(), k_local));
                         if arm.guard.is_some() {
                             self.eval_expr(&mut arm_state, arm.guard);
                         }
@@ -10919,6 +10981,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 }
                             }
                         }
+                        self.active_handler_arm_scopes.pop();
                         self.active_handler_arms.pop();
 
                         // Detect escape of handler arm parameters (or inner arm locals) into any
@@ -11147,10 +11210,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     *slot_deps = comp_deps.clone();
                                 }
                             }
+                            self.active_handler_arm_scopes
+                                .push((arm_base_state.scopes.len(), k_local));
                             if arm.guard.is_some() {
                                 self.eval_expr(&mut arm_state, arm.guard);
                             }
                             let arm_ret_deps = self.eval_expr(&mut arm_state, arm.body);
+                            self.active_handler_arm_scopes.pop();
                             let arm_diverged = arm_state.diverged;
                             if !arm_diverged {
                                 union_deps(&mut res, &arm_ret_deps);
@@ -11271,6 +11337,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             ExprView::EffectResume(computation) => {
                 let val_deps = self.eval_expr(state, computation);
                 self.check_handler_return_deps(state, &val_deps, computation);
+                if !state.diverged {
+                    self.check_linear_locals_at_resume(state, expr);
+                    state.diverged = true;
+                }
                 val_deps
             }
 
@@ -26965,6 +27035,7 @@ pub fn verify_memory_effects(
         effect_comp_dep_sets: Vec::new(),
         active_async_scopes: Vec::new(),
         active_handler_arms: Vec::new(),
+        active_handler_arm_scopes: Vec::new(),
         unsafe_depth: 0,
         suppress_loop_diags: false,
         expr_callable_borrows: FxHashMap::default(),
