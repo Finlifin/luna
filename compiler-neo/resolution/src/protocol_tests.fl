@@ -437,30 +437,64 @@ test witness_delivery_is_explicit_and_transactional {
 
 test recursive_requirements_have_shared_budget {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
-    let iface = id(2u32);
     let element = TermId.ty_u8;
     var index = ImplIndexBuilder.new();
-    let recursive = [ImplRequirement.satisfies(element, iface)];
-    let constraints = index.requirements(recursive.as_slice());
-    let e = ImplEntry {
-        impl_decl: id(8u32),
-        trait_decl: iface,
-        subject: element,
-        phase: .runtime,
-        constraints: constraints,
+    -- Self-recursive cycle is detected directly as `.cycle` (never spins until budget exhaustion).
+    let self_iface = id(2u32);
+    let self_req = [ImplRequirement.satisfies(element, self_iface)];
+    std.panic.assert(index.add(
+        0u32,
+        ImplEntry {
+            impl_decl: id(8u32),
+            trait_decl: self_iface,
+            subject: element,
+            phase: .runtime,
+            constraints: index.requirements(self_req.as_slice()),
+        },
+    ));
+    -- Deep non-cyclic chain shares a single fuel budget across nested requirements.
+    for i in 0u32..16u32 {
+        let iface = id(100u32 + i);
+        let decl = id(200u32 + i);
+        let req = [ImplRequirement.satisfies(element, id(100u32 + i + 1u32))];
+        std.panic.assert(index.add(
+            0u32,
+            ImplEntry {
+                impl_decl: decl,
+                trait_decl: iface,
+                subject: element,
+                phase: .runtime,
+                constraints: index.requirements(req.as_slice()),
+            },
+        ));
     }
-    std.panic.assert(index.add(0u32, e));
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
     let empty = Vec<TypeRef>.new();
+    let cyc =
+        select_trait_impl(
+            pt.ref,
+            ty(element),
+            self_iface,
+            empty.as_slice(),
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+            .fuel = 64u32,
+        );
+    std.panic.assert_eq(cyc, SelectOutcome.cycle);
+    std.panic.assert_eq(ptc.scope_depth(), 0u32);
+    std.panic.assert_eq(inf.meta_count(), 0usize);
+
     let hit =
         select_trait_impl(
             pt.ref,
             ty(element),
-            iface,
+            id(100u32),
             empty.as_slice(),
             .runtime_phase,
             overlay.ref,

@@ -31,6 +31,7 @@ fn checked_view(result: PatternOutcome) -> !ElabErr ?PatternViewWitness {
         .rejected(.budget_exceeded) => error ElabErr.BudgetExhausted,
         .rejected(.ambiguous { candidate_count: _ }) => error ElabErr.Ambiguous,
         .rejected(.unresolved_requirement(_))
+        or .rejected(.cycle)
         or .rejected(.blocked { wait_key: _, observed_gen: _, higher_precision_pending: _ }) =>
             error ElabErr.UnresolvedMandatoryObligation,
         _ => error ElabErr.InvalidPattern,
@@ -1746,7 +1747,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 },
             .budget_exceeded => return error ElabErr.BudgetExhausted,
             .ambiguous { candidate_count: _ } => return error ElabErr.Ambiguous,
-            .blocked { wait_key: _, observed_gen: _, higher_precision_pending: _ } =>
+            .cycle
+            or .blocked { wait_key: _, observed_gen: _, higher_precision_pending: _ } =>
                 return error ElabErr.UnresolvedMandatoryObligation,
             _ => return null,
         }

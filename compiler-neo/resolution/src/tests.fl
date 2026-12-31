@@ -1,5 +1,5 @@
 use overlay.{CallerAssumption, ImplOverlay, LocalImplEntry}
-use ptc.PtcSolver;
+use ptc.{PtcProp, PtcSolver}
 use solver.ResourceTraits;
 use std.prelude.*;
 
@@ -20,7 +20,14 @@ use luna_body_ir.{BodyIrBuilder, WitnessIdx}
 use luna_fcu.{BLANKET, Fcu, ImplEntry, ImplIndexBuilder, ImplRequirement, PerThread}
 use luna_pool.{InferenceArena, RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeRef}
 use precision.structural_precision;
-use solver.{SelectOutcome, select_infer_impl, select_trait_impl}
+use solver.{
+    NegativeBoundOutcome,
+    SelectOutcome,
+    prove_negative_trait_bound,
+    select_infer_impl,
+    select_trait_impl,
+    select_trait_impl_with_stats,
+}
 
 fn id(n: u32) -> DeclId = DeclId.new(n).unwrap();
 
@@ -890,4 +897,401 @@ test nested_function_parameters_cannot_escape_into_impl_arguments {
     std
         .panic
         .assert_eq(builder.ref.body.extra_slice()[slot.impl_subst.start_usize()].*, expected.raw_u32());
+}
+
+test shared_requirements_fit_a_linear_budget_and_rollback_their_trials {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    var index = ImplIndexBuilder.new();
+    for i in 0u32..50u32 {
+        let iface = id(100u32 + i);
+        let decl = id(200u32 + i);
+        if i < 2u32 {
+            let row = ImplEntry { impl_decl: decl, trait_decl: iface, subject: TermId.ty_u32, phase: .runtime }
+            std.panic.assert(index.add_for(pool, row));
+        } else {
+            let prev = 100u32 + (i / 2u32 - 1u32) * 2u32;
+            let reqs = [ImplRequirement.satisfies(t, id(prev)), ImplRequirement.satisfies(t, id(prev + 1u32))];
+            let clauses = index.requirements(reqs.as_slice());
+            let row = ImplEntry {
+                impl_decl: decl,
+                trait_decl: iface,
+                subject: t,
+                phase: .runtime,
+                params: 1u32,
+                constraints: clauses,
+            }
+            std.panic.assert(index.add(BLANKET, row));
+        }
+    }
+    unit.ref.impl_index.* = index.freeze();
+    var pt = PerThread<unit.ref>.new(0u16);
+    var inf = InferenceArena.new();
+    var ov = ImplOverlay.new();
+    var ptc = PtcSolver.new();
+    let args = Slice<TypeRef>.empty();
+    let subject = ty(TermId.ty_u32);
+    let mark = inf.checkpoint();
+    for limit in [8u32, 512u32, 8u32, 65536u32] {
+        let result =
+            select_trait_impl(
+                pt.ref,
+                subject,
+                id(148u32),
+                args,
+                .runtime_phase,
+                ov.ref,
+                inf.ref,
+                ptc.ref,
+                .fuel = limit,
+            );
+        if limit == 8u32 {
+            std.panic.assert(result matches .budget_exceeded);
+        } else {
+            std.panic.assert_eq(witness(result), id(248u32));
+        }
+        std.panic.assert_eq(inf.checkpoint(), mark);
+        std.panic.assert_eq(ptc.scope_depth(), 0u32);
+    }
+}
+
+test diamond_exact_expansions_edges_and_linear_fuel {
+    for depth in [1u32, 4u32, 8u32, 12u32, 24u32] {
+        var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+        let pool = unit.ref.pool;
+        let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+        var index = ImplIndexBuilder.new();
+        let total = (depth + 1u32) * 2u32;
+        for i in 0u32..total {
+            let iface = id(100u32 + i);
+            let decl = id(300u32 + i);
+            if i < 2u32 {
+                let row = ImplEntry { impl_decl: decl, trait_decl: iface, subject: TermId.ty_u32, phase: .runtime }
+                std.panic.assert(index.add_for(pool, row));
+            } else {
+                let prev = 100u32 + (i / 2u32 - 1u32) * 2u32;
+                let reqs = [ImplRequirement.satisfies(t, id(prev)), ImplRequirement.satisfies(t, id(prev + 1u32))];
+                let clauses = index.requirements(reqs.as_slice());
+                let row = ImplEntry {
+                    impl_decl: decl,
+                    trait_decl: iface,
+                    subject: t,
+                    phase: .runtime,
+                    params: 1u32,
+                    constraints: clauses,
+                }
+                std.panic.assert(index.add(BLANKET, row));
+            }
+        }
+        unit.ref.impl_index.* = index.freeze();
+        var pt = PerThread<unit.ref>.new(0u16);
+        var inf = InferenceArena.new();
+        var ov = ImplOverlay.new();
+        var ptc = PtcSolver.new();
+        let top_iface = id(100u32 + depth * 2u32);
+        let top_decl = id(300u32 + depth * 2u32);
+        let report =
+            select_trait_impl_with_stats(
+                pt.ref,
+                ty(TermId.ty_u32),
+                top_iface,
+                Slice<TypeRef>.empty(),
+                .runtime_phase,
+                ov.ref,
+                inf.ref,
+                ptc.ref,
+                .fuel = 4096u32,
+            );
+        std.panic.assert_eq(witness(report.outcome), top_decl);
+        let n = depth.as(usize);
+        std.panic.assert_eq(report.stats.unique_expansions, 2usize * n + 1usize);
+        std.panic.assert_eq(report.stats.dependency_edges, 4usize * n - 2usize);
+        std.panic.assert_eq(report.stats.scc_fixpoint_rounds, 0usize);
+        -- Strictly linear fuel in depth n (no quadratic PTC rescan and no exponential blowup).
+        std.panic.assert(report.fuel_used <= 32u32 * depth + 32u32);
+    }
+}
+
+test positive_recursion_with_exit_succeeds_in_both_rule_orders {
+    -- Exact SLG counterexample:
+    --   Q <- A & B
+    --   A <- B or C   (tested in BOTH branch orders!)
+    --   B <- A
+    --   C (fact)
+    for c_first in [false, true] {
+        var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+        let pool = unit.ref.pool;
+        var index = ImplIndexBuilder.new();
+        let tr_q = id(50u32);
+        let tr_a = id(51u32);
+        let tr_b = id(52u32);
+        let tr_c = id(53u32);
+        let imp_q = id(150u32);
+        let imp_a = id(151u32);
+        let imp_b = id(152u32);
+        let imp_c = id(153u32);
+
+        -- C (fact)
+        std.panic.assert(index.add_for(
+            pool,
+            ImplEntry { impl_decl: imp_c, trait_decl: tr_c, subject: TermId.ty_u32, phase: .runtime },
+        ));
+        -- B <- A
+        let req_b = [ImplRequirement.satisfies(TermId.ty_u32, tr_a)];
+        std.panic.assert(index.add_for(
+            pool,
+            ImplEntry {
+                impl_decl: imp_b,
+                trait_decl: tr_b,
+                subject: TermId.ty_u32,
+                phase: .runtime,
+                constraints: index.requirements(req_b.as_slice()),
+            },
+        ));
+        -- A <- B or C (or C or B)
+        let req_a = if c_first {
+            [
+                ImplRequirement.either(1u32, 1u32),
+                ImplRequirement.satisfies(TermId.ty_u32, tr_c),
+                ImplRequirement.satisfies(TermId.ty_u32, tr_b),
+            ]
+        } else {
+            [
+                ImplRequirement.either(1u32, 1u32),
+                ImplRequirement.satisfies(TermId.ty_u32, tr_b),
+                ImplRequirement.satisfies(TermId.ty_u32, tr_c),
+            ]
+        }
+        std.panic.assert(index.add_for(
+            pool,
+            ImplEntry {
+                impl_decl: imp_a,
+                trait_decl: tr_a,
+                subject: TermId.ty_u32,
+                phase: .runtime,
+                constraints: index.requirements(req_a.as_slice()),
+            },
+        ));
+        -- Q <- A & B
+        let req_q = [
+            ImplRequirement.satisfies(TermId.ty_u32, tr_a),
+            ImplRequirement.satisfies(TermId.ty_u32, tr_b),
+        ];
+        std.panic.assert(index.add_for(
+            pool,
+            ImplEntry {
+                impl_decl: imp_q,
+                trait_decl: tr_q,
+                subject: TermId.ty_u32,
+                phase: .runtime,
+                constraints: index.requirements(req_q.as_slice()),
+            },
+        ));
+        unit.ref.impl_index.* = index.freeze();
+
+        var pt = PerThread<unit.ref>.new(0u16);
+        var inf = InferenceArena.new();
+        var ov = ImplOverlay.new();
+        var ptc = PtcSolver.new();
+        let report =
+            select_trait_impl_with_stats(
+                pt.ref,
+                ty(TermId.ty_u32),
+                tr_q,
+                Slice<TypeRef>.empty(),
+                .runtime_phase,
+                ov.ref,
+                inf.ref,
+                ptc.ref,
+                .fuel = 1024u32,
+            );
+        std.panic.assert_eq(witness(report.outcome), imp_q);
+        if not c_first {
+            std.panic.assert(report.stats.scc_fixpoint_rounds >= 1usize);
+        }
+    }
+}
+
+test pure_cycle_without_exit_returns_cycle {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    var index = ImplIndexBuilder.new();
+    let tr_a = id(60u32);
+    let tr_b = id(61u32);
+    let req_a = [ImplRequirement.satisfies(TermId.ty_u32, tr_b)];
+    let req_b = [ImplRequirement.satisfies(TermId.ty_u32, tr_a)];
+    std.panic.assert(index.add_for(
+        pool,
+        ImplEntry {
+            impl_decl: id(160u32),
+            trait_decl: tr_a,
+            subject: TermId.ty_u32,
+            phase: .runtime,
+            constraints: index.requirements(req_a.as_slice()),
+        },
+    ));
+    std.panic.assert(index.add_for(
+        pool,
+        ImplEntry {
+            impl_decl: id(161u32),
+            trait_decl: tr_b,
+            subject: TermId.ty_u32,
+            phase: .runtime,
+            constraints: index.requirements(req_b.as_slice()),
+        },
+    ));
+    unit.ref.impl_index.* = index.freeze();
+
+    var pt = PerThread<unit.ref>.new(0u16);
+    var inf = InferenceArena.new();
+    var ov = ImplOverlay.new();
+    var ptc = PtcSolver.new();
+    let result =
+        select_trait_impl(
+            pt.ref,
+            ty(TermId.ty_u32),
+            tr_a,
+            Slice<TypeRef>.empty(),
+            .runtime_phase,
+            ov.ref,
+            inf.ref,
+            ptc.ref,
+            .fuel = 512u32,
+        );
+    std.panic.assert(result matches .cycle);
+}
+
+test derived_lemmas_preserve_external_epoch_while_external_facts_bump_it {
+    var ptc = PtcSolver.new();
+    let epoch0 = ptc.external_epoch();
+    let mark0 = ptc.checkpoint();
+    ptc.assume_derived(PtcProp.ty_eq(TermId.ty_u32, TermId.ty_u32));
+    std.panic.assert_eq(ptc.external_epoch(), epoch0);
+    ptc.rollback(mark0);
+    std.panic.assert_eq(ptc.external_epoch(), epoch0);
+
+    let mark1 = ptc.checkpoint();
+    ptc.assume(PtcProp.ty_eq(TermId.ty_u32, TermId.ty_i32));
+    std.panic.assert(ptc.external_epoch() > epoch0);
+    let epoch1 = ptc.external_epoch();
+    ptc.rollback(mark1);
+    std.panic.assert(ptc.external_epoch() > epoch1);
+}
+
+test open_world_negative_bound_distinguishes_closed_local_pair_from_open_and_symbolic {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let local_tr = unit.ref.decls.try_add().unwrap();
+    let local_ty = unit.ref.decls.try_add().unwrap();
+    let neg_tr = unit.ref.decls.try_add().unwrap();
+    let pos_tr = unit.ref.decls.try_add().unwrap();
+    let foreign_tr = id(9000u32);
+    let pool = unit.ref.pool;
+
+    let local_subj = pool.intern(RawTermTag.nominal_nullary, local_ty.raw_u32(), Slice<u32>.empty());
+    let bound_t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let sym_args = [bound_t];
+    let sym_wrap = pool.application(RawTermTag.nominal, local_ty, sym_args.as_slice());
+
+    var index = ImplIndexBuilder.new();
+    std.panic.assert(index.add_for(
+        pool,
+        ImplEntry {
+            impl_decl: id(400u32),
+            trait_decl: neg_tr,
+            subject: TermId.ty_u32,
+            phase: .runtime,
+            negative: true,
+        },
+    ));
+    std.panic.assert(index.add_for(
+        pool,
+        ImplEntry {
+            impl_decl: id(401u32),
+            trait_decl: pos_tr,
+            subject: local_subj,
+            phase: .runtime,
+        },
+    ));
+    unit.ref.impl_index.* = index.freeze();
+
+    var pt = PerThread<unit.ref>.new(0u16);
+    var inf = InferenceArena.new();
+    var ov = ImplOverlay.new();
+    var ptc = PtcSolver.new();
+
+    -- 1. Closed local orphan pair (both trait & concrete nominal owned locally) -> .proved
+    std.panic.assert_eq(
+        prove_negative_trait_bound(
+            pt.ref,
+            ty(local_subj),
+            local_tr,
+            Slice<TypeRef>.empty(),
+            .runtime_phase,
+            ov.ref,
+            inf.ref,
+            ptc.ref,
+        ),
+        NegativeBoundOutcome.proved,
+    );
+
+    -- 2. Foreign trait (not owned locally) without explicit `impl not` -> .unproved
+    std.panic.assert_eq(
+        prove_negative_trait_bound(
+            pt.ref,
+            ty(local_subj),
+            foreign_tr,
+            Slice<TypeRef>.empty(),
+            .runtime_phase,
+            ov.ref,
+            inf.ref,
+            ptc.ref,
+        ),
+        NegativeBoundOutcome.unproved,
+    );
+
+    -- 3. Symbolic subject Wrap<T> even in local package -> .unproved
+    std.panic.assert_eq(
+        prove_negative_trait_bound(
+            pt.ref,
+            ty(sym_wrap),
+            local_tr,
+            Slice<TypeRef>.empty(),
+            .runtime_phase,
+            ov.ref,
+            inf.ref,
+            ptc.ref,
+        ),
+        NegativeBoundOutcome.unproved,
+    );
+
+    -- 4. Explicit negative impl (`impl not neg_tr for u32`) -> .proved
+    std.panic.assert_eq(
+        prove_negative_trait_bound(
+            pt.ref,
+            ty(TermId.ty_u32),
+            neg_tr,
+            Slice<TypeRef>.empty(),
+            .runtime_phase,
+            ov.ref,
+            inf.ref,
+            ptc.ref,
+        ),
+        NegativeBoundOutcome.proved,
+    );
+
+    -- 5. Positive impl present -> .violated
+    std.panic.assert_eq(
+        prove_negative_trait_bound(
+            pt.ref,
+            ty(local_subj),
+            pos_tr,
+            Slice<TypeRef>.empty(),
+            .runtime_phase,
+            ov.ref,
+            inf.ref,
+            ptc.ref,
+        ),
+        NegativeBoundOutcome.violated,
+    );
 }

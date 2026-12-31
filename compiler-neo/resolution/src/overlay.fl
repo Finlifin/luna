@@ -65,7 +65,7 @@ pub struct OverlayMark {
     pub binding_len: usize,
 }
 
-derive Clone, Copy, Eq, Debug for OverlayMark;
+derive Clone, Copy, Eq, Hash, Debug for OverlayMark;
 
 -- A fresh declaration scope, kept only for one verification pass.
 -- No inference arena, trial state or value-level predicate crosses phases.

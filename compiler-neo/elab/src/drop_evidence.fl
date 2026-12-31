@@ -28,6 +28,7 @@ fn selection_reason(choice: SelectOutcome) -> str =
         .ambiguous { ... } => "several resource implementations have equal precision",
         .blocked { ... } => "a resource implementation depends on unresolved arguments",
         .no_matching_impl => "no matching destructor is visible",
+        .cycle => "resource selection encountered a cyclic trait dependency",
         .unresolved_requirement(_) => "an implementation requirement could not be proved",
         .invalid_image(_) => "the imported implementation is invalid",
         .invalid_witness(_) => "the destructor arguments do not match the runtime environment",

@@ -189,6 +189,7 @@ where
                     pending => {
                         return error pending while not (pending
                             matches .Pending(_, _)
+                            or .Failed(.cycle)
                             or .Failed(.unresolved_requirement(.unprovable)));
                         self.branch(lane, mid, stop, inputs, phase, depth + 1u32)! {
                             .Rejected => return error pending,
@@ -1086,6 +1087,7 @@ where
                     phase: required,
                 }
 
+                let has_external = self.ptc.*.has_external_facts();
                 let range = if arguments.is_empty() {
                     ExtraSlice.EMPTY
                 } else {
@@ -1161,11 +1163,20 @@ where
                     failure => return error TrialErr.Failed(failure),
                 }
 
-                proof
+                -- Only record derived trait lemmas into PTC when external assumptions
+                -- (such as type equalities) exist that can combine with them via EUF.
+                -- Without external facts, PTC has 0 assumptions (O(1) fragment check)
+                -- and GoalTable shares every proof in O(1) with linear fuel.
+                if has_external {
+                    self.ptc.*.assume_derived(proof)! {
+                        _ => return error TrialErr.Allocation,
+                    }
+                }
+                return;
             },
         }
 
-        self.ptc.*.assume(fact)! {
+        self.ptc.*.assume_derived(fact)! {
             _ => return error TrialErr.Allocation,
         }
     }

@@ -7,10 +7,12 @@ use luna_base.{DeclId, ExtraSlice, StagePhase}
 use luna_body_ir.{BodyErr, BodyIrBuilder, BodyWitnessRecord, RuntimeDelivery}
 use luna_fcu.{Fcu, FlimgErr, ImplEntry, ImplRequirement}
 use luna_pool.{InferenceArena, PoolLocal, TypeRef}
-use overlay.{Candidate, Candidates, ImplOverlay, WaitKey, abstract_head}
+use overlay.{Candidate, Candidates, ImplOverlay, OverlayMark, WaitKey, abstract_head}
 use precision.Shape;
 use ptc.PtcSolver;
-use solver.{NoNormalizer, SelectOutcome, TermNormalizer}
+use solver.{NoNormalizer, SearchStats, SelectOutcome, TermNormalizer}
+use std.collections.HashMap;
+use std.mem.AllocErr;
 use std.prelude.*;
 
 -- The canonical marker has no implementation body or dispatch target.
@@ -35,6 +37,237 @@ struct Selection {
     sources: ?Slice<RuntimeDelivery>,
 }
 
+{-
+    Each outer choose fixes the overlay, caller assumptions, normalizer and
+    inference snapshot. Within it, conjunction only adds proved consequences.
+    Keep the proof table outside candidate rollback, but never across outer
+    choices (resource case analysis may change the hypotheses between them).
+
+    Argument lists are interned by value. PTC argument ranges, inference
+    handles and installed BodyIr witness slots are invalid after rollback.
+-}
+struct ArgumentStep {
+    prefix: usize,
+    argument: TypeRef,
+}
+
+derive Clone, Copy, Eq, Hash for ArgumentStep;
+
+struct GoalKey {
+    subject: TypeRef,
+    trait_decl: DeclId,
+    phase: StagePhase,
+    arguments: usize,
+    classifying: bool,
+    bitwise_clone: bool,
+    external_epoch: u64,
+    overlay: OverlayMark,
+}
+
+derive Clone, Copy, Eq, Hash for GoalKey;
+
+struct StoredGoal {
+    key: GoalKey,
+    subject: TypeRef,
+    trait_decl: DeclId,
+    phase: StagePhase,
+    args: ExtraSlice,
+    classifying: bool,
+    bitwise_clone: bool,
+}
+
+derive Clone, Copy for StoredGoal;
+
+enum GoalEntryState {
+    active {
+        dfs_index: u32,
+        lowlink: u32,
+        answer: ?usize,
+        saw_unfinished_cycle: bool,
+        last_outcome: ?SelectOutcome,
+        last_entry: ?ImplEntry,
+    },
+    complete_selected(usize),
+    complete_failure(SelectOutcome, ?ImplEntry),
+}
+
+derive Clone, Copy for GoalEntryState;
+
+struct FrozenChoice {
+    witness: BodyWitnessRecord,
+    entry: ?ImplEntry,
+    inputs: ExtraSlice,
+}
+
+derive Clone, Copy for FrozenChoice;
+
+struct GoalTable {
+    arguments: HashMap<ArgumentStep, usize> = HashMap<ArgumentStep, usize>.new(),
+    goal_ids: HashMap<GoalKey, usize> = HashMap<GoalKey, usize>.new(),
+    goals: Vec<StoredGoal> = Vec<StoredGoal>.new(),
+    stored_args: Vec<TypeRef> = Vec<TypeRef>.new(),
+    states: Vec<GoalEntryState> = Vec<GoalEntryState>.new(),
+    scc_stack: Vec<usize> = Vec<usize>.new(),
+    call_stack: Vec<usize> = Vec<usize>.new(),
+    answers: Vec<FrozenChoice> = Vec<FrozenChoice>.new(),
+    inputs: Vec<TypeRef> = Vec<TypeRef>.new(),
+    next_dfs_index: u32 = 0u32,
+    stats: SearchStats = SearchStats {},
+}
+
+impl GoalTable {
+    fn reset(*self) {
+        self.arguments.clear();
+        self.goal_ids.clear();
+        self.goals.clear();
+        self.stored_args.clear();
+        self.states.clear();
+        self.scc_stack.clear();
+        self.call_stack.clear();
+        self.inputs.clear();
+        self.answers.clear();
+        self.next_dfs_index.* = 0u32;
+        self.stats.* = SearchStats {};
+    }
+
+    fn key(
+        *self,
+        q: Query,
+        classifying: bool,
+        bitwise_clone: bool,
+        external_epoch: u64,
+        overlay_mark: OverlayMark,
+    ) -> !AllocErr GoalKey {
+        var prefix = 0usize;
+        for i in 0usize..q.args.len() {
+            let step = ArgumentStep { prefix: prefix, argument: q.args[i].* }
+            if self.arguments.get(step) is known? do {
+                prefix = known;
+            } else {
+                prefix = self.arguments.len() + 1usize;
+                let _ = self.arguments.try_insert(step, prefix)!;
+            }
+        }
+        GoalKey {
+            subject: q.subject,
+            trait_decl: q.trait_decl,
+            phase: q.phase,
+            arguments: prefix,
+            classifying: classifying,
+            bitwise_clone: bitwise_clone,
+            external_epoch: external_epoch,
+            overlay: overlay_mark,
+        }
+    }
+
+    fn freeze_answer(*self, answer: *Choice) -> !AllocErr ?usize {
+        let .selected(witness) = answer.outcome.* else { return null; }
+        let range? = ExtraSlice.from_range(self.inputs.len(), answer.inputs.len()) else { return null; }
+        let index = self.answers.len();
+        self.inputs.try_extend_from_slice(answer.inputs.as_slice())!;
+        self.answers.try_push(FrozenChoice { witness: witness, entry: answer.entry.*, inputs: range })!;
+        index
+    }
+
+    fn replay(*self, index: usize) -> Choice {
+        let answer = self.answers.get(index).unwrap();
+        var inputs = Vec<TypeRef>.new();
+        for i in answer.inputs.start_usize()..answer.inputs.end_usize() {
+            inputs.try_push(self.inputs.get(i).unwrap())! {
+                _ => return Choice.failure(.allocation_failed),
+            }
+        }
+        Choice { outcome: .selected(answer.witness), entry: answer.entry, inputs: inputs }
+    }
+
+    fn scc_position(*self, gid: usize) -> ?usize {
+        var i = self.scc_stack.len();
+        while i > 0usize {
+            i -= 1usize;
+            return i while self.scc_stack.get(i).unwrap() == gid;
+        }
+        null
+    }
+
+    fn abort_scc_from(*self, scc_start: usize) {
+        while self.scc_stack.len() > scc_start {
+            let member = self.scc_stack.pop().unwrap();
+            let stored = self.goals.get(member).unwrap();
+            let _ = self.goal_ids.remove(stored.key);
+        }
+    }
+
+    fn abort_goal(*self, gid: usize) {
+        if self.scc_position(gid) is pos? do {
+            self.abort_scc_from(pos);
+        } else {
+            let stored = self.goals.get(gid).unwrap();
+            let _ = self.goal_ids.remove(stored.key);
+        }
+    }
+
+    fn note_cycle_on_caller(*self, target_dfs: u32) {
+        let caller? = self.call_stack.last() else { return; }
+        let state = self.states.get(caller).unwrap();
+        if
+            state is .active {
+                dfs_index,
+                lowlink,
+                answer,
+                saw_unfinished_cycle: _,
+                last_outcome,
+                last_entry,
+            } do
+        {
+            let next_low = if target_dfs < lowlink { target_dfs } else { lowlink }
+            self
+                .states
+                .set(
+                    caller,
+                    .active {
+                        dfs_index: dfs_index,
+                        lowlink: next_low,
+                        answer: answer,
+                        saw_unfinished_cycle: true,
+                        last_outcome: last_outcome,
+                        last_entry: last_entry,
+                    },
+                );
+        }
+    }
+
+    fn propagate_to_caller(*self, child_low: u32, child_saw_cycle: bool, child_selected: bool) {
+        let caller? = self.call_stack.last() else { return; }
+        let state = self.states.get(caller).unwrap();
+        if
+            state is .active {
+                dfs_index,
+                lowlink,
+                answer,
+                saw_unfinished_cycle,
+                last_outcome,
+                last_entry,
+            } do
+        {
+            let next_low = if child_low < lowlink { child_low } else { lowlink }
+            let next_cycle = saw_unfinished_cycle or (child_saw_cycle and not child_selected);
+            self
+                .states
+                .set(
+                    caller,
+                    .active {
+                        dfs_index: dfs_index,
+                        lowlink: next_low,
+                        answer: answer,
+                        saw_unfinished_cycle: next_cycle,
+                        last_outcome: last_outcome,
+                        last_entry: last_entry,
+                    },
+                );
+        }
+    }
+}
+
 struct Search
 where
     use std.mem.alloc_binding as { A = OA, alloc = oa },
@@ -48,6 +281,7 @@ where
     inf: *InferenceArena<.A = IA, .allocator = ia>,
     ptc: *PtcSolver<.A = PA, .allocator = pa>,
     fuel: u32,
+    goals: GoalTable = GoalTable {},
     local: ?*PoolLocal = null,
     normalizer: ?*N = null,
 
@@ -397,8 +631,379 @@ where
     }
 
     fn choose(*self, input: Query, depth: u32, .classifying: bool = false) -> Choice {
+        if self.goals.call_stack.len() > 0usize {
+            self.goals.stats.dependency_edges.* += 1usize;
+        }
         return Choice.failure(.budget_exceeded) while depth >= 64u32 or self.fuel.* == 0u32;
 
+        if self.goals.call_stack.is_empty() and self.goals.scc_stack.is_empty() {
+            self.goals.reset();
+        }
+        let key =
+            self
+                .goals
+                .key(
+                    input,
+                    classifying,
+                    self.bitwise_clone_ok.*,
+                    self.ptc.*.external_epoch(),
+                    self.world.*.checkpoint(),
+                )! {
+                _ => return Choice.failure(.allocation_failed),
+            }
+        if self.goals.goal_ids.get(key) is gid? do {
+            self.goals.stats.table_hits.* += 1usize;
+            self.fuel.* -= 1u32;
+            let state = self.goals.states.get(gid).unwrap();
+            state match {
+                .complete_selected(index) => return self.goals.replay(index),
+                .complete_failure(outcome, entry) => return Choice {
+                    outcome: outcome,
+                    entry: entry,
+                    inputs: Vec<TypeRef>.new(),
+                },
+                .active { dfs_index, answer, ... } => {
+                    if answer is index? do {
+                        return self.goals.replay(index);
+                    }
+                    self.goals.note_cycle_on_caller(dfs_index);
+                    return Choice.failure(.cycle);
+                },
+            }
+        }
+
+        let arg_range? = ExtraSlice.from_range(self.goals.stored_args.len(), input.args.len()) else {
+            return Choice.failure(.allocation_failed);
+        }
+        self.goals.stored_args.try_extend_from_slice(input.args)! {
+            _ => return Choice.failure(.allocation_failed),
+        }
+        let gid = self.goals.goals.len();
+        let dfs = self.goals.next_dfs_index.*;
+        self.goals.next_dfs_index.* = dfs.saturating_add(1u32);
+        let stored = StoredGoal {
+            key: key,
+            subject: input.subject,
+            trait_decl: input.trait_decl,
+            phase: input.phase,
+            args: arg_range,
+            classifying: classifying,
+            bitwise_clone: self.bitwise_clone_ok.*,
+        }
+        self.goals.goals.try_push(stored)! {
+            _ => return Choice.failure(.allocation_failed),
+        }
+        self
+            .goals
+            .states
+            .try_push(
+                .active {
+                    dfs_index: dfs,
+                    lowlink: dfs,
+                    answer: null,
+                    saw_unfinished_cycle: false,
+                    last_outcome: null,
+                    last_entry: null,
+                },
+            )! {
+            _ => return Choice.failure(.allocation_failed),
+        }
+        let _ = self.goals.goal_ids.try_insert(key, gid)! {
+            _ => return Choice.failure(.allocation_failed),
+        }
+        self.goals.scc_stack.try_push(gid)! {
+            _ => return Choice.failure(.allocation_failed),
+        }
+        self.goals.call_stack.try_push(gid)! {
+            _ => return Choice.failure(.allocation_failed),
+        }
+        self.goals.stats.unique_expansions.* += 1usize;
+
+        var result = self.expand_goal(input, depth, classifying);
+        let _ = self.goals.call_stack.pop();
+
+        if result.outcome matches .budget_exceeded or .allocation_failed or .invalid_image(_) {
+            self.goals.abort_goal(gid);
+            return result;
+        }
+
+        let is_selected = result.outcome matches .selected(_);
+        var frozen_ans: ?usize = null;
+        if is_selected {
+            frozen_ans = self.goals.freeze_answer(result.ref)! {
+                _ => {
+                    self.goals.abort_goal(gid);
+                    return Choice.failure(.allocation_failed);
+                },
+            }
+        }
+
+        var gid_low = dfs;
+        var gid_saw_cycle = false;
+        let cur_state = self.goals.states.get(gid).unwrap();
+        if cur_state is .active { lowlink, saw_unfinished_cycle, ... } do {
+            gid_low = lowlink;
+            gid_saw_cycle = saw_unfinished_cycle;
+            let next_last: ?SelectOutcome = if is_selected { null } else { result.outcome }
+            let next_entry: ?ImplEntry = if is_selected { null } else { result.entry }
+            self
+                .goals
+                .states
+                .set(
+                    gid,
+                    .active {
+                        dfs_index: dfs,
+                        lowlink: lowlink,
+                        answer: frozen_ans,
+                        saw_unfinished_cycle: saw_unfinished_cycle,
+                        last_outcome: next_last,
+                        last_entry: next_entry,
+                    },
+                );
+        }
+
+        self.goals.propagate_to_caller(gid_low, gid_saw_cycle, is_selected);
+
+        -- Non-root SCC members stay on `scc_stack` until the SCC root stabilizes.
+        return result while gid_low < dfs;
+
+        let scc_start? = self.goals.scc_position(gid) else { return result; }
+        if self.goals.scc_stack.len() - scc_start > 1usize {
+            while true {
+                let member_count = self.goals.scc_stack.len() - scc_start;
+                var has_proved = false;
+                var has_waiting = false;
+                for offset in 0usize..member_count {
+                    let m = self.goals.scc_stack.get(scc_start + offset).unwrap();
+                    if self.goals.states.get(m).unwrap() is .active { answer, saw_unfinished_cycle, ... } do {
+                        if answer.is_some() {
+                            has_proved = true;
+                        } else if saw_unfinished_cycle {
+                            has_waiting = true;
+                        }
+                    }
+                }
+                break while not has_proved or not has_waiting;
+
+                self.goals.stats.scc_fixpoint_rounds.* += 1usize;
+                var any_new_answer = false;
+                var snapshot = Vec<usize>.new();
+                for offset in 0usize..member_count {
+                    snapshot.try_push(self.goals.scc_stack.get(scc_start + offset).unwrap())! {
+                        _ => {
+                            self.goals.abort_scc_from(scc_start);
+                            return Choice.failure(.allocation_failed);
+                        },
+                    }
+                }
+
+                for i in 0usize..snapshot.len() {
+                    let m = snapshot.get(i).unwrap();
+                    let st = self.goals.states.get(m).unwrap();
+                    let .active {
+                        dfs_index: m_dfs,
+                        lowlink: m_low,
+                        answer: m_ans,
+                        saw_unfinished_cycle: m_wait,
+                        last_outcome: _,
+                        last_entry: _,
+                    } = st else { continue; }
+                    continue while m_ans.is_some() or not m_wait;
+                    if self.fuel.* == 0u32 {
+                        self.goals.abort_scc_from(scc_start);
+                        return Choice.failure(.budget_exceeded);
+                    }
+                    self.fuel.* -= 1u32;
+
+                    self
+                        .goals
+                        .states
+                        .set(
+                            m,
+                            .active {
+                                dfs_index: m_dfs,
+                                lowlink: m_low,
+                                answer: null,
+                                saw_unfinished_cycle: false,
+                                last_outcome: null,
+                                last_entry: null,
+                            },
+                        );
+
+                    let mg = self.goals.goals.get(m).unwrap();
+                    var m_args = Vec<TypeRef>.new();
+                    for k in mg.args.start_usize()..mg.args.end_usize() {
+                        m_args.try_push(self.goals.stored_args.get(k).unwrap())! {
+                            _ => {
+                                self.goals.abort_scc_from(scc_start);
+                                return Choice.failure(.allocation_failed);
+                            },
+                        }
+                    }
+                    let m_query = Query {
+                        subject: mg.subject,
+                        trait_decl: mg.trait_decl,
+                        args: m_args.as_slice(),
+                        phase: mg.phase,
+                    }
+                    let saved_bitwise = self.bitwise_clone_ok.*;
+                    self.bitwise_clone_ok.* = mg.bitwise_clone;
+                    self.goals.call_stack.try_push(m)! {
+                        _ => {
+                            self.bitwise_clone_ok.* = saved_bitwise;
+                            self.goals.abort_scc_from(scc_start);
+                            return Choice.failure(.allocation_failed);
+                        },
+                    }
+                    var retry = self.expand_goal(m_query, depth, mg.classifying);
+                    let _ = self.goals.call_stack.pop();
+                    self.bitwise_clone_ok.* = saved_bitwise;
+
+                    if retry.outcome matches .budget_exceeded or .allocation_failed or .invalid_image(_) {
+                        self.goals.abort_scc_from(scc_start);
+                        return retry;
+                    }
+
+                    let post = self.goals.states.get(m).unwrap();
+                    let (post_low, post_wait) = post match {
+                        .active { lowlink, saw_unfinished_cycle, ... } => (lowlink, saw_unfinished_cycle),
+                        _ => (m_low, false),
+                    }
+                    if retry.outcome matches .selected(_) {
+                        let ans = self.goals.freeze_answer(retry.ref)! {
+                            _ => {
+                                self.goals.abort_scc_from(scc_start);
+                                return Choice.failure(.allocation_failed);
+                            },
+                        }
+                        self
+                            .goals
+                            .states
+                            .set(
+                                m,
+                                .active {
+                                    dfs_index: m_dfs,
+                                    lowlink: post_low,
+                                    answer: ans,
+                                    saw_unfinished_cycle: post_wait,
+                                    last_outcome: null,
+                                    last_entry: null,
+                                },
+                            );
+                        any_new_answer = true;
+                    } else {
+                        self
+                            .goals
+                            .states
+                            .set(
+                                m,
+                                .active {
+                                    dfs_index: m_dfs,
+                                    lowlink: post_low,
+                                    answer: null,
+                                    saw_unfinished_cycle: post_wait,
+                                    last_outcome: retry.outcome,
+                                    last_entry: retry.entry,
+                                },
+                            );
+                    }
+                }
+                break while not any_new_answer;
+            }
+        }
+
+        while self.goals.scc_stack.len() > scc_start {
+            let member = self.goals.scc_stack.pop().unwrap();
+            let final_state: GoalEntryState = self.goals.states.get(member).unwrap() match {
+                .active { answer: ans?, ... } => .complete_selected(ans),
+                .active { last_outcome: out?, last_entry, ... } => .complete_failure(out, last_entry),
+                .active { saw_unfinished_cycle: true, ... } => .complete_failure(.cycle, null),
+                .active { ... } => .complete_failure(.no_matching_impl, null),
+                other => other,
+            }
+            self.goals.states.set(member, final_state);
+        }
+
+        self.goals.states.get(gid).unwrap() match {
+            .complete_selected(index) => self.goals.replay(index),
+            .complete_failure(outcome, entry) => Choice {
+                outcome: outcome,
+                entry: entry,
+                inputs: Vec<TypeRef>.new(),
+            },
+            _ => result,
+        }
+    }
+
+    -- Probe explicit negative implementations (`impl not C for T where ...`) across all overlay layers.
+    fn matches_negative_impl(*self, input: Query) -> SelectOutcome {
+        return .budget_exceeded while self.fuel.* == 0u32;
+        var args = Vec<TypeRef>.new();
+        args.extend_from_slice(input.args);
+        let query = Query {
+            subject: input.subject,
+            trait_decl: input.trait_decl,
+            args: args.as_slice(),
+            phase: input.phase,
+        }
+        var choices = Candidates {}
+        var layer = 0u8;
+        while layer < 4u8 {
+            choices.clear();
+            self
+                .world
+                .*
+                .append_layer(
+                    self.unit.*,
+                    query.trait_decl,
+                    query.subject.core,
+                    layer,
+                    choices.ref,
+                    .include_negative = true,
+                )! {
+                e => return .invalid_image(e),
+            }
+            for i in 0usize..choices.len() {
+                let c = choices.get(i).unwrap();
+                continue while not c.entry.negative;
+                let obs = self.probe(query, c, 0u32)! {
+                    .Budget => return .budget_exceeded,
+                    .Allocation => return .allocation_failed,
+                    .InvalidImage(e) => return .invalid_image(e),
+                    .Pending(wait, gen) => return .blocked {
+                        wait_key: wait,
+                        observed_gen: gen,
+                        higher_precision_pending: true,
+                    },
+                    .Failed(out) => return out,
+                    .Rejected => continue,
+                }
+                obs match {
+                    .ready(_, _, _) => {
+                        let record = BodyWitnessRecord {
+                            kind: c.kind,
+                            trait_decl: c.entry.trait_decl,
+                            phase: query.phase,
+                            subject: query.subject,
+                            impl_subst: ExtraSlice.EMPTY,
+                            env_deliveries: ExtraSlice.EMPTY,
+                        }
+                        return .selected(record);
+                    },
+                    .pending(wait, gen, _) => return .blocked {
+                        wait_key: wait,
+                        observed_gen: gen,
+                        higher_precision_pending: true,
+                    },
+                    .rejected or .failed(_, _, _) => {},
+                }
+            }
+            layer += 1u8;
+        }
+        .no_matching_impl
+    }
+
+    fn expand_goal(*self, input: Query, depth: u32, classifying: bool) -> Choice {
         -- Each candidate rolls inference and proof state back. Preserve
         -- the caller's argument vector across all speculative attempts.
         var args = Vec<TypeRef>.new();

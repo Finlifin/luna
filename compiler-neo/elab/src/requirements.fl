@@ -10,7 +10,7 @@ use luna_base.{DeclId, StagePhase}
 use luna_fcu.{Fcu, PerThread}
 use luna_hir.HirNodeId;
 use luna_pool.{RawTermTag, TermId, TypeRef, data_is_term}
-use luna_resolution.{PtcProp, select_trait_impl_with_normalizer}
+use luna_resolution.{PtcProp, prove_negative_trait_bound_with_normalizer, select_trait_impl_with_normalizer}
 use sigs.Binder;
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab, fcu_elab_outcomes, fcu_elab_view}
@@ -512,20 +512,6 @@ impl Requirements<fc> where quote fc: *Fcu {
                     args.push(argument);
                 }
                 let phase = infra_contracts.trait_phase(fc, iface, self.phase.*);
-                let mark = self.u.*.ptc.checkpoint();
-                let range = self.u.*.ptc.arguments(args.as_slice());
-                let prop = luna_resolution
-                    .PtcProp
-                    .trait_sat { subject: actual, trait_decl: iface, args: range, phase: phase }
-                let proof = self.u.*.ptc.prove(prop, .pool = fc.pool);
-                self.u.*.ptc.rollback(mark);
-                proof match {
-                    .refuted(_) => return,
-                    .proved(_) => return error ElabErr.TypeMismatch,
-                    .blocked { ... } => return error ElabErr.UnresolvedMandatoryObligation,
-                    .unknown(.budget_exhausted) => return error ElabErr.BudgetExhausted,
-                    _ => {},
-                }
                 var norm = ElabNormalizer<fc> {
                     pt: self.pt.*,
                     input: self.binder.*.input.*,
@@ -534,8 +520,8 @@ impl Requirements<fc> where quote fc: *Fcu {
                     site: self.binder.*.owner.node.*,
                     unit: self.u.*,
                 }
-                let pick =
-                    select_trait_impl_with_normalizer(
+                let neg =
+                    prove_negative_trait_bound_with_normalizer(
                         self.pt.*,
                         actual,
                         iface,
@@ -546,23 +532,12 @@ impl Requirements<fc> where quote fc: *Fcu {
                         self.u.*.ptc,
                         norm.ref,
                     );
-                pick match {
-                    .selected(_) => return error ElabErr.TypeMismatch,
-                    .no_matching_impl => {
-                        let tag = fc.pool.tag_of(actual.core);
-                        let is_abs =
-                            tag
-                                matches .rigid_type
-                                or .associated_type
-                                or .associated_type_call
-                                or .bound
-                                or .bound_large;
-                        return while not is_abs;
-                        return error ElabErr.TypeMismatch;
-                    },
+                neg match {
+                    .proved => return,
                     .blocked { ... } => return error ElabErr.UnresolvedMandatoryObligation,
                     .budget_exceeded => return error ElabErr.BudgetExhausted,
-                    _ => return error ElabErr.TypeMismatch,
+                    .violated or .unproved or .invalid_image(_) or .allocation_failed =>
+                        return error ElabErr.TypeMismatch,
                 }
             }
             return;

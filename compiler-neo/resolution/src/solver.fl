@@ -17,7 +17,7 @@ use luna_fcu.{Fcu, PerThread}
 use luna_pool.{FreezeErr, InferTermId}
 use luna_pool.{InferenceArena, TermId, TypeRef}
 use overlay.{ImplOverlay, WaitKey}
-use ptc.{PtcSolver, PtcUnknownReason}
+use ptc.{PtcProp, PtcSolver, PtcUnknownReason}
 use search.{Query, Search, Selection}
 use std.mem.AllocErr;
 use std.prelude.*;
@@ -75,6 +75,7 @@ pub enum SelectOutcome {
     blocked { wait_key: WaitKey, observed_gen: u64, higher_precision_pending: bool },
     ambiguous { candidate_count: u16 },
     no_matching_impl,
+    cycle,
     unresolved_requirement(PtcUnknownReason),
     invalid_image(FlimgErr),
     invalid_witness(BodyErr),
@@ -83,6 +84,35 @@ pub enum SelectOutcome {
 }
 
 derive Clone, Copy, Eq, Debug for SelectOutcome;
+
+pub struct SearchStats {
+    pub unique_expansions: usize = 0usize,
+    pub table_hits: usize = 0usize,
+    pub dependency_edges: usize = 0usize,
+    pub scc_fixpoint_rounds: usize = 0usize,
+}
+
+derive Clone, Copy, Eq, Debug for SearchStats;
+
+pub struct SelectReport {
+    pub outcome: SelectOutcome,
+    pub stats: SearchStats,
+    pub fuel_used: u32,
+}
+
+derive Clone, Copy, Eq, Debug for SelectReport;
+
+pub enum NegativeBoundOutcome {
+    proved,
+    violated,
+    unproved,
+    blocked { wait_key: WaitKey, observed_gen: u64 },
+    budget_exceeded,
+    invalid_image(FlimgErr),
+    allocation_failed,
+}
+
+derive Clone, Copy, Eq, Debug for NegativeBoundOutcome;
 
 pub enum AssocOutcome {
     normalized(TypeRef),
@@ -153,6 +183,349 @@ where
     let query = Query { subject: subject, trait_decl: trait_decl, args: trait_args, phase: phase }
     let request = Selection { query: query, body: builder, sources: delivery }
     search.select_with_product(request.ref)
+}
+
+pub fn select_trait_impl_with_stats(
+    pt: *PerThread<fcu>,
+    subject: TypeRef,
+    trait_decl: DeclId,
+    trait_args: Slice<TypeRef>,
+    phase: StagePhase,
+    overlay: *ImplOverlay<.A = OA, .allocator = oa>,
+    inf: *InferenceArena<.A = IA, .allocator = ia>,
+    ptc: *PtcSolver<.A = PA, .allocator = pa>,
+    .builder: ?*BodyIrBuilder = null,
+    .delivery: ?Slice<RuntimeDelivery> = null,
+    .fuel: u32 = 65536u32,
+) -> SelectReport
+where
+    quote fcu: *Fcu,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
+{
+    var search = Search<
+        OA,
+        oa,
+        IA,
+        ia,
+        PA,
+        pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel, local: pt.pool_local }
+
+    let query = Query { subject: subject, trait_decl: trait_decl, args: trait_args, phase: phase }
+    let request = Selection { query: query, body: builder, sources: delivery }
+    let outcome = search.select_with_product(request.ref);
+    SelectReport {
+        outcome: outcome,
+        stats: search.goals.stats,
+        fuel_used: fuel.saturating_sub(search.fuel),
+    }
+}
+
+-- Authoritative DR-0013 A1 open-world negative trait bound proof (`docs/traits/coherence.md:104`).
+-- Proves `not (subject :- trait_decl<trait_args>)` iff positive selection does not hold AND
+-- at least one open-world-stable negative proof applies:
+--   1. PTC negative premise (`requires not (T :- C)`),
+--   2. Explicit negative impl (`impl not C for ... where ...`),
+--   3. Built-in mutual exclusion (`Linear` vs `Copy`/`Clone`/`Once`/`Drop`, `Copy` vs `Drop`),
+--   4. Closed local orphan pair: concrete `subject` and `trait_args` with BOTH `trait_decl`
+--      and `subject`'s nominal/normal-form head owned by the current local package (`fcu`).
+pub fn prove_negative_trait_bound(
+    pt: *PerThread<fcu>,
+    subject: TypeRef,
+    trait_decl: DeclId,
+    trait_args: Slice<TypeRef>,
+    phase: StagePhase,
+    overlay: *ImplOverlay<.A = OA, .allocator = oa>,
+    inf: *InferenceArena<.A = IA, .allocator = ia>,
+    ptc: *PtcSolver<.A = PA, .allocator = pa>,
+    .fuel: u32 = 65536u32,
+) -> NegativeBoundOutcome
+where
+    quote fcu: *Fcu,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
+    outcomes
+        modify(pt, inf, ptc, fcu)
+            and read(overlay, trait_args)
+            and kill(inf.state_view(), ptc.state_view(), fcu.pool.bindings_view(), fcu.pool.intern_view())
+            and io_effect(),
+{
+    var no_norm = NoNormalizer {}
+    prove_negative_trait_bound_with_normalizer(
+        pt,
+        subject,
+        trait_decl,
+        trait_args,
+        phase,
+        overlay,
+        inf,
+        ptc,
+        no_norm.ref,
+        .fuel = fuel,
+    )
+}
+
+pub fn prove_negative_trait_bound_with_normalizer(
+    pt: *PerThread<fcu>,
+    subject: TypeRef,
+    trait_decl: DeclId,
+    trait_args: Slice<TypeRef>,
+    phase: StagePhase,
+    overlay: *ImplOverlay<.A = OA, .allocator = oa>,
+    inf: *InferenceArena<.A = IA, .allocator = ia>,
+    ptc: *PtcSolver<.A = PA, .allocator = pa>,
+    normalizer: *N,
+    .fuel: u32 = 65536u32,
+) -> NegativeBoundOutcome
+where
+    quote fcu: *Fcu,
+    use std.mem.alloc_binding as { A = OA, alloc = oa },
+    use std.mem.alloc_binding as { A = IA, alloc = ia },
+    use std.mem.alloc_binding as { A = PA, alloc = pa },
+    N: Type,
+    requires N :- TermNormalizer,
+    outcomes
+        modify(pt, inf, ptc, fcu)
+            and read(overlay, trait_args)
+            and kill(inf.state_view(), ptc.state_view(), fcu.pool.bindings_view(), fcu.pool.intern_view())
+            and io_effect()
+            and N.as(TermNormalizer).normalization_effect(normalizer),
+{
+    return .budget_exceeded while fuel == 0u32;
+
+    -- Preserve caller arguments across PTC checkpoints and candidate rollbacks.
+    var owned_args = Vec<TypeRef>.new();
+    owned_args.try_extend_from_slice(trait_args)! {
+        _ => return .allocation_failed,
+    }
+
+    -- Step 0a: Check PTC positive / negative premises first.
+    let mark = ptc.checkpoint();
+    let range = if owned_args.is_empty() {
+        ExtraSlice.EMPTY
+    } else {
+        ptc.arguments(owned_args.as_slice())! {
+            _ => {
+                ptc.rollback(mark);
+                return .allocation_failed;
+            },
+        }
+    }
+    let pos_prop = PtcProp.trait_sat {
+        subject: subject,
+        trait_decl: trait_decl,
+        args: range,
+        phase: phase,
+    }
+    let pos_oracle = ptc.prove(pos_prop, .pool = fcu.pool, .fuel = fuel);
+    let neg_prop = PtcProp.trait_not_sat {
+        subject: subject,
+        trait_decl: trait_decl,
+        args: range,
+        phase: phase,
+    }
+    let neg_oracle = ptc.prove(neg_prop, .pool = fcu.pool, .fuel = fuel);
+    ptc.rollback(mark);
+
+    pos_oracle match {
+        .proved(_) => return .violated,
+        .blocked { wait_key, observed_gen } => return .blocked { wait_key: wait_key, observed_gen: observed_gen },
+        .unknown(.budget_exhausted) => return .budget_exceeded,
+        .unknown(.allocation_failed) => return .allocation_failed,
+        _ => {},
+    }
+
+    -- Step 0b: Positive impl selection immediately violates `not (T :- C)`.
+    let pos_pick =
+        select_trait_impl_with_normalizer(
+            pt,
+            subject,
+            trait_decl,
+            owned_args.as_slice(),
+            phase,
+            overlay,
+            inf,
+            ptc,
+            normalizer,
+            .fuel = fuel,
+        );
+    pos_pick match {
+        .selected(_) or .ambiguous { ... } or .cycle => return .violated,
+        .blocked { wait_key, observed_gen, ... } => return .blocked {
+            wait_key: wait_key,
+            observed_gen: observed_gen,
+        },
+        .budget_exceeded => return .budget_exceeded,
+        .invalid_image(err) => return .invalid_image(err),
+        .allocation_failed => return .allocation_failed,
+        .no_matching_impl => {},
+        _ => return .unproved,
+    }
+
+    -- Rule 1: PTC negative premise (`requires not (T :- C)` or refuted positive).
+    if (pos_oracle matches .refuted(_)) or (neg_oracle matches .proved(_)) {
+        return .proved;
+    }
+    neg_oracle match {
+        .blocked { wait_key, observed_gen } => return .blocked { wait_key: wait_key, observed_gen: observed_gen },
+        .unknown(.budget_exhausted) => return .budget_exceeded,
+        .unknown(.allocation_failed) => return .allocation_failed,
+        _ => {},
+    }
+
+    -- Rule 2: Explicit negative implementation (`impl not C for T where ...`).
+    var neg_search = Search<
+        OA,
+        oa,
+        IA,
+        ia,
+        PA,
+        pa,
+        .N = N> {
+        unit: fcu,
+        world: overlay,
+        inf: inf,
+        ptc: ptc,
+        fuel: fuel,
+        local: pt.pool_local,
+        normalizer: normalizer,
+    }
+    let query = Query { subject: subject, trait_decl: trait_decl, args: owned_args.as_slice(), phase: phase }
+    neg_search.ref.matches_negative_impl(query) match {
+        .selected(_) => return .proved,
+        .blocked { wait_key, observed_gen, ... } => return .blocked {
+            wait_key: wait_key,
+            observed_gen: observed_gen,
+        },
+        .budget_exceeded => return .budget_exceeded,
+        .invalid_image(err) => return .invalid_image(err),
+        .allocation_failed => return .allocation_failed,
+        _ => {},
+    }
+
+    -- Rule 3: Built-in mutual exclusions (`Linear` vs `Copy`/`Clone`/`Once`/`Drop`, `Copy` vs `Drop`).
+    if owned_args.is_empty() and phase == .runtime_phase {
+        let copy_tr = overlay.lookup(.resource(.copy));
+        let clone_tr = overlay.lookup(.resource(.clone));
+        let once_tr = overlay.lookup(.resource(.once));
+        let drop_tr = overlay.lookup(.resource(.drop));
+        let linear_tr = overlay.lookup(.resource(.linear));
+
+        let is_exact = resources.requires_exact_use(pt, subject, overlay, inf, ptc, .fuel = fuel)! {
+            .BudgetExceeded => return .budget_exceeded,
+            _ => false,
+        }
+        if
+            is_exact
+                and (copy_tr == trait_decl
+                    or clone_tr == trait_decl
+                    or once_tr == trait_decl
+                    or drop_tr == trait_decl)
+        {
+            return .proved;
+        }
+        if drop_tr == trait_decl {
+            if copy_tr is c? do {
+                select_trait_impl_with_normalizer(
+                    pt,
+                    subject,
+                    c,
+                    Slice<TypeRef>.empty(),
+                    phase,
+                    overlay,
+                    inf,
+                    ptc,
+                    normalizer,
+                    .fuel = fuel,
+                ) match {
+                    .selected(_) => return .proved,
+                    .blocked { wait_key, observed_gen, ... } => return .blocked {
+                        wait_key: wait_key,
+                        observed_gen: observed_gen,
+                    },
+                    .budget_exceeded => return .budget_exceeded,
+                    .invalid_image(err) => return .invalid_image(err),
+                    .allocation_failed => return .allocation_failed,
+                    _ => {},
+                }
+            }
+        }
+        if copy_tr == trait_decl {
+            if drop_tr is d? do {
+                select_trait_impl_with_normalizer(
+                    pt,
+                    subject,
+                    d,
+                    Slice<TypeRef>.empty(),
+                    phase,
+                    overlay,
+                    inf,
+                    ptc,
+                    normalizer,
+                    .fuel = fuel,
+                ) match {
+                    .selected(_) => return .proved,
+                    .blocked { wait_key, observed_gen, ... } => return .blocked {
+                        wait_key: wait_key,
+                        observed_gen: observed_gen,
+                    },
+                    .budget_exceeded => return .budget_exceeded,
+                    .invalid_image(err) => return .invalid_image(err),
+                    .allocation_failed => return .allocation_failed,
+                    _ => {},
+                }
+            }
+        }
+        if linear_tr == trait_decl {
+            let rivals = [copy_tr, clone_tr, drop_tr];
+            for i in 0usize..rivals.as_slice().len() {
+                if rivals[i].* is rival? do {
+                    select_trait_impl_with_normalizer(
+                        pt,
+                        subject,
+                        rival,
+                        Slice<TypeRef>.empty(),
+                        phase,
+                        overlay,
+                        inf,
+                        ptc,
+                        normalizer,
+                        .fuel = fuel,
+                    ) match {
+                        .selected(_) => return .proved,
+                        .blocked { wait_key, observed_gen, ... } => return .blocked {
+                            wait_key: wait_key,
+                            observed_gen: observed_gen,
+                        },
+                        .budget_exceeded => return .budget_exceeded,
+                        .invalid_image(err) => return .invalid_image(err),
+                        .allocation_failed => return .allocation_failed,
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+
+    -- Rule 4: Closed local orphan pair (`docs/traits/coherence.md:104`).
+    -- Only when the current local package owns BOTH `trait_decl` and concrete `subject`'s
+    -- nominal/normal-form head (with zero abstract/symbolic parameters) is local absence
+    -- open-world stable.
+    var is_symbolic = associated.contains_abstract(fcu.pool, subject.core, 0u32);
+    for i in 0usize..owned_args.len() {
+        is_symbolic = is_symbolic or associated.contains_abstract(fcu.pool, owned_args.get(i).unwrap().core, 0u32);
+    }
+    if not is_symbolic and fcu.decls.local_index(trait_decl).is_some() {
+        if type_predicates.nominal_head(fcu, subject.core) is subj_decl? do {
+            if fcu.decls.local_index(subj_decl).is_some() {
+                return .proved;
+            }
+        }
+    }
+
+    .unproved
 }
 
 pub fn select_trait_impl_with_normalizer(

@@ -572,6 +572,7 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 .failed(.budget_exceeded) => return error ElabErr.BudgetExhausted,
                 .failed(.ambiguous { candidate_count: _ }) => return error ElabErr.Ambiguous,
                 .failed(.unresolved_requirement(_))
+                or .failed(.cycle)
                 or .failed(.blocked { wait_key: _, observed_gen: _, higher_precision_pending: _ }) =>
                     return error ElabErr.UnresolvedMandatoryObligation,
                 .failed(_) => return error ElabErr.InvalidCall,

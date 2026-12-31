@@ -1394,6 +1394,8 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             .no_matching_impl => false,
             .ambiguous { ... } => error ElabErr.Ambiguous,
             .budget_exceeded => error ElabErr.BudgetExhausted,
+            .cycle or .blocked { ... } or .unresolved_requirement(_) =>
+                error ElabErr.UnresolvedMandatoryObligation,
             _ => false,
         }
     }

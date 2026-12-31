@@ -256,6 +256,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             -- no witness yet. Keep ordinary lookup and closed tests strict.
             .unresolved_requirement(.unprovable) if open_selector => null,
             .unresolved_requirement(_) => error ElabErr.UnresolvedMandatoryObligation,
+            .cycle => error ElabErr.UnresolvedMandatoryObligation,
             .budget_exceeded => error ElabErr.BudgetExhausted,
             .ambiguous { candidate_count } => {
                 let msg =

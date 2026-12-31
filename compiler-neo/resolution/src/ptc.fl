@@ -302,6 +302,7 @@ pub struct PtcMark {
     pub arg_len: usize,
     pub guard_len: usize,
     pub extended_assumptions: usize,
+    pub external_assumptions: usize,
     pub pattern_len: usize,
     pub pattern_child_len: usize,
     pub formula_len: usize,
@@ -318,6 +319,7 @@ struct Assertion {
     wait: ?WaitKey,
     generation: u64,
     negated: bool = false,
+    derived: bool = false,
 }
 
 derive Clone, Copy for Assertion;
@@ -345,6 +347,8 @@ where use std.mem.alloc_params
     args: Vec<TypeRef, .A = A, .allocator = allocator>,
     assumptions: Vec<Assertion, .A = A, .allocator = allocator>,
     extended_assumptions: usize,
+    external_assumptions: usize,
+    external_epoch: u64,
     patterns: Vec<PtcMatchPattern, .A = A, .allocator = allocator>,
     pattern_children: Vec<u32, .A = A, .allocator = allocator>,
     formulas: Vec<PtcFormulaNode, .A = A, .allocator = allocator>,
@@ -364,6 +368,8 @@ where use std.mem.alloc_binding
             args: Vec<TypeRef, .A = A, .allocator = alloc>.new(),
             assumptions: Vec<Assertion, .A = A, .allocator = alloc>.new(),
             extended_assumptions: 0usize,
+            external_assumptions: 0usize,
+            external_epoch: 0u64,
             patterns: Vec<PtcMatchPattern, .A = A, .allocator = alloc>.new(),
             pattern_children: Vec<u32, .A = A, .allocator = alloc>.new(),
             formulas: Vec<PtcFormulaNode, .A = A, .allocator = alloc>.new(),
@@ -380,6 +386,7 @@ where use std.mem.alloc_binding
             arg_len: self.args.len(),
             guard_len: self.guards.len(),
             extended_assumptions: self.extended_assumptions.*,
+            external_assumptions: self.external_assumptions.*,
             pattern_len: self.patterns.len(),
             pattern_child_len: self.pattern_children.len(),
             formula_len: self.formulas.len(),
@@ -464,8 +471,17 @@ where use std.mem.alloc_binding
         if self.assumptions.len() != mark.prop_len or self.args.len() != mark.arg_len {
             self.active.invalidate();
         }
+        if
+            self.external_assumptions.* != mark.external_assumptions
+                or self.guards.len() != mark.guard_len
+                or self.formula_assumptions.len() != mark.formula_assumption_len
+                or self.super_traits.len() != mark.super_trait_len
+        {
+            self.external_epoch.* += 1u64;
+        }
         self.scope_depth.* = mark.scope_depth;
         self.extended_assumptions.* = mark.extended_assumptions;
+        self.external_assumptions.* = mark.external_assumptions;
         self.assumptions.truncate(mark.prop_len);
         self.args.truncate(mark.arg_len);
         self.guards.truncate(mark.guard_len);
@@ -478,6 +494,13 @@ where use std.mem.alloc_binding
     }
 
     pub fn scope_depth(*self) -> u32 = self.scope_depth.*;
+
+    pub fn external_epoch(*self) -> u64 = self.external_epoch.*;
+
+    pub fn has_external_facts(*self) -> bool =
+        self.external_assumptions.* > 0usize
+            or self.has_extended_theories()
+            or not self.guards.is_empty();
 
     fn has_extended_theories(*self) -> bool =
         self.extended_assumptions.* > 0usize
@@ -496,9 +519,41 @@ where use std.mem.alloc_binding
         if not prop.is_pure_euf() {
             self.extended_assumptions.* += 1usize;
         }
+        self.external_assumptions.* += 1usize;
+        self.external_epoch.* += 1u64;
         self
             .assumptions
-            .push(Assertion { prop: prop, depth: self.scope_depth.*, wait: wait, generation: generation })
+            .push(
+                Assertion {
+                    prop: prop,
+                    depth: self.scope_depth.*,
+                    wait: wait,
+                    generation: generation,
+                    derived: false,
+                },
+            )
+    }
+
+    -- Record a lemma derived from the current impl world and existing premises.
+    -- Does not bump `external_epoch` so sibling derivations share tabled proofs.
+    pub fn assume_derived(*self, prop: PtcProp) -> !DecideAllocErr(alloc) void
+    where
+        outcomes realloc_effect(self, self.assumptions.buffer(), alloc),
+    {
+        if not prop.is_pure_euf() {
+            self.extended_assumptions.* += 1usize;
+        }
+        self
+            .assumptions
+            .push(
+                Assertion {
+                    prop: prop,
+                    depth: self.scope_depth.*,
+                    wait: null,
+                    generation: 0u64,
+                    derived: true,
+                },
+            )
     }
 
     pub fn assume_not(
@@ -511,6 +566,8 @@ where use std.mem.alloc_binding
         outcomes realloc_effect(self, self.assumptions.buffer(), alloc),
     {
         self.extended_assumptions.* += 1usize;
+        self.external_assumptions.* += 1usize;
+        self.external_epoch.* += 1u64;
         self
             .assumptions
             .push(
@@ -528,6 +585,7 @@ where use std.mem.alloc_binding
     where
         outcomes realloc_effect(self, self.super_traits.buffer(), alloc),
     {
+        self.external_epoch.* += 1u64;
         self.super_traits.push(SuperTraitEdge { sub_trait: sub_trait, sup_trait: sup_trait })
     }
 
@@ -535,6 +593,7 @@ where use std.mem.alloc_binding
     where
         outcomes realloc_effect(self, self.formula_assumptions.buffer(), alloc),
     {
+        self.external_epoch.* += 1u64;
         self.formula_assumptions.push(FormulaAssumption { formula: formula, depth: self.scope_depth.* })
     }
 
@@ -721,7 +780,10 @@ where use std.mem.alloc_binding
         }
         let start = self.guards.len();
         self.guards.append(pending.ref)!;
-        return true while self.admissible_guard_leaves(pool, start);
+        if self.admissible_guard_leaves(pool, start) {
+            self.external_epoch.* += 1u64;
+            return true;
+        }
         self.guards.truncate(start);
         false
     }

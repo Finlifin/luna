@@ -79,6 +79,7 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
             .budget_exceeded => error ElabErr.BudgetExhausted,
             .ambiguous { candidate_count: _ } => error ElabErr.Ambiguous,
             .unresolved_requirement(_) => error ElabErr.UnresolvedMandatoryObligation,
+            .cycle => error ElabErr.UnresolvedMandatoryObligation,
             .blocked {
                 wait_key: _,
                 observed_gen: _,
