@@ -142,7 +142,12 @@ impl Rails {
         if self.pointer.* is mark? do {
             return Cell.new(glyphs.right, ' ', mark.color) while limit;
             return Cell.new(h, h, mark.color) while frame.marks.get(lane).unwrap().ordinal != mark.ordinal;
-            return Cell.new(if mark.first == idx { glyphs.open } else { glyphs.branch }, h, mark.color);
+            let ch = when {
+                mark.first == idx => glyphs.open,
+                mark.message => glyphs.branch,
+                else => glyphs.corner,
+            }
+            return Cell.new(ch, h, mark.color);
         }
         Cell.blank()
     }

@@ -314,3 +314,13 @@ test every_ascii_byte_range {
         }
     }
 }
+
+test multiline_unlabeled_span_shows_endpoints {
+    var map = SourceMap.new();
+    let id = map.add("file", "fn demo() {\n    let x = 1;\n    x\n}");
+    let labels = [Label { file: id, start: 0usize, end: 34usize }];
+    let report = Report { labels: labels.as_slice(), config: Config.new(.index_type = .byte, .color = .never) }
+    let output = report.render(map.ref);
+    expect(output.contains(" 1 │ ╭─▶ fn demo() {\n"));
+    expect(output.contains(" 4 │ ╰─▶ }\n"));
+}

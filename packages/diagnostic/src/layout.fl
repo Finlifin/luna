@@ -25,7 +25,7 @@ derive Clone, Copy for Mark;
 impl Mark {
     fn len(self) -> usize = self.end - self.start;
     fn multi(self) -> bool = self.first != self.last;
-    fn lane(self) -> bool = self.multi() and self.message;
+    fn lane(self) -> bool = self.multi();
     fn contains(self, offset: usize) -> bool = self.start <= offset and offset < self.end;
 
     fn anchor(self, attach: LabelAttach) -> usize {
