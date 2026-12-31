@@ -3,8 +3,8 @@
     (`at: 0..0xFFFF_FFFF`, leaving `0xFFFF_FFFF` as the automatic `?Id` niche)
     and phantom domain wrappers, plus bit-tagged `PReg` (1B) and `PhysLoc` (4B).
 -}
-use builtin.fmt.{ByteWriter, Debug}
-use std.hash.{Hash, Hasher}
+use builtin.fmt.Debug;
+use std.hash.Hash;
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -16,40 +16,7 @@ pub enum VReg {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for VReg {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for VReg {}
-
-impl Eq for VReg {
-    fn eq(*self, other: *Self) -> bool
-    where
-        outcomes read(self, other) = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for VReg {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for VReg {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for VReg {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("VReg(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for VReg;
 
 unsafe impl Send for VReg {}
 
@@ -83,38 +50,13 @@ pub enum PReg {
     flags: 0b011 (hw: BitVec<5>),
 }
 
-impl Clone for PReg {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for PReg {}
-
-impl Eq for PReg {
-    fn eq(*self, other: *Self) -> bool
-    where
-        outcomes read(self, other) = self.*.raw_u8() == other.*.raw_u8();
-}
+derive Clone, Copy, Eq, Hash, Debug for PReg;
 
 impl Ord for PReg {
     fn cmp(*self, other: *Self) -> Order {
         let a = self.*.raw_u8();
         let b = other.*.raw_u8();
         a.cmp(b.ref)
-    }
-}
-
-impl Hash for PReg {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u8(self.*.raw_u8());
-    }
-}
-
-impl Debug for PReg {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("PReg(")!;
-        let bits = self.*.raw_u8();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
     }
 }
 
@@ -172,32 +114,7 @@ pub enum PhysLoc {
     recipe: 0b110 (inst: BitVec<29>),
 }
 
-impl Clone for PhysLoc {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for PhysLoc {}
-
-impl Eq for PhysLoc {
-    fn eq(*self, other: *Self) -> bool
-    where
-        outcomes read(self, other) = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Hash for PhysLoc {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for PhysLoc {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("PhysLoc(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Hash, Debug for PhysLoc;
 
 unsafe impl Send for PhysLoc {}
 
@@ -286,50 +203,13 @@ enum MachDenseU32 {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for MachDenseU32 {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for MachDenseU32 {}
+derive Clone, Copy, Eq, Ord, Hash, Debug for MachDenseU32;
 
 pub struct MachId where Tag {
     raw: MachDenseU32,
 }
 
-impl Clone for MachId<Tag> where Tag {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for MachId<Tag> where Tag {}
-
-impl Eq for MachId<Tag> where Tag {
-    fn eq(*self, other: *Self) -> bool
-    where
-        outcomes read(self, other) = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for MachId<Tag> where Tag {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for MachId<Tag> where Tag {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for MachId<Tag> where Tag {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("MachId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for MachId<Tag> where Tag;
 
 unsafe impl Send for MachId<Tag> where Tag {}
 

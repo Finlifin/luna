@@ -12,11 +12,11 @@
       1 = Undefined Reference (`SHN_UNDEF`)
       0 = Empty slot
 -}
-use builtin.fmt.{ByteWriter, Debug}
+use builtin.fmt.Debug;
 use errors.HydrateErr;
 use ids.{GlobalSymId, InputCguId}
 use luna_base.{Digest128, SymId, stable_hash64_str}
-use std.hash.{Hash, Hasher}
+use std.hash.Hash;
 use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{AtomicOrdering, AtomicU32, AtomicU64, Send, Sync}
@@ -28,38 +28,7 @@ pub enum GotSlotId {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for GotSlotId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for GotSlotId {}
-
-impl Eq for GotSlotId {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for GotSlotId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for GotSlotId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for GotSlotId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("GotSlotId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for GotSlotId;
 
 unsafe impl Send for GotSlotId {}
 
@@ -88,38 +57,7 @@ pub enum PltSlotId {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for PltSlotId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for PltSlotId {}
-
-impl Eq for PltSlotId {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for PltSlotId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for PltSlotId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for PltSlotId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("PltSlotId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for PltSlotId;
 
 unsafe impl Send for PltSlotId {}
 

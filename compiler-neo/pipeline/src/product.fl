@@ -14,7 +14,7 @@
     - `PatchPointEntry`:   16 bytes (`^attrs.packed.byte`, max-opt IPRA prologue shrink site)
 -}
 use atom.CguAtomKey;
-use builtin.fmt.{ByteWriter, Debug}
+use builtin.fmt.Debug;
 use ids.HydrateGroupId;
 use luna_base.{Digest128, Digest256, DiskHandle, SymId, TargetSpec}
 use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
@@ -156,15 +156,7 @@ pub enum ProductPayloadKind {
     ext_blob = 4,
 }
 
-impl Clone for ProductPayloadKind {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for ProductPayloadKind {}
-
-impl Eq for ProductPayloadKind {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
-}
+derive Clone, Copy, Eq for ProductPayloadKind;
 
 unsafe impl Send for ProductPayloadKind {}
 
@@ -191,24 +183,7 @@ pub enum SectionKind {
     custom_named = 8,
 }
 
-impl Clone for SectionKind {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for SectionKind {}
-
-impl Eq for SectionKind {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
-}
-
-impl Debug for SectionKind {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("SectionKind(")!;
-        let bits = self.*'bitvec.as(u8);
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for SectionKind;
 
 unsafe impl Send for SectionKind {}
 
@@ -247,11 +222,7 @@ pub struct FlprodHeader {
     pub _reserved0: u64 = 0u64,
 }
 
-impl Clone for FlprodHeader {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for FlprodHeader {}
+derive Clone, Copy for FlprodHeader;
 
 unsafe impl Send for FlprodHeader {}
 
@@ -317,11 +288,7 @@ pub struct SectionToc {
     pub canonical_content_hash: Digest256,
 }
 
-impl Clone for SectionToc {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for SectionToc {}
+derive Clone, Copy for SectionToc;
 
 unsafe impl Send for SectionToc {}
 
@@ -338,11 +305,7 @@ pub struct BbLayoutEntry {
     pub exec_weight: u32,
 }
 
-impl Clone for BbLayoutEntry {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for BbLayoutEntry {}
+derive Clone, Copy for BbLayoutEntry;
 
 unsafe impl Send for BbLayoutEntry {}
 
@@ -358,11 +321,7 @@ pub struct BbEdgeSummary {
     pub _pad: Array<u8, 3usize>,
 }
 
-impl Clone for BbEdgeSummary {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for BbEdgeSummary {}
+derive Clone, Copy for BbEdgeSummary;
 
 unsafe impl Send for BbEdgeSummary {}
 
@@ -381,11 +340,7 @@ pub struct IpraFnSummary {
     pub certified_bound_bytes: u32,
 }
 
-impl Clone for IpraFnSummary {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for IpraFnSummary {}
+derive Clone, Copy for IpraFnSummary;
 
 unsafe impl Send for IpraFnSummary {}
 
@@ -441,11 +396,7 @@ pub struct CompactReloc {
     pub addend: i32,
 }
 
-impl Clone for CompactReloc {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for CompactReloc {}
+derive Clone, Copy for CompactReloc;
 
 unsafe impl Send for CompactReloc {}
 
@@ -463,11 +414,7 @@ pub struct PatchPointEntry {
     pub frame_delta_bytes: u16,
 }
 
-impl Clone for PatchPointEntry {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for PatchPointEntry {}
+derive Clone, Copy for PatchPointEntry;
 
 unsafe impl Send for PatchPointEntry {}
 

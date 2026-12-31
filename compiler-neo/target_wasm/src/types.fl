@@ -3,10 +3,10 @@
     checked Wasm32 limits & natural alignment caps, and operand-shape-separated
     WebAssembly Core 2.0 MVP + Bulk Memory (`0xFC`) + SIMD128 (`0xFD`) encodings.
 -}
-use builtin.fmt.{ByteWriter, Debug}
+use builtin.fmt.Debug;
 use errors.WasmErr;
 use luna_base.ExtraSlice;
-use std.hash.{Hash, Hasher}
+use std.hash.Hash;
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -18,52 +18,13 @@ enum WasmDenseU32 {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for WasmDenseU32 {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for WasmDenseU32 {}
-
-impl Eq for WasmDenseU32 {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for WasmDenseU32;
 
 pub struct WasmId where Tag {
     raw: WasmDenseU32,
 }
 
-impl Clone for WasmId<Tag> where Tag {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for WasmId<Tag> where Tag {}
-
-impl Eq for WasmId<Tag> where Tag {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for WasmId<Tag> where Tag {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for WasmId<Tag> where Tag {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for WasmId<Tag> where Tag {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("WasmId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for WasmId<Tag> where Tag;
 
 unsafe impl Send for WasmId<Tag> where Tag {}
 
@@ -118,11 +79,7 @@ pub enum ValType {
     externref = 0x6F,
 }
 
-derive Clone, Copy, Debug for ValType;
-
-impl Eq for ValType {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
-}
+derive Clone, Copy, Eq, Debug for ValType;
 
 impl ValType {
     pub pure fn code(self) -> u8 = self'bitvec.as(u8);
@@ -151,11 +108,7 @@ pub enum RefType {
     externref = 0x6F,
 }
 
-derive Clone, Copy, Debug for RefType;
-
-impl Eq for RefType {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
-}
+derive Clone, Copy, Eq, Debug for RefType;
 
 impl RefType {
     pub pure fn code(self) -> u8 = self'bitvec.as(u8);
@@ -204,11 +157,7 @@ pub enum SectionId {
     data_sec = 11,
 }
 
-derive Clone, Copy, Debug for SectionId;
-
-impl Eq for SectionId {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
-}
+derive Clone, Copy, Eq, Debug for SectionId;
 
 impl SectionId {
     pub pure fn code(self) -> u8 = self'bitvec.as(u8);
@@ -227,11 +176,7 @@ pub enum ExternKind {
     global = 3,
 }
 
-derive Clone, Copy, Debug for ExternKind;
-
-impl Eq for ExternKind {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
-}
+derive Clone, Copy, Eq, Debug for ExternKind;
 
 impl ExternKind {
     pub pure fn code(self) -> u8 = self'bitvec.as(u8);
@@ -315,11 +260,7 @@ pub enum Align1 {
     a1 = 0,
 }
 
-derive Clone, Copy, Debug for Align1;
-
-impl Eq for Align1 {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
-}
+derive Clone, Copy, Eq, Debug for Align1;
 
 impl Align1 {
     pub pure fn log2(self) -> u32 = self'bitvec.as(u32);
@@ -335,11 +276,7 @@ pub enum Align2 {
     a2 = 1,
 }
 
-derive Clone, Copy, Debug for Align2;
-
-impl Eq for Align2 {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
-}
+derive Clone, Copy, Eq, Debug for Align2;
 
 impl Align2 {
     pub pure fn log2(self) -> u32 = self'bitvec.as(u32);
@@ -356,11 +293,7 @@ pub enum Align4 {
     a4 = 2,
 }
 
-derive Clone, Copy, Debug for Align4;
-
-impl Eq for Align4 {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
-}
+derive Clone, Copy, Eq, Debug for Align4;
 
 impl Align4 {
     pub pure fn log2(self) -> u32 = self'bitvec.as(u32);
@@ -378,11 +311,7 @@ pub enum Align8 {
     a8 = 3,
 }
 
-derive Clone, Copy, Debug for Align8;
-
-impl Eq for Align8 {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
-}
+derive Clone, Copy, Eq, Debug for Align8;
 
 impl Align8 {
     pub pure fn log2(self) -> u32 = self'bitvec.as(u32);
@@ -401,11 +330,7 @@ pub enum Align16 {
     a16 = 4,
 }
 
-derive Clone, Copy, Debug for Align16;
-
-impl Eq for Align16 {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
-}
+derive Clone, Copy, Eq, Debug for Align16;
 
 impl Align16 {
     pub pure fn log2(self) -> u32 = self'bitvec.as(u32);
@@ -589,11 +514,7 @@ pub enum WasmNullaryOp {
     f64_reinterpret_i64 = 0xBF,
 }
 
-derive Clone, Copy, Debug for WasmNullaryOp;
-
-impl Eq for WasmNullaryOp {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
-}
+derive Clone, Copy, Eq, Debug for WasmNullaryOp;
 
 impl WasmNullaryOp {
     pub pure fn code(self) -> u8 = self'bitvec.as(u8);
@@ -694,11 +615,7 @@ pub enum WasmBulkOp {
     memory_fill = 11,
 }
 
-derive Clone, Copy, Debug for WasmBulkOp;
-
-impl Eq for WasmBulkOp {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
-}
+derive Clone, Copy, Eq, Debug for WasmBulkOp;
 
 impl WasmBulkOp {
     pub pure fn code(self) -> u32 = self'bitvec.as(u32);
@@ -828,11 +745,7 @@ pub enum WasmSimdNullaryOp {
     f64x2_max = 245,
 }
 
-derive Clone, Copy, Debug for WasmSimdNullaryOp;
-
-impl Eq for WasmSimdNullaryOp {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
-}
+derive Clone, Copy, Eq, Debug for WasmSimdNullaryOp;
 
 impl WasmSimdNullaryOp {
     pub pure fn code(self) -> u32 = self'bitvec.as(u32);
@@ -906,11 +819,7 @@ pub enum WasmSimdLane16Op {
     i8x16_replace_lane = 23,
 }
 
-derive Clone, Copy, Debug for WasmSimdLane16Op;
-
-impl Eq for WasmSimdLane16Op {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
-}
+derive Clone, Copy, Eq, Debug for WasmSimdLane16Op;
 
 impl WasmSimdLane16Op {
     pub pure fn code(self) -> u32 = self'bitvec.as(u32);
@@ -926,11 +835,7 @@ pub enum WasmSimdLane8Op {
     i16x8_replace_lane = 26,
 }
 
-derive Clone, Copy, Debug for WasmSimdLane8Op;
-
-impl Eq for WasmSimdLane8Op {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
-}
+derive Clone, Copy, Eq, Debug for WasmSimdLane8Op;
 
 impl WasmSimdLane8Op {
     pub pure fn code(self) -> u32 = self'bitvec.as(u32);
@@ -947,11 +852,7 @@ pub enum WasmSimdLane4Op {
     f32x4_replace_lane = 32,
 }
 
-derive Clone, Copy, Debug for WasmSimdLane4Op;
-
-impl Eq for WasmSimdLane4Op {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
-}
+derive Clone, Copy, Eq, Debug for WasmSimdLane4Op;
 
 impl WasmSimdLane4Op {
     pub pure fn code(self) -> u32 = self'bitvec.as(u32);
@@ -968,11 +869,7 @@ pub enum WasmSimdLane2Op {
     f64x2_replace_lane = 34,
 }
 
-derive Clone, Copy, Debug for WasmSimdLane2Op;
-
-impl Eq for WasmSimdLane2Op {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
-}
+derive Clone, Copy, Eq, Debug for WasmSimdLane2Op;
 
 impl WasmSimdLane2Op {
     pub pure fn code(self) -> u32 = self'bitvec.as(u32);
@@ -986,11 +883,7 @@ pub enum WasmSimdShuffleOp {
     i8x16_shuffle = 13,
 }
 
-derive Clone, Copy, Debug for WasmSimdShuffleOp;
-
-impl Eq for WasmSimdShuffleOp {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
-}
+derive Clone, Copy, Eq, Debug for WasmSimdShuffleOp;
 
 impl WasmSimdShuffleOp {
     pub pure fn code(self) -> u32 = self'bitvec.as(u32);

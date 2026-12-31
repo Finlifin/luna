@@ -5,8 +5,8 @@
     Dense 32-bit/16-bit handles leave the max bit-pattern (`0xFFFF_FFFF` / `0xFFFF`)
     unused so `?Id` automatically reuses it as a zero-overhead `null` niche (4B / 2B).
 -}
-use builtin.fmt.{ByteWriter, Debug}
-use std.hash.{Hash, Hasher}
+use builtin.fmt.Debug;
+use std.hash.Hash;
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -21,45 +21,7 @@ pub enum DomainId {
     user: (8..0x8000) as index,
 }
 
-impl Clone for DomainId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for DomainId {}
-
-impl Eq for DomainId {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
-
-    fn eq(*self, other: *Self) -> bool
-    where
-        outcomes read(self) and read(other),
-    {
-        self.*.raw_u16() == other.*.raw_u16()
-    }
-}
-
-impl Ord for DomainId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u16();
-        let b = other.*.raw_u16();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for DomainId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u16(self.*.raw_u16());
-    }
-}
-
-impl Debug for DomainId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("DomainId(")!;
-        let bits = self.*.raw_u16();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for DomainId;
 
 unsafe impl Send for DomainId {}
 
@@ -90,45 +52,7 @@ pub enum CguAtomId {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for CguAtomId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for CguAtomId {}
-
-impl Eq for CguAtomId {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
-
-    fn eq(*self, other: *Self) -> bool
-    where
-        outcomes read(self) and read(other),
-    {
-        self.*.raw_u32() == other.*.raw_u32()
-    }
-}
-
-impl Ord for CguAtomId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for CguAtomId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for CguAtomId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("CguAtomId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for CguAtomId;
 
 unsafe impl Send for CguAtomId {}
 
@@ -157,45 +81,7 @@ pub enum PassId {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for PassId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for PassId {}
-
-impl Eq for PassId {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
-
-    fn eq(*self, other: *Self) -> bool
-    where
-        outcomes read(self) and read(other),
-    {
-        self.*.raw_u32() == other.*.raw_u32()
-    }
-}
-
-impl Ord for PassId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for PassId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for PassId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("PassId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for PassId;
 
 unsafe impl Send for PassId {}
 
@@ -224,45 +110,7 @@ pub enum HydrateNodeId {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for HydrateNodeId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for HydrateNodeId {}
-
-impl Eq for HydrateNodeId {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
-
-    fn eq(*self, other: *Self) -> bool
-    where
-        outcomes read(self) and read(other),
-    {
-        self.*.raw_u32() == other.*.raw_u32()
-    }
-}
-
-impl Ord for HydrateNodeId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for HydrateNodeId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for HydrateNodeId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("HydrateNodeId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for HydrateNodeId;
 
 unsafe impl Send for HydrateNodeId {}
 
@@ -292,45 +140,7 @@ pub enum HydrateGroupId {
     at: 1..0xFFFF,
 }
 
-impl Clone for HydrateGroupId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for HydrateGroupId {}
-
-impl Eq for HydrateGroupId {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
-
-    fn eq(*self, other: *Self) -> bool
-    where
-        outcomes read(self) and read(other),
-    {
-        self.*.raw_u16() == other.*.raw_u16()
-    }
-}
-
-impl Ord for HydrateGroupId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u16();
-        let b = other.*.raw_u16();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for HydrateGroupId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u16(self.*.raw_u16());
-    }
-}
-
-impl Debug for HydrateGroupId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("HydrateGroupId(")!;
-        let bits = self.*.raw_u16();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for HydrateGroupId;
 
 unsafe impl Send for HydrateGroupId {}
 
@@ -361,45 +171,7 @@ pub enum RulePkgId {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for RulePkgId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for RulePkgId {}
-
-impl Eq for RulePkgId {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
-
-    fn eq(*self, other: *Self) -> bool
-    where
-        outcomes read(self) and read(other),
-    {
-        self.*.raw_u32() == other.*.raw_u32()
-    }
-}
-
-impl Ord for RulePkgId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for RulePkgId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for RulePkgId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("RulePkgId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for RulePkgId;
 
 unsafe impl Send for RulePkgId {}
 
@@ -429,45 +201,7 @@ pub enum DialectId {
     at: 1..0xFFFF,
 }
 
-impl Clone for DialectId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for DialectId {}
-
-impl Eq for DialectId {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
-
-    fn eq(*self, other: *Self) -> bool
-    where
-        outcomes read(self) and read(other),
-    {
-        self.*.raw_u16() == other.*.raw_u16()
-    }
-}
-
-impl Ord for DialectId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u16();
-        let b = other.*.raw_u16();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for DialectId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u16(self.*.raw_u16());
-    }
-}
-
-impl Debug for DialectId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("DialectId(")!;
-        let bits = self.*.raw_u16();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for DialectId;
 
 unsafe impl Send for DialectId {}
 

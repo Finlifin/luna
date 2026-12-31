@@ -4,7 +4,7 @@
     The selector of a refcell supplies a usize context for both bounds.
 -}
 use exprs.{Expressions, ty}
-use luna_base.DeclId;
+use luna_base.{BuiltinId, DeclId}
 use luna_body_ir.{BodyOperand, ExprId, RawOp}
 use luna_fcu.Fcu;
 use luna_hir.HirNode;
@@ -16,19 +16,19 @@ fn head(
     state: *Expressions<fc, OwnerPhase>,
     n: HirNode,
 ) -> !ElabErr DeclId where quote fc: *Fcu, OwnerPhase: Type {
-    let name = n.children.len() match {
-        0u32 => "RangeFull",
+    let id: BuiltinId = n.children.len() match {
+        0u32 => .lang_range_full,
         1u32 =>
             n.flags match {
-                0u16 => "RangeTo",
-                1u16 => "RangeFrom",
-                2u16 => "RangeToInclusive",
+                0u16 => .lang_range_to,
+                1u16 => .lang_range_from,
+                2u16 => .lang_range_to_inclusive,
                 _ => return error ElabErr.InvalidExpression,
             },
-        2u32 => if n.flags == 3u16 { "RangeInclusive" } else { "Range" },
+        2u32 => if n.flags == 3u16 { .lang_range_inclusive } else { .lang_range },
         _ => return error ElabErr.InvalidExpression,
     }
-    ingest.builtin_record(fc, state.input.*, name).ok_or(ElabErr.UnknownName)
+    ingest.builtin_id_decl(fc, state.input.*, id).ok_or(ElabErr.UnknownName)
 }
 
 fn literal(

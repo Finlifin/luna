@@ -33,15 +33,7 @@ pub struct VerifyFlags {
     pub _reserved: BitVec<17>,
 }
 
-impl Clone for VerifyFlags {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for VerifyFlags {}
-
-impl Eq for VerifyFlags {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
-}
+derive Clone, Copy, Eq for VerifyFlags;
 
 unsafe impl Send for VerifyFlags {}
 
@@ -90,11 +82,7 @@ pub struct FnVerificationSummary {
     pub callsite_behaviors: ExtraSlice,
 }
 
-impl Clone for FnVerificationSummary {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for FnVerificationSummary {}
+derive Clone, Copy for FnVerificationSummary;
 
 unsafe impl Send for FnVerificationSummary {}
 

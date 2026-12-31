@@ -7,9 +7,9 @@
     - `StateChainId` 以 `root_io = 0` 锚定根系统 I/O 链、`0xFFFF_FFFF` 自动作为 `?StateChainId` 的 `null` niche；
     - `DialectOpId` 按高 16 位 `dialect` + 低 16 位 `opcode` 编码（`0xFFFF_FFFF` 自动作为 `?DialectOpId` 的 `null` niche）。
 -}
-use builtin.fmt.{ByteWriter, Debug}
+use builtin.fmt.Debug;
 use builtin.math.{bit_and, bit_or}
-use std.hash.{Hash, Hasher}
+use std.hash.Hash;
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -20,38 +20,7 @@ pub enum FlowNodeId {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for FlowNodeId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for FlowNodeId {}
-
-impl Eq for FlowNodeId {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for FlowNodeId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for FlowNodeId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for FlowNodeId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("FlowNodeId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for FlowNodeId;
 
 unsafe impl Send for FlowNodeId {}
 
@@ -80,38 +49,7 @@ pub enum FlowRegionId {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for FlowRegionId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for FlowRegionId {}
-
-impl Eq for FlowRegionId {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for FlowRegionId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for FlowRegionId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for FlowRegionId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("FlowRegionId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for FlowRegionId;
 
 unsafe impl Send for FlowRegionId {}
 
@@ -141,43 +79,13 @@ pub enum FlowValId {
     node_out: 0b01 (index: BitVec<30>),
 }
 
-impl Clone for FlowValId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for FlowValId {}
-
-impl Eq for FlowValId {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
-
-    fn eq(*self, other: *Self) -> bool
-    where
-        outcomes read(self) and read(other),
-    {
-        self.*.raw_u32() == other.*.raw_u32()
-    }
-}
+derive Clone, Copy, Eq, Hash, Debug for FlowValId;
 
 impl Ord for FlowValId {
     fn cmp(*self, other: *Self) -> Order {
         let a = self.*.raw_u32();
         let b = other.*.raw_u32();
         a.cmp(b.ref)
-    }
-}
-
-impl Hash for FlowValId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for FlowValId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("FlowValId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
     }
 }
 
@@ -215,38 +123,7 @@ pub enum StateChainId {
     at: 1..0xFFFF_FFFF,
 }
 
-impl Clone for StateChainId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for StateChainId {}
-
-impl Eq for StateChainId {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for StateChainId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for StateChainId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for StateChainId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("StateChainId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for StateChainId;
 
 unsafe impl Send for StateChainId {}
 
@@ -277,38 +154,7 @@ pub enum DialectOpId {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for DialectOpId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for DialectOpId {}
-
-impl Eq for DialectOpId {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for DialectOpId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for DialectOpId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for DialectOpId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("DialectOpId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for DialectOpId;
 
 unsafe impl Send for DialectOpId {}
 
@@ -340,38 +186,7 @@ pub enum NestNodeId {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for NestNodeId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for NestNodeId {}
-
-impl Eq for NestNodeId {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for NestNodeId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for NestNodeId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for NestNodeId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("NestNodeId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for NestNodeId;
 
 unsafe impl Send for NestNodeId {}
 
@@ -400,38 +215,7 @@ pub enum SplNodeId {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for SplNodeId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for SplNodeId {}
-
-impl Eq for SplNodeId {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for SplNodeId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for SplNodeId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for SplNodeId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("SplNodeId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for SplNodeId;
 
 unsafe impl Send for SplNodeId {}
 

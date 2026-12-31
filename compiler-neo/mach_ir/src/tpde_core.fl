@@ -13,7 +13,7 @@
     - Value ref-count pre-scan & lazy constant/stack-slot table (`TpdeValueTable`)
     - Linear region/block emission plan (`TpdeLinearPlan`)
 -}
-use builtin.fmt.{ByteWriter, Debug}
+use builtin.fmt.Debug;
 use frame.{FrameArch, FrameLayoutPolicy}
 use ids.PReg;
 use ir.RegTargetConfig;
@@ -50,24 +50,7 @@ pub struct TpdePartSlot {
     pub reserved: BitVec<5>,
 }
 
-impl Clone for TpdePartSlot {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for TpdePartSlot {}
-
-impl Eq for TpdePartSlot {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u16) == other.*'bitvec.as(u16);
-}
-
-impl Debug for TpdePartSlot {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("TpdePartSlot(")!;
-        let bits = self.*'bitvec.as(u16);
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for TpdePartSlot;
 
 impl TpdePartSlot {
     pub pure fn empty() -> Self {
@@ -142,24 +125,7 @@ pub enum TpdeSlotId {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for TpdeSlotId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for TpdeSlotId {}
-
-impl Eq for TpdeSlotId {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Debug for TpdeSlotId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("TpdeSlotId(")!;
-        let v = self.*.raw_u32();
-        v.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for TpdeSlotId;
 
 impl TpdeSlotId {
     pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);

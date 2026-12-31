@@ -50,30 +50,7 @@ pub struct IsaFeatureMask {
     pub _reserved: BitVec<33> = 0,
 }
 
-impl Clone for IsaFeatureMask {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for IsaFeatureMask {}
-
-impl Eq for IsaFeatureMask {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u64) == other.*'bitvec.as(u64);
-}
-
-impl Hash for IsaFeatureMask {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u64(self.*'bitvec.as(u64));
-    }
-}
-
-impl Debug for IsaFeatureMask {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("IsaFeatureMask(")!;
-        let bits = self.*'bitvec.as(u64);
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Hash, Debug for IsaFeatureMask;
 
 unsafe impl Send for IsaFeatureMask {}
 
@@ -278,24 +255,7 @@ pub struct DomainCapabilities {
     pub _reserved: BitVec<10>,
 }
 
-impl Clone for DomainCapabilities {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for DomainCapabilities {}
-
-impl Eq for DomainCapabilities {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u16) == other.*'bitvec.as(u16);
-}
-
-impl Debug for DomainCapabilities {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("DomainCapabilities(")!;
-        let bits = self.*'bitvec.as(u16);
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for DomainCapabilities;
 
 unsafe impl Send for DomainCapabilities {}
 

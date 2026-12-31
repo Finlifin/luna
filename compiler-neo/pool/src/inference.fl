@@ -5,9 +5,9 @@
     - `MetaId` 仅存在于 `InferenceArena` 内部；支持 0-分配 `checkpoint()` 与 O(writes) `rollback()`。
     - `freeze_to_type_ref` 抽象运行时洞后驻留。必需的 `MetaId` 未决时报 `FreezeErr`。
 -}
-use builtin.fmt.{ByteWriter, Debug}
+use builtin.fmt.Debug;
 use luna_base.{ExtraSlice, ItemRelSpan}
-use std.hash.{Hash, Hasher}
+use std.hash.Hash;
 use std.mem.{AllocErr, DecideAllocErr, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use term_ids.{RuntimeEnvId, Sort, TermId, TypeRef}
@@ -19,38 +19,7 @@ pub enum MetaId {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for MetaId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for MetaId {}
-
-impl Eq for MetaId {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for MetaId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for MetaId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for MetaId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("MetaId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for MetaId;
 
 impl MetaId {
     pub pure fn new(raw: u32) -> ?Self {
@@ -75,38 +44,7 @@ pub enum InferTermId {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for InferTermId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for InferTermId {}
-
-impl Eq for InferTermId {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for InferTermId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for InferTermId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for InferTermId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("InferTermId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for InferTermId;
 
 impl InferTermId {
     pub pure fn new(raw: u32) -> ?Self {

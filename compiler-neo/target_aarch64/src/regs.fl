@@ -53,15 +53,7 @@ pub enum Gpr64 {
     x30 = 30,
 }
 
-impl Clone for Gpr64 {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for Gpr64 {}
-
-impl Eq for Gpr64 {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u8() == other.*.raw_u8();
-}
+derive Clone, Copy, Eq for Gpr64;
 
 impl Debug for Gpr64 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
@@ -174,15 +166,7 @@ pub enum GprOrZr {
     xzr = 31,
 }
 
-impl Clone for GprOrZr {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for GprOrZr {}
-
-impl Eq for GprOrZr {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u8() == other.*.raw_u8();
-}
+derive Clone, Copy, Eq for GprOrZr;
 
 impl Debug for GprOrZr {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
@@ -250,15 +234,7 @@ pub enum GprOrSp {
     sp = 31,
 }
 
-impl Clone for GprOrSp {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for GprOrSp {}
-
-impl Eq for GprOrSp {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u8() == other.*.raw_u8();
-}
+derive Clone, Copy, Eq for GprOrSp;
 
 impl Debug for GprOrSp {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
@@ -309,15 +285,7 @@ pub enum EvenRegPair {
     x28_x29 = 28,
 }
 
-impl Clone for EvenRegPair {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for EvenRegPair {}
-
-impl Eq for EvenRegPair {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u8() == other.*.raw_u8();
-}
+derive Clone, Copy, Eq for EvenRegPair;
 
 impl Debug for EvenRegPair {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
@@ -386,15 +354,7 @@ pub enum Vec128 {
     v31 = 31,
 }
 
-impl Clone for Vec128 {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for Vec128 {}
-
-impl Eq for Vec128 {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u8() == other.*.raw_u8();
-}
+derive Clone, Copy, Eq for Vec128;
 
 impl Debug for Vec128 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
@@ -436,15 +396,7 @@ pub enum CondCode {
     al = 14, -- always
 }
 
-impl Clone for CondCode {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for CondCode {}
-
-impl Eq for CondCode {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u8() == other.*.raw_u8();
-}
+derive Clone, Copy, Eq for CondCode;
 
 impl Debug for CondCode {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {

@@ -13,8 +13,8 @@
     - `TypeRef { core: TermId, env: RuntimeEnvId }` 的 `Eq`/`Hash` 必须同时比较 `core` 与 `env`；
       共享 `core` 绝不意味着完整类型相等。
 -}
-use builtin.fmt.{ByteWriter, Debug}
-use std.hash.{Hash, Hasher}
+use builtin.fmt.Debug;
+use std.hash.Hash;
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -86,40 +86,7 @@ pub enum TermId {
     mounted: 0x8000_0000..0xFFFF_FFFF,
 }
 
-impl Clone for TermId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for TermId {}
-
-impl Eq for TermId {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
-
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for TermId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for TermId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for TermId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("TermId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for TermId;
 
 unsafe impl Send for TermId {}
 
@@ -158,40 +125,7 @@ pub enum RuntimeEnvId {
     at: (1..0x8000_0000) as index,
 }
 
-impl Clone for RuntimeEnvId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for RuntimeEnvId {}
-
-impl Eq for RuntimeEnvId {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
-
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for RuntimeEnvId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for RuntimeEnvId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for RuntimeEnvId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("RuntimeEnvId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for RuntimeEnvId;
 
 unsafe impl Send for RuntimeEnvId {}
 
@@ -306,38 +240,7 @@ pub enum RawTermTag {
     val_builtin_attr = 76,
 }
 
-impl Clone for RawTermTag {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for RawTermTag {}
-
-impl Eq for RawTermTag {
-    fn eq(*self, other: *Self) -> bool = self.*.code() == other.*.code();
-}
-
-impl Ord for RawTermTag {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.code();
-        let b = other.*.code();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for RawTermTag {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u8(self.*.code());
-    }
-}
-
-impl Debug for RawTermTag {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("RawTermTag(")!;
-        let bits = self.*.code();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for RawTermTag;
 
 unsafe impl Send for RawTermTag {}
 

@@ -334,78 +334,9 @@ pub enum RawPatOp {
     code_evidence = 22,
 }
 
-impl Clone for RawOp {
-    fn clone(*self) -> Self = self.*;
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for RawOp;
 
-impl Copy for RawOp {}
-
-impl Eq for RawOp {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self, other);
-
-    fn eq(*self, other: *Self) -> bool
-    where
-        outcomes read(self, other),
-    {
-        self.*.code() == other.*.code()
-    }
-}
-
-impl Ord for RawOp {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.code();
-        let b = other.*.code();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for RawOp {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u8(self.*.code());
-    }
-}
-
-impl Debug for RawOp {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("RawOp(")!;
-        let bits = self.*.code();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
-
-impl Clone for RawPatOp {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for RawPatOp {}
-
-impl Eq for RawPatOp {
-    fn eq(*self, other: *Self) -> bool = self.*.code() == other.*.code();
-}
-
-impl Ord for RawPatOp {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.code();
-        let b = other.*.code();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for RawPatOp {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u8(self.*.code());
-    }
-}
-
-impl Debug for RawPatOp {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("RawPatOp(")!;
-        let bits = self.*.code();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for RawPatOp;
 
 impl RawOp {
     ^attrs.compilation.inline_always
@@ -458,41 +389,7 @@ impl RawOp {
 
     pub pure fn name(self) -> str {
         self match {
-            .unit => "unit",
-            .lit_bool => "lit_bool",
-            .lit_char => "lit_char",
-            .lit_f16 => "lit_f16",
-            .lit_bf16 => "lit_bf16",
-            .lit_f32 => "lit_f32",
-            .lit_f64 => "lit_f64",
-            .lit_i64 => "lit_i64",
-            .lit_u64 => "lit_u64",
-            .lit_str => "lit_str",
-            .lit_sym => "lit_sym",
-            .lit_term => "lit_term",
-            .lit_pending_num => "lit_pending_num",
-
-            .local => "local",
-            .function => "function",
-            .type_value => "type_value",
-            .comptime_value => "comptime_value",
-            .staged_value => "staged_value",
-            .optional_present => "optional_present",
-            .optional_absent => "optional_absent",
-
-            .error_convert => "error_convert",
-            .effect_resume => "effect_resume",
-            .effect_computation => "effect_computation",
-            .effect_run => "effect_run",
-            .effect_request => "effect_request",
-            .effect_handle => "effect_handle",
-
-            .block => "block",
-            .call_prep => "call_prep",
             .let_op => "let",
-            .let_pattern => "let_pattern",
-            .assign_local => "assign_local",
-            .assign_place => "assign_place",
             .if_op => "if",
             .match_op => "match",
             .loop_op => "loop",
@@ -500,158 +397,14 @@ impl RawOp {
             .continue_op => "continue",
             .return_op => "return",
             .discard_op => "discard",
-            .unsafe_scope => "unsafe_scope",
-
-            .call => "call",
-            .call_simple => "call_simple",
             .intrinsic_op => "intrinsic",
             .builtin_op => "builtin",
-            .dyn_cast => "dyn_cast",
-            .dyn_call => "dyn_call",
-
-            .tuple => "tuple",
-            .array => "array",
-            .type_list => "type_list",
-            .record => "record",
-            .anon_record => "anon_record",
-            .object => "object",
-            .variant_unit => "variant_unit",
             .variant_op => "variant",
-            .field => "field",
-            .anon_field => "anon_field",
-            .named_field => "named_field",
-            .closure => "closure",
-
-            .function_instance => "function_instance",
-            .trait_method => "trait_method",
-            .associated_value => "associated_value",
-            .comptime_fn_instance => "comptime_fn_instance",
-            .planned_fn_instance => "planned_fn_instance",
-            .build_metadata => "build_metadata",
-
-            .int_neg => "int_neg",
-            .int_add => "int_add",
-            .int_sub => "int_sub",
-            .int_mul => "int_mul",
-            .int_div_trunc => "int_div_trunc",
-            .int_rem_trunc => "int_rem_trunc",
-            .int_eq => "int_eq",
-            .int_ne => "int_ne",
-            .int_lt => "int_lt",
-            .int_le => "int_le",
-            .int_gt => "int_gt",
-            .int_ge => "int_ge",
-
-            .float_neg => "float_neg",
-            .float_add => "float_add",
-            .float_sub => "float_sub",
-            .float_mul => "float_mul",
-            .float_div => "float_div",
-            .float_rem => "float_rem",
-            .scalar_eq => "scalar_eq",
-            .template_eq => "template_eq",
-            .scalar_le => "scalar_le",
-            .scalar_lt => "scalar_lt",
-            .scalar_gt => "scalar_gt",
-            .scalar_ge => "scalar_ge",
-            .bit_eq => "bit_eq",
-
             .not_op => "not",
             .and_op => "and",
             .or_op => "or",
-            .unary_conv => "unary_conv",
-            .bit_index => "bit_index",
-            .bit_concat => "bit_concat",
-            .bit_slice => "bit_slice",
-            .bit_slice_wide => "bit_slice_wide",
-            .bit_window => "bit_window",
-            .bit_assign => "bit_assign",
-            .bit_update => "bit_update",
-            .bit_write_ptr => "bit_write_ptr",
-
-            .address_of => "address_of",
-            .const_address => "const_address",
-            .static_address => "static_address",
-            .read_ptr => "read_ptr",
-            .write_ptr => "write_ptr",
-            .ptr_field => "ptr_field",
-            .ptr_anon_field => "ptr_anon_field",
-
-            .type_unary => "type_unary",
-            .trait_object_type => "trait_object_type",
-            .closure_type => "closure_type",
-            .function_type => "function_type",
-            .function_result_type => "function_result_type",
-            .nominal_type => "nominal_type",
-            .with_type_inputs => "with_type_inputs",
-            .check_type_alias => "check_type_alias",
-            .normal_form_type => "normal_form_type",
-            .apply_normal_form => "apply_normal_form",
-            .type_equal => "type_equal",
-            .reflect_unary => "reflect_unary",
-            .implicit_query => "implicit_query",
-
-            .enum_structure => "enum_structure",
-            .type_kind => "type_kind",
-            .type_qualified => "type_qualified",
-            .type_layout => "type_layout",
-            .type_list_index => "type_list_index",
-            .list_concat => "list_concat",
-            .tuple_append => "tuple_append",
-
-            .type_has_field => "type_has_field",
-            .type_field_type => "type_field_type",
-            .struct_field_type => "struct_field_type",
-            .field_ptr => "field_ptr",
-            .field_value => "field_value",
-            .construct_struct => "construct_struct",
-            .construct_enum => "construct_enum",
-            .variant_field_type => "variant_field_type",
-            .comptime_field_entry => "comptime_field_entry",
-            .enum_variant_field_ptr => "enum_variant_field_ptr",
-
-            .compile_error => "compile_error",
-            .emit_diagnostic => "emit_diagnostic",
-            .build_nominal => "build_nominal",
-            .publish_local_def => "publish_local_def",
-
             .predicate_op => "predicate",
-            .mem_spec_nullary => "mem_spec_nullary",
-            .mem_spec_unary => "mem_spec_unary",
-            .mem_ref_cell_view => "mem_ref_cell_view",
-            .mem_view_union => "mem_view_union",
-            .mem_effect_atomic => "mem_effect_atomic",
-            .mem_effect_join => "mem_effect_join",
-            .mem_separated => "mem_separated",
-            .mem_sub_view => "mem_sub_view",
-            .mem_capability => "mem_capability",
-            .assert_reachability => "assert_reachability",
-            .quote_expr => "quote_expr",
-            .splice_expr => "splice_expr",
-            .call_trait_witness => "call_trait_witness",
-
-            .capture_read => "capture_read",
-            .assign_capture => "assign_capture",
-            .index => "index",
-            .assign_index => "assign_index",
-            .assign_field => "assign_field",
-            .error_propagate => "error_propagate",
-            .error_elim => "error_elim",
-            .effect_propagate => "effect_propagate",
-            .take_view => "take_view",
-            .residual_comptime => "residual_comptime",
-            .inline_control => "inline_control",
-            .async_effect => "async_effect",
-            .effect_using => "effect_using",
-            .field_offset_of => "field_offset_of",
-            .trait_test => "trait_test",
-            .mem_reach_static => "mem_reach_static",
-            .mem_reach_subset => "mem_reach_subset",
-            .code_seq => "code_seq",
-            .code_branch => "code_branch",
-            .callback_repeatable => "callback_repeatable",
-            .callback_nonescaping_args => "callback_nonescaping_args",
-            .callback_returns_only => "callback_returns_only",
+            _ => self'tag_name,
         }
     }
 }
@@ -662,29 +415,10 @@ impl RawPatOp {
 
     pub pure fn name(self) -> str {
         self match {
-            .wild => "wild",
-            .unit => "unit",
-            .optional_absent => "optional_absent",
-            .optional_present => "optional_present",
-            .binding => "binding",
-            .observe => "observe",
-            .error_result => "error_result",
-            .lit_inline => "lit_inline",
-            .lit_term => "lit_term",
-            .lit_pending => "lit_pending",
-            .variant_unit => "variant_unit",
             .variant_op => "variant",
-            .record => "record",
-            .anon_record => "anon_record",
-            .tuple => "tuple",
-            .type_tuple => "type_tuple",
-            .nominal_type => "nominal_type",
-            .normal_form => "normal_form",
             .or_op => "or",
-            .guard => "guard",
             .then_op => "then",
-            .remap => "remap",
-            .code_evidence => "code_evidence",
+            _ => self'tag_name,
         }
     }
 }
@@ -701,11 +435,7 @@ pub struct BodyFlags {
     pub has_residual_comptime: bool,
 }
 
-impl Clone for BodyFlags {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for BodyFlags {}
+derive Clone, Copy for BodyFlags;
 
 impl Eq for BodyFlags {
     fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);

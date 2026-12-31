@@ -28,25 +28,13 @@ enum CopyDenseU32 {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for CopyDenseU32 {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for CopyDenseU32 {}
+derive Clone, Copy, Eq for CopyDenseU32;
 
 struct CopyIdx where Tag {
     raw: CopyDenseU32,
 }
 
-impl Clone for CopyIdx<Tag> where Tag {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for CopyIdx<Tag> where Tag {}
-
-impl Eq for CopyIdx<Tag> where Tag {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
+derive Clone, Copy, Eq for CopyIdx<Tag> where Tag;
 
 impl CopyIdx<Tag> where Tag {
     pure fn from_index(i: usize) -> ?Self {

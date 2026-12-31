@@ -31,11 +31,8 @@ unsafe impl Sync for RegionKind {}
 impl RegionKind {
     pub pure fn name(self) -> str {
         self match {
-            .seq => "seq",
-            .gamma => "gamma",
-            .theta => "theta",
             .fn_region => "lambda",
-            .handle => "handle",
+            _ => self'tag_name,
         }
     }
 }
@@ -198,36 +195,7 @@ pub enum FlowOpKind {
     dialect_ext = 73,
 }
 
-impl Clone for FlowOpKind {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for FlowOpKind {}
-
-impl Eq for FlowOpKind {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
-
-    fn eq(*self, other: *Self) -> bool
-    where
-        outcomes read(self) and read(other),
-    {
-        self.*.code() == other.*.code()
-    }
-}
-
-impl Ord for FlowOpKind {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.code();
-        let b = other.*.code();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for FlowOpKind {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u8(self.*.code());
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash for FlowOpKind;
 
 impl Debug for FlowOpKind {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
@@ -244,75 +212,7 @@ impl FlowOpKind {
 
     pub pure fn decode(raw: u8) -> ?Self = Self.try_from(raw);
 
-    pub pure fn name(self) -> str {
-        self match {
-            .seq_node => "seq_node",
-            .gamma_branch => "gamma_branch",
-            .gamma_switch => "gamma_switch",
-            .theta_loop => "theta_loop",
-            .lambda_fn => "lambda_fn",
-            .handle_scope => "handle_scope",
-            .apply_direct => "apply_direct",
-            .apply_indirect => "apply_indirect",
-            .apply_dyn => "apply_dyn",
-            .intrinsic_call => "intrinsic_call",
-            .early_exit => "early_exit",
-            .const_unit => "const_unit",
-            .const_int => "const_int",
-            .const_float => "const_float",
-            .const_str => "const_str",
-            .const_sym => "const_sym",
-            .const_term => "const_term",
-            .fn_addr => "fn_addr",
-            .static_addr => "static_addr",
-            .const_addr => "const_addr",
-            .stack_slot => "stack_slot",
-            .int_unary => "int_unary",
-            .int_binary => "int_binary",
-            .float_unary => "float_unary",
-            .float_binary => "float_binary",
-            .scalar_cmp => "scalar_cmp",
-            .bool_logic => "bool_logic",
-            .scalar_conv => "scalar_conv",
-            .bit_eq => "bit_eq",
-            .bit_index => "bit_index",
-            .bit_concat => "bit_concat",
-            .bit_slice => "bit_slice",
-            .bit_window => "bit_window",
-            .bit_update => "bit_update",
-            .simd_op => "simd_op",
-            .simd_mem => "simd_mem",
-            .region_out => "region_out",
-            .tuple_make => "tuple_make",
-            .array_make => "array_make",
-            .record_make => "record_make",
-            .variant_make => "variant_make",
-            .union_make => "union_make",
-            .field_get => "field_get",
-            .enum_tag_get => "enum_tag_get",
-            .ptr_field => "ptr_field",
-            .ptr_elem => "ptr_elem",
-            .mem_load => "mem_load",
-            .mem_store => "mem_store",
-            .bit_mem_write => "bit_mem_write",
-            .dyn_cast => "dyn_cast",
-            .opt_some => "opt_some",
-            .opt_none => "opt_none",
-            .err_wrap => "err_wrap",
-            .err_elim => "err_elim",
-            .eff_request => "eff_request",
-            .eff_resume => "eff_resume",
-            .eff_stack_pool => "eff_stack_pool",
-            .osdc_drop_node => "osdc_drop_node",
-            .osdc_drop_call => "osdc_drop_call",
-            .runtime_trap => "runtime_trap",
-            .atomic_op => "atomic_op",
-            .cpu_hint => "cpu_hint",
-            .read_cycle_counter => "read_cycle_counter",
-            .byte_scan_vec => "byte_scan_vec",
-            .dialect_ext => "dialect_ext",
-        }
-    }
+    pub pure fn name(self) -> str = self'tag_name;
 
     pub pure fn is_inline_const(self) -> bool {
         self match {
@@ -365,16 +265,7 @@ pub pure fn purity_from_u3(bits: BitVec<3>) -> PurityTier {
     }
 }
 
-pub pure fn purity_name(p: PurityTier) -> str {
-    p match {
-        .p0 => "p0",
-        .p1 => "p1",
-        .p2 => "p2",
-        .p3 => "p3",
-        .p4 => "p4",
-        .p5 => "p5",
-    }
-}
+pub pure fn purity_name(p: PurityTier) -> str = p'tag_name;
 
 pub pure fn purity_rank(p: PurityTier) -> u8 = purity_to_u3(p).u8();
 
@@ -406,11 +297,7 @@ pub struct FlowNodeFlags {
     pub _reserved: BitVec<4>,
 }
 
-impl Clone for FlowNodeFlags {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for FlowNodeFlags {}
+derive Clone, Copy for FlowNodeFlags;
 
 impl Eq for FlowNodeFlags {
     fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u16) == other.*'bitvec.as(u16);
@@ -866,29 +753,7 @@ pub enum FlowAtomicOp {
     store_fence = 10,
 }
 
-impl Clone for FlowAtomicOp {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for FlowAtomicOp {}
-
-impl Eq for FlowAtomicOp {
-    fn eq(*self, other: *Self) -> bool = self.*.code_u8() == other.*.code_u8();
-}
-
-impl Ord for FlowAtomicOp {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.code_u8();
-        let b = other.*.code_u8();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for FlowAtomicOp {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u8(self.*.code_u8());
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash for FlowAtomicOp;
 
 impl Debug for FlowAtomicOp {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
@@ -946,29 +811,7 @@ pub enum FlowAtomicOrdering {
     seq_cst = 4,
 }
 
-impl Clone for FlowAtomicOrdering {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for FlowAtomicOrdering {}
-
-impl Eq for FlowAtomicOrdering {
-    fn eq(*self, other: *Self) -> bool = self.*.code_u8() == other.*.code_u8();
-}
-
-impl Ord for FlowAtomicOrdering {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.code_u8();
-        let b = other.*.code_u8();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for FlowAtomicOrdering {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u8(self.*.code_u8());
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash for FlowAtomicOrdering;
 
 impl Debug for FlowAtomicOrdering {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
@@ -990,15 +833,7 @@ impl FlowAtomicOrdering {
         Self.try_from(raw.as(u8))
     }
 
-    pub pure fn name(self) -> str {
-        self match {
-            .relaxed => "relaxed",
-            .acquire => "acquire",
-            .release => "release",
-            .acq_rel => "acq_rel",
-            .seq_cst => "seq_cst",
-        }
-    }
+    pub pure fn name(self) -> str = self'tag_name;
 }
 
 -- 全仓统一 `FlowOpKind.cpu_hint` `aux[0]` 硬件提示枚举（`pause` / `prefetch*`）
@@ -1012,29 +847,7 @@ pub enum FlowCpuHint {
     prefetch_nta = 3,
 }
 
-impl Clone for FlowCpuHint {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for FlowCpuHint {}
-
-impl Eq for FlowCpuHint {
-    fn eq(*self, other: *Self) -> bool = self.*.code_u8() == other.*.code_u8();
-}
-
-impl Ord for FlowCpuHint {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.code_u8();
-        let b = other.*.code_u8();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for FlowCpuHint {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u8(self.*.code_u8());
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash for FlowCpuHint;
 
 impl Debug for FlowCpuHint {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
@@ -1056,14 +869,7 @@ impl FlowCpuHint {
         Self.try_from(raw.as(u8))
     }
 
-    pub pure fn name(self) -> str {
-        self match {
-            .pause => "pause",
-            .prefetch_t0 => "prefetch_t0",
-            .prefetch_t1 => "prefetch_t1",
-            .prefetch_nta => "prefetch_nta",
-        }
-    }
+    pub pure fn name(self) -> str = self'tag_name;
 }
 
 -- 全仓统一 `FlowOpKind.int_binary` `aux[0]` 子操作规范枚举（0..=30，1B discrete_tag）
@@ -1104,29 +910,7 @@ pub enum FlowIntBinOp {
     int_mulhi_s32 = 30,
 }
 
-impl Clone for FlowIntBinOp {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for FlowIntBinOp {}
-
-impl Eq for FlowIntBinOp {
-    fn eq(*self, other: *Self) -> bool = self.*.code_u8() == other.*.code_u8();
-}
-
-impl Ord for FlowIntBinOp {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.code_u8();
-        let b = other.*.code_u8();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for FlowIntBinOp {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u8(self.*.code_u8());
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash for FlowIntBinOp;
 
 impl Debug for FlowIntBinOp {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
@@ -1148,41 +932,7 @@ impl FlowIntBinOp {
         Self.try_from(raw.as(u8))
     }
 
-    pub pure fn name(self) -> str {
-        self match {
-            .int_add => "int_add",
-            .int_sub => "int_sub",
-            .int_mul => "int_mul",
-            .bit_and => "bit_and",
-            .bit_or => "bit_or",
-            .bit_xor => "bit_xor",
-            .bit_shl => "bit_shl",
-            .bit_shr => "bit_shr",
-            .bit_sar => "bit_sar",
-            .int_sdiv => "int_sdiv",
-            .int_udiv => "int_udiv",
-            .int_srem => "int_srem",
-            .int_urem => "int_urem",
-            .bit_rotl => "bit_rotl",
-            .bit_rotr => "bit_rotr",
-            .bit_andn => "bit_andn",
-            .bit_bextr => "bit_bextr",
-            .bit_blsr => "bit_blsr",
-            .bit_blsi => "bit_blsi",
-            .bit_popcnt => "bit_popcnt",
-            .bit_tzcnt => "bit_tzcnt",
-            .bit_lzcnt => "bit_lzcnt",
-            .bit_pext => "bit_pext",
-            .simd_byte_lut => "simd_byte_lut",
-            .simd_prefix_xor => "simd_prefix_xor",
-            .cmov_select => "cmov_select",
-            .bit_pdep => "bit_pdep",
-            .int_mulhi_u => "int_mulhi_u",
-            .int_mulhi_s => "int_mulhi_s",
-            .int_mulhi_u32 => "int_mulhi_u32",
-            .int_mulhi_s32 => "int_mulhi_s32",
-        }
-    }
+    pub pure fn name(self) -> str = self'tag_name;
 
     pub pure fn is_div_rem(self) -> bool {
         self match {
@@ -1220,29 +970,7 @@ pub enum FlowFloatBinOp {
     rem = 6,
 }
 
-impl Clone for FlowFloatBinOp {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for FlowFloatBinOp {}
-
-impl Eq for FlowFloatBinOp {
-    fn eq(*self, other: *Self) -> bool = self.*.code_u8() == other.*.code_u8();
-}
-
-impl Ord for FlowFloatBinOp {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.code_u8();
-        let b = other.*.code_u8();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for FlowFloatBinOp {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u8(self.*.code_u8());
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash for FlowFloatBinOp;
 
 impl Debug for FlowFloatBinOp {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
@@ -1309,29 +1037,7 @@ pub enum FlowFloatUnOp {
     round = 5,
 }
 
-impl Clone for FlowFloatUnOp {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for FlowFloatUnOp {}
-
-impl Eq for FlowFloatUnOp {
-    fn eq(*self, other: *Self) -> bool = self.*.code_u8() == other.*.code_u8();
-}
-
-impl Ord for FlowFloatUnOp {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.code_u8();
-        let b = other.*.code_u8();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for FlowFloatUnOp {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u8(self.*.code_u8());
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash for FlowFloatUnOp;
 
 impl Debug for FlowFloatUnOp {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
@@ -1392,29 +1098,7 @@ pub enum FlowScalarConvKind {
     f64_to_u32_sat = 17,
 }
 
-impl Clone for FlowScalarConvKind {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for FlowScalarConvKind {}
-
-impl Eq for FlowScalarConvKind {
-    fn eq(*self, other: *Self) -> bool = self.*.code_u8() == other.*.code_u8();
-}
-
-impl Ord for FlowScalarConvKind {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.code_u8();
-        let b = other.*.code_u8();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for FlowScalarConvKind {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u8(self.*.code_u8());
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash for FlowScalarConvKind;
 
 impl Debug for FlowScalarConvKind {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
@@ -1444,28 +1128,7 @@ impl FlowScalarConvKind {
         }
     }
 
-    pub pure fn name(self) -> str {
-        self match {
-            .identity => "identity",
-            .sext32 => "sext32",
-            .f32_to_f64 => "f32_to_f64",
-            .f64_to_f32 => "f64_to_f32",
-            .i64_to_f32 => "i64_to_f32",
-            .i64_to_f64 => "i64_to_f64",
-            .u64_to_f32 => "u64_to_f32",
-            .u64_to_f64 => "u64_to_f64",
-            .f32_to_i64 => "f32_to_i64",
-            .f64_to_i64 => "f64_to_i64",
-            .f32_to_u64 => "f32_to_u64",
-            .f64_to_u64 => "f64_to_u64",
-            .f32_to_u8_sat => "f32_to_u8_sat",
-            .f64_to_u8_sat => "f64_to_u8_sat",
-            .f32_to_u16_sat => "f32_to_u16_sat",
-            .f64_to_u16_sat => "f64_to_u16_sat",
-            .f32_to_u32_sat => "f32_to_u32_sat",
-            .f64_to_u32_sat => "f64_to_u32_sat",
-        }
-    }
+    pub pure fn name(self) -> str = self'tag_name;
 }
 
 -- 全仓统一 `FlowOpKind.scalar_cmp` `aux[0]` 比较条件码（0..=15，与 x86-64 Intel SDM CC 位编码 1-to-1 对齐）
@@ -1491,29 +1154,7 @@ pub enum FlowCmpKind {
     sgt = 15,
 }
 
-impl Clone for FlowCmpKind {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for FlowCmpKind {}
-
-impl Eq for FlowCmpKind {
-    fn eq(*self, other: *Self) -> bool = self.*.code_u8() == other.*.code_u8();
-}
-
-impl Ord for FlowCmpKind {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.code_u8();
-        let b = other.*.code_u8();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for FlowCmpKind {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u8(self.*.code_u8());
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash for FlowCmpKind;
 
 impl Debug for FlowCmpKind {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
@@ -1570,26 +1211,7 @@ impl FlowCmpKind {
         }
     }
 
-    pub pure fn name(self) -> str {
-        self match {
-            .overflow => "overflow",
-            .not_overflow => "not_overflow",
-            .ult => "ult",
-            .uge => "uge",
-            .eq => "eq",
-            .ne => "ne",
-            .ule => "ule",
-            .ugt => "ugt",
-            .sign => "sign",
-            .not_sign => "not_sign",
-            .parity => "parity",
-            .not_parity => "not_parity",
-            .slt => "slt",
-            .sge => "sge",
-            .sle => "sle",
-            .sgt => "sgt",
-        }
-    }
+    pub pure fn name(self) -> str = self'tag_name;
 }
 
 pub enum StateChainKind {

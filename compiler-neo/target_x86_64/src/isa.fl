@@ -18,24 +18,7 @@ pub struct RexByte {
     pub fixed: BitVec<4>, -- bits 4..8: constant 0b0100
 }
 
-impl Clone for RexByte {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for RexByte {}
-
-impl Eq for RexByte {
-    fn eq(*self, other: *Self) -> bool = self.*.to_u8() == other.*.to_u8();
-}
-
-impl Debug for RexByte {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("RexByte(")!;
-        let v = self.*.to_u8();
-        v.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for RexByte;
 
 impl RexByte {
     pub pure fn make(w: BitVec<1>, r: BitVec<1>, x: BitVec<1>, b: BitVec<1>) -> Self {
@@ -55,24 +38,7 @@ pub struct ModRmByte {
     pub mode: BitVec<2>, -- bits 6..8 (0b00=mem, 0b01=disp8, 0b10=disp32, 0b11=reg)
 }
 
-impl Clone for ModRmByte {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for ModRmByte {}
-
-impl Eq for ModRmByte {
-    fn eq(*self, other: *Self) -> bool = self.*.to_u8() == other.*.to_u8();
-}
-
-impl Debug for ModRmByte {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("ModRmByte(")!;
-        let v = self.*.to_u8();
-        v.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for ModRmByte;
 
 impl ModRmByte {
     pub pure fn reg_reg(reg: BitVec<3>, rm: BitVec<3>) -> Self {
@@ -94,24 +60,7 @@ pub struct SibByte {
     pub scale: BitVec<2>, -- bits 6..8 (0=1x, 1=2x, 2=4x, 3=8x)
 }
 
-impl Clone for SibByte {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for SibByte {}
-
-impl Eq for SibByte {
-    fn eq(*self, other: *Self) -> bool = self.*.to_u8() == other.*.to_u8();
-}
-
-impl Debug for SibByte {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("SibByte(")!;
-        let v = self.*.to_u8();
-        v.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for SibByte;
 
 impl SibByte {
     pub pure fn make(scale: Scale, index: BitVec<3>, base: BitVec<3>) -> Self {
@@ -218,24 +167,7 @@ pub struct Vex2Byte1 {
     pub r_inv: BitVec<1>,
 }
 
-impl Clone for Vex2Byte1 {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for Vex2Byte1 {}
-
-impl Eq for Vex2Byte1 {
-    fn eq(*self, other: *Self) -> bool = self.*.to_u8() == other.*.to_u8();
-}
-
-impl Debug for Vex2Byte1 {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("Vex2Byte1(")!;
-        let v = self.*.to_u8();
-        v.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for Vex2Byte1;
 
 impl Vex2Byte1 {
     pub pure fn to_u8(self) -> u8 = self'bitvec.as(u8);
@@ -250,24 +182,7 @@ pub struct Vex3Byte1 {
     pub r_inv: BitVec<1>,
 }
 
-impl Clone for Vex3Byte1 {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for Vex3Byte1 {}
-
-impl Eq for Vex3Byte1 {
-    fn eq(*self, other: *Self) -> bool = self.*.to_u8() == other.*.to_u8();
-}
-
-impl Debug for Vex3Byte1 {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("Vex3Byte1(")!;
-        let v = self.*.to_u8();
-        v.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for Vex3Byte1;
 
 impl Vex3Byte1 {
     pub pure fn to_u8(self) -> u8 = self'bitvec.as(u8);
@@ -282,24 +197,7 @@ pub struct Vex3Byte2 {
     pub w: BitVec<1>,
 }
 
-impl Clone for Vex3Byte2 {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for Vex3Byte2 {}
-
-impl Eq for Vex3Byte2 {
-    fn eq(*self, other: *Self) -> bool = self.*.to_u8() == other.*.to_u8();
-}
-
-impl Debug for Vex3Byte2 {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("Vex3Byte2(")!;
-        let v = self.*.to_u8();
-        v.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for Vex3Byte2;
 
 impl Vex3Byte2 {
     pub pure fn to_u8(self) -> u8 = self'bitvec.as(u8);
@@ -316,24 +214,7 @@ pub struct EvexP0 {
     pub r_inv: BitVec<1>,       -- bit 7: ~R  (reg[3])
 }
 
-impl Clone for EvexP0 {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for EvexP0 {}
-
-impl Eq for EvexP0 {
-    fn eq(*self, other: *Self) -> bool = self.*.to_u8() == other.*.to_u8();
-}
-
-impl Debug for EvexP0 {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("EvexP0(")!;
-        let v = self.*.to_u8();
-        v.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for EvexP0;
 
 impl EvexP0 {
     pub pure fn to_u8(self) -> u8 = self'bitvec.as(u8);
@@ -347,24 +228,7 @@ pub struct EvexP1 {
     pub w: BitVec<1>,        -- bit 7
 }
 
-impl Clone for EvexP1 {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for EvexP1 {}
-
-impl Eq for EvexP1 {
-    fn eq(*self, other: *Self) -> bool = self.*.to_u8() == other.*.to_u8();
-}
-
-impl Debug for EvexP1 {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("EvexP1(")!;
-        let v = self.*.to_u8();
-        v.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for EvexP1;
 
 impl EvexP1 {
     pub pure fn to_u8(self) -> u8 = self'bitvec.as(u8);
@@ -379,24 +243,7 @@ pub struct EvexP2 {
     pub z_mask: BitVec<1>,      -- bit 7: z (0=merging, 1=zeroing)
 }
 
-impl Clone for EvexP2 {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for EvexP2 {}
-
-impl Eq for EvexP2 {
-    fn eq(*self, other: *Self) -> bool = self.*.to_u8() == other.*.to_u8();
-}
-
-impl Debug for EvexP2 {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("EvexP2(")!;
-        let v = self.*.to_u8();
-        v.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for EvexP2;
 
 impl EvexP2 {
     pub pure fn to_u8(self) -> u8 = self'bitvec.as(u8);
@@ -477,24 +324,7 @@ pub struct PclmulCtrl {
     _pad1: BitVec<3>,
 }
 
-impl Clone for PclmulCtrl {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for PclmulCtrl {}
-
-impl Eq for PclmulCtrl {
-    fn eq(*self, other: *Self) -> bool = self.*.to_u8() == other.*.to_u8();
-}
-
-impl Debug for PclmulCtrl {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("PclmulCtrl(")!;
-        let v = self.*.to_u8();
-        v.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for PclmulCtrl;
 
 impl PclmulCtrl {
     pub pure fn make(src1_hi: bool, src2_hi: bool) -> Self {
@@ -540,24 +370,7 @@ pub struct Perm2i128Ctrl {
     pub hi_zero: bool,
 }
 
-impl Clone for Perm2i128Ctrl {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for Perm2i128Ctrl {}
-
-impl Eq for Perm2i128Ctrl {
-    fn eq(*self, other: *Self) -> bool = self.*.to_u8() == other.*.to_u8();
-}
-
-impl Debug for Perm2i128Ctrl {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("Perm2i128Ctrl(")!;
-        let v = self.*.to_u8();
-        v.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for Perm2i128Ctrl;
 
 impl Perm2i128Ctrl {
     pub pure fn make(
@@ -643,24 +456,7 @@ pub struct IsaFeatureMask {
     pub reserved: BitVec<49>,
 }
 
-impl Clone for IsaFeatureMask {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for IsaFeatureMask {}
-
-impl Eq for IsaFeatureMask {
-    fn eq(*self, other: *Self) -> bool = self.*.to_u64() == other.*.to_u64();
-}
-
-impl Debug for IsaFeatureMask {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("IsaFeatureMask(")!;
-        let v = self.*.to_u64();
-        v.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for IsaFeatureMask;
 
 impl IsaFeatureMask {
     pub pure fn baseline_x86_64() -> Self {
@@ -757,11 +553,7 @@ pub struct EncodedMem {
     pub rex_b: BitVec<1>,
 }
 
-impl Clone for EncodedMem {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for EncodedMem {}
+derive Clone, Copy for EncodedMem;
 
 impl Eq for EncodedMem {
     fn eq(*self, other: *Self) -> bool {
@@ -929,11 +721,7 @@ pub struct EncodedInst {
     pub len: u8,
 }
 
-impl Clone for EncodedInst {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for EncodedInst {}
+derive Clone, Copy for EncodedInst;
 
 impl EncodedInst {
     pub pure fn len_usize(self) -> usize = self.len.as(usize);

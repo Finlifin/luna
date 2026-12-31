@@ -5,9 +5,9 @@
     - 物理 ABI 相同的不同指针类型或自定义分配器实例合并为同一 `PhysicalCodegenKey`，抑制单态化膨胀；
     - `EnvAbiKind.empty_env` 表示无需传递物理环境槽。静态全局身份仍参与逻辑键和特化，错误行由源码决定。
 -}
-use builtin.fmt.{ByteWriter, Debug}
+use builtin.fmt.Debug;
 use luna_base.{DeclId, Digest128, ExtraSlice}
-use std.hash.{Hash, Hasher}
+use std.hash.Hash;
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -19,38 +19,7 @@ pub enum RuntimeEnvShapeId {
     at: (1..0x8000_0000) as index,
 }
 
-impl Clone for RuntimeEnvShapeId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for RuntimeEnvShapeId {}
-
-impl Eq for RuntimeEnvShapeId {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for RuntimeEnvShapeId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for RuntimeEnvShapeId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for RuntimeEnvShapeId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("RuntimeEnvShapeId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for RuntimeEnvShapeId;
 
 impl RuntimeEnvShapeId {
     pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);

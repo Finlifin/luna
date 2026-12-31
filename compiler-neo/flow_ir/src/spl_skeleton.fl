@@ -43,15 +43,7 @@ pub enum SplNodeKind {
     loop_theta = 7,
 }
 
-impl Clone for SplNodeKind {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for SplNodeKind {}
-
-impl Eq for SplNodeKind {
-    fn eq(*self, other: *Self) -> bool = self.*.code() == other.*.code();
-}
+derive Clone, Copy, Eq for SplNodeKind;
 
 impl Debug for SplNodeKind {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
@@ -90,24 +82,7 @@ pub struct SplNodeFlags {
     pub _reserved: BitVec<3>,
 }
 
-impl Clone for SplNodeFlags {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for SplNodeFlags {}
-
-impl Eq for SplNodeFlags {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
-}
-
-impl Debug for SplNodeFlags {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("SplNodeFlags(")!;
-        let bits = self.*'bitvec.as(u8);
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for SplNodeFlags;
 
 unsafe impl Send for SplNodeFlags {}
 

@@ -8,7 +8,7 @@
     giving every middle-end and back-end pass deterministic, content-addressed
     access to core parameters, LLVM tuning flags, and primitive op costs.
 -}
-use builtin.fmt.{ByteWriter, Debug}
+use builtin.fmt.Debug;
 use luna_base.{Blake3Hasher, Digest128, TargetSpec}
 use std.prelude.*;
 use std.sync.{Send, Sync}
@@ -51,24 +51,7 @@ pub struct TuningFlags {
     pub _reserved: BitVec<36> = 0,
 }
 
-impl Clone for TuningFlags {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for TuningFlags {}
-
-impl Eq for TuningFlags {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u64) == other.*'bitvec.as(u64);
-}
-
-impl Debug for TuningFlags {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("TuningFlags(")!;
-        let bits = self.*.bits();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for TuningFlags;
 
 unsafe impl Send for TuningFlags {}
 

@@ -5,8 +5,8 @@
     without expansion. Disk handles use the full word, with the high bit
     selecting imports.
 -}
-use builtin.fmt.{ByteWriter, Debug}
-use std.hash.{Hash, Hasher}
+use builtin.fmt.Debug;
+use std.hash.Hash;
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -17,38 +17,7 @@ pub enum PackageId {
     at: 0..0xFFFF,
 }
 
-impl Clone for PackageId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for PackageId {}
-
-impl Eq for PackageId {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u16() == other.*.raw_u16();
-}
-
-impl Ord for PackageId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u16();
-        let b = other.*.raw_u16();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for PackageId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u16(self.*.raw_u16());
-    }
-}
-
-impl Debug for PackageId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("PackageId(")!;
-        let bits = self.*.raw_u16();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for PackageId;
 
 unsafe impl Send for PackageId {}
 
@@ -77,38 +46,7 @@ pub enum ModuleId {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for ModuleId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for ModuleId {}
-
-impl Eq for ModuleId {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for ModuleId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for ModuleId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for ModuleId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("ModuleId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for ModuleId;
 
 unsafe impl Send for ModuleId {}
 
@@ -137,38 +75,7 @@ pub enum DeclId {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for DeclId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for DeclId {}
-
-impl Eq for DeclId {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for DeclId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for DeclId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for DeclId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("DeclId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for DeclId;
 
 unsafe impl Send for DeclId {}
 
@@ -198,38 +105,7 @@ pub enum SymId {
     at: (1..0x8000_0000) as index,
 }
 
-impl Clone for SymId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for SymId {}
-
-impl Eq for SymId {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for SymId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for SymId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for SymId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("SymId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for SymId;
 
 unsafe impl Send for SymId {}
 
@@ -257,38 +133,7 @@ pub enum GlobalRuntimeId {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for GlobalRuntimeId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for GlobalRuntimeId {}
-
-impl Eq for GlobalRuntimeId {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for GlobalRuntimeId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for GlobalRuntimeId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for GlobalRuntimeId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("GlobalRuntimeId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for GlobalRuntimeId;
 
 unsafe impl Send for GlobalRuntimeId {}
 
@@ -317,38 +162,7 @@ pub enum OpenInstanceId {
     at: 0..0xFFFF_FFFF,
 }
 
-impl Clone for OpenInstanceId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for OpenInstanceId {}
-
-impl Eq for OpenInstanceId {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for OpenInstanceId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for OpenInstanceId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for OpenInstanceId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("OpenInstanceId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for OpenInstanceId;
 
 unsafe impl Send for OpenInstanceId {}
 
@@ -378,38 +192,7 @@ pub enum ExpansionId {
     at: (1..0x8000_0000) as index,
 }
 
-impl Clone for ExpansionId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for ExpansionId {}
-
-impl Eq for ExpansionId {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Ord for ExpansionId {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.raw_u32();
-        let b = other.*.raw_u32();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for ExpansionId {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u32(self.*.raw_u32());
-    }
-}
-
-impl Debug for ExpansionId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("ExpansionId(")!;
-        let bits = self.*.raw_u32();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for ExpansionId;
 
 unsafe impl Send for ExpansionId {}
 
@@ -440,15 +223,7 @@ pub enum DiskHandle {
     imported: 0b1 (index: BitVec<31>),
 }
 
-impl Clone for DiskHandle {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for DiskHandle {}
-
-impl Eq for DiskHandle {
-    fn eq(*self, other: *Self) -> bool = self.*.to_u32() == other.*.to_u32();
-}
+derive Clone, Copy, Eq for DiskHandle;
 
 unsafe impl Send for DiskHandle {}
 

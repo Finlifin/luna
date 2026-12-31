@@ -178,38 +178,7 @@ pub enum RawIirOp {
     builtin_op = 85,
 }
 
-impl Clone for RawIirOp {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for RawIirOp {}
-
-impl Eq for RawIirOp {
-    fn eq(*self, other: *Self) -> bool = self.*.code() == other.*.code();
-}
-
-impl Ord for RawIirOp {
-    fn cmp(*self, other: *Self) -> Order {
-        let a = self.*.code();
-        let b = other.*.code();
-        a.cmp(b.ref)
-    }
-}
-
-impl Hash for RawIirOp {
-    fn hash(*self, state: *H) where H :- Hasher {
-        state.write_u8(self.*.code());
-    }
-}
-
-impl Debug for RawIirOp {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("RawIirOp(")!;
-        let bits = self.*.code();
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash, Debug for RawIirOp;
 
 impl RawIirOp {
     ^attrs.compilation.inline_always
@@ -217,28 +186,6 @@ impl RawIirOp {
 
     pub pure fn name(self) -> str {
         self match {
-            .unit => "unit",
-            .lit_bool => "lit_bool",
-            .lit_char => "lit_char",
-            .lit_f16 => "lit_f16",
-            .lit_bf16 => "lit_bf16",
-            .lit_f32 => "lit_f32",
-            .lit_f64 => "lit_f64",
-            .lit_i64 => "lit_i64",
-            .lit_u64 => "lit_u64",
-            .lit_str => "lit_str",
-            .lit_sym => "lit_sym",
-            .lit_term => "lit_term",
-            .local => "local",
-            .fn_ref => "fn_ref",
-            .static_addr => "static_addr",
-            .const_addr => "const_addr",
-
-            .block => "block",
-            .let_local => "let_local",
-            .let_pattern => "let_pattern",
-            .assign_local => "assign_local",
-            .assign_place => "assign_place",
             .if_op => "if",
             .match_op => "match",
             .loop_op => "loop",
@@ -246,69 +193,14 @@ impl RawIirOp {
             .continue_op => "continue",
             .return_op => "return",
             .discard_op => "discard",
-            .unsafe_scope => "unsafe_scope",
-
-            .call_direct => "call_direct",
-            .call_indirect => "call_indirect",
             .host_op => "host_call",
             .intrinsic_op => "intrinsic",
             .builtin_op => "builtin_call",
-            .dyn_cast => "dyn_cast",
-            .dyn_call => "dyn_call",
-
-            .tuple => "tuple",
-            .array => "array",
-            .record => "record",
-            .anon_record => "anon_record",
-            .variant_unit => "variant_unit",
             .variant_op => "variant",
-            .field => "field",
-            .anon_field => "anon_field",
-            .closure => "closure",
-
-            .int_neg => "int_neg",
-            .int_binary => "int_binary",
-            .float_neg => "float_neg",
-            .float_binary => "float_binary",
-            .scalar_cmp => "scalar_cmp",
-            .bit_eq => "bit_eq",
             .not_op => "not",
             .and_op => "and",
             .or_op => "or",
-            .unary_conv => "unary_conv",
-            .bit_index => "bit_index",
-            .bit_concat => "bit_concat",
-            .bit_slice => "bit_slice",
-            .bit_window => "bit_window",
-            .bit_assign => "bit_assign",
-            .bit_update => "bit_update",
-            .bit_write_ptr => "bit_write_ptr",
-
-            .address_of => "address_of",
-            .enum_variant_index => "enum_variant_index",
-            .read_ptr => "read_ptr",
-            .write_ptr => "write_ptr",
-            .ptr_field => "ptr_field",
-            .ptr_anon_field => "ptr_anon_field",
-            .optional_present => "optional_present",
-            .optional_absent => "optional_absent",
-
-            .error_wrap => "error_wrap",
-            .error_elim => "error_elim",
-            .effect_computation => "effect_computation",
-            .effect_run => "effect_run",
-            .effect_request => "effect_request",
-            .effect_handle => "effect_handle",
-            .effect_resume => "effect_resume",
-
-            .cleanup_scope => "cleanup_scope",
-            .drop_call => "drop_call",
-            .drop_trait_object => "drop_trait_object",
-            .runtime_check => "runtime_check",
-            .drop_call_ptr => "drop_call_ptr",
-            .ptr_elem => "ptr_elem",
-            .union_init => "union_init",
-            .effect_using => "effect_using",
+            _ => self'tag_name,
         }
     }
 

@@ -56,26 +56,7 @@ impl Gpr64 {
     pub pure fn bit_mask(self) -> BitVec<16> =
         builtin.math.wrapping_shl(1u16, self.raw_u8().as(u32))'bitvec;
 
-    pub pure fn name(self) -> str {
-        self match {
-            .rax => "rax",
-            .rcx => "rcx",
-            .rdx => "rdx",
-            .rbx => "rbx",
-            .rsp => "rsp",
-            .rbp => "rbp",
-            .rsi => "rsi",
-            .rdi => "rdi",
-            .r8 => "r8",
-            .r9 => "r9",
-            .r10 => "r10",
-            .r11 => "r11",
-            .r12 => "r12",
-            .r13 => "r13",
-            .r14 => "r14",
-            .r15 => "r15",
-        }
-    }
+    pub pure fn name(self) -> str = self'tag_name;
 }
 
 impl Display for Gpr64 {
@@ -111,11 +92,7 @@ pub enum IndexReg {
     r15 = 15,
 }
 
-derive Clone, Copy, Debug for IndexReg;
-
-impl Eq for IndexReg {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u8() == other.*.raw_u8();
-}
+derive Clone, Copy, Eq, Debug for IndexReg;
 
 impl IndexReg {
     pub pure fn from_u8(raw: u8) -> ?Self = Self.try_from(raw);
@@ -150,7 +127,7 @@ impl IndexReg {
 
     pub pure fn needs_rex_ext(self) -> bool = self.hi1() != 0;
 
-    pub pure fn name(self) -> str = self.to_gpr().name();
+    pub pure fn name(self) -> str = self'tag_name;
 }
 
 impl Display for IndexReg {
@@ -313,18 +290,7 @@ impl KMaskReg {
 
     pub pure fn low3(self) -> BitVec<3> = self'bitvec[0..3];
 
-    pub pure fn name(self) -> str {
-        self match {
-            .k0 => "k0",
-            .k1 => "k1",
-            .k2 => "k2",
-            .k3 => "k3",
-            .k4 => "k4",
-            .k5 => "k5",
-            .k6 => "k6",
-            .k7 => "k7",
-        }
-    }
+    pub pure fn name(self) -> str = self'tag_name;
 }
 
 {-
@@ -345,11 +311,7 @@ pub enum ActiveMaskReg {
     k7 = 7,
 }
 
-derive Clone, Copy, Debug for ActiveMaskReg;
-
-impl Eq for ActiveMaskReg {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u8() == other.*.raw_u8();
-}
+derive Clone, Copy, Eq, Debug for ActiveMaskReg;
 
 impl ActiveMaskReg {
     pub pure fn from_u8(raw: u8) -> ?Self = Self.try_from(raw);
@@ -372,7 +334,7 @@ impl ActiveMaskReg {
 
     pub pure fn low3(self) -> BitVec<3> = self'bitvec[0..3];
 
-    pub pure fn name(self) -> str = self.as_kmask().name();
+    pub pure fn name(self) -> str = self'tag_name;
 }
 
 {- 1B operand width for unified legacy emission (`b8` auto-enforces SPL/BPL/SIL/DIL REX, `b16` auto-emits `0x66`, `b64` sets `REX.W`). -}
@@ -485,26 +447,7 @@ impl CondCode {
         }
     }
 
-    pub pure fn name(self) -> str {
-        self match {
-            .o => "o",
-            .no => "no",
-            .b => "b",
-            .ae => "ae",
-            .e => "e",
-            .ne => "ne",
-            .be => "be",
-            .a => "a",
-            .s => "s",
-            .ns => "ns",
-            .p => "p",
-            .np => "np",
-            .l => "l",
-            .ge => "ge",
-            .le => "le",
-            .g => "g",
-        }
-    }
+    pub pure fn name(self) -> str = self'tag_name;
 }
 
 impl Display for CondCode {

@@ -88,26 +88,7 @@ pub struct MachInstFlags {
     pub _reserved: BitVec<3>,
 }
 
-impl Clone for MachInstFlags {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for MachInstFlags {}
-
-impl Eq for MachInstFlags {
-    fn eq(*self, other: *Self) -> bool
-    where
-        outcomes read(self, other) = self.*'bitvec.as(u16) == other.*'bitvec.as(u16);
-}
-
-impl Debug for MachInstFlags {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("MachInstFlags(")!;
-        let bits = self.*'bitvec.as(u16);
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for MachInstFlags;
 
 impl MachInstFlags {
     pub pure fn empty() -> Self {
