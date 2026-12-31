@@ -373,7 +373,15 @@ impl Requirements<fc> where quote fc: *Fcu {
         let b = self.binder.*;
         let pool = fc.pool;
         let subject? = self.receiver.* else { return pool.subst_term(term, self.inputs.*); }
-        let parent? = b.parent() else { return pool.subst_term(term, self.inputs.*); }
+        let parent? = b.parent() else {
+            return pool
+                .try_instantiate(
+                    TypeRef.with_env(term, subject.env),
+                    self.inputs.*,
+                    .receiver = (b.decl.*, subject),
+                )
+                .unwrap();
+        }
         let level = b.has_method_frame().select(1u32, 0u32);
         let outer =
             pool

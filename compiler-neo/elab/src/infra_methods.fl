@@ -104,6 +104,8 @@ enum SignatureGoal {
     derivation(luna_hir.HirNodeId),
     method(MethodPair),
     application(DeclId, luna_hir.HirNodeId, u32),
+    supertraits(DeclId),
+    inherent_coherence,
 }
 
 derive Clone, Copy for SignatureGoal;
@@ -583,6 +585,110 @@ fn discharge(fc: *Fcu, file: UnitInput, obligation: ProjectionObligation) -> !El
     error ElabErr.TypeMismatch
 }
 
+fn validate_supertraits(
+    fc: *Fcu,
+    file: UnitInput,
+    owner: DeclId,
+    trait_id: DeclId,
+) -> !ElabErr void {
+    let row = method_row(fc, owner).ok_or(ElabErr.InvalidDeclaration)!;
+    let trait_file? = file.for_decl(trait_id) else { return; }
+    let trait_owner = trait_file.owner(trait_id).ok_or(ElabErr.InvalidDeclaration)!;
+    let trait_node = trait_file.hir.node(trait_owner.node).ok_or(ElabErr.InvalidDeclaration)!;
+    var has_constraints = false;
+    for i in 0usize..trait_node.children.len_usize() {
+        let edge = trait_file.hir.child(trait_owner.node, i).unwrap();
+        let node = trait_file.hir.node(edge).unwrap();
+        if node.element matches .expr(_) or .clause(.requires_clause) {
+            has_constraints = true;
+            break;
+        }
+        if (node.element matches .clause(.clause_parameter)) and infra_binders.has(node.flags, 1024u16) {
+            has_constraints = true;
+            break;
+        }
+    }
+    return while not has_constraints;
+
+    var unit = UnitElab.new(owner);
+    ingest.register_protocols<fc>(file, unit.ref);
+    infra_contracts.bind<fc>(unit.ref, file, owner)!;
+
+    var args = Vec<TypeRef>.new();
+    for i in row.args.start_usize()..row.args.end_usize() {
+        let term = fc.impl_index.term(i).ok_or(ElabErr.InvalidDeclaration)!;
+        continue while fc.pool.sort(term) == .runtime_val;
+        args.push(TypeRef.pure_core(term));
+    }
+
+    var iface = Binder.open(fc, trait_file, trait_id)!;
+    var pt = PerThread<fc>.new(file.query_worker);
+    let phase: luna_base.StagePhase = if sigs.is_comptime_decl(fc, trait_id) {
+        .comptime_phase
+    } else {
+        .runtime_phase
+    }
+    let self_term = iface.ref.receiver()!;
+    var super_edges = Vec<luna_hir.HirNodeId>.new();
+    for i in 0usize..trait_node.children.len_usize() {
+        let edge = trait_file.hir.child(trait_owner.node, i).unwrap();
+        continue while not (trait_file.hir.element(edge).unwrap() matches .expr(_));
+        super_edges.push(edge);
+    }
+    var req = requirements.Requirements<fc> {
+        pt: pt.ref,
+        u: unit.ref,
+        binder: iface.ref,
+        inputs: args.as_slice(),
+        receiver: TypeRef.pure_core(row.subject),
+        phase: phase,
+        caller_frames: 0u32,
+    }
+    req.ref.check(trait_owner.node)!;
+    for i in 0usize..super_edges.len() {
+        req.ref.discharge_bound(self_term, super_edges.get(i).unwrap())!;
+    }
+}
+
+fn validate_inherent_coherence(
+    fc: *Fcu,
+    file: UnitInput,
+    owner: DeclId,
+) -> #emit_diag !ElabErr bool {
+    let row? = method_row(fc, owner) else { return true; }
+    return true while not row.inherent or row.name.is_some();
+    let bucket = fc.inherent_bucket_for(luna_fcu.impl_source_lane(0usize), row.subject)! {
+        _ => return true,
+    }
+    let owner_item = file.owner(owner).ok_or(ElabErr.InvalidDeclaration)!;
+    for idx in bucket.start_usize()..bucket.end_usize() {
+        let prior? = fc.impl_index.entry(idx) else { continue; }
+        continue while prior.impl_decl.raw_u32() >= owner.raw_u32()
+            or not prior.inherent
+            or prior.name.is_some()
+            or prior.phase != row.phase;
+        if infra_impls.shared_inherent_member(fc, prior.impl_decl, owner) is dup_name? do {
+            let conflict = infra_impls.conflicting_inherent_heads(fc, null, prior, row)!;
+            if conflict {
+                let name = fc.strings.get(dup_name).unwrap_or("_");
+                let msg = std.fmt.format("duplicate inherent method `{}`", name);
+                var d =
+                    luna_base
+                        .CompilerDiag
+                        .new(luna_base.diag_codes.E2601, .error_sev, file.span(owner_item.node), msg.as_str());
+                if file.for_decl(prior.impl_decl) is prior_file? do {
+                    if prior_file.owner(prior.impl_decl) is prior_item? do {
+                        diagnostics.label(d.ref, prior_file.span(prior_item.node), "first implementation here");
+                    }
+                }
+                emit_diag(d)#;
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn validate_pair(fc: *Fcu, file: UnitInput, row: luna_fcu.ImplEntry, pair: MethodPair) -> !ElabErr void {
     var binding = Binder.open(fc, file, row.impl_decl)!;
     var args = Vec<TypeRef>.new();
@@ -748,6 +854,33 @@ where
                 continue;
             }
 
+            if entry.goal.* is .supertraits(trait_id) do {
+                let owner_item = file.owner(owner).ok_or(ElabErr.InvalidDeclaration)!;
+                let span = file.span(owner_item.node);
+                validate_supertraits(fc, file, owner, trait_id)! {
+                    _ => {
+                        emit_diag(
+                            luna_base
+                                .CompilerDiag
+                                .new(
+                                    luna_base.diag_codes.E2202,
+                                    .error_sev,
+                                    span,
+                                    "implementation does not satisfy supertrait requirements",
+                                )
+                        )#;
+                        failed = true;
+                    },
+                }
+                continue;
+            }
+            if entry.goal.* is .inherent_coherence do {
+                let ok = validate_inherent_coherence(fc, file, owner)#!;
+                if not ok {
+                    failed = true;
+                }
+                continue;
+            }
             let .application(callee, formal, frames) = entry.goal.* else {
                 return error ElabErr.InvalidDeclaration;
             }

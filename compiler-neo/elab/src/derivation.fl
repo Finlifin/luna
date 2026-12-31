@@ -351,17 +351,6 @@ fn verify_structural_marker(
         pool.extra_word(subject, 0usize).ok_or(ElabErr.InvalidType)!
     }
     let subj_decl = DeclId.new(subj_raw).ok_or(ElabErr.InvalidDeclaration)!;
-    let meta = fc.metadata(subj_decl)! {
-        _ => return error ElabErr.InvalidDeclaration,
-    }
-    return error ElabErr.TypeMismatch while not (meta.kind
-        matches .structure
-        or .enumeration
-        or .transparent
-        or .packed_byte
-        or .packed_bit
-        or .shared_storage);
-
     var inputs = Vec<TermId>.new();
     let n = pool.extra_slice(subject).len_usize();
     for i in 2usize..n.max(2usize) {
@@ -372,9 +361,41 @@ fn verify_structural_marker(
         inputs.push(core);
     }
     var fields = Vec<TermId>.new();
-    for i in 0usize..meta.fields.len_usize() {
-        let field = fc.field_type(subj_decl, i).ok_or(ElabErr.InvalidType)!;
-        fields.push(subst_core_type(pool, field, inputs.ref, 0u32));
+    if fc.decls.local_index(subj_decl).is_some() and fc.decls.signature(subj_decl).is_none() {
+        let subj_file = file.for_decl(subj_decl).ok_or(ElabErr.InvalidDeclaration)!;
+        let subj_owner = subj_file.owner(subj_decl).ok_or(ElabErr.InvalidDeclaration)!;
+        return error ElabErr.TypeMismatch while not (subj_owner.item_tag
+            matches .struct_def
+            or .enum_def
+            or .newtype_def
+            or .union_def);
+        let (raw_fields, kind, _) = infra_headers.source_fields(fc, subj_file, subj_decl)!;
+        return error ElabErr.TypeMismatch while not (kind
+            matches .structure
+            or .enumeration
+            or .transparent
+            or .packed_byte
+            or .packed_bit
+            or .shared_storage);
+        for i in 0usize..raw_fields.len() {
+            let field = raw_fields.get(i).unwrap();
+            fields.push(subst_core_type(pool, field, inputs.ref, 0u32));
+        }
+    } else {
+        let meta = fc.metadata(subj_decl)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        return error ElabErr.TypeMismatch while not (meta.kind
+            matches .structure
+            or .enumeration
+            or .transparent
+            or .packed_byte
+            or .packed_bit
+            or .shared_storage);
+        for i in 0usize..meta.fields.len_usize() {
+            let field = fc.field_type(subj_decl, i).ok_or(ElabErr.InvalidType)!;
+            fields.push(subst_core_type(pool, field, inputs.ref, 0u32));
+        }
     }
     var tq = TraitQuery<
         fc> { construction: active, pt: pt, u: unit, input: file, caller: owner, site: node }

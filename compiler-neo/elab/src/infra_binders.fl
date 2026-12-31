@@ -1584,7 +1584,7 @@ impl ArgumentBinding {
         local_named.extend_from_slice(owned_named);
         var local_addrs = Vec<AddressArgument>.new();
         local_addrs.extend_from_slice(addresses);
-        var inferred: ?TermId = null;
+        var inferred_ref: ?TypeRef = null;
 
         for k in current_child + 1usize..count {
             let h = self.formal.*.input.*.hir;
@@ -1642,14 +1642,40 @@ impl ArgumentBinding {
                 peeled = TypeRef.with_env(base, peeled.env);
             }
             continue while fc.pool.tag_of(peeled.core) != RawTermTag.pointer;
-            let candidate = TermId.from_raw(fc.pool.data_of(peeled.core)).ok_or(ElabErr.InvalidType)!;
-            if inferred is prev? do {
-                return error ElabErr.TypeMismatch while prev != candidate;
+            let pointee_core = TermId.from_raw(fc.pool.data_of(peeled.core)).ok_or(ElabErr.InvalidType)!;
+            let candidate_ref = fc
+                .pool
+                .try_instantiate(
+                    TypeRef.with_env(pointee_core, peeled.env),
+                    Slice<TypeRef>.empty(),
+                    .local = self.caller.*.pool_local.*,
+                )
+                .unwrap();
+            if inferred_ref is prev? do {
+                return error ElabErr.TypeMismatch while prev != candidate_ref;
             } else {
-                inferred = candidate;
+                inferred_ref = candidate_ref;
             }
         }
-        inferred
+        let result? = inferred_ref else { return null; }
+        if result.has_runtime_env() {
+            if self.caller.*.runtime_scope.* is live? do {
+                if self.caller.*.evidence.* is unit? do {
+                    return live.import_type(fc.pool, unit, result)!;
+                }
+                let rebased = fc.pool.try_rebase_runtime(result, live.atoms.*.as_slice())! {
+                    _ => return error ElabErr.BudgetExhausted,
+                }
+                for i in live.atoms.*.len()..fc.pool.env_len(rebased.env) {
+                    let atom = fc.pool.env_atom(rebased.env, i).unwrap();
+                    live.atoms.*.push(atom);
+                    live.carriers.push(TypeRef.pure_core(TermId.ty_any));
+                }
+                return rebased.core;
+            }
+            return error ElabErr.TypeMismatch;
+        }
+        result.core
     }
 
     fn bind_owned_arguments(
@@ -1915,7 +1941,11 @@ impl ArgumentBinding {
                             .receiver = receiver,
                         )!;
             }
-            if not pflags.is_quote or self.formal.*.nominal_slots() {
+            if
+                not pflags.is_quote
+                    or self.formal.*.nominal_slots()
+                    or self.formal.*.owner.item_tag.* == .typealias_def
+            {
                 substitutions.push(TypeRef.pure_core(actual));
             }
 

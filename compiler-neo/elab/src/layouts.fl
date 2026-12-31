@@ -8,8 +8,9 @@ use luna_base.{CompilerDiag, DeclId, DiagSpan, SymId, diag_codes, emit_diag}
 use luna_fcu.{Fcu, PerThread}
 use luna_hir.HirNodeId;
 use luna_pool.{LayoutErr, PoolLayoutWorld, RawTermTag, TermId, TypeRef}
+use luna_resolution.{ResourceErr, resource_report_with_normalizer}
 use std.prelude.*;
-use unit_elab.ElabErr;
+use unit_elab.{ElabErr, UnitElab}
 
 -- Compare frozen scalar identities. This gives signed, radix-prefixed,
 -- symbol and constant encodings the very same meaning as in a signature.
@@ -137,6 +138,7 @@ struct Chain {
     edges: Vec<luna_fcu.LayoutEdge> = Vec<luna_fcu.LayoutEdge>.new(),
     active: Vec<TermId> = Vec<TermId>.new(),
     remaining: usize = 4096usize,
+    rotated: bool = false,
 }
 
 impl Chain {
@@ -161,6 +163,35 @@ impl Chain {
 
             return false;
         }
+
+        if tag == RawTermTag.normal_form_type {
+            if pool.extra_word(core, 0usize) is raw? do {
+                if DeclId.new(raw) is nf_decl? do {
+                    if self.fc.*.metadata(nf_decl) is nf_meta! do {
+                        if nf_meta.kind matches .array or .vector {
+                            if pool.extra_word(core, 2usize) is elem_raw? do {
+                                if TermId.from_raw(elem_raw) is elem? do {
+                                    return self.visit(elem, depth + 1usize);
+                                }
+                            }
+                            return false;
+                        }
+                        if nf_meta.kind == .product {
+                            if pool.extra_word(core, 2usize) is items_raw? do {
+                                if TermId.from_raw(items_raw) is items_term? do {
+                                    if pool.product_items(items_term) is items! do {
+                                        for k in 0usize..items.len() {
+                                            return true while self.visit(items.get(k).unwrap(), depth + 1usize);
+                                        }
+                                    }
+                                }
+                            }
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
         let decl? = infra_reflect.head(self.fc.*, core) else { return false; }
 
         for i in 0usize..self.active.len() {
@@ -170,7 +201,10 @@ impl Chain {
         }
 
         -- Rotate a cycle to its first declaration, even across files.
-        return false while decl.index() < self.root.*.index();
+        if decl.index() < self.root.*.index() {
+            self.rotated.* = true;
+            return false;
+        }
         let file? = self.input.*.for_decl(decl) else { return false; }
         let sites = fields(file, decl)! {
             _ => return false,
@@ -333,6 +367,190 @@ impl LayoutValidation {
     }
 }
 
+fn is_manually_drop_wrapped(fc: *Fcu, ty: TermId) -> bool {
+    let pool = fc.pool;
+    let tag = pool.dispatch_tag(ty);
+    if tag == RawTermTag.normal_form_type {
+        let raw? = pool.extra_word(ty, 0usize) else { return false; }
+        let decl? = DeclId.new(raw) else { return false; }
+        let meta = fc.metadata(decl)! {
+            _ => return false,
+        }
+        return meta.kind == .shared_storage;
+    }
+    if tag matches .nominal or .nominal_nullary {
+        let raw = if tag == RawTermTag.nominal_nullary {
+            pool.data_of(ty)
+        } else {
+            let w? = pool.extra_word(ty, 0usize) else { return false; }
+            w
+        }
+        let decl? = DeclId.new(raw) else { return false; }
+        let meta = fc.metadata(decl)! {
+            _ => return false,
+        }
+        if (meta.kind matches .structure or .transparent) and meta.fields.len_usize() == 1usize {
+            if fc.field_type(decl, 0usize) is inner? do {
+                return is_manually_drop_wrapped(fc, inner);
+            }
+        }
+    }
+    false
+}
+
+fn validate_field_resources(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    id: DeclId,
+    item_node: HirNodeId,
+    is_union: bool,
+    field_count: usize,
+) -> #emit_diag !ElabErr bool where quote fc: *Fcu {
+    var unit = UnitElab.new(id);
+    ingest.register_protocols<fc>(input, unit.ref);
+    let has_copy = unit.overlay.lookup(.resource(.copy)).is_some();
+    let has_drop = unit.overlay.lookup(.resource(.drop)).is_some();
+    let has_linear = unit.overlay.lookup(.resource(.linear)).is_some();
+    return false while not has_copy and not has_drop and not has_linear;
+    infra_contracts.bind<fc>(unit.ref, input, id)! {
+        _ => return false,
+    }
+    let sites = fields(input, id)!;
+    let limit = sites.len().min(field_count);
+    var norm = requirements.ElabNormalizer<fc> {
+        pt: pt,
+        input: input,
+        steps: unit.budgets.steps,
+        caller: id,
+        site: item_node,
+        unit: unit.ref,
+    }
+    var failed = false;
+    for j in 0usize..limit {
+        let t? = fc.field_type(id, j) else { continue; }
+        if is_union and is_manually_drop_wrapped(fc, t) {
+            continue;
+        }
+        var bad = false;
+        let r = resource_report_with_normalizer(
+            pt,
+            TypeRef.pure_core(t),
+            unit.overlay.ref,
+            unit.inf.ref,
+            unit.ptc.ref,
+            norm.ref,
+            .include_sync_markers = false,
+        )! {
+            err => {
+                bad = if is_union {
+                    err matches .LinearConflict or .InvalidCopy(_, _)
+                } else {
+                    err == ResourceErr.LinearConflict
+                }
+                if bad {
+                    let msg = if is_union {
+                        "union field must implement Copy or be wrapped in ManuallyDrop"
+                    } else {
+                        "bit-packed struct field cannot require Drop or Linear"
+                    }
+                    emit_diag(CompilerDiag.new(diag_codes.E2101, .error_sev, input.span(sites.get(j).unwrap()), msg))#;
+                    failed = true;
+                }
+                continue;
+            },
+        }
+        bad = if is_union {
+            r.traits.is_linear or r.traits.needs_drop or (has_copy and not r.traits.is_copy)
+        } else {
+            r.traits.is_linear or r.traits.needs_drop
+        }
+        if bad {
+            let msg = if is_union {
+                "union field must implement Copy or be wrapped in ManuallyDrop"
+            } else {
+                "bit-packed struct field cannot require Drop or Linear"
+            }
+            emit_diag(CompilerDiag.new(diag_codes.E2101, .error_sev, input.span(sites.get(j).unwrap()), msg))#;
+            failed = true;
+        }
+    }
+    failed
+}
+
+fn validate_resource_impls(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+) -> #emit_diag !ElabErr bool where quote fc: *Fcu {
+    return false while fc.impl_index.len() == 0usize;
+    var failed = false;
+    for i in 0usize..input.range.len_usize() {
+        let item = input.hir.owners_slice()[i].*;
+        continue while item.item_tag != .impl_trait_def
+            or item.modifiers.is_negative
+            or item.named_impl_or_derive.is_some();
+        let decl? = input.decl(i) else { continue; }
+        let row? = infra_methods.method_row(fc, decl) else { continue; }
+        var unit = UnitElab.new(decl);
+        ingest.register_protocols<fc>(input, unit.ref);
+        let copy_id = unit.overlay.lookup(.resource(.copy));
+        let linear_id = unit.overlay.lookup(.resource(.linear));
+        let drop_id = unit.overlay.lookup(.resource(.drop));
+        let clone_id = unit.overlay.lookup(.resource(.clone));
+        let is_resource =
+            copy_id == row.trait_decl
+                or linear_id == row.trait_decl
+                or drop_id == row.trait_decl
+                or clone_id == row.trait_decl;
+        continue while not is_resource;
+        infra_contracts.bind<fc>(unit.ref, input, decl)! {
+            _ => continue,
+        }
+        var norm = requirements.ElabNormalizer<fc> {
+            pt: pt,
+            input: input,
+            steps: unit.budgets.steps,
+            caller: decl,
+            site: item.node,
+            unit: unit.ref,
+        }
+        let report = resource_report_with_normalizer(
+            pt,
+            TypeRef.pure_core(row.subject),
+            unit.overlay.ref,
+            unit.inf.ref,
+            unit.ptc.ref,
+            norm.ref,
+            .include_sync_markers = false,
+        );
+        if report is error err do {
+            if err == ResourceErr.LinearConflict {
+                emit_diag(
+                    CompilerDiag
+                        .new(
+                            diag_codes.E2001,
+                            .error_sev,
+                            input.span(item.node),
+                            "Linear conflicts with Drop, Copy, or Clone",
+                        )
+                )#;
+                failed = true;
+            } else if err matches .InvalidCopy(_, _) {
+                emit_diag(
+                    CompilerDiag
+                        .new(
+                            diag_codes.E2001,
+                            .error_sev,
+                            input.span(item.node),
+                            "Copy conflicts with Drop or non-Copy fields",
+                        )
+                )#;
+                failed = true;
+            }
+        }
+    }
+    failed
+}
+
 pub fn validate_layouts(
     pt: *PerThread<fc>,
     input: UnitInput,
@@ -346,56 +564,86 @@ pub fn validate_layouts(
         }
     }
 
-    return while entries.is_empty();
-    var validation = LayoutValidation {
-        fc: fc,
-        world: PoolLayoutWorld.new(fc.pool, .pointer_bytes = fc.target.*.pointer_bytes().as(u32)),
-    }
     var failed = false;
-
-    for i in 0usize..entries.len() {
-        let id = entries.get(i).unwrap();
-        let core? = sigs.published_sig(fc, id) else { continue; }
-        let item = input.owner(id).unwrap();
-        let meta = fc.metadata(id)! {
-            _ => continue,
+    if not entries.is_empty() {
+        var validation = LayoutValidation {
+            fc: fc,
+            world: PoolLayoutWorld.new(fc.pool, .pointer_bytes = fc.target.*.pointer_bytes().as(u32)),
         }
-        let direct = input.span(item.node);
 
-        let failure = validation.ref.failure(core)!;
-        if failure is reason? do {
-            if reason == LayoutErr.RecursiveByValueCycle {
-                var path = Chain { fc: fc, input: input, root: id }
-                continue while not path.visit(core, 0usize);
-                emit_diag(luna_fcu.layout_cycle(fc, direct, path.edges.as_slice()))#;
-                failed = true;
-            } else {
-                continue while meta.kind != .packed_bit
-                    or not (reason matches .UnsizedType or .LayoutOverflow);
-                continue while not luna_pool.all_closed(fc.pool, [core].as_slice());
+        for i in 0usize..entries.len() {
+            let id = entries.get(i).unwrap();
+            let core? = sigs.published_sig(fc, id) else { continue; }
+            let item = input.owner(id).unwrap();
+            let meta = fc.metadata(id)! {
+                _ => continue,
+            }
+            let direct = input.span(item.node);
 
-                var d =
-                    CompilerDiag
-                        .new(diag_codes.E2101, .error_sev, direct, "invalid bit-packed struct layout");
-                let sites = fields(input, id)!;
-
-                for j in 0usize..sites.len() {
-                    let t = fc.field_type(id, j).unwrap();
-                    if (validation.ref.unsized_field(t)!) {
-                        diagnostics
-                            .label(
-                                d.ref,
-                                input.span(sites.get(j).unwrap()),
-                                "this field has no fixed bit width",
-                            );
+            let failure = validation.ref.failure(core)!;
+            if failure is reason? do {
+                if reason == LayoutErr.RecursiveByValueCycle {
+                    var path = Chain { fc: fc, input: input, root: id }
+                    if path.visit(core, 0usize) {
+                        emit_diag(luna_fcu.layout_cycle(fc, direct, path.edges.as_slice()))#;
+                        failed = true;
+                    } else if not path.rotated {
+                        emit_diag(
+                            CompilerDiag
+                                .new(
+                                    diag_codes.E2102,
+                                    .error_sev,
+                                    direct,
+                                    "recursive type has infinite size",
+                                )
+                        )#;
+                        failed = true;
                     }
-                }
+                } else {
+                    continue while meta.kind != .packed_bit
+                        or not (reason matches .UnsizedType or .LayoutOverflow);
+                    continue while not luna_pool.all_closed(fc.pool, [core].as_slice());
 
-                diagnostics.help(d.ref, "use fixed-width fields or byte packing");
-                emit_diag(d)#;
-                failed = true;
+                    var d =
+                        CompilerDiag
+                            .new(diag_codes.E2101, .error_sev, direct, "invalid bit-packed struct layout");
+                    let sites = fields(input, id)!;
+
+                    for j in 0usize..sites.len() {
+                        let t = fc.field_type(id, j).unwrap();
+                        if (validation.ref.unsized_field(t)!) {
+                            diagnostics
+                                .label(
+                                    d.ref,
+                                    input.span(sites.get(j).unwrap()),
+                                    "this field has no fixed bit width",
+                                );
+                        }
+                    }
+
+                    diagnostics.help(d.ref, "use fixed-width fields or byte packing");
+                    emit_diag(d)#;
+                    failed = true;
+                }
+            } else if meta.kind == .packed_bit or item.item_tag == .union_def {
+                let bad_fields =
+                    validate_field_resources<fc>(
+                        pt,
+                        input,
+                        id,
+                        item.node,
+                        item.item_tag == .union_def,
+                        meta.fields.len_usize(),
+                    )#!;
+                if bad_fields {
+                    failed = true;
+                }
             }
         }
+    }
+    let bad_impls = validate_resource_impls<fc>(pt, input)#!;
+    if bad_impls {
+        failed = true;
     }
     return error ElabErr.InvalidType while failed;
 }

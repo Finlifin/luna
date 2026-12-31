@@ -796,6 +796,7 @@ fn associated_slots(
     args: Slice<TermId>,
     out: *Vec<TermId>,
     .publish: bool = false,
+    .supplied_methods: usize = 0usize,
 ) -> !ElabErr usize
 where
     requires separated(out, unit_elab.fcu_elab_view(b.fc.*)),
@@ -806,9 +807,9 @@ where
         if b.input.*.for_decl(iface) is source? do {
             infra_headers.members(b.fc.*, source, iface)!;
         }
-        return collect_slots(b, iface, subject, owned_args, out, publish);
+        return collect_slots(b, iface, subject, owned_args, out, publish, supplied_methods);
     }
-    collect_slots(b, iface, subject, owned_args, out, publish)
+    collect_slots(b, iface, subject, owned_args, out, publish, supplied_methods)
 }
 
 fn collect_slots(
@@ -818,6 +819,7 @@ fn collect_slots(
     owned_args: Vec<TermId>,
     out: *Vec<TermId>,
     publish: bool,
+    supplied_methods: usize,
 ) -> !ElabErr usize where requires separated(out, unit_elab.fcu_elab_view(b.fc.*)) {
     let fc = b.fc.*;
     var filled = 0usize;
@@ -828,6 +830,7 @@ fn collect_slots(
             _ => return error ElabErr.InvalidDeclaration,
         }
 
+        var matched_methods = 0usize;
         for i in 0usize..meta.associated.len_usize() {
             let member = fc.associated(iface, i)! {
                 _ => return error ElabErr.InvalidDeclaration,
@@ -838,6 +841,9 @@ fn collect_slots(
             }
 
             let value? = implementation_value(b, data.name, .publish = publish)! else {
+                if method_for_impl(b, data.name)! is _? do {
+                    matched_methods += 1usize;
+                }
                 skipped.push(member);
                 continue;
             }
@@ -851,6 +857,7 @@ fn collect_slots(
             filled += 1usize;
         }
 
+        return error ElabErr.InvalidDeclaration while matched_methods != supplied_methods;
         return filled;
     }
     let parent = file.owner(iface).unwrap();
@@ -912,6 +919,8 @@ fn collect_slots(
             out.push(associated_value(fallback.ref, member, body, .publish = publish)!);
         }
     }
+
+    return error ElabErr.InvalidDeclaration while methods.len() != supplied_methods;
 
     for i in 0usize..methods.len() {
         let pair = methods.get(i).unwrap();
@@ -1031,6 +1040,22 @@ fn local_identity(b: *Binder, ty: TermId, binders: u32, depth: u32, budget: *u32
     null
 }
 
+fn is_closure_subject(pool: *luna_pool.SemanticPool, term: TermId) -> bool {
+    var cur = term;
+    for _ in 0usize..16usize {
+        let tag = pool.dispatch_tag(cur);
+        if tag == RawTermTag.refinement {
+            let inner? = TermId.from_raw(pool.extra_word(cur, 0usize).unwrap_or(u32.MAX)) else {
+                return false;
+            }
+            cur = inner;
+            continue;
+        }
+        return tag matches .closure_qualified or .contextual_closure;
+    }
+    false
+}
+
 fn valid_mount(b: *Binder, subject: TermId, trait_id: DeclId, args: Slice<TermId>) -> bool {
     let row = b.owner.*;
     let head = luna_resolution.nominal_head(b.fc.*, subject);
@@ -1041,6 +1066,7 @@ fn valid_mount(b: *Binder, subject: TermId, trait_id: DeclId, args: Slice<TermId
 
     let builtin_exempt =
         ingest.trusted(b.input.*, b.input.hir.*.pkg.*) and is_builtin_target_type(b, subject);
+    return false while is_closure_subject(b.fc.*.pool, subject) and not builtin_exempt;
 
     if row.item_tag == .impl_def {
         return true while builtin_exempt;
@@ -1134,6 +1160,10 @@ fn entry_for(
         return error ElabErr.InvalidDeclaration;
     }
 
+    if is_closure_subject(b.fc.*.pool, subject) and not ingest.trusted(b.input.*, b.input.hir.*.pkg.*) {
+        return error ElabErr.InvalidDeclaration;
+    }
+
     if not is_block_local_impl(b) {
         return error ElabErr.InvalidDeclaration while not valid_mount(
             b,
@@ -1155,8 +1185,17 @@ fn entry_for(
         }
     }
 
+    if row.modifiers.is_unsafe {
+        return error ElabErr.InvalidDeclaration while inherent;
+        let fc = b.fc.*;
+        if fc.decls.source(trait_id) is iface? do {
+            return error ElabErr.InvalidDeclaration while not iface.owner.modifiers.is_unsafe;
+        }
+    }
+
     var params = 0u32;
     var supplied = 0usize;
+    var supplied_methods = 0usize;
     var types = Vec<TermId>.new();
     var obligations = Vec<ImplRequirement>.new();
 
@@ -1168,6 +1207,8 @@ fn entry_for(
                 if has(node.flags, 1024u16) {
                     let bound = b.fc.*.pool.try_bound(0u32, params, 0u32).unwrap();
                     trait_requirements(b, bound, b.child(id, 0usize)!, obligations.ref)!;
+                } else if not node.children.is_empty() {
+                    let _ = b.formal_domain(id, node)!;
                 }
 
                 if not has(node.flags, 1u16) {
@@ -1189,6 +1230,10 @@ fn entry_for(
             .item(item) => {
                 return error ElabErr.InvalidDeclaration while negative;
                 let nested = b.input.hir.*.owner(item).unwrap();
+                if not inherent and (nested.item_tag matches .fn_def or .fn_decl) {
+                    supplied_methods += 1usize;
+                    continue;
+                }
                 continue while nested.item_tag != .typealias_def and nested.item_tag != .assoc_decl;
 
                 if not inherent {
@@ -1213,6 +1258,7 @@ fn entry_for(
             arguments.as_slice(),
             types.ref,
             .publish = publish,
+            .supplied_methods = supplied_methods,
         )! {
             err => {
                 if b.failure.* is failed? do {
@@ -1226,6 +1272,9 @@ fn entry_for(
         }
 
         return error ElabErr.InvalidDeclaration while consumed != supplied;
+        if b.obligations.* is queue? do {
+            queue.push(infra_methods.SignatureObligation { owner: b.decl.*, goal: .supertraits(trait_id) });
+        }
     }
     let depth =
         structural_precision(b.fc.*.pool, subject, .arguments = arguments.as_slice())
@@ -1452,9 +1501,12 @@ impl HeadUnifier {
 
 -- Local headers use the builder's unfinished slabs. Mounted headers
 -- carry their relocated source lane and must never index those slabs.
-fn coherence_term(fc: *Fcu, builder: *ImplIndexBuilder, e: ImplEntry, index: usize) -> !ElabErr TermId {
+fn coherence_term(fc: *Fcu, builder: ?*ImplIndexBuilder, e: ImplEntry, index: usize) -> !ElabErr TermId {
     if e.lane == 0u32 {
-        return builder.term(index).ok_or(ElabErr.InvalidDeclaration);
+        if builder is b? do {
+            return b.term(index).ok_or(ElabErr.InvalidDeclaration);
+        }
+        return fc.impl_index.term(index).ok_or(ElabErr.InvalidDeclaration);
     }
     fc.impl_term(e.lane, index)! {
         _ => return error ElabErr.InvalidDeclaration,
@@ -1470,14 +1522,18 @@ derive Clone, Copy for Guard;
 
 fn push_guards(
     fc: *Fcu,
-    builder: *ImplIndexBuilder,
+    builder: ?*ImplIndexBuilder,
     e: ImplEntry,
     side: u8,
     guards: *Vec<Guard>,
 ) -> !ElabErr void {
     for i in e.constraints.start_usize()..e.constraints.end_usize() {
         let clause = if e.lane == 0u32 {
-            builder.requirement(i).ok_or(ElabErr.InvalidDeclaration)!
+            if builder is b? do {
+                b.requirement(i).ok_or(ElabErr.InvalidDeclaration)!
+            } else {
+                fc.impl_index.requirement(i).ok_or(ElabErr.InvalidDeclaration)!
+            }
         } else {
             fc.impl_requirement(e.lane, i)! {
                 _ => return error ElabErr.InvalidDeclaration,
@@ -1538,13 +1594,14 @@ fn contradictory(fc: *Fcu, u: *HeadUnifier, guards: *Vec<Guard>) -> bool {
 -- its sibling appear disjoint or affect a sealed associated type.
 fn conflicting_branch(
     fc: *Fcu,
-    builder: *ImplIndexBuilder,
+    builder: ?*ImplIndexBuilder,
     u: *HeadUnifier,
     pe: ImplEntry,
     e: ImplEntry,
     guards: *Vec<Guard>,
     depth: u32,
     fuel: *u32,
+    .cross_trait: bool = false,
 ) -> !ElabErr bool {
     return error ElabErr.BudgetExhausted while depth >= 64u32 or fuel.* == 0u32;
     fuel.* -= 1u32;
@@ -1569,16 +1626,28 @@ fn conflicting_branch(
             arm.ref,
             depth + 1u32,
             fuel,
+            .cross_trait = cross_trait,
         )!;
         arm.clear();
         arm.extend_from_slice(guards.as_slice().slice(0usize, i).unwrap());
         arm.extend_from_slice(guards.as_slice().slice(mid, end).unwrap());
         arm.extend_from_slice(guards.as_slice().slice(end, guards.len()).unwrap());
-        return conflicting_branch(fc, builder, u, pe, e, arm.ref, depth + 1u32, fuel);
+        return conflicting_branch(
+            fc,
+            builder,
+            u,
+            pe,
+            e,
+            arm.ref,
+            depth + 1u32,
+            fuel,
+            .cross_trait = cross_trait,
+        );
     }
     let empty = contradictory(fc, u, guards);
     return error ElabErr.BudgetExhausted while u.exhausted.*;
     return false while empty;
+    return true while cross_trait;
     return true while pe.negative != e.negative;
     return true while pe.precision == e.precision and pe.priority == e.priority;
     if pe.precision < e.precision or (pe.precision == e.precision and pe.priority < e.priority) {
@@ -1594,7 +1663,7 @@ fn conflicting_branch(
 -- of an existing overlap.
 fn overrides_final(
     fc: *Fcu,
-    builder: *ImplIndexBuilder,
+    builder: ?*ImplIndexBuilder,
     overlap: *HeadUnifier,
     lower: ImplEntry,
     higher: ImplEntry,
@@ -1625,13 +1694,13 @@ fn overrides_final(
 
 fn conflicting_heads(
     fc: *Fcu,
-    builder: *ImplIndexBuilder,
+    builder: ?*ImplIndexBuilder,
     pe: ImplEntry,
     e: ImplEntry,
+    .cross_trait: bool = false,
 ) -> !ElabErr bool {
     return false while pe.impl_decl == e.impl_decl
-        or pe.trait_decl != e.trait_decl
-        or pe.args.len() != e.args.len()
+        or (not cross_trait and (pe.trait_decl != e.trait_decl or pe.args.len() != e.args.len()))
         or pe.inherent
         or pe.name.is_some();
     let pool = fc.pool;
@@ -1658,24 +1727,189 @@ fn conflicting_heads(
             );
     return error ElabErr.BudgetExhausted while u.exhausted;
     return false while not matched;
-    for j in 0usize..e.args.len_usize() {
-        let a = coherence_term(fc, builder, pe, pe.args.start_usize() + j)!;
-        let b = coherence_term(fc, builder, e, e.args.start_usize() + j)!;
-        let matches_args =
-            u
-                .unify(
-                    SidedTerm { term: a, side: 0u8 },
-                    SidedTerm { term: b, side: 1u8 },
-                    0u32,
-                );
-        return error ElabErr.BudgetExhausted while u.exhausted;
-        return false while not matches_args;
+    if not cross_trait {
+        for j in 0usize..e.args.len_usize() {
+            let a = coherence_term(fc, builder, pe, pe.args.start_usize() + j)!;
+            let b = coherence_term(fc, builder, e, e.args.start_usize() + j)!;
+            let matches_args =
+                u
+                    .unify(
+                        SidedTerm { term: a, side: 0u8 },
+                        SidedTerm { term: b, side: 1u8 },
+                        0u32,
+                    );
+            return error ElabErr.BudgetExhausted while u.exhausted;
+            return false while not matches_args;
+        }
     }
     var conditions = Vec<Guard>.new();
     push_guards(fc, builder, pe, 0u8, conditions.ref)!;
     push_guards(fc, builder, e, 1u8, conditions.ref)!;
     var fuel = 4096u32;
+    conflicting_branch(
+        fc,
+        builder,
+        u.ref,
+        pe,
+        e,
+        conditions.ref,
+        0u32,
+        fuel.ref,
+        .cross_trait = cross_trait,
+    )!
+}
+
+fn shared_inherent_member(fc: *Fcu, a: DeclId, b: DeclId) -> ?SymId {
+    let ma = fc.metadata(a)! {
+        _ => return null,
+    }
+    let mb = fc.metadata(b)! {
+        _ => return null,
+    }
+    for i in 0usize..ma.associated.len_usize() {
+        let da = fc.associated(a, i)! {
+            _ => continue,
+        }
+        let dma = fc.metadata(da)! {
+            _ => continue,
+        }
+        continue while dma.name == SymId.empty;
+        let ca = sigs.is_comptime_decl(fc, da);
+        for j in 0usize..mb.associated.len_usize() {
+            let db = fc.associated(b, j)! {
+                _ => continue,
+            }
+            let dmb = fc.metadata(db)! {
+                _ => continue,
+            }
+            return dma.name while dma.name == dmb.name and ca == sigs.is_comptime_decl(fc, db);
+        }
+    }
+    null
+}
+
+fn conflicting_inherent_heads(
+    fc: *Fcu,
+    builder: ?*ImplIndexBuilder,
+    pe: ImplEntry,
+    e: ImplEntry,
+) -> !ElabErr bool {
+    return false while pe.impl_decl == e.impl_decl
+        or not pe.inherent
+        or not e.inherent
+        or pe.name.is_some()
+        or e.name.is_some()
+        or pe.phase != e.phase;
+    let pool = fc.pool;
+    let tag = pool.dispatch_tag(e.subject);
+    if
+        free_impl_var(pool, e.subject, e.params).is_none()
+            and free_impl_var(pool, pe.subject, pe.params).is_none()
+            and not may_reduce(pool.tag_of(e.subject))
+            and not may_reduce(pool.tag_of(pe.subject))
+    {
+        return false while tag != pool.dispatch_tag(pe.subject);
+        return false while not data_is_term(tag)
+            and pool.extra_slice(e.subject).is_empty()
+            and pool.extra_slice(pe.subject).is_empty()
+            and pool.data_of(pe.subject) != pool.data_of(e.subject);
+    }
+    var u = HeadUnifier.new(pool, pe.params, e.params);
+    let matched =
+        u
+            .unify(
+                SidedTerm { term: pe.subject, side: 0u8 },
+                SidedTerm { term: e.subject, side: 1u8 },
+                0u32,
+            );
+    return error ElabErr.BudgetExhausted while u.exhausted;
+    return false while not matched;
+    var conditions = Vec<Guard>.new();
+    push_guards(fc, builder, pe, 0u8, conditions.ref)!;
+    push_guards(fc, builder, e, 1u8, conditions.ref)!;
+    var fuel = 4096u32;
     conflicting_branch(fc, builder, u.ref, pe, e, conditions.ref, 0u32, fuel.ref)!
+}
+
+fn resource_kind_of(
+    overlay: *luna_resolution.ImplOverlay,
+    trait_id: DeclId,
+) -> ?luna_resolution.ResourceKind where quote fc: *Fcu {
+    if overlay.lookup(.resource(.linear)) == trait_id {
+        return .linear;
+    }
+    if overlay.lookup(.resource(.drop)) == trait_id {
+        return .drop;
+    }
+    if overlay.lookup(.resource(.copy)) == trait_id {
+        return .copy;
+    }
+    if overlay.lookup(.resource(.clone)) == trait_id {
+        return .clone;
+    }
+    if fc.metadata(trait_id) is meta! do {
+        return meta.builtin_id match {
+            .lang_linear? => .linear,
+            .lang_drop? => .drop,
+            .lang_copy? => .copy,
+            .lang_clone? => .clone,
+            _ => null,
+        }
+    }
+    null
+}
+
+fn overlapping_resource_impl(
+    fc: *Fcu,
+    input: UnitInput,
+    builder: *ImplIndexBuilder,
+    e: ImplEntry,
+) -> !ElabErr ?DeclId {
+    return null while e.inherent or e.negative or e.name.is_some();
+    var overlay = ingest.protocol_overlay<fc>(input);
+    let kind? = resource_kind_of<fc>(overlay.ref, e.trait_decl) else { return null; }
+    var rivals = Vec<DeclId>.new();
+    if kind == .linear {
+        if overlay.lookup(.resource(.drop)) is id? do { rivals.push(id); }
+        if overlay.lookup(.resource(.copy)) is id? do { rivals.push(id); }
+        if overlay.lookup(.resource(.clone)) is id? do { rivals.push(id); }
+    } else if kind == .drop {
+        if overlay.lookup(.resource(.linear)) is id? do { rivals.push(id); }
+        if overlay.lookup(.resource(.copy)) is id? do { rivals.push(id); }
+    } else if kind == .copy {
+        if overlay.lookup(.resource(.linear)) is id? do { rivals.push(id); }
+        if overlay.lookup(.resource(.drop)) is id? do { rivals.push(id); }
+    } else if kind == .clone {
+        if overlay.lookup(.resource(.linear)) is id? do { rivals.push(id); }
+    }
+    for r in 0usize..rivals.len() {
+        let other_trait = rivals.get(r).unwrap();
+        var ordinal = 0usize;
+        while builder.anonymous_entry(other_trait, ordinal) is prior? do {
+            ordinal += 1usize;
+            continue while prior.negative;
+            return prior.impl_decl while conflicting_heads(fc, builder, prior, e, .cross_trait = true)!;
+        }
+        for lane_idx in 0usize..fc.mounted_image_count() {
+            let lane = luna_fcu.impl_source_lane(lane_idx + 1usize);
+            let count = fc.impl_count(lane)! {
+                _ => return error ElabErr.InvalidDeclaration,
+            }
+            let index = fc.mapped_candidates(lane)! {
+                _ => return error ElabErr.InvalidDeclaration,
+            }
+            var pos = index.first_anonymous(other_trait);
+            while pos < count {
+                let prior = fc.impl_entry(lane, pos)! {
+                    _ => return error ElabErr.InvalidDeclaration,
+                }
+                pos = index.after_anonymous(pos);
+                continue while prior.negative;
+                return prior.impl_decl while conflicting_heads(fc, builder, prior, e, .cross_trait = true)!;
+            }
+        }
+    }
+    null
 }
 
 fn overlapping_impl(fc: *Fcu, builder: *ImplIndexBuilder, e: ImplEntry) -> !ElabErr ?DeclId {
@@ -1728,6 +1962,7 @@ fn index_impls(
     pending: ?*Vec<infra_methods.SignatureObligation>,
 ) -> #emit_diag !ElabErr void {
     var first: ?ElabErr = null;
+    var local_inherents = Vec<ImplEntry>.new();
     for i in 0usize..source.range.*.len_usize() {
         let input = source.*;
         let owner = input.hir.owners_slice()[i].*;
@@ -1797,6 +2032,97 @@ fn index_impls(
                 }
                 continue;
             },
+        }
+
+        if candidate.inherent and candidate.name.is_none() {
+            var dup_conflict: ?Tuple<DeclId, SymId> = null;
+            for k in 0usize..local_inherents.len() {
+                let prior = local_inherents.get(k).unwrap();
+                continue while prior.phase != candidate.phase;
+                if shared_inherent_member(fc, prior.impl_decl, candidate.impl_decl) is dup_name? do {
+                    let clashes = conflicting_inherent_heads(fc, builder, prior, candidate)! {
+                        err => {
+                            diagnostic(
+                                source.*,
+                                owner.node,
+                                luna_base.diag_codes.E2902,
+                                "could not establish implementation coherence",
+                            )#;
+                            return error err;
+                        },
+                    }
+                    if clashes {
+                        dup_conflict = (prior.impl_decl, dup_name);
+                        break;
+                    }
+                }
+            }
+            if dup_conflict is hit? do {
+                let (earlier, dup_name) = hit;
+                let name = fc.strings.get(dup_name).unwrap_or("_");
+                let msg = std.fmt.format("duplicate inherent method `{}`", name);
+                var d =
+                    luna_base
+                        .CompilerDiag
+                        .new(luna_base.diag_codes.E2601, .error_sev, source.*.span(owner.node), msg.as_str());
+                if source.*.for_decl(earlier) is file? do {
+                    diagnostics
+                        .label(
+                            d.ref,
+                            file.span(file.owner(earlier).unwrap().node),
+                            "first implementation here",
+                        );
+                }
+                emit_diag(d)#;
+                if first.is_none() {
+                    first = ElabErr.Ambiguous;
+                }
+                continue;
+            }
+            local_inherents.push(candidate);
+            if pending is queue? do {
+                queue.push(infra_methods.SignatureObligation { owner: candidate.impl_decl, goal: .inherent_coherence });
+            }
+        }
+
+        let resource_conflict = overlapping_resource_impl(fc, source.*, builder, candidate)! {
+            err => {
+                diagnostic(
+                    source.*,
+                    owner.node,
+                    luna_base.diag_codes.E2902,
+                    "could not establish implementation coherence",
+                )#;
+                return error err;
+            },
+        }
+        if resource_conflict is earlier? do {
+            var d =
+                luna_base
+                    .CompilerDiag
+                    .new(
+                        luna_base.diag_codes.E2001,
+                        .error_sev,
+                        source.*.span(owner.node),
+                        "conflicting resource trait implementations",
+                    );
+            if source.*.for_decl(earlier) is file? do {
+                diagnostics
+                    .label(
+                        d.ref,
+                        file.span(file.owner(earlier).unwrap().node),
+                        "first implementation here",
+                    );
+            } else if fc.decls.source(earlier) is src? do {
+                if src.declaration is span? do {
+                    diagnostics.label(d.ref, span, "first implementation here");
+                }
+            }
+            emit_diag(d)#;
+            if first.is_none() {
+                first = ElabErr.Ambiguous;
+            }
+            continue;
         }
 
         var conflict = builder.duplicate_header(candidate);

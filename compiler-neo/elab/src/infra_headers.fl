@@ -523,6 +523,7 @@ fn fields(
                 let facts = infra_attrs.field_attributes(pt, binder, edge, kind)!;
                 objects.ref.add(fc, terms.len(), facts.ref);
                 if facts.volatile_access {
+                    return error ElabErr.InvalidDeclaration while kind matches .packed_byte or .packed_bit;
                     volatile_fields.push(terms.len());
                 }
                 if facts.alignment.is_some() or not alignments.is_empty() {
@@ -733,6 +734,8 @@ fn header(
                 ),
         .typealias_def => binder.resolve(owner.body.ok_or(ElabErr.InvalidType)!),
         .struct_def or .enum_def or .newtype_def or .union_def => {
+            return error ElabErr.InvalidDeclaration while attrs.volatile_access
+                and (attrs.layout matches .packed_byte? or .packed_bit?);
             let encoding = discrete.representation(binder.ref, attrs.ref, .bad_enum_base = bad_enum_base)!;
             let nominal = fields(pt, binder.ref, attrs.layout, encoding, attrs.alignment.unwrap_or(1u32))!;
             return error ElabErr.InvalidDeclaration while attrs.volatile_access
@@ -864,7 +867,21 @@ where
         },
     }
 
-    let signature? = luna_pool.TypeId.from_term(fc.pool, sig) else { return error QueryErr.Failed; }
+    let signature? = luna_pool.TypeId.from_term(fc.pool, sig) else {
+        if not reported {
+            fc.report(
+                luna_base
+                    .CompilerDiag
+                    .new(
+                        luna_base.diag_codes.E2901,
+                        .error_sev,
+                        input.span(owner.node),
+                        "declaration signature must be a type",
+                    ),
+            );
+        }
+        return error QueryErr.Failed;
+    }
     return error QueryErr.Failed while not fc.decls.set_signature(id, signature);
     let digest = fc.declaration_digest(id, sig)! {
         _ => return error QueryErr.Failed,
