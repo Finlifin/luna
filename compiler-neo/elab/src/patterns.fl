@@ -2886,6 +2886,30 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         ty(self.signature(d)!)
     }
 
+    fn mounted_pattern_type(*self, d: DeclId) -> !ElabErr ?TypeRef {
+        let meta = fc.metadata(d)! {
+            _ => return null,
+        }
+        return null while meta.is_module or meta.is_static;
+        if
+            fc.const_value(d)! {
+                _ => null,
+            } is val? do
+        {
+            return ty(val.term()) while fc.pool.sort(val.term()) == .ty;
+            return null;
+        }
+        if self.signature(d) is sig! do {
+            if self.nominal(sig).is_some() {
+                return ty(sig);
+            }
+            if fc.pool.sort(sig) == .ty and fc.pool.tag_of(sig) != .function {
+                return ty(sig);
+            }
+        }
+        null
+    }
+
     fn resolve_pattern_type(*self, id: HirNodeId) -> !ElabErr ?TypeRef {
         let n = self.node(id);
         let .pattern(p) = n.element else { return null; }
@@ -2904,15 +2928,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         or .typealias_def);
                     return ty(self.signature(d)!);
                 }
-                let meta = fc.metadata(d)! {
-                    _ => return null,
-                }
-                return null while meta.is_module or meta.is_static;
-                if self.signature(d) is sig! do {
-                    return ty(sig) while self.nominal(sig).is_some()
-                        or (meta.transparent and fc.pool.sort(sig) == .ty);
-                }
-                return null;
+                return self.mounted_pattern_type(d);
             }
             if sigs.standalone_no_sysroot(fc, self.input.*) {
                 if fc.strings.get(name) is text? do {
@@ -2948,14 +2964,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         or .typealias_def);
                     return ty(self.signature(d)!);
                 }
-                let meta = fc.metadata(d)! {
-                    _ => return null,
-                }
-                return null while meta.is_module or meta.is_static;
-                if self.signature(d) is sig! do {
-                    return ty(sig) while self.nominal(sig).is_some();
-                }
-                return null;
+                return self.mounted_pattern_type(d);
             }
             return self.resolve_module_qualified_pattern_type(base, member);
         }
