@@ -16645,6 +16645,21 @@ fn finish_decl_call_with_carried_env(
                 }
                 *has_dep = true;
             } else if p_sort != Sort::Runtime {
+                if let Some((cv_term, _)) = try_eval_const_local_init(
+                    exec,
+                    elab,
+                    file,
+                    arg_expr,
+                    param_exp,
+                    file.expr(arg_expr).span,
+                ) && cv_term != TermId::ANY_TYPE
+                {
+                    let ct_tr = clause_term_type_ref(elab, cv_term);
+                    dep_vals[param_idx] = ct_tr;
+                    if !caller_is_comptime_ctx {
+                        ir_a = elab.body.emit_comptime_value(ct_tr, a_ty, range);
+                    }
+                }
                 *has_dep = true;
             }
         }
@@ -26589,9 +26604,14 @@ fn enforce_instantiated_capabilities(
             }
             TermData::Nominal { args, .. }
             | TermData::NormalForm { args, .. }
-            | TermData::TraitObject { args, .. }
-            | TermData::ComptimeCall { args, .. } => args
+            | TermData::TraitObject { args, .. } => args
                 .into_iter()
+                .any(|a| term_contains_rigid(pool, a, depth + 1)),
+            TermData::ComptimeCall {
+                type_args, args, ..
+            } => type_args
+                .into_iter()
+                .chain(args)
                 .any(|a| term_contains_rigid(pool, a, depth + 1)),
             TermData::Tuple(elems) | TermData::ClosureContextValue(elems) => elems
                 .into_iter()
@@ -26646,9 +26666,14 @@ fn enforce_instantiated_capabilities(
             }
             TermData::Nominal { args, .. }
             | TermData::NormalForm { args, .. }
-            | TermData::TraitObject { args, .. }
-            | TermData::ComptimeCall { args, .. } => args
+            | TermData::TraitObject { args, .. } => args
                 .into_iter()
+                .any(|a| term_contains_bound(pool, a, depth + 1)),
+            TermData::ComptimeCall {
+                type_args, args, ..
+            } => type_args
+                .into_iter()
+                .chain(args)
                 .any(|a| term_contains_bound(pool, a, depth + 1)),
             TermData::Tuple(elems) | TermData::ClosureContextValue(elems) => elems
                 .into_iter()
