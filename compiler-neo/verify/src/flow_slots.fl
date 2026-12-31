@@ -178,7 +178,9 @@ fn resume_event(fc: *Fcu, body: *BodyIr, graph: *Cfg, id: ExprId) -> !VerifyErr 
         if view is .effect_op(.handle { computation, handlers, ... }) do {
             if child != computation {
                 if arm_resume_event(fc, body, handlers, child)! is event? do {
-                    return event;
+                    var closed = event;
+                    closed.loop_exit = parent;
+                    return closed;
                 }
             }
         }

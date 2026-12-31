@@ -2202,18 +2202,14 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if try_err_fallback {
             fallback_indices.extend_from_slice(indices.as_slice());
         }
-        let body_mark = self.unit.*.body.checkpoint();
-        let slots_mark = self.unit.*.slots.len();
-        let expr_mark = self.tx.mark();
+        let trial = self.begin_expr_trial();
         let plain_res = self.error_handler_plain(n, value, source, row, out, before, post, indices);
         if plain_res is ok! do {
-            self.tx.commit(expr_mark);
+            self.commit_expr_trial(trial);
             return ok;
         }
         if try_err_fallback and (plain_res matches error ElabErr.TypeMismatch) {
-            self.unit.*.slots.truncate(slots_mark);
-            self.unit.*.body.rollback(body_mark);
-            self.tx.rollback(expr_mark);
+            self.rollback_expr_trial(trial);
             return self
                 .error_handler_returning_error(
                     n,
@@ -2227,7 +2223,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     fallback_indices,
                 );
         }
-        self.tx.commit(expr_mark);
+        self.commit_expr_trial(trial);
         plain_res
     }
 

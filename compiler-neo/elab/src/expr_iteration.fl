@@ -353,6 +353,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         return error ElabErr.TypeMismatch while self.signature_term(op.sig, 0usize)! != TermId.ty_void
             or self.component(row, self.signature_term(op.sig, 2usize)!) != item;
         let label = self.declare(SymId.empty, void, false, false)!;
+        self.invalidate_for_loop_mutations(n);
         let (tuple, body, scope) = self.delivery_arm(n, item, label)!;
         let words = [
             BodyOperand.word(1u32),
@@ -604,6 +605,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let parent_loop = self.checking_inline_loop.*;
             self.checking_inline.* = true;
             self.checking_inline_loop.* = true;
+            self.invalidate_for_loop_mutations(n);
             let abstract_step = self.tuple_step(n, parts, once.value, label, history, null, 0usize);
             self.checking_inline_loop.* = parent_loop;
             self.checking_inline.* = parent;
@@ -695,6 +697,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let end = self.materialize(n, bounds.high, .is_comptime = true)!;
         let label = self.declare(SymId.empty, void, false, false)!;
         let advance = self.declare(SymId.empty, void, false, false)!;
+        self.invalidate_for_loop_mutations(n);
         var steps = Vec<ExprId>.new();
         let scope = bounds.item match {
             .element { sequence, domain } => {

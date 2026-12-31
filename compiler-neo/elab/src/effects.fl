@@ -1801,14 +1801,10 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
             continue while op.abi != 2u32;
 
-            let body_mark = self.unit.*.body.checkpoint();
-            let slots_mark = self.unit.*.slots.len();
-            let expr_mark = self.tx.mark();
-            let outer_resume = self.resume_type.*;
+            let trial = self.begin_expr_trial();
             let res_sig = self.signature_term(op.sig, 0usize)! {
                 _ => {
-                    self.resume_type.* = outer_resume;
-                    self.tx.rollback(expr_mark);
+                    self.rollback_expr_trial(trial);
                     continue;
                 },
             }
@@ -1864,10 +1860,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 }
             }
 
-            self.resume_type.* = outer_resume;
-            self.unit.*.slots.truncate(slots_mark);
-            self.unit.*.body.rollback(body_mark);
-            self.tx.rollback(expr_mark);
+            self.rollback_expr_trial(trial);
             if found is concrete? do {
                 if fc.pool.tag_of(concrete.core) == RawTermTag.optional {
                     return concrete;
@@ -1898,12 +1891,22 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         requires separated(observed_result'reach, self.unit.*.trial_state_view()),
         requires separated(observed_result'reach, self.input.*.meta_session'reach),
     {
+        var arm_scan = control.HirMutationScan {}
+        for j in 1usize..n.children.len_usize() {
+            if self.child(n, j) is arm_id! do {
+                self.scan_hir_mutations(arm_id, arm_scan.ref, 0u32);
+            }
+        }
+        for j in 0usize..arm_scan.mutated.len() {
+            self.mark_aliased(arm_scan.mutated.get(j).unwrap());
+        }
         let source = self.child(n, 0usize)!;
         let value = if self.kind(source) == .block_expr {
             self.handled_block(n, source, want)!
         } else {
             self.handled_computation(source, .handler_node = n)!
         }
+        self.apply_hir_mutations(arm_scan.ref);
         let row = self.value_type(value);
         let row_base = self.value_operand(row).unwrap_or(row);
         if fc.pool.tag_of(row_base.core) == RawTermTag.error_qualified {
@@ -2021,18 +2024,14 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         if want.is_some() {
             return self.handler_with_expected(n, want);
         }
-        let body_mark = self.unit.*.body.checkpoint();
-        let slots_mark = self.unit.*.slots.len();
-        let expr_mark = self.tx.mark();
+        let trial = self.begin_expr_trial();
         var observed: ?TypeRef = null;
         let first = self.handler_with_expected(n, null, .observed_result = observed.ref);
         if first is ok! do {
-            self.tx.commit(expr_mark);
+            self.commit_expr_trial(trial);
             return ok;
         } else if first matches error ElabErr.TypeMismatch {
-            self.unit.*.slots.truncate(slots_mark);
-            self.unit.*.body.rollback(body_mark);
-            self.tx.rollback(expr_mark);
+            self.rollback_expr_trial(trial);
 
             var retry_ty: ?TypeRef = null;
             if observed is base? do {
@@ -2058,7 +2057,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
             return self.handler_with_expected(n, null);
         }
-        self.tx.commit(expr_mark);
+        self.commit_expr_trial(trial);
         first
     }
 }

@@ -4,6 +4,7 @@ use luna_body_ir.{BodyOperand, ExprId, LocalIdx, MatchArm, RawOp, RawPatOp, Vari
 use luna_fcu.Fcu;
 use luna_hir.{HirExprTag, HirNode, HirNodeId, HirPatTag}
 use luna_pool.{RawTermTag, TermId, TypeRef}
+use patterns.PatternDomains;
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -39,7 +40,150 @@ struct LoopScope {
 
 derive Clone, Copy for LoopScope;
 
+struct HirMutationScan {
+    mutated: Vec<LocalIdx> = Vec<LocalIdx>.new(),
+    has_indirect: bool = false,
+}
+
 impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn type_may_drop(*self, t: TypeRef) -> bool {
+        let base = self.value_operand(t).unwrap_or(t);
+        return false while base.core == TermId.ty_void
+            or base.core == TermId.ty_unit
+            or base.core == TermId.ty_noreturn
+            or base.core == TermId.ty_bool
+            or base.core == TermId.ty_char
+            or base.core == TermId.ty_str
+            or fc.pool.integer_shape(base.core).is_some();
+        let u = self.unit.*;
+        let traits = luna_resolution
+            .classify_resource_traits(
+                self.pt.*,
+                base,
+                u.overlay,
+                u.inf,
+                u.ptc,
+                .include_sync_markers = false,
+            )! {
+            _ => return true,
+        }
+        traits.needs_drop or traits.has_custom_drop
+    }
+
+    fn invalidate_if_drop(*self, t: TypeRef) {
+        return while self.tx.aliased_locals.is_empty();
+        if self.type_may_drop(t) {
+            self.bump_aliased();
+        }
+    }
+
+    fn hir_place_root(*self, start: HirNodeId) -> ?LocalIdx {
+        var cur = start;
+        for _ in 0usize..32usize {
+            let node = self.node(cur);
+            let .expr(expr_id) = node.element else { return null; }
+            let tag = self.input.hir.*.expr_tag(expr_id)?;
+            if tag matches .resolved_local or .resolved_param or .path {
+                let name = node.name?;
+                return self.local(name);
+            }
+            if tag matches .projection or .index_expr or .take_view or .attributed {
+                cur = self.input.hir.*.child(cur, 0usize)?;
+                continue;
+            }
+            return null;
+        }
+        null
+    }
+
+    fn scan_hir_mutations(*self, id: HirNodeId, out: *HirMutationScan, depth: u32) {
+        if depth >= 64u32 {
+            out.has_indirect.* = true;
+            return;
+        }
+        let node = self.node(id);
+        if node.element is .expr(expr_id) do {
+            if self.input.hir.*.expr_tag(expr_id) is tag? do {
+                if tag matches .assign or .assign_op {
+                    if self.input.hir.*.child(id, 0usize) is lhs? do {
+                        if self.hir_place_root(lhs) is slot? do {
+                            if not out.mutated.as_slice().contains(slot.ref) {
+                                out.mutated.push(slot);
+                            }
+                            let slot_ty = self.unit.*.body.body.locals_slice()[slot.index()].ty.*;
+                            if
+                                (self.kind(lhs) matches .projection or .index_expr)
+                                    and fc.pool.tag_of(slot_ty.core) == RawTermTag.pointer
+                            {
+                                out.has_indirect.* = true;
+                            }
+                            if self.type_may_drop(slot_ty) {
+                                out.has_indirect.* = true;
+                            }
+                        } else {
+                            out.has_indirect.* = true;
+                        }
+                    }
+                } else if tag == .refer {
+                    if self.input.hir.*.child(id, 0usize) is inner? do {
+                        if self.hir_place_root(inner) is slot? do {
+                            if not out.mutated.as_slice().contains(slot.ref) {
+                                out.mutated.push(slot);
+                            }
+                        }
+                    }
+                    out.has_indirect.* = true;
+                } else if
+                    tag
+                        matches .call
+                        or .ext_call
+                        or .nf_call
+                        or .effect_req
+                        or .await_expr
+                        or .effect_handle
+                        or .handler_use
+                        or .macro_call
+                {
+                    out.has_indirect.* = true;
+                }
+            }
+        }
+        for i in 0usize..node.children.len_usize() {
+            if self.input.hir.*.child(id, i) is child_id? do {
+                self.scan_hir_mutations(child_id, out, depth + 1u32);
+            }
+        }
+    }
+
+    fn apply_hir_mutations(*self, scan: *HirMutationScan) {
+        for i in 0usize..scan.mutated.len() {
+            self.bump_local(scan.mutated.get(i).unwrap());
+        }
+        if scan.has_indirect.* {
+            self.bump_aliased();
+        }
+    }
+
+    fn invalidate_hir_node_mutations(*self, n: HirNode, .start_child: usize = 0usize) {
+        var scan = HirMutationScan {}
+        for i in start_child..n.children.len_usize() {
+            if self.child(n, i) is cid! do {
+                self.scan_hir_mutations(cid, scan.ref, 0u32);
+            }
+        }
+        self.apply_hir_mutations(scan.ref);
+    }
+
+    fn invalidate_for_loop_mutations(*self, n: HirNode) {
+        var scan = HirMutationScan {}
+        if self.child(n, 0usize) is head! do {
+            self.scan_hir_mutations(head, scan.ref, 0u32);
+        }
+        if self.child(n, 2usize) is body! do {
+            self.scan_hir_mutations(body, scan.ref, 0u32);
+        }
+        self.apply_hir_mutations(scan.ref);
+    }
     -- The previous metric and its validity bit belong to this loop, not
     -- the function. They are initialized at entry and updated only after
     -- the new metric's non-negativity and strict decrease have been tested.
@@ -147,6 +291,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             _ => return error ElabErr.InvalidControlFlow,
         }
         let condition = self.check(value, ty(TermId.ty_bool))!;
+        self.check_predicate_purity(condition, value)!;
         self
             .emit(
                 n,
@@ -314,6 +459,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let t = self.value_type(result);
         return result while t.core == TermId.ty_void or t.core == TermId.ty_noreturn;
         self.check_unused_error(result)!;
+        self.invalidate_if_drop(t);
         self.emit(n, RawOp.discard_op, result.raw_u32().as(u64), ty(TermId.ty_void))
     }
 
@@ -537,12 +683,24 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 out = self.value_type(e);
             } else {
                 statements.push(e);
+                self.invalidate_if_drop(self.value_type(e));
                 self.local_equation(id, e);
                 self.record_const_cases(id, e);
                 receiver_cases.remember(self, id, e);
 
                 if self.value_type(e).core == TermId.ty_noreturn {
                     out = ty(TermId.ty_noreturn);
+                }
+            }
+        }
+
+        if not self.tx.aliased_locals.is_empty() {
+            for si in mark..self.unit.*.slots.len() {
+                let slot_idx = self.unit.*.slots.get(si).unwrap();
+                let slot_ty = self.unit.*.body.body.locals_slice()[slot_idx.index()].ty.*;
+                if self.type_may_drop(slot_ty) {
+                    self.bump_aliased();
+                    break;
                 }
             }
         }
@@ -761,6 +919,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let void_ty = ty(TermId.ty_void);
 
         if kind == .wild {
+            self.invalidate_if_drop(self.value_type(value));
             return self.emit(n, RawOp.discard_op, value.raw_u32().as(u64), void_ty);
         }
 
@@ -779,7 +938,81 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
             return self.emit(n, RawOp.let_op, pack2(idx.raw_u32(), value.raw_u32()), void_ty);
         }
-        self.bind_pattern(n, pattern, value, otherwise, .mutable = tag == .var_stmt)
+        if otherwise.is_some() {
+            return self.bind_pattern(n, pattern, value, otherwise, .mutable = tag == .var_stmt);
+        }
+        var domains = PatternDomains {
+            first_pattern: self.unit.*.body.body.pat_count(),
+            direct_view_tags: true,
+            mutable: tag == .var_stmt,
+        }
+        let actual = self.value_type(value);
+        let p = self.pattern(pattern, actual, domains.ref)!;
+        let shape = self.pointee(actual).unwrap_or(actual);
+        let scrut_t = self.value_operand(shape).ok_or(ElabErr.InvalidType)!;
+        var errors = Vec<TermId>.new();
+        if fc.pool.tag_of(scrut_t.core) == RawTermTag.error_qualified {
+            for ei in 2usize..fc.pool.extra_slice(scrut_t.core).len_usize() {
+                errors.push(self.signature_term(scrut_t.core, ei)!);
+            }
+        }
+        let domain_ev = luna_body_ir
+            .try_extract_domain_evidence(
+                self.unit.*.body.body,
+                fc.pool,
+                scrut_t.core,
+                .pointer_bits = fc.target.pointer_bits.*.as(u32),
+                .matrix_start = domains.first_pattern,
+                .literal_types = domains.literal_types.as_slice(),
+            )! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        let probe_mark = self.unit.*.body.checkpoint();
+        let dummy = self.emit(n, RawOp.unit, 0u64, void_ty);
+        let arms = [MatchArm { pattern: p, body: dummy }];
+        let plan_idx = self
+            .unit
+            .*
+            .body
+            .compile_match(
+                actual,
+                arms.as_slice(),
+                .domains = domains.variants.as_slice(),
+                .errors = errors.as_slice(),
+                .error_domains = domains.errors.view(),
+                .domain_evidence = domain_ev.as_evidence(),
+            )! {
+            _ => {
+                self.unit.*.body.rollback(probe_mark);
+                return error ElabErr.InvalidPattern;
+            },
+        }
+        let exhaustive = self.unit.*.body.body.plan_of(plan_idx).unwrap().is_exhaustive;
+        self.unit.*.body.rollback(probe_mark);
+        if not exhaustive {
+            return error self
+                .reject(
+                    .NotExhaustive,
+                    luna_base.diag_codes.E2301,
+                    "refutable pattern in local binding requires an `else` branch",
+                    .at = self.input.*.span(pattern),
+                    .hint = "add an `else { ... }` branch that diverges, or use `match`",
+                );
+        }
+        let items = [BodyOperand.expr(value), BodyOperand.absent, BodyOperand.word(encoded(otherwise))];
+        self
+            .unit
+            .*
+            .body
+            .packet_expr(
+                RawOp.let_pattern,
+                .pat(p),
+                items.as_slice(),
+                void_ty,
+                .span = n.span,
+            )! {
+            _ => return error ElabErr.InvalidPattern,
+        }
     }
 
     fn is_null_branch(*self, id: HirNodeId) -> bool {
@@ -955,24 +1188,11 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
 
         let else_id = self.child(n, 2usize)!;
-        let u = self.unit.*;
-        let before_yes_inf = u.inf.checkpoint();
-        -- Retain inferred types and expression rows on success, but close
-        -- the branch proof scope on every exit, including accepted probes.
-        let before_yes_ptc = u.ptc.checkpoint();
-        let before_yes_ov = u.overlay.checkpoint();
-        let before_yes_body = u.body.checkpoint();
-        let before_yes_staged = u.staged.checkpoint();
-        let before_yes_sched = u.scheduler.checkpoint();
-        let before_yes_slots = u.slots.len();
-        let before_yes_uninit = u.uninitialized.len();
-        let before_yes_issues = self.tx.issues.len();
-        let before_yes_unreachable = self.tx.unreachable.len();
+        let before_yes = self.begin_expr_trial();
 
         var yes = self.check_branch(condition, true, success, null)! {
             err => {
-                u.scheduler.rollback(before_yes_sched);
-                u.ptc.rollback(before_yes_ptc);
+                self.rollback_expr_trial(before_yes, .keep_issues = true);
                 return error err;
             },
         }
@@ -984,68 +1204,36 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             self.site.* = condition_id;
             let probe_no = self.check_branch(condition, false, else_id, null)! {
                 err => {
-                    u.scheduler.rollback(before_yes_sched);
-                    u.ptc.rollback(before_yes_ptc);
+                    self.rollback_expr_trial(before_yes, .keep_issues = true);
                     return error err;
                 },
             }
             let b = self.value_type(probe_no);
             let b_op = self.value_operand(b).unwrap_or(b);
             if b_op.core != TermId.ty_noreturn and b_op != a_op {
-                u.scheduler.rollback(before_yes_sched);
-                u.ptc.rollback(before_yes_ptc);
-                u.staged.rollback(before_yes_staged);
-                u.slots.truncate(before_yes_slots);
-                u.uninitialized.truncate(before_yes_uninit);
-                u.inf.rollback(before_yes_inf);
-                u.overlay.rollback(before_yes_ov);
-                u.body.rollback(before_yes_body);
-                self.tx.issues.truncate(before_yes_issues);
-                self.tx.unreachable.truncate(before_yes_unreachable);
+                self.rollback_expr_trial(before_yes);
                 self.site.* = condition_id;
                 yes = self.check_branch(condition, true, success, b)!;
                 self.site.* = condition_id;
                 no = self.check_branch(condition, false, else_id, b)!;
             } else {
-                u.scheduler.commit(before_yes_sched);
-                u.ptc.rollback(before_yes_ptc);
+                self.commit_expr_trial(before_yes);
                 no = probe_no;
             }
         } else {
-            u.scheduler.commit(before_yes_sched);
-            u.ptc.rollback(before_yes_ptc);
+            self.commit_expr_trial(before_yes);
             if a_op.core != TermId.ty_noreturn and fc.pool.tag_of(a_op.core) != RawTermTag.optional {
-                let e_inf = u.inf.checkpoint();
-                let e_ptc = u.ptc.checkpoint();
-                let e_ov = u.overlay.checkpoint();
-                let e_body = u.body.checkpoint();
-                let e_staged = u.staged.checkpoint();
-                let e_sched = u.scheduler.checkpoint();
-                let e_slots = u.slots.len();
-                let e_uninit = u.uninitialized.len();
-                let e_issues = self.tx.issues.len();
-                let e_unreachable = self.tx.unreachable.len();
+                let else_trial = self.begin_expr_trial();
                 self.site.* = condition_id;
                 let attempt = self.check_branch(condition, false, else_id, a);
-                u.ptc.rollback(e_ptc);
                 if attempt is checked! do {
-                    u.scheduler.commit(e_sched);
+                    self.commit_expr_trial(else_trial);
                     no = checked;
                 } else if attempt matches error ElabErr.TypeMismatch {
-                    u.scheduler.rollback(e_sched);
-                    u.staged.rollback(e_staged);
-                    u.slots.truncate(e_slots);
-                    u.uninitialized.truncate(e_uninit);
-                    u.inf.rollback(e_inf);
-                    u.overlay.rollback(e_ov);
-                    u.body.rollback(e_body);
-                    self.tx.issues.truncate(e_issues);
-                    self.tx.unreachable.truncate(e_unreachable);
+                    self.rollback_expr_trial(else_trial);
                     self.site.* = condition_id;
-                    let retry_ptc = u.ptc.checkpoint();
-                    let r_sched = u.scheduler.checkpoint();
+                    let retry_trial = self.begin_expr_trial();
                     let retry = self.check_branch(condition, false, else_id, null);
-                    u.ptc.rollback(retry_ptc);
                     if retry is widened! do {
                         let b_op =
                             self
@@ -1058,36 +1246,20 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                                     and b_op == ty(TermId.ty_any)
                                     and not a_op.has_runtime_env())
                         {
-                            u.scheduler.commit(r_sched);
+                            self.commit_expr_trial(retry_trial);
                             no = widened;
                         } else {
-                            u.scheduler.rollback(r_sched);
-                            u.staged.rollback(e_staged);
-                            u.slots.truncate(e_slots);
-                            u.uninitialized.truncate(e_uninit);
-                            u.inf.rollback(e_inf);
-                            u.overlay.rollback(e_ov);
-                            u.body.rollback(e_body);
-                            self.tx.issues.truncate(e_issues);
-                            self.tx.unreachable.truncate(e_unreachable);
+                            self.rollback_expr_trial(retry_trial);
                             self.site.* = condition_id;
                             no = self.check_branch(condition, false, else_id, a)!;
                         }
                     } else {
-                        u.scheduler.rollback(r_sched);
-                        u.staged.rollback(e_staged);
-                        u.slots.truncate(e_slots);
-                        u.uninitialized.truncate(e_uninit);
-                        u.inf.rollback(e_inf);
-                        u.overlay.rollback(e_ov);
-                        u.body.rollback(e_body);
-                        self.tx.issues.truncate(e_issues);
-                        self.tx.unreachable.truncate(e_unreachable);
+                        self.rollback_expr_trial(retry_trial);
                         self.site.* = condition_id;
                         no = self.check_branch(condition, false, else_id, a)!;
                     }
                 } else {
-                    u.scheduler.rollback(e_sched);
+                    self.commit_expr_trial(else_trial);
                     no = attempt!;
                 }
             } else {
@@ -1102,25 +1274,33 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     fn when_node(*self, n: HirNode, want: ?TypeRef, stage_selector: bool) -> !ElabErr ExprId {
         let routes = receiver_cases.routes(self, n).unwrap_or(Vec<receiver_cases.Route>.new());
         let equations = int_branches.equations(self, n, want)!.unwrap_or(Vec<TermId>.new());
-        var result: ?ExprId = null;
-        var i = n.children.len_usize();
-        while i > 0usize {
-            i -= 1usize;
-            let arm = self.node(self.child(n, i)!);
+        var arms = Vec<Tuple<HirNode, ExprId, ExprId>>.new();
+        var else_arm: ?ExprId = null;
+        let count = n.children.len_usize();
+        for i in 0usize..count {
+            let arm_id = self.child(n, i)!;
+            let arm = self.node(arm_id);
             if arm.children.len() == 1u32 {
                 return error self
                     .reject(
                         .InvalidControlFlow,
                         luna_base.diag_codes.E2222,
                         "the `else` arm must be last in `when`",
-                        .at = self.input.*.span(self.child(n, i)!),
-                    ) while result.is_some();
-                result = self.checked_when_arm(arm, null, want, equations.ref, routes.ref, i)!;
+                        .at = self.input.*.span(arm_id),
+                    ) while i + 1usize != count;
+                else_arm = self.checked_when_arm(arm, null, want, equations.ref, routes.ref, i)!;
                 continue;
             }
             let condition =
                 self.check_selector(self.child(arm, 0usize)!, ty(TermId.ty_bool), stage_selector)!;
             let yes = self.checked_when_arm(arm, condition, want, equations.ref, routes.ref, i)!;
+            arms.push((arm, condition, yes));
+        }
+        var result: ?ExprId = else_arm;
+        var k = arms.len();
+        while k > 0usize {
+            k -= 1usize;
+            let (arm, condition, yes) = arms.get(k).unwrap();
             result = self.branch(arm, condition, yes, result)!;
         }
         result.ok_or(ElabErr.InvalidControlFlow)
@@ -1321,6 +1501,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     }
 
     fn loop_node(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        self.invalidate_hir_node_mutations(n);
         let mark = self.unit.*.slots.len();
         let label = self.declare(SymId.empty, ty(TermId.ty_void), false, false)!;
         self.loops.push(LoopScope { name: n.name, label: label, has_exit: false });
