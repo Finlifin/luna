@@ -5,10 +5,10 @@
 -}
 use exprs.{Expressions, ty}
 use luna_base.SymId;
-use luna_body_ir.{BodyExprView, ExprId, LocalIdx, RawOp, pack2}
+use luna_body_ir.{BodyExprView, BodyOperand, ExprId, LocalIdx, RawOp, pack2}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId, HirOwnerRecord}
-use luna_pool.TermId;
+use luna_pool.{RuntimeEnvId, TermId}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -94,18 +94,119 @@ fn entry(
     state: *Expressions<fc, Phase>,
     n: HirNode,
     value: ExprId,
+    depth: u32,
 ) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
+    return error ElabErr.BudgetExhausted while depth >= 64u32;
     let body = state.unit.*.body.body;
     let view = BodyExprView<.body = body> { id: value }
     view match {
         .local_read(param) => snapshot(state, n, value, param),
+        .constant(_) or .unit_val or .memory(.address(_)) or .memory(.constant { ... })
+            if depth > 0u32 => value,
         .aggregate(.field { op, value: base, index }) => {
-            let field = pack2(entry(state, n, base)!.raw_u32(), index);
+            let field = pack2(entry(state, n, base, depth + 1u32)!.raw_u32(), index);
             state.emit(n, op, field, state.value_type(value))
         },
         .aggregate(.named { value: base, name }) => {
-            let field = pack2(entry(state, n, base)!.raw_u32(), name.raw_u32());
+            let field = pack2(entry(state, n, base, depth + 1u32)!.raw_u32(), name.raw_u32());
             state.emit(n, RawOp.named_field, field, state.value_type(value))
+        },
+        .memory(.unary { op, value: base }) if op matches .read_ptr or .address_of => {
+            let inner = entry(state, n, base, depth + 1u32)!;
+            state.emit(n, op, inner.raw_u32().as(u64), state.value_type(value))
+        },
+        .memory(.field { op, pointer: base, index }) => {
+            let inner = entry(state, n, base, depth + 1u32)!;
+            state.emit(n, op, pack2(inner.raw_u32(), index), state.value_type(value))
+        },
+        .memory(.index { value: base, index }) => {
+            let inner = entry(state, n, base, depth + 1u32)!;
+            let idx = entry(state, n, index, depth + 1u32)!;
+            state.emit(n, RawOp.index, pack2(inner.raw_u32(), idx.raw_u32()), state.value_type(value))
+        },
+        .arithmetic(.unary { op, value: base }) => {
+            let inner = entry(state, n, base, depth + 1u32)!;
+            state.emit(n, op, inner.raw_u32().as(u64), state.value_type(value))
+        },
+        .arithmetic(.binary { op, left, right }) => {
+            let l = entry(state, n, left, depth + 1u32)!;
+            let r = entry(state, n, right, depth + 1u32)!;
+            state.emit(n, op, pack2(l.raw_u32(), r.raw_u32()), state.value_type(value))
+        },
+        .control_flow(.scope { op, child }) => {
+            let inner = entry(state, n, child, depth + 1u32)!;
+            state.emit(n, op, inner.raw_u32().as(u64), state.value_type(value))
+        },
+        .call(.simple { callee, arguments }) => {
+            var raw_args = Vec<ExprId>.new();
+            for i in arguments.start_usize()..arguments.end_usize() {
+                raw_args.push(ExprId.new(body.extra_slice()[i].*).ok_or(ElabErr.InvalidExpression)!);
+            }
+            var args = Vec<ExprId>.new();
+            for i in 0usize..raw_args.len() {
+                args.push(entry(state, n, raw_args[i].*, depth + 1u32)!);
+            }
+            state.unit.*.body.call(callee, args.as_slice(), state.value_type(value), .span = n.span)! {
+                _ => return error ElabErr.InvalidExpression,
+            }
+        },
+        .call(.general { callee, arguments, environments, bindings }) => {
+            let arg_count = arguments.len_usize() / 2usize;
+            var arg_flags = Vec<u32>.new();
+            var raw_args = Vec<ExprId>.new();
+            for i in 0usize..arg_count {
+                arg_flags.push(body.extra_slice()[arguments.start_usize() + 2usize * i].*);
+                raw_args
+                    .push(
+                        ExprId
+                            .new(body.extra_slice()[arguments.start_usize() + 2usize * i + 1usize].*)
+                            .ok_or(ElabErr.InvalidExpression)!,
+                    );
+            }
+            var env_words = Vec<u32>.new();
+            for i in environments.start_usize()..environments.end_usize() {
+                env_words.push(body.extra_slice()[i].*);
+            }
+            var bind_words = Vec<u32>.new();
+            for i in bindings.start_usize()..bindings.end_usize() {
+                bind_words.push(body.extra_slice()[i].*);
+            }
+            var words = Vec<BodyOperand>.new();
+            words.push(.word(arg_count.as(u32)));
+            words.push(.word(env_words.len().as(u32)));
+            words.push(.word(bind_words.len().as(u32)));
+            for i in 0usize..arg_count {
+                let rewritten = entry(state, n, raw_args[i].*, depth + 1u32)!;
+                words.push(.word(arg_flags[i].*));
+                words.push(.expr(rewritten));
+            }
+            for i in 0usize..env_words.len() {
+                words.push(.word(env_words[i].*));
+            }
+            for i in 0usize..bind_words.len() {
+                words.push(.word(bind_words[i].*));
+            }
+            state.packet(n, RawOp.call, .expr(callee), words.as_slice(), state.value_type(value))
+        },
+        .call_witness(wc)
+            if not wc.indexed
+                and wc.environments.is_empty()
+                and wc.runtime == RuntimeEnvId.empty
+                and not wc.arguments.is_empty() => {
+            let head =
+                ExprId.new(body.extra_slice()[wc.arguments.start_usize()].*).ok_or(ElabErr.InvalidExpression)!;
+            var raw_args = Vec<ExprId>.new();
+            for i in (wc.arguments.start_usize() + 1usize)..wc.arguments.end_usize() {
+                raw_args.push(ExprId.new(body.extra_slice()[i].*).ok_or(ElabErr.InvalidExpression)!);
+            }
+            var args = Vec<ExprId>.new();
+            args.push(head);
+            for i in 0usize..raw_args.len() {
+                args.push(entry(state, n, raw_args[i].*, depth + 1u32)!);
+            }
+            state.unit.*.body.call_witness(wc.witness, args.as_slice(), state.value_type(value), .span = n.span)! {
+                _ => return error ElabErr.InvalidExpression,
+            }
         },
         _ => error ElabErr.InvalidExpression,
     }
@@ -116,8 +217,10 @@ impl:old_value_ops Expressions<fc, Phase> where quote fc: *Fcu, Phase: Type {
         return error ElabErr.InvalidExpression while not self.in_ensures.*
             or self.quote_scope.*.is_some()
             or not self.frames.is_empty();
-        let value = self.check(self.child(n, 0usize)!, null)!;
-        entry(self, n, value)
+        let target = self.child(n, 0usize)!;
+        let value = self.check(target, null)!;
+        self.check_predicate_purity(value, target)!;
+        entry(self, n, value, 0u32)
     }
 }
 

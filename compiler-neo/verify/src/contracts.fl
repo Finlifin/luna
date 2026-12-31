@@ -912,7 +912,7 @@ enum ViewJob {
         symbolic: bool,
     },
     expand(ExprId, bool),
-    project(ExprId, usize, u32),
+    project(ExprId, usize, u32, bool),
     indirect(ExprId, usize),
     carried(usize),
     sync,
@@ -1076,10 +1076,16 @@ fn views(
                     if track { kill_kinds } else { null },
                 )!;
             },
-            .project(expr, first, index) => {
+            .project(expr, first, index, shared) => {
                 let dest = view_output(out, captures.ref);
                 for i in first..dest.len() {
-                    dest.set(i, dest.get(i).unwrap().project(index, expr)!);
+                    let cur = dest.get(i).unwrap();
+                    let projected = if shared {
+                        cur.project_shared(index, expr)!
+                    } else {
+                        cur.project(index, expr)!
+                    }
+                    dest.set(i, projected);
                 }
             },
             .indirect(expr, first) => {
@@ -1121,6 +1127,26 @@ fn views(
     }
 }
 
+fn is_shared_storage_expr(fc: ?*Fcu, body: *BodyIr, expr: ExprId) -> bool {
+    let unit? = fc else { return false; }
+    let ty? = body.ty_of(expr) else { return false; }
+    let pool = unit.pool;
+    var cur = alias_domain.peel_type(pool, ty.core);
+    for _ in 0usize..8usize {
+        if pool.tag_of(cur) == luna_pool.RawTermTag.pointer {
+            let next? = TermId.from_raw(pool.data_of(cur)) else { return false; }
+            cur = alias_domain.peel_type(pool, next);
+            continue;
+        }
+        break;
+    }
+    let decl? = luna_resolution.nominal_head(unit, cur) else { return false; }
+    let meta = unit.metadata(decl)! {
+        _ => return false,
+    }
+    meta.kind == .shared_storage
+}
+
 fn view_one(
     pool: ?*SemanticPool,
     body: *BodyIr,
@@ -1133,7 +1159,10 @@ fn view_one(
     fc: ?*Fcu,
     jobs: *Vec<ViewJob>,
     expansions: *Vec<ViewExpansion>,
-) -> !VerifyErr ?Vec<Binding> {
+) -> !VerifyErr ?Vec<Binding>
+where
+    requires separated(jobs, body),
+{
     let slot = mode.slot;
     let allow_steps = mode.allow_steps;
     let connecting = mode.connecting;
@@ -1260,22 +1289,24 @@ fn view_one(
                     }
                 }
             }
-            if out_ty == TermId.ty_memory_view and call.count() == 1usize {
+            if out_ty == TermId.ty_memory_view {
                 if fc is unit? do {
                     if call.callee is callee? do {
-                        if
-                            (expand_spec_view_call(
-                                unit,
-                                id,
-                                callee,
-                                call.argument(body, 0usize)!,
-                                depth,
-                                jobs,
-                                expansions,
-                                mode.kills,
-                            )!)
-                        {
-                            return null;
+                        if call.count() == 1usize {
+                            if
+                                (expand_spec_view_call(
+                                    unit,
+                                    id,
+                                    callee,
+                                    call.argument(body, 0usize)!,
+                                    depth,
+                                    jobs,
+                                    expansions,
+                                    mode.kills,
+                                )!)
+                            {
+                                return null;
+                            }
                         }
                     }
                 }
@@ -1503,18 +1534,28 @@ fn view_one(
         .memory(.address(d)) => out.push(Place { root: .global, ordinal: d.raw_u32() }),
         .reflection(.binary { op: .field_ptr, left, right }) => {
             let index = memory_effects.field_index(body, right).ok_or(VerifyErr.CfgMalformed)!;
-            jobs.push(.project(id, start_len, index));
+            let shared = is_shared_storage_expr(fc, body, left);
+            jobs.push(.project(id, start_len, index, shared));
             jobs.push(.visit(left, next, projected_mode));
         },
         .reflection(.projection { op: .enum_variant_field_ptr, subject, variant: _, field }) => {
             if memory_effects.field_index(body, field) is index? do {
-                jobs.push(.project(id, start_len, index));
+                jobs.push(.project(id, start_len, index, false));
             }
             jobs.push(.visit(subject, next, projected_mode));
         },
         .arithmetic(.convert { value: x, ... }) => jobs.push(.visit(x, next, projected_mode)),
         .aggregate(.field { op: _, value: x, index }) or .memory(.field { op: _, pointer: x, index }) => {
-            jobs.push(.project(id, start_len, index));
+            let shared = is_shared_storage_expr(fc, body, x);
+            jobs.push(.project(id, start_len, index, shared));
+            jobs.push(.visit(x, next, projected_mode));
+        },
+        .memory(.index { value: x, index }) => {
+            if memory_effects.field_index(body, index) is n? do {
+                if n <= 255u32 {
+                    jobs.push(.project(id, start_len, n, false));
+                }
+            }
             jobs.push(.visit(x, next, projected_mode));
         },
         _ => return error VerifyErr.CfgMalformed,
@@ -2066,7 +2107,10 @@ fn collect_one(
     choices: ?Slice<Place>,
     jobs: *Vec<EffectJob>,
     fc: ?*Fcu,
-) -> !VerifyErr ?EffectScope {
+) -> !VerifyErr ?EffectScope
+where
+    requires separated(jobs, body),
+{
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
     let next_depth = depth + 1u32;
     let v = BodyExprView<.body = body> { id: id }

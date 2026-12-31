@@ -1302,6 +1302,27 @@ where
         }
 
         let place = request.state.*.check(target, null)!;
+        let place_body = request.state.*.unit.*.body.body;
+        let place_view = luna_body_ir.BodyExprView<.body = place_body> { id: place }
+        if
+            place_view
+                matches .constant(_)
+                or .unit_val
+                or .memory(.constant { ... })
+                or .call(.function { ... })
+                or .call(.planned { ... })
+                or .call(.method { ... })
+        {
+            return error request
+                .state
+                .*
+                .reject(
+                    .InvalidExpression,
+                    luna_base.diag_codes.E2250,
+                    "`'cell` requires an addressable place expression, not a constant or function item",
+                    .at = request.state.*.input.*.span(id),
+                );
+        }
         return request.state.*.emit(row, RawOp.mem_spec_unary, pack_sub(0u8, place.raw_u32()), m);
     }
 
@@ -1785,37 +1806,69 @@ fn is_valid_decreases_type(fc: *Fcu, t: TermId, depth: u32) -> bool {
 }
 
 fn hir_outcome_has_mutation(file: UnitInput, id: HirNodeId, depth: u32) -> bool where quote fc: *Fcu {
-    return false while depth >= 64u32;
+    return true while depth >= 64u32;
     let h = file.hir;
-    let row? = h.node(id) else { return false; }
-    if row.element is .expr(e) do {
-        let k? = h.expr_tag(e) else { return false; }
-        if k == .call and row.children.len() > 0u32 {
+    let row? = h.node(id) else { return true; }
+    if row.element is .clause(role) do {
+        if role == .outcomes_clause {
+            for i in 0usize..row.children.len_usize() {
+                return true while hir_outcome_has_mutation<fc>(file, h.child(id, i).unwrap(), depth + 1u32);
+            }
+            return false;
+        }
+        if role == .outcome_case {
+            -- `case else => expr` has 1 child; `case cond => expr` has 2 children (guard, outcome).
+            return true while row.children.len() == 0u32;
+            let outcome = h.child(id, row.children.len_usize() - 1usize).unwrap();
+            return hir_outcome_has_mutation<fc>(file, outcome, depth + 1u32);
+        }
+        return true;
+    }
+    let .expr(e) = row.element else { return true; }
+    let k? = h.expr_tag(e) else { return true; }
+    k match {
+        .call => {
+            return true while row.children.len() == 0u32;
             let head = h.child(id, 0usize).unwrap();
-            if h.node(head) is hn? do {
-                let name = if hn.name is sym? do {
-                    fc.strings.get(sym).unwrap_or("")
-                } else {
-                    op<fc>(file, head)
-                }
-                if name matches "modify" or "write" or "kill" or "alloc" or "free" or "sync" or "system"
-                    or "io_effect" or "system_event" or "mem_write" or "mem_modify" or "mem_kill"
-                {
-                    return true;
-                }
+            let hn? = h.node(head) else { return true; }
+            let name = if hn.name is sym? do {
+                fc.strings.get(sym).unwrap_or("")
+            } else {
+                op<fc>(file, head)
             }
-        }
-        if k == .take_view {
-            if row.name is sym? do {
-                let name = fc.strings.get(sym).unwrap_or("");
-                return true while name matches "call_outcomes" or "drop_outcomes";
+            -- Only provably read-only or empty atomic effects are side-effect-free.
+            -- Any other call (including user `spec fn` returning `MemoryEffect`,
+            -- `heap_effect()`, `io_effect()`, `modify(...)`, `write(...)`, `kill(...)`)
+            -- conservatively may mutate.
+            not (name matches "read" or "empty" or "empty_effect")
+        },
+        .binary => {
+            return true while op<fc>(file, id) != "and" or row.children.len() != 2u32;
+            hir_outcome_has_mutation<fc>(file, h.child(id, 0usize).unwrap(), depth + 1u32)
+                or hir_outcome_has_mutation<fc>(file, h.child(id, 1usize).unwrap(), depth + 1u32)
+        },
+        .block_expr => {
+            return true while row.children.len() != 1u32;
+            hir_outcome_has_mutation<fc>(file, h.child(id, 0usize).unwrap(), depth + 1u32)
+        },
+        .if_expr => {
+            return true while row.children.len() != 3u32;
+            hir_outcome_has_mutation<fc>(file, h.child(id, 1usize).unwrap(), depth + 1u32)
+                or hir_outcome_has_mutation<fc>(file, h.child(id, 2usize).unwrap(), depth + 1u32)
+        },
+        .match_expr => {
+            return true while row.children.len() < 2u32;
+            for i in 1usize..row.children.len_usize() {
+                let arm = h.child(id, i).unwrap();
+                let arm_row? = h.node(arm) else { return true; }
+                return true while arm_row.children.len() < 2u32;
+                let body = h.child(arm, arm_row.children.len_usize() - 1usize).unwrap();
+                return true while hir_outcome_has_mutation<fc>(file, body, depth + 1u32);
             }
-        }
+            false
+        },
+        _ => true,
     }
-    for i in 0usize..row.children.len_usize() {
-        return true while hir_outcome_has_mutation<fc>(file, h.child(id, i).unwrap(), depth + 1u32);
-    }
-    false
 }
 
 fn hir_lhs_is_nonlocal_target(fc: *Fcu, file: UnitInput, id: HirNodeId, depth: u32) -> bool {
@@ -1859,6 +1912,20 @@ fn hir_body_has_side_effect(fc: *Fcu, file: UnitInput, id: HirNodeId, depth: u32
     false
 }
 
+fn intrinsic_is_pure(op: luna_host_ops.HostOperation) -> bool {
+    return true while op.family() == "Scalar" or op.register_operation();
+    op matches .str_byte_length
+        or .str_byte
+        or .str_slice
+        or .try_integer_convert
+        or .mem_ptr_addr
+        or .mem_compare_bytes
+        or .mem_borrow_str
+        or .mem_representation_byte
+        or .mem_manually_drop_wrap
+        or .mem_manually_drop_unwrap
+}
+
 fn callee_is_side_effect_free(
     fc: *Fcu,
     input: UnitInput,
@@ -1870,9 +1937,15 @@ fn callee_is_side_effect_free(
     if fc.signature(decl) is sig_opt! do {
         if sig_opt is sig? do {
             var cur = sig.term();
-            for _ in 0usize..8usize {
+            for _ in 0usize..12usize {
                 let tag = fc.pool.tag_of(cur);
                 return true while tag matches .pure_function or .comptime_function or .nf_function;
+                if tag == .type_core {
+                    let next_raw? = fc.pool.extra_word(cur, 0usize) else { break; }
+                    let next? = TermId.from_raw(next_raw) else { break; }
+                    cur = next;
+                    continue;
+                }
                 break while tag != .unsafe_function;
                 let next? = TermId.from_raw(fc.pool.data_of(cur)) else { break; }
                 cur = next;
@@ -1901,8 +1974,58 @@ fn callee_is_side_effect_free(
                 return not hir_body_has_side_effect(fc, file, body_node, 0u32);
             }
         }
+    } else if fc.decls.source(decl) is src? do {
+        return true while src.owner.modifiers.is_pure
+            or src.owner.modifiers.is_spec
+            or src.owner.modifiers.is_comptime;
     }
-    true
+    false
+}
+
+fn hir_mentions_self(file: UnitInput, id: HirNodeId, depth: u32) -> bool {
+    return false while depth >= 32u32;
+    let h = file.hir;
+    let row? = h.node(id) else { return false; }
+    if row.element is .expr(e) do {
+        return true while h.expr_tag(e) == .self_value;
+    }
+    for i in 0usize..row.children.len_usize() {
+        return true while hir_mentions_self(file, h.child(id, i).unwrap(), depth + 1u32);
+    }
+    false
+}
+
+-- Trait declarations like `OptionalOps` and `ErrorResultOps` keep an abstract
+-- `Self` (`rigid_type`) while naming a concrete helper `spec fn` returning
+-- `MemoryEffect` (e.g., `opt_map_outcomes(self, f)`). Only defer `TypeMismatch`
+-- for that exact pattern; genuine type errors in trait `outcomes` must fail.
+fn is_deferred_trait_self_spec_outcome(
+    fc: *Fcu,
+    input: UnitInput,
+    item: HirNodeId,
+) -> bool {
+    let h = input.hir;
+    let row? = h.node(item) else { return false; }
+    let .expr(ie) = row.element else { return false; }
+    return false while h.expr_tag(ie) != .call or row.children.len() < 2u32;
+    let head = h.child(item, 0usize).unwrap();
+    let head_row? = h.node(head) else { return false; }
+    let name? = head_row.name else { return false; }
+    let decl? = sigs.reference(fc, input, head, name) else { return false; }
+    let meta = fc.metadata(decl)! {
+        _ => return false,
+    }
+    return false while not meta.is_spec;
+    let sig_opt = fc.signature(decl)! {
+        _ => return false,
+    }
+    let sig? = sig_opt else { return false; }
+    let core? = sigs.function_core(fc, sig.term()) else { return false; }
+    return false while fc.pool.extra_word(core, 0usize) != TermId.ty_memory_effect.raw_u32();
+    for i in 1usize..row.children.len_usize() {
+        return true while hir_mentions_self(input, h.child(item, i).unwrap(), 0u32);
+    }
+    false
 }
 
 fn push_extra_range(body: *luna_body_ir.BodyIr, items: ExtraSlice, stride: usize, offset: usize, out: *Vec<ExprId>) {
@@ -1927,7 +2050,7 @@ impl:lower_contract_ops Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerP
         var steps = 0usize;
         while work.pop() is cur? do {
             steps += 1usize;
-            break while steps > 4096usize;
+            return error ElabErr.BudgetExhausted while steps > 4096usize;
             let view = luna_body_ir.BodyExprView<.body = body> { id: cur }
             let impure = view match {
                 .local_write(w) => w match {
@@ -2064,10 +2187,17 @@ impl:lower_contract_ops Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerP
                         work.push(value);
                         false
                     },
-                    .intrinsic { family: _, variant: _, inputs }
-                    or .builtin_call { binding: _, operation: _, inputs } => {
+                    .intrinsic { family, variant, inputs } => {
                         push_extra_range(body, inputs, 1usize, 0usize, work.ref);
-                        false
+                        if fc.host_bindings.resolve(family, variant) is op? do {
+                            not intrinsic_is_pure(op)
+                        } else {
+                            true
+                        }
+                    },
+                    .builtin_call { binding: _, operation, inputs } => {
+                        push_extra_range(body, inputs, 1usize, 0usize, work.ref);
+                        operation.invokes_host() or operation == .iir_emit_artifact
                     },
                     _ => false,
                 },
@@ -2219,17 +2349,14 @@ impl:lower_contract_ops Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerP
                     } else {
                         false
                     }
-                    let is_call_expr = if self.input.*.hir.element(item) is .expr(ie)? do {
-                        self.input.*.hir.expr_tag(ie) matches .call? or .ext_call?
-                    } else {
-                        false
-                    }
+                    let deferred_self_spec =
+                        is_trait_decl and is_deferred_trait_self_spec_outcome(fc, self.input.*, item);
                     let body_mark = self.unit.*.body.checkpoint();
                     let issues_mark = self.tx.issues.len();
                     let lowered = self.effect_word(item, 0u32);
                     lowered match {
                         expr! => effects.push(expr),
-                        error (.TypeMismatch if is_trait_decl and is_call_expr) => {
+                        error (.TypeMismatch if deferred_self_spec) => {
                             self.unit.*.body.rollback(body_mark);
                             self.tx.issues.truncate(issues_mark);
                         },

@@ -59,6 +59,10 @@ struct Place {
     -- singleton. This only distinguishes the physical bytes once a
     -- quote actually resolves to such a singleton, never the lifetime.
     distinct_payload: bool = false,
+
+    -- True when this place projects out of a `union` (`shared_storage`),
+    -- whose sibling fields overlap and can never prove disjointness.
+    shared_storage: bool = false,
 }
 
 derive Clone, Copy, Eq, Debug for Place;
@@ -116,6 +120,7 @@ impl Place {
             depth: count,
             path: self.segment(skip, count, Self.stride(count), id)!,
             indirect: self.indirect.wrapping_shr(skip),
+            shared_storage: self.shared_storage,
         }
     }
 
@@ -175,7 +180,14 @@ impl Place {
             depth: self.depth + 1u32,
             path: previous.wrapping_shl(width) + field.as(u64),
             indirect: self.indirect.wrapping_shl(1u32),
+            shared_storage: self.shared_storage,
         }
+    }
+
+    fn project_shared(self, field: u32, id: ExprId) -> !VerifyErr Self {
+        var target = self.project(field, id)!;
+        target.shared_storage = true;
+        target
     }
 
     -- Summary paths distinguish equal field numbers in different arms.
@@ -207,6 +219,7 @@ impl Place {
         rest.depth = count;
         rest.path = self.segment(0u32, count, Self.stride(count), id)!;
         rest.indirect = builtin.math.bit_and(self.indirect, 1u32.wrapping_shl(count) - 1u32);
+        rest.shared_storage = self.shared_storage;
         rest.rebase(base, id)
     }
 
@@ -227,6 +240,7 @@ impl Place {
             depth: depth,
             path: start.wrapping_shl(width * self.depth) + end,
             indirect: base.indirect.wrapping_shl(self.depth) + self.indirect,
+            shared_storage: base.shared_storage or self.shared_storage,
             projection: if base.projection.is_none() {
                 self.projection
             } else if self.depth == 0u32 and self.projection.is_none() {
@@ -304,6 +318,7 @@ impl Place {
             }
         }
         return false while diverge == common;
+        return false while self.shared_storage or other.shared_storage;
         let self_tail = self.depth - diverge;
         let other_tail = other.depth - diverge;
         let self_mask = 1u32.wrapping_shl(self_tail) - 1u32;

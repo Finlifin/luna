@@ -1883,6 +1883,7 @@ fn collect_pointer_targets(
     out: *Vec<TermId>,
     depth: u32,
     .drop_trait: ?DeclId = null,
+    .owned_suffix: Slice<Place> = Slice<Place>.empty(),
 ) -> bool {
     return false while depth >= 24u32;
     let rt = resolve_in_env(fc.pool, raw_container, env);
@@ -1901,18 +1902,28 @@ fn collect_pointer_targets(
     return false while not expand_subobjects(fc, rt, step.ref);
     let child_env = stable_child_args(step.ref, rt.env);
     var owned_paths = Vec<Place>.new();
+    owned_paths.extend_from_slice(owned_suffix);
     if drop_trait.is_some() and tag == RawTermTag.nominal {
         if owned_allocations(fc, drop_trait, rt.core) is paths! do {
-            owned_paths = paths;
+            owned_paths.extend_from_slice(paths.as_slice());
         }
     }
+    let dummy_site = luna_body_ir.ExprId.new(0u32).unwrap();
     for i in 0usize..step.items.len() {
         let item = step.items.get(i).unwrap();
         var is_owned_buf_ptr = false;
+        var child_owned = Vec<Place>.new();
         for k in 0usize..owned_paths.len() {
-            if owned_paths.get(k).unwrap().field_from_end(1u32) == i.as(u32) {
-                is_owned_buf_ptr = true;
-                break;
+            let p = owned_paths.get(k).unwrap();
+            continue while p.depth < 2u32;
+            if p.field_from_end(p.depth - 1u32) == i.as(u32) {
+                if p.depth == 2u32 {
+                    is_owned_buf_ptr = true;
+                } else {
+                    if p.tail(p.depth - 1u32, Place { root: p.root, ordinal: p.ordinal }, dummy_site) is sub! do {
+                        child_owned.push(sub);
+                    }
+                }
             }
         }
         if is_owned_buf_ptr {
@@ -1938,6 +1949,7 @@ fn collect_pointer_targets(
             out,
             depth + 1u32,
             .drop_trait = drop_trait,
+            .owned_suffix = child_owned.as_slice(),
         );
     }
     true

@@ -620,9 +620,20 @@ impl:scopes Binder {
             let .pattern(p)? = h.element(first) else { return error ElabErr.InvalidPattern; }
             optional = h.pat_tag(p).unwrap() matches .opt_null or .opt_some;
         }
-        return error ElabErr.InvalidPattern while not deferred
-            and not optional
-            and tag != RawTermTag.error_qualified;
+        if not deferred and not optional and tag != RawTermTag.error_qualified {
+            var result = inner;
+            var i = h.node(id).unwrap().children.len_usize();
+            return error ElabErr.InvalidPattern while i <= 1usize;
+            while i > 1usize {
+                i -= 1usize;
+                let arm = self.child(id, i)!;
+                let branch = self.input.hir.*;
+                return error ElabErr.InvalidPattern while branch.node(arm).unwrap().children.len() != 2u32;
+                let value = self.child(arm, 1usize)!;
+                result = self.reach_arm(value, result, depth + 1u32, scope, replay)!;
+            }
+            return result;
+        }
         var seen = [false, false];
         var result = inner;
         var i = h.node(id).unwrap().children.len_usize();
@@ -700,6 +711,14 @@ impl:scopes Binder {
             }
             return result;
         }
+        if h.expr_tag(e) == .block_expr and row.children.len() == 1u32 {
+            return self.reach_qualified(self.child(id, 0usize)!, inner, depth + 1u32, .scope = scope);
+        }
+        if h.expr_tag(e) == .if_expr {
+            return error ElabErr.InvalidType while row.children.len() != 3u32;
+            let rhs = self.reach_qualified(self.child(id, 2usize)!, inner, depth + 1u32, .scope = scope)!;
+            return self.reach_qualified(self.child(id, 1usize)!, rhs, depth + 1u32, .scope = scope);
+        }
         if h.expr_tag(e) == .match_expr {
             return self.reach_arms(id, inner, depth, scope);
         }
@@ -711,6 +730,11 @@ impl:scopes Binder {
                 and row.view.unwrap().kind == .take_reach
                 and not scope.is_empty() => {
                 let (source, _) = self.reach_operand(self.child(id, 0usize)!, scope)!;
+                source
+            },
+            not scope.is_empty()
+                and (h.expr_tag(e) matches .resolved_local? or .path?) => {
+                let (source, _) = self.reach_operand(id, scope)!;
                 source
             },
             else => self.reach(id)!,
@@ -761,10 +785,17 @@ impl:scopes Binder {
             return self.reach(self.child(id, 0usize)!);
         }
         if kind == .take_view and row.view.unwrap().kind == .take_ref_cell {
-            -- An unindexed referent view denotes exactly the same storage
-            -- as the pointer's AsCell view. No load or new slot is involved.
-            return error ElabErr.InvalidType while row.children.len() != 1u32;
-            let (path, ty) = self.reach_path(self.child(id, 0usize)!, 0u32)!;
+            -- Both unindexed `p'refcell` and indexed/ranged `p'refcell(i)` /
+            -- `p'refcell(a..b)` denote storage within the pointer's referent view.
+            return error ElabErr.InvalidType while row.children.len() != 1u32 and row.children.len() != 2u32;
+            let (path, raw_ty) = self.reach_path(self.child(id, 0usize)!, 0u32)!;
+            var ty = raw_ty;
+            for _ in 0usize..8usize {
+                break while fc.pool.tag_of(ty) != RawTermTag.refinement;
+                let inner_raw? = fc.pool.extra_word(ty, 0usize) else { break; }
+                let inner_ty? = TermId.from_raw(inner_raw) else { break; }
+                ty = inner_ty;
+            }
             return error ElabErr.InvalidType while fc.pool.tag_of(ty) != RawTermTag.pointer;
             return path;
         }

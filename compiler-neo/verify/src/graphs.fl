@@ -388,6 +388,78 @@ fn indirect_return_allowed(
     false
 }
 
+fn type_is_shared_storage(fc: *luna_fcu.Fcu, raw: luna_pool.TermId) -> bool {
+    let pool = fc.pool;
+    var cur = alias_domain.peel_type(pool, raw);
+    for _ in 0usize..8usize {
+        if pool.tag_of(cur) == luna_pool.RawTermTag.pointer {
+            let next? = luna_pool.TermId.from_raw(pool.data_of(cur)) else { return false; }
+            cur = alias_domain.peel_type(pool, next);
+            continue;
+        }
+        break;
+    }
+    let decl? = luna_resolution.nominal_head(fc, cur) else { return false; }
+    let meta = fc.metadata(decl)! {
+        _ => return false,
+    }
+    meta.kind == .shared_storage
+}
+
+fn diverging_parent_is_shared_storage(
+    fc: ?*luna_fcu.Fcu,
+    body: ?*luna_body_ir.BodyIr,
+    a: Place,
+    b: Place,
+) -> bool {
+    let unit? = fc else { return false; }
+    return false while a.root != b.root or a.ordinal != b.ordinal;
+    let common = a.depth.min(b.depth);
+    return false while common == 0u32;
+    var diverge = common;
+    for i in 0u32..common {
+        let si = builtin.math.bit_and(a.indirect.wrapping_shr(a.depth - 1u32 - i), 1u32);
+        let oi = builtin.math.bit_and(b.indirect.wrapping_shr(b.depth - 1u32 - i), 1u32);
+        let sf = a.field_from_end(a.depth - 1u32 - i);
+        let of = b.field_from_end(b.depth - 1u32 - i);
+        if si != oi or sf != of {
+            diverge = i;
+            break;
+        }
+    }
+    return false while diverge == common;
+    if diverge == 0u32 and a.root == .global {
+        if DeclId.new(a.ordinal) is decl? do {
+            if unit.signature(decl) is sig_opt! do {
+                if sig_opt is sig? do {
+                    return type_is_shared_storage(unit, sig.term());
+                }
+            }
+        }
+    }
+    let ir? = body else { return false; }
+    if diverge == 0u32 {
+        if alias_domain.place_root_type_ref(ir, a) is root_ty? do {
+            return type_is_shared_storage(unit, root_ty.core);
+        }
+        return false;
+    }
+    let dummy = ExprId.new(0u32).unwrap();
+    let prefix = a.prefix(diverge, dummy)! {
+        _ => return false,
+    }
+    var st = alias_domain.PlaceStorage {}
+    return false while not alias_domain.resolve_place_storage(unit, ir, prefix, st.ref);
+    st.region match {
+        .direct_slot { ty, owner_ty: _ } => {
+            let rt = alias_domain.resolve_in_env(unit.pool, ty, st.env.as_slice());
+            type_is_shared_storage(unit, rt.core)
+        },
+        .typed_buffer { owner } => type_is_shared_storage(unit, owner),
+        .opaque_buffer => false,
+    }
+}
+
 impl ResourceGraph {
     fn permits_indirect_return(
         *self,
@@ -839,9 +911,16 @@ impl ResourceGraph {
         false
     }
 
-    fn separated(*self, a: Place, b: Place, .fc: ?*luna_fcu.Fcu = null) -> bool {
+    fn separated(
+        *self,
+        a: Place,
+        b: Place,
+        .fc: ?*luna_fcu.Fcu = null,
+        .body: ?*luna_body_ir.BodyIr = null,
+    ) -> bool {
         -- An explicit bound cannot separate a global from itself.
         return false while a.direct_global() and b.direct_global() and a.overlaps(b);
+        return false while diverging_parent_is_shared_storage(fc, body, a, b);
         return true while a.disjoint(b);
         -- Direct fields of proven distinct addresses remain disjoint.
         -- Following a stored pointer invalidates that proof.
@@ -915,8 +994,9 @@ impl ResourceGraph {
         b: Place,
         id: ExprId,
         .fc: ?*luna_fcu.Fcu = null,
+        .body: ?*luna_body_ir.BodyIr = null,
     ) -> !VerifyErr void {
-        return while self.separated(a, b, .fc = fc);
+        return while self.separated(a, b, .fc = fc, .body = body);
         let f = Fact { action: .separated, place: a, target: b }
         return error VerifyErr.SeparationUnproven(MemoryIssue { id: id, fact: f });
     }
@@ -2009,7 +2089,7 @@ impl DependencyGraph {
 
                 -- Distinct pointer parameters can refer to the same
                 -- storage. A separation precondition rules that out.
-                continue while proof.separated(p, link.place, .fc = fc);
+                continue while proof.separated(p, link.place, .fc = fc, .body = body);
                 if fc is unit? do {
                     if body is ir? do {
                         continue while alias_domain.param_is_open_by_value(unit, ir, p, .scope = scope)

@@ -1544,8 +1544,10 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let value = self.value_type(body);
             let core = self.operand_type(value).unwrap_or(value).core;
             let tag = fc.pool.tag_of(core);
+            let is_spec_only = core == TermId.ty_memory_view or core == TermId.ty_memory_effect;
             if
-                core == TermId.ty_type
+                is_spec_only
+                    or core == TermId.ty_type
                     or core == TermId.ty_integer
                     or core == TermId.ty_float
                     or (tag matches .contextual_code or .code_pattern or .comptime_function)
@@ -1554,8 +1556,16 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     .reject(
                         .InvalidType,
                         luna_base.diag_codes.E2268,
-                        "a comptime-only value cannot escape into the runtime return value",
-                        .hint = "evaluate the expression at comptime and return a runtime value",
+                        if is_spec_only {
+                            "a specification-only value cannot escape into the runtime return value"
+                        } else {
+                            "a comptime-only value cannot escape into the runtime return value"
+                        },
+                        .hint = if is_spec_only {
+                            "mark the function `spec fn` or return a runtime value"
+                        } else {
+                            "evaluate the expression at comptime and return a runtime value"
+                        },
                     );
             }
         }
