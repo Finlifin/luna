@@ -5758,6 +5758,7 @@ fn eval_const_local_init_impl(
     let prev_modal = elab.modal;
     let prev_probe = elab.in_const_eval_probe;
     let prev_rt_probe = elab.in_runtime_const_probe;
+    let prev_rt_limit = elab.comptime_block_runtime_local_limit;
     let saved_undo_mode = if !strict {
         Some(elab.undo.enter_mode(crate::undo::AttemptMode::Probe))
     } else {
@@ -5765,6 +5766,14 @@ fn eval_const_local_init_impl(
     };
     let mut probe_handles = rustc_hash::FxHashMap::default();
     let saved_clause_len = elab.clause_scope.len();
+    if elab.comptime_block_runtime_local_limit.is_none()
+        && !matches!(
+            elab.body.header.phase(),
+            Some(FunctionPhase::Comptime | FunctionPhase::NormalForm)
+        )
+    {
+        elab.comptime_block_runtime_local_limit = Some(elab.locals.slots.len());
+    }
     elab.in_runtime_const_probe = !prev_modal.contains(UnitModalFlags::IN_COMPTIME)
         || (prev_rt_probe && request == LocalInitRequest::Binding);
     elab.modal |= UnitModalFlags::IN_COMPTIME;
@@ -5781,6 +5790,7 @@ fn eval_const_local_init_impl(
     }
     // Type-valued constants belong to the temporary body's lexical scope.
     elab.clause_scope.truncate(saved_clause_len);
+    elab.comptime_block_runtime_local_limit = prev_rt_limit;
     elab.in_const_eval_probe = prev_probe;
     elab.in_runtime_const_probe = prev_rt_probe;
     elab.modal = prev_modal;
