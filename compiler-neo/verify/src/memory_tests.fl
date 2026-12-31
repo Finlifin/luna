@@ -4,7 +4,7 @@
 -}
 use cfg.build_cfg;
 use luna_base.{SymId, TargetSpec}
-use luna_body_ir.{BodyIrBuilder, LocalMeta, RawOp, pack2}
+use luna_body_ir.{BodyIrBuilder, ExprId, LocalIdx, LocalMeta, RawOp, pack2}
 use luna_fcu.Fcu;
 use luna_pool.{RawTermTag, TermId, TypeRef}
 use memory_effects.verify_memory_effects;
@@ -2348,4 +2348,196 @@ test parked_continuation_retains_pool_captures_and_enclosing_frames {
     std.panic.assert(parked_lease(.capture_local = true) matches error VerifyErr.StackEscape(_));
     std.panic.assert(parked_lease(.enclosing = true) matches error VerifyErr.UseAfterKill(_));
     std.panic.assert(parked_lease(.unresolved = true) matches error VerifyErr.UseAfterKill(_));
+}
+
+test large_cfg_stress_memory_effects_timing {
+    let unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let owner = fc.decls.add();
+    let num = TypeRef.pure_core(TermId.ty_u32);
+    let flag = TypeRef.pure_core(TermId.ty_bool);
+    let u = TypeRef.pure_core(TermId.ty_unit);
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(.pointer, num.core.raw_u32()));
+
+    var b = BodyIrBuilder.new(owner);
+    let p0 = b.push_local(param(ptr)).unwrap();
+    let p1 = b.push_local(param(ptr)).unwrap();
+    let cond_param = b.push_local(param(flag)).unwrap();
+
+    var locals = Vec<LocalIdx>.new();
+    for _ in 0usize..24usize {
+        var meta = param(ptr);
+        meta.is_param = false;
+        meta.is_mutable = true;
+        locals.push(b.push_local(meta).unwrap());
+    }
+
+    var stmts = Vec<ExprId>.new();
+    for i in 0usize..24usize {
+        let src = if i % 2usize == 0usize { p0 } else { p1 }
+        let r = b.local_read(src).unwrap();
+        stmts.push(b.push_expr(RawOp.let_op, pack2(locals.get(i).unwrap().raw_u32(), r.raw_u32()), u));
+    }
+
+    var unwind_sites = Vec<CleanupSite>.new();
+
+    -- 25 sequential unequal-length if-diamonds (stresses FIFO worklist + register accumulation)
+    for d in 0usize..25usize {
+        let c = b.local_read(cond_param).unwrap();
+        var then_stmts = Vec<ExprId>.new();
+        for k in 0usize..12usize {
+            let slot = locals.get((d + k) % 24usize).unwrap();
+            let ptr_r = b.local_read(slot).unwrap();
+            let val = b.push_expr(.read_ptr, ptr_r.raw_u32().as(u64), num);
+            let dst_r = b.local_read(locals.get((d + k + 1usize) % 24usize).unwrap()).unwrap();
+            let wr = b.push_expr(.write_ptr, luna_body_ir.pack2(dst_r.raw_u32(), val.raw_u32()), u);
+            then_stmts.push(wr);
+            if k == 6usize {
+                for u_idx in 0usize..8usize {
+                    unwind_sites.push(
+                        CleanupSite {
+                            site_expr: wr,
+                            kind: .drop_local(locals.get(u_idx).unwrap()),
+                            runs_on_unwind: true,
+                        },
+                    );
+                }
+            }
+        }
+        let then_end = b.push_expr(.unit, 0u64, u);
+        let then_blk = b.block(then_stmts.as_slice(), then_end, u).unwrap();
+        let else_blk = b.push_expr(.unit, 0u64, u);
+        let br = [BodyOperand.expr(then_blk), .expr(else_blk)];
+        stmts.push(b.packet_expr(RawOp.if_op, .expr(c), br.as_slice(), u).unwrap());
+    }
+
+    -- Nested loop with inner diamonds (stresses loop convergence)
+    var lbl_meta = param(u);
+    lbl_meta.is_param = false;
+    let outer_label = b.push_local(lbl_meta).unwrap();
+    let inner_label = b.push_local(lbl_meta).unwrap();
+    let never = TypeRef.pure_core(TermId.ty_noreturn);
+    var inner_stmts = Vec<ExprId>.new();
+    for k in 0usize..10usize {
+        let c = b.local_read(cond_param).unwrap();
+        let slot = locals.get(k).unwrap();
+        let r1 = b.local_read(slot).unwrap();
+        let v1 = b.push_expr(.read_ptr, r1.raw_u32().as(u64), num);
+        let r2 = b.local_read(locals.get((k + 1usize) % 24usize).unwrap()).unwrap();
+        let w1 = b.push_expr(.write_ptr, luna_body_ir.pack2(r2.raw_u32(), v1.raw_u32()), u);
+        let r3 = b.local_read(p1).unwrap();
+        let rebind = b.push_expr(RawOp.assign_local, pack2(slot.raw_u32(), r3.raw_u32()), u);
+        let branch_blk = b.block([w1, rebind].as_slice(), b.push_expr(.unit, 0u64, u), u).unwrap();
+        let skip_blk = b.push_expr(.unit, 0u64, u);
+        let br = [BodyOperand.expr(branch_blk), .expr(skip_blk)];
+        inner_stmts.push(b.packet_expr(RawOp.if_op, .expr(c), br.as_slice(), u).unwrap());
+    }
+    let inner_exit_c = b.local_read(cond_param).unwrap();
+    let inner_brk = b.push_expr(.break_op, luna_body_ir.pack2(inner_label.raw_u32(), 0u32), never);
+    let inner_cont = b.push_expr(.continue_op, inner_label.raw_u32().as(u64), never);
+    let inner_br = [BodyOperand.expr(inner_brk), .expr(inner_cont)];
+    let inner_tail = b.packet_expr(RawOp.if_op, .expr(inner_exit_c), inner_br.as_slice(), never).unwrap();
+    let inner_body = b.block(inner_stmts.as_slice(), inner_tail, never).unwrap();
+    let inner_loop = b.push_expr(.loop_op, luna_body_ir.pack2(inner_label.raw_u32(), inner_body.raw_u32()), u);
+
+    let outer_exit_c = b.local_read(cond_param).unwrap();
+    let outer_brk = b.push_expr(.break_op, luna_body_ir.pack2(outer_label.raw_u32(), 0u32), never);
+    let outer_cont = b.push_expr(.continue_op, outer_label.raw_u32().as(u64), never);
+    let outer_br = [BodyOperand.expr(outer_brk), .expr(outer_cont)];
+    let outer_tail = b.packet_expr(RawOp.if_op, .expr(outer_exit_c), outer_br.as_slice(), never).unwrap();
+    let outer_body = b.block([inner_loop].as_slice(), outer_tail, never).unwrap();
+    let outer_loop = b.push_expr(.loop_op, luna_body_ir.pack2(outer_label.raw_u32(), outer_body.raw_u32()), u);
+    stmts.push(outer_loop);
+
+    -- Post-loop sequential diamonds (FIFO re-runs these on every loop iteration!)
+    for d in 0usize..20usize {
+        let c = b.local_read(cond_param).unwrap();
+        var then_stmts = Vec<ExprId>.new();
+        for k in 0usize..8usize {
+            let slot = locals.get((d + k) % 24usize).unwrap();
+            let ptr_r = b.local_read(slot).unwrap();
+            let val = b.push_expr(.read_ptr, ptr_r.raw_u32().as(u64), num);
+            let dst_r = b.local_read(locals.get((d + k + 1usize) % 24usize).unwrap()).unwrap();
+            let wr = b.push_expr(.write_ptr, luna_body_ir.pack2(dst_r.raw_u32(), val.raw_u32()), u);
+            then_stmts.push(wr);
+        }
+        let then_end = b.push_expr(.unit, 0u64, u);
+        let then_blk = b.block(then_stmts.as_slice(), then_end, u).unwrap();
+        let else_blk = b.push_expr(.unit, 0u64, u);
+        let br = [BodyOperand.expr(then_blk), .expr(else_blk)];
+        stmts.push(b.packet_expr(RawOp.if_op, .expr(c), br.as_slice(), u).unwrap());
+    }
+
+    let ret = b.push_expr(.unit, 0u64, u);
+    let root = b.block(stmts.as_slice(), ret, u).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+
+    let start = std.time.Instant.now();
+    let result = verify_memory_effects(fc, body.ref, graph.ref, unwind_sites.as_slice()).unwrap();
+    let elapsed_us = start.elapsed().as_micros();
+    std.panic.assert(body.expr_count() > 2000usize);
+    std.panic.assert(result.ref.fact_count() > 0usize);
+    let _ = elapsed_us;
+}
+
+test loop_return_path_widens_deep_field_suffix_at_max_depth {
+    -- Mirrors `infra_scopes.fl:reach_path` calling `binder = binder.nested(parent)!`
+    -- in a loop where the callee returns `&self.0.*.1` (suffix after dereference).
+    let unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let callee = fc.decls.add(.exported = true);
+    let owner = fc.decls.add();
+    let num = TypeRef.pure_core(TermId.ty_u32);
+    let flag = TypeRef.pure_core(TermId.ty_bool);
+    let u = TypeRef.pure_core(TermId.ty_unit);
+    let never = TypeRef.pure_core(TermId.ty_noreturn);
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(.pointer, num.core.raw_u32()));
+
+    -- Contract for `callee(*self) -> &self.0.*.1`:
+    let dummy = ExprId.new(0u32).unwrap();
+    let ret_place = Place { root: .param, ordinal: 0u32 }
+        .project(0u32, dummy)
+        .unwrap()
+        .pointee(dummy)
+        .unwrap()
+        .project(1u32, dummy)
+        .unwrap();
+    var encoded = Vec<u32>.new();
+    (Fact { action: .returned, place: ret_place }).encode(encoded.ref);
+    std.panic.assert(fc.decls.set_contract(callee, encoded.as_slice()));
+
+    var b = BodyIrBuilder.new(owner);
+    let self_param = b.push_local(param(ptr)).unwrap();
+    let cond_param = b.push_local(param(flag)).unwrap();
+    var binder_meta = param(ptr);
+    binder_meta.is_param = false;
+    binder_meta.is_mutable = true;
+    let binder = b.push_local(binder_meta).unwrap();
+    var lbl_meta = param(u);
+    lbl_meta.is_param = false;
+    let lbl = b.push_local(lbl_meta).unwrap();
+
+    let init_r = b.local_read(self_param).unwrap();
+    let init_let = b.push_expr(RawOp.let_op, pack2(binder.raw_u32(), init_r.raw_u32()), u);
+
+    let b_read = b.local_read(binder).unwrap();
+    let b_addr = b.push_expr(RawOp.address_of, b_read.raw_u32().as(u64), ptr);
+    let target = b.push_expr(RawOp.function, callee.raw_u32().as(u64), num);
+    let call = b.call(target, [b_addr].as_slice(), ptr).unwrap();
+    let update = b.push_expr(RawOp.assign_local, pack2(binder.raw_u32(), call.raw_u32()), u);
+
+    let c = b.local_read(cond_param).unwrap();
+    let brk = b.push_expr(.break_op, pack2(lbl.raw_u32(), 0u32), never);
+    let cont = b.push_expr(.continue_op, lbl.raw_u32().as(u64), never);
+    let br = [BodyOperand.expr(brk), .expr(cont)];
+    let tail = b.packet_expr(RawOp.if_op, .expr(c), br.as_slice(), never).unwrap();
+    let lbody = b.block([update].as_slice(), tail, never).unwrap();
+    let lp = b.push_expr(.loop_op, pack2(lbl.raw_u32(), lbody.raw_u32()), u);
+
+    let ret = b.push_expr(.unit, 0u64, u);
+    let root = b.block([init_let, lp].as_slice(), ret, u).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let _ = verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty()).unwrap();
 }

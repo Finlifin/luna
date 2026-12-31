@@ -10,7 +10,8 @@ use luna_fcu.{BodyRead, BodySource, Fcu, PerThread}
 use luna_hir.FileHir;
 use luna_resolution.{BodyAssumptions, ImplOverlay}
 use oracle.{Behavior, Channels, Draft, Oracle}
-use std.collections.HashMap;
+use std.collections.{BinaryHeap, HashMap}
+use std.sync.{AtomicBool, Condvar, Mutex, Send}
 use passes.{MAX_SCC_SUMMARY_ENTRIES, VerifyErr, VerifyOutput, pt_verify_outcomes}
 use pipeline.{
     LocalEvidence,
@@ -194,6 +195,7 @@ pub struct VerificationTask {
     step: Step,
     defer_checks: bool,
     elapsed_us: u64 = 0u64,
+    scheduler: ?*AsyncScheduler = null,
 }
 
 impl VerificationTask {
@@ -205,13 +207,24 @@ impl VerificationTask {
             self.member.*.reads.buffer(),
             self.member.*.edges.buffer(),
             self.member.*.deferred'cell,
+            self.scheduler'reach,
         )
     }
 
     pub fn run(*self, worker: usize, .trace: bool = false)
     where
-        outcomes modify(self) and kill(self.member_view()) and io_effect(),
+        outcomes modify(self, self.scheduler'reach) and kill(self.member_view()) and io_effect(),
     {
+        if self.scheduler.* is sched? do {
+            let (total_us, slowest) = sched.run_worker(worker, .trace = trace);
+            if trace {
+                self.elapsed_us.* = total_us;
+                if slowest is idx? do {
+                    self.member.* = sched.members[idx];
+                }
+            }
+            return;
+        }
         let start = if trace { std.time.Instant.now() } else { null }
         let fc = self.root.*;
         var pt = PerThread<fc>.new(worker.as(u16));
@@ -318,8 +331,377 @@ impl Versions {
             or (read.captures and self.captures.* > epoch);
 }
 
+-- Cap worker-driver tasks so the pool wakes all available threads without
+-- materializing redundant Job wrappers for thousands of members.
+const MAX_ASYNC_WORKER_SLOTS: usize = 128usize;
+
+struct ReadyItem {
+    cp_weight: u64,
+    member_weight: u32,
+    member: usize,
+}
+
+derive Clone, Copy, Eq for ReadyItem;
+
+impl Ord for ReadyItem {
+    fn cmp(*self, other: *Self) -> Order {
+        let by_cp = self.cp_weight.*.cmp(other.cp_weight);
+        if not (by_cp matches .equal) {
+            return by_cp;
+        }
+        let by_w = self.member_weight.*.cmp(other.member_weight);
+        if not (by_w matches .equal) {
+            return by_w;
+        }
+        -- Deterministic tie-breaker: smaller member index pops first.
+        other.member.*.cmp(self.member)
+    }
+}
+
+struct SchedState {
+    ready: BinaryHeap<ReadyItem> = BinaryHeap<ReadyItem>.new(),
+    remaining: Vec<usize> = Vec<usize>.new(),
+    in_flight: Vec<usize> = Vec<usize>.new(),
+    failed: Vec<bool> = Vec<bool>.new(),
+    completed: usize = 0usize,
+    active_tasks: usize = 0usize,
+    stalled: bool = false,
+}
+
+unsafe impl Send for SchedState {}
+
+struct AsyncScheduler {
+    root: *Fcu,
+    overlay: *ImplOverlay,
+    oracle: *Oracle,
+    members: Slice<Member>,
+    order: Slice<scc.Component>,
+    calls: *graph_kit.Csr,
+    consumers: Slice<Vec<usize>>,
+    owner_scc: Slice<usize>,
+    cp_weight: Vec<u64>,
+    member_weight: Vec<u32>,
+    versions: Vec<Versions>,
+    observed: Vec<usize>,
+    scc_epoch: Vec<usize>,
+    round_members: Vec<Vec<usize>>,
+    defer_checks: bool,
+    total_components: usize,
+    state: Mutex<SchedState>,
+    wake: Condvar,
+    done: AtomicBool,
+}
+
+impl AsyncScheduler {
+    fn new(
+        root: *Fcu,
+        overlay: *ImplOverlay,
+        oracle: *Oracle,
+        members: Slice<Member>,
+        order: Slice<scc.Component>,
+        calls: *graph_kit.Csr,
+        plan: *scc.Schedule,
+        defer_checks: bool,
+    ) -> Self {
+        let member_count = members.len();
+        let comp_count = order.len();
+        var member_weight = Vec<u32>.with_capacity(member_count);
+        var versions = Vec<Versions>.with_capacity(member_count);
+        var observed = Vec<usize>.with_capacity(member_count);
+        var failed = Vec<bool>.with_capacity(member_count);
+        for k in 0usize..member_count {
+            member_weight.push(members[k].source.*.expr_count().max(1usize).as(u32));
+            versions.push(Versions {});
+            observed.push(0usize);
+            failed.push(false);
+        }
+        let cp_weight = plan.critical_path_weights(order, member_weight.as_slice());
+
+        var remaining = Vec<usize>.with_capacity(comp_count);
+        var in_flight = Vec<usize>.with_capacity(comp_count);
+        var scc_epoch = Vec<usize>.with_capacity(comp_count);
+        var round_members = Vec<Vec<usize>>.with_capacity(comp_count);
+        for c in 0usize..comp_count {
+            remaining.push(plan.remaining[c].*);
+            in_flight.push(0usize);
+            scc_epoch.push(1usize);
+            round_members.push(Vec<usize>.new());
+        }
+
+        var ready = BinaryHeap<ReadyItem>.with_capacity(member_count);
+        for i in 0usize..plan.ready.len() {
+            let c = plan.ready[i].*;
+            let comp = order[c];
+            let cp = cp_weight[c].*;
+            in_flight[c].* = comp.members.len();
+            for j in 0usize..comp.members.len() {
+                let m = comp.members[j].*;
+                members[m].cyclic.* = comp.cyclic.*;
+                observed.set(m, 1usize);
+                round_members[c].push(m);
+                ready.push(ReadyItem { cp_weight: cp, member_weight: member_weight[m].*, member: m });
+            }
+        }
+
+        let initial_done = comp_count == 0usize;
+        let state = SchedState {
+            ready: ready,
+            remaining: remaining,
+            in_flight: in_flight,
+            failed: failed,
+            completed: 0usize,
+            active_tasks: 0usize,
+            stalled: false,
+        }
+        Self {
+            root: root,
+            overlay: overlay,
+            oracle: oracle,
+            members: members,
+            order: order,
+            calls: calls,
+            consumers: plan.consumers.as_slice(),
+            owner_scc: plan.owner.as_slice(),
+            cp_weight: cp_weight,
+            member_weight: member_weight,
+            versions: versions,
+            observed: observed,
+            scc_epoch: scc_epoch,
+            round_members: round_members,
+            defer_checks: defer_checks,
+            total_components: comp_count,
+            state: Mutex<SchedState>.new(state),
+            wake: Condvar.new(),
+            done: AtomicBool.new(initial_done),
+        }
+    }
+
+    fn pop_or_wait(*self) -> ?usize {
+        return null while self.done.load(.acquire);
+        var guard = self.state.lock();
+        while true {
+            let mut_done = do {
+                let st = guard.as_ptr();
+                if st.ready.pop() is item? do {
+                    st.active_tasks.* += 1usize;
+                    return item.member;
+                }
+                if st.completed.* == self.total_components.* {
+                    self.done.store(true, .release);
+                    self.wake.notify_all();
+                    true
+                } else if st.active_tasks.* == 0usize {
+                    st.stalled.* = true;
+                    self.done.store(true, .release);
+                    self.wake.notify_all();
+                    true
+                } else {
+                    false
+                }
+            }
+            return null while mut_done;
+            guard = self.wake.wait(guard);
+        }
+        null
+    }
+
+    fn execute_member(*self, k: usize, worker: usize) {
+        let fc = self.root.*;
+        var pt = PerThread<fc>.new(worker.as(u16));
+        let slot = self.members[k];
+        if slot.cyclic.* {
+            slot.reads.clear();
+            var view = Oracle { parent: self.oracle.*, reads: slot.reads, final_round: false }
+            slot.evaluate(pt.ref, self.overlay.*, view.ref, .infer, self.defer_checks.*)! {
+                err => self.members[k].failure.* = err,
+            }
+        } else {
+            slot.evaluate(pt.ref, self.overlay.*, self.oracle.*, .infer, self.defer_checks.*)! {
+                err => self.members[k].failure.* = err,
+            }
+        }
+    }
+
+    -- Runs exclusively on the single worker that observes `in_flight[c]` drop
+    -- to zero, OUTSIDE the scheduler mutex. No other thread reads or writes
+    -- `oracle.table[m]` for `m in c` until this function finishes and either
+    -- re-enqueues dirty members of `c` or unlocks consumer SCCs of `c`.
+    fn finish_scc_round(*self, c: usize) {
+        self.scc_epoch[c].* += 1usize;
+        let epoch = self.scc_epoch[c].*;
+        var scc_failed = false;
+        let ran_count = self.round_members[c].len();
+        for i in 0usize..ran_count {
+            let m = self.round_members[c][i].*;
+            if self.members[m].failure.*.is_some() {
+                scc_failed = true;
+                continue;
+            }
+            let draft? = self.members[m].draft.take() else {
+                self.members[m].failure.* = VerifyErr.CfgMalformed;
+                scc_failed = true;
+                continue;
+            }
+            let changed = merge_summary(self.oracle.*.table[m], draft.ref)! {
+                err => {
+                    self.members[m].failure.* = err;
+                    scc_failed = true;
+                    continue;
+                },
+            }
+            self.versions[m].advance(changed, epoch);
+        }
+
+        if not scc_failed and self.order[c].cyclic.* {
+            self.round_members[c].clear();
+            let member_count = self.order[c].members.len();
+            for i in 0usize..member_count {
+                let m = self.order[c].members[i].*;
+                if
+                    reads_changed_in_scc(
+                        self.members[m].reads,
+                        self.versions.as_slice(),
+                        self.observed[m].*,
+                        self.owner_scc.*,
+                        c,
+                    )
+                {
+                    self.observed.set(m, epoch);
+                    self.round_members[c].push(m);
+                }
+            }
+            if not self.round_members[c].is_empty() {
+                let dirty_count = self.round_members[c].len();
+                let cp = self.cp_weight[c].*;
+                let guard = self.state.lock();
+                let st = guard.as_ptr();
+                st.in_flight[c].* = dirty_count;
+                for i in 0usize..dirty_count {
+                    let m = self.round_members[c][i].*;
+                    st.ready.push(ReadyItem { cp_weight: cp, member_weight: self.member_weight[m].*, member: m });
+                }
+                st.active_tasks.* -= 1usize;
+                if dirty_count > 1usize {
+                    self.wake.notify_all();
+                } else {
+                    self.wake.notify_one();
+                }
+                return;
+            }
+        }
+
+        -- SCC `c` is completely finished (converged or failed). Unlock consumers
+        -- and cascade-skip any consumers blocked by a direct failed callee.
+        var cascade = Vec<usize>.new();
+        cascade.push(c);
+        var pushed = 0usize;
+        let guard = self.state.lock();
+        let st = guard.as_ptr();
+        st.active_tasks.* -= 1usize;
+        if scc_failed {
+            self.order[c].mark(st.failed);
+        }
+        while cascade.pop() is finished? do {
+            st.completed.* += 1usize;
+            let outgoing_count = self.consumers[finished].len();
+            for i in 0usize..outgoing_count {
+                let consumer = self.consumers[finished][i].*;
+                st.remaining[consumer].* -= 1usize;
+                continue while st.remaining[consumer].* != 0usize;
+                if self.order[consumer].blocked(self.calls.*, st.failed) {
+                    self.order[consumer].mark(st.failed);
+                    cascade.push(consumer);
+                    continue;
+                }
+                let cp = self.cp_weight[consumer].*;
+                let comp_len = self.order[consumer].members.len();
+                let comp_cyclic = self.order[consumer].cyclic.*;
+                st.in_flight[consumer].* = comp_len;
+                self.round_members[consumer].clear();
+                for j in 0usize..comp_len {
+                    let m = self.order[consumer].members[j].*;
+                    self.members[m].cyclic.* = comp_cyclic;
+                    self.observed.set(m, 1usize);
+                    self.round_members[consumer].push(m);
+                    st.ready.push(ReadyItem { cp_weight: cp, member_weight: self.member_weight[m].*, member: m });
+                    pushed += 1usize;
+                }
+            }
+        }
+        if st.completed.* == self.total_components.* {
+            self.done.store(true, .release);
+            self.wake.notify_all();
+        } else if pushed > 1usize {
+            self.wake.notify_all();
+        } else if pushed == 1usize {
+            self.wake.notify_one();
+        }
+    }
+
+    fn run_worker(*self, worker: usize, .trace: bool = false) -> Tuple<u64, ?usize> {
+        var total_us = 0u64;
+        var slowest_us = 0u64;
+        var slowest_idx: ?usize = null;
+        while self.pop_or_wait() is k? do {
+            let start = if trace { std.time.Instant.now() } else { null }
+            self.execute_member(k, worker);
+            if start is timer? do {
+                let dt = timer.elapsed().as_micros().as(u64);
+                total_us += dt;
+                if slowest_idx.is_none() or dt > slowest_us {
+                    slowest_us = dt;
+                    slowest_idx = k;
+                }
+            }
+
+            let c = self.owner_scc[k].*;
+            var last_in_scc = false;
+            do {
+                let guard = self.state.lock();
+                let st = guard.as_ptr();
+                st.in_flight[c].* -= 1usize;
+                if st.in_flight[c].* == 0usize {
+                    last_in_scc = true;
+                } else {
+                    st.active_tasks.* -= 1usize;
+                }
+            }
+            if last_in_scc {
+                self.finish_scc_round(c);
+            }
+        }
+        (total_us, slowest_idx)
+    }
+
+    fn is_complete(*self) -> bool {
+        let guard = self.state.lock();
+        let st = guard.as_ptr();
+        not st.stalled.* and st.completed.* == self.total_components.*
+    }
+    fn run(*self) -> #run_verification !VerifyErr void {
+        let worker_slots = self.members.*.len().min(MAX_ASYNC_WORKER_SLOTS);
+        var tasks = Vec<VerificationTask>.with_capacity(worker_slots);
+        for i in 0usize..worker_slots {
+            tasks.push(
+                VerificationTask {
+                    root: self.root.*,
+                    overlay: self.overlay.*,
+                    oracle: self.oracle.*,
+                    member: self.members.*[i],
+                    step: .infer,
+                    defer_checks: self.defer_checks.*,
+                    scheduler: self,
+                },
+            );
+        }
+        if not tasks.is_empty() {
+            run_verification(tasks.as_slice())#!;
+        }
+    }
+}
+
 impl Wave {
-    fn enqueue(*self, index: usize, step: Step) {
+    fn enqueue(*self, index: usize, step: Step, .scheduler: ?*AsyncScheduler = null) {
         self
             .tasks
             .push(
@@ -330,6 +712,7 @@ impl Wave {
                     member: self.members[index],
                     step: step,
                     defer_checks: self.defer_checks.*,
+                    scheduler: scheduler,
                 },
             );
     }
@@ -353,141 +736,23 @@ impl Wave {
         calls: *graph_kit.Csr,
         plan: *scc.Schedule,
     ) -> #run_verification !VerifyErr void {
-        var failed = Vec<bool>.new();
-        var versions = Vec<Versions>.new();
-        var layers = Vec<usize>.new();
-        var batches = Vec<Vec<usize>>.new();
-        -- A member observes the version before its wave is dispatched.
-        -- Coarsened Gauss-Seidel bucketing groups consecutive `read_level`
-        -- layers until a wave reaches `min_wave_tasks` (saturating 32+ workers
-        -- and overlapping multiple heavy stragglers in large cyclic SCCs like
-        -- `elab` instead of serializing them across separate barriers).
-        let min_wave_tasks = 512usize;
-        var epoch = 1usize;
-        var observed = Vec<usize>.new();
-        for _ in 0usize..self.members.len() {
-            failed.push(false);
-            versions.push(Versions {});
-            observed.push(0usize);
-            layers.push(0usize);
-        }
-        var completed = 0usize;
-        var active = Vec<usize>.new();
-        var wave_members = Vec<usize>.new();
-        while plan.take_wave(order.as_slice(), active.ref) {
-            for i in 0usize..active.len() {
-                let index = active[i].*;
-                let component = order[index];
-                if component.blocked(calls, failed.ref) {
-                    component.mark(failed.ref);
-                    continue;
-                }
-                for j in 0usize..component.members.len() {
-                    let k = component.members[j].*;
-                    let item = self.members[k];
-                    item.cyclic.* = component.cyclic.*;
-
-                    -- First discover actual reads in parallel. On subsequent
-                    -- visits, respect the component's DeclId order for reads
-                    -- of an earlier member. Independent bodies share a level.
-                    item.dirty.* = observed[k].* == 0usize;
-                    let level = if item.dirty.* {
-                        0usize
-                    } else {
-                        read_level(item.reads, layers.as_slice())
-                    }
-                    while batches.len() <= level {
-                        batches.push(Vec<usize>.new());
-                    }
-                    batches[level].push(k);
-                    layers.set(k, level + 1usize);
-                }
-
-                -- Members of another ready component are independent.
-                for j in 0usize..component.members.len() {
-                    layers.set(component.members[j].*, 0usize);
-                }
-            }
-
-            wave_members.clear();
-            for level in 0usize..batches.len() {
-                let batch = batches[level];
-                for j in 0usize..batch.len() {
-                    let k = batch[j].*;
-                    let item = self.members[k];
-                    -- An earlier dispatched wave can change a previously clean
-                    -- input; a new dynamic edge takes effect no later than next round.
-                    item.dirty.* =
-                        item.dirty.*
-                            or reads_changed(item.reads, versions.as_slice(), observed[k].*);
-                    if item.dirty.* {
-                        observed.set(k, epoch);
-                        self.enqueue(k, .infer);
-                        wave_members.push(k);
-                    }
-                }
-                batch.clear();
-
-                let last_level = level + 1usize == batches.len();
-                if not wave_members.is_empty() and (wave_members.len() >= min_wave_tasks or last_level) {
-                    self.dispatch()#!;
-                    epoch += 1usize;
-
-                    -- The oracle is immutable for the duration of a dispatch.
-                    -- Drafts remain private until the whole SCC is certified.
-                    for j in 0usize..wave_members.len() {
-                        let k = wave_members[j].*;
-                        continue while self.members[k].failure.*.is_some();
-                        let draft = self.members[k].draft.take().ok_or(VerifyErr.CfgMalformed)!;
-                        let changed = merge_summary(self.oracle.*.table[k], draft.ref)! {
-                            err => {
-                                self.members[k].failure.* = err;
-                                continue;
-                            },
-                        }
-                        versions[k].advance(changed, epoch);
-                    }
-                    wave_members.clear();
-                }
-            }
-
-            for i in 0usize..active.len() {
-                let index = active[i].*;
-                let component = order[index];
-                let first = component.members[0usize].*;
-                if not failed[first].* {
-                    for j in 0usize..component.members.len() {
-                        if self.members[component.members[j].*].failure.*.is_some() {
-                            component.mark(failed.ref);
-                            break;
-                        }
-                    }
-                }
-                if not failed[first].* and component.cyclic.* {
-                    var stale = false;
-                    for j in 0usize..component.members.len() {
-                        let k = component.members[j].*;
-                        if
-                            reads_changed(
-                                self.members[k].reads,
-                                versions.as_slice(),
-                                observed[k].*,
-                            )
-                        {
-                            stale = true;
-                            break;
-                        }
-                    }
-                    if stale {
-                        plan.ready.push(index);
-                        continue;
-                    }
-                }
-                plan.finish(index);
-                completed += 1usize;
-            }
-        }
-        return error VerifyErr.CfgMalformed while completed != order.len();
+        let root = self.root.*;
+        let overlay = self.overlay.*;
+        let oracle = self.oracle.*;
+        let members = self.members.*;
+        let defer_checks = self.defer_checks.*;
+        var sched = AsyncScheduler.new(
+            root,
+            overlay,
+            oracle,
+            members,
+            order.as_slice(),
+            calls,
+            plan,
+            defer_checks,
+        );
+        sched.run()#!;
+        return error VerifyErr.CfgMalformed while not sched.is_complete();
     }
 }
 
@@ -683,17 +948,6 @@ where
     }
 }
 
--- Zero marks an input that has not yet been scheduled. A scheduled
--- input stores its one-based level, so the maximum is the earliest
--- zero-based level at which all earlier callees are visible.
-fn read_level(reads: *HashMap<usize, Channels>, layers: Slice<usize>) -> usize {
-    var level = 0usize;
-    for slot in reads.keys() {
-        level = level.max(layers[slot.*].*);
-    }
-    level
-}
-
 fn reads_changed(
     reads: *HashMap<usize, Channels>,
     versions: Slice<Versions>,
@@ -701,6 +955,21 @@ fn reads_changed(
 ) -> bool {
     for (slot, channels) in reads.iter() {
         return true while versions[slot.*].changed(channels.*, epoch);
+    }
+    false
+}
+
+fn reads_changed_in_scc(
+    reads: *HashMap<usize, Channels>,
+    versions: Slice<Versions>,
+    epoch: usize,
+    owner_scc: Slice<usize>,
+    scc_index: usize,
+) -> bool {
+    for (slot, channels) in reads.iter() {
+        let idx = slot.*;
+        continue while owner_scc[idx].* != scc_index;
+        return true while versions[idx].changed(channels.*, epoch);
     }
     false
 }
@@ -833,4 +1102,114 @@ test cyclic_inference_bounds_distinct_facts_and_callbacks_not_replays {
         .assert(
             merge_summary(other.ref, calls.ref, .limit = 1usize) matches error VerifyErr.SccBudgetExceeded,
         );
+}
+
+test async_scheduler_ready_item_orders_by_critical_path_then_weight_then_index {
+    var heap = BinaryHeap<ReadyItem>.new();
+    heap.push(ReadyItem { cp_weight: 100u64, member_weight: 100u32, member: 0usize });
+    heap.push(ReadyItem { cp_weight: 4000u64, member_weight: 50u32, member: 3usize });
+    heap.push(ReadyItem { cp_weight: 4000u64, member_weight: 3000u32, member: 2usize });
+    heap.push(ReadyItem { cp_weight: 4000u64, member_weight: 50u32, member: 1usize });
+    -- Highest critical path + heaviest member pops first.
+    std.panic.assert_eq(heap.pop().unwrap().member, 2usize);
+    -- Tie on critical path & member weight breaks by smaller member index.
+    std.panic.assert_eq(heap.pop().unwrap().member, 1usize);
+    std.panic.assert_eq(heap.pop().unwrap().member, 3usize);
+    std.panic.assert_eq(heap.pop().unwrap().member, 0usize);
+}
+
+struct ParallelTaskArg {
+    task: *VerificationTask,
+    worker: usize,
+}
+
+unsafe impl Send for ParallelTaskArg {}
+
+fn run_parallel_task_arg(arg: ParallelTaskArg) {
+    arg.task.run(arg.worker);
+}
+
+test async_scheduler_multithreaded_determinism_and_cyclic_fixpoint {
+    -- Build a 10-body private group:
+    --   0 -> 1 -> 2 (acyclic chain)
+    --   3 -> 4 (acyclic pair)
+    --   5 -> 6, 6 -> 7, 7 -> 5 (3-node cyclic SCC, 5 reads a static)
+    --   8 -> 5 (terminal caller of cyclic SCC)
+    --   9 -> 0 (terminal caller of acyclic chain)
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    var pt = PerThread<fc.ref>.new(0u16);
+    var overlay = ImplOverlay.new();
+    let storage = fc.ref.decls.add();
+    var ids = Vec<luna_base.DeclId>.new();
+    for _ in 0usize..10usize {
+        ids.push(fc.ref.decls.add());
+    }
+    let unit_ty = luna_pool.TypeRef.pure_core(luna_pool.TermId.ty_unit);
+    let u32_ty = luna_pool.TypeRef.pure_core(luna_pool.TermId.ty_u32);
+    let ptr_u32 = luna_pool.TypeRef.pure_core(
+        fc.ref.pool.alloc_term(.pointer, luna_pool.TermId.ty_u32.raw_u32()),
+    );
+    let targets: Array<?usize, 10usize> = [1usize, 2usize, null, 4usize, null, 6usize, 7usize, 5usize, 5usize, 0usize];
+    var bodies = Vec<BodyIr>.new();
+    for i in 0usize..10usize {
+        var b = luna_body_ir.BodyIrBuilder.new(ids[i].*);
+        let root = if i == 5usize {
+            let addr = b.push_expr(.static_address, storage.raw_u32().as(u64), ptr_u32);
+            let _read = b.push_expr(.read_ptr, addr.raw_u32().as(u64), u32_ty);
+            let callee = b.push_expr(.function, ids[6usize].*.raw_u32().as(u64), unit_ty);
+            b.call(callee, Slice<luna_body_ir.ExprId>.empty(), unit_ty).unwrap()
+        } else if targets[i].* is next? do {
+            let callee = b.push_expr(.function, ids[next].*.raw_u32().as(u64), unit_ty);
+            b.call(callee, Slice<luna_body_ir.ExprId>.empty(), unit_ty).unwrap()
+        } else {
+            b.push_expr(.unit, 0u64, unit_ty)
+        }
+        bodies.push(b.finish(root).unwrap());
+    }
+    var views = Vec<*BodyIr>.new();
+    for i in 0usize..bodies.len() {
+        views.push(bodies[i]);
+    }
+
+    let serial = verify_group(pt.ref, views.as_slice(), overlay.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected serial diagnostic"),
+    }
+    let expected = serial.unwrap();
+
+    for _trial in 0usize..3usize {
+        var infer_waves = 0usize;
+        let parallel = verify_scheduled(pt.ref, views.as_slice(), overlay.ref)# {
+            emit_diag(_) => std.panic.panic("unexpected parallel diagnostic"),
+            run_verification(tasks) => {
+                if tasks[0usize].phase() == "infer" {
+                    infer_waves += 1usize;
+                }
+                let workers = tasks.len().min(4usize);
+                std.sync.thread.scope(|s: *std.sync.thread.ThreadScope| {
+                    for w in 0usize..workers {
+                        let arg = ParallelTaskArg { task: tasks[w], worker: w }
+                        let _ = s.spawn_with(arg, run_parallel_task_arg).unwrap();
+                    }
+                });
+                for rem in workers..tasks.len() {
+                    tasks[rem].run(0usize);
+                }
+            },
+        }
+        let actual = parallel.unwrap();
+        std.panic.assert_eq(infer_waves, 1usize);
+        std.panic.assert_eq(actual.len(), expected.len());
+        for i in 0usize..actual.len() {
+            std.panic.assert_eq(actual[i].summary.summary_hash.*, expected[i].summary.summary_hash.*);
+            let actual_flags = actual[i].summary.flags.*;
+            let expected_flags = expected[i].summary.flags.*;
+            std.panic.assert_eq(actual_flags.terminates, expected_flags.terminates);
+        }
+        -- Cyclic members 5, 6, 7 and their caller 8 are non-terminating; others terminate.
+        for i in 0usize..actual.len() {
+            let expected_term = i < 5usize or i == 9usize;
+            let actual_flags = actual[i].summary.flags.*;
+            std.panic.assert_eq(actual_flags.terminates, expected_term);
+        }
+    }
 }

@@ -5,9 +5,8 @@
     consulting an implementation bucket.
 -}
 use calls.Call;
-use cfg.{Cfg, Region}
+use cfg.{Cfg, Region, WtoWorklist}
 use contracts.{boundary, declared, extra_expr}
-use dataflow.Worklist;
 use drop_effects.{delivery_origin, implicit_drop, witness_env}
 use graphs.{DependencyGraph, ResourceGraph, Slot}
 use luna_base.{DeclId, ExtraSlice}
@@ -2275,9 +2274,15 @@ impl Analysis {
                 }
                 for j in 0usize..sources.len() {
                     let base = sources.get(j).unwrap();
-                    let next = path.tail(suffix, base, id)!;
+                    let next = path.tail(suffix, base, id)! {
+                        .MemoryBudgetExceeded(_) => base,
+                        err => return error err,
+                    }
                     if
-                        path.root == .temporary and base.root == .temporary and base.ordinal == path.ordinal
+                        (path.root == .temporary
+                            and base.root == .temporary
+                            and base.ordinal == path.ordinal)
+                            or next == path
                     {
                         graph
                             .depend(
@@ -3949,22 +3954,32 @@ struct FlowTable {
     degree: Vec<u8> = Vec<u8>.new(),
     first: Vec<?usize> = Vec<?usize>.new(),
     next: Vec<?usize> = Vec<?usize>.new(),
+    prune_first: Vec<u32> = Vec<u32>.new(),
+    prune_next: Vec<u32> = Vec<u32>.new(),
     join_scratch: graphs.JoinScratch = graphs.JoinScratch {},
 }
 
 impl FlowTable {
-    fn new(cfg: *Cfg, count: usize, sites: Slice<CleanupSite>) -> !VerifyErr Self {
+    fn new(body: *BodyIr, cfg: *Cfg, count: usize, sites: Slice<CleanupSite>) -> !VerifyErr Self {
         var table = Self {
             incoming: Vec<?DependencyGraph>.with_capacity(count),
             degree: Vec<u8>.with_capacity(count),
             first: Vec<?usize>.with_capacity(count),
             next: Vec<?usize>.with_capacity(sites.len()),
+            prune_first: Vec<u32>.with_capacity(count),
+            prune_next: Vec<u32>.with_capacity(count),
         }
         table.sites.extend_from_slice(sites);
+        var pinned = Vec<bool>.with_capacity(count);
+        var discarded = Vec<bool>.with_capacity(count);
         for _ in 0usize..count {
             table.incoming.push(null);
             table.degree.push(0u8);
             table.first.push(null);
+            table.prune_first.push(u32.MAX);
+            table.prune_next.push(u32.MAX);
+            pinned.push(false);
+            discarded.push(false);
         }
 
         for i in 0usize..cfg.regions.len() {
@@ -3989,8 +4004,65 @@ impl FlowTable {
 
             let p = sites[i].site_expr.*.index();
             return error VerifyErr.CfgMalformed while p >= count;
+            if sites[i].kind.* is .drop_temporary(tmp) do {
+                if tmp.index() < count {
+                    pinned[tmp.index()].* = true;
+                }
+            }
             table.next.set(i, table.first.get(p).unwrap());
             table.first.set(p, i);
+        }
+
+        -- Mark block statements as pruning boundaries. Once a statement
+        -- completes, no subsequent expression can structurally inspect
+        -- subexpressions inside that statement (calls, address_of, match
+        -- scrutinees, etc. all live within their enclosing statement).
+        -- Capturing effect handlers inspect live register edges across
+        -- their body, so keep register edges intact in those bodies.
+        let ops = body.ops_slice();
+        let has_effect_handle =
+            body.flags.*.has_capturing_effect
+                or body.flags.*.has_async_effect
+                or ops.contains(RawOp.effect_handle.ref);
+        if not has_effect_handle {
+            for idx in 0usize..count {
+                let op = ops[idx].*;
+                if op == RawOp.block or op == RawOp.call_prep {
+                    let id = ExprId.new(idx.as(u32)).unwrap();
+                    let v = BodyExprView<.body = body> { id: id }
+                    if v is .control_flow(.block { statements, ... }) do {
+                        for s in 0usize..statements.len_usize() {
+                            let st = extra_expr(body, statements, s)!;
+                            if st.index() < count {
+                                discarded[st.index()].* = true;
+                            }
+                        }
+                    }
+                }
+            }
+            for idx in 0usize..count {
+                continue while pinned[idx].*;
+                var owner: ?usize = null;
+                var cur = idx;
+                var steps = 0usize;
+                while steps < 64usize {
+                    steps += 1usize;
+                    if discarded[cur].* {
+                        owner = cur;
+                        break;
+                    }
+                    let cop = ops[cur].*;
+                    if cur != idx and (cop matches .let_op or .assign_local or .write_ptr) {
+                        owner = cur;
+                        break;
+                    }
+                    let p? = cfg.parent(ExprId.new(cur.as(u32)).unwrap()) else { break; }
+                    cur = p.index();
+                }
+                let at? = owner else { continue; }
+                table.prune_next[idx].* = table.prune_first[at].*;
+                table.prune_first[at].* = idx.as(u32);
+            }
         }
         table
     }
@@ -4006,7 +4078,7 @@ impl FlowTable {
         state.copy()
     }
 
-    fn dispatch(*self, work: *Worklist, edges: Slice<cfg.Edge>, state: DependencyGraph) {
+    fn dispatch(*self, work: *WtoWorklist, edges: Slice<cfg.Edge>, state: DependencyGraph) {
         for j in 0usize..edges.len() {
             let next = edges[j].to.*.index();
             let old = self.incoming.get_ref(next).unwrap();
@@ -4016,12 +4088,12 @@ impl FlowTable {
                 -- The final successor can take ownership, including the
                 -- first arrival at a join. Keep earlier states independent.
                 self.incoming.set(next, state);
-                let _ = work.schedule(next).unwrap();
+                work.schedule(next);
                 return;
             } else {
                 self.incoming.set(next, state.copy());
             }
-            let _ = work.schedule(next).unwrap();
+            work.schedule(next);
         }
     }
 }
@@ -4091,7 +4163,6 @@ fn run_region(
     cfg: *Cfg,
     region: Region,
     table: *FlowTable,
-    work: *Worklist,
 ) -> !VerifyErr void
 where
     requires separated(table.incoming'reach, ctx.fc.*.pool.intern_view()),
@@ -4127,7 +4198,8 @@ where
     if not has_bounds {
         ctx.guard_facts.clear();
     }
-    let _ = work.schedule(entry).unwrap();
+    var work = WtoWorklist.build(cfg, region.entry);
+    work.schedule(entry);
     while work.pop() is popped? do {
         var cur = popped;
         var state = table.take_state(cur)!;
@@ -4180,6 +4252,15 @@ where
             if ctx.root.* != id {
                 invalidate_block_locals(ctx.body.*, state.ref, id)!;
             }
+            if not state.edges.is_empty() {
+                var dead = table.prune_first[cur].*;
+                while dead != u32.MAX {
+                    if not state.pinned_temps.has(dead) {
+                        state.reset(.register(ExprId.new(dead).unwrap()));
+                    }
+                    dead = table.prune_next[dead.as(usize)].*;
+                }
+            }
 
             let edges = cfg.outgoing(id);
             if edges.len() == 1usize {
@@ -4191,7 +4272,7 @@ where
             }
             break;
         }
-        table.dispatch(work, cfg.outgoing(ExprId.new(cur.as(u32)).unwrap()), state);
+        table.dispatch(work.ref, cfg.outgoing(ExprId.new(cur.as(u32)).unwrap()), state);
     }
     ctx.output.resources.aliases.* = alias_domain.AliasMemo {}
     if has_bounds {
@@ -4474,8 +4555,7 @@ fn analyze(
         }
     }
 
-    var table = FlowTable.new(cfg, count, sites)!;
-    var work = Worklist.new(count);
+    var table = FlowTable.new(body, cfg, count, sites)!;
     for _ in 0usize..count {
         ctx.output.callsite_behaviors.push(0u32);
     }
@@ -4513,7 +4593,7 @@ fn analyze(
         ctx.escaping_exit = false;
         ctx.output.resources.drop_trait = drop_trait;
         let region = cfg.regions[i].*;
-        run_region(ctx.ref, cfg, region, table.ref, work.ref)!;
+        run_region(ctx.ref, cfg, region, table.ref)!;
         let literal = region.closure.ok_or(VerifyErr.CfgMalformed)!;
         ctx.output.scoped.save_closure(literal, ctx.output.resources.facts.as_slice(), ctx.output.calls);
         if not callbacks.retains(ctx.output.resources.facts.as_slice(), .allow_result = true) {
@@ -4552,7 +4632,7 @@ fn analyze(
     -- Closure regions have independent drop plans. Install the frozen
     -- projections only when processing the outer function.
     table.projections = frozen_drops;
-    run_region(ctx.ref, cfg, cfg.regions[0usize].*, table.ref, work.ref)!;
+    run_region(ctx.ref, cfg, cfg.regions[0usize].*, table.ref)!;
     if ctx.output.resources.missing_return is issue? do {
         sig.missing.extend_from_slice(ctx.output.resources.missing.as_slice());
 
