@@ -1,0 +1,284 @@
+use fold_scan.{Kind, Range, scan}
+use silver_editor.{Editor, Selection}
+use std.prelude.*;
+
+-- Closed and signs use inclusive document rows, never byte offsets.
+-- Nested folds stay in active so opening a parent restores its children.
+pub struct Folds {
+    pub closed: Vec<Selection> = Vec<Selection>.new(),
+    pub signs: Vec<Selection> = Vec<Selection>.new(),
+    active: Vec<Selection> = Vec<Selection>.new(),
+    ranges: Vec<Range> = Vec<Range>.new(),
+    revision: ?u64 = null,
+    first: usize = 0usize,
+    limit: usize = 0usize,
+    synced: ?u64 = null,
+    sign_revision: ?u64 = null,
+    sign_first: usize = 0usize,
+    sign_limit: usize = 0usize,
+}
+
+impl Folds {
+    pub fn new() -> Self = Folds {}
+
+    pub spec fn indexing(*self) -> MemoryEffect = modify(self) and kill(self.signs.storage_view(), self.ranges.storage_view()) and heap_effect();
+
+    pub spec fn changing(*self) -> MemoryEffect = modify(self) and kill(self.active.storage_view(), self.closed.storage_view()) and heap_effect();
+
+    fn invalidate(*self) {
+        self.revision.* = null;
+        self.sign_revision.* = null;
+    }
+
+    fn refresh(*self, ed: *Editor, path: str, first: usize, limit: usize) {
+        if self.revision.* is version? do {
+            return while version == ed.revision() and self.first.* <= first and self.limit.* >= limit;
+        }
+        self.ranges.* = scan(ed, path, first, limit);
+        self.first.* = first;
+        self.limit.* = limit;
+        self.revision.* = ed.revision();
+        self.sign_revision.* = null;
+        self.signs.clear();
+        for i in 0usize..self.ranges.len() {
+            self.signs.push(self.ranges[i].lines.*);
+        }
+    }
+
+    fn signs_in(*self, ed: *Editor, path: str, first: usize, limit: usize) {
+        let entries = scan(ed, path, first, limit);
+        for i in 0usize..entries.len() {
+            self.signs.push(entries[i].lines.*);
+        }
+    }
+
+    -- Work in screen rows. Split the scan at collapsed bodies so even
+    -- very tall folds never charge their hidden text to viewport updates.
+    fn visible(*self, ed: *Editor, path: str, first: usize, rows: usize) {
+        let total = ed.line_count();
+        if total <= 300usize {
+            self.refresh(ed, path, 0usize, total);
+            return;
+        }
+        let top = first.min(total);
+        let bottom = top.saturating_add(rows).min(total);
+        var end = bottom;
+        for i in 0usize..self.closed.len() {
+            let lines = self.closed[i].*;
+            break while lines.anchor >= end;
+            if lines.caret > top {
+                end = end.saturating_add(lines.caret - lines.anchor.max(top)).min(total);
+            }
+        }
+        if self.sign_revision.* is version? do {
+            return while version == ed.revision() and self.sign_first.* <= top and self.sign_limit.* >= end;
+        }
+        self.signs.clear();
+        self.sign_revision.* = ed.revision();
+        self.sign_first.* = top.saturating_sub(80usize);
+        self.sign_limit.* = (end + 80usize).min(total);
+        var start = self.sign_first.*;
+        for i in 0usize..self.closed.len() {
+            let lines = self.closed[i].*;
+            continue while lines.caret < start;
+            break while lines.anchor >= self.sign_limit.*;
+            self.signs_in(ed, path, start, lines.anchor);
+            start = lines.caret + 1usize;
+        }
+        self.signs_in(ed, path, start, self.sign_limit.*);
+    }
+
+    fn rebuild(*self) {
+        self.sign_revision.* = null;
+        self.closed.clear();
+        for i in 0usize..self.active.len() {
+            let lines = self.active[i].*;
+            if self.closed.last() is prior? do {
+                if lines.anchor <= prior.caret {
+                    self.closed[self.closed.len() - 1usize].caret.* = prior.caret.max(lines.caret);
+                    continue;
+                }
+            }
+            self.closed.push(lines);
+        }
+    }
+
+    fn enclosing(*self, row: usize) -> ?Selection {
+        var lo = 0usize;
+        var hi = self.closed.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2usize;
+            let lines = self.closed[mid].*;
+            if row <= lines.anchor {
+                hi = mid;
+            } else if row > lines.caret {
+                lo = mid + 1usize;
+            } else {
+                return lines;
+            }
+        }
+        null
+    }
+
+    fn sync(*self, ed: *Editor) {
+        return while self.active.is_empty();
+        let row = ed.cursor_line();
+        if self.synced.* is version? do {
+            return while version == ed.revision() and self.enclosing(row).is_none();
+        }
+        self.synced.* = ed.revision();
+        let total = ed.line_count();
+        var keep = 0usize;
+        for i in 0usize..self.active.len() {
+            let lines = self.active[i].*;
+            continue while lines.caret >= total or (lines.anchor < row and row <= lines.caret);
+            self.active[keep].* = lines;
+            keep += 1usize;
+        }
+        if keep != self.active.len() {
+            self.active.truncate(keep);
+            self.rebuild();
+        }
+    }
+
+    fn clamp(*self, ed: *Editor) {
+        self.rebuild();
+        let hidden? = self.enclosing(ed.cursor_line()) else { return; }
+        let column = ed.position().column;
+        let _ = ed.move_to(ed.hit(hidden.anchor, column), false);
+    }
+
+    fn innermost(*self, row: usize) -> ?Selection {
+        var found: ?Selection = null;
+        var shortest = usize.MAX;
+        for i in 0usize..self.ranges.len() {
+            let lines = self.ranges[i].lines.*;
+            break while lines.anchor > row;
+            return lines while lines.anchor == row;
+            let span = lines.caret - lines.anchor;
+            if lines.caret >= row and span < shortest {
+                found = lines;
+                shortest = span;
+            }
+        }
+        found
+    }
+
+    fn toggle(*self, ed: *Editor, name: str, row: usize) -> String {
+        if name != "Fold" {
+            for i in 0usize..self.active.len() {
+                let lines = self.active[i].*;
+                break while lines.anchor > row;
+                if lines.anchor == row {
+                    let _ = self.active.remove(i);
+                    self.rebuild();
+                    return std.fmt.format("Unfolded lines {}..{}", lines.anchor + 1usize, lines.caret + 1usize);
+                }
+            }
+            if name == "Unfold" {
+                return std.fmt.format("No closed fold at line {}", row + 1usize);
+            }
+        }
+        let target? = self.innermost(row) else { return std.fmt.format("No foldable range at line {}", row + 1usize); }
+        var at = 0usize;
+        while at < self.active.len() and self.active[at].anchor.* < target.anchor {
+            at += 1usize;
+        }
+        if at < self.active.len() and self.active[at].anchor.* == target.anchor {
+            return String.from_str("Already folded") while self.active[at].caret.* == target.caret;
+            self.active[at].* = target;
+        } else {
+            std.panic.assert(self.active.insert(at, target));
+        }
+        self.clamp(ed);
+        std.fmt.format("Folded lines {}..{}", target.anchor + 1usize, target.caret + 1usize)
+    }
+
+    fn by_level(*self, ed: *Editor, level: usize) -> usize {
+        self.active.clear();
+        for i in 0usize..self.ranges.len() {
+            let item = self.ranges[i].*;
+            if item.level == level {
+                self.active.push(item.lines);
+            }
+        }
+        self.clamp(ed);
+        self.active.len()
+    }
+
+    -- Merge the requested kind with the existing folds in a single walk.
+    fn by_kind(*self, ed: *Editor, kind: Kind) -> usize {
+        var next = Vec<Selection>.new();
+        var at = 0usize;
+        for i in 0usize..self.ranges.len() {
+            let item = self.ranges[i].*;
+            continue while item.kind != kind;
+            while at < self.active.len() and self.active[at].anchor.* < item.lines.anchor {
+                next.push(self.active[at].*);
+                at += 1usize;
+            }
+            continue while at < self.active.len() and self.active[at].anchor.* == item.lines.anchor;
+            next.push(item.lines);
+        }
+        for i in at..self.active.len() {
+            next.push(self.active[i].*);
+        }
+        let added = next.len() - self.active.len();
+        self.active.* = next;
+        self.clamp(ed);
+        added
+    }
+
+    fn jump(*self, ed: *Editor, row: usize, prev: bool) -> String {
+        let n = self.ranges.len();
+        for i in 0usize..n {
+            let idx = if prev { n - 1usize - i } else { i }
+            let dest = self.ranges[idx].lines.anchor.*;
+            if (prev and dest < row) or (not prev and dest > row) {
+                let _ = ed.move_to(ed.line_start(dest).unwrap(), false);
+                self.sync(ed);
+                return std.fmt.format("Fold at line {}", dest + 1usize);
+            }
+        }
+        String.from_str(if prev { "No previous fold" } else { "No next fold" })
+    }
+
+    fn command(*self, ed: *Editor, path: str, name: str, arg: str) -> String {
+        if name == "UnfoldAll" {
+            let count = self.active.len();
+            self.active.clear();
+            self.sign_revision.* = null;
+            self.closed.clear();
+            return std.fmt.format("Unfolded {} region(s)", count);
+        }
+        self.sync(ed);
+        let row = ed.cursor_line();
+        return self.toggle(ed, name, row) while name == "Unfold";
+        let total = ed.line_count();
+        if total <= 3000usize {
+            self.refresh(ed, path, 0usize, total);
+        } else {
+            self.refresh(ed, path, row.saturating_sub(1200usize), (row + 1200usize).min(total));
+        }
+        name match {
+            "Fold" or "FoldToggle" => self.toggle(ed, name, row),
+            "FoldNext" or "FoldPrev" => self.jump(ed, row, name == "FoldPrev"),
+            "FoldAll" => std.fmt.format("Folded {} region(s)", self.by_level(ed, 1usize)),
+            "FoldComments" => std.fmt.format("Folded {} comment block(s)", self.by_kind(ed, Kind.comment)),
+            "FoldImports" => std.fmt.format("Folded {} import block(s)", self.by_kind(ed, Kind.imports)),
+            "FoldRegions" => std.fmt.format("Folded {} #region(s)", self.by_kind(ed, Kind.region)),
+            "FoldLevel" => {
+                let text = arg.trim_ascii();
+                var level = 1usize;
+                if not text.is_empty() {
+                    level = text.parse<usize>()! {
+                        _ => return String.from_str("Usage: :FoldLevel <1..9>"),
+                    }
+                    return String.from_str("Usage: :FoldLevel <1..9>") while level == 0usize or level > 9usize;
+                }
+                std.fmt.format("Folded {} level-{} block(s)", self.by_level(ed, level), level)
+            },
+            _ => String.from_str("Unknown fold command"),
+        }
+    }
+}

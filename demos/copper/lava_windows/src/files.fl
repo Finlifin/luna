@@ -1,3 +1,4 @@
+use folds.Folds;
 use lava_edit.Editing;
 use lava_tools.SnippetSession;
 use std.fs.{File, Metadata, OpenOptions}
@@ -149,6 +150,7 @@ fn join_lines(text: str, sep: str) -> String {
 pub struct Buffer {
     pub path: String,
     pub editing: Editing,
+    pub folds: Folds = Folds.new(),
     caption: String = String.new(),
     pub snippets: SnippetSession = SnippetSession.new(),
     named: bool,
@@ -180,6 +182,33 @@ impl Buffer {
         buf.crlf = crlf;
         buf.baseline = content.hash_bytes();
         buf
+    }
+
+    pub fn fold(*self, name: str, arg: str) -> String
+    where
+        outcomes
+            read(self, name, arg)
+                and self.folds.indexing()
+                and self.folds.changing()
+                and modify(self.editing.editor)
+                and kill(self.editing.editor.display_buffer())
+    {
+        self.folds.command(self.editing.editor, self.path.as_str(), name, arg)
+    }
+
+    pub fn sync_folds(*self)
+    where
+        outcomes modify(self) and self.folds.changing()
+    {
+        self.folds.sync(self.editing.editor);
+    }
+
+    pub fn fold_signs(*self, first: usize, rows: usize)
+    where
+        outcomes modify(self) and self.folds.indexing()
+    {
+        return while self.special();
+        self.folds.visible(self.editing.editor, self.path.as_str(), first, rows);
     }
 
     fn has_baseline(*self) -> bool = self.baseline.is_some();
@@ -215,6 +244,9 @@ impl Buffer {
         var text = if crlf { join_lines(doc.as_str(), sep) } else { doc }
         text.push_str(sep);
         publish(path, info, text.ref)!;
+        if not self.path.equals_str(path) {
+            self.folds.invalidate();
+        }
         self.named.* = true;
         self.path.* = dest;
         self.crlf.* = crlf;

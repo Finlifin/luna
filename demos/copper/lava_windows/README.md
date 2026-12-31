@@ -79,3 +79,36 @@ a flushed and closed sibling file. Replacement requests the old rwx mode,
 subject to umask. Ownership, ACLs and extended attributes are not copied.
 The content check is not a lock against concurrent writers. Use ordinary
 local directories without concurrent changes to path components.
+
+## Folding
+
+Each buffer owns its folds. `fold(name, argument)` runs the named command
+and returns a status message. Closing a parent remembers its nested folds.
+Moving into hidden text and calling `sync_folds()` opens enclosing folds.
+The editor keeps its text and undo history untouched.
+
+| Keys | Commands |
+| --- | --- |
+| `za`, `zc`, `zo` | `FoldToggle`, `Fold`, `Unfold` |
+| `zM`, `zR` | `FoldAll`, `UnfoldAll` |
+| `zj`, `zk` | `FoldNext`, `FoldPrev` |
+| `z1` through `z5` | `FoldLevel` accepts levels 1 through 9 |
+
+`FoldComments`, `FoldImports` and `FoldRegions` add to the current folds.
+Groups of line comments and imports require at least three consecutive
+lines. Detection also handles braces, indentation, Markdown and Org
+headings, block comments and explicit region markers.
+
+Call `fold_signs(first, rows)` with a document line and a visible row
+count. The renderer reads `folds.closed` for disjoint collapsed ranges
+and `folds.signs` for candidate headers. Both lists use zero-based,
+inclusive line numbers in `Selection.anchor` and `Selection.caret`.
+The anchor stays visible. Fold positions follow row numbers. Editing
+text above a fold can change which text falls inside it.
+
+For more than 300 lines, gutter scans skip collapsed bodies and include
+80 surrounding rows on either side of the viewport. Above 3,000 lines,
+explicit fold commands search up to 1,200 rows on either side of the
+cursor, matching Lava's search window. A fold crossing a scan boundary
+can be missed. Lines larger than 16 KiB including their line terminator
+are skipped during detection to bound the cost of minified input.

@@ -491,3 +491,30 @@ test many_duplicate_titles_reuse_only_available_suffixes {
     w.scratch("notes", "");
     assert(w.active().title().equals_str("notes<3>"));
 }
+
+test reload_hidden_file_without_disturbing_tab_or_jumps {
+    let (sec, ns) = std.hal.monotonic_now();
+    let path = std.fmt.format("/tmp/copper-reload-{}-{}", sec, ns);
+    var w = Workspace.new();
+    std.fs.write_str(path.as_str(), "before\n")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    w.open(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    w.new_tab();
+    w.scratch("scratch", "test");
+    assert(w.tab_buffer(0usize) == 0usize and w.tab_buffer(1usize) == 1usize and w.tab_buffer(2usize).is_none());
+    std.fs.write_str(path.as_str(), "after\n")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    w.reload_at(0usize, false)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(w.tab_index() == 1usize and w.index() == 1usize);
+    assert(w.jump_back() and w.index() == 0usize);
+    assert(w.active().editing.editor.contents().equals_str("after"));
+    std.fs.remove_file(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+}

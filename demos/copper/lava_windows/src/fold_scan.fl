@@ -1,0 +1,320 @@
+use silver_editor.{Editor, Selection}
+use std.prelude.*;
+
+enum Kind {
+    region,
+    block,
+    comment,
+    imports,
+    heading,
+    indent,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+impl Kind {
+    fn priority(self) -> usize {
+        self match {
+            .indent => 0usize,
+            .heading => 1usize,
+            _ => 2usize,
+        }
+    }
+}
+
+struct Range {
+    lines: Selection,
+    kind: Kind,
+    level: usize = 1usize,
+}
+
+derive Clone, Copy for Range;
+
+struct Header {
+    row: usize,
+    depth: usize,
+}
+
+derive Clone, Copy for Header;
+
+struct Mode {
+    markdown: bool,
+    org: bool,
+    indent: bool,
+    rust: bool,
+}
+
+impl Mode {
+    fn for_path(path: str) -> Self {
+        let ext = std.path.Path.new(path).extension().unwrap_or("");
+        Mode {
+            markdown: ext == "md" or ext == "markdown" or ext == "mdx" or ext == "gfm",
+            org: ext == "org",
+            indent: ext == "py" or ext == "pyi" or ext == "python" or ext == "yaml" or ext == "yml" or ext == "toml" or ext == "nim",
+            rust: ext == "rs" or ext == "rust",
+        }
+    }
+
+    fn heading(self, line: str) -> usize {
+        return 0usize while not self.org and not self.markdown;
+        var rest = line;
+        if self.markdown {
+            while rest.strip_prefix(" ") is next? do {
+                rest = next;
+                return 0usize while line.len() - rest.len() == 4usize;
+            }
+        }
+        let mark = if self.org { "*" } else { "#" }
+        var count = 0usize;
+        while rest.strip_prefix(mark) is next? do {
+            rest = next;
+            count += 1usize;
+        }
+        return 0usize while self.markdown and count > 6usize;
+        if rest.starts_with(" ") or (self.markdown and (rest.starts_with("\t") or rest.is_empty())) { count } else { 0usize }
+    }
+
+    fn comment(self, text: str) -> bool {
+        return true while text.starts_with("//") or text.starts_with("--");
+        not self.markdown
+            and text.starts_with("#")
+            and not (text.starts_with("#include")
+                or text.starts_with("#define")
+                or text.starts_with("#if")
+                or text.starts_with("#endif")
+                or text.starts_with("#pragma"))
+    }
+}
+
+fn begins(text: str, prefix: str) -> bool {
+    let start? = text.slice(0u64, prefix.byte_length()) else { return false; }
+    start.eq_ignore_ascii_case(prefix)
+}
+
+fn region(text: str) -> ?bool {
+    return true while text.ends_with("{{{");
+    return false while text.ends_with("}}}");
+    var token = text;
+    if text.starts_with("//") or text.starts_with("--") or text.starts_with("/*") {
+        token = text.slice(2u64, text.byte_length()).unwrap().trim_ascii_start();
+    } else {
+        return null while not text.starts_with("#");
+    }
+    let name = token.strip_prefix("#").unwrap_or(token);
+    return true while begins(name, "region");
+    return false while begins(name, "endregion");
+    null
+}
+
+fn import_line(text: str) -> bool =
+    text.starts_with("import ")
+        or text.starts_with("from ")
+        or text.starts_with("use ")
+        or text.starts_with("#include ")
+        or text.starts_with("#include<");
+
+fn indentation(line: str) -> usize {
+    var width = 0usize;
+    for ch in line.chars() {
+        if ch == ' ' {
+            width += 1usize;
+        } else if ch == '\t' {
+            width += 4usize;
+        } else {
+            break;
+        }
+    }
+    width
+}
+
+-- Each header gets one slot. Reading them in document order avoids a sort
+-- even when braces and headings close in reverse order.
+struct Scan {
+    first: usize,
+    mode: Mode,
+    slots: Vec<?Range> = Vec<?Range>.new(),
+    braces: Vec<usize> = Vec<usize>.new(),
+    regions: Vec<usize> = Vec<usize>.new(),
+    headings: Vec<Header> = Vec<Header>.new(),
+    indents: Vec<Header> = Vec<Header>.new(),
+    prev: usize = 0usize,
+    group: ?Range = null,
+    block: ?usize = null,
+    flurry_comment: bool = false,
+    structural: bool = false,
+}
+
+impl Scan {
+    fn emit(*self, start: usize, end: usize, kind: Kind) {
+        return while start >= end;
+        let slot = self.slots[start - self.first.*];
+        if slot.* is prior? do {
+            return while prior.kind.priority() >= kind.priority();
+        }
+        slot.* = Range { lines: Selection { anchor: start, caret: end }, kind: kind }
+        if kind != Kind.indent {
+            self.structural.* = true;
+        }
+    }
+
+    fn grouping(*self, row: usize, kind: ?Kind) {
+        if self.group.* is old? do {
+            if kind is current? do {
+                if current == old.kind {
+                    var next = old;
+                    next.lines.caret = row;
+                    self.group.* = next;
+                    return;
+                }
+            }
+            if old.lines.caret - old.lines.anchor >= 2usize {
+                self.emit(old.lines.anchor, old.lines.caret, old.kind);
+            }
+            self.group.* = null;
+        }
+        if kind is current? do {
+            self.group.* = Range { lines: Selection { anchor: row, caret: row }, kind: current }
+        }
+    }
+
+    fn punctuation(*self, row: usize, line: str) {
+        var delimiter = 0u8;
+        var i = 0u64;
+        while i < line.byte_length() {
+            let c = line.byte(i).unwrap();
+            i += 1u64;
+            let next = line.byte(i).unwrap_or(0u8);
+            if self.block.* is start? do {
+                if
+                    (self.flurry_comment.* and c == '-'.as(u8) and next == '}'.as(u8))
+                        or (not self.flurry_comment.* and c == '*'.as(u8) and next == '/'.as(u8))
+                {
+                    self.emit(start, row, Kind.comment);
+                    self.block.* = null;
+                    i += 1u64;
+                }
+                continue;
+            }
+            if delimiter != 0u8 {
+                if c == '\\'.as(u8) {
+                    i += 1u64;
+                } else if c == delimiter {
+                    delimiter = 0u8;
+                }
+                continue;
+            }
+            if c == '"'.as(u8) or c == '`'.as(u8) or (c == '\''.as(u8) and not self.mode.rust.*) {
+                delimiter = c;
+            } else if (c == '/'.as(u8) or c == '-'.as(u8)) and c == next {
+                break;
+            } else if (c == '/'.as(u8) and next == '*'.as(u8)) or (c == '{'.as(u8) and next == '-'.as(u8)) {
+                self.block.* = row;
+                self.flurry_comment.* = c == '{'.as(u8);
+                i += 1u64;
+            } else if c == '{'.as(u8) {
+                self.structural.* = true;
+                self.braces.push(row);
+            } else if c == '}'.as(u8) {
+                self.structural.* = true;
+                if self.braces.pop() is start? do {
+                    self.emit(start, row, Kind.block);
+                }
+            }
+        }
+    }
+
+    fn finish_sections(*self, depth: usize, row: usize) {
+        while self.headings.last() is top? do {
+            break while top.depth < depth;
+            let _ = self.headings.pop();
+            self.emit(top.row, row - 1usize, Kind.heading);
+        }
+    }
+
+    fn finish_indents(*self, depth: usize) {
+        while self.indents.last() is top? do {
+            break while top.depth < depth;
+            let _ = self.indents.pop();
+            self.emit(top.row, self.prev.*, Kind.indent);
+        }
+    }
+
+    fn feed(*self, row: usize, line: str) {
+        self.slots.push(null);
+        let text = line.trim_ascii();
+        if self.block.is_some() {
+            self.punctuation(row, line);
+            return;
+        }
+        let marker = region(text);
+        if marker.is_none() and self.mode.*.comment(text) {
+            self.grouping(row, Kind.comment);
+        } else if import_line(text) {
+            self.grouping(row, Kind.imports);
+        } else {
+            self.grouping(row, null);
+        }
+        return while text.is_empty();
+        let depth = self.mode.*.heading(line);
+        if depth > 0usize {
+            self.finish_sections(depth, row);
+            self.headings.push(Header { row: row, depth: depth });
+        }
+        if self.mode.indent.* or not self.structural.* {
+            let indent = indentation(line);
+            self.finish_indents(indent);
+            self.indents.push(Header { row: row, depth: indent });
+            self.prev.* = row;
+        }
+        if marker is opening? do {
+            if opening {
+                self.regions.push(row);
+            } else if self.regions.pop() is start? do {
+                self.emit(start, row, Kind.region);
+            }
+            return;
+        }
+        return while self.mode.*.comment(text);
+        self.punctuation(row, line);
+    }
+
+    fn finish(*self, limit: usize) -> Vec<Range> {
+        self.grouping(limit, null);
+        self.finish_sections(0usize, limit);
+        self.finish_indents(0usize);
+        var out = Vec<Range>.new();
+        var ends = Vec<usize>.new();
+        for i in 0usize..self.slots.len() {
+            let item? = self.slots[i].* else { continue; }
+            continue while item.kind == Kind.indent and self.structural.* and not self.mode.indent.*;
+            while ends.last() is end? do {
+                break while end >= item.lines.anchor;
+                let _ = ends.pop();
+            }
+            ends.push(item.lines.caret);
+            var entry = item;
+            entry.level = ends.len();
+            out.push(entry);
+        }
+        out
+    }
+}
+
+-- The viewport scan and explicit commands both bound their row count.
+-- Also bound the work of one huge minified line before copying any text.
+fn scan(ed: *Editor, path: str, first: usize, limit: usize) -> Vec<Range> {
+    return Vec<Range>.new() while limit.saturating_sub(first) < 2usize;
+    var state = Scan { first: first, mode: Mode.for_path(path) }
+    var start = ed.line_start(first).unwrap();
+    for row in first..limit {
+        let next = ed.line_start(row + 1usize).unwrap_or(ed.byte_len());
+        if next - start > 16384usize {
+            state.feed(row, "");
+        } else {
+            let line = ed.slice(start, next).unwrap();
+            state.feed(row, line.as_str().trim_ascii_end());
+        }
+        start = next;
+    }
+    state.finish(limit)
+}

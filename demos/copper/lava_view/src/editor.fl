@@ -1,3 +1,4 @@
+use colorizer.Colorizer;
 use copper_surface.{Rect, Screen, Style}
 use palette.Palette;
 use silver_editor.{Editor, LineWindow, Position, Selection, cluster_end, cluster_width}
@@ -149,6 +150,69 @@ fn range_at(ranges: Slice<Selection>, start: usize) -> usize {
     low
 }
 
+-- Closed folds are sorted, disjoint, inclusive document line ranges. A
+-- heading is visible and every line in its body maps to that heading.
+-- Passing line_count maps the end sentinel to the visible row count.
+pub fn fold_row(folds: *Vec<Selection>, line: usize) -> usize {
+    var row = line;
+    for i in 0usize..folds.len() {
+        let span = folds[i].*;
+        break while span.anchor >= line;
+        row -= span.caret.min(line) - span.anchor;
+    }
+    row
+}
+
+-- Use this inverse for scrolling and mouse hits. Offsets kept with a
+-- pane remain document lines, so closing a fold above it preserves top.
+pub fn fold_line(folds: *Vec<Selection>, row: usize) -> usize {
+    var line = row;
+    for i in 0usize..folds.len() {
+        let span = folds[i].*;
+        break while span.anchor >= line;
+        line = line.saturating_add(span.caret - span.anchor);
+    }
+    line
+}
+
+-- Locate the first relevant interval once, then skip whole folded bodies
+-- while painting. An inactive split may still point inside a newly closed
+-- fold. Show its heading unless the heading lies outside a narrowed region.
+fn visible_range(folds: ?*Vec<Selection>, top: usize, rows: usize, lower: usize, upper: usize) -> Tuple<usize, usize, usize> {
+    var first = top.max(lower).min(upper);
+    return (first, first, 0usize) while first == upper or rows == 0usize;
+    let closed? = folds else { return (first, first.saturating_add(rows).min(upper), 0usize); }
+    var index = range_at(closed.as_slice(), first);
+    if closed.get(index) is span? do {
+        if span.anchor < first {
+            if span.anchor >= lower {
+                first = span.anchor;
+            } else {
+                first = span.caret.saturating_add(1usize).min(upper);
+                index += 1usize;
+            }
+        }
+    }
+    var last = first.saturating_add(rows).min(upper);
+    for i in index..closed.len() {
+        let span = closed[i].*;
+        break while span.anchor >= last;
+        last = last.saturating_add(span.caret - span.anchor).min(upper);
+    }
+    (first, last, index)
+}
+
+fn heading(items: ?*Vec<Selection>, slot: *usize, line: usize) -> ?usize {
+    let ranges? = items else { return null; }
+    while slot.* < ranges.len() {
+        let span = ranges[slot.*].*;
+        break while span.anchor > line;
+        slot.* += 1usize;
+        return span.caret while span.anchor == line;
+    }
+    null
+}
+
 fn secondary(ranges: ?Slice<Selection>, i: *usize, offset: usize) -> bool {
     let rows? = ranges else { return false; }
     while i.* < rows.len() {
@@ -175,7 +239,18 @@ struct View {
 derive Clone, Copy for View;
 
 impl View {
-    fn paint_row(self, screen: *Screen, row: Rect, index: usize, window: *LineWindow, lang: str, query: str, ranges: ?Slice<Selection>) {
+    fn paint_row(
+        self,
+        screen: *Screen,
+        row: Rect,
+        index: usize,
+        window: *LineWindow,
+        lang: str,
+        query: str,
+        ranges: ?Slice<Selection>,
+        folded: ?usize,
+        colors: *Colorizer,
+    ) {
         var idx = if ranges is spans? do { range_at(spans, window.start.*) } else { 0usize }
         let text = window.text.as_str();
         let p = self.p;
@@ -206,12 +281,19 @@ impl View {
             if current {
                 st.bg = p.line.bg;
             }
+            let background = st.bg;
+            st = colors.style(off, st);
             if at < found_end {
                 st = Style.new(p.base.bg, p.typename);
             }
             let selected = self.mark.includes(index, col, off) or self.partner == off or secondary(ranges, idx.ref, off);
             let caret = current and off == self.cursor;
             if selected {
+                -- Contrast chosen for a color swatch or search match may
+                -- be unreadable on the theme's selection background.
+                if st.bg != background {
+                    st.fg = p.base.fg;
+                }
                 st.bg = p.selection;
             }
             if caret {
@@ -232,6 +314,15 @@ impl View {
             }
             at = end;
             col += span;
+        }
+        if folded is tail? do {
+            -- Reserve the cell after the last cluster for an EOL caret.
+            let start = col.saturating_sub(self.left) + 1usize;
+            if start < row.w {
+                let badge = std.fmt.format("[...] L{}-L{}", index + 1usize, tail + 1usize);
+                let style = Style { fg: p.accent.fg, bg: if current { p.line.bg } else { p.base.bg }, italic: true }
+                screen.text(row.x + start, row.y, row.w - start, badge.as_str(), style);
+            }
         }
         return while col < self.left or col >= right;
         let x = row.x + (col - self.left);
@@ -265,9 +356,19 @@ pub fn pane(
     .indent_guides: bool = true,
     .narrowed: ?Selection = null,
     .match_brackets: bool = true,
+    .syntax_highlighting: bool = true,
+    .colorizer: bool = true,
+    .rainbow: bool = true,
+    .folds: ?*Vec<Selection> = null,
+    .fold_signs: ?*Vec<Selection> = null,
 )
 where
-    outcomes screen.paint_effect() and modify(ed) and kill(ed.display_buffer()) and read(path, mode, query, extra, ranges) and heap_effect(),
+    outcomes
+        screen.paint_effect()
+            and modify(ed)
+            and kill(ed.display_buffer())
+            and read(path, mode, query, extra, ranges, folds, fold_signs)
+            and heap_effect(),
 {
     let area = rect.intersect(Rect.new(0usize, 0usize, screen.width(), screen.height()));
     return while area.is_empty();
@@ -291,9 +392,8 @@ where
         }
     }
     let limited = lower > 0usize or upper < ed.line_count();
-    let first = top.max(lower);
     let rows = area.h - 1usize;
-    let last = first.saturating_add(rows).min(upper);
+    let (first, last, initial) = visible_range(folds, top, rows, lower, upper);
     let partner = if active and match_brackets { cursor.partner(ed, first, last) } else { null }
     let view = View {
         p: p,
@@ -307,19 +407,35 @@ where
         left: left,
     }
     let margin = gutter(ed).min(area.w);
-    let lang = language(path);
+    let lang = if syntax_highlighting { language(path) } else { "text" }
     screen.fill(area, p.base);
     screen.fill(Rect.new(area.x, area.y, margin, rows), p.gutter);
-    for i in 0usize..last.saturating_sub(first) {
-        let index = first + i;
+    var closed = initial;
+    var colors = Colorizer.new(ed, first, path, colorizer, rainbow);
+    var sign = 0usize;
+    var next = first;
+    for i in 0usize..rows {
+        break while next >= last;
+        let index = next;
+        let folded = heading(folds, closed.ref, index);
+        let expanded = heading(fold_signs, sign.ref, index);
+        next = folded.unwrap_or(index).saturating_add(1usize);
         let y = area.y + i;
         let current = active and index == pos.line;
         let number = if relative_numbers and index != pos.line { index.max(pos.line) - index.min(pos.line) } else { index + 1usize }
         let num = std.fmt.format("{}", number);
         let pad = margin.saturating_sub(num.len() + 2usize);
         let style = if current { Style.new(p.focus.fg, p.gutter.bg) } else { p.gutter }
-        if limited and pad != 0usize and (index == lower or index + 1usize == upper) {
-            screen.text(area.x, y, 1usize, "N", Style.new(p.accent.fg, p.gutter.bg));
+        if pad != 0usize {
+            let marker = when {
+                folded.is_some() => "▸",
+                expanded.is_some() => "▾",
+                limited and (index == lower or index + 1usize == upper) => "N",
+                else => "",
+            }
+            if not marker.is_empty() {
+                screen.text(area.x, y, 1usize, marker, Style.new(p.accent.fg, p.gutter.bg));
+            }
         }
         screen.text(area.x + pad, y, margin - pad, num.as_str(), style);
         let row = Rect.new(area.x + margin, y, area.w - margin, 1usize);
@@ -327,7 +443,8 @@ where
             screen.fill(row, p.line);
         }
         let window? = ed.viewport(index, left, row.w, .bounded = true) else { continue; }
-        view.paint_row(screen, row, index, window.ref, lang, query, ranges);
+        colors.row(ed, index, window.ref);
+        view.paint_row(screen, row, index, window.ref, lang, query, ranges, folded, colors.ref);
     }
     let note = if limited { std.fmt.format("[Narrow L{}-L{}] {}", lower + 1usize, upper, extra) } else { String.new() }
     status(

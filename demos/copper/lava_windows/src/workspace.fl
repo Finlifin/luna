@@ -251,18 +251,25 @@ impl Workspace {
 
     pub fn reload(*self, force: bool) -> !FileErr void
     where
+        outcomes self.changes() and system() = self.reload_at(self.index(), force);
+
+    pub fn reload_at(*self, i: usize, force: bool) -> !FileErr void
+    where
         outcomes self.changes() and system()
     {
-        let old = self.active();
+        let old? = self.buffer(i) else { return error FileErr.NoName; }
         return error FileErr.NoName while not old.is_file();
         return error FileErr.Unsaved while not force and old.editing.editor.dirty();
         let path = old.name();
         let fresh = Buffer.open(path.as_str())!;
         return error FileErr.ReadFailed while not fresh.has_baseline();
-        self.store_cursor();
-        self.buffers[self.index()].* = fresh;
-        self.assign_title(self.index());
-        self.restore_cursor();
+        let sel = old.editing.editor.selection();
+        self.buffers[i].* = fresh;
+        self.assign_title(i);
+        let ed = self.buffers[i].editing.editor;
+        if not ed.select(sel.anchor, sel.caret) {
+            let _ = ed.move_to(ed.byte_len(), false);
+        }
     }
 
     pub fn close_buffer(*self, force: bool) -> bool
@@ -362,6 +369,11 @@ impl Workspace {
 
     pub fn tab_count(*self) -> usize = self.tabs.len();
     pub fn tab_index(*self) -> usize = self.tab_index_value.*;
+
+    pub fn tab_buffer(*self, i: usize) -> ?usize {
+        return null while i >= self.tab_count();
+        self.tabs[i].current().buffer
+    }
 
     pub fn tab_names(*self) -> Vec<String> {
         var result = Vec<String>.with_capacity(self.tab_count());

@@ -1,0 +1,685 @@
+use copper_surface.Style;
+use silver_editor.{Editor, LineWindow}
+use std.prelude.*;
+use syntax.basename;
+
+-- All marks use absolute byte offsets. No borrowed line survives a row.
+struct Swatch {
+    start: usize,
+    end: usize,
+    color: u32,
+}
+
+derive Clone, Copy for Swatch;
+
+impl Swatch {
+    fn contrast(self) -> u32 {
+        let r = self.color / 65536u32;
+        let g = self.color / 256u32 % 256u32;
+        let b = self.color % 256u32;
+        if r * 299u32 + g * 587u32 + b * 114u32 >= 140000u32 { 0x11111bu32 } else { 0xf5f5ffu32 }
+    }
+}
+
+fn byte(text: str, at: usize) -> char = text.byte(at.as(u64)).unwrap_or(0u8).as(char);
+
+fn ident(text: str, at: usize) -> bool {
+    let (ch, _)? = builtin.text.decode_utf8_char(text, at.as(u64)) else { return false; }
+    ch == '_' or ch.is_alphanumeric()
+}
+
+fn preceded(text: str, at: usize) -> bool = at > 0usize and ident(text, text.floor_char_boundary((at - 1usize).as(u64)).as(usize));
+
+fn digit(ch: char) -> ?u32 {
+    return ch.as(u32) - 48u32 while ch >= '0' and ch <= '9';
+    return ch.as(u32) - 55u32 while ch >= 'A' and ch <= 'F';
+    return ch.as(u32) - 87u32 while ch >= 'a' and ch <= 'f';
+    null
+}
+
+fn spaces(text: str, start: usize) -> usize {
+    var at = start;
+    while byte(text, at) == ' ' or byte(text, at) == '\t' {
+        at += 1usize;
+    }
+    at
+}
+
+fn swatch(text: str, start: usize, prose: bool) -> ?Swatch {
+    let first = byte(text, start);
+    if first == '0' {
+        let next = byte(text, start + 1usize);
+        return null while next != 'x' and next != 'X';
+    } else if first == 'r' or first == 'R' {
+        let next = byte(text, start + 1usize);
+        return null while next != 'g' and next != 'G';
+    }
+    return null while preceded(text, start);
+    var color = 0u32;
+    var pos = start + 1usize;
+    if first == 'r' or first == 'R' {
+        let head? = text.slice(start.as(u64), (start + 4usize).as(u64)) else { return null; }
+        return null while head != "rgb(" and head != "RGB(";
+        pos = start + 4usize;
+        for channel in 0usize..3usize {
+            pos = spaces(text, pos);
+            let begin = pos;
+            var value = 0u32;
+            while byte(text, pos) >= '0' and byte(text, pos) <= '9' {
+                value = value * 10u32 + (byte(text, pos).as(u32) - 48u32);
+                pos += 1usize;
+                return null while value > 255u32 or pos - begin > 3usize;
+            }
+            return null while pos == begin;
+            pos = spaces(text, pos);
+            let separator = if channel == 2usize { ')' } else { ',' }
+            return null while byte(text, pos) != separator;
+            pos += 1usize;
+            color = color * 256u32 + value;
+        }
+    } else {
+        if first == '0' {
+            pos += 1usize;
+        } else {
+            return null while first != '#';
+        }
+        let begin = pos;
+        var numeric = true;
+        while digit(byte(text, pos)) is value? do {
+            return null while pos - begin >= 8usize;
+            color = color * 16u32 + value;
+            numeric = numeric and value < 10u32;
+            pos += 1usize;
+        }
+        return null while ident(text, pos);
+        let len = pos - begin;
+        return null while first == '0' and len != 6usize;
+        if len == 3usize {
+            return null while prose and (numeric or start > 0usize and byte(text, start - 1usize) == '(');
+            color = ((color / 256u32) * 65536u32 + (color / 16u32 % 16u32) * 256u32 + color % 16u32) * 17u32;
+        } else if len == 8usize {
+            color /= 256u32;
+        } else {
+            return null while len != 6usize;
+        }
+    }
+    Swatch { start: start, end: pos, color: color }
+}
+
+fn tint(depth: usize) -> u32 {
+    (depth % 6usize) match {
+        0usize => 0xf38ba8u32,
+        1usize => 0xfab387u32,
+        2usize => 0xf9e2afu32,
+        3usize => 0xa6e3a1u32,
+        4usize => 0x89b4fau32,
+        _ => 0xcba6f7u32,
+    }
+}
+
+enum Mode {
+    prose,
+    markdown,
+    rust,
+    nessa,
+    flurry,
+    c_like,
+    js,
+    go,
+    python,
+    shell,
+    hash,
+    css,
+    sql,
+    other,
+}
+
+derive Clone, Copy, Eq for Mode;
+
+impl Mode {
+    fn read(ext: str) -> Self {
+        ext match {
+            "markdown" or "md" or "gfm" => .markdown,
+            "org" or "txt" or "text" or "plaintext" or "help" or "info" => .prose,
+            "rust" or "rs" => .rust,
+            "nessa" or "ns" or "" => .nessa,
+            "flurry" or "fl" => .flurry,
+            "c" or "h" or "cpp" or "cc" or "hpp" or "java" => .c_like,
+            "js" or "ts" or "tsx" or "jsx" or "javascript" or "typescript" => .js,
+            "go" => .go,
+            "py" or "python" => .python,
+            "shell" or "bash" or "sh" or "zsh" or "fish" => .shell,
+            "toml" or "yaml" or "yml" or "makefile" or "cmake" or "dockerfile" or "ruby" or "rb" or "perl" or "pl" or "nix" or "conf" => .hash,
+            "css" or "scss" or "json" or "jsonc" or "lua" => .css,
+            "sql" => .sql,
+            _ => .other,
+        }
+    }
+
+    fn dash(self) -> bool {
+        self match {
+            .c_like or .rust or .go or .js or .python or .shell => false,
+            _ => true,
+        }
+    }
+
+    fn tick(self) -> bool = self == Mode.js or self == Mode.go or self == Mode.shell or self == Mode.sql;
+
+    fn comment(self, text: str, pos: usize) -> bool {
+        self match {
+            .rust or .c_like or .go or .js or .css => return false,
+            _ => {},
+        }
+        return false while swatch(text, pos, false).is_some();
+        return true while self == Mode.python or self == Mode.shell or self == Mode.hash;
+        return false while pos > 0usize and byte(text, pos - 1usize) != ' ' and byte(text, pos - 1usize) != '\t';
+        let next = byte(text, pos + 1usize);
+        next == ' ' or next == '\t' or (pos == 0usize and (next == '!' or text.len() == 1usize))
+    }
+}
+
+struct Bracket {
+    at: usize,
+    color: u32,
+    error_mark: bool,
+}
+
+derive Clone, Copy for Bracket;
+
+enum Block {
+    normal,
+    slash,
+    lua,
+    flurry,
+    quoted { ch: char, triple: bool, escapes: bool },
+    raw(usize),
+}
+
+derive Clone, Copy for Block;
+
+struct Colorizer {
+    colors: bool,
+    rainbow: bool,
+    prose: bool,
+    markdown: bool,
+    mode: Mode,
+    fence: ?char = null,
+    fence_len: usize = 0usize,
+    block: Block = .normal,
+    anchored: bool = true,
+    next_row: usize = 0usize,
+    visible_start: usize = 0usize,
+    visible_end: usize = 0usize,
+    stack: Vec<char>,
+    swatches: Vec<Swatch>,
+    brackets: Vec<Bracket>,
+    sw: usize = 0usize,
+    br: usize = 0usize,
+}
+
+impl Colorizer {
+    fn new(ed: *Editor, first: usize, path: str, colors: bool, rainbow: bool) -> Self {
+        let mode = basename(path).rsplit_once(".") match {
+            (_, ext)? => Mode.read(ext),
+            null => if path.ends_with("Makefile") or path.ends_with("Dockerfile") { Mode.hash } else { Mode.prose },
+        }
+        var state = Self {
+            colors: colors,
+            rainbow: rainbow and mode != Mode.prose,
+            prose: mode == Mode.markdown or mode == Mode.prose,
+            markdown: mode == Mode.markdown,
+            mode: mode,
+            stack: Vec<char>.new(),
+            swatches: Vec<Swatch>.new(),
+            brackets: Vec<Bracket>.new(),
+        }
+        state.advance(ed, first);
+        state
+    }
+
+    -- Folded rows influence the stack even though they emit no marks.
+    -- Bounded lookbehind prevents a jump to EOF from flattening a large file.
+    fn advance(*self, ed: *Editor, row: usize) {
+        let prev = self.next_row.*;
+        self.next_row.* = row;
+        return while not self.rainbow.* or prev >= row;
+        let end? = ed.line_start(row) else { return; }
+        var start = ed.line_start(prev).unwrap_or(0usize);
+        if row - prev > 16384usize or end - start > 131072usize {
+            start = ed.line_start(row.saturating_sub(128usize).max(prev)).unwrap_or(end);
+            self.stack.clear();
+            self.block.* = .normal;
+            self.anchored.* = false;
+            self.fence.* = null;
+            return while end - start > 131072usize;
+        }
+        let data? = ed.slice(start, end) else { return; }
+        for line in data.as_str().lines() {
+            self.scan(line, 0usize, false);
+        }
+    }
+
+    fn row(*self, ed: *Editor, index: usize, window: *LineWindow) {
+        return while not self.colors.* and not self.rainbow.*;
+        self.advance(ed, index);
+        self.next_row.* = index + 1usize;
+        self.swatches.clear();
+        self.brackets.clear();
+        self.sw.* = 0usize;
+        self.br.* = 0usize;
+        self.visible_start.* = window.start.*;
+        self.visible_end.* = window.start.* + window.text.len();
+        if window.clipped.* {
+            let start = ed.line_start(index).unwrap();
+            let end = ed.line_start(index + 1usize).unwrap_or(ed.byte_len());
+            -- Swatches need only a short overlap in ordinary prose. Avoid
+            -- materializing thousands of one-byte rope leaves while typing.
+            let overlap = if self.rainbow.* { 4096usize } else { 128usize }
+            var low = self.visible_start.*.saturating_sub(overlap).max(start);
+            var high = self.visible_end.*.saturating_add(overlap).min(end);
+            if self.rainbow.* and end - start <= 65536usize {
+                low = start;
+                high = end;
+            }
+            while low < window.start.* and ed.byte_at(low).unwrap_or(0u8) / 64u8 == 2u8 {
+                low += 1usize;
+            }
+            while high < end and ed.byte_at(high).unwrap_or(0u8) / 64u8 == 2u8 {
+                high += 1usize;
+            }
+            if low != start {
+                self.stack.clear();
+                self.block.* = .normal;
+                self.anchored.* = false;
+            }
+            if ed.slice(low, high) is part? do {
+                let text = part.as_str();
+                var len = text.len();
+                while len > 0usize and (byte(text, len - 1usize) == '\n' or byte(text, len - 1usize) == '\r') {
+                    len -= 1usize;
+                }
+                self.scan(text.slice(0u64, len.as(u64)).unwrap(), low, true);
+                if high < end {
+                    self.stack.clear();
+                    self.block.* = .normal;
+                    self.anchored.* = false;
+                }
+                return;
+            }
+        }
+        self.scan(window.text.as_str(), window.start.*, true);
+    }
+
+    -- The renderer visits cells in increasing byte order.
+    fn style(*self, off: usize, base: Style) -> Style {
+        var out = base;
+        while self.sw.* < self.swatches.len() {
+            let s = self.swatches[self.sw.*].*;
+            if off < s.end {
+                if off >= s.start {
+                    out.bg = s.color;
+                    out.fg = s.contrast();
+                }
+                break;
+            }
+            self.sw.* += 1usize;
+        }
+        while self.br.* < self.brackets.len() {
+            let b = self.brackets[self.br.*].*;
+            if off <= b.at {
+                if off == b.at {
+                    out.fg = b.color;
+                    out.underline = out.underline or b.error_mark;
+                }
+                break;
+            }
+            self.br.* += 1usize;
+        }
+        out
+    }
+
+    fn bracket(*self, ch: char, off: usize, emit: bool) {
+        let n = self.stack.len();
+        let want = ch match {
+            ')' => '(',
+            ']' => '[',
+            '}' => '{',
+            _ => ch,
+        }
+        var bad = false;
+        var depth = n;
+        if want == ch {
+            self.stack.push(ch);
+        } else if n == 0usize {
+            bad = self.anchored.*;
+        } else if self.stack[n - 1usize].* == want {
+            depth -= 1usize;
+            let _ = self.stack.pop();
+        } else {
+            bad = true;
+            if n > 1usize and self.stack[n - 2usize].* == want {
+                self.stack.truncate(n - 2usize);
+            } else if want != '{' and self.stack[n - 1usize].* != '{' {
+                let _ = self.stack.pop();
+            }
+        }
+        if emit and off >= self.visible_start.* and off < self.visible_end.* {
+            self.brackets.push(Bracket { at: off, color: if bad { 0xff4466u32 } else { tint(depth) }, error_mark: bad });
+        }
+    }
+
+    fn fence_line(*self, text: str) -> bool {
+        var i = 0usize;
+        while i < 12usize and (byte(text, i) == '>' or byte(text, i) == ' ' or byte(text, i) == '\t') {
+            i += 1usize;
+        }
+        let ch = byte(text, i);
+        return false while ch != '~' and ch != '\x{60}';
+        let start = i;
+        while byte(text, i) == ch {
+            i += 1usize;
+        }
+        let len = i - start;
+        return false while len < 3usize;
+        let rest = text.slice(i.as(u64), text.byte_length()).unwrap().trim();
+        if self.fence.* is current? do {
+            return false while current != ch or len < self.fence_len.* or not rest.is_empty();
+            self.fence.* = null;
+        } else {
+            return false while ch == '\x{60}' and rest.contains("\x{60}");
+            self.fence.* = ch;
+            self.fence_len.* = len;
+            var lang = String.new();
+            for c in rest.chars() {
+                lang.push_char(c.to_ascii_lowercase());
+            }
+            self.mode.* = Mode.read(lang.as_str());
+            self.anchored.* = true;
+        }
+        self.stack.clear();
+        self.block.* = .normal;
+        true
+    }
+
+    fn scan(*self, text: str, base: usize, emit: bool) {
+        if emit and self.colors.* {
+            var pos = 0usize;
+            while pos < text.len() and base + pos < self.visible_end.* {
+                let b = byte(text, pos);
+                if b == '#' or b == '0' or b == 'r' or b == 'R' {
+                    if swatch(text, pos, self.prose.*) is s? do {
+                        if base + s.end > self.visible_start.* and base + s.start < self.visible_end.* {
+                            self.swatches.push(Swatch { start: base + s.start, end: base + s.end, color: s.color });
+                        }
+                        pos = s.end;
+                        continue;
+                    }
+                }
+                pos += 1usize;
+            }
+        }
+        return while not self.rainbow.*;
+        return while self.markdown.* and (self.fence_line(text) or self.fence.*.is_none());
+        let mode = self.mode.*;
+        let dash = mode.dash();
+        var i = 0usize;
+        while i < text.len() {
+            let ch = byte(text, i);
+            let next = byte(text, i + 1usize);
+            self.block.* match {
+                .normal => {},
+                .slash or .lua or .flurry => {
+                    let close = self.block.* match {
+                        .slash => ch == '*' and next == '/',
+                        .lua => ch == ']' and next == ']',
+                        _ => ch == '-' and next == '}',
+                    }
+                    if close {
+                        self.block.* = .normal;
+                        i += 1usize;
+                    }
+                    i += 1usize;
+                    continue;
+                },
+                .quoted { ch: delim, triple, escapes } => {
+                    if escapes and ch == '\\' {
+                        i += 2usize;
+                        continue;
+                    }
+                    if ch == delim and (not triple or next == delim and byte(text, i + 2usize) == delim) {
+                        self.block.* = .normal;
+                        if triple {
+                            i += 2usize;
+                        }
+                    }
+                    i += 1usize;
+                    continue;
+                },
+                .raw(count) => {
+                    i += 1usize;
+                    if ch == '"' {
+                        let start = i;
+                        while i - start < count and byte(text, i) == '#' {
+                            i += 1usize;
+                        }
+                        if i - start == count {
+                            self.block.* = .normal;
+                        }
+                    }
+                    continue;
+                },
+            }
+            if dash and ch == '-' and next == '-' {
+                return while byte(text, i + 2usize) != '[' or byte(text, i + 3usize) != '[';
+                self.block.* = .lua;
+                i += 4usize;
+                continue;
+            }
+            if ch == '/' and next == '*' {
+                self.block.* = .slash;
+                i += 2usize;
+                continue;
+            }
+            if mode == Mode.flurry and ch == '{' and next == '-' {
+                self.block.* = .flurry;
+                i += 2usize;
+                continue;
+            }
+            return while ch == '/' and next == '/' or ch == '#' and mode.comment(text, i);
+            if mode == Mode.rust and (ch == 'r' or (ch == 'b' or ch == 'c') and next == 'r') and not preceded(text, i) {
+                let first = i + (if ch == 'r' { 1usize } else { 2usize });
+                var end = first;
+                while byte(text, end) == '#' {
+                    end += 1usize;
+                }
+                if byte(text, end) == '"' {
+                    self.block.* = .raw(end - first);
+                    i = end + 1usize;
+                    continue;
+                }
+            }
+            if (ch == '"' or ch == '\'' and mode != Mode.rust) and next == ch and byte(text, i + 2usize) == ch {
+                self.block.* = .quoted { ch: ch, triple: true, escapes: true }
+                i += 3usize;
+                continue;
+            }
+            if mode.tick() and ch == '\x{60}' {
+                self.block.* = .quoted { ch: ch, triple: false, escapes: mode != Mode.go and mode != Mode.sql }
+                i += 1usize;
+                continue;
+            }
+            if ch == '"' {
+                let (end, multiline) = double_end(text, i, mode == Mode.nessa, mode == Mode.rust);
+                i = end;
+                if multiline {
+                    self.block.* = .quoted { ch: ch, triple: false, escapes: true }
+                }
+                continue;
+            }
+            if ch == '\'' and (mode == Mode.rust or not preceded(text, i)) {
+                if single_end(text, i, mode == Mode.rust) is end? do {
+                    i = end;
+                    continue;
+                }
+            }
+            if ch == '(' or ch == ')' or ch == '[' or ch == ']' or ch == '{' or ch == '}' {
+                self.bracket(ch, base + i, emit);
+            }
+            i += 1usize;
+        }
+    }
+}
+
+fn single_end(text: str, delim: usize, rust: bool) -> ?usize {
+    var i = delim + 1usize;
+    if rust and byte(text, i) != '\\' {
+        let (ch, after)? = builtin.text.decode_utf8_char(text, i.as(u64)) else { return null; }
+        return null while ch == '\'' or byte(text, after.as(usize)) != '\'';
+        return after.as(usize) + 1usize;
+    }
+    while i < text.len() {
+        let ch = byte(text, i);
+        return null while rust and (i - delim > 14usize or ch == ' ' or ch == '\t');
+        return i + 1usize while ch == '\'';
+        i += if ch == '\\' { 2usize } else { 1usize }
+    }
+    null
+}
+
+-- Nessa interpolation can contain a quoted expression within a string.
+fn double_end(text: str, delim: usize, nessa: bool, rust: bool) -> Tuple<usize, bool> {
+    var i = delim + 1usize;
+    var depth = 0usize;
+    var nested = false;
+    while i < text.len() {
+        let ch = byte(text, i);
+        i += 1usize;
+        if ch == '\\' {
+            return (i, true) while i == text.len();
+            i += 1usize;
+        } else if ch == '"' {
+            return (i, false) while depth == 0usize;
+            nested = not nested;
+        } else if nessa and not nested {
+            if depth == 0usize and (ch == '{' or ch == '}') and byte(text, i) == ch {
+                i += 1usize;
+            } else if ch == '{' {
+                depth += 1usize;
+            } else if ch == '}' and depth != 0usize {
+                depth -= 1usize;
+            }
+        }
+    }
+    (i, rust)
+}
+
+test colorizer_hex_rgb_and_contrast {
+    assert(swatch("#aBc", 0usize, false).unwrap().color == 0xaabbccu32);
+    assert(swatch("#A1b2C3", 0usize, false).unwrap().color == 0xa1b2c3u32);
+    assert(swatch("#FaB38700", 0usize, false).unwrap().color == 0xfab387u32);
+    assert(swatch("0X123456", 0usize, false).unwrap().color == 0x123456u32);
+    assert(swatch("0xFFFFFF", 0usize, false).unwrap().contrast() == 0x11111bu32);
+    assert(swatch("rgb( 0,\t128,255 )", 0usize, false).unwrap().color == 0x0080ffu32);
+    assert(swatch("RGB(139,139,139)", 0usize, false).unwrap().contrast() == 0xf5f5ffu32);
+    assert(swatch("RGB(140,140,140)", 0usize, false).unwrap().contrast() == 0x11111bu32);
+    assert(swatch("#123", 0usize, true).is_none() and swatch("(#abc)", 1usize, true).is_none());
+    assert(swatch("#abc", 0usize, true).is_some() and swatch("#123456", 0usize, true).is_some());
+    assert(swatch("铜#abc", 3usize, false).is_none() and swatch("#abc铜", 0usize, false).is_none());
+    assert(swatch("0x12345678", 0usize, false).is_none() and swatch("#abcd", 0usize, false).is_none());
+    assert(swatch("rgb(256,2,3)", 0usize, false).is_none() and swatch("rgb(0,1,0000)", 0usize, false).is_none());
+    assert(swatch("rgb(1px,0,0)", 0usize, false).is_none() and swatch("myRGB(0,0,0)", 2usize, false).is_none());
+}
+
+test colorizer_cyclic_pairs_and_errors {
+    var ed = Editor.new("([({[({})]})])]");
+    var c = Colorizer.new(ed.ref, 0usize, "x.fl", false, true);
+    let w = ed.viewport(0usize, 0usize, 80usize).unwrap();
+    c.row(ed.ref, 0usize, w.ref);
+    let base = Style.new(0u32, 1u32);
+    for i in 0usize..14usize {
+        let s = c.style(i, base);
+        assert(s.fg == tint(i.min(13usize - i)) and s.bg == 1u32 and not s.underline);
+    }
+    let err = c.style(14usize, base);
+    assert(err.fg == 0xff4466u32 and err.underline);
+    assert(c.style(15usize, base) == base);
+}
+
+test colorizer_folds_scroll_and_multiline_lexing {
+    var ed = Editor.new("{\n/* ) */ [\nlet s = br##\" ( \n ] \"##; let f = 'a'; // }\n(x)]}\n");
+    var c = Colorizer.new(ed.ref, 0usize, "project/main.rs", true, true);
+    let head = ed.viewport(0usize, 0usize, 80usize).unwrap();
+    c.row(ed.ref, 0usize, head.ref);
+    let w = ed.viewport(4usize, 0usize, 80usize).unwrap();
+    c.row(ed.ref, 4usize, w.ref);
+    let base = Style.new(1u32, 2u32);
+    assert(c.style(w.start, base).fg == tint(2usize));
+    assert(c.style(w.start + 3usize, base).fg == tint(1usize));
+    assert(c.style(w.start + 4usize, base).fg == tint(0usize));
+    var scrolled = Colorizer.new(ed.ref, 4usize, "project/main.rs", true, true);
+    scrolled.row(ed.ref, 4usize, w.ref);
+    assert(scrolled.style(w.start, base).fg == tint(2usize));
+}
+
+test colorizer_markdown_fences_and_prose {
+    var ed = Editor.new("(#abc) #123 #fff\n> ~~~PYTHON\nx = ( # ]\n) #abc\n> ~~~\n)");
+    var c = Colorizer.new(ed.ref, 0usize, "x.md", true, true);
+    let base = Style.new(3u32, 4u32);
+    let a = ed.viewport(0usize, 0usize, 80usize).unwrap();
+    c.row(ed.ref, 0usize, a.ref);
+    assert(c.style(0usize, base) == base and c.style(1usize, base) == base);
+    assert(c.style(7usize, base) == base and c.style(12usize, base).bg == 0xffffffu32);
+    let b = ed.viewport(2usize, 0usize, 80usize).unwrap();
+    c.row(ed.ref, 2usize, b.ref);
+    assert(c.style(b.start + 4usize, base).fg == tint(0usize));
+    assert(c.style(b.start + 8usize, base) == base);
+    let d = ed.viewport(3usize, 0usize, 80usize).unwrap();
+    c.row(ed.ref, 3usize, d.ref);
+    assert(c.style(d.start, base).fg == tint(0usize));
+    assert(c.style(d.start + 2usize, base).bg == 0xaabbccu32);
+    let e = ed.viewport(5usize, 0usize, 80usize).unwrap();
+    c.row(ed.ref, 5usize, e.ref);
+    assert(c.style(e.start, base) == base);
+}
+
+test colorizer_independent_layers {
+    var ed = Editor.new("铜 rgb(255,0,0) -- (#abc)");
+    let w = ed.viewport(0usize, 0usize, 80usize).unwrap();
+    let base = Style.new(1u32, 2u32);
+    var swatches = Colorizer.new(ed.ref, 0usize, "x.fl", true, false);
+    swatches.row(ed.ref, 0usize, w.ref);
+    assert(swatches.style(7usize, base) == Style.new(0xf5f5ffu32, 0xff0000u32));
+    assert(swatches.style(21usize, base).bg == 0xaabbccu32);
+    var rainbow = Colorizer.new(ed.ref, 0usize, "x.fl", false, true);
+    rainbow.row(ed.ref, 0usize, w.ref);
+    assert(rainbow.style(7usize, base) == Style.new(tint(0usize), base.bg));
+    assert(rainbow.style(20usize, base) == base);
+    var both = Colorizer.new(ed.ref, 0usize, "x.fl", true, true);
+    both.row(ed.ref, 0usize, w.ref);
+    assert(both.style(7usize, base) == Style.new(tint(0usize), 0xff0000u32));
+}
+
+test colorizer_clipped_swatch_and_scoped_strings {
+    var text = String.from_str("(\n");
+    for _ in 0usize..251usize {
+        text.push_str(" ");
+    }
+    text.push_str("#ff8800 [ ]\n'[' \"(\" -- [\n# ignore )\n)");
+    var ed = Editor.from_string(text);
+    var c = Colorizer.new(ed.ref, 1usize, "palette.ns", true, true);
+    let base = Style.new(1u32, 2u32);
+    -- Start two bytes before the swatch ends, independently of how a
+    -- particular editor partitions its horizontal display index.
+    let w = LineWindow {
+        text: ed.slice(258usize, 264usize).unwrap(),
+        start: 258usize,
+        column: 256usize,
+        clipped: true,
+    }
+    c.row(ed.ref, 1usize, w.ref);
+    assert(c.style(w.start, base) == Style.new(0x11111bu32, 0xff8800u32));
+    assert(c.style(w.start + 3usize, base).fg == tint(1usize));
+    let end = ed.viewport(4usize, 0usize, 10usize).unwrap();
+    c.row(ed.ref, 4usize, end.ref);
+    assert(c.style(end.start, base).fg == tint(0usize));
+}

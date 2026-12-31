@@ -1,0 +1,111 @@
+use files.Buffer;
+use silver_editor.Selection;
+use std.panic.assert;
+use std.prelude.*;
+
+fn rows(first: usize, last: usize) -> Selection = Selection { anchor: first, caret: last }
+
+test nested_folds_keep_inner_state_and_reveal_on_move {
+    var b = Buffer.new("view.fl", "fn outer() {\n  if x {\n    run()\n  }\n}\nnext");
+    b.fold_signs(0usize, 10usize);
+    assert(b.folds.signs.len() == 2usize);
+    assert(b.folds.signs[0usize].* == rows(0usize, 4usize));
+    assert(b.folds.signs[1usize].* == rows(1usize, 3usize));
+    let _ = b.fold("FoldNext", "");
+    assert(b.editing.editor.cursor_line() == 1usize);
+    let _ = b.fold("Fold", "");
+    assert(b.folds.closed[0usize].* == rows(1usize, 3usize));
+    let _ = b.fold("FoldPrev", "");
+    let _ = b.fold("FoldToggle", "");
+    assert(b.folds.closed.len() == 1usize);
+    assert(b.folds.closed[0usize].* == rows(0usize, 4usize));
+    let _ = b.fold("Unfold", "");
+    assert(b.folds.closed[0usize].* == rows(1usize, 3usize));
+    assert(b.editing.editor.move_to(b.editing.editor.line_start(2usize).unwrap(), false));
+    b.sync_folds();
+    assert(b.folds.closed.is_empty());
+    let _ = b.fold("FoldLevel", "2");
+    assert(b.editing.editor.cursor_line() == 1usize and b.folds.closed[0usize].* == rows(1usize, 3usize));
+    let _ = b.fold("FoldAll", "");
+    assert(b.editing.editor.cursor_line() == 0usize and b.folds.closed[0usize].* == rows(0usize, 4usize));
+    let _ = b.fold("UnfoldAll", "");
+    assert(b.folds.closed.is_empty() and not b.editing.editor.dirty());
+}
+
+test fold_kinds_merge_regions_and_preserve_boundaries {
+    var b =
+        Buffer.new("example.rs", "use a;\nuse b;\nuse c;\n// #REGION Notes\n// a\n// b\n// c\n// #endregion\n/* more\n text */\nlet s = \"{\"; // }");
+    let _ = b.fold("FoldComments", "");
+    assert(b.folds.closed.len() == 2usize);
+    assert(b.folds.closed[0usize].* == rows(4usize, 6usize));
+    assert(b.folds.closed[1usize].* == rows(8usize, 9usize));
+    let _ = b.fold("FoldImports", "");
+    let _ = b.fold("FoldRegions", "");
+    let _ = b.fold("FoldRegions", "");
+    assert(b.folds.closed.len() == 3usize);
+    assert(b.folds.closed[0usize].* == rows(0usize, 2usize));
+    assert(b.folds.closed[1usize].* == rows(3usize, 7usize));
+    assert(b.folds.closed[2usize].* == rows(8usize, 9usize));
+    let _ = b.fold("FoldNext", "");
+    let _ = b.fold("FoldToggle", "");
+    assert(b.folds.closed[1usize].* == rows(4usize, 6usize));
+    let _ = b.fold("FoldLevel", "bad");
+    assert(b.folds.closed.len() == 3usize);
+}
+
+test folding_indentation_and_outlines {
+    var py = Buffer.new("x.py", "def outer():\n    if ok:\n        pass\n\n    return\nend");
+    let _ = py.fold("FoldAll", "");
+    assert(py.folds.closed[0usize].* == rows(0usize, 4usize));
+    let _ = py.fold("FoldLevel", "2");
+    assert(py.folds.closed[0usize].* == rows(1usize, 2usize));
+    var md = Buffer.new("x.md", "# First\ntext\n  ## Child\ntext\n# Next\ntext");
+    let _ = md.fold("FoldAll", "");
+    assert(md.folds.closed.len() == 2usize);
+    assert(md.folds.closed[0usize].* == rows(0usize, 3usize));
+    assert(md.folds.closed[1usize].* == rows(4usize, 5usize));
+    let _ = md.fold("FoldLevel", "2");
+    assert(md.folds.closed[0usize].* == rows(2usize, 3usize));
+    var org = Buffer.new("x.org", "* A\n** B\nitem\n* C");
+    let _ = org.fold("FoldLevel", "2");
+    assert(org.folds.closed[0usize].* == rows(1usize, 2usize));
+}
+
+test fold_signs_skip_tall_closed_bodies {
+    var text = String.from_str("fn outer() {\n");
+    for _ in 0usize..1000usize {
+        text.push_str("  line\n");
+    }
+    text.push_str("}\nfn visible() {\n}\n");
+    for _ in 0usize..4000usize {
+        text.push_str("line\n");
+    }
+    text.push_str("fn tail() {\n}");
+    var b = Buffer.new("long.fl", text.as_str());
+    b.sync_folds();
+    assert(b.folds.signs.is_empty());
+    b.fold_signs(0usize, 10usize);
+    assert(b.folds.signs.is_empty());
+    let _ = b.fold("Fold", "");
+    assert(b.folds.closed[0usize].* == rows(0usize, 1001usize));
+    b.fold_signs(0usize, 10usize);
+    assert(b.folds.signs.len() == 1usize and b.folds.signs[0usize].* == rows(1002usize, 1003usize));
+    b.fold_signs(5000usize, 10usize);
+    assert(b.folds.signs.len() == 1usize and b.folds.signs[0usize].* == rows(5004usize, 5005usize));
+    let _ = b.fold("UnfoldAll", "");
+    b.fold_signs(0usize, 10usize);
+    assert(b.folds.signs.is_empty());
+}
+
+test edit_invalidates_fold_signs_and_eliminates_deleted_ranges {
+    var b = Buffer.new("x.fl", "fn f() {\n  let x = \"}\";\n  -- }\n  {- {\n  -}\n}");
+    let _ = b.fold("FoldAll", "");
+    assert(b.folds.closed[0usize].* == rows(0usize, 5usize));
+    b.editing.editor.select_all();
+    b.editing.editor.insert("plain")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    b.sync_folds();
+    b.fold_signs(0usize, 5usize);
+    assert(b.folds.closed.is_empty() and b.folds.signs.is_empty());
+}

@@ -1,0 +1,113 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_surface.{Rect, Screen}
+use editor.{fold_line, fold_row, gutter, pane}
+use palette.Palette;
+use silver_editor.{Editor, Selection}
+use std.prelude.*;
+
+fn lines(first: usize, last: usize) -> Selection = Selection { anchor: first, caret: last }
+
+test folded_viewport_maps_adjacent_ranges_and_eof {
+    var folds = Vec<Selection>.new();
+    folds.push(lines(1usize, 3usize));
+    folds.push(lines(5usize, 6usize));
+    folds.push(lines(7usize, 9usize));
+    let expected = [0usize, 1usize, 4usize, 5usize, 7usize, 10usize, 11usize];
+    for i in 0usize..7usize {
+        let line = fold_line(folds.ref, i);
+        assert(line == expected[i].*);
+        assert(fold_row(folds.ref, line) == i);
+    }
+    assert(fold_row(folds.ref, 2usize) == 1usize);
+    assert(fold_row(folds.ref, 3usize) == 1usize);
+    assert(fold_row(folds.ref, 9usize) == 4usize);
+}
+
+test folded_pane_preserves_line_numbers_and_cursor_rows {
+    var doc = Editor.new("top\nfn x() {\n    hidden\n}\nend\nfn y() {\n    visible\n}");
+    let p = Palette.at(2usize);
+    let rect = Rect.new(0usize, 0usize, 60usize, 7usize);
+    var screen = Screen.new(rect.w, rect.h, p.base);
+    var folds = Vec<Selection>.new();
+    folds.push(lines(1usize, 3usize));
+    var signs = Vec<Selection>.new();
+    signs.push(lines(1usize, 3usize));
+    signs.push(lines(5usize, 7usize));
+    assert(doc.move_to(doc.line_start(4usize).unwrap(), false));
+    pane(screen.ref, rect, p, doc.ref, "sample.fl", "NORMAL", true, 0usize, 0usize, .folds = folds.ref, .fold_signs = signs.ref);
+    let text = screen.plain();
+    assert(text.as_str().contains("▸  2  fn x() { [...] L2-L4"));
+    assert(text.as_str().contains("5  end"));
+    assert(text.as_str().contains("▾  6  fn y() {"));
+    assert(text.as_str().contains("visible") and not text.as_str().contains("hidden"));
+    assert(screen.style_at(gutter(doc.ref), 2usize).unwrap().bg == p.normal);
+    pane(screen.ref, rect, p, doc.ref, "sample.fl", "NORMAL", true, 2usize, 0usize, .folds = folds.ref, .relative_numbers = true);
+    assert(screen.plain().as_str().contains("▸  3  fn x() { [...]"));
+    assert(screen.style_at(gutter(doc.ref), 1usize).unwrap().bg == p.normal);
+}
+
+test colorizer_toggles_and_overlay_priority {
+    var doc = Editor.new("let x = ([#1a2b3c]);");
+    let p = Palette.at(0usize);
+    let rect = Rect.new(0usize, 0usize, 40usize, 3usize);
+    var screen = Screen.new(rect.w, rect.h, p.base);
+    let x = gutter(doc.ref);
+    pane(screen.ref, rect, p, doc.ref, "sample.fl", "NORMAL", true, 0usize, 0usize);
+    let outer = screen.style_at(x + 8usize, 0usize).unwrap().fg;
+    let inner = screen.style_at(x + 9usize, 0usize).unwrap().fg;
+    assert(inner != outer);
+    assert(screen.style_at(x + 17usize, 0usize).unwrap().fg == inner);
+    assert(screen.style_at(x + 18usize, 0usize).unwrap().fg == outer);
+    assert(screen.style_at(x + 10usize, 0usize).unwrap().bg == 0x1a2b3cu32);
+    pane(screen.ref, rect, p, doc.ref, "sample.fl", "NORMAL", true, 0usize, 0usize, .query = "1a2");
+    assert(screen.style_at(x + 11usize, 0usize).unwrap().bg == p.typename);
+    assert(doc.select(11usize, 12usize));
+    pane(screen.ref, rect, p, doc.ref, "sample.fl", "NORMAL", true, 0usize, 0usize);
+    assert(screen.style_at(x + 11usize, 0usize).unwrap().bg == p.selection);
+    assert(screen.style_at(x + 12usize, 0usize).unwrap().bg == p.normal);
+    pane(screen.ref, rect, p, doc.ref, "sample.fl", "NORMAL", true, 0usize, 0usize, .rainbow = false, .colorizer = false);
+    assert(screen.style_at(x + 1usize, 0usize).unwrap().fg == p.keyword);
+    assert(screen.style_at(x + 8usize, 0usize).unwrap().fg == p.replace_mode);
+    assert(screen.style_at(x + 10usize, 0usize).unwrap().bg == p.line.bg);
+    pane(screen.ref, rect, p, doc.ref, "sample.fl", "NORMAL", true, 0usize, 0usize, .syntax_highlighting = false);
+    assert(screen.style_at(x + 1usize, 0usize).unwrap().fg == p.base.fg);
+    assert(screen.style_at(x + 8usize, 0usize).unwrap().fg == outer);
+    assert(screen.style_at(x + 10usize, 0usize).unwrap().bg == 0x1a2b3cu32);
+}
+
+test folded_heading_keeps_eol_caret_and_respects_narrowing {
+    var doc = Editor.new("before\n铜\ncovered\ninside\nafter");
+    let p = Palette.at(7usize);
+    let rect = Rect.new(2usize, 1usize, 54usize, 5usize);
+    var screen = Screen.new(58usize, 7usize, p.base);
+    var folds = Vec<Selection>.new();
+    folds.push(lines(1usize, 2usize));
+    assert(doc.move_to(doc.hit(1usize, usize.MAX), false));
+    pane(screen.ref, rect, p, doc.ref, "a.md", "NORMAL", true, 1usize, 0usize, .folds = folds.ref);
+    let x = rect.x + gutter(doc.ref);
+    assert(screen.style_at(x + 2usize, rect.y).unwrap().bg == p.normal);
+    assert(screen.style_at(x + 3usize, rect.y).unwrap().italic);
+    assert(screen.plain().as_str().contains("铜 [...] L2-L3"));
+    let narrow = Selection { anchor: doc.line_start(2usize).unwrap(), caret: doc.hit(3usize, usize.MAX) }
+    assert(doc.move_to(narrow.caret, false));
+    pane(screen.ref, rect, p, doc.ref, "a.md", "EMACS", true, 0usize, 0usize, .folds = folds.ref, .narrowed = narrow);
+    let text = screen.plain();
+    assert(text.as_str().contains("N  4  inside"));
+    assert(not text.as_str().contains("铜") and not text.as_str().contains("covered") and not text.as_str().contains("after"));
+}
+
+test folded_body_contributes_to_rainbow_nesting {
+    var doc = Editor.new("call(\n  (\n    value\n  )\n)");
+    let rect = Rect.new(0usize, 0usize, 52usize, 4usize);
+    let p = Palette.at(0usize);
+    var screen = Screen.new(rect.w, rect.h, p.base);
+    var folds = Vec<Selection>.new();
+    folds.push(lines(1usize, 3usize));
+    pane(screen.ref, rect, p, doc.ref, "a.fl", "NORMAL", true, 0usize, 0usize, .folds = folds.ref);
+    let x = gutter(doc.ref);
+    let opener = screen.style_at(x + 4usize, 0usize).unwrap();
+    let closer = screen.style_at(x, 2usize).unwrap();
+    assert(opener.fg == closer.fg and not closer.underline);
+    assert(screen.style_at(x + 2usize, 1usize).unwrap().fg != opener.fg);
+}

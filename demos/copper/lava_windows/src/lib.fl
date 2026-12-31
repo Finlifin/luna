@@ -1,8 +1,12 @@
+mod fold_tests;
+mod folds;
+mod fold_scan;
 mod splits;
 mod files;
 mod workspace;
 mod tests;
 
 pub use files.{Buffer, FileErr}
+pub use folds.Folds;
 pub use splits.Pane;
 pub use workspace.Workspace;
