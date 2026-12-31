@@ -1335,3 +1335,20 @@ fn mandatory_trait_bound_reports_depth_limit_even_without_a_method_call() {
         "{msg}"
     );
 }
+
+#[test]
+fn generic_dispatch_keeps_interface_and_method_inputs_separate() {
+    let src = r#"
+struct Leaf {}
+trait Read where Key { fn read(self, key: Key, fallback: V) -> V where V; }
+impl Read<u32> for Leaf {
+    fn read(self, key: u32, fallback: V) -> V where V { fallback }
+}
+fn call(x: T) -> i32 where T :- Read<u32> { x.as(Read<u32>).read(1u32, 7i32) }
+pub fn main() -> i32 { call(Leaf {}) }
+"#;
+    assert_eq!(
+        build_and_run_exit_code("trait_dispatch_args", src, OptimizationLevel::O0),
+        7
+    );
+}

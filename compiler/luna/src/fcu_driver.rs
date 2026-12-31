@@ -3486,7 +3486,7 @@ fn select_impl_for_mono(
     trait_decl: DeclId,
     subject_ty: TermId,
     trait_args: &[TermId],
-) -> Option<(DeclId, Vec<TermId>)> {
+) -> Result<Option<(DeclId, Vec<TermId>)>, String> {
     let norm_subject = fcu::UnitExecutor::normalize_term(exec, pt, subject_ty);
     let norm_args: Vec<TermId> = trait_args
         .iter()
@@ -3503,9 +3503,11 @@ fn select_impl_for_mono(
     let mounted = fcu_tyres::MountedNamedImpls::default();
     let qctx = fcu_tyres::ImplQueryContext::new(&overlay, &mounted);
     let caps = fcu_tyres::CapabilityEnv::new();
-    let mut ptc = fcu_tyres::NoPtcOracle;
+    let stack = fcu_ptc::LocalPtcStack::new();
+    let mut world = fcu_ptc::FcuPtcWorld::new(pt.fcu);
+    let mut ptc = fcu_tyres::FcuPtcAdapter::new(&stack, &mut world, pt.tid);
     let mut budget = fcu_tyres::Budget::default();
-    match fcu_tyres::select_impl_driving(
+    let reason = match fcu_tyres::select_impl_driving(
         pt,
         exec,
         &mut inf,
@@ -3520,10 +3522,19 @@ fn select_impl_for_mono(
     ) {
         fcu_tyres::ImplSelection::Selected(sel) => {
             let subst: Vec<TermId> = sel.subst_args.iter().map(|tr| tr.core).collect();
-            Some((sel.impl_decl, subst))
+            return Ok(Some((sel.impl_decl, subst)));
         }
-        _ => None,
-    }
+        fcu_tyres::ImplSelection::NotFound => return Ok(None),
+        fcu_tyres::ImplSelection::BudgetExhausted => "trait resolution budget exhausted",
+        fcu_tyres::ImplSelection::Pending { .. } => "unresolved trait obligation",
+        fcu_tyres::ImplSelection::Ambiguous { .. } => "ambiguous trait implementation",
+        fcu_tyres::ImplSelection::ElabError(err) => {
+            return Err(format!("trait header failed: {err:?}"));
+        }
+    };
+    Err(format!(
+        "{reason} during monomorphization of {subject_ty:?} against {trait_decl:?}"
+    ))
 }
 
 fn resolve_trait_method_target(
@@ -3531,26 +3542,32 @@ fn resolve_trait_method_target(
     exec: &FcuElabExecutor,
     trait_method_decl: DeclId,
     type_args: &[TermId],
-) -> Option<(DeclId, Vec<TermId>)> {
-    let meta = pt.fcu.decls.meta(trait_method_decl)?;
-    let parent_trait = meta.parent.get()?;
-    let parent_meta = pt.fcu.decls.meta(parent_trait)?;
-    if parent_meta.kind != DeclKind::Trait {
-        return None;
-    }
-    let raw_subject_ty = type_args.first().copied()?;
-    let trait_param_count = pt
-        .ensure_trait_header(parent_trait, exec)
-        .ok()
-        .map(|hdr| pt.fcu.pool.extra_slice(hdr.type_params).len() / 4)
-        .unwrap_or(0);
-    let trait_args = if trait_param_count > 0 && type_args.len() >= 1 + trait_param_count {
-        &type_args[1..1 + trait_param_count]
-    } else if type_args.len() > 1 {
-        &type_args[1..]
-    } else {
-        &[]
+) -> Result<Option<(DeclId, Vec<TermId>)>, String> {
+    let Some(meta) = pt.fcu.decls.meta(trait_method_decl) else {
+        return Ok(None);
     };
+    let Some(parent_trait) = meta.parent.get() else {
+        return Ok(None);
+    };
+    if !pt
+        .fcu
+        .decls
+        .meta(parent_trait)
+        .is_some_and(|m| m.kind == DeclKind::Trait)
+    {
+        return Ok(None);
+    }
+    let raw_subject_ty = type_args
+        .first()
+        .copied()
+        .ok_or_else(|| format!("missing receiver for trait method {trait_method_decl:?}"))?;
+    let hdr = pt
+        .ensure_trait_header(parent_trait, exec)
+        .map_err(|err| format!("trait header failed during monomorphization: {err:?}"))?;
+    let trait_param_count = fcu_tyres::decode_param_decls(&pt.fcu.pool, hdr.type_params).len();
+    let trait_args = type_args
+        .get(1..1 + trait_param_count)
+        .ok_or_else(|| format!("incomplete interface arguments for {trait_method_decl:?}"))?;
     // Unwrap `lift` / `*` wrappers (`quote alloc: lift *A`) when selecting concrete trait impls!
     let mut subject_candidates: Vec<TermId> = vec![raw_subject_ty];
     let mut cur_subj = raw_subject_ty;
@@ -3565,19 +3582,15 @@ fn resolve_trait_method_target(
     }
     let mut selected = None;
     for &cand in &subject_candidates {
-        let hit = if trait_param_count > 0 && !trait_args.is_empty() {
-            select_impl_for_mono(pt, exec, parent_trait, cand, trait_args)
-                .or_else(|| select_impl_for_mono(pt, exec, parent_trait, cand, &[]))
-        } else {
-            select_impl_for_mono(pt, exec, parent_trait, cand, &[])
-                .or_else(|| select_impl_for_mono(pt, exec, parent_trait, cand, trait_args))
-        };
+        let hit = select_impl_for_mono(pt, exec, parent_trait, cand, trait_args)?;
         if let Some((id, subst)) = hit {
             selected = Some((cand, id, subst));
             break;
         }
     }
-    let (subject_ty, impl_decl, impl_subst) = selected?;
+    let (subject_ty, impl_decl, impl_subst) = selected.ok_or_else(|| {
+        format!("no implementation for trait method {trait_method_decl:?} on {raw_subject_ty:?} during monomorphization")
+    })?;
     let method_name = meta.name;
 
     // Find matching method declared inside `impl_decl`.
@@ -3630,13 +3643,13 @@ fn resolve_trait_method_target(
             if trailing_start < type_args.len() {
                 full_args.extend_from_slice(&type_args[trailing_start..]);
             }
-            return Some((target_method, full_args));
+            return Ok(Some((target_method, full_args)));
         }
-        return Some((target_method, impl_type_args));
+        return Ok(Some((target_method, impl_type_args)));
     }
 
     // Default trait method inherited from the trait itself: keep `trait_method_decl` and pass `type_args`.
-    Some((trait_method_decl, type_args.to_vec()))
+    Ok(Some((trait_method_decl, type_args.to_vec())))
 }
 
 #[derive(Clone, Copy)]
@@ -3915,7 +3928,7 @@ fn lower_reachable_mono_units(
         // Resolve trait method calls (`Trait.method`) to their concrete `impl` method target!
         let (target_decl, concrete_type_args, is_trait_redirect) =
             if let Some((impl_method, impl_args)) =
-                resolve_trait_method_target(pt, exec, key.decl, &orig_type_args)
+                resolve_trait_method_target(pt, exec, key.decl, &orig_type_args)?
             {
                 (impl_method, impl_args, impl_method != key.decl)
             } else {
@@ -4134,7 +4147,7 @@ fn lower_reachable_mono_units(
             for callee in &mut unit.callees {
                 let c_args = fcu.pool.term_slice(callee.type_args);
                 if let Some((impl_method, impl_args)) =
-                    resolve_trait_method_target(pt, exec, callee.decl, &c_args)
+                    resolve_trait_method_target(pt, exec, callee.decl, &c_args)?
                 {
                     if impl_method != callee.decl {
                         let args_slice = if impl_args.is_empty() {
@@ -4222,7 +4235,7 @@ fn lower_reachable_mono_units(
                 let synth_decl = DeclId(u32::MAX - 16 - synth_counter);
                 synth_counter += 1;
                 let (dg_unit, extra_callees, extra_drops) =
-                    synthesize_drop_glue_unit(&mut pt, exec, root, synth_decl);
+                    synthesize_drop_glue_unit(&mut pt, exec, root, synth_decl)?;
                 for callee in extra_callees {
                     worklist.enqueue_mono(&fcu.pool, callee);
                 }
@@ -4442,7 +4455,7 @@ fn synthesize_drop_glue_unit(
     exec: &FcuElabExecutor,
     root: DropGlueRoot,
     synth_decl: DeclId,
-) -> (IirUnit, Vec<MonoKey>, Vec<DropGlueRoot>) {
+) -> Result<(IirUnit, Vec<MonoKey>, Vec<DropGlueRoot>), String> {
     let fcu = pt.fcu;
     let (sym, link_digest) = fcu_iir::symbol::drop_symbol(fcu, &root);
     let ptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(root.ty));
@@ -4591,7 +4604,8 @@ fn synthesize_drop_glue_unit(
     // 1. If `root.ty` implements `Drop`, call `Drop.drop(self_ptr)` first (Flurry drops outer
     //    type before recursively dropping its fields!).
     if let Some(drop_tr) = fcu.protocols.drop_trait {
-        if let Some((impl_decl, impl_subst)) = select_impl_for_mono(pt, exec, drop_tr, root.ty, &[])
+        if let Some((impl_decl, impl_subst)) =
+            select_impl_for_mono(pt, exec, drop_tr, root.ty, &[])?
         {
             let mut drop_method_decl = None;
             for raw in 0..fcu.decls.decl_count() {
@@ -5837,7 +5851,7 @@ fn synthesize_drop_glue_unit(
     );
     unit.root = root_id;
     unit.recompute_hashes(fcu);
-    (unit, extra_callees, extra_drops)
+    Ok((unit, extra_callees, extra_drops))
 }
 
 fn term_needs_drop_shallow(fcu: &Fcu, tid: semantic_pool::ThreadId, ty: TermId) -> bool {
