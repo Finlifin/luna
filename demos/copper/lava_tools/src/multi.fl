@@ -1,0 +1,161 @@
+use silver_editor.{Editor, Selection}
+use std.prelude.*;
+
+-- Editor owns the visible primary selection. Secondary ranges only remain
+-- valid while both the revision and that primary selection still match.
+struct Multi {
+    ranges: Vec<Selection>,
+    primary: usize = 0usize,
+    revision: u64 = 0u64,
+}
+
+impl Multi {
+    fn new() -> Self = Multi { ranges: Vec<Selection>.new() }
+
+    fn active(*self, ed: *Editor) -> bool {
+        return false while self.ranges.is_empty() or self.revision.* != ed.revision();
+        let sel = ed.selection();
+        let expected = self.ranges[self.primary.*].*;
+        sel.start() == expected.start() and sel.end() == expected.end()
+    }
+
+    fn clear(*self) {
+        self.ranges.clear();
+        self.primary.* = 0usize;
+    }
+
+    fn activate(*self, ed: *Editor) {
+        let current = self.ranges[self.primary.*].*;
+        let _ = ed.select(current.anchor, current.caret);
+        self.revision.* = ed.revision();
+    }
+
+    fn includes(*self, span: Selection) -> bool {
+        let i = self.lower_bound(span.start());
+        if i > 0usize and self.ranges[i - 1usize].end() > span.start() {
+            return true;
+        }
+        return false while i == self.ranges.len();
+        let next = self.ranges[i].start();
+        next == span.start() or next < span.end()
+    }
+
+    fn lower_bound(*self, pos: usize) -> usize {
+        var lo = 0usize;
+        var hi = self.ranges.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize;
+            if self.ranges[mid].start() < pos {
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    fn add(*self, span: Selection) {
+        let i = self.lower_bound(span.start());
+        let _ = self.ranges.insert(i, span);
+        self.primary.* = i;
+    }
+
+    fn vertical(*self, ed: *Editor, up: bool) -> String {
+        let pos = ed.position();
+        return String.from_str("At buffer edge") while (up and pos.line == 0usize) or (not up and pos.line + 1usize >= ed.line_count());
+        let line = if up { pos.line - 1usize } else { pos.line + 1usize }
+        let at = ed.hit(line, pos.column);
+        let span = Selection { anchor: at, caret: at }
+        if not self.active(ed) {
+            self.clear();
+            self.add(ed.selection());
+        }
+        return String.from_str("Cursor already selected") while self.includes(span);
+        self.add(span);
+        self.activate(ed);
+        std.fmt.format("{} cursors", self.ranges.len())
+    }
+
+    fn select(*self, ed: *Editor, cmd: str) -> String {
+        let source = ed.contents();
+        let text = source.as_str();
+        let item = tokens.target(text, ed.selection());
+        let hits = tokens.find_all(text, item);
+        return String.from_str("No matches") while hits.is_empty();
+        if cmd == "MCSelectAll" {
+            self.ranges.* = hits;
+            self.primary.* = 0usize;
+            for i in 0usize..self.ranges.len() {
+                if self.ranges[i].start() == item.start() {
+                    self.primary.* = i;
+                    break;
+                }
+            }
+        } else {
+            if not self.active(ed) {
+                self.clear();
+                self.add(item);
+            }
+            var next: ?Selection = null;
+            for i in 0usize..hits.len() {
+                let hit = hits[i].*;
+                continue while self.includes(hit);
+                if next.is_none() or hit.start() > item.start() {
+                    next = hit;
+                }
+                break while hit.start() > item.start();
+            }
+            if next is span? do {
+                if cmd == "MCSkip" {
+                    let _ = self.ranges.remove(self.primary.*);
+                }
+                self.add(span);
+            }
+        }
+        self.activate(ed);
+        std.fmt.format("{} selections", self.ranges.len())
+    }
+
+    fn insert(*self, ed: *Editor, value: str) -> bool
+    where
+        outcomes modify(self) and kill(self.ranges.live_view()) and ed.edit_effect() and read(value)
+    {
+        if not self.active(ed) {
+            self.clear();
+            return false;
+        }
+        if value.is_empty() {
+            var selected = false;
+            for i in 0usize..self.ranges.len() {
+                if not self.ranges[i].empty() {
+                    selected = true;
+                    break;
+                }
+            }
+            return true while not selected;
+        }
+        ed.replace_ranges(self.ranges.as_slice(), value)! {
+            _ => return false,
+        }
+        -- Deleting adjacent selections can collapse several cursors into
+        -- the same byte. Keep a single cursor there for the next keystroke.
+        var removed = 0usize;
+        var kept = 0usize;
+        let primary = self.primary.*;
+        for i in 0usize..self.ranges.len() {
+            let item = self.ranges[i].*;
+            let pos = item.start() - removed + (i + 1usize) * value.len();
+            removed += item.end() - item.start();
+            if kept == 0usize or self.ranges[kept - 1usize].caret.* != pos {
+                self.ranges[kept].* = Selection { anchor: pos, caret: pos }
+                kept += 1usize;
+            }
+            if i == primary {
+                self.primary.* = kept - 1usize;
+            }
+        }
+        self.ranges.truncate(kept);
+        self.activate(ed);
+        true
+    }
+}

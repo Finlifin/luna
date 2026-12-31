@@ -1,0 +1,314 @@
+use actions.Operation;
+use catalog.{LIMIT, absolute, children, parent, sort}
+use copper_input.{Event, Key}
+use picker.{Choice, Mode, Picker}
+use std.prelude.*;
+
+fn common(lhs: str, rhs: str) -> usize {
+    let n = lhs.byte_length().min(rhs.byte_length());
+    for i in 0u64..n {
+        return lhs.floor_char_boundary(i).as(usize) while lhs.byte(i) != rhs.byte(i);
+    }
+    n.as(usize)
+}
+
+impl:navigation Picker {
+    fn choose(*self) -> Choice {
+        return Choice.stay while self.mode.* == Mode.grep and self.query().trim().is_empty();
+        while self.pending() and self.hits.is_empty() {
+            self.advance();
+        }
+        let index? = self.selected() else { return Choice.stay; }
+        return Choice.pick(index) while self.mode.* == Mode.list;
+        let row = self.items.get_ref(index).unwrap();
+        let path = String.from_str(row.path.as_str());
+        let line = row.line.*;
+        return Choice.open(path, line) while not row.folder.*;
+        if self.mode.* == Mode.tree {
+            self.toggle(index);
+        } else {
+            self.visit(path.as_str(), "");
+        }
+        Choice.stay
+    }
+
+    fn visit(*self, path: str, select: str) {
+        self.past.push(String.from_str(self.root.as_str()));
+        self.future.clear();
+        self.browse(path, select);
+    }
+
+    fn up(*self) {
+        if self.mode.* == Mode.tree {
+            let index? = self.selected() else { return; }
+            if self.items[index].expanded.* {
+                self.toggle(index);
+                return;
+            }
+            let depth = self.items[index].depth.*;
+            while self.cursor.* > 0usize and depth > 0usize {
+                self.cursor.* -= 1usize;
+                let current? = self.selected() else { break; }
+                break while self.items[current].depth.* < depth;
+            }
+            return;
+        }
+        let current = String.from_str(self.root.as_str());
+        let dir = parent(current.as_str());
+        if dir != current.as_str() {
+            self.visit(dir, current.as_str());
+        }
+    }
+
+    -- Splice the whole subtree in linear time, preserving the order of siblings.
+    fn toggle(*self, index: usize) {
+        let level = self.items[index].depth.*;
+        let path = String.from_str(self.items[index].path.as_str());
+        let next = index + 1usize;
+        if self.items[index].expanded.* {
+            self.items[index].expanded.* = false;
+            var end = next;
+            while end < self.items.len() and self.items[end].depth.* > level {
+                end += 1usize;
+            }
+            let length = self.items.len();
+            self.items.as_slice().slice(next, length).unwrap().rotate_left(end - next);
+            self.items.truncate(length - (end - next));
+        } else {
+            let capacity = LIMIT.saturating_sub(self.items.len());
+            var sub = children(path.as_str(), self.hidden.*, false, level + 1usize, capacity)! {
+                _ => {
+                    self.warning.* = String.from_str("Cannot read directory");
+                    return;
+                },
+            }
+            self.items[index].expanded.* = true;
+            let length = sub.len();
+            self.items.append(sub.ref);
+            self.items.as_slice().slice(next, self.items.len()).unwrap().rotate_right(length);
+        }
+        self.change_query("");
+        self.filtering.* = false;
+        self.cursor.* = index;
+    }
+
+    fn step(*self, forward: bool, amount: usize) {
+        let n = self.count();
+        return while n < 2usize;
+        let wrap = self.mode.* == Mode.list or self.mode.* == Mode.files or self.mode.* == Mode.grep;
+        self.cursor.* = when {
+            wrap and forward and self.cursor.* + 1usize == n => 0usize,
+            wrap and not forward and self.cursor.* == 0usize => n - 1usize,
+            forward => (self.cursor.* + amount).min(n - 1usize),
+            else => self.cursor.*.saturating_sub(amount),
+        }
+    }
+
+    fn complete(*self) {
+        let index? = self.selected() else { return; }
+        let current = self.items[index].label.as_str();
+        if self.mode.* == Mode.grep {
+            let from = self.items[index].snippet_at.*.as(u64);
+            let snippet = String.from_str(current.slice(from, current.byte_length()).unwrap());
+            self.change_query(snippet.as_str());
+            return;
+        }
+        let target = String.from_str(current);
+        var value = String.from_str(target.as_str());
+        for i in 0usize..self.count() {
+            let other = self.hits[i].index.*;
+            let cut = common(value.as_str(), self.items[other].label.as_str());
+            let _ = value.truncate(cut);
+            break while value.len() <= self.line.text.len();
+        }
+        if not self.line.text.is_empty() and value.len() > self.line.text.len() and value.starts_with(self.query()) {
+            self.change_query(value.as_str());
+        } else if not target.equals_str(self.query()) {
+            self.change_query(target.as_str());
+        }
+    }
+
+    -- Follow path components only inside the current root. Reuse any open
+    -- branches and expand just the ancestors of the requested entry.
+    pub fn tree_reveal(*self, path: str)
+    where
+        outcomes self.update_effect() and read(path)
+    {
+        return while self.mode.* != Mode.tree or path.is_empty();
+        let full = absolute(path);
+        let target = full.as_str();
+        return while not target.starts_with(self.root.as_str());
+        if not self.line.text.is_empty() {
+            self.change_query("");
+        }
+        self.filtering.* = false;
+        var i = 0usize;
+        while i < self.items.len() {
+            let here = self.items[i].path.as_str();
+            if target == here {
+                self.cursor.* = i;
+                return;
+            }
+            if self.items[i].folder.* and not self.items[i].expanded.* {
+                if target.strip_prefix(here) is rest? do {
+                    if rest.starts_with("/") {
+                        self.toggle(i);
+                    }
+                }
+            }
+            i += 1usize;
+        }
+    }
+
+    fn reload(*self) {
+        let root = String.from_str(self.root.as_str());
+        let selected = if self.selected() is index? do { String.from_str(self.items[index].path.as_str()) } else { String.new() }
+        self.browse(root.as_str(), selected.as_str());
+        self.tree_reveal(selected.as_str());
+    }
+
+    fn ranger(*self, e: Event) -> Choice {
+        let prior = self.chord.*;
+        self.chord.* = null;
+        if prior == 'o' {
+            if e.is_char('r') {
+                self.reverse.* = not self.reverse.*;
+            } else {
+                return Choice.stay while not e.is_char('n') and not e.is_char('s') and not e.is_char('e');
+                self.sort_key.* = e.ch;
+            }
+            let index? = self.selected() else { return Choice.stay; }
+            let path = String.from_str(self.items[index].path.as_str());
+            sort(self.items, self.sort_key.*, self.reverse.*);
+            self.refresh();
+            for i in 0usize..self.items.len() {
+                if self.items[i].path.equals_str(path.as_str()) {
+                    self.cursor.* = i;
+                    break;
+                }
+            }
+            return Choice.stay;
+        }
+        if prior == 'g' {
+            when {
+                e.is_char('g') => self.cursor.* = 0usize,
+                e.is_char('r') => self.visit("/", ""),
+                e.is_char('p') => {
+                    let path = String.from_str(self.home.as_str());
+                    self.visit(path.as_str(), "");
+                },
+                e.is_char('h') => {
+                    let home = std.env.env_var("HOME")! {
+                        _ => return Choice.stay,
+                    }
+                    self.visit(home.as_str(), "");
+                },
+                e.is_char('R') => self.reload(),
+                else => {},
+            }
+            return Choice.stay;
+        }
+        when {
+            self.file_keys(e, prior) => {},
+            e.is_char('q') => return Choice.cancel,
+            e.is_char('j') => self.step(true, 1usize),
+            e.is_char('k') => self.step(false, 1usize),
+            e.is_char('h') and prior != 'z'
+                or e.is_char('-')
+                or e.key == Key.left
+                or self.mode.* == Mode.tree and e.key == Key.backspace => self.up(),
+            e.is_char('l') or e.key == Key.right or self.mode.* == Mode.tree and e.is_char('o') => return self.choose(),
+            e.is_char('G') => self.cursor.* = self.count().saturating_sub(1usize),
+            e.is_char('g')
+                or e.is_char('z')
+                or e.is_char('u')
+                or e.is_char('o') and self.mode.* == Mode.directory
+                or e.is_char('m') and prior != 'm' => self.chord.* = e.ch,
+            e.is_char('H') and self.mode.* == Mode.directory => {
+                let dest? = self.past.pop() else { return Choice.stay; }
+                self.future.push(String.from_str(self.root.as_str()));
+                self.browse(dest.as_str(), "");
+            },
+            e.is_char('L') and self.mode.* == Mode.directory => {
+                let dest? = self.future.pop() else { return Choice.stay; }
+                self.past.push(String.from_str(self.root.as_str()));
+                self.browse(dest.as_str(), "");
+            },
+            e.is_char('r') or e.is_char('R') => self.reload(),
+            e.is_char('.') or self.mode.* == Mode.tree and e.is_char('H') or (prior == 'z' and e.is_char('h')) => {
+                self.hidden.* = not self.hidden.*;
+                self.reload();
+            },
+            e.is_char('/') or prior == 'z' and e.is_char('f') => self.filtering.* = true,
+            e.is_char(' ') or e.is_char('t') or prior == 'm' and e.is_char('m') => {
+                let index? = self.selected() else { return Choice.stay; }
+                self.items[index].marked.* = not self.items[index].marked.*;
+                self.step(true, 1usize);
+            },
+            e.is_char('v') or e.is_char('U') => {
+                for i in 0usize..self.items.len() {
+                    self.items[i].marked.* = e.is_char('v') and prior != 'u' and not self.items[i].marked.*;
+                }
+            },
+            e.key == Key.tab or prior == 'z' and e.is_char('p') => {
+                self.single.* = not self.single.*;
+            },
+            else => {},
+        }
+        Choice.stay
+    }
+
+    pub fn handle(*self, e: Event) -> Choice
+    where
+        outcomes self.update_effect()
+    {
+        if self.operation.* != Operation.idle {
+            self.answer(e);
+            return Choice.stay;
+        }
+        let browser = self.mode.* == Mode.directory or self.mode.* == Mode.tree;
+        let navigating = browser and not self.filtering.*;
+        let empty_list = self.mode.* == Mode.list and self.line.text.is_empty();
+        if
+            e.key == Key.escape
+                or e.control('g')
+                or e.control('[')
+                or e.control('d')
+                or navigating and e.control('c')
+                or self.mode.* == Mode.tree and e.control('w')
+        {
+            if browser and self.filtering.* {
+                self.change_query("");
+                self.filtering.* = false;
+                return Choice.stay;
+            }
+            return Choice.cancel;
+        }
+        when {
+            e.key == Key.enter or e.control('m') => return self.choose(),
+            e.key == Key.down or e.key == Key.wheel_down or e.control('n') or e.meta_key('n') or e.control('j') => self.step(true, 1usize),
+            e.key == Key.up
+                or e.key == Key.wheel_up
+                or e.control('p')
+                or e.meta_key('p')
+                or e.control('k')
+                or e.key == Key.tab and e.shift => self.step(false, 1usize),
+            e.key == Key.page_up or navigating and e.control('b') => self.step(false, self.rows.*.max(1usize)),
+            e.key == Key.page_down or navigating and e.control('f') => self.step(true, self.rows.*.max(1usize)),
+            e.key == Key.home and (navigating or empty_list) => self.cursor.* = 0usize,
+            e.key == Key.end and (navigating or empty_list) => self.cursor.* = self.count().saturating_sub(1usize),
+            e.key == Key.click and e.button == 1usize => {
+                return Choice.stay while e.x < self.list_x.* or e.x >= self.list_x.* + self.list_w.*;
+                return Choice.stay while e.y < self.list_y.* or e.y >= self.list_y.* + self.rows.*;
+                let target = self.first.* + e.y - self.list_y.*;
+                return Choice.stay while target >= self.count();
+                self.cursor.* = target;
+                return self.choose();
+            },
+            browser and not self.filtering.* => return self.ranger(e),
+            e.key == Key.tab => self.complete(),
+            else => self.edit_query(e),
+        }
+        Choice.stay
+    }
+}

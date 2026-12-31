@@ -1,0 +1,275 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_tui.{Event, Frame, Gesture, Key, Rect, Screen, VirtualWindow, label, region, vbox}
+use lava_view.Palette;
+use lava_windows.Pane;
+use model.{Lava, Offset, Panel}
+use std.prelude.*;
+
+fn offset(a: *Lava, id: usize, buffer: usize) -> usize {
+    for i in 0usize..a.offsets.len() {
+        if a.offsets[i].id.* == id {
+            if a.offsets[i].buffer.* != buffer {
+                a.offsets[i].* = Offset { id: id, buffer: buffer }
+            }
+            return i;
+        }
+    }
+    let index = a.offsets.len();
+    a.offsets.push(Offset { id: id, buffer: buffer });
+    index
+}
+
+fn editor(a: *Lava, screen: *Screen, p: Palette, pane: Pane) {
+    let r = pane.rect;
+    return while r.is_empty();
+    let preview = pane.active and (a.panel.* == Panel.buffers or a.preview.*.is_some());
+    let index = if preview { a.preview.*.unwrap_or(a.picker.selected().unwrap_or(pane.buffer)) } else { pane.buffer }
+    let slot = offset(a, pane.id, pane.buffer);
+    let b? = a.ws.buffer(index) else { return; }
+    if pane.active and not preview {
+        b.editing.page_rows.* = r.h.saturating_sub(1usize).max(1usize);
+    }
+    let folding = a.registry.active("fold");
+    if folding {
+        b.sync_folds();
+    }
+    let doc = b.editing.editor;
+    let cursor = lava_view.Cursor.read(doc, pane.saved);
+    let pos = cursor.position;
+    let v = a.offsets[slot];
+    let rows = r.h.saturating_sub(1usize);
+    var window = VirtualWindow.new(doc.line_count(), rows, v.top.*);
+    if folding {
+        let folds = b.folds.closed;
+        window = VirtualWindow.new(lava_view.fold_row(folds, doc.line_count()), rows, lava_view.fold_row(folds, v.top.*));
+        window.ref.reveal(lava_view.fold_row(folds, pos.line));
+        window.first = lava_view.fold_line(folds, window.first);
+    } else {
+        window.ref.reveal(pos.line);
+    }
+    let bounds = b.editing.limits();
+    if bounds.start() != 0usize {
+        window.first = window.first.max(doc.position_at(bounds.start()).unwrap().line);
+    }
+    if pane.active and not preview {
+        b.editing.page_top.* = window.first;
+        let y = if folding {
+            lava_view.fold_row(b.folds.closed, pos.line).saturating_sub(lava_view.fold_row(b.folds.closed, window.first))
+        } else {
+            pos.line.saturating_sub(window.first)
+        }
+        a.caret_row.* = r.y + y;
+    }
+    if folding {
+        b.fold_signs(window.first, rows);
+    }
+    let w = r.w.saturating_sub(lava_view.gutter(doc)).max(1usize);
+    let left = v.left.*.min(pos.column).max((pos.column + 1usize).saturating_sub(w));
+    if not preview {
+        v.top.* = window.first;
+        v.left.* = left;
+    }
+    let search = a.panel.* == Panel.prompt and (a.marker.* == '/' or a.marker.* == '?');
+    let query = if search { a.prompt.value() } else { a.query.as_str() }
+    let mode = if a.panel.* == Panel.prompt { "COMMAND" } else { b.editing.label() }
+    let selections = if pane.active { b.snippets.selections(doc) } else { null }
+    var extra = String.new();
+    if b.editing.recording() is reg? do {
+        extra = std.fmt.format("[REC @{}] ", reg);
+    }
+    if selections is ranges? do {
+        extra.push_str(std.fmt.format("[{} cursors] ", ranges.len()).as_str());
+    }
+    if a.lsp.running.* and b.is_file() {
+        extra.push_str(if a.lsp.waiting.* { "[LSP …]" } else { "[LSP]" });
+    }
+    if pane.active and not preview and a.segments.enabled.* and a.registry.active("lualine") {
+        lualine.badges(a, extra.ref);
+    }
+    lava_view
+        .pane(
+            screen,
+            r,
+            p,
+            doc,
+            b.path.as_str(),
+            mode,
+            pane.active,
+            window.first,
+            left,
+            .query = query,
+            .ranges = selections,
+            .extra = extra.as_str(),
+            .view_cursor = cursor,
+            .narrowed = bounds,
+            .relative_numbers = a.settings.relative.*,
+            .indent_guides = a.settings.guides.*,
+            .colorizer = a.swatches.* and a.registry.active("colorizer"),
+            .rainbow = a.rainbow.* and a.registry.active("colorizer"),
+            .syntax_highlighting = a.highlighting.*,
+            .folds = if folding { b.folds.closed } else { null },
+            .fold_signs = if folding { b.folds.signs } else { null },
+        );
+    if pane.active and not preview {
+        git_tools.signs(a, screen, r, p, window.first);
+    }
+}
+
+fn bar(a: *Lava, screen: *Screen, p: Palette, r: Rect) {
+    let tabs = a.ws.tab_count() > 1usize;
+    var names = if tabs { a.ws.tab_names() } else { a.ws.titles() }
+    let index = if tabs { a.ws.tab_index() } else { a.ws.index() }
+    lava_view.tabs(screen, r, p, names.ref, index);
+}
+
+fn paint(a: *Lava, frame: *Frame, screen: *Screen) {
+    a.caret_row.* = null;
+    let p = Palette.at(a.theme.read());
+    let area = a.shell.available(Rect.new(0usize, 0usize, screen.width(), screen.height()));
+    if area.is_empty() {
+        a.shell.draw(screen, p.ui());
+        overseer.draw(a, screen, p.ui());
+        return;
+    }
+    let w = area.w;
+    let h = area.h;
+    let show_tabs = not a.dashboard.* and not a.session.zen.* and h >= 4usize and (a.ws.count() > 1usize or a.ws.tab_count() > 1usize);
+    let head = if show_tabs { 1usize } else { 0usize }
+    -- Keep the mounted widget tree across input, animation and resize.
+    -- The screen alternates between two pages so both need the current tree.
+    if a.mounted_theme.*.is_none() or a.mounted_theme.*.unwrap() != a.theme.read() {
+        let root = vbox {
+            region { 1usize, grow: 1usize },
+            label { a.echo.as_str(), tag: 2usize, style: p.muted, height: 1usize },
+        }
+        a.layout.present(screen, area, root, p.ui());
+        a.mounted_theme.* = a.theme.read();
+    } else {
+        a.layout.resize(area);
+        let _ = a.layout.bind(2usize, a.echo.as_str());
+        a.layout.repaint(screen);
+    }
+    let body = a.layout.bounds(1usize).unwrap_or(area);
+    a.tabbar.* = Rect.new(0usize, 0usize, w, head);
+    if show_tabs {
+        bar(a, screen, p, a.tabbar.*);
+    }
+    let tabs_open = a.tablist.visible.* and a.registry.active("tablist");
+    let side = when {
+        a.tree_open.* => (w / 3usize).min(36usize),
+        tabs_open => (w / 3usize).min(28usize),
+        else => 0usize,
+    }
+    let pad = if a.session.zen.* { (w - side).saturating_sub(90usize) / 2usize } else { 0usize }
+    let rect = Rect.new(side + pad, head, w - side - pad * 2usize, body.h.saturating_sub(head));
+    a.content.* = rect;
+    if a.tree_open.* {
+        a.tree.draw(screen, Rect.new(0usize, head, side, rect.h), p.ui());
+    } else if tabs_open {
+        tablist.draw(a, screen, Rect.new(0usize, head, side, rect.h), p);
+    }
+    if a.dashboard.* and a.preview.*.is_none() and a.panel.* != Panel.buffers {
+        lava_view
+            .welcome(
+                screen,
+                rect,
+                p,
+                .workspace = a.root.as_str(),
+                .recent = a.session.recent,
+                .selected = a.choice.*,
+                .extensions = a.registry.active_count(),
+            );
+    } else {
+        screen.fill(rect, p.panel);
+        a.panes.* = a.ws.layout(rect);
+        for i in 0usize..a.panes.len() {
+            editor(a, screen, p, a.panes[i].*);
+        }
+    }
+    noice.draw(a, screen, body, p, .avoid_y = a.caret_row.*);
+    flash.draw(a, screen, body, p);
+    a.panel.* match {
+        .edit or .tree or .confirm => {
+            if not a.prefix.is_empty() {
+                a.which.draw(screen, body, p);
+            }
+        },
+        .git => git_tools.draw(a, screen, body, p),
+        .hover => lsp_view.draw(a, screen, body, p),
+        .prompt => a.prompt.draw(screen, area, p.ui()),
+        _ => {
+            let t = frame.clock.progress(frame.now.*);
+            let rise = ((1.0f32 - t) * 2.0f32).as(usize).min(h / 3usize);
+            a.picker.draw(screen, Rect.new(0usize, rise, w, h - rise), p.ui());
+        },
+    }
+    spectre.draw(a, screen, area, p.ui());
+    a.shell.draw(screen, p.ui());
+    overseer.draw(a, screen, p.ui());
+}
+
+fn mouse(a: *Lava, e: Event, gesture: *Gesture) -> bool {
+    if e.key == Key.release {
+        a.ws.end_drag();
+        a.dragging.* = false;
+        a.selecting.* = false;
+        return true;
+    }
+    if e.key == Key.click and a.tabbar.*.contains(e.x, e.y) {
+        let tabs = a.ws.tab_count() > 1usize;
+        var names = if tabs { a.ws.tab_names() } else { a.ws.titles() }
+        let index = if tabs { a.ws.tab_index() } else { a.ws.index() }
+        if lava_view.tab_at(a.tabbar.*, names.ref, index, e.x) is i? do {
+            if tabs {
+                a.ws.select_tab(i);
+            } else {
+                a.ws.switch_to(i);
+            }
+        }
+        return true;
+    }
+    let wheel = e.key == Key.wheel_up or e.key == Key.wheel_down;
+    return false while not wheel and e.key != Key.click and e.key != Key.drag;
+    return true while a.dashboard.*;
+    if gesture.pressed.* {
+        a.dragging.* = a.ws.begin_drag(e.x, e.y);
+    }
+    if a.dragging.* and gesture.active.* {
+        let _ = a.ws.drag(gesture.x.*, gesture.y.*);
+        return true;
+    }
+    for i in 0usize..a.panes.len() {
+        let pane = a.panes[i].*;
+        let r = pane.rect;
+        continue while not r.contains(e.x, e.y);
+        if e.key == Key.drag and (not pane.active or not a.selecting.*) {
+            return true;
+        }
+        a.ws.activate(pane.id);
+        let slot = offset(a, pane.id, a.ws.index());
+        let v = a.offsets[slot].*;
+        let doc = a.ws.active().editing.editor;
+        let folding = a.registry.active("fold");
+        let folds = a.ws.active().folds.closed;
+        if wheel {
+            let pos = doc.position();
+            let row = if folding { lava_view.fold_row(folds, pos.line) } else { pos.line }
+            let line = if e.key == Key.wheel_up { row.saturating_sub(3usize) } else { row + 3usize }
+            a.jump(if folding { lava_view.fold_line(folds, line) } else { line }, pos.column);
+        } else {
+            let hit = if folding { lava_view.fold_line(folds, lava_view.fold_row(folds, v.top) + e.y - r.y) } else { v.top + e.y - r.y }
+            let line = hit.min(doc.line_count().saturating_sub(1usize));
+            if e.key == Key.click and folding and e.x == r.x and hit < doc.line_count() {
+                a.jump(line, 0usize);
+                a.echo.* = a.ws.active().fold("FoldToggle", "");
+                return true;
+            }
+            let column = v.left + (e.x - r.x).saturating_sub(lava_view.gutter(doc));
+            let _ = doc.move_to(doc.hit(line, column), e.shift or e.key == Key.drag);
+            a.selecting.* = true;
+        }
+        break;
+    }
+    true
+}

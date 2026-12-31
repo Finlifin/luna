@@ -1,0 +1,38 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+mod dsl;
+mod bindings;
+mod layout;
+mod mounting;
+mod viewport;
+mod tests;
+
+pub use bindings.{BindingSet, TextFn}
+pub use dsl.{
+    Component,
+    Props,
+    Role,
+    Theme,
+    UiChildren,
+    UiNode,
+    WidgetProps,
+    button,
+    each,
+    grid,
+    hbox,
+    label,
+    localized,
+    overlay,
+    panel,
+    progress,
+    region,
+    show_if,
+    spacer,
+    stack,
+    theme_ctx,
+    vbox,
+}
+pub use mounting.{Mount, MountErr, SemanticNode}
+
+pub use silver_i18n.{FormatArg, LocaleCtx, LocaleTag, MessageCatalog, MessageKey, locale_ctx, translate, translate_plain}
+pub use viewport.VirtualWindow;

@@ -433,6 +433,12 @@ Flurry 语言规范与六个内置 sysroot 包协同演进；除 `std` 外，其
 | [0021](proposal/0021-attribute-evaluation-and-consumption.md) | 属性只求值一次，编译阶段共享检查结果 | 讨论稿 |
 | [0022](proposal/0022-checked-comptime-purity.md) | 检查 comptime 函数的纯度 | 讨论稿 |
 
+### 实验特性区
+
+| 提案 | 主题 | 状态 |
+|---|---|---|
+| [0023](proposal/0023-bounded-cubic-inference-and-runtime-refinements.md) | 有限三次多项式自动推理与运行时精化类型 | 待作者审批 · 仅设计 · 未启用 |
+
 ---
 
 ## FCU 编译器架构分卷索引

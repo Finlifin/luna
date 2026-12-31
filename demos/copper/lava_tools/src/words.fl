@@ -1,0 +1,170 @@
+use change.{interval, splice}
+use language.{keywords, mode}
+use silver_editor.{Editor, Selection}
+use std.prelude.*;
+
+fn ident(ch: char) -> bool = ch == '_' or ch.is_alphanumeric();
+
+fn prefix_span(ed: *Editor) -> Selection {
+    let row = ed.cursor_line();
+    let base = ed.line_start(row).unwrap();
+    let source = ed.line(row).unwrap();
+    let text = source.as_str();
+    let end = (ed.selection().caret - base).min(text.len());
+    var start = end;
+    while start > 0usize {
+        let prev = text.floor_char_boundary(start.as(u64) - 1u64);
+        let (ch, _)? = builtin.text.decode_utf8_char(text, prev) else { break; }
+        break while not ident(ch);
+        start = prev.as(usize);
+    }
+    Selection { anchor: base + start, caret: base + end }
+}
+
+fn add(words: *Vec<String>, value: str, prefix: str) {
+    return while value.is_empty() or value.len() <= prefix.len() or not value.starts_with(prefix);
+    for i in 0usize..words.len() {
+        return while words[i].equals_str(value);
+    }
+    words.push(String.from_str(value));
+}
+
+-- Bound the popup and prefer the nearest preceding definitions. Scanning
+-- lines in widening rings avoids a second copy of a large document.
+fn collect(words: *Vec<String>, row: str, prefix: str) {
+    var start = 0usize;
+    for (offset, ch) in row.char_indices() {
+        if not ident(ch) {
+            let at = offset.as(usize);
+            add(words, interval(row, start, at), prefix);
+            return while words.len() >= 100usize;
+            start = row.ceil_char_boundary(offset + 1u64).as(usize);
+        }
+    }
+    add(words, interval(row, start, row.len()), prefix);
+}
+
+pub fn complete(ed: *Editor) -> Vec<String> {
+    let line = ed.cursor_line();
+    let first = ed.line_start(line).unwrap();
+    let span = prefix_span(ed);
+    let current = ed.line(line).unwrap();
+    let prefix = interval(current.as_str(), span.start() - first, span.end() - first);
+    var words = Vec<String>.new();
+    let limit = ed.line_count();
+    for offset in 0usize..limit.max(1usize) {
+        break while words.len() >= 100usize or (offset > line and line + offset >= limit);
+        if offset <= line {
+            let text = ed.line(line - offset).unwrap();
+            collect(words.ref, text.as_str(), prefix);
+        }
+        if offset != 0usize and line + offset < limit and words.len() < 100usize {
+            let text = ed.line(line + offset).unwrap();
+            collect(words.ref, text.as_str(), prefix);
+        }
+    }
+    words
+}
+
+pub fn accept(ed: *Editor, candidate: str) -> bool
+where
+    outcomes ed.edit_effect() and read(candidate)
+{
+    return false while candidate.is_empty();
+    let span = prefix_span(ed);
+    let source = ed.line(ed.cursor_line()).unwrap();
+    let first = ed.line_start(ed.cursor_line()).unwrap();
+    let prefix = interval(source.as_str(), span.start() - first, span.end() - first);
+    return false while candidate.len() <= prefix.len() or not candidate.starts_with(prefix);
+    splice(ed, span, candidate)
+}
+
+pub fn complete_for(ed: *Editor, path: str) -> Vec<String> {
+    if path_prefix(ed, path) is context? do {
+        if paths(context.ref) is matches_path? do {
+            return matches_path;
+        }
+    }
+    var result = complete(ed);
+    let row = ed.cursor_line();
+    let source = ed.line(row).unwrap();
+    let base = ed.line_start(row).unwrap();
+    let span = prefix_span(ed);
+    let prefix = interval(source.as_str(), span.start() - base, span.end() - base);
+    if not prefix.is_empty() {
+        for key in snips.snippets(path) {
+            break while result.len() >= 100usize;
+            add(result.ref, key.as_str(), prefix);
+        }
+    }
+    for value in keywords(mode(path)).split_ascii_whitespace() {
+        break while result.len() >= 100usize;
+        add(result.ref, value, prefix);
+    }
+    result
+}
+
+pub fn accept_for(ed: *Editor, candidate: str, path: str) -> bool
+where
+    outcomes ed.edit_effect() and read(candidate, path)
+{
+    if path_prefix(ed, path) is context? do {
+        if candidate.starts_with(context.leaf.as_str()) and candidate.len() > context.leaf.len() {
+            return splice(ed, context.span, candidate);
+        }
+    }
+    accept(ed, candidate)
+}
+
+struct PathPrefix {
+    path: String,
+    leaf: String,
+    span: Selection,
+}
+
+fn path_prefix(ed: *Editor, path: str) -> ?PathPrefix {
+    let row = ed.cursor_line();
+    let source = ed.line(row).unwrap();
+    let first = ed.line_start(row).unwrap();
+    let end = (ed.selection().caret - first).min(source.len());
+    let text = interval(source.as_str(), 0usize, end);
+    var start = 0usize;
+    for (at, ch) in text.char_indices() {
+        ch match {
+            ' ' or '\t' or '"' or '\x{27}' or '\x{60}' or '(' or ')' or '[' or ']' or '{' or '}' or '<' or '>' or ':' or ';' or ',' or '=' => {
+                start = at.as(usize) + 1usize;
+            },
+            _ => {},
+        }
+    }
+    let token = interval(text, start, end);
+    return null while token.starts_with("//") or token.starts_with("/*");
+    let (folder, leaf)? = token.rsplit_once("/") else { return null; }
+    let (base, _) = path.rsplit_once("/").unwrap_or((".", ""));
+    let directory = if token.starts_with("/") { std.fmt.format("{}/", folder) } else { std.fmt.format("{}/{}/", base, folder) }
+    PathPrefix { path: directory, leaf: String.from_str(leaf), span: Selection { anchor: first + end - leaf.len(), caret: first + end } }
+}
+
+fn paths(prefix: *PathPrefix) -> ?Vec<String> {
+    var entries = std.fs.open_read_dir(prefix.path.as_str())! {
+        _ => return null,
+    }
+    let leaf = prefix.leaf.as_str();
+    var out = Vec<String>.new();
+    while out.len() < 100usize {
+        let result? = entries.next_entry() else { break; }
+        let entry = result! {
+            _ => break,
+        }
+        let name = entry.file_name()! {
+            _ => continue,
+        }
+        continue while not name.starts_with(leaf) or name == "." or name == ".." or (name.starts_with(".") and not leaf.starts_with("."));
+        if entry.is_dir() {
+            out.push(std.fmt.format("{}/", name));
+        } else if name != leaf {
+            out.push(String.from_str(name));
+        }
+    }
+    out
+}

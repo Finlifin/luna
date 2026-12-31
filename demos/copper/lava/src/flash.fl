@@ -1,0 +1,633 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_tui.{Event, Frame, Key, Rect, Screen, Style}
+use lava_core.catalog.Document;
+use lava_core.{Plugin, Registrar, RegistryErr}
+use lava_edit.Mode;
+use lava_view.Palette;
+use meta;
+use model.Lava;
+use silver_editor.{Editor, Selection, cluster_end, cluster_width}
+use std.prelude.*;
+
+struct Flash {}
+
+impl Plugin for Flash {
+    pure comptime fn name() -> str = "flash";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("Flash", "Jump to a labelled match in the active pane", .aliases = "flash flash-jump", .keys = "gs")!;
+        r.host("FlashTreesitter", "Select a labelled structural span", .aliases = "flash-treesitter", .keys = "gS")!;
+    }
+}
+
+const LABELS: str = "asdfghjklqwertyuiopzxcvbnmASDFGHJKLQWERTYUIOPZXCVBNM";
+
+struct Bounds {
+    area: Rect,
+    top: usize,
+    left: usize,
+}
+
+derive Clone, Copy, Eq for Bounds;
+
+fn bounds(a: *Lava, fallback: Rect) -> Bounds {
+    let editing = a.ws.active().editing;
+    var pane = fallback;
+    for i in 0usize..a.panes.len() {
+        if a.panes[i].active.* {
+            pane = a.panes[i].rect.*;
+            break;
+        }
+    }
+    let gutter = lava_view.gutter(editing.editor).min(pane.w);
+    var left = 0usize;
+    for i in 0usize..a.offsets.len() {
+        let offset = a.offsets[i].*;
+        if offset.id == a.ws.pane_id() and offset.buffer == a.ws.index() {
+            left = offset.left;
+            break;
+        }
+    }
+    Bounds {
+        area: Rect.new(pane.x + gutter, pane.y, pane.w - gutter, pane.h.saturating_sub(1usize)),
+        top: editing.page_top.*,
+        left: left,
+    }
+}
+
+-- Jump targets address inclusive grapheme clusters, matching Visual mode.
+-- The preview keeps the original rope byte and terminal coordinates for each
+-- cluster, so labels do not drift at tabs, combining characters or emoji.
+struct Point {
+    byte: usize,
+    x: usize,
+    y: usize,
+    width: usize,
+    ch: char,
+    offset: usize,
+    length: usize,
+}
+
+derive Clone, Copy for Point;
+
+enum Kind {
+    identifier,
+    string_content,
+    string,
+    block,
+    paren_expr,
+    bracket_expr,
+    statement,
+    hit
+}
+
+derive Clone, Copy for Kind;
+
+impl Kind {
+    fn name(self) -> str =
+        self match {
+            .identifier => "identifier",
+            .string_content => "string content",
+            .string => "string",
+            .block => "block",
+            .paren_expr => "parentheses",
+            .bracket_expr => "brackets",
+            .statement => "statement",
+            .hit => "match",
+        }
+}
+
+struct Target {
+    start: usize,
+    end: usize,
+    kind: Kind,
+    label: ?char = null,
+}
+
+derive Clone, Copy for Target;
+
+struct Jump {
+    active: bool = false,
+    structural: bool = false,
+    query: String = String.new(),
+    text: String = String.new(),
+    points: Vec<Point> = Vec<Point>.new(),
+    targets: Vec<Target> = Vec<Target>.new(),
+    view: ?Bounds = null,
+    buffer: usize = 0usize,
+    revision: u64 = 0u64,
+}
+
+fn lower(text: str) -> String {
+    var folded = String.new();
+    for ch in text.chars() {
+        folded.push_char(ch.to_ascii_lowercase());
+    }
+    folded
+}
+
+impl Jump {
+    fn project(*self, ed: *Editor, limits: Selection, view: Bounds) {
+        self.view.* = view;
+        self.text.clear();
+        self.points.clear();
+        self.targets.clear();
+        let r = view.area;
+        return while r.is_empty();
+        let right = view.left + r.w;
+        for row in view.top..(view.top + r.h).min(ed.line_count()) {
+            let line? = ed.viewport(row, view.left, r.w, .bounded = true) else { continue; }
+            let text = line.text.as_str();
+            var column = line.column;
+            var i = 0usize;
+            while i < text.len() and column < right {
+                let end = cluster_end(text, i);
+                let width = cluster_width(text, i, column);
+                let byte = line.start + i;
+                if column >= view.left and column + width <= right and byte >= limits.start() and line.start + end <= limits.end() {
+                    let (ch, _) = builtin.text.decode_utf8_char(text, i.as(u64)).unwrap();
+                    self
+                        .points
+                        .push(
+                            Point {
+                                byte: byte,
+                                x: r.x + column - view.left,
+                                y: r.y + row - view.top,
+                                width: width,
+                                ch: ch,
+                                offset: self.text.len(),
+                                length: end - i,
+                            }
+                        );
+                    self.text.push_str(text.slice(i.as(u64), end.as(u64)).unwrap());
+                }
+                column += width;
+                i = end;
+            }
+            self.text.push_char('\n');
+        }
+    }
+
+    fn search(*self, ignore_case: bool, smart_case: bool) {
+        self.targets.clear();
+        return while self.query.is_empty();
+        let folded = lower(self.query.as_str());
+        let fold = ignore_case and (not smart_case or folded.equals_str(self.query.as_str()));
+        let content = if fold { lower(self.text.as_str()) } else { String.new() }
+        let text = if fold { content.as_str() } else { self.text.as_str() }
+        let term = if fold { folded.as_str() } else { self.query.as_str() }
+        var excluded = Vec<bool>.new();
+        for _ in 0usize..128usize {
+            excluded.push(false);
+        }
+        var i = 0usize;
+        while i < self.points.len() {
+            let point = self.points[i].*;
+            if not text.slice(point.offset.as(u64), text.byte_length()).unwrap().starts_with(term) {
+                i += 1usize;
+                continue;
+            }
+            let stop = point.offset + term.len();
+            let first = i;
+            while i < self.points.len() and self.points[i].offset.* < stop {
+                i += 1usize;
+            }
+            self.targets.push(Target { start: first, end: i - 1usize, kind: Kind.hit });
+            if builtin.text.decode_utf8_char(text, stop.as(u64)) is (ch, _)? do {
+                if ch.as(u32) < 128u32 {
+                    excluded[ch.as(usize)].* = true;
+                    if fold {
+                        excluded[ch.to_ascii_uppercase().as(usize)].* = true;
+                    }
+                }
+            }
+        }
+        -- Any next character that can refine a match must stay available
+        -- for typing. Assign the other keys in the original home-row order.
+        var index = 0usize;
+        for key in LABELS.chars() {
+            break while index >= self.targets.len();
+            continue while excluded[key.as(usize)].*;
+            self.targets[index].label.* = key;
+            index += 1usize;
+        }
+    }
+}
+
+fn ident(ch: char) -> bool = ch == '_' or ch.is_alphanumeric();
+
+fn unique(nodes: *Vec<Target>, start: usize, end: usize, kind: Kind) {
+    return while nodes.len() >= LABELS.len() or start > end;
+    for i in 0usize..nodes.len() {
+        return while nodes[i].start.* == start and nodes[i].end.* == end;
+    }
+    nodes.push(Target { start: start, end: end, kind: kind });
+}
+
+fn closing(ch: char) -> char =
+    ch match {
+        '(' => ')',
+        '[' => ']',
+        _ => '}',
+    }
+
+impl Jump {
+    fn nodes(*self, caret: usize, row: usize) {
+        self.targets.clear();
+        let view = self.view.*.unwrap();
+        let current_y = row.saturating_sub(view.top) + view.area.y;
+        var others = Vec<Target>.new();
+        var stack = Vec<usize>.new();
+        var first: ?usize = null;
+        var last = 0usize;
+        var word: ?usize = null;
+        for i in 0usize..self.points.len() {
+            let point = self.points[i].*;
+            continue while point.y != current_y;
+            if point.ch != ' ' and point.ch != '\t' {
+                if first.is_none() {
+                    first = i;
+                }
+                last = i;
+            }
+            if point.byte <= caret and ident(point.ch) {
+                if
+                    caret < point.byte + point.length
+                        or (caret == point.byte + point.length and (i + 1usize == self.points.len() or self.points[i + 1usize].y.* != point.y))
+                {
+                    word = i;
+                }
+            }
+        }
+        if word is at? do {
+            var left = at;
+            var right = at;
+            while left > 0usize and self.points[left - 1usize].y.* == current_y and ident(self.points[left - 1usize].ch.*) {
+                left -= 1usize;
+            }
+            while right + 1usize < self.points.len() and self.points[right + 1usize].y.* == current_y and ident(self.points[right + 1usize].ch.*) {
+                right += 1usize;
+            }
+            unique(self.targets, left, right, Kind.identifier);
+        }
+
+        var quoted: ?usize = null;
+        var escaped = false;
+        var comment: ?usize = null;
+        var block: ?char = null;
+        var skip = false;
+        for i in 0usize..self.points.len() {
+            if skip {
+                skip = false;
+                continue;
+            }
+            let point = self.points[i].*;
+            continue while comment == point.y;
+            let ch = point.ch;
+            let next = if i + 1usize < self.points.len() and self.points[i + 1usize].y.* == point.y { self.points[i + 1usize].ch.* } else { '\n' }
+            if block is mark? do {
+                if (mark == '/' and ch == '*' and next == '/') or (mark == '{' and ch == '-' and next == '}') {
+                    block = null;
+                    skip = true;
+                }
+                continue;
+            }
+            if quoted is q? do {
+                let start = self.points[q].*;
+                if point.y == start.y {
+                    if not escaped and ch == start.ch {
+                        quoted = null;
+                        if start.byte <= caret and caret <= point.byte {
+                            if i > q + 1usize {
+                                unique(self.targets, q + 1usize, i - 1usize, Kind.string_content);
+                            }
+                            unique(self.targets, q, i, Kind.string);
+                        } else {
+                            unique(others.ref, q, i, Kind.string);
+                        }
+                    }
+                    escaped = not escaped and ch == '\\';
+                    continue;
+                }
+                quoted = null;
+            }
+            if (ch == '/' and next == '/') or (ch == '-' and next == '-') {
+                comment = point.y;
+                continue;
+            }
+            if (ch == '/' and next == '*') or (ch == '{' and next == '-') {
+                block = ch;
+                skip = true;
+                continue;
+            }
+            ch match {
+                '"' or '\x{27}' or '\x{60}' => {
+                    quoted = i;
+                    escaped = false;
+                },
+                '(' or '[' or '{' => stack.push(i),
+                ')' or ']' or '}' => {
+                    let open? = stack.pop() else { continue; }
+                    let from = self.points[open].*;
+                    if closing(from.ch) != ch {
+                        stack.clear();
+                        continue;
+                    }
+                    let kind = if ch == '}' {
+                        Kind.block
+                    } else if ch == ')' {
+                        Kind.paren_expr
+                    } else {
+                        Kind.bracket_expr
+                    }
+                    if from.byte <= caret and caret <= point.byte {
+                        unique(self.targets, open, i, kind);
+                    } else {
+                        unique(others.ref, open, i, kind);
+                    }
+                },
+                _ => {},
+            }
+        }
+        if first is start? do {
+            unique(self.targets, start, last, Kind.statement);
+        }
+        for item in others {
+            unique(self.targets, item.start, item.end, item.kind);
+        }
+        for i in 0usize..self.targets.len() {
+            self.targets[i].label.* = LABELS.byte(i.as(u64)).unwrap().as(char);
+        }
+    }
+}
+
+fn cancel(a: *Lava, status: str) {
+    a.flash.* = Jump {}
+    a.message(status);
+}
+
+fn refresh(a: *Lava, view: Bounds) {
+    let editing = a.ws.active().editing;
+    let ed = editing.editor;
+    let state = a.flash;
+    if state.buffer.* != a.ws.index() or state.revision.* != ed.revision() {
+        cancel(a, "Flash cancelled after buffer change");
+        return;
+    }
+    if state.view.* != view {
+        let limits = editing.limits();
+        state.project(ed, limits, view);
+    }
+    if state.structural.* {
+        state.nodes(ed.selection().caret, ed.cursor_line());
+        if state.targets.is_empty() {
+            cancel(a, "Flash · No structural nodes in view");
+            return;
+        }
+        a.echo.* = std.fmt.format("Flash · Select a label ({} nodes)", state.targets.len());
+    } else {
+        state.search(a.settings.ignore_case.*, a.settings.smart_case.*);
+        a.echo.* = if state.query.is_empty() {
+            String.from_str("Flash · Type to search")
+        } else {
+            std.fmt.format("Flash · {} ({} matches)", state.query.as_str(), state.targets.len())
+        }
+    }
+}
+
+fn fallback(frame: *Frame) -> Rect = Rect.new(0usize, 0usize, frame.width.*, frame.height.*.saturating_sub(1usize));
+
+fn execute(a: *Lava, frame: *Frame, name: str, arg: str) -> bool
+where
+    outcomes modify(a, frame) and read(name, arg) and io_effect()
+{
+    let structural = name == "FlashTreesitter" or name == "flash-treesitter";
+    return false while not structural and name != "Flash" and name != "flash" and name != "flash-jump";
+    a.dashboard.* = false;
+    a.flash.* = Jump {
+        active: true,
+        structural: structural,
+        query: String.from_str(arg),
+        buffer: a.ws.index(),
+        revision: a.ws.active().editing.editor.revision(),
+    }
+    refresh(a, bounds(a, fallback(frame)));
+    frame.refresh();
+    true
+}
+
+fn choose_target(a: *Lava, index: usize) {
+    let target = a.flash.targets[index].*;
+    let first = a.flash.points[target.start].byte.*;
+    let last = a.flash.points[target.end].byte.*;
+    let structural = a.flash.structural.*;
+    a.flash.* = Jump {}
+    a.ws.remember();
+    let editing = a.ws.active().editing;
+    if structural {
+        let _ = editing.editor.select(first, last);
+        editing.mode.* = Mode.visual;
+        a.echo.* = std.fmt.format("Flash · {}", target.kind.name());
+    } else {
+        let mode = editing.mode.*;
+        let selecting = mode == Mode.visual or mode == Mode.visual_line or mode == Mode.visual_block;
+        let _ = editing.editor.move_to(first, selecting);
+        let pos = editing.editor.position();
+        a.echo.* = std.fmt.format("Flash · Ln {}, Col {}", pos.line + 1usize, pos.column + 1usize);
+    }
+}
+
+fn input(a: *Lava, frame: *Frame, e: Event) -> bool
+where
+    outcomes modify(a, frame) and io_effect()
+{
+    let state = a.flash;
+    return false while not state.active.*;
+    frame.refresh();
+    if e.key == Key.escape or e.control('c') or e.control('g') or e.control('[') {
+        cancel(a, "Flash cancelled");
+        return true;
+    }
+    let view = bounds(a, fallback(frame));
+    if state.view.* != view or state.buffer.* != a.ws.index() or state.revision.* != a.ws.active().editing.editor.revision() {
+        refresh(a, view);
+        return true while not state.active.*;
+    }
+    if e.key == Key.enter or e.control('m') {
+        if state.targets.is_empty() {
+            cancel(a, "Flash · No match");
+            return true;
+        }
+        var index = 0usize;
+        if not state.structural.* {
+            let caret = a.ws.active().editing.editor.selection().caret;
+            for i in 0usize..state.targets.len() {
+                if state.points[state.targets[i].start.*].byte.* > caret {
+                    index = i;
+                    break;
+                }
+            }
+        }
+        choose_target(a, index);
+        return true;
+    }
+    if e.is_char(e.ch) {
+        for i in 0usize..state.targets.len() {
+            if state.targets[i].label.* == e.ch {
+                choose_target(a, i);
+                return true;
+            }
+        }
+    }
+    if state.structural.* {
+        cancel(a, "Flash cancelled");
+        return true;
+    }
+    if e.key == Key.backspace or e.control('h') {
+        let _ = state.query.pop_char();
+    } else if e.is_char(e.ch) {
+        state.query.push_char(e.ch);
+    } else {
+        return true;
+    }
+    refresh(a, view);
+    true
+}
+
+fn draw(a: *Lava, screen: *Screen, body: Rect, p: Palette) {
+    let state = a.flash;
+    return while not state.active.*;
+    let view = bounds(a, body);
+    if state.view.* != view or state.buffer.* != a.ws.index() or state.revision.* != a.ws.active().editing.editor.revision() {
+        refresh(a, view);
+    }
+    return while not state.active.*;
+    let area = view.area.intersect(body);
+    let highlight = Style { fg: p.focus.fg, bg: p.focus.bg, underline: true }
+    let start = Style { fg: p.base.bg, bg: p.focus.fg, bold: true }
+    let finish = Style { fg: p.base.bg, bg: p.accent.fg, bold: true }
+    let text = state.text.as_str();
+    for i in 0usize..state.targets.len() {
+        let hit = state.targets[i].*;
+        continue while state.points[hit.start].y.* != state.points[hit.end].y.*;
+        for j in hit.start..=hit.end {
+            let point = state.points[j].*;
+            continue while not area.contains(point.x, point.y);
+            if point.ch == '\t' {
+                screen.fill(Rect.new(point.x, point.y, point.width, 1usize).intersect(area), highlight);
+            } else {
+                let fragment = text.slice(point.offset.as(u64), (point.offset + point.length).as(u64)).unwrap();
+                screen.text(point.x, point.y, point.width, fragment, highlight);
+            }
+        }
+    }
+    -- Earlier labels win when enclosing selections share an endpoint.
+    var index = state.targets.len();
+    while index > 0usize {
+        index -= 1usize;
+        let hit = state.targets[index].*;
+        let label? = hit.label else { continue; }
+        let first = state.points[hit.start].*;
+        let last = state.points[hit.end].*;
+        let value = std.fmt.format("{}", label);
+        if state.structural.* {
+            if first.byte != last.byte and area.contains(last.x, last.y) {
+                screen.text(last.x, last.y, 1usize, value.as_str(), finish);
+            }
+            if area.contains(first.x, first.y) {
+                screen.text(first.x, first.y, 1usize, value.as_str(), start);
+            }
+        } else {
+            let x = if last.x + last.width >= area.right() { last.x } else { last.x + last.width }
+            if area.contains(x, last.y) {
+                screen.text(x, last.y, 1usize, value.as_str(), start);
+            }
+        }
+    }
+}
+
+test flash_labels_and_history {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(54usize, 10usize);
+    a.ws.scratch("test", "start\nneedle one\nneedle two\n");
+    assert(execute(a.ref, frame.ref, "Flash", ""));
+    for ch in "needle".chars() {
+        assert(input(a.ref, frame.ref, Event { key: .text, ch: ch }));
+    }
+    assert(a.flash.targets.len() == 2usize);
+    let p = Palette.at(0usize);
+    var screen = Screen.new(54usize, 10usize, p.base);
+    draw(a.ref, screen.ref, Rect.new(0usize, 0usize, 54usize, 9usize), p);
+    let text = screen.plain();
+    assert(text.contains("needlea") and text.contains("needles"));
+    assert(input(a.ref, frame.ref, Event { key: .text, ch: 's' }));
+    assert(not a.flash.active and a.ws.active().editing.editor.cursor_line() == 2usize);
+    assert(a.ws.jump_back() and a.ws.active().editing.editor.cursor_line() == 0usize);
+    assert(not a.ws.active().editing.editor.dirty());
+}
+
+test flash_refine_case_and_cancel {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(60usize, 12usize);
+    a.ws.scratch("case", "map MAP man");
+    assert(execute(a.ref, frame.ref, "Flash", "m"));
+    assert(a.flash.targets.len() == 3usize and a.flash.targets[0usize].label.* == 's');
+    assert(input(a.ref, frame.ref, Event { key: .text, ch: 'a' }));
+    assert(a.flash.query.equals_str("ma"));
+    assert(input(a.ref, frame.ref, Event { key: .backspace }));
+    assert(input(a.ref, frame.ref, Event { key: .text, ch: 'A' }));
+    assert(a.flash.query.equals_str("mA") and a.flash.targets.is_empty());
+    assert(input(a.ref, frame.ref, Event { key: .escape }));
+    assert(not a.flash.active and a.ws.active().editing.editor.selection().caret == 0usize);
+    assert(execute(a.ref, frame.ref, "Flash", "map"));
+    assert(input(a.ref, frame.ref, Event { key: .enter }));
+    assert(a.ws.active().editing.editor.selection().caret == 4usize);
+    assert(execute(a.ref, frame.ref, "Flash", "map"));
+    assert(input(a.ref, frame.ref, Event { key: .enter }));
+    assert(a.ws.active().editing.editor.selection().caret == 0usize);
+}
+
+test flash_structural_selection {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(64usize, 15usize);
+    a.ws.scratch("source", "run({\n    名(\"a)\\\"b\", hi)\n})");
+    let _ = a.ws.active().editing.editor.move_to(10usize, false);
+    assert(execute(a.ref, frame.ref, "FlashTreesitter", ""));
+    assert(input(a.ref, frame.ref, Event { key: .text, ch: 'a' }));
+    assert(a.ws.active().editing.mode.* == Mode.visual);
+    assert(a.ws.active().editing.selection_text().equals_str("名"));
+    assert(execute(a.ref, frame.ref, "FlashTreesitter", ""));
+    assert(input(a.ref, frame.ref, Event { key: .text, ch: 's' }));
+    assert(a.ws.active().editing.selection_text().equals_str("{\n    名(\"a)\\\"b\", hi)\n}"));
+}
+
+test flash_visual_and_visible_rows {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(20usize, 4usize);
+    a.ws.scratch("source", "a\t中 e\x{301}\n中\n中\n");
+    a.ws.active().editing.mode.* = Mode.visual;
+    assert(execute(a.ref, frame.ref, "Flash", "中"));
+    assert(a.flash.targets.len() == 2usize);
+    assert(input(a.ref, frame.ref, Event { key: .text, ch: 'a' }));
+    assert(a.ws.active().editing.selection_text().equals_str("a\t中"));
+}
+
+test flash_registry_and_replay {
+    let registry = lava_core.Kernel.with_plugins<.Ps = [Flash]>()! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var a = Lava.new(".", true, false, .registry = registry);
+    assert(a.registry.lookup("gs").unwrap().equals_str("Flash"));
+    assert(a.registry.lookup("gS").unwrap().equals_str("FlashTreesitter"));
+    a.ws.scratch("source", "start\nneedle one\nneedle two\n");
+    a.dashboard = false;
+    var screen = copper_tui.replay(a.ref, "gsneedle", 52usize, 10usize, .batched = true);
+    assert(screen.plain().contains("needleaone") and screen.plain().contains("needlestwo"));
+    let _ = copper_tui.replay(a.ref, "s", 52usize, 10usize);
+    assert(a.ws.active().editing.editor.cursor_line() == 2usize);
+    let _ = copper_tui.replay(a.ref, "gSa", 52usize, 10usize);
+    assert(a.ws.active().editing.selection_text().equals_str("needle"));
+    let _ = copper_tui.replay(a.ref, "gsstarta", 52usize, 10usize);
+    assert(a.ws.active().editing.selection_text().equals_str("start\nneedle one\nn"));
+}

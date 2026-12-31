@@ -533,6 +533,40 @@ function loadExtensionWithStubs(vscode, LspClientClass) {
   }
 }
 
+function testStageOneDiscovery() {
+  const { vscode } = createRichVscodeStub();
+  const ext = loadExtensionWithStubs(vscode);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "flurry-stage1-"));
+  vscode.workspace.workspaceFolders = [{ uri: { fsPath: root } }];
+  const resolve = (setting = "") => ext.resolveLunaBinary(root, setting);
+  const binary = (relative, seconds) => {
+    const full = path.join(root, "target", relative + (process.platform === "win32" ? ".exe" : ""));
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, "", { mode: 0o755 });
+    fs.utimesSync(full, seconds, seconds);
+    return full;
+  };
+  try {
+    const cargo = binary("cargo/release/luna", 600);
+    binary("bootstrap-test/stage2", 700);
+    binary("scratch/stage1", 800);
+    assert.strictEqual(resolve(), cargo);
+    const release = binary("release/luna-stage1", 100);
+    assert.strictEqual(resolve(), release);
+    const installed = binary("stage1/luna", 200);
+    assert.strictEqual(resolve(), installed);
+    const built = binary("bootstrap-new/stage1", 400);
+    binary("bootstrap-old/stage1", 300);
+    assert.strictEqual(resolve(), built);
+    assert.strictEqual(resolve(cargo), cargo);
+    assert.strictEqual(resolve(path.join(root, "missing")), null);
+    fs.utimesSync(installed, 500, 500);
+    assert.strictEqual(resolve(), installed);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
 function testCliDetectionAndServerArguments() {
   const { vscode } = createRichVscodeStub();
   const ext = loadExtensionWithStubs(vscode);
@@ -996,6 +1030,7 @@ async function runAll() {
   testUtf8MultiByteSplitAcrossChunks();
   testInvalidHeadersAndJsonRecovery();
   await testRequestLatencyTimelineLogging();
+  testStageOneDiscovery();
   testCliDetectionAndServerArguments();
   testConvertersAndCapabilities();
   await testProviderRegistrationAndDispatch();

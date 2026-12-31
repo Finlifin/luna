@@ -1,0 +1,134 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use std.fs.{File, OpenOptions}
+use std.io.{IoErr, Reader}
+use std.path.Path;
+use std.prelude.*;
+
+-- File-manager actions always create new destinations. Linux's no-replace
+-- rename prevents a concurrent creator from losing a file after path lookup.
+fn rename(source: str, target: str) -> !IoErr void {
+    return error IoErr.Os(22i64) while source.contains("\x{00}") or target.contains("\x{00}");
+    var from = String.from_str(source);
+    var to = String.from_str(target);
+    from.push_char('\x{00}');
+    to.push_char('\x{00}');
+    -- AT_FDCWD and RENAME_NOREPLACE. Both paths are NUL-terminated and
+    -- owned for the duration of this synchronous syscall.
+    let code = unsafe { std.os.linux.renameat2(-100i32, from.as_bytes_addr(), -100i32, to.as_bytes_addr(), 1u32) }
+    if code < 0i64 {
+        return error IoErr.Os(0i64 - code);
+    }
+}
+
+fn exclusive(path: str, mode: u32) -> !IoErr File {
+    var options = OpenOptions.new();
+    options.write(true);
+    options.create_new(true);
+    options.mode(mode);
+    options.open(path)
+}
+
+fn valid_name(name: str) -> bool = not name.is_empty() and name != "." and name != ".." and not name.contains("/") and not name.contains("\x{00}");
+
+fn create(root: str, relative: str, folder: bool) -> !IoErr String {
+    let rel = relative.strip_suffix("/").unwrap_or(relative);
+    for piece in rel.split("/") {
+        return error IoErr.Os(22i64) while not valid_name(piece);
+    }
+    var dir = String.from_str(root);
+    var rest = rel;
+    while rest.split_once("/") is (name, tail)? do {
+        let next = Path.new(dir.as_str()).join(name);
+        let path = next.as_str();
+        std.fs.symlink_metadata(path) match {
+            info! =>
+                if not info.is_dir() {
+                    return error IoErr.Os(20i64);
+                },
+            error _ => std.fs.create_dir(path)!,
+        }
+        dir = next.into_string();
+        rest = tail;
+    }
+    let path = Path.new(dir.as_str()).join(rest);
+    if folder or relative.ends_with("/") {
+        std.fs.create_dir(path.as_str())!;
+    } else {
+        var file = exclusive(path.as_str(), 438u32)!;
+        file.close()!;
+    }
+    path.into_string()
+}
+
+fn remove(path: str) -> !IoErr void {
+    let info = std.fs.symlink_metadata(path)!;
+    if info.is_file() {
+        return std.fs.remove_file(path);
+    }
+    if info.is_dir() {
+        return std.fs.remove_dir(path);
+    }
+    error IoErr.Os(22i64)
+}
+
+fn copy_bytes(input: *File, output: *File) -> !IoErr void {
+    var buf = Vec<u8>.with_capacity(65536usize);
+    while true {
+        buf.clear();
+        let n = input.read_into(buf.ref, 65536usize)! {
+            _ => return error IoErr.Os(5i64),
+        }
+        break while n == 0usize;
+        output.write_bytes(buf.ref)!;
+    }
+    output.sync_all()
+}
+
+fn copy(source: str, target: str, depth: usize) -> !IoErr void {
+    return error IoErr.Os(40i64) while depth >= 64usize;
+    let info = std.fs.symlink_metadata(source)!;
+    if info.is_dir() {
+        var entries = std.fs.open_read_dir(source)!;
+        std.fs.create_dir(target)!;
+        while entries.next_entry() is result? do {
+            let entry = result! {
+                _ => return error IoErr.Os(5i64),
+            }
+            let name = entry.file_name()! {
+                _ => return error IoErr.Os(22i64),
+            }
+            continue while name == "." or name == "..";
+            let src = Path.new(source).join(name);
+            let dst = Path.new(target).join(name);
+            copy(src.as_str(), dst.as_str(), depth + 1usize)!;
+        }
+        return;
+    }
+    return error IoErr.Os(22i64) while not info.is_file();
+    var input = std.fs.open(source)!;
+    var output = exclusive(target, info.mode() % 512u32)!;
+    copy_bytes(input.ref, output.ref)!;
+    output.close()
+}
+
+fn transfer(source: str, dir: str, cut: bool) -> !IoErr String {
+    let info = std.fs.symlink_metadata(source)!;
+    return error IoErr.Os(22i64) while not info.is_file() and not info.is_dir();
+    let name? = Path.new(source).file_name() else { return error IoErr.Os(22i64); }
+    if dir.strip_prefix(source) is tail? do {
+        return error IoErr.Os(22i64) while tail.is_empty() or tail.starts_with("/");
+    }
+    var label = String.from_str(name);
+    var destination = Path.new(dir).join(label.as_str());
+    while std.fs.symlink_metadata(destination.as_str()) is _! do {
+        label.push_str("_copy");
+        destination = Path.new(dir).join(label.as_str());
+    }
+    if cut {
+        rename(source, destination.as_str())!;
+    } else {
+        copy(source, destination.as_str(), 0usize)!;
+    }
+    destination.into_string()
+}

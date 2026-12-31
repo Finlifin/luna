@@ -1,0 +1,222 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use std.prelude.*;
+
+pub enum SessionErr {
+    NoLocation,
+    InvalidData,
+    UnsafePath,
+    Io(std.io.IoErr),
+}
+
+derive Clone, Copy, Eq, Debug for SessionErr;
+
+const RECENT_LIMIT: usize = 20usize;
+
+pub struct Session {
+    workspace: String,
+    root: String,
+    pub recent: Vec<String>,
+    pub bookmarks: Vec<String>,
+    pub bookmark_lines: Vec<usize>,
+    pub bookmark_columns: Vec<usize>,
+    pub mark_scratch: Vec<bool> = Vec<bool>.new(),
+    pub active_mark: usize = 0usize,
+    pub layout: Vec<usize> = Vec<usize>.new(),
+    pub deleted: bool = false,
+    pub files: Vec<String>,
+    pub lines: Vec<usize>,
+    pub columns: Vec<usize>,
+    pub selected: usize = 0usize,
+    pub theme: usize = 0usize,
+    pub zen: bool = false,
+
+    impl use storage.disk;
+    impl use codec.snapshot;
+    impl use exchange.marks_io;
+    impl use legacy.lava;
+}
+
+fn workspace_key(path: str) -> String {
+    if std.path.Path.new(path).is_absolute() {
+        return std.path.normalize_path(path).into_string();
+    }
+    let cwd = std.env.current_dir()! {
+        _ => return String.new(),
+    }
+    cwd.join(path).normalize().into_string()
+}
+
+fn index(paths: *Vec<String>, name: str) -> ?usize {
+    for i in 0usize..paths.len() {
+        return i while paths[i].equals_str(name);
+    }
+    null
+}
+
+impl Session {
+    pub spec fn buffers(*self) -> MemoryView =
+        union_view(
+            self.recent.storage_view(),
+            self.files.storage_view(),
+            self.lines.storage_view(),
+            self.columns.storage_view(),
+            self.bookmarks.storage_view(),
+            self.bookmark_lines.storage_view(),
+            self.bookmark_columns.storage_view(),
+            self.layout.storage_view(),
+            self.mark_scratch.storage_view(),
+        );
+
+    pub fn new(workspace: str) -> Self {
+        Self.at(workspace, storage.state_home().as_str())
+    }
+
+    -- Explicit state root for portable profiles and isolated tests.
+    pub fn at(workspace: str, state_home: str) -> Self {
+        Session {
+            workspace: workspace_key(workspace),
+            root: String.from_str(state_home),
+            recent: Vec<String>.new(),
+            bookmarks: Vec<String>.new(),
+            bookmark_lines: Vec<usize>.new(),
+            bookmark_columns: Vec<usize>.new(),
+            files: Vec<String>.new(),
+            lines: Vec<usize>.new(),
+            columns: Vec<usize>.new(),
+        }
+    }
+
+    pub fn visit(*self, path: str)
+    where
+        outcomes modify(self) and read(path) and kill(self.recent.storage_view()) and heap_effect(),
+    {
+        return while path.is_empty();
+        let entry = String.from_str(path);
+        if index(self.recent, path) is i? do {
+            let _ = self.recent.remove(i);
+        }
+        let _ = self.recent.insert(0usize, entry);
+        if self.recent.len() > RECENT_LIMIT {
+            let _ = self.recent.pop();
+        }
+    }
+
+    pub fn mark_index(*self, path: str) -> ?usize = index(self.bookmarks, path);
+
+    pub spec fn marks(*self) -> MemoryEffect =
+        modify(self)
+            and kill(
+                self.bookmarks.storage_view(),
+                self.bookmark_lines.storage_view(),
+                self.bookmark_columns.storage_view(),
+                self.mark_scratch.storage_view(),
+            )
+            and heap_effect();
+
+    pub fn mark(*self, path: str, line: usize, column: usize, .scratch: bool = false)
+    where
+        outcomes self.marks() and read(path),
+    {
+        return while path.is_empty();
+        if index(self.bookmarks, path) is i? do {
+            self.bookmark_lines[i].* = line;
+            self.bookmark_columns[i].* = column;
+            self.mark_scratch[i].* = scratch;
+            self.active_mark.* = i;
+            return;
+        }
+        self.active_mark.* = self.bookmarks.len();
+        self.bookmarks.push(String.from_str(path));
+        self.mark_scratch.push(scratch);
+        self.bookmark_lines.push(line);
+        self.bookmark_columns.push(column);
+    }
+
+    pub fn toggle(*self, path: str, .line: usize = 0usize, .column: usize = 0usize)
+    where
+        outcomes self.marks() and read(path),
+    {
+        if self.mark_index(path) is i? do {
+            let _ = self.remove_entry(i);
+        } else {
+            self.mark(path, line, column);
+        }
+    }
+
+    pub fn remove_entry(*self, i: usize) -> bool
+    where
+        outcomes self.marks(),
+    {
+        return false while i >= self.bookmarks.len();
+        let _ = self.bookmarks.remove(i);
+        let _ = self.mark_scratch.remove(i);
+        let _ = self.bookmark_lines.remove(i);
+        let _ = self.bookmark_columns.remove(i);
+        if self.active_mark.* > i or self.active_mark.* == self.bookmarks.len() {
+            self.active_mark.* = self.active_mark.*.saturating_sub(1usize);
+        }
+        true
+    }
+
+    pub fn move_entry(*self, src: usize, dst: usize) -> bool
+    where
+        outcomes self.marks(),
+    {
+        return false while src >= self.bookmarks.len() or dst >= self.bookmarks.len();
+        return true while src == dst;
+        let path = self.bookmarks.remove(src).unwrap();
+        let scratch = self.mark_scratch.remove(src).unwrap();
+        let line = self.bookmark_lines.remove(src).unwrap();
+        let column = self.bookmark_columns.remove(src).unwrap();
+        let _ = self.bookmarks.insert(dst, path);
+        let _ = self.mark_scratch.insert(dst, scratch);
+        let _ = self.bookmark_lines.insert(dst, line);
+        let _ = self.bookmark_columns.insert(dst, column);
+        let current = self.active_mark.*;
+        if src == current {
+            self.active_mark.* = dst;
+        } else if src < current and current <= dst {
+            self.active_mark.* -= 1usize;
+        } else if dst <= current and current < src {
+            self.active_mark.* += 1usize;
+        }
+        true
+    }
+
+    pub fn clear_marks(*self)
+    where
+        outcomes self.marks(),
+    {
+        self.bookmarks.clear();
+        self.mark_scratch.clear();
+        self.bookmark_lines.clear();
+        self.bookmark_columns.clear();
+        self.active_mark.* = 0usize;
+    }
+
+    pub fn clear_files(*self)
+    where
+        outcomes
+            modify(self)
+                and kill(self.files.storage_view(), self.lines.storage_view(), self.columns.storage_view(), self.layout.storage_view())
+                and heap_effect(),
+    {
+        self.files.clear();
+        self.lines.clear();
+        self.columns.clear();
+        self.layout.clear();
+        self.selected.* = 0usize;
+    }
+
+    pub fn record(*self, path: str, line: usize, .column: usize = 0usize)
+    where
+        outcomes
+            modify(self) and read(path) and kill(self.files.storage_view(), self.lines.storage_view(), self.columns.storage_view()) and heap_effect(),
+    {
+        return while path.is_empty();
+        self.files.push(String.from_str(path));
+        self.lines.push(line);
+        self.columns.push(column);
+    }
+}

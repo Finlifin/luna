@@ -1,0 +1,269 @@
+use copper_input.{Event, Key}
+use editing.{Editing, Mode}
+use register.RegisterBank;
+use state.Prefix;
+use std.prelude.*;
+
+impl:strokes Editing {
+    pub fn will_jump(*self, e: Event) -> bool {
+        return false while not e.is_char(e.ch) or self.mode.* != Mode.normal or self.op.* != state.Op.none;
+        self.prefix.* match {
+            .jump or .jump_line => true,
+            .go => e.ch == 'g' or e.ch == 'i' or e.ch == 'v',
+            .none => e.ch == 'G' or e.ch == '%' or e.ch == '*' or e.ch == '#' or e.ch == 'n' or e.ch == 'N',
+            _ => false,
+        }
+    }
+
+    -- Nested macros and dot repeat share a single replay budget. A local
+    -- event vector stays valid while the invoked command replaces the register.
+    fn replay(*self, events: Vec<Event>, count: usize) {
+        self.clear_command();
+        self.play(events, count, 0usize);
+    }
+
+    -- Dot overrides the outer count and register. Preserve any inner motion
+    -- count, insert-mode digits and literal characters in the recording.
+    fn repeat_change(*self) {
+        let events = self.bank.repeat.*.clone();
+        var i = 0usize;
+        var count = 0usize;
+        var name = '"';
+        while i < events.len() {
+            let e = events[i].*;
+            if e.is_char('"') and i + 1usize < events.len() {
+                name = events[i + 1usize].ch.*;
+                i += 2usize;
+            } else if e.is_char(e.ch) and e.ch >= '0' and e.ch <= '9' and (e.ch != '0' or count > 0usize) {
+                count = (count * 10usize + e.ch.as(usize) - '0'.as(usize)).min(100000usize);
+                i += 1usize;
+            } else {
+                break;
+            }
+        }
+        if self.count.* == 0usize {
+            self.count.* = count;
+        }
+        if self.reg.* == '"' {
+            self.reg.* = name;
+        }
+        self.play(events, 1usize, i);
+    }
+
+    fn play(*self, events: Vec<Event>, count: usize, first: usize) {
+        return while events.is_empty() or self.bank.depth.* >= 16usize;
+        if self.bank.depth.* == 0usize {
+            self.bank.budget.* = 100000usize;
+        }
+        self.bank.depth.* += 1usize;
+        for _ in 0usize..count {
+            break while self.bank.budget.* == 0usize;
+            for i in first..events.len() {
+                break while self.bank.budget.* == 0usize;
+                self.bank.budget.* -= 1usize;
+                let _ = self.dispatch_event(events.get(i).unwrap());
+            }
+        }
+        self.bank.depth.* -= 1usize;
+    }
+
+    fn stroke(*self, e: Event) -> bool {
+        if e.key == Key.escape or e.control('[') or e.control('c') or e.control('g') {
+            self.escape();
+            return true;
+        }
+        if e.control('z') {
+            let was = self.mode.*;
+            self.escape();
+            self.hidden.* = null;
+            self.mode.* = if was == Mode.emacs { Mode.normal } else { Mode.emacs }
+            return true;
+        }
+        if e.control('_') or (self.mode.* == Mode.emacs and e.control('/')) {
+            let _ = self.undo();
+            return true;
+        }
+        if self.mode.* == Mode.emacs {
+            if e.control('u') {
+                self.argument.* = (self.argument.*.unwrap_or(1usize) * 4usize).min(100000usize);
+                self.digits.* = false;
+                return true;
+            }
+            if self.argument.* is n? do {
+                if e.key == Key.text and e.is_char(e.ch) and e.ch >= '0' and e.ch <= '9' {
+                    let base = if self.digits.* { n * 10usize } else { 0usize }
+                    self.argument.* = (base + e.ch.as(usize) - '0'.as(usize)).min(100000usize);
+                    self.digits.* = true;
+                    return true;
+                }
+                self.argument.* = null;
+                for _ in 0usize..n {
+                    return false while not self.typing(e);
+                }
+                return true;
+            }
+        }
+        if self.mode.* == Mode.insert or self.mode.* == Mode.replace or self.mode.* == Mode.emacs {
+            return self.typing(e);
+        }
+        if e.control('r') {
+            for _ in 0usize..self.count_arg() {
+                break while not self.redo();
+            }
+            self.clear_command();
+            return true;
+        }
+        if e.control('v') {
+            self.toggle(.visual_block);
+            return true;
+        }
+        if e.control('d') or e.control('u') or e.control('f') or e.control('b') or e.key == Key.page_down or e.key == Key.page_up {
+            let dir = if e.control('d') or e.control('f') or e.key == Key.page_down { 'j' } else { 'k' }
+            let step = if e.control('d') or e.control('u') { self.page_rows.* / 2usize } else { self.page_rows.*.saturating_sub(2usize) }
+            let rows = step.max(1usize).saturating_mul(self.count_arg());
+            let line = self.editor.cursor_line();
+            let start = self.caret();
+            let dest = if dir == 'j' { line.saturating_add(rows).min(self.editor.line_count() - 1usize) } else { line.saturating_sub(rows) }
+            self.go(self.editor.line_start(dest).unwrap());
+            self.first_nonblank();
+            self.finish_motion(dir, start, line);
+            return true;
+        }
+        e.key match {
+            .left or .backspace => self.motion('h', self.count_arg()),
+            .right => self.motion('l', self.count_arg()),
+            .up => self.motion('k', self.count_arg()),
+            .down => self.motion('j', self.count_arg()),
+            .home => self.motion('0', 1usize),
+            .end => self.motion('$', self.count_arg()),
+            .delete => self.normal('x'),
+            .enter if self.prefix.* == Prefix.replace => self.normal('\n'),
+            .text if not e.ctrl and not e.alt and not e.super_mod => self.normal(e.ch),
+            _ => false,
+        }
+    }
+
+    fn paste_key(*self, e: Event) -> bool {
+        if e.key == Key.paste_start {
+            self.paste_data.clear();
+            self.paste_mode.* = true;
+            return true;
+        }
+        if e.key == Key.paste_end {
+            if self.paste_mode.* {
+                let value = self.paste_data.*.clone();
+                self.put(value.as_str());
+                self.paste_data.clear();
+                self.paste_mode.* = false;
+                self.checkpoint();
+            }
+            return true;
+        }
+        if self.paste_mode.* or e.pasted {
+            if e.key == Key.text {
+                if self.paste_mode.* {
+                    self.paste_data.push_char(e.ch);
+                } else {
+                    var text = String.new();
+                    text.push_char(e.ch);
+                    self.put(text.as_str());
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn handle_shared(*self, e: Event, shared: *RegisterBank) -> bool
+    where
+        requires separated(shared, self),
+        outcomes self.changes() and shared.changes()
+    {
+        self.begin_shared(shared);
+        let used = self.dispatch_event(e);
+        unsafe { std.mem.swap(self.bank.shared, shared) }
+        used
+    }
+
+    fn begin_shared(*self, shared: *RegisterBank) {
+        -- An intervening event in another buffer ends C-k and M-y sequences.
+        if self.bank.seen.* != shared.serial.* {
+            self.bank.append_kill.* = false;
+            self.yank_span.* = null;
+        }
+        shared.serial.* = shared.serial.* +% 1u64;
+        self.bank.seen.* = shared.serial.*;
+
+        -- The editor's private bank and caller's bank are distinct initialized
+        -- owners. Nested replay stays in dispatch_event with the same bank.
+        unsafe { std.mem.swap(self.bank.shared, shared) }
+    }
+
+    pub fn handle(*self, e: Event) -> bool
+    where
+        outcomes self.changes()
+    {
+        if self.bank.seen.*.is_some() {
+            self.bank.seen.* = null;
+            self.bank.append_kill.* = false;
+            self.yank_span.* = null;
+        }
+        self.dispatch_event(e)
+    }
+
+    fn dispatch_event(*self, e: Event) -> bool {
+        self.restrict_selection();
+        return true while self.paste_key(e);
+        let replaying = self.bank.depth.* > 0usize;
+        if self.bank.recording.*.is_some() and not replaying {
+            if self.bank.recording.* != '\x{00}' and e.is_char('q') and self.idle() {
+                self.bank.finish_macro();
+                return true;
+            }
+            self.bank.recorded.push(e);
+        }
+        if self.idle() or self.mode.* == Mode.emacs {
+            self.checkpoint();
+            if not replaying {
+                self.bank.pending.clear();
+                self.bank.changes.* = false;
+            }
+        }
+        if not replaying {
+            self.bank.pending.push(e);
+        }
+        let visual = self.visual();
+        let old_mode = self.mode.*;
+        let jump = self.will_jump(e);
+        let old_selection = self.editor.selection();
+        let block = self.block_end.*;
+        let id = self.editor.revision();
+        let idx = self.current.*;
+        let used = self.stroke(e);
+        self.restrict_selection();
+        if jump and self.caret() != old_selection.caret {
+            self.previous_jump.* = old_selection.caret;
+        }
+        if visual and not self.visual() {
+            self.previous_visual.* = old_selection;
+            self.previous_mode.* = old_mode;
+            self.previous_end.* = block;
+        }
+        if used and self.mode.* == Mode.normal {
+            self.clamp_normal();
+        }
+        if self.editor.revision() != id and idx == self.current.* and self.mode.* == Mode.normal {
+            self.mark('.', Prefix.mark);
+        }
+        if not replaying and self.editor.revision() != id and idx == self.current.* {
+            self.bank.changes.* = true;
+        }
+        if self.idle() or self.mode.* == Mode.emacs {
+            self.checkpoint();
+            if not replaying and self.bank.changes.* {
+                self.bank.repeat.* = self.bank.pending.*.clone();
+            }
+        }
+        used
+    }
+}

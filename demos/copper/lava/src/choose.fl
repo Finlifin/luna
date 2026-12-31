@@ -1,0 +1,1098 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_tui.{Event, Frame, Key}
+use lava_picker.Choice;
+use lava_view.Palette;
+use model.{Lava, Panel}
+use std.path.Path;
+use std.prelude.*;
+
+struct Manual {
+    path: String,
+    lines: Vec<String>,
+}
+
+struct Section {
+    manual: usize,
+    first: usize,
+    line: usize,
+    end: usize,
+}
+
+derive Clone, Copy for Section;
+
+struct Telescope {
+    mode: String = String.new(),
+    last: String = String.new(),
+    query: String = String.new(),
+    position: usize = 0usize,
+    columns: Vec<usize> = Vec<usize>.new(),
+    manuals: Vec<Manual> = Vec<Manual>.new(),
+    sections: Vec<Section> = Vec<Section>.new(),
+    quickfix: Vec<String> = Vec<String>.new(),
+    quickfix_title: String = String.new(),
+    entry: usize = 0usize,
+}
+
+impl Telescope {
+    fn new() -> Self = Self {}
+
+    fn begin(*self, mode: str) {
+        self.mode.* = String.from_str(mode);
+        self.columns.clear();
+        self.sections.clear();
+        self.manuals.clear();
+    }
+
+    fn remember(*self, query: str, position: usize) {
+        -- Resume in the picker directory still refers to the preceding search.
+        self.mode.as_str() match {
+            "files" or "grep" or "symbols" or "buffers" or "commands" or "bindings" or "themes" or "docs" or "help_tags" => {
+                self.last.* = String.from_str(self.mode.as_str());
+                self.query.* = String.from_str(query);
+                self.position.* = position;
+            },
+            _ => {},
+        }
+    }
+}
+
+const MODES = "files, live_grep, buffers, symbols, help_tags, docs, commands, keymaps, colorscheme, resume";
+
+fn normalize(mode: str) -> ?str {
+    var key = String.new();
+    for ch in mode.chars() {
+        key.push_char(if ch == '-' { '_' } else { ch.to_ascii_lowercase() });
+    }
+    key.as_str() match {
+        "" or "builtin" or "pickers" => "builtin",
+        "files" or "find_files" => "files",
+        "grep" or "live_grep" => "grep",
+        "buffers" or "ls" => "buffers",
+        "symbols" or "document_symbols" or "lsp_document_symbols" => "symbols",
+        "help_tags" or "helptags" or "help" => "help_tags",
+        "docs" or "doc" or "search_docs" or "apropos_docs" => "docs",
+        "commands" or "command" => "commands",
+        "keymap" or "keymaps" => "bindings",
+        "theme" or "themes" or "colorscheme" => "themes",
+        "resume" => "resume",
+        _ => null,
+    }
+}
+
+fn telescope(a: *Lava, frame: *Frame, arg: str) {
+    if not a.registry.active("telescope") {
+        a.message("Telescope is disabled");
+        return;
+    }
+    let text = arg.trim();
+    let (name, query) = text.split_once(" ").unwrap_or((text, ""));
+    let mode? = normalize(name) else {
+        show(a, frame, "builtin");
+        a.echo.* = std.fmt.format("Unknown Telescope mode '{}' · {}", name, MODES);
+        return;
+    }
+    if mode == "resume" {
+        if a.telescope.last.is_empty() {
+            show(a, frame, "files");
+        } else {
+            let previous = String.from_str(a.telescope.last.as_str());
+            let search = String.from_str(a.telescope.query.as_str());
+            let position = a.telescope.position.*;
+            open_picker(a, frame, previous.as_str(), search.as_str(), position);
+        }
+    } else {
+        open_picker(a, frame, mode, query.trim(), 0usize);
+    }
+}
+
+fn builtin_modes(a: *Lava) {
+    var rows = Vec<String>.new();
+    let modes =
+        "find_files\tFind workspace files\n"
+        "live_grep\tSearch workspace text\n"
+        "buffers\tSwitch open buffers\n"
+        "symbols\tJump to document symbols\n"
+        "help_tags\tFind help tags, manual chapters and commands\n"
+        "docs\tSearch documentation text\n"
+        "commands\tExecute a registered command\n"
+        "keymaps\tInspect active keybindings\n"
+        "colorscheme\tPreview and apply themes\n"
+        "resume\tResume the previous picker";
+    for line in modes.lines() {
+        let (name, summary) = line.split_once("\t").unwrap();
+        a.terms.push(String.from_str(name));
+        rows.push(std.fmt.format("{}\t{}\t:Telescope {}\n\n{}", name, summary, name, summary));
+    }
+    a.panel.* = .commands;
+    a.picker.list("Pickers", rows);
+    a.echo.* = std.fmt.format("Telescope modes: {}", MODES);
+}
+
+-- Keep dispatch targets separate from labels, descriptions and previews.
+fn catalog(a: *Lava, which: str, rows: *Vec<String>) {
+    let source = a.registry.completions();
+    for i in 0usize..source.len() {
+        let (name, rest)? = source[i].as_str().split_once("\t") else { continue; }
+        let (note, fields)? = rest.split_once("\t") else { continue; }
+        let (kind, tail)? = fields.split_once("\t") else { continue; }
+        let (owner, canonical)? = tail.split_once("\t") else { continue; }
+        if which == "bindings" {
+            continue while kind != "key";
+            a.terms.push(String.from_str(canonical));
+            rows.push(std.fmt.format("{} → {}\t[{}] {}\t{}\n\n:{}\n{}\n{}", name, canonical, owner, note, name, canonical, owner, note));
+        } else {
+            continue while kind != "cmd";
+            a.terms.push(String.from_str(name));
+            let label = if which == "help_tags" { "[command] " } else { "" }
+            rows.push(std.fmt.format("{}{}\t[{}] {}\t:{}\n[{}]\n\n{}", label, name, owner, note, name, owner, note));
+        }
+    }
+}
+
+fn clean(text: str) -> String {
+    var out = String.new();
+    for ch in text.chars() {
+        out.push_char(if ch == '\t' or ch == '\n' or ch == '\r' { ' ' } else { ch });
+    }
+    out
+}
+
+fn heading(text: str) -> &text ?str {
+    let (hashes, label)? = text.split_once(" ") else { return null; }
+    hashes match {
+        "#" or "##" or "###" or "####" or "#####" or "######" => label.trim(),
+        _ => null,
+    }
+}
+
+fn slug(label: str) -> String {
+    var name = String.new();
+    var sep = false;
+    for ch in label.chars() {
+        break while ch == '*' or name.len() >= 128usize;
+        if ch.is_alphanumeric() {
+            if sep and not name.is_empty() {
+                name.push_char('-');
+            }
+            name.push_char(ch.to_ascii_lowercase());
+            sep = false;
+        } else {
+            sep = true;
+        }
+    }
+    name
+}
+
+-- Section previews exclude the next heading. A fenced snippet may contain
+-- example headings of its own, and is still searchable as ordinary text.
+fn index_manual(t: *Telescope, rows: *Vec<String>, path: str, source: str, tags: bool) {
+    let name = clean(Path.new(path).file_stem().unwrap_or(path));
+    var lines = Vec<String>.new();
+    var headings = Vec<usize>.new();
+    var fence = false;
+    for raw in source.lines() {
+        break while lines.len() >= 65536usize;
+        let line = raw.trim();
+        if line.starts_with("~~~") or line.starts_with("\x{60}\x{60}\x{60}") {
+            fence = not fence;
+        }
+        if not fence and heading(line).is_some() {
+            headings.push(lines.len());
+        }
+        lines.push(clean(raw));
+    }
+    if headings.is_empty() or headings[0usize].* != 0usize {
+        let _ = headings.insert(0usize, 0usize);
+    }
+    headings.push(lines.len());
+    for i in 0usize..(headings.len() - 1usize) {
+        break while rows.len() >= 32768usize;
+        let start = headings[i].*;
+        let end = headings[i + 1usize].*;
+        continue while start == end;
+        let raw = heading(lines[start].as_str().trim()).unwrap_or(name.as_str());
+        let limit = raw.floor_char_boundary(raw.byte_length().min(1024u64));
+        let title = raw.slice(0u64, limit).unwrap();
+        let anchor = if i == 0usize { String.from_str("top") } else { slug(title) }
+        let node = std.fmt.format("{}#{}", name.as_str(), anchor.as_str());
+        var section = Section { manual: t.manuals.len(), line: start, first: start, end: end }
+        if tags {
+            for word in title.split_whitespace() {
+                if word.starts_with("*") and word.ends_with("*") and not word.starts_with("**") and word.len() > 2usize {
+                    rows.push(std.fmt.format("{}  {}\t{}", word, title, node.as_str()));
+                    t.sections.push(section);
+                }
+            }
+            rows.push(std.fmt.format("[section] {}\t{}", title, node.as_str()));
+            t.sections.push(section);
+        } else {
+            for row in start..end {
+                break while rows.len() >= 32768usize;
+                let text = lines[row].as_str().trim();
+                continue while text.is_empty();
+                rows.push(std.fmt.format("{}  {}\t{}", node.as_str(), row + 1usize, text));
+                section.line = row;
+                t.sections.push(section);
+            }
+        }
+    }
+    t.manuals.push(Manual { path: String.from_str(path), lines: lines });
+}
+
+fn manuals(a: *Lava, rows: *Vec<String>, tags: bool) where requires separated(a, rows) {
+    let docs = Path.new(a.root.as_str()).join("docs");
+    var todo = Vec<String>.new();
+    -- Use a workspace's own manuals first. On an installation with the
+    -- Lava checkout available, its reference is useful in empty projects.
+    if std.fs.path_exists(docs.as_str()) {
+        todo.push(docs.into_string());
+    } else if std.env.env_var("HOME") is home! do {
+        todo.push(Path.new(home.as_str()).join("app/lava/docs").into_string());
+    }
+    var budget = 8388608u64;
+    while todo.pop() is dir? do {
+        let info = std.fs.symlink_metadata(dir.as_str())! {
+            _ => continue,
+        }
+        continue while not info.is_dir();
+        var files = std.fs.open_read_dir(dir.as_str())! {
+            _ => continue,
+        }
+        while files.next_entry() is result? do {
+            let file = result! {
+                _ => continue,
+            }
+            let name = file.file_name()! {
+                _ => continue,
+            }
+            continue while name.starts_with(".") or file.is_symlink();
+            let path = Path.new(dir.as_str()).join(name);
+            let info = std.fs.symlink_metadata(path.as_str())! {
+                _ => continue,
+            }
+            if info.is_dir() {
+                if todo.len() < 2048usize {
+                    todo.push(path.into_string());
+                }
+                continue;
+            }
+            continue while not info.is_file() or info.len() > budget or info.len() > 1048576u64;
+            continue while not name.ends_with(".md") and not name.ends_with(".markdown");
+            let text = std.fs.read_to_string(path.as_str())! {
+                _ => continue,
+            }
+            budget -= info.len();
+            index_manual(a.telescope, rows, path.as_str(), text.as_str(), tags);
+            if budget == 0u64 or rows.len() >= 32768usize {
+                a.message("Documentation index limit reached");
+                return;
+            }
+        }
+    }
+}
+
+fn directory(a: *Lava, which: str) {
+    var rows = Vec<String>.new();
+    let tags = which == "help_tags";
+    if tags or which == "docs" {
+        manuals(a, rows.ref, tags);
+    }
+    if which != "docs" {
+        catalog(a, which, rows.ref);
+    }
+    a.panel.* = when {
+        which == "bindings" => Panel.bindings,
+        which == "commands" => Panel.commands,
+        else => Panel.docs,
+    }
+    let title = which match {
+        "bindings" => "Keymaps",
+        "commands" => "Commands",
+        "docs" => "Documentation Search",
+        _ => "Help Tags",
+    }
+    a.picker.list(title, rows);
+}
+
+fn buffers(a: *Lava) {
+    var rows = Vec<String>.new();
+    for i in 0usize..a.ws.count() {
+        let b = a.ws.buffer(i).unwrap();
+        let name = b.name();
+        let relative = name.as_str().strip_prefix(a.root.as_str()).unwrap_or(name.as_str());
+        let label = clean(relative.strip_prefix("/").unwrap_or(relative));
+        let active = if i == a.ws.index() { "%" } else { " " }
+        let dirty = if b.editing.editor.dirty() { "+" } else { " " }
+        rows.push(std.fmt.format("{}{} #{}  {}\t{} lines", active, dirty, i + 1usize, label.as_str(), b.editing.editor.line_count()));
+    }
+    a.panel.* = .buffers;
+    a.picker.list("Buffers", rows);
+}
+
+fn bookmarks(a: *Lava, selected: usize) {
+    var rows = Vec<String>.new();
+    for i in 0usize..a.session.bookmarks.len() {
+        let line = a.session.bookmark_lines.get(i).unwrap_or(0usize);
+        let col = a.session.bookmark_columns.get(i).unwrap_or(0usize);
+        let path = clean(a.session.bookmarks[i].as_str());
+        let mark = if a.ws.active().path.equals_str(path.as_str()) { "●" } else { " " }
+        rows
+            .push(
+                std
+                    .fmt
+                    .format(
+                        "{} [{}] {}\t{}:{}\t{}\n\nj/k   select\nJ/K   reorder\nd/x   remove\n1–9   jump\nq     close",
+                        mark,
+                        i + 1usize,
+                        path.as_str(),
+                        line + 1usize,
+                        col + 1usize,
+                        path.as_str(),
+                    ),
+            );
+    }
+    a.panel.* = .marks;
+    a.picker.list("Harpoon", rows);
+    a.picker.move_to(selected);
+    if a.session.bookmarks.is_empty() {
+        a.message("Harpoon mark list is empty · <Space>ha to add buffer");
+    }
+}
+
+fn mark_key(a: *Lava, e: Event) {
+    let n = a.session.bookmarks.len();
+    let i = a.picker.selected().unwrap_or(0usize);
+    when {
+        e.is_char('q') or e.control('c') or e.control('[') or e.control('g') or e.key == Key.escape => {
+            a.panel.* = .edit;
+            a.message("Harpoon menu closed");
+        },
+        n == 0usize => {},
+        e.is_char('j') or e.key == Key.down or e.control('n') => a.picker.move_to((i + 1usize) % n),
+        e.is_char('k') or e.key == Key.up or e.control('p') => a.picker.move_to((i + n - 1usize) % n),
+        e.is_char('J') or e.is_char('K') => {
+            let to = if e.is_char('J') { i + 1usize } else { i.saturating_sub(1usize) }
+            if a.session.move_entry(i, to) {
+                a.session.active_mark.* = to;
+                bookmarks(a, to);
+            }
+        },
+        e.is_char('d') or e.is_char('x') => {
+            if a.session.remove_entry(i) {
+                bookmarks(a, i);
+            }
+        },
+        e.is_char(e.ch) and e.ch >= '1' and e.ch <= '9' => {
+            a.panel.* = .edit;
+            persistence.navigate(a, (e.ch.as(u32) - 49u32).as(usize));
+        },
+        e.key == Key.enter or e.control('m') or e.key == Key.click => {
+            if a.picker.handle(e) is .pick(index) do {
+                a.panel.* = .edit;
+                persistence.navigate(a, index);
+            }
+        },
+        else => {},
+    }
+}
+
+fn history(a: *Lava) {
+    let editing = a.ws.active().editing;
+    editing.checkpoint();
+    let current = editing.history_index();
+    var rows = Vec<String>.new();
+    -- Newest first, with explicit edges to distinguish parallel branches.
+    let n = editing.history_count();
+    for offset in 0usize..n {
+        let id = n - 1usize - offset;
+        let active = if current == id { "●" } else { " " }
+        if editing.history_parent(id) is parent? do {
+            rows.push(std.fmt.format("{} #{}\t← #{}", active, id, parent));
+        } else {
+            rows.push(std.fmt.format("{} #{}\tOriginal", active, id));
+        }
+        a.lines.push(id);
+    }
+    a.panel.* = .undo;
+    a.picker.list("UndoTree", rows);
+}
+
+fn locations(a: *Lava, which: str) {
+    let ed = a.ws.active().editing.editor;
+    let entries = if which == "trouble" { lava_tools.trouble(ed) } else { lava_tools.outline(ed, which == "todos") }
+    let title = which match {
+        "trouble" => "Trouble",
+        "todos" => "TODOs",
+        _ => "Document Symbols",
+    }
+    a.panel.* = .symbols;
+    a.lines.* = entries.lines;
+    for i in 0usize..a.lines.len() {
+        let start = ed.line_start(a.lines[i].*).unwrap_or(0usize);
+        let pos = ed.position_at(start + entries.columns[i].*);
+        a.telescope.columns.push(if pos is location? do { location.column } else { 0usize });
+    }
+    a.picker.list(title, entries.names);
+}
+
+fn completion(a: *Lava, snippets: bool) {
+    let buf = a.ws.active();
+    a.terms.* = if snippets { lava_tools.snippets(buf.path.as_str()) } else { lava_tools.complete_for(buf.editing.editor, buf.path.as_str()) }
+    if a.terms.is_empty() {
+        a.panel.* = .edit;
+        a.message("No completions");
+        return;
+    }
+    var rows = Vec<String>.new();
+    for i in 0usize..a.terms.len() {
+        rows.push(String.from_str(a.terms[i].as_str()));
+    }
+    a.panel.* = .complete;
+    a.picker.list(if snippets { "Snippets" } else { "Complete" }, rows);
+}
+
+fn context_line(out: *String, index: usize, current: usize, text: str) {
+    let marker = if current == index { ">>" } else { "  " }
+    let end = text.floor_char_boundary(text.byte_length().min(1024u64));
+    let line = std.fmt.format("{} {}  {}\n", marker, index + 1usize, text.slice(0u64, end).unwrap());
+    out.push_str(line.as_str());
+}
+
+fn preview(a: *Lava, frame: *Frame) {
+    if a.panel.* == Panel.themes {
+        a.recolor(a.picker.selected().unwrap_or(a.session.theme.*), frame);
+        return;
+    }
+    let index? = a.picker.selected() else { return; }
+    var out = String.new();
+    if a.panel.* == Panel.docs {
+        let section? = a.telescope.sections.get(index) else { return; }
+        let doc = a.telescope.manuals[section.manual];
+        let first = section.line.saturating_sub(4usize).max(section.first);
+        for i in first..section.end.min(section.line + 15usize) {
+            context_line(out.ref, i, section.line, doc.lines[i].as_str());
+        }
+    } else if a.panel.* == Panel.buffers or a.panel.* == Panel.symbols {
+        let b = if a.panel.* == Panel.buffers { a.ws.buffer(index).unwrap() } else { a.ws.active() }
+        let ed = b.editing.editor;
+        let row = if a.panel.* == Panel.buffers { ed.cursor_line() } else { a.lines[index].* }
+        for i in row.saturating_sub(4usize)..ed.line_count().min(row + 15usize) {
+            let text? = ed.line(i) else { continue; }
+            context_line(out.ref, i, row, text.as_str());
+        }
+    } else {
+        return;
+    }
+    a.picker.preview_text(out.as_str());
+}
+
+fn tree(a: *Lava, frame: *Frame, arg: str) {
+    frame.refresh();
+    if arg == "close" or arg == "toggle" and a.tree_open.* {
+        a.tree_open.* = false;
+        a.panel.* = .edit;
+        a.message("Neo-tree closed");
+        return;
+    }
+    if arg == "focus" and a.tree_open.* {
+        a.panel.* = .tree;
+        a.message("Neo-tree focused");
+        return;
+    }
+    arg match {
+        "" or "show" or "toggle" or "focus" or "reveal" => a.tree.tree(a.root.as_str()),
+        _ => {
+            let path = cli.path(a.root.as_str(), arg);
+            let valid = std.fs.metadata(path.as_str()) match {
+                m! => m.is_dir(),
+                error _ => false,
+            }
+            if not valid {
+                a.message("Neo-tree: unknown subcommand or directory");
+                return;
+            }
+            a.tree.tree(path.as_str());
+        },
+    }
+    if arg == "reveal" and a.ws.active().is_file() {
+        a.tree.tree_reveal(a.ws.active().path.as_str());
+    }
+    a.tree.protect_open(open_files(a));
+    a.tablist.visible.* = false;
+    a.tree_open.* = true;
+    a.panel.* = if arg == "show" { Panel.edit } else { Panel.tree }
+    a.message("Neo-tree Explorer");
+}
+
+fn show(a: *Lava, frame: *Frame, which: str) {
+    open_picker(a, frame, which, "", 0usize);
+}
+
+fn dirvish(a: *Lava, frame: *Frame, arg: str) {
+    a.telescope.begin("directory");
+    a.echo.clear();
+    let buf = a.ws.active();
+    let path = when {
+        not arg.is_empty() => cli.path(a.root.as_str(), arg),
+        buf.is_file() => buf.name(),
+        else => String.from_str(a.root.as_str()),
+    }
+    a.panel.* = .files;
+    a.picker.directory(path.as_str());
+    a.picker.protect_open(open_files(a));
+    frame.refresh();
+}
+
+fn open_picker(a: *Lava, frame: *Frame, which: str, query: str, position: usize) {
+    a.terms.clear();
+    a.lines.clear();
+    a.echo.clear();
+    return dirvish(a, frame, "") while which == "directory";
+    a.telescope.begin(which);
+    which match {
+        "builtin" => builtin_modes(a),
+        "files" => {
+            a.panel.* = .files;
+            a.picker.files(a.root.as_str());
+        },
+        "grep" => {
+            a.panel.* = .files;
+            a.picker.grep(a.root.as_str());
+        },
+        "tree" => {
+            tree(a, frame, "toggle");
+            return;
+        },
+        "buffers" => buffers(a),
+        "themes" => {
+            a.panel.* = .themes;
+            var rows = Vec<String>.new();
+            for i in 0usize..8usize {
+                let mark = if i == a.session.theme.* { "* active" } else { "" }
+                let name = Palette.at(i).name();
+                let sample = "pub fn twice(n: i64) -> i64 {\n    n * 2i64\n}";
+                let previous = Palette.at(a.session.theme.*).name();
+                rows.push(std.fmt.format("{}\t{}\tTheme Palette: {}\n\n{}\n\nEnter  apply\nEsc    restore {}", name, mark, name, sample, previous));
+            }
+            a.picker.list("Colorscheme", rows);
+        },
+        "commands" or "bindings" or "docs" or "help_tags" => directory(a, which),
+        "marks" => bookmarks(a, a.session.mark_index(a.ws.active().path.as_str()).unwrap_or(a.session.active_mark.*)),
+        "undo" => history(a),
+        "symbols" or "todos" or "trouble" => locations(a, which),
+        "complete" or "snippets" => completion(a, which == "snippets"),
+        _ => {
+            a.panel.* = .edit;
+            a.message("Unknown picker");
+        },
+    }
+    if not query.is_empty() {
+        a.picker.change_query(query);
+    }
+    if position > 0usize {
+        a.picker.move_to(position);
+    }
+    preview(a, frame);
+    frame.refresh();
+}
+
+fn pick(a: *Lava, frame: *Frame, panel: Panel, index: usize) {
+    panel match {
+        .buffers => {
+            a.ws.switch_to(index);
+            a.visit();
+        },
+        .themes => {
+            a.session.theme.* = index;
+            a.recolor(index, frame);
+            noice.theme_changed(a, frame, Palette.at(index).name());
+            a.echo.* = std.fmt.format("Theme: {}", Palette.at(index).name());
+        },
+        .commands or .bindings => {
+            -- Execution can immediately open another picker, replacing terms.
+            let cmd = String.from_str(a.terms[index].as_str());
+            if a.telescope.mode.equals_str("builtin") {
+                telescope(a, frame, cmd.as_str());
+            } else {
+                commands.execute(a, frame, cmd.as_str());
+            }
+        },
+        .docs => {
+            if a.telescope.sections.get(index) is section? do {
+                let path = String.from_str(a.telescope.manuals[section.manual].path.as_str());
+                if a.open(path.as_str()) {
+                    a.jump(section.line, 0usize);
+                }
+            } else {
+                let help = a.registry.help(a.terms[index - a.telescope.sections.len()].as_str());
+                a.ws.scratch("*Help*", help.as_str());
+                a.visit();
+            }
+        },
+        .symbols => {
+            let line = a.lines[index].*;
+            a.ws.remember();
+            a.jump(line, a.telescope.columns[index].*);
+            a.dashboard.* = false;
+        },
+        .undo => {
+            let id = a.lines[index].*;
+            if a.ws.active().editing.checkout(id) {
+                a.dashboard.* = false;
+                a.echo.* = std.fmt.format("UndoTree #{}", id);
+            } else {
+                a.message("Revision unavailable");
+            }
+        },
+        .complete => {
+            if a.telescope.mode.equals_str("snippets") {
+                let command = std.fmt.format("Snippet {}", a.terms[index].as_str());
+                commands.execute(a, frame, command.as_str());
+                return;
+            }
+            let buf = a.ws.active();
+            let editing = buf.editing;
+            if lava_tools.accept_for(editing.editor, a.terms[index].as_str(), buf.path.as_str()) {
+                editing.checkpoint();
+                a.dashboard.* = false;
+            } else {
+                a.message("Completion no longer matches");
+            }
+        },
+        _ => {},
+    }
+}
+
+fn open_files(a: *Lava) -> Vec<String> {
+    var names = Vec<String>.new();
+    for i in 0usize..a.ws.count() {
+        let buf = a.ws.buffer(i).unwrap();
+        if buf.is_file() {
+            names.push(buf.name());
+        }
+    }
+    names
+}
+
+-- When completing an insertion the editable prefix belongs to the document.
+-- Recompute candidates from the new caret, keeping ordinary undo semantics.
+fn edit_prefix(a: *Lava, e: Event) -> bool {
+    return false while a.ws.active().editing.mode.* != lava_edit.Mode.insert or a.telescope.mode.equals_str("snippets");
+    let typing = e.is_char(e.ch) or e.key == Key.backspace or e.key == Key.delete or e.control('h') or e.control('w');
+    return false while not typing and e.key != Key.escape and e.key != Key.paste_start;
+    controller.edit(a.ws, e, a.registers);
+    if typing {
+        completion(a, false);
+    } else {
+        a.panel.* = .edit;
+    }
+    true
+}
+
+fn input(a: *Lava, frame: *Frame, e: Event) {
+    frame.refresh();
+    let panel = a.panel.*;
+    if panel == Panel.marks {
+        mark_key(a, e);
+        return;
+    }
+    let browser = panel == Panel.tree or a.telescope.mode.equals_str("directory");
+    let complete = panel == Panel.complete;
+    if panel == Panel.files and e.is_char('S') {
+        if a.picker.terminal_directory() is path? do {
+            let command = std.fmt.format("terminal-here {}", path.as_str());
+            a.panel.* = .edit;
+            commands.execute(a, frame, command.as_str());
+            return;
+        }
+    }
+    return while complete and edit_prefix(a, e);
+    if not browser and e.control('q') and not complete {
+        a.telescope.remember(a.picker.query(), a.picker.position());
+        export_hits(a, frame);
+        return;
+    }
+    if not browser and not complete and (e.control('y') or e.control('v') or (e.shift and e.key == Key.insert)) {
+        let text = a.registers.yank();
+        a.picker.insert_text(text.as_str());
+        preview(a, frame);
+        return;
+    }
+    let accept = e.key == Key.enter or e.control('m');
+    let choice = when {
+        panel == Panel.tree => {
+            if accept or e.is_char('y') or e.is_char('p') or e.is_char('o') {
+                a.tree.protect_open(open_files(a));
+            }
+            a.tree.handle(e)
+        },
+        complete and (e.control('e') or e.control('c')) => Choice.cancel,
+        complete and (e.control('y') or e.key == Key.tab and not e.shift) => a.picker.handle(Event { key: .enter }),
+        else => a.picker.handle(e),
+    }
+    if panel != Panel.tree {
+        if a.picker.take_killed() is killed? do {
+            a.registers.copy_text(killed.as_str());
+        }
+        if not (choice matches .stay) or accept {
+            a.telescope.remember(a.picker.query(), a.picker.position());
+        }
+    }
+
+    choice match {
+        .stay => {
+            preview(a, frame);
+            if accept and not browser and a.picker.count() == 0usize {
+                a.panel.* = .edit;
+                a.message("Telescope: no item selected");
+            }
+        },
+        .cancel => {
+            a.panel.* = .edit;
+            if panel == Panel.themes {
+                a.recolor(a.session.theme.*, frame);
+            }
+            if panel == Panel.tree and e.is_char('q') {
+                a.tree_open.* = false;
+            }
+            if not browser and not complete {
+                a.message("Telescope cancelled");
+            }
+        },
+        .open(path, line) => {
+            let column = if browser { 0usize } else { a.picker.selected_column() }
+            if a.open(path.as_str()) {
+                a.panel.* = .edit;
+                if not browser {
+                    a.jump(line, column);
+                    if a.telescope.mode.equals_str("grep") {
+                        a.echo.* = std.fmt.format("{}:{}:{}", path.as_str(), line + 1usize, column + 1usize);
+                    }
+                }
+            }
+        },
+        .pick(i) => {
+            a.panel.* = .edit;
+            pick(a, frame, panel, i);
+        },
+    }
+}
+
+fn buffer_row(a: *Lava, index: usize, line: usize, column: usize) -> String {
+    let b = a.ws.buffer(index).unwrap();
+    let path = if b.is_file() { b.name() } else { std.fmt.format("buffer:{}", b.name().as_str()) }
+    let source = b.editing.editor.line(line).unwrap_or(String.new());
+    lava_picker.quickfix_row(path.as_str(), line, column, source.as_str().trim())
+}
+
+fn export_hit(a: *Lava, index: usize) -> ?String {
+    a.panel.* match {
+        .buffers => {
+            let pos = a.ws.buffer(index).unwrap().editing.editor.position();
+            buffer_row(a, index, pos.line, pos.column)
+        },
+        .symbols => buffer_row(a, a.ws.index(), a.lines[index].*, a.telescope.columns[index].*),
+        .docs => {
+            let section = a.telescope.sections.get(index)?;
+            let doc = a.telescope.manuals[section.manual];
+            lava_picker.quickfix_row(doc.path.as_str(), section.line, 0usize, doc.lines[section.line].as_str())
+        },
+        _ => null,
+    }
+}
+
+fn export_hits(a: *Lava, frame: *Frame) {
+    var entries = Vec<String>.new();
+    if a.picker.quickfix() is list? do {
+        for line in list.as_str().lines() {
+            entries.push(String.from_str(line));
+        }
+    } else {
+        for i in 0usize..a.picker.count() {
+            let index? = a.picker.hit(i) else { continue; }
+            if export_hit(a, index) is line? do {
+                entries.push(line);
+            }
+        }
+    }
+    if a.panel.* == Panel.themes {
+        a.recolor(a.session.theme.*, frame);
+    }
+    let title = std.fmt.format("Telescope {} {}", a.telescope.mode.as_str(), a.picker.query());
+    show_quickfix(a, title.as_str().trim(), entries);
+}
+
+fn show_quickfix(a: *Lava, title: str, entries: Vec<String>) {
+    a.telescope.quickfix_title.* = clean(title);
+    a.telescope.quickfix.* = entries;
+    a.telescope.entry.* = 0usize;
+    reopen_quickfix(a);
+}
+
+fn reopen_quickfix(a: *Lava) {
+    a.panel.* = .edit;
+    let entries = a.telescope.quickfix;
+    let n = entries.len();
+    var body = std.fmt.format("-- *Quickfix* — {} ({})\n---------------------------", a.telescope.quickfix_title.as_str(), n);
+    for i in 0usize..n {
+        body.push_char('\n');
+        body.push_str(entries[i].as_str());
+    }
+    if n == 0usize {
+        body.push_str("\n(No quickfix entries)");
+    }
+    a.ws.scratch("*Quickfix*", body.as_str());
+    a.visit();
+    if n > 0usize {
+        a.jump(2usize + a.telescope.entry.*, 0usize);
+    }
+    a.echo.* = std.fmt.format("Quickfix · {} entries", n);
+}
+
+fn goto_row(a: *Lava, row: str) {
+    let target? = lava_picker.quickfix_target(row) else {
+        a.message("Quickfix: no entry on current line");
+        return;
+    }
+    let .open(path, line) = target else { return; }
+    let column = lava_picker.quickfix_column(row);
+    if path.as_str().strip_prefix("buffer:") is name? do {
+        for i in 0usize..a.ws.count() {
+            let b = a.ws.buffer(i).unwrap();
+            if not b.is_file() and b.name().equals_str(name) {
+                a.ws.remember();
+                a.ws.switch_to(i);
+                a.visit();
+                a.jump(line, column);
+                return;
+            }
+        }
+        a.message("Quickfix buffer has been closed");
+    } else if a.open(path.as_str()) {
+        a.jump(line, column);
+    }
+}
+
+fn follow(a: *Lava) {
+    let doc = a.ws.active().editing.editor;
+    let current = doc.cursor_line();
+    let row? = doc.line(current) else { return; }
+    if current >= 2usize and current - 2usize < a.telescope.quickfix.len() {
+        a.telescope.entry.* = current - 2usize;
+    }
+    goto_row(a, row.as_str());
+}
+
+fn quickfix_step(a: *Lava, backward: bool) {
+    let count = a.telescope.quickfix.len();
+    if count == 0usize {
+        a.message("No Quickfix entries");
+        return;
+    }
+    let active = a.ws.active();
+    let current = if active.path.equals_str("*Quickfix*") {
+        active.editing.editor.cursor_line().saturating_sub(2usize).min(count - 1usize)
+    } else {
+        a.telescope.entry.*
+    }
+    let next = if backward { (current + count - 1usize) % count } else { (current + 1usize) % count }
+    a.telescope.entry.* = next;
+    let row = String.from_str(a.telescope.quickfix[next].as_str());
+    a.echo.* = std.fmt.format("({}/{}) {}", next + 1usize, count, row.as_str());
+    goto_row(a, row.as_str());
+}
+
+test picker_theme_preview {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(80usize, 24usize);
+    show(a.ref, frame.ref, "themes");
+    input(a.ref, frame.ref, Event { key: .down });
+    assert(a.theme.read() == 1usize and a.session.theme == 0usize);
+    input(a.ref, frame.ref, Event { key: .escape });
+    assert(a.theme.read() == 0usize and a.panel == Panel.edit);
+    show(a.ref, frame.ref, "themes");
+    input(a.ref, frame.ref, Event { key: .end });
+    input(a.ref, frame.ref, Event { key: .enter });
+    assert(a.theme.read() == 7usize and a.session.theme == 7usize);
+}
+
+test picker_filtered_actions {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(80usize, 24usize);
+    a.ws.scratch("notes", "first");
+    a.ws.scratch("code", "fn alpha() {}\nfn beta() {}\nbe");
+    a.ws.switch_to(0usize);
+    show(a.ref, frame.ref, "buffers");
+    a.picker.change_query("code");
+    assert(a.ws.index() == 0usize and a.picker.selected() == 1usize);
+    input(a.ref, frame.ref, Event { key: .enter });
+    assert(a.ws.index() == 1usize);
+    show(a.ref, frame.ref, "symbols");
+    a.picker.change_query("beta");
+    input(a.ref, frame.ref, Event { key: .enter });
+    assert(a.ws.active().editing.editor.cursor_line() == 1usize);
+    a.ref.jump(2usize, 2usize);
+    show(a.ref, frame.ref, "complete");
+    input(a.ref, frame.ref, Event { key: .enter });
+    assert(a.ws.active().editing.editor.line(2usize).unwrap().equals_str("beta"));
+    show(a.ref, frame.ref, "undo");
+    input(a.ref, frame.ref, Event { key: .end });
+    input(a.ref, frame.ref, Event { key: .enter });
+    assert(a.ws.active().editing.editor.line(2usize).unwrap().equals_str("be"));
+}
+
+test picker_resume_and_query_ring {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(80usize, 24usize);
+    a.ws.scratch("alpha", "first");
+    a.ws.scratch("alphabet", "second");
+    telescope(a.ref, frame.ref, "LS alpha");
+    assert(a.panel == Panel.buffers and a.picker.count() == 2usize);
+    input(a.ref, frame.ref, Event { key: .text, ctrl: true, ch: 'w' });
+    assert(a.picker.query() == "" and a.registers.yank().equals_str("alpha"));
+    input(a.ref, frame.ref, Event { key: .text, ctrl: true, ch: 'y' });
+    input(a.ref, frame.ref, Event { key: .down });
+    let selected = a.picker.selected();
+    input(a.ref, frame.ref, Event { key: .escape });
+    telescope(a.ref, frame.ref, "builtin resume");
+    input(a.ref, frame.ref, Event { key: .enter });
+    assert(a.panel == Panel.buffers and a.picker.query() == "alpha");
+    assert(a.picker.selected() == selected);
+    input(a.ref, frame.ref, Event { key: .text, ctrl: true, ch: 'c' });
+    assert(a.picker.query() == "" and a.panel == Panel.buffers);
+    input(a.ref, frame.ref, Event { key: .text, ctrl: true, ch: 'g' });
+    assert(a.panel == Panel.edit);
+}
+
+test picker_symbols_quickfix {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(80usize, 24usize);
+    a.ws.scratch("notes:work", "fn first() {}\n\n    fn second() {}");
+    telescope(a.ref, frame.ref, "document-symbols");
+    input(a.ref, frame.ref, Event { key: .text, ctrl: true, ch: 'q' });
+    assert(a.ws.active().path.equals_str("*Quickfix*"));
+    assert(a.telescope.quickfix.len() == 2usize);
+    follow(a.ref);
+    assert(a.ws.active().path.equals_str("notes:work"));
+    assert(a.ws.active().editing.editor.cursor_line() == 0usize);
+    quickfix_step(a.ref, false);
+    assert(a.ws.active().editing.editor.cursor_line() == 2usize);
+    assert(a.ws.active().editing.editor.position().column >= 4usize);
+    quickfix_step(a.ref, true);
+    assert(a.ws.active().editing.editor.cursor_line() == 0usize);
+}
+
+test picker_manual_hits_and_preview {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(120usize, 32usize);
+    let source = "# Intro *first*\nintro text\n## Key bindings *commands*\nleader ranger paste\n## Next\nother text";
+    var tags = Vec<String>.new();
+    a.telescope.begin("help_tags");
+    index_manual(a.telescope.ref, tags.ref, "manual.md", source, true);
+    a.picker.list("Help Tags", tags);
+    a.panel = .docs;
+    a.picker.change_query("*commands*");
+    preview(a.ref, frame.ref);
+    let section = a.telescope.sections[a.picker.selected().unwrap()].*;
+    assert(section.line == 2usize and section.end == 4usize);
+    let theme = Palette.at(0usize).ui();
+    var screen = copper_tui.Screen.new(120usize, 32usize, theme.base);
+    a.picker.draw(screen.ref, copper_tui.Rect.new(0usize, 0usize, 120usize, 32usize), theme);
+    let text = screen.plain();
+    assert(text.contains("leader ranger paste") and not text.contains("other text"));
+
+    var rows = Vec<String>.new();
+    a.telescope.begin("docs");
+    index_manual(a.telescope.ref, rows.ref, "manual.md", source, false);
+    index_manual(a.telescope.ref, rows.ref, "more.md", "# More\nUseful paste from ranger", false);
+    a.picker.list("Documentation Search", rows);
+    a.picker.change_query("ranger paste");
+    assert(a.picker.count() == 2usize);
+    a.picker.change_query("ranger paste !leader");
+    assert(a.picker.count() == 1usize);
+    input(a.ref, frame.ref, Event { key: .text, ctrl: true, ch: 'q' });
+    assert(a.telescope.quickfix.len() == 1usize);
+    assert(a.telescope.quickfix[0usize].contains("more.md:2:1:"));
+}
+
+test picker_harpoon_menu {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(80usize, 24usize);
+    a.session.mark("one", 2usize, 4usize);
+    a.session.mark("two", 3usize, 7usize);
+    show(a.ref, frame.ref, "marks");
+    input(a.ref, frame.ref, Event { key: .text, ch: 'K' });
+    assert(a.session.bookmarks[0usize].equals_str("two") and a.session.bookmark_columns[0usize].* == 7usize);
+    input(a.ref, frame.ref, Event { key: .text, ch: 'j' });
+    input(a.ref, frame.ref, Event { key: .text, ch: 'd' });
+    assert(a.session.bookmarks.len() == 1usize and a.session.bookmark_lines[0usize].* == 3usize);
+    input(a.ref, frame.ref, Event { key: .text, ch: 'q' });
+    assert(a.panel == Panel.edit);
+}
+
+test picker_registered_actions {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(80usize, 24usize);
+    let setup = "command DarkCopper colorscheme tokyo-night\nmap <Space>sc DarkCopper";
+    let configured = a.registry.configure(setup);
+    assert(configured.equals_str("Configuration applied"), .message = configured.as_str());
+    commands.execute(a.ref, frame.ref, "Telescope commands Copper Dark");
+    assert(a.picker.count() == 1usize, .message = "orderless command search");
+    input(a.ref, frame.ref, Event { key: .enter });
+    assert(a.theme.read() == 1usize and a.session.theme == 1usize, .message = "command dispatch");
+    commands.execute(a.ref, frame.ref, "colorscheme nord");
+    telescope(a.ref, frame.ref, "keymap DarkCopper");
+    input(a.ref, frame.ref, Event { key: .text, ctrl: true, ch: 'm' });
+    assert(a.theme.read() == 1usize and a.session.theme == 1usize, .message = "binding dispatch");
+    telescope(a.ref, frame.ref, "unknown-mode");
+    assert(a.echo.contains("Unknown Telescope mode") and a.echo.contains("help_tags"));
+}
+
+test picker_quickfix_unicode_columns {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(80usize, 24usize);
+    a.ws.scratch("任务", "欢迎 TODO: first\n\n再试 FIXME: next");
+    show(a.ref, frame.ref, "todos");
+    input(a.ref, frame.ref, Event { key: .text, ctrl: true, ch: 'q' });
+    assert(a.telescope.quickfix.len() == 2usize);
+    follow(a.ref);
+    assert(a.ws.active().editing.editor.position().column == 5usize);
+    assert(a.ws.active().editing.editor.selection().caret == "欢迎 ".len());
+    quickfix_step(a.ref, false);
+    reopen_quickfix(a.ref);
+    assert(a.ws.active().editing.editor.cursor_line() == 3usize);
+    follow(a.ref);
+    assert(a.ws.active().editing.editor.position().line == 2usize);
+    assert(a.ws.active().editing.editor.position().column == 5usize);
+}
+
+test picker_completes_insert_prefix {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(80usize, 24usize);
+    a.ws.scratch("sample.fl", "alpha alphabet\nal");
+    a.ref.jump(1usize, 2usize);
+    a.ws.active().editing.mode.* = .insert;
+    show(a.ref, frame.ref, "complete");
+    input(a.ref, frame.ref, Event { key: .text, ch: 'p' });
+    assert(a.ws.active().editing.editor.line(1usize).unwrap().equals_str("alp"));
+    input(a.ref, frame.ref, Event { key: .tab });
+    assert(a.panel == Panel.edit and a.ws.active().editing.mode.* == lava_edit.Mode.insert);
+    assert(a.ws.active().editing.editor.line(1usize).unwrap().equals_str("alpha"));
+}
+
+test picker_directory_shortcut_scope {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(80usize, 24usize);
+    dirvish(a.ref, frame.ref, "demos/copper/lava/src");
+    let path? = a.picker.terminal_directory() else { builtin.control.runtime_abort(); }
+    assert(path.ends_with("/lava/src"));
+    input(a.ref, frame.ref, Event { key: .text, ch: '/' });
+    assert(a.picker.terminal_directory().is_none());
+    input(a.ref, frame.ref, Event { key: .text, ch: 'S' });
+    assert(a.picker.query() == "S" and a.panel == Panel.files);
+    input(a.ref, frame.ref, Event { key: .escape });
+    assert(a.picker.terminal_directory().is_some());
+    input(a.ref, frame.ref, Event { key: .text, ch: 'g' });
+    assert(a.picker.terminal_directory().is_none());
+}

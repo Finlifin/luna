@@ -1,0 +1,180 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use std.prelude.*;
+
+pub const HELP =
+    "Lava  /  Copper\nUsage: lava [-q] [-u config] [--workspace dir] [files ...]\n  --headless --keys notation --dump-frame file [--ansi] [--cols n --rows n]\n  check | list-extensions | --help\n";
+
+pub struct Options {
+    pub root: String,
+    pub files: Vec<String>,
+    pub config: String,
+    pub keys: String,
+    pub dump: String,
+    pub cols: usize = 100usize,
+    pub rows: usize = 30usize,
+    pub clean: bool = false,
+    pub headless: bool = false,
+    pub ansi: bool = false,
+    pub list: bool = false,
+    pub check: bool = false,
+    pub help: bool = false,
+}
+
+-- Keep the empty scratch buffer unnamed. Absolute paths refer to the
+-- filesystem directly, independent of the selected workspace.
+pub fn path(root: str, arg: str) -> String {
+    return String.from_str(arg) while arg.is_empty() or std.path.Path.new(arg).is_absolute();
+    std.path.join_paths(root, arg).into_string()
+}
+
+pub fn number(text: str) -> ?usize {
+    return null while text.is_empty();
+    var value = 0usize;
+    for i in 0u64..text.byte_length() {
+        let byte = text.byte(i)?;
+        return null while byte < '0'.as(u8) or byte > '9'.as(u8);
+        let digit = byte.as(usize) - '0'.as(usize);
+        value = value.checked_mul(10usize)?.checked_add(digit)?;
+    }
+    value
+}
+
+impl Options {
+    -- Accept std.env.args() including argv[0]. Only the first argument can
+    -- select a subcommand, and everything after -- is a literal file name.
+    pub fn parse(args: *Vec<String>) -> ?Self {
+        let cwd = std.env.current_dir()! {
+            _ => return null,
+        }
+        var opts = Self {
+            root: String.from_str(cwd.as_str()),
+            files: Vec<String>.new(),
+            config: String.new(),
+            keys: String.new(),
+            dump: String.new(),
+        }
+        var i = 1usize;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            i += 1usize;
+            arg match {
+                "--" => {
+                    for index in i..args.len() {
+                        opts.files.push(String.from_str(args[index].as_str()));
+                    }
+                    break;
+                },
+                "--help" or "-h" or "help" => {
+                    opts.help = true;
+                    return opts;
+                },
+                "check" if i == 2usize => opts.check = true,
+                "list-extensions" or "extensions" if i == 2usize => opts.list = true,
+                "-q" or "--no-init" => opts.clean = true,
+                "--headless" => opts.headless = true,
+                "--ansi" => opts.ansi = true,
+                "--workspace" or "-u" or "--init" or "--dump-frame" or "--keys" or "--headless-keys" or "--cols" or "--rows" => {
+                    return null while i >= args.len();
+                    let value = args[i].as_str();
+                    i += 1usize;
+                    return null while value.is_empty() and arg != "--keys" and arg != "--headless-keys";
+                    arg match {
+                        "--workspace" => opts.root = cwd.join(value).normalize().into_string(),
+                        "-u" or "--init" => {
+                            if value == "NONE" {
+                                opts.clean = true;
+                                opts.config = String.new();
+                            } else {
+                                opts.config = String.from_str(value);
+                            }
+                        },
+                        "--cols" => opts.cols = number(value)?,
+                        "--rows" => opts.rows = number(value)?,
+                        "--dump-frame" => opts.dump = String.from_str(value),
+                        _ => opts.keys = String.from_str(value),
+                    }
+                },
+                _ => {
+                    return null while arg.starts_with("-");
+                    opts.files.push(String.from_str(arg));
+                },
+            }
+        }
+        -- Match Linux winsize and bound the two dense frame buffers.
+        return null while opts.cols == 0usize or opts.rows == 0usize;
+        return null while opts.cols > u16.MAX.as(usize) or opts.rows > u16.MAX.as(usize);
+        return null while opts.cols * opts.rows > 1048576usize;
+        opts
+    }
+}
+
+test cli_paths_and_replay {
+    var args = Vec<String>.new();
+    for arg in [
+        "lava",
+        "-q",
+        "--workspace",
+        "/src/./docs",
+        "a.fl",
+        "--headless",
+        "--keys",
+        "ix<Escape>",
+        "--dump-frame",
+        "frame",
+        "--ansi",
+        "--cols",
+        "80",
+        "--rows",
+        "24",
+        "--",
+        "-file",
+        "check",
+    ] {
+        args.push(String.from_str(arg));
+    }
+    let opts = Options.parse(args.ref).unwrap();
+    assert(opts.clean and opts.headless and opts.ansi and not opts.check);
+    assert(opts.cols == 80usize and opts.rows == 24usize and opts.keys.equals_str("ix<Escape>"));
+    assert(opts.root.equals_str("/src/docs") and opts.dump.equals_str("frame"));
+    assert(opts.files.len() == 3usize and opts.files[1usize].equals_str("-file"));
+    assert(path(opts.root.as_str(), opts.files[0usize].as_str()).equals_str("/src/docs/a.fl"));
+    assert(path(opts.root.as_str(), "/tmp/a").equals_str("/tmp/a"));
+    assert(path(opts.root.as_str(), "").is_empty());
+}
+
+test cli_bad_dimensions_and_missing_values {
+    assert(number("0").unwrap() == 0usize and number("12").unwrap() == 12usize);
+    assert(number("").is_none() and number("12x").is_none() and number("18446744073709551616").is_none());
+    for bad in ["--workspace", "--keys", "-u", "--rows", "--unknown"] {
+        var args = Vec<String>.new();
+        args.push(String.from_str("lava"));
+        args.push(String.from_str(bad));
+        assert(Options.parse(args.ref).is_none());
+    }
+    for bad in ["0", "3px", "999999"] {
+        var args = Vec<String>.new();
+        args.push(String.from_str("lava"));
+        args.push(String.from_str("--cols"));
+        args.push(String.from_str(bad));
+        assert(Options.parse(args.ref).is_none());
+    }
+}
+
+test cli_subcommands_and_profile {
+    for command in ["check", "list-extensions", "--help"] {
+        var args = Vec<String>.new();
+        for arg in ["lava", command, "--workspace", ".", "-u", "profile.fl"] {
+            args.push(String.from_str(arg));
+        }
+        let opts = Options.parse(args.ref).unwrap();
+        assert(opts.help == (command == "--help"));
+        assert(opts.check == (command == "check"));
+        assert(opts.list == (command == "list-extensions"));
+        assert(opts.files.is_empty());
+        assert(std.path.Path.new(opts.root.as_str()).is_absolute());
+        if not opts.help {
+            assert(opts.config.equals_str("profile.fl") and not opts.clean);
+        }
+    }
+}

@@ -1,0 +1,843 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_tui.{Event, Frame, Key, Rect, Screen, VirtualWindow}
+use lava_core.catalog.Document;
+use lava_core.{Plugin, Registrar, RegistryErr}
+use lava_view.Palette;
+use meta;
+use model.{Lava, Panel}
+use std.prelude.*;
+use std.process.Command;
+
+struct Magit {}
+
+impl Plugin for Magit {
+    pure comptime fn name() -> str = "magit";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("Magit", "Open Git status", .aliases = "magit magit-status MagitStatus", .keys = "<Space>gg <C-x>g")!;
+        r.host("MagitRefresh", "Refresh Git status", .aliases = "magit-refresh")!;
+        r.host("MagitToggleSection", "Toggle inline diff", .aliases = "magit-toggle-section")!;
+        r.host("MagitStage", "Stage selected path", .aliases = "magit-stage")!;
+        r.host("MagitStageAll", "Stage all listed changes", .aliases = "magit-stage-all")!;
+        r.host("MagitUnstage", "Unstage selected path", .aliases = "magit-unstage")!;
+        r.host("MagitUnstageAll", "Unstage all listed changes", .aliases = "magit-unstage-all")!;
+        r.host("MagitVisit", "Open selected file or commit", .aliases = "magit-visit")!;
+        r.host("MagitLog", "Recent commits", .aliases = "magit-log")!;
+        r.host("MagitBranch", "List local branches", .aliases = "magit-branch")!;
+        r.host("MagitQuit", "Close Git panel", .aliases = "magit-quit")!;
+    }
+}
+
+struct GitSigns {}
+
+impl Plugin for GitSigns {
+    pure comptime fn name() -> str = "gitsigns";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("Gitsigns", "Show Git changes for the saved file", .aliases = "gitsigns GitSigns")!;
+        r.host("GitsignsRefresh", "Refresh Git signs", .aliases = "gitsigns-refresh")!;
+        r.host("GitsignsNextHunk", "Next Git hunk", .aliases = "gitsigns-next-hunk", .keys = "]c")!;
+        r.host("GitsignsPrevHunk", "Previous Git hunk", .aliases = "gitsigns-prev-hunk", .keys = "[c")!;
+        r.host("GitsignsPreviewHunk", "Preview Git hunk", .aliases = "gitsigns-preview-hunk", .keys = "<Space>gP")!;
+        r.host("GitsignsStageHunk", "Stage Git hunk", .aliases = "gitsigns-stage-hunk", .keys = "<Space>gs")!;
+        r.host("GitsignsToggleBlame", "Toggle blame for this line", .aliases = "gitsigns-toggle-blame", .keys = "<Space>gb")!;
+        r.host("GitDiff", "View saved file against HEAD", .aliases = "git-diff")!;
+    }
+}
+
+enum GitErr {
+    Unavailable,
+    TimedOut,
+    InvalidOutput,
+    Conflict,
+    Dirty,
+    NoHunk,
+    NoFile,
+    Changed,
+    Failed(String),
+}
+
+impl GitErr {
+    fn message(self) -> String {
+        self match {
+            .Failed(text) => text,
+            .Unavailable => String.from_str("Cannot run git"),
+            .TimedOut => String.from_str("Git timed out · refresh to verify status"),
+            .InvalidOutput => String.from_str("Invalid or oversized Git output"),
+            .Conflict => String.from_str("Resolve conflicts before staging"),
+            .Dirty => String.from_str("Save the buffer before inspecting changes"),
+            .NoHunk => String.from_str("No matching Git hunk"),
+            .NoFile => String.from_str("Select a file first"),
+            .Changed => String.from_str("Git status changed · refresh before staging"),
+        }
+    }
+}
+
+-- No shell, no inherited Git directory/index redirect and no pathspec magic.
+-- Use NUL records for paths. Display sanitization must never affect argv.
+fn command(root: str) -> Command {
+    var cmd = Command.new("git");
+    let _ = cmd.stdin(.null_io).stdout(.piped).stderr(.piped);
+    let _ = cmd.env_remove("GIT_COMMON_DIR").env_remove("GIT_OBJECT_DIRECTORY");
+    let _ = cmd.env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_INDEX_FILE");
+    let _ = cmd.env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0");
+    let _ = cmd.arg("--no-pager").arg("--literal-pathspecs").arg("-C").arg(root);
+    let _ = cmd.arg("-c").arg("color.ui=false").arg("-c").arg("core.fsmonitor=false");
+    cmd
+}
+
+fn capture(cmd: *Command) -> !GitErr String {
+    let child = cmd.spawn()! {
+        _ => return error GitErr.Unavailable,
+    }
+    let result = child.wait_with_output(.timeout_ms = 5000u64)! {
+        _ => return error GitErr.Unavailable,
+    }
+    return error GitErr.TimedOut while result.timed_out;
+    if not result.status.success() {
+        let detail = result.stderr_str()! {
+            _ => return error GitErr.InvalidOutput,
+        }
+        let (line, _) = detail.split_once("\n").unwrap_or((detail, ""));
+        return error GitErr.Failed(String.from_str(if line.is_empty() { "Git command failed" } else { line }));
+    }
+    return error GitErr.InvalidOutput while result.stdout.len() > 16777216usize;
+    String.from_utf8(result.stdout_bytes())! {
+        _ => return error GitErr.InvalidOutput,
+    }
+}
+
+fn git(root: str, args: Array<str, N>) -> !GitErr String where N: usize {
+    var cmd = command(root);
+    for i in 0usize..N {
+        let _ = cmd.arg(args[i].*);
+    }
+    capture(cmd.ref)
+}
+
+fn root_dir(a: *Lava) -> !GitErr String {
+    let buffer = a.ws.active();
+    let dir = if buffer.is_file() {
+        std.path.Path.new(buffer.path.as_str()).parent().unwrap_or(std.path.Path.new(".")).as_str()
+    } else {
+        a.root.as_str()
+    }
+    let text = git(dir, ["rev-parse", "--show-toplevel"])!;
+    let path? = text.as_str().strip_suffix("\n") else { return error GitErr.InvalidOutput; }
+    String.from_str(path)
+}
+
+enum Mode {
+    status,
+    log,
+    branches,
+    preview
+}
+
+derive Clone, Copy, Eq for Mode;
+
+struct Row {
+    text: String,
+    path: String = String.new(),
+    staged: bool = false,
+    conflict: bool = false,
+    heading: bool = false,
+    detail: bool = false,
+    line: usize = 0usize,
+}
+
+struct Hunk {
+    row: usize,
+    count: usize,
+    removed: usize,
+    start: u64,
+    end: u64,
+}
+
+derive Clone, Copy for Hunk;
+
+struct Repo {
+    root: String = String.new(),
+    title: String = String.new(),
+    mode: Mode = .status,
+    rows: Vec<Row> = Vec<Row>.new(),
+    cursor: usize = 0usize,
+    first: usize = 0usize,
+    snapshot: String = String.new(),
+    expanded: ?usize = null,
+    file: String = String.new(),
+    revision: u64 = 0u64,
+    hunks: Vec<Hunk> = Vec<Hunk>.new(),
+    blame: String = String.new(),
+    blame_line: usize = 0usize,
+}
+
+fn porcelain(root: str) -> !GitErr String {
+    git(root, ["status", "--porcelain=v1", "--branch", "-z", "--no-renames", "--untracked-files=all"])
+}
+
+fn escaped(path: str) -> String {
+    var out = String.new();
+    for ch in path.chars() {
+        ch match {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\\' => out.push_str("\\\\"),
+            _ => out.push_char(if ch < ' ' { '?' } else { ch }),
+        }
+    }
+    out
+}
+
+fn parse_status(raw: str) -> !GitErr Vec<Row> {
+    var rows = Vec<Row>.new();
+    for group in 0usize..3usize {
+        var rest = raw;
+        let label = group match {
+            0usize => "Untracked",
+            1usize => "Unstaged",
+            _ => "Staged",
+        }
+        let before = rows.len();
+        while not rest.is_empty() {
+            let (record, tail)? = rest.split_once("\x{0}") else { return error GitErr.InvalidOutput; }
+            rest = tail;
+            continue while record.starts_with("## ");
+            let xy? = record.slice(0u64, 2u64) else { return error GitErr.InvalidOutput; }
+            let path? = record.slice(3u64, record.byte_length()) else { return error GitErr.InvalidOutput; }
+            return error GitErr.InvalidOutput while path.is_empty();
+            let unknown = xy == "??";
+            let code = if group == 2usize { xy.slice(0u64, 1u64).unwrap() } else { xy.slice(1u64, 2u64).unwrap() }
+            continue while (group == 0usize) != unknown or code == " ";
+            if rows.len() == before {
+                rows.push(Row { text: String.from_str(label), heading: true, staged: group == 2usize });
+            }
+            let title = std.fmt.format("  {}  {}", code, escaped(path).as_str());
+            let conflict = xy.contains("U") or xy == "AA" or xy == "DD";
+            rows.push(Row { text: title, path: String.from_str(path), staged: group == 2usize, conflict: conflict });
+        }
+    }
+    if rows.is_empty() {
+        rows.push(Row { text: String.from_str("Working tree clean") });
+    }
+    rows
+}
+
+fn status(a: *Lava, root: String) -> !GitErr void {
+    let raw = porcelain(root.as_str())!;
+    let (head, _) = raw.as_str().split_once("\x{0}").unwrap_or(("", ""));
+    let rows = parse_status(raw.as_str())!;
+    if root.equals_str(a.root.as_str()) {
+        lualine.branch(a, head);
+    }
+    let inside = a.panel.* == Panel.git and a.git.mode.* == Mode.status;
+    let first = if inside { a.git.cursor.* } else { 1usize }
+    a.git.title.* = std.fmt.format("Magit  ·  {}   {}", head.strip_prefix("## ").unwrap_or(head), escaped(root.as_str()).as_str());
+    a.git.root.* = root;
+    a.git.snapshot.* = raw;
+    a.git.cursor.* = first.min(rows.len() - 1usize);
+    a.git.rows.* = rows;
+    a.git.expanded.* = null;
+    a.git.mode.* = .status;
+    a.panel.* = .git;
+}
+
+-- Build a single index transaction from the visible NUL-delimited snapshot.
+-- No wildcard path, worktree reset or forced removal is used.
+fn change_index(repo: *Repo, stage: bool, all: bool) -> !GitErr void {
+    return error GitErr.NoFile while repo.mode.* != Mode.status or repo.rows.is_empty();
+    let root = repo.root.as_str();
+    let latest = porcelain(root)!;
+    return error GitErr.Changed while not repo.snapshot.equals_str(latest.as_str());
+    let current = repo.rows[repo.cursor.*];
+    let mutating_section = current.heading.*;
+    let unborn = latest.starts_with("## No commits yet on ") or latest.starts_with("## Initial commit on ");
+    var cmd = command(root);
+    if stage {
+        let _ = cmd.arg("add").arg("--");
+    } else if unborn {
+        let _ = cmd.arg("rm").arg("--cached").arg("--");
+    } else {
+        let _ = cmd.arg("restore").arg("--staged").arg("--");
+    }
+    var count = 0usize;
+    for i in 0usize..repo.rows.len() {
+        let row = repo.rows[i];
+        if not all {
+            continue while i < repo.cursor.*;
+            break while i > repo.cursor.* and (not mutating_section or row.heading.*);
+        }
+        continue while row.path.is_empty() or row.staged.* == stage or (row.detail.* and (all or mutating_section));
+        return error GitErr.Conflict while row.conflict.*;
+        let _ = cmd.arg(row.path.as_str());
+        count += 1usize;
+    }
+    return error GitErr.NoFile while count == 0usize;
+    let _ = capture(cmd.ref)!;
+}
+
+fn split_range(text: str) -> ?Tuple<usize, usize> {
+    let (first, count) = text.split_once(",").unwrap_or((text, "1"));
+    (cli.number(first)?, cli.number(count)?)
+}
+
+fn hunk(line: str, offset: u64, end: u64) -> ?Hunk {
+    let raw = line.strip_prefix("@@ -")?;
+    let (old, tail) = raw.split_once(" +")?;
+    let (new, _) = tail.split_once(" @@")?;
+    let (_, removed) = split_range(old)?;
+    let (row, count) = split_range(new)?;
+    Hunk { row: row.saturating_sub(1usize), count: count, removed: removed, start: offset, end: end }
+}
+
+fn changes(diff: str) -> Vec<Hunk> {
+    var rest = diff;
+    var result = Vec<Hunk>.new();
+    while not rest.is_empty() {
+        let start = diff.byte_length() - rest.byte_length();
+        let (line, tail) = rest.split_once("\n").unwrap_or((rest, ""));
+        rest = tail;
+        let part? = hunk(line, start, diff.byte_length()) else { continue; }
+        if not result.is_empty() {
+            result[result.len() - 1usize].end.* = start;
+        }
+        result.push(part);
+    }
+    result
+}
+
+fn lines(text: str) -> Vec<Row> {
+    var rest = text;
+    var rows = Vec<Row>.new();
+    var current = 0usize;
+    while not rest.is_empty() {
+        if rows.len() >= 8192usize {
+            rows.push(Row { text: String.from_str("… view limited to 8192 lines") });
+            break;
+        }
+        let (line, tail) = rest.split_once("\n").unwrap_or((rest, ""));
+        rest = tail;
+        if hunk(line, 0u64, 0u64) is part? do {
+            current = part.row;
+        }
+        rows.push(Row { text: String.from_str(line), line: current });
+        if line.starts_with(" ") or (line.starts_with("+") and not line.starts_with("+++ ")) {
+            current += 1usize;
+        }
+    }
+    if rows.is_empty() {
+        rows.push(Row { text: String.from_str("No changes") });
+    }
+    rows
+}
+
+fn show(a: *Lava, mode: Mode, title: str, text: str) {
+    a.git.title.* = String.from_str(title);
+    a.git.rows.* = lines(text);
+    a.git.mode.* = mode;
+    a.git.cursor.* = 0usize;
+    a.git.first.* = 0usize;
+    a.git.expanded.* = null;
+    a.panel.* = .git;
+}
+
+fn history(a: *Lava, branches: bool) -> !GitErr void {
+    let root = root_dir(a)!;
+    a.git.root.* = root;
+    if branches {
+        let text = git(a.git.root.as_str(), ["branch", "--list", "--no-color", "-v"])!;
+        show(a, .branches, "Magit  ·  Local branches", text.as_str());
+    } else {
+        let text = git(a.git.root.as_str(), ["log", "-n", "100", "--oneline", "--decorate", "--no-color"])!;
+        show(a, .log, "Magit  ·  Recent commits", text.as_str());
+    }
+}
+
+fn reverse_suffix(rows: *Vec<Row>, start: usize) {
+    let end = rows.len();
+    for i in 0usize..(end - start) / 2usize {
+        let _ = rows.swap(start + i, end - 1usize - i);
+    }
+}
+
+fn toggle(repo: *Repo) -> !GitErr void {
+    return error GitErr.NoFile while repo.mode.* != Mode.status;
+    let selected = repo.cursor.*;
+    let old = repo.expanded.*;
+    if old is n? do {
+        let raw = parse_status(repo.snapshot.as_str())!;
+        let extra = repo.rows.len() - raw.len();
+        repo.cursor.* = if selected > n { selected.saturating_sub(extra).max(n) } else { selected }
+        repo.rows.* = raw;
+        repo.expanded.* = null;
+        return while repo.cursor.* == n;
+    }
+    if repo.rows[repo.cursor.*].heading.* {
+        repo.cursor.* += 1usize;
+    }
+    let at = repo.cursor.*;
+    let item = repo.rows[at];
+    return error GitErr.NoFile while item.path.is_empty();
+    let path = item.path.as_str();
+    let diff = if item.staged.* {
+        git(repo.root.as_str(), ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--", path])!
+    } else if item.text.starts_with("  ?") {
+        String.from_str("Untracked · Enter to open, s to stage")
+    } else {
+        git(repo.root.as_str(), ["diff", "--no-ext-diff", "--no-textconv", "--", path])!
+    }
+    var added = lines(diff.as_str());
+    let name = String.from_str(path);
+    let staged = item.staged.*;
+    let conflict = item.conflict.*;
+    -- Append the patch in reverse and rotate the suffix in linear time.
+    reverse_suffix(repo.rows, at + 1usize);
+    while added.pop() is entry? do {
+        repo
+            .rows
+            .push(
+                Row {
+                    text: entry.text,
+                    path: String.from_str(name.as_str()),
+                    line: entry.line,
+                    detail: true,
+                    staged: staged,
+                    conflict: conflict,
+                }
+            );
+    }
+    reverse_suffix(repo.rows, at + 1usize);
+    repo.expanded.* = at;
+}
+
+fn visit(a: *Lava) -> !GitErr void {
+    let row = a.git.rows[a.git.cursor.*];
+    if a.git.mode.* == Mode.log {
+        let (hash, _)? = row.text.as_str().split_once(" ") else { return error GitErr.NoFile; }
+        let text = git(a.git.root.as_str(), ["show", "--no-ext-diff", "--no-textconv", "--end-of-options", hash, "--"])!;
+        show(a, .preview, "Magit  ·  Commit", text.as_str());
+        return;
+    }
+    return error GitErr.NoFile while row.path.is_empty();
+    let file = cli.path(a.git.root.as_str(), row.path.as_str());
+    let line = row.line.*;
+    let jump = row.detail.*;
+    if a.open(file.as_str()) {
+        if jump {
+            a.jump(line, 0usize);
+        }
+        a.panel.* = .edit;
+    }
+}
+
+-- Pass the exact Git-produced patch to apply using a private directory.
+-- Reading a file here avoids writing to a child that may exit early.
+struct Patch {
+    dir: String,
+    file: String,
+}
+
+impl Drop for Patch {
+    fn drop(*self) {
+        let _ = std.fs.remove_file(self.file.as_str());
+        let _ = std.fs.remove_dir(self.dir.as_str());
+    }
+}
+
+fn stage_part(root: str, diff: str, first: u64, part: Hunk) -> !GitErr void {
+    let header? = diff.slice(0u64, first) else { return error GitErr.NoHunk; }
+    let body? = diff.slice(part.start, part.end) else { return error GitErr.NoHunk; }
+    return error GitErr.Conflict while not header.starts_with("diff --git ") or header.contains("\nold mode ");
+    var text = String.from_str(header);
+    text.push_str(body);
+    let dir = std.fmt.format("/tmp/copper-hunk-{}", std.process.id());
+    std.fs.mkdir(dir.as_str(), .mode = 448u32)! {
+        _ => return error GitErr.Unavailable,
+    }
+    let file = cli.path(dir.as_str(), "index.patch");
+    let patch = Patch { dir: dir, file: file }
+    std.fs.write_str(patch.file.as_str(), text.as_str())! {
+        _ => return error GitErr.Unavailable,
+    }
+    let _ = git(root, ["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "--", patch.file.as_str()])!;
+}
+
+fn pick(parts: *Vec<Hunk>, row: usize, action: str) -> ?usize {
+    var earlier: ?usize = null;
+    for i in 0usize..parts.len() {
+        let part = parts[i].*;
+        if action == "next" {
+            return i while part.row > row;
+        } else if action == "prev" {
+            if part.row < row {
+                earlier = i;
+            }
+        } else if row >= part.row and row - part.row < part.count.max(1usize) {
+            return i;
+        }
+    }
+    return null while parts.is_empty();
+    return 0usize while action == "next";
+    return earlier.unwrap_or(parts.len() - 1usize) while action == "prev";
+    null
+}
+
+fn signs_action(a: *Lava, action: str) -> !GitErr void {
+    let buf = a.ws.active();
+    return error GitErr.NoFile while not buf.is_file();
+    return error GitErr.Dirty while buf.editing.editor.dirty();
+    let file = String.from_str(buf.path.as_str());
+    let line = buf.editing.editor.cursor_line();
+    let revision = buf.editing.editor.revision();
+    let path = std.path.Path.new(file.as_str());
+    let dir = path.parent().unwrap_or(std.path.Path.new(".")).as_str();
+    let name? = path.file_name() else { return error GitErr.NoFile; }
+    if action == "blame" or action == "toggle_blame" {
+        if a.git.file.equals_str(file.as_str()) and a.git.blame_line.* == line and not a.git.blame.is_empty() {
+            a.git.blame.clear();
+            return;
+        }
+        let range = std.fmt.format("{},+1", line + 1usize);
+        let detail = git(dir, ["blame", "--no-progress", "--date=short", "-L", range.as_str(), "--", name])!;
+        let (lead, _) = detail.as_str().split_once(")").unwrap_or((detail.as_str().trim(), ""));
+        a.git.blame.* = std.fmt.format("{})", lead);
+        a.echo.* = String.from_str(a.git.blame.as_str());
+        a.git.blame_line.* = line;
+    } else {
+        let stage = action == "stage" or action == "stage_hunk";
+        let full = action == "diff";
+        let context = if full { "--unified=3" } else { "--unified=0" }
+        let patch = if stage {
+            git(dir, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", context, "--", name])!
+        } else {
+            git(dir, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", context, "HEAD", "--", name])! {
+                _ => git(dir, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", context, "--", name])!,
+            }
+        }
+        let parts = changes(patch.as_str());
+        let direction = action match {
+            "next_hunk" => "next",
+            "prev_hunk" => "prev",
+            _ => action,
+        }
+        if full {
+            show(a, .preview, "Git diff", patch.as_str());
+            return;
+        } else if direction == "refresh" or direction == "" {
+            a.echo.* = std.fmt.format("Git  ·  {} hunks", parts.len());
+        } else {
+            let idx? = pick(parts.ref, line, direction) else { return error GitErr.NoHunk; }
+            let part = parts[idx].*;
+            if direction == "next" or direction == "prev" {
+                a.ws.remember();
+                a.jump(part.row, 0usize);
+                a.echo.* = std.fmt.format("Git hunk {}/{}", idx + 1usize, parts.len());
+            } else if direction == "preview" or direction == "preview_hunk" {
+                let body = patch.as_str().slice(part.start, part.end).unwrap();
+                show(a, .preview, "Git hunk  ·  q close", body);
+            } else if stage {
+                let root = root_dir(a)!;
+                stage_part(root.as_str(), patch.as_str(), parts[0usize].start.*, part)!;
+                a.message("Git hunk staged");
+            } else {
+                return error GitErr.Failed(String.from_str("Gitsigns  ·  refresh  next  prev  preview  stage  blame"));
+            }
+        }
+        a.git.hunks.* = parts;
+        a.git.blame.clear();
+    }
+    if not a.git.file.equals_str(file.as_str()) or revision != a.git.revision.* {
+        if action == "blame" or action == "toggle_blame" {
+            a.git.hunks.clear();
+        }
+    }
+    a.git.file.* = file;
+    a.git.revision.* = revision;
+}
+
+fn run_action(a: *Lava, name: str, arg: str) -> !GitErr void {
+    if name == "MagitQuit" or (name == "Gitsigns" and arg == "close_preview") {
+        if a.panel.* == Panel.git {
+            a.panel.* = .edit;
+        }
+        return;
+    }
+    if name == "Magit" or name == "MagitRefresh" {
+        let root = root_dir(a)!;
+        status(a, root)!;
+        return;
+    }
+    if name == "MagitLog" or name == "MagitBranch" {
+        history(a, name == "MagitBranch")!;
+        return;
+    }
+    if name.starts_with("Magit") {
+        return error GitErr.NoFile while a.panel.* != Panel.git;
+        if name == "MagitVisit" {
+            return visit(a);
+        }
+        if name == "MagitToggleSection" {
+            return toggle(a.git);
+        }
+        let stage = name == "MagitStage" or name == "MagitStageAll";
+        return error GitErr.NoFile while not stage and name != "MagitUnstage" and name != "MagitUnstageAll";
+        change_index(a.git, stage, name.ends_with("All"))!;
+        let root = String.from_str(a.git.root.as_str());
+        status(a, root)!;
+        a.message(if stage { "Staged" } else { "Unstaged" });
+        return;
+    }
+    let op = name match {
+        "GitsignsNextHunk" => "next",
+        "GitsignsPrevHunk" => "prev",
+        "GitsignsStageHunk" => "stage",
+        "GitsignsPreviewHunk" => "preview",
+        "GitsignsToggleBlame" => "blame",
+        "GitsignsRefresh" => "refresh",
+        "GitDiff" => "diff",
+        _ => arg,
+    }
+    signs_action(a, op)
+}
+
+fn execute(a: *Lava, frame: *Frame, name: str, arg: str) -> bool {
+    return false while not name.starts_with("Magit") and not name.starts_with("Gitsigns") and name != "GitDiff";
+    a.echo.clear();
+    run_action(a, name, arg)! {
+        _ as err => a.echo.* = err.message(),
+    }
+    frame.refresh();
+    true
+}
+
+fn input(a: *Lava, frame: *Frame, e: Event) -> bool {
+    return false while a.panel.* != Panel.git;
+    let cmd = when {
+        e.key == Key.escape or e.control('g') or e.is_char('q') => "MagitQuit",
+        e.key == Key.tab => "MagitToggleSection",
+        e.key == Key.enter => "MagitVisit",
+        e.is_char('s') => "MagitStage",
+        e.is_char('S') => "MagitStageAll",
+        e.is_char('u') => "MagitUnstage",
+        e.is_char('U') => "MagitUnstageAll",
+        e.is_char('l') => "MagitLog",
+        e.is_char('b') => "MagitBranch",
+        e.is_char('g') => "MagitRefresh",
+        else => "",
+    }
+    if not cmd.is_empty() {
+        return execute(a, frame, cmd, "");
+    }
+    let step = frame.height.*.saturating_sub(4usize).max(1usize);
+    let at = a.git.cursor.*;
+    let last = a.git.rows.len().saturating_sub(1usize);
+    a.git.cursor.* = when {
+        e.key == Key.down or e.is_char('j') or e.key == Key.wheel_down => (at + 1usize).min(last),
+        e.key == Key.up or e.is_char('k') or e.key == Key.wheel_up => at.saturating_sub(1usize),
+        e.key == Key.page_down or e.control('d') => (at + step).min(last),
+        e.key == Key.page_up or e.control('u') => at.saturating_sub(step),
+        e.key == Key.home => 0usize,
+        e.key == Key.end or e.is_char('G') => last,
+        e.key == Key.click => (a.git.first.* + e.y.saturating_sub(1usize)).min(last),
+        else => at,
+    }
+    frame.refresh();
+    true
+}
+
+fn signs(a: *Lava, screen: *Screen, area: Rect, p: Palette, top: usize) {
+    let buf = a.ws.active();
+    let doc = buf.editing.editor;
+    return while area.w < 6usize or area.h < 2usize or a.git.file.is_empty();
+    return while not a.git.file.equals_str(buf.path.as_str()) or a.git.revision.* != doc.revision();
+    return while not a.registry.active("gitsigns");
+    let margin = lava_view.gutter(doc);
+    return while margin >= area.w;
+    let folded = a.registry.active("fold") and not buf.folds.closed.is_empty();
+    let first = if folded { lava_view.fold_row(buf.folds.closed, top) } else { top }
+    let bottom = first + area.h - 1usize;
+    for i in 0usize..a.git.hunks.len() {
+        let part = a.git.hunks[i].*;
+        let last = part.row + part.count.max(1usize) - 1usize;
+        continue while last < top;
+        let low = if folded { lava_view.fold_row(buf.folds.closed, part.row) } else { part.row }
+        break while low >= bottom;
+        let high = if folded { lava_view.fold_row(buf.folds.closed, last) } else { last }
+        let mark = if part.count == 0usize {
+            "-"
+        } else if part.removed == 0usize {
+            "+"
+        } else {
+            "~"
+        }
+        for y in low.max(first)..(high + 1usize).min(bottom) {
+            screen.text(area.x + margin - 1usize, area.y + (y - first), 1usize, mark, p.accent);
+        }
+    }
+    let line = a.git.blame_line.*;
+    return while line < top or a.git.blame.is_empty() or area.w < 40usize;
+    let row = if folded { lava_view.fold_row(buf.folds.closed, line) } else { line }
+    return while row >= bottom;
+    let length = area.w / 3usize;
+    let space = area.w.saturating_sub(length + margin + 1usize);
+    let win? = doc.viewport(line, 0usize, space, .bounded = true) else { return; }
+    if not win.clipped {
+        screen.text(area.x + area.w - length, area.y + row - first, length, a.git.blame.as_str(), p.muted);
+    }
+}
+
+fn draw(a: *Lava, screen: *Screen, area: Rect, p: Palette) {
+    return while area.is_empty();
+    screen.fill(area, p.panel);
+    screen.text(area.x, area.y, area.w, a.git.title.as_str(), p.accent);
+    return while area.h < 2usize;
+    let help = a.git.mode.* match {
+        .status => "Tab diff   s/S stage   u/U unstage   Enter open   l log   b branches   g refresh   q quit",
+        .log => "Enter show commit   g status   q quit",
+        _ => "j/k scroll   g status   q close",
+    }
+    screen.text(area.x, area.y + area.h - 1usize, area.w, help, p.muted);
+    var win = VirtualWindow.new(a.git.rows.len(), area.h - 2usize, a.git.first.*);
+    win.ref.reveal(a.git.cursor.*);
+    a.git.first.* = win.first;
+    for i in win.first..(win.first + area.h - 2usize).min(a.git.rows.len()) {
+        let row = a.git.rows[i];
+        let y = area.y + (i - win.first) + 1usize;
+        let selected = i == a.git.cursor.*;
+        let style = when {
+            selected => p.focus,
+            row.heading.* or row.text.starts_with("+") or row.text.starts_with("@@") => p.accent,
+            row.text.starts_with("-") => p.muted,
+            else => p.base,
+        }
+        if selected {
+            screen.fill(Rect.new(area.x, y, area.w, 1usize), style);
+        }
+        screen.text(area.x, y, area.w, row.text.as_str(), style);
+    }
+}
+
+fn cleanup_fixture(path: str) {
+    let files = std.fs.read_dir(path).unwrap();
+    for i in 0usize..files.len() {
+        let file = cli.path(path, files[i].file_name().unwrap());
+        if files[i].is_dir() {
+            cleanup_fixture(file.as_str());
+        } else {
+            std.fs.remove_file(file.as_str()).unwrap();
+        }
+    }
+    std.fs.remove_dir(path).unwrap();
+}
+
+fn fixture() -> String {
+    let root = std.env.temp_dir().join(std.fmt.format("lava-git-{}", std.process.id()).as_str());
+    std.fs.mkdir(root.as_str(), .mode = 448u32).unwrap();
+    let _ = git(root.as_str(), ["init", "-q", "--template="]).unwrap();
+    root.into_string()
+}
+
+test git_status_literal_paths_and_unborn_index {
+    let root = fixture();
+    let path = cli.path(root.as_str(), ":(glob)*\n-x");
+    std.fs.write_str(path.as_str(), "keep").unwrap();
+    std.fs.write_str(cli.path(root.as_str(), "z").as_str(), "other").unwrap();
+    var a = Lava.new(root.as_str(), true, false);
+    status(a.ref, root_dir(a.ref).unwrap()).unwrap();
+    assert(a.git.rows.len() == 3usize);
+    assert(a.git.rows[1usize].path.equals_str(":(glob)*\n-x"));
+    change_index(a.git.ref, true, false).unwrap();
+    status(a.ref, root_dir(a.ref).unwrap()).unwrap();
+    assert(a.git.rows.len() == 4usize and a.git.rows[3usize].staged.*);
+    change_index(a.git.ref, false, true).unwrap();
+    let saved = std.fs.read_to_string(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(saved.equals_str("keep"));
+    assert(git(root.as_str(), ["ls-files"]).unwrap().is_empty());
+    cleanup_fixture(root.as_str());
+}
+
+test git_hunks_and_panel_navigation {
+    let root = fixture();
+    let path = cli.path(root.as_str(), "example.txt");
+    std.fs.write_str(path.as_str(), "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n").unwrap();
+    let _ = git(root.as_str(), ["add", "--", "example.txt"]).unwrap();
+    let _ =
+        git(
+            root.as_str(),
+            [
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qm",
+                "Fixture",
+            ],
+        )
+            .unwrap();
+    std.fs.write_str(path.as_str(), "one\nTWO\nthree\nfour\nfive\nsix\nseven\neight\nNINE\nten\n").unwrap();
+    var app = Lava.new(root.as_str(), true, false, .registry = extensions.registry().unwrap());
+    assert(app.ref.open("example.txt"));
+    let jump = copper_tui.replay(app.ref, "]c", 90usize, 24usize);
+    assert(app.ws.active().editing.editor.cursor_line() == 1usize);
+    let preview = copper_tui.replay(app.ref, "<Space>gP", 90usize, 24usize);
+    assert(preview.ref.plain().contains("-two"));
+    let staged = copper_tui.replay(app.ref, "q<Space>gs", 90usize, 24usize);
+    let index = git(root.as_str(), ["show", ":example.txt"]).unwrap();
+    assert(index.contains("TWO") and not index.contains("NINE"));
+    let panel = copper_tui.replay(app.ref, "<Space>gg<Tab>", 90usize, 24usize);
+    assert(panel.ref.plain().contains("Unstaged") and panel.ref.plain().contains("+NINE"));
+    let moved = copper_tui.replay(app.ref, "q]c", 90usize, 24usize);
+    assert(app.ws.active().editing.editor.cursor_line() == 8usize);
+    let panels = copper_tui.replay(app.ref, "<C-x>gl", 90usize, 24usize);
+    assert(panels.ref.plain().contains("Fixture"));
+    cleanup_fixture(root.as_str());
+}
+
+test git_status_stale_rows_and_conflicts {
+    let root = fixture();
+    let path = cli.path(root.as_str(), "first");
+    std.fs.write_str(path.as_str(), "one\n").unwrap();
+    var a = Lava.new(root.as_str(), true, false);
+    status(a.ref, root_dir(a.ref).unwrap()).unwrap();
+    std.fs.write_str(cli.path(root.as_str(), "second").as_str(), "two\n").unwrap();
+    var stale = false;
+    change_index(a.git.ref, true, true)! {
+        GitErr.Changed => stale = true,
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(stale and git(root.as_str(), ["ls-files"]).unwrap().is_empty());
+    status(a.ref, root_dir(a.ref).unwrap()).unwrap();
+    a.git.cursor = 0usize;
+    change_index(a.git.ref, true, false).unwrap();
+    assert(git(root.as_str(), ["ls-files"]).unwrap().equals_str("first\nsecond\n"));
+    let conflicted = parse_status("## main\x{0}UU first\x{0}AA second\x{0}").unwrap();
+    assert(conflicted[1usize].conflict.* and conflicted[2usize].conflict.*);
+    assert(a.ref.open("first"));
+    a.ws.active().editing.editor.insert("in memory").unwrap();
+    var frame = Frame.new(80usize, 24usize);
+    assert(execute(a.ref, frame.ref, "GitsignsStageHunk", ""));
+    assert(a.echo.contains("Save"));
+    assert(git(root.as_str(), ["show", ":first"]).unwrap().equals_str("one\n"));
+    cleanup_fixture(root.as_str());
+}
+
+test git_zero_context_hunks {
+    let patch = "@@ -1,0 +2,2 @@\n+α\n+β\n@@ -7,2 +8,0 @@\n-old\n-text\n";
+    let items = changes(patch);
+    assert(items.len() == 2usize);
+    assert(items[0usize].row.* == 1usize and items[0usize].count.* == 2usize);
+    assert(items[1usize].removed.* == 2usize and items[1usize].count.* == 0usize);
+    assert(pick(items.ref, 2usize, "preview").unwrap() == 0usize);
+    assert(pick(items.ref, 0usize, "prev").unwrap() == 1usize);
+    assert(pick(items.ref, 7usize, "next").unwrap() == 0usize);
+    assert(pick(items.ref, 7usize, "stage").unwrap() == 1usize);
+}

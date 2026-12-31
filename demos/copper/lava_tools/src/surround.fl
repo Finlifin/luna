@@ -1,0 +1,111 @@
+use change.{interval, splice}
+use silver_editor.{Editor, Selection}
+use std.prelude.*;
+
+struct Pair {
+    left: char,
+    right: char,
+    spaced: bool = false,
+}
+
+derive Clone, Copy for Pair;
+
+impl Pair {
+    fn from_char(ch: char) -> Self =
+        ch match {
+            '(' or ')' or 'b' => Pair { left: '(', right: ')', spaced: ch == '(' },
+            '[' or ']' => Pair { left: '[', right: ']', spaced: ch == '[' },
+            '{' or '}' or 'B' => Pair { left: '{', right: '}', spaced: ch == '{' },
+            '<' or '>' => Pair { left: '<', right: '>', spaced: ch == '<' },
+            _ => Pair { left: ch, right: ch },
+        }
+
+    fn wrap(self, inner: str) -> String {
+        var text = String.new();
+        text.push_char(self.left);
+        if self.spaced {
+            text.push_str(" ");
+        }
+        text.push_str(inner);
+        if self.spaced {
+            text.push_str(" ");
+        }
+        text.push_char(self.right);
+        text
+    }
+
+    -- Match a nested balanced pair around the caret. A symmetric delimiter
+    -- pairs only within a single line. Escaped delimiters remain literal.
+    fn enclosing(self, text: str, caret: usize) -> ?Selection {
+        var openers = Vec<usize>.new();
+        var escaped = false;
+        for (n, ch) in text.char_indices() {
+            let at = n.as(usize);
+            if ch == '\n' and self.left == self.right {
+                break while at >= caret;
+                openers.clear();
+            }
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == self.right and not openers.is_empty() {
+                let start = openers.pop().unwrap();
+                if start <= caret and at >= caret {
+                    return Selection { anchor: start, caret: text.ceil_char_boundary(n + 1u64).as(usize) }
+                }
+            } else if ch == self.left {
+                openers.push(at);
+            }
+        }
+        null
+    }
+}
+
+fn selected(ed: *Editor) -> Selection {
+    let region = ed.selection();
+    return region while not region.empty();
+    let row = ed.cursor_line();
+    let line = ed.line(row).unwrap();
+    let value = line.as_str();
+    let body = value.trim_start();
+    let start = ed.line_start(row).unwrap() + value.len() - body.len();
+    Selection { anchor: start, caret: start + body.trim_end().len() }
+}
+
+fn surround(ed: *Editor, operation: str, arg: str) -> String {
+    let (first, next)? = builtin.text.decode_utf8_char(arg, 0u64) else { return String.from_str("Expected delimiter"); }
+    let pair = Pair.from_char(first);
+    let source = ed.contents();
+    let text = source.as_str();
+    var span = selected(ed);
+    var replacement = String.new();
+    if operation == "Surround" or operation == "surround-line" {
+        return String.from_str("Expected one delimiter") while next != arg.byte_length();
+        replacement = pair.wrap(interval(text, span.start(), span.end()));
+    } else {
+        let enclosing? = pair.enclosing(text, ed.selection().caret) else { return String.from_str("No enclosing pair"); }
+        span = enclosing;
+        let start = text.ceil_char_boundary(span.start().as(u64) + 1u64).as(usize);
+        let end = text.floor_char_boundary(span.end().as(u64) - 1u64).as(usize);
+        var inner = interval(text, start, end);
+        if pair.spaced and inner.len() >= 2usize and inner.starts_with(" ") and inner.ends_with(" ") {
+            inner = interval(inner, 1usize, inner.len() - 1usize);
+        }
+        if operation == "SurroundChange" {
+            let (second, after)? = builtin.text.decode_utf8_char(arg, next) else { return String.from_str("Expected two delimiters"); }
+            return String.from_str("Expected two delimiters") while after != arg.byte_length();
+            replacement = Pair.from_char(second).wrap(inner);
+        } else {
+            return String.from_str("Expected one delimiter") while next != arg.byte_length();
+            replacement.push_str(inner);
+        }
+    }
+    return String.from_str("Edit failed") while not splice(ed, span, replacement.as_str());
+    let _ = ed.move_to(span.start(), false);
+    String.from_str("Surround updated")
+}

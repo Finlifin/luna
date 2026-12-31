@@ -1,0 +1,464 @@
+use colorizer.Colorizer;
+use copper_surface.{Rect, Screen, Style}
+use palette.Palette;
+use silver_editor.{Editor, LineWindow, Position, Selection, cluster_end, cluster_width}
+use status.status;
+use std.prelude.*;
+use syntax.{Ink, language}
+
+pub fn gutter(ed: *Editor) -> usize {
+    var digits = 1usize;
+    var count = ed.line_count();
+    while count >= 10usize {
+        digits += 1usize;
+        count /= 10usize;
+    }
+    digits.max(3usize) + 3usize
+}
+
+-- A visible pane has its own cursor even when several panes share a rope.
+pub struct Cursor {
+    selection: Selection,
+    pub position: Position,
+}
+
+derive Clone, Copy for Cursor;
+
+impl Cursor {
+    pub fn read(ed: *Editor, saved: ?Selection) -> Self
+    where
+        outcomes modify(ed) and kill(ed.display_buffer()) and heap_effect(),
+    {
+        let sel? = saved else { return Self { selection: ed.selection(), position: ed.position() } }
+        if ed.position_at(sel.caret) is pos? do {
+            if sel.empty() or ed.position_at(sel.anchor).is_some() {
+                return Self { selection: sel, position: pos }
+            }
+        }
+        let end = ed.byte_len();
+        Self { selection: Selection { anchor: end, caret: end }, position: ed.position_at(end).unwrap() }
+    }
+
+    -- Search the visible part of Lava's 250-line bracket range. Limit
+    -- bytes too so a single unbroken line cannot force a full rope copy.
+    fn partner(self, ed: *Editor, top: usize, bottom: usize) -> ?usize {
+        let row = self.position.line;
+        return null while row < top or row >= bottom;
+        var at = self.selection.caret;
+        let byte = ed.byte_at(at).unwrap_or(10u8);
+        if byte == 10u8 or byte == 13u8 {
+            return null while self.position.column == 0usize or at == 0usize;
+            at -= 1usize;
+            if at > 0usize and ed.byte_at(at) == 13u8 {
+                at -= 1usize;
+            }
+        }
+        let ch = ed.byte_at(at)?.as(char);
+        let pair = ch match {
+            '(' => ')',
+            '[' => ']',
+            '{' => '}',
+            ')' => '(',
+            ']' => '[',
+            '}' => '{',
+            _ => return null,
+        }
+        let forward = ch == '(' or ch == '[' or ch == '{';
+        var low = if forward { at } else { ed.line_start(top.max(row.saturating_sub(250usize)))?.max(at.saturating_sub(65535usize)) }
+        var high = if forward {
+            ed.line_start(bottom.min(row + 251usize)).unwrap_or(ed.byte_len()).min(at.saturating_add(65536usize))
+        } else {
+            at + 1usize
+        }
+        -- A capped slice can end inside a UTF-8 scalar.
+        for _ in 0usize..4usize {
+            let part? = ed.slice(low, high) else {
+                if forward {
+                    high -= 1usize;
+                } else {
+                    low += 1usize;
+                }
+                continue;
+            }
+            let text = part.as_str();
+            var depth = 1usize;
+            for step in 1usize..text.len() {
+                let i = if forward { step } else { text.len() - 1usize - step }
+                let c = text.byte(i.as(u64)).unwrap().as(char);
+                if c == ch {
+                    depth += 1usize;
+                } else if c == pair {
+                    depth -= 1usize;
+                    return low + i while depth == 0usize;
+                }
+            }
+            break;
+        }
+        null
+    }
+}
+
+enum Mark {
+    bytes(Selection),
+    lines { first: usize, last: usize },
+    block { first: usize, last: usize, left: usize, right: usize },
+}
+
+derive Clone, Copy for Mark;
+
+impl Mark {
+    fn from_editor(ed: *Editor, mode: str, cursor: Cursor) -> Self {
+        let sel = cursor.selection;
+        if mode == "V-LINE" or mode == "V-BLOCK" {
+            let anchor? = ed.position_at(sel.anchor) else { return Mark.bytes(Selection.default()); }
+            let a = anchor.line;
+            let pos = cursor.position;
+            let first = a.min(pos.line);
+            let last = a.max(pos.line);
+            if mode == "V-LINE" {
+                return Mark.lines { first: first, last: last }
+            }
+            let col = anchor.column;
+            return Mark.block { first: first, last: last, left: col.min(pos.column), right: col.max(pos.column) }
+        }
+        let end = if mode == "VISUAL" { sel.end().saturating_add(1usize) } else { sel.end() }
+        Mark.bytes(Selection { anchor: sel.start(), caret: end })
+    }
+
+    fn includes(self, line: usize, column: usize, offset: usize) -> bool {
+        self match {
+            .bytes(span) => offset >= span.anchor and offset < span.caret,
+            .lines { first, last } => line >= first and line <= last,
+            .block { first, last, left, right } => line >= first and line <= last and column >= left and column <= right,
+        }
+    }
+}
+
+-- Additional selections are sorted and disjoint. Locate the first visible
+-- range per row, then advance monotonically over the displayed clusters.
+fn range_at(ranges: Slice<Selection>, start: usize) -> usize {
+    var low = 0usize;
+    var high = ranges.len();
+    while low < high {
+        let mid = low + (high - low) / 2usize;
+        if ranges[mid].end() < start {
+            low = mid + 1usize;
+        } else {
+            high = mid;
+        }
+    }
+    low
+}
+
+-- Closed folds are sorted, disjoint, inclusive document line ranges. A
+-- heading is visible and every line in its body maps to that heading.
+-- Passing line_count maps the end sentinel to the visible row count.
+pub fn fold_row(folds: *Vec<Selection>, line: usize) -> usize {
+    var row = line;
+    for i in 0usize..folds.len() {
+        let span = folds[i].*;
+        break while span.anchor >= line;
+        row -= span.caret.min(line) - span.anchor;
+    }
+    row
+}
+
+-- Use this inverse for scrolling and mouse hits. Offsets kept with a
+-- pane remain document lines, so closing a fold above it preserves top.
+pub fn fold_line(folds: *Vec<Selection>, row: usize) -> usize {
+    var line = row;
+    for i in 0usize..folds.len() {
+        let span = folds[i].*;
+        break while span.anchor >= line;
+        line = line.saturating_add(span.caret - span.anchor);
+    }
+    line
+}
+
+-- Locate the first relevant interval once, then skip whole folded bodies
+-- while painting. An inactive split may still point inside a newly closed
+-- fold. Show its heading unless the heading lies outside a narrowed region.
+fn visible_range(folds: ?*Vec<Selection>, top: usize, rows: usize, lower: usize, upper: usize) -> Tuple<usize, usize, usize> {
+    var first = top.max(lower).min(upper);
+    return (first, first, 0usize) while first == upper or rows == 0usize;
+    let closed? = folds else { return (first, first.saturating_add(rows).min(upper), 0usize); }
+    var index = range_at(closed.as_slice(), first);
+    if closed.get(index) is span? do {
+        if span.anchor < first {
+            if span.anchor >= lower {
+                first = span.anchor;
+            } else {
+                first = span.caret.saturating_add(1usize).min(upper);
+                index += 1usize;
+            }
+        }
+    }
+    var last = first.saturating_add(rows).min(upper);
+    for i in index..closed.len() {
+        let span = closed[i].*;
+        break while span.anchor >= last;
+        last = last.saturating_add(span.caret - span.anchor).min(upper);
+    }
+    (first, last, index)
+}
+
+fn heading(items: ?*Vec<Selection>, slot: *usize, line: usize) -> ?usize {
+    let ranges? = items else { return null; }
+    while slot.* < ranges.len() {
+        let span = ranges[slot.*].*;
+        break while span.anchor > line;
+        slot.* += 1usize;
+        return span.caret while span.anchor == line;
+    }
+    null
+}
+
+fn secondary(ranges: ?Slice<Selection>, i: *usize, offset: usize) -> bool {
+    let rows? = ranges else { return false; }
+    while i.* < rows.len() {
+        let sel = rows[i.*].*;
+        return false while sel.start() > offset;
+        return true while sel.end() > offset or sel.empty() and sel.end() == offset;
+        i.* += 1usize;
+    }
+    false
+}
+
+struct View {
+    p: Palette,
+    mark: Mark,
+    cursor: usize,
+    cursor_line: usize,
+    cursor_fg: u32,
+    left: usize,
+    active: bool,
+    indent_guides: bool,
+    partner: ?usize,
+}
+
+derive Clone, Copy for View;
+
+impl View {
+    fn paint_row(
+        self,
+        screen: *Screen,
+        row: Rect,
+        index: usize,
+        window: *LineWindow,
+        lang: str,
+        query: str,
+        ranges: ?Slice<Selection>,
+        folded: ?usize,
+        colors: *Colorizer,
+    ) {
+        var idx = if ranges is spans? do { range_at(spans, window.start.*) } else { 0usize }
+        let text = window.text.as_str();
+        let p = self.p;
+        let current = self.active and index == self.cursor_line;
+        let right = self.left.saturating_add(row.w);
+        var col = window.column.*;
+        var at = 0usize;
+        var found_end = 0usize;
+        var indent = self.indent_guides and col == 0usize;
+        var token = Ink { end: 0u64, style: p.base }
+        while at < text.len() and col < right {
+            if at.as(u64) >= token.end {
+                token = Ink.read(text, at.as(u64), lang, p);
+            }
+            -- The next scalar may extend an ASCII base (a combining mark
+            -- or a keycap). Only skip cluster decoding at certain breaks.
+            let byte = text.byte(at.as(u64)).unwrap();
+            let single = byte < 128u8 and text.byte(at.as(u64) + 1u64).unwrap_or(0u8) < 128u8;
+            let tab = byte == 9u8;
+            let end = if single { at + 1usize } else { cluster_end(text, at) }
+            let span = if single and not tab { 1usize } else { cluster_width(text, at, col) }
+            indent = indent and (tab or byte == 32u8 and end == at + 1usize);
+            let off = window.start.* + at;
+            if not query.is_empty() and at >= found_end and text.slice(at.as(u64), text.byte_length()).unwrap().starts_with(query) {
+                found_end = at + query.len();
+            }
+            var st = token.style;
+            if current {
+                st.bg = p.line.bg;
+            }
+            let background = st.bg;
+            st = colors.style(off, st);
+            if at < found_end {
+                st = Style.new(p.base.bg, p.typename);
+            }
+            let selected = self.mark.includes(index, col, off) or self.partner == off or secondary(ranges, idx.ref, off);
+            let caret = current and off == self.cursor;
+            if selected {
+                -- Contrast chosen for a color swatch or search match may
+                -- be unreadable on the theme's selection background.
+                if st.bg != background {
+                    st.fg = p.base.fg;
+                }
+                st.bg = p.selection;
+            }
+            if caret {
+                st = Style.new(p.base.bg, self.cursor_fg);
+            }
+            if col + span > self.left {
+                let start = col.max(self.left);
+                let x = row.x + (start - self.left);
+                let cells = right.min(col + span) - start;
+                if tab or cells < span {
+                    screen.fill(Rect.new(x, row.y, cells, 1usize), st);
+                } else {
+                    screen.text(x, row.y, cells, text.slice(at.as(u64), end.as(u64)).unwrap(), st);
+                }
+                if indent and col == start and col % 4usize == 0usize and not caret and not selected and at >= found_end {
+                    screen.text(x, row.y, 1usize, "│", Style.new(if current { p.accent.fg } else { p.border.fg }, st.bg));
+                }
+            }
+            at = end;
+            col += span;
+        }
+        if folded is tail? do {
+            -- Reserve the cell after the last cluster for an EOL caret.
+            let start = col.saturating_sub(self.left) + 1usize;
+            if start < row.w {
+                let badge = std.fmt.format("[...] L{}-L{}", index + 1usize, tail + 1usize);
+                let style = Style { fg: p.accent.fg, bg: if current { p.line.bg } else { p.base.bg }, italic: true }
+                screen.text(row.x + start, row.y, row.w - start, badge.as_str(), style);
+            }
+        }
+        return while col < self.left or col >= right;
+        let x = row.x + (col - self.left);
+        let offset = window.start.* + at;
+        if self.mark.includes(index, col, offset) or secondary(ranges, idx.ref, offset) {
+            screen.fill(Rect.new(x, row.y, 1usize, 1usize), Style.new(p.base.fg, p.selection));
+        }
+        if current and self.cursor == offset {
+            screen.fill(Rect.new(x, row.y, 1usize, 1usize), Style.new(p.base.bg, self.cursor_fg));
+        }
+    }
+}
+
+-- The last row belongs to this pane's mode line. Keep top and left aligned
+-- with the caller's scroll origin, including when scrolling past the caret.
+pub fn pane(
+    screen: *Screen,
+    rect: Rect,
+    p: Palette,
+    ed: *Editor,
+    path: str,
+    mode: str,
+    active: bool,
+    top: usize,
+    left: usize,
+    .query: str = "",
+    .ranges: ?Slice<Selection> = null,
+    .extra: str = "",
+    .view_cursor: ?Cursor = null,
+    .relative_numbers: bool = false,
+    .indent_guides: bool = true,
+    .narrowed: ?Selection = null,
+    .match_brackets: bool = true,
+    .syntax_highlighting: bool = true,
+    .colorizer: bool = true,
+    .rainbow: bool = true,
+    .folds: ?*Vec<Selection> = null,
+    .fold_signs: ?*Vec<Selection> = null,
+)
+where
+    outcomes
+        screen.paint_effect()
+            and modify(ed)
+            and kill(ed.display_buffer())
+            and read(path, mode, query, extra, ranges, folds, fold_signs)
+            and heap_effect(),
+{
+    let area = rect.intersect(Rect.new(0usize, 0usize, screen.width(), screen.height()));
+    return while area.is_empty();
+    let cursor = view_cursor match {
+        c? => c,
+        null => Cursor.read(ed, null),
+    }
+    let pos = cursor.position;
+    var lower = 0usize;
+    var upper = ed.line_count();
+    if narrowed is range? do {
+        if range.start() != 0usize {
+            if ed.position_at(range.start()) is start? do {
+                lower = start.line;
+            }
+        }
+        if range.end() != ed.byte_len() {
+            if ed.position_at(range.end()) is end? do {
+                upper = end.line + 1usize;
+            }
+        }
+    }
+    let limited = lower > 0usize or upper < ed.line_count();
+    let rows = area.h - 1usize;
+    let (first, last, initial) = visible_range(folds, top, rows, lower, upper);
+    let partner = if active and match_brackets { cursor.partner(ed, first, last) } else { null }
+    let view = View {
+        p: p,
+        mark: Mark.from_editor(ed, mode, cursor),
+        cursor: cursor.selection.caret,
+        cursor_line: pos.line,
+        cursor_fg: p.mode_color(mode),
+        active: active,
+        indent_guides: indent_guides,
+        partner: partner,
+        left: left,
+    }
+    let margin = gutter(ed).min(area.w);
+    let lang = if syntax_highlighting { language(path) } else { "text" }
+    screen.fill(area, p.base);
+    screen.fill(Rect.new(area.x, area.y, margin, rows), p.gutter);
+    var closed = initial;
+    var colors = Colorizer.new(ed, first, path, colorizer, rainbow);
+    var sign = 0usize;
+    var next = first;
+    for i in 0usize..rows {
+        break while next >= last;
+        let index = next;
+        let folded = heading(folds, closed.ref, index);
+        let expanded = heading(fold_signs, sign.ref, index);
+        next = folded.unwrap_or(index).saturating_add(1usize);
+        let y = area.y + i;
+        let current = active and index == pos.line;
+        let number = if relative_numbers and index != pos.line { index.max(pos.line) - index.min(pos.line) } else { index + 1usize }
+        let num = std.fmt.format("{}", number);
+        let pad = margin.saturating_sub(num.len() + 2usize);
+        let style = if current { Style.new(p.focus.fg, p.gutter.bg) } else { p.gutter }
+        if pad != 0usize {
+            let marker = when {
+                folded.is_some() => "▸",
+                expanded.is_some() => "▾",
+                limited and (index == lower or index + 1usize == upper) => "N",
+                else => "",
+            }
+            if not marker.is_empty() {
+                screen.text(area.x, y, 1usize, marker, Style.new(p.accent.fg, p.gutter.bg));
+            }
+        }
+        screen.text(area.x + pad, y, margin - pad, num.as_str(), style);
+        let row = Rect.new(area.x + margin, y, area.w - margin, 1usize);
+        if current {
+            screen.fill(row, p.line);
+        }
+        let window? = ed.viewport(index, left, row.w, .bounded = true) else { continue; }
+        colors.row(ed, index, window.ref);
+        view.paint_row(screen, row, index, window.ref, lang, query, ranges, folded, colors.ref);
+    }
+    let note = if limited { std.fmt.format("[Narrow L{}-L{}] {}", lower + 1usize, upper, extra) } else { String.new() }
+    status(
+        screen,
+        area,
+        p,
+        mode,
+        path,
+        ed.dirty(),
+        active,
+        ed.line_ending() == "\r\n",
+        pos.line + 1usize,
+        pos.column + 1usize,
+        ed.line_count(),
+        if limited { note.as_str() } else { extra },
+    );
+}

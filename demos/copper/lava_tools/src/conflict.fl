@@ -1,0 +1,117 @@
+use change.{interval, splice}
+use silver_editor.{Editor, Selection}
+use std.prelude.*;
+
+enum Marker {
+    ours,
+    base,
+    split,
+    theirs,
+    content
+}
+
+derive Clone, Copy, Eq for Marker;
+
+fn marker(text: str) -> Marker {
+    when {
+        text.starts_with("<<<<<<<") => .ours,
+        text.starts_with("|||||||") => .base,
+        text.trim_end() == "=======" => .split,
+        text.starts_with(">>>>>>>") => .theirs,
+        else => .content,
+    }
+}
+
+struct Conflict {
+    start: usize,
+    base: ?usize = null,
+    split: usize,
+    end: usize,
+}
+
+derive Clone, Copy for Conflict;
+
+impl Conflict {
+    -- Reject malformed blocks instead of removing uncertain lines.
+    fn parse(ed: *Editor, row: usize) -> ?Self {
+        var base: ?usize = null;
+        var split: ?usize = null;
+        for i in (row + 1usize)..ed.line_count() {
+            let text = ed.line(i).unwrap();
+            marker(text.as_str()) match {
+                .base if base.is_none() and split.is_none() => {
+                    base = i;
+                },
+                .split if split.is_none() => {
+                    split = i;
+                },
+                .theirs => {
+                    let sep? = split else { return null; }
+                    return Conflict { start: row, base: base, split: sep, end: i }
+                },
+                .content => {},
+                _ => return null,
+            }
+        }
+        null
+    }
+
+    fn apply(self, ed: *Editor, which: str) -> String {
+        let source = ed.contents();
+        let start = ed.line_start(self.start).unwrap();
+        let end = ed.line_start(self.end + 1usize).unwrap_or(ed.byte_len());
+        var text = String.new();
+        if which == "Ours" or which == "Both" {
+            let a = ed.line_start(self.start + 1usize).unwrap();
+            let b = ed.line_start(self.base.unwrap_or(self.split)).unwrap();
+            text.push_str(interval(source.as_str(), a, b));
+        }
+        if which == "Theirs" or which == "Both" {
+            let a = ed.line_start(self.split + 1usize).unwrap();
+            let b = ed.line_start(self.end).unwrap();
+            text.push_str(interval(source.as_str(), a, b));
+        }
+        if end == ed.byte_len() and not source.ends_with("\n") and text.ends_with("\n") {
+            let _ = text.pop_char();
+            if text.ends_with("\r") {
+                let _ = text.pop_char();
+            }
+        }
+        let span = Selection { anchor: start, caret: end }
+        return String.from_str("Edit failed") while not splice(ed, span, text.as_str());
+        let _ = ed.move_to(start, false);
+        std.fmt.format("Resolved conflict: {}", which)
+    }
+}
+
+fn resolve(ed: *Editor, cmd: str) -> ?String {
+    let op? = cmd.strip_prefix("GitConflict") else { return null; }
+    let action = op.strip_prefix("Choose").unwrap_or(op);
+    let prev = action == "PrevConflict";
+    let jump = prev or action == "NextConflict";
+    return null while not jump and action != "Ours" and action != "Theirs" and action != "Both" and action != "None";
+    let current = ed.cursor_line();
+    var candidate: ?usize = null;
+    for i in 0usize..ed.line_count() {
+        let text = ed.line(i).unwrap();
+        continue while marker(text.as_str()) != Marker.ours;
+        let item? = Conflict.parse(ed, i) else { continue; }
+        if not jump and current >= item.start and current <= item.end {
+            return item.apply(ed, action);
+        }
+        if jump {
+            if prev {
+                if i < current or candidate.is_none() or candidate.unwrap() >= current {
+                    candidate = i;
+                }
+            } else {
+                if candidate.is_none() or (candidate.unwrap() <= current and i > current) {
+                    candidate = i;
+                }
+            }
+        }
+    }
+    let row? = candidate else { return String.from_str("No matching conflict"); }
+    let _ = ed.move_to(ed.line_start(row).unwrap(), false);
+    std.fmt.format("Conflict on line {}", row + 1usize)
+}

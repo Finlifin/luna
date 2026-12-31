@@ -1,0 +1,101 @@
+use picker.{Choice, Mode, Picker}
+use std.prelude.*;
+
+-- Preserve ordinary paths, escaping just the delimiters that would make
+-- a filename ambiguous or generate additional Quickfix entries.
+fn write_path(out: *String, path: str) {
+    for ch in path.chars() {
+        ch match {
+            '%' => out.push_str("%25"),
+            ':' => out.push_str("%3A"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            '\t' => out.push_str("%09"),
+            _ => out.push_char(ch),
+        }
+    }
+}
+
+fn parse_path(text: str) -> ?String {
+    var path = String.new();
+    var rest = text;
+    while rest.split_once("%") is (prefix, tail)? do {
+        path.push_str(prefix);
+        let code? = tail.slice(0u64, 2u64) else { return null; }
+        code match {
+            "25" => path.push_char('%'),
+            "3A" => path.push_char(':'),
+            "0A" => path.push_char('\n'),
+            "0D" => path.push_char('\r'),
+            "09" => path.push_char('\t'),
+            _ => return null,
+        }
+        rest = tail.slice(2u64, tail.byte_length()).unwrap();
+    }
+    path.push_str(rest);
+    path
+}
+
+pub fn quickfix_target(row: str) -> ?Choice {
+    let (file, rest)? = row.split_once(":") else { return null; }
+    return null while file.is_empty();
+    let (number, _)? = rest.split_once(": ") else { return null; }
+    let part = if number.split_once(":") is (n, _)? do { n } else { number }
+    let line = part.parse<usize>()! {
+        _ => return null,
+    }
+    return null while line == 0usize;
+    let path? = parse_path(file) else { return null; }
+    Choice.open(path, line - 1usize)
+}
+
+impl:export_hits Picker {
+    -- Export the whole filtered set, including offscreen hits. A grep may
+    -- still have work queued when Ctrl-Q arrives in the same input batch.
+    pub fn quickfix(*self) -> ?String
+    where
+        outcomes self.advance_effect()
+    {
+        return null while self.mode.* != Mode.files and self.mode.* != Mode.grep;
+        while self.pending() {
+            self.advance();
+        }
+        var out = String.new();
+        for i in 0usize..self.hits.len() {
+            let item = self.items.get_ref(self.hits[i].index.*).unwrap();
+            if i > 0usize {
+                out.push_char('\n');
+            }
+            let label = item.label.as_str();
+            let snippet = label.slice(item.snippet_at.*.as(u64), label.byte_length()).unwrap();
+            write_row(out.ref, item.path.as_str(), item.line.*, item.column.*, snippet);
+        }
+        out
+    }
+}
+
+-- The original two-field format is accepted as a column-zero location.
+pub fn quickfix_column(row: str) -> usize {
+    let (_, rest)? = row.split_once(":") else { return 0usize; }
+    let (position, _)? = rest.split_once(": ") else { return 0usize; }
+    let (_, value)? = position.split_once(":") else { return 0usize; }
+    let n = value.parse<usize>()! {
+        _ => return 0usize,
+    }
+    n.saturating_sub(1usize)
+}
+
+fn write_row(out: *String, path: str, line: usize, column: usize, content: str) {
+    write_path(out, path);
+    let location = std.fmt.format(":{}:{}: ", line + 1usize, column + 1usize);
+    out.push_str(location.as_str());
+    for ch in content.chars() {
+        out.push_char(if ch == '\n' or ch == '\r' { ' ' } else { ch });
+    }
+}
+
+pub fn quickfix_row(path: str, line: usize, column: usize, content: str) -> String {
+    var out = String.new();
+    write_row(out.ref, path, line, column, content);
+    out
+}

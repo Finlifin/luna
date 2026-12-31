@@ -1,0 +1,13 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.examples",
+    name: "counter",
+    version: "0.1.0",
+    license: "MPL-2.0",
+    authors: ["Finlifin"],
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        copper_tui: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../.." },
+    },
+}

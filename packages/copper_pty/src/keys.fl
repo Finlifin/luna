@@ -1,0 +1,100 @@
+use copper_input.{Event, Key}
+use silver_vterm.{CellPos, TermGrid}
+use std.prelude.*;
+
+-- Map the terminal's normalized keyboard events back to a VT byte stream.
+-- Application cursor keys and bracketed paste follow the *inner* VT.
+fn control(ch: char) -> char {
+    let cp = ch.as(u32);
+    return '\x{7f}' while ch == '?';
+    return '\x{0}' while ch == ' ';
+    return ch while cp < 64u32 or cp > 127u32;
+    char.from_u32(cp'bitvec[0..5].as(u32)).unwrap()
+}
+
+fn function_key(number: usize) -> str =
+    number match {
+        1usize => "\x{1b}OP",
+        2usize => "\x{1b}OQ",
+        3usize => "\x{1b}OR",
+        4usize => "\x{1b}OS",
+        5usize => "\x{1b}[15~",
+        6usize => "\x{1b}[17~",
+        7usize => "\x{1b}[18~",
+        8usize => "\x{1b}[19~",
+        9usize => "\x{1b}[20~",
+        10usize => "\x{1b}[21~",
+        11usize => "\x{1b}[23~",
+        12usize => "\x{1b}[24~",
+        _ => "",
+    }
+
+fn mouse(grid: *TermGrid, e: Event) -> ?String {
+    return null while e.x >= grid.cols().as(usize) or e.y >= grid.rows().as(usize);
+    let button = e.key match {
+        .wheel_up => 64u8,
+        .wheel_down => 65u8,
+        _ => if e.button == 0usize { 3u8 } else { e.button.min(4usize).as(u8) - 1u8 },
+    }
+    let pos = CellPos.new(e.x.as(u16), e.y.as(u16));
+    grid.report_mouse(button, pos, e.key == Key.release, e.key == Key.drag)
+}
+
+fn encode(grid: *TermGrid, e: Event, out: *String) {
+    out.clear();
+    if e.key == Key.text {
+        -- A pasted escape cannot terminate the inner paste or send a CSI.
+        return while e.pasted and (e.ch.as(u32) == 27u32 or e.ch.as(u32) == 155u32);
+        if e.alt {
+            out.push_char('\x{1b}');
+        }
+        out.push_char(if e.ctrl { control(e.ch) } else { e.ch });
+        return;
+    }
+    let seq = e.key match {
+        .escape => "\x{1b}",
+        .enter => grid.enter(),
+        .tab => if e.shift { "\x{1b}[Z" } else { "\t" },
+        .backspace => "\x{7f}",
+        .delete => "\x{1b}[3~",
+        .insert => "\x{1b}[2~",
+        .page_up => "\x{1b}[5~",
+        .page_down => "\x{1b}[6~",
+        .home => if grid.application_cursor() { "\x{1b}OH" } else { "\x{1b}[H" },
+        .end => if grid.application_cursor() { "\x{1b}OF" } else { "\x{1b}[F" },
+        .left => grid.arrow(.left),
+        .right => grid.arrow(.right),
+        .up => grid.arrow(.up),
+        .down => grid.arrow(.down),
+        .paste_start => if grid.modes().bracketed_paste { "\x{1b}[200~" } else { "" },
+        .paste_end => if grid.modes().bracketed_paste { "\x{1b}[201~" } else { "" },
+        .function => function_key(e.button),
+        .click or .release or .drag or .wheel_up or .wheel_down => {
+            if mouse(grid, e) is report? do {
+                out.push_str(report.as_str());
+            }
+            return;
+        },
+        _ => "",
+    }
+    if e.ctrl or e.shift or e.alt {
+        -- CSI n ; m final. SS3 letters use a default first parameter of
+        -- one when modified. Preserve explicit numbers on tilde keys.
+        if seq.starts_with("\x{1b}[") or seq.starts_with("\x{1b}O") {
+            if e.key != Key.tab and not e.pasted and e.key != Key.paste_start and e.key != Key.paste_end {
+                let code = 1u32 + e.shift.select(1u32, 0u32) + e.alt.select(2u32, 0u32) + e.ctrl.select(4u32, 0u32);
+                let last = seq.byte_length() - 1u64;
+                out.push_str("\x{1b}[");
+                out.push_str(if last == 2u64 { "1" } else { seq.slice(2u64, last).unwrap() });
+                out.push_char(';');
+                out.push_char(char.from_u32(48u32 + code).unwrap());
+                out.push_str(seq.slice(last, last + 1u64).unwrap());
+                return;
+            }
+        }
+        if e.alt and not seq.is_empty() {
+            out.push_char('\x{1b}');
+        }
+    }
+    out.push_str(seq);
+}

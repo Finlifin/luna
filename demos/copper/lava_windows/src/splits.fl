@@ -1,0 +1,392 @@
+use copper_surface.Rect;
+use silver_editor.Selection;
+use std.prelude.*;
+
+pub struct Pane {
+    pub id: usize,
+    pub buffer: usize,
+    pub rect: Rect,
+    pub active: bool,
+    pub saved: ?Selection = null,
+}
+
+derive Clone, Copy for Pane;
+
+struct View {
+    id: usize,
+    buffer: usize,
+    selection: ?Selection = null,
+}
+
+derive Clone, Copy for View;
+
+struct Split {
+    vertical: bool,
+    ratio: usize = 500usize,
+}
+
+derive Clone, Copy for Split;
+
+impl Split {
+    -- The two children share the space left by a one-cell divider.
+    -- Keep the stored proportion even while the terminal is too small.
+    fn span(self, area: Rect) -> usize = if self.vertical { area.w } else { area.h }
+
+    fn parts(self, area: Rect) -> Tuple<Rect, Rect, Rect> {
+        let n = self.span(area);
+        let gap = if n >= 3usize { 1usize } else { 0usize }
+        let room = n - gap;
+        let raw = room / 1000usize * self.ratio + room % 1000usize * self.ratio / 1000usize;
+        let a = if room < 2usize { room } else { raw.max(1usize).min(room - 1usize) }
+        let b = room - a;
+        if self.vertical {
+            let x = area.x.saturating_add(a);
+            (
+                Rect.new(area.x, area.y, a, area.h),
+                Rect.new(x.saturating_add(gap), area.y, b, area.h),
+                Rect.new(x, area.y, gap, area.h),
+            )
+        } else {
+            let y = area.y.saturating_add(a);
+            (
+                Rect.new(area.x, area.y, area.w, a),
+                Rect.new(area.x, y.saturating_add(gap), area.w, b),
+                Rect.new(area.x, y, area.w, gap),
+            )
+        }
+    }
+
+    fn resize(self, area: Rect, x: usize, y: usize) -> Self {
+        let n = self.span(area);
+        return self while n < 3usize;
+        let cell = if self.vertical { x.saturating_sub(area.x) } else { y.saturating_sub(area.y) }
+        let room = n - 1usize;
+        let r = (cell.min(room).as(u128) * 1000u128 + room.as(u128) - 1u128) / room.as(u128);
+        Split { vertical: self.vertical, ratio: r.as(usize).max(150usize).min(850usize) }
+    }
+}
+
+enum Kind {
+    leaf(View),
+    branch(Split),
+}
+
+derive Clone, Copy for Kind;
+
+struct Bounds {
+    rect: Rect,
+    parent: ?usize = null,
+}
+
+derive Clone, Copy for Bounds;
+
+struct Node {
+    kind: Kind,
+    bounds: Bounds,
+}
+
+derive Clone, Copy for Node;
+
+impl Node {
+    fn leaf(view: View) -> Self {
+        Node { kind: Kind.leaf(view), bounds: Bounds { rect: Rect.new(0usize, 0usize, 0usize, 0usize) } }
+    }
+
+    fn view(self) -> View {
+        self.kind match {
+            .leaf(v) => v,
+            .branch(_) => builtin.control.runtime_abort(),
+        }
+    }
+}
+
+{-
+    Full binary tree in preorder. A split inserts one branch and one view,
+    a close erases the leaf and its parent. Remaining nodes stay in preorder.
+    Only the focused node and the captured divider use local indices. Public
+    view ids remain stable through all tree edits and across tabs.
+-}
+struct Tab {
+    nodes: Vec<Node>,
+    focused: usize = 0usize,
+    captured: ?usize = null,
+    prior: ?usize = null,
+}
+
+fn outside(center: usize, lo: usize, hi: usize) -> usize {
+    center.saturating_sub(hi) + lo.saturating_sub(center)
+}
+
+fn score(src: Rect, other: Rect, direction: char) -> ?usize {
+    return null while other.is_empty();
+    let x = src.x.saturating_add(src.w / 2usize);
+    let y = src.y.saturating_add(src.h / 2usize);
+    let horizontal = direction == 'h' or direction == 'l';
+    let cross = if horizontal { outside(y, other.y, other.bottom()) } else { outside(x, other.x, other.right()) }
+    let gap = when {
+        direction == 'h' and other.right() <= src.x => src.x - other.right(),
+        direction == 'l' and src.right() <= other.x => other.x - src.right(),
+        direction == 'j' and src.bottom() <= other.y => other.y - src.bottom(),
+        direction == 'k' and other.bottom() <= src.y => src.y - other.bottom(),
+        else => return null,
+    }
+    let cx = other.x.saturating_add(other.w / 2usize);
+    let cy = other.y.saturating_add(other.h / 2usize);
+    let distance = (x.max(cx) - x.min(cx)).saturating_add(y.max(cy) - y.min(cy));
+    gap.saturating_add(cross.saturating_mul(4usize)).saturating_mul(100usize).saturating_add(distance)
+}
+
+impl Tab {
+    fn new(view: View) -> Self {
+        var nodes = Vec<Node>.new();
+        nodes.push(Node.leaf(view));
+        Tab { nodes: nodes }
+    }
+
+    fn current(*self) -> View = self.nodes[self.focused.*].*.view();
+
+    fn set_current(*self, view: View) {
+        self.nodes[self.focused.*].kind.* = Kind.leaf(view);
+    }
+
+    fn refresh(*self, area: Rect) {
+        var pending = Vec<Bounds>.new();
+        pending.push(Bounds { rect: area });
+        for i in 0usize..self.nodes.len() {
+            let bounds = pending.pop().unwrap();
+            self.nodes[i].bounds.* = bounds;
+            let .branch(s) = self.nodes[i].kind.* else { continue; }
+            let (a, b, _) = s.parts(bounds.rect);
+            pending.push(Bounds { rect: b, parent: i });
+            pending.push(Bounds { rect: a, parent: i });
+        }
+    }
+
+    fn panes(*self) -> Vec<Pane> {
+        var out = Vec<Pane>.with_capacity(self.nodes.len() / 2usize + 1usize);
+        for i in 0usize..self.nodes.len() {
+            let item = self.nodes[i].*;
+            let .leaf(v) = item.kind else { continue; }
+            out.push(Pane { id: v.id, buffer: v.buffer, rect: item.bounds.rect, active: i == self.focused.*, saved: if i == self.focused.* {
+                null
+            } else {
+                v.selection
+            }
+            });
+        }
+        out
+    }
+
+    fn split(*self, vertical: bool, id: usize) {
+        let pos = self.focused.*;
+        let node = self.nodes[pos].*;
+        var fresh = node.view();
+        fresh.id = id;
+        self.nodes[pos].kind.* = Kind.branch(Split { vertical: vertical });
+        std.panic.assert(self.nodes.insert(pos + 1usize, node));
+        std.panic.assert(self.nodes.insert(pos + 2usize, Node.leaf(fresh)));
+        self.prior.* = node.view().id;
+        self.focused.* = pos + 2usize;
+        self.captured.* = null;
+    }
+
+    fn close(*self) -> bool {
+        let i = self.focused.*;
+        let parent? = self.nodes[i].bounds.parent.* else { return false; }
+        let _ = self.nodes.remove(i);
+        let _ = self.nodes.remove(parent);
+        self.captured.* = null;
+        for idx in parent..self.nodes.len() {
+            let .leaf(_) = self.nodes[idx].kind.* else { continue; }
+            self.focused.* = idx;
+            return true;
+        }
+        builtin.control.runtime_abort()
+    }
+
+    fn only(*self) {
+        let view = self.current();
+        self.nodes.clear();
+        self.nodes.push(Node.leaf(view));
+        self.focused.* = 0usize;
+        self.prior.* = null;
+        self.captured.* = null;
+    }
+
+    fn remove_buffer(*self, idx: usize, fallback: usize) {
+        for i in 0usize..self.nodes.len() {
+            let .leaf(view) = self.nodes[i].kind.* else { continue; }
+            var v = view;
+            if v.buffer == idx {
+                v.buffer = fallback;
+                v.selection = null;
+            } else if v.buffer > idx {
+                v.buffer -= 1usize;
+            }
+            self.nodes[i].kind.* = Kind.leaf(v);
+        }
+    }
+
+    fn activate(*self, id: usize) {
+        for i in 0usize..self.nodes.len() {
+            let .leaf(v) = self.nodes[i].kind.* else { continue; }
+            if v.id == id and self.focused.* != i {
+                self.prior.* = self.current().id;
+                self.focused.* = i;
+                return;
+            }
+        }
+    }
+
+    fn focus(*self, direction: char) {
+        if direction == 'p' {
+            if self.prior.* is id? do {
+                self.activate(id);
+            }
+            return;
+        }
+        let current = self.focused.*;
+        let last = self.current().id;
+        let bounds = self.nodes[current].bounds.rect.*;
+        var best: ?usize = null;
+        for step in 1usize..self.nodes.len() {
+            let delta = if direction == 'W' { self.nodes.len() - step } else { step }
+            let i = (current + delta) % self.nodes.len();
+            let n = self.nodes[i].*;
+            let .leaf(_) = n.kind else { continue; }
+            if direction == 'w' or direction == 'W' {
+                self.prior.* = last;
+                self.focused.* = i;
+                return;
+            }
+            let cost? = score(bounds, n.bounds.rect, direction) else { continue; }
+            if cost < best.unwrap_or(usize.MAX) {
+                best = cost;
+                self.prior.* = last;
+                self.focused.* = i;
+            }
+        }
+    }
+
+    fn balance(*self) {
+        for i in 0usize..self.nodes.len() {
+            let .branch(s) = self.nodes[i].kind.* else { continue; }
+            self.nodes[i].kind.* = Kind.branch(Split { vertical: s.vertical });
+        }
+    }
+
+    fn adjust(*self, delta: i32) {
+        let i? = self.nodes[self.focused.*].bounds.parent.* else { return; }
+        let .branch(s) = self.nodes[i].kind.* else { return; }
+        let sign = if self.focused.* == i + 1usize { 10i32 } else { -10i32 }
+        let r = s.ratio.as(i32) + sign * delta.max(-100i32).min(100i32);
+        self.nodes[i].kind.* = Kind.branch(Split { vertical: s.vertical, ratio: r.max(150i32).min(850i32).as(usize) });
+    }
+
+    fn begin_drag(*self, x: usize, y: usize) -> bool {
+        self.captured.* = null;
+        for i in 0usize..self.nodes.len() {
+            let node = self.nodes[i].*;
+            let .branch(s) = node.kind else { continue; }
+            let (_, _, divider) = s.parts(node.bounds.rect);
+            if divider.contains(x, y) {
+                self.captured.* = i;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn drag(*self, x: usize, y: usize) -> bool {
+        let i? = self.captured.* else { return false; }
+        let node = self.nodes[i].*;
+        let .branch(s) = node.kind else { return false; }
+        let next = s.resize(node.bounds.rect, x, y);
+        self.nodes[i].kind.* = Kind.branch(next);
+        next.ratio != s.ratio
+    }
+
+    fn end_drag(*self) {
+        self.captured.* = null;
+    }
+
+    -- Sessions store the layout in preorder. Allocate fresh pane ids on
+    -- restore so views cannot inherit stale UI state from an earlier pane.
+    fn encode(*self, out: *Vec<usize>, mapping: *Vec<usize>) {
+        out.push(self.nodes.len());
+        out.push(self.focused.*);
+        for i in 0usize..self.nodes.len() {
+            self.nodes[i].kind.* match {
+                .branch(s) => {
+                    out.push(if s.vertical { 1usize } else { 2usize });
+                    out.push(s.ratio);
+                },
+                .leaf(v) => {
+                    out.push(0usize);
+                    out.push(mapping.get(v.buffer).unwrap_or(usize.MAX));
+                    if v.selection is sel? do {
+                        out.push(sel.anchor);
+                        out.push(sel.caret);
+                    } else {
+                        out.push(usize.MAX);
+                        out.push(usize.MAX);
+                    }
+                },
+            }
+        }
+    }
+}
+
+struct Decoder {
+    index: usize = 0usize,
+    next_id: usize,
+    fallback: usize,
+    buffer_count: usize,
+}
+
+impl Decoder {
+    fn take(*self, data: *Vec<usize>) -> ?usize {
+        let n? = data.get(self.index.*) else { return null; }
+        self.index.* += 1usize;
+        n
+    }
+
+    fn tab(*self, data: *Vec<usize>, mapping: *Vec<usize>) -> ?Tab {
+        let n? = self.take(data) else { return null; }
+        let focused? = self.take(data) else { return null; }
+        return null while n % 2usize == 0usize or focused >= n or n > (data.len() - self.index.*) / 2usize;
+        var nodes = Vec<Node>.new();
+        -- Each branch consumes a pending slot and creates two child slots.
+        -- Reject both an unfinished tree and extra roots.
+        var slots = 1usize;
+        for i in 0usize..n {
+            return null while slots == 0usize;
+            let tag? = self.take(data) else { return null; }
+            let param? = self.take(data) else { return null; }
+            if tag == 0usize {
+                slots -= 1usize;
+                let anchor? = self.take(data) else { return null; }
+                let caret? = self.take(data) else { return null; }
+                return null while self.next_id.* == usize.MAX;
+                var view = View { id: self.next_id.*, buffer: self.fallback.* }
+                self.next_id.* += 1usize;
+                if mapping.get(param) is idx? do {
+                    if idx < self.buffer_count.* {
+                        view.buffer = idx;
+                        if anchor != usize.MAX and caret != usize.MAX {
+                            view.selection = Selection { anchor: anchor, caret: caret }
+                        }
+                    }
+                }
+                nodes.push(Node.leaf(view));
+            } else {
+                return null while tag > 2usize or param < 150usize or param > 850usize or i == focused;
+                slots += 1usize;
+                let s = Split { vertical: tag == 1usize, ratio: param }
+                nodes.push(Node { kind: Kind.branch(s), bounds: Bounds { rect: Rect.new(0usize, 0usize, 0usize, 0usize) } });
+            }
+        }
+        return null while slots != 0usize;
+        Tab { nodes: nodes, focused: focused }
+    }
+}

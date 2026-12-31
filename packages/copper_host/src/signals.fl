@@ -1,0 +1,73 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use builtin.math.{bit_and, bit_or, bit_xor}
+use builtin.mem.ptr_addr;
+use std.os.fd.OwnedFd;
+use std.os.linux;
+use std.prelude.*;
+use std.sync.atomics.{AtomicOrdering, AtomicU32, static_atomic_u32}
+use terminal.TermErr;
+
+-- Linux x86-64 signalfd4. One bit at index signal - 1 for HUP, INT, QUIT,
+-- TERM and WINCH. Mask them in the UI thread before touching termios.
+const SIGNALFD4: u64 = 289u64;
+const WATCH: u64 = 0x08004007u64;
+const WINCH: u32 = 28u32;
+const BLOCK: i32 = 0i32;
+const RESTORE: i32 = 2i32;
+const SIGSET_BYTES: usize = 8usize;
+
+-- Exclusive ownership keeps nested sessions from restoring stale attributes.
+static ACTIVE: AtomicU32 = static_atomic_u32(0u32);
+
+struct Mask {
+    previous: u64,
+}
+
+impl Drop for Mask {
+    fn drop(*self) {
+        -- The saved kernel mask outlives the call. Cleanup is best effort.
+        let _ = unsafe { linux.rt_sigprocmask(RESTORE, ptr_addr(self.previous), 0usize, SIGSET_BYTES) }
+        ACTIVE.store(0u32, AtomicOrdering.release);
+    }
+}
+
+struct SignalPort {
+    mask: Mask,
+    events: OwnedFd,
+}
+
+impl SignalPort {
+    fn open() -> !TermErr Self {
+        return error TermErr.InUse while ACTIVE.swap(1u32, AtomicOrdering.acquire) != 0u32;
+        var previous = 0u64;
+        var watched = WATCH;
+        -- Two disjoint u64 records with kernel sigset_t size and alignment.
+        let rc = unsafe { linux.rt_sigprocmask(BLOCK, ptr_addr(watched.ref), ptr_addr(previous.ref), SIGSET_BYTES) }
+        if rc < 0i64 {
+            ACTIVE.store(0u32, AtomicOrdering.release);
+            return error TermErr.Signal(rc);
+        }
+        let mask = Mask { previous: previous }
+        -- Leave signals already blocked by the caller pending for that caller.
+        watched = bit_and(WATCH, bit_xor(previous, u64.MAX));
+        let flags = bit_or(linux.nonblock, linux.close_on_exec);
+        -- fd -1 creates a fresh close-on-exec descriptor. The kernel copies the set.
+        let raw = unsafe { std.hal.linux.raw_syscall4(SIGNALFD4, u64.MAX, ptr_addr(watched.ref).as(u64), SIGSET_BYTES.as(u64), flags.as(u64)) }
+        return error TermErr.Signal(raw) while raw < 0i64;
+        -- Transfer unique ownership of the just-created fd.
+        let events? = unsafe { OwnedFd.try_from_raw_i32(raw.as(i32)) } else { return error TermErr.Signal(raw); }
+        SignalPort { mask: mask, events: events }
+    }
+
+    fn fd(*self) -> i32 = self.events.as_raw_i32();
+
+    fn receive(*self) -> !TermErr bool {
+        var record = Array<u32, 32>.from_repeat(0u32);
+        -- A whole signalfd_siginfo is 128 bytes. The leading u32 is ssi_signo.
+        let n = unsafe { linux.read_raw(self.fd(), ptr_addr(record.ref), 128u64) }
+        return true while n == linux.interrupted or n == -11i64;
+        return error TermErr.Signal(n) while n != 128i64;
+        record[0].* == WINCH
+    }
+}

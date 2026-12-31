@@ -1,0 +1,35 @@
+use std.prelude.*;
+
+fn mode(path: str) -> &path str {
+    let (_, leaf) = path.rsplit_once("/").unwrap_or(("", path));
+    let (_, ext) = leaf.rsplit_once(".").unwrap_or(("", leaf));
+    ext match {
+        "" or "fl" or "flurry" => "fl",
+        "ns" or "nessa" => "ns",
+        "rs" or "rust" => "rs",
+        "py" or "pyi" or "python" => "py",
+        "js" or "jsx" or "ts" or "tsx" or "mjs" or "cjs" => "js",
+        "c" or "cpp" or "cxx" or "cc" or "h" or "hpp" => "c",
+        "md" or "markdown" or "mdx" => "md",
+        "sh" or "bash" or "zsh" or "shell" => "sh",
+        _ => ext,
+    }
+}
+
+fn keywords(lang: str) -> str =
+    lang match {
+        "fl"
+        or "ns" =>
+            "pub fn struct enum trait impl test typealias newtype effect const var let where requires pure comptime inline when match return break continue while for if else true false null use mod import unsafe self Self i32 i64 u8 u32 usize str bool void",
+        "rs" =>
+            "pub fn struct enum trait impl const mut let where unsafe use mod async await match loop for in if else break continue true false return self Self Some None Ok Err String Vec",
+        "py" =>
+            "class async await def from import as raise try except finally with in is not pass lambda yield return if elif else for while True False None",
+        "js" =>
+            "class const function let import export from default async await return true false null undefined try catch throw if else var for while in of extends interface type",
+        "go" =>
+            "func package import type struct interface var const defer go chan if else for range break continue switch case nil return true false",
+        "c" =>
+            "auto const int float double void char static inline struct enum typedef unsigned long short return if else while for switch case break continue",
+        _ => "",
+    }

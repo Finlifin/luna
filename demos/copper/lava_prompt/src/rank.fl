@@ -1,0 +1,91 @@
+use std.prelude.*;
+
+-- Ranking and painting use the same byte offsets. Only visible rows need
+-- a list of matched positions, even when the directory has thousands of files.
+fn literal(label: str, query: str, sensitive: bool, from: usize, anchored: bool, end: bool) -> ?usize {
+    return null while label.len() < query.len();
+    let last = label.len() - query.len();
+    if sensitive and not anchored and not end {
+        let part = label.slice(from.as(u64), label.byte_length())?;
+        return from + part.find(query)?.as(usize);
+    }
+    var i = if end { last } else { from }
+    return null while i < from;
+    while i <= last {
+        return null while anchored and i != 0usize;
+        let part = label.slice(i.as(u64), (i + query.len()).as(u64)).unwrap_or("");
+        return i while part == query or not sensitive and part.eq_ignore_ascii_case(query);
+        i += 1usize;
+    }
+    null
+}
+
+fn token_rank(label: str, raw: str, marks: ?*Vec<usize>) -> ?usize {
+    let anchored = raw.len() > 1usize and raw.starts_with("^");
+    let exact = raw.len() > 1usize and raw.starts_with("=");
+    let head = if anchored or exact { raw.slice(1u64, raw.byte_length()).unwrap() } else { raw }
+    let end = head.len() > 1usize and head.ends_with("$");
+    let q = if end { head.strip_suffix("$").unwrap() } else { head }
+    return null while q.len() > label.len();
+    var sensitive = false;
+    for c in q.chars() {
+        if c != c.to_ascii_lowercase() {
+            sensitive = true;
+            break;
+        }
+    }
+    if literal(label, q, sensitive, 0usize, anchored, end) is first? do {
+        if marks is out? do {
+            for n in first..(first + q.len()) {
+                out.push(n);
+            }
+        }
+        return 0usize while label == q;
+        return 1usize while q.len() == label.len();
+        return 2usize while first == 0usize;
+        return 4usize + first.min(24usize);
+    }
+    return null while exact or anchored or end;
+    var gap = 0usize;
+    var at = 0u64;
+    for ch in q.chars() {
+        while true {
+            let current = at;
+            let (c, next)? = builtin.text.decode_utf8_char(label, at) else { return null; }
+            at = next;
+            if c == ch or not sensitive and c.to_ascii_lowercase() == ch {
+                if marks is out? do {
+                    out.push(current.as(usize));
+                }
+                break;
+            }
+            gap += 1usize;
+        }
+    }
+    30usize + gap
+}
+
+fn score(label: str, query: str, .marks: ?*Vec<usize> = null) -> ?usize {
+    return 0usize while query.is_empty();
+    var rank = 0usize;
+    for token in query.split_whitespace() {
+        if token.len() > 1usize and token.starts_with("!") {
+            let exclude = token.strip_prefix("!").unwrap();
+            return null while token_rank(label, exclude, null).is_some();
+        } else {
+            rank += token_rank(label, token, marks)?;
+        }
+    }
+    rank
+}
+
+-- Any positive term has to fit, byte for byte, into a candidate.
+-- Case folding only affects ASCII, preserving UTF-8 lengths.
+fn min_size(query: str) -> usize {
+    var longest = 0usize;
+    for token in query.split_whitespace() {
+        continue while token.starts_with("!");
+        longest = longest.max(token.len().saturating_sub(2usize));
+    }
+    longest
+}

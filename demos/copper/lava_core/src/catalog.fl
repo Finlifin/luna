@@ -1,0 +1,563 @@
+use meta;
+use plugins.{Plugin, Registrar}
+use registry.{Kernel, RegistryErr}
+use std.prelude.*;
+
+-- The host supplies the implementations. Catalog metadata, dispatch and
+-- extension status all come from this one set of typed declarations.
+fn install(k: *Kernel) {
+    k
+        .mount<
+            .Ps = [
+                App,
+                Document,
+                Window,
+                Telescope,
+                Dirvish,
+                Neotree,
+                Harpoon,
+                Help,
+                Lazy,
+                ToggleTerm,
+                Persistence,
+                Render,
+                Zen,
+                Aerial,
+                Trouble,
+                TodoComments,
+                Comment,
+                Conform,
+                Surround,
+                Completion,
+                Snippets,
+                GitConflict,
+                Emacs,
+                Lsp,
+                Quickfix,
+                Yanky,
+                Illuminate,
+                Inspect,
+                Org,
+                User,
+            ]>()! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+pub struct App {}
+
+impl Plugin for App {
+    pure comptime fn name() -> str = "app";
+    pure comptime fn dependencies() -> meta.List<Type> = [];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("set", "Inspect or change editor options", .aliases = "se")!;
+        r.option("relativenumber", "Number lines relative to the cursor")!;
+        r.option("indentguides", "Show indentation guides")!;
+        r.option("ignorecase", "Ignore case when searching")!;
+        r.option("smartcase", "Match case when the pattern contains uppercase letters")!;
+        r.group("<Space>", "Leader")!;
+        r.group("<C-x>", "Emacs")!;
+        r.group("<C-w>", "Windows")!;
+        r.group("<C-h>", "Help")!;
+        r.group("<C-x>n", "narrowing")!;
+        r.group("[", "Previous")!;
+        r.group("]", "Next")!;
+        r.group("g", "Go to")!;
+        r.group("<Space>b", "buffer")!;
+        r.group("<Space>c", "code / LSP")!;
+        r.group("<Space>f", "file")!;
+        r.group("<Space>g", "git / diff")!;
+        r.group("<Space>h", "help / harpoon")!;
+        r.group("<Space>m", "marks")!;
+        r.group("<Space>n", "navigation")!;
+        r.group("<Space>q", "quit / session")!;
+        r.group("<Space>s", "search")!;
+        r.group("<Space>t", "terminal")!;
+        r.group("<Space>u", "UI and undo")!;
+        r.group("z", "folds")!;
+        r.group("<Space>w", "window")!;
+        r.group("<Space>x", "diagnostics")!;
+        r
+            .host(
+                "quit",
+                "Close the window or quit. Add ! to discard changes",
+                .aliases = "q quit-window delete-window",
+                .keys = "<Space>qq <C-x><C-c>",
+            )!;
+        r.host("qall", "Quit all windows, checking for unsaved edits", .aliases = "qa")!;
+        r.host("group", "Label a key prefix for which-key")!;
+        r.host("enable", "Activate an extension and its dependencies")!;
+        r.host("disable", "Deactivate an extension with no active dependents")!;
+        r.host("map", "Bind a key chord to an Ex command")!;
+        r.host("unmap", "Remove a key chord")!;
+        r.host("command", "Define a user command")!;
+    }
+}
+
+pub struct Document {}
+
+impl Plugin for Document {
+    pure comptime fn name() -> str = "document";
+    pure comptime fn dependencies() -> meta.List<Type> = [App];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("write", "Save the buffer or write to a new path", .aliases = "w save-buffer", .keys = "<Space>fs <Space>fw <C-x><C-s>")!;
+        r.host("write-file", "Write the buffer to a new path", .keys = "<C-x><C-w>")!;
+        r.host("wall", "Write all modified file buffers", .aliases = "wa", .keys = "<C-x>s")!;
+        r.host("buffer", "Select a buffer by number or name", .aliases = "b")!;
+        r.bind("<C-^>", "buffer #")!;
+        r.host("marks", "Show saved marks")!;
+        r.host("registers", "Inspect registers", .aliases = "reg")!;
+        r.host("wq", "Write and close", .aliases = "x")!;
+        r.host("edit", "Open a file by path", .aliases = "e")!;
+        r.host("enew", "Start an empty buffer", .aliases = "new", .keys = "<Space>fn")!;
+        r.host("bdelete", "Close this buffer", .aliases = "bd kill-buffer", .keys = "<Space>bd <C-x>k")!;
+        r.host("bnext", "Next buffer", .aliases = "bn", .keys = "<Space>bn")!;
+        r.host("bprevious", "Previous buffer", .aliases = "bp", .keys = "<Space>bp")!;
+        r.host("buffers", "List buffers", .aliases = "ls list-buffers", .keys = "<C-x><C-b>")!;
+        r.host("undo", "Undo an edit", .aliases = "u")!;
+        r.host("redo", "Redo an edit")!;
+        r.host("UndoTree", "Browse undo history", .aliases = "undotree undo-tree-visualize", .keys = "<Space>uu")!;
+    }
+}
+
+pub struct Window {}
+
+impl Plugin for Window {
+    pure comptime fn name() -> str = "window";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("split", "Split below", .aliases = "sp split-window-below", .keys = "<C-w>s <C-x>2 <Space>ws")!;
+        r.host("vsplit", "Split to the right", .aliases = "vs split-window-right", .keys = "<C-w>v <C-x>3 <Space>wv")!;
+        r.host("only", "Close the other windows", .aliases = "on delete-other-windows", .keys = "<C-w>o <C-x>1")!;
+        r.host("wincmd h", "Focus left", .aliases = "window-focus-left", .keys = "<C-w>h <C-w><C-h>")!;
+        r.host("wincmd j", "Focus down", .aliases = "window-focus-down", .keys = "<C-w>j <C-w><C-j>")!;
+        r.host("wincmd k", "Focus up", .aliases = "window-focus-up", .keys = "<C-w>k <C-w><C-k>")!;
+        r.host("wincmd l", "Focus right", .aliases = "window-focus-right", .keys = "<C-w>l <C-w><C-l>")!;
+        r.host("wincmd w", "Focus next window", .aliases = "other-window", .keys = "<C-w>w <C-x>o <C-w><C-w>")!;
+        r.host("wincmd W", "Cycle windows backward", .keys = "<C-w>W")!;
+        r.host("wincmd p", "Focus the previous window", .keys = "<C-w>p")!;
+        r.host("wincmd =", "Balance window sizes", .aliases = "balance-windows", .keys = "<C-w>=")!;
+        r.host("wincmd +", "Grow the current pane", .keys = "<C-w>+")!;
+        r.host("wincmd -", "Shrink the current pane", .keys = "<C-w>-")!;
+        r.host("wincmd <", "Move the divider left", .keys = "<C-w><")!;
+        r.host("wincmd >", "Move the divider right", .keys = "<C-w>>")!;
+        r.host("tabonly", "Close the other tabs")!;
+        r.host("tabmove", "Move the current tab")!;
+        r.bind("<C-w>q", "quit")!;
+        r.bind("<C-w>c", "quit")!;
+        r.bind("<Space>wd", "quit")!;
+        r.bind("<C-x>0", "quit")!;
+        r.host("tabnew", "Open a tab", .aliases = "tabe", .keys = "<Space>wn")!;
+        r.host("tabclose", "Close this tab", .aliases = "tabc", .keys = "<Space>wc")!;
+        r.host("tabnext", "Next tab", .aliases = "tabn", .keys = "<Space>wl")!;
+        r.host("tabprevious", "Previous tab", .aliases = "tabp", .keys = "<Space>wh")!;
+    }
+}
+
+pub struct Telescope {}
+
+impl Plugin for Telescope {
+    pure comptime fn name() -> str = "telescope";
+    pure comptime fn dependencies() -> meta.List<Type> = [Window];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("Telescope resume", "Resume the previous picker", .aliases = "telescope-resume", .keys = "<Space>sr")!;
+        r.host("Telescope builtin", "Choose a picker", .aliases = "telescope-builtin")!;
+        r
+            .host(
+                "Telescope docs",
+                "Search documentation",
+                .aliases = "telescope-docs apropos-documentation AproposDocs apropos Apropos",
+                .keys = "<Space>sH <Space>hs <Space>hd <Space>hh <C-h>d <C-h>o <Space>ho",
+            )!;
+        r.host("Telescope symbols", "Search buffer symbols", .aliases = "telescope-symbols", .keys = "<Space>ss")!;
+        r.host("Telescope find_files", "Find files", .aliases = "telescope-find-files", .keys = "<Space>ff <Space>sf")!;
+        r.host("Telescope live_grep", "Search workspace text", .aliases = "grep telescope-live-grep", .keys = "<Space>sg <Space>fg")!;
+        r.host("Telescope buffers", "Switch buffers", .aliases = "telescope-buffers", .keys = "<Space>bb <Space>sb")!;
+        r
+            .host(
+                "Telescope commands",
+                "Run a command",
+                .aliases = "execute-extended-command telescope-commands apropos-command",
+                .keys = "<Space>fC <C-h>a",
+            )!;
+        r
+            .host(
+                "Telescope keymaps",
+                "Find key bindings",
+                .aliases = "describe-key describe-bindings telescope-keymaps",
+                .keys = "<Space>sk <Space>hk <Space>hb <C-h>k <C-h>b",
+            )!;
+        r.host("Telescope colorscheme", "Preview a theme", .aliases = "telescope-colorscheme", .keys = "<Space>sc")!;
+        r.host("Telescope help_tags", "Search help tags", .aliases = "telescope-help-tags", .keys = "<Space>fh")!;
+    }
+}
+
+pub struct Dirvish {}
+
+impl Plugin for Dirvish {
+    pure comptime fn name() -> str = "dirvish";
+    pure comptime fn dependencies() -> meta.List<Type> = [Window];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("Dirvish", "Open the three-column file browser", .aliases = "dired dirvish", .keys = "<Space>fd <Space>e <Space>R <C-x>d")!;
+    }
+}
+
+pub struct Neotree {}
+
+impl Plugin for Neotree {
+    pure comptime fn name() -> str = "neotree";
+    pure comptime fn dependencies() -> meta.List<Type> = [Window];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("Neotree reveal", "Reveal the current file in the tree", .aliases = "neotree-reveal", .keys = "<Space>nr")!;
+        r.host("Neotree focus", "Focus the file tree", .aliases = "neotree-focus", .keys = "<Space>nf")!;
+        r.host("Neotree", "Open the file tree")!;
+        r.host("Neotree toggle", "Toggle the file tree", .aliases = "NeotreeToggle neotree-toggle", .keys = "<Space>nt")!;
+    }
+}
+
+pub struct Harpoon {}
+
+impl Plugin for Harpoon {
+    pure comptime fn name() -> str = "harpoon";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("HarpoonLoad", "Load bookmarks", .aliases = "harpoon-load")!;
+        r.host("HarpoonSave", "Save bookmarks", .aliases = "harpoon-save")!;
+        r.host("HarpoonClear", "Clear bookmarks", .aliases = "harpoon-clear")!;
+        r.host("HarpoonPrev", "Previous bookmarked file", .aliases = "harpoon-prev", .keys = "<Space>hp")!;
+        r.host("HarpoonNext", "Next bookmarked file", .aliases = "harpoon-next", .keys = "<Space>hn")!;
+        r.host("HarpoonNav 1", "First bookmark", .keys = "<Space>1")!;
+        r.host("HarpoonNav 2", "Second bookmark", .keys = "<Space>2")!;
+        r.host("HarpoonNav 3", "Third bookmark", .keys = "<Space>3")!;
+        r.host("HarpoonNav 4", "Fourth bookmark", .keys = "<Space>4")!;
+        r.host("HarpoonAdd", "Bookmark this file", .aliases = "harpoon-add", .keys = "<Space>ha")!;
+        r.host("HarpoonMenu", "Show bookmarks", .aliases = "Harpoon harpoon-menu", .keys = "<Space>hm <Space>mm")!;
+    }
+}
+
+pub struct Help {}
+
+impl Plugin for Help {
+    pure comptime fn name() -> str = "help";
+    pure comptime fn dependencies() -> meta.List<Type> = [App];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("Info", "Read the command manual", .aliases = "info help-for-help", .keys = "<C-h>i <Space>hi <Space>h? <C-h>?")!;
+        r
+            .host(
+                "help",
+                "Inspect a command, key or extension",
+                .aliases = "h describe-function describe-command where-is",
+                .keys = "<C-h>f <Space>hf <C-h>m <C-h>x <Space>hx <C-h>w <Space>hw",
+            )!;
+    }
+}
+
+pub struct Lazy {}
+
+impl Plugin for Lazy {
+    pure comptime fn name() -> str = "lazy";
+    pure comptime fn dependencies() -> meta.List<Type> = [App];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("Lazy", "Inspect active extensions and dependencies", .aliases = "lazy describe-extensions", .keys = "<Space>l <C-h>p")!;
+        r.host("CheckHealth", "Check extension status", .aliases = "checkhealth")!;
+    }
+}
+
+pub struct ToggleTerm {}
+
+impl Plugin for ToggleTerm {
+    pure comptime fn name() -> str = "toggleterm";
+    pure comptime fn dependencies() -> meta.List<Type> = [Window];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("ToggleTerm", "Toggle the terminal", .aliases = "terminal-float", .keys = "<Space>tf")!;
+        r.host("terminal", "Start a terminal", .aliases = "term vterm ToggleTermBuffer toggleterm-buffer", .keys = "<Space>tt <Space>tb")!;
+        r.host("TermSplit", "Open a terminal below", .aliases = "terminal-split", .keys = "<Space>th")!;
+        r.host("TermVSplit", "Open a terminal on the right", .aliases = "terminal-vsplit", .keys = "<Space>tv")!;
+        r.host("TermExec", "Run a command in the selected terminal", .aliases = "toggleterm-run", .keys = "<Space>tr")!;
+        r.host("TermSend", "Send text, the selection or the current line to the terminal", .aliases = "terminal-send-line", .keys = "<Space>ts")!;
+        r.host("TermNext", "Next terminal", .aliases = "toggleterm-next", .keys = "]t")!;
+        r.host("TermPrev", "Previous terminal", .aliases = "toggleterm-prev", .keys = "[t")!;
+        r.host("TermNormal", "Review terminal scrollback")!;
+        r.host("TermInsert", "Return to live terminal input")!;
+        r.host("terminal-here", "Open the terminal in a directory")!;
+    }
+}
+
+pub struct Persistence {}
+
+impl Plugin for Persistence {
+    pure comptime fn name() -> str = "persistence";
+    pure comptime fn dependencies() -> meta.List<Type> = [Window];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("SessionDelete", "Delete the saved session", .aliases = "session-delete", .keys = "<Space>qd")!;
+        r.host("Dashboard", "Show the startup dashboard", .aliases = "dashboard", .keys = "<Space>sd")!;
+        r.host("SessionSave", "Save the current session", .aliases = "session-save", .keys = "<Space>qs")!;
+        r.host("SessionRestore", "Restore the last session", .aliases = "session-restore", .keys = "<Space>ql <Space>qr")!;
+    }
+}
+
+pub struct Render {}
+
+impl Plugin for Render {
+    pure comptime fn name() -> str = "render";
+    pure comptime fn dependencies() -> meta.List<Type> = [Window];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("colorscheme", "Set the active theme", .aliases = "colo theme")!;
+    }
+}
+
+pub struct Zen {}
+
+impl Plugin for Zen {
+    pure comptime fn name() -> str = "zen";
+    pure comptime fn dependencies() -> meta.List<Type> = [Render];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("ZenMode", "Toggle distraction-free editing", .aliases = "zen-mode", .keys = "<Space>z")!;
+    }
+}
+
+pub struct Aerial {}
+
+impl Plugin for Aerial {
+    pure comptime fn name() -> str = "aerial";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("Aerial", "Jump to a symbol", .aliases = "aerial-toggle aerial", .keys = "<Space>cs <Space>cj")!;
+        r.host("aerial-next-symbol", "Next symbol", .keys = "<Space>s]")!;
+        r.host("aerial-prev-symbol", "Previous symbol", .keys = "<Space>s[")!;
+    }
+}
+
+pub struct Trouble {}
+
+impl Plugin for Trouble {
+    pure comptime fn name() -> str = "trouble";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("Trouble", "Show diagnostics", .aliases = "trouble trouble-toggle", .keys = "<Space>xx")!;
+        r.host("trouble-next", "Next diagnostic", .keys = "]d")!;
+        r.host("trouble-prev", "Previous diagnostic", .keys = "[d")!;
+    }
+}
+
+pub struct TodoComments {}
+
+impl Plugin for TodoComments {
+    pure comptime fn name() -> str = "todo_comments";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("TodoQuickfix", "List TODO comments", .aliases = "todo-quickfix todo-trouble", .keys = "<Space>st <Space>xt")!;
+        r.host("todo-next", "Next TODO")!;
+        r.host("todo-prev", "Previous TODO")!;
+    }
+}
+
+pub struct Comment {}
+
+impl Plugin for Comment {
+    pure comptime fn name() -> str = "comment";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("comment-toggle-block", "Toggle a block comment", .aliases = "comment-toggle-block-visual")!;
+        r.host("Comment", "Toggle line comment", .aliases = "comment-toggle-line comment-toggle-visual", .keys = "<Space>/ <Space>cc")!;
+    }
+}
+
+pub struct Conform {}
+
+impl Plugin for Conform {
+    pure comptime fn name() -> str = "conform";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("Indent", "Increase indentation", .keys = "<Space>ci")!;
+        r.host("Outdent", "Decrease indentation", .keys = "<Space>cI")!;
+        r.host("sort", "Sort buffer lines")!;
+        r.host("trim", "Trim trailing spaces", .keys = "<Space>cT")!;
+        r.host("Duplicate", "Duplicate selected lines")!;
+    }
+}
+
+pub struct Surround {}
+
+impl Plugin for Surround {
+    pure comptime fn name() -> str = "surround";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("surround-line", "Wrap the current line in a delimiter")!;
+        r.host("Surround", "Wrap the selection in a delimiter", .aliases = "surround-add surround-visual")!;
+        r.host("SurroundDelete", "Remove a pair of delimiters", .aliases = "surround-delete")!;
+        r.host("SurroundChange", "Change a pair of delimiters", .aliases = "surround-change")!;
+    }
+}
+
+pub struct Completion {}
+
+impl Plugin for Completion {
+    pure comptime fn name() -> str = "cmp";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("cmp-signature-help", "Show the local function signature")!;
+        r.host("Complete", "Complete a word", .aliases = "cmp-complete", .keys = "<Space>ca")!;
+    }
+}
+
+pub struct Snippets {}
+
+impl Plugin for Snippets {
+    pure comptime fn name() -> str = "snippets";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("snippet-jump-prev", "Jump to the previous snippet field")!;
+        r.host("snippet-jump-next", "Jump to the next snippet field")!;
+        r.host("Snippets", "Choose a snippet", .aliases = "snippets-list snippets")!;
+        r.host("SnippetExpand", "Expand a snippet", .keys = "<Space>ce")!;
+        r.host("Snippet", "Expand the named snippet", .aliases = "snippet-expand-or-jump")!;
+    }
+}
+
+pub struct GitConflict {}
+
+impl Plugin for GitConflict {
+    pure comptime fn name() -> str = "git_conflict";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("GitConflictChooseOurs", "Keep our changes", .aliases = "git-conflict-choose-ours", .keys = "<Space>go <Space>co")!;
+        r.host("GitConflictChooseTheirs", "Keep their changes", .aliases = "git-conflict-choose-theirs", .keys = "<Space>gt <Space>ct")!;
+        r.host("GitConflictChooseBoth", "Keep both versions", .aliases = "git-conflict-choose-both", .keys = "<Space>gB <Space>cb")!;
+        r.host("GitConflictChooseNone", "Remove both versions", .aliases = "git-conflict-choose-none", .keys = "<Space>g0 <Space>c0")!;
+        r.host("GitConflictNextConflict", "Next conflict", .aliases = "git-conflict-next", .keys = "<Space>gn ]x")!;
+        r.host("GitConflictPrevConflict", "Previous conflict", .aliases = "git-conflict-prev", .keys = "<Space>gp [x")!;
+    }
+}
+
+pub struct User {}
+
+impl Plugin for User {
+    pure comptime fn name() -> str = "user";
+    pure comptime fn dependencies() -> meta.List<Type> = [App];
+
+    fn install(r: *Registrar) -> !RegistryErr void {}
+}
+
+pub struct Emacs {}
+
+impl Plugin for Emacs {
+    pure comptime fn name() -> str = "emacs";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("switch-buffer-prompt", "Select a buffer from the minibuffer", .aliases = "switch-to-buffer", .keys = "<C-x>b")!;
+        r.host("find-file-prompt", "Open a file from the minibuffer", .aliases = "find-file", .keys = "<C-x><C-f>")!;
+        r.host("exchange-point-and-mark", "Exchange point and mark", .keys = "<C-x><C-x>")!;
+        r.host("mark-whole-buffer", "Select the whole buffer", .keys = "<C-x>h")!;
+        r.host("narrow-to-region", "Narrow to the selected region", .keys = "<C-x>nn")!;
+        r.host("widen", "Show the entire buffer", .keys = "<C-x>nw")!;
+        r.host("kmacro-start-macro", "Start recording a keyboard macro", .keys = "<C-x>(")!;
+        r.host("kmacro-end-macro", "Finish recording a keyboard macro", .keys = "<C-x>)")!;
+        r.host("kmacro-end-and-call-macro", "Repeat the last keyboard macro", .keys = "<C-x>e")!;
+        r.host("query-replace", "Replace matches interactively", .keys = "<M-%>")!;
+    }
+}
+
+pub struct Lsp {}
+
+impl Plugin for Lsp {
+    pure comptime fn name() -> str = "lsp";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("LspStart", "Start a language server", .aliases = "lsp-start")!;
+        r.host("LspStop", "Stop the language server", .aliases = "lsp-stop")!;
+        r.host("LspRestart", "Restart the language server", .aliases = "lsp-restart")!;
+        r.host("LspInfo", "Show language server status", .aliases = "lsp-info", .keys = "<Space>cl")!;
+        r.host("LspHover", "Inspect the symbol at the cursor", .aliases = "lsp-hover", .keys = "<Space>ch")!;
+        r.host("LspDefinition", "Go to definition", .aliases = "lsp-definition", .keys = "gd")!;
+        r.host("LspReferences", "Find references", .aliases = "lsp-references", .keys = "gr")!;
+        r.host("LspDiagnostics", "Show language server diagnostics", .aliases = "lsp-diagnostics", .keys = "<Space>cd")!;
+        r.host("LspFormat", "Format the document", .aliases = "lsp-format", .keys = "<Space>cf")!;
+        r.host("LspComplete", "Request completions", .aliases = "lsp-complete", .keys = "<Space>cC")!;
+        r.host("LspSymbols", "Browse document symbols", .aliases = "lsp-document-symbols", .keys = "<Space>cS")!;
+    }
+}
+
+pub struct Quickfix {}
+
+impl Plugin for Quickfix {
+    pure comptime fn name() -> str = "quickfix";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("copen", "Reopen the last quickfix list", .aliases = "cope")!;
+        r.host("cnext", "Next quickfix entry", .aliases = "cn next-error", .keys = "]q")!;
+        r.host("cprev", "Previous quickfix entry", .aliases = "cp cprevious previous-error", .keys = "[q")!;
+    }
+}
+
+pub struct Yanky {}
+
+impl Plugin for Yanky {
+    pure comptime fn name() -> str = "yanky";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("YankyHistory", "Browse the kill ring", .aliases = "yanky-history", .keys = "<Space>p")!;
+    }
+}
+
+pub struct Illuminate {}
+
+impl Plugin for Illuminate {
+    pure comptime fn name() -> str = "illuminate";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("illuminate-next-ref", "Next occurrence of this word", .keys = "]r")!;
+        r.host("illuminate-prev-ref", "Previous occurrence of this word", .keys = "[r")!;
+    }
+}
+
+pub struct Inspect {}
+
+impl Plugin for Inspect {
+    pure comptime fn name() -> str = "inspect";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("TSInspect", "Inspect the token at the cursor", .aliases = "TSNode treesitter-inspect", .keys = "<Space>uI")!;
+        r.host("TSToggle", "Toggle lexical highlighting", .aliases = "TSHighlightToggle treesitter-toggle", .keys = "<Space>uT")!;
+        r.host("TSStatus", "Show the active syntax backend", .aliases = "treesitter-status")!;
+    }
+}
+
+pub struct Org {}
+
+impl Plugin for Org {
+    pure comptime fn name() -> str = "org";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("org-todo", "Cycle the current task status")!;
+    }
+}

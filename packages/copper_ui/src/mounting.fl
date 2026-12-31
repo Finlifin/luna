@@ -1,0 +1,264 @@
+use copper_input.{Event, Key}
+use copper_surface.{Rect, Screen, Style, width}
+use dsl.{Role, Theme, UiNode, spacer, theme_ctx}
+use layout.{Flex, grid_cell, layer, measure, padding}
+use std.collections.HashMap;
+use std.prelude.*;
+
+pub enum MountErr {
+    DuplicateTag(usize),
+}
+
+derive Clone, Copy, Eq, Debug for MountErr;
+
+fn validate(node: *UiNode, seen: *HashMap<usize, bool>) -> !MountErr void {
+    if node.props.tag.* is tag? do {
+        if seen.insert(tag, true).is_some() {
+            return error MountErr.DuplicateTag(tag);
+        }
+    }
+    for i in 0usize..node.child_count() {
+        validate(node.child_at(i), seen)!;
+    }
+}
+
+pub struct SemanticNode {
+    pub tag: ?usize,
+    pub role: Role,
+    pub rect: Rect,
+    pub disabled: bool,
+    pub modal: bool,
+}
+
+derive Clone, Copy, Eq, Debug for SemanticNode;
+
+impl SemanticNode {
+    fn focusable(self) -> bool = self.role == .button and not self.disabled and self.tag.is_some();
+}
+
+-- The mounted tree owns its captions and never retains the screen or model.
+-- Hit order is paint order reversed. A modal subtree blocks earlier layers.
+pub struct Mount {
+    tree: UiNode,
+    area: Rect,
+    theme: Theme,
+    focused: ?usize = null,
+    semantics: Vec<SemanticNode>,
+    barrier: usize = 0usize,
+}
+
+impl Mount {
+    pub fn new() -> Self =
+        Mount { tree: spacer(), area: Rect.new(0usize, 0usize, 0usize, 0usize), theme: Theme.dark(), semantics: Vec<SemanticNode>.new() }
+
+    pub spec fn present_effect(*self, screen: *Screen) -> MemoryEffect {
+        modify(self) and kill(self.semantics, self.tree) and heap_effect() and screen.paint_effect()
+    }
+
+    -- For dynamic data, validate identities before replacing the retained
+    -- tree or painting a single cell. Static trees may mount directly.
+    pub fn try_present(*self, screen: *Screen, area: Rect, tree: UiNode, theme: Theme) -> !MountErr void
+    where
+        outcomes self.present_effect(screen) and connect(tree'reach, self.tree),
+    {
+        var seen = HashMap<usize, bool>.new();
+        validate(tree.ref, seen.ref)!;
+        self.present(screen, area, tree, theme);
+    }
+
+    pub fn present(*self, screen: *Screen, area: Rect, tree: UiNode, theme: Theme)
+    where
+        outcomes self.present_effect(screen) and connect(tree'reach, self.tree),
+    {
+        self.tree.* = tree;
+        self.theme.* = theme;
+        self.area.* = area;
+        self.repaint(screen);
+    }
+
+    pub fn resize(*self, area: Rect) {
+        self.area.* = area;
+    }
+
+    pub fn repaint(*self, screen: *Screen)
+    where
+        outcomes self.present_effect(screen),
+    {
+        let area = self.area.*.intersect(Rect.new(0usize, 0usize, screen.width(), screen.height()));
+        self.semantics.clear();
+        self.barrier.* = 0usize;
+        measure(self.tree);
+        screen.fill(area, self.theme.base.*);
+        let theme = self.theme.*;
+        paint(self.tree, area, screen, self.semantics, self.focused.*, theme.base, false)# {
+            theme_ctx() => theme,
+        }
+        for i in 0usize..self.count() {
+            if self.semantics[i].modal.* {
+                self.barrier.* = i;
+            }
+        }
+        if self.focused.* is id? do {
+            if not self.focus(id) {
+                self.focused.* = null;
+            }
+        }
+    }
+
+    pub fn bind(*self, tag: usize, text: str) -> bool
+    where
+        outcomes modify(self.tree) and kill(self.tree) and heap_effect() and read(text),
+    {
+        update(self.tree, tag, text)
+    }
+
+    pub fn count(*self) -> usize = self.semantics.len();
+
+    pub fn semantic(*self, index: usize) -> ?SemanticNode = self.semantics.get(index);
+
+    pub fn bounds(*self, tag: usize) -> ?Rect {
+        for i in 0usize..self.count() {
+            let item = self.semantics[self.count() - 1usize - i].*;
+            if item.tag is id? do {
+                return item.rect while id == tag;
+            }
+        }
+        null
+    }
+
+    pub fn hit(*self, x: usize, y: usize) -> ?usize {
+        for i in self.barrier.*..self.count() {
+            let item = self.semantics[self.count() - 1usize - (i - self.barrier.*)].*;
+            continue while not item.rect.contains(x, y);
+            return null while item.disabled;
+            return item.tag;
+        }
+        null
+    }
+
+    pub fn current(*self) -> ?usize = self.focused.*;
+
+    pub fn focus(*self, tag: usize) -> bool {
+        for i in self.barrier.*..self.count() {
+            let item = self.semantics[i].*;
+            if item.focusable() and item.tag.unwrap() == tag {
+                self.focused.* = tag;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn cycle(*self, backwards: bool) {
+        var head: ?usize = null;
+        var select_next = self.focused.*.is_none();
+        for i in self.barrier.*..self.count() {
+            let idx = if backwards { self.count() - 1usize - (i - self.barrier.*) } else { i }
+            let item = self.semantics[idx].*;
+            continue while not item.focusable();
+            if select_next {
+                self.focused.* = item.tag;
+                return;
+            }
+            if head.is_none() {
+                head = item.tag;
+            }
+            select_next = self.focused.* == item.tag;
+        }
+        self.focused.* = head;
+    }
+
+    pub fn route(*self, e: Event) -> ?usize {
+        return null while e.pasted or e.ctrl or e.alt or e.super_mod;
+        e.key match {
+            .tab => {
+                self.cycle(e.shift);
+                null
+            },
+            .click => {
+                let id? = self.hit(e.x, e.y) else { return null; }
+                self.focus(id);
+                id
+            },
+            .enter => self.focused.*,
+            .text if e.ch == ' ' => self.focused.*,
+            _ => null,
+        }
+    }
+}
+
+fn update(node: *UiNode, tag: usize, text: str) -> bool {
+    if node.props.tag.* is id? do {
+        if id == tag and (node.role.* == .label or node.role.* == .button) {
+            if not node.caption.equals_str(text) {
+                node.caption.* = String.from_str(text);
+            }
+            return true;
+        }
+    }
+    for i in 0usize..node.child_count() {
+        return true while update(node.child_at(i), tag, text);
+    }
+    false
+}
+
+fn paint(
+    node: *UiNode,
+    rect: Rect,
+    screen: *Screen,
+    entries: *Vec<SemanticNode>,
+    focused: ?usize,
+    parent: Style,
+    blocked: bool,
+) -> #[theme_ctx] void {
+    let p = node.props.*;
+    let role = node.role.*;
+    let disabled = blocked or p.disabled;
+    let t = theme_ctx()#;
+    return while rect.is_empty();
+    if p.tag.is_some() or p.modal or role == .panel or role == .button or node.placement.*.is_some() {
+        entries.push(SemanticNode { tag: p.tag, role: role, rect: rect, disabled: disabled, modal: p.modal });
+    }
+    let style = when {
+        disabled => t.muted,
+        role == .button and focused.is_some() and focused == p.tag => t.focus,
+        role == .button => p.style.unwrap_or(t.accent),
+        else => p.style.unwrap_or(parent),
+    }
+    if role != .stack or p.style.is_some() {
+        screen.fill(rect, style);
+    }
+    if p.border {
+        screen.border(rect, style);
+    }
+    let area = rect.inset(padding(p));
+    return while area.is_empty();
+    let n = node.child_count();
+    role match {
+        .label or .button => {
+            let extra = area.w.saturating_sub(width(node.text()));
+            let dx = when {
+                p.right => extra,
+                p.center => extra / 2usize,
+                else => 0usize
+            }
+            screen.text(area.x + dx, area.y, area.w - dx, node.text(), style);
+        },
+        .progress => {
+            let filled = (area.w.as(u128) * node.percent.*.as(u128) / 100u128).as(usize);
+            screen.fill(Rect.new(area.x, area.y, filled, area.h), t.focus);
+        },
+        _ => {
+            var flex = Flex.new(node, area);
+            for i in 0usize..n {
+                let child = node.child_at(i);
+                let bounds = role match {
+                    .grid => grid_cell(area, p, i, n),
+                    .stack => layer(area, child),
+                    _ => flex.next(child),
+                }
+                paint(child, bounds, screen, entries, focused, style, disabled)#;
+            }
+        },
+    }
+}

@@ -1,12 +1,12 @@
 # Flurry for Visual Studio Code (`vscode-flurry`)
 
-Official Visual Studio Code language extension for the **Flurry** programming language (`.fl`), powered by `luna lsp` from either [Stage-0](../../compiler/anar) or [Neo](../../compiler-neo).
+Official Visual Studio Code language extension for the **Flurry** programming language (`.fl`), with automatic discovery of the [Stage-1 compiler](../../compiler-neo).
 
 ## Features
 
 - **Lexical & Semantic Highlighting**:
   - Complete TextMate grammar covering `--` line comments, `--%` formatter directives, nested `{- ... -}` block comments, raw strings (`@builtin.str.raw { ... }`), string interpolation (`$var` / `${...}`), radix & typed-suffix numbers, `BitVec` literals (`0b'...'`), take views (`'bitvec`, `'tag_name`, `'old`, `'attribute`, `'type`, `'intrinsic`, `'tuple_enumerate`, `'tuple_indexed`, `'cell`, `'refcell`, `'unfold`, `'fold`), `%` / `~<...>` staged splices, `^attr` attributes, `impl:name` / `derive:name`, `case` views, and all current Flurry keywords and builtin types (`NoReturn`, `Any`, `Integer`, `Float`, `Symbol`, `f16`, `bf16`, `BitVec`, `Array`, `Slice`, `Tuple`, etc.).
-  - Full semantic tokens from `luna lsp`.
+  - Full semantic tokens from the language server.
 - **Diagnostics**: Live lexical, syntax, early-resolution, and HIR lowering diagnostics across multi-file packages, standalone `.fl` files, and the 6 Flurry sysroot packages (`builtin`, `meta`, `build`, `attrs`, `verification`, `std`), with an optional setting (`flurry.diagnostics.ignoreNameResolutionErrors`) to suppress name-resolution (`E4xxx`) diagnostics while keeping syntax and HIR diagnostics.
 - **Navigation & Refactoring**:
   - Go to Definition / Go to Declaration (including cross-file modules, `use` paths, `impl use`, struct fields, enum variants, `case` views, `impl` methods, and sysroot declarations)
@@ -18,7 +18,7 @@ Official Visual Studio Code language extension for the **Flurry** programming la
   - Context-aware Completion (`.` member/module projection, `'` take views, `--%` directives, and lexical/prelude scope bindings)
   - Signature Help (`(`, `,`)
   - Non-blocking Folding Ranges & Idiomatic Flurry Snippets
-- **Non-Blocking Code Formatting**: Built-in `Format Document` (`Shift+Alt+F`) and `Format on Save` backed by the selected `luna` formatter (`flurryfmt.fl` discovery and `--%` directives). Formatting runs on a dedicated fast path in `luna lsp` independent of HIR analysis, settles immediately on VS Code cancellation/timeout (`flurry.format.timeoutMs`), and falls back cleanly to `luna fmt` when LSP is disabled.
+- **Non-Blocking Code Formatting**: Built-in `Format Document` (`Shift+Alt+F`) and `Format on Save` backed by the selected `luna` formatter (`flurryfmt.fl` discovery and `--%` directives). Formatting runs on a dedicated fast path in the server independent of HIR analysis, settles immediately on VS Code cancellation/timeout (`flurry.format.timeoutMs`), and falls back cleanly to `luna fmt` when LSP is disabled.
 
 ## Zero External Dependencies
 
@@ -26,20 +26,23 @@ Official Visual Studio Code language extension for the **Flurry** programming la
 
 ## Development & Local Installation
 
-1. Build `luna`:
-   ```bash
-   python3 -B development/cargo.py build --release -p luna
-   ```
-   To use Neo, build its release executable with the Stage-0 binary from the
-   preceding step. Set `S0` to the absolute path of that binary.
-   ```bash
-   python3 -B development/luna_safe.py --max-jobs 4 --luna-bin "$S0" --timeout 2100 -- \
-     build compiler-neo/luna --release --sysroot library --cache-dir target/neo-cache \
-     -j 4 -o target/luna-neo
-   ```
-   Set `flurry.anar.path` to the absolute path of `target/luna-neo` to select this
-   build. Auto-discovery looks for executables named `luna`. When working across
-   checkouts, set `flurry.anar.sysroot` to the intended `library` directory.
+1. Open a Luna checkout with a Stage-1 build. Leave `flurry.anar.path` empty
+   to discover the newest executable in the first root with Stage-1 output.
+   The extension checks workspace folders in order, the parent of the
+   sysroot, then the extension directory and its ancestors. It compares
+   modification times across these locations within each root.
+
+   - `target/bootstrap-*/stage1`
+   - `target/stage1/luna`
+   - `target/release/luna-stage1`
+
+   Stage-1 starts with `serve lsp --stdio`. If no Stage-1 build is available,
+   the extension checks ordinary Cargo builds, the shared dev cache and PATH.
+   The older Stage-0 CLI uses `lsp --stdio`. An explicit executable path takes
+   priority over discovery. To pin a build, set `flurry.anar.path` to its
+   absolute path and `flurry.anar.sysroot` to the matching `library` directory.
+   After rebuilding, run **Flurry: Restart Language Server** and check the
+   output channel for the executable and arguments.
 2. Install locally into VS Code (copy or symlink into `~/.vscode/extensions/`):
    ```bash
    ln -sfn /path/to/luna/eco/vscode-flurry ~/.vscode/extensions/flurry-lang.vscode-flurry-0.2.1
@@ -64,19 +67,19 @@ document changes or reopens before the reply arrives.
 
 | Setting | Default | Description |
 |---|---|---|
-| `flurry.anar.enable` | `true` | Enable the `luna lsp` language server. |
-| `flurry.anar.path` | `""` | Explicit path to `luna`, launched as `luna lsp --stdio` (auto-discovers `target/cargo/{release,debug}`, `target/{release,debug}`, dev cache, and `PATH` when empty). |
+| `flurry.anar.enable` | `true` | Enable the Flurry language server. |
+| `flurry.anar.path` | `""` | Compiler executable. Empty selects Stage-1 first as described above. |
 | `flurry.anar.sysroot` | `""` | Explicit path to Flurry's `library/` directory (auto-discovered when empty). |
-| `flurry.anar.extraArgs` | `[]` | Additional CLI flags passed to `luna lsp`. |
+| `flurry.anar.extraArgs` | `[]` | Additional CLI flags passed to the language server. |
 | `flurry.diagnostics.ignoreNameResolutionErrors` | `false` | Suppress name-resolution diagnostics (`E4xxx`, e.g. unresolved identifiers/imports) while keeping lexical, syntax, and HIR diagnostics. |
-| `flurry.format.enable` | `true` | Enable document formatting through `luna lsp` (or `luna fmt` when LSP is disabled). |
+| `flurry.format.enable` | `true` | Enable document formatting through the language server (or `luna fmt` when LSP is disabled). |
 | `flurry.format.timeoutMs` | `5000` | Maximum wait time (ms) for formatting requests before cancelling cleanly so saving never hangs. |
 | `flurry.trace.server` | `"off"` | Trace JSON-RPC traffic (`"off"`, `"messages"`, `"verbose"`) in the output channel. |
 
 ## Verification
 
 ```bash
-LUNA_BIN=./target/cargo/release/luna node eco/vscode-flurry/test/smoke_test.js
+node eco/vscode-flurry/test/smoke_test.js
 ```
 
 Set `LUNA_BIN` to the executable built for the current checkout when validating

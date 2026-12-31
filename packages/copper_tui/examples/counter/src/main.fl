@@ -1,0 +1,77 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_tui.{Application, DirtyMask, Event, Frame, Gesture, Key, Mount, Rect, Screen, State, Theme, label, output, panel, replay, run, spacer}
+use std.prelude.*;
+
+struct Counter {
+    count: State<usize>,
+    highlight: bool = false,
+}
+
+impl Application for Counter {
+    fn input(*self, event: Event, gesture: *Gesture, frame: *Frame) {
+        if event.is_char('q') or event.key == Key.escape {
+            frame.finished.* = true;
+            return;
+        }
+        let n = self.count.read();
+        let next = when {
+            event.is_char('+') or event.key == Key.up or gesture.pressed.* => n.saturating_add(1usize),
+            event.is_char('-') or event.key == Key.down => n.saturating_sub(1usize),
+            event.is_char('r') => 0usize,
+            else => return,
+        }
+        var changes = DirtyMask.empty();
+        if self.count.set(next, changes.ref) {
+            frame.clock.publish(changes);
+        }
+    }
+
+    fn update(*self, frame: *Frame, pending: DirtyMask) {
+        if pending.has(2u8) {
+            self.highlight.* = false;
+        }
+        if pending.has(1u8) {
+            self.highlight.* = true;
+            frame.clock.debounce(frame.now.*, 200u64, 2u8);
+        }
+    }
+
+    fn paint(*self, frame: *Frame, screen: *Screen) {
+        let theme = Theme.dark();
+        screen.clear(theme.base);
+        let w = frame.width.*.min(44usize);
+        let h = frame.height.*.min(5usize);
+        let area = Rect.new((frame.width.* - w) / 2usize, (frame.height.* - h) / 2usize, w, h);
+        let heading = std.fmt.format(" Copper  ·  {}", self.count.read());
+        let accent = if self.highlight.* { theme.focus } else { theme.accent }
+        let first = label { heading.as_str(), style: accent, height: 1usize }
+        let tree = panel {
+            first,
+            spacer(),
+            label { " +/- Count   Click +1   r Reset   q Quit", style: theme.muted, height: 1usize },
+            style: theme.accent,
+        }
+        var ui = Mount.new();
+        ui.present(screen, area, tree, theme);
+    }
+}
+
+pub fn main() -> i32 {
+    var model = Counter { count: State<usize>.new(0usize, 1u8) }
+    let args = std.env.args()! {
+        _ => return 2i32,
+    }
+    if args.len() == 3usize and args[1].as_str() == "--keys" {
+        let screen = replay(model.ref, args[2].as_str(), 44usize, 5usize, .batched = true);
+        let image = screen.plain();
+        output(image.as_str())! {
+            _ => return 1i32,
+        }
+        return 0i32;
+    }
+    run(model.ref, .batched = true)! {
+        _ => return 1i32,
+    }
+    0i32
+}

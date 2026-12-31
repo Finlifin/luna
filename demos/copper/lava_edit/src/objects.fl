@@ -1,0 +1,122 @@
+use silver_editor.{Selection, cluster_end}
+use std.prelude.*;
+
+fn at(text: str, offset: usize) -> ?char {
+    let (c, _)? = builtin.text.decode_utf8_char(text, offset.as(u64)) else { return null; }
+    c
+}
+
+fn class(c: char, big: bool) -> u8 {
+    return 0u8 while c.is_whitespace();
+    if big or c == '_' or c.is_alphanumeric() { 1u8 } else { 2u8 }
+}
+
+fn run_end(text: str, start: usize, big: bool) -> usize {
+    let c? = at(text, start) else { return start; }
+    let kind = class(c, big);
+    var i = start;
+    while at(text, i) is ch? do {
+        break while class(ch, big) != kind;
+        i = cluster_end(text, i);
+    }
+    i
+}
+
+fn word(text: str, offset: usize, big: bool, around: bool, n: usize) -> ?Selection {
+    let first? = at(text, offset) else { return null; }
+    let blank = first.is_whitespace();
+    var left = 0usize;
+    var previous = 0usize;
+    var end = run_end(text, left, big);
+    while end <= offset and end < text.len() {
+        previous = left;
+        left = end;
+        end = run_end(text, left, big);
+    }
+    if around and blank {
+        if end == text.len() {
+            left = previous;
+        } else {
+            end = run_end(text, end, big);
+        }
+    } else {
+        for _ in 1usize..n {
+            let next? = at(text, end) else { break; }
+            if around and next.is_whitespace() {
+                end = run_end(text, end, big);
+            }
+            end = run_end(text, end, big);
+        }
+        if around {
+            if end < text.len() and at(text, end).unwrap().is_whitespace() {
+                end = run_end(text, end, big);
+            } else if previous < left and at(text, previous).unwrap().is_whitespace() {
+                left = previous;
+            }
+        }
+    }
+    Selection { anchor: left, caret: end }
+}
+
+fn pair(c: char) -> ?Tuple<char, char> =
+    c match {
+        '(' or ')' or 'b' => ('(', ')'),
+        '[' or ']' => ('[', ']'),
+        '{' or '}' or 'B' => ('{', '}'),
+        '<' or '>' => ('<', '>'),
+        '"' or '\'' or '`' => (c, c),
+        _ => null,
+    }
+
+fn word_target(text: str, offset: usize, key: char, changing: bool) -> usize {
+    let big = key == 'W' or key == 'B' or key == 'E';
+    let start? = at(text, offset) else { return offset; }
+    let end = key == 'e' or key == 'E' or (changing and not start.is_whitespace());
+    var pos = offset;
+    var kind = class(start, big);
+    if end and not changing {
+        pos = cluster_end(text, offset);
+    }
+    if not end {
+        while at(text, pos) is c? do {
+            break while class(c, big) != kind;
+            pos = cluster_end(text, pos);
+        }
+    }
+    while at(text, pos) is ch? do {
+        break while not ch.is_whitespace();
+        pos = cluster_end(text, pos);
+    }
+    return pos while not end or pos == text.len();
+    kind = class(at(text, pos).unwrap(), big);
+    var last = pos;
+    while at(text, pos) is ch? do {
+        break while class(ch, big) != kind;
+        last = pos;
+        pos = cluster_end(text, pos);
+    }
+    if changing { pos } else { last }
+}
+
+fn find_on_line(text: str, offset: usize, target: char, kind: char, count: usize) -> ?usize {
+    let backwards = kind == 'T' or kind == 'F';
+    var hits = Vec<usize>.new();
+    var pos = 0usize;
+    var prev = 0usize;
+    while at(text, pos) is c? do {
+        let next = cluster_end(text, pos);
+        if c == target and (if backwards { pos < offset } else { pos > offset }) {
+            let dest = kind match {
+                't' => prev,
+                'T' => next,
+                _ => pos,
+            }
+            hits.push(dest);
+        }
+        prev = pos;
+        pos = next;
+    }
+    return null while hits.len() < count;
+    let i = if backwards { hits.len() - count } else { count - 1usize }
+    hits[i].*
+}

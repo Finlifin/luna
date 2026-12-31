@@ -1,0 +1,126 @@
+use editing.Editing;
+use std.prelude.*;
+
+-- ASCII folding preserves every UTF-8 byte offset in the original rope.
+fn folded(text: str) -> String {
+    var copy = String.new();
+    var chars = text.chars();
+    while chars.next() is c? do {
+        copy.push_char(c.to_ascii_lowercase());
+    }
+    copy
+}
+
+fn should_fold(text: str, ignore_case: bool, smart_case: bool) -> bool {
+    return false while not ignore_case;
+    return true while not smart_case;
+    var chars = text.chars();
+    while chars.next() is c? do {
+        return false while c != c.to_ascii_lowercase();
+    }
+    true
+}
+
+fn find(text: str, query: str, backward: bool) -> ?u64 = if backward { text.rfind(query) } else { text.find(query) }
+
+impl:searching Editing {
+    -- Start offsets are partitioned into pages with query.len - 1 bytes
+    -- of overlap. Clipping inward to UTF-8 boundaries preserves all hits.
+    fn scan(*self, query: str, lo: usize, hi: usize, backward: bool, fold: bool) -> ?usize {
+        let len = query.len();
+        let limit = self.limits().end();
+        return null while len == 0usize or len > limit or lo >= hi;
+        let needle = if fold { folded(query) } else { String.new() }
+        let width = len.max(8192usize);
+        var left = lo;
+        var right = hi.min(limit - len + 1usize);
+        while left < right {
+            let mid = if backward { right.saturating_sub(width).max(left) } else { (left + width).min(right) }
+            var a = if backward { mid } else { left }
+            var b = (if backward { right } else { mid }) + len - 1usize;
+            while a < b and self.editor.slice(a, a) == null {
+                a += 1usize;
+            }
+            while b >= a + len {
+                let page? = self.editor.slice(a, b) else {
+                    b -= 1usize;
+                    continue;
+                }
+                let found = if fold { find(folded(page.as_str()).as_str(), needle.as_str(), backward) } else { find(page.as_str(), query, backward) }
+                if found is offset? do {
+                    return a + offset.as(usize);
+                }
+                break;
+            }
+            if backward {
+                right = mid;
+            } else {
+                left = mid;
+            }
+        }
+        null
+    }
+
+    pub fn query_match(*self, query: str, from: usize, .ignore_case: bool = false, .smart_case: bool = true) -> bool
+    where
+        outcomes modify(self) and read(query) and heap_effect()
+    {
+        let area = self.limits();
+        let hit? = self.scan(query, from.max(area.start()), area.end(), false, should_fold(query, ignore_case, smart_case)) else { return false; }
+        self.editor.select(hit, hit + query.len())
+    }
+
+    pub fn replace_match(*self, value: str) -> usize
+    where
+        outcomes self.changes() and read(value)
+    {
+        self.restrict_selection();
+        if not self.editor.selection().empty() {
+            self.put(value);
+        }
+        self.caret()
+    }
+
+    pub fn search(*self, query: str, backward: bool, .ignore_case: bool = false, .smart_case: bool = true, .selected: ?usize = null) -> bool
+    where
+        outcomes self.changes() and read(query)
+    {
+        self.query.* = String.from_str(query);
+        self.backwards.* = backward;
+        self.fold_search.* = should_fold(query, ignore_case, smart_case);
+        if selected is start? do {
+            if
+                start >= self.limits().start()
+                    and start < self.limits().end()
+                    and self.scan(query, start, start + 1usize, false, self.fold_search.*) == start
+            {
+                self.go(start);
+                return true;
+            }
+        }
+        self.find_again(false)
+    }
+
+    fn find_again(*self, reverse: bool) -> bool = self.wrapped(self.query.as_str(), self.backwards.* != reverse, self.fold_search.*);
+
+    pub fn preview_search(*self, query: str, backward: bool, .ignore_case: bool = false, .smart_case: bool = true) -> bool
+    where
+        outcomes modify(self) and read(query) and heap_effect()
+    {
+        self.wrapped(query, backward, should_fold(query, ignore_case, smart_case))
+    }
+
+    fn wrapped(*self, query: str, backward: bool, fold: bool) -> bool {
+        let area = self.limits();
+        let split = (if backward { self.caret() } else { self.caret() + 1usize }).min(area.end()).max(area.start());
+        let a = if backward { area.start() } else { split }
+        let b = if backward { split } else { area.end() }
+        var hit = self.scan(query, a, b, backward, fold);
+        if hit == null {
+            hit = self.scan(query, if backward { split } else { area.start() }, if backward { area.end() } else { split }, backward, fold);
+        }
+        let dest? = hit else { return false; }
+        self.go(dest);
+        true
+    }
+}

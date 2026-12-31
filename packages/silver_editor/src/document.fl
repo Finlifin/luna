@@ -1,4 +1,4 @@
-use motion.{cluster_end, cluster_width, locate, measure, word_boundary}
+use motion.{cluster, cluster_end, locate, measure, word_boundary}
 use rope.{Checkpoint, EditErr, Rope}
 use std.prelude.*;
 
@@ -54,6 +54,9 @@ pub struct LineWindow {
     pub clipped: bool,
 }
 
+const STEP: usize = 128usize;
+const CHUNK: usize = 4096usize;
+
 struct Stop {
     byte: usize,
     column: usize,
@@ -61,7 +64,7 @@ struct Stop {
 
 derive Clone, Copy for Stop;
 
-struct Revision {
+pub struct Revision {
     changed: usize,
     tree: Checkpoint,
     selection: Selection,
@@ -74,7 +77,7 @@ pub struct Editor {
     text: Rope,
     stops: Vec<Stop>,
     indexed: ?usize = null,
-    complete: bool = false,
+    indexed_width: ?usize = null,
     crlf: bool,
     selection: Selection,
     undo_stack: Vec<Revision>,
@@ -110,6 +113,7 @@ impl Editor {
     }
 
     pub fn byte_len(*self) -> usize = self.text.byte_len();
+    pub fn byte_at(*self, index: usize) -> ?u8 = self.text.byte_at(index);
     pub fn line_count(*self) -> usize = self.text.line_count();
     pub fn line_start(*self, line: usize) -> ?usize = self.text.line_start(line);
     pub fn cursor_line(*self) -> usize = self.text.line_at(self.selection.caret.*).unwrap();
@@ -122,10 +126,14 @@ impl Editor {
     }
 
     pub fn contents(*self) -> String = self.text.to_string();
-    fn span(*self, start: usize, end: usize) -> String =
+
+    -- Checked byte range, independent of the active selection and scroll goal.
+    pub fn slice(*self, start: usize, end: usize) -> ?String =
         self.text.slice(start, end)! {
-            _ => builtin.control.runtime_abort(),
+            _ => return null,
         }
+
+    fn span(*self, start: usize, end: usize) -> String = self.slice(start, end).unwrap();
     pub fn selected(*self) -> String = self.span(self.selection.*.start(), self.selection.*.end());
 
     fn line_end(*self, index: usize, start: usize) -> usize {
@@ -143,31 +151,53 @@ impl Editor {
 
     -- Keep one sparse display index. Anchor only at cluster boundaries so
     -- tabs, joined emoji and combining marks survive horizontal clipping.
-    fn index_line(*self, start: usize, end: usize) {
+    fn index_line(*self, start: usize, end: usize, through: usize, columns: bool) {
         if self.indexed.* != start {
             self.stops.clear();
             self.indexed.* = start;
-            self.complete.* = false;
+            self.indexed_width.* = null;
         }
-        return while self.complete.*;
+        return while self.indexed_width.*.is_some();
         if self.stops.is_empty() {
             self.stops.push(Stop { byte: start, column: 0usize });
         }
-        let last = self.stops[self.stops.len() - 1usize].*;
-        let suffix = self.span(last.byte, end);
-        let text = suffix.as_str();
-        var i = 0usize;
-        var col = last.column;
-        var checkpoint = 0usize;
-        while i < text.len() {
-            col += cluster_width(text, i, col);
-            i = cluster_end(text, i);
-            if i - checkpoint >= 512usize {
-                self.stops.push(Stop { byte: last.byte + i, column: col });
-                checkpoint = i;
+        -- Keep the index small for multi-megabyte lines.
+        let step = if end - start > 65536usize { 512usize } else { STEP }
+        var chunk = CHUNK;
+        while true {
+            let last = self.stops[self.stops.len() - 1usize].*;
+            if last.byte == end {
+                self.indexed_width.* = last.column;
+                return;
             }
+            return while columns.select(last.column, last.byte) >= through;
+            var limit = last.byte.saturating_add(chunk).min(end);
+            while limit < end and self.text.byte_to_char(limit) == null {
+                limit += 1usize;
+            }
+            let suffix = self.span(last.byte, limit);
+            let text = suffix.as_str();
+            var i = 0usize;
+            var col = last.column;
+            var checkpoint = 0usize;
+            while i < text.len() {
+                let (next, width) = cluster(text, i, col);
+                -- A combining mark in the next block can extend this cluster.
+                break while next == text.len() and limit < end;
+                col += width;
+                i = next;
+                if i - checkpoint >= step {
+                    self.stops.push(Stop { byte: last.byte + i, column: col });
+                    checkpoint = i;
+                }
+            }
+            if limit == end {
+                self.indexed_width.* = col;
+                return;
+            }
+            -- Grow only when a single cluster would prevent progress.
+            chunk = if checkpoint == 0usize { chunk.saturating_add(chunk) } else { CHUNK }
         }
-        self.complete.* = true;
     }
 
     fn lower(*self, key: usize, columns: bool) -> usize {
@@ -188,15 +218,15 @@ impl Editor {
     -- An insertion may extend the cluster just before the edit. Drop the
     -- checkpoint at that exact byte too, including on undo and redo.
     fn invalidate(*self, changed: usize) {
-        self.complete.* = false;
+        self.indexed_width.* = null;
         self.stops.truncate(self.lower(changed, false));
     }
 
-    fn window(*self, start: usize, end: usize, first: usize, last: usize, columns: bool) -> LineWindow {
-        if end - start <= 4096usize {
+    fn window(*self, start: usize, end: usize, first: usize, last: usize, columns: bool, .bounded: bool = true) -> LineWindow {
+        if end - start <= bounded.select(STEP * 2usize, 4096usize) {
             return LineWindow { text: self.span(start, end), start: start, column: 0usize, clipped: false }
         }
-        self.index_line(start, end);
+        self.index_line(start, end, last, columns);
         let a = self.stops[self.lower(first, columns).saturating_sub(1usize)].*;
         let idx = self.lower(last, columns);
         let limit = if idx < self.stops.len() { self.stops[idx].byte.* } else { end }
@@ -205,15 +235,15 @@ impl Editor {
 
     spec fn display_effect(*self) -> MemoryEffect = modify(self) and kill(self.display_buffer()) and heap_effect();
 
-    spec fn edit_effect(*self) -> MemoryEffect =
+    pub spec fn edit_effect(*self) -> MemoryEffect =
         modify(self) and kill(self.text, self.stops.live_view(), self.undo_stack.buffer(), self.redo_stack.live_view()) and heap_effect();
 
-    pub fn viewport(*self, index: usize, column: usize, width: usize) -> ?LineWindow
+    pub fn viewport(*self, index: usize, column: usize, width: usize, .bounded: bool = false) -> ?LineWindow
     where
         outcomes self.display_effect(),
     {
         let start? = self.line_start(index) else { return null; }
-        self.window(start, self.line_end(index, start), column, column.saturating_add(width.max(1usize)), true)
+        self.window(start, self.line_end(index, start), column, column.saturating_add(width.max(1usize)), true, .bounded = bounded)
     }
 
     pub fn select(*self, anchor: usize, caret: usize) -> bool {
@@ -231,10 +261,30 @@ impl Editor {
     where
         outcomes self.display_effect(),
     {
-        let index = self.cursor_line();
+        self.locate_position(self.cursor_line(), self.selection.caret.*)
+    }
+
+    -- Measure inactive views without changing selection or vertical goal.
+    pub fn position_at(*self, at: usize) -> ?Position
+    where
+        outcomes self.display_effect(),
+    {
+        return null while self.text.byte_to_char(at).is_none();
+        self.locate_position(self.text.line_at(at)?, at)
+    }
+
+    fn locate_position(*self, index: usize, at: usize) -> Position
+    where
+        outcomes self.display_effect(),
+    {
         let start = self.line_start(index).unwrap();
-        let at = self.selection.caret.*;
-        let part = self.window(start, self.line_end(index, start), at, at, false);
+        return Position { line: index, column: 0usize } while at == start;
+        let end = self.line_end(index, start);
+        if at >= end and end - start > STEP * 2usize {
+            self.index_line(start, end, end, false);
+            return Position { line: index, column: self.indexed_width.*.unwrap() }
+        }
+        let part = self.window(start, end, at, at, false);
         let (column, _) = measure(part.text.as_str(), at - part.start, part.column);
         Position { line: index, column: column }
     }
@@ -243,7 +293,11 @@ impl Editor {
     where
         outcomes self.display_effect(),
     {
-        let part? = self.viewport(line, column, 1usize) else { return self.byte_len(); }
+        if column == usize.MAX {
+            let start? = self.line_start(line) else { return self.byte_len(); }
+            return self.line_end(line, start);
+        }
+        let part? = self.viewport(line, column, 1usize, .bounded = true) else { return self.byte_len(); }
         part.start + locate(part.text.as_str(), column, part.column)
     }
 
@@ -317,8 +371,27 @@ impl Editor {
     fn snapshot(*self, changed: usize) -> Revision =
         Revision { changed: changed, tree: self.text.checkpoint(), selection: self.selection.*, id: self.current.* }
 
+    -- Unlike a linear undo record, an arbitrary branch has no known common
+    -- prefix with the current line index. Always invalidate from byte zero.
+    pub fn checkpoint(*self) -> Revision = self.snapshot(0usize);
+
+    pub fn checkout(*self, state: Revision) -> bool
+    where
+        outcomes modify(self) and kill(self.text, self.display_buffer(), self.undo_stack.live_view(), self.redo_stack.live_view()) and heap_effect()
+    {
+        return false while not self.text.restore(state.tree);
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.restore_cursor(state);
+        true
+    }
+
     fn restore(*self, state: Revision) {
         assert(self.text.restore(state.tree));
+        self.restore_cursor(state);
+    }
+
+    fn restore_cursor(*self, state: Revision) {
         self.invalidate(state.changed);
         self.selection.* = state.selection;
         self.current.* = state.id;

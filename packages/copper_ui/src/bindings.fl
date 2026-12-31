@@ -1,0 +1,141 @@
+-- A scope owns its mount and its signal/action routing. Dropping it removes
+-- all subscriptions, so a reused tag never inherits a stale projection.
+use copper_input.Event;
+use copper_surface.{Rect, Screen}
+use dsl.{Theme, UiNode}
+use mounting.Mount;
+use std.prelude.*;
+
+pub typealias TextFn<M> =
+    refines {
+        nonescaping_args(itself)
+    } (fn(*M) -> String);
+
+struct TextBinding where M {
+    tag: usize,
+    pending: bool,
+    project: TextFn<M>,
+}
+
+struct Watch where S {
+    signal: S,
+    slot: usize,
+}
+
+struct Action where A {
+    tag: usize,
+    message: A,
+}
+
+pub struct BindingSet where M, S, A {
+    mount: Mount,
+    fields: Vec<TextBinding<M>>,
+    watches: Vec<Watch<S>>,
+    actions: Vec<Action<A>>,
+}
+
+impl BindingSet<M, S, A>
+where
+    M,
+    S :- Copy + Eq,
+    A :- Copy,
+{
+    pub fn new() -> Self =
+        BindingSet<M, S, A> {
+            mount: Mount.new(),
+            fields: Vec<TextBinding<M>>.new(),
+            watches: Vec<Watch<S>>.new(),
+            actions: Vec<Action<A>>.new(),
+        }
+
+    pub spec fn bind_effect(*self) -> MemoryEffect =
+        modify(self) and kill(self.fields.buffer(), self.watches.buffer(), self.actions.buffer()) and heap_effect();
+
+    pub fn text(*self, signal: S, tag: usize, node: UiNode, project: TextFn<M>) -> &node UiNode
+    where
+        outcomes self.bind_effect(),
+    {
+        assert(node.kind() == dsl.Role.label or node.kind() == dsl.Role.button);
+        var bound = node;
+        bound.props.tag = tag;
+        self.watches.push(Watch<S> { signal: signal, slot: self.fields.len() });
+        self.fields.push(TextBinding<M> { tag: tag, pending: true, project: project });
+        bound
+    }
+
+    pub fn also(*self, signal: S)
+    where
+        outcomes self.bind_effect(),
+    {
+        assert(self.fields.len() > 0usize);
+        self.watches.push(Watch<S> { signal: signal, slot: self.fields.len() - 1usize });
+    }
+
+    pub fn on(*self, tag: usize, message: A, node: UiNode) -> &node UiNode
+    where
+        outcomes self.bind_effect(),
+    {
+        var tagged = node;
+        tagged.props.tag = tag;
+        self.actions.push(Action<A> { tag: tag, message: message });
+        tagged
+    }
+
+    pub fn route(*self, event: Event) -> ?A {
+        let tag? = self.mount.route(event) else { return null; }
+        for i in 0usize..self.actions.len() {
+            let action = self.actions[i];
+            return action.message.* while action.tag.* == tag;
+        }
+        null
+    }
+
+    pub fn publish(*self, signal: S) {
+        for i in 0usize..self.watches.len() {
+            let watch = self.watches[i];
+            if watch.signal.* == signal {
+                self.fields[watch.slot.*].pending.* = true;
+            }
+        }
+    }
+
+    pub fn present(*self, model: *M, screen: *Screen, area: Rect, tree: UiNode, theme: Theme)
+    where
+        requires separated(self, model),
+        outcomes modify(self, model) and kill(self.mount, model) and screen.paint_effect() and io_effect() and connect(tree'reach, self.mount),
+    {
+        self.mount.tree.* = tree;
+        self.mount.area.* = area;
+        self.mount.theme.* = theme;
+        for i in 0usize..self.fields.len() {
+            self.fields[i].pending.* = true;
+        }
+        self.project(model);
+        self.mount.repaint(screen);
+    }
+
+    fn project(*self, model: *M) -> usize where requires separated(self, model) {
+        var updates = 0usize;
+        for i in 0usize..self.fields.len() {
+            let binding = self.fields[i];
+            continue while not binding.pending.*;
+            let callback = binding.project.*;
+            binding.pending.* = false;
+            let value = callback(model);
+            if self.mount.bind(binding.tag.*, value.as_str()) {
+                updates += 1usize;
+            }
+        }
+        updates
+    }
+
+    pub fn flush(*self, model: *M, screen: *Screen) -> usize
+    where
+        requires separated(self, model),
+        outcomes modify(self, model) and kill(self.mount, model) and screen.paint_effect() and io_effect(),
+    {
+        let count = self.project(model);
+        self.mount.repaint(screen);
+        count
+    }
+}

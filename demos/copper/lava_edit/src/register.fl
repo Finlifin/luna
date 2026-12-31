@@ -1,0 +1,167 @@
+use copper_input.Event;
+use std.prelude.*;
+
+struct Clip {
+    name: char,
+    text: String,
+    line: bool,
+    block: bool,
+}
+
+struct Macro {
+    name: char,
+    events: Vec<Event>,
+}
+
+-- The application can own one bank independently of all open editors.
+pub struct RegisterBank {
+    clips: Vec<Clip>,
+    ring: Vec<String>,
+    macros: Vec<Macro>,
+    last: ?char = null,
+    serial: u64 = 0u64,
+    ring_pos: usize = 0usize,
+}
+
+impl RegisterBank {
+    pub fn new() -> Self =
+        RegisterBank {
+            clips: Vec<Clip>.new(),
+            ring: Vec<String>.new(),
+            macros: Vec<Macro>.new(),
+        }
+
+    pub spec fn changes(*self) -> MemoryEffect = modify(self) and kill(self.clips, self.ring, self.macros) and heap_effect();
+
+    pub fn clip_count(*self) -> usize = self.clips.len();
+    pub fn clip_name(*self, i: usize) -> ?char {
+        if i < self.clips.len() { self.clips[i].name.* } else { null }
+    }
+
+    pub fn ring_count(*self) -> usize = self.ring.len();
+    pub fn ring_text(*self, i: usize) -> ?String {
+        return null while i >= self.ring.len();
+        self.ring[self.ring.len() - 1usize - i].*.clone()
+    }
+
+    pub fn yank(*self) -> String = self.register_text('"');
+    pub fn register_text(*self, name: char) -> String = self.read(name).text;
+
+    pub fn copy_text(*self, text: str)
+    where
+        outcomes self.changes() and read(text)
+    {
+        return while text.is_empty();
+        self.serial.* = self.serial.* +% 1u64;
+        self.save('"', text, text.ends_with("\n"), false, true);
+    }
+
+    fn lookup(*self, name: char) -> ?usize {
+        for i in 0usize..self.clips.len() {
+            return i while self.clips[i].name.* == name.to_ascii_lowercase();
+        }
+        null
+    }
+
+    fn read(*self, name: char) -> Clip {
+        let i? = self.lookup(name) else { return Clip { name: name, text: String.new(), line: false, block: false } }
+        let c = self.clips[i];
+        Clip { name: name, text: c.text.*.clone(), line: c.line.*, block: c.block.* }
+    }
+
+    fn store(*self, name: char, text: str, line: bool, block: bool) {
+        let i? = self.lookup(name) else {
+            self.clips.push(Clip { name: name.to_ascii_lowercase(), text: String.from_str(text), line: line, block: block });
+            return;
+        }
+        let c = self.clips[i];
+        if name != name.to_ascii_lowercase() {
+            c.text.push_str(text);
+        } else {
+            c.text.* = String.from_str(text);
+        }
+        c.line.* = line;
+        c.block.* = block;
+    }
+
+    fn save(*self, name: char, text: str, line: bool, block: bool, copied: bool) {
+        return while name == '_' or text.is_empty();
+        if not copied and line {
+            var i = '9'.as(u32);
+            while i > '1'.as(u32) {
+                let prev = self.read((i - 1u32).as(char));
+                if not prev.text.is_empty() {
+                    self.store(i.as(char), prev.text.as_str(), true, false);
+                }
+                i -= 1u32;
+            }
+        }
+        let auto = if copied {
+            '0'
+        } else if line {
+            '1'
+        } else {
+            '-'
+        }
+        self.store(auto, text, line, block);
+        if name != '"' {
+            self.store(name, text, line, block);
+        }
+        self.store('"', text, line, block);
+        self.ring.push(String.from_str(text));
+        if self.ring.len() > 60usize {
+            let _ = self.ring.remove(0usize);
+        }
+        self.ring_pos.* = 0usize;
+    }
+
+    fn playback(*self, name: char) -> Vec<Event> {
+        let key = if name == '@' { self.last.*.unwrap_or(name) } else { name }
+        for i in 0usize..self.macros.len() {
+            if self.macros[i].name.* == key {
+                if key != '\x{00}' {
+                    self.last.* = key;
+                }
+                return self.macros[i].events.*.clone();
+            }
+        }
+        Vec<Event>.new()
+    }
+}
+
+-- Commands in progress and dot repeat belong to the buffer. Only finished
+-- macros, register contents and the kill ring travel between editors.
+struct Registers {
+    shared: RegisterBank,
+    recording: ?char = null,
+    recorded: Vec<Event>,
+    depth: usize = 0usize,
+    budget: usize = 0usize,
+    pending: Vec<Event>,
+    repeat: Vec<Event>,
+    changes: bool = false,
+    seen: ?u64 = null,
+    append_kill: bool = false,
+}
+
+impl Registers {
+    fn new() -> Self =
+        Registers {
+            shared: RegisterBank.new(),
+            recorded: Vec<Event>.new(),
+            pending: Vec<Event>.new(),
+            repeat: Vec<Event>.new(),
+        }
+
+    fn finish_macro(*self) {
+        let name? = self.recording.* else { return; }
+        self.recording.* = null;
+        for i in 0usize..self.shared.macros.len() {
+            if self.shared.macros[i].name.* == name {
+                self.shared.macros[i].events.* = self.recorded.*.clone();
+                return;
+            }
+        }
+        self.shared.macros.push(Macro { name: name, events: self.recorded.*.clone() });
+    }
+}

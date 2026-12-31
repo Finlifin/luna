@@ -1,0 +1,294 @@
+use copper_surface.{Rect, Screen}
+use dashboard.{welcome, welcome_hit, welcome_key}
+use editor.{gutter, pane}
+use palette.Palette;
+use silver_editor.Editor;
+use std.prelude.*;
+use tabs_view.{tab_at, tabs}
+
+test dashboard_keyboard_mouse_and_adaptive_header {
+    let p = Palette.at(0usize);
+    var screen = Screen.new(100usize, 30usize, p.base);
+    var files = Vec<String>.new();
+    files.push(String.from_str("src/文档.fl"));
+    let rect = Rect.new(0usize, 0usize, 100usize, 30usize);
+    welcome(screen.ref, rect, p, .workspace = "/workspace", .extensions = 7usize, .recent = files.ref, .selected = 1usize);
+    let frame = screen.plain();
+    assert(frame.as_str().contains("Loaded 7 extensions   |   Workspace: /workspace"));
+    assert(frame.as_str().contains("[n]  New Empty Buffer"));
+    assert(frame.as_str().contains("[1]  src/文档.fl"));
+    assert(frame.as_str().contains("NORMAL  *Dashboard* [RO]"));
+    assert(welcome_key(welcome_hit(rect, 14usize, 14usize).unwrap()).unwrap() == 'n');
+    assert(welcome_key(welcome_hit(rect, 20usize, 21usize).unwrap()).unwrap() == '1');
+    assert(welcome_hit(rect, 0usize, 29usize).is_none());
+    screen.clear(p.base);
+    let small = Rect.new(3usize, 1usize, 23usize, 8usize);
+    welcome(screen.ref, small, p);
+    assert(screen.plain().as_str().contains("[q]  Quit Lava"));
+    assert(welcome_key(welcome_hit(small, 5usize, 7usize).unwrap()).unwrap() == 'q');
+}
+
+test clipped_tabs_use_terminal_columns {
+    let p = Palette.at(7usize);
+    var screen = Screen.new(12usize, 1usize, p.base);
+    var names = Vec<String>.new();
+    names.push(String.from_str("long/directory/first.fl"));
+    names.push(String.from_str("src/树.fl"));
+    let rect = Rect.new(0usize, 0usize, 12usize, 1usize);
+    tabs(screen.ref, rect, p, names.ref, 1usize);
+    assert(screen.plain().as_str().contains("树.fl"));
+    assert(tab_at(rect, names.ref, 1usize, 8usize).unwrap() == 1usize);
+    assert(tab_at(rect, names.ref, 1usize, 9usize).is_none());
+}
+
+test editor_syntax_viewport_cursor_and_status {
+    var ed = Editor.new("let x = 42; -- hi\r\n树\tlog(\"ok\")\r\n");
+    let rect = Rect.new(0usize, 0usize, 90usize, 4usize);
+    let p = Palette.at(0usize);
+    var screen = Screen.new(rect.w, rect.h, p.base);
+    let left = gutter(ed.ref);
+    pane(screen.ref, rect, p, ed.ref, "src/test.fl", "NORMAL", true, 0usize, 0usize);
+    assert(screen.style_at(left, 0usize).unwrap().bg == p.normal);
+    assert(screen.style_at(left + 1usize, 0usize).unwrap().fg == p.keyword);
+    assert(screen.style_at(left + 8usize, 0usize).unwrap().fg == p.number);
+    assert(screen.style_at(left + 12usize, 0usize).unwrap().italic);
+    assert(screen.style_at(left + 4usize, 1usize).unwrap().fg == p.call);
+    let frame = screen.plain();
+    assert(frame.as_str().contains("树  log(\"ok\")"));
+    assert(frame.as_str().contains("UTF-8 | CRLF | flurry"));
+    assert(frame.as_str().contains("Ln 1, Col 1"));
+    pane(screen.ref, rect, p, ed.ref, "src/test.fl", "NORMAL", true, 1usize, 4usize, .query = "log");
+    assert(screen.style_at(left, 0usize).unwrap().bg == p.typename);
+    assert(not screen.plain().as_str().contains("树"));
+}
+
+test editor_block_inclusive_selection_across_multibyte_lines {
+    var ed = Editor.new("abcde\n树cde\nabcde");
+    let rect = Rect.new(0usize, 0usize, 44usize, 4usize);
+    let p = Palette.at(1usize);
+    var screen = Screen.new(rect.w, rect.h, p.base);
+    assert(ed.select(1usize, ed.line_start(2usize).unwrap() + 2usize));
+    pane(screen.ref, rect, p, ed.ref, "name.txt", "V-BLOCK", true, 0usize, 0usize);
+    let x = gutter(ed.ref);
+    assert(screen.style_at(x + 1usize, 0usize).unwrap().bg == p.selection);
+    assert(screen.style_at(x + 2usize, 1usize).unwrap().bg == p.selection);
+    assert(screen.style_at(x + 3usize, 1usize).unwrap().bg == p.base.bg);
+    assert(screen.style_at(x + 2usize, 2usize).unwrap().bg == p.visual);
+}
+
+test lava_themes_match_palette_order {
+    assert(Palette.at(0usize).name() == "catppuccin-mocha");
+    assert(Palette.at(7usize).name() == "solarized-light");
+    for i in 0usize..8usize {
+        let p = Palette.at(i);
+        assert(p.base.bg != p.base.fg);
+        assert(p.ui().accent == p.accent);
+        for j in 0usize..i {
+            assert(p.name() != Palette.at(j).name());
+        }
+    }
+}
+
+test dashboard_reveals_recent_file_on_short_terminal {
+    let p = Palette.at(2usize);
+    var screen = Screen.new(38usize, 5usize, p.base);
+    let area = Rect.new(0usize, 0usize, 38usize, 5usize);
+    var files = Vec<String>.new();
+    files.push(String.from_str("lava.ns"));
+    welcome(screen.ref, area, p, .recent = files.ref, .selected = 6usize);
+    assert(screen.plain().as_str().contains("[1]  lava.ns"));
+    assert(welcome_hit(area, 6usize, 3usize, .selected = 6usize).unwrap() == 6usize);
+}
+
+test copper_silver_agree_on_emoji_advance {
+    let p = Palette.at(0usize);
+    var editor = Editor.new("❤️1️⃣☝🏽👩‍💻é");
+    editor.navigate(.end);
+    var screen = Screen.new(30usize, 2usize, p.base);
+    pane(screen.ref, Rect.new(0usize, 0usize, 30usize, 2usize), p, editor.ref, "emoji", "NORMAL", true, 0usize, 0usize);
+    assert(screen.plain().as_str().contains("❤️1️⃣☝🏽👩‍💻é"));
+    assert(screen.style_at(gutter(editor.ref) + 9usize, 0usize).unwrap().bg == p.normal);
+}
+
+test inactive_pane_clamps_stale_byte_offsets {
+    var ed = Editor.new("铜a\nfoo");
+    let saved = silver_editor.Selection { anchor: 3usize, caret: 3usize }
+    let view = editor.Cursor.read(ed.ref, saved);
+    assert(view.position.column == 2usize and view.position.line == 0usize);
+    let invalid = silver_editor.Selection { anchor: 1usize, caret: 3usize }
+    let fallback = editor.Cursor.read(ed.ref, invalid);
+    assert(fallback.position.column == 3usize and fallback.position.line == 1usize);
+    assert(ed.selection().caret == 0usize);
+}
+
+test which_key_group_grid_and_echo_bar {
+    let p = Palette.at(0usize);
+    var screen = Screen.new(130usize, 21usize, p.base);
+    var registry = lava_core.Kernel.new();
+    var hints = which.WhichKey.new();
+    let body = Rect.new(2usize, 1usize, 122usize, 19usize);
+    screen.text(2usize, body.bottom(), 20usize, "minibuffer", p.base);
+    hints.open(registry.ref, "<Space>");
+    hints.draw(screen.ref, body, p);
+    let frame = screen.plain();
+    assert(frame.as_str().contains("Which-Key (<Space>-)"));
+    assert(frame.as_str().contains("f -> +file"));
+    assert(frame.as_str().contains("minibuffer"));
+    let last_y = body.bottom() - 2usize;
+    assert(hints.contains(3usize, last_y));
+    assert(not hints.contains(2usize, last_y));
+    assert(not hints.contains(3usize, body.bottom()));
+    assert(hints.hit(3usize, last_y).is_none());
+    var found = false;
+    for y in body.y..body.bottom() {
+        if hints.hit(5usize, y) is first? do {
+            assert(not hints.key(first).is_empty());
+            if hints.hit(65usize, y) is other? do {
+                assert(first < other);
+                assert(screen.style_at(5usize, y).unwrap().fg == p.keyword);
+                found = true;
+                break;
+            }
+        }
+    }
+    assert(found);
+    hints.open(registry.ref, "<Space>f");
+    assert(hints.hit(5usize, last_y).is_none());
+    screen.clear(p.base);
+    hints.draw(screen.ref, body, p);
+    assert(screen.plain().as_str().contains("Which-Key (<Space>f-)"));
+    hints.open(registry.ref, "<Space>ff");
+    screen.clear(p.base);
+    hints.draw(screen.ref, body, p);
+    assert(not screen.plain().as_str().contains("Which-Key"));
+    assert(not hints.contains(3usize, last_y));
+}
+
+test which_key_paging_resize_and_tiny_rectangles {
+    var registry = lava_core.Kernel.new();
+    var hints = which.WhichKey.new();
+    hints.open(registry.ref, "<Space>");
+    let p = Palette.at(7usize);
+    var screen = Screen.new(80usize, 16usize, p.base);
+    let tiny = Rect.new(1usize, 1usize, 24usize, 3usize);
+    hints.draw(screen.ref, tiny, p);
+    assert(hints.hit(1usize, 2usize).unwrap() == 0usize);
+    assert(hints.hit(1usize, 3usize).unwrap() == 1usize);
+    assert(screen.plain().as_str().contains("1/"));
+    hints.turn(true);
+    screen.clear(p.base);
+    hints.draw(screen.ref, tiny, p);
+    assert(hints.hit(1usize, 2usize).unwrap() == 2usize);
+    assert(screen.plain().as_str().contains("2/"));
+    hints.turn(false);
+    hints.turn(false);
+    hints.draw(screen.ref, tiny, p);
+    assert(hints.hit(1usize, 2usize).unwrap() > 1usize);
+    hints.turn(true);
+    hints.draw(screen.ref, tiny, p);
+    assert(hints.hit(1usize, 2usize).unwrap() == 0usize);
+    for w in 0usize..36usize {
+        for h in 0usize..7usize {
+            let area = Rect.new(2usize, 1usize, w, h);
+            hints.draw(screen.ref, area, p);
+            assert(not hints.contains(area.right(), area.y));
+            assert(not hints.contains(area.x, area.bottom()));
+            assert(screen.style_at(2usize, 7usize).unwrap().bg == p.base.bg);
+        }
+    }
+}
+
+test indentation_relative_numbers_and_background_status {
+    let p = Palette.at(0usize);
+    var ed = Editor.new("fn x() {\n    abc\n\t\tdef\n}");
+    let rect = Rect.new(0usize, 0usize, 90usize, 5usize);
+    var screen = Screen.new(rect.w, rect.h, p.base);
+    assert(ed.move_to(ed.line_start(3usize).unwrap(), false));
+    pane(screen.ref, rect, p, ed.ref, "sample.fl", "INSERT", false, 0usize, 0usize, .relative_numbers = true);
+    let frame = screen.plain();
+    assert(frame.as_str().contains("3  fn x()"));
+    assert(frame.as_str().contains("2  │   abc"));
+    assert(frame.as_str().contains("1  │   │   def"));
+    assert(frame.as_str().contains("WIN  sample.fl"));
+    assert(not frame.as_str().contains("INSERT"));
+    pane(screen.ref, rect, p, ed.ref, "sample.fl", "INSERT", true, 0usize, 2usize, .indent_guides = false);
+    assert(not screen.plain().as_str().contains("│"));
+}
+
+test narrowed_range_paints_only_accessible_lines {
+    var ed = Editor.new("before\nvisible\nvisible2\nafter");
+    let limits = silver_editor.Selection { anchor: ed.line_start(1usize).unwrap(), caret: ed.hit(2usize, usize.MAX) }
+    assert(ed.move_to(limits.start(), false));
+    let p = Palette.at(0usize);
+    var screen = Screen.new(100usize, 6usize, p.base);
+    pane(screen.ref, Rect.new(0usize, 0usize, 100usize, 6usize), p, ed.ref, "doc", "EMACS", true, 0usize, 0usize, .narrowed = limits);
+    let frame = screen.plain();
+    assert(frame.as_str().contains("N  2  visible"));
+    assert(frame.as_str().contains("N  3  visible2"));
+    assert(frame.as_str().contains("[Narrow L2-L3]"));
+    assert(not frame.as_str().contains("before") and not frame.as_str().contains("after"));
+}
+
+test paired_brackets_cross_unicode_crlf_and_nested_rows {
+    var ed = Editor.new("(\r\n  (铜)\r\n)");
+    let x = gutter(ed.ref);
+    let p = Palette.at(0usize);
+    var screen = Screen.new(64usize, 5usize, p.base);
+    let rect = Rect.new(0usize, 0usize, 64usize, 5usize);
+    pane(screen.ref, rect, p, ed.ref, "x.fl", "NORMAL", true, 0usize, 0usize);
+    assert(screen.style_at(x, 2usize).unwrap().bg == p.selection);
+    assert(screen.style_at(x + 5usize, 1usize).unwrap().bg != p.selection);
+    assert(ed.move_to(ed.byte_len(), false));
+    pane(screen.ref, rect, p, ed.ref, "x.fl", "INSERT", true, 0usize, 0usize);
+    assert(screen.style_at(x, 0usize).unwrap().bg == p.selection);
+    pane(screen.ref, rect, p, ed.ref, "x.fl", "INSERT", true, 0usize, 0usize, .match_brackets = false);
+    assert(screen.style_at(x, 0usize).unwrap().bg == p.base.bg);
+}
+
+test which_key_sparse_last_page_with_four_columns {
+    var registry = lava_core.Kernel.new();
+    let prefix = "<Leader>";
+    for ch in "0123456789abcdefghijklmnopqrst铜".chars() {
+        let chord = std.fmt.format("{}{}", prefix, ch);
+        registry.bind("user", chord.as_str(), "write")! {
+            _ => builtin.control.runtime_abort(),
+        }
+    }
+    var hints = which.WhichKey.new();
+    hints.open(registry.ref, prefix);
+    let p = Palette.at(3usize);
+    var screen = Screen.new(126usize, 18usize, p.base);
+    let full = Rect.new(0usize, 0usize, 126usize, 18usize);
+    hints.draw(screen.ref, full, p);
+    assert(screen.plain().as_str().contains("Shift+Tab / Tab  1/2"));
+    assert(hints.hit(3usize, 9usize).unwrap() == 0usize);
+    assert(hints.hit(33usize, 9usize).unwrap() == 8usize);
+    assert(hints.hit(63usize, 9usize).unwrap() == 16usize);
+    assert(hints.hit(93usize, 9usize).unwrap() == 24usize);
+    assert(hints.hit(93usize, 15usize).is_none());
+    hints.turn(true);
+    hints.draw(screen.ref, full, p);
+    assert(hints.key(hints.hit(3usize, 9usize).unwrap()) == "铜");
+    assert(hints.hit(3usize, 10usize).is_none());
+    hints.draw(screen.ref, Rect.new(0usize, 0usize, 48usize, 9usize), p);
+    assert(hints.hit(3usize, 2usize).unwrap() == 30usize);
+    assert(hints.hit(3usize, 3usize).is_none());
+}
+
+test bounded_viewport_preserves_absolute_clusters_tabs_and_match_highlighting {
+    var line = String.new();
+    for _ in 0usize..500usize {
+        line.push_str("字");
+    }
+    line.push_str("\t❤️match");
+    var ed = Editor.from_string(line);
+    ed.navigate(.end);
+    let p = Palette.at(1usize);
+    var screen = Screen.new(40usize, 2usize, p.base);
+    let rect = Rect.new(0usize, 0usize, 40usize, 2usize);
+    pane(screen.ref, rect, p, ed.ref, "doc", "NORMAL", true, 0usize, 1002usize, .query = "match");
+    let x = gutter(ed.ref);
+    assert(screen.plain().as_str().contains("  ❤️match"));
+    assert(screen.style_at(x + 4usize, 0usize).unwrap().bg == p.typename);
+    assert(screen.style_at(x + 9usize, 0usize).unwrap().bg == p.normal);
+}

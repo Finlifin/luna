@@ -1,0 +1,180 @@
+use copper_input.{Event, Key}
+use copper_surface.{Rect, Screen}
+use dsl.{Theme, button, each, grid, hbox, label, overlay, panel, progress, region, show_if, spacer, stack, vbox}
+use mounting.Mount;
+use std.prelude.*;
+use viewport.VirtualWindow;
+
+test copper_mounted_bindings_reflow_and_activation {
+    let t = Theme.dark();
+    var screen = Screen.new(9usize, 4usize, t.base);
+    var ui = Mount.new();
+    let root = vbox {
+        hbox {
+            height: 1usize,
+            label { "树", tag: 0usize, style: t.muted },
+            spacer(),
+            button { "Go", tag: 4usize },
+        },
+        region { 1usize, grow: 1usize },
+        show_if(false, label { "hidden", grow: 0usize }),
+        label { "status", tag: 2usize },
+    }
+    ui.present(screen.ref, Rect.new(0usize, 0usize, 9usize, 4usize), root, t);
+    assert(ui.bounds(1usize).unwrap() == Rect.new(0usize, 1usize, 9usize, 2usize));
+    assert(screen.plain().equals_str("树     Go\n         \n         \nstatus   "));
+    assert(ui.hit(7usize, 0usize).unwrap() == 4usize);
+    assert(ui.route(Event { key: .tab }).is_none());
+    assert(ui.current().unwrap() == 4usize);
+    assert(ui.route(Event { key: .enter }).unwrap() == 4usize);
+    assert(ui.route(Event { key: .text, pasted: true }).is_none());
+    assert(ui.bind(0usize, "abc"));
+    assert(not ui.bind(42usize, "missing"));
+    ui.repaint(screen.ref);
+    assert(ui.bounds(0usize).unwrap().w == 3usize);
+    assert(screen.style_at(8usize, 0usize).unwrap() == t.focus);
+}
+
+test copper_modal_hit_and_tab_barrier {
+    let root = stack {
+        button { "background", tag: 1usize },
+        overlay(
+            Rect.new(1usize, 1usize, 9usize, 4usize),
+            panel {
+                modal: true,
+                hbox {
+                    button { "A", tag: 2usize },
+                    button { "B", tag: 3usize, disabled: true },
+                    button { "C", tag: 4usize },
+                },
+            }
+        ),
+    }
+    let t = Theme.dark();
+    var screen = Screen.new(9usize, 4usize, t.base);
+    var ui = Mount.new();
+    ui.present(screen.ref, Rect.new(0usize, 0usize, 20usize, 30usize), root, t);
+    assert(ui.hit(0usize, 0usize).is_none());
+    assert(ui.hit(2usize, 2usize).unwrap() == 2usize);
+    assert(ui.hit(3usize, 2usize).is_none());
+    assert(ui.route(Event { key: .click, x: 4usize, y: 2usize }).unwrap() == 4usize);
+    ui.cycle(true);
+    assert(ui.current().unwrap() == 2usize);
+    ui.cycle(true);
+    assert(ui.current().unwrap() == 4usize);
+}
+
+test copper_virtual_grid {
+    let t = Theme.dark();
+    var screen = Screen.new(11usize, 5usize, t.base);
+    var ui = Mount.new();
+    var view = VirtualWindow.new(1000000usize, 4usize, 0usize);
+    view.reveal(999999usize);
+    assert(view.first == 999996usize and view.end() == 1000000usize);
+    let cells = view.items(|i| region { i, grow: 1usize });
+    assert(cells.len() == 4usize);
+    let root = grid { columns: 2usize, gap: 1usize, cells }
+    ui.present(screen.ref, Rect.new(0usize, 0usize, 11usize, 5usize), root, t);
+    assert(ui.bounds(999999usize).unwrap() == Rect.new(6usize, 3usize, 5usize, 2usize));
+}
+
+test copper_positional_styles {
+    let t = Theme.dark();
+    let plain = label("plain");
+    let id = region(123usize);
+    let ok = button("Ok", t.accent);
+    assert(plain.text() == "plain" and id.properties().tag.unwrap() == 123usize);
+    assert(ok.properties().style.unwrap() == t.accent);
+}
+
+use dsl.{localized, theme_ctx}
+use silver_i18n.{FormatArg, LocaleCtx, LocaleTag, MessageCatalog, locale_ctx}
+
+test copper_locale_and_theme_composition {
+    let t = Theme.dark();
+    var catalog = MessageCatalog.new();
+    let locale = LocaleTag.parse("ar-EG")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let id = catalog.register_template("Hello, {0}!")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let args: Array<FormatArg, 1> = [FormatArg.text("Copper")];
+    let ctx = LocaleCtx.new(locale.ref, catalog.ref);
+    let item = localized(id, args.as_slice())# {
+        locale_ctx() => ctx,
+        theme_ctx() => t,
+    }
+    let node = item! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(node.properties().right and node.properties().style.unwrap() == t.base);
+    assert(node.text() == "Hello, Copper!");
+}
+
+test copper_keyed_reorder_and_focus_loss {
+    let t = Theme.dark();
+    var screen = Screen.new(11usize, 2usize, t.base);
+    var ui = Mount.new();
+    let area = Rect.new(0usize, 0usize, 11usize, 2usize);
+    let first = each(2usize, |i| i, |_| button("row"));
+    ui.present(screen.ref, area, vbox { first }, t);
+    assert(ui.focus(0usize));
+    let reordered = each(2usize, |i| 1usize - i, |_| button("row"));
+    ui.present(screen.ref, area, vbox { reordered }, t);
+    assert(ui.current().unwrap() == 0usize);
+    assert(screen.style_at(0usize, 1usize).unwrap() == t.focus);
+    ui.present(screen.ref, area, progress(50usize), t);
+    assert(ui.current().is_none());
+    assert(screen.style_at(4usize, 0usize).unwrap() == t.focus);
+    assert(screen.style_at(5usize, 0usize).unwrap() == t.base);
+}
+
+use bindings.BindingSet;
+
+struct Counter {
+    n: usize,
+    probes: usize,
+}
+
+fn count_label(model: *Counter) -> String {
+    model.probes.* += 1usize;
+    std.fmt.format("{}", model.n.*)
+}
+
+test copper_bindings_coalesce_signals_and_dispatch_typed_messages {
+    let t = Theme.dark();
+    var screen = Screen.new(4usize, 1usize, t.base);
+    var scope = BindingSet<Counter, usize, bool>.new();
+    var model = Counter { n: 2usize, probes: 0usize }
+    let count = scope.text(1usize, 3usize, label(""), count_label);
+    scope.also(2usize);
+    let plus = scope.on(4usize, true, button("+"));
+    let root = hbox { count, spacer(), plus }
+    scope.present(model.ref, screen.ref, Rect.new(0usize, 0usize, 4usize, 1usize), root, t);
+    assert(screen.plain().equals_str("2  +"));
+    model.n = 15usize;
+    scope.publish(1usize);
+    scope.publish(2usize);
+    assert(scope.flush(model.ref, screen.ref) == 1usize);
+    assert(model.probes == 2usize);
+    assert(screen.plain().equals_str("15 +"));
+    assert(scope.flush(model.ref, screen.ref) == 0usize);
+    assert(scope.route(Event { key: .click, x: 3usize }).unwrap());
+}
+
+test duplicate_tags_reject_before_remount {
+    let t = Theme.dark();
+    var screen = Screen.new(5usize, 1usize, t.base);
+    var ui = Mount.new();
+    let area = Rect.new(0usize, 0usize, 5usize, 1usize);
+    ui.try_present(screen.ref, area, button { "start", tag: 0usize }, t)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(ui.focus(0usize));
+    let repeated = each(2usize, |_| 1usize, |_| button("x"));
+    let tree = hbox { repeated }
+    assert(ui.try_present(screen.ref, area, tree, t) matches error mounting.MountErr.DuplicateTag(1usize));
+    assert(ui.current().unwrap() == 0usize);
+    assert(screen.plain().equals_str("start"));
+}

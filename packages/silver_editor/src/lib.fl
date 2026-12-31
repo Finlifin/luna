@@ -6,11 +6,10 @@
     use source_map tables from unicode-width (packages/source_map/LICENSE-width).
     See THIRD_PARTY_NOTICES.md for sources and credits.
 -}
-
 mod document;
 mod motion;
 mod tests;
 
-pub use document.{Editor, LineEdit, LineWindow, Move, Position, Selection}
+pub use document.{Editor, LineEdit, LineWindow, Move, Position, Revision, Selection}
 pub use motion.{cluster_end, cluster_width}
 pub use rope.EditErr;

@@ -1,0 +1,196 @@
+use copper_input.Event;
+use copper_surface.{Rect, Screen, Style}
+use keys.encode;
+use paint.{history, render, snapshot}
+use shell.Shell;
+use silver_vterm.{TermGrid, VtParser}
+use std.prelude.*;
+use transport.PtyErr;
+
+fn feed(grid: *TermGrid, text: str) {
+    var vt = VtParser.new();
+    let raw = String.from_str(text);
+    vt.feed_bytes(raw.as_bytes(), grid);
+}
+
+test mode_sensitive_keyboard {
+    var g = TermGrid.new(8u16, 8u16, 0usize).unwrap();
+    var seq = String.new();
+    encode(g.ref, Event { key: .up }, seq.ref);
+    assert(seq.equals_str("\x{1b}[A"));
+    feed(g.ref, "\x{1b}[?1h\x{1b}[?2004h");
+    encode(g.ref, Event { key: .up }, seq.ref);
+    assert(seq.equals_str("\x{1b}OA"));
+    encode(g.ref, Event { key: .paste_start }, seq.ref);
+    assert(seq.equals_str("\x{1b}[200~"));
+    encode(g.ref, Event { key: .text, ch: '\x{1b}', pasted: true }, seq.ref);
+    assert(seq.is_empty());
+    encode(g.ref, Event { key: .text, ctrl: true, ch: 'c' }, seq.ref);
+    assert(seq.equals_str("\x{3}"));
+    encode(g.ref, Event { key: .left, ctrl: true }, seq.ref);
+    assert(seq.equals_str("\x{1b}[1;5D"));
+    encode(g.ref, Event { key: .function, button: 2usize, shift: true }, seq.ref);
+    assert(seq.equals_str("\x{1b}[1;2Q"));
+    encode(g.ref, Event { key: .page_down, alt: true }, seq.ref);
+    assert(seq.equals_str("\x{1b}[6;3~"));
+    encode(g.ref, Event { key: .backspace, alt: true }, seq.ref);
+    assert(seq.equals_str("\x{1b}\x{7f}"));
+}
+
+test history_and_color_projection {
+    var g = TermGrid.new(12u16, 2u16, 4usize).unwrap();
+    feed(g.ref, "top\r\n\x{1b}[38;2;12;34;56m铜é\r\nbottom");
+    assert(snapshot(g.ref).equals_str("铜é\nbottom"));
+    g.set_scroll_offset(1usize);
+    assert(history(g.ref).equals_str("top\n铜é\nbottom"));
+    assert(g.offset() == 1usize);
+    assert(snapshot(g.ref).equals_str("top\n铜é"));
+    let style = Style.new(0xffffffu32, 0u32);
+    var screen = Screen.new(20usize, 4usize, style);
+    render(g.ref, screen.ref, Rect.new(1usize, 1usize, 12usize, 2usize), style);
+    assert(screen.plain().contains(" 铜é"));
+    assert(screen.ansi(null).contains("12;34;56"));
+}
+
+test refuses_invalid_geometry_and_failed_exec {
+    let bad = Shell.open_program(0usize, 1usize, "/bin/sh");
+    assert(bad.contains_err(PtyErr.InvalidGeometry));
+    let failed = Shell.open_program(4usize, 3usize, "/no-such-copper-pty-program");
+    assert(failed.contains_err(PtyErr.SpawnFailed));
+    let bad_dir = Shell.open_program(4usize, 3usize, "/bin/sh", .cwd = "/dev/null");
+    assert(bad_dir.contains_err(PtyErr.SpawnFailed));
+}
+
+test interactive_shell_and_resize {
+    var shell = Shell.open_program(70usize, 6usize, "/bin/sh", .cwd = "/tmp").unwrap();
+    shell.resize(74usize, 8usize).unwrap();
+    shell.send_text("printf '\\033[2J\\033[H%s:%s\\n' \"\$TERM\" \"\$COLORTERM\"; stty size; pwd").unwrap();
+    shell.send(Event { key: .enter }).unwrap();
+    var found = false;
+    for _ in 0usize..400usize {
+        if shell.poll().unwrap() {
+            let snapshot = shell.viewport();
+            if snapshot.contains("xterm-256color:truecolor") and snapshot.contains("8 74") and snapshot.contains("/tmp") {
+                found = true;
+                break;
+            }
+        }
+        std.hal.sleep_ns(0u64, 5000000u32);
+    }
+    assert(found);
+    let style = Style.new(0xffffffu32, 0x101010u32);
+    var screen = Screen.new(80usize, 12usize, style);
+    shell.draw(screen.ref, Rect.new(2usize, 1usize, 74usize, 8usize), style);
+    assert(screen.plain().contains("xterm-256color:truecolor"));
+    shell.scroll(-1i32);
+    assert(shell.offset() == 0usize);
+}
+
+test pointer_selects_in_cells {
+    var g = TermGrid.new(32u16, 3u16, 8usize).unwrap();
+    var pointer = pointer.Pointer {};
+    feed(g.ref, "first 铜é\r\nsee ./src/main.fl now");
+    let press = Event { key: .click, button: 1usize, x: 7usize, y: 0usize }
+    let (active, _) = pointer.handle(g.ref, press, 10u64);
+    assert(active);
+    let _ = pointer.handle(g.ref, Event { key: .drag, x: 8usize }, 15u64);
+    let (_, text) = pointer.handle(g.ref, Event { key: .release, x: 8usize }, 20u64);
+    assert(text.unwrap().equals_str("铜é"));
+    let click = Event { key: .click, button: 1usize, x: 12usize, y: 1usize }
+    let _ = pointer.handle(g.ref, click, 100u64);
+    let (_, filename) = pointer.handle(g.ref, click, 200u64);
+    assert(filename.unwrap().equals_str("./src/main.fl"));
+    let (_, line) = pointer.handle(g.ref, click, 300u64);
+    assert(line.unwrap().equals_str("see ./src/main.fl now"));
+    let _ = pointer.handle(g.ref, click, 800u64);
+    let (_, reversed) = pointer.handle(g.ref, Event { key: .release, x: 6usize }, 900u64);
+    assert(reversed.unwrap().equals_str("铜é\nsee ./src/mai"));
+}
+
+test mouse_reporting_and_shift_override {
+    var g = TermGrid.new(8u16, 3u16, 4usize).unwrap();
+    var pointer = pointer.Pointer {};
+    feed(g.ref, "\x{1b}[?1002h\x{1b}[?1006h");
+    var e = Event { key: .click, button: 1usize, x: 4usize, y: 2usize }
+    let (handled, _) = pointer.handle(g.ref, e, 1u64);
+    assert(not handled);
+    var seq = String.new();
+    encode(g.ref, e, seq.ref);
+    assert(seq.equals_str("\x{1b}[<0;5;3M"));
+    e.shift = true;
+    let (local, _) = pointer.handle(g.ref, e, 2u64);
+    assert(local);
+}
+
+test partial_writes_reclaim_queue_space {
+    var bytes = Vec<u8>.new();
+    bytes.extend_from_str("sent-pending");
+    var sent = 5usize;
+    shell.enqueue(bytes.ref, sent.ref, "-more").unwrap();
+    assert(sent == 5usize);
+    sent = 9usize;
+    shell.enqueue(bytes.ref, sent.ref, "!").unwrap();
+    assert(sent == 0usize);
+    assert(String.from_utf8_vec_lossy(bytes).equals_str("ing-more!"));
+}
+
+test burst_output_and_history_wrap {
+    var s = Shell.open_program(40usize, 6usize, "/bin/sh", .cwd = "/tmp").unwrap();
+    -- More than a 64 KiB read burst and a full 2048-row history ring.
+    s
+        .send_text(
+            "i=0; while [ \"\$i\" -lt 3100 ]; do printf '%04d--0123456789abcdef01\\n' \"\$i\"; i=\$((i+1)); done; printf '\\033]2;build done\\007%s%s\\n' ALL _LINES\r",
+        )
+        .unwrap();
+    var done = false;
+    for _ in 0usize..1000usize {
+        if s.poll().unwrap() {
+            if s.viewport().contains("ALL_LINES") {
+                done = true;
+                break;
+            }
+        } else {
+            std.hal.sleep_ns(0u64, 2000000u32);
+        }
+    }
+    assert(done);
+    assert(s.title() == "build done");
+    assert(s.viewport().contains("3099--0123456789abcdef01"));
+    s.scroll(4096i32);
+    assert(s.offset() == 2048usize);
+    let text = s.history_text();
+    assert(not text.contains("0001--0123456789abcdef01"));
+    assert(text.contains("1055--0123456789abcdef01"));
+    assert(text.contains("3099--0123456789abcdef01"));
+    assert(s.offset() == 2048usize);
+    s.scroll(-4096i32);
+    assert(s.offset() == 0usize);
+}
+
+test alternate_screen_and_main_history_are_separate {
+    var grid = TermGrid.new(16u16, 3u16, 10usize).unwrap();
+    feed(grid.ref, "1\r\n2\r\n3\r\n4");
+    feed(grid.ref, "\x{1b}[?1049hfull-screen");
+    assert(history(grid.ref).equals_str("full-screen\n\n"));
+    feed(grid.ref, "\x{1b}[?1049l");
+    assert(history(grid.ref).equals_str("1\n2\n3\n4"));
+}
+
+test full_queue_rejects_atomically_and_recovers {
+    var packet = String.with_capacity(4096usize);
+    for _ in 0usize..64usize {
+        packet.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    }
+    var bytes = Vec<u8>.new();
+    var sent = 0usize;
+    for _ in 0usize..256usize {
+        shell.enqueue(bytes.ref, sent.ref, packet.as_str()).unwrap();
+    }
+    assert(bytes.len() == 1048576usize);
+    assert(shell.enqueue(bytes.ref, sent.ref, "x").contains_err(PtyErr.QueueFull));
+    assert(bytes.len() == 1048576usize and sent == 0usize);
+    sent = 1usize;
+    shell.enqueue(bytes.ref, sent.ref, "x").unwrap();
+    assert(sent == 0usize and bytes.len() == 1048576usize);
+    assert(bytes[0usize] == 49u8 and bytes[1048575usize] == 120u8);
+}

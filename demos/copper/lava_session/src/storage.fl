@@ -1,0 +1,211 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use model.{Session, SessionErr}
+use std.fs.{Dir, File, Metadata}
+use std.hal.OpenFlags;
+use std.hal.linux;
+use std.io.{IoErr, Reader}
+use std.prelude.*;
+
+const FOLDER: str = "copper-lava";
+
+fn state_home() -> String {
+    if std.env.env_var("XDG_STATE_HOME") is dir! do {
+        return dir while dir.starts_with("/");
+    }
+    let home = std.env.env_var("HOME")! {
+        _ => return String.new(),
+    }
+    return String.new() while not home.starts_with("/");
+    std.path.join_paths(home.as_str(), ".local/state").into_string()
+}
+
+-- Check the opened object, not just the name observed before open.
+fn verify_handle(fd: i32, expected: Metadata, .restrict_permissions: bool = true) -> !SessionErr void {
+    inline if not build.target.is_linux() or not build.target.is_arch(.x86_64) {
+        return error SessionErr.NoLocation;
+    }
+    var stat = linux.LinuxStat.zeroed();
+    -- The caller retains the fd and the kernel writes a complete LinuxStat.
+    let rc = unsafe { linux.sys_fstat(fd, stat.ref) }
+    return error SessionErr.Io(IoErr.Os(-rc)) while rc < 0i64;
+    -- Linux x86-64 geteuid has no arguments or borrowed storage.
+    let uid = unsafe { linux.raw_syscall0(107u64) }
+    return error SessionErr.UnsafePath while restrict_permissions
+        and (uid != stat.uid().as(i64) or builtin.math.bit_and(stat.mode(), 0o077u32) != 0u32);
+    return error SessionErr.UnsafePath while stat.ino() != expected.inode() or stat.dev() != expected.dev();
+}
+
+fn open_private_dir(path: str, info: Metadata) -> !SessionErr Dir {
+    return error SessionErr.UnsafePath while not info.is_dir();
+    let dir = Dir.open(path)! {
+        _ as err => return error SessionErr.Io(err),
+    }
+    verify_handle(dir.as_raw_fd(), info)!;
+    dir
+}
+
+fn persist(file: File, data: *String, dir: *Dir, temp: str, key: str) -> !IoErr void {
+    file.write_string(data)!;
+    file.sync_all()!;
+    file.close()!;
+    dir.rename(temp, dir, key)
+}
+
+impl:disk Session {
+    fn folder(*self) -> !SessionErr String {
+        return error SessionErr.NoLocation while not self.root.starts_with("/") or not self.workspace.starts_with("/");
+        std.path.join_paths(self.root.as_str(), FOLDER).into_string()
+    }
+
+    fn filename(*self) -> String = std.fmt.format("{}.session", self.workspace.hash_bytes());
+
+    pub fn load(*self) -> !SessionErr void {
+        let _ = self.reload()!;
+    }
+
+    pub fn reload(*self) -> !SessionErr bool {
+        let folder = self.folder()!;
+        let parent = std.fs.symlink_metadata(folder.as_str())! {
+            _ as err => {
+                return false while err.is_not_found();
+                return error SessionErr.Io(err);
+            },
+        }
+        var dir = open_private_dir(folder.as_str(), parent)!;
+        let key = self.filename();
+        let info = dir.symlink_metadata(key.as_str())! {
+            _ as err => {
+                return false while err.is_not_found();
+                return error SessionErr.Io(err);
+            },
+        }
+        let data = read(dir.ref, key.as_str(), info, true)!;
+        let next? = self.decode(data.as_str()) else { return error SessionErr.InvalidData; }
+        self.* = next;
+        true
+    }
+
+    pub fn save(*self) -> !SessionErr void {
+        let folder = self.folder()!;
+        let data = self.encode()!;
+        std.fs.create_dir_all(self.root.as_str())! {
+            _ as err => return error SessionErr.Io(err),
+        }
+        std.fs.mkdir(folder.as_str(), .mode = 0o700u32)! {
+            _ as err => {
+                if not err.is_already_exists() {
+                    return error SessionErr.Io(err);
+                }
+            },
+        }
+        let parent = std.fs.symlink_metadata(folder.as_str())! {
+            _ as err => return error SessionErr.Io(err),
+        }
+        var dir = open_private_dir(folder.as_str(), parent)!;
+        let key = self.filename();
+        replace(dir.ref, key.as_str(), data.ref)!;
+        self.deleted.* = false;
+    }
+
+    pub fn delete(*self) -> !SessionErr bool
+    where
+        outcomes modify(self) and kill(self.buffers()) and io_effect()
+    {
+        let folder = self.folder()!;
+        let key = self.filename();
+        let parent = std.fs.symlink_metadata(folder.as_str())! {
+            _ as err => {
+                return false while err.is_not_found();
+                return error SessionErr.Io(err);
+            },
+        }
+        var dir = open_private_dir(folder.as_str(), parent)!;
+        let info = dir.symlink_metadata(key.as_str())! {
+            _ as err => {
+                return false while err.is_not_found();
+                return error SessionErr.Io(err);
+            },
+        }
+        let data = read(dir.ref, key.as_str(), info, true)!;
+        return error SessionErr.InvalidData while self.decode(data.as_str()).is_none();
+        dir.remove_file(key.as_str())! {
+            _ as err => return error SessionErr.Io(err),
+        }
+        self.clear_files();
+        self.deleted.* = true;
+        true
+    }
+}
+
+fn read(dir: *Dir, key: str, info: Metadata, restrict_permissions: bool) -> !SessionErr String {
+    return error SessionErr.UnsafePath while not info.is_file();
+    return error SessionErr.InvalidData while info.len() > codec.MAX_BYTES.as(u64);
+    var file = dir.open_file_with(key, OpenFlags.read_only().with_nonblock(true))! {
+        _ as err => return error SessionErr.Io(err),
+    }
+    verify_handle(file.as_raw_fd(), info, .restrict_permissions = restrict_permissions)!;
+    var bytes = Vec<u8>.new();
+    std.mem.deliver_domain_alloc<std.mem.DefaultAllocator.default>(IoErr, file.as(Reader).read_exact(bytes.ref, info.len().as(usize)))! {
+        IoErr.UnexpectedEof => return error SessionErr.InvalidData,
+        _ as err => return error SessionErr.Io(err),
+    }
+    let extra = file.read_byte()! {
+        _ as err => return error SessionErr.Io(err),
+    }
+    if extra.is_some() {
+        return error SessionErr.InvalidData;
+    }
+    let data = String.from_utf8_vec(bytes)! {
+        _ => return error SessionErr.InvalidData,
+    }
+    data
+}
+
+fn replace(dir: *Dir, key: str, data: *String) -> !SessionErr void {
+    return error SessionErr.InvalidData while data.len() > codec.MAX_BYTES;
+    let (seconds, nanos) = std.hal.monotonic_now();
+    let temp = std.fmt.format(".tmp-{}-{}-{}", std.hal.pid(), seconds, nanos);
+    let flags = OpenFlags.create_truncate().with_exclusive(true);
+    let file = dir.open_file_with(temp.as_str(), flags, .mode = 0o600u32)! {
+        _ as err => return error SessionErr.Io(err),
+    }
+    persist(file, data, dir, temp.as_str(), key)! {
+        _ as err => {
+            -- Preserve the original write failure if best-effort cleanup fails.
+            let _ = dir.remove_file(temp.as_str());
+            return error SessionErr.Io(err);
+        },
+    }
+}
+
+fn read_path(path: str) -> !SessionErr String {
+    let file = std.path.Path.new(path);
+    let parent? = file.parent() else { return error SessionErr.UnsafePath; }
+    let key? = file.file_name() else { return error SessionErr.UnsafePath; }
+    var dir = Dir.open(if parent.is_empty() { "." } else { parent.as_str() })! {
+        _ as err => return error SessionErr.Io(err),
+    }
+    let info = dir.symlink_metadata(key)! {
+        _ as err => return error SessionErr.Io(err),
+    }
+    read(dir.ref, key, info, false)
+}
+
+fn write_path(path: str, data: *String) -> !SessionErr void {
+    let file = std.path.Path.new(path);
+    let parent? = file.parent() else { return error SessionErr.UnsafePath; }
+    let key? = file.file_name() else { return error SessionErr.UnsafePath; }
+    var dir = Dir.open(if parent.is_empty() { "." } else { parent.as_str() })! {
+        _ as err => return error SessionErr.Io(err),
+    }
+    dir.symlink_metadata(key) match {
+        info! => {
+            return error SessionErr.UnsafePath while not info.is_file();
+        },
+        error err => {
+            return error SessionErr.Io(err) while not err.is_not_found();
+        },
+    }
+    replace(dir.ref, key, data)
+}

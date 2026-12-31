@@ -1,0 +1,260 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use model.Session;
+use std.prelude.*;
+
+test round_trip {
+    var saved = Session.at("/work", "/tmp");
+    saved.visit("file1");
+    saved.visit("file2");
+    saved.visit("file1");
+    saved.record("中文 \n\t.fl", 7usize, .column = 4usize);
+    saved.toggle("中文 \n\t.fl", .line = 3usize);
+    saved.zen = true;
+    saved.theme = 6usize;
+    var restored = saved.decode(saved.encode().unwrap().as_str()).unwrap();
+    assert(restored.zen and restored.theme == 6usize);
+    assert(restored.files[0usize].equals_str("中文 \n\t.fl"));
+    assert(restored.lines[0usize].* == 7usize and restored.columns[0usize].* == 4usize);
+    assert(restored.bookmarks[0usize].equals_str("中文 \n\t.fl") and restored.bookmark_lines[0usize].* == 3usize);
+    assert(restored.recent.len() == 2usize and restored.recent[0usize].equals_str("file1"));
+}
+
+test ordered_bookmarks_and_mru {
+    var s = Session.at("/work", "/tmp");
+    s.toggle("a", .line = 12usize);
+    s.toggle("b", .line = 20usize, .column = 7usize);
+    s.toggle("c");
+    s.toggle("a");
+    assert(s.bookmarks.len() == 2usize and s.bookmarks[0usize].equals_str("b"));
+    assert(s.bookmark_columns[0usize].* == 7usize and s.bookmark_lines[0usize].* == 20usize);
+    for i in 0usize..30usize {
+        s.visit(std.fmt.format("file{}", i).as_str());
+    }
+    s.visit("file14");
+    s.visit("");
+    assert(s.recent.len() == 20usize and s.recent[0usize].equals_str("file14"));
+    assert(s.recent[1usize].equals_str("file29") and s.recent[19usize].equals_str("file10"));
+    s.record("a", 0usize);
+    s.record("b", 4usize);
+    s.selected = 1usize;
+    s.clear_files();
+    assert(s.files.is_empty() and s.lines.is_empty() and s.columns.is_empty() and s.selected == 0usize);
+    assert(s.recent.len() == 20usize and s.bookmarks.len() == 2usize);
+}
+
+test malformed_and_wrong_workspace {
+    var s = Session.at("/work", "/tmp");
+    s.record("a", 4usize);
+    let encoded = s.encode().unwrap();
+    var other = Session.at("/other", "/tmp");
+    assert(other.decode(encoded.as_str()).is_none());
+    for i in 0usize..encoded.len() {
+        assert(s.decode(encoded.as_str().slice(0u64, i.as(u64)).unwrap()).is_none());
+    }
+    assert(s.decode("COPPER-LAVA-1\n99999999999999999999999999999999999999:").is_none());
+    assert(s.decode("COPPER-LAVA-1\n1:水").is_none());
+    s.selected = 1usize;
+    assert(s.encode() matches error _);
+    s.clear_files();
+    s.record("a", usize.MAX);
+    assert(s.encode() matches error _);
+    s.clear_files();
+    s.record("broken\x{00}path", 4usize);
+    assert(s.encode() matches error _);
+    var relative = Session.at(".", "relative");
+    assert(relative.load() matches error _);
+    assert(relative.save() matches error _);
+}
+
+test disk_restore_and_isolation {
+    let (seconds, nanos) = std.hal.monotonic_now();
+    let root = std.fmt.format("/tmp/copper-session-{}-{}-{}", std.hal.pid(), seconds, nanos);
+    var session = Session.at("/workspace/dir/..", root.as_str());
+    session.load().unwrap();
+    assert(not std.fs.path_exists(root.as_str()));
+    std.fs.mkdir(root.as_str(), .mode = 0o700u32).unwrap();
+
+    session.record("alpha.fl", 9usize);
+    session.save().unwrap();
+    session.record("beta.fl", 123usize, .column = 8usize);
+    session.selected = 1usize;
+    session.theme = 3usize;
+    session.visit("beta.fl");
+    session.save().unwrap();
+    let folder = session.folder().unwrap();
+    let path = std.path.join_paths(folder.as_str(), session.filename().as_str());
+    assert(std.fs.metadata(path.as_str()).unwrap().permissions() == 0o600u32);
+    var other = Session.at("/elsewhere", root.as_str());
+    other.load().unwrap();
+    assert(other.files.is_empty());
+    var loaded = Session.at("/workspace", root.as_str());
+    loaded.load().unwrap();
+    assert(loaded.files.len() == 2usize and loaded.selected == 1usize);
+    assert(loaded.files[1usize].equals_str("beta.fl") and loaded.columns[1usize].* == 8usize);
+    assert(loaded.recent[0usize].equals_str("beta.fl") and loaded.theme == 3usize);
+
+    -- Invalid in-memory geometry cannot truncate the previous snapshot.
+    session.selected = 99usize;
+    assert(session.save() matches error _);
+    loaded.clear_files();
+    loaded.load().unwrap();
+    assert(loaded.files.len() == 2usize);
+    std.fs.write_str(path.as_str(), "COPPER-LAVA-1\n200:bad").unwrap();
+    assert(loaded.load() matches error _);
+    assert(loaded.files.len() == 2usize and loaded.selected == 1usize);
+
+    std.fs.remove_file(path.as_str()).unwrap();
+    std.fs.remove_dir(folder.as_str()).unwrap();
+    std.fs.remove_dir(root.as_str()).unwrap();
+}
+
+test invalid_state_target {
+    let (seconds, nanos) = std.hal.monotonic_now();
+    let root = std.fmt.format("/tmp/copper-session-bad-{}-{}-{}", std.hal.pid(), seconds, nanos);
+    let mutator = Session.at("/project", root.as_str());
+    let folder = mutator.folder().unwrap();
+    std.fs.mkdir(root.as_str(), .mode = 0o700u32).unwrap();
+    std.fs.write_str(folder.as_str(), "untouched").unwrap();
+    assert(mutator.load() matches error _);
+    assert(mutator.save() matches error _);
+    let text = std.fs.read_to_string(folder.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(text.equals_str("untouched"));
+    std.fs.remove_file(folder.as_str()).unwrap();
+    std.fs.mkdir(folder.as_str(), .mode = 0o700u32).unwrap();
+    let path = std.path.join_paths(folder.as_str(), mutator.filename().as_str());
+    std.fs.mkdir(path.as_str(), .mode = 0o700u32).unwrap();
+    assert(mutator.load() matches error _);
+    assert(mutator.save() matches error _);
+    std.fs.remove_dir(path.as_str()).unwrap();
+    -- The failed rename must not leave a temporary file behind.
+    std.fs.remove_dir(folder.as_str()).unwrap();
+    std.fs.remove_dir(root.as_str()).unwrap();
+}
+
+test current_workspace_identity {
+    let relative = Session.new(".");
+    let cwd = std.env.current_dir().unwrap();
+    let absolute = Session.new(cwd.as_str());
+    assert(relative.filename().equals_str(absolute.filename().as_str()));
+}
+
+test versioned_layout_and_marks {
+    var s = Session.at("/work", "/tmp");
+    let legacy = s.decode("COPPER-LAVA-1\n5:/work1:0:0:0:1:9:0:3:abc0:").unwrap();
+    assert(legacy.theme == 1usize and legacy.layout.is_empty());
+    assert(legacy.bookmarks[0usize].equals_str("abc") and not legacy.mark_scratch[0usize].*);
+    s.mark("/alpha", 1usize, 0usize);
+    s.mark("scratch", 2usize, 9usize, .scratch = true);
+    s.mark("/beta", 3usize, 0usize);
+    s.mark("/alpha", 55usize, 2usize);
+    assert(s.active_mark == 0usize and s.bookmarks.len() == 3usize);
+    assert(not s.move_entry(3usize, 1usize));
+    assert(s.move_entry(0usize, 2usize));
+    assert(s.active_mark == 2usize and s.bookmark_lines[2usize].* == 55usize);
+    assert(s.mark_scratch[0usize].* and s.bookmark_columns[0usize].* == 9usize);
+    assert(s.remove_entry(1usize) and s.active_mark == 1usize);
+    assert(not s.remove_entry(2usize));
+    s.layout.push(123usize);
+    s.layout.push(usize.MAX);
+    let restored = s.decode(s.encode().unwrap().as_str()).unwrap();
+    assert(restored.active_mark == 1usize and restored.mark_scratch[0usize].*);
+    assert(restored.layout[0usize].* == 123usize and restored.layout[1usize].* == usize.MAX);
+    s.clear_marks();
+    assert(s.active_mark == 0usize and s.bookmarks.is_empty() and s.mark_scratch.is_empty());
+}
+
+fn test_root() -> String {
+    let (seconds, nanos) = std.hal.monotonic_now();
+    let root = std.fmt.format("/tmp/copper-lava-exchange-{}-{}-{}", std.hal.pid(), seconds, nanos);
+    std.fs.mkdir(root.as_str(), .mode = 0o700u32).unwrap();
+    root
+}
+
+test harpoon_exchange {
+    let root = test_root();
+    let file = std.path.join_paths(root.as_str(), "marks.json");
+    var saved = Session.at("/project", root.as_str());
+    saved.mark("/project/\n树\"\\file", 3usize, 2usize);
+    saved.mark("*buffer*", 55usize, 9usize, .scratch = true);
+    saved.save_marks(file.as_str()).unwrap();
+    var loaded = Session.at("/project", root.as_str());
+    loaded.load_marks(file.as_str()).unwrap();
+    assert(loaded.bookmarks.len() == 2usize and loaded.mark_scratch[1usize].*);
+    assert(loaded.bookmarks[0usize].equals_str("/project/\n树\"\\file") and loaded.bookmark_lines[1usize].* == 55usize);
+    loaded.decode_marks("[{\"file_path\":\"/tmp/a\",\"buf_name\":\"a\",\"col\":-1}]").unwrap();
+    assert(loaded.bookmarks.len() == 1usize and loaded.bookmark_columns[0usize].* == 0usize);
+    assert(loaded.decode_marks("[{\"file_path\":\"x\"}]") matches error _);
+    assert(loaded.bookmarks[0usize].equals_str("/tmp/a"));
+    std.fs.remove_file(file.as_str()).unwrap();
+    std.fs.remove_dir(root.as_str()).unwrap();
+}
+
+test session_interchange_and_delete {
+    let root = test_root();
+    let file = std.path.join_paths(root.as_str(), "named.txt");
+    var saved = Session.at("/project", root.as_str());
+    saved.record("/project/alpha", 9usize, .column = 7usize);
+    saved.record("/project/beta", 0usize);
+    saved.visit("/project/alpha");
+    saved.selected = 1usize;
+    saved.zen = true;
+    saved.save_lava(file.as_str(), "rose-pine").unwrap();
+    var loaded = Session.at("/project", root.as_str());
+    loaded.mark("/project/pinned", 0usize, 0usize);
+    assert(loaded.load_lava(file.as_str()).unwrap().equals_str("rose-pine"));
+    assert(loaded.selected == 1usize and loaded.lines[0usize].* == 9usize and loaded.columns[0usize].* == 7usize);
+    assert(loaded.bookmarks.len() == 1usize and loaded.zen and loaded.recent[0usize].equals_str("/project/alpha"));
+    var unrelated = Session.at("/elsewhere", root.as_str());
+    assert(unrelated.delete_lava(file.as_str()) matches error _);
+    assert(std.fs.path_exists(file.as_str()));
+    loaded.delete_lava(file.as_str()).unwrap();
+    assert(not std.fs.path_exists(file.as_str()));
+    loaded.save().unwrap();
+    assert(loaded.delete().unwrap() and loaded.deleted and loaded.files.is_empty());
+    assert(not loaded.delete().unwrap());
+    assert(loaded.bookmarks.len() == 1usize);
+    std.fs.remove_dir(loaded.folder().unwrap().as_str()).unwrap();
+    std.fs.remove_dir(root.as_str()).unwrap();
+}
+
+test minibuffer_json {
+    let root = test_root();
+    let path = std.path.join_paths(root.as_str(), "minibuffer_history.json");
+    let name = path.as_str();
+    var history = exchange.History.load(name).unwrap();
+    assert(not std.fs.path_exists(name));
+    std.fs.write_str(name, "{\"file-path\":[\"a/b\"],\"search\":[\"é\"],\"ex-command\":[\"q\"]}").unwrap();
+    history = exchange.History.load(name).unwrap();
+    assert(history.search[0usize].equals_str("é") and history.commands[0usize].equals_str("q"));
+    history.commands.push(String.from_str("echo \"hi\\world\"\n"));
+    history.save(name).unwrap();
+    let loaded = exchange.History.load(name).unwrap();
+    assert(loaded.commands[1usize].equals_str("echo \"hi\\world\"\n") and loaded.extra.as_str().contains("\"file-path\":[\"a/b\"]"));
+    std.fs.write_str(name, "[bad").unwrap();
+    assert(history.save(name) matches error _);
+    assert(storage.read_path(name).unwrap().equals_str("[bad"));
+    std.fs.remove_file(name).unwrap();
+    std.fs.remove_dir(root.as_str()).unwrap();
+}
+
+test shared_state_directory {
+    let root = test_root();
+    let path = std.path.join_paths(root.as_str(), "copper-lava/minibuffer_history.json");
+    var history = exchange.History {}
+    for i in 0usize..110usize {
+        history.search.push(std.fmt.format("query {}", i));
+    }
+    history.save(path.as_str()).unwrap();
+    let restored = exchange.History.load(path.as_str()).unwrap();
+    assert(restored.search.len() == 100usize and restored.search[0usize].equals_str("query 10"));
+    assert(std.fs.metadata(path.as_str()).unwrap().permissions() == 0o600u32);
+    let session = Session.at("/workspace", root.as_str());
+    session.save().unwrap();
+    assert(session.delete().unwrap());
+    std.fs.remove_file(path.as_str()).unwrap();
+    std.fs.remove_dir(session.folder().unwrap().as_str()).unwrap();
+    std.fs.remove_dir(root.as_str()).unwrap();
+}

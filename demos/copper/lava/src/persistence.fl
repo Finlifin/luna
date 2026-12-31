@@ -1,0 +1,400 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_tui.Frame;
+use lava_prompt.Prompt;
+use lava_session.{History, history_path}
+use lava_view.Palette;
+use model.Lava;
+use std.prelude.*;
+
+fn prompt(persist: bool, .path: String = history_path()) -> Prompt {
+    var input = Prompt.new();
+    return input while not persist;
+    let history = History.load(path.as_str())! {
+        _ => return input,
+    }
+    input.restore_history(false, history.commands.ref);
+    input.restore_history(true, history.search.ref);
+    input
+}
+
+fn record_history(a: *Lava, .path: String = history_path()) {
+    return while not a.persist.*;
+    return while path.is_empty();
+    var history = History {}
+    history.commands = a.prompt.history_entries(false);
+    history.search = a.prompt.history_entries(true);
+    history.save(path.as_str())! {
+        _ => a.message("Cannot save minibuffer history"),
+    }
+}
+
+test persistence_prompt_history {
+    let (seconds, nanos) = std.hal.monotonic_now();
+    let path = std.fmt.format("/tmp/copper-history-{}-{}-{}.json", std.hal.pid(), seconds, nanos);
+    var a = Lava.new("/tmp", true, false);
+    a.prompt.start(':', "edit example", Vec<String>.new(), "/tmp");
+    let _ = a.prompt.handle(copper_tui.Event { key: .enter });
+    a.prompt.start('/', "汉字", Vec<String>.new(), "/tmp");
+    let _ = a.prompt.handle(copper_tui.Event { key: .enter });
+    record_history(a.ref, .path = String.from_str(path.as_str()));
+    assert(not std.fs.path_exists(path.as_str()));
+    a.persist = true;
+    record_history(a.ref, .path = String.from_str(path.as_str()));
+    var next = prompt(true, .path = String.from_str(path.as_str()));
+    next.start('?', "", Vec<String>.new(), "/tmp");
+    let _ = next.handle(copper_tui.Event { key: .up });
+    assert(next.value() == "汉字");
+    next.start(':', "", Vec<String>.new(), "/tmp");
+    let _ = next.handle(copper_tui.Event { key: .up });
+    assert(next.value() == "edit example");
+    std.fs.remove_file(path.as_str()).unwrap();
+}
+
+fn enabled(a: *Lava) -> bool {
+    return true while a.persist.*;
+    a.message("Session persistence disabled");
+    false
+}
+
+fn capture(a: *Lava) {
+    -- Keep the previous file set on a dashboard-only launch. Buffer indices
+    -- and saved file indices diverge when help or scratch buffers exist.
+    var mapping = Vec<usize>.new();
+    var started = false;
+    for i in 0usize..a.ws.count() {
+        mapping.push(usize.MAX);
+        let buf? = a.ws.buffer(i) else { continue; }
+        continue while not buf.is_file();
+        if not started {
+            a.session.clear_files();
+            started = true;
+        }
+        mapping[i].* = a.session.files.len();
+        if i == a.ws.index() {
+            a.session.selected.* = mapping[i].*;
+        }
+        let pos = buf.editing.editor.position();
+        a.session.record(buf.path.as_str(), pos.line, .column = pos.column);
+    }
+    if started {
+        a.session.layout.* = a.ws.snapshot(mapping.ref);
+    } else if not a.dashboard.* {
+        a.session.clear_files();
+    }
+}
+
+fn save(a: *Lava) -> bool {
+    return false while not enabled(a);
+    capture(a);
+    a.session.save()! {
+        _ => {
+            a.message("Cannot save session");
+            return false;
+        },
+    }
+    true
+}
+
+fn autosave(a: *Lava) -> bool {
+    return true while not a.persist.* or a.session.deleted.*;
+    save(a)
+}
+
+fn save_command(a: *Lava, arg: str) {
+    if arg.is_empty() {
+        if save(a) {
+            a.message("Session saved");
+        }
+        return;
+    }
+    return while not enabled(a);
+    let path = cli.path(a.root.as_str(), arg);
+    capture(a);
+    a.session.save_lava(path.as_str(), Palette.at(a.session.theme.*).name())! {
+        _ => {
+            a.message("Cannot export Lava session");
+            return;
+        },
+    }
+    a.echo.* = std.fmt.format("Session saved · {}", path.as_str());
+}
+
+fn delete(a: *Lava, arg: str) {
+    return while not enabled(a);
+    if arg.is_empty() {
+        let removed = a.session.delete()! {
+            _ => {
+                a.message("Cannot delete session");
+                return;
+            },
+        }
+        a.session.deleted.* = true;
+        a.message(if removed { "Session deleted" } else { "No saved session" });
+    } else {
+        let path = cli.path(a.root.as_str(), arg);
+        a.session.delete_lava(path.as_str())! {
+            _ => {
+                a.message("Cannot delete Lava session");
+                return;
+            },
+        }
+        a.echo.* = std.fmt.format("Session deleted · {}", path.as_str());
+    }
+}
+
+fn restore(a: *Lava, frame: *Frame) {
+    restore_command(a, frame, "");
+}
+
+fn restore_command(a: *Lava, frame: *Frame, arg: str) {
+    return while not enabled(a);
+    var path = cli.path(a.root.as_str(), arg);
+    if arg.is_empty() {
+        let found = a.session.reload()! {
+            _ => {
+                a.message("Cannot load session");
+                return;
+            },
+        }
+        if not found {
+            -- Only an explicit restore may read the workspace's old session
+            -- files. Startup and autosave use Copper's private state.
+            path = cli.path(a.root.as_str(), ".lava_session.txt");
+            if not std.fs.path_exists(path.as_str()) {
+                path = cli.path(a.root.as_str(), ".lava-session");
+            }
+            if a.session.deleted.* or not std.fs.path_exists(path.as_str()) {
+                a.message("No saved session");
+                return;
+            }
+        }
+    }
+    if not path.is_empty() {
+        let theme = a.session.load_lava(path.as_str())! {
+            _ => {
+                a.message("Cannot import Lava session");
+                return;
+            },
+        }
+        for i in 0usize..8usize {
+            if theme.equals_str(Palette.at(i).name()) {
+                a.session.theme.* = i;
+            }
+        }
+    }
+    a.session.theme.* %= 8usize;
+    a.recolor(a.session.theme.*, frame);
+    frame.refresh();
+    let count = a.session.files.len();
+    var mapping = Vec<usize>.new();
+    var restored = 0usize;
+    -- Reopening is not a new visit. Preserve the saved MRU, keep any live
+    -- edits, and map missing files to the workspace's fallback buffer.
+    for i in 0usize..count {
+        mapping.push(usize.MAX);
+        let path = cli.path(a.root.as_str(), a.session.files[i].as_str());
+        let info = std.fs.metadata(path.as_str())! {
+            _ => continue,
+        }
+        continue while not info.is_file();
+        a.ws.open(path.as_str())! {
+            _ => continue,
+        }
+        a.jump(a.session.lines[i].*, a.session.columns[i].*);
+        mapping[i].* = a.ws.index();
+        restored += 1usize;
+    }
+    if restored > 0usize {
+        let selected = mapping[a.session.selected.*].*;
+        if selected != usize.MAX {
+            a.ws.switch_to(selected);
+        }
+        if not a.session.layout.is_empty() and a.ws.restore(a.session.layout, mapping.ref) {
+            a.offsets.clear();
+        }
+        a.dashboard.* = false;
+    }
+    a.echo.* = std.fmt.format("Session restored · {}/{} files", restored, count);
+}
+
+fn bookmark(a: *Lava) {
+    let buf = a.ws.active();
+    let name = if buf.is_file() { String.from_str(buf.path.as_str()) } else { buf.name() }
+    let pos = buf.editing.editor.position();
+    a.session.mark(name.as_str(), pos.line, pos.column, .scratch = not buf.is_file());
+    a.echo.* = std.fmt.format("Harpoon · marked [{}] {}", a.session.active_mark.* + 1usize, name.as_str());
+}
+
+fn find_scratch(a: *Lava, name: str) -> ?usize {
+    for i in 0usize..a.ws.count() {
+        let buf? = a.ws.buffer(i) else { continue; }
+        return i while not buf.is_file() and buf.name().equals_str(name);
+    }
+    null
+}
+
+fn navigate(a: *Lava, index: usize) {
+    let mark? = a.session.bookmarks.get_ref(index) else {
+        a.message("No bookmark in this slot");
+        return;
+    }
+    let path = String.from_str(mark.as_str());
+    if a.session.mark_scratch[index].* {
+        let target? = find_scratch(a, path.as_str()) else {
+            a.message("Marked buffer is no longer open");
+            return;
+        }
+        a.ws.switch_to(target);
+        a.visit();
+    } else {
+        return while not a.open(path.as_str());
+    }
+    a.jump(a.session.bookmark_lines[index].*, a.session.bookmark_columns[index].*);
+    a.session.active_mark.* = index;
+    a.echo.* = std.fmt.format("Harpoon [{}] · {}", index + 1usize, path.as_str());
+}
+
+fn cycle(a: *Lava, backward: bool) {
+    let n = a.session.bookmarks.len();
+    if n == 0usize {
+        a.message("Harpoon · no marks");
+        return;
+    }
+    let buf = a.ws.active();
+    let name = if buf.is_file() { String.from_str(buf.path.as_str()) } else { buf.name() }
+    let current = a.session.mark_index(name.as_str()).unwrap_or(a.session.active_mark.*);
+    navigate(a, (current + if backward { n - 1usize } else { 1usize }) % n);
+}
+
+fn clear_marks(a: *Lava) {
+    a.session.clear_marks();
+    a.message("Harpoon · cleared all marks");
+}
+
+fn mark_path(a: *Lava, arg: str) -> String {
+    cli.path(a.root.as_str(), if arg.is_empty() { ".lava_harpoon.json" } else { arg })
+}
+
+fn export_marks(a: *Lava, arg: str) {
+    return while not enabled(a);
+    let path = mark_path(a, arg);
+    a.session.save_marks(path.as_str())! {
+        _ => {
+            a.message("Cannot save Harpoon marks");
+            return;
+        },
+    }
+    a.echo.* = std.fmt.format("Harpoon · saved {} marks", a.session.bookmarks.len());
+}
+
+fn import_marks(a: *Lava, arg: str) {
+    return while not enabled(a);
+    let path = mark_path(a, arg);
+    a.session.load_marks(path.as_str())! {
+        _ => {
+            a.message("Cannot load Harpoon marks");
+            return;
+        },
+    }
+    a.echo.* = std.fmt.format("Harpoon · loaded {} marks", a.session.bookmarks.len());
+}
+
+test ephemeral_bookmarks {
+    var a = Lava.new("/tmp", true, false);
+    let (seconds, nanos) = std.hal.monotonic_now();
+    let name = std.fmt.format("copper-bookmark-{}-{}-{}", std.hal.pid(), seconds, nanos);
+    assert(a.ref.open(name.as_str()));
+    bookmark(a.ref);
+    assert(a.session.bookmarks.len() == 1usize);
+    a.ws.scratch("notes", "temporary");
+    navigate(a.ref, 1usize);
+    assert(not a.ws.active().is_file());
+    a.ref.jump(0usize, 3usize);
+    bookmark(a.ref);
+    a.ref.jump(0usize, 4usize);
+    bookmark(a.ref);
+    assert(a.session.bookmarks.len() == 2usize);
+    cycle(a.ref, false);
+    assert(a.ws.active().is_file() and a.ws.index() == 0usize);
+    cycle(a.ref, true);
+    assert(a.ws.active().editing.editor.position().column == 4usize);
+    clear_marks(a.ref);
+    assert(a.session.bookmarks.is_empty());
+    assert(not save(a.ref) and a.session.files.is_empty());
+}
+
+test workspace_persistence {
+    let (seconds, nanos) = std.hal.monotonic_now();
+    let root = std.fmt.format("/tmp/copper-tabs-{}-{}-{}", std.hal.pid(), seconds, nanos);
+    std.fs.mkdir(root.as_str(), .mode = 0o700u32).unwrap();
+    let alpha = cli.path(root.as_str(), "alpha");
+    let beta = cli.path(root.as_str(), "beta");
+    std.fs.write_str(alpha.as_str(), "first\nsecond").unwrap();
+    std.fs.write_str(beta.as_str(), "another file").unwrap();
+
+    var a = Lava.new(root.as_str(), true, false);
+    a.session = lava_session.Session.at(root.as_str(), root.as_str());
+    a.persist = true;
+    assert(a.ref.open("alpha"));
+    a.ref.jump(1usize, 2usize);
+    bookmark(a.ref);
+    a.ws.split(true);
+    assert(a.ref.open("beta"));
+    a.ws.new_tab();
+    a.ref.jump(0usize, 4usize);
+    a.session.theme = 3usize;
+    a.session.zen = true;
+    assert(save(a.ref));
+
+    var b = Lava.new(root.as_str(), true, false);
+    b.session = lava_session.Session.at(root.as_str(), root.as_str());
+    b.persist = true;
+    var frame = Frame.new(100usize, 30usize);
+    restore(b.ref, frame.ref);
+    assert(b.session.zen and b.theme.read() == 3usize);
+    assert(not b.dashboard and b.ws.count() == 2usize);
+    assert(b.ws.active().path.equals_str(beta.as_str()) and b.ws.active().editing.editor.position().column == 4usize);
+    assert(b.ws.tab_count() == 2usize and b.ws.tab_index() == 1usize);
+    b.ws.select_tab(0usize);
+    assert(b.ws.layout(copper_tui.Rect.new(0usize, 0usize, 80usize, 24usize)).len() == 2usize);
+    navigate(b.ref, 0usize);
+    let pos = b.ws.active().editing.editor.position();
+    assert(pos.line == 1usize and pos.column == 2usize);
+    delete(b.ref, "");
+    assert(autosave(b.ref) and not b.session.reload().unwrap());
+    std.fs.remove_file(alpha.as_str()).unwrap();
+    std.fs.remove_file(beta.as_str()).unwrap();
+    std.fs.remove_dir(cli.path(root.as_str(), "copper-lava").as_str()).unwrap();
+    std.fs.remove_dir(root.as_str()).unwrap();
+}
+
+test persistence_lava_migration {
+    let (seconds, nanos) = std.hal.monotonic_now();
+    let root = std.fmt.format("/tmp/copper-legacy-{}-{}-{}", std.hal.pid(), seconds, nanos);
+    std.fs.mkdir(root.as_str(), .mode = 0o700u32).unwrap();
+    let file = cli.path(root.as_str(), "real");
+    let legacy = cli.path(root.as_str(), ".lava-session");
+    std.fs.write_str(file.as_str(), "one\ntwo").unwrap();
+    let data =
+        std
+            .fmt
+            .format(
+                "LAVA_SESSION_V1\ncwd\t{}\ntheme\tnord\nzen_mode\ttrue\nactive_file\treal\nfile\t0\t0\tmissing\nfile\t99\t2\treal\nrecent\treal\n",
+                root.as_str(),
+            );
+    std.fs.write_str(legacy.as_str(), data.as_str()).unwrap();
+    var a = Lava.new(root.as_str(), true, false);
+    a.session = lava_session.Session.at(root.as_str(), root.as_str());
+    a.persist = true;
+    var frame = Frame.new(80usize, 24usize);
+    restore(a.ref, frame.ref);
+    let pos = a.ws.active().editing.editor.position();
+    assert(a.theme.read() == 4usize and a.session.zen and pos.line == 1usize and pos.column == 2usize);
+    assert(a.ws.count() == 1usize and a.ws.active().path.equals_str(file.as_str()));
+    assert(a.session.recent.len() == 1usize and a.session.recent[0usize].equals_str("real"));
+    assert(not std.fs.path_exists(cli.path(root.as_str(), "missing").as_str()));
+    delete(a.ref, ".lava-session");
+    std.fs.remove_file(file.as_str()).unwrap();
+    std.fs.remove_dir(root.as_str()).unwrap();
+}

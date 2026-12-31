@@ -1,0 +1,275 @@
+-- Linux x86_64. All descriptor and session ownership lives on this side
+-- of the VT parser. In particular, no shared library is loaded for a PTY.
+use builtin.mem.ptr_addr;
+use std.hal.{OpenFlags, OwnedFd, RawFd, linux}
+use std.prelude.*;
+
+pub enum PtyErr {
+    Unsupported,
+    InvalidGeometry,
+    Unavailable,
+    SpawnFailed,
+    Closed,
+    QueueFull,
+    IoFailed,
+}
+
+derive Clone, Copy, Eq, Debug for PtyErr;
+
+const TIOCSPTLCK: u64 = 0x40045431u64;
+const TIOCGPTPEER: u64 = 0x5441u64;
+const TIOCSCTTY: u64 = 0x540eu64;
+const TIOCSWINSZ: u64 = 0x5414u64;
+const O_NOCTTY: i32 = 0x100i32;
+const SYS_SETSID: u64 = 112u64;
+const EINTR: i64 = -4i64;
+const EAGAIN: i64 = -11i64;
+const EIO: i64 = -5i64;
+const WNOHANG: i32 = 1i32;
+const SIGKILL: i32 = 9i32;
+
+fn open_pair() -> !PtyErr Tuple<OwnedFd, OwnedFd> {
+    let flags = OpenFlags.read_write();
+    let opts = builtin.math.bit_or(flags.with_nonblock(true).to_linux_bits(), O_NOCTTY);
+    let result = linux.sys_open_str("/dev/ptmx", opts, 0u32);
+    let raw? = RawFd.try_from_raw(result.as(i32)) else { return error PtyErr.Unavailable; }
+    -- The kernel returned a fresh master, uniquely owned until close.
+    let master = unsafe { OwnedFd.from_raw(raw) }
+    var unlocked = 0i32;
+    -- TIOCSPTLCK takes a pointer to one int. TIOCGPTPEER takes flags by
+    -- value and opens exactly this master's peer, without a pathname race.
+    let ok = unsafe { linux.sys_ioctl(raw.as_raw(), TIOCSPTLCK, ptr_addr(unlocked.ref).as(u64)) }
+    return error PtyErr.Unavailable while ok < 0i64;
+    let peer_flags = builtin.math.bit_or(flags.to_linux_bits(), O_NOCTTY);
+    let fd = unsafe { linux.sys_ioctl(raw.as_raw(), TIOCGPTPEER, peer_flags.as(u64)) }
+    let peer? = RawFd.try_from_raw(fd.as(i32)) else { return error PtyErr.Unavailable; }
+    -- A successful TIOCGPTPEER transfers one fresh descriptor.
+    (master, unsafe { OwnedFd.from_raw(peer) })
+}
+
+fn set_size(fd: i32, cols: u16, rows: u16) -> !PtyErr void {
+    -- Linux struct winsize has four consecutive native unsigned shorts.
+    var size: Array<u16, 4> = [rows, cols, 0u16, 0u16];
+    let rc = unsafe { linux.sys_ioctl(fd, TIOCSWINSZ, ptr_addr(size.ref).as(u64)) }
+    return error PtyErr.IoFailed while rc < 0i64;
+}
+
+-- Child processes report setup/exec failure with one byte. Success is
+-- indicated by EOF on the CLOEXEC pipe, not by a terminal output heuristic.
+fn failed(status: i32) -> NoReturn {
+    var byte = 1u8;
+    -- The byte is alive until this blocking write completes or fails.
+    while unsafe { linux.sys_write_raw(status, ptr_addr(byte.ref), 1u64) } == EINTR {}
+    linux.sys_exit(127i32)
+}
+
+fn exec_child(slave: i32, status: i32, path: usize, argv: usize, envp: usize, cwd: usize) -> NoReturn {
+    -- Only raw kernel calls after fork. All pointed-to buffers were built
+    -- before the fork, live in the child copy, and are NUL terminated.
+    unsafe {
+        if linux.raw_syscall0(SYS_SETSID) < 0i64 {
+            failed(status);
+        }
+        if linux.sys_ioctl(slave, TIOCSCTTY, 0u64) < 0i64 {
+            failed(status);
+        }
+        for target in 0i32..3i32 {
+            if linux.sys_dup2(slave, target) < 0i64 {
+                failed(status);
+            }
+        }
+        -- Copper may consume SIGWINCH via signalfd. Do not carry the
+        -- parent's blocked signal mask into interactive applications.
+        var empty = 0u64;
+        if linux.sys_rt_sigprocmask(2i32, ptr_addr(empty.ref), 0usize, 8usize) < 0i64 {
+            failed(status);
+        }
+        if cwd != 0usize and linux.sys_chdir_raw(cwd) < 0i64 {
+            failed(status);
+        }
+        let _ = linux.sys_execve(path, argv, envp);
+    }
+    failed(status)
+}
+
+fn environment(change_dir: bool) -> !PtyErr Vec<String> {
+    var pairs = std.env.vars()! {
+        _ => return error PtyErr.SpawnFailed,
+    }
+    var entries = Vec<String>.new();
+    while pairs.pop() is (name, value)? do {
+        continue while name.equals_str("TERM") or name.equals_str("COLORTERM");
+        continue while change_dir and name.equals_str("PWD");
+        var s = name;
+        s.push_char('=');
+        s.push_str(value.as_str());
+        s.push_char('\x{0}');
+        entries.push(s);
+    }
+    entries.push(String.from_str("TERM=xterm-256color\x{0}"));
+    entries.push(String.from_str("COLORTERM=truecolor\x{0}"));
+    entries
+}
+
+struct Child {
+    pid: i32,
+}
+
+fn wait_for(pid: i32, opts: i32) -> i64 {
+    -- wait4 accepts null for both optional output pointers.
+    while true {
+        let res = unsafe { linux.sys_wait4(pid, 0usize, opts, 0usize) }
+        return res while res != EINTR;
+    }
+    EINTR
+}
+
+impl Child {
+    -- A background job might retain the slave after the controlling shell
+    -- exits. Reap our child even if this prevents the usual master EIO.
+    fn exited(*self) -> bool {
+        return true while self.pid.* == 0i32;
+        let rc = wait_for(self.pid.*, WNOHANG);
+        return false while rc == 0i64;
+        self.pid.* = 0i32;
+        true
+    }
+}
+
+impl Drop for Child {
+    fn drop(*self) {
+        let pid = self.pid.*;
+        return while pid == 0i32;
+        -- The master closes first and the kernel delivers SIGHUP. Give
+        -- the session a bounded chance to exit before forcing termination.
+        for _ in 0usize..10usize {
+            return while wait_for(pid, WNOHANG) != 0i64;
+            std.hal.sleep_ns(0u64, 1000000u32);
+        }
+        -- Only our own unreaped direct child can still hold this PID.
+        -- Best effort on concurrent exit, followed by a mandatory reap.
+        let _ = linux.sys_kill(pid, SIGKILL);
+        let _ = wait_for(pid, 0i32);
+    }
+}
+
+struct Transport {
+    child: Child,
+    master: OwnedFd,
+}
+
+impl Transport {
+    fn launch(cols: u16, rows: u16, path: str, cwd: str) -> !PtyErr Self {
+        inline if not (build.target.is_linux() and build.target.is_arch(.x86_64)) {
+            return error PtyErr.Unsupported;
+        }
+        return error PtyErr.SpawnFailed while not path.starts_with("/") or path.contains("\x{0}") or cwd.contains("\x{0}");
+        let (master, peer) = open_pair()!;
+        set_size(master.as_raw_i32(), cols, rows)!;
+        let (reader, writer) = linux.pipe_cloexec()! {
+            _ => return error PtyErr.SpawnFailed,
+        }
+        let slave = peer.as_raw_i32();
+        let status = writer.as_raw_i32();
+        return error PtyErr.SpawnFailed while slave < 3i32 or status < 3i32;
+        var program = String.from_str(path);
+        program.push_char('\x{0}');
+        let program_addr = program.as_bytes_addr();
+        var args: Array<usize, 2> = [program_addr, 0usize];
+        var directory = String.from_str(cwd);
+        directory.push_char('\x{0}');
+        let dir_addr = if cwd.is_empty() { 0usize } else { directory.as_bytes_addr() }
+        let entries = environment(not cwd.is_empty())!;
+        var env = Vec<usize>.with_capacity(entries.len() + 1usize);
+        for i in 0usize..entries.len() {
+            env.push(entries[i].as_bytes_addr());
+        }
+        env.push(0usize);
+        let env_addr = env.as_addr();
+        -- The child never unwinds through stack-owned descriptors.
+        let args_addr = unsafe { ptr_addr(args.ref) }
+        let pid = unsafe { linux.sys_fork() }
+        return error PtyErr.SpawnFailed while pid < 0i64;
+        if pid == 0i64 {
+            exec_child(slave, status, program_addr, args_addr, env_addr, dir_addr);
+        }
+        let child = Child { pid: pid.as(i32) }
+        writer.close()! {
+            _ => return error PtyErr.SpawnFailed,
+        }
+        peer.close()! {
+            _ => return error PtyErr.SpawnFailed,
+        }
+        var byte = 0u8;
+        -- One byte or EOF, the two outcomes of the startup handshake.
+        while true {
+            let rc = unsafe { linux.sys_read_raw(reader.as_raw_i32(), ptr_addr(byte.ref), 1u64) }
+            continue while rc == EINTR;
+            return error PtyErr.SpawnFailed while rc != 0i64;
+            break;
+        }
+        Transport { child: child, master: master }
+    }
+
+    -- Query the actual child, never change our own working directory.
+    fn directory(*self) -> ?String {
+        return null while self.child.pid.* == 0i32;
+        let path = std.fmt.format("/proc/{}/cwd", self.child.pid.*);
+        std.fs.read_link(path.as_str())! {
+            _ => return null,
+        }
+    }
+
+    fn resize(*self, cols: u16, rows: u16) -> !PtyErr void = set_size(self.master.as_raw_i32(), cols, rows);
+
+    fn write(*self, data: Slice<u8>) -> !PtyErr usize {
+        return 0usize while data.is_empty();
+        -- Writes consume a prefix of the live immutable byte slice.
+        let n = unsafe { linux.sys_write_raw(self.master.as_raw_i32(), data.as_addr(), data.len().as(u64)) }
+        return 0usize while n == EAGAIN or n == EINTR;
+        return error PtyErr.Closed while n == EIO;
+        return error PtyErr.IoFailed while n <= 0i64;
+        n.as(usize)
+    }
+
+    fn read(*self, buf: *Vec<u8>, .limit: usize = usize.MAX) -> !PtyErr bool {
+        -- Exactly n bytes are initialized by the kernel within capacity.
+        let n = unsafe { linux.sys_read_raw(self.master.as_raw_i32(), buf.as_addr(), buf.capacity().min(limit).as(u64)) }
+        if n == EAGAIN or n == EINTR {
+            return error PtyErr.Closed while self.child.exited();
+            return false;
+        }
+        return error PtyErr.Closed while n == 0i64 or n == EIO;
+        return error PtyErr.IoFailed while n < 0i64;
+        unsafe {
+            buf.set_len(n.as(usize));
+        }
+        true
+    }
+}
+
+test open_exit {
+    var t = Transport.launch(80u16, 24u16, "/bin/sh", "").unwrap();
+    let data = String.from_str("exit\r");
+    assert(t.write(data.as_bytes()).unwrap() == data.len());
+    var buf = Vec<u8>.with_capacity(4096usize);
+    for _ in 0usize..200usize {
+        let _ = t.read(buf.ref)! {
+            PtyErr.Closed => return,
+            _ => builtin.control.runtime_abort(),
+        }
+        std.hal.sleep_ns(0u64, 5000000u32);
+    }
+    assert(false);
+}
+
+fn release_session() -> i32 {
+    let t = Transport.launch(80u16, 24u16, "/bin/sh", "").unwrap();
+    t.child.pid
+}
+
+test closing_master_reaps_child {
+    let pid = release_session();
+    -- Linux ECHILD: the caller must not inherit a zombie or a live child.
+    assert(wait_for(pid, WNOHANG) == -10i64);
+}

@@ -1,0 +1,57 @@
+use std.prelude.*;
+
+-- Half-open cell bounds. Differences avoid wrapping at oversized offsets.
+pub struct Rect {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+derive Clone, Copy, Eq, Debug for Rect;
+
+impl Rect {
+    pub pure fn new(x: usize, y: usize, w: usize, h: usize) -> Self {
+        Rect { x: x, y: y, w: w, h: h }
+    }
+
+    pub pure fn contains(self, x: usize, y: usize) -> bool {
+        x >= self.x and y >= self.y and x - self.x < self.w and y - self.y < self.h
+    }
+
+    pub pure fn right(self) -> usize = self.x.saturating_add(self.w);
+    pub pure fn bottom(self) -> usize = self.y.saturating_add(self.h);
+    pub pure fn is_empty(self) -> bool = self.w == 0usize or self.h == 0usize;
+
+    pub pure fn inset(self, n: usize) -> Self {
+        let both = n.saturating_add(n);
+        Self
+            .new(
+                self.x.saturating_add(n.min(self.w)),
+                self.y.saturating_add(n.min(self.h)),
+                self.w.saturating_sub(both),
+                self.h.saturating_sub(both),
+            )
+    }
+
+    pub pure fn intersect(self, rhs: Self) -> Self {
+        let x = self.x.max(rhs.x);
+        let y = self.y.max(rhs.y);
+        Self.new(x, y, self.right().min(rhs.right()).saturating_sub(x), self.bottom().min(rhs.bottom()).saturating_sub(y))
+    }
+}
+
+pub struct Style {
+    pub fg: u32,
+    pub bg: u32,
+    pub bold: bool = false,
+    pub italic: bool = false,
+    pub underline: bool = false,
+    pub reverse: bool = false,
+}
+
+derive Clone, Copy, Eq, Debug for Style;
+
+impl Style {
+    pub pure fn new(fg: u32, bg: u32) -> Self = Style { fg: fg, bg: bg }
+}

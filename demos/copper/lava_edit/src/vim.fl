@@ -1,0 +1,348 @@
+use editing.{Editing, Mode}
+use silver_editor.Selection;
+use state.{Mark, Op, Prefix}
+use std.prelude.*;
+
+fn operator(key: char) -> Op =
+    key match {
+        'd' => .cut,
+        'y' => .copy,
+        'c' => .change,
+        '=' => .align,
+        '>' => .indent,
+        '<' => .outdent,
+        _ => .none,
+    }
+
+fn reverse(kind: char) -> char =
+    kind match {
+        'f' => 'F',
+        'F' => 'f',
+        't' => 'T',
+        _ => 't',
+    }
+
+impl:normal_keys Editing {
+    fn count_arg(*self) -> usize = (self.factor.*.max(1usize) * self.count.*.max(1usize)).min(100000usize);
+
+    fn finish_motion(*self, key: char, start: usize, line: usize) {
+        let op = self.op.*;
+        if op != Op.none {
+            let dest = self.caret();
+            if key == 'j' or key == 'k' or key == 'g' or key == 'G' or key == 'H' or key == 'M' or key == 'L' {
+                self.apply(op, self.line_span(line, self.editor.cursor_line()), true);
+            } else {
+                let inclusive = key == '%' or key == '_' or key == 'e' or key == 'E' or key == 'f' or key == 'F' or key == 't' or key == 'T';
+                let end = dest.max(start);
+                let limit = if inclusive { self.next_byte(end) } else { end }
+                self.apply(op, Selection { anchor: start.min(dest), caret: limit }, false);
+            }
+        }
+        if self.prefix.* != Prefix.add_pair {
+            self.clear_command();
+        }
+    }
+
+    fn motion(*self, key: char, n: usize) -> bool {
+        let start = self.caret();
+        let line = self.editor.cursor_line();
+        if not self.move_key(key, n, self.count.* != 0usize or self.factor.* != 0usize) {
+            self.clear_command();
+            return false;
+        }
+        self.finish_motion(key, start, line);
+        true
+    }
+
+    fn find_move(*self, kind: char, c: char, n: usize) {
+        let start = self.caret();
+        let line = self.editor.cursor_line();
+        if self.find_char(c, kind, n) {
+            self.finish_motion(kind, start, line);
+        }
+    }
+
+    fn mark(*self, key: char, cmd: Prefix) {
+        if cmd != Prefix.mark and (key == '<' or key == '>') {
+            let span? = self.previous_visual.* else { return; }
+            let point = if key == '<' { span.start() } else { span.end() }
+            self.go(point.min(self.editor.byte_len()));
+            if cmd == Prefix.jump_line {
+                self.first_nonblank();
+            }
+            return;
+        }
+        if cmd != Prefix.mark and (key == '\'' or key == '`') {
+            let previous? = self.previous_jump.* else { return; }
+            self.go(previous.min(self.editor.byte_len()));
+            if cmd == Prefix.jump_line {
+                self.first_nonblank();
+            }
+            return;
+        }
+        for i in 0usize..self.marks.len() {
+            continue while self.marks[i].key.* != key;
+            if cmd == Prefix.mark {
+                self.marks[i].at.* = self.editor.position();
+            } else {
+                let target = self.marks[i].at.*;
+                self.go(self.editor.hit(target.line, target.column));
+                if cmd == Prefix.jump_line {
+                    self.first_nonblank();
+                }
+            }
+            return;
+        }
+        if cmd == Prefix.mark {
+            self.marks.push(Mark { key: key, at: self.editor.position() });
+        }
+    }
+
+    fn text_object(*self, key: char, around: bool, n: usize) {
+        let span? = self.object(key, around, n) else { return; }
+        let line = key == 'p' or key == 'i' or key == 'I';
+        if self.visual() {
+            self.mode.* = if line { Mode.visual_line } else { Mode.visual }
+            let _ = self.editor.select(span.anchor, span.caret);
+            if not span.empty() {
+                self.step(.left);
+            }
+        } else {
+            self.apply(self.op.*, span, line);
+        }
+    }
+
+    fn replace_one(*self, key: char, n: usize) {
+        let start = self.editor.selection().start();
+        var value = String.new();
+        if self.visual() {
+            let span = self.visual_range();
+            let _ = self.editor.select(span.start(), span.end());
+            self.mode.* = .normal;
+            let selected = self.editor.selected();
+            var it = selected.as_str().chars();
+            while it.next() is c? do {
+                value.push_char(if c == '\n' or c == '\r' { c } else { key });
+            }
+        } else {
+            for _ in 0usize..n {
+                break while self.caret() == self.end();
+                self.editor.navigate(.right, .selecting = true);
+                value.push_char(key);
+            }
+        }
+        self.put(value.as_str());
+        self.go(start);
+    }
+
+    fn with_prefix(*self, key: char, n: usize) {
+        let prefix = self.prefix.*;
+        self.prefix.* = .none;
+        prefix match {
+            .add_pair => self.surround(key),
+            .remove_pair or .change_pair => self.strip_pair(key, prefix == Prefix.change_pair),
+            .register => {
+                self.reg.* = key;
+                return;
+            },
+            .inner or .around => self.text_object(key, prefix == Prefix.around, n),
+            .mark or .jump or .jump_line => self.mark(key, prefix),
+            .replace => self.replace_one(key, n),
+            .go =>
+                key match {
+                    'g' => {
+                        let _ = self.motion('g', n);
+                    },
+                    'e' or 'E' => {
+                        let start = self.caret();
+                        let line = self.editor.cursor_line();
+                        self.backward_words(key == 'E', true, n);
+                        self.finish_motion(key, start, line);
+                    },
+                    '_' => {
+                        let _ = self.motion(key, n);
+                    },
+                    'J' => self.join_rows(n, false),
+                    'i' => {
+                        self.mark('^', Prefix.jump);
+                        self.mode.* = .insert;
+                    },
+                    'v' => self.reselect(),
+                    '-' or '+' => self.sibling(key == '+'),
+                    'u' or 'U' or '~' or 'c' => {
+                        let operation = key match {
+                            'u' => Op.lower,
+                            'U' => Op.upper,
+                            '~' => Op.invert,
+                            _ => Op.comment,
+                        }
+                        self.operate(operation, n);
+                        return;
+                    },
+                    _ => {},
+                },
+            .find => {
+                self.find_target.* = key;
+                self.find_move(self.find_kind.*, key, n);
+            },
+            .record => {
+                self.bank.recorded.clear();
+                self.bank.recording.* = key;
+            },
+            .replay => {
+                let events = self.bank.shared.playback(key);
+                self.replay(events, n);
+            },
+            .none => {},
+        }
+        if self.prefix.* != Prefix.add_pair {
+            self.clear_command();
+        }
+    }
+
+    fn short_edit(*self, key: char, n: usize) {
+        let op = key match {
+            'x' or 'X' or 'D' => Op.cut,
+            's' or 'S' or 'C' => Op.change,
+            'Y' => Op.copy,
+            _ => Op.invert,
+        }
+        if self.visual() {
+            self.operate(op, n);
+            return;
+        }
+        let row = self.editor.cursor_line();
+        if key == 'S' or key == 'Y' {
+            self.apply(op, self.line_span(row, row + n - 1usize), true);
+            return;
+        }
+        self.op.* = op;
+        let dir = key match {
+            'D' or 'C' => '$',
+            'X' => 'h',
+            _ => 'l',
+        }
+        let _ = self.motion(dir, n);
+    }
+
+    fn start_input(*self, key: char) {
+        if self.mode.* == Mode.visual_block and (key == 'I' or key == 'A') {
+            self.rectangle(Op.none, key == 'A');
+            return;
+        }
+        self.mode.* = if key == 'R' { Mode.replace } else { Mode.insert }
+        key match {
+            'A' => self.step(.end),
+            'a' =>
+                if self.caret() < self.end() {
+                    self.step(.right);
+                },
+            'I' => self.first_nonblank(),
+            'o' or 'O' => self.newline(true, key == 'O'),
+            _ => {},
+        }
+    }
+
+    fn select_word(*self, backward: bool) {
+        let span? = self.object('w', false, 1usize) else { return; }
+        let caret = self.caret();
+        let _ = self.editor.select(span.anchor, span.caret);
+        let text = self.editor.selected();
+        self.go(caret);
+        let _ = self.search(text.as_str(), backward);
+    }
+
+    fn normal(*self, key: char) -> bool {
+        let n = self.count_arg();
+        if self.prefix.* != Prefix.none {
+            self.with_prefix(key, n);
+            return true;
+        }
+        if key >= '0' and key <= '9' and (key != '0' or self.count.* > 0usize) {
+            self.count.* = (self.count.* * 10usize + key.as(usize) - '0'.as(usize)).min(100000usize);
+            return true;
+        }
+        if (key == 'i' or key == 'a') and (self.op.* != Op.none or self.visual()) {
+            self.prefix.* = if key == 'i' { Prefix.inner } else { Prefix.around }
+            return true;
+        }
+        if key == 'S' and self.visual() {
+            self.wait_pair(self.visual_range(), false);
+            return true;
+        }
+        if key == 's' and self.op.* != Op.none {
+            self.op.* match {
+                .copy => self.op.* = .surround,
+                .change => self.prefix.* = .change_pair,
+                .cut => self.prefix.* = .remove_pair,
+                _ => self.clear_command(),
+            }
+            return true;
+        }
+        let op = key match {
+            'c' if self.op.* == Op.comment => Op.comment,
+            'u' if self.op.* == Op.lower => Op.lower,
+            'U' if self.op.* == Op.upper => Op.upper,
+            '~' if self.op.* == Op.invert => Op.invert,
+            _ => operator(key),
+        }
+        if op != Op.none {
+            self.operate(op, n);
+            return true;
+        }
+        let prefix = key match {
+            'g' => Prefix.go,
+            'm' => Prefix.mark,
+            '\'' => Prefix.jump_line,
+            '`' => Prefix.jump,
+            '"' => Prefix.register,
+            'q' => Prefix.record,
+            '@' => Prefix.replay,
+            'f' or 'F' or 't' or 'T' => Prefix.find,
+            'r' => Prefix.replace,
+            _ => Prefix.none,
+        }
+        if prefix != Prefix.none {
+            self.prefix.* = prefix;
+            if prefix == Prefix.find {
+                self.find_kind.* = key;
+            }
+            return true;
+        }
+        key match {
+            ';'
+            or ',' =>
+                if self.find_target.* is c? do {
+                    let kind = self.find_kind.*;
+                    self.find_move(if key == ';' { kind } else { reverse(kind) }, c, n);
+                },
+            'v' or 'V' => self.toggle(if key == 'v' { Mode.visual } else { Mode.visual_line }),
+            'o' or 'O' if self.visual() => self.swap_ends(key == 'O'),
+            'i' or 'a' or 'A' or 'I' or 'o' or 'O' or 'R' => self.start_input(key),
+            'x' or 'X' or 's' or 'S' or 'D' or 'C' or 'Y' or '~' => self.short_edit(key, n),
+            'p' or 'P' => self.paste_clip(key == 'p', n),
+            'J' => self.join_rows(n, true),
+            'u' or 'U' if self.visual() => self.operate(if key == 'u' { Op.lower } else { Op.upper }, n),
+            'u' =>
+                for _ in 0usize..n {
+                    break while not self.undo();
+                },
+            '*' or '#' => self.select_word(key == '#'),
+            '.' => self.repeat_change(),
+            _ => return self.motion(key, n),
+        }
+        self.clear_command();
+        true
+    }
+}
+
+impl:inspection Editing {
+    pub fn list_marks(*self) -> String {
+        var page = String.from_str("Marks    Line   Column\n");
+        for i in 0usize..self.marks.len() {
+            let mark = self.marks[i].*;
+            page.push_str(std.fmt.format("\n  {}      {}      {}", mark.key, mark.at.line + 1usize, mark.at.column + 1usize).as_str());
+        }
+        page
+    }
+}

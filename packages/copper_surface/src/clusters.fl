@@ -1,0 +1,65 @@
+use source_map.scalar_width;
+use std.prelude.*;
+
+fn regional(cp: u32) -> bool = cp >= 0x1f1e6u32 and cp <= 0x1f1ffu32;
+
+fn control(cp: u32) -> bool = cp < 0x20u32 or (cp >= 0x7fu32 and cp <= 0x9fu32);
+
+struct Cluster {
+    head: char,
+    tail: u64,
+    end: u64,
+    span: usize,
+}
+
+-- Tabs advance to four-column stops relative to the start of the text run.
+-- Keep marks, flags, emoji modifiers and joined emoji together. Never allow
+-- control characters, even following a joiner, into the terminal stream.
+fn cluster(text: str, at: u64, col: usize) -> Cluster {
+    let (first, after) = builtin.text.decode_utf8_char(text, at).unwrap();
+    let cp = first.as(u32);
+    if control(cp) {
+        let span = if first == '\t' { 4usize - col % 4usize } else { 1usize }
+        return Cluster { head: ' ', tail: after, end: after, span: span }
+    }
+    let size = scalar_width(first);
+    var pair = regional(cp);
+    var span = if pair { 2usize } else { size.max(1usize) }
+    var pos = after;
+    var joined = false;
+    while pos < text.byte_length() {
+        let (ch, next) = builtin.text.decode_utf8_char(text, pos).unwrap();
+        let code = ch.as(u32);
+        break while control(code);
+        let modifier = code >= 0x1f3fbu32 and code <= 0x1f3ffu32;
+        let mark = scalar_width(ch) == 0usize or code == 0x200du32;
+        break while not joined and not modifier and not mark and not (pair and regional(code));
+        if code == 0xfe0fu32 or code == 0x20e3u32 or modifier or joined {
+            span = 2usize;
+        }
+        pair = false;
+        joined = code == 0x200du32;
+        pos = next;
+    }
+    -- A leading combining mark must not corrupt the preceding cell.
+    let head = if size == 0usize { '◌' } else { first }
+    let tail = if size == 0usize { at } else { after }
+    Cluster { head: head, tail: tail, end: pos, span: span }
+}
+
+pub fn width(text: str) -> usize {
+    var col = 0usize;
+    var at = 0u64;
+    while at < text.byte_length() {
+        let item = cluster(text, at, col);
+        col = col.saturating_add(item.span);
+        at = item.end;
+    }
+    col
+}
+
+-- Return the original offset when it does not identify a scalar.
+pub fn cluster_end(text: str, at: usize) -> usize {
+    return at while at >= text.len() or not text.is_char_boundary(at.as(u64));
+    cluster(text, at.as(u64), 0usize).end.as(usize)
+}

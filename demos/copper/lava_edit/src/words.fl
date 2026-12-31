@@ -1,0 +1,93 @@
+use editing.Editing;
+use objects.{at, class, word_target}
+use silver_editor.cluster_end;
+use state.Op;
+use std.prelude.*;
+
+impl:words Editing {
+    -- Load only the current row and rows actually crossed, including blank
+    -- lines. A count on a long line reuses the same text for every word.
+    fn forward_words(*self, key: char, n: usize) {
+        let last = self.editor.line_count() - 1usize;
+        var row = self.editor.cursor_line();
+        var base = self.start();
+        var line = self.editor.line(row).unwrap();
+        var pos = self.caret() - base;
+        for i in 0usize..n {
+            let changing = self.op.* == Op.change and i + 1usize == n and (key == 'w' or key == 'W');
+            let inside = changing and pos < line.len() and not at(line.as_str(), pos).unwrap().is_whitespace();
+            pos = word_target(line.as_str(), pos, key, changing);
+            if pos < line.len() or inside {
+                continue;
+            }
+            while row < last {
+                row += 1usize;
+                base = self.editor.line_start(row).unwrap();
+                line = self.editor.line(row).unwrap();
+                pos = 0usize;
+                while at(line.as_str(), pos) is c? do {
+                    break while not c.is_whitespace();
+                    pos = cluster_end(line.as_str(), pos);
+                }
+                if pos < line.len() {
+                    if key == 'E' or key == 'e' {
+                        let cat = class(at(line.as_str(), pos).unwrap(), key == 'E');
+                        while true {
+                            let next = cluster_end(line.as_str(), pos);
+                            let c? = at(line.as_str(), next) else { break; }
+                            break while class(c, key == 'E') != cat;
+                            pos = next;
+                        }
+                    }
+                    break;
+                }
+            }
+            break while row == last and pos == line.len();
+        }
+        self.go(base + pos);
+    }
+
+    fn backward_words(*self, big: bool, end: bool, n: usize) {
+        var row = self.editor.cursor_line();
+        var base = self.start();
+        var remaining = n;
+        var targets = Vec<usize>.new();
+        while true {
+            let line = self.editor.line(row).unwrap();
+            let text = line.as_str();
+            let bound = (self.caret() - base).min(text.len());
+            targets.clear();
+            var found = 0usize;
+            var i = 0usize;
+            while i < bound {
+                let kind = class(at(text, i).unwrap(), big);
+                let start = i;
+                var last = i;
+                while i < bound and class(at(text, i).unwrap(), big) == kind {
+                    last = i;
+                    i = cluster_end(text, i);
+                }
+                continue while kind == 0u8;
+                if end and i == bound and bound < text.len() and class(at(text, bound).unwrap(), big) == kind {
+                    continue;
+                }
+                let target = if end { last } else { start }
+                if found < remaining {
+                    targets.push(target);
+                } else {
+                    targets[found % remaining].* = target;
+                }
+                found += 1usize;
+            }
+            if found >= remaining {
+                self.go(base + targets[found % remaining].*);
+                return;
+            }
+            remaining -= found;
+            break while row == 0usize;
+            row -= 1usize;
+            base = self.editor.line_start(row).unwrap();
+        }
+        self.go(0usize);
+    }
+}

@@ -1,0 +1,107 @@
+use completion.{Completions, Item}
+use rank.literal;
+use std.prelude.*;
+
+struct Hit {
+    line: usize,
+    col: usize,
+    start: usize,
+    stop: usize,
+    offset: usize,
+}
+
+derive Clone, Copy for Hit;
+
+impl Hit {
+    fn preview(self, source: str) -> Item {
+        var first = self.offset.saturating_sub(24usize).max(self.start);
+        while source.slice(first.as(u64), self.offset.as(u64)).is_none() {
+            first += 1usize;
+        }
+        var stop = (first + 160usize).min(self.stop);
+        while source.slice(first.as(u64), stop.as(u64)).is_none() {
+            stop -= 1usize;
+        }
+        let snippet = source.slice(first.as(u64), stop.as(u64)).unwrap();
+        Item {
+            value: String.from_str(snippet),
+            badge: String.from_str("hit"),
+            note: std.fmt.format("L{}:{}", self.line, self.col + 1usize),
+            rank: 0usize,
+            offset: self.offset,
+            highlight: self.offset - first,
+        }
+    }
+}
+
+impl Completions {
+    fn hits(*self, query: str, .target: ?usize = null) {
+        return while query.is_empty() or self.source.is_empty();
+        self.query.* = String.from_str(query);
+        let source = self.source.as_str();
+        var sensitive = not self.ignore_case.*;
+        if self.smart_case.* {
+            for ch in query.chars() {
+                if ch != ch.to_ascii_lowercase() {
+                    sensitive = true;
+                    break;
+                }
+            }
+        }
+        -- Keep a rolling batch around the editor's next match. Preserve the
+        -- first batch for a forward wrap without retaining the whole document
+        -- as allocated snippets or rescanning the source.
+        let cap = 256usize;
+        var head = Vec<Hit>.new();
+        var ring = Vec<Hit>.new();
+        var end = 0usize;
+        var offset = 0usize;
+        var line = 0usize;
+        var nearest = target;
+        let backwards = self.mode.* == '?';
+        for text in source.split("\n") {
+            line += 1usize;
+            var from = 0usize;
+            var col = 0usize;
+            while from < text.len() {
+                let at? = literal(text, query, sensitive, from, false, false) else { break; }
+                let index = self.total.*;
+                self.total.* += 1usize;
+                let pos = offset + at;
+                if target.is_none() and (backwards and pos < self.origin.* or not backwards and nearest.is_none() and pos > self.origin.*) {
+                    nearest = index;
+                }
+                let (_, next) = builtin.text.decode_utf8_char(text, at.as(u64)).unwrap();
+                if ring.len() < cap or nearest.is_none() or index < nearest.unwrap() + cap / 2usize {
+                    col += text.slice(from.as(u64), at.as(u64)).unwrap().chars().count();
+                    let hit = Hit { line: line, col: col, start: offset, stop: offset + text.len(), offset: pos };
+                    if ring.len() < cap {
+                        ring.push(hit);
+                        if not backwards {
+                            head.push(hit);
+                        }
+                    } else {
+                        ring[index % cap].* = hit;
+                    }
+                    end = index + 1usize;
+                    col += 1usize;
+                }
+                from = next.as(usize);
+            }
+            offset += text.len() + 1usize;
+        }
+        return while self.total.* == 0usize;
+        if nearest.is_none() and not backwards {
+            for i in 0usize..head.len() {
+                self.items.push(head.get(i).unwrap().preview(source));
+            }
+            return;
+        }
+        let begin = end.saturating_sub(cap);
+        self.batch_start.* = begin;
+        self.index.* = nearest.unwrap_or(self.total.* - 1usize) - begin;
+        for i in begin..end {
+            self.items.push(ring.get(i % cap).unwrap().preview(source));
+        }
+    }
+}

@@ -1,0 +1,727 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use json_kit_neo.{JsonErr, JsonReader, write_bytes, write_json_num, write_json_str}
+use std.prelude.*;
+use std.text.utf8.decode_hex_digit;
+
+pub enum Operation {
+    initialize,
+    definition,
+    references,
+    hover,
+    diagnostic,
+    completion,
+    formatting,
+    document_symbol,
+    shutdown,
+}
+
+derive Clone, Copy, Eq, Debug for Operation;
+
+pub enum ProtocolErr {
+    InvalidJson,
+    InvalidMessage,
+    InvalidPayload,
+}
+
+derive Clone, Copy, Eq, Debug for ProtocolErr;
+
+impl ProtocolErr {
+    pub fn message(self) -> str {
+        self match {
+            .InvalidJson => "Invalid LSP JSON",
+            .InvalidMessage => "Invalid JSON-RPC message",
+            .InvalidPayload => "Invalid LSP response payload",
+        }
+    }
+}
+
+pub struct Position {
+    pub line: usize = 0usize,
+    pub character: usize = 0usize,
+}
+
+derive Clone, Copy, Eq, Debug for Position;
+
+-- A location, diagnostic, completion or edit. Ranges are half-open. For
+-- completions, label is for display and text is the actual insertion.
+-- A diagnostic carries its severity in kind and its source in detail.
+pub struct Item {
+    pub uri: String = String.new(),
+    pub start: Position = Position {},
+    pub end: Position = Position {},
+    pub text: String = String.new(),
+    pub label: String = String.new(),
+    pub detail: String = String.new(),
+    pub kind: usize = 0usize,
+    pub edit: bool = false,
+}
+
+derive Clone for Item;
+
+pub struct Reply {
+    pub id: ?usize = null,
+    pub server_id: ?String = null,
+    pub method: String = String.new(),
+    pub failed: bool = false,
+    pub code: i64 = 0i64,
+    pub message: String = String.new(),
+    pub uri: String = String.new(),
+    pub items: Vec<Item> = Vec<Item>.new(),
+    pub version: ?usize = null,
+    pub pull_diagnostics: bool = false,
+    pub incremental: bool = false,
+    pub save_text: bool = false,
+    pub encoding: String = String.new(),
+    pub incomplete: bool = false,
+    pub configuration_count: usize = 0usize,
+    pub unchanged: bool = false,
+}
+
+derive Clone for Reply;
+
+-- LSP positions count UTF-16 code units. Round partial scalars down, clamp
+-- past-end columns to the line end and treat CRLF as one indivisible break.
+fn units(ch: char) -> usize = if ch.as_u32() > 65535u32 { 2usize } else { 1usize }
+
+pub fn position_at(text: str, byte: usize) -> Position {
+    var pos = Position {};
+    var offset = 0usize;
+    for ch in text.chars() {
+        offset += ch.len_utf8();
+        break while offset > byte;
+        if ch == '\r' and text.byte(offset.as(u64)).unwrap_or(0u8) == 10u8 {
+            continue;
+        }
+        if ch == '\n' or ch == '\r' {
+            pos.line += 1usize;
+            pos.character = 0usize;
+        } else {
+            pos.character += units(ch);
+        }
+    }
+    pos
+}
+
+pub fn byte_at(text: str, pos: Position) -> usize {
+    var line = 0usize;
+    var column = 0usize;
+    var offset = 0usize;
+    for ch in text.chars() {
+        if line == pos.line {
+            break while ch == '\r' or ch == '\n' or column + units(ch) > pos.character;
+            column += units(ch);
+        } else if ch == '\n' or (ch == '\r' and text.byte((offset + 1usize).as(u64)).unwrap_or(0u8) != 10u8) {
+            line += 1usize;
+        }
+        offset += ch.len_utf8();
+    }
+    offset
+}
+
+fn unreserved(b: u8) -> bool {
+    (b >= 65u8 and b <= 90u8)
+        or (b >= 97u8 and b <= 122u8)
+        or (b >= 48u8 and b <= 57u8)
+        or b == 45u8
+        or b == 46u8
+        or b == 95u8
+        or b == 126u8
+        or b == 47u8
+}
+
+pub fn file_uri(absolute: str) -> String {
+    return String.new() while not absolute.starts_with("/") or absolute.contains("\x{00}");
+    var out = String.from_str("file://");
+    let hex = "0123456789ABCDEF";
+    for b in absolute.bytes() {
+        if unreserved(b) {
+            out.push_char(char.from_u32(b.as(u32)).unwrap());
+        } else {
+            out.push_char('%');
+            out.push_char(char.from_u32(hex.byte((b / 16u8).as(u64)).unwrap().as(u32)).unwrap());
+            out.push_char(char.from_u32(hex.byte((b % 16u8).as(u64)).unwrap().as(u32)).unwrap());
+        }
+    }
+    out
+}
+
+pub fn uri_path(uri: str) -> ?String {
+    return null while not uri.slice(0u64, 5u64).unwrap_or("").eq_ignore_ascii_case("file:");
+    let rest = uri.slice(5u64, uri.len().as(u64))?;
+    var i = when {
+        rest.starts_with("///") => 7usize,
+        rest.slice(0u64, 12u64).unwrap_or("").eq_ignore_ascii_case("//localhost/") => 16usize,
+        rest.starts_with("/") and not rest.starts_with("//") => 5usize,
+        else => return null,
+    }
+    var path = Vec<u8>.new();
+    while i < uri.len() {
+        var byte = uri.byte(i.as(u64))?;
+        i += 1usize;
+        return null while byte == 63u8 or byte == 35u8;
+        if byte == 37u8 {
+            let hi = decode_hex_digit(uri.byte(i.as(u64))?)?;
+            let lo = decode_hex_digit(uri.byte((i + 1usize).as(u64))?)?;
+            byte = (hi * 16u32 + lo).as(u8);
+            i += 2usize;
+        }
+        return null while byte == 0u8;
+        path.push(byte);
+    }
+    String.from_utf8_vec(path) match {
+        value! => value,
+        error _ => null,
+    }
+}
+
+-- Write JSON directly into a single UTF-8 buffer. Only fixed syntax is raw.
+-- Every server or editor supplied string goes through the JSON encoder.
+struct Packet {
+    bytes: Vec<u8> = Vec<u8>.new(),
+}
+
+impl Packet {
+    fn raw(*self, value: str) {
+        write_bytes(self.bytes, value)! {
+            _ => builtin.control.runtime_abort(),
+        }
+    }
+
+    fn string(*self, value: str) {
+        write_json_str(self.bytes, value)! {
+            _ => builtin.control.runtime_abort(),
+        }
+    }
+
+    fn number(*self, value: usize) {
+        let unsigned = value.as(u64);
+        write_json_num(self.bytes, unsigned.ref)! {
+            _ => builtin.control.runtime_abort(),
+        }
+    }
+
+    fn start(id: ?usize, method: str) -> Self {
+        var out = Packet {};
+        out.raw("{\"jsonrpc\":\"2.0\"");
+        if id is n? do {
+            out.raw(",\"id\":");
+            out.number(n);
+        }
+        out.raw(",\"method\":");
+        out.string(method);
+        out
+    }
+
+    fn document(*self, uri: str) {
+        self.raw(",\"params\":{\"textDocument\":{\"uri\":");
+        self.string(uri);
+    }
+
+    fn position(*self, pos: Position) {
+        self.raw("{\"line\":");
+        self.number(pos.line);
+        self.raw(",\"character\":");
+        self.number(pos.character);
+        self.raw("}");
+    }
+
+    fn finish(self) -> String {
+        String.from_utf8_vec(self.bytes)! {
+            _ => builtin.control.runtime_abort(),
+        }
+    }
+}
+
+pub fn initialize(id: usize, root_uri: str) -> String {
+    var out = Packet.start(id, "initialize");
+    out.raw(",\"params\":{\"processId\":null,\"rootUri\":");
+    if root_uri.is_empty() {
+        out.raw("null");
+    } else {
+        out.string(root_uri);
+    }
+    out.raw(",\"clientInfo\":{\"name\":\"Lava\"},\"capabilities\":{");
+    out.raw("\"general\":{\"positionEncodings\":[\"utf-16\"]},\"textDocument\":{");
+    out.raw("\"definition\":{\"linkSupport\":true},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},");
+    out.raw("\"completion\":{\"completionItem\":{\"snippetSupport\":false}},");
+    out.raw("\"hover\":{\"contentFormat\":[\"plaintext\",\"markdown\"]},");
+    out.raw("\"publishDiagnostics\":{\"versionSupport\":true},\"diagnostic\":{}}}}}");
+    out.finish()
+}
+
+pub fn initialized() -> String = String.from_str("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+
+pub fn did_open(uri: str, language: str, version: usize, text: str) -> String {
+    var out = Packet.start(null, "textDocument/didOpen");
+    out.document(uri);
+    out.raw(",\"languageId\":");
+    out.string(language);
+    out.raw(",\"version\":");
+    out.number(version);
+    out.raw(",\"text\":");
+    out.string(text);
+    out.raw("}}}");
+    out.finish()
+}
+
+fn change(uri: str, version: usize, text: str, end: ?Position) -> String {
+    var out = Packet.start(null, "textDocument/didChange");
+    out.document(uri);
+    out.raw(",\"version\":");
+    out.number(version);
+    out.raw("},\"contentChanges\":[{");
+    if end is pos? do {
+        out.raw("\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":");
+        out.position(pos);
+        out.raw("},");
+    }
+    out.raw("\"text\":");
+    out.string(text);
+    out.raw("}]}}");
+    out.finish()
+}
+
+pub fn did_change(uri: str, version: usize, text: str) -> String = change(uri, version, text, null);
+
+pub fn did_replace(uri: str, version: usize, previous: str, text: str) -> String = change(uri, version, text, position_at(previous, previous.len()));
+
+fn document_event(method: str, uri: str, text: ?str) -> String {
+    var out = Packet.start(null, method);
+    out.document(uri);
+    out.raw("}");
+    if text is content? do {
+        out.raw(",\"text\":");
+        out.string(content);
+    }
+    out.raw("}}");
+    out.finish()
+}
+
+pub fn did_save(uri: str, .text: ?str = null) -> String = document_event("textDocument/didSave", uri, text);
+pub fn did_close(uri: str) -> String = document_event("textDocument/didClose", uri, null);
+
+pub fn request(id: usize, op: Operation, uri: str, pos: Position) -> String {
+    let method = op match {
+        .initialize => return initialize(id, uri),
+        .shutdown => return shutdown(id),
+        .definition => "textDocument/definition",
+        .references => "textDocument/references",
+        .hover => "textDocument/hover",
+        .completion => "textDocument/completion",
+        .diagnostic => "textDocument/diagnostic",
+        .formatting => "textDocument/formatting",
+        .document_symbol => "textDocument/documentSymbol",
+    }
+    var out = Packet.start(id, method);
+    out.document(uri);
+    out.raw("}");
+    op match {
+        .definition or .references or .hover or .completion => {
+            out.raw(",\"position\":");
+            out.position(pos);
+            if op == Operation.references {
+                out.raw(",\"context\":{\"includeDeclaration\":true}");
+            }
+        },
+        .formatting => out.raw(",\"options\":{\"tabSize\":4,\"insertSpaces\":true}"),
+        _ => {},
+    }
+    out.raw("}}");
+    out.finish()
+}
+
+pub fn shutdown(id: usize) -> String {
+    var out = Packet.start(id, "shutdown");
+    out.raw("}");
+    out.finish()
+}
+
+pub fn exit_notification() -> String = String.from_str("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+
+fn finish_response(out: *Packet, method: str, configuration_count: usize) {
+    if method == "workspace/configuration" {
+        out.raw(",\"result\":[");
+        for i in 0usize..configuration_count {
+            if i > 0usize {
+                out.raw(",");
+            }
+            out.raw("null");
+        }
+        out.raw("]}");
+    } else if method == "workspace/workspaceFolders" {
+        out.raw(",\"result\":[]}");
+    } else if method == "window/showMessageRequest" or method == "window/workDoneProgress/create" or method == "workspace/diagnostic/refresh" {
+        out.raw(",\"result\":null}");
+    } else {
+        out.raw(",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}");
+    }
+}
+
+pub fn respond(id: usize, method: str, .configuration_count: usize = 0usize) -> String {
+    var out = Packet {};
+    out.raw("{\"jsonrpc\":\"2.0\",\"id\":");
+    out.number(id);
+    finish_response(out.ref, method, configuration_count);
+    out.finish()
+}
+
+pub fn respond_string(id: str, method: str, .configuration_count: usize = 0usize) -> String {
+    var out = Packet {};
+    out.raw("{\"jsonrpc\":\"2.0\",\"id\":");
+    out.string(id);
+    finish_response(out.ref, method, configuration_count);
+    out.finish()
+}
+
+-- Keep spans only while decoding. A Reply owns every string it exposes so
+-- the transport can reuse its read buffer immediately after decode returns.
+fn value_span(body: str, reader: *JsonReader) -> &body !JsonErr str {
+    reader.skip_ws();
+    let start = body.len() - reader.remaining();
+    reader.skip_value(0usize, 64usize)!;
+    let end = body.len() - reader.remaining();
+    let span? = body.slice(start.as(u64), end.as(u64)) else { return error JsonErr.SyntaxError; }
+    span
+}
+
+-- The empty slice denotes an absent member. Even JSON "" has two bytes.
+fn field(body: str, name: str) -> &body !JsonErr str {
+    var rd = JsonReader.from_str(body);
+    rd.expect_byte(123u8)!;
+    return "" while rd.try_consume_byte(125u8);
+    var found = "";
+    while true {
+        let key = rd.read_json_str()!;
+        rd.expect_byte(58u8)!;
+        let value = value_span(body, rd.ref)!;
+        if key.equals_str(name) {
+            return error JsonErr.DuplicateField while not found.is_empty();
+            found = value;
+        }
+        break while not rd.try_consume_byte(44u8);
+    }
+    rd.expect_byte(125u8)!;
+    found
+}
+
+fn string_value(value: str) -> !JsonErr String {
+    var reader = JsonReader.from_str(value);
+    reader.read_string()
+}
+
+fn optional_text(value: str) -> !JsonErr String {
+    return String.new() while value.is_empty() or value == "null";
+    string_value(value)
+}
+
+fn integer(value: str) -> !JsonErr i64 {
+    var reader = JsonReader.from_str(value);
+    reader.read_int(i64)
+}
+
+fn natural(value: str) -> !JsonErr usize {
+    let n = integer(value)!;
+    return error JsonErr.NumericOverflow while n < 0i64 or n > 2147483647i64;
+    n.as(usize)
+}
+
+fn read_position(value: str) -> !JsonErr Position {
+    Position {
+        line: natural(field(value, "line")!)!,
+        character: natural(field(value, "character")!)!,
+    }
+}
+
+fn read_range(item: *Item, value: str) -> !JsonErr void {
+    let start = read_position(field(value, "start")!)!;
+    let finish = read_position(field(value, "end")!)!;
+    return error JsonErr.TypeMismatch while start.line > finish.line or (start.line == finish.line and start.character > finish.character);
+    item.start.* = start;
+    item.end.* = finish;
+}
+
+fn location(item: *Item, value: str) -> !JsonErr void {
+    let target = field(value, "targetUri")!;
+    if target.is_empty() {
+        item.uri.* = string_value(field(value, "uri")!)!;
+        read_range(item, field(value, "range")!)!;
+    } else {
+        item.uri.* = string_value(target)!;
+        let selection = field(value, "targetSelectionRange")!;
+        let span = if selection.is_empty() { field(value, "targetRange")! } else { selection }
+        read_range(item, span)!;
+    }
+}
+
+fn markup(body: str) -> !JsonErr String {
+    return String.new() while body == "null" or body.is_empty();
+    return string_value(body) while body.starts_with("\"");
+    if body.starts_with("[") {
+        var result = String.new();
+        var rd = JsonReader.from_str(body);
+        rd.expect_byte(91u8)!;
+        return result while rd.try_consume_byte(93u8);
+        while true {
+            let part = markup(value_span(body, rd.ref)!)!;
+            if not result.is_empty() {
+                result.push_char('\n');
+            }
+            result.push_str(part.as_str());
+            break while not rd.try_consume_byte(44u8);
+        }
+        rd.expect_byte(93u8)!;
+        return result;
+    }
+    string_value(field(body, "value")!)
+}
+
+fn completion(item: *Item, value: str) -> !JsonErr void {
+    item.label.* = string_value(field(value, "label")!)!;
+    item.detail.* = optional_text(field(value, "detail")!)!;
+    let edit = field(value, "textEdit")!;
+    if not edit.is_empty() and edit != "null" {
+        let span = field(edit, "range")!;
+        let range = if span.is_empty() { field(edit, "replace")! } else { span }
+        read_range(item, range)!;
+        item.text.* = string_value(field(edit, "newText")!)!;
+        item.edit.* = true;
+    } else {
+        let insert = field(value, "insertText")!;
+        if insert.is_empty() or insert == "null" {
+            item.text.* = String.from_str(item.label.as_str());
+        } else {
+            item.text.* = string_value(insert)!;
+        }
+    }
+}
+
+fn decode_item(rows: *Vec<Item>, body: str, op: Operation) -> !JsonErr void {
+    var item = Item {};
+    let category = field(body, if op == Operation.diagnostic { "severity" } else { "kind" })!;
+    if not category.is_empty() and category != "null" {
+        item.kind = natural(category)!;
+    }
+    op match {
+        .definition or .references => location(item.ref, body)!,
+        .diagnostic => {
+            read_range(item.ref, field(body, "range")!)!;
+            item.text = string_value(field(body, "message")!)!;
+            item.detail = optional_text(field(body, "source")!)!;
+        },
+        .formatting => {
+            read_range(item.ref, field(body, "range")!)!;
+            item.text = string_value(field(body, "newText")!)!;
+            item.edit = true;
+        },
+        .completion => completion(item.ref, body)!,
+        .document_symbol => {
+            item.text = string_value(field(body, "name")!)!;
+            item.detail = optional_text(field(body, "detail")!)!;
+            let target = field(body, "location")!;
+            if not target.is_empty() {
+                location(item.ref, target)!;
+            } else {
+                let selection = field(body, "selectionRange")!;
+                let span = if selection.is_empty() { field(body, "range")! } else { selection }
+                read_range(item.ref, span)!;
+            }
+        },
+        _ => return error JsonErr.TypeMismatch,
+    }
+    rows.push(item);
+    if op == Operation.document_symbol {
+        let children = field(body, "children")!;
+        if not children.is_empty() and children != "null" {
+            decode_items(rows, children, op)!;
+        }
+    }
+}
+
+fn decode_items(rows: *Vec<Item>, body: str, op: Operation) -> !JsonErr void {
+    var rd = JsonReader.from_str(body);
+    rd.expect_byte(91u8)!;
+    return while rd.try_consume_byte(93u8);
+    while true {
+        let one = value_span(body, rd.ref)!;
+        decode_item(rows, one, op)!;
+        break while not rd.try_consume_byte(44u8);
+    }
+    rd.expect_byte(93u8)!;
+}
+
+fn capabilities(reply: *Reply, result: str) -> !JsonErr void {
+    let caps = field(result, "capabilities")!;
+    let diag = field(caps, "diagnosticProvider")!;
+    reply.pull_diagnostics.* = diag.starts_with("{") or diag == "true";
+    let sync = field(caps, "textDocumentSync")!;
+    if sync.starts_with("{") {
+        let saved = field(sync, "save")!;
+        if saved.starts_with("{") {
+            reply.save_text.* = field(saved, "includeText")! == "true";
+        }
+    }
+    let mode = if sync.starts_with("{") { field(sync, "change")! } else { sync }
+    reply.incremental.* = mode == "2";
+    reply.encoding.* = optional_text(field(caps, "positionEncoding")!)!;
+}
+
+fn result_payload(reply: *Reply, result: str, op: Operation) -> !JsonErr void {
+    if result == "null" {
+        return error JsonErr.TypeMismatch while op == Operation.initialize;
+        return;
+    }
+    op match {
+        .initialize => capabilities(reply, result)!,
+        .shutdown => return error JsonErr.TypeMismatch,
+        .definition => {
+            if result.starts_with("{") {
+                decode_item(reply.items, result, op)!;
+            } else {
+                decode_items(reply.items, result, op)!;
+            }
+        },
+        .hover => {
+            let contents = field(result, "contents")!;
+            return error JsonErr.MissingField while contents.is_empty();
+            reply.message.* = markup(contents)!;
+        },
+        .completion => {
+            if result.starts_with("{") {
+                reply.incomplete.* = field(result, "isIncomplete")! == "true";
+                decode_items(reply.items, field(result, "items")!, op)!;
+            } else {
+                decode_items(reply.items, result, op)!;
+            }
+        },
+        .diagnostic => {
+            let kind = optional_text(field(result, "kind")!)!;
+            reply.unchanged.* = kind.equals_str("unchanged");
+            if not reply.unchanged.* {
+                decode_items(reply.items, field(result, "items")!, op)!;
+            }
+        },
+        _ => decode_items(reply.items, result, op)!,
+    }
+}
+
+fn server_payload(reply: *Reply, params: str) -> !JsonErr void {
+    if reply.method.equals_str("textDocument/publishDiagnostics") {
+        reply.uri.* = string_value(field(params, "uri")!)!;
+        let version = field(params, "version")!;
+        if not version.is_empty() and version != "null" {
+            reply.version.* = natural(version)!;
+        }
+        decode_items(reply.items, field(params, "diagnostics")!, Operation.diagnostic)!;
+    } else if reply.method.equals_str("workspace/configuration") {
+        let list = field(params, "items")!;
+        var rd = JsonReader.from_str(list);
+        rd.expect_byte(91u8)!;
+        return while rd.try_consume_byte(93u8);
+        while true {
+            rd.skip_value(0usize, 64usize)!;
+            reply.configuration_count.* += 1usize;
+            break while not rd.try_consume_byte(44u8);
+        }
+        rd.expect_byte(93u8)!;
+    } else if
+        reply.method.equals_str("window/showMessage")
+            or reply.method.equals_str("window/logMessage")
+            or reply.method.equals_str("window/showMessageRequest")
+    {
+        reply.message.* = string_value(field(params, "message")!)!;
+    }
+}
+
+-- A single pass over the envelope identifies responses, notifications and
+-- server-initiated requests regardless of member order. No result is decoded
+-- as the pending operation until this distinction has been established.
+struct Envelope {
+    version: str = "",
+    id: str = "",
+    method: str = "",
+    params: str = "",
+    result: str = "",
+    failure: str = "",
+}
+
+derive Clone, Copy for Envelope;
+
+fn assign(slot: *str, value: str) -> !JsonErr void {
+    return error JsonErr.DuplicateField while not slot.*.is_empty();
+    slot.* = value;
+}
+
+fn envelope(body: str) -> &body !JsonErr Envelope {
+    var msg = Envelope {};
+    var rd = JsonReader.from_str(body);
+    rd.expect_byte(123u8)!;
+    if not rd.try_consume_byte(125u8) {
+        while true {
+            let key = rd.read_json_str()!;
+            rd.expect_byte(58u8)!;
+            let value = value_span(body, rd.ref)!;
+            key.as_str() match {
+                "jsonrpc" => assign(msg.version.ref, value)!,
+                "id" => assign(msg.id.ref, value)!,
+                "method" => assign(msg.method.ref, value)!,
+                "params" => assign(msg.params.ref, value)!,
+                "result" => assign(msg.result.ref, value)!,
+                "error" => assign(msg.failure.ref, value)!,
+                _ => {},
+            }
+            break while not rd.try_consume_byte(44u8);
+        }
+        rd.expect_byte(125u8)!;
+    }
+    rd.expect_eof()!;
+    msg
+}
+
+fn parse_message(msg: Envelope) -> !JsonErr Reply {
+    let version = string_value(msg.version)!;
+    return error JsonErr.TypeMismatch while not version.equals_str("2.0");
+    var reply = Reply {};
+    if msg.id.starts_with("\"") {
+        reply.server_id = string_value(msg.id)!;
+    } else if not msg.id.is_empty() and msg.id != "null" {
+        reply.id = natural(msg.id)!;
+    }
+    if not msg.method.is_empty() {
+        return error JsonErr.TypeMismatch while not msg.result.is_empty() or not msg.failure.is_empty() or msg.id == "null";
+        reply.method = string_value(msg.method)!;
+        return error JsonErr.TypeMismatch while reply.method.is_empty();
+    } else {
+        return error JsonErr.TypeMismatch while msg.id.is_empty() or msg.result.is_empty() == msg.failure.is_empty();
+        if not msg.failure.is_empty() {
+            reply.failed = true;
+            reply.message = string_value(field(msg.failure, "message")!)!;
+            reply.code = integer(field(msg.failure, "code")!)!;
+        } else {
+            return error JsonErr.TypeMismatch while msg.id == "null";
+        }
+    }
+    reply
+}
+
+pub fn decode(body: str, op: Operation, .expected_id: ?usize = null) -> !ProtocolErr Reply {
+    let msg = envelope(body)! {
+        _ => return error ProtocolErr.InvalidJson,
+    }
+    var reply = parse_message(msg)! {
+        _ => return error ProtocolErr.InvalidMessage,
+    }
+    if not reply.method.is_empty() {
+        server_payload(reply.ref, msg.params)! {
+            _ => return error ProtocolErr.InvalidPayload,
+        }
+    } else if not reply.failed {
+        if expected_id is pending? do {
+            return reply while reply.id != pending;
+        }
+        result_payload(reply.ref, msg.result, op)! {
+            _ => return error ProtocolErr.InvalidPayload,
+        }
+    }
+    reply
+}

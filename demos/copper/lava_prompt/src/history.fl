@@ -1,0 +1,76 @@
+use std.prelude.*;
+
+struct History {
+    entries: Vec<String> = Vec<String>.new(),
+    cursor: ?usize = null,
+    draft: String = String.new(),
+}
+
+impl History {
+    fn bonus(*self, name: str) -> usize {
+        var n = self.entries.len();
+        while n > 0usize {
+            n -= 1usize;
+            let saved = self.entries[n].as_str();
+            let (verb, _) = saved.split_once(" ").unwrap_or((saved, ""));
+            return 300usize - (self.entries.len() - n) while name == saved or name == verb;
+        }
+        0usize
+    }
+
+    fn record(*self, value: str) {
+        return while value.is_empty();
+        for i in 0usize..self.entries.len() {
+            if self.entries[i].equals_str(value) {
+                let _ = self.entries.remove(i);
+                break;
+            }
+        }
+        if self.entries.len() >= 100usize {
+            let _ = self.entries.remove(0usize);
+        }
+        self.entries.push(String.from_str(value));
+        self.cursor.* = null;
+    }
+
+    fn hint(*self, current: str) -> &self str {
+        return "" while current.is_empty();
+        var i = self.entries.len();
+        while i != 0usize {
+            i -= 1usize;
+            let past = self.entries[i].as_str();
+            if past.len() > current.len() and past.starts_with(current) {
+                return past.slice(current.byte_length(), past.byte_length()).unwrap();
+            }
+        }
+        ""
+    }
+
+    fn step(*self, current: str, older: bool) -> ?String {
+        let total = self.entries.len();
+        return null while total == 0usize;
+        if self.cursor.is_none() {
+            return null while not older;
+            self.draft.* = String.from_str(current);
+        }
+        var i = self.cursor.*.unwrap_or(total);
+        while (older and i > 0usize) or (not older and i + 1usize < total) {
+            i = if older { i - 1usize } else { i + 1usize }
+            let entry = self.entries[i].as_str();
+            continue while entry == current;
+            let prefix? = entry.slice(0u64, self.draft.len().as(u64)) else { continue; }
+            continue while not prefix.eq_ignore_ascii_case(self.draft.as_str());
+            self.cursor.* = i;
+            return String.from_str(entry);
+        }
+        if not older {
+            self.cursor.* = null;
+            return String.from_str(self.draft.as_str());
+        }
+        if self.cursor.is_none() {
+            self.cursor.* = total - 1usize;
+            return String.from_str(self.entries[total - 1usize].as_str());
+        }
+        null
+    }
+}

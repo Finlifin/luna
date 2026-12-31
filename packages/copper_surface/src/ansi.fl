@@ -1,0 +1,77 @@
+use geometry.Style;
+use std.mem.AllocErr;
+use std.prelude.*;
+
+fn number(out: *String<.A = A, .allocator = alloc>, value: usize) -> !AllocErr void
+where
+    use std.mem.alloc_binding,
+    outcomes out.grow_effect(alloc),
+{
+    var scale = 1usize;
+    while scale <= value / 10usize {
+        scale *= 10usize;
+    }
+    while scale > 0usize {
+        out.try_push_char(char.from_u32('0'.as(u32) + (value / scale % 10usize).as(u32)).unwrap())!;
+        scale /= 10usize;
+    }
+}
+
+fn csi(out: *String<.A = A, .allocator = alloc>) -> !AllocErr void
+where
+    use std.mem.alloc_binding,
+    outcomes out.grow_effect(alloc),
+{
+    out.try_push_char(char.from_u32(27u32).unwrap())!;
+    out.try_push_char('[')!;
+}
+
+fn position(out: *String<.A = A, .allocator = alloc>, x: usize, y: usize) -> !AllocErr void
+where
+    use std.mem.alloc_binding,
+    outcomes out.grow_effect(alloc),
+{
+    csi(out)!;
+    number(out, y + 1usize)!;
+    out.try_push_char(';')!;
+    number(out, x + 1usize)!;
+    out.try_push_char('H')!;
+}
+
+fn rgb(out: *String<.A = A, .allocator = alloc>, color: u32) -> !AllocErr void
+where
+    use std.mem.alloc_binding,
+    outcomes out.grow_effect(alloc),
+{
+    number(out, color'bitvec[16..24].as(usize))!;
+    out.try_push_char(';')!;
+    number(out, color'bitvec[8..16].as(usize))!;
+    out.try_push_char(';')!;
+    number(out, color'bitvec[0..8].as(usize))!;
+}
+
+fn set_style(out: *String<.A = A, .allocator = alloc>, style: Style) -> !AllocErr void
+where
+    use std.mem.alloc_binding,
+    outcomes out.grow_effect(alloc),
+{
+    csi(out)!;
+    out.try_push_char('0')!;
+    if style.bold {
+        out.try_push_str(";1")!;
+    }
+    if style.italic {
+        out.try_push_str(";3")!;
+    }
+    if style.underline {
+        out.try_push_str(";4")!;
+    }
+    if style.reverse {
+        out.try_push_str(";7")!;
+    }
+    out.try_push_str(";38;2;")!;
+    rgb(out, style.fg)!;
+    out.try_push_str(";48;2;")!;
+    rgb(out, style.bg)!;
+    out.try_push_char('m')!;
+}

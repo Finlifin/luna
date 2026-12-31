@@ -1,0 +1,108 @@
+use editing.Editing;
+use objects.{at, pair}
+use silver_editor.{Selection, cluster_end}
+use std.prelude.*;
+
+fn escaped(text: str, offset: usize) -> bool {
+    var i = offset;
+    while i > 0usize and text.byte((i - 1usize).as(u64)) == 92u8 {
+        i -= 1usize;
+    }
+    (offset - i) % 2usize == 1usize
+}
+
+fn quotes(line: str, offset: usize, delimiter: char) -> ?Selection {
+    var left: ?usize = null;
+    var i = 0usize;
+    while at(line, i) is c? do {
+        if c == delimiter and not escaped(line, i) {
+            if left is open? do {
+                if offset <= i {
+                    return Selection { anchor: open, caret: i + 1usize }
+                }
+                left = null;
+            } else {
+                left = i;
+            }
+        }
+        i = cluster_end(line, i);
+    }
+    null
+}
+
+impl:delimiters Editing {
+    -- Delimiters in pair() are ASCII. Scan one row at a time, skipping
+    -- escaped bytes and never treating UTF-8 tails as delimiters.
+    fn enclosing_open(*self, offset: usize, open: char, close: char, level: usize) -> ?usize {
+        var row = self.editor.cursor_line();
+        var depth = level;
+        while true {
+            let base = self.editor.line_start(row).unwrap();
+            let text = self.editor.line(row).unwrap();
+            let line = text.as_str();
+            var i = (offset + 1usize - base).min(line.len());
+            while i > 0usize {
+                i -= 1usize;
+                let b = line.byte(i.as(u64)).unwrap();
+                continue while (b != open.as(u8) and b != close.as(u8)) or escaped(line, i);
+                if b == open.as(u8) {
+                    depth -= 1usize;
+                    return base + i while depth == 0usize;
+                } else if base + i != offset {
+                    depth += 1usize;
+                }
+            }
+            break while row == 0usize;
+            row -= 1usize;
+        }
+        null
+    }
+
+    fn closing(*self, start: usize, open: char, close: char) -> ?usize {
+        let first = self.editor.position_at(start).unwrap().line;
+        var depth = 0usize;
+        for row in first..self.editor.line_count() {
+            let base = self.editor.line_start(row).unwrap();
+            let text = self.editor.line(row).unwrap();
+            let line = text.as_str();
+            for i in start.saturating_sub(base)..line.len() {
+                let b = line.byte(i.as(u64)).unwrap();
+                continue while (b != open.as(u8) and b != close.as(u8)) or escaped(line, i);
+                if b == open.as(u8) {
+                    depth += 1usize;
+                } else {
+                    depth -= 1usize;
+                    return base + i while depth == 0usize;
+                }
+            }
+        }
+        null
+    }
+
+    fn pair_span(*self, offset: usize, key: char, around: bool, level: usize) -> ?Selection {
+        let (a, b)? = pair(key) else { return null; }
+        let base = self.start();
+        let trim = if around { 0usize } else { 1usize }
+        if a == b {
+            let line = self.editor.line(self.editor.cursor_line()).unwrap();
+            let span? = quotes(line.as_str(), offset - base, a) else { return null; }
+            return Selection { anchor: base + span.anchor + trim, caret: base + span.caret - trim }
+        }
+        let open = self.enclosing_open(offset, a, b, level) match {
+            p? => p,
+            null => {
+                return null while level > 1usize;
+                let line = self.editor.line(self.editor.cursor_line()).unwrap();
+                var i = offset - base;
+                while at(line.as_str(), i) is c? do {
+                    break while c == a and not escaped(line.as_str(), i);
+                    i = cluster_end(line.as_str(), i);
+                }
+                return null while i == line.len();
+                base + i
+            },
+        }
+        let close? = self.closing(open, a, b) else { return null; }
+        Selection { anchor: open + trim, caret: close + 1usize - trim }
+    }
+}

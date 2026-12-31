@@ -427,24 +427,8 @@ function findRealLunaBinary() {
     fs.accessSync(explicit, fs.constants.X_OK);
     return explicit;
   }
-  const candidates = [
-    path.join(REPO_ROOT, "target", "cargo", "release", "luna"),
-    path.join(REPO_ROOT, "target", "release", "luna"),
-    path.join(REPO_ROOT, "target", "cargo", "debug", "luna"),
-    path.join(REPO_ROOT, "target", "debug", "luna"),
-    "/tmp/luna-dev-002/target/release/luna",
-    "/tmp/luna-dev-002/target/debug/luna",
-  ].filter(Boolean);
-
-  for (const candidate of candidates) {
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      return candidate;
-    } catch (_) {
-      // continue
-    }
-  }
-  return null;
+  const ext = require(path.join(EXT_ROOT, "src", "extension.js"));
+  return ext.resolveLunaBinary(EXT_ROOT, "", ext.resolveSysroot(EXT_ROOT, ""));
 }
 
 async function testLiveLunaRoundtripIfAvailable() {
@@ -456,9 +440,10 @@ async function testLiveLunaRoundtripIfAvailable() {
     return;
   }
 
-  console.log(`[smoke_test] testing live luna lsp: ${lunaBin}`);
   const { LspClient } = require(path.join(EXT_ROOT, "src", "lsp_client.js"));
   const { resolveServerArguments } = require(path.join(EXT_ROOT, "src", "extension.js"));
+  const args = resolveServerArguments(lunaBin, path.join(REPO_ROOT, "library"));
+  console.log("[smoke_test] testing live server:", lunaBin, ...args);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vscode-flurry-smoke-"));
   const filePath = path.join(tmpDir, "main.fl");
   const unformatted = "--- Compute square.\npub fn   square(x: i32) -> i32 {\n    x * x\n}\n";
@@ -467,7 +452,7 @@ async function testLiveLunaRoundtripIfAvailable() {
 
   const client = new LspClient({
     command: lunaBin,
-    args: resolveServerArguments(lunaBin, path.join(REPO_ROOT, "library"), []),
+    args,
     cwd: tmpDir,
     logger: (line) => console.error(line),
   });
@@ -513,6 +498,13 @@ async function testLiveLunaRoundtripIfAvailable() {
       textDocument: { uri: fileUri },
     });
     assert.ok(Array.isArray(symbols) && symbols.some((s) => s.name === "square"));
+
+    const result = await client.sendRequest("textDocument/completion", {
+      textDocument: { uri: fileUri },
+      position: { line: 2, character: 4 },
+    });
+    const items = Array.isArray(result) ? result : result.items;
+    assert.ok(items.some((item) => item.label === "square"), "missing local function completion");
 
     // Rapid burst of 20 didChanges followed immediately by textDocument/formatting must respond fast!
     const tBurst = Date.now();

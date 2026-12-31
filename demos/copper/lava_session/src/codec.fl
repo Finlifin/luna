@@ -1,0 +1,152 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use model.{RECENT_LIMIT, Session, SessionErr}
+use std.prelude.*;
+
+-- Length-prefixed UTF-8 paths preserve tabs, spaces, and newlines.
+const LEGACY_HEADER: str = "COPPER-LAVA-1\n";
+const HEADER: str = "COPPER-LAVA-2\n";
+const MAX_LAYOUT: usize = 262144usize;
+const MAX_ENTRIES: usize = 16384usize;
+const MAX_BYTES: usize = 8usize * 1024usize * 1024usize;
+
+fn put_number(out: *String, n: usize) {
+    out.push_str(std.fmt.format("{}:", n).as_str());
+}
+
+fn valid_path(path: str) -> bool = not path.is_empty() and path.len() < 4096usize and not path.contains("\x{00}");
+
+fn put_path(out: *String, path: str) -> !SessionErr void {
+    return error SessionErr.InvalidData while not valid_path(path);
+    put_number(out, path.len());
+    out.push_str(path);
+    return error SessionErr.InvalidData while out.len() > MAX_BYTES;
+}
+
+fn put_locations(out: *String, paths: *Vec<String>, lines: *Vec<usize>, columns: *Vec<usize>) -> !SessionErr void {
+    let count = paths.len();
+    return error SessionErr.InvalidData while count > MAX_ENTRIES or count != lines.len() or count != columns.len();
+    put_number(out, count);
+    for i in 0usize..count {
+        -- Positions are zero-based, but their one-based UI labels must fit.
+        return error SessionErr.InvalidData while lines[i].* == usize.MAX or columns[i].* == usize.MAX;
+        put_number(out, lines[i].*);
+        put_number(out, columns[i].*);
+        put_path(out, paths[i].as_str())!;
+    }
+}
+
+struct Decoder {
+    input: str,
+    offset: usize,
+}
+
+impl Decoder {
+    fn number(*self) -> ?usize {
+        let start = self.offset.*;
+        var value = 0usize;
+        while self.offset.* < self.input.*.len() {
+            let byte = self.input.*.byte(self.offset.*.as(u64))?;
+            self.offset.* += 1usize;
+            if byte == 58u8 {
+                return null while self.offset.* == start + 1usize;
+                return value;
+            }
+            return null while byte < 48u8 or byte > 57u8;
+            value = value.checked_mul(10usize)?.checked_add((byte - 48u8).as(usize))?;
+        }
+        null
+    }
+
+    fn path(*self) -> ?String {
+        let len = self.number()?;
+        let start = self.offset.*;
+        let stop = start.checked_add(len)?;
+        let name = self.input.*.slice(start.as(u64), stop.as(u64))?;
+        return null while not valid_path(name);
+        self.offset.* = stop;
+        String.from_str(name)
+    }
+
+    fn locations(*self, paths: *Vec<String>, lines: *Vec<usize>, columns: *Vec<usize>) -> ?usize {
+        let count = self.number()?;
+        return null while count > MAX_ENTRIES;
+        for _ in 0usize..count {
+            let line = self.number()?;
+            let column = self.number()?;
+            return null while line == usize.MAX or column == usize.MAX;
+            lines.push(line);
+            columns.push(column);
+            paths.push(self.path()?);
+        }
+        count
+    }
+}
+
+impl:snapshot Session {
+    fn encode(*self) -> !SessionErr String {
+        return error SessionErr.InvalidData while self.selected.* >= self.files.len().max(1usize) or self.recent.len() > RECENT_LIMIT;
+        var out = String.from_str(HEADER);
+        put_path(out.ref, self.workspace.as_str())!;
+        put_number(out.ref, self.theme.*);
+        put_number(out.ref, self.zen.*.select(1usize, 0usize));
+        put_number(out.ref, self.selected.*);
+        put_locations(out.ref, self.files, self.lines, self.columns)!;
+        put_locations(out.ref, self.bookmarks, self.bookmark_lines, self.bookmark_columns)!;
+        put_number(out.ref, self.recent.len());
+        for i in 0usize..self.recent.len() {
+            put_path(out.ref, self.recent[i].as_str())!;
+        }
+        return error SessionErr.InvalidData while self.active_mark.* >= self.bookmarks.len().max(1usize) or self.layout.len() > MAX_LAYOUT;
+        return error SessionErr.InvalidData while self.mark_scratch.len() != self.bookmarks.len();
+        for i in 0usize..self.mark_scratch.len() {
+            put_number(out.ref, self.mark_scratch[i].*.select(1usize, 0usize));
+        }
+        put_number(out.ref, self.active_mark.*);
+        put_number(out.ref, self.layout.len());
+        for i in 0usize..self.layout.len() {
+            put_number(out.ref, self.layout[i].*);
+        }
+        return error SessionErr.InvalidData while out.len() > MAX_BYTES;
+        out
+    }
+
+    -- Decode into a new model. The caller commits it only after EOF.
+    fn decode(*self, data: str) -> ?Session {
+        let legacy = data.starts_with(LEGACY_HEADER);
+        return null while data.len() > MAX_BYTES or not (legacy or data.starts_with(HEADER));
+        var cursor = Decoder { input: data, offset: if legacy { LEGACY_HEADER.len() } else { HEADER.len() } }
+        let workspace = cursor.path()?;
+        return null while not workspace.equals_str(self.workspace.as_str());
+        var next = Session.at(workspace.as_str(), self.root.as_str());
+        next.theme = cursor.number()?;
+        let zen = cursor.number()?;
+        return null while zen > 1usize;
+        next.zen = zen == 1usize;
+        next.selected = cursor.number()?;
+        let count = cursor.locations(next.files.ref, next.lines.ref, next.columns.ref)?;
+        return null while next.selected >= count.max(1usize);
+        let _ = cursor.locations(next.bookmarks.ref, next.bookmark_lines.ref, next.bookmark_columns.ref)?;
+        let recent_count = cursor.number()?;
+        return null while recent_count > RECENT_LIMIT;
+        for _ in 0usize..recent_count {
+            next.recent.push(cursor.path()?);
+        }
+        for _ in 0usize..next.bookmarks.len() {
+            let scratch = if legacy { 0usize } else { cursor.number()? }
+            return null while scratch > 1usize;
+            next.mark_scratch.push(scratch == 1usize);
+        }
+        if not legacy {
+            next.active_mark = cursor.number()?;
+            return null while next.active_mark >= next.bookmarks.len().max(1usize);
+            let len = cursor.number()?;
+            return null while len > MAX_LAYOUT;
+            for _ in 0usize..len {
+                next.layout.push(cursor.number()?);
+            }
+        }
+        return null while cursor.offset != data.len();
+        next
+    }
+}

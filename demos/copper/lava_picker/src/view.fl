@@ -1,0 +1,396 @@
+use actions.{Operation, caption}
+use catalog.{Item, ReadErr, SOURCE_LIMIT, children, read_text}
+use copper_surface.{Rect, Screen, Style, cluster_end, width}
+use copper_ui.{Theme, VirtualWindow}
+use orderless.{literal, matches_at, smart}
+use picker.{MAX_HITS, Mode, Picker}
+use std.prelude.*;
+
+fn footer(screen: *Screen, area: Rect, text: str, style: Style) {
+    return while area.is_empty();
+    let y = area.bottom() - 1usize;
+    screen.fill(Rect.new(area.x, y, area.w, 1usize), style);
+    screen.text(area.x + 1usize, y, area.w - 1usize, text, style);
+}
+
+fn frame(screen: *Screen, area: Rect, title: str, theme: Theme) -> Rect {
+    screen.fill(area, theme.base);
+    return area while area.w < 4usize or area.h < 3usize;
+    screen.border(area, Style.new(theme.accent.fg, theme.base.bg));
+    screen.text(area.x + 2usize, area.y, area.w - 3usize, title, theme.accent);
+    area.inset(1usize)
+}
+
+-- Project matched bytes onto complete grapheme clusters. Keep tab stops
+-- relative to the original label even when highlighting just one cluster.
+fn label(screen: *Screen, area: Rect, text: str, query: str, grep: bool, tone: Style) {
+    screen.text(area.x, area.y, area.w, text, tone);
+    return while query.is_empty() or area.is_empty();
+    let marks = matches_at(text, query, grep);
+    var hit = tone;
+    hit.underline = true;
+    hit.bold = true;
+    var i = 0usize;
+    var offset = 0usize;
+    while i < text.len() and offset < area.w {
+        let end = cluster_end(text, i);
+        let part = text.slice(i.as(u64), end.as(u64)).unwrap();
+        let span = if part == "\t" { 4usize - offset % 4usize } else { width(part) }
+        break while offset + span > area.w;
+        for j in i..end {
+            if marks[j].* {
+                screen.text(area.x + offset, area.y, span, part, hit);
+                break;
+            }
+        }
+        i = end;
+        offset += span;
+    }
+}
+
+-- Keep the matching text visible in narrow panes. This cuts only at
+-- cluster boundaries, including when a wide glyph straddles the edge.
+fn show_match(screen: *Screen, area: Rect, text: str, query: str, tone: Style, start: usize) {
+    let tail = text.slice(start.as(u64), text.byte_length()).unwrap();
+    let offset? = literal(tail, query, smart(query)) else {
+        label(screen, area, text, query, true, tone);
+        return;
+    }
+    let stop = start + offset.as(usize);
+    var left = 0usize;
+    var columns = width(text.slice(0u64, stop.as(u64)).unwrap());
+    if columns + width(query) > area.w and area.w > 2usize {
+        let limit = (area.w - 1usize).saturating_sub(width(query)).min(area.w / 3usize);
+        while left < stop and columns > limit {
+            let next = cluster_end(text, left);
+            break while next > stop;
+            let part = text.slice(left.as(u64), next.as(u64)).unwrap();
+            columns = columns.saturating_sub(width(part));
+            left = next;
+        }
+    }
+    let prefix = if left > 0usize { 1usize } else { 0usize }
+    if prefix > 0usize {
+        screen.text(area.x, area.y, 1usize, "…", tone);
+    }
+    let rect = Rect.new(area.x + prefix, area.y, area.w - prefix, 1usize);
+    label(screen, rect, text.slice(left.as(u64), text.byte_length()).unwrap(), query, true, tone);
+}
+
+fn row(screen: *Screen, area: Rect, item: *Item, active: bool, tree: bool, theme: Theme, query: str, grep: bool) {
+    return while area.is_empty();
+    let dir = item.folder.*;
+    let tone = if active { theme.focus } else { theme.base }
+    let mut_marker = if active { tone } else { Style.new(theme.accent.fg, tone.bg) }
+    let prefix = when {
+        item.marked.* => "* ",
+        dir and tree and item.expanded.* => "▾ ",
+        dir => "▸ ",
+        active => "› ",
+        else => "  ",
+    }
+    if active {
+        screen.fill(area, tone);
+    }
+    let indent = if tree { (item.depth.* * 2usize).min(area.w / 2usize) } else { 0usize }
+    let x = area.x + indent;
+    let w = area.w - indent;
+    screen.text(x, area.y, w, prefix, mut_marker);
+    let annotation = item.annotation.as_str();
+    let span = width(annotation);
+    let extra = if span > 0usize and w >= 14usize and not tree { span.min(w / 2usize) + 2usize } else { 0usize }
+    let main = if dir { mut_marker } else { tone }
+    let rect = Rect.new(x + 2usize, area.y, w.saturating_sub(extra + 2usize), 1usize);
+    if grep {
+        show_match(screen, rect, item.label.as_str(), query, main, item.snippet_at.*);
+    } else {
+        label(screen, rect, item.label.as_str(), query, false, main);
+    }
+    if extra > 0usize {
+        let note = Rect.new(area.right() - extra + 1usize, area.y, extra - 2usize, 1usize);
+        label(screen, note, annotation, query, false, if active { tone } else { theme.muted });
+    }
+}
+
+fn preview_style(text: str, theme: Theme) -> Style {
+    let s = text.trim_start();
+    when {
+        s.starts_with("#") or s.starts_with("--") or s.starts_with("//") => theme.muted,
+        s.starts_with("pub ")
+            or s.starts_with("fn ")
+            or s.starts_with("impl ")
+            or s.starts_with("use ")
+            or s.starts_with("▸ ") => Style.new(theme.accent.fg, theme.base.bg),
+        else => theme.base,
+    }
+}
+
+impl:paint Picker {
+    pub fn preview_text(*self, text: str)
+    where
+        outcomes modify(self) and kill(self.preview) and read(text) and heap_effect()
+    {
+        return while self.mode.* != Mode.list;
+        let index? = self.selected() else { return; }
+        self.dual_list.* = true;
+        self.cached.* = index;
+        self.preview.clear();
+        self.preview_first.* = 0usize;
+        for row in text.lines() {
+            let end = row.floor_char_boundary(row.byte_length().min(2048u64));
+            self.preview.push(String.from_str(row.slice(0u64, end).unwrap()));
+            break while self.preview.len() >= 120usize;
+        }
+    }
+
+    fn load_preview(*self, index: usize) {
+        return while self.cached.* == index;
+        -- Neighboring grep hits usually point into the same source window.
+        -- Retain that window while there is enough context on both sides.
+        if self.mode.* == Mode.grep {
+            if self.cached.* is previous? do {
+                let row = self.items[index].line.*;
+                let first = self.preview_first.*;
+                let context = self.rows.*.min(32usize);
+                if
+                    row >= first
+                        and (first == 0usize or row >= first + context)
+                        and row + context < first + self.preview.len()
+                        and self.items[index].path.equals_str(self.items[previous].path.as_str())
+                {
+                    self.cached.* = index;
+                    return;
+                }
+            }
+        }
+        self.preview.clear();
+        self.cached.* = index;
+        self.preview_first.* = 0usize;
+        if self.mode.* == Mode.list {
+            let text = String.from_str(self.details[index].as_str());
+            self.preview_text(text.as_str());
+            return;
+        }
+        let path = String.from_str(self.items[index].path.as_str());
+        if self.items[index].folder.* {
+            let items = children(path.as_str(), self.hidden.*, false, 0usize, 120usize)! {
+                _ => {
+                    self.preview.push(String.from_str("Cannot read directory"));
+                    return;
+                },
+            }
+            for i in 0usize..items.len() {
+                let icon = if items[i].folder.* { "▸ " } else { "  " }
+                self.preview.push(std.fmt.format("{}{}", icon, items[i].label.as_str()));
+            }
+            return;
+        }
+        let line = self.items[index].line.*;
+        let limit = if self.mode.* == Mode.grep { SOURCE_LIMIT } else { 8192usize }
+        let body = read_text(path.as_str(), limit)! {
+            ReadErr.Binary => {
+                let summary = std.fmt.format("Binary file  {}", self.items[index].annotation.as_str());
+                self.preview.push(summary);
+                return;
+            },
+            ReadErr.Unreadable => {
+                self.preview.push(String.from_str("Cannot read file"));
+                return;
+            },
+        }
+        self.preview_first.* = line.saturating_sub(50usize);
+        var n = 0usize;
+        for part in body.as_str().lines() {
+            if n >= self.preview_first.* {
+                var start = 0u64;
+                if part.byte_length() > 2048u64 and self.mode.* == Mode.grep {
+                    let query = self.line.text.as_str().trim();
+                    if literal(part, query, smart(query)) is at? do {
+                        start = part.floor_char_boundary(at.saturating_sub(64u64));
+                    }
+                }
+                let end = part.floor_char_boundary(part.byte_length().min(start + 2048u64));
+                self.preview.push(String.from_str(part.slice(start, end).unwrap()));
+            }
+            n += 1usize;
+            break while self.preview.len() == 120usize;
+        }
+    }
+
+    fn show_preview(*self, screen: *Screen, area: Rect, theme: Theme) {
+        let index? = self.selected() else {
+            let _ = frame(screen, area, " Preview ", theme);
+            return;
+        }
+        self.load_preview(index);
+        let name = if self.mode.* == Mode.list {
+            self.items[index].label.as_str()
+        } else {
+            std.path.Path.new(self.items[index].path.as_str()).file_name().unwrap_or("")
+        }
+        let title = std.fmt.format(" Preview · {} ", name);
+        let body = frame(screen, area, title.as_str(), theme);
+        var focus = self.items[index].line.*.saturating_sub(self.preview_first.*);
+        var contextual = false;
+        if self.mode.* == Mode.list {
+            for i in 0usize..self.preview.len() {
+                if self.preview[i].starts_with(">> ") {
+                    focus = i;
+                    contextual = true;
+                    break;
+                }
+            }
+        }
+        let win = VirtualWindow.new(self.preview.len(), body.h, focus.saturating_sub(body.h / 2usize));
+        if win.total == 0usize {
+            screen.text(body.x, body.y, body.w, " (empty)", theme.muted);
+        }
+        for i in win.first..win.end() {
+            let y = body.y + i - win.first;
+            let text = self.preview[i].as_str();
+            let hit = (self.mode.* == Mode.grep or contextual) and i == focus;
+            let style = if hit { theme.focus } else { preview_style(text, theme) }
+            if hit {
+                screen.fill(Rect.new(body.x, y, body.w, 1usize), style);
+            }
+            let query = if hit { self.line.text.as_str().trim() } else { "" }
+            let numbered = self.mode.* == Mode.grep and body.w >= 18usize;
+            let gutter = if numbered { 6usize } else { 0usize }
+            if numbered {
+                let num = std.fmt.format("{}", self.preview_first.* + i + 1usize);
+                let left = (gutter - 1usize).saturating_sub(num.len());
+                screen.text(body.x + left, y, gutter - 1usize, num.as_str(), if hit { style } else { theme.muted });
+            }
+            let rect = Rect.new(body.x + gutter, y, body.w - gutter, 1usize);
+            if contextual {
+                label(screen, rect, text, query, false, style);
+            } else if hit {
+                show_match(screen, rect, text, query, style, 0usize);
+            } else {
+                screen.text(rect.x, rect.y, rect.w, text, style);
+            }
+        }
+    }
+
+    fn show_parent(*self, screen: *Screen, area: Rect, theme: Theme) {
+        let body = frame(screen, area, " Parent ", theme);
+        var center = 0usize;
+        for i in 0usize..self.siblings.len() {
+            if self.siblings[i].path.equals_str(self.root.as_str()) {
+                center = i;
+                break;
+            }
+        }
+        let win = VirtualWindow.new(self.siblings.len(), body.h, center.saturating_sub(body.h / 2usize));
+        for i in win.first..win.end() {
+            let y = body.y + i - win.first;
+            let it = self.siblings.get_ref(i).unwrap();
+            let active = it.path.equals_str(self.root.as_str());
+            row(screen, Rect.new(body.x, y, body.w, 1usize), it, active, true, theme, "", false);
+        }
+    }
+
+    fn candidates(*self, screen: *Screen, body: Rect, theme: Theme) {
+        self.list_x.* = body.x;
+        self.list_y.* = body.y;
+        self.list_w.* = body.w;
+        self.rows.* = body.h;
+        let n = self.count();
+        let win = VirtualWindow.new(n, body.h, self.cursor.*.saturating_sub(body.h / 2usize));
+        self.first.* = win.first;
+        return while body.is_empty();
+        if n == 0usize {
+            let hint = when {
+                self.pending() => " Searching…",
+                self.mode.* == Mode.grep and self.line.text.is_empty() => " Type a search term",
+                self.line.text.is_empty() => " (empty)",
+                else => " No matches",
+            }
+            screen.text(body.x, body.y, body.w, hint, theme.muted);
+            return;
+        }
+        let tree = self.mode.* == Mode.tree;
+        for i in win.first..win.end() {
+            let item = self.items.get_ref(self.hits[i].index.*).unwrap();
+            let y = body.y + i - win.first;
+            let query = if self.operation.* == Operation.idle { self.line.text.as_str().trim() } else { "" }
+            row(screen, Rect.new(body.x, y, body.w, 1usize), item, i == self.cursor.*, tree, theme, query, self.mode.* == Mode.grep);
+        }
+    }
+
+    fn picker_panel(*self, screen: *Screen, area: Rect, theme: Theme) {
+        let n = self.count();
+        let current = (self.cursor.* + 1usize).min(n);
+        let status = when {
+            self.pending() => " …",
+            self.mode.* == Mode.grep and n == MAX_HITS => "+",
+            else => "",
+        }
+        let title = if self.operation.* != Operation.idle {
+            std.fmt.format(" {} ", caption(self.operation.*))
+        } else {
+            std.fmt.format(" {}  {}/{}{} ", self.title.as_str(), current, n, status)
+        }
+        var body = frame(screen, area, title.as_str(), theme);
+        let filter =
+            self.operation.* != Operation.idle
+                or self.filtering.*
+                or self.mode.* == Mode.list
+                or self.mode.* == Mode.grep
+                or self.mode.* == Mode.files;
+        if body.h > 0usize and filter {
+            let gutter = if body.w >= 3usize { 2usize } else { 0usize }
+            screen.text(body.x, body.y, gutter, "❯ ", Style.new(theme.accent.fg, theme.base.bg));
+            self.line.paint(screen, Rect.new(body.x + gutter, body.y, body.w - gutter, 1usize), theme, "");
+            body.h -= 1usize;
+            body.y += 1usize;
+        }
+        self.candidates(screen, body, theme);
+    }
+
+    pub fn draw(*self, screen: *Screen, area: Rect, theme: Theme)
+    where
+        outcomes modify(self) and kill(self.preview) and screen.paint_effect() and io_effect()
+    {
+        let view = area.intersect(Rect.new(0usize, 0usize, screen.width(), screen.height()));
+        self.rows.* = 0usize;
+        return while view.is_empty();
+        if self.mode.* == Mode.tree {
+            var panel = view;
+            if not self.warning.is_empty() and panel.h >= 4usize {
+                footer(screen, panel, self.warning.as_str(), theme.accent);
+                panel.h -= 1usize;
+            }
+            self.picker_panel(screen, panel, theme);
+            return;
+        }
+        if self.mode.* == Mode.list and not self.dual_list.* {
+            let rows = (self.count() + 3usize).min(13usize).max(4usize).min(view.h);
+            self.picker_panel(screen, Rect.new(view.x, view.bottom() - rows, view.w, rows), theme);
+            return;
+        }
+        let ranger = self.mode.* == Mode.directory;
+        let margin = if ranger or view.w < 60usize or view.h < 12usize { 0usize } else { 2usize }
+        var panel = view.inset(margin);
+        let help = when {
+            not self.warning.is_empty() => self.warning.as_str(),
+            ranger => self.root.as_str(),
+            self.mode.* == Mode.list => "↑↓ select   ↵ accept   esc cancel",
+            else => "↑↓ select   ↵ open   C-q quickfix   esc cancel",
+        }
+        if panel.h >= 6usize {
+            footer(screen, panel, help, theme.accent);
+            panel.h -= 1usize;
+        }
+        let dual = panel.w >= 54usize and not self.single.*;
+        let left = if dual and ranger and panel.w >= 72usize { panel.w / 5usize } else { 0usize }
+        let right = if dual { panel.w * 42usize / 100usize } else { 0usize }
+        if left > 0usize {
+            self.show_parent(screen, Rect.new(panel.x, panel.y, left, panel.h), theme);
+        }
+        self.picker_panel(screen, Rect.new(panel.x + left, panel.y, panel.w - left - right, panel.h), theme);
+        if right > 0usize {
+            self.show_preview(screen, Rect.new(panel.right() - right, panel.y, right, panel.h), theme);
+        }
+    }
+}

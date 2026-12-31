@@ -1,0 +1,176 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_surface.{Rect, Screen, Style, width}
+use lava_core.{Kernel, KeyHint}
+use palette.Palette;
+use std.prelude.*;
+
+-- Lava's popup fills columns top to bottom. The same grid describes each
+-- row's paint bounds and its mouse target, including a sparse last column.
+struct Grid {
+    frame: Rect,
+    items: Rect,
+    cols: usize,
+    capacity: usize,
+}
+
+derive Clone, Copy for Grid;
+
+impl Grid {
+    fn fit(body: Rect, count: usize) -> Self {
+        if body.is_empty() or count == 0usize {
+            let empty = Rect.new(body.x, body.y, 0usize, 0usize);
+            return Self { frame: empty, items: empty, cols: 1usize, capacity: 0usize }
+        }
+        let cols = when {
+            count >= 12usize and body.w >= 120usize => 4usize,
+            count >= 6usize and body.w >= 90usize => 3usize,
+            count >= 3usize and body.w >= 60usize => 2usize,
+            else => 1usize,
+        }
+        let margin = if body.w >= 32usize { 1usize } else { 0usize }
+        let framed = body.h >= 5usize and body.w >= 20usize;
+        let rim = if framed { 1usize } else { 0usize }
+        let header = if body.h >= 2usize { 1usize } else { 0usize }
+        let rows = (count.min(30usize) + cols - 1usize) / cols;
+        let h = body.h.min(rows + header + rim * 2usize);
+        let frame = Rect.new(body.x + margin, body.bottom() - h, body.w - margin * 2usize, h);
+        let inside = frame.inset(rim);
+        let items = Rect.new(inside.x + rim, inside.y + header, inside.w - rim * 2usize, inside.h - header);
+        Self { frame: frame, items: items, cols: cols, capacity: (items.h * cols).min(30usize) }
+    }
+
+    fn cell(self, slot: usize) -> Rect {
+        let col = slot / self.items.h;
+        let left = self.items.w * col / self.cols;
+        let right = self.items.w * (col + 1usize) / self.cols;
+        let gap = if col + 1usize < self.cols { 1usize } else { 0usize }
+        Rect.new(self.items.x + left, self.items.y + slot % self.items.h, right - left - gap, 1usize)
+    }
+}
+
+-- Capture the visible keymap once per chord. No registry traversal on
+-- redraw, paging or resize. The body passed to draw excludes the echo row.
+pub struct WhichKey {
+    hints: Vec<KeyHint>,
+    title: String,
+    grid: Grid,
+    first: usize = 0usize,
+}
+
+impl WhichKey {
+    pub fn new() -> Self {
+        Self { hints: Vec<KeyHint>.new(), title: String.new(), grid: Grid.fit(Rect.new(0usize, 0usize, 0usize, 0usize), 0usize) }
+    }
+
+    pub fn open(*self, registry: *Kernel, prefix: str) {
+        self.hints.* = registry.which(prefix);
+        let group = registry.group(prefix);
+        let dash = if prefix.ends_with("-") { "" } else { "-" }
+        var title = std.fmt.format("Which-Key ({}{})", prefix, dash);
+        if not group.is_empty() {
+            title.push_str("  ·  ");
+            title.push_str(group.as_str());
+        }
+        self.title.* = title;
+        self.first.* = 0usize;
+        self.grid.* = Grid.fit(Rect.new(0usize, 0usize, 0usize, 0usize), 0usize);
+    }
+
+    pub fn turn(*self, forward: bool) {
+        let cap = self.grid.capacity.*;
+        let count = self.hints.len();
+        return while cap == 0usize or count <= cap;
+        self.first.* = when {
+            forward and self.first.* + cap < count => self.first.* + cap,
+            forward => 0usize,
+            self.first.* == 0usize => (count - 1usize) / cap * cap,
+            else => self.first.* - cap,
+        }
+    }
+
+    pub fn contains(*self, x: usize, y: usize) -> bool = self.grid.frame.*.contains(x, y);
+
+    pub fn hit(*self, x: usize, y: usize) -> ?usize {
+        let grid = self.grid.*;
+        return null while not grid.items.contains(x, y);
+        let first = self.first.*;
+        for i in first..(first + grid.capacity).min(self.hints.len()) {
+            return i while grid.cell(i - first).contains(x, y);
+        }
+        null
+    }
+
+    pub fn key(*self, index: usize) -> &self str {
+        let hint? = self.hints.get_ref(index) else { return ""; }
+        hint.key.as_str()
+    }
+
+    pub fn draw(*self, screen: *Screen, body: Rect, p: Palette)
+    where
+        outcomes modify(self) and screen.paint_effect() and heap_effect(),
+    {
+        let area = body.intersect(Rect.new(0usize, 0usize, screen.width(), screen.height()));
+        let count = self.hints.len();
+        let g = Grid.fit(area, count);
+        self.grid.* = g;
+        let cap = g.capacity;
+        return while count == 0usize or cap == 0usize or area.is_empty();
+        -- After resize keep the previous page's first choice in view.
+        let page = self.first.* / cap;
+        self.first.* = page * cap;
+        let pages = 1usize + (count - 1usize) / cap;
+        screen.fill(g.frame, p.panel);
+        if g.items.x > g.frame.x {
+            screen.border(g.frame, Style.new(p.border.fg, p.panel.bg));
+        }
+        if g.items.y > g.frame.y {
+            let y = g.items.y - 1usize;
+            let muted = Style.new(p.muted.fg, p.panel.bg);
+            let note = when {
+                pages == 1usize => String.new(),
+                g.items.w >= 52usize => std.fmt.format("Shift+Tab / Tab  {}/{}", page + 1usize, pages),
+                else => std.fmt.format("{}/{}", page + 1usize, pages),
+            }
+            let n = note.len().min(g.items.w);
+            let w = g.items.w.saturating_sub(n + 1usize);
+            let heading = Style { fg: p.accent.fg, bg: p.panel.bg, bold: true }
+            screen.text(g.items.x, y, w, self.title.as_str(), heading);
+            screen.text(g.items.right() - n, y, n, note.as_str(), muted);
+        }
+        for i in self.first.*..(self.first.* + cap).min(count) {
+            let cell = g.cell(i - self.first.*);
+            draw_hint(screen, cell, p, self.hints[i]);
+        }
+    }
+}
+
+fn draw_hint(screen: *Screen, cell: Rect, p: Palette, hint: *KeyHint) {
+    let key = hint.key.as_str();
+    let span = width(key);
+    let muted = Style.new(p.muted.fg, p.panel.bg);
+    let bold = Style { fg: p.keyword, bg: p.panel.bg, bold: true }
+    screen.text(cell.x, cell.y, cell.w, key, bold);
+    return while span >= cell.w;
+    let arrow = if cell.w - span >= 8usize { " -> " } else { " " }
+    screen.text(cell.x + span, cell.y, cell.w - span, arrow, muted);
+    var x = cell.x + span + arrow.len();
+    let label = hint.label.as_str();
+    let measured = width(label);
+    let style = if hint.group.* { Style.new(p.accent.fg, p.panel.bg) } else { p.panel }
+    if hint.group.* and x < cell.right() {
+        screen.text(x, cell.y, 1usize, "+", style);
+        x += 1usize;
+    }
+    let room = cell.right() - x;
+    let clipped = measured > room and room != 0usize;
+    screen.text(x, cell.y, if clipped { room - 1usize } else { room }, label, style);
+    if clipped {
+        screen.text(cell.right() - 1usize, cell.y, 1usize, "…", muted);
+    } else if hint.group.* and room >= measured + 4usize {
+        let suffix = std.fmt.format(" ({})", hint.count.*);
+        if room >= measured + suffix.len() {
+            screen.text(x + measured, cell.y, suffix.len(), suffix.as_str(), muted);
+        }
+    }
+}

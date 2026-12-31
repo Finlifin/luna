@@ -1,0 +1,125 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use async_rt.{LocalRuntime, sleep_ns}
+use chain.{ControlChain, render_dirty}
+use copper_runtime.{SpringState, WidgetEvent}
+use std.prelude.*;
+
+async effect send_later();
+
+test delayed_actions_interrupt_alarm {
+    var runtime = LocalRuntime.new_virtual();
+    var input = ControlChain.new(3usize);
+    let q = input.ref;
+    q.post(WidgetEvent.action(1u32))! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let result =
+        (do {
+            let producer = send_later()#;
+            let message = q.debounced(10000000u64)#;
+            producer.await;
+            message
+        }# {
+            async send_later() => {
+                sleep_ns(5000000u64)#;
+                q.post(WidgetEvent.action(2u32))! {
+                    _ => builtin.control.runtime_abort(),
+                }
+            },
+        })
+            .use(runtime.ref);
+    assert(result matches .action(2u32));
+    assert(runtime.now_ns() == 15000000u64);
+    assert(runtime.snapshot().active_tasks() == 0usize);
+    assert(runtime.snapshot().timers_active() == 0usize);
+}
+
+test reverse_mid_flight {
+    var runtime = LocalRuntime.new_virtual();
+    var input = ControlChain.new(3usize);
+    let q = input.ref;
+    var spring = SpringState.at_rest(0.0f32);
+    let state = spring.ref;
+    var frames = 0usize;
+    let counter = frames.ref;
+    (do {
+        let producer = send_later()#;
+        let result = q.spring(state, 1.0f32)#;
+        producer.await;
+        assert(result matches .action(5u32)?);
+        assert(counter.* == 3usize);
+        assert(state.pos() > 0.0f32 and state.pos() < 1.0f32);
+        assert(state.vel() > 0.0f32);
+        let ended = q.spring(state, 0.0f32)#;
+        assert(ended.is_none());
+    }# {
+        async send_later() => {
+            sleep_ns(50000000u64)#;
+            q.post(WidgetEvent.action(5u32))! {
+                _ => builtin.control.runtime_abort(),
+            }
+        },
+        render_dirty(_value) => {
+            counter.* += 1usize;
+        },
+    })
+        .use(runtime.ref);
+    assert(frames > 3usize);
+    assert(spring.pos() == 0.0f32 and spring.vel() == 0.0f32);
+    assert(runtime.snapshot().active_tasks() == 0usize);
+    assert(runtime.snapshot().timers_active() == 0usize);
+}
+
+async effect run_child();
+async effect run_parent();
+
+struct Probe {
+    log: *u32,
+    digit: u32,
+}
+
+impl Drop for Probe {
+    fn drop(*self) {
+        self.log.*.* = self.log.*.* * 10u32 + self.digit.*;
+    }
+}
+
+test unmount_cancels_nested_work_before_return {
+    var runtime = LocalRuntime.new_virtual();
+    var input = ControlChain.new(2usize);
+    let q = input.ref;
+    var log = 0u32;
+    let trace = log.ref;
+    (do {
+        let producer = send_later()#;
+        let parent = run_parent()#;
+        let result = q.interrupt<void>(parent)#;
+        assert(result matches .right(.unmount));
+        assert(trace.* == 21u32);
+        producer.await;
+    }# {
+        async send_later() => {
+            sleep_ns(5000000u64)#;
+            q.post(WidgetEvent.unmount)! {
+                _ => builtin.control.runtime_abort(),
+            }
+        },
+        async run_parent() => {
+            let _parent = Probe { log: trace, digit: 1u32 }
+            let _ = do {
+                let task = run_child()#;
+                task.await;
+            }# {
+                async run_child() => {
+                    let _child = Probe { log: trace, digit: 2u32 }
+                    sleep_ns(50000000u64)#;
+                },
+            }
+        },
+    })
+        .use(runtime.ref);
+    assert(log == 21u32 and runtime.now_ns() == 5000000u64);
+    assert(runtime.snapshot().active_tasks() == 0usize);
+    assert(runtime.snapshot().timers_active() == 0usize);
+}

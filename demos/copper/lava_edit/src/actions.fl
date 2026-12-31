@@ -1,0 +1,447 @@
+use editing.{Editing, Mode}
+use objects.pair;
+use register.Clip;
+use silver_editor.{LineEdit, Selection}
+use state.{Block, Op}
+use std.prelude.*;
+use typing.leading;
+
+fn without_ending(text: str) -> &text str {
+    let n = if text.ends_with("\r\n") {
+        2u64
+    } else if text.ends_with("\n") {
+        1u64
+    } else {
+        0u64
+    }
+    text.slice(0u64, text.byte_length() - n).unwrap()
+}
+
+fn repeated(text: str, separator: str, n: usize) -> String {
+    var result = String.new();
+    for i in 0usize..n {
+        if i != 0usize {
+            result.push_str(separator);
+        }
+        result.push_str(text);
+    }
+    result
+}
+
+fn convert(text: str, op: Op) -> String {
+    var output = String.new();
+    var it = text.chars();
+    while it.next() is ch? do {
+        let upper = op == Op.upper or (op == Op.invert and ch == ch.to_ascii_lowercase());
+        if upper {
+            var letters = ch.to_uppercase();
+            for c in letters {
+                output.push_char(c);
+            }
+        } else {
+            var letters = ch.to_lowercase();
+            for c in letters {
+                output.push_char(c);
+            }
+        }
+    }
+    output
+}
+
+impl:operators Editing {
+    fn reselect(*self) {
+        let old? = self.previous_visual.* else { return; }
+        let len = self.editor.byte_len();
+        if self.editor.select(old.anchor.min(len), old.caret.min(len)) {
+            self.mode.* = self.previous_mode.*;
+            self.block_end.* = self.previous_end.*;
+        }
+    }
+
+    fn swap_ends(*self, horizontal: bool) {
+        let sel = self.editor.selection();
+        if horizontal and self.mode.* == Mode.visual_block {
+            let a = self.editor.position_at(sel.anchor).unwrap();
+            let b = self.editor.position();
+            let left = self.editor.hit(a.line, b.column);
+            let right = self.editor.hit(b.line, a.column);
+            let _ = self.editor.select(left, right);
+        } else {
+            let _ = self.editor.select(sel.caret, sel.anchor);
+        }
+    }
+
+    fn toggle(*self, target: Mode) {
+        if self.mode.* == target {
+            self.escape();
+            return;
+        }
+        self.mode.* = target;
+        self.block_end.* = false;
+    }
+
+    fn block(*self) -> Block {
+        let sel = self.editor.selection();
+        let b = self.editor.position();
+        let _ = self.editor.move_to(sel.anchor, false);
+        let a = self.editor.position();
+        let _ = self.editor.select(sel.anchor, sel.caret);
+        Block {
+            top: a.line.min(b.line),
+            bottom: a.line.max(b.line),
+            left: a.column.min(b.column),
+            right: a.column.max(b.column),
+            to_end: self.block_end.*,
+        }
+    }
+
+    fn line_span(*self, start: usize, finish: usize) -> Selection =
+        Selection {
+            anchor: self.editor.line_start(start.min(finish)).unwrap(),
+            caret: self.editor.line_start(start.max(finish) + 1usize).unwrap_or(self.editor.byte_len()),
+        }
+
+    -- Visual endpoints are inclusive. Convert to half-open rope ranges only
+    -- when executing the operator, preserving the active caret for rendering.
+    fn visual_range(*self) -> Selection {
+        let sel = self.editor.selection();
+        if self.mode.* == Mode.visual_line {
+            let b = self.block();
+            return self.line_span(b.top, b.bottom);
+        }
+        Selection { anchor: sel.start(), caret: self.next_byte(sel.end()) }
+    }
+
+    -- Export the same inclusive Vim span as yank without moving the caret.
+    pub fn selection_text(*self) -> String
+    where
+        outcomes modify(self) and kill(self.editor.display_buffer()) and heap_effect()
+    {
+        return self.editor.selected() while not self.visual();
+        if self.mode.* != Mode.visual_block {
+            let span = self.visual_range();
+            return self.editor.slice(span.start(), span.end()).unwrap_or(String.new());
+        }
+        let block = self.block();
+        var text = String.new();
+        for row in block.top..=block.bottom {
+            let start = self.editor.hit(row, block.left);
+            let right = if block.to_end { usize.MAX } else { block.right.saturating_add(1usize) }
+            let end = self.editor.hit(row, right);
+            if row != block.top {
+                text.push_char('\n');
+            }
+            if self.editor.slice(start, end) is value? do {
+                text.push_str(value.as_str());
+            }
+        }
+        text
+    }
+
+    fn apply(*self, op: Op, span: Selection, line: bool) {
+        if op == Op.surround {
+            self.wait_pair(span, false);
+            return;
+        }
+        self.mode.* = .normal;
+        let _ = self.editor.select(span.start(), span.end());
+        let start = span.start();
+        op match {
+            .copy or .cut or .change => {
+                let copied = self.editor.selected();
+                self.bank.shared.save(self.reg.*, copied.as_str(), line, false, op == Op.copy);
+                if op == Op.copy {
+                    self.go(start);
+                    return;
+                }
+                if line and op == Op.cut {
+                    self.editor.edit_lines(.remove)! {
+                        _ => builtin.control.runtime_abort(),
+                    }
+                    self.first_nonblank();
+                    return;
+                }
+                if line and copied.as_str().ends_with("\n") {
+                    self.put(self.editor.line_ending());
+                    self.go(start);
+                } else {
+                    self.put("");
+                }
+                if op == Op.change {
+                    if line {
+                        self.put(leading(copied.as_str()));
+                    }
+                    self.mode.* = .insert;
+                }
+            },
+            .lower or .upper or .invert => {
+                let text = convert(self.editor.selected().as_str(), op);
+                self.put(text.as_str());
+                if op != Op.invert {
+                    self.go(start);
+                }
+            },
+            .align => self.align_range(),
+            .indent or .outdent or .comment => {
+                let edit = op match {
+                    .indent => LineEdit.indent,
+                    .outdent => LineEdit.outdent,
+                    _ => LineEdit.toggle_comment,
+                }
+                self.editor.edit_lines(edit)! {
+                    _ => builtin.control.runtime_abort(),
+                }
+                self.go(self.editor.selection().start());
+                self.first_nonblank();
+            },
+            .surround or .none => {},
+        }
+    }
+
+    fn rectangle(*self, op: Op, append: bool) {
+        let block = self.block();
+        self.mode.* = .normal;
+        var spans = Vec<Selection>.new();
+        var copied = String.new();
+        for row in block.top..(block.bottom + 1usize) {
+            let left = self.editor.hit(row, block.left);
+            let eol = self.editor.hit(row, usize.MAX);
+            let last = self.editor.hit(row, block.right);
+            let right = if block.to_end or last == eol { eol } else { self.next_byte(last) }
+            spans.push(Selection { anchor: left, caret: right });
+            let _ = self.editor.select(left, right);
+            if row != block.top {
+                copied.push_str("\n");
+            }
+            copied.push_str(self.editor.selected().as_str());
+        }
+        if op != Op.none {
+            self.bank.shared.save(self.reg.*, copied.as_str(), false, true, op == Op.copy);
+        }
+        if op == Op.change or op == Op.cut {
+            self.editor.replace_ranges(spans.as_slice(), "")! {
+                _ => builtin.control.runtime_abort(),
+            }
+        }
+        self.go(if append { spans[0usize].caret.* } else { spans[0usize].anchor.* });
+        if op == Op.none or op == Op.change {
+            var target = block;
+            target.to_end = append and block.to_end;
+            self.block_insert.* = target;
+            self.mode.* = .insert;
+        }
+    }
+
+    fn operate(*self, op: Op, n: usize) {
+        let row = self.editor.cursor_line();
+        when {
+            self.mode.* == Mode.visual_block and (op == Op.copy or op == Op.cut or op == Op.change) => self.rectangle(op, false),
+            self.visual() => self.apply(op, self.visual_range(), self.mode.* == Mode.visual_line),
+            self.op.* == op => self.apply(op, self.line_span(row, row + n - 1usize), true),
+            self.op.* == Op.none => {
+                self.op.* = op;
+                self.factor.* = self.count.*;
+                self.count.* = 0usize;
+                return;
+            },
+            else => {},
+        }
+        self.clear_command();
+    }
+
+    fn block_paste(*self, text: str, after: bool, count: usize) {
+        if after and self.caret() < self.end() {
+            self.step(.right);
+        }
+        let pos = self.editor.position();
+        var row = pos.line;
+        var start = 0u64;
+        while start <= text.byte_length() {
+            let suffix = text.slice(start, text.byte_length()).unwrap();
+            let n = suffix.find("\n").unwrap_or(suffix.byte_length());
+            if row >= self.editor.line_count() {
+                self.step(.last);
+                self.put(self.editor.line_ending());
+            }
+            self.go(self.editor.hit(row, pos.column));
+            let col = self.editor.position().column;
+            var piece = String.new();
+            for _ in col..pos.column {
+                piece.push_char(' ');
+            }
+            for _ in 0usize..count {
+                piece.push_str(suffix.slice(0u64, n).unwrap());
+            }
+            self.put(piece.as_str());
+            start += n + 1u64;
+            row += 1usize;
+        }
+        self.go(self.editor.hit(pos.line, pos.column));
+    }
+
+    fn visual_paste(*self, clip: Clip, overwrite: bool, n: usize) {
+        let line = self.mode.* == Mode.visual_line;
+        let bounds = self.block();
+        if self.mode.* == Mode.visual_block {
+            self.reg.* = if overwrite { '"' } else { '_' }
+            self.rectangle(Op.cut, false);
+            let text = clip.text.as_str();
+            if clip.block {
+                self.block_paste(text, false, n);
+            } else {
+                var inserts = Vec<Selection>.new();
+                for row in bounds.top..(bounds.bottom + 1usize) {
+                    let at = self.editor.hit(row, bounds.left);
+                    inserts.push(Selection { anchor: at, caret: at });
+                }
+                let clean = if clip.line { without_ending(text) } else { text }
+                let copy = repeated(clean, "", n);
+                self.editor.replace_ranges(inserts.as_slice(), copy.as_str())! {
+                    _ => builtin.control.runtime_abort(),
+                }
+                self.go(inserts[0usize].anchor.*);
+            }
+            return;
+        }
+        let span = self.visual_range();
+        self.mode.* = .normal;
+        if overwrite {
+            let removed = self.editor.slice(span.start(), span.end()).unwrap();
+            self.bank.shared.save('"', removed.as_str(), line, false, false);
+        }
+        let text = clip.text.as_str();
+        let clean = if clip.line { without_ending(text) } else { text }
+        let ending = self.editor.line_ending();
+        let body = repeated(clean, if clip.line { ending } else { "" }, n);
+        let eol = self.editor.hit(bounds.bottom, usize.MAX);
+        let end = if line { eol } else { span.end() }
+        let split = not line and clip.line;
+        let before = split and span.start() > self.editor.line_start(bounds.top).unwrap();
+        var value = String.new();
+        if before {
+            value.push_str(ending);
+        }
+        value.push_str(body.as_str());
+        if split and end < eol {
+            value.push_str(ending);
+        }
+        let _ = self.editor.select(span.start(), end);
+        self.put(value.as_str());
+        if line or clip.line {
+            self.go(if before { span.start() + ending.len() } else { span.start() });
+            self.first_nonblank();
+        } else if self.caret() > self.start() {
+            self.step(.left);
+        }
+    }
+
+    fn paste_clip(*self, after: bool, n: usize) {
+        let clip = self.bank.shared.read(self.reg.*);
+        return while clip.text.is_empty();
+        if self.visual() {
+            self.visual_paste(clip, after, n);
+            return;
+        }
+        if clip.block {
+            self.block_paste(clip.text.as_str(), after, n);
+            return;
+        }
+        if clip.line {
+            let row = self.editor.cursor_line();
+            let dest = if after { row + 1usize } else { row }
+            var text = clip.text;
+            if not text.as_str().ends_with("\n") {
+                text.push_str(self.editor.line_ending());
+            }
+            if dest == self.editor.line_count() {
+                self.step(.last);
+                self.put(self.editor.line_ending());
+                let body = repeated(without_ending(text.as_str()), self.editor.line_ending(), n);
+                self.put(body.as_str());
+            } else {
+                self.go(self.editor.line_start(dest).unwrap());
+                let body = repeated(text.as_str(), "", n);
+                self.put(body.as_str());
+            }
+            self.go(self.editor.line_start(dest).unwrap());
+            self.first_nonblank();
+            return;
+        }
+        if after and self.caret() < self.end() {
+            self.step(.right);
+        }
+        let body = repeated(clip.text.as_str(), "", n);
+        self.put(body.as_str());
+        self.step(.left);
+    }
+
+    fn join_rows(*self, n: usize, spaces: bool) {
+        var count = n.saturating_sub(1usize).max(1usize);
+        if self.visual() {
+            let b = self.block();
+            count = b.bottom - b.top;
+            self.mode.* = .normal;
+            self.go(self.editor.line_start(b.top).unwrap());
+        }
+        for _ in 0usize..count {
+            break while self.editor.cursor_line() + 1usize == self.editor.line_count();
+            self.join(spaces);
+        }
+    }
+
+    fn join(*self, spaces: bool) {
+        let row = self.editor.cursor_line();
+        return while row + 1usize == self.editor.line_count();
+        let end = self.end();
+        self.go(self.editor.line_start(row + 1usize).unwrap());
+        if spaces {
+            self.first_nonblank();
+        }
+        let _ = self.editor.select(end, self.caret());
+        self.put(if spaces { " " } else { "" });
+        self.go(end);
+    }
+
+    fn wait_pair(*self, span: Selection, strip: bool) {
+        self.surround_range.* = span;
+        self.strip.* = strip;
+        self.prefix.* = .add_pair;
+        self.op.* = .none;
+        self.mode.* = .normal;
+        self.go(span.start());
+    }
+
+    fn surround(*self, key: char) {
+        let span? = self.surround_range.* else { return; }
+        self.surround_range.* = null;
+        let (left, right)? = pair(key) else { return; }
+        return while not self.editor.select(span.start(), span.end());
+        let selection = self.editor.selected();
+        let text = selection.as_str();
+        let inner = if self.strip.* { text.slice(1u64, text.byte_length() - 1u64).unwrap() } else { text }
+        var wrapped = String.new();
+        wrapped.push_char(left);
+        if left != right and key == left {
+            wrapped.push_char(' ');
+        }
+        wrapped.push_str(inner);
+        if left != right and key == left {
+            wrapped.push_char(' ');
+        }
+        wrapped.push_char(right);
+        self.put(wrapped.as_str());
+        self.go(span.start());
+    }
+
+    fn strip_pair(*self, key: char, change: bool) {
+        let span? = self.pair_span(self.caret(), key, true, 1usize) else { return; }
+        if change {
+            self.wait_pair(span, true);
+            return;
+        }
+        let inner = self.editor.slice(span.start() + 1usize, span.end() - 1usize).unwrap();
+        let _ = self.editor.select(span.start(), span.end());
+        self.put(inner.as_str());
+        self.go(span.start());
+    }
+}

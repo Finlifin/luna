@@ -1,0 +1,452 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_tui.{Event, Frame, Key, Rect, Screen, Style, cluster_end, width}
+use lava_lsp.protocol.{Item, Operation, Position, Reply}
+use lava_lsp.protocol;
+use lava_view.Palette;
+use model.{Lava, Panel}
+use silver_editor.{Editor, Selection}
+use std.prelude.*;
+
+-- LSP columns are UTF-16 units. Convert one line at a time and move by
+-- bytes so the caret never lands in the second cell of a wide character.
+fn offset(ed: *Editor, pos: Position, .strict: bool = false) -> ?usize {
+    let base? = ed.line_start(pos.line) else { return null; }
+    let line = ed.line(pos.line).unwrap();
+    let index = protocol.byte_at(line.as_str(), Position { character: pos.character });
+    -- A jump may round down inside a surrogate pair. An edit must not
+    -- silently remove adjacent text for such a malformed range.
+    return null while strict and protocol.position_at(line.as_str(), index).character != pos.character;
+    base + index
+}
+
+fn jump(a: *Lava, uri: str, pos: Position) {
+    let path = if uri.is_empty() {
+        String.new()
+    } else {
+        let name? = protocol.uri_path(uri) else {
+            a.message("Unsupported LSP location");
+            return;
+        }
+        name
+    }
+    if path.is_empty() or a.ws.active().path.equals_str(path.as_str()) {
+        a.ws.remember();
+    } else if not a.open(path.as_str()) {
+        return;
+    }
+    let doc = a.ws.active().editing.editor;
+    let at = offset(doc, pos).unwrap_or(doc.byte_len());
+    let _ = doc.move_to(at, false);
+    -- Echo the location in source characters. The editor's horizontal
+    -- viewport and status line use terminal cells for wide text and tabs.
+    let line = doc.cursor_line();
+    let start = doc.line_start(line).unwrap();
+    let source = doc.slice(start, at).unwrap();
+    let column = source.as_str().chars().count();
+    let title = a.ws.active().title();
+    a.echo.* = std.fmt.format("LSP · {} · Ln {}, Col {} (source)", title.as_str(), line + 1usize, column + 1usize);
+    a.dashboard.* = false;
+}
+
+fn severity(kind: usize) -> str {
+    kind match {
+        1usize => "error",
+        2usize => "warning",
+        3usize => "info",
+        4usize => "hint",
+        _ => "diagnostic",
+    }
+}
+
+-- Prefer modified, unsaved buffers. A separate workspace reads unopened
+-- files through the same file checks without affecting the user's windows.
+fn source_line(a: *Lava, cache: *lava_windows.Workspace, path: str, line: usize) -> ?String {
+    for i in 0usize..a.ws.count() {
+        let buf = a.ws.buffer(i).unwrap();
+        if buf.path.equals_str(path) {
+            return buf.editing.editor.line(line);
+        }
+    }
+    if not cache.active().path.equals_str(path) {
+        cache.* = lava_windows.Workspace.new();
+        cache.open(path)! {
+            _ => return null,
+        }
+    }
+    cache.active().editing.editor.line(line)
+}
+
+fn quickfix(a: *Lava, items: *Vec<Item>, uri: str, diagnostics: bool) {
+    if diagnostics {
+        lualine.diagnostics(a, items);
+    }
+    var rows = Vec<String>.with_capacity(items.len());
+    var cache = lava_windows.Workspace.new();
+    for i in 0usize..items.len() {
+        let item = items[i];
+        let target = if item.uri.is_empty() { uri } else { item.uri.as_str() }
+        let path = if target.is_empty() {
+            String.from_str(a.ws.active().path.as_str())
+        } else {
+            let name? = protocol.uri_path(target) else { continue; }
+            name
+        }
+        let pos = item.start.*;
+        let line = source_line(a, cache.ref, path.as_str(), pos.line).unwrap_or(String.new());
+        let at = protocol.byte_at(line.as_str(), Position { character: pos.character });
+        let col = width(line.as_str().slice(0u64, at.as(u64)).unwrap());
+        let info = if diagnostics {
+            std.fmt.format("{}  {}", severity(item.kind.*), item.text.as_str())
+        } else {
+            -- A generated line can be several megabytes long and have
+            -- many references. Keep the preview bounded per result.
+            let snippet = line.as_str().trim_ascii();
+            let limit = snippet.floor_char_boundary(256u64.min(snippet.byte_length()));
+            String.from_str(snippet.slice(0u64, limit).unwrap())
+        }
+        rows.push(lava_picker.quickfix_row(path.as_str(), pos.line, col, info.as_str()));
+    }
+    if rows.is_empty() {
+        a.message(if diagnostics { "No diagnostics" } else { "No references" });
+        return;
+    }
+    choose.show_quickfix(a, if diagnostics { "LSP Diagnostics" } else { "LSP References" }, rows);
+}
+
+fn choices(a: *Lava, items: Vec<Item>, symbols: bool) {
+    if items.is_empty() {
+        a.message(if symbols { "No document symbols" } else { "No completions" });
+        return;
+    }
+    var labels = Vec<String>.with_capacity(items.len());
+    for i in 0usize..items.len() {
+        let entry = items[i];
+        if symbols {
+            labels.push(std.fmt.format("{}\tLn {}  {}", entry.text.as_str(), entry.start.line.* + 1usize, entry.detail.as_str()));
+        } else {
+            labels.push(std.fmt.format("{}\t{}", entry.label.as_str(), entry.detail.as_str()));
+        }
+    }
+    a.lsp.items.* = items;
+    a.panel.* = .language;
+    a.picker.list(if symbols { "LSP · Document symbols" } else { "LSP · Completion" }, labels);
+}
+
+fn apply(a: *Lava, answer: Reply) {
+    a.echo.clear();
+    a.panel.* = .edit;
+    a.lsp.op.* match {
+        .hover => {
+            if answer.message.as_str().trim_ascii().is_empty() {
+                a.message("No hover information");
+                return;
+            }
+            a.lsp.hover.* = answer.message;
+            a.lsp.top.* = 0usize;
+            a.panel.* = .hover;
+        },
+        .definition => {
+            let item? = answer.items.get_ref(0usize) else {
+                a.message("No definition");
+                return;
+            }
+            jump(a, item.uri.as_str(), item.start.*);
+        },
+        .references or .diagnostic => quickfix(a, answer.items.ref, answer.uri.as_str(), a.lsp.op.* == Operation.diagnostic),
+        .document_symbol or .completion => choices(a, answer.items, a.lsp.op.* == Operation.document_symbol),
+        _ => {},
+    }
+}
+
+-- For insertText, replace a matching identifier prefix. A textEdit range
+-- always wins, including when its replacement is empty or spans lines.
+fn completion_span(doc: *Editor, item: *Item) -> ?Selection {
+    if item.edit.* {
+        let start = offset(doc, item.start.*, .strict = true)?;
+        let finish = offset(doc, item.end.*, .strict = true)?;
+        return null while start > finish;
+        return Selection { anchor: start, caret: finish }
+    }
+    let sel = doc.selection();
+    return sel while not sel.empty();
+    let base = doc.line_start(doc.cursor_line()).unwrap();
+    let before = doc.slice(base, sel.caret).unwrap();
+    var first = base;
+    var at = base;
+    for ch in before.as_str().chars() {
+        at += ch.len_utf8();
+        if not ch.is_alphanumeric() and ch != '_' {
+            first = at;
+        }
+    }
+    let prefix = before.as_str().slice((first - base).as(u64), before.as_str().byte_length()).unwrap();
+    if item.text.as_str().starts_with(prefix) or item.label.as_str().starts_with(prefix) {
+        return Selection { anchor: first, caret: sel.caret }
+    }
+    sel
+}
+
+fn complete(a: *Lava, item: *Item) {
+    let editing = a.ws.active().editing;
+    let span? = completion_span(editing.editor, item) else {
+        a.message("Invalid completion range");
+        return;
+    }
+    let bounds = editing.limits();
+    if span.start() < bounds.start() or span.end() > bounds.end() {
+        a.message("Completion outside narrowed region");
+        return;
+    }
+    if editing.editor.slice(span.start(), span.end()) is old? do {
+        if old.equals_str(item.text.as_str()) {
+            let _ = editing.editor.move_to(span.end(), false);
+            return;
+        }
+    }
+    var ranges = [span];
+    editing.editor.replace_ranges(ranges.as_slice(), item.text.as_str())! {
+        _ => {
+            a.message("Cannot insert completion");
+            return;
+        },
+    }
+    editing.checkpoint();
+    a.dashboard.* = false;
+}
+
+fn input(a: *Lava, frame: *Frame, e: Event) {
+    if a.panel.* == Panel.hover {
+        let page = (frame.height.* / 2usize).max(1usize);
+        let top = a.lsp.top.*;
+        when {
+            e.is_char('j') or e.key == Key.down or e.key == Key.wheel_down or e.control('n') => a.lsp.top.* = top.saturating_add(1usize),
+            e.is_char('k') or e.key == Key.up or e.key == Key.wheel_up or e.control('p') => a.lsp.top.* = top.saturating_sub(1usize),
+            e.key == Key.page_down or e.control('d') => a.lsp.top.* = top.saturating_add(page),
+            e.key == Key.page_up or e.control('u') => a.lsp.top.* = top.saturating_sub(page),
+            e.key == Key.home or e.is_char('g') => a.lsp.top.* = 0usize,
+            e.key == Key.end or e.is_char('G') => a.lsp.top.* = usize.MAX,
+            e.key == Key.escape or e.key == Key.enter or e.key == Key.click or e.is_char('q') or e.control('g') or e.control('[') => {
+                a.panel.* = .edit;
+                a.lsp.hover.clear();
+            },
+            else => {},
+        }
+        frame.refresh();
+        return;
+    }
+    let symbols = a.lsp.op.* == Operation.document_symbol;
+    let navigate = symbols and a.picker.query().is_empty();
+    let key = when {
+        navigate and e.is_char('j') => Event { key: .down },
+        navigate and e.is_char('k') => Event { key: .up },
+        else => e,
+    }
+    a.picker.handle(key) match {
+        .stay => {},
+        .cancel => a.panel.* = .edit,
+        .pick(index) => {
+            a.panel.* = .edit;
+            let item? = a.lsp.items.get_ref(index) else { return; }
+            if symbols {
+                jump(a, item.uri.as_str(), item.start.*);
+            } else {
+                complete(a, item);
+            }
+        },
+        .open(_, _) => {},
+    }
+    if a.panel.* == Panel.edit {
+        a.lsp.items.clear();
+    }
+    frame.refresh();
+}
+
+-- Wrap by terminal columns without splitting UTF-8, combining marks,
+-- or joined emoji. Retain only offsets for the visible hover rows.
+fn wrap(text: str, start: usize, cols: usize) -> usize {
+    var at = start;
+    var used = 0usize;
+    while at < text.len() {
+        let end = cluster_end(text, at);
+        let token = text.slice(at.as(u64), end.as(u64)).unwrap();
+        return end while token == "\n";
+        if token == "\r" {
+            return if text.byte(end.as(u64)) == 10u8 { end + 1usize } else { end }
+        }
+        let cells = if token == "\t" { 4usize - used % 4usize } else { width(token) }
+        if used + cells > cols {
+            return if at == start { end } else { at }
+        }
+        at = end;
+        used += cells;
+    }
+    at
+}
+
+fn draw(a: *Lava, screen: *Screen, area: Rect, p: Palette) {
+    return while a.panel.* != Panel.hover or a.lsp.hover.is_empty();
+    let bounds = area.intersect(Rect.new(0usize, 0usize, screen.width(), screen.height()));
+    return while bounds.is_empty();
+    let framed = bounds.w >= 16usize and bounds.h >= 4usize;
+    let edge = if framed { 1usize } else { 0usize }
+    let w = bounds.w.saturating_sub(edge * 4usize).min(92usize);
+    let cols = w - 4usize * edge;
+    let rows = (bounds.h * 2usize / 3usize).max(1usize).min(bounds.h - 2usize * edge);
+    let text = a.lsp.hover.as_str();
+    var count = 0usize;
+    var at = 0usize;
+    var starts = Vec<usize>.with_capacity(rows);
+    while at < text.len() {
+        if starts.len() == rows {
+            starts[count % rows].* = at;
+        } else {
+            starts.push(at);
+        }
+        at = wrap(text, at, cols);
+        count += 1usize;
+        break while count >= a.lsp.top.*.saturating_add(rows) and at < text.len();
+    }
+    let h = count.min(rows);
+    let first = count - h;
+    a.lsp.top.* = first;
+    let frame = Rect.new(bounds.x + (bounds.w - w) / 2usize, bounds.y + (bounds.h - h - 2usize * edge) / 2usize, w, h + 2usize * edge);
+    screen.fill(frame, p.panel);
+    let accent = Style { fg: p.accent.fg, bg: p.panel.bg, bold: true }
+    let faint = Style.new(p.muted.fg, p.panel.bg);
+    if framed {
+        screen.border(frame, Style.new(p.border.fg, p.panel.bg));
+        screen.text(frame.x + 2usize, frame.y, cols, " LSP · Hover ", accent);
+        let help = if first != 0usize or at < text.len() { " j/k scroll · Esc close " } else { " Esc close " }
+        if width(help) <= cols {
+            screen.text(frame.right() - 2usize - width(help), frame.bottom() - 1usize, cols, help, faint);
+        }
+    }
+    for i in 0usize..h {
+        let start = starts[(first + i) % rows].*;
+        let end = if i + 1usize == h { at } else { starts[(first + i + 1usize) % rows].* }
+        let raw = text.slice(start.as(u64), end.as(u64)).unwrap();
+        let line = raw.strip_suffix("\n").unwrap_or(raw);
+        let fragment = line.strip_suffix("\r").unwrap_or(line);
+        let style = when {
+            fragment.starts_with("#") or fragment.starts_with("**") => accent,
+            fragment.starts_with("```") => faint,
+            else => p.panel,
+        }
+        screen.text(frame.x + 2usize * edge, frame.y + edge + i, cols, fragment, style);
+    }
+}
+
+test language_symbols_and_diagnostic_unicode_columns {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(100usize, 24usize);
+    a.ws.scratch("/src/铜:1.fl", "base\n铜🙂name");
+    let pos = Position { line: 1usize, character: 3usize }
+    var symbols = Reply {};
+    symbols.items.push(Item { text: String.from_str("base") });
+    symbols.items.push(Item { text: String.from_str("name"), start: pos });
+    a.lsp.op = .document_symbol;
+    apply(a.ref, symbols);
+    assert(a.panel == Panel.language);
+    input(a.ref, frame.ref, Event { key: .text, ch: 'j' });
+    input(a.ref, frame.ref, Event { key: .enter });
+    assert(a.panel == Panel.edit);
+    assert(a.ws.active().editing.editor.selection().caret == 12usize);
+    assert(a.echo.as_str().contains("Ln 2, Col 3 (source)"));
+    assert(a.ws.jump_back());
+    assert(a.ws.active().editing.editor.selection().caret == 0usize);
+    var report = Reply { uri: protocol.file_uri("/src/铜:1.fl") }
+    report.items.push(Item { start: pos, text: String.from_str("check\nname"), kind: 2usize });
+    a.lsp.op = .diagnostic;
+    apply(a.ref, report);
+    assert(a.ws.active().path.equals_str("*Quickfix*"));
+    let row = a.ws.active().editing.editor.line(2usize).unwrap();
+    assert(row.as_str().contains("铜%3A1.fl:2:5: warning  check name"));
+}
+
+test language_completion_edits_and_undo {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(100usize, 24usize);
+    a.ws.scratch("sample.fl", "🙂co");
+    a.ws.active().editing.editor.navigate(.end);
+    var suggestions = Reply {};
+    suggestions.items.push(Item { label: String.from_str("connect()"), text: String.from_str("connect") });
+    a.lsp.op = .completion;
+    apply(a.ref, suggestions);
+    input(a.ref, frame.ref, Event { key: .enter });
+    assert(a.ws.active().editing.editor.contents().equals_str("🙂connect"));
+    var replacement = Reply {};
+    replacement
+        .items
+        .push(
+            Item {
+                label: String.from_str("other"),
+                text: String.from_str("other()"),
+                start: Position { character: 2usize },
+                end: Position { character: 9usize },
+                edit: true,
+            }
+        );
+    apply(a.ref, replacement);
+    input(a.ref, frame.ref, Event { key: .enter });
+    assert(a.ws.active().editing.editor.contents().equals_str("🙂other()"));
+    assert(a.ws.active().editing.editor.undo());
+    assert(a.ws.active().editing.editor.contents().equals_str("🙂connect"));
+    var invalid = Reply {};
+    invalid
+        .items
+        .push(
+            Item {
+                text: String.from_str("invalid"),
+                start: Position { character: 1usize },
+                end: Position { character: 2usize },
+                edit: true,
+            }
+        );
+    apply(a.ref, invalid);
+    input(a.ref, frame.ref, Event { key: .enter });
+    assert(a.echo.equals_str("Invalid completion range"));
+    assert(a.ws.active().editing.editor.contents().equals_str("🙂connect"));
+}
+
+test language_hover_clips_scrolls_and_closes {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(30usize, 8usize);
+    let p = Palette.at(0usize);
+    var screen = Screen.new(30usize, 8usize, p.base);
+    let rect = Rect.new(0usize, 0usize, 30usize, 8usize);
+    a.lsp.op = .hover;
+    apply(a.ref, Reply { message: String.from_str("铜 hover\n2\n3\n4\n5\n6\n7\nlast") });
+    draw(a.ref, screen.ref, rect, p);
+    assert(screen.plain().as_str().contains("铜 hover"));
+    assert(not screen.plain().as_str().contains("last"));
+    input(a.ref, frame.ref, Event { key: .end });
+    draw(a.ref, screen.ref, rect, p);
+    assert(screen.plain().as_str().contains("last"));
+    assert(not screen.plain().as_str().contains("铜 hover"));
+    input(a.ref, frame.ref, Event { key: .escape });
+    assert(a.panel == Panel.edit and a.lsp.hover.is_empty());
+}
+
+test language_references_share_quickfix_and_preserve_source {
+    var a = Lava.new(".", true, false);
+    let path = "/test/铜 #1%.fl";
+    a.ws.scratch(path, "first\n\t铜🙂value");
+    let pos = Position { line: 1usize, character: 4usize }
+    var result = Reply {};
+    result.items.push(Item { uri: protocol.file_uri(path), start: pos });
+    a.lsp.op = .definition;
+    apply(a.ref, result);
+    assert(a.ws.active().editing.editor.selection().caret == 14usize);
+    var refs = Reply {};
+    refs.items.push(Item { uri: protocol.file_uri(path), start: pos });
+    refs.items.push(Item { uri: protocol.file_uri(path), start: Position {} });
+    a.lsp.op = .references;
+    apply(a.ref, refs);
+    assert(a.telescope.quickfix.len() == 2usize);
+    assert(a.telescope.quickfix[0usize].as_str().contains("铜 #1%25.fl:2:9: 铜🙂value"));
+    assert(a.telescope.quickfix[1usize].as_str().contains(":1:1: first"));
+    assert(a.ws.jump_back());
+    assert(a.ws.active().editing.editor.contents().equals_str("first\n\t铜🙂value"));
+    assert(not a.ws.active().editing.editor.dirty());
+}

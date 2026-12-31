@@ -1,0 +1,131 @@
+use copper_surface.Style;
+use palette.Palette;
+use std.prelude.*;
+
+fn basename(path: str) -> &path str {
+    let (_, leaf)? = path.rsplit_once("/") else { return path; }
+    leaf
+}
+
+fn language(path: str) -> str {
+    let (_, suffix)? = path.rsplit_once(".") else { return "text"; }
+    suffix match {
+        "ns" => "nessa",
+        "fl" => "flurry",
+        "rs" => "rust",
+        "py" => "python",
+        "go" => "go",
+        "c" or "h" => "c",
+        "cpp" or "hpp" or "cc" => "cpp",
+        "js" or "jsx" => "javascript",
+        "ts" or "tsx" => "typescript",
+        "sh" or "zsh" or "bash" => "shell",
+        "json" => "json",
+        "toml" => "toml",
+        "yaml" or "yml" => "yaml",
+        "md" or "markdown" => "markdown",
+        "diff" or "patch" => "diff",
+        "lua" => "lua",
+        "sql" => "sql",
+        _ => "text",
+    }
+}
+
+fn keyword(word: str) -> bool {
+    word match {
+        "pub" or "fn" or "struct" or "trait" or "impl" or "use" or "mod" or "enum" or "let" or "var" or "const" or "mut" => true,
+        "if" or "else" or "then" or "while" or "for" or "in" or "do" or "end" or "match" or "when" or "return" or "continue" or "break" => true,
+        "as" or "is" or "not" or "and" or "or" or "true" or "false" or "null" or "self" or "defer" or "type" => true,
+        "effect" or "requires" or "async" or "await" or "where" or "derive" or "comptime" or "pure" or "unsafe" or "error" or "inline" => true,
+        "class" or "function" or "def" or "import" or "from" or "export" or "static" or "switch" or "case" or "try" or "catch" or "throw" => true,
+        "func" or "package" or "interface" or "void" or "int" or "bool" or "str" or "char" or "usize" or "u32" or "i32" or "u64" or "i64" => true,
+        _ => false,
+    }
+}
+
+fn comment_marker(lang: str) -> str {
+    lang match {
+        "flurry" or "nessa" or "lua" or "sql" => "--",
+        "shell" or "python" or "toml" or "yaml" => "#",
+        _ => "//",
+    }
+}
+
+fn quoted_end(text: str, start: u64, delimiter: char) -> u64 {
+    var at = start + 1u64;
+    var escaped = false;
+    while at < text.byte_length() {
+        let ch = text.byte(at).unwrap().as(char);
+        at += 1u64;
+        break while not escaped and ch == delimiter;
+        escaped = not escaped and ch == '\\';
+    }
+    at
+}
+
+-- Query one token at a time. A viewport never requests the invisible tail
+-- of a long file. All offsets into the editor are UTF-8 byte boundaries.
+struct Ink {
+    end: u64,
+    style: Style,
+}
+
+derive Clone, Copy for Ink;
+
+impl Ink {
+    fn read(text: str, start: u64, lang: str, p: Palette) -> Self {
+        let n = text.byte_length();
+        let rest = text.slice(start, n).unwrap();
+        var style = p.base;
+        if lang == "text" {
+            return Ink { end: n, style: style }
+        }
+        if lang == "diff" {
+            style.fg = when {
+                rest.starts_with("+") => p.insert_mode,
+                rest.starts_with("-") => p.replace_mode,
+                rest.starts_with("@@") => p.visual,
+                else => p.base.fg,
+            }
+            return Ink { end: n, style: style }
+        }
+        let first = text.byte(start).unwrap().as(char);
+        if lang == "markdown" and start == 0u64 and first == '#' {
+            style.fg = p.call;
+            style.bold = true;
+            return Ink { end: n, style: style }
+        }
+        if lang != "markdown" and rest.starts_with(comment_marker(lang)) {
+            style.fg = p.comment;
+            style.italic = true;
+            return Ink { end: n, style: style }
+        }
+        if first == '"' or first == '\'' or first == 96u8.as(char) {
+            style.fg = p.literal;
+            return Ink { end: quoted_end(text, start, first), style: style }
+        }
+        if first.is_ascii_alphabetic() or first.is_ascii_digit() or first == '_' {
+            var at = start + 1u64;
+            while at < n {
+                let c = text.byte(at).unwrap().as(char);
+                break while not c.is_ascii_alphabetic() and not c.is_ascii_digit() and c != '_';
+                at += 1u64;
+            }
+            let word = text.slice(start, at).unwrap();
+            style.fg = when {
+                first.is_ascii_digit() => p.number,
+                keyword(word) => p.keyword,
+                first >= 'A' and first <= 'Z' => p.typename,
+                text.byte(at) == 40u8 => p.call,
+                else => p.base.fg,
+            }
+            return Ink { end: at, style: style }
+        }
+        style.fg = first match {
+            '(' or ')' or '{' or '}' or '[' or ']' => p.replace_mode,
+            '+' or '-' or '*' or '/' or '=' or ':' or '!' or '<' or '>' or '?' or '|' or '&' => p.operator,
+            _ => p.base.fg,
+        }
+        Ink { end: text.ceil_char_boundary(start + 1u64), style: style }
+    }
+}

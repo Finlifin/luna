@@ -1,0 +1,582 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_tui.{Event, Frame, Key}
+use lava_core.catalog.Document;
+use lava_core.{Plugin, Registrar, RegistryErr}
+use lava_lsp.{Client, ClientErr, LspErr}
+use meta;
+use model.{Lava, Panel}
+use std.hal.linux;
+use std.prelude.*;
+
+struct LspConfig {}
+
+impl Plugin for LspConfig {
+    pure comptime fn name() -> str = "lspconfig";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("LspConfig", "Browse language server presets", .aliases = "lsp-config", .keys = "<Space>cL")!;
+        r.host("Mason", "Show language server installation hints", .aliases = "lsp-mason", .keys = "<Space>cm")!;
+        r.host("LspCheck", "Check installed language servers", .aliases = "lsp-check")!;
+    }
+}
+
+-- The 18 Lava presets plus Flurry. Candidate strings are static program
+-- names followed by literal argv tokens. Install hints are display data only.
+struct Preset {
+    id: str,
+    name: str,
+    language: str,
+    suffixes: str,
+    candidates: str,
+    markers: str,
+    hint: str,
+}
+
+derive Clone, Copy for Preset;
+
+fn server(id: str, name: str, language: str, suffixes: str, candidates: str, markers: str, hint: str) -> Preset {
+    Preset { id: id, name: name, language: language, suffixes: suffixes, candidates: candidates, markers: markers, hint: hint }
+}
+
+const COUNT: usize = 19usize;
+
+fn preset(index: usize) -> Preset {
+    index match {
+        0usize =>
+            server(
+                "flurry",
+                "Flurry",
+                "flurry",
+                ".fl",
+                "stage1",
+                "package.fl",
+                "Set LAVA_STAGE1 and LAVA_SYSROOT or install ~/.vscode/flurry/stage1",
+            ),
+        1usize =>
+            server(
+                "nessa",
+                "Nessa",
+                "nessa",
+                ".ns",
+                "nessa-lsp --stdio|nessa lsp --stdio",
+                "package.toml nessafmt.toml",
+                "cargo build --release -p nessa-lsp -p nessa-fmt && install -Dm755 target/release/nessa-lsp target/release/nessa-fmt -t ~/.local/bin",
+            ),
+        2usize => server("rust", "Rust", "rust", ".rs", "rust-analyzer", "Cargo.toml rust-project.json", "rustup component add rust-analyzer"),
+        3usize =>
+            server(
+                "python",
+                "Python",
+                "python",
+                ".py .pyi",
+                "pyright-langserver --stdio|basedpyright-langserver --stdio|pylsp|ruff server",
+                "pyproject.toml setup.py requirements.txt",
+                "npm install -g pyright",
+            ),
+        4usize =>
+            server(
+                "ts_ls",
+                "TypeScript / JavaScript",
+                "typescript",
+                ".ts .tsx .js .jsx .mjs .cjs .cts .mts",
+                "typescript-language-server --stdio|vtsls --stdio",
+                "tsconfig.json jsconfig.json package.json",
+                "npm install -g typescript typescript-language-server",
+            ),
+        5usize =>
+            server(
+                "clangd",
+                "C / C++",
+                "cpp",
+                ".c .h .cpp .hpp .cc .cxx .hxx .hh",
+                "clangd --background-index",
+                "compile_commands.json .clangd CMakeLists.txt Makefile",
+                "pacman -S clang",
+            ),
+        6usize => server("gopls", "Go", "go", ".go", "gopls", "go.mod go.work", "go install golang.org/x/tools/gopls@latest"),
+        7usize => server("lua_ls", "Lua", "lua", ".lua", "lua-language-server", ".luarc.json init.lua", "pacman -S lua-language-server"),
+        8usize => server("zls", "Zig", "zig", ".zig", "zls", "build.zig build.zig.zon", "pacman -S zls"),
+        9usize =>
+            server(
+                "bashls",
+                "Bash / Shell",
+                "shellscript",
+                ".sh .bash .zsh .bashrc .zshrc",
+                "bash-language-server start",
+                ".bashrc .shellcheckrc .git",
+                "npm install -g bash-language-server",
+            ),
+        10usize =>
+            server(
+                "jsonls",
+                "JSON",
+                "json",
+                ".json .jsonc",
+                "vscode-json-language-server --stdio",
+                "package.json .git",
+                "npm install -g vscode-langservers-extracted",
+            ),
+        11usize =>
+            server(
+                "taplo",
+                "TOML",
+                "toml",
+                ".toml",
+                "taplo lsp stdio",
+                "Cargo.toml package.toml pyproject.toml",
+                "cargo install taplo-cli --locked --features lsp",
+            ),
+        12usize =>
+            server(
+                "yamlls",
+                "YAML",
+                "yaml",
+                ".yaml .yml",
+                "yaml-language-server --stdio",
+                ".yamllint .github .git",
+                "npm install -g yaml-language-server",
+            ),
+        13usize =>
+            server("marksman", "Markdown", "markdown", ".md .markdown", "marksman server", ".marksman.toml README.md .git", "pacman -S marksman"),
+        14usize =>
+            server(
+                "html",
+                "HTML",
+                "html",
+                ".html .htm",
+                "vscode-html-language-server --stdio",
+                "index.html package.json",
+                "npm install -g vscode-langservers-extracted",
+            ),
+        15usize =>
+            server(
+                "cssls",
+                "CSS",
+                "css",
+                ".css .scss",
+                "vscode-css-language-server --stdio",
+                "package.json .git",
+                "npm install -g vscode-langservers-extracted",
+            ),
+        16usize => server("jdtls", "Java", "java", ".java", "jdtls", "pom.xml build.gradle gradlew", "pacman -S jdtls"),
+        17usize => server("ruby_lsp", "Ruby", "ruby", ".rb", "ruby-lsp|solargraph stdio", "Gemfile Rakefile", "gem install ruby-lsp"),
+        18usize => server("nil_ls", "Nix", "nix", ".nix", "nil|nixd", "flake.nix default.nix shell.nix", "nix profile install nixpkgs#nil"),
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+fn detect(path: str) -> ?usize {
+    let leaf? = std.path.Path.new(path).file_name() else { return null; }
+    let dot? = leaf.rfind(".") else { return null; }
+    let ext = leaf.slice(dot, leaf.byte_length()).unwrap();
+    for i in 0usize..COUNT {
+        for suffix in preset(i).suffixes.split_ascii_whitespace() {
+            return i while ext == suffix;
+        }
+    }
+    null
+}
+
+fn language_id(path: str) -> str {
+    when {
+        path.ends_with(".js") or path.ends_with(".mjs") or path.ends_with(".cjs") => "javascript",
+        path.ends_with(".jsx") => "javascriptreact",
+        path.ends_with(".tsx") => "typescriptreact",
+        path.ends_with(".c") or path.ends_with(".h") => "c",
+        path.ends_with(".jsonc") => "jsonc",
+        path.ends_with(".scss") => "scss",
+        else => {
+            let index? = detect(path) else { return "plaintext"; }
+            preset(index).language
+        },
+    }
+}
+
+fn find(name: str) -> ?usize {
+    for i in 0usize..COUNT {
+        let p = preset(i);
+        return i while p.id.eq_ignore_ascii_case(name) or p.language.eq_ignore_ascii_case(name) or p.name.eq_ignore_ascii_case(name);
+        for suffix in p.suffixes.split_ascii_whitespace() {
+            return i while name == suffix or name == suffix.strip_prefix(".").unwrap_or(suffix);
+        }
+        for candidate in p.candidates.split("|") {
+            let (program, _) = candidate.split_once(" ").unwrap_or((candidate, ""));
+            return i while program == name;
+        }
+    }
+    null
+}
+
+fn env(key: str) -> String =
+    std.env.env_var(key)! {
+        _ => String.new(),
+    }
+
+-- Resolve relative overrides before a server changes its working directory.
+fn override_path(key: str, bare_program: bool) -> String {
+    let value = env(key);
+    return value while value.is_empty() or value.as_str().starts_with("/") or (bare_program and not value.as_str().contains("/"));
+    let cwd = std.env.current_dir()! {
+        _ => return value,
+    }
+    cwd.join(value.as_str()).normalize().into_string()
+}
+
+fn executable(path: str) -> bool {
+    let info = std.fs.metadata(path)! {
+        _ => return false,
+    }
+    return false while not info.is_file() or path.contains("\x{0}");
+    var terminated = String.from_str(path);
+    terminated.push_char('\x{0}');
+    -- The owned NUL-terminated buffer stays alive until faccessat returns.
+    unsafe { linux.sys_faccessat(linux.AT_FDCWD, builtin.mem.ptr_addr(terminated.as_str().ptr()), 1i32, 0i32) == 0i64 }
+}
+
+struct Search {
+    path: String = String.new(),
+    home: String = String.new(),
+    stage: String = String.new(),
+    library: String = String.new(),
+    custom: String = String.new(),
+}
+
+impl Search {
+    fn environment() -> Self {
+        Self {
+            path: env("PATH"),
+            home: env("HOME"),
+            stage: override_path("LAVA_STAGE1", true),
+            library: override_path("LAVA_SYSROOT", false),
+            custom: override_path("LAVA_LSP_SERVER", true),
+        }
+    }
+
+    -- Empty and relative PATH entries resolve against the opened project.
+    -- Never probe those or derive commands from project files.
+    fn locate(*self, name: str) -> ?String {
+        for dir in self.path.as_str().split(":") {
+            continue while not dir.starts_with("/");
+            let file = std.path.join_paths(dir, name);
+            return file.into_string() while executable(file.as_str());
+        }
+        if self.home.as_str().starts_with("/") {
+            for local in [".local/bin", ".cargo/bin"] {
+                let dir = std.path.join_paths(self.home.as_str(), local);
+                let file = dir.join(name);
+                return file.into_string() while executable(file.as_str());
+            }
+        }
+        null
+    }
+}
+
+struct Launch {
+    program: String,
+    args: Vec<String> = Vec<String>.new(),
+}
+
+fn plan(search: *Search, p: Preset) -> ?Launch {
+    if p.id == "flurry" {
+        var program = String.from_str(search.stage.as_str());
+        if program.is_empty() {
+            return null while not search.home.as_str().starts_with("/");
+            program = std.path.join_paths(search.home.as_str(), ".vscode/flurry/stage1").into_string();
+        }
+        if not program.as_str().contains("/") {
+            program = search.locate(program.as_str())?;
+        }
+        return null while not executable(program.as_str());
+        var library = String.from_str(search.library.as_str());
+        if library.is_empty() {
+            library = std.path.join_paths(search.home.as_str(), "luna/library").into_string();
+        }
+        var out = Launch { program: program }
+        for flag in ["serve", "lsp", "--stdio", "--sysroot"] {
+            out.args.push(String.from_str(flag));
+        }
+        out.args.push(library);
+        out.args.push(String.from_str("-j"));
+        out.args.push(String.from_str("4"));
+        return out;
+    }
+    for candidate in p.candidates.split("|") {
+        let (name, tail) = candidate.split_once(" ").unwrap_or((candidate, ""));
+        let path? = search.locate(name) else { continue; }
+        var out = Launch { program: path }
+        for arg in tail.split_ascii_whitespace() {
+            out.args.push(String.from_str(arg));
+        }
+        return out;
+    }
+    null
+}
+
+test lspconfig_registry {
+    for i in 0usize..COUNT {
+        let p = preset(i);
+        assert(find(p.id).unwrap() == i);
+        assert(not p.candidates.is_empty() and not p.hint.is_empty());
+        for suffix in p.suffixes.split_ascii_whitespace() {
+            assert(detect(suffix).unwrap() == i);
+        }
+    }
+    assert(language_id("/project/main.fl") == "flurry");
+    assert(language_id("a.js") == "javascript");
+    assert(language_id("a.tsx") == "typescriptreact");
+    assert(language_id("a.h") == "c");
+    assert(language_id("a.scss") == "scss");
+    assert(language_id("/a.py/readme") == "plaintext");
+    assert(find("ruff").unwrap() == find("python").unwrap());
+    assert(find("js").unwrap() == find("ts_ls").unwrap());
+}
+
+test lspconfig_search {
+    let blank = Search { path: String.from_str(":.:./node_modules/.bin") }
+    assert(blank.locate("sh") matches null);
+    let search = Search { path: String.from_str("/bin"), stage: String.from_str("/bin/sh"), library: String.from_str("/sys root") }
+    assert(search.locate("sh").unwrap().equals_str("/bin/sh"));
+    assert(not executable("/bin"));
+    let selection = plan(search.ref, preset(0usize)).unwrap();
+    assert(selection.program.equals_str("/bin/sh"));
+    assert(selection.args.len() == 7usize and selection.args[4usize].equals_str("/sys root"));
+}
+
+-- A project marker only selects a working directory. Restrict discovery
+-- to ancestors within the editor workspace and leave Flurry's root intact.
+fn project(path: str, root: str, p: Preset) -> String {
+    return String.from_str(root) while p.id == "flurry" or not path.starts_with(root);
+    let relative = path.strip_prefix(root).unwrap();
+    return String.from_str(root) while not root.ends_with("/") and not relative.starts_with("/");
+    var cursor = std.path.Path.new(path);
+    while cursor.parent() is folder? do {
+        break while folder.as_str().len() <= root.len();
+        for marker in p.markers.split_ascii_whitespace() {
+            let entry = folder.join(marker);
+            return String.from_str(folder.as_str()) while std.fs.path_exists(entry.as_str());
+        }
+        cursor = folder;
+    }
+    String.from_str(root)
+}
+
+fn selected(a: *Lava) -> ?usize {
+    let path = a.ws.active().path.as_str();
+    if not a.registry.active("lspconfig") {
+        return 0usize while path.ends_with(".fl");
+        return null;
+    }
+    return a.lsp.preset.* while not a.lsp.explicit.is_empty() and a.lsp.explicit.equals_str(path);
+    detect(path)
+}
+
+fn compatible(a: *Lava) -> bool {
+    -- A manually configured LAVA_LSP_SERVER receives all document types.
+    let i? = a.lsp.preset.* else { return true; }
+    return false while i != 0usize and not a.registry.active("lspconfig");
+    let path = a.ws.active().path.as_str();
+    return true while a.lsp.path.equals_str(path);
+    return false while selected(a) != i;
+    let root = a.root.as_str();
+    let previous = project(a.lsp.path.as_str(), root, preset(i));
+    let next = project(path, root, preset(i));
+    previous.equals_str(next.as_str())
+}
+
+fn launch(a: *Lava) -> !ClientErr Client {
+    let search = Search.environment();
+    if not search.custom.is_empty() {
+        a.lsp.preset.* = null;
+        a.lsp.explicit.clear();
+        a.lsp.program.* = search.custom;
+        var args = Vec<String>.new();
+        return Client.start(a.lsp.program.as_str(), args.ref, a.root.as_str());
+    }
+    let i? = selected(a) else { return error ClientErr.Transport(LspErr.InvalidCommand); }
+    let p = preset(i);
+    let setup? = plan(search.ref, p) else { return error ClientErr.Transport(LspErr.SpawnFailed); }
+    let path = a.ws.active().path.as_str();
+    let root = project(path, a.root.as_str(), p);
+    if not a.lsp.explicit.equals_str(path) {
+        a.lsp.explicit.clear();
+    }
+    a.lsp.preset.* = i;
+    a.lsp.program.* = setup.program;
+    Client.start(a.lsp.program.as_str(), setup.args.ref, root.as_str())
+}
+
+fn dashboard(a: *Lava, index: usize) {
+    let search = Search.environment();
+    var rows = Vec<String>.with_capacity(COUNT);
+    var installed = 0usize;
+    for i in 0usize..COUNT {
+        let p = preset(i);
+        var executable_path = String.new();
+        if plan(search.ref, p) is setup? do {
+            executable_path = setup.program;
+            installed += 1usize;
+        }
+        let status = when {
+            a.lsp.running.* and a.lsp.preset.* == i => "running",
+            executable_path.is_empty() => "missing",
+            else => "ready",
+        }
+        var row = std.fmt.format("{} · {}\t{}\t▸ {}\n", p.name, p.id, status, p.name);
+        if not search.custom.is_empty() {
+            row.push_str("LAVA_LSP_SERVER overrides presets\n");
+            row.push_str(search.custom.as_str());
+            row.push_str("\n\n");
+        }
+        row.push_str(if executable_path.is_empty() { "No executable found" } else { executable_path.as_str() });
+        row.push_str("\n\n# Install hint\n");
+        row.push_str(p.hint);
+        row.push_str("\n\n# File types\n");
+        row.push_str(p.suffixes);
+        row.push_str("\n\n# Candidates");
+        for candidate in p.candidates.split("|") {
+            row.push_char('\n');
+            row.push_str(candidate);
+        }
+        row.push_str("\n\n# Root markers\n");
+        row.push_str(p.markers);
+        rows.push(row);
+    }
+    let title = std.fmt.format("*LspConfig* · {} installed", installed);
+    a.picker.list(title.as_str(), rows);
+    a.picker.move_to(index);
+    a.panel.* = Panel.lspconfig;
+    a.message("Enter attach · i copy hint · r refresh · q close");
+}
+
+fn attach(a: *Lava, frame: *Frame, index: usize) {
+    if not a.registry.active("lsp") {
+        a.message("LSP disabled · run :enable lsp first");
+        return;
+    }
+    let buf = a.ws.active();
+    if not buf.is_file() {
+        a.message("LSP needs a file buffer");
+        return;
+    }
+    let search = Search.environment();
+    let p = preset(index);
+    if search.custom.is_empty() and plan(search.ref, p) matches null {
+        a.echo.* = std.fmt.format("Missing {} · {}", p.id, p.hint);
+        return;
+    }
+    let path = String.from_str(buf.path.as_str());
+    a.panel.* = Panel.edit;
+    language.stop(a);
+    a.lsp.preset.* = index;
+    a.lsp.explicit.* = path;
+    language.execute(a, frame, "LspStart");
+}
+
+fn execute(a: *Lava, frame: *Frame, name: str, arg: str) -> bool {
+    let start = name == "LspStart" or name == "LspRestart";
+    return false while not start and name != "Mason" and name != "LspConfig" and name != "LspCheck";
+    return false while start and arg.is_empty();
+    if not a.registry.active("lspconfig") {
+        a.message("LSP presets disabled · run :enable lspconfig first");
+        return true;
+    }
+    var index = selected(a).unwrap_or(0usize);
+    if not arg.is_empty() {
+        let choice? = find(arg) else {
+            a.echo.* = std.fmt.format("Unknown language server preset · {}", arg);
+            return true;
+        }
+        index = choice;
+    }
+    if start {
+        attach(a, frame, index);
+    } else {
+        dashboard(a, index);
+    }
+    frame.refresh();
+    true
+}
+
+fn input(a: *Lava, frame: *Frame, e: Event) -> bool {
+    return false while a.panel.* != Panel.lspconfig;
+    return true while e.pasted and e.key != Key.text;
+    let empty = a.picker.query().is_empty();
+    when {
+        e.is_char('q') and empty => {
+            a.panel.* = Panel.edit;
+            a.echo.clear();
+        },
+        e.is_char('r') and empty => dashboard(a, a.picker.selected().unwrap_or(0usize)),
+        e.is_char('i') and empty => {
+            if a.picker.selected() is index? do {
+                let hint = preset(index).hint;
+                a.registers.copy_text(hint);
+                a.echo.* = std.fmt.format("Copied · {}", hint);
+            }
+        },
+        else => {
+            let key = when {
+                empty and e.is_char('j') => Event { key: .down },
+                empty and e.is_char('k') => Event { key: .up },
+                else => e,
+            }
+            a.picker.handle(key) match {
+                .stay => {},
+                .cancel => {
+                    a.panel.* = Panel.edit;
+                    a.echo.clear();
+                },
+                .pick(index) => {
+                    -- A click previews a preset. Only Return starts it.
+                    if e.key == Key.enter or e.control('m') {
+                        attach(a, frame, index);
+                    }
+                },
+                .open(_, _) => {},
+            }
+        },
+    }
+    frame.refresh();
+    true
+}
+
+test lspconfig_dashboard {
+    let registry = lava_core.Kernel.with_plugins<.Ps = [LspConfig]>().unwrap();
+    var a = Lava.new(".", true, false, .registry = registry);
+    var frame = Frame.new(100usize, 24usize);
+    assert(a.registry.expand("lsp-mason").unwrap().equals_str("Mason"));
+    assert(execute(a.ref, frame.ref, "Mason", "rust"));
+    assert(a.panel == Panel.lspconfig and a.picker.count() == COUNT);
+    assert(a.picker.selected().unwrap() == 2usize);
+    assert(input(a.ref, frame.ref, Event { key: .text, ch: 'i' }));
+    assert(a.registers.yank().equals_str("rustup component add rust-analyzer"));
+    assert(input(a.ref, frame.ref, Event { key: .text, ch: 'j' }));
+    assert(input(a.ref, frame.ref, Event { key: .text, ch: 'r' }));
+    assert(a.picker.selected().unwrap() == 3usize);
+    a.registry.disable("lsp").unwrap();
+    assert(input(a.ref, frame.ref, Event { key: .enter }));
+    assert(a.echo.as_str().contains(":enable lsp") and not a.lsp.running);
+    assert(input(a.ref, frame.ref, Event { key: .text, ch: 'q' }));
+    assert(a.panel == Panel.edit and not a.lsp.running);
+    assert(execute(a.ref, frame.ref, "LspStart", "invalid/path"));
+    assert(a.echo.as_str().starts_with("Unknown language server") and not a.lsp.running);
+}
+
+test lspconfig_compatible {
+    let registry = lava_core.Kernel.with_plugins<.Ps = [LspConfig]>().unwrap();
+    var a = Lava.new("/tmp", true, false, .registry = registry);
+    a.lsp.path = String.from_str("/tmp/a.ts");
+    a.lsp.preset = detect("/tmp/a.ts");
+    a.ws.scratch("/tmp/b.js", "");
+    assert(compatible(a.ref));
+    a.ws.scratch("/tmp/b.py", "");
+    assert(not compatible(a.ref));
+    a.registry.disable("lspconfig").unwrap();
+    assert(selected(a.ref) matches null);
+    a.ws.scratch("/tmp/a.fl", "");
+    assert(selected(a.ref).unwrap() == 0usize);
+    a.lsp.preset = null;
+    assert(compatible(a.ref));
+}

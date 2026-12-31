@@ -1,0 +1,57 @@
+use copper_surface.{Rect, Screen, Style, width}
+use palette.Palette;
+use std.prelude.*;
+use syntax.basename;
+
+fn tab_width(name: str) -> usize = width(basename(name)).min(26usize) + 4usize;
+
+-- Keep the entire active tab visible whenever it fits. Hit testing starts at
+-- exactly the same clipped tab boundary as painting.
+fn first_tab(rect: Rect, names: *Vec<String>, selected: usize) -> usize {
+    let active = selected.min(names.len().saturating_sub(1usize));
+    return 0usize while active == 0usize;
+    var first = active;
+    var used = tab_width(names[active].as_str());
+    while first != 0usize {
+        let size = tab_width(names[first - 1usize].as_str());
+        break while used.saturating_add(size) > rect.w;
+        first -= 1usize;
+        used += size;
+    }
+    first
+}
+
+pub fn tab_at(rect: Rect, names: *Vec<String>, selected: usize, x: usize) -> ?usize {
+    return null while not rect.contains(x, rect.y);
+    var offset = x - rect.x;
+    for i in first_tab(rect, names, selected)..names.len() {
+        let size = tab_width(names[i].as_str());
+        return i while offset < size;
+        offset -= size;
+    }
+    null
+}
+
+pub fn tabs(screen: *Screen, rect: Rect, p: Palette, names: *Vec<String>, selected: usize)
+where
+    outcomes screen.paint_effect() and read(names)
+{
+    return while rect.is_empty();
+    screen.fill(Rect.new(rect.x, rect.y, rect.w, 1usize), p.tab);
+    var x = rect.x;
+    for i in first_tab(rect, names, selected)..names.len() {
+        break while x >= rect.right();
+        let name = basename(names[i].as_str());
+        let span = tab_width(name).min(rect.right() - x);
+        let style = if i == selected { Style { fg: p.accent.fg, bg: p.base.bg, bold: true } } else { p.tab }
+        screen.fill(Rect.new(x, rect.y, span, 1usize), style);
+        screen.text(x, rect.y, 1usize, if i == selected { "▎" } else { "│" }, style);
+        if span > 2usize {
+            screen.text(x + 2usize, rect.y, span - 2usize, name, style);
+            if width(name) > span - 2usize {
+                screen.text(x + span - 1usize, rect.y, 1usize, "…", style);
+            }
+        }
+        x += span;
+    }
+}

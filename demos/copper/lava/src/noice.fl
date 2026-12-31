@@ -1,0 +1,587 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_tui.{DirtyMask, Event, Frame, Key, Rect, Screen, Style, cluster_end, width}
+use lava_core.catalog.Document;
+use lava_core.{Plugin, Registrar, RegistryErr}
+use lava_view.Palette;
+use meta;
+use model.Lava;
+use std.prelude.*;
+
+struct Noice {}
+
+impl Plugin for Noice {
+    pure comptime fn name() -> str = "noice";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("Notify", "Send a notification with optional info, warn or error level", .aliases = "notify")!;
+        r.host("Notifications", "Browse notification history", .aliases = "Noice notifications noice-history", .keys = "<Space>sn")!;
+        r.host("NoiceOpenDetail", "Inspect the full notification", .aliases = "noice-open-detail")!;
+        r.host("NoiceClearHistory", "Clear notification history", .aliases = "noice-clear-history")!;
+        r.host("NoiceClose", "Return from notifications", .aliases = "noice-close")!;
+        r.host("NoiceDismiss", "Dismiss active notifications", .aliases = "noice-dismiss", .keys = "<Space>nd")!;
+        r.host("NoiceLast", "Re-display the most recent notification", .aliases = "noice-last", .keys = "<Space>nl")!;
+        r.host("NoiceToggle", "Toggle save and colorscheme notifications", .aliases = "noice-toggle")!;
+    }
+}
+
+const HISTORY: str = "*Notifications*";
+const TIMER: u8 = 8u8;
+const LIFETIME: u64 = 6000u64;
+
+enum Level {
+    info,
+    warn,
+    error_level,
+}
+
+derive Clone, Copy for Level;
+
+impl Level {
+    fn label(self) -> str =
+        self match {
+            .info => "INFO",
+            .warn => "WARN",
+            .error_level => "ERROR",
+        }
+
+    fn title(self) -> str =
+        self match {
+            .info => "Notify",
+            .warn => "Warning",
+            .error_level => "Error",
+        }
+
+    fn tone(self, p: Palette) -> Style {
+        let color = self match {
+            .info => p.accent.fg,
+            .warn => 0xf9e2afu32,
+            .error_level => 0xf38ba8u32,
+        }
+        Style { fg: color, bg: p.panel.bg, bold: true }
+    }
+}
+
+fn parse(raw: str) -> Tuple<Level, String> {
+    let arg = raw.trim_ascii();
+    var words = arg.split_ascii_whitespace();
+    let first = words.next().unwrap_or("");
+    let rest = arg.strip_prefix(first).unwrap_or("").trim_ascii();
+    if not rest.is_empty() {
+        if first.eq_ignore_ascii_case("err") or first.eq_ignore_ascii_case("error") {
+            return (Level.error_level, String.from_str(rest));
+        }
+        if first.eq_ignore_ascii_case("warn") or first.eq_ignore_ascii_case("warning") {
+            return (Level.warn, String.from_str(rest));
+        }
+        if first.eq_ignore_ascii_case("info") {
+            return (Level.info, String.from_str(rest));
+        }
+    }
+    (Level.info, String.from_str(arg))
+}
+
+struct Entry {
+    id: usize,
+    level: Level,
+    title: String,
+    body: String,
+}
+
+impl Entry {
+    fn line(*self) -> String {
+        var text = String.new();
+        for ch in self.body.as_str().chars() {
+            if ch == '\n' or ch == '\t' {
+                text.push_char(' ');
+            } else if ch != '\r' {
+                text.push_char(ch);
+            }
+        }
+        text
+    }
+}
+
+struct Card {
+    id: usize,
+    expires: u64,
+}
+
+struct Notices {
+    enabled: bool = true,
+    next_id: usize = 1usize,
+    history: Vec<Entry> = Vec<Entry>.new(),
+    cards: Vec<Card> = Vec<Card>.new(),
+    detail: ?usize = null,
+    scroll: usize = 0usize,
+    max_scroll: usize = 0usize,
+    dashboard: bool = false,
+    previous_special: String = String.new(),
+}
+
+impl Notices {
+    fn find(*self, id: usize) -> &self ?*Entry {
+        let first = self.next_id.* - self.history.len();
+        return null while id < first;
+        let index = id - first;
+        self.history.get_ref(index)
+    }
+
+    fn history_text(*self) -> String {
+        if self.history.is_empty() {
+            return String.from_str("(No notifications recorded)");
+        }
+        var out = String.new();
+        for i in 0usize..self.history.len() {
+            let entry = self.history[i];
+            if i > 0usize {
+                out.push_char('\n');
+            }
+            let line = entry.line();
+            std.fmt.format_into(out.ref, "#{} [{}] {} — {}", entry.id.*, entry.level.*.label(), entry.title.as_str(), line.as_str());
+        }
+        out
+    }
+
+    fn expire(*self, frame: *Frame) {
+        while not self.cards.is_empty() and self.cards[0usize].expires.* <= frame.now.* {
+            let _ = self.cards.remove(0usize);
+        }
+        if self.cards.is_empty() {
+            frame.clock.cancel(TIMER);
+        } else {
+            frame.clock.debounce(frame.now.*, self.cards[0usize].expires.* - frame.now.*, TIMER);
+        }
+    }
+
+    fn show(*self, frame: *Frame, id: usize) {
+        for i in 0usize..self.cards.len() {
+            if self.cards[i].id.* == id {
+                let _ = self.cards.remove(i);
+                break;
+            }
+        }
+        if self.cards.len() == 5usize {
+            let _ = self.cards.remove(0usize);
+        }
+        self.cards.push(Card { id: id, expires: frame.now.*.saturating_add(LIFETIME) });
+        self.expire(frame);
+    }
+
+    fn dismiss(*self, frame: *Frame) {
+        self.cards.clear();
+        self.detail.* = null;
+        frame.clock.cancel(TIMER);
+    }
+
+    fn push(*self, frame: *Frame, level: Level, title: str, body: str) {
+        let id = self.next_id.*;
+        self.next_id.* += 1usize;
+        if self.history.len() == 200usize {
+            let _ = self.history.remove(0usize);
+        }
+        self.history.push(Entry { id: id, level: level, title: String.from_str(title), body: String.from_str(body) });
+        if self.detail.* is selected? do {
+            if self.find(selected).is_none() {
+                self.detail.* = null;
+            }
+        }
+        self.show(frame, id);
+    }
+}
+
+fn update(a: *Lava, frame: *Frame, pending: DirtyMask) {
+    if not a.registry.active("noice") {
+        if not a.noice.cards.is_empty() or a.noice.detail.*.is_some() {
+            a.noice.dismiss(frame);
+        }
+    } else if pending.has(TIMER) {
+        a.noice.expire(frame);
+    }
+}
+
+fn in_history(a: *Lava) -> bool = not a.ws.active().is_file() and a.ws.active().path.equals_str(HISTORY);
+
+-- Replace the read-only document in place, preserving the active window
+-- and the line being inspected even while a background save completes.
+fn refresh(a: *Lava) {
+    for i in 0usize..a.ws.count() {
+        let buf = a.ws.buffer(i).unwrap();
+        continue while buf.is_file() or not buf.path.equals_str(HISTORY) or buf.editing.editor.dirty();
+        let row = buf.editing.editor.cursor_line();
+        let content = a.noice.history_text();
+        buf.editing.* = lava_edit.Editing.new(content.as_str());
+        let doc = buf.editing.editor;
+        let at = doc.hit(row.min(doc.line_count().saturating_sub(1usize)), 0usize);
+        let _ = doc.move_to(at, false);
+    }
+}
+
+fn saved(a: *Lava, frame: *Frame, filename: str, lines: usize) {
+    return while not a.noice.enabled.* or not a.registry.active("noice");
+    let text = std.fmt.format("{} ({}L)", filename, lines);
+    a.noice.push(frame, Level.info, "Saved", text.as_str());
+    refresh(a);
+}
+
+fn theme_changed(a: *Lava, frame: *Frame, name: str) {
+    return while not a.noice.enabled.* or not a.registry.active("noice");
+    let text = std.fmt.format("Switched to {}", name);
+    a.noice.push(frame, Level.info, "Colorscheme", text.as_str());
+    refresh(a);
+}
+
+fn history(a: *Lava) {
+    if not in_history(a) {
+        a.noice.dashboard.* = a.dashboard.*;
+        -- The workspace alternate deliberately skips special buffers.
+        -- Remember their names for a return from *Help* or *Lazy*.
+        a.noice.previous_special.clear();
+        let buf = a.ws.active();
+        if not buf.is_file() and buf.path.starts_with("*") and buf.path.ends_with("*") {
+            a.noice.previous_special.* = String.from_str(buf.path.as_str());
+        }
+    }
+    let content = a.noice.history_text();
+    a.ws.scratch(HISTORY, content.as_str());
+    a.visit();
+    let n = a.noice.history.len();
+    a.jump(n.saturating_sub(1usize), 0usize);
+    a.echo.* = std.fmt.format("Showing {} ({} entries)   Enter inspect   d clear   q close", HISTORY, n);
+}
+
+fn inspect(a: *Lava) {
+    let n = a.noice.history.len();
+    return a.message("No notification to inspect") while n == 0usize;
+    let row = if in_history(a) { a.ws.active().editing.editor.cursor_line().min(n - 1usize) } else { n - 1usize }
+    let entry = a.noice.history[row];
+    a.noice.detail.* = entry.id.*;
+    a.noice.scroll.* = 0usize;
+    a.noice.max_scroll.* = 0usize;
+    a.echo.* = std.fmt.format("Notification #{}: {}", entry.id.*, entry.title.as_str());
+}
+
+fn execute(a: *Lava, frame: *Frame, name: str, arg: str) -> bool {
+    name match {
+        "Notify" => {
+            let (level, text) = parse(arg);
+            if text.is_empty() {
+                a.message("Usage: :Notify [info|warn|error] <message>");
+            } else {
+                a.noice.push(frame, level, level.title(), text.as_str());
+                refresh(a);
+                a.echo.* = std.fmt.format("[{}] {}", level.label(), text.as_str());
+            }
+        },
+        "Notifications" => history(a),
+        "NoiceOpenDetail" => inspect(a),
+        "NoiceClearHistory" => {
+            a.noice.history.clear();
+            a.noice.dismiss(frame);
+            refresh(a);
+            a.message("Cleared notification history");
+        },
+        "NoiceClose" => {
+            a.noice.detail.* = null;
+            if in_history(a) {
+                if not a.noice.previous_special.is_empty() {
+                    for i in 0usize..a.ws.count() {
+                        let buf = a.ws.buffer(i).unwrap();
+                        if not buf.is_file() and buf.path.equals_str(a.noice.previous_special.as_str()) {
+                            a.ws.switch_to(i);
+                            break;
+                        }
+                    }
+                    a.noice.previous_special.clear();
+                }
+                if in_history(a) and not a.ws.previous_buffer() {
+                    let _ = a.ws.close_buffer(false);
+                }
+                a.visit();
+                if a.noice.dashboard.* and not a.ws.active().is_file() {
+                    a.dashboard.* = true;
+                }
+            }
+            a.message("Closed notifications");
+        },
+        "NoiceDismiss" => {
+            let n = a.noice.cards.len();
+            a.noice.dismiss(frame);
+            a.echo.* = std.fmt.format("Dismissed {} active notification(s)", n);
+        },
+        "NoiceLast" => {
+            if a.noice.history.is_empty() {
+                a.message("No notification history");
+            } else {
+                let last = a.noice.history[a.noice.history.len() - 1usize];
+                let id = last.id.*;
+                a.echo.* = std.fmt.format("Re-displayed notification #{}: {}", id, last.body.as_str());
+                a.noice.show(frame, id);
+            }
+        },
+        "NoiceToggle" => {
+            a.noice.enabled.* = not a.noice.enabled.*;
+            if a.noice.enabled.* {
+                a.message("Noice notifications enabled");
+            } else {
+                a.noice.dismiss(frame);
+                a.message("Noice notifications disabled");
+            }
+        },
+        _ => return false,
+    }
+    true
+}
+
+fn input(a: *Lava, frame: *Frame, e: Event) -> bool {
+    return false while not a.registry.active("noice");
+    let layer = a.noice;
+    let page = frame.height.*.saturating_sub(8usize).max(1usize);
+    let up = e.key == Key.up or e.key == Key.wheel_up or e.is_char('k') or e.control('p');
+    let down = e.key == Key.down or e.key == Key.wheel_down or e.is_char('j') or e.control('n');
+    let top = e.key == Key.home or e.is_char('g');
+    let end = e.key == Key.end or e.is_char('G');
+    let back = e.key == Key.page_up or e.control('u');
+    let next = e.key == Key.page_down or e.control('d');
+    if layer.detail.*.is_some() {
+        let at = layer.scroll.*;
+        let limit = layer.max_scroll.*;
+        when {
+            e.key == Key.escape or e.control('g') or e.is_char('q') or e.key == Key.enter => layer.detail.* = null,
+            top => layer.scroll.* = 0usize,
+            end => layer.scroll.* = limit,
+            up or back => layer.scroll.* = at.saturating_sub(if back { page.min(10usize) } else { 1usize }),
+            down or next => layer.scroll.* = (at + (if next { page.min(10usize) } else { 1usize })).min(limit),
+            e.is_char(':') => {
+                layer.detail.* = null;
+                return false;
+            },
+            else => {},
+        }
+        return true;
+    }
+    return false while not in_history(a) or not a.prefix.is_empty();
+    let row = a.ws.active().editing.editor.cursor_line();
+    when {
+        e.key == Key.enter => inspect(a),
+        e.is_char('c') or e.is_char('d') => return execute(a, frame, "NoiceClearHistory", ""),
+        e.is_char('q') or e.key == Key.escape => return execute(a, frame, "NoiceClose", ""),
+        up or back => a.jump(row.saturating_sub(if back { page } else { 1usize }), 0usize),
+        down or next => a.jump(row + (if next { page } else { 1usize }), 0usize),
+        top => a.jump(0usize, 0usize),
+        end => a.jump(layer.history.len().saturating_sub(1usize), 0usize),
+        e.is_char(':') or e.is_char(' ') or e.is_char('/') or e.is_char('?') or e.meta_key('x') or e.control('w') => return false,
+        e.key == Key.click or e.key == Key.drag or e.key == Key.release or e.key == Key.focus_out => return false,
+        else => a.message("Read-only   Enter inspect   d clear   q close"),
+    }
+    true
+}
+
+fn wrap(text: str, columns: usize) -> Vec<String> {
+    var lines = Vec<String>.new();
+    for raw in text.split("\n") {
+        let line = raw.strip_suffix("\r").unwrap_or(raw);
+        var first = 0usize;
+        var at = 0usize;
+        var used = 0usize;
+        while at < line.len() {
+            let stop = cluster_end(line, at);
+            let w = width(line.slice(at.as(u64), stop.as(u64)).unwrap());
+            if at > first and used + w > columns {
+                lines.push(String.from_str(line.slice(first.as(u64), at.as(u64)).unwrap()));
+                first = at;
+                used = 0usize;
+            }
+            used += w;
+            at = stop;
+        }
+        lines.push(String.from_str(line.slice(first.as(u64), line.byte_length()).unwrap()));
+    }
+    lines
+}
+
+fn detail(layer: *Notices, entry: *Entry, screen: *Screen, body: Rect, p: Palette) {
+    return while body.w < 6usize or body.h < 3usize;
+    let w = body.w.min(70usize);
+    let columns = w.saturating_sub(6usize).max(1usize);
+    let lines = wrap(entry.body.as_str(), columns);
+    let heading = if body.h >= 9usize { 4usize } else { 0usize }
+    let h = body.h.min(lines.len() + heading + 2usize).min(20usize);
+    let page = h - heading - 2usize;
+    let x = body.x + (body.w - w) / 2usize;
+    let y = body.y + (body.h - h) / 2usize;
+    let area = Rect.new(x, y, w, h);
+    let color = entry.level.*.tone(p);
+    screen.fill(area, p.panel);
+    screen.border(area, color);
+    let title = std.fmt.format(" Notification #{} [{}] {} ", entry.id.*, entry.level.*.label(), entry.title.as_str());
+    screen.text(x + 2usize, y, w - 4usize, title.as_str(), color);
+    if heading != 0usize {
+        let id = std.fmt.format("ID:      #{}", entry.id.*);
+        let level = std.fmt.format("Level:   {}", entry.level.*.label());
+        let name = std.fmt.format("Title:   {}", entry.title.as_str());
+        screen.text(x + 2usize, y + 1usize, columns, id.as_str(), p.panel);
+        screen.text(x + 2usize, y + 2usize, columns, level.as_str(), color);
+        screen.text(x + 2usize, y + 3usize, columns, name.as_str(), p.panel);
+        screen
+            .text(
+                x + 2usize,
+                y + 4usize,
+                columns,
+                "────────────────────────────────────────────────────────────────",
+                Style.new(p.border.fg, p.panel.bg),
+            );
+    }
+    layer.max_scroll.* = lines.len().saturating_sub(page);
+    layer.scroll.* = layer.scroll.*.min(layer.max_scroll.*);
+    for i in 0usize..page {
+        screen.text(x + 2usize, y + heading + 1usize + i, columns, lines[layer.scroll.* + i].as_str(), p.panel);
+    }
+    let footer = std.fmt.format(" {}/{}   j/k scroll   q close ", layer.scroll.* + page, lines.len());
+    screen.text(x + 2usize, y + h - 1usize, w - 4usize, footer.as_str(), color);
+}
+
+fn draw(a: *Lava, screen: *Screen, body: Rect, p: Palette, .avoid_y: ?usize = null) {
+    let layer = a.noice;
+    return while not a.registry.active("noice") or body.is_empty();
+    if layer.detail.* is id? do {
+        if layer.find(id) is entry? do {
+            detail(layer, entry, screen, body, p);
+        }
+        return;
+    }
+    return while in_history(a) or body.w < 12usize or body.h < 3usize;
+    let w = body.w.min(44usize);
+    let x = body.right() - w;
+    let n = layer.cards.len();
+    -- Keep the caret row readable even when saving a horizontally scrolled line.
+    var first = body.y;
+    var available = body.h.saturating_sub(1usize);
+    if avoid_y is row? do {
+        if row >= body.y and row < body.y + available {
+            let above = row - body.y;
+            let below = available - above - 1usize;
+            if above < n * 3usize and below > above {
+                first = row + 1usize;
+                available = below;
+            } else {
+                available = above;
+            }
+        }
+    }
+    let count = n.min(available / 3usize);
+    for i in 0usize..count {
+        let card = layer.cards[n - count + i];
+        let item? = layer.find(card.id.*) else { continue; }
+        let y = first + i * 3usize;
+        let rect = Rect.new(x, y, w, 3usize);
+        let accent = item.level.*.tone(p);
+        screen.fill(rect, p.panel);
+        screen.border(rect, accent);
+        let title = std.fmt.format(" {}  #{} ", item.title.as_str(), item.id.*);
+        screen.text(x + 2usize, y, w - 4usize, title.as_str(), accent);
+        let line = item.line();
+        screen.text(x + 2usize, y + 1usize, w - 4usize, line.as_str(), p.panel);
+    }
+}
+
+fn test_lava() -> Lava {
+    let registry = lava_core.Kernel.with_plugins<.Ps = [Noice]>()! {
+        _ => {
+            std.panic.assert(false);
+            return Lava.new(".", true, false);
+        },
+    }
+    Lava.new(".", true, false, .registry = registry)
+}
+
+test noice_history_details_and_back {
+    var app = test_lava();
+    let a = app.ref;
+    var f = Frame.new(90usize, 22usize);
+    let frame = f.ref;
+    a.ws.scratch("notes", "keep this");
+    a.visit();
+    std.panic.assert(a.registry.lookup("<Space>sn").unwrap().equals_str("Notifications"));
+    std.panic.assert(a.registry.lookup("<Space>nd").unwrap().equals_str("NoiceDismiss"));
+    std.panic.assert(a.registry.lookup("<Space>nl").unwrap().equals_str("NoiceLast"));
+    std.panic.assert(execute(a, frame, "Notify", "warning\t注意"));
+    std.panic.assert(execute(a, frame, "Notify", "ERR one\ntwo"));
+    std.panic.assert(execute(a, frame, "Notifications", ""));
+    std.panic.assert(in_history(a));
+    std.panic.assert_eq(a.ws.active().editing.editor.cursor_line(), 1usize);
+    std.panic.assert(a.ws.active().editing.editor.line(0usize).unwrap().equals_str("#1 [WARN] Warning — 注意"));
+    std.panic.assert(a.ws.active().editing.editor.line(1usize).unwrap().equals_str("#2 [ERROR] Error — one two"));
+    std.panic.assert(input(a, frame, Event { key: .enter }));
+    let p = Palette.at(0usize);
+    let screen = Screen.new(90usize, 22usize, p.base);
+    draw(a, screen.ref, Rect.new(0usize, 0usize, 90usize, 22usize), p);
+    let image = screen.plain();
+    std.panic.assert(image.contains("Notification #2 [ERROR] Error"));
+    std.panic.assert(image.contains("one") and image.contains("two"));
+    std.panic.assert(input(a, frame, Event { key: .escape }));
+    std.panic.assert(input(a, frame, Event { key: .text, ch: 'd' }));
+    std.panic.assert(a.ws.active().editing.editor.line(0usize).unwrap().equals_str("(No notifications recorded)"));
+    std.panic.assert(input(a, frame, Event { key: .text, ch: 'q' }));
+    std.panic.assert(a.ws.active().path.equals_str("notes"));
+}
+
+test noice_lifecycle_replay_and_expiry {
+    var app = test_lava();
+    let a = app.ref;
+    var f = Frame.new(80usize, 20usize);
+    let frame = f.ref;
+    let p = Palette.at(0usize);
+    let screen = Screen.new(80usize, 20usize, p.base);
+    saved(a, frame, "文件.fl", 23usize);
+    f.now = 1000u64;
+    theme_changed(a, frame, "kanagawa");
+    draw(a, screen.ref, Rect.new(0usize, 0usize, 80usize, 20usize), p);
+    let image = screen.plain();
+    std.panic.assert(image.contains("文件.fl (23L)") and image.contains("Switched to kanagawa"));
+    f.now = LIFETIME;
+    let signal = f.clock.take(f.now);
+    update(a, frame, signal);
+    std.panic.assert_eq(a.noice.cards.len(), 1usize);
+    std.panic.assert_eq(a.noice.cards[0usize].id.*, 2usize);
+    std.panic.assert(execute(a, frame, "NoiceDismiss", ""));
+    std.panic.assert(a.noice.cards.is_empty());
+    std.panic.assert(execute(a, frame, "NoiceLast", ""));
+    std.panic.assert(execute(a, frame, "NoiceLast", ""));
+    std.panic.assert_eq(a.noice.cards.len(), 1usize);
+    std.panic.assert(execute(a, frame, "NoiceToggle", ""));
+    saved(a, frame, "hidden", 30usize);
+    std.panic.assert_eq(a.noice.history.len(), 2usize);
+    std.panic.assert(a.noice.cards.is_empty());
+    std.panic.assert(execute(a, frame, "Notify", "error"));
+    std.panic.assert_eq(a.noice.history[2usize].level.*.label(), "INFO");
+}
+
+test noice_bounded_history_and_grapheme_wrap {
+    var list = Notices {};
+    var frame = Frame.new(20usize, 5usize);
+    for i in 0usize..220usize {
+        list.push(frame.ref, Level.info, "Title", "Message");
+    }
+    std.panic.assert_eq(list.history.len(), 200usize);
+    std.panic.assert_eq(list.cards.len(), 5usize);
+    std.panic.assert_eq(list.history[0usize].id.*, 21usize);
+    std.panic.assert(list.find(20usize).is_none());
+    std.panic.assert_eq(list.find(220usize).unwrap().id.*, 220usize);
+    let lines = wrap("铜é🙂\r\nsecond", 3usize);
+    std.panic.assert(lines[0usize].equals_str("铜é"));
+    std.panic.assert(lines[1usize].equals_str("🙂"));
+    std.panic.assert(lines[2usize].equals_str("sec"));
+}
+
+test noice_interactive_replay {
+    var app = test_lava();
+    app.ws.scratch("note", "original");
+    app.visit();
+    app.ws.scratch("*Help*", "manual");
+    let screen = copper_tui.replay(app.ref, ":Notify warn hello<Enter><Space>sn<Enter>", 92usize, 26usize, .batched = true);
+    std.panic.assert(screen.plain().contains("Notification #1 [WARN] Warning"));
+    let back = copper_tui.replay(app.ref, "<Esc>cq:colorscheme nord<Enter>", 92usize, 26usize, .batched = true);
+    std.panic.assert(back.plain().contains("Switched to nord"));
+    std.panic.assert(app.ws.active().path.equals_str("*Help*"));
+}

@@ -1,0 +1,12 @@
+mod registry;
+pub mod catalog;
+mod plugins;
+mod discover;
+mod which;
+mod config;
+mod tests;
+
+pub use plugins.{Plugin, Registrar}
+
+pub use registry.{Kernel, RegistryErr}
+pub use which.KeyHint;

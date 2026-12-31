@@ -1,0 +1,250 @@
+use registry.Kernel;
+use std.prelude.*;
+
+-- Five tab-separated fields for prompt consumers. User-defined aliases
+-- can carry tabs in their argument text, so keep every row self-contained.
+fn field(out: *String, text: str) {
+    if text.contains("\t") or text.contains("\n") or text.contains("\r") {
+        for c in text.chars() {
+            if c == '\t' or c == '\n' or c == '\r' {
+                out.push_str(" ");
+            } else {
+                out.push_char(c);
+            }
+        }
+    } else {
+        out.push_str(text);
+    }
+}
+
+fn metadata(name: str, summary: str, chords: str, kind: str, owner: str, target: str) -> String {
+    var row = String.from_str(name);
+    row.push_str("\t");
+    field(row.ref, summary);
+    if not chords.is_empty() {
+        row.push_str("  ·  ");
+        row.push_str(chords);
+    }
+    row.push_str("\t");
+    row.push_str(kind);
+    row.push_str("\t");
+    row.push_str(owner);
+    row.push_str("\t");
+    field(row.ref, target);
+    row
+}
+
+impl:pages Kernel {
+    pub fn active_count(*self) -> usize {
+        var count = 0usize;
+        for i in 0usize..self.modules.len() {
+            if self.enabled(i) {
+                count += 1usize;
+            }
+        }
+        count
+    }
+
+    fn visible(*self, i: usize) -> bool {
+        let b = self.bindings_by_owner.get_ref(i).unwrap();
+        not b.target.is_empty() and self.binding(b.keys.as_str()) == i
+    }
+
+    pub fn bindings(*self) -> Vec<String> {
+        var rows = Vec<String>.new();
+        for i in 0usize..self.bindings_by_owner.len() {
+            continue while not self.visible(i);
+            let b = self.bindings_by_owner.get_ref(i).unwrap();
+            rows.push(std.fmt.format("{}\t{}", b.keys.as_str(), b.target.as_str()));
+        }
+        rows
+    }
+
+    -- Resolve aliases and default arguments as dispatch would, without
+    -- running handlers to generate documentation.
+    fn keys_by_command(*self) -> Vec<String> {
+        var out = Vec<String>.new();
+        for i in 0usize..self.entries.len() {
+            out.push(String.new());
+        }
+        for i in 0usize..self.bindings_by_owner.len() {
+            continue while not self.visible(i);
+            let b = self.bindings_by_owner[i];
+            let (id, _, _) = self.identify(b.target.as_str());
+            let index? = id else { continue; }
+            let keys = out[index];
+            if not keys.is_empty() {
+                keys.push_str("  ");
+            }
+            keys.push_str(b.keys.as_str());
+        }
+        out
+    }
+
+    pub fn describe(*self, command: str) -> ?Tuple<String, String> {
+        let (id, _, _) = self.identify(command);
+        let index? = id else { return null; }
+        let cmd = self.entries[index];
+        (String.from_str(self.modules[cmd.owner.*].name.as_str()), String.from_str(cmd.summary.as_str()))
+    }
+
+    pub fn completions(*self) -> Vec<String> {
+        var rows = Vec<String>.new();
+        let mapped = self.keys_by_command();
+        for i in 0usize..self.entries.len() {
+            let cmd = self.entries[i];
+            continue while not self.enabled(cmd.owner.*);
+            let owner = self.modules[cmd.owner.*].name.as_str();
+            let name = cmd.name.as_str();
+            let summary = cmd.summary.as_str();
+            let chords = mapped[i].as_str();
+            rows.push(metadata(name, summary, chords, "cmd", owner, name));
+            for alias in cmd.aliases.as_str().split_ascii_whitespace() {
+                rows.push(metadata(alias, summary, chords, "alias", owner, name));
+            }
+        }
+        for i in 0usize..self.bindings_by_owner.len() {
+            continue while not self.visible(i);
+            let b = self.bindings_by_owner[i];
+            let target = b.target.as_str();
+            let (id, _, _) = self.identify(target);
+            let label = if id is index? do { self.entries[index].summary.as_str() } else { target }
+            rows.push(metadata(b.keys.as_str(), label, "", "key", self.modules[b.owner.*].name.as_str(), target));
+        }
+        for i in 0usize..self.settings.len() {
+            let opt = self.settings[i];
+            continue while not self.enabled(opt.owner.*);
+            let name = opt.name.as_str();
+            rows.push(metadata(name, opt.summary.as_str(), "", "option", self.modules[opt.owner.*].name.as_str(), name));
+        }
+        -- Inactive extensions remain discoverable for :enable.
+        for i in 0usize..self.modules.len() {
+            let ext = self.modules[i];
+            let label = if ext.active.* { "active" } else { "disabled" }
+            let name = ext.name.as_str();
+            rows.push(metadata(name, label, "", "ext", name, name));
+        }
+        rows
+    }
+
+    pub fn commands(*self) -> Vec<String> {
+        let mapped = self.keys_by_command();
+        var rows = Vec<String>.new();
+        for i in 0usize..self.entries.len() {
+            let cmd = self.entries.get_ref(i).unwrap();
+            continue while not self.enabled(cmd.owner.*);
+            let chords = mapped[i];
+            var row = std.fmt.format("{}\t{}", cmd.name.as_str(), cmd.summary.as_str());
+            if not chords.is_empty() {
+                row.push_str("  ·  ");
+                row.push_str(chords.as_str());
+            }
+            rows.push(row);
+        }
+        rows
+    }
+
+    -- The header occupies four rows. Resolve an entry by its position,
+    -- independently of status glyphs, translated labels, or dependencies.
+    pub fn extension_at(*self, line: usize) -> ?String {
+        return null while line < 4usize;
+        let ext = self.modules.get_ref(line - 4usize)?;
+        String.from_str(ext.name.as_str())
+    }
+
+    pub fn extensions(*self) -> String {
+        var page = String.from_str("*Lazy*   /   Lava extensions\n\nEnter  Toggle    K  Help    :enable NAME    :disable NAME    q  Close\n\n");
+        for i in 0usize..self.modules.len() {
+            let ext = self.modules.get_ref(i).unwrap();
+            let status = if ext.active.* { "●  active    " } else { "○  disabled  " }
+            page.push_str(status);
+            page.push_str(ext.name.as_str());
+            for j in 0usize..ext.deps.len() {
+                page.push_str(if j == 0usize { "   ←  " } else { ", " });
+                let dep = self.modules.get_ref(ext.deps.get(j).unwrap()).unwrap();
+                page.push_str(dep.name.as_str());
+            }
+            page.push_str("\n");
+        }
+        page
+    }
+
+    pub fn help(*self, topic: str) -> String {
+        let subject = topic.trim_ascii();
+        let keys = which.compact(subject);
+        return self.key_page(keys.as_str()) while not keys.is_empty() and self.prefix(keys.as_str());
+        let bound = self.lookup(keys.as_str());
+        let query = bound match {
+            target? => target,
+            null => String.from_str(subject.strip_prefix(":").unwrap_or(subject)),
+        }
+        let needle = query.as_str();
+        let filter = self.owner(needle);
+        let (command, _, _) = self.identify(needle);
+        var page = if needle.is_empty() {
+            String
+                .from_str(
+                    "*Info*   /   Lava on Copper\n\n"
+                    "  i  Insert     Esc  Normal     v  Visual     C-z  Evil / Emacs\n"
+                    "  :w PATH  Save     :q  Quit     :q!  Discard     /  Find\n"
+                    "  Space  Leader     M-x  Commands     C-h i  This guide\n"
+                    "  :help KEY    :help COMMAND    :help EXTENSION    :Lazy\n"
+                    "  :help SPC f     :help C-x     :help set     :Telescope docs\n"
+                    "  Enter  Inspect an entry     q  Close this buffer\n\n"
+                    "  :command Save write     :map <Space>fs Save     :unmap <Space>fs\n\n",
+                )
+        } else {
+            std.fmt.format("*Help*   /   {}\n\n", subject)
+        }
+        if filter is ext? do {
+            let module = self.modules[ext];
+            let state = if module.active.* { "active" } else { "disabled" }
+            std.fmt.format_into(page.ref, "Extension   {}    {}\n", module.name.as_str(), state);
+            for j in 0usize..module.deps.len() {
+                let dep = self.modules[module.deps.get(j).unwrap()];
+                std.fmt.format_into(page.ref, ":{}   [dependency]\n", dep.name.as_str());
+            }
+            page.push_str("\n");
+        }
+        var count = 0usize;
+        let setting = needle.strip_prefix("set ").unwrap_or(needle);
+        for i in 0usize..self.settings.len() {
+            let opt = self.settings[i];
+            let name = opt.name.as_str();
+            continue while needle != "set" and needle != "se" and setting != name and setting.strip_prefix("no") != name and filter != opt.owner.*;
+            std.fmt.format_into(page.ref, ":set {}   [option]   {}\n    :set no{}  to disable\n", name, opt.summary.as_str(), name);
+            count += 1usize;
+        }
+        let mapped = self.keys_by_command();
+        for i in 0usize..self.entries.len() {
+            let cmd = self.entries.get_ref(i).unwrap();
+            let exact = command.is_some() or filter.is_some();
+            let by_name = command == i or not exact and (cmd.name.contains(needle) or cmd.aliases.contains(needle) or cmd.summary.contains(needle));
+            continue while not needle.is_empty() and not by_name and filter != cmd.owner.*;
+            let owner = self.modules.get_ref(cmd.owner.*).unwrap();
+            let keys = mapped[i];
+            let status = if owner.active.* { "" } else { " · disabled" }
+            std
+                .fmt
+                .format_into(
+                    page.ref,
+                    ":{}   [{}{}]   {}\n    {}",
+                    cmd.name.as_str(),
+                    owner.name.as_str(),
+                    status,
+                    keys.as_str(),
+                    cmd.summary.as_str(),
+                );
+            if not cmd.aliases.is_empty() {
+                page.push_str("   ·  ");
+                page.push_str(cmd.aliases.as_str());
+            }
+            page.push_str("\n");
+            count += 1usize;
+        }
+        if count == 0usize and filter.is_none() {
+            page.push_str("No matching entries. Try :Info or :Lazy.\n");
+        }
+        page
+    }
+}

@@ -1,0 +1,51 @@
+-- Driven by tests/test_pty.py using an isolated Linux pseudo-terminal.
+use copper_host.{TermErr, Terminal}
+use std.prelude.*;
+
+fn probe() -> !TermErr i32 {
+    var tty = Terminal.open()!;
+    return 10i32 while not (Terminal.open() matches error TermErr.InUse);
+    let (cols, rows) = tty.size();
+    return 1i32 while cols != 100usize or rows != 30usize;
+    var input = Vec<u8>.new();
+    input.push(33u8);
+    return 2i32 while not (tty.read(20i32, input.ref)!);
+    return 3i32 while input.len() != 1usize;
+    tty.write("ready")!;
+    while (tty.read(-1i32, input.ref)!) {
+        if input.len() == 1usize {
+            let (w, h) = tty.size();
+            if w == 81usize and h == 23usize {
+                tty.write("resize")!;
+            }
+            continue;
+        }
+        return 4i32 while input.get(0usize).unwrap() != 33u8;
+        input.get(1usize).unwrap() match {
+            3u8 => return 0i32,
+            33u8 => return error TermErr.Read(-1i64),
+            _ => return 5i32,
+        }
+    }
+    6i32
+}
+
+fn signal_mask() -> u64 {
+    var mask = 0u64;
+    -- With a null set, rt_sigprocmask only copies the current kernel mask.
+    let rc = unsafe { std.os.linux.rt_sigprocmask(0i32, 0usize, builtin.mem.ptr_addr(mask.ref), 8usize) }
+    assert(rc == 0i64);
+    mask
+}
+
+pub fn main() -> i32 {
+    let before = signal_mask();
+    let result = probe() match {
+        status! => status,
+        error TermErr.NotTerminal => 7i32,
+        error TermErr.Read(_) => 8i32,
+        error _ => 9i32,
+    }
+    assert(signal_mask() == before);
+    result
+}

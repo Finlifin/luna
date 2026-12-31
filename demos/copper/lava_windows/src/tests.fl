@@ -1,0 +1,520 @@
+use copper_surface.Rect;
+use files.FileErr;
+use std.panic.assert;
+use std.prelude.*;
+use workspace.Workspace;
+
+test split_nested_focus_and_close_subtree {
+    let area = Rect.new(4usize, 2usize, 81usize, 25usize);
+    var w = Workspace.new();
+    let left = w.pane_id();
+    assert(not w.close_pane());
+    w.split(true);
+    let upper = w.pane_id();
+    w.split(false);
+    let lower = w.pane_id();
+    let panes = w.layout(area);
+    assert(panes.len() == 3usize);
+    assert(panes[0usize].rect.* == Rect.new(4usize, 2usize, 40usize, 25usize));
+    assert(panes[1usize].rect.* == Rect.new(45usize, 2usize, 40usize, 12usize));
+    assert(panes[2usize].rect.* == Rect.new(45usize, 15usize, 40usize, 12usize));
+    assert(not panes[0usize].active.* and panes[2usize].active.*);
+    w.focus('k');
+    assert(w.pane_id() == upper);
+    w.focus('j');
+    assert(w.pane_id() == lower);
+    w.focus('w');
+    assert(w.pane_id() == left);
+    assert(w.close_pane());
+    let right = w.layout(area);
+    assert(right.len() == 2usize and right[1usize].rect.w.* == area.w);
+    assert(w.pane_id() == upper);
+    w.activate(lower);
+    assert(w.close_pane());
+    assert(w.pane_id() == upper);
+    assert(not w.close_pane());
+}
+
+test divider_capture_resizing_and_balance {
+    let area = Rect.new(1usize, 2usize, 101usize, 42usize);
+    var w = Workspace.new();
+    w.split(true);
+    let _ = w.layout(area);
+    assert(not w.begin_drag(50usize, 2usize));
+    assert(w.begin_drag(51usize, 2usize));
+    assert(w.drag(28usize, 50usize));
+    let resized = w.layout(area);
+    assert(resized[0usize].rect.w.* == 27usize);
+    w.end_drag();
+    assert(not w.drag(3usize, 4usize));
+    w.adjust(50i32);
+    let limited = w.layout(area);
+    assert(limited[0usize].rect.w.* == 15usize);
+    w.balance();
+    let tiny = w.layout(Rect.new(0usize, 0usize, 1usize, 1usize));
+    assert(tiny[0usize].rect.w.* + tiny[1usize].rect.w.* == 1usize);
+    let restored = w.layout(area);
+    assert(restored[0usize].rect.w.* == 50usize);
+    w.focus('h');
+    assert(w.pane_id() == restored[0usize].id.*);
+    w.focus('l');
+    assert(w.pane_id() == restored[1usize].id.*);
+    w.only();
+    let full = w.layout(area);
+    assert(full.len() == 1usize and full[0usize].rect.* == area);
+}
+
+test panes_tabs_and_jumps {
+    var w = Workspace.new();
+    w.scratch("*one*", "1234");
+    assert(w.count() == 1usize);
+    assert(w.active().editing.editor.move_to(2usize, false));
+    w.split(true);
+    assert(w.active().editing.editor.move_to(3usize, false));
+    let views = w.layout(Rect.new(0usize, 0usize, 80usize, 24usize));
+    assert(views[0usize].saved.*.unwrap().caret == 2usize);
+    assert(views[1usize].saved.*.is_none());
+    w.focus('h');
+    assert(w.active().editing.editor.selection().caret == 2usize);
+    w.focus('l');
+    assert(w.active().editing.editor.selection().caret == 3usize);
+    let first = w.pane_id();
+    w.new_tab();
+    w.scratch("*two*", "abcd");
+    assert(w.tab_count() == 2usize);
+    let titles = w.tab_names();
+    assert(titles[0usize].equals_str("*one*") and titles[1usize].equals_str("*two*"));
+    w.remember();
+    assert(w.active().editing.editor.move_to(1usize, false));
+    assert(w.jump_back());
+    assert(w.active().editing.editor.selection().caret == 0usize);
+    assert(w.jump_back());
+    assert(w.index() == 0usize and w.active().editing.editor.selection().caret == 3usize);
+    assert(w.jump_forward());
+    assert(w.index() == 1usize);
+    w.next_tab(true);
+    assert(w.pane_id() == first);
+    assert(w.close_buffer(false));
+    assert(w.count() == 1usize and w.active().path.equals_str("*two*"));
+    w.next_tab(false);
+    assert(w.index() == 0usize);
+    assert(w.close_tab());
+    assert(not w.close_tab());
+    assert(w.close_buffer(false));
+    assert(w.active().path.is_empty());
+}
+
+test save_read_and_external_edits {
+    let (sec, ns) = std.hal.monotonic_now();
+    let path = std.fmt.format("/tmp/copper-lava-{}-{}.txt", sec, ns);
+    var w = Workspace.new();
+    w.open(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(not w.any_dirty());
+    w.active().editing.editor.insert("明日\r\n☀")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(w.any_dirty() and not w.close_buffer(false));
+    w.save("")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(not w.any_dirty());
+    w.scratch("*two*", "another");
+    w.open(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(w.index() == 0usize);
+    w.active().editing.editor.insert("!")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    w.save("")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let saved = std.fs.read_to_string(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(saved.equals_str("明日\r\n☀!\r\n"));
+    std.fs.write_str(path.as_str(), "replacement")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    w.active().editing.editor.insert("?")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    w.save("") match {
+        error e => assert(e == FileErr.Changed),
+        _! => builtin.control.runtime_abort(),
+    }
+    assert(w.any_dirty());
+    assert(w.close_buffer(true));
+    w.open(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(w.active().editing.editor.contents().equals_str("replacement"));
+    std.fs.remove_file(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+test reject_invalid_paths {
+    var w = Workspace.new();
+    w.save("") match {
+        error e => assert(e == FileErr.NoName),
+        _! => builtin.control.runtime_abort(),
+    }
+    w.open("/tmp") match {
+        error e => assert(e == FileErr.NotFile),
+        _! => builtin.control.runtime_abort(),
+    }
+    assert(w.count() == 1usize and not w.any_dirty());
+}
+
+test logical_lines_and_terminators {
+    let (sec, ns) = std.hal.monotonic_now();
+    let path = std.fmt.format("/tmp/copper-lines-{}-{}.txt", sec, ns);
+    var ws = Workspace.new();
+    ws.scratch("intro", "alpha\r\nbeta\r\n");
+    ws.save(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(ws.close_buffer(false));
+    ws.open(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(ws.active().editing.editor.line_count() == 3usize);
+    assert(ws.active().editing.editor.contents().equals_str("alpha\nbeta\n"));
+    ws.save("")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let raw = std.fs.read_to_string(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(raw.equals_str("alpha\r\nbeta\r\n\r\n"));
+    assert(ws.close_buffer(false));
+    std.fs.write_str(path.as_str(), "one")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    ws.open(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    ws.save("")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let saved = std.fs.read_to_string(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(saved.equals_str("one\n"));
+    std.fs.remove_file(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+test nested_save_collision_and_invalid_utf8 {
+    let (sec, ns) = std.hal.monotonic_now();
+    let dir = std.fmt.format("/tmp/copper-workspace-{}-{}", sec, ns);
+    let path = std.fmt.format("{}/notes", dir.as_str());
+    var w = Workspace.new();
+    w.scratch("*new*", "new content");
+    w.save(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    w.scratch("*different*", "different text");
+    w.save_force(path.as_str()) match {
+        error e => assert(e == FileErr.AlreadyOpen),
+        _! => builtin.control.runtime_abort(),
+    }
+    w.switch_to(0usize);
+    assert(w.close_buffer(false));
+    w.save(path.as_str()) match {
+        error e => assert(e == FileErr.Exists),
+        _! => builtin.control.runtime_abort(),
+    }
+    let raw = std.fs.read_to_string(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(raw.equals_str("new content\n"));
+    var invalid = Vec<u8>.new();
+    invalid.push(255u8);
+    std.fs.write_bytes(path.as_str(), invalid.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    w.open(path.as_str()) match {
+        error e => assert(e == FileErr.InvalidText),
+        _! => builtin.control.runtime_abort(),
+    }
+    assert(w.active().path.equals_str("*different*"));
+    std.fs.remove_file(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    std.fs.remove_dir(dir.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+test session_restores_topology_selection_and_active_tab {
+    let area = Rect.new(0usize, 0usize, 101usize, 25usize);
+    var w = Workspace.new();
+    w.scratch("first", "abcdef");
+    assert(w.active().editing.editor.select(5usize, 1usize));
+    w.split(true);
+    w.scratch("second", "12345");
+    assert(w.active().editing.editor.move_to(3usize, false));
+    w.adjust(10i32);
+    w.split(false);
+    w.new_tab();
+    w.switch_to(0usize);
+    w.select_tab(0usize);
+    let old = w.layout(area);
+    var mapping = Vec<usize>.new();
+    mapping.push(1usize);
+    mapping.push(0usize);
+    let snapshot = w.snapshot(mapping.ref);
+    w.only();
+    w.tab_only();
+    let id = w.pane_id();
+    assert(w.restore(snapshot.ref, mapping.ref));
+    assert(w.tab_index() == 0usize and w.tab_count() == 2usize and w.pane_count() == 3usize);
+    let current = w.layout(area);
+    assert(w.pane_id() != id);
+    for i in 0usize..current.len() {
+        assert(current[i].active.* == old[i].active.*);
+        assert(current[i].buffer.* == old[i].buffer.*);
+        assert(current[i].rect.* == old[i].rect.*);
+    }
+    assert(w.index() == 1usize and w.active().editing.editor.selection().caret == 3usize);
+    w.focus('h');
+    assert(w.index() == 0usize);
+    let sel = w.active().editing.editor.selection();
+    assert(sel.caret == 1usize and sel.anchor == 5usize);
+    w.next_tab(false);
+    assert(w.pane_count() == 1usize and w.index() == 0usize);
+    mapping[1usize].* = usize.MAX;
+    w.switch_to(1usize);
+    assert(w.restore(snapshot.ref, mapping.ref));
+    w.focus('h');
+    assert(w.index() == 1usize);
+}
+
+test corrupt_session_never_partially_replaces_workspace {
+    var w = Workspace.new();
+    w.new_tab();
+    w.split(true);
+    let id = w.pane_id();
+    var mapping = Vec<usize>.new();
+    mapping.push(0usize);
+    var snapshot = w.snapshot(mapping.ref);
+    for i in 0usize..snapshot.len() {
+        let value = snapshot[i].*;
+        snapshot[i].* = usize.MAX;
+        if i < 6usize or (i >= 9usize and i <= 13usize) {
+            assert(not w.restore(snapshot.ref, mapping.ref));
+        }
+        snapshot[i].* = value;
+    }
+    snapshot.push(0usize);
+    assert(not w.restore(snapshot.ref, mapping.ref));
+    let _ = snapshot.pop();
+    while not snapshot.is_empty() {
+        let _ = snapshot.pop();
+        assert(not w.restore(snapshot.ref, mapping.ref));
+    }
+    assert(w.pane_id() == id and w.tab_count() == 2usize and w.pane_count() == 2usize);
+}
+
+test navigating_and_reordering_views {
+    var w = Workspace.new();
+    w.split(true);
+    let center = w.pane_id();
+    w.split(true);
+    let right = w.pane_id();
+    w.focus('W');
+    assert(w.pane_id() == center);
+    w.focus('p');
+    assert(w.pane_id() == right);
+    w.focus('p');
+    assert(w.pane_id() == center);
+    w.new_tab();
+    let second = w.pane_id();
+    w.new_tab();
+    let third = w.pane_id();
+    w.move_tab(0usize);
+    assert(w.pane_id() == third and w.tab_index() == 0usize);
+    w.next_tab(true);
+    assert(w.pane_id() == second);
+    w.next_tab(true);
+    assert(w.pane_id() == center);
+    w.tab_only();
+    assert(w.pane_id() == center and w.pane_count() == 3usize);
+    assert(not w.close_tab());
+}
+
+test special_buffers_and_alternate_navigation {
+    var w = Workspace.new();
+    w.scratch("one", "uno");
+    w.scratch("*Help*", "one");
+    w.scratch("two", "dos");
+    assert(w.previous_buffer() and w.index() == 0usize);
+    assert(w.previous_buffer() and w.index() == 2usize);
+    w.cycle_buffer(true);
+    assert(w.index() == 0usize);
+    w.scratch("*Help*", "two");
+    assert(w.count() == 3usize and w.index() == 1usize);
+    assert(w.active().editing.editor.contents().equals_str("two"));
+    w.active().editing.editor.insert("!")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    w.scratch("*Help*", "three");
+    assert(w.count() == 4usize);
+    assert(not w.close_buffer_at(1usize, false));
+    assert(w.close_buffer_at(0usize, false));
+    assert(w.index() == 2usize);
+    assert(w.buffer(0usize).unwrap().editing.editor.dirty());
+    assert(not w.previous_buffer());
+}
+
+test save_all_and_reload_protect_hidden_edits {
+    let (sec, ns) = std.hal.monotonic_now();
+    let path = std.fmt.format("/tmp/copper-all-{}-{}.txt", sec, ns);
+    var w = Workspace.new();
+    w.open(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    w.active().editing.editor.insert("new")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    w.scratch("", "notes");
+    w.active().editing.editor.insert("!")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let saved = w.save_all(false)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(saved == 1usize and w.index() == 1usize and w.any_dirty());
+    assert(not w.buffer(0usize).unwrap().editing.editor.dirty());
+    w.switch_to(0usize);
+    w.active().editing.editor.insert(" text")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    std.fs.write_str(path.as_str(), "external\n")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    w.save_all(false) match {
+        error e => assert(e == FileErr.Changed),
+        _! => builtin.control.runtime_abort(),
+    }
+    w.reload(false) match {
+        error e => assert(e == FileErr.Unsaved),
+        _! => builtin.control.runtime_abort(),
+    }
+    assert(w.active().editing.editor.contents().equals_str("new text"));
+    w.reload(true)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(w.active().editing.editor.contents().equals_str("external"));
+    std.fs.remove_file(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    w.reload(true) match {
+        error e => assert(e == FileErr.ReadFailed),
+        _! => builtin.control.runtime_abort(),
+    }
+    assert(w.active().editing.editor.contents().equals_str("external"));
+}
+
+test deep_layout_and_terminal_resize {
+    var w = Workspace.new();
+    for i in 0usize..256usize {
+        w.split(i % 2usize == 0usize);
+    }
+    let id = w.pane_id();
+    for size in 0usize..32usize {
+        let panes = w.layout(Rect.new(0usize, 0usize, size, size));
+        assert(panes.len() == 257usize and panes[256usize].id.* == id);
+        for i in 0usize..panes.len() {
+            assert(panes[i].rect.*.right() <= size and panes[i].rect.*.bottom() <= size);
+        }
+    }
+    for i in 0usize..256usize {
+        assert(w.close_pane());
+        assert(w.pane_count() == 256usize - i);
+    }
+    assert(not w.close_pane());
+}
+
+test lexical_file_aliases_and_distinct_titles {
+    let (sec, ns) = std.hal.monotonic_now();
+    let root = std.fmt.format("/tmp/copper-labels-{}-{}", sec, ns);
+    let one = std.fmt.format("{}/a/name", root.as_str());
+    let alias = std.fmt.format("{}/a//./name", root.as_str());
+    let second = std.fmt.format("{}/b/name", root.as_str());
+    var w = Workspace.new();
+    w.open(one.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    w.open(second.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    w.save_force(alias.as_str()) match {
+        error e => assert(e == FileErr.AlreadyOpen),
+        _! => builtin.control.runtime_abort(),
+    }
+    w.open(alias.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(w.index() == 0usize and w.count() == 2usize);
+    let titles = w.titles();
+    assert(titles[0usize].equals_str("name"));
+    assert(titles[1usize].equals_str("name<2>"));
+    let names = w.names();
+    assert(names[0usize].equals_str(one.as_str()));
+    assert(names[1usize].equals_str(second.as_str()));
+    w.open("/tmp/bad\0name") match {
+        error e => assert(e == FileErr.NotFile),
+        _! => builtin.control.runtime_abort(),
+    }
+    assert(w.close_buffer(false));
+    assert(w.active().title().equals_str("name<2>"));
+}
+
+test many_duplicate_titles_reuse_only_available_suffixes {
+    var w = Workspace.new();
+    w.scratch("notes<2>", "literal");
+    for _ in 0usize..96usize {
+        w.scratch("notes", "");
+    }
+    let titles = w.titles();
+    assert(titles[0usize].equals_str("notes<2>"));
+    assert(titles[1usize].equals_str("notes"));
+    assert(titles[2usize].equals_str("notes<3>"));
+    assert(titles[96usize].equals_str("notes<97>"));
+    assert(w.close_buffer_at(2usize, false));
+    w.scratch("notes", "");
+    assert(w.active().title().equals_str("notes<3>"));
+}
+
+test reload_hidden_file_without_disturbing_tab_or_jumps {
+    let (sec, ns) = std.hal.monotonic_now();
+    let path = std.fmt.format("/tmp/copper-reload-{}-{}", sec, ns);
+    var w = Workspace.new();
+    std.fs.write_str(path.as_str(), "before\n")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    w.open(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    w.new_tab();
+    w.scratch("scratch", "test");
+    assert(w.tab_buffer(0usize) == 0usize and w.tab_buffer(1usize) == 1usize and w.tab_buffer(2usize).is_none());
+    std.fs.write_str(path.as_str(), "after\n")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    w.reload_at(0usize, false)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(w.tab_index() == 1usize and w.index() == 1usize);
+    assert(w.jump_back() and w.index() == 0usize);
+    assert(w.active().editing.editor.contents().equals_str("after"));
+    std.fs.remove_file(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+}

@@ -1,0 +1,89 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use application.{Application, Frame, replay, replay_events}
+use copper_input.Event;
+use copper_runtime.{DirtyMask, Gesture}
+use copper_surface.{Screen, Style}
+use std.prelude.*;
+
+struct Probe {
+    count: usize = 0usize,
+    ticks: usize = 0usize,
+    paints: usize = 0usize,
+    fired: bool = false,
+    moved: bool = false,
+}
+
+impl Application for Probe {
+    fn input(*self, event: Event, gesture: *Gesture, frame: *Frame) {
+        self.count.* += 1usize;
+        if event.is_char('q') {
+            frame.finished.* = true;
+        }
+        if event.is_char('a') {
+            frame.clock.debounce(frame.now.*, 2u64, 3u8);
+            frame.refresh();
+            frame.refresh();
+        }
+        if gesture.released.* and gesture.x.* != gesture.origin_x.* {
+            self.moved.* = true;
+        }
+    }
+
+    fn update(*self, frame: *Frame, pending: DirtyMask) {
+        if pending.has(0u8) {
+            self.ticks.* += 1usize;
+        }
+        if pending.has(3u8) {
+            self.fired.* = true;
+        }
+    }
+
+    fn paint(*self, frame: *Frame, screen: *Screen) {
+        self.paints.* += 1usize;
+        let label = std.fmt.format("{}", self.count.*);
+        screen.text(0usize, 0usize, frame.width.*, label.as_str(), Style.new(0xffffffu32, 0u32));
+    }
+}
+
+test replay_batches_updates_and_stops_on_finish {
+    var model = Probe {}
+    let screen = replay(model.ref, "a你<Escape>qxy", 4usize, 1usize);
+    assert(model.count == 4usize and model.ticks == 5usize and model.paints == 5usize);
+    assert(model.fired and not model.moved);
+    assert(screen.plain().as_str() == "4   ");
+}
+
+test replay_resumes_the_same_drag_controller {
+    var model = Probe {}
+    let events = [
+        Event { key: .click, x: 2usize, button: 1usize },
+        Event { key: .drag, x: 4usize, button: 1usize },
+        Event { key: .release, x: 6usize, button: 1usize },
+    ];
+    let screen = replay_events(model.ref, events.as_slice(), 0usize, 0usize);
+    assert(screen.width() == 0usize and screen.height() == 0usize);
+    assert(model.count == 3usize and model.moved);
+}
+
+test batched_replay_preserves_every_update_and_early_finish {
+    var model = Probe {}
+    let screen = replay(model.ref, "a你hlqxy", 4usize, 1usize, .batched = true);
+    assert(model.count == 5usize and model.ticks == 6usize and model.paints == 2usize);
+    assert(model.fired and screen.plain().as_str() == "5   ");
+}
+
+test batched_pointer_input_uses_the_latest_layout {
+    var model = Probe {}
+    let events = [
+        Event { key: .text, ch: 'a' },
+        Event { key: .right },
+        Event { key: .click, x: 3usize, button: 1usize },
+        Event { key: .release, x: 6usize, button: 1usize },
+        Event { key: .text, ch: 'x' },
+        Event { key: .backspace },
+    ];
+    let screen = replay_events(model.ref, events.as_slice(), 5usize, 1usize, .batched = true);
+    assert(model.count == 6usize and model.ticks == 7usize and model.paints == 5usize);
+    assert(model.moved and model.fired and screen.plain().as_str() == "6    ");
+}

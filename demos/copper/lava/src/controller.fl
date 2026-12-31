@@ -1,0 +1,318 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_tui.{Application, DirtyMask, Event, Frame, Gesture, Key, Screen}
+use lava_edit.Mode;
+use model.{Lava, Panel}
+use std.prelude.*;
+
+fn dashboard(a: *Lava, frame: *Frame, ch: char) -> bool {
+    ch match {
+        'q' => commands.execute(a, frame, "quit"),
+        'f' => choose.show(a, frame, "files"),
+        'g' => choose.show(a, frame, "grep"),
+        'n' => commands.execute(a, frame, "enew"),
+        'l' => commands.execute(a, frame, "Lazy"),
+        's' => persistence.restore(a, frame),
+        '1'..='5' => {
+            let path? = a.session.recent.get_ref((ch.as(u32) - 49u32).as(usize)) else { return false; }
+            let name = String.from_str(path.as_str());
+            let _ = a.open(name.as_str());
+        },
+        _ => return false,
+    }
+    true
+}
+
+fn chord(a: *Lava, frame: *Frame, e: Event) -> bool {
+    let continuing = not a.prefix.is_empty();
+    if continuing {
+        when {
+            e.key == Key.tab or e.key == Key.page_down or e.key == Key.page_up or e.key == Key.wheel_down or e.key == Key.wheel_up => {
+                a.which.turn(not e.shift and e.key != Key.page_up and e.key != Key.wheel_up);
+                return true;
+            },
+            e.key == Key.backspace => {
+                let prefix = a.prefix.as_str();
+                let cut = if prefix.ends_with(">") {
+                    prefix.rfind("<").unwrap_or(0u64)
+                } else {
+                    prefix.floor_char_boundary(prefix.byte_length() - 1u64)
+                }
+                a.prefix.* = String.from_str(prefix.slice(0u64, cut).unwrap());
+                if not a.prefix.is_empty() {
+                    a.which.open(a.registry, a.prefix.as_str());
+                }
+                return true;
+            },
+            e.key == Key.click => {
+                let i? = a.which.hit(e.x, e.y) else {
+                    a.prefix.clear();
+                    return true;
+                }
+                let next = String.from_str(a.which.key(i));
+                a.prefix.push_str(next.as_str());
+                return resolve_chord(a, frame, true);
+            },
+            else => {},
+        }
+    }
+    if e.key != Key.text or e.pasted or e.control('g') {
+        a.prefix.clear();
+        return continuing;
+    }
+    let mode = a.ws.active().editing.mode.*;
+    let visual_jump = e.is_char('g') and (mode == Mode.visual or mode == Mode.visual_line or mode == Mode.visual_block);
+    if not continuing and not visual_jump and not a.ws.active().editing.idle() {
+        -- Preserve typing, word deletion and Emacs region commands.
+        if not e.ctrl and not e.alt or e.control('w') {
+            return false;
+        }
+        if e.control('h') and a.ws.active().editing.mode.* != Mode.emacs {
+            return false;
+        }
+    }
+    when {
+        e.ctrl => a.prefix.push_str(std.fmt.format("<C-{}>", e.ch).as_str()),
+        e.alt => a.prefix.push_str(std.fmt.format("<M-{}>", e.ch).as_str()),
+        e.ch == ' ' => a.prefix.push_str("<Space>"),
+        else => a.prefix.push_char(e.ch),
+    }
+    resolve_chord(a, frame, continuing)
+}
+
+fn resolve_chord(a: *Lava, frame: *Frame, continuing: bool) -> bool {
+    if a.registry.lookup(a.prefix.as_str()) is action? do {
+        a.prefix.clear();
+        commands.execute(a, frame, action.as_str());
+        return true;
+    }
+    if a.registry.prefix(a.prefix.as_str()) {
+        a.which.open(a.registry, a.prefix.as_str());
+        return true;
+    }
+    if continuing and a.prefix.starts_with("g") {
+        a.prefix.clear();
+        edit(a.ws, Event { key: .text, ch: 'g' }, a.registers);
+        return false;
+    }
+    if continuing {
+        a.echo.* = std.fmt.format("Unbound  {}", a.prefix.as_str());
+    }
+    a.prefix.clear();
+    continuing
+}
+
+fn dashboard_key(a: *Lava, frame: *Frame, e: Event) -> bool {
+    let count = 6usize + a.session.recent.len().min(5usize);
+    when {
+        e.key == Key.down or e.is_char('j') => a.choice.* = (a.choice.* + 1usize) % count,
+        e.key == Key.up or e.is_char('k') => a.choice.* = (a.choice.* + count - 1usize) % count,
+        e.key == Key.enter => return dashboard(a, frame, lava_view.welcome_key(a.choice.*).unwrap_or(' ')),
+        e.key == Key.click => {
+            let i? = lava_view.welcome_hit(a.content.*, e.x, e.y, .selected = a.choice.*) else { return true; }
+            if i < count {
+                return dashboard(a, frame, lava_view.welcome_key(i).unwrap_or(' '));
+            }
+        },
+        e.is_char(e.ch) => return dashboard(a, frame, e.ch),
+        else => return false,
+    }
+    true
+}
+
+fn edit(ws: *lava_windows.Workspace, event: Event, bank: *lava_edit.RegisterBank)
+where
+    requires separated(ws, bank),
+{
+    if ws.active().editing.will_jump(event) {
+        ws.remember();
+    }
+    let _ = ws.active().editing.handle_shared(event, bank);
+}
+
+fn route(a: *Lava, frame: *Frame, e: Event, gesture: *Gesture) {
+    if overseer.input(a, frame, e) {
+        return;
+    }
+    if a.shell.visible() and a.shell.handle(e, frame) {
+        if a.shell.take_yank() is text? do {
+            a.registers.copy_text(text.as_str());
+        }
+        return;
+    }
+    if e.control('\\') or e.meta_key('\\') {
+        commands.execute(a, frame, "ToggleTerm");
+        return;
+    }
+    if remote.input(a, frame, e) {
+        return;
+    }
+    if git_tools.input(a, frame, e) {
+        return;
+    }
+    if lspconfig.input(a, frame, e) {
+        return;
+    }
+    if a.panel.* == Panel.language or a.panel.* == Panel.hover {
+        lsp_view.input(a, frame, e);
+        return;
+    }
+    if a.panel.* == Panel.yank {
+        commands.yank_input(a, e);
+        return;
+    }
+    if a.panel.* == Panel.prompt or a.panel.* == Panel.confirm {
+        minibuffer.input(a, frame, e);
+        return;
+    }
+    if a.panel.* != Panel.edit {
+        choose.input(a, frame, e);
+        return;
+    }
+    if spectre.input(a, frame, e) {
+        return;
+    }
+    if flash.input(a, frame, e) {
+        return;
+    }
+    if noice.input(a, frame, e) or tablist.input(a, frame, e) {
+        return;
+    }
+    if e.key == Key.focus_out {
+        a.ws.end_drag();
+        a.dragging.* = false;
+        a.selecting.* = false;
+        return;
+    }
+    if e.key == Key.focus_in {
+        return;
+    }
+    a.echo.clear();
+    if oil.input(a, frame, e) {
+        return;
+    }
+    if not a.prefix.is_empty() {
+        if chord(a, frame, e) {
+            return;
+        }
+        edit(a.ws, e, a.registers);
+        return;
+    }
+    if e.key == Key.click and a.tree_open.* and e.x < a.content.x.* {
+        a.panel.* = .tree;
+        choose.input(a, frame, e);
+        return;
+    }
+    if a.dashboard.* and a.prefix.is_empty() and dashboard_key(a, frame, e) {
+        return;
+    }
+    if view.mouse(a, e, gesture) {
+        return;
+    }
+    let buf = a.ws.active();
+    if buf.editing.mode.* == Mode.insert {
+        buf.editing.autopairs.* = a.autopairs.* and a.registry.active("autopairs");
+        buf.editing.rust_lifetimes.* = buf.path.ends_with(".rs");
+    }
+    if e.key == Key.tab and buf.snippets.active() {
+        a.echo.* = buf.snippets.jump(buf.editing.editor, e.shift);
+        return;
+    }
+    if e.key == Key.escape {
+        buf.snippets.clear_multi();
+    } else if e.key == Key.text and not e.ctrl and not e.alt and buf.snippets.multi_active(buf.editing.editor) {
+        var text = String.new();
+        text.push_char(e.ch);
+        if buf.snippets.insert_all(buf.editing.editor, text.as_str()) {
+            a.ws.active().editing.checkpoint();
+            return;
+        }
+    }
+    if chord(a, frame, e) {
+        return;
+    }
+    let idle = a.ws.active().editing.idle();
+    when {
+        e.meta_key('x') => minibuffer.begin(a, 'x'),
+        e.control('r') and a.ws.active().editing.mode.* == Mode.emacs => minibuffer.begin(a, '?'),
+        e.control('s') and a.ws.active().editing.mode.* == Mode.emacs => minibuffer.begin(a, '/'),
+        e.control('s') => commands.execute(a, frame, "write"),
+        (e.control(' ') and a.ws.active().editing.mode.* != Mode.emacs) or e.meta_key('n') => choose.show(a, frame, "complete"),
+        idle and (e.is_char(':') or e.is_char('/') or e.is_char('?')) => minibuffer.begin(a, e.ch),
+        idle and e.is_char('-') => choose.show(a, frame, "directory"),
+        idle
+            and e.is_char('K')
+            and a.ws.active().is_file()
+            and (a.lsp.running.* or a.ws.active().path.ends_with(".fl")) => commands.execute(a, frame, "LspHover"),
+        idle and e.is_char('K') => commands.inspect(a, frame, false),
+        idle and e.key == Key.enter and a.ws.active().path.equals_str("*Lazy*") => commands.inspect(a, frame, true),
+        idle
+            and e.key == Key.enter
+            and (a.ws.active().path.equals_str("*Info*") or a.ws.active().path.equals_str("*Help*")) => commands.inspect(a, frame, false),
+        idle and e.key == Key.enter and a.ws.active().path.equals_str("*Quickfix*") => choose.follow(a),
+        idle and e.control('o') => {
+            let _ = a.ws.jump_back();
+        },
+        idle and (e.control('i') or e.key == Key.tab) => {
+            let _ = a.ws.jump_forward();
+        },
+        idle and e.is_char('q') and a.ws.active().path.as_str().starts_with("*") => commands.execute(a, frame, "bdelete"),
+        else => {
+            a.dashboard.* = false;
+            edit(a.ws, e, a.registers);
+        },
+    }
+}
+
+impl Application for Lava {
+    fn input(*self, event: Event, gesture: *Gesture, frame: *Frame) {
+        let before = self.panel.*;
+        let revision = self.ws.active().editing.editor.revision();
+        route(self, frame, event, gesture);
+        -- Hidden rows must open when the caret enters them, even if several
+        -- motions are coalesced into one paint.
+        if not self.ws.active().folds.closed.is_empty() {
+            self.ws.active().sync_folds();
+        }
+        if not self.headless.* and self.lsp.running.* and self.ws.active().editing.editor.revision() != revision {
+            frame.clock.debounce(frame.now.*, 180u64, 7u8);
+        }
+        if before != self.panel.* and not self.headless.* {
+            frame.clock.animate(frame.now.*, 96u64, 3u8);
+        }
+        if not self.echo.is_empty() {
+            frame.clock.debounce(frame.now.*, 3500u64, 2u8);
+        }
+    }
+
+    fn update(*self, frame: *Frame, pending: DirtyMask) {
+        remote.update(self, frame);
+        noice.update(self, frame, pending);
+        if pending.has(7u8) {
+            language.changed(self);
+        }
+        if pending.has(6u8) {
+            language.update(self, frame);
+        }
+        if self.panel.* != Panel.confirm and pending.has(2u8) and self.prefix.is_empty() {
+            self.echo.clear();
+        }
+        if self.picker.pending() and self.panel.* == Panel.files {
+            self.picker.advance();
+            while self.headless.* and self.picker.pending() {
+                self.picker.advance();
+            }
+            if self.picker.pending() {
+                frame.clock.debounce(frame.now.*, 1u64, 5u8);
+            }
+        }
+        if self.shell.update(frame) is msg? do {
+            self.echo.* = msg;
+        }
+        overseer.update(self, frame);
+    }
+
+    fn paint(*self, frame: *Frame, screen: *Screen) {
+        view.paint(self, frame, screen);
+    }
+}

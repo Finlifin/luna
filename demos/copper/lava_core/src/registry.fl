@@ -1,0 +1,329 @@
+use catalog.install;
+use std.prelude.*;
+use which.{Group, descendant}
+
+pub enum RegistryErr {
+    Duplicate,
+    Missing,
+    Required,
+    InvalidName,
+    Incomplete,
+    Recursive,
+    Disabled,
+    InvalidDirective,
+    InvalidBinding,
+}
+
+derive Clone, Copy, Eq, Debug for RegistryErr;
+
+impl RegistryErr {
+    pub fn message(self) -> str {
+        self match {
+            .Duplicate => "name already registered",
+            .Missing => "unknown extension",
+            .Required => "another active extension depends on it",
+            .InvalidName => "invalid command or extension name",
+            .Incomplete => "missing argument",
+            .Recursive => "recursive command",
+            .Disabled => "extension disabled",
+            .InvalidDirective => "unknown directive",
+            .InvalidBinding => "expected a key sequence and a command",
+        }
+    }
+}
+
+struct Extension {
+    name: String,
+    plugin: ?u128 = null,
+    deps: Vec<usize>,
+    active: bool,
+}
+
+struct Command {
+    owner: usize,
+    name: String,
+    summary: String,
+    aliases: String,
+    action: Action,
+}
+
+enum Action {
+    host,
+    redirect(String),
+    handler(fn(String) -> String),
+}
+
+struct Setting {
+    owner: usize,
+    name: String,
+    summary: String,
+}
+
+derive Clone for Setting;
+
+struct Binding {
+    owner: usize,
+    keys: String,
+    target: String,
+}
+
+derive Clone for Extension;
+derive Clone for Command;
+
+impl Clone for Action {
+    fn clone(*self) -> Self {
+        self match {
+            .host => .host,
+            .redirect(target) => Action.redirect(String.from_str(target.as_str())),
+            .handler(cb) => Action.handler(cb.*),
+        }
+    }
+}
+
+derive Clone for Binding;
+
+pub struct Kernel {
+    modules: Vec<Extension>,
+    entries: Vec<Command>,
+    bindings_by_owner: Vec<Binding>,
+    settings: Vec<Setting> = Vec<Setting>.new(),
+    groups: Vec<Group> = Vec<Group>.new(),
+    impl use which.guide;
+    impl use discover.pages;
+    impl use config.directives;
+    impl use plugins.static_extensions;
+}
+
+derive Clone for Kernel;
+
+fn token(line: str) -> &line Tuple<str, str> {
+    let src = line.trim_ascii_start();
+    let at? = src.split_ascii_whitespace().next() else { return ("", ""); }
+    (at, src.strip_prefix(at).unwrap().trim_ascii_start())
+}
+
+fn valid(name: str) -> bool {
+    return false while name.is_empty();
+    for c in name.chars() {
+        return false while not c.is_alphanumeric() and c != '-' and c != '_';
+    }
+    true
+}
+
+impl Command {
+    fn recognizes(*self, name: str) -> bool {
+        return true while self.name.equals_str(name);
+        for alias in self.aliases.as_str().split_ascii_whitespace() {
+            return true while alias == name;
+        }
+        false
+    }
+}
+
+impl Kernel {
+    pub fn new() -> Self {
+        var k = Kernel {
+            modules: Vec<Extension>.new(),
+            entries: Vec<Command>.new(),
+            bindings_by_owner: Vec<Binding>.new(),
+        }
+        install(k.ref);
+        k
+    }
+
+    fn owner(*self, name: str) -> ?usize {
+        for i in 0usize..self.modules.len() {
+            return i while self.modules.get_ref(i).unwrap().name.equals_str(name);
+        }
+        null
+    }
+
+    fn enabled(*self, id: usize) -> bool = self.modules.get_ref(id).unwrap().active.*;
+
+    pub fn active(*self, name: str) -> bool {
+        let id? = self.owner(name) else { return false; }
+        self.enabled(id)
+    }
+
+    -- Dependencies always point at earlier slots. This gives the registry a
+    -- topological order and rules out cycles without recursive activation.
+    pub fn register(*self, name: str, dependencies: str) -> !RegistryErr void
+    where
+        outcomes modify(self) and kill(self.modules.buffer()) and read(name, dependencies) and heap_effect()
+    {
+        return error RegistryErr.InvalidName while not valid(name);
+        return error RegistryErr.Duplicate while self.owner(name).is_some();
+        var deps = Vec<usize>.new();
+        for dep in dependencies.split_ascii_whitespace() {
+            let id? = self.owner(dep) else { return error RegistryErr.Missing; }
+            deps.push(id);
+        }
+        self.insert(name, deps, null)!
+    }
+
+    fn insert(*self, name: str, deps: Vec<usize>, plugin: ?u128) -> !RegistryErr void {
+        self.modules.push(Extension { name: String.from_str(name), plugin: plugin, deps: deps, active: false });
+        self.enable(name)!
+    }
+
+    pub fn enable(*self, name: str) -> !RegistryErr void {
+        let id? = self.owner(name) else { return error RegistryErr.Missing; }
+        var needed = Vec<bool>.new();
+        for i in 0usize..=id {
+            needed.push(i == id);
+        }
+        for offset in 0usize..=id {
+            let i = id - offset;
+            continue while not needed.get(i).unwrap();
+            let deps = self.modules.get_ref(i).unwrap().deps;
+            for j in 0usize..deps.len() {
+                needed.get_ref(deps.get(j).unwrap()).unwrap().* = true;
+            }
+        }
+        for i in 0usize..=id {
+            if needed.get(i).unwrap() {
+                self.modules.get_ref(i).unwrap().active.* = true;
+            }
+        }
+    }
+
+    pub fn disable(*self, name: str) -> !RegistryErr void {
+        let id? = self.owner(name) else { return error RegistryErr.Missing; }
+        for i in 0usize..self.modules.len() {
+            continue while not self.enabled(i);
+            let deps = self.modules.get_ref(i).unwrap().deps;
+            for j in 0usize..deps.len() {
+                return error RegistryErr.Required while deps.get(j).unwrap() == id;
+            }
+        }
+        self.modules.get_ref(id).unwrap().active.* = false;
+    }
+
+    fn find(*self, name: str) -> ?usize {
+        for i in 0usize..self.entries.len() {
+            return i while self.entries.get_ref(i).unwrap().recognizes(name);
+        }
+        null
+    }
+
+    fn add(*self, owner: usize, name: str, summary: str, action: Action, .aliases: str = "") {
+        self
+            .entries
+            .push(
+                Command {
+                    owner: owner,
+                    name: String.from_str(name),
+                    summary: String.from_str(summary),
+                    aliases: String.from_str(aliases),
+                    action: action,
+                }
+            );
+    }
+
+    -- A plugin handler receives the unparsed argument tail and produces an Ex
+    -- action. The target still passes through ownership and activation checks.
+    pub fn provide(*self, extension: str, name: str, summary: str, handler: fn(String) -> String) -> !RegistryErr void
+    where
+        outcomes modify(self) and kill(self.entries.buffer()) and read(extension, name, summary) and heap_effect()
+    {
+        let id? = self.owner(extension) else { return error RegistryErr.Missing; }
+        return error RegistryErr.InvalidName while not valid(name);
+        return error RegistryErr.Duplicate while self.find(name).is_some();
+        self.add(id, name, summary, Action.handler(handler));
+    }
+
+    fn binding(*self, keys: str) -> ?usize {
+        for offset in 0usize..self.bindings_by_owner.len() {
+            let i = self.bindings_by_owner.len() - 1usize - offset;
+            let b = self.bindings_by_owner.get_ref(i).unwrap();
+            return i while self.enabled(b.owner.*) and b.keys.equals_str(keys);
+        }
+        null
+    }
+
+    fn bind_id(*self, id: usize, keys: str, target: str) {
+        self.bindings_by_owner.push(Binding { owner: id, keys: String.from_str(keys), target: String.from_str(target) });
+    }
+
+    pub fn bind(*self, extension: str, keys: str, target: str) -> !RegistryErr void
+    where
+        outcomes modify(self) and kill(self.bindings_by_owner.buffer()) and read(extension, keys, target) and heap_effect()
+    {
+        let id? = self.owner(extension) else { return error RegistryErr.Missing; }
+        return error RegistryErr.InvalidBinding while keys.is_empty() or target.is_empty();
+        for c in keys.chars() {
+            return error RegistryErr.InvalidBinding while c.is_whitespace();
+        }
+        -- A completed chord must never steal a prefix from a longer binding.
+        -- Include inactive owners here so toggling them back on stays safe.
+        for i in 0usize..self.bindings_by_owner.len() {
+            let b = self.bindings_by_owner.get_ref(i).unwrap();
+            continue while b.target.is_empty() or b.keys.equals_str(keys);
+            return error RegistryErr.InvalidBinding while descendant(b.keys.as_str(), keys) or descendant(keys, b.keys.as_str());
+        }
+        self.bind_id(id, keys, target);
+    }
+
+    pub fn lookup(*self, keys: str) -> ?String {
+        let i? = self.binding(keys) else { return null; }
+        let b = self.bindings_by_owner.get_ref(i).unwrap();
+        return null while b.target.is_empty();
+        String.from_str(b.target.as_str())
+    }
+
+    pub fn prefix(*self, keys: str) -> bool {
+        for i in 0usize..self.bindings_by_owner.len() {
+            let b = self.bindings_by_owner.get_ref(i).unwrap();
+            continue while b.target.is_empty() or not descendant(b.keys.as_str(), keys);
+            return true while self.binding(b.keys.as_str()) == i;
+        }
+        false
+    }
+
+    -- Prefer a qualified command (e.g. Telescope buffers) to its family.
+    fn identify(*self, line: str) -> &line Tuple<?usize, str, bool> {
+        let (head, tail) = token(line);
+        let name = head.strip_suffix("!").unwrap_or(head);
+        if not tail.is_empty() and name == head {
+            let (arg, more) = token(tail);
+            let pair = std.fmt.format("{} {}", name, arg);
+            if self.find(pair.as_str()) is exact? do {
+                return (exact, more, false);
+            }
+        }
+        (self.find(name), tail, name != head)
+    }
+
+    pub fn expand(*self, command: str) -> !RegistryErr String {
+        var value = String.from_str(command);
+        var seen = Vec<usize>.new();
+        while seen.len() <= self.entries.len() {
+            let (idx, tail, bang) = self.identify(value.as_str());
+            let id? = idx else { return value; }
+            let cmd = self.entries.get_ref(id).unwrap();
+            return error RegistryErr.Disabled while not self.enabled(cmd.owner.*);
+            for j in 0usize..seen.len() {
+                return error RegistryErr.Recursive while seen.get(j).unwrap() == id;
+            }
+            seen.push(id);
+            let mutating = if bang { "!" } else { "" }
+            let space = if tail.is_empty() { "" } else { " " }
+            let next = cmd.action match {
+                .host => return std.fmt.format("{}{}{}{}", cmd.name.as_str(), mutating, space, tail),
+                .redirect(base) => {
+                    let (name, args) = token(base.as_str());
+                    let join = if args.is_empty() { "" } else { " " }
+                    std.fmt.format("{}{}{}{}{}{}", name, mutating, join, args, space, tail)
+                },
+                .handler(cb) => cb.* (String.from_str(tail)),
+            }
+            value = next;
+        }
+        error RegistryErr.Recursive
+    }
+
+    pub fn resolve(*self, command: str) -> String =
+        self.expand(command)! {
+            _ => String.new(),
+        }
+}

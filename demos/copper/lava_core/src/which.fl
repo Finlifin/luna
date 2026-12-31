@@ -1,0 +1,159 @@
+use registry.{Kernel, RegistryErr}
+use std.prelude.*;
+
+pub struct KeyHint {
+    pub key: String,
+    pub label: String,
+    pub command: String = String.new(),
+    pub group: bool = false,
+    pub count: usize = 1usize,
+}
+
+struct Group {
+    owner: usize,
+    keys: String,
+    label: String,
+}
+
+derive Clone for Group;
+
+fn next_key(rest: str) -> &rest str {
+    if rest.starts_with("<") {
+        if rest.find(">") is pos? do {
+            return rest.slice(0u64, pos + 1u64).unwrap();
+        }
+    }
+    rest.slice(0u64, rest.ceil_char_boundary(1u64)).unwrap_or(rest)
+}
+
+-- A literal '<' after C-w is a complete key, not a prefix of '<C-h>'.
+-- Only compare at token boundaries, including non-ASCII character keys.
+fn descendant(chord: str, prefix: str) -> bool {
+    return false while chord.len() <= prefix.len() or not chord.starts_with(prefix);
+    var rest = chord;
+    let tail = chord.len() - prefix.len();
+    while rest.len() > tail {
+        rest = rest.strip_prefix(next_key(rest)).unwrap();
+    }
+    rest.len() == tail
+}
+
+fn less(a: *KeyHint, b: *KeyHint) -> Order {
+    return Order.less while a.group.* and not b.group.*;
+    return Order.greater while not a.group.* and b.group.*;
+    a.key.cmp_ref(b.key)
+}
+
+fn counted(rows: *Vec<KeyHint>, key: str) -> bool {
+    for i in 0usize..rows.len() {
+        if rows[i].key.equals_str(key) {
+            rows[i].count.* += 1usize;
+            return true;
+        }
+    }
+    false
+}
+
+-- Help accepts either the compact event spelling used by dispatch or
+-- the spaced chord spelling in Lava's keyboard reference.
+fn compact(subject: str) -> String {
+    var keys = String.new();
+    for item in subject.split_ascii_whitespace() {
+        when {
+            item == "SPC" => keys.push_str("<Space>"),
+            item.starts_with("C-") or item.starts_with("M-") => {
+                keys.push_str("<");
+                keys.push_str(item);
+                keys.push_str(">");
+            },
+            else => keys.push_str(item),
+        }
+    }
+    keys
+}
+
+impl:guide Kernel {
+    fn key_page(*self, keys: str) -> String {
+        let title = self.group(keys);
+        var page = std.fmt.format("*Help*   /   {}    {}\n\nEnter  Inspect    q  Close\n\n", keys, title.as_str());
+        let rows = self.which(keys);
+        for i in 0usize..rows.len() {
+            let row = rows[i];
+            let key = row.key.as_str();
+            let label = row.label.as_str();
+            if row.group.* {
+                std.fmt.format_into(page.ref, ":{}{}   [group]   {}  ({})\n", keys, key, label, row.count.*);
+            } else {
+                std.fmt.format_into(page.ref, ":{}   [{}{}]   {}\n", row.command.as_str(), keys, key, label);
+            }
+        }
+        page
+    }
+
+    pub fn define_group(*self, extension: str, keys: str, label: str) -> !RegistryErr void
+    where
+        outcomes modify(self) and kill(self.groups.buffer()) and read(extension, keys, label) and heap_effect()
+    {
+        let id? = self.owner(extension) else { return error RegistryErr.Missing; }
+        return error RegistryErr.InvalidBinding while keys.is_empty() or label.trim_ascii().is_empty();
+        for c in keys.chars() {
+            return error RegistryErr.InvalidBinding while c.is_whitespace();
+        }
+        self.groups.push(Group { owner: id, keys: String.from_str(keys), label: String.from_str(label) });
+    }
+
+    pub fn group(*self, keys: str) -> String {
+        for offset in 0usize..self.groups.len() {
+            let g = self.groups[self.groups.len() - 1usize - offset];
+            if self.enabled(g.owner.*) and g.keys.equals_str(keys) {
+                return String.from_str(g.label.as_str());
+            }
+        }
+        String.new()
+    }
+
+    pub fn which(*self, keys: str) -> Vec<KeyHint> {
+        var rows = Vec<KeyHint>.new();
+        for i in 0usize..self.bindings_by_owner.len() {
+            let b = self.bindings_by_owner[i];
+            continue while not descendant(b.keys.as_str(), keys) or not self.visible(i);
+            let rest = b.keys.as_str().strip_prefix(keys).unwrap();
+            let next = next_key(rest);
+            if rest == next {
+                let target = b.target.as_str();
+                let (id, _, _) = self.identify(target);
+                let label = if id is index? do { self.entries[index].summary.as_str() } else { target }
+                rows.push(KeyHint { key: String.from_str(next), label: String.from_str(label), command: String.from_str(target) });
+            } else if not counted(rows.ref, next) {
+                let prefix = std.fmt.format("{}{}", keys, next);
+                var title = self.group(prefix.as_str());
+                if title.is_empty() {
+                    title.push_str(next);
+                }
+                rows.push(KeyHint { key: String.from_str(next), label: title, group: true });
+            }
+        }
+        rows.as_slice().sort_unstable_by(less);
+        rows
+    }
+
+    pub fn hints(*self, keys: str) -> String {
+        let rows = self.which(keys);
+        var out = String.new();
+        for i in 0usize..rows.len() {
+            let row = rows[i];
+            if i != 0usize {
+                out.push_str("   ");
+            }
+            out.push_str(row.key.as_str());
+            out.push_str(" ");
+            if row.group.* {
+                out.push_str(row.label.as_str());
+            } else {
+                let cmd = row.command.as_str();
+                out.push_str(cmd.strip_prefix("Telescope ").unwrap_or(cmd));
+            }
+        }
+        out
+    }
+}

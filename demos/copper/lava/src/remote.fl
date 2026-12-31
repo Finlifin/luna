@@ -1,0 +1,718 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_tui.{Event, Frame, Key}
+use lava_core.catalog.Window;
+use lava_core.{Plugin, Registrar, RegistryErr}
+use meta;
+use model.{Lava, Panel}
+use std.hal.linux;
+use std.prelude.*;
+use std.process.{Child, ChildStdout, Command}
+use std.time.Instant;
+
+struct Remote {}
+
+impl Plugin for Remote {
+    pure comptime fn name() -> str = "remote";
+    pure comptime fn dependencies() -> meta.List<Type> = [Window];
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.group("<Space>S", "remote files")!;
+        r.host("RemoteStatus", "Show SFTP targets and file access", .aliases = "RemoteInfo remote-status", .keys = "<Space>Si <Space>ri")!;
+        r.host("RemoteConnect", "Browse ssh://[user@]host[:port]/directory", .aliases = "remote-connect", .keys = "<Space>Sc <Space>rc")!;
+        r.host("RemoteConnectProfile", "Choose a configured SFTP target", .aliases = "remote-connect-profile", .keys = "<Space>So")!;
+        r.host("RemoteProfiles", "Load named targets from a local file")!;
+        r.host("RemoteDisconnect", "Cancel SFTP and detach the active target", .aliases = "remote-disconnect", .keys = "<Space>Sd <Space>rd")!;
+        r.host("RemoteBrowse", "Browse a remote directory", .aliases = "remote-browse", .keys = "<Space>Sb <Space>rb")!;
+        r.host("RemoteFiles", "Filter the files in a remote directory", .aliases = "remote-files", .keys = "<Space>Sf <Space>rf")!;
+        r.host("RemoteOpen", "Open a local copy of ssh://host/path; save with :write local-path")!;
+    }
+}
+
+enum RemoteErr {
+    Address,
+    Profile,
+    Staging,
+    Client,
+    Failed,
+    TooLarge,
+    Text,
+    Timeout
+}
+
+impl RemoteErr {
+    fn message(self) -> str {
+        self match {
+            .Address => "Expected ssh://[user@]host[:port]/path without wildcards or control characters",
+            .Profile => "Expected a local UTF-8 profile list with one name and ssh:// URI per line",
+            .Staging => "Cannot stage a private SFTP request",
+            .Client => "Cannot start /usr/bin/sftp",
+            .Failed => "SFTP failed · check target, host key and read access",
+            .TooLarge => "SFTP result exceeds the text or directory limit",
+            .Text => "Expected UTF-8 text or an OpenSSH directory listing",
+            .Timeout => "SFTP timed out",
+        }
+    }
+}
+
+const MAX_LIST: usize = 1024usize * 1024usize;
+const MAX_FILE: u64 = 8u64 * 1024u64 * 1024u64;
+const MAX_ROWS: usize = 10000usize;
+
+fn identifier(name: str) -> bool {
+    return false while name.is_empty() or name.len() > 255usize or name.starts_with("-") or name.starts_with(".");
+    for c in name.chars() {
+        c match {
+            'a'..='z' or 'A'..='Z' or '0'..='9' or '_' or '-' or '.' => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+-- SFTP has its own line-oriented batch language. Restrict a path to one
+-- literal quoted operand, never to a list of patterns or another command.
+fn literal(path: str) -> bool {
+    return false while path.is_empty() or path.len() > 3072usize;
+    for c in path.chars() {
+        let cp = c.as(u32);
+        return false while cp < 32u32 or (cp >= 127u32 and cp <= 159u32);
+        c match {
+            '"' or '\\' or '*' or '?' or '[' or ']' or '{' or '}' => return false,
+            _ => {},
+        }
+    }
+    true
+}
+
+struct Target {
+    authority: String,
+    host: String,
+    port: String,
+    path: String,
+}
+
+impl Target {
+    fn parse(text: str) -> ?Self {
+        let uri = text.strip_prefix("ssh://").unwrap_or(text);
+        let (authority, rest) = uri.split_once("/").unwrap_or((uri, ""));
+        let (host, port) = authority.split_once(":").unwrap_or((authority, "22"));
+        if host.split_once("@") is (user, machine)? do {
+            return null while not identifier(user) or not identifier(machine);
+        } else {
+            return null while not identifier(host);
+        }
+        let number = cli.number(port)?;
+        return null while number == 0usize or number > 65535usize or port.len() > 5usize;
+        let raw = std.fmt.format("/{}", rest);
+        return null while not literal(raw.as_str());
+        let path = std.path.normalize_path(raw.as_str()).into_string();
+        Target {
+            authority: String.from_str(authority),
+            host: String.from_str(host),
+            port: String.from_str(port),
+            path: path,
+        }
+    }
+
+    fn uri(*self) -> String = std.fmt.format("ssh://{}{}", self.authority.as_str(), self.path.as_str());
+}
+
+struct Entry {
+    label: String,
+    uri: String,
+    directory: bool,
+}
+
+fn profiles(text: str) -> !RemoteErr Vec<Entry> {
+    var out = Vec<Entry>.new();
+    for raw in text.lines() {
+        let line = raw.trim_ascii();
+        continue while line.is_empty() or line.starts_with("#");
+        let (key, rest)? = line.split_once("\t").or_opt(line.split_once(" ")) else { return error RemoteErr.Profile; }
+        let uri = rest.trim_ascii();
+        return error RemoteErr.Profile while not identifier(key) or not uri.starts_with("ssh://") or out.len() >= 256usize;
+        let t? = Target.parse(uri) else { return error RemoteErr.Profile; }
+        for i in 0usize..out.len() {
+            return error RemoteErr.Profile while out[i].label.equals_str(key);
+        }
+        out.push(Entry { label: String.from_str(key), uri: t.uri(), directory: true });
+    }
+    out
+}
+
+fn read_profiles(path: str) -> !RemoteErr Vec<Entry> {
+    let meta = std.fs.symlink_metadata(path)! {
+        _ => return error RemoteErr.Profile,
+    }
+    return error RemoteErr.Profile while not meta.is_file() or meta.len() > 65536u64;
+    let text = std.fs.read_to_string(path)! {
+        _ => return error RemoteErr.Profile,
+    }
+    profiles(text.as_str())
+}
+
+-- Never follow subpaths in a returned name. OpenSSH's numeric long
+-- listing uses mode, links, uid, gid, size, month, day, time, then name.
+fn entries(t: *Target, listing: str, hidden: bool) -> !RemoteErr Vec<Entry> {
+    var out = Vec<Entry>.new();
+    for line in listing.lines() {
+        continue while line.trim_ascii().is_empty();
+        let directory = line.starts_with("d");
+        continue while line.starts_with("l");
+        return error RemoteErr.Text while not directory and not line.starts_with("-");
+        var rest = line;
+        for column in 0usize..8usize {
+            let (_, tail)? = rest.split_once(" ") else { return error RemoteErr.Text; }
+            rest = if column == 7usize { tail } else { tail.trim_start() }
+        }
+        continue while rest == "." or rest == ".." or not hidden and rest.starts_with(".");
+        continue while rest.contains("/") or not literal(rest);
+        return error RemoteErr.TooLarge while out.len() >= MAX_ROWS;
+        let child = std.path.join_paths(t.path.as_str(), rest);
+        let uri = std.fmt.format("ssh://{}{}", t.authority.as_str(), child.as_str());
+        out.push(Entry { label: String.from_str(rest), uri: uri, directory: directory });
+    }
+    out
+}
+
+struct Stage {
+    folder: String,
+}
+
+impl Stage {
+    fn create() -> !RemoteErr Self {
+        let (seconds, nanos) = std.hal.monotonic_now();
+        let path = std.fmt.format("/tmp/copper-sftp-{}-{}-{}", std.hal.pid(), seconds, nanos);
+        std.fs.mkdir(path.as_str(), .mode = 0o700u32)! {
+            _ => return error RemoteErr.Staging,
+        }
+        Stage { folder: path }
+    }
+
+    fn path(*self, name: str) -> String = std.path.join_paths(self.folder.as_str(), name).into_string();
+}
+
+impl Drop for Stage {
+    fn drop(*self) {
+        let _ = std.fs.remove_file(self.path("batch").as_str());
+        let _ = std.fs.remove_file(self.path("download").as_str());
+        let _ = std.fs.remove_dir(self.folder.as_str());
+    }
+}
+
+enum Action {
+    browse,
+    filter,
+    open
+}
+
+derive Clone, Copy, Eq for Action;
+
+struct Transfer {
+    child: Child,
+    output: ChildStdout,
+    stage: Stage,
+    target: Target,
+    action: Action,
+    started: Instant,
+    bytes: Vec<u8> = Vec<u8>.new(),
+}
+
+impl Drop for Transfer {
+    fn drop(*self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Transfer {
+    fn start(program: str, target: Target, action: Action) -> !RemoteErr Self {
+        let stage = Stage.create()!;
+        let batch = if action == Action.open {
+            std.fmt.format("@get \"{}\" download\n", target.path.as_str())
+        } else {
+            std.fmt.format("@cd \"{}\"\n@ls -lan\n", target.path.as_str())
+        }
+        std.fs.write_str(stage.path("batch").as_str(), batch.as_str())! {
+            _ => return error RemoteErr.Staging,
+        }
+        var cmd = Command.new(program);
+        let _ = cmd.current_dir(stage.folder.as_str());
+        let _ = cmd.stdin(.null_io).stdout(.piped).stderr(.null_io);
+        let _ = cmd.env("LC_ALL", "C");
+        -- Explicit argv and no OpenSSH profile expansion. The system
+        -- client handles host verification and noninteractive login.
+        let _ = cmd.arg("-F").arg("/dev/null").arg("-q").arg("-b").arg("batch");
+        let _ = cmd.arg("-oBatchMode=yes").arg("-oStrictHostKeyChecking=yes").arg("-oUpdateHostKeys=no");
+        let _ = cmd.arg("-oClearAllForwardings=yes").arg("-oPermitLocalCommand=no").arg("-oConnectTimeout=8");
+        let _ = cmd.arg("-P").arg(target.port.as_str()).arg("--").arg(target.host.as_str());
+        var child = cmd.spawn()! {
+            _ => return error RemoteErr.Client,
+        }
+        let output? = child.take_stdout() else {
+            let _ = child.kill();
+            return error RemoteErr.Client;
+        }
+        let job = Transfer { child: child, output: output, stage: stage, target: target, action: action, started: Instant.now() }
+        let fd = job.output.as_raw_fd();
+        -- Our pipe is newly created, with a single owned reader.
+        let flags = unsafe { linux.sys_fcntl(fd, linux.F_GETFL, 0u64) }
+        return error RemoteErr.Client while flags < 0i64;
+        let mode = builtin.math.bit_or(flags.as(i32), linux.nonblock);
+        let rc = unsafe { linux.sys_fcntl(fd, linux.F_SETFL, mode.as(u64)) }
+        return error RemoteErr.Client while rc < 0i64;
+        job
+    }
+
+    fn poll(*self) -> !RemoteErr bool {
+        return error RemoteErr.Timeout while self.started.*.elapsed().as_millis() >= 15000u128;
+        if self.action.* == Action.open {
+            if std.fs.symlink_metadata(self.stage.path("download").as_str()) is info! do {
+                return error RemoteErr.TooLarge while not info.is_file() or info.len() > MAX_FILE;
+            }
+        }
+        var chunk = Array<u8, 8192>.from_repeat(0u8);
+        for _ in 0usize..16usize {
+            let n = self.output.read_slice(chunk.as_slice())! {
+                _ as err => {
+                    return false while err.is_would_block();
+                    return error RemoteErr.Failed;
+                },
+            }
+            if n == 0usize {
+                let status? = self.child.try_wait()! {
+                    _ => return error RemoteErr.Failed,
+                } else {
+                    return false;
+                }
+                return error RemoteErr.Failed while not status.success();
+                return true;
+            }
+            return error RemoteErr.TooLarge while self.bytes.len() + n > MAX_LIST;
+            self.bytes.extend_from_slice(chunk.as_slice().slice(0usize, n).unwrap());
+        }
+        false
+    }
+
+    fn result(*self) -> !RemoteErr String {
+        if self.action.* != Action.open {
+            return String.from_utf8(self.bytes.as_slice())! {
+                _ => return error RemoteErr.Text,
+            }
+        }
+        let path = self.stage.path("download");
+        let info = std.fs.symlink_metadata(path.as_str())! {
+            _ => return error RemoteErr.Failed,
+        }
+        return error RemoteErr.TooLarge while not info.is_file() or info.len() > MAX_FILE;
+        let data = std.fs.read_to_string(path.as_str())! {
+            _ => return error RemoteErr.Text,
+        }
+        return error RemoteErr.Text while data.as_str().contains("\x{00}");
+        let raw = data.as_str();
+        String.from_str(raw.strip_suffix("\r\n").unwrap_or(raw.strip_suffix("\n").unwrap_or(raw)))
+    }
+}
+
+struct Files {
+    authority: String = String.new(),
+    directory: String = String.new(),
+    profiles: Vec<Entry> = Vec<Entry>.new(),
+    rows: Vec<Entry> = Vec<Entry>.new(),
+    hidden: bool = false,
+    filtering: bool = false,
+    status: bool = true,
+    pending: Vec<Transfer> = Vec<Transfer>.new(),
+}
+
+fn show(a: *Lava, title: str, rows: Vec<Entry>, status: bool, filtering: bool) {
+    var labels = Vec<String>.new();
+    for i in 0usize..rows.len() {
+        let entry = rows[i];
+        let annotation = when {
+            status => entry.uri.as_str(),
+            entry.directory => "directory",
+            else => "local copy",
+        }
+        labels.push(std.fmt.format("{}\t{}", entry.label.as_str(), annotation));
+    }
+    a.remote.rows.* = rows;
+    a.remote.status.* = status;
+    a.remote.filtering.* = filtering;
+    a.panel.* = .remote;
+    a.picker.list(title, labels);
+}
+
+fn status(a: *Lava) {
+    var rows = Vec<Entry>.new();
+    if not a.remote.authority.is_empty() {
+        let uri = std.fmt.format("ssh://{}{}", a.remote.authority.as_str(), a.remote.directory.as_str());
+        rows.push(Entry { label: String.from_str("Browse active target"), uri: uri, directory: true });
+    }
+    for i in 0usize..a.remote.profiles.len() {
+        let entry = a.remote.profiles[i];
+        rows
+            .push(
+                Entry {
+                    label: String.from_str(entry.label.as_str()),
+                    uri: String.from_str(entry.uri.as_str()),
+                    directory: true,
+                }
+            );
+    }
+    rows.push(Entry { label: String.from_str("Connect to ssh://host/directory"), uri: String.new(), directory: true });
+    rows.push(Entry { label: String.from_str("Load local profile list"), uri: String.new(), directory: false });
+    show(a, "Remote · SFTP · Enter select · q close", rows, true, false);
+}
+
+fn browse(a: *Lava, t: *Target, text: str, filtering: bool) -> !RemoteErr void {
+    let rows = entries(t, text, a.remote.hidden.*)!;
+    a.remote.authority.* = String.from_str(t.authority.as_str());
+    a.remote.directory.* = String.from_str(t.path.as_str());
+    let title = std.fmt.format("SFTP · {} · {}", t.uri().as_str(), if filtering { "filter" } else { "h up  / filter  . hidden" });
+    show(a, title.as_str(), rows, false, filtering);
+}
+
+fn existing(a: *Lava, uri: str) -> bool {
+    for i in 0usize..a.ws.count() {
+        let buf? = a.ws.buffer(i) else { continue; }
+        if not buf.is_file() and buf.path.equals_str(uri) {
+            a.ws.switch_to(i);
+            a.visit();
+            a.panel.* = .edit;
+            a.message("Already open · kept local changes");
+            return true;
+        }
+    }
+    false
+}
+
+fn complete(a: *Lava, job: *Transfer) -> !RemoteErr void {
+    let data = job.result()!;
+    if job.action.* == Action.open {
+        let uri = job.target.uri();
+        return while existing(a, uri.as_str());
+        let folder? = std.path.Path.new(job.target.path.as_str()).parent() else { return error RemoteErr.Address; }
+        a.remote.authority.* = String.from_str(job.target.authority.as_str());
+        a.remote.directory.* = String.from_str(folder.as_str());
+        -- A detached buffer retains normal local undo and dirty tracking.
+        -- 'write' requires a local name. SFTP offers no conditional replace.
+        a.ws.scratch(uri.as_str(), data.as_str());
+        a.visit();
+        a.panel.* = .edit;
+        a.message("SFTP · local copy · :write local-path to save");
+    } else {
+        browse(a, job.target, data.as_str(), job.action.* == Action.filter)!;
+    }
+}
+
+fn defer_poll(frame: *Frame) {
+    frame.clock.debounce(frame.now.*, 30u64, 9u8);
+}
+
+fn fail(a: *Lava, err: RemoteErr) {
+    a.panel.* = .edit;
+    a.message(err.message());
+}
+
+fn update(a: *Lava, frame: *Frame) {
+    var job? = a.remote.pending.pop() else { return; }
+    return while a.panel.* != Panel.remote;
+    let finished = job.poll()! {
+        err => {
+            fail(a, err);
+            frame.refresh();
+            return;
+        },
+    }
+    if not finished {
+        a.remote.pending.push(job);
+        defer_poll(frame);
+        return;
+    }
+    complete(a, job.ref)! {
+        err => fail(a, err),
+    }
+    frame.refresh();
+}
+
+fn start(a: *Lava, frame: *Frame, uri: str, action: Action, .program: str = "/usr/bin/sftp") {
+    return while not a.remote.pending.is_empty();
+    let target? = Target.parse(uri) else { return a.message(RemoteErr.Address.message()); }
+    if action == Action.open {
+        if target.path.equals_str("/") {
+            return a.message("Expected a remote file path");
+        }
+        return while existing(a, target.uri().as_str());
+    }
+    let job = Transfer.start(program, target, action)! {
+        err => return fail(a, err),
+    }
+    let title = std.fmt.format("SFTP · {} · Esc cancel", job.target.uri().as_str());
+    a.picker.list(title.as_str(), Vec<String>.new());
+    a.remote.pending.push(job);
+    a.panel.* = .remote;
+    defer_poll(frame);
+    frame.refresh();
+}
+
+fn directory(a: *Lava, frame: *Frame, path: str, filter: bool) {
+    if a.remote.authority.is_empty() {
+        status(a);
+        return;
+    }
+    let uri = std.fmt.format("ssh://{}{}", a.remote.authority.as_str(), path);
+    start(a, frame, uri.as_str(), if filter { Action.filter } else { Action.browse });
+}
+
+fn disconnect(a: *Lava) {
+    a.remote.pending.clear();
+    a.remote.authority.clear();
+    a.remote.directory.clear();
+    a.remote.rows.clear();
+    a.panel.* = .edit;
+    a.message("SFTP disconnected · local buffers retained");
+}
+
+fn configured(a: *Lava) {
+    return while not a.persist.* or not a.remote.profiles.is_empty();
+    -- Only a user-selected Lava profile list is accepted. No scanning
+    -- of OpenSSH configuration, identities, or project-local files.
+    if std.env.env_var("LAVA_REMOTE_PROFILES") is path! do {
+        return while not path.starts_with("/");
+        let list = read_profiles(path.as_str())! {
+            err => return a.message(err.message()),
+        }
+        a.remote.profiles.* = list;
+    }
+}
+
+fn execute(a: *Lava, frame: *Frame, name: str, arg: str) -> bool {
+    let uri = arg.starts_with("ssh://");
+    if name == "edit" and uri and not a.registry.active("remote") {
+        a.message("Remote extension disabled");
+        return true;
+    }
+    name match {
+        "RemoteDisconnect" => disconnect(a),
+        "RemoteStatus" or "RemoteInfo" => {
+            configured(a);
+            status(a);
+        },
+        "RemoteProfiles" => {
+            if arg.is_empty() {
+                minibuffer.begin(a, ':', .initial = "RemoteProfiles ");
+            } else {
+                let path = cli.path(a.root.as_str(), arg);
+                let list = read_profiles(path.as_str())! {
+                    err => {
+                        a.message(err.message());
+                        return true;
+                    },
+                }
+                a.remote.profiles.* = list;
+                status(a);
+            }
+        },
+        "RemoteConnectProfile" => {
+            configured(a);
+            if arg.is_empty() {
+                status(a);
+            } else {
+                for i in 0usize..a.remote.profiles.len() {
+                    if a.remote.profiles[i].label.equals_str(arg) {
+                        let target = String.from_str(a.remote.profiles[i].uri.as_str());
+                        start(a, frame, target.as_str(), .browse);
+                        return true;
+                    }
+                }
+                a.message("Unknown SFTP profile · :RemoteProfiles path");
+            }
+        },
+        "RemoteConnect" or "RemoteBrowse" or "RemoteFiles" or "RemoteOpen" or "edit" if name != "edit" or uri => {
+            let action = when {
+                name == "RemoteOpen" or name == "edit" => Action.open,
+                name == "RemoteFiles" => Action.filter,
+                else => Action.browse,
+            }
+            if arg.is_empty() {
+                if name == "RemoteConnect" or action == Action.open {
+                    minibuffer.begin(a, ':', .initial = if action == Action.open { "RemoteOpen ssh://" } else { "RemoteConnect ssh://" });
+                } else {
+                    configured(a);
+                    let path = String.from_str(a.remote.directory.as_str());
+                    directory(a, frame, path.as_str(), action == Action.filter);
+                }
+            } else if not uri and arg.starts_with("/") and not a.remote.authority.is_empty() {
+                let target = std.fmt.format("ssh://{}{}", a.remote.authority.as_str(), arg);
+                start(a, frame, target.as_str(), action);
+            } else {
+                start(a, frame, arg, action);
+            }
+        },
+        "write" or "write-file" or "wq" => {
+            return false while not uri and not (arg.is_empty() and a.ws.active().path.starts_with("ssh://"));
+            a.message("SFTP is read-only · :write local-path to save a copy");
+        },
+        _ => return false,
+    }
+    true
+}
+
+fn select(a: *Lava, frame: *Frame, i: usize) {
+    let row? = a.remote.rows.get_ref(i) else { return; }
+    let open_dir = row.directory.*;
+    let uri = String.from_str(row.uri.as_str());
+    if uri.is_empty() {
+        minibuffer.begin(a, ':', .initial = if open_dir { "RemoteConnect ssh://" } else { "RemoteProfiles " });
+    } else {
+        start(a, frame, uri.as_str(), if open_dir { Action.browse } else { Action.open });
+    }
+}
+
+fn input(a: *Lava, frame: *Frame, e: Event) -> bool {
+    return false while a.panel.* != Panel.remote;
+    if e.key == Key.escape or e.control('g') or not a.remote.filtering.* and e.is_char('q') {
+        a.remote.pending.clear();
+        a.panel.* = .edit;
+        frame.refresh();
+        return true;
+    }
+    return true while not a.remote.pending.is_empty();
+    var key = e;
+    if not a.remote.filtering.* {
+        when {
+            e.is_char('j') => key = Event { key: .down },
+            e.is_char('k') => key = Event { key: .up },
+            e.is_char('G') => key = Event { key: .end },
+            e.is_char('g') => key = Event { key: .home },
+            e.is_char('l') or e.key == Key.right => key = Event { key: .enter },
+            e.is_char('/') => {
+                a.remote.filtering.* = true;
+                a.message("Filter remote files");
+                return true;
+            },
+            a.remote.status.* and (e.is_char('d') or e.is_char('x')) => {
+                disconnect(a);
+                return true;
+            },
+            not a.remote.status.* and (e.is_char('.') or e.is_char('R')) => {
+                if e.is_char('.') {
+                    a.remote.hidden.* = not a.remote.hidden.*;
+                }
+                let path = String.from_str(a.remote.directory.as_str());
+                directory(a, frame, path.as_str(), false);
+                return true;
+            },
+            not a.remote.status.* and (e.is_char('h') or e.is_char('-') or e.key == Key.left) => {
+                let path = std.path.Path.new(a.remote.directory.as_str());
+                let parent? = path.parent() else { return true; }
+                let dest = String.from_str(parent.as_str());
+                directory(a, frame, dest.as_str(), false);
+                return true;
+            },
+            else => {},
+        }
+    }
+    a.picker.handle(key) match {
+        .cancel => a.panel.* = .edit,
+        .pick(i) => select(a, frame, i),
+        _ => {},
+    }
+    frame.refresh();
+    true
+}
+
+test remote_profile_and_picker {
+    let config = "# user-defined targets\nlab ssh://editor@lab.invalid:2200/my files\n";
+    let dir = Stage.create().unwrap();
+    let profile = dir.path("batch");
+    std.fs.write_str(profile.as_str(), config).unwrap();
+    let registry = lava_core.Kernel.with_plugins<.Ps = [Remote]>().unwrap();
+    assert(registry.active("remote") and registry.lookup("<Space>Sb").unwrap().equals_str("RemoteBrowse"));
+    var app = Lava.new("/tmp", true, false, .registry = registry);
+    var frame = Frame.new(80usize, 24usize);
+    assert(execute(app.ref, frame.ref, "RemoteProfiles", profile.as_str()));
+    assert(app.panel == Panel.remote and app.remote.profiles.len() == 1usize);
+    assert(app.remote.rows[0usize].uri.equals_str("ssh://editor@lab.invalid:2200/my files"));
+    assert(app.remote.pending.is_empty() and app.remote.authority.is_empty());
+    assert(input(app.ref, frame.ref, Event { key: .text, ch: 'j' }));
+    assert(app.picker.position() == 1usize);
+    assert(input(app.ref, frame.ref, Event { key: .escape }));
+    assert(app.panel == Panel.edit and app.remote.pending.is_empty());
+    assert(profiles("a ssh://one.invalid\na ssh://two.invalid") matches error _);
+    assert(profiles("bad not-an-ssh-uri") matches error _);
+}
+
+test remote_addresses_and_listing {
+    assert(Target.parse("ssh://-option/a").is_none());
+    assert(Target.parse("ssh://name:password@example.invalid/file").is_none());
+    assert(Target.parse("ssh://host.invalid:65536/x").is_none());
+    assert(Target.parse("ssh://x.invalid/path\nother").is_none());
+    assert(Target.parse("ssh://x.invalid/a\"b").is_none());
+    assert(Target.parse("ssh://x.invalid/*").is_none());
+    assert(Target.parse("ssh://x.invalid/a\\b").is_none());
+    let t = Target.parse("ssh://host.invalid/base/../root").unwrap();
+    assert(t.path.equals_str("/root") and t.port.equals_str("22"));
+    let listing =
+        "drwxr-xr-x 1 11 12 0 Jan  8 10:00 子目录\n-rw------- 1 11 12 4 Jan  8 10:00 some name\n-rw------- 1 11 12 7 Jan 8 10:00 .hidden\n-rw------- 1 11 12 7 Jan 8 10:00 ../foreign\n";
+    let rows = entries(t.ref, listing, false).unwrap();
+    assert(rows.len() == 2usize and rows[0usize].directory.*);
+    assert(rows[1usize].uri.equals_str("ssh://host.invalid/root/some name"));
+    assert(entries(t.ref, listing, true).unwrap().len() == 3usize);
+    assert(entries(t.ref, "invalid", true) matches error _);
+}
+
+-- Local fixture only. This executable checks the argv and request language
+-- without launching a network client or consulting any OpenSSH user data.
+fn fake_client(stage: *Stage) -> String {
+    let program = stage.path("batch");
+    let source =
+        String
+            .from_str(
+                "#!/bin/sh\nset -eu\n[ \"\x{24}1\" = '-F' ] && [ \"\x{24}2\" = /dev/null ] || exit 2\nwhile [ \"\x{24}1\" != '-P' ]; do shift; done\n[ \"\x{24}2\" = 2200 ] && [ \"\x{24}3\" = '--' ] && [ \"\x{24}4\" = editor@sample.invalid ] || exit 3\nIFS= read -r request < batch\ncase \"\x{24}request\" in\n'@cd \"/root\"') printf '%s\\n' '-rw-r--r-- 1 2 3 13 May 12 12:12 my notes' ;;\n'@get \"/root/my notes\" download') printf 'hello\\n世界\\n' > download ;;\n'@get \"/root/bad\" download') printf 'binary\\000data' > download ;;\n*) exit 4 ;;\nesac\n",
+            );
+    let file = std.fs.File.open_with_flags(program.as_str(), std.hal.OpenFlags.create_truncate().with_exclusive(true), .mode = 0o700u32).unwrap();
+    file.write_string(source.ref).unwrap();
+    file.close().unwrap();
+    program
+}
+
+fn drive(a: *Lava, frame: *Frame) {
+    for _ in 0usize..1000usize {
+        update(a, frame);
+        return while a.remote.pending.is_empty();
+        std.hal.sleep_ns(0u64, 1000000u32);
+    }
+    assert(false);
+}
+
+test remote_local_transport {
+    let stage = Stage.create().unwrap();
+    let program = fake_client(stage.ref);
+    var a = Lava.new("/tmp", true, false);
+    var frame = Frame.new(80usize, 24usize);
+    start(a.ref, frame.ref, "ssh://editor@sample.invalid:2200/root", .browse, .program = program.as_str());
+    assert(not a.remote.pending.is_empty());
+    drive(a.ref, frame.ref);
+    assert(a.remote.rows.len() == 1usize and a.remote.rows[0usize].label.equals_str("my notes"));
+    let name = String.from_str(a.remote.rows[0usize].uri.as_str());
+    start(a.ref, frame.ref, name.as_str(), .open, .program = program.as_str());
+    drive(a.ref, frame.ref);
+    assert(a.panel == Panel.edit and not a.ws.active().is_file());
+    assert(a.ws.active().path.equals_str(name.as_str()) and a.ws.active().editing.editor.contents().equals_str("hello\n世界"));
+    assert(execute(a.ref, frame.ref, "write", ""));
+    assert(execute(a.ref, frame.ref, "write", name.as_str()));
+    assert(not execute(a.ref, frame.ref, "write", "notes.txt"));
+    start(a.ref, frame.ref, "ssh://editor@sample.invalid:2200/root/bad", .open, .program = program.as_str());
+    drive(a.ref, frame.ref);
+    assert(a.echo.equals_str(RemoteErr.Text.message()) and a.ws.active().path.equals_str(name.as_str()));
+    start(a.ref, frame.ref, "ssh://editor@sample.invalid:2200/root/missing", .open, .program = program.as_str());
+    drive(a.ref, frame.ref);
+    assert(a.echo.equals_str(RemoteErr.Failed.message()) and a.ws.active().path.equals_str(name.as_str()));
+    start(a.ref, frame.ref, "ssh://editor@sample.invalid:2200/root", .browse, .program = program.as_str());
+    assert(input(a.ref, frame.ref, Event { key: .escape }));
+    assert(a.remote.pending.is_empty() and a.panel == Panel.edit);
+    assert(execute(a.ref, frame.ref, "RemoteDisconnect", ""));
+    assert(a.remote.authority.is_empty() and a.ws.active().path.equals_str(name.as_str()));
+}

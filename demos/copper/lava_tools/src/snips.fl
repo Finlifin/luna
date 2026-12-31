@@ -1,0 +1,298 @@
+use change.{interval, splice}
+use language.mode;
+use silver_editor.{Editor, Selection}
+use std.prelude.*;
+use words.prefix_span;
+
+-- Paired bars delimit editable defaults. Empty pairs are insertion points.
+-- Only the expanded text reaches Silver's history or the saved file.
+fn template_for(lang: str, key: str) -> ?str {
+    if lang == "fl" and key == "todo" {
+        return "-- TODO: ||";
+    }
+    if lang == "md" and key == "todo" {
+        return "- [ ] |task|||";
+    }
+    let common: ?str = key match {
+        "date" => "|2026-01-01|||",
+        "todo" => "TODO(|owner|): ||",
+        "fixme" => "FIXME(|owner|): ||",
+        _ => null,
+    }
+    return common while common.is_some();
+    lang match {
+        "fl" =>
+            key match {
+                "fn" => "fn |name|() -> |void| {\n    ||\n}",
+                "pubfn" => "pub fn |name|(|args|) -> |void| {\n    ||\n}",
+                "main" => "pub fn main() -> i32 {\n    |0i32|\n}",
+                "struct" => "struct |Name| {\n    ||\n}",
+                "enum" => "enum |Name| {\n    |variant|,\n    ||\n}",
+                "impl" => "impl |Type| {\n    ||\n}",
+                "test" => "test |name| {\n    ||\n}",
+                "if" => "if |condition| {\n    ||\n}",
+                "for" => "for i in 0usize..|count| {\n    ||\n}",
+                "while" => "while |condition| {\n    ||\n}",
+                "match" => "|value| match {\n    _ => {||},\n}",
+                _ => null,
+            },
+        "ns" =>
+            key match {
+                "fn" => "fn |name|(|args|) -> |Unit| {\n\t||\n}",
+                "pubfn" => "pub fn |name|(|args|) -> |Unit| {\n\t||\n}",
+                "struct" => "pub struct |Name| {\n\tpub |field|: |i64|,\n}",
+                "enum" => "pub enum |Name| {\n\tpub |variant|,\n\t||\n}",
+                "errenum" => "pub enum |MyError| {\n\tpub |Failed|,\n\t||\n}",
+                "effect" => "pub effect |op_name|(|arg|: |i64|) -> |Unit|",
+                "fmtskip" => "--% .skip\n||",
+                "impl" => "impl |Type| {\n\tpub fn |method|(self) -> |Unit| {\n\t\t||\n\t}\n}",
+                "match" => "|expr| match {\n\t|pat| => {\n\t\t||\n\t},\n}",
+                "for" => "for |i| in |0..n| {\n\t||\n}",
+                "if" => "if |cond| {\n\t||\n}",
+                "test" => "fn test_|case|() {\n\t||\n}",
+                _ => null,
+            },
+        "rs" =>
+            key match {
+                "fn" => "fn |name|(|args|) -> |()| {\n\t||\n}",
+                "pfn" => "pub fn |name|(|args|) -> |()| {\n\t||\n}",
+                "struct" => "pub struct |Name| {\n\tpub |field|: |i64|,\n}",
+                "enum" => "pub enum |Name| {\n\t|Variant|,\n\t||\n}",
+                "impl" => "impl |Type| {\n\t||\n}",
+                "match" => "match |expr| {\n\t|_| => ||,\n}",
+                "test" => "#[test]\nfn test_|name|() {\n\t||\n}",
+                "derive" => "#[derive(|Debug, Clone, PartialEq|)]\n||",
+                _ => null,
+            },
+        "py" =>
+            key match {
+                "def" => "def |name|(|args|):\n\t||",
+                "class" => "class |Name|:\n\tdef __init__(self, |args|):\n\t\t||",
+                "ifmain" => "if __name__ == \"__main__\":\n\t||",
+                "for" => "for |item| in |items|:\n\t||",
+                _ => null,
+            },
+        "js" =>
+            key match {
+                "fn" => "function |name|(|args|) {\n\t||\n}",
+                "afn" => "const |name| = (|args|) => {\n\t||\n}",
+                "imp" => "import { |symbol| } from \"|module|\"\n||",
+                "clg" => "console.log(|value|)||",
+                _ => null,
+            },
+        "c" =>
+            key match {
+                "fn" => "|int| |name|(|void|) {\n\t||\n}",
+                "main" => "int main(int argc, char **argv) {\n\t||\n\treturn 0;\n}",
+                "struct" => "typedef struct |Name| {\n\t|int field|;\n} |Name|;\n||",
+                "for" => "for (int i = 0; i < |n|; i++) {\n\t||\n}",
+                "if" => "if (|cond|) {\n\t||\n}",
+                _ => null,
+            },
+        "go" =>
+            key match {
+                "fn" => "func |name|(|args|) |error| {\n\t||\n}",
+                "main" => "func main() {\n\t||\n}",
+                "iferr" => "if err != nil {\n\treturn |err|\n}\n||",
+                "struct" => "type |Name| struct {\n\t|Field| |string|\n}\n||",
+                "for" => "for |i|, |v| := range |items| {\n\t||\n}",
+                _ => null,
+            },
+        "sh" =>
+            key match {
+                "shebang" => "#!/usr/bin/env bash\nset -euo pipefail\n\n||",
+                "if" => "if [[ |cond| ]]; then\n\t||\nfi",
+                "for" => "for |item| in |\"\$@\"|; do\n\t||\ndone",
+                "fn" => "|name|() {\n\t||\n}",
+                _ => null,
+            },
+        "md" =>
+            key match {
+                "code" => "```|lang|\n||\n```",
+                "link" => "[|text|](|url|)||",
+                _ => null,
+            },
+        _ => null,
+    }
+}
+
+pub fn snippets(path: str) -> Vec<String> {
+    var out = Vec<String>.new();
+    let lang = mode(path);
+    for key in "fn pubfn main struct enum impl test if for while match date todo fixme errenum effect fmtskip pfn derive def class ifmain afn imp clg iferr shebang code link"
+        .split_ascii_whitespace() {
+        if template_for(lang, key).is_some() {
+            out.push(String.from_str(key));
+        }
+    }
+    out
+}
+
+pub struct SnippetSession {
+    stops: Vec<Selection>,
+    cursors: multi.Multi,
+    index: usize = 0usize,
+    snapshot: String,
+}
+
+impl SnippetSession {
+    pub fn new() -> Self = SnippetSession { cursors: multi.Multi.new(), stops: Vec<Selection>.new(), snapshot: String.new() }
+
+    fn focus(*self, ed: *Editor) -> bool {
+        let span = self.stops[self.index.*].*;
+        ed.select(span.end(), span.start())
+    }
+
+    fn expand(*self, ed: *Editor, name: str, path: str) -> String {
+        let row = ed.cursor_line();
+        let first = ed.line_start(row).unwrap();
+        let source = ed.line(row).unwrap();
+        let line = source.as_str();
+        var span = prefix_span(ed);
+        let word = interval(line, span.start() - first, span.end() - first);
+        let trigger = if name.is_empty() { word } else { name }
+        let body? = template_for(mode(path), trigger) else { return String.from_str("Unknown snippet"); }
+        if word != trigger {
+            span = ed.selection();
+        }
+        let indent = interval(line, 0usize, line.len() - line.trim_ascii_start().len());
+        var text = String.new();
+        var opening: ?usize = null;
+        var stops = Vec<Selection>.new();
+        for ch in body.chars() {
+            ch match {
+                '|' => {
+                    let offset = span.start() + text.len();
+                    if opening is anchor? do {
+                        stops.push(Selection { anchor: anchor, caret: offset });
+                        opening = null;
+                    } else {
+                        opening = offset;
+                    }
+                },
+                '\n' => {
+                    text.push_str(ed.line_ending());
+                    text.push_str(indent);
+                },
+                _ => text.push_char(ch),
+            }
+        }
+        return String.from_str("Invalid snippet") while opening.is_some() or stops.is_empty();
+        return String.from_str("Edit failed") while not splice(ed, span, text.as_str());
+        self.clear_multi();
+        self.stops.* = stops;
+        self.snapshot.* = ed.contents();
+        self.index.* = 0usize;
+        let _ = self.focus(ed);
+        std.fmt.format("Snippet {}", trigger)
+    }
+
+    -- Allow arbitrary edits inside the current placeholder. A changed prefix
+    -- or suffix invalidates the remaining stops instead of jumping elsewhere.
+    fn rebase(*self, ed: *Editor) -> bool {
+        let old = self.snapshot.as_str();
+        let now = ed.contents();
+        let span = self.stops[self.index.*].*;
+        let tail = old.len() - span.end();
+        return false while now.len() < span.start() + tail;
+        return false while not now.as_str().starts_with(interval(old, 0usize, span.start()));
+        return false while not now.as_str().ends_with(interval(old, span.end(), old.len()));
+        let end = now.len() - tail;
+        let selection = ed.selection();
+        return false while selection.start() < span.start() or selection.end() > end;
+        self.stops[self.index.*].caret.* = end;
+        for i in self.index.* + 1usize..self.stops.len() {
+            let item = self.stops[i].*;
+            self.stops[i].* = Selection { anchor: item.anchor - span.end() + end, caret: item.caret - span.end() + end }
+        }
+        self.snapshot.* = now;
+        true
+    }
+
+    pub fn active(*self) -> bool = not self.stops.is_empty();
+
+    pub fn multi_active(*self, ed: *Editor) -> bool = self.cursors.active(ed);
+
+    pub fn selections(*self, ed: *Editor) -> &self ?Slice<Selection> {
+        return null while not self.multi_active(ed);
+        self.cursors.ranges.as_slice()
+    }
+
+    pub fn cursor_count(*self, ed: *Editor) -> usize = if self.multi_active(ed) { self.cursors.ranges.len() } else { 0usize }
+
+    pub fn cursor(*self, ed: *Editor, index: usize) -> ?Selection {
+        return null while index >= self.cursor_count(ed);
+        self.cursors.ranges[index].*
+    }
+
+    pub fn clear_multi(*self)
+    where
+        outcomes modify(self) and heap_effect() and kill(self.cursors.ranges.storage_view())
+    {
+        self.cursors.clear();
+    }
+
+    pub fn insert_all(*self, ed: *Editor, value: str) -> bool
+    where
+        outcomes modify(self) and kill(self.cursors.ranges.storage_view()) and ed.edit_effect() and read(value)
+    {
+        self.cursors.insert(ed, value)
+    }
+
+    pub fn jump(*self, ed: *Editor, back: bool) -> String
+    where
+        outcomes modify(self) and kill(self.stops.storage_view()) and ed.edit_effect()
+    {
+        if self.stops.is_empty() or not self.rebase(ed) {
+            self.stops.clear();
+            self.snapshot.* = String.new();
+            return String.from_str("No active snippet");
+        }
+        if back {
+            return String.from_str("First snippet field") while self.index.* == 0usize;
+            self.index.* -= 1usize;
+        } else {
+            if self.index.* + 1usize >= self.stops.len() {
+                self.stops.clear();
+                self.snapshot.* = String.new();
+                return String.from_str("Snippet complete");
+            }
+            self.index.* += 1usize;
+        }
+        let _ = self.focus(ed);
+        std.fmt.format("Field {} of {}", self.index.* + 1usize, self.stops.len())
+    }
+
+    pub fn command(*self, ed: *Editor, line: str, path: str) -> ?String
+    where
+        outcomes
+            modify(self)
+                and kill(self.cursors.ranges.storage_view(), self.stops.storage_view())
+                and ed.edit_effect()
+                and io_effect()
+                and kill(ed.display_buffer())
+                and read(line, path)
+    {
+        let (cmd, arg) = line.split_once(" ").unwrap_or((line, ""));
+        if cmd == "MCSelectAll" or cmd == "MCAddNext" or cmd == "MCAddUp" or cmd == "MCAddDown" {
+            self.stops.clear();
+            self.snapshot.* = String.new();
+        }
+        if cmd == "snippet-expand-or-jump" and not self.stops.is_empty() {
+            return self.jump(ed, false);
+        }
+        cmd match {
+            "MCSelectAll" or "MCAddNext" => self.cursors.select(ed, cmd),
+            "MCSkip" => if self.multi_active(ed) { self.cursors.select(ed, cmd) } else { tokens.occurrences(ed, true, "") },
+            "MCAddUp" or "MCAddDown" => self.cursors.vertical(ed, cmd == "MCAddUp"),
+            "MCClear" => {
+                self.clear_multi();
+                String.from_str("Cursors cleared")
+            },
+            "MCInsert" => if self.insert_all(ed, arg) { String.from_str("Edited selections") } else { String.from_str("No active cursors") },
+            "Snippet" or "SnippetExpand" or "snippet-expand-or-jump" => self.expand(ed, arg, path),
+            "snippet-jump-next" or "snippet-jump-prev" => self.jump(ed, cmd == "snippet-jump-prev"),
+            _ => commands.dispatch(ed, line, path),
+        }
+    }
+}

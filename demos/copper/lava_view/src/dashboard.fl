@@ -1,0 +1,175 @@
+use copper_surface.{Rect, Screen, Style}
+use copper_ui.{Mount, UiChildren, UiNode, VirtualWindow, button, hbox, label, vbox}
+use palette.Palette;
+use status.status;
+use std.prelude.*;
+
+-- The dashboard folds its header as terminal height shrinks. Hit testing
+-- and declarative construction share the first action row.
+fn start(area: Rect) -> usize {
+    when {
+        area.h >= 23usize and area.w >= 48usize => 13usize,
+        area.h >= 18usize and area.w >= 48usize => 9usize,
+        area.h >= 11usize => 3usize,
+        area.h >= 8usize => 1usize,
+        else => 0usize,
+    }
+}
+
+pub fn welcome_key(index: usize) -> ?char {
+    index match {
+        0usize => 'f',
+        1usize => 'n',
+        2usize => 'g',
+        3usize => 's',
+        4usize => 'l',
+        5usize => 'q',
+        6usize..=10usize => (index - 6usize + 49usize).as(u8).as(char),
+        _ => null,
+    }
+}
+
+fn selected_row(area: Rect, selected: usize) -> usize = start(area) + selected.min(10usize) + if selected >= 6usize { 2usize } else { 0usize }
+
+fn viewport(area: Rect, selected: usize) -> VirtualWindow {
+    var window = VirtualWindow.new(start(area) + 13usize, area.h.saturating_sub(1usize), 0usize);
+    window.reveal(selected_row(area, selected));
+    window
+}
+
+pub fn welcome_hit(rect: Rect, x: usize, y: usize, .selected: usize = 0usize) -> ?usize {
+    return null while not rect.contains(x, y) or y == rect.bottom() - 1usize;
+    let row = y - rect.y + viewport(rect, selected).first;
+    return null while row < start(rect);
+    let index = row - start(rect);
+    index match {
+        0usize..=5usize => index,
+        8usize..=12usize => index - 2usize,
+        _ => null,
+    }
+}
+
+fn logo(i: usize) -> str {
+    i match {
+        0usize => "██╗      █████╗ ██╗   ██╗ █████╗ ",
+        1usize => "██║     ██╔══██╗██║   ██║██╔══██╗",
+        2usize => "██║     ███████║██║   ██║███████║",
+        3usize => "██║     ██╔══██║╚██╗ ██╔╝██╔══██║",
+        4usize => "███████╗██║  ██║ ╚████╔╝ ██║  ██║",
+        _ => "╚══════╝╚═╝  ╚═╝  ╚═══╝  ╚═╝  ╚═╝",
+    }
+}
+
+fn action(i: usize) -> Tuple<str, str> {
+    i match {
+        0usize => ("Find File", "(Telescope / Find File)"),
+        1usize => ("New Empty Buffer", "(Create untitled buffer)"),
+        2usize => ("Live Grep", "(Telescope / Project Search)"),
+        3usize => ("Restore Session", "(Restore saved workspace)"),
+        4usize => ("Extensions", "(Lazy plugin manager / list)"),
+        _ => ("Quit Lava", "(Exit editor)"),
+    }
+}
+
+fn entry(index: usize, selected: usize, name: str, hint: str, p: Palette, cols: usize) -> UiNode {
+    let active = index == selected;
+    let style = if active { p.line } else { p.base }
+    let hotkey = if active { Style.new(p.base.bg, p.accent.fg) } else { p.accent }
+    let key = std.fmt.format("[{}]", welcome_key(index).unwrap());
+    let size = if cols >= 49usize and not hint.is_empty() { 27usize } else { cols }
+    hbox {
+        height: 1usize,
+        style: style,
+        label { "", width: if cols >= 24usize { 2usize } else { 0usize } },
+        button { key.as_str(), tag: index, style: hotkey },
+        label { "  ", style: style },
+        label { name, width: size },
+        label { hint, style: Style.new(p.muted.fg, style.bg) },
+    }
+}
+
+fn heading(row: usize, n: usize, workspace: str, extensions: ?usize, p: Palette) -> UiNode {
+    if row + 1usize == n {
+        return label { "Quick Actions:", style: p.focus }
+    }
+    if n == 3usize {
+        return if row == 0usize { label { "LAVA  /  Copper TUI", style: p.accent } } else { label { workspace, style: p.muted } }
+    }
+    row match {
+        1usize..=6usize => label { logo(row - 1usize), style: p.accent },
+        7usize => label { "Interactive Editor  /  Copper TUI", style: p.muted },
+        9usize => {
+            let path = extensions match {
+                count? => std.fmt.format("Loaded {} extensions   |   Workspace: {}", count, workspace),
+                null => std.fmt.format("Workspace: {}", workspace),
+            }
+            label { path.as_str(), style: p.base }
+        },
+        10usize => label { "──────────────────────────────────────────────────────────", style: p.border },
+        _ => label { "", style: p.base },
+    }
+}
+
+pub fn welcome(
+    screen: *Screen,
+    rect: Rect,
+    p: Palette,
+    .recent: ?*Vec<String> = null,
+    .workspace: str = ".",
+    .extensions: ?usize = null,
+    .selected: usize = 0usize,
+)
+where
+    outcomes screen.paint_effect() and read(recent, workspace) and heap_effect()
+{
+    let area = rect.intersect(Rect.new(0usize, 0usize, screen.width(), screen.height()));
+    return while area.is_empty();
+    let margin = if area.w >= 48usize { 12usize } else { 0usize }
+    let active = selected_row(area, selected);
+    let view = viewport(area, selected);
+    let rows = view.rows;
+    let cols = area.w - margin;
+    let header = start(area);
+    let count = if recent is list? do { list.len().min(5usize) } else { 0usize }
+    let total = header + 8usize + count.max(1usize);
+    let last = view.end().min(total);
+    var items = UiChildren.new();
+    for row in view.first..last {
+        if row < header {
+            items.push(heading(row, header, workspace, extensions, p));
+            continue;
+        }
+        let i = row - header;
+        i match {
+            0usize..=5usize => {
+                let (name, hint) = action(i);
+                items.push(entry(i, selected, name, hint, p, cols));
+            },
+            6usize => items.push(label { "", style: p.base }),
+            7usize => items.push(label { "Recent Files:", style: p.focus }),
+            _ => {
+                if count == 0usize {
+                    items.push(label { "  (No recent files recorded yet)", style: p.muted });
+                } else if recent is list? do {
+                    items.push(entry(i - 2usize, selected, list[i - 8usize].as_str(), "", p, cols));
+                }
+            },
+        }
+    }
+    screen.fill(area, p.base);
+    if margin != 0usize {
+        screen.fill(Rect.new(area.x, area.y, 6usize, rows), p.gutter);
+        for i in view.first..last {
+            let y = area.y + i - view.first;
+            let num = std.fmt.format("{}", i + 1usize);
+            let style = if i == active { Style.new(p.focus.fg, p.gutter.bg) } else { p.gutter }
+            screen.text(area.x + 4usize - num.len(), y, num.len(), num.as_str(), style);
+            if i != 0usize {
+                screen.text(area.x + 9usize, y, 1usize, "│", p.border);
+            }
+        }
+    }
+    var ui = Mount.new();
+    ui.present(screen, Rect.new(area.x + margin, area.y, cols, rows), vbox { items }, p.ui());
+    status(screen, area, p, "NORMAL", "*Dashboard*", false, true, false, active + 1usize, 9usize, total, "");
+}

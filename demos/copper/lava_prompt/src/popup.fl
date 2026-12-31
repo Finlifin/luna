@@ -1,0 +1,142 @@
+use completion.{Completions, Item}
+use copper_surface.{Rect, Screen, Style, cluster_end, width}
+use copper_ui.Theme;
+use rank.score;
+use std.prelude.*;
+
+fn highlighted(screen: *Screen, row: Rect, label: str, query: str, base: Style, accent: Style, hit: ?usize) {
+    var at = 0usize;
+    if hit is pos? do {
+        -- Keep the selected match visible on a narrow screen.
+        while at < pos and width(label.slice(at.as(u64), pos.as(u64)).unwrap()) > row.w / 3usize {
+            let stop = cluster_end(label, at);
+            break while stop > pos;
+            at = stop;
+        }
+    }
+    screen.text(row.x, row.y, row.w, label.slice(at.as(u64), label.byte_length()).unwrap(), base);
+    return while query.is_empty();
+    var marks = Vec<usize>.new();
+    if hit is start? do {
+        for n in start..(start + query.len()).min(label.len()) {
+            marks.push(n);
+        }
+    } else {
+        let _ = score(label, query, .marks = marks.ref);
+    }
+    return while marks.is_empty();
+    var emph = accent;
+    emph.bold = true;
+    emph.underline = true;
+    var x = row.x;
+    while at < label.len() and x < row.right() {
+        let stop = cluster_end(label, at);
+        let part = label.slice(at.as(u64), stop.as(u64)).unwrap();
+        let w = width(part);
+        break while w > row.right() - x;
+        for j in 0usize..marks.len() {
+            let pos = marks.get(j).unwrap();
+            if pos >= at and pos < stop {
+                screen.text(x, row.y, w, part, emph);
+                break;
+            }
+        }
+        at = stop;
+        x += w;
+    }
+}
+
+impl Item {
+    fn paint(*self, screen: *Screen, row: Rect, theme: Theme, query: str, selected: bool) {
+        let normal = if selected { theme.focus } else { theme.base }
+        let muted = if selected { normal } else { theme.muted }
+        let accent = if selected { normal } else { Style.new(theme.accent.fg, normal.bg) }
+        screen.fill(row, normal);
+        if selected {
+            screen.text(row.x, row.y, 1usize, "›", normal);
+        }
+        return while row.w <= 2usize;
+        let value = self.value.as_str();
+        let label = value.slice(self.label_start.*.as(u64), value.byte_length()).unwrap();
+        let left = if row.w >= 25usize { 10usize } else { 2usize }
+        if left == 10usize {
+            let badge = std.fmt.format("[{}]", self.badge.as_str());
+            screen.text(row.x + 2usize, row.y, 7usize, badge.as_str(), accent);
+        }
+        let room = row.w - left - 1usize;
+        let note = self.note.as_str();
+        let (detail, chord) = note.split_once("  ·  ").unwrap_or((note, ""));
+        let key_w = if room >= 42usize { width(chord).min(18usize) } else { 0usize }
+        let available = if key_w == 0usize { room } else { room - key_w - 2usize }
+        let desc_w = if available >= 22usize and not detail.is_empty() {
+            let needed = width(label).min(available / 2usize);
+            width(detail).min(available - needed - 2usize)
+        } else {
+            0usize
+        }
+        let label_w = if desc_w == 0usize { available } else { available - desc_w - 2usize }
+        let x = row.x + left;
+        highlighted(screen, Rect.new(x, row.y, label_w, 1usize), label, query, normal, accent, self.highlight.*);
+        if desc_w > 0usize {
+            screen.text(x + available - desc_w, row.y, desc_w, detail, muted);
+        }
+        if key_w > 0usize {
+            screen.text(x + room - key_w, row.y, key_w, chord, accent);
+        }
+    }
+}
+
+impl Completions {
+    fn page(*self, height: usize) -> Tuple<usize, usize> {
+        let n = self.items.len();
+        let rows = n.min(height.saturating_sub(if height > 1usize { 1usize } else { 0usize })).min(12usize);
+        let first = self.index.*.saturating_sub(rows / 2usize).min(n - rows);
+        (first, rows)
+    }
+
+    fn draw(*self, screen: *Screen, rect: Rect, theme: Theme)
+    where
+        outcomes screen.paint_effect() and read(self)
+    {
+        return while rect.is_empty();
+        if self.unavailable.* {
+            screen.fill(Rect.new(rect.x, rect.bottom() - 1usize, rect.w, 1usize), theme.base);
+            screen.text(rect.x, rect.bottom() - 1usize, rect.w, "  Cannot list directory", theme.muted);
+            return;
+        }
+        let n = self.items.len();
+        return while n == 0usize;
+        let (first, rows) = self.page(rect.h);
+        let top = rect.bottom() - rows;
+        if top > rect.y {
+            let title = self.mode.* match {
+                'x' => "M-x",
+                '/' or '?' => "Search",
+                _ => "Ex",
+            }
+            let header = std.fmt.format(" [{}] Completions ({}/{})", title, self.batch_start.* + self.index.* + 1usize, self.total.*);
+            let hint = if self.mode.* == '/' or self.mode.* == '?' {
+                "C-s/C-r next/prev   Enter accept   Esc cancel"
+            } else {
+                "C-n/C-p move   Tab complete   Enter accept   Esc cancel"
+            }
+            let y = top - 1usize;
+            screen.fill(Rect.new(rect.x, y, rect.w, 1usize), theme.accent);
+            screen.text(rect.x, y, rect.w, header.as_str(), theme.accent);
+            if rect.w > width(header.as_str()) + width(hint) + 3usize {
+                screen.text(rect.right() - width(hint) - 1usize, y, width(hint), hint, theme.accent);
+            }
+        }
+        for i in 0usize..rows {
+            let item = self.items.get_ref(first + i).unwrap();
+            let y = top + i;
+            item.paint(screen, Rect.new(rect.x, y, rect.w, 1usize), theme, self.query.as_str(), first + i == self.index.*);
+            if n > rows and rect.w >= 3usize {
+                let thumb = (rows * rows / n).max(1usize);
+                let bar = first * (rows - thumb) / (n - rows);
+                let glyph = if i >= bar and i < bar + thumb { "┃" } else { "│" }
+                screen.text(rect.right() - 1usize, y, 1usize, glyph, theme.accent);
+            }
+        }
+    }
+}
