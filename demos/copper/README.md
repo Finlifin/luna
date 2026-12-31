@@ -13,7 +13,13 @@ target/copper/lava -q demos/copper/lava/src/main.fl
 target/copper/lava --workspace ~/app/lava README.md
 ```
 
+通过 SSH 使用时，Lava 检测到 `SSH_TTY` 或 `SSH_CONNECTION` 就会关闭面板过渡动画和光标整行背景，保留光标、当前行号与语法高亮。慢速终端可用 `LAVA_LOW_BANDWIDTH=1 ./lava` 手动启用，设为 `0` 恢复完整效果。此设置不影响无头回放。
+
 在欢迎页按 `f` 找文件，`g` 全文搜索，`n` 创建缓冲区，`s` 恢复会话，`l` 浏览扩展，`q` 退出。也可以用方向键和回车，或单击一项。打开文档后按 `i` 输入，按 Escape 回到普通模式。用 `:w 文件名` 保存，`:q` 关闭当前视图，`:qa!` 放弃所有未保存内容并退出。
+
+用 `lava .`、`:e 目录`、`:Dirvish`、`:Ex` 或 `:Ranger` 打开三栏目录。在文件上按 `-` 可定位到它的父目录。按 `F` 或 `gf` 输入递归搜索条件，回车确认，`/` 重新过滤，`gd` 定位到选中项的父目录，再按回车打开。也可用 `:DirvishFd src engine` 或 `Space f F`。普通目录仍显示磁盘上的文件，递归搜索、Telescope 文件选择与全文搜索会按搜索根目录及其子目录的 `.gitignore` 跳过匹配项，支持 `!` 例外。
+
+用 `:Dirvish ssh://user@host/path` 打开只读 SFTP 目录。远程预览异步加载，支持 `F`、`gf`、`gd` 和取消。首次直达时左栏显示当前目录，逐层进入后复用上一级列表。远程预览上限为 256 KiB，递归结果上限为 65,536 项。打开文件后用 `:write 本地路径` 保存副本。
 
 工作区默认为当前目录。相对文件名从工作区根目录解析。常规交互退出会保存[工作区会话](lava_session)，包括路径、光标、分屏、标签页、书签、最近文件、配色和 Zen 状态，不保存未写盘的正文。使用 `-q` 或 `-u NONE` 关闭持久化。Copper 使用独立的 XDG 状态目录，保留原版 Lava 的配置和会话文件。
 

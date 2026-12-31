@@ -304,7 +304,7 @@ impl Prompt {
 
     pub fn draw(*self, screen: *Screen, rect: Rect, theme: Theme)
     where
-        outcomes screen.paint_effect() and read(self)
+        outcomes screen.paint_effect() and read(self) and modify(self.menu, self.input)
     {
         return while rect.is_empty();
         let y = rect.bottom() - 1usize;

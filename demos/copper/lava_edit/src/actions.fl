@@ -336,7 +336,7 @@ impl:operators Editing {
     }
 
     fn paste_clip(*self, after: bool, n: usize) {
-        let clip = self.bank.shared.read(self.reg.*);
+        let clip = self.bank.shared.read_clip(self.reg.*);
         return while clip.text.is_empty();
         if self.visual() {
             self.visual_paste(clip, after, n);

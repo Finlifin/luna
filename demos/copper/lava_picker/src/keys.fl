@@ -19,7 +19,7 @@ impl:navigation Picker {
             self.advance();
         }
         let index? = self.selected() else { return Choice.stay; }
-        return Choice.pick(index) while self.mode.* == Mode.list;
+        return Choice.pick(index) while self.supplied.* or self.mode.* == Mode.list;
         let row = self.items.get_ref(index).unwrap();
         let path = String.from_str(row.path.as_str());
         let line = row.line.*;
@@ -170,6 +170,47 @@ impl:navigation Picker {
     fn ranger(*self, e: Event) -> Choice {
         let prior = self.chord.*;
         self.chord.* = null;
+        if self.supplied.* {
+            when {
+                e.is_char('j') => self.step(true, 1usize),
+                e.is_char('k') => self.step(false, 1usize),
+                e.is_char('G') => self.cursor.* = self.count().saturating_sub(1usize),
+                e.is_char('/') => self.filtering.* = true,
+                e.key == Key.tab => self.single.* = not self.single.*,
+                else => {},
+            }
+            return Choice.stay;
+        }
+        if self.is_directory() {
+            if e.is_char('F') or prior == 'g' and e.is_char('f') {
+                if self.recursive.* {
+                    self.filtering.* = true;
+                } else {
+                    self.find_here("", true);
+                }
+                return Choice.stay;
+            }
+            if prior == 'g' and e.is_char('d') {
+                let i? = self.selected() else { return Choice.stay; }
+                let path = String.from_str(self.items[i].path.as_str());
+                self.visit(parent(path.as_str()), path.as_str());
+                return Choice.stay;
+            }
+            if self.recursive.* {
+                if e.is_char('r') or e.is_char('.') or prior == 'z' and e.is_char('h') {
+                    if not e.is_char('r') {
+                        self.hidden.* = not self.hidden.*;
+                    }
+                    let pattern = String.from_str(self.query());
+                    self.find_here(pattern.as_str(), false);
+                    return Choice.stay;
+                }
+                if e.is_char('-') or e.is_char('h') or e.key == Key.left {
+                    self.reload();
+                    return Choice.stay;
+                }
+            }
+        }
         if prior == 'o' {
             if e.is_char('r') {
                 self.reverse.* = not self.reverse.*;
@@ -209,7 +250,7 @@ impl:navigation Picker {
             return Choice.stay;
         }
         when {
-            self.file_keys(e, prior) => {},
+            not self.recursive.* and self.file_keys(e, prior) => {},
             e.is_char('q') => return Choice.cancel,
             e.is_char('j') => self.step(true, 1usize),
             e.is_char('k') => self.step(false, 1usize),
@@ -239,7 +280,10 @@ impl:navigation Picker {
                 self.hidden.* = not self.hidden.*;
                 self.reload();
             },
-            e.is_char('/') or prior == 'z' and e.is_char('f') => self.filtering.* = true,
+            e.is_char('/') or e.is_char('f') and (self.is_directory() or prior == 'z') => {
+                self.change_query("");
+                self.filtering.* = true;
+            },
             e.is_char(' ') or e.is_char('t') or prior == 'm' and e.is_char('m') => {
                 let index? = self.selected() else { return Choice.stay; }
                 self.items[index].marked.* = not self.items[index].marked.*;
@@ -283,6 +327,10 @@ impl:navigation Picker {
                 return Choice.stay;
             }
             return Choice.cancel;
+        }
+        if self.is_directory() and self.filtering.* and (e.key == Key.enter or e.control('m')) {
+            self.filtering.* = false;
+            return Choice.stay;
         }
         when {
             e.key == Key.enter or e.control('m') => return self.choose(),

@@ -63,7 +63,10 @@ impl WhichKey {
         Self { hints: Vec<KeyHint>.new(), title: String.new(), grid: Grid.fit(Rect.new(0usize, 0usize, 0usize, 0usize), 0usize) }
     }
 
-    pub fn open(*self, registry: *Kernel, prefix: str) {
+    pub fn open(*self, registry: *Kernel, prefix: str)
+    where
+        outcomes modify(self) and kill(self.hints.buffer(), self.title.buffer()) and read(registry, prefix) and io_effect()
+    {
         self.hints.* = registry.which(prefix);
         let group = registry.group(prefix);
         let dash = if prefix.ends_with("-") { "" } else { "-" }

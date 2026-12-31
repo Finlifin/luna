@@ -211,7 +211,7 @@ impl:typing_keys Editing {
             self.bank.shared.ring_pos.* = 0usize;
         }
         let start = self.editor.selection().start();
-        let value = self.bank.shared.ring[n - 1usize - self.bank.shared.ring_pos.*].*.clone();
+        let value = String.as(Clone).clone(self.bank.shared.ring[n - 1usize - self.bank.shared.ring_pos.*]);
         self.put(value.as_str());
         self.yank_span.* = Selection { anchor: start, caret: self.caret() }
     }

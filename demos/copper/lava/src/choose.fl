@@ -130,7 +130,9 @@ fn builtin_modes(a: *Lava) {
 }
 
 -- Keep dispatch targets separate from labels, descriptions and previews.
-fn catalog(a: *Lava, which: str, rows: *Vec<String>) {
+fn catalog(a: *Lava, which: str, rows: *Vec<String>)
+where requires separated(a, rows)
+{
     let source = a.registry.completions();
     for i in 0usize..source.len() {
         let (name, rest)? = source[i].as_str().split_once("\t") else { continue; }
@@ -529,10 +531,33 @@ fn show(a: *Lava, frame: *Frame, which: str) {
     open_picker(a, frame, which, "", 0usize);
 }
 
-fn dirvish(a: *Lava, frame: *Frame, arg: str) {
+fn dirvish_fd(a: *Lava, frame: *Frame, arg: str) {
+    let (root, pattern) = arg.split_once(" ").unwrap_or((arg, ""));
+    let explicit = root.starts_with("ssh://") or cli.directory(a.root.as_str(), root);
+    if explicit {
+        dirvish(a, frame, root, .recursive = true, .pattern = pattern.trim());
+    } else {
+        dirvish(a, frame, "", .recursive = true, .pattern = arg);
+    }
+}
+
+fn dirvish(a: *Lava, frame: *Frame, arg: str, .recursive: bool = false, .pattern: str = "") {
+    if not a.registry.active("dirvish") {
+        a.message("Dirvish extension disabled");
+        return;
+    }
     a.telescope.begin("directory");
     a.echo.clear();
     let buf = a.ws.active();
+    if arg.starts_with("ssh://") {
+        return remote.dirvish(a, frame, arg, recursive, pattern, pattern.is_empty() and recursive);
+    }
+    if arg.is_empty() and buf.path.starts_with("ssh://") {
+        let uri = buf.path.as_str();
+        let cut? = uri.rfind("/") else { return a.message("Invalid remote path"); }
+        let folder = String.from_str(uri.slice(0u64, cut + 1u64).unwrap());
+        return remote.dirvish(a, frame, folder.as_str(), recursive, pattern, pattern.is_empty() and recursive);
+    }
     let path = when {
         not arg.is_empty() => cli.path(a.root.as_str(), arg),
         buf.is_file() => buf.name(),
@@ -541,6 +566,9 @@ fn dirvish(a: *Lava, frame: *Frame, arg: str) {
     a.panel.* = .files;
     a.picker.directory(path.as_str());
     a.picker.protect_open(open_files(a));
+    if recursive {
+        a.picker.find_here(pattern, pattern.is_empty());
+    }
     frame.refresh();
 }
 

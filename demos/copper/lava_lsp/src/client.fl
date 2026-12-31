@@ -128,7 +128,18 @@ impl Client {
     -- A push-only server need not republish a report until the next edit.
     pub fn diagnostics(*self, uri: str) -> ?Reply {
         let i? = self.index(uri) else { return null; }
-        self.docs[i].diagnostics.*.clone()
+        let report? = self.docs[i].diagnostics else { return null; }
+        -- Copy the publishDiagnostics payload without consuming the cached report.
+        var items = Vec<protocol.Item>.with_capacity(report.items.len());
+        for item in report.items.iter() {
+            items.push(protocol.Item.as(Clone).clone(item));
+        }
+        Reply {
+            method: String.from_str(report.method.as_str()),
+            uri: String.from_str(report.uri.as_str()),
+            version: report.version.*,
+            items: items,
+        }
     }
 
     fn notify(*self, reply: Reply) -> !ClientErr void {

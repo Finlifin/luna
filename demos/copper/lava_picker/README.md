@@ -41,7 +41,8 @@ indices. `hit(i)` returns the corresponding original index.
   segment. Ctrl-W, Alt-D and Ctrl-U cut text. The editor can share the
   kill ring with `insert_text(text)` and `take_killed()`.
 - **Dirvish** opens a directory or selects a file inside its parent.
-  Use j/k, h/l, gg/G, H/L (history), gh/gr/gp (home, filesystem root,
+  F or gf searches recursively, Return confirms the filter, gd selects
+  the result in its parent and another Return opens it. Use j/k, h/l, gg/G, H/L (history), gh/gr/gp (home, filesystem root,
   starting directory), r (refresh), Tab or zp (view), . or zh (hidden),
   / or zf (filter), and q (quit). Space, mm, t, v and U or uv mark,
   invert or clear selections. Sort by name, size or extension with on,
@@ -75,9 +76,13 @@ invoke Git, remote services or external helper processes.
 ## Scan budgets and tests
 
 Pump `advance()` while `pending()` is true. Each filesystem page visits
-up to 24 directories, yielding after a directory that brings the page to
-512 files or more. Discovery allows 32,768 files and 32,768 queued
-directories. Recursive searches skip dotfiles, target, node_modules,
+up to 24 directories or 512 entries. There is no global recursive file
+count cap. Call `stop_scan()` when leaving to release the directory handle.
+Local recursive searches apply nested UTF-8 `.gitignore` files up to
+1 MiB from the search root downward. They prune ignored directories and
+honor negations within visited directories. They do not inspect the Git
+index, global excludes or ancestor ignore files outside the search root.
+Recursive searches skip dotfiles by default, target, node_modules,
 `__pycache__` and build-cache. Entries with non-UTF-8 names, symlinks and
 special files are skipped. Grep scans up to 32 files per batch, skips
 files over 1 MiB, rejects binary or invalid UTF-8 content, and stops at

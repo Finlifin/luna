@@ -1,3 +1,4 @@
+use glob_match.RuleSet;
 use std.io.Reader;
 use std.path.Path;
 use std.prelude.*;
@@ -17,6 +18,22 @@ struct Item {
     column: usize = 0usize,
     snippet_at: usize = 0usize,
     size: u64 = 0u64,
+}
+
+impl Item {
+    -- d_type gives us the kind for free on most Linux filesystems. Sizes
+    -- are only needed for visible file rows or an explicit size sort.
+    fn measure(*self) {
+        return while self.folder.* or not self.annotation.is_empty();
+        let info = std.fs.symlink_metadata(self.path.as_str())! {
+            _ => {
+                self.annotation.* = String.from_str("?");
+                return;
+            },
+        }
+        self.size.* = info.len();
+        self.annotation.* = badge(info.len());
+    }
 }
 
 fn absolute(path: str) -> String {
@@ -51,7 +68,7 @@ fn less(a: *Item, b: *Item) -> Order {
     a.label.cmp_ref(b.label)
 }
 
-fn ignored(name: str) -> bool = name.starts_with(".") or name == "target" or name == "node_modules" or name == "__pycache__" or name == "build-cache";
+fn ignored(name: str) -> bool = name == ".git" or name == "target" or name == "node_modules" or name == "__pycache__" or name == "build-cache";
 
 -- Never follow directory symlinks or try to preview sockets or FIFOs.
 fn children(path: str, hidden: bool, recursive: bool, depth: usize, limit: usize) -> !std.io.IoErr Vec<Item> {
@@ -59,19 +76,15 @@ fn children(path: str, hidden: bool, recursive: bool, depth: usize, limit: usize
     var items = Vec<Item>.new();
     while items.len() < limit {
         let result? = entries.next_entry() else { break; }
-        let entry = result! {
-            _ => return error std.io.IoErr.Os(5i64),
-        }
+        let entry = std.mem.deliver_domain_alloc<std.mem.DefaultAllocator.default>(std.io.IoErr, result)!;
         let name = entry.file_name()! {
             _ => continue,
         }
-        continue while entry.is_symlink() or not hidden and name.starts_with(".");
+        continue while entry.is_symlink() or (not hidden and name.starts_with("."));
         continue while recursive and ignored(name);
         let full = Path.new(path).join(name);
-        -- Directory entries usually carry d_type on Linux. A recursive
-        -- index needs no stat until a regular file is actually opened.
-        if recursive and (entry.is_dir() or entry.is_file()) {
-            items.push(Item { path: full.into_string(), label: String.from_str(name), folder: entry.is_dir() });
+        if entry.is_dir() or entry.is_file() {
+            items.push(Item { path: full.into_string(), label: String.from_str(name), folder: entry.is_dir(), depth: depth });
             continue;
         }
         let info = std.fs.symlink_metadata(full.as_str())! {
@@ -96,51 +109,155 @@ fn children(path: str, hidden: bool, recursive: bool, depth: usize, limit: usize
     items
 }
 
--- Process a breadth-first page per event-loop turn. No file descriptor
--- survives the page, so dropping a picker cancels any outstanding work.
+-- Each queued directory inherits an index into a chain of rule sets.
+-- Directories without a .gitignore share their parent's compiled rules.
+struct Scope {
+    rules: RuleSet,
+    parent: ?usize,
+    base: u64,
+}
+
+fn path_order(lhs: *String, rhs: *String) -> Order = lhs.cmp_ref(rhs);
+
+-- One open cursor across event-loop turns bounds work even when a single
+-- directory has many entries. Cancelling the search closes it immediately.
 struct Walker {
+    stream: Vec<std.fs.ReadDir> = Vec<std.fs.ReadDir>.new(),
     queue: Vec<String> = Vec<String>.new(),
+    parents: Vec<?usize> = Vec<?usize>.new(),
+    scopes: Vec<Scope> = Vec<Scope>.new(),
+    folders: bool = false,
+    hidden: bool = false,
     cursor: usize = 0usize,
-    limited: bool = false,
+    children_start: usize = 0usize,
+    cancelled: bool = false,
 }
 
 impl Walker {
-    fn pending(*self) -> bool = not self.limited.* and (self.queue.is_empty() or self.cursor.* < self.queue.len());
+    fn pending(*self) -> bool = not self.cancelled.* and (self.queue.is_empty() or self.cursor.* < self.queue.len());
 
-    fn page(*self, root: str, present: usize) -> !std.io.IoErr Vec<Item> {
+    fn cancel(*self) {
+        self.stream.clear();
+        self.cancelled.* = true;
+    }
+
+    fn inherit(*self, dir: str, parent_id: ?usize) -> ?usize {
+        let file = Path.new(dir).join(".gitignore");
+        let source = read_text(file.as_str(), SOURCE_LIMIT, .whole = true)! {
+            _ => return parent_id,
+        }
+        var rules = RuleSet.new();
+        for line in source.as_str().lines() {
+            -- A malformed glob does not invalidate subsequent rules.
+            let _ = rules.add_rule(line)! {
+                _ => continue,
+            }
+        }
+        return parent_id while rules.is_empty();
+        let next = self.scopes.len();
+        let base = dir.byte_length() + if dir.ends_with("/") { 0u64 } else { 1u64 }
+        self.scopes.push(Scope { rules: rules, parent: parent_id, base: base });
+        next
+    }
+
+    fn excluded(*self, id: ?usize, path: str, folder: bool) -> bool {
+        var current = id;
+        while current is index? do {
+            let scope = self.scopes[index];
+            let local? = path.slice(scope.base.*, path.byte_length()) else { return false; }
+            scope.rules.evaluate_entry(local, .is_dir = folder) match {
+                .ignored(_) => return true,
+                .unignored(_) => return false,
+                .no_match => current = scope.parent.*,
+            }
+        }
+        false
+    }
+
+    fn finish_dir(*self) {
+        self.stream.clear();
+        self.cursor.* += 1usize;
+        -- All children queued since opening this directory inherit the
+        -- same rules, so sorting their paths preserves the parent mapping.
+        let first = self.children_start.*;
+        let end = self.queue.len();
+        if end > first + 1usize {
+            self.queue.as_slice().slice(first, end).unwrap().sort_unstable_by(path_order);
+        }
+    }
+
+    fn page(*self, root: str, _present: usize) -> !std.io.IoErr Vec<Item> {
+        var items = Vec<Item>.new();
+        return items while not self.pending();
         if self.queue.is_empty() {
             self.queue.push(String.from_str(root));
         }
-        var items = Vec<Item>.new();
-        let allowed = LIMIT.saturating_sub(present);
+        while self.parents.len() < self.queue.len() {
+            self.parents.push(null);
+        }
+        var remaining = 512usize;
         for _ in 0usize..24usize {
-            break while not self.pending() or items.len() >= 512usize or items.len() == allowed;
+            break while not self.pending() or remaining == 0usize;
             let i = self.cursor.*;
-            self.cursor.* += 1usize;
-            let dir = self.queue[i].as_str();
-            let entries = children(dir, false, true, 0usize, LIMIT)! {
-                err => {
-                    if i == 0usize {
-                        return error err;
-                    }
-                    continue;
-                },
-            }
-            for row in 0usize..entries.len() {
-                let item = entries.get_ref(row).unwrap();
-                let name = item.path.as_str();
-                if item.folder.* {
-                    if self.queue.len() < LIMIT {
-                        self.queue.push(String.from_str(name));
-                    }
-                    continue;
+            let directory = String.from_str(self.queue[i].as_str());
+            let dir = directory.as_str();
+            if self.stream.is_empty() {
+                let stream = std.fs.open_read_dir(dir)! {
+                    err => {
+                        self.cursor.* += 1usize;
+                        return error err while i == 0usize;
+                        continue;
+                    },
                 }
-                let rel = name.strip_prefix(root).unwrap_or(name);
-                items.push(Item { label: String.from_str(rel.strip_prefix("/").unwrap_or(rel)), path: String.from_str(name) });
-                break while items.len() == allowed;
+                self.stream.push(stream);
+                self.children_start.* = self.queue.len();
+                let scope = self.inherit(dir, self.parents[i].*);
+                self.parents[i].* = scope;
+            }
+            let scope = self.parents[i].*;
+            while remaining > 0usize {
+                let result? = self.stream[0usize].next_entry() else {
+                    self.finish_dir();
+                    break;
+                }
+                remaining -= 1usize;
+                let entry = std.mem.deliver_domain_alloc<std.mem.DefaultAllocator.default>(std.io.IoErr, result)! {
+                    err => {
+                        self.finish_dir();
+                        return error err while i == 0usize;
+                        break;
+                    },
+                }
+                let name = entry.file_name()! {
+                    _ => continue,
+                }
+                continue while entry.is_symlink() or name == ".git" or (not self.hidden.* and name.starts_with("."));
+                let full = Path.new(dir).join(name);
+                let path = full.as_str();
+                let folder = when {
+                    entry.is_dir() => true,
+                    entry.is_file() => false,
+                    else => {
+                        let info = std.fs.symlink_metadata(path)! {
+                            _ => continue,
+                        }
+                        continue while not info.is_dir() and not info.is_file();
+                        info.is_dir()
+                    },
+                }
+                continue while folder and ignored(name);
+                continue while self.excluded(scope, path, folder);
+                if folder {
+                    self.queue.push(String.from_str(path));
+                    self.parents.push(scope);
+                    continue while not self.folders.*;
+                }
+                let rel = path.strip_prefix(root).unwrap_or(path);
+                let label = String.from_str(rel.strip_prefix("/").unwrap_or(rel));
+                items.push(Item { label: label, path: full.into_string(), folder: folder });
             }
         }
-        self.limited.* = items.len() == allowed;
+        items.as_slice().sort_unstable_by(less);
         items
     }
 }
@@ -194,7 +311,12 @@ fn suffix_cmp(a: *Item, b: *Item) -> Order {
 
 fn sort(items: *Vec<Item>, key: char, descending: bool) {
     when {
-        key == 's' => items.as_slice().sort_unstable_by(size_cmp),
+        key == 's' => {
+            for i in 0usize..items.len() {
+                items[i].measure();
+            }
+            items.as_slice().sort_unstable_by(size_cmp);
+        },
         key == 'e' => items.as_slice().sort_unstable_by(suffix_cmp),
         else => items.as_slice().sort_unstable_by(less),
     }

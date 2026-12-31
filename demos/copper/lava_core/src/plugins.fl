@@ -118,7 +118,7 @@ impl:static_extensions Kernel {
     -- while two different types claiming the same name remain a conflict.
     fn attach(*self) -> !RegistryErr usize where P :- Plugin, Path: meta.List<Type> {
         inline if has(Path, P) {
-            meta.compilation.err("Cyclic Lava plugin dependencies");
+            meta.compilation.err("Cyclic Lava plugin dependencies")
         } else {
             const NAME: str = P.as(Plugin).name();
             const ID: u128 = meta.type_id(P);

@@ -357,6 +357,7 @@ pub fn pane(
     .narrowed: ?Selection = null,
     .match_brackets: bool = true,
     .syntax_highlighting: bool = true,
+    .cursor_line_background: bool = true,
     .colorizer: bool = true,
     .rainbow: bool = true,
     .folds: ?*Vec<Selection> = null,
@@ -395,8 +396,12 @@ where
     let rows = area.h - 1usize;
     let (first, last, initial) = visible_range(folds, top, rows, lower, upper);
     let partner = if active and match_brackets { cursor.partner(ed, first, last) } else { null }
+    var palette = p;
+    if not cursor_line_background {
+        palette.line = p.base;
+    }
     let view = View {
-        p: p,
+        p: palette,
         mark: Mark.from_editor(ed, mode, cursor),
         cursor: cursor.selection.caret,
         cursor_line: pos.line,
@@ -439,7 +444,7 @@ where
         }
         screen.text(area.x + pad, y, margin - pad, num.as_str(), style);
         let row = Rect.new(area.x + margin, y, area.w - margin, 1usize);
-        if current {
+        if current and cursor_line_background {
             screen.fill(row, p.line);
         }
         let window? = ed.viewport(index, left, row.w, .bounded = true) else { continue; }

@@ -241,7 +241,7 @@ impl SnippetSession {
 
     pub fn jump(*self, ed: *Editor, back: bool) -> String
     where
-        outcomes modify(self) and kill(self.stops.storage_view()) and ed.edit_effect()
+        outcomes modify(self) and kill(self.stops.storage_view(), self.snapshot.buffer()) and ed.edit_effect()
     {
         if self.stops.is_empty() or not self.rebase(ed) {
             self.stops.clear();
@@ -267,7 +267,7 @@ impl SnippetSession {
     where
         outcomes
             modify(self)
-                and kill(self.cursors.ranges.storage_view(), self.stops.storage_view())
+                and kill(self.cursors.ranges.storage_view(), self.stops.storage_view(), self.snapshot.buffer())
                 and ed.edit_effect()
                 and io_effect()
                 and kill(ed.display_buffer())

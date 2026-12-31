@@ -41,11 +41,14 @@ impl RegisterBank {
     pub fn ring_count(*self) -> usize = self.ring.len();
     pub fn ring_text(*self, i: usize) -> ?String {
         return null while i >= self.ring.len();
-        self.ring[self.ring.len() - 1usize - i].*.clone()
+        String.from_str(self.ring[self.ring.len() - 1usize - i].as_str())
     }
 
     pub fn yank(*self) -> String = self.register_text('"');
-    pub fn register_text(*self, name: char) -> String = self.read(name).text;
+    pub fn register_text(*self, name: char) -> String {
+        let i? = self.lookup(name) else { return String.new(); }
+        String.from_str(self.clips[i].text.as_str())
+    }
 
     pub fn copy_text(*self, text: str)
     where
@@ -63,10 +66,10 @@ impl RegisterBank {
         null
     }
 
-    fn read(*self, name: char) -> Clip {
+    fn read_clip(*self, name: char) -> Clip {
         let i? = self.lookup(name) else { return Clip { name: name, text: String.new(), line: false, block: false } }
         let c = self.clips[i];
-        Clip { name: name, text: c.text.*.clone(), line: c.line.*, block: c.block.* }
+        Clip { name: name, text: String.from_str(c.text.as_str()), line: c.line.*, block: c.block.* }
     }
 
     fn store(*self, name: char, text: str, line: bool, block: bool) {
@@ -89,13 +92,9 @@ impl RegisterBank {
         if not copied and line {
             var i = '9'.as(u32);
             while i > '1'.as(u32) {
-                if char.from_u32(i - 1u32) is prev_ch? do {
-                    let prev = self.read(prev_ch);
-                    if not prev.text.is_empty() {
-                        if char.from_u32(i) is cur_ch? do {
-                            self.store(cur_ch, prev.text.as_str(), true, false);
-                        }
-                    }
+                let prev = self.read_clip(char.from_u32(i - 1u32).unwrap());
+                if not prev.text.is_empty() {
+                    self.store(char.from_u32(i).unwrap(), prev.text.as_str(), true, false);
                 }
                 i -= 1u32;
             }
@@ -126,7 +125,7 @@ impl RegisterBank {
                 if key != '\x{00}' {
                     self.last.* = key;
                 }
-                return self.macros[i].events.*.clone();
+                return Vec<Event>.as(Clone).clone(self.macros[i].events);
             }
         }
         Vec<Event>.new()
@@ -162,10 +161,10 @@ impl Registers {
         self.recording.* = null;
         for i in 0usize..self.shared.macros.len() {
             if self.shared.macros[i].name.* == name {
-                self.shared.macros[i].events.* = self.recorded.*.clone();
+                self.shared.macros[i].events.* = Vec<Event>.as(Clone).clone(self.recorded);
                 return;
             }
         }
-        self.shared.macros.push(Macro { name: name, events: self.recorded.*.clone() });
+        self.shared.macros.push(Macro { name: name, events: Vec<Event>.as(Clone).clone(self.recorded) });
     }
 }

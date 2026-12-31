@@ -41,7 +41,7 @@ pub fn quickfix_target(row: str) -> ?Choice {
     return null while file.is_empty();
     let (number, _)? = rest.split_once(": ") else { return null; }
     let part = if number.split_once(":") is (n, _)? do { n } else { number }
-    let line = part.parse<usize>()! {
+    let line = usize.as(FromStr).from_str(part)! {
         _ => return null,
     }
     return null while line == 0usize;
@@ -79,7 +79,7 @@ pub fn quickfix_column(row: str) -> usize {
     let (_, rest)? = row.split_once(":") else { return 0usize; }
     let (position, _)? = rest.split_once(": ") else { return 0usize; }
     let (_, value)? = position.split_once(":") else { return 0usize; }
-    let n = value.parse<usize>()! {
+    let n = usize.as(FromStr).from_str(value)! {
         _ => return 0usize,
     }
     n.saturating_sub(1usize)

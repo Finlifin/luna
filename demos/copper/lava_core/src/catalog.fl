@@ -203,7 +203,8 @@ impl Plugin for Dirvish {
     pure comptime fn dependencies() -> meta.List<Type> = [Window];
 
     fn install(r: *Registrar) -> !RegistryErr void {
-        r.host("Dirvish", "Open the three-column file browser", .aliases = "dired dirvish", .keys = "<Space>fd <Space>e <Space>R <C-x>d")!;
+        r.host("Dirvish", "Open the three-column file browser", .aliases = "dired dirvish Ranger Ex Explore", .keys = "<Space>fd <Space>e <Space>R <C-x>d")!;
+        r.host("DirvishFd", "Find files and directories recursively", .aliases = "dirvish-fd", .keys = "<Space>fF <C-x>F")!;
     }
 }
 

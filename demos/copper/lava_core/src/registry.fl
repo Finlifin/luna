@@ -98,8 +98,12 @@ derive Clone for Kernel;
 
 fn token(line: str) -> &line Tuple<str, str> {
     let src = line.trim_ascii_start();
-    let at? = src.split_ascii_whitespace().next() else { return ("", ""); }
-    (at, src.strip_prefix(at).unwrap().trim_ascii_start())
+    for (i, ch) in src.char_indices() {
+        if ch.is_ascii_whitespace() {
+            return (src.slice(0u64, i).unwrap(), src.slice(i, src.byte_length()).unwrap().trim_ascii_start());
+        }
+    }
+    (src, "")
 }
 
 fn valid(name: str) -> bool {

@@ -271,7 +271,7 @@ impl Folds {
                 let text = arg.trim_ascii();
                 var level = 1usize;
                 if not text.is_empty() {
-                    level = text.parse<usize>()! {
+                    level = usize.as(FromStr).from_str(text)! {
                         _ => return String.from_str("Usage: :FoldLevel <1..9>"),
                     }
                     return String.from_str("Usage: :FoldLevel <1..9>") while level == 0usize or level > 9usize;

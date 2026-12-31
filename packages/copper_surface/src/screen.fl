@@ -1,4 +1,4 @@
-use ansi.{csi, position, set_style}
+use ansi.{change_style, csi, position, set_style}
 use clusters.cluster;
 use geometry.{Rect, Style}
 use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
@@ -82,7 +82,7 @@ impl Screen<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
         outcomes read(self, self.cells.buffer())
     {
         return null while x >= self.width() or y >= self.height();
-        self.cells[y * self.width() + x].*.style
+        self.cells.get(y * self.width() + x)?.style
     }
 
     pub spec fn paint_effect(*self) -> MemoryEffect {
@@ -103,7 +103,7 @@ impl Screen<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     -- Break a double-width cluster only where the write crosses its interior.
     fn split_at(*self, i: usize) {
         return while i >= self.cells.len();
-        let cell = self.cells[i].*;
+        let cell = self.cells.get(i).unwrap();
         return while cell.span != .continuation;
         self.cells[i - 1usize].* = Cell { style: cell.style }
         self.cells[i].* = Cell { style: cell.style }
@@ -209,8 +209,8 @@ impl Screen<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
         outcomes read(self, self.ends.buffer(), self.tails.buffer()) and system()
     {
         let index = id.index();
-        let start = if index == 0usize { 0u64 } else { self.ends[index - 1usize].* }
-        self.tails.as_str().slice(start, self.ends[index].*).unwrap()
+        let start = if index == 0usize { 0u64 } else { self.ends.get(index - 1usize).unwrap() }
+        self.tails.as_str().slice(start, self.ends.get(index).unwrap()).unwrap()
     }
 
     fn write_cell(*self, out: *String<.A = B, .allocator = b>, cell: Cell) -> !AllocErr void
@@ -241,7 +241,7 @@ impl Screen<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
                 out.try_push_char('\n')!;
             }
             for x in 0usize..self.width() {
-                let cell = self.cells[y * self.width() + x].*;
+                let cell = self.cells.get(y * self.width() + x).unwrap();
                 if cell.span != .continuation {
                     self.write_cell(out, cell)!;
                 }
@@ -251,7 +251,7 @@ impl Screen<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
 
     fn unchanged(*self, i: usize, cell: Cell, previous: ?*Self) -> bool {
         let prev? = previous else { return false; }
-        let old = prev.cells[i].*;
+        let old = prev.cells.get(i).unwrap();
         return false while cell.head != old.head or cell.span != old.span or cell.style != old.style;
         let id? = cell.tail else { return old.tail.is_none(); }
         let previous_id? = old.tail else { return false; }
@@ -285,7 +285,7 @@ impl Screen<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
             var positioned = false;
             for x in 0usize..self.width() {
                 let i = y * self.width() + x;
-                let cell = self.cells[i].*;
+                let cell = self.cells.get(i).unwrap();
                 continue while cell.span == .continuation;
                 if self.unchanged(i, cell, prev) {
                     positioned = false;
@@ -295,7 +295,12 @@ impl Screen<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
                     position(out, x, y)!;
                     positioned = true;
                 }
-                if current.is_none() or current.unwrap() != cell.style {
+                if current is old? do {
+                    if old != cell.style {
+                        change_style(out, old, cell.style)!;
+                        current = cell.style;
+                    }
+                } else {
                     set_style(out, cell.style)!;
                     current = cell.style;
                 }

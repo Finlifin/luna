@@ -72,7 +72,14 @@ impl:query_edit Picker {
             else => {},
         }
         if self.operation.* == Operation.idle and self.line.text.len() != end {
-            self.refresh();
+            if
+                self.mode.* == Mode.files and end > 0usize and i == end and self.line.text.len() > end
+                    and not self.query().contains("!") and not self.query().contains("$")
+            {
+                self.narrow_files();
+            } else {
+                self.refresh();
+            }
         }
     }
 }

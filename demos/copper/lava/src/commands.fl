@@ -358,6 +358,8 @@ fn execute(a: *Lava, frame: *Frame, cmd: str) {
                 a.message("Reloaded");
             } else if arg.is_empty() {
                 choose.show(a, frame, "files");
+            } else if cli.directory(a.root.as_str(), arg) {
+                choose.dirvish(a, frame, arg);
             } else {
                 let _ = a.open(arg);
             }
@@ -442,6 +444,7 @@ fn execute(a: *Lava, frame: *Frame, cmd: str) {
         or "LspSymbols"
         or "LspDiagnostics" => language.execute(a, frame, name),
         "Dirvish" => choose.dirvish(a, frame, arg),
+        "DirvishFd" => choose.dirvish_fd(a, frame, arg),
         "Neotree" => choose.tree(a, frame, arg),
         "HarpoonNext" or "HarpoonPrev" => persistence.cycle(a, name == "HarpoonPrev"),
         "HarpoonClear" => persistence.clear_marks(a),
@@ -512,8 +515,15 @@ fn execute(a: *Lava, frame: *Frame, cmd: str) {
     }
 }
 
-fn emacs(ws: *lava_windows.Workspace, name: str, bank: *lava_edit.RegisterBank) -> bool where requires separated(ws, bank) {
-    ws.active().editing.emacs_command(name, bank)
+fn emacs(ws: *lava_windows.Workspace, name: str, bank: *lava_edit.RegisterBank) -> bool
+where requires separated(ws, bank)
+{
+    -- Both banks are initialized and local is disjoint from the workspace.
+    var local = lava_edit.RegisterBank.new();
+    unsafe { std.mem.swap(local.ref, bank) }
+    let accepted = ws.active().editing.emacs_command(name, local.ref);
+    unsafe { std.mem.swap(local.ref, bank) }
+    accepted
 }
 
 fn registers(a: *Lava) {

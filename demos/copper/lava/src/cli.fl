@@ -3,7 +3,7 @@
 use std.prelude.*;
 
 pub const HELP =
-    "Lava  /  Copper\nUsage: lava [-q] [-u config] [--workspace dir] [files ...]\n  --headless --keys notation --dump-frame file [--ansi] [--cols n --rows n]\n  check | list-extensions | --help\n";
+    "Lava  /  Copper\nUsage: lava [-q] [-u config] [--workspace dir] [file-or-directory ...]\n  --headless --keys notation --dump-frame file [--ansi] [--cols n --rows n]\n  check | list-extensions | --help\n";
 
 pub struct Options {
     pub root: String,
@@ -26,6 +26,15 @@ pub struct Options {
 pub fn path(root: str, arg: str) -> String {
     return String.from_str(arg) while arg.is_empty() or std.path.Path.new(arg).is_absolute();
     std.path.join_paths(root, arg).into_string()
+}
+
+pub fn directory(root: str, arg: str) -> bool {
+    return false while arg.is_empty() or arg.starts_with("ssh://");
+    let full = path(root, arg);
+    std.fs.metadata(full.as_str()) match {
+        info! => info.is_dir(),
+        error _ => false,
+    }
 }
 
 pub fn number(text: str) -> ?usize {

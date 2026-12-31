@@ -135,6 +135,13 @@ test glob_gitignore_ruleset {
     check(not rs.ref.is_ignored("build", .is_dir = false));
     check(rs.ref.is_ignored("build/app.o", .is_dir = false));
 
+    -- A pruned traversal has already checked the parent directory.
+    check(rs.ref.evaluate_entry("build", .is_dir = true) == RuleMatch.ignored(2usize));
+    check(rs.ref.evaluate_entry("build") == RuleMatch.no_match);
+    check(rs.ref.evaluate_entry("build/app.o") == RuleMatch.no_match);
+    check(rs.ref.evaluate_entry("sub/important.log") == RuleMatch.unignored(1usize));
+    check(rs.ref.evaluate_entry("docs/draft.tmp") == RuleMatch.ignored(4usize));
+
     -- Leading slash anchors to root
     check(rs.ref.is_ignored("root_only.txt"));
     check(not rs.ref.is_ignored("sub/root_only.txt"));

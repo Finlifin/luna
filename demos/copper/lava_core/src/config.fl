@@ -28,7 +28,11 @@ impl:directives Kernel {
     -- partially rebind keys or deactivate modules in a running session.
     pub fn configure(*self, source: str) -> String
     where
-        outcomes modify(self) and kill(self) and read(source) and heap_effect()
+        outcomes
+            modify(self)
+                and kill(self.modules.buffer(), self.entries.buffer(), self.bindings_by_owner.buffer(), self.settings.buffer(), self.groups.buffer())
+                and read(source)
+                and heap_effect()
     {
         var staged = Kernel.as(Clone).clone(self);
         var number = 0usize;
@@ -47,7 +51,11 @@ impl:directives Kernel {
 
     pub fn control(*self, command: str) -> ?String
     where
-        outcomes modify(self) and kill(self) and read(command) and heap_effect()
+        outcomes
+            modify(self)
+                and kill(self.entries.buffer(), self.groups.buffer(), self.bindings_by_owner.buffer())
+                and read(command)
+                and heap_effect()
     {
         let (head, args) = token(command);
         head match {

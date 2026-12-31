@@ -534,13 +534,13 @@ test noice_lifecycle_replay_and_expiry {
     let p = Palette.at(0usize);
     let screen = Screen.new(80usize, 20usize, p.base);
     saved(a, frame, "文件.fl", 23usize);
-    f.now = 1000u64;
+    frame.now.* = 1000u64;
     theme_changed(a, frame, "kanagawa");
     draw(a, screen.ref, Rect.new(0usize, 0usize, 80usize, 20usize), p);
     let image = screen.plain();
     std.panic.assert(image.contains("文件.fl (23L)") and image.contains("Switched to kanagawa"));
-    f.now = LIFETIME;
-    let signal = f.clock.take(f.now);
+    frame.now.* = LIFETIME;
+    let signal = frame.clock.take(frame.now.*);
     update(a, frame, signal);
     std.panic.assert_eq(a.noice.cards.len(), 1usize);
     std.panic.assert_eq(a.noice.cards[0usize].id.*, 2usize);

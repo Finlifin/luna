@@ -117,10 +117,10 @@ test copper_keyed_reorder_and_focus_loss {
     var screen = Screen.new(11usize, 2usize, t.base);
     var ui = Mount.new();
     let area = Rect.new(0usize, 0usize, 11usize, 2usize);
-    let first = each(2usize, |i| i, |_| button("row"));
+    let first = each(2usize, |i| i, |_row| button("row"));
     ui.present(screen.ref, area, vbox { first }, t);
     assert(ui.focus(0usize));
-    let reordered = each(2usize, |i| 1usize - i, |_| button("row"));
+    let reordered = each(2usize, |i| 1usize - i, |_row| button("row"));
     ui.present(screen.ref, area, vbox { reordered }, t);
     assert(ui.current().unwrap() == 0usize);
     assert(screen.style_at(0usize, 1usize).unwrap() == t.focus);
@@ -172,7 +172,7 @@ test duplicate_tags_reject_before_remount {
         _ => builtin.control.runtime_abort(),
     }
     assert(ui.focus(0usize));
-    let repeated = each(2usize, |_| 1usize, |_| button("x"));
+    let repeated = each(2usize, |_row| 1usize, |_row| button("x"));
     let tree = hbox { repeated }
     assert(ui.try_present(screen.ref, area, tree, t) matches error mounting.MountErr.DuplicateTag(1usize));
     assert(ui.current().unwrap() == 0usize);

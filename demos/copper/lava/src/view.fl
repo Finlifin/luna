@@ -107,6 +107,7 @@ fn editor(a: *Lava, screen: *Screen, p: Palette, pane: Pane) {
             .indent_guides = a.settings.guides.*,
             .colorizer = a.swatches.* and a.registry.active("colorizer"),
             .rainbow = a.rainbow.* and a.registry.active("colorizer"),
+            .cursor_line_background = not a.compact_output.*,
             .syntax_highlighting = a.highlighting.*,
             .folds = if folding { b.folds.closed } else { null },
             .fold_signs = if folding { b.folds.signs } else { null },
@@ -134,6 +135,14 @@ fn paint(a: *Lava, frame: *Frame, screen: *Screen) {
     }
     let w = area.w;
     let h = area.h;
+    -- A Miller view covers the entire editing area, including the status
+    -- line. Skip the editor, syntax decorations and sidebars underneath.
+    if (a.panel.* == Panel.files or a.panel.* == Panel.remote) and a.picker.is_directory() {
+        a.picker.draw(screen, area, p.ui());
+        a.shell.draw(screen, p.ui());
+        overseer.draw(a, screen, p.ui());
+        return;
+    }
     let show_tabs = not a.dashboard.* and not a.session.zen.* and h >= 4usize and (a.ws.count() > 1usize or a.ws.tab_count() > 1usize);
     let head = if show_tabs { 1usize } else { 0usize }
     -- Keep the mounted widget tree across input, animation and resize.

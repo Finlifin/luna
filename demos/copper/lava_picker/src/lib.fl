@@ -8,6 +8,7 @@ mod orderless;
 mod picker;
 mod quickfix;
 mod tests;
+mod walker_tests;
 
 pub use picker.{Choice, Picker}
 pub use quickfix.{quickfix_column, quickfix_row, quickfix_target}

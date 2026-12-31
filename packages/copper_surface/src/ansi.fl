@@ -50,6 +50,52 @@ where
     number(out, color'bitvec[0..8].as(usize))!;
 }
 
+-- A patch starts with a self-contained style. Once established, update
+-- only the channels that changed, including explicit attribute removal.
+fn change_style(out: *String<.A = A, .allocator = alloc>, old: Style, next: Style) -> !AllocErr void
+where
+    use std.mem.alloc_binding,
+    outcomes out.grow_effect(alloc),
+{
+    return set_style(out, next) while old.fg != next.fg and old.bg != next.bg;
+    csi(out)!;
+    var separated = false;
+    if old.bold != next.bold {
+        out.try_push_str(if next.bold { "1" } else { "22" })!;
+        separated = true;
+    }
+    if old.italic != next.italic {
+        if separated {
+            out.try_push_char(';')!;
+        }
+        out.try_push_str(if next.italic { "3" } else { "23" })!;
+        separated = true;
+    }
+    if old.underline != next.underline {
+        if separated {
+            out.try_push_char(';')!;
+        }
+        out.try_push_str(if next.underline { "4" } else { "24" })!;
+        separated = true;
+    }
+    if old.reverse != next.reverse {
+        if separated {
+            out.try_push_char(';')!;
+        }
+        out.try_push_str(if next.reverse { "7" } else { "27" })!;
+        separated = true;
+    }
+    if old.fg != next.fg or old.bg != next.bg {
+        if separated {
+            out.try_push_char(';')!;
+        }
+        let fg = old.fg != next.fg;
+        out.try_push_str(if fg { "38;2;" } else { "48;2;" })!;
+        rgb(out, if fg { next.fg } else { next.bg })!;
+    }
+    out.try_push_char('m')!;
+}
+
 fn set_style(out: *String<.A = A, .allocator = alloc>, style: Style) -> !AllocErr void
 where
     use std.mem.alloc_binding,

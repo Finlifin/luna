@@ -1,0 +1,87 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use catalog;
+use std.prelude.*;
+
+fn root_path() -> String {
+    let name = std.fmt.format("lava-walk-{}", std.process.id());
+    let path = std.env.temp_dir().join(name.as_str());
+    std.fs.create_dir(path.as_str()).unwrap();
+    path.into_string()
+}
+
+fn child(root: str, name: str) -> String = std.path.Path.new(root).join(name).into_string();
+
+fn remove(root: str, name: str) {
+    std.fs.remove_file(child(root, name).as_str()).unwrap();
+}
+
+fn add(root: str, name: str, text: str) {
+    std.fs.write_str(child(root, name).as_str(), text).unwrap();
+}
+
+test gitignore_inheritance_and_directory_pruning {
+    let tmp = root_path();
+    let dir = tmp.as_str();
+    for name in ["src", "peer", "output", "src/generated", ".git"] {
+        std.fs.create_dir(child(dir, name).as_str()).unwrap();
+    }
+    add(dir, ".gitignore", "*.log\n!chosen.log\n/output/\n/root.txt\n");
+    add(dir, "src/.gitignore", "!saved.log\n/generated/\n**/*.bin\n");
+    add(dir, "output/.gitignore", "!hidden.log\n");
+    let files = [
+        "src/saved.log", "src/a.log", "src/root.txt", "src/a.bin", "src/generated/unit.txt",
+        "peer/saved.log", "peer/a.bin", "output/hidden.log", "chosen.log", "root.txt", "x.log", ".git/HEAD", ".hidden",
+    ];
+    for name in files {
+        add(dir, name, "sample");
+    }
+    var walk = catalog.Walker {}
+    let items = walk.page(dir, 0usize).unwrap();
+    assert(items.len() == 4usize);
+    assert(items[0usize].label.equals_str("chosen.log"));
+    assert(items[1usize].label.equals_str("peer/a.bin"));
+    assert(items[2usize].label.equals_str("src/root.txt"));
+    assert(items[3usize].label.equals_str("src/saved.log"));
+    assert(walk.queue.len() == 3usize and not walk.pending());
+    var fd = catalog.Walker { hidden: true, folders: true }
+    let shown = fd.page(dir, 0usize).unwrap();
+    assert(shown.len() == 9usize);
+    assert(shown[0usize].folder.* and shown[1usize].folder.* and not shown[2usize].folder.*);
+    assert(fd.queue.len() == 3usize);
+    for name in files {
+        remove(dir, name);
+    }
+    for name in [".gitignore", "src/.gitignore", "output/.gitignore"] {
+        remove(dir, name);
+    }
+    for name in ["src/generated", "src", "peer", "output", ".git"] {
+        std.fs.remove_dir(child(dir, name).as_str()).unwrap();
+    }
+    std.fs.remove_dir(dir).unwrap();
+}
+
+test wide_directory_resume_and_cancel {
+    let dir = root_path();
+    for i in 0usize..530usize {
+        add(dir.as_str(), std.fmt.format("{}", i).as_str(), "");
+    }
+    var walk = catalog.Walker {}
+    let first = walk.page(dir.as_str(), 32768usize).unwrap();
+    assert(first.len() > 0usize and first.len() < 530usize and walk.pending());
+    let last = walk.page(dir.as_str(), first.len()).unwrap();
+    assert(last.len() + first.len() == 530usize and not walk.pending());
+    assert(walk.stream.is_empty());
+    var cancel = catalog.Walker {}
+    let _ = cancel.page(dir.as_str(), 0usize).unwrap();
+    assert(cancel.pending());
+    cancel.cancel();
+    assert(cancel.stream.is_empty() and not cancel.pending());
+    for i in 0usize..first.len() {
+        std.fs.remove_file(first[i].path.as_str()).unwrap();
+    }
+    for i in 0usize..last.len() {
+        std.fs.remove_file(last[i].path.as_str()).unwrap();
+    }
+    std.fs.remove_dir(dir.as_str()).unwrap();
+}
