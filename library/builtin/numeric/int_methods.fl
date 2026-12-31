@@ -117,14 +117,11 @@ where
     U: Type,
     requires Type.predicates.is_unsigned_integer(U),
 {
-    inline if U == u8 {
-        v'bitvec[0..8].as(u8)
-    } else if U == u16 {
-        v'bitvec[0..16].as(u16)
-    } else if U == u32 or U == u64 or U == u128 or U == usize {
-        v.as(U)
-    } else {
-        0u8.as(U)
+    inline when {
+        U == u8 => v'bitvec[0..8].as(u8),
+        U == u16 => v'bitvec[0..16].as(u16),
+        U == u32 or U == u64 or U == u128 or U == usize => v.as(U),
+        else => 0u8.as(U),
     }
 }
 
@@ -133,12 +130,10 @@ where
     U: Type,
     requires Type.predicates.is_unsigned_integer(U),
 {
-    inline if U == u128 {
-        v
-    } else if U == usize {
-        usize_representation(v).as(u128)
-    } else {
-        v.as(u128)
+    inline when {
+        U == u128 => v,
+        U == usize => usize_representation(v).as(u128),
+        else => v.as(u128),
     }
 }
 
@@ -147,23 +142,19 @@ where
     U: Type,
     requires Type.predicates.is_unsigned_integer(U),
 {
-    inline if U == u8 {
-        v'bitvec[0..8].as(u8)
-    } else if U == u16 {
-        v'bitvec[0..16].as(u16)
-    } else if U == u32 {
-        v'bitvec[0..32].as(u32)
-    } else if U == u64 {
-        v'bitvec[0..64].as(u64)
-    } else if U == u128 {
-        v
-    } else if U == usize {
-        try_int_cast<usize>(v) match {
-            r? => r,
-            null => 0usize,
-        }
-    } else {
-        0u8.as(U)
+    inline when {
+        U == u8 => v'bitvec[0..8].as(u8),
+        U == u16 => v'bitvec[0..16].as(u16),
+        U == u32 => v'bitvec[0..32].as(u32),
+        U == u64 => v'bitvec[0..64].as(u64),
+        U == u128 => v,
+        U == usize => {
+            try_int_cast<usize>(v) match {
+                r? => r,
+                null => 0usize,
+            }
+        },
+        else => 0u8.as(U),
     }
 }
 
@@ -350,22 +341,15 @@ where
     requires Type.predicates.is_integer(T),
 {
     pub pure fn count_ones(self) -> u32 {
-        inline if Type.predicates.is_unsigned_integer(T) {
-            uint_to_u32(math_intrinsics.count_ones(self))
-        } else if T == i8 {
-            self.cast_unsigned().count_ones()
-        } else if T == i16 {
-            self.cast_unsigned().count_ones()
-        } else if T == i32 {
-            self.cast_unsigned().count_ones()
-        } else if T == i64 {
-            self.cast_unsigned().count_ones()
-        } else if T == i128 {
-            self.cast_unsigned().count_ones()
-        } else if T == isize {
-            self.cast_unsigned().count_ones()
-        } else {
-            0u32
+        inline when {
+            Type.predicates.is_unsigned_integer(T) => uint_to_u32(math_intrinsics.count_ones(self)),
+            T == i8 => self.cast_unsigned().count_ones(),
+            T == i16 => self.cast_unsigned().count_ones(),
+            T == i32 => self.cast_unsigned().count_ones(),
+            T == i64 => self.cast_unsigned().count_ones(),
+            T == i128 => self.cast_unsigned().count_ones(),
+            T == isize => self.cast_unsigned().count_ones(),
+            else => 0u32,
         }
     }
 
@@ -374,42 +358,28 @@ where
     }
 
     pub pure fn leading_zeros(self) -> u32 {
-        inline if Type.predicates.is_unsigned_integer(T) {
-            uint_to_u32(math_intrinsics.leading_zeros(self))
-        } else if T == i8 {
-            self.cast_unsigned().leading_zeros()
-        } else if T == i16 {
-            self.cast_unsigned().leading_zeros()
-        } else if T == i32 {
-            self.cast_unsigned().leading_zeros()
-        } else if T == i64 {
-            self.cast_unsigned().leading_zeros()
-        } else if T == i128 {
-            self.cast_unsigned().leading_zeros()
-        } else if T == isize {
-            self.cast_unsigned().leading_zeros()
-        } else {
-            0u32
+        inline when {
+            Type.predicates.is_unsigned_integer(T) => uint_to_u32(math_intrinsics.leading_zeros(self)),
+            T == i8 => self.cast_unsigned().leading_zeros(),
+            T == i16 => self.cast_unsigned().leading_zeros(),
+            T == i32 => self.cast_unsigned().leading_zeros(),
+            T == i64 => self.cast_unsigned().leading_zeros(),
+            T == i128 => self.cast_unsigned().leading_zeros(),
+            T == isize => self.cast_unsigned().leading_zeros(),
+            else => 0u32,
         }
     }
 
     pub pure fn trailing_zeros(self) -> u32 {
-        inline if Type.predicates.is_unsigned_integer(T) {
-            uint_to_u32(math_intrinsics.trailing_zeros(self))
-        } else if T == i8 {
-            self.cast_unsigned().trailing_zeros()
-        } else if T == i16 {
-            self.cast_unsigned().trailing_zeros()
-        } else if T == i32 {
-            self.cast_unsigned().trailing_zeros()
-        } else if T == i64 {
-            self.cast_unsigned().trailing_zeros()
-        } else if T == i128 {
-            self.cast_unsigned().trailing_zeros()
-        } else if T == isize {
-            self.cast_unsigned().trailing_zeros()
-        } else {
-            0u32
+        inline when {
+            Type.predicates.is_unsigned_integer(T) => uint_to_u32(math_intrinsics.trailing_zeros(self)),
+            T == i8 => self.cast_unsigned().trailing_zeros(),
+            T == i16 => self.cast_unsigned().trailing_zeros(),
+            T == i32 => self.cast_unsigned().trailing_zeros(),
+            T == i64 => self.cast_unsigned().trailing_zeros(),
+            T == i128 => self.cast_unsigned().trailing_zeros(),
+            T == isize => self.cast_unsigned().trailing_zeros(),
+            else => 0u32,
         }
     }
 
@@ -422,86 +392,62 @@ where
     }
 
     pub pure fn rotate_left(self, n: u32) -> Self {
-        inline if Type.predicates.is_unsigned_integer(T) {
-            let bw = int_bits<T>();
-            let shift = u32_to_uint<T>(if bw > 0u32 { n % bw } else { 0u32 });
-            math_intrinsics.rotate_left(self, shift)
-        } else if T == i8 {
-            self.cast_unsigned().rotate_left(n).cast_signed()
-        } else if T == i16 {
-            self.cast_unsigned().rotate_left(n).cast_signed()
-        } else if T == i32 {
-            self.cast_unsigned().rotate_left(n).cast_signed()
-        } else if T == i64 {
-            self.cast_unsigned().rotate_left(n).cast_signed()
-        } else if T == i128 {
-            self.cast_unsigned().rotate_left(n).cast_signed()
-        } else if T == isize {
-            self.cast_unsigned().rotate_left(n).cast_signed()
-        } else {
-            self
+        inline when {
+            Type.predicates.is_unsigned_integer(T) => {
+                let bw = int_bits<T>();
+                let shift = u32_to_uint<T>(if bw > 0u32 { n % bw } else { 0u32 });
+                math_intrinsics.rotate_left(self, shift)
+            },
+            T == i8 => self.cast_unsigned().rotate_left(n).cast_signed(),
+            T == i16 => self.cast_unsigned().rotate_left(n).cast_signed(),
+            T == i32 => self.cast_unsigned().rotate_left(n).cast_signed(),
+            T == i64 => self.cast_unsigned().rotate_left(n).cast_signed(),
+            T == i128 => self.cast_unsigned().rotate_left(n).cast_signed(),
+            T == isize => self.cast_unsigned().rotate_left(n).cast_signed(),
+            else => self,
         }
     }
 
     pub pure fn rotate_right(self, n: u32) -> Self {
-        inline if Type.predicates.is_unsigned_integer(T) {
-            let bw = int_bits<T>();
-            let shift = u32_to_uint<T>(if bw > 0u32 { n % bw } else { 0u32 });
-            math_intrinsics.rotate_right(self, shift)
-        } else if T == i8 {
-            self.cast_unsigned().rotate_right(n).cast_signed()
-        } else if T == i16 {
-            self.cast_unsigned().rotate_right(n).cast_signed()
-        } else if T == i32 {
-            self.cast_unsigned().rotate_right(n).cast_signed()
-        } else if T == i64 {
-            self.cast_unsigned().rotate_right(n).cast_signed()
-        } else if T == i128 {
-            self.cast_unsigned().rotate_right(n).cast_signed()
-        } else if T == isize {
-            self.cast_unsigned().rotate_right(n).cast_signed()
-        } else {
-            self
+        inline when {
+            Type.predicates.is_unsigned_integer(T) => {
+                let bw = int_bits<T>();
+                let shift = u32_to_uint<T>(if bw > 0u32 { n % bw } else { 0u32 });
+                math_intrinsics.rotate_right(self, shift)
+            },
+            T == i8 => self.cast_unsigned().rotate_right(n).cast_signed(),
+            T == i16 => self.cast_unsigned().rotate_right(n).cast_signed(),
+            T == i32 => self.cast_unsigned().rotate_right(n).cast_signed(),
+            T == i64 => self.cast_unsigned().rotate_right(n).cast_signed(),
+            T == i128 => self.cast_unsigned().rotate_right(n).cast_signed(),
+            T == isize => self.cast_unsigned().rotate_right(n).cast_signed(),
+            else => self,
         }
     }
 
     pub pure fn swap_bytes(self) -> Self {
-        inline if T == u8 or T == i8 {
-            self
-        } else if Type.predicates.is_unsigned_integer(T) {
-            math_intrinsics.byte_swap(self)
-        } else if T == i16 {
-            self.cast_unsigned().swap_bytes().cast_signed()
-        } else if T == i32 {
-            self.cast_unsigned().swap_bytes().cast_signed()
-        } else if T == i64 {
-            self.cast_unsigned().swap_bytes().cast_signed()
-        } else if T == i128 {
-            self.cast_unsigned().swap_bytes().cast_signed()
-        } else if T == isize {
-            self.cast_unsigned().swap_bytes().cast_signed()
-        } else {
-            self
+        inline when {
+            T == u8 or T == i8 => self,
+            Type.predicates.is_unsigned_integer(T) and T != u8 => math_intrinsics.byte_swap(self),
+            T == i16 => self.cast_unsigned().swap_bytes().cast_signed(),
+            T == i32 => self.cast_unsigned().swap_bytes().cast_signed(),
+            T == i64 => self.cast_unsigned().swap_bytes().cast_signed(),
+            T == i128 => self.cast_unsigned().swap_bytes().cast_signed(),
+            T == isize => self.cast_unsigned().swap_bytes().cast_signed(),
+            else => self,
         }
     }
 
     pub pure fn reverse_bits(self) -> Self {
-        inline if Type.predicates.is_unsigned_integer(T) {
-            math_intrinsics.bit_reverse(self)
-        } else if T == i8 {
-            self.cast_unsigned().reverse_bits().cast_signed()
-        } else if T == i16 {
-            self.cast_unsigned().reverse_bits().cast_signed()
-        } else if T == i32 {
-            self.cast_unsigned().reverse_bits().cast_signed()
-        } else if T == i64 {
-            self.cast_unsigned().reverse_bits().cast_signed()
-        } else if T == i128 {
-            self.cast_unsigned().reverse_bits().cast_signed()
-        } else if T == isize {
-            self.cast_unsigned().reverse_bits().cast_signed()
-        } else {
-            self
+        inline when {
+            Type.predicates.is_unsigned_integer(T) => math_intrinsics.bit_reverse(self),
+            T == i8 => self.cast_unsigned().reverse_bits().cast_signed(),
+            T == i16 => self.cast_unsigned().reverse_bits().cast_signed(),
+            T == i32 => self.cast_unsigned().reverse_bits().cast_signed(),
+            T == i64 => self.cast_unsigned().reverse_bits().cast_signed(),
+            T == i128 => self.cast_unsigned().reverse_bits().cast_signed(),
+            T == isize => self.cast_unsigned().reverse_bits().cast_signed(),
+            else => self,
         }
     }
 
@@ -795,20 +741,14 @@ where
             if self <= 0u8.as(T) or base < 2u8.as(T) {
                 return null;
             }
-            inline if T == i8 {
-                self.cast_unsigned().checked_ilog(base.cast_unsigned())
-            } else if T == i16 {
-                self.cast_unsigned().checked_ilog(base.cast_unsigned())
-            } else if T == i32 {
-                self.cast_unsigned().checked_ilog(base.cast_unsigned())
-            } else if T == i64 {
-                self.cast_unsigned().checked_ilog(base.cast_unsigned())
-            } else if T == i128 {
-                self.cast_unsigned().checked_ilog(base.cast_unsigned())
-            } else if T == isize {
-                self.cast_unsigned().checked_ilog(base.cast_unsigned())
-            } else {
-                null
+            inline when {
+                T == i8 => self.cast_unsigned().checked_ilog(base.cast_unsigned()),
+                T == i16 => self.cast_unsigned().checked_ilog(base.cast_unsigned()),
+                T == i32 => self.cast_unsigned().checked_ilog(base.cast_unsigned()),
+                T == i64 => self.cast_unsigned().checked_ilog(base.cast_unsigned()),
+                T == i128 => self.cast_unsigned().checked_ilog(base.cast_unsigned()),
+                T == isize => self.cast_unsigned().checked_ilog(base.cast_unsigned()),
+                else => null,
             }
         }
     }
@@ -827,20 +767,14 @@ where
             if self <= 0u8.as(T) {
                 return null;
             }
-            inline if T == i8 {
-                self.cast_unsigned().checked_ilog10()
-            } else if T == i16 {
-                self.cast_unsigned().checked_ilog10()
-            } else if T == i32 {
-                self.cast_unsigned().checked_ilog10()
-            } else if T == i64 {
-                self.cast_unsigned().checked_ilog10()
-            } else if T == i128 {
-                self.cast_unsigned().checked_ilog10()
-            } else if T == isize {
-                self.cast_unsigned().checked_ilog10()
-            } else {
-                null
+            inline when {
+                T == i8 => self.cast_unsigned().checked_ilog10(),
+                T == i16 => self.cast_unsigned().checked_ilog10(),
+                T == i32 => self.cast_unsigned().checked_ilog10(),
+                T == i64 => self.cast_unsigned().checked_ilog10(),
+                T == i128 => self.cast_unsigned().checked_ilog10(),
+                T == isize => self.cast_unsigned().checked_ilog10(),
+                else => null,
             }
         }
     }
@@ -852,20 +786,14 @@ where
             if self < 0u8.as(T) {
                 return null;
             }
-            inline if T == i8 {
-                self.cast_unsigned().isqrt().cast_signed()
-            } else if T == i16 {
-                self.cast_unsigned().isqrt().cast_signed()
-            } else if T == i32 {
-                self.cast_unsigned().isqrt().cast_signed()
-            } else if T == i64 {
-                self.cast_unsigned().isqrt().cast_signed()
-            } else if T == i128 {
-                self.cast_unsigned().isqrt().cast_signed()
-            } else if T == isize {
-                self.cast_unsigned().isqrt().cast_signed()
-            } else {
-                null
+            inline when {
+                T == i8 => self.cast_unsigned().isqrt().cast_signed(),
+                T == i16 => self.cast_unsigned().isqrt().cast_signed(),
+                T == i32 => self.cast_unsigned().isqrt().cast_signed(),
+                T == i64 => self.cast_unsigned().isqrt().cast_signed(),
+                T == i128 => self.cast_unsigned().isqrt().cast_signed(),
+                T == isize => self.cast_unsigned().isqrt().cast_signed(),
+                else => null,
             }
         }
     }

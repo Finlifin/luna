@@ -240,16 +240,12 @@ where
     }
 
     pub pure fn total_cmp(self, other: Self) -> Order {
-        inline if T == f16 {
-            order_key(float16_total_key(self), float16_total_key(other))
-        } else if T == bf16 {
-            order_key(bfloat16_total_key(self), bfloat16_total_key(other))
-        } else if T == f32 {
-            order_key(float32_total_key(self), float32_total_key(other))
-        } else if T == f64 {
-            order_key(float64_total_key(self), float64_total_key(other))
-        } else {
-            .equal
+        inline when {
+            T == f16 => order_key(float16_total_key(self), float16_total_key(other)),
+            T == bf16 => order_key(bfloat16_total_key(self), bfloat16_total_key(other)),
+            T == f32 => order_key(float32_total_key(self), float32_total_key(other)),
+            T == f64 => order_key(float64_total_key(self), float64_total_key(other)),
+            else => .equal,
         }
     }
 
@@ -279,27 +275,19 @@ where
 
     pub pure fn midpoint(self, other: Self) -> Self {
         let two: T = 2.0;
-        let lo_bound: T = inline if T == f16 {
-            -32752.0f16
-        } else if T == bf16 {
-            -1.69476569e+38bf16
-        } else if T == f32 {
-            -1.70141173e+38f32
-        } else if T == f64 {
-            -8.9884656743115785e+307f64
-        } else {
-            0.0
+        let lo_bound: T = inline when {
+            T == f16 => -32752.0f16,
+            T == bf16 => -1.69476569e+38bf16,
+            T == f32 => -1.70141173e+38f32,
+            T == f64 => -8.9884656743115785e+307f64,
+            else => 0.0,
         };
-        let hi_bound: T = inline if T == f16 {
-            32752.0f16
-        } else if T == bf16 {
-            1.69476569e+38bf16
-        } else if T == f32 {
-            1.70141173e+38f32
-        } else if T == f64 {
-            8.9884656743115785e+307f64
-        } else {
-            0.0
+        let hi_bound: T = inline when {
+            T == f16 => 32752.0f16,
+            T == bf16 => 1.69476569e+38bf16,
+            T == f32 => 1.70141173e+38f32,
+            T == f64 => 8.9884656743115785e+307f64,
+            else => 0.0,
         };
         let a_ok = self >= lo_bound and self <= hi_bound;
         let b_ok = other >= lo_bound and other <= hi_bound;
@@ -308,32 +296,24 @@ where
 
     pub pure fn to_degrees(self) -> Self {
         let scale: T = 180.0;
-        let pi: T = inline if T == f16 {
-            consts.f16.PI
-        } else if T == bf16 {
-            consts.bf16.PI
-        } else if T == f32 {
-            consts.f32.PI
-        } else if T == f64 {
-            consts.f64.PI
-        } else {
-            1.0
+        let pi: T = inline when {
+            T == f16 => consts.f16.PI,
+            T == bf16 => consts.bf16.PI,
+            T == f32 => consts.f32.PI,
+            T == f64 => consts.f64.PI,
+            else => 1.0,
         };
         self * (scale / pi)
     }
 
     pub pure fn to_radians(self) -> Self {
         let scale: T = 180.0;
-        let pi: T = inline if T == f16 {
-            consts.f16.PI
-        } else if T == bf16 {
-            consts.bf16.PI
-        } else if T == f32 {
-            consts.f32.PI
-        } else if T == f64 {
-            consts.f64.PI
-        } else {
-            1.0
+        let pi: T = inline when {
+            T == f16 => consts.f16.PI,
+            T == bf16 => consts.bf16.PI,
+            T == f32 => consts.f32.PI,
+            T == f64 => consts.f64.PI,
+            else => 1.0,
         };
         self * (pi / scale)
     }
@@ -348,16 +328,12 @@ where
 
     pub pure fn signum(self) -> Self {
         if self.is_nan() {
-            return inline if T == f16 {
-                f16.from_bits(32256u16)
-            } else if T == bf16 {
-                bf16.from_bits(32704u16)
-            } else if T == f32 {
-                f32.from_bits(2143289344u32)
-            } else if T == f64 {
-                f64.from_bits(9221120237041090560u64)
-            } else {
-                self
+            return inline when {
+                T == f16 => f16.from_bits(32256u16),
+                T == bf16 => bf16.from_bits(32704u16),
+                T == f32 => f32.from_bits(2143289344u32),
+                T == f64 => f64.from_bits(9221120237041090560u64),
+                else => self,
             };
         }
         let one: T = 1.0;
@@ -561,31 +537,23 @@ where
     }
 
     pub pure fn next_up(self) -> Self {
-        let inf: T = inline if T == f16 {
-            f16.from_bits(31744u16)
-        } else if T == bf16 {
-            bf16.from_bits(32640u16)
-        } else if T == f32 {
-            f32.from_bits(2139095040u32)
-        } else if T == f64 {
-            f64.from_bits(9218868437227405312u64)
-        } else {
-            self
+        let inf: T = inline when {
+            T == f16 => f16.from_bits(31744u16),
+            T == bf16 => bf16.from_bits(32640u16),
+            T == f32 => f32.from_bits(2139095040u32),
+            T == f64 => f64.from_bits(9218868437227405312u64),
+            else => self,
         };
         math_ext.nextafter(self, inf)
     }
 
     pub pure fn next_down(self) -> Self {
-        let ninf: T = inline if T == f16 {
-            f16.from_bits(64512u16)
-        } else if T == bf16 {
-            bf16.from_bits(65408u16)
-        } else if T == f32 {
-            f32.from_bits(4286578688u32)
-        } else if T == f64 {
-            f64.from_bits(18442240474082181120u64)
-        } else {
-            self
+        let ninf: T = inline when {
+            T == f16 => f16.from_bits(64512u16),
+            T == bf16 => bf16.from_bits(65408u16),
+            T == f32 => f32.from_bits(4286578688u32),
+            T == f64 => f64.from_bits(18442240474082181120u64),
+            else => self,
         };
         math_ext.nextafter(self, ninf)
     }
