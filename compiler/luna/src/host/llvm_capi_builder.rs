@@ -7176,7 +7176,7 @@ mod imp {
                     };
                     return self.push_val(res);
                 }
-                "try_integer_convert" => {
+                "try_integer_convert" | "try_u32_to_char" => {
                     // `try_integer_convert(v: SrcInt) -> ?DstInt` (`{ i1, DstInt }`).
                     // Extract DstInt type from `ret_ty` (`Struct([i1, DstInt])`).
                     let dst_elem_ty = match self.type_descs.get(ret_ty.0 as usize) {

@@ -19900,12 +19900,14 @@ fn finish_decl_call_with_carried_env(
                         let eff_ret = if final_ret.core == TermId::ANY_TYPE {
                             let bname = elab.pool().sym_str(bsym);
                             let inferred = match bname {
-                                "str_byte_length" | "symbol_byte_length" => Some(TermId::U64),
-                                "str_byte" | "symbol_byte" => Some(
+                                "str_byte_length"
+                                | "comptime_str_byte_length"
+                                | "symbol_byte_length" => Some(TermId::U64),
+                                "str_byte" | "comptime_str_byte" | "symbol_byte" => Some(
                                     elab.pool()
                                         .intern_term(elab.tid(), &TermKey::Optional(TermId::U8)),
                                 ),
-                                "str_slice" => Some(
+                                "str_slice" | "comptime_str_slice" => Some(
                                     elab.pool()
                                         .intern_term(elab.tid(), &TermKey::Optional(TermId::STR)),
                                 ),

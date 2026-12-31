@@ -6735,13 +6735,13 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     return self.arena.alloc_str_concat(&a, &b);
                 }
             }
-            "str_byte_length" if !args.is_empty() => {
+            "str_byte_length" | "comptime_str_byte_length" if !args.is_empty() => {
                 if let Some(s) = self.arena.read_str(self.pool(), args[0]) {
                     let len = s.len();
                     return self.arena.from_usize(len);
                 }
             }
-            "str_byte" if args.len() >= 2 => {
+            "str_byte" | "comptime_str_byte" if args.len() >= 2 => {
                 if let Some(s) = self.arena.read_str(self.pool(), args[0]) {
                     let returns_opt = matches!(self.pool().view(result_ty), TermData::Optional(_));
                     if returns_opt {
@@ -6766,7 +6766,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     return self.arena.alloc_str(s);
                 }
             }
-            "str_slice" if args.len() >= 3 => {
+            "str_slice" | "comptime_str_slice" if args.len() >= 3 => {
                 if let Some(s) = self.arena.read_str(self.pool(), args[0]).map(str::to_owned) {
                     let returns_opt = matches!(self.pool().view(result_ty), TermData::Optional(_));
                     if returns_opt {
@@ -7474,7 +7474,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     Ok(self.pool().intern_term(tid, &TermKey::ValTuple(&combined)))
                 }
             }
-            "try_integer_convert" => {
+            "try_integer_convert" | "try_u32_to_char" | "comptime_try_u32_to_char" => {
                 if let Some(&val_term) = args.first() {
                     let inner_ty = match self.pool().view(_result_ty) {
                         TermData::Optional(i) => i,
@@ -7617,7 +7617,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 let repr = comptime_runtime::Integer::from_u128(bits);
                 Ok(crate::ops_kernel::integer_to_term(self.pool(), tid, &repr))
             }
-            "str_byte_length" | "symbol_byte_length" => {
+            "str_byte_length" | "comptime_str_byte_length" | "symbol_byte_length" => {
                 if let Some(&s_term) = args.first() {
                     if let TermData::ValString(sym) | TermData::ValSymbol(sym) =
                         self.pool().view(s_term)
@@ -7628,7 +7628,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 }
                 Ok(crate::ops_kernel::intern_u64_term(self.pool(), tid, 0))
             }
-            "str_byte" | "symbol_byte" => {
+            "str_byte" | "comptime_str_byte" | "symbol_byte" => {
                 if args.len() >= 2 {
                     if let (TermData::ValString(sym) | TermData::ValSymbol(sym), Ok(idx)) = (
                         self.pool().view(args[0]),
@@ -8015,7 +8015,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     },
                 ))
             }
-            "str_slice" => {
+            "str_slice" | "comptime_str_slice" => {
                 let returns_opt = matches!(self.pool().view(_result_ty), TermData::Optional(_));
                 if args.len() >= 3 {
                     if let (

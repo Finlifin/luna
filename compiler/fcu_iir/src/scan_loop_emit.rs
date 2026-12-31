@@ -1277,7 +1277,7 @@ impl<'a> ScanIirEval<'a> {
             "integer_representation" if args.len() == 1 => {
                 self.eval_unary_conv(UnaryConvOp::IntegerRepresentation, args[0].clone(), ret_ty)
             }
-            "try_integer_convert" if args.len() == 1 => {
+            "try_integer_convert" | "try_u32_to_char" if args.len() == 1 => {
                 self.eval_unary_conv(UnaryConvOp::TryIntegerConvert, args[0].clone(), ret_ty)
             }
             "bitreverse" | "bit_reverse" if args.len() == 1 => match &args[0] {

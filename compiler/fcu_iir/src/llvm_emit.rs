@@ -9687,7 +9687,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 );
                 // A char and a u32 have identical physical storage. Refine the
                 // range test before losing the semantic destination type.
-                if op_short_name == "try_integer_convert"
+                if matches!(op_short_name, "try_integer_convert" | "try_u32_to_char")
                     && matches!(
                         self.fcu.pool.view(unwrap_value_term(self.fcu, payload_ty)),
                         TermData::Primitive(Primitive::Char)
