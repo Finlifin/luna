@@ -364,19 +364,30 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
 
             if methods {
+                let is_blanket_head = fc.pool.dispatch_tag(t.core) matches .bound or .bound_large;
                 for k in 0usize..fc.mounted_image_count() + 1usize {
                     let lane = luna_fcu.impl_source_lane(k);
-                    let group = fc.inherent_bucket_for(lane, t.core)! {
-                        _ => continue,
+                    let specific = fc.inherent_bucket_for(lane, t.core)! {
+                        _ => luna_base.ExtraSlice.EMPTY,
                     }
-
-                    for j in group.start_usize()..group.end_usize() {
-                        let entry = fc.impl_entry(lane, j)! {
-                            _ => continue,
+                    let blanket = if is_blanket_head {
+                        luna_base.ExtraSlice.EMPTY
+                    } else {
+                        fc.inherent_bucket(lane, luna_fcu.BLANKET)! {
+                            _ => luna_base.ExtraSlice.EMPTY,
                         }
+                    }
+                    let groups = [specific, blanket];
+                    for g in 0usize..2usize {
+                        let group = groups[g].*;
+                        for j in group.start_usize()..group.end_usize() {
+                            let entry = fc.impl_entry(lane, j)! {
+                                _ => continue,
+                            }
 
-                        let group_names = self.member_candidates(entry.impl_decl, true);
-                        names.extend_from_slice(group_names.as_slice());
+                            let group_names = self.member_candidates(entry.impl_decl, true);
+                            names.extend_from_slice(group_names.as_slice());
+                        }
                     }
                 }
             }

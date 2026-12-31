@@ -298,7 +298,7 @@ impl:impl_access MappedFlimg {
     }
 
     pub fn find_inherent(*self, head: u32) -> !FlimgErr ExtraSlice {
-        return ExtraSlice.EMPTY while head > 255u32;
+        return ExtraSlice.EMPTY while head > 255u32 and head != BLANKET;
         let r = self.impl_bucket(0u32, head, .family = 256u32)!;
         r.unwrap_or(ExtraSlice.EMPTY)
     }

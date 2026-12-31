@@ -11,6 +11,31 @@ use search.{Query, Search, TrialErr}
 use solver.TermNormalizer;
 use std.prelude.*;
 
+fn contains_abstract_type(pool: *luna_pool.SemanticPool, term: TermId, depth: u32) -> bool {
+    return true while depth >= 64u32;
+    let tag = pool.tag_of(term);
+    return true while tag
+        matches .rigid_type
+        or .bound
+        or .bound_large
+        or .associated_type
+        or .associated_type_call
+        or .comptime_call;
+    if luna_pool.data_is_term(tag) {
+        if TermId.from_raw(pool.data_of(term)) is child? do {
+            return true while contains_abstract_type(pool, child, depth + 1u32);
+        }
+    }
+    let count = pool.extra_slice(term).len_usize();
+    for i in 0usize..count {
+        continue while not pool.extra_is_term(term, i);
+        if TermId.from_raw(pool.extra_word(term, i).unwrap()) is child? do {
+            return true while contains_abstract_type(pool, child, depth + 1u32);
+        }
+    }
+    false
+}
+
 fn contains_rigid_type(pool: *luna_pool.SemanticPool, term: TermId, depth: u32) -> bool {
     return true while depth >= 64u32;
     let tag = pool.tag_of(term);
@@ -503,6 +528,12 @@ where
 
                 .no_matching_impl =>
                     return associated.preserve(self.unit.*, current.ref, .local = self.local.*),
+                .unresolved_requirement(_) => {
+                    if contains_abstract_type(self.unit.*.pool, current.subject.core, 0u32) {
+                        return associated.preserve(self.unit.*, current.ref, .local = self.local.*);
+                    }
+                    return .selection_failed(pick.outcome);
+                },
                 .budget_exceeded => return .budget_exceeded,
                 _ => return .selection_failed(pick.outcome),
             }
@@ -715,6 +746,12 @@ where
                     ...,
                 } => return .blocked { wait_key: wait_key, observed_gen: observed_gen },
                 .no_matching_impl => return .rigid_projection(current),
+                .unresolved_requirement(_) => {
+                    if contains_abstract_type(unit.pool, subject.core, 0u32) {
+                        return .rigid_projection(current);
+                    }
+                    return .selection_failed(pick.outcome);
+                },
                 .budget_exceeded => return .budget_exceeded,
                 _ => return .selection_failed(pick.outcome),
             }

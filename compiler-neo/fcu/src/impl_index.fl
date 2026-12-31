@@ -277,7 +277,7 @@ impl ImplIndexBuilder {
     where
         outcomes modify(self) and kill(self.header_views()) and heap_effect(),
     {
-        return false while e.lane != 0u32 or (e.inherent and head.tag == BLANKET);
+        return false while e.lane != 0u32;
         return false while e.args.end_usize() > self.terms.len()
             or e.assoc_types.end_usize() > self.terms.len()
             or e.constraints.end_usize() > self.obligations.len();
@@ -445,7 +445,7 @@ impl FrozenImplIndex {
     pub fn blanket(*self, trait_decl: DeclId) -> ExtraSlice = self.bucket(trait_decl, BLANKET);
 
     pub fn inherent(*self, head: u32) -> ExtraSlice {
-        return ExtraSlice.EMPTY while head > 255u32;
+        return ExtraSlice.EMPTY while head > 255u32 and head != BLANKET;
         self.buckets.get(Head { tag: head }.bucket(0u32, true)).unwrap_or(ExtraSlice.EMPTY)
     }
 

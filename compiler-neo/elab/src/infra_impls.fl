@@ -1070,6 +1070,12 @@ fn valid_mount(b: *Binder, subject: TermId, trait_id: DeclId, args: Slice<TermId
 
     if row.item_tag == .impl_def {
         return true while builtin_exempt;
+        if
+            ingest.trusted(b.input.*, b.input.hir.*.pkg.*)
+                and (b.fc.*.pool.dispatch_tag(subject) matches .bound or .bound_large)
+        {
+            return true;
+        }
         if head is decl? do {
             return local_at_mount(b, decl);
         }

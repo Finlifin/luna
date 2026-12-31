@@ -657,32 +657,51 @@ fn validate_inherent_coherence(
 ) -> #emit_diag !ElabErr bool {
     let row? = method_row(fc, owner) else { return true; }
     return true while not row.inherent or row.name.is_some();
-    let bucket = fc.inherent_bucket_for(luna_fcu.impl_source_lane(0usize), row.subject)! {
+    let lane = luna_fcu.impl_source_lane(0usize);
+    let bucket = fc.inherent_bucket_for(lane, row.subject)! {
         _ => return true,
     }
+    let is_blanket = fc.pool.dispatch_tag(row.subject) matches .bound or .bound_large;
+    let blanket = if is_blanket {
+        luna_base.ExtraSlice.EMPTY
+    } else {
+        fc.inherent_bucket(lane, luna_fcu.BLANKET)! {
+            _ => luna_base.ExtraSlice.EMPTY,
+        }
+    }
     let owner_item = file.owner(owner).ok_or(ElabErr.InvalidDeclaration)!;
-    for idx in bucket.start_usize()..bucket.end_usize() {
-        let prior? = fc.impl_index.entry(idx) else { continue; }
-        continue while prior.impl_decl.raw_u32() >= owner.raw_u32()
-            or not prior.inherent
-            or prior.name.is_some()
-            or prior.phase != row.phase;
-        if infra_impls.shared_inherent_member(fc, prior.impl_decl, owner) is dup_name? do {
-            let conflict = infra_impls.conflicting_inherent_heads(fc, null, prior, row)!;
-            if conflict {
-                let name = fc.strings.get(dup_name).unwrap_or("_");
-                let msg = std.fmt.format("duplicate inherent method `{}`", name);
-                var d =
-                    luna_base
-                        .CompilerDiag
-                        .new(luna_base.diag_codes.E2601, .error_sev, file.span(owner_item.node), msg.as_str());
-                if file.for_decl(prior.impl_decl) is prior_file? do {
-                    if prior_file.owner(prior.impl_decl) is prior_item? do {
-                        diagnostics.label(d.ref, prior_file.span(prior_item.node), "first implementation here");
+    let buckets = [bucket, blanket];
+    for b in 0usize..2usize {
+        let slice = buckets[b].*;
+        for idx in slice.start_usize()..slice.end_usize() {
+            let prior? = fc.impl_index.entry(idx) else { continue; }
+            continue while prior.impl_decl.raw_u32() >= owner.raw_u32()
+                or not prior.inherent
+                or prior.name.is_some()
+                or prior.phase != row.phase;
+            if infra_impls.shared_inherent_member(fc, prior.impl_decl, owner) is dup_name? do {
+                let conflict = infra_impls.conflicting_inherent_heads(fc, null, prior, row)!;
+                if conflict {
+                    let name = fc.strings.get(dup_name).unwrap_or("_");
+                    let msg = std.fmt.format("duplicate inherent method `{}`", name);
+                    var d =
+                        luna_base
+                            .CompilerDiag
+                            .new(
+                                luna_base.diag_codes.E2601,
+                                .error_sev,
+                                file.span(owner_item.node),
+                                msg.as_str(),
+                            );
+                    if file.for_decl(prior.impl_decl) is prior_file? do {
+                        if prior_file.owner(prior.impl_decl) is prior_item? do {
+                            diagnostics
+                                .label(d.ref, prior_file.span(prior_item.node), "first implementation here");
+                        }
                     }
+                    emit_diag(d)#;
+                    return false;
                 }
-                emit_diag(d)#;
-                return false;
             }
         }
     }

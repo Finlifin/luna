@@ -1077,63 +1077,97 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
 
         let unit = self.unit.*;
+        let is_blanket_head = fc.pool.dispatch_tag(t.core) matches .bound or .bound_large;
+        var deferred_err: ?ElabErr = null;
         for k in 0usize..fc.mounted_image_count() + 1usize {
             let lane = luna_fcu.impl_source_lane(k);
-            let group = fc.inherent_bucket_for(lane, t.core)! {
+            let specific = fc.inherent_bucket_for(lane, t.core)! {
                 _ => return error ElabErr.InvalidCall,
             }
-
-            for i in group.start_usize()..group.end_usize() {
-                let entry = fc.impl_entry(lane, i)! {
+            let blanket = if is_blanket_head {
+                luna_base.ExtraSlice.EMPTY
+            } else {
+                fc.inherent_bucket(lane, luna_fcu.BLANKET)! {
                     _ => return error ElabErr.InvalidCall,
                 }
+            }
 
-                let id? = self.method_id(entry.impl_decl, name, .constant = constant) else { continue; }
-                if lane != 0u32 {
-                    let row = fc.metadata(id)! {
-                        _ => return error ElabErr.InvalidDeclaration,
+            let groups = [specific, blanket];
+            for g in 0usize..2usize {
+                let group = groups[g].*;
+                let from_blanket = g == 1usize or is_blanket_head;
+                for i in group.start_usize()..group.end_usize() {
+                    let entry = fc.impl_entry(lane, i)! {
+                        _ => return error ElabErr.InvalidCall,
                     }
 
-                    continue while not self.mounted_member_visible(id, row);
-                }
-                var norm = requirements.ElabNormalizer<fc> {
-                    pt: self.pt.*,
-                    input: self.input.*,
-                    steps: unit.budgets.steps.*,
-                    caller: self.source_owner(),
-                    site: self.site.*,
-                    unit: unit,
-                }
-                let result =
-                    luna_resolution
-                        .match_inherent_with_normalizer<.N = requirements.ElabNormalizer<fc>>(
-                            self.pt.*,
-                            t,
-                            entry,
-                            self.phase(),
-                            unit.overlay,
-                            unit.inf,
-                            unit.ptc,
-                            norm.ref,
-                        );
-                let inputs = result match {
-                    .applicable(args) => args,
-                    .rejected => continue,
-                    .failed(.unresolved_requirement(.unprovable)) => {
-                        var values = Vec<TypeRef>.new();
-                        self.inherent_cases(t, entry, values.ref)!;
-                        values
-                    },
+                    let id? = self.method_id(entry.impl_decl, name, .constant = constant) else {
+                        continue;
+                    }
+                    if lane != 0u32 {
+                        let row = fc.metadata(id)! {
+                            _ => return error ElabErr.InvalidDeclaration,
+                        }
 
-                    .failed(.budget_exceeded) => return error ElabErr.BudgetExhausted,
-                    .failed(_) => return error ElabErr.UnresolvedMandatoryObligation,
-                }
+                        continue while not self.mounted_member_visible(id, row);
+                    }
+                    var norm = requirements.ElabNormalizer<fc> {
+                        pt: self.pt.*,
+                        input: self.input.*,
+                        steps: unit.budgets.steps.*,
+                        caller: self.source_owner(),
+                        site: self.site.*,
+                        unit: unit,
+                    }
+                    let result =
+                        luna_resolution
+                            .match_inherent_with_normalizer<.N = requirements.ElabNormalizer<fc>>(
+                                self.pt.*,
+                                t,
+                                entry,
+                                self.phase(),
+                                unit.overlay,
+                                unit.inf,
+                                unit.ptc,
+                                norm.ref,
+                            );
+                    let inputs = result match {
+                        .applicable(args) => args,
+                        .rejected => continue,
+                        .failed(.unresolved_requirement(.unprovable)) => {
+                            var values = Vec<TypeRef>.new();
+                            self.inherent_cases(t, entry, values.ref)! {
+                                err => {
+                                    if from_blanket {
+                                        continue;
+                                    }
+                                    if deferred_err.is_none() {
+                                        deferred_err = err;
+                                    }
+                                    continue;
+                                },
+                            }
+                            values
+                        },
 
-                let precision = entry.precision;
-                continue while precision < depth.unwrap_or(0u32);
-                tied = depth == precision;
-                depth = precision;
-                picked = Inherent { id: id, parent: entry.impl_decl, inputs: inputs }
+                        .failed(.budget_exceeded) => return error ElabErr.BudgetExhausted,
+                        .failed(_) => {
+                            if from_blanket {
+                                continue;
+                            }
+                            if deferred_err.is_none() {
+                                deferred_err = ElabErr.UnresolvedMandatoryObligation;
+                            }
+                            continue;
+                        },
+                    }
+
+                    let precision = entry.precision;
+                    continue while precision < depth.unwrap_or(0u32);
+                    tied = depth == precision;
+                    depth = precision;
+                    picked = Inherent { id: id, parent: entry.impl_decl, inputs: inputs }
+                }
             }
         }
 
@@ -1265,6 +1299,12 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         }
                     }
                 }
+            }
+        }
+
+        if picked matches null {
+            if deferred_err is err? do {
+                return error err;
             }
         }
 
@@ -2855,4 +2895,49 @@ test frame_projection_inherent_constraints_check_all_immutable_alternatives {
         .assert(
             expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.UnresolvedMandatoryObligation,
         );
+}
+
+test blanket_inherent_impl_trusted_package_and_coherence {
+    let defs =
+        "impl u8 { pub const TAG: u32 = 1u32; } "
+        "impl T where T: Type, requires Type.predicates.is_integer(T) { "
+        "    pub pure fn my_bits(self) -> u32 { 42u32 } "
+        "} "
+        "impl T where T: Type, requires Type.predicates.is_signed(T) { "
+        "    pub pure fn sign_tag(self) -> u32 { 1u32 } "
+        "} "
+        "impl T where T: Type, requires Type.predicates.is_unsigned(T) { "
+        "    pub pure fn sign_tag(self) -> u32 { 2u32 } "
+        "} "
+        "trait HasBits { fn my_bits(self) -> u32; } ";
+
+    var code = 0u16;
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn generic_int(x: T) -> u32 where T: Type, requires Type.predicates.is_integer(T) {{ x.my_bits() }} "
+                "fn trait_fallback(x: T) -> u32 where T: Type, requires T :- HasBits {{ x.my_bits() }} "
+                "fn run(a: u8, b: i64) -> u32 {{ a.my_bits() + b.my_bits() + u8.my_bits(a) + a.sign_tag() + b.sign_tag() + u8.TAG + generic_int(a) }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok.as_str(), code.ref, .standard_runtime = true)! {
+        e => std.panic.panic("blanket inherent trusted program failed {} {}", code, e'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+
+    -- Non-integer receiver must not match the integer blanket impl.
+    code = 0u16;
+    let wrong_type = std.fmt.format("{}fn run(x: f64) -> u32 {{ x.my_bits() }}", defs);
+    std.panic.assert(expr_tests.program(wrong_type.as_str(), code.ref, .standard_runtime = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2201.number);
+
+    -- Untrusted user packages must still be rejected by orphan rules.
+    code = 0u16;
+    let untrusted =
+        "impl T where T: Type, requires Type.predicates.is_integer(T) { "
+        "    pub pure fn bad_bits(self) -> u32 { 0u32 } "
+        "} "
+        "fn run(a: u8) -> u32 { a.bad_bits() }";
+    std.panic.assert(expr_tests.program(untrusted, code.ref, .standard_runtime = false).is_err());
 }
