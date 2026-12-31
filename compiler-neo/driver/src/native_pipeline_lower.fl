@@ -3585,6 +3585,7 @@ const RT_CF_INNER_ACTIVE: i32 = (flurry_rt.CF_OFF_INNER + flurry_rt.CTX_OFF_ACTI
 const RT_CF_INNER_POOL: i32 = (flurry_rt.CF_OFF_INNER + flurry_rt.CTX_OFF_POOL).as(i32);
 const RT_CF_INNER_TASK_ID: i32 = (flurry_rt.CF_OFF_INNER + flurry_rt.CTX_OFF_TASK_ID).as(i32);
 const RT_CF_INNER_EV_HEAD: i32 = (flurry_rt.CF_OFF_INNER + flurry_rt.CTX_OFF_EVIDENCE_HEAD).as(i32);
+const RT_CF_INNER_ANCESTOR: i32 = (flurry_rt.CF_OFF_INNER + flurry_rt.CTX_OFF_ANCESTOR).as(i32);
 const RT_CF_STATE: i32 = flurry_rt.CF_OFF_STATE.as(i32);
 const RT_CF_ARGS: i32 = flurry_rt.CF_OFF_ARGS.as(i32);
 const RT_CF_ANSWER: i32 = flurry_rt.CF_OFF_ANSWER.as(i32);
@@ -3593,12 +3594,14 @@ const RT_CF_OPERATION: i32 = flurry_rt.CF_OFF_OPERATION.as(i32);
 const RT_CF_CHILD: i32 = flurry_rt.CF_OFF_CHILD.as(i32);
 const RT_CF_RECEIPT: i32 = flurry_rt.CF_OFF_RECEIPT.as(i32);
 const RT_CF_ORIGIN_THREAD: i32 = flurry_rt.CF_OFF_ORIGIN_THREAD.as(i32);
+const RT_CF_INHERITED: i32 = flurry_rt.CF_OFF_INHERITED.as(i32);
 
 const RT_CTX_ACTIVE_CONT: i32 = flurry_rt.CTX_OFF_ACTIVE_CONT.as(i32);
 const RT_CTX_POOL: i32 = flurry_rt.CTX_OFF_POOL.as(i32);
 const RT_CTX_STATE_FLAGS: i32 = flurry_rt.CTX_OFF_STATE_FLAGS.as(i32);
 const RT_CTX_TASK_ID: i32 = flurry_rt.CTX_OFF_TASK_ID.as(i32);
 const RT_CTX_EV_HEAD: i32 = flurry_rt.CTX_OFF_EVIDENCE_HEAD.as(i32);
+const RT_CTX_ANCESTOR: i32 = flurry_rt.CTX_OFF_ANCESTOR.as(i32);
 
 const RT_CANCEL_MASK: u32 = flurry_rt.CANCEL_MASK;
 const RT_KEEP_NON_CANCEL: u32 = flurry_rt.KEEP_NON_CANCEL;
@@ -4708,8 +4711,15 @@ fn synth_flurry_cap_start(
     b.ref.st64(r, k, k, RT_CF_INNER_ACTIVE);
     let p_tid = b.ref.ld64(r, ctx, RT_CTX_TASK_ID);
     b.ref.st64(r, k, p_tid, RT_CF_INNER_TASK_ID);
+    -- Keep a stable link (`k.inherited`) between this continuation's lexical bindings
+    -- and the caller chain; resumption updates `k.inherited.next` without clobbering
+    -- `k.inner.evidence_head` or leaving lexical scopes restoring a dead caller frame.
     let p_ev = b.ref.ld64(r, ctx, RT_CTX_EV_HEAD);
-    b.ref.st64(r, k, p_ev, RT_CF_INNER_EV_HEAD);
+    b.ref.st64(r, k, p_ev, RT_CF_INHERITED);
+    let inherited = b.ref.ptr_off(r, k, RT_CF_INHERITED);
+    b.ref.st64(r, k, inherited, RT_CF_INNER_EV_HEAD);
+    let p_anc = b.ref.ld64(r, ctx, RT_CTX_ANCESTOR);
+    b.ref.st64(r, k, p_anc, RT_CF_INNER_ANCESTOR);
 
     let cp_pool_r = b.ref.alloc_region(r, .gamma);
     let no_pool_r = b.ref.alloc_region(r, .gamma);
@@ -5328,7 +5338,13 @@ test osdc_offsets_and_arch_pass_dag_match_canonical_flurry_rt_abi {
     std.panic.assert_eq(luna_flow_ir.CONT_CF_CHILD_OFF, flurry_rt.CF_OFF_CHILD.as(i32));
     std.panic.assert_eq(luna_flow_ir.CONT_CF_ORIGIN_THREAD_OFF, flurry_rt.CF_OFF_ORIGIN_THREAD.as(i32));
 
+    std.panic.assert_eq(
+        luna_flow_ir.CONT_CF_INNER_ANCESTOR_OFF,
+        (flurry_rt.CF_OFF_INNER + flurry_rt.CTX_OFF_ANCESTOR).as(i32),
+    );
+    std.panic.assert_eq(luna_flow_ir.CONT_CF_INHERITED_NEXT_OFF, flurry_rt.CF_OFF_INHERITED.as(i32));
     std.panic.assert_eq(RT_FRAME_RESERVE, 320u64);
     std.panic.assert_eq(RT_CF_STATE, 168i32);
     std.panic.assert_eq(RT_CF_ORIGIN_THREAD, 240i32);
+    std.panic.assert_eq(RT_CF_INHERITED, 248i32);
 }

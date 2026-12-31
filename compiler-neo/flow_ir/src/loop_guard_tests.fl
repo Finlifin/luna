@@ -343,3 +343,53 @@ test repeated_guard_depends_on_the_nonreturning_arm {
         .assert_eq(dce.dominated_guard_constant(g.ref, root, value(check), .before = check).unwrap(), 0u64);
     std.panic.assert(dce.dominated_guard_constant(g.ref, root, value(check), .before = guard).is_none());
 }
+
+test ule_guard_does_not_prove_equality {
+    var pool = SemanticPool.new();
+    let ty = tests.test_type_bool(pool.ref);
+    let none = Slice<u32>.empty();
+    var g = FlowGraph.new(tests.test_phys_key(927u32), SymId.empty);
+    let x = g.alloc_region_arg_val().unwrap();
+    let bound = g.alloc_region_arg_val().unwrap();
+    let root = region(g.ref, .fn_region, null, [x.raw_u32(), bound.raw_u32()].as_slice());
+    g.root_region = root;
+    let yes = region(g.ref, .gamma, root, none);
+    let no = region(g.ref, .gamma, root, none);
+    let cmp =
+        node(g.ref, root, .scalar_cmp, ty, [x, bound].as_slice(), [FlowCmpKind.ule.code()].as_slice());
+    let guard =
+        node(
+            g.ref,
+            root,
+            .gamma_branch,
+            ty,
+            [value(cmp)].as_slice(),
+            [yes.raw_u32(), no.raw_u32()].as_slice(),
+        );
+    let eq_chk =
+        node(g.ref, yes, .scalar_cmp, ty, [x, bound].as_slice(), [FlowCmpKind.eq.code()].as_slice());
+    let ne_chk =
+        node(g.ref, yes, .scalar_cmp, ty, [x, bound].as_slice(), [FlowCmpKind.ne.code()].as_slice());
+    let ule_chk =
+        node(g.ref, yes, .scalar_cmp, ty, [x, bound].as_slice(), [FlowCmpKind.ule.code()].as_slice());
+    set_region(
+        g.ref,
+        root,
+        null,
+        [cmp.raw_u32(), guard.raw_u32()].as_slice(),
+        [value(guard).raw_u32()].as_slice(),
+    );
+    set_region(
+        g.ref,
+        yes,
+        guard,
+        [eq_chk.raw_u32(), ne_chk.raw_u32(), ule_chk.raw_u32()].as_slice(),
+        [value(eq_chk).raw_u32()].as_slice(),
+    );
+    set_region(g.ref, no, guard, none, [value(cmp).raw_u32()].as_slice());
+    lower_iir.verify_flow_graph(g.ref).unwrap();
+    -- `x <=u bound` must NOT fold `x == bound` or `x != bound` to a constant!
+    std.panic.assert(dce.dominated_guard_constant(g.ref, yes, value(eq_chk)).is_none());
+    std.panic.assert(dce.dominated_guard_constant(g.ref, yes, value(ne_chk)).is_none());
+    std.panic.assert_eq(dce.dominated_guard_constant(g.ref, yes, value(ule_chk)).unwrap(), 1u64);
+}

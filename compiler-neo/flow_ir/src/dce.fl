@@ -1178,7 +1178,7 @@ where use std.mem.alloc_binding
 
     for k in 0usize..2usize {
         let w_kind = if k == 0usize { wanted.kind } else { wanted.kind.invert() }
-        let (w_lo, w_hi, w_strict)? = as_unsigned_le_fact(
+        let (w_lo, w_hi, w_strict)? = as_unsigned_le_goal(
             IntegerTest {
                 lhs: wanted.lhs,
                 rhs: wanted.rhs,
@@ -1456,6 +1456,19 @@ fn as_unsigned_le_fact(f: IntegerTest) -> ?Tuple<FlowValId, FlowValId, bool> {
     }
 }
 
+-- Normalize an unsigned ordering goal to `(lo, hi, is_strict)` meaning `lo < hi` or `lo <= hi`.
+-- Unlike `as_unsigned_le_fact`, equality (`.eq`) is NOT an ordering goal: proving `lo <= hi`
+-- (or `lo < hi`) does not prove `lo == hi`.
+fn as_unsigned_le_goal(g: IntegerTest) -> ?Tuple<FlowValId, FlowValId, bool> {
+    g.kind match {
+        .ult => (g.lhs, g.rhs, true),
+        .ule => (g.lhs, g.rhs, false),
+        .ugt => (g.rhs, g.lhs, true),
+        .uge => (g.rhs, g.lhs, false),
+        _ => null,
+    }
+}
+
 fn transitive_guard_constant(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     wanted: IntegerTest,
@@ -1638,7 +1651,7 @@ where use std.mem.alloc_binding
                     -- Also check region-dominated upper bound `start <=u length` (or `start <=u len - c`).
                     for k in 0usize..2usize {
                         let kind = if k == 0usize { body_cmp.kind } else { body_cmp.kind.invert() }
-                        let (w_lo, w_hi, _)? = as_unsigned_le_fact(
+                        let (w_lo, w_hi, _)? = as_unsigned_le_goal(
                             IntegerTest {
                                 lhs: body_cmp.lhs,
                                 rhs: body_cmp.rhs,
@@ -1703,7 +1716,7 @@ where use std.mem.alloc_binding
                         let both_strict = f_strict and l_strict;
                         for k in 0usize..2usize {
                             let kind = if k == 0usize { body_cmp.kind } else { body_cmp.kind.invert() }
-                            let (w_lo, w_hi, w_strict)? = as_unsigned_le_fact(
+                            let (w_lo, w_hi, w_strict)? = as_unsigned_le_goal(
                                 IntegerTest {
                                     lhs: body_cmp.lhs,
                                     rhs: body_cmp.rhs,

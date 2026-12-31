@@ -89,9 +89,11 @@ const CONT_CLEANUP_BOUNDARY: u64 = 1u64;
 pub const CONT_CF_INNER_CLEANUP_HEAD_OFF: i32 = 88i32;
 pub const CONT_CF_INNER_TASK_ID_OFF: i32 = 128i32;
 pub const CONT_CF_INNER_EV_HEAD_OFF: i32 = 136i32;
+pub const CONT_CF_INNER_ANCESTOR_OFF: i32 = 144i32;
 pub const CONT_CF_ANSWER_BYTES_OFF: i32 = 192i32;
 pub const CONT_CF_CHILD_OFF: i32 = 208i32;
 pub const CONT_CF_ORIGIN_THREAD_OFF: i32 = 240i32;
+pub const CONT_CF_INHERITED_NEXT_OFF: i32 = 248i32;
 
 pure fn intrinsic_wrapping_binop(op: HostOperation) -> ?FlowIntBinOp {
     op match {
@@ -3483,13 +3485,38 @@ impl:intrinsics FlowLowerer {
                             span,
                             inst,
                         );
+                let caller_anc =
+                    self
+                        .emit_mem_load(
+                            loop_rid,
+                            ctx,
+                            CONT_CTX_ANCESTOR_OFF,
+                            self.ty_u64.*,
+                            false,
+                            span,
+                            inst,
+                        );
+                -- Update `k.inherited.next` rather than `k.inner.evidence_head` so lexical
+                -- handlers active inside the suspended continuation stay linked and restore
+                -- to `&k.inherited` instead of a stale pre-suspension caller frame.
                 self
                     .emit_mem_store(
                         loop_rid,
                         ck,
                         caller_ev,
                         self.ty_u64.*,
-                        CONT_CF_INNER_EV_HEAD_OFF,
+                        CONT_CF_INHERITED_NEXT_OFF,
+                        false,
+                        span,
+                        inst,
+                    );
+                self
+                    .emit_mem_store(
+                        loop_rid,
+                        ck,
+                        caller_anc,
+                        self.ty_u64.*,
+                        CONT_CF_INNER_ANCESTOR_OFF,
                         false,
                         span,
                         inst,
