@@ -5,12 +5,97 @@
 -}
 use codegen.Bindings;
 use luna_backend_llvm.LlvmBackend;
-use luna_base.{DeclId, Digest128, PackageId}
+use luna_base.{DeclId, Digest128, Digest256, PackageId}
 use luna_fcu.Fcu;
-use luna_iir.{ArtifactKind, CodegenBackend, CodegenConfig}
+use luna_iir.{ArtifactKind, CguPlan, CodegenBackend, CodegenConfig}
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use requests.{BuildMode, DriverCommand, DriverErr, SemanticRequest, SessionOptions}
 use std.path.Path;
 use std.prelude.*;
+use std.sync.{OnceLock, Send}
+
+struct DigestBatch {
+    plan: *CguPlan,
+    cfg: CodegenConfig,
+    pool: *luna_pool.SemanticPool,
+    backend: Digest128,
+    slots: Vec<OnceLock<Digest256>>,
+}
+
+struct DigestTask {
+    batch: *DigestBatch,
+    index: usize,
+}
+
+unsafe impl Send for DigestTask {}
+
+impl Task for DigestTask {
+    fn run(self, worker: usize) -> Control {
+        let plan = self.batch.plan.*;
+        let key =
+            luna_iir
+                .compute_cgu_digest(
+                    plan.groups[self.index],
+                    self.batch.cfg.*,
+                    self.batch.pool.*,
+                    self.batch.backend.*,
+                );
+        let slots = self.batch.slots;
+        let slot = slots[self.index];
+        slot.set(key)! {
+            _ => return Control.cancel,
+        }
+        Control.proceed
+    }
+}
+
+fn dispatch_digests(work: *DigestBatch, count: usize, workers: usize) -> !DriverErr bool {
+    var threads = ThreadPool<DigestTask>.new(workers)! {
+        _ => return false,
+    }
+    var batch = TaskGroup<DigestTask>.new();
+    for i in 0usize..count {
+        batch.push(DigestTask { batch: work, index: i });
+    }
+    let stats = threads.run(batch)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    return error DriverErr.CompilationFailed while stats.cancelled() or stats.completed() != count;
+    true
+}
+
+fn refresh_plan_keys_parallel(
+    plan: *CguPlan,
+    cfg: CodegenConfig,
+    pool: *luna_pool.SemanticPool,
+    backend: Digest128,
+    jobs: u16,
+) -> !DriverErr void {
+    let count = plan.groups.len();
+    return while count == 0usize;
+    let workers = requests.effective_workers(jobs)!.min(count);
+    if workers <= 1usize or count <= 1usize {
+        plan.refresh_keys(cfg, pool, backend);
+        return;
+    }
+    var slots = Vec<OnceLock<Digest256>>.with_capacity(count);
+    for _ in 0usize..count {
+        slots.push(OnceLock<Digest256>.new());
+    }
+    var work = DigestBatch { plan: plan, cfg: cfg, pool: pool, backend: backend, slots: slots }
+    let ran = dispatch_digests(work.ref, count, workers)!;
+    if not ran {
+        plan.refresh_keys(cfg, pool, backend);
+        return;
+    }
+    var i = count;
+    while i > 0usize {
+        i -= 1usize;
+        var slot = work.slots.pop().unwrap();
+        let key = unsafe { slot.take() }.ok_or(DriverErr.CompilationFailed)!;
+        plan.groups[i].cache_key.* = key;
+    }
+}
 
 struct Native {
     host: *LlvmBackend,
@@ -127,9 +212,10 @@ impl Native {
         }
 
         timings.analysis_boundary("llvm_plan");
-        let plan = self.host.*.plan(units, cfg, fc.pool, .single_module = single)! {
+        var plan = self.host.*.plan(units, cfg, fc.pool, .single_module = single, .compute_keys = false)! {
             _ => return error DriverErr.CompilationFailed,
         }
+        refresh_plan_keys_parallel(plan.ref, cfg, fc.pool, self.host.*.backend_abi_id(), opts.jobs)!;
         timings.analysis_boundary("llvm_codegen");
         native_jobs
             .compile_all(

@@ -3,11 +3,13 @@
     A failed link never replaces the last working program. Use the system
     compiler driver to select crt objects, unwind support and libc.
 -}
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use requests.{DriverErr, SemanticRequest}
 use std.path.{Path, join_paths}
 use std.prelude.*;
 use std.process.{Command, ExitStatus, Stdio}
-use std.sync.atomics.{AtomicU32, static_atomic_u32}
+use std.sync.Send;
+use std.sync.atomics.{AtomicBool, AtomicU32, static_atomic_u32}
 
 -- 0 = unprobed, 1 = unavailable, 2 = available
 static lld_avail_cache: AtomicU32 = static_atomic_u32(0u32);
@@ -202,7 +204,8 @@ fn run_link_command(
         }
         let workers = requests.effective_workers(jobs)!;
         let jobs_flag = std.fmt.format("-Wl,--thinlto-jobs={}", workers);
-        let _ = command.arg(jobs_flag.as_str());
+        let threads_flag = std.fmt.format("-Wl,--threads={}", workers);
+        let _ = command.arg(jobs_flag.as_str()).arg(threads_flag.as_str());
         if not cache_dir.is_empty() {
             let lto_cache = join_paths(cache_dir, "thinlto");
             if std.fs.create_dir_all(lto_cache.as_str()) is _! do {
@@ -211,7 +214,9 @@ fn run_link_command(
             }
         }
     } else if use_lld {
-        let _ = command.arg("-fuse-ld=lld");
+        let workers = requests.effective_workers(jobs)!;
+        let threads_flag = std.fmt.format("-Wl,--threads={}", workers);
+        let _ = command.arg("-fuse-ld=lld").arg(threads_flag.as_str());
     }
 
     for i in 0usize..input_paths.len() {
@@ -235,17 +240,82 @@ fn run_link_command(
     }
 }
 
+struct StageBatch {
+    paths: *Vec<String>,
+    objects: *Vec<Vec<u8>>,
+    failed: AtomicBool,
+}
+
+struct StageTask {
+    batch: *StageBatch,
+    index: usize,
+}
+
+unsafe impl Send for StageTask {}
+
+impl Task for StageTask {
+    fn run(self, worker: usize) -> Control {
+        let paths = self.batch.paths.*;
+        let objects = self.batch.objects.*;
+        let path = paths[self.index].as_str();
+        let bytes = objects[self.index].as_slice();
+        std.fs.write_slice(path, bytes)! {
+            _ => {
+                self.batch.failed.store(true, .release);
+                return Control.cancel;
+            },
+        }
+        Control.proceed
+    }
+}
+
+fn dispatch_stage(work: *StageBatch, count: usize, workers: usize) -> !DriverErr bool {
+    var threads = ThreadPool<StageTask>.new(workers)! {
+        _ => return false,
+    }
+    var batch = TaskGroup<StageTask>.new();
+    for i in 0usize..count {
+        batch.push(StageTask { batch: work, index: i });
+    }
+    let stats = threads.run(batch)! {
+        _ => return error DriverErr.IoFailed,
+    }
+    return error DriverErr.IoFailed while work.failed.load(.acquire)
+        or stats.cancelled()
+        or stats.completed() != count;
+    true
+}
+
+fn stage_objects_parallel(paths: *Vec<String>, objects: *Vec<Vec<u8>>, workers: usize) -> !DriverErr bool {
+    let count = objects.len();
+    var work = StageBatch {
+        paths: paths,
+        objects: objects,
+        failed: AtomicBool.new(false),
+    }
+    dispatch_stage(work.ref, count, workers)
+}
+
 -- Use object names for both native and ThinLTO link inputs. Clang treats
 -- a .bc argument as source and runs cc1 on every module before invoking
 -- the linker. LLD recognizes the pre-link bitcode from its contents.
-fn stage_objects(folder: str, objects: *Vec<Vec<u8>>) -> !DriverErr Vec<String> {
-    var input_paths = Vec<String>.with_capacity(objects.len());
-    for i in 0usize..objects.len() {
-        let path = std.fmt.format("{}/{}.o", folder, i);
-        std.fs.write_slice(path.as_str(), objects[i].as_slice())! {
+fn stage_objects(folder: str, objects: *Vec<Vec<u8>>, .jobs: u16 = 0u16) -> !DriverErr Vec<String> {
+    let count = objects.len();
+    var input_paths = Vec<String>.with_capacity(count);
+    for i in 0usize..count {
+        input_paths.push(std.fmt.format("{}/{}.o", folder, i));
+    }
+    let workers = requests.effective_workers(jobs)!.min(count);
+    if workers > 1usize and count >= 4usize {
+        let staged = stage_objects_parallel(input_paths.ref, objects, workers)!;
+        if staged {
+            return input_paths;
+        }
+    }
+    for i in 0usize..count {
+        std.fs.write_slice(input_paths[i].as_str(), objects[i].as_slice())! {
             _ => return error DriverErr.IoFailed,
         }
-        input_paths.push(path);
     }
     input_paths
 }
@@ -272,7 +342,7 @@ fn link(
     }
 
     let result = join_paths(folder, "program");
-    let input_paths = stage_objects(folder, objects)!;
+    let input_paths = stage_objects(folder, objects, .jobs = jobs)!;
     var dispatch_storage = String.new();
     let dispatch_path: ?str = if not tests.is_empty() {
         let path = join_paths(folder, "dispatch.c");

@@ -716,7 +716,7 @@ test custom_option_case_global_folds_intracgu_and_emits_ctor_crosscgu {
             let ir = String.from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap()).unwrap();
             std.panic.assert(ir.as_str().contains("llvm.global_ctors"));
             std.panic.assert(ir.as_str().contains("appending"));
-            std.panic.assert(ir.as_str().contains(".init.0 = linkonce_odr global i8 0"));
+            std.panic.assert(ir.as_str().contains(".init = linkonce_odr global i8 0"));
             std.panic.assert(ir.as_str().contains("atomicrmw xchg"));
 
             let text = ir.as_str();
@@ -1926,4 +1926,280 @@ test ir_quality_attributes_alignment_float_minmax_and_effect_fast_path {
     std.panic.assert(eir_s.contains("@flurry_find_operation"));
     std.panic.assert(eir_s.contains("cold"));
     std.panic.assert(eir_s.contains("noinline"));
+}
+
+-- P0: Constant `OptionCase.option_case_null` folds into `null_image` in `backend.plan`
+-- so cross-CGU statics materialize directly as read-only constants with ZERO `.ctor.opt`.
+test cross_cgu_constant_option_case_folds_without_global_ctors {
+    var strings = StringPool.new();
+    let make_null_sym = strings.intern("cross_cgu_const_make_null").unwrap();
+    var pool = SemanticPool.new();
+    let e = RuntimeEnvId.empty;
+    let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let u32_ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+
+    let wrapper_decl = DeclId.new(1u32).unwrap();
+    let wrapper_term = pool.alloc_term(RawTermTag.nominal_nullary, wrapper_decl.raw_u32());
+    let opt_wrapper_term = pool.alloc_term(RawTermTag.optional, wrapper_term.raw_u32());
+    let ptr_opt_term = pool.alloc_term(RawTermTag.pointer, opt_wrapper_term.raw_u32());
+    let null_val_term = pool.alloc_term(RawTermTag.val_opt_none, 0u32);
+
+    let make_null_key = PhysicalCodegenKey {
+        decl: DeclId.new(3u32).unwrap(),
+        erased_abi_args: Digest128.ZERO,
+        env_abi_kind: .empty_env,
+        dispatch_hash: Digest128.ZERO,
+    }
+    var make_null_link = FunctionLinkAttrs.default_internal();
+    make_null_link.no_mangle = true;
+
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+    info.fields.push(TermId.ty_u32);
+    info.declarations.push(
+        CodegenDecl { name: SymId.empty, kind: .structure, fields: ExtraSlice.EMPTY, signature: null, value: null },
+    );
+    info.declarations.push(
+        CodegenDecl {
+            name: SymId.empty,
+            kind: .transparent,
+            fields: ExtraSlice.new(0u32, 1u32).unwrap(),
+            signature: null,
+            value: null,
+        },
+    );
+    info.declarations.push(
+        CodegenDecl {
+            name: SymId.empty,
+            kind: .structure,
+            fields: ExtraSlice.EMPTY,
+            signature: opt_wrapper_term,
+            value: null_val_term,
+        },
+    );
+    info.declarations.push(
+        CodegenDecl {
+            name: make_null_sym,
+            kind: .structure,
+            fields: ExtraSlice.EMPTY,
+            signature: null,
+            value: null,
+            link: make_null_link,
+        },
+    );
+    info.option_cases.push(
+        CodegenOptionCase {
+            subject: wrapper_term,
+            is_some: make_null_key,
+            make_null: make_null_key,
+            env_count: 0u16,
+        },
+    );
+
+    -- Entry unit reads static DeclId(2).
+    var u = emit_data.test_unit(pool.ref);
+    let addr = u.append(RawIirOp.static_addr, 2u64, TypeId.from_term(pool.ref, ptr_opt_term).unwrap(), e, s);
+    let ptr_u32_ty =
+        TypeId.from_term(pool.ref, pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32())).unwrap();
+    let cast_pkt = u.encode([addr].as_slice(), [0u32].as_slice());
+    let as_u32_ptr = u.append(RawIirOp.unary_conv, cast_pkt, ptr_u32_ty, e, s);
+    let read_pkt = u.encode([as_u32_ptr].as_slice(), Slice<u32>.empty());
+    u.root = u.append(RawIirOp.read_ptr, read_pkt, u32_ty, e, s);
+    u.refresh_hash(pool.ref);
+
+    -- Separate `make_null` unit returning Wrapper(42u32).
+    let wrap_ty = TypeId.from_term(pool.ref, wrapper_term).unwrap();
+    var null_u = IirUnit.new(
+        MonoKey { decl: DeclId.new(3u32).unwrap(), type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.empty },
+        make_null_key,
+        wrap_ty,
+    );
+    null_u.link_attrs = make_null_link;
+    let lit = null_u.append(RawIirOp.lit_u64, 42u64, u32_ty, e, s);
+    let rec_pkt = null_u.encode([lit].as_slice(), [wrapper_decl.raw_u32()].as_slice());
+    null_u.root = null_u.append(RawIirOp.record, rec_pkt, wrap_ty, e, s);
+    null_u.refresh_hash(pool.ref);
+
+    var units = Vec<IirUnit>.new();
+    units.push(u);
+    units.push(null_u);
+
+    let backend = LlvmBackend.open().unwrap();
+    var cfg = tests.config(0u8, .llvm_ir_text);
+    cfg.info = info.ref;
+    -- Planning folds `make_null` into `info.option_cases[0].null_image`.
+    let _ = backend.plan(units, cfg, pool.ref, .single_module = false).unwrap();
+    std.panic.assert(info.option_cases[0usize].null_image.*.is_some());
+
+    -- Now compile ONLY the entry unit in an isolated CGU (without `make_null` in the CGU!).
+    var isolated = emit_data.test_unit(pool.ref);
+    let i_addr =
+        isolated.append(RawIirOp.static_addr, 2u64, TypeId.from_term(pool.ref, ptr_opt_term).unwrap(), e, s);
+    let i_cast = isolated.append(RawIirOp.unary_conv, isolated.encode([i_addr].as_slice(), [0u32].as_slice()), ptr_u32_ty, e, s);
+    isolated.root = isolated.append(RawIirOp.read_ptr, isolated.encode([i_cast].as_slice(), Slice<u32>.empty()), u32_ty, e, s);
+    isolated.refresh_hash(pool.ref);
+    let solo_plan = CguPlan.single(isolated, cfg, pool.ref);
+    let ir = String.from_utf8_vec(backend.compile_cgu(solo_plan.groups[0usize], pool.ref, cfg.ref).unwrap()).unwrap();
+    std.panic.assert(not ir.as_str().contains("llvm.global_ctors"));
+    std.panic.assert(not ir.as_str().contains("atomicrmw"));
+
+    cfg.artifact = .native_object;
+    let obj = backend.compile_cgu(solo_plan.groups[0usize], pool.ref, cfg.ref).unwrap();
+    std.panic.assert_eq(tests.run(obj.as_slice()), 42i32);
+}
+
+-- P0: Truly dynamic multi-element `OptionCase` static emits AT MOST ONE `.init`
+-- guard global and ONE `atomicrmw xchg`, coalescing uniform slots into a loop.
+test dynamic_option_case_array_emits_single_guard_and_compact_loop {
+    var strings = StringPool.new();
+    let make_null_sym = strings.intern("dyn_opt_arr_make_null").unwrap();
+    var pool = SemanticPool.new();
+    let e = RuntimeEnvId.empty;
+    let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let u32_ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+
+    let wrapper_decl = DeclId.new(1u32).unwrap();
+    let wrapper_term = pool.alloc_term(RawTermTag.nominal_nullary, wrapper_decl.raw_u32());
+    let opt_wrapper_term = pool.alloc_term(RawTermTag.optional, wrapper_term.raw_u32());
+
+    -- Struct with 8 `?Wrapper` fields (contiguous 4-byte stride -> 1 loop).
+    let arr_decl = DeclId.new(4u32).unwrap();
+    let arr_term = pool.alloc_term(RawTermTag.nominal_nullary, arr_decl.raw_u32());
+    let ptr_arr_term = pool.alloc_term(RawTermTag.pointer, arr_term.raw_u32());
+    let null_val = pool.alloc_term(RawTermTag.val_opt_none, 0u32);
+    var init_words = Vec<u32>.with_capacity(11usize);
+    init_words.push(arr_term.raw_u32());
+    init_words.push(u32.MAX);
+    init_words.push(8u32);
+    for _ in 0usize..8usize {
+        init_words.push(null_val.raw_u32());
+    }
+    let arr_init_term = pool.intern(RawTermTag.val_nominal, 0u32, init_words.as_slice());
+
+    let make_null_key = PhysicalCodegenKey {
+        decl: DeclId.new(3u32).unwrap(),
+        erased_abi_args: Digest128.ZERO,
+        env_abi_kind: .empty_env,
+        dispatch_hash: Digest128.ZERO,
+    }
+    var make_null_link = FunctionLinkAttrs.default_internal();
+    make_null_link.no_mangle = true;
+
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+    info.fields.push(TermId.ty_u32);
+    for _ in 0usize..8usize {
+        info.fields.push(opt_wrapper_term);
+    }
+    info.declarations.push(
+        CodegenDecl { name: SymId.empty, kind: .structure, fields: ExtraSlice.EMPTY, signature: null, value: null },
+    );
+    info.declarations.push(
+        CodegenDecl {
+            name: SymId.empty,
+            kind: .transparent,
+            fields: ExtraSlice.new(0u32, 1u32).unwrap(),
+            signature: null,
+            value: null,
+        },
+    );
+    info.declarations.push(
+        CodegenDecl {
+            name: SymId.empty,
+            kind: .structure,
+            fields: ExtraSlice.EMPTY,
+            signature: arr_term,
+            value: arr_init_term,
+        },
+    );
+    info.declarations.push(
+        CodegenDecl {
+            name: make_null_sym,
+            kind: .structure,
+            fields: ExtraSlice.EMPTY,
+            signature: null,
+            value: null,
+            link: make_null_link,
+        },
+    );
+    info.declarations.push(
+        CodegenDecl {
+            name: SymId.empty,
+            kind: .structure,
+            fields: ExtraSlice.new(1u32, 8u32).unwrap(),
+            signature: null,
+            value: null,
+        },
+    );
+    info.option_cases.push(
+        CodegenOptionCase {
+            subject: wrapper_term,
+            is_some: make_null_key,
+            make_null: make_null_key,
+            env_count: 0u16,
+        },
+    );
+
+    -- Entry unit reads element 7 (last slot, byte offset 28) of static DeclId(2).
+    var u = emit_data.test_unit(pool.ref);
+    let addr = u.append(RawIirOp.static_addr, 2u64, TypeId.from_term(pool.ref, ptr_arr_term).unwrap(), e, s);
+    let ptr_opt_ty =
+        TypeId.from_term(pool.ref, pool.alloc_term(RawTermTag.pointer, opt_wrapper_term.raw_u32())).unwrap();
+    let ptr_u32_ty =
+        TypeId.from_term(pool.ref, pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32())).unwrap();
+    let f_ptr = u.append(RawIirOp.ptr_field, u.encode([addr].as_slice(), [7u32].as_slice()), ptr_opt_ty, e, s);
+    let as_u32_ptr = u.append(RawIirOp.unary_conv, u.encode([f_ptr].as_slice(), [0u32].as_slice()), ptr_u32_ty, e, s);
+    u.root = u.append(RawIirOp.read_ptr, u.encode([as_u32_ptr].as_slice(), Slice<u32>.empty()), u32_ty, e, s);
+    u.refresh_hash(pool.ref);
+
+    var units = Vec<IirUnit>.new();
+    units.push(u);
+
+    let backend = LlvmBackend.open().unwrap();
+    var cfg = tests.config(0u8, .llvm_ir_text);
+    cfg.info = info.ref;
+    let planned = backend.plan(units, cfg, pool.ref, .single_module = true).unwrap();
+    let cgu = planned.groups[0usize];
+    let ir = String.from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap()).unwrap();
+    let text = ir.as_str();
+
+    -- Verify at most ONE `.init` guard global, ONE `atomicrmw xchg`, and ONE call site (inside the loop).
+    var guard_count = 0usize;
+    var rmw_count = 0usize;
+    var call_count = 0usize;
+    for line in text.split("\n") {
+        if line.contains(".init = linkonce_odr global i8 0") {
+            guard_count += 1usize;
+        }
+        if line.contains("atomicrmw xchg") {
+            rmw_count += 1usize;
+        }
+        if line.contains("call fastcc i32 @dyn_opt_arr_make_null()") {
+            call_count += 1usize;
+        }
+    }
+    std.panic.assert_eq(guard_count, 1usize);
+    std.panic.assert_eq(rmw_count, 1usize);
+    std.panic.assert_eq(call_count, 1usize);
+
+    -- Execute with companion `dyn_opt_arr_make_null` returning 42 and verify slot 7 is initialized!
+    cfg.artifact = .native_object;
+    let api = backend.api().unwrap();
+    let ctx = llvm_kit.Context.new(api.ref);
+    let comp_mod = ctx.module("dyn_opt_arr_companion").unwrap();
+    let word = ctx.integer(32u32).unwrap();
+    let f = comp_mod.declare("dyn_opt_arr_make_null", word, Slice<llvm_kit.Type>.empty(), .convention = .fast).unwrap();
+    let b = f.entry().builder();
+    b.ret(f.constant_of(word, 42u64).unwrap()).unwrap();
+    let companion = session.compile(api.ref, comp_mod, cfg.ref).unwrap();
+    let obj = backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap();
+    std.panic.assert_eq(tests.run(obj.as_slice(), .runtime = companion.as_slice()), 42i32);
 }

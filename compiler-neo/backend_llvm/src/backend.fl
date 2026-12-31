@@ -7,10 +7,12 @@ use luna_base.{Blake3Hasher, DeclId, Digest128}
 use luna_iir.{CguUnit, CodegenBackend, CodegenConfig}
 use luna_pool.SemanticPool;
 use std.prelude.*;
-use std.sync.{OnceLock, Send, Sync}
+use std.sync.{OnceLock, Semaphore, SemaphorePermit, Send, Sync}
 
 pub const LLVM_BACKEND_ABI_VERSION: u32 = 28u32;
-const LLVM_PIPELINE_ABI_SALT: u32 = 1u32;
+const LLVM_PIPELINE_ABI_SALT: u32 = 2u32;
+const MAX_CONCURRENT_HEAVY_CGUS: usize = 12usize;
+const HEAVY_CGU_OPS_THRESHOLD: usize = 24576usize;
 
 pub enum LlvmBackendErr {
     LlvmInitFailed(LlvmErr),
@@ -44,6 +46,7 @@ derive Clone, Copy, Eq, Debug for CAbiParamPlan;
 pub struct LlvmBackend {
     pub llvm_major_version: u32,
     library: OnceLock<SystemLibrary>,
+    heavy_slots: Semaphore,
 }
 
 -- Dynamic loader lookups are thread-safe. The once cell is private,
@@ -52,9 +55,23 @@ unsafe impl Send for LlvmBackend {}
 
 unsafe impl Sync for LlvmBackend {}
 
+fn is_heavy_cgu(cgu: ?*CguUnit) -> bool {
+    let group? = cgu else { return false; }
+    var ops = 0usize;
+    for i in 0usize..group.units.len() {
+        ops += group.units[i].inst_count();
+        return true while ops >= HEAVY_CGU_OPS_THRESHOLD;
+    }
+    false
+}
+
 impl LlvmBackend {
     pub fn new(.llvm_major_version: u32 = 0u32) -> Self {
-        Self { llvm_major_version: llvm_major_version, library: OnceLock<SystemLibrary>.new() }
+        Self {
+            llvm_major_version: llvm_major_version,
+            library: OnceLock<SystemLibrary>.new(),
+            heavy_slots: Semaphore.new(MAX_CONCURRENT_HEAVY_CGUS),
+        }
     }
 
     pub fn open() -> !LlvmBackendErr Self {
@@ -72,16 +89,30 @@ impl LlvmBackend {
         cfg: CodegenConfig,
         pool: *SemanticPool,
         .single_module: bool = false,
+        .compute_keys: bool = true,
     ) -> &units !LlvmBackendErr luna_iir.CguPlan
     where
-        outcomes read(self, pool) and kill(units.buffer()) and io_effect(),
+        outcomes read(self) and modify(pool) and kill(units.buffer()) and io_effect(),
     {
         let stamp = self.backend_abi_id();
         return error LlvmBackendErr.LlvmInitFailed(.Unsupported) while stamp == Digest128.ZERO;
+        -- Fold compile-time constant `OptionCase.option_case_null` bodies across all
+        -- units before partitioning so static tables never emit cross-CGU `.ctor.opt`.
+        if cfg.info is info? do {
+            emit_globals.fold_constant_option_cases(units.as_slice(), info, pool);
+        }
         -- Validate the entire link set before partitioning. Cache hits
         -- participate in the same evidence table as newly emitted CGUs.
         emit_effects.validate_effect_keys(units.as_slice(), pool)!;
-        legacy_bucket.bucket_for_llvm(units, cfg, pool, .backend = stamp, .single_module = single_module)
+        legacy_bucket
+            .bucket_for_llvm(
+                units,
+                cfg,
+                pool,
+                .backend = stamp,
+                .single_module = single_module,
+                .compute_keys = compute_keys,
+            )
     }
 
     fn api(*self) -> &self !LlvmBackendErr Llvm {
@@ -131,6 +162,14 @@ impl LlvmBackend {
                 .Unsupported,
             ) while self.llvm_major_version.* != 0u32 and self.llvm_major_version.* != major;
 
+        -- Throttle concurrent heavyweight LLVM contexts/PassBuilders to bound peak RSS.
+        -- `_heavy_permit` is declared before `context`/`module`/`machine` so LLVM memory
+        -- is completely disposed before the permit is released.
+        let _heavy_permit: ?SemaphorePermit = if is_heavy_cgu(cgu) {
+            self.heavy_slots.acquire()
+        } else {
+            null
+        }
         let context = llvm_kit.Context.new(api.ref);
         let module = context.module("luna")! {
             _ => return error LlvmBackendErr.EmitFailed,

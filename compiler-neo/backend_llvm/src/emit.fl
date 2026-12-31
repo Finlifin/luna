@@ -338,13 +338,35 @@ where
 fn emit_global_ctors(module: *Program) -> !LlvmBackendErr void {
     return while module.pending_ctors.is_empty();
     return error LlvmBackendErr.VerificationFailed while module.cgu.*.units.is_empty();
+
+    -- Sort by (global index, byte offset) so all dynamic OptionCase slots belonging
+    -- to one top-level static are grouped together and share a single once-guard.
+    module
+        .pending_ctors
+        .as_slice()
+        .sort_unstable_by(
+            |a, b|
+                if a.index.* != b.index.* {
+                    a.index.*.cmp(b.index)
+                } else {
+                    a.offset.*.cmp(b.offset)
+                },
+        );
+
     let ctor_name = std.fmt.format(".ctor.opt{}", module.serial());
     let f =
         module.declare(ctor_name.as_str(), .unit_type, Slice<LlvmTypeKind>.empty(), .c, .role = .internal)!;
     var w = Writer.new(module.cgu.*.units[0usize], module, f, .unit_type);
-    for i in 0usize..module.pending_ctors.len() {
-        let item = module.pending_ctors.get(i).unwrap();
-        emit_initializer(w.ref, item)!;
+    var start = 0usize;
+    let total = module.pending_ctors.len();
+    while start < total {
+        let global_index = module.pending_ctors.get(start).unwrap().index;
+        var end = start + 1usize;
+        while end < total and module.pending_ctors.get(end).unwrap().index == global_index {
+            end += 1usize;
+        }
+        emit_global_init_group(w.ref, global_index, start, end)!;
+        start = end;
     }
     w.finish(null);
 
@@ -372,15 +394,48 @@ fn emit_global_ctors(module: *Program) -> !LlvmBackendErr void {
     }
 }
 
-fn emit_initializer(w: *Writer, item: PendingOptionCtor) -> !LlvmBackendErr void {
+fn emit_option_ctor_slot(
+    w: *Writer,
+    base_ptr: ir_helpers.PtrRef,
+    byte_offset: ir_helpers.Operand,
+    item: PendingOptionCtor,
+) -> !LlvmBackendErr void {
     let module = w.frame.module.*;
-    let owner = module.globals.get(item.index).ok_or(LlvmBackendErr.VerificationFailed)!;
+    let sym = module.symbol(item.key);
+    var args = Vec<ir_helpers.Operand>.new();
+    var reps = Vec<backend.CAbiParamPlan>.new();
+
+    -- A module initializer has no enclosing function environment.
+    return error LlvmBackendErr.VerificationFailed while item.env_count != 0u16;
+    let val =
+        w
+            .invoke_abi(
+                null,
+                sym.as_str(),
+                .flurry_fast,
+                null,
+                item.subject,
+                args.as_slice(),
+                reps.as_slice(),
+                null,
+            )!;
+    let dst = ir_helpers.addr_of(w.ir.gep(base_ptr, byte_offset));
+    w.ir.store(dst, val);
+}
+
+fn emit_global_init_group(
+    w: *Writer,
+    global_index: usize,
+    start: usize,
+    end: usize,
+) -> !LlvmBackendErr void {
+    let module = w.frame.module.*;
+    let owner = module.globals.get(global_index).ok_or(LlvmBackendErr.VerificationFailed)!;
     let global = owner.symbol;
     let name = module.storage_symbol(owner.decl, owner.constant);
 
-    -- Coalesced storage may have constructors in several modules.
-    -- All entries for one field share a single initialization flag.
-    let guard_name = std.fmt.format("{}.init.{}", name.as_str(), item.offset);
+    -- Emit at most ONE linkonce_odr once-guard per top-level static symbol.
+    let guard_name = std.fmt.format("{}.init", name.as_str());
     let zero = w.ir.f.*.constant_of(w.ir.ty(.integer(8u32)), 0u64).unwrap();
     let guard = module.ir.*.global_variable(zero, .symbol = guard_name.as_str())! {
         _ => return error LlvmBackendErr.VerificationFailed,
@@ -405,27 +460,65 @@ fn emit_initializer(w: *Writer, item: PendingOptionCtor) -> !LlvmBackendErr void
     let needed = w.ir.cmp(.eq, w.ir.keep(byte, old), w.ir.number(byte, 0u64));
     w.branch(needed, initialize, done);
     w.mark(initialize);
-    let base_ptr = ir_helpers.addr_of(w.ir.keep(.pointer, w.ir.f.*.global_address(global).unwrap()));
-    let sym = module.symbol(item.key);
-    var args = Vec<ir_helpers.Operand>.new();
-    var reps = Vec<backend.CAbiParamPlan>.new();
 
-    -- A module initializer has no enclosing function environment.
-    return error LlvmBackendErr.VerificationFailed while item.env_count != 0u16;
-    let val =
-        w
-            .invoke_abi(
-                null,
-                sym.as_str(),
-                .flurry_fast,
-                null,
-                item.subject,
-                args.as_slice(),
-                reps.as_slice(),
-                null,
-            )!;
-    let dst = w.ir.at_offset(base_ptr, item.offset.as(u32));
-    w.ir.store(dst, val);
+    let base_ptr = ir_helpers.addr_of(w.ir.keep(.pointer, w.ir.f.*.global_address(global).unwrap()));
+    let i64_ty = LlvmTypeKind.integer(64u32);
+    var i = start;
+    while i < end {
+        let head = module.pending_ctors.get(i).unwrap();
+        -- Coalesce uniform-stride runs of identical OptionCase constructors into
+        -- a compact loop instead of unrolling thousands of blocks.
+        var run_len = 1usize;
+        var stride = 0usize;
+        if i + 1usize < end {
+            let next = module.pending_ctors.get(i + 1usize).unwrap();
+            if next.subject == head.subject
+                and next.key == head.key
+                and next.env_count == head.env_count
+                and next.offset > head.offset
+            {
+                stride = next.offset - head.offset;
+                run_len = 2usize;
+                while i + run_len < end {
+                    let cur = module.pending_ctors.get(i + run_len).unwrap();
+                    break while cur.subject != head.subject
+                        or cur.key != head.key
+                        or cur.env_count != head.env_count
+                        or cur.offset != head.offset + run_len * stride;
+                    run_len += 1usize;
+                }
+            }
+        }
+
+        if run_len >= 4usize {
+            let counter = w.ir.alloc_slot(i64_ty);
+            w.ir.store_slot(counter, w.ir.number(i64_ty, 0u64));
+            let loop_head = w.fresh();
+            let loop_body = w.fresh();
+            let loop_exit = w.fresh();
+            w.jump(loop_head);
+
+            w.mark(loop_head);
+            let idx = w.ir.load_slot(counter);
+            let cond = w.ir.cmp(.ult, idx, w.ir.number(i64_ty, run_len.as(u64)));
+            w.branch(cond, loop_body, loop_exit);
+
+            w.mark(loop_body);
+            let scaled = w.ir.math(.mul, idx, w.ir.number(i64_ty, stride.as(u64)));
+            let byte_off = w.ir.math(.add, w.ir.number(i64_ty, head.offset.as(u64)), scaled);
+            emit_option_ctor_slot(w, base_ptr, byte_off, head)!;
+            let next_idx = w.ir.math(.add, idx, w.ir.number(i64_ty, 1u64));
+            w.ir.store_slot(counter, next_idx);
+            w.jump(loop_head);
+
+            w.mark(loop_exit);
+            i += run_len;
+        } else {
+            let byte_off = w.ir.number(i64_ty, head.offset.as(u64));
+            emit_option_ctor_slot(w, base_ptr, byte_off, head)!;
+            i += 1usize;
+        }
+    }
     w.jump(done);
     w.mark(done);
 }

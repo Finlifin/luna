@@ -1,30 +1,45 @@
 {-
-    `luna_backend_llvm.legacy_bucket` — Absorbs the historical 256-decl CGU bucketing
-    exclusively inside the transitional `--backend=llvm` differential oracle
-    (Proposal 0013 §三, Spec 01 §2.3).
+    `luna_backend_llvm.legacy_bucket` — Cost-weighted LPT CGU partitioner for
+    `--backend=llvm` (Proposal 0013 §三, Spec 01 §2.3).
 
     Mid-end and `luna_iir` emit strictly atomic 1-unit CGUs with zero knowledge of
-    256-decl LLVM module coalescing; `backend_llvm` buckets atomic units here purely
-    to amortize LLVM-C context/PassManager setup overhead until LLVM retirement.
+    LLVM module coalescing; `backend_llvm` partitions deduplicated units here using
+    a deterministic Cost-Weighted Longest-Processing-Time (LPT) bin-packer with
+    heavyweight-function isolation so no single large function drags hundreds of
+    unrelated functions into a ThinLTO straggler, while keeping total CGU count
+    balanced (~128–256 CGUs on large builds) and byte-exact deterministic (`S2 == S3`).
 -}
-use luna_base.{DeclId, Digest128, Digest256, ModuleId, TargetSpec}
-use luna_iir.{CguKind, CguPlan, CguUnit, CodegenConfig, IirUnit, compare_units}
+use luna_base.{DeclId, Digest128, Digest256, ModuleId, PackageId, TargetSpec}
+use luna_iir.{CguKind, CguPlan, CguUnit, CodegenConfig, IirInstId, IirUnit, RawIirOp, compare_units}
 use luna_pool.{SemanticPool, TermId, TypeId}
 use std.prelude.*;
 
-const LLVM_LEGACY_BUCKET_STRIDE: usize = 256usize;
--- A declaration may contribute thousands of physical instantiations.
--- Bound work inside each stable shard, as in the bootstrap CGU planner.
-const MAX_FUNCTIONS: usize = 250usize;
-const MAX_OPS: usize = 8192usize;
+-- Units with weighted codegen cost at or above this threshold are isolated into
+-- dedicated 1-unit CGUs so they never drag smaller functions into a ThinLTO straggler.
+const HEAVY_UNIT_COST: usize = 4096usize;
+-- Target weighted cost per balanced LPT CGU.
+const TARGET_CGU_COST: usize = 8192usize;
+-- Soft upper bound on functions per balanced CGU for small-function heavy workloads.
+const MAX_CGU_FUNCTIONS: usize = 384usize;
+-- Upper bound on balanced LPT bins (heavy isolated units are emitted in addition).
+const MAX_BALANCED_CGUS: usize = 256usize;
 
-fn legacy_bucket_kind(unit: *IirUnit) -> CguKind {
-    let link = unit.link_attrs.*;
-    let shard = (unit.key.decl.*.index() / LLVM_LEGACY_BUCKET_STRIDE % 65536usize).as(u16);
-    if link.is_test {
-        return .test_shard { pkg: unit.owner_pkg.*, shard: shard }
+-- Deterministic codegen cost heuristic accounting for IR ops, CFG complexity,
+-- local alloca slots, and call-site density.
+pub fn unit_codegen_cost(unit: *IirUnit) -> usize {
+    let n = unit.inst_count();
+    var cost = n + unit.locals.len() * 4usize + unit.callees.len() * 3usize;
+    for i in 0usize..n {
+        let id = IirInstId.from_index(i).unwrap();
+        let op = unit.op_of(id).unwrap();
+        op match {
+            .match_op => cost += 24usize,
+            .if_op or .loop_op or .and_op or .or_op or .let_pattern => cost += 6usize,
+            .effect_handle or .effect_request => cost += 16usize,
+            _ => {},
+        }
     }
-    .library_module { pkg: unit.owner_pkg.*, module: unit.owner_module.*, shard: shard }
+    cost.max(1usize)
 }
 
 fn empty_bucket(key: CguKind) -> CguUnit {
@@ -36,46 +51,253 @@ fn empty_bucket(key: CguKind) -> CguUnit {
     }
 }
 
-fn pack_sorted_units(
+struct CostSlot {
+    canonical_idx: usize,
+    cost: usize,
+}
+
+derive Clone, Copy for CostSlot;
+
+struct AssignedUnit {
+    group: usize,
+    canonical_idx: usize,
+    unit: IirUnit,
+}
+
+fn compare_assigned_desc(a: *AssignedUnit, b: *AssignedUnit) -> Order {
+    if a.group.* != b.group.* {
+        b.group.*.cmp(a.group)
+    } else {
+        b.canonical_idx.*.cmp(a.canonical_idx)
+    }
+}
+
+fn pack_single_module(
     units: Vec<IirUnit>,
     cfg: CodegenConfig,
     pool: *SemanticPool,
     backend: Digest128,
-    single_module: bool,
+    compute_keys: bool,
 ) -> CguPlan {
     var sorted = units;
+    var desc = Vec<IirUnit>.with_capacity(sorted.len());
+    var prev_key: ?luna_iir.PhysicalCodegenKey = null;
+    while not sorted.is_empty() {
+        let unit = sorted.pop().unwrap();
+        if prev_key is last? do {
+            continue while last == unit.physical_key;
+        }
+        prev_key = unit.physical_key;
+        desc.push(unit);
+    }
+    if desc.is_empty() {
+        return CguPlan { groups: Vec<CguUnit>.new() };
+    }
+    let first = desc[desc.len() - 1usize];
+    var merged = empty_bucket(
+        .library_module {
+            pkg: first.owner_pkg.*,
+            module: first.owner_module.*,
+            shard: 0u16,
+        },
+    );
+    var continuation = false;
+    while not desc.is_empty() {
+        let unit = desc.pop().unwrap();
+        if unit.behavior.has_capturing_effect {
+            continuation = true;
+            merged.uses_capturing_continuations = true;
+        }
+        merged.units.push(unit);
+    }
+    var groups = Vec<CguUnit>.new();
+    groups.push(merged);
+    if continuation and not cfg.include_runtime {
+        groups.push(empty_bucket(.continuation_runtime));
+    }
+    var plan = CguPlan { groups: groups }
+    if compute_keys {
+        plan.refresh_keys(cfg, pool, backend);
+    }
+    plan
+}
+
+fn assign_lpt_groups(units: Vec<IirUnit>) -> Vec<AssignedUnit> {
+    -- `units` arrives sorted in canonical ascending order from `bucket_for_llvm`.
+    -- Popping yields descending order, so pushing into `desc` yields a deduplicated
+    -- descending vector; subsequent `desc.pop()` yields canonical ascending order.
+    var sorted = units;
+    var desc = Vec<IirUnit>.with_capacity(sorted.len());
+    var prev_key: ?luna_iir.PhysicalCodegenKey = null;
+    while not sorted.is_empty() {
+        let unit = sorted.pop().unwrap();
+        if prev_key is last? do {
+            continue while last == unit.physical_key;
+        }
+        prev_key = unit.physical_key;
+        desc.push(unit);
+    }
+
+    let total_units = desc.len();
+    var assigned = Vec<AssignedUnit>.with_capacity(total_units);
+    return assigned while total_units == 0usize;
+
+    var costs = Vec<usize>.with_capacity(total_units);
+    var normal_slots = Vec<CostSlot>.new();
+    var normal_total_cost = 0usize;
+    var heavy_count = 0usize;
+
+    for canonical_idx in 0usize..total_units {
+        let c = unit_codegen_cost(desc[total_units - 1usize - canonical_idx]);
+        costs.push(c);
+        if c >= HEAVY_UNIT_COST {
+            heavy_count += 1usize;
+        } else {
+            normal_total_cost += c;
+            normal_slots.push(CostSlot { canonical_idx: canonical_idx, cost: c });
+        }
+    }
+
+    -- Determine balanced LPT bin count for non-heavy units.
+    let normal_count = normal_slots.len();
+    let num_bins = if normal_count == 0usize {
+        0usize
+    } else {
+        let by_cost = (normal_total_cost + TARGET_CGU_COST - 1usize) / TARGET_CGU_COST;
+        let by_count = (normal_count + MAX_CGU_FUNCTIONS - 1usize) / MAX_CGU_FUNCTIONS;
+        by_cost.max(by_count).max(1usize).min(MAX_BALANCED_CGUS).min(normal_count)
+    }
+
+    -- Sort normal units in descending cost order (tie-break by canonical index)
+    -- for deterministic Longest-Processing-Time bin assignment.
+    normal_slots
+        .as_slice()
+        .sort_unstable_by(
+            |a, b|
+                if a.cost.* != b.cost.* {
+                    b.cost.*.cmp(a.cost)
+                } else {
+                    a.canonical_idx.*.cmp(b.canonical_idx)
+                },
+        );
+
+    -- Assign each unit to an interim group index:
+    --   [0 .. heavy_count)                = dedicated 1-unit CGUs for heavy functions
+    --   [heavy_count .. heavy_count + k)  = balanced LPT bins
+    let total_groups = heavy_count + num_bins;
+    var group_costs = Vec<usize>.with_capacity(total_groups);
+    for _ in 0usize..total_groups {
+        group_costs.push(0usize);
+    }
+
+    var target_group = Vec<usize>.with_capacity(total_units);
+    for _ in 0usize..total_units {
+        target_group.push(0usize);
+    }
+
+    var heavy_cursor = 0usize;
+    for i in 0usize..total_units {
+        let c = costs.get(i).unwrap();
+        if c >= HEAVY_UNIT_COST {
+            target_group.set(i, heavy_cursor);
+            group_costs.set(heavy_cursor, c);
+            heavy_cursor += 1usize;
+        }
+    }
+
+    var bin_loads = Vec<usize>.with_capacity(num_bins);
+    for _ in 0usize..num_bins {
+        bin_loads.push(0usize);
+    }
+    for i in 0usize..normal_slots.len() {
+        let slot = normal_slots.get(i).unwrap();
+        var best_bin = 0usize;
+        var best_load = bin_loads.get(0usize).unwrap();
+        for b in 1usize..num_bins {
+            let load = bin_loads.get(b).unwrap();
+            if load < best_load {
+                best_load = load;
+                best_bin = b;
+            }
+        }
+        let updated = best_load + slot.cost;
+        bin_loads.set(best_bin, updated);
+        let g = heavy_count + best_bin;
+        group_costs.set(g, updated);
+        target_group.set(slot.canonical_idx, g);
+    }
+
+    -- Re-rank groups heaviest-first (cost DESC, interim group index ASC) so
+    -- `0.o`, `1.o`, ... are the heaviest CGUs and ld.lld ThinLTO launches them at t=0.
+    var group_order = Vec<CostSlot>.with_capacity(total_groups);
+    for g in 0usize..total_groups {
+        group_order.push(CostSlot { canonical_idx: g, cost: group_costs.get(g).unwrap() });
+    }
+    group_order
+        .as_slice()
+        .sort_unstable_by(
+            |a, b|
+                if a.cost.* != b.cost.* {
+                    b.cost.*.cmp(a.cost)
+                } else {
+                    a.canonical_idx.*.cmp(b.canonical_idx)
+                },
+        );
+    var rank_of_group = Vec<usize>.with_capacity(total_groups);
+    for _ in 0usize..total_groups {
+        rank_of_group.push(0usize);
+    }
+    for rank in 0usize..total_groups {
+        let old_g = group_order.get(rank).unwrap().canonical_idx;
+        rank_of_group.set(old_g, rank);
+    }
+
+    for canonical_idx in 0usize..total_units {
+        let unit = desc.pop().unwrap();
+        let old_g = target_group.get(canonical_idx).unwrap();
+        let g = rank_of_group.get(old_g).unwrap();
+        assigned.push(AssignedUnit { group: g, canonical_idx: canonical_idx, unit: unit });
+    }
+    assigned
+}
+
+fn collect_assigned_groups(
+    assigned: Vec<AssignedUnit>,
+    cfg: CodegenConfig,
+    pool: *SemanticPool,
+    backend: Digest128,
+    compute_keys: bool,
+) -> CguPlan {
+    var sorted = assigned;
     var groups = Vec<CguUnit>.new();
     var continuation = false;
-
     while not sorted.is_empty() {
-        let key = legacy_bucket_kind(sorted[sorted.len() - 1usize]);
-        var group = empty_bucket(key);
-        var ops = 0usize;
-
-        while not sorted.is_empty()
-            and (single_module or legacy_bucket_kind(sorted[sorted.len() - 1usize]) == key) {
-            let n = group.units.len();
-            let last = sorted.len() - 1usize;
-            -- Consume duplicates before testing the boundary so a full
-            -- group cannot leave its final definition in the next CGU.
-            if n > 0usize and group.units[n - 1usize].physical_key.* == sorted[last].physical_key.* {
-                let _ = sorted.pop();
-                continue;
+        let first = sorted.pop().unwrap();
+        let g = first.group;
+        let shard = (g % 65536usize).as(u16);
+        let kind = if first.unit.link_attrs.is_test {
+            CguKind.test_shard { pkg: first.unit.owner_pkg, shard: shard }
+        } else {
+            CguKind.library_module {
+                pkg: first.unit.owner_pkg,
+                module: first.unit.owner_module,
+                shard: shard,
             }
-            let size = sorted[last].inst_count();
-            if not single_module and n > 0usize
-                and (n >= MAX_FUNCTIONS or ops >= MAX_OPS or size > MAX_OPS - ops)
-            {
-                break;
-            }
-            let unit = sorted.pop().unwrap();
-            ops += size;
+        }
+        var group = empty_bucket(kind);
+        if first.unit.behavior.has_capturing_effect {
+            continuation = true;
+            group.uses_capturing_continuations = true;
+        }
+        group.units.push(first.unit);
 
-            if unit.behavior.has_capturing_effect {
+        while not sorted.is_empty() and sorted[sorted.len() - 1usize].group.* == g {
+            let next = sorted.pop().unwrap();
+            if next.unit.behavior.has_capturing_effect {
                 continuation = true;
                 group.uses_capturing_continuations = true;
             }
-            group.units.push(unit);
+            group.units.push(next.unit);
         }
         groups.push(group);
     }
@@ -85,13 +307,16 @@ fn pack_sorted_units(
     }
 
     var plan = CguPlan { groups: groups }
-    plan.refresh_keys(cfg, pool, backend);
+    if compute_keys {
+        plan.refresh_keys(cfg, pool, backend);
+    }
     plan
 }
 
 {-
-    Pack verified `IirUnit`s into legacy 256-decl LLVM modules for the `--backend=llvm`
-    oracle, deduplicating by `PhysicalCodegenKey` in deterministic discovery-independent order.
+    Pack verified `IirUnit`s into cost-balanced LLVM CGUs using deterministic LPT
+    bin-packing with heavyweight function isolation, deduplicating by
+    `PhysicalCodegenKey` in discovery-independent order.
 -}
 fn bucket_for_llvm(
     units: Vec<IirUnit>,
@@ -99,16 +324,20 @@ fn bucket_for_llvm(
     pool: *SemanticPool,
     .backend: Digest128 = Digest128.ZERO,
     .single_module: bool = false,
+    .compute_keys: bool = true,
 ) -> &units CguPlan
 where
     outcomes read(pool) and kill(units.buffer()) and io_effect(),
 {
     var sorted = units;
-    sorted.as_slice().sort_unstable_by(|a, b| compare_units(b, a));
-    pack_sorted_units(sorted, cfg, pool, backend, single_module)
+    sorted.as_slice().sort_unstable_by(|a, b| compare_units(a, b));
+    return pack_single_module(sorted, cfg, pool, backend, compute_keys) while single_module;
+    var assigned = assign_lpt_groups(sorted);
+    assigned.as_slice().sort_unstable_by(|a, b| compare_assigned_desc(a, b));
+    collect_assigned_groups(assigned, cfg, pool, backend, compute_keys)
 }
 
-test legacy_llvm_bucketing_coalesces_256_decl_shards_deterministically {
+test lpt_bucketing_is_discovery_order_independent_and_preserves_continuation_rt {
     var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
     let cfg = CodegenConfig {
@@ -161,14 +390,12 @@ test legacy_llvm_bucketing_coalesces_256_decl_shards_deterministically {
     let a = bucket_for_llvm(fwd_units, cfg, pool.ref);
     let b = bucket_for_llvm(rev_units, cfg, pool.ref);
 
-    -- 5 buckets: (mod0, s0: [2]), (mod1, s0: [1, 3]), (mod1, s1: [257]), (test, s1: [300]), cont_rt
-    std.panic.assert_eq(a.groups.len(), 5usize);
-    std.panic.assert_eq(b.groups.len(), 5usize);
-    std.panic.assert_eq(a.groups[0usize].units.len(), 1usize);
-    std.panic.assert_eq(a.groups[1usize].units.len(), 2usize);
-    std.panic.assert(a.groups[3usize].kind.* matches .test_shard { pkg: _, shard: 1u16 });
-    std.panic.assert_eq(a.groups[4usize].kind.*, .continuation_runtime);
-    for i in 0usize..5usize {
+    -- 5 deduplicated tiny units coalesce into 1 balanced CGU + 1 continuation_runtime CGU.
+    std.panic.assert_eq(a.groups.len(), 2usize);
+    std.panic.assert_eq(b.groups.len(), 2usize);
+    std.panic.assert_eq(a.groups[0usize].units.len(), 5usize);
+    std.panic.assert_eq(a.groups[1usize].kind.*, .continuation_runtime);
+    for i in 0usize..2usize {
         std.panic.assert_eq(a.groups[i].cache_key.*, b.groups[i].cache_key.*);
     }
 }
@@ -177,14 +404,13 @@ fn bucket_fixture(
     pool: *SemanticPool,
     ty: TypeId,
     count: usize,
-    large: bool,
+    size: usize,
     reverse: bool,
 ) -> Vec<IirUnit> {
     let id = DeclId.new(1u32).unwrap();
     let span = luna_base.ItemRelSpan.direct(1u32, 1u32).unwrap();
     var units = Vec<IirUnit>.new();
-    -- Two copies of every physical key, including the keys on both sides
-    -- of a split. A changed discovery order must yield the same plan.
+    -- Two copies of every physical key. A changed discovery order must yield the same plan.
     for i in 0usize..(count * 2usize) {
         let j = i % count;
         let index = if reverse { count - j - 1usize } else { j }
@@ -202,7 +428,6 @@ fn bucket_fixture(
             },
             ty,
         );
-        let size = if large { MAX_OPS + 1usize } else { 1usize }
         for _ in 0usize..size {
             unit.root = unit.append(.lit_u64, index.as(u64), ty, luna_pool.RuntimeEnvId.empty, span);
         }
@@ -212,7 +437,7 @@ fn bucket_fixture(
     units
 }
 
-test legacy_llvm_bucketing_bounds_physical_specializations_and_preserves_single_module {
+test lpt_bucketing_isolates_heavy_units_balances_bins_and_preserves_single_module {
     var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
     let cfg = CodegenConfig {
@@ -223,22 +448,57 @@ test legacy_llvm_bucketing_bounds_physical_specializations_and_preserves_single_
         separate_debug: false,
         artifact: .native_object,
     }
-    let count = MAX_FUNCTIONS + 1usize;
-    let fwd = bucket_fixture(pool.ref, ty, count, false, false);
-    let rev = bucket_fixture(pool.ref, ty, count, false, true);
+    let count = MAX_CGU_FUNCTIONS + 1usize;
+    let fwd = bucket_fixture(pool.ref, ty, count, 1usize, false);
+    let rev = bucket_fixture(pool.ref, ty, count, 1usize, true);
     let a = bucket_for_llvm(fwd, cfg, pool.ref);
     let b = bucket_for_llvm(rev, cfg, pool.ref);
     std.panic.assert_eq(a.groups.len(), 2usize);
     std.panic.assert_eq(b.groups.len(), 2usize);
-    std.panic.assert_eq(a.groups[0usize].units.len(), MAX_FUNCTIONS);
-    std.panic.assert_eq(a.groups[1usize].units.len(), 1usize);
+    -- LPT splits MAX_CGU_FUNCTIONS + 1 equal-cost units evenly across 2 bins.
+    std.panic.assert_eq(a.groups[0usize].units.len() + a.groups[1usize].units.len(), count);
+    std.panic.assert(a.groups[0usize].units.len() <= count / 2usize + 1usize);
+    std.panic.assert(a.groups[1usize].units.len() <= count / 2usize + 1usize);
     for i in 0usize..2usize {
         std.panic.assert_eq(a.groups[i].cache_key.*, b.groups[i].cache_key.*);
     }
-    let large = bucket_fixture(pool.ref, ty, 2usize, true, false);
-    let parts = bucket_for_llvm(large, cfg, pool.ref);
+
+    -- Heavy units above HEAVY_UNIT_COST are isolated into dedicated 1-unit CGUs
+    -- and ordered heaviest-first so ThinLTO launches the largest modules at t=0.
+    var mixed = bucket_fixture(pool.ref, ty, 1usize, HEAVY_UNIT_COST + 100usize, false);
+    let mut_id = DeclId.new(2u32).unwrap();
+    var big_u = IirUnit.new(
+        luna_iir.MonoKey {
+            decl: mut_id,
+            type_args: luna_base.ExtraSlice.EMPTY,
+            env_shape: luna_iir.RuntimeEnvShapeId.empty,
+        },
+        luna_iir.PhysicalCodegenKey {
+            decl: mut_id,
+            erased_abi_args: Digest128.ZERO,
+            env_abi_kind: .empty_env,
+            dispatch_hash: Digest128.hash_bytes(2u32.to_le_bytes().as_slice()),
+        },
+        ty,
+    );
+    let span = luna_base.ItemRelSpan.direct(1u32, 1u32).unwrap();
+    for _ in 0usize..(HEAVY_UNIT_COST + 500usize) {
+        big_u.root = big_u.append(.lit_u64, 2u64, ty, luna_pool.RuntimeEnvId.empty, span);
+    }
+    big_u.refresh_hash(pool.ref);
+    mixed.push(big_u);
+    let parts = bucket_for_llvm(mixed, cfg, pool.ref);
     std.panic.assert_eq(parts.groups.len(), 2usize);
-    let file = bucket_fixture(pool.ref, ty, 2usize, true, false);
+    std.panic.assert_eq(parts.groups[0usize].units.len(), 1usize);
+    std.panic.assert_eq(parts.groups[1usize].units.len(), 1usize);
+    -- Heaviest CGU must be emitted first (`0.o`).
+    std.panic.assert(
+        unit_codegen_cost(parts.groups[0usize].units[0usize])
+            > unit_codegen_cost(parts.groups[1usize].units[0usize]),
+    );
+
+    -- single_module = true still coalesces everything into 1 module.
+    let file = bucket_fixture(pool.ref, ty, 2usize, HEAVY_UNIT_COST + 1usize, false);
     let whole = bucket_for_llvm(file, cfg, pool.ref, .single_module = true);
     std.panic.assert_eq(whole.groups.len(), 1usize);
     std.panic.assert_eq(whole.groups[0usize].units.len(), 2usize);
