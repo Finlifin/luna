@@ -281,7 +281,17 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let actual = self.value_operand(raw_actual).ok_or(ElabErr.InvalidType)!;
         let target = self.value_operand(raw_target).ok_or(ElabErr.InvalidType)!;
         return true while actual == target or actual.core == TermId.ty_noreturn;
-        return true while target.core == TermId.ty_any and not target.has_runtime_env();
+        if target.core == TermId.ty_any and not target.has_runtime_env() {
+            if self.phase() == .runtime_phase and (self.needs_transfer(actual)!) {
+                return error self
+                    .reject(
+                        .InvalidType,
+                        luna_base.diag_codes.E2237,
+                        "cannot erase a Linear value into Any",
+                    );
+            }
+            return true;
+        }
         if (self.proven_equal(actual, target)!) {
             return true;
         }

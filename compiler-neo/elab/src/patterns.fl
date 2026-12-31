@@ -59,6 +59,7 @@ struct PatternDomains {
     literal_types: Vec<Tuple<PatId, TermId>> = Vec<Tuple<PatId, TermId>>.new(),
     direct_view_tags: bool = false,
     mutable: bool = false,
+    slot_base: ?usize = null,
 }
 
 struct MultiErrorCatchAll {
@@ -835,11 +836,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 return error ElabErr.InvalidPattern while at >= fields.len()
                     or fields.get(at).unwrap().is_some();
                 let t = self.payload_field(tags, decl, v.ref, at)!;
-                if not borrowed {
-                    self.partial_move(shape, t, child)!;
-                }
                 let field = if project_address { self.pointer_to(t) } else { t }
-                fields[at].* =
+                let part =
                     self
                         .pattern(
                             child,
@@ -847,6 +845,10 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                             domains,
                             .projected_address = project_address,
                         )!;
+                if not borrowed {
+                    self.partial_move(shape, t, part, child)!;
+                }
+                fields[at].* = part;
             }
         }
 
@@ -2581,10 +2583,12 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 return error self.packed_address() while self.packed_field(subject);
                 self.pointer_to(field.t)
             } else {
-                self.partial_move(subject, field.t, value)!;
                 field.t
             }
             let part = self.pattern(value, target, domains, .projected_address = borrowed.is_some())!;
+            if borrowed.is_none() {
+                self.partial_move(subject, field.t, part, value)!;
+            }
             parts.set(field.index, part);
         }
 
@@ -3929,14 +3933,31 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 let inner = if n.children.is_empty() {
                     self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span)
                 } else {
-                    self
-                        .pattern(
-                            self.child(n, 0usize)!,
-                            subject,
-                            domains,
-                            .selected = selected,
-                            .projected_address = projected_address,
-                        )!
+                    let sub =
+                        self
+                            .pattern(
+                                self.child(n, 0usize)!,
+                                subject,
+                                domains,
+                                .selected = selected,
+                                .projected_address = projected_address,
+                            )!;
+                    if
+                        self.phase() == .runtime_phase
+                            and not self.observing_pattern.*
+                            and self.needs_move(subject)
+                            and self.pat_moves_non_copy(sub, 0usize)
+                    {
+                        return error self
+                            .reject(
+                                .InvalidPattern,
+                                luna_base.diag_codes.E7402,
+                                "cannot bind whole non-`Copy` value in `as` pattern while also moving out of a subpattern",
+                                .hint = "match on a pointer or avoid binding both the whole value and a non-`Copy` subpattern",
+                                .at = self.input.*.span(id),
+                            );
+                    }
+                    sub
                 }
 
                 self.unit.*.body.bind_pattern(slot, inner, .span = n.span)! {
@@ -4036,6 +4057,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             .bitvec_pat => self.bitvec_pattern(n, subject, domains)!,
             .not_pat => self.negated_pattern(n, subject, projected_address)!,
             .then_pat => {
+                let slot_start = domains.slot_base.*.unwrap_or(self.unit.*.slots.len());
                 let first =
                     self
                         .pattern(
@@ -4045,7 +4067,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                             .selected = selected,
                             .projected_address = projected_address,
                         )!;
-                let value = self.check(self.child(n, 1usize)!, null)!;
+                let slot_end = self.unit.*.slots.len();
+                let expr_start = self.unit.*.body.body.expr_count();
+                let value_node = self.child(n, 1usize)!;
+                let value = self.check(value_node, null)!;
+                if self.phase() == .runtime_phase {
+                    self.reject_guard_binding_move(slot_start, slot_end, expr_start, value_node)!;
+                }
 
                 -- The second expression is a fresh subject and can be
                 -- evaluated only after the left-hand bindings exist.
@@ -4057,6 +4085,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
             .or_pat => self.alternatives_pattern(n, subject, domains, selected, projected_address)!,
             .guard_pat => {
+                let slot_start = domains.slot_base.*.unwrap_or(self.unit.*.slots.len());
                 let inner =
                     self
                         .pattern(
@@ -4066,7 +4095,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                             .selected = selected,
                             .projected_address = projected_address,
                         )!;
-                let guard = self.check(self.child(n, 1usize)!, ty(TermId.ty_bool))!;
+                let slot_end = self.unit.*.slots.len();
+                let expr_start = self.unit.*.body.body.expr_count();
+                let guard_node = self.child(n, 1usize)!;
+                let guard = self.check(guard_node, ty(TermId.ty_bool))!;
+                if self.phase() == .runtime_phase {
+                    self.reject_guard_binding_move(slot_start, slot_end, expr_start, guard_node)!;
+                }
                 self
                     .unit
                     .*
@@ -4099,8 +4134,22 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         otherwise: ?ExprId,
         .mutable: bool = false,
     ) -> !ElabErr ExprId {
-        var domains = PatternDomains { direct_view_tags: true, mutable: mutable }
+        var domains = PatternDomains {
+            direct_view_tags: true,
+            mutable: mutable,
+            slot_base: self.unit.*.slots.len(),
+        }
         let p = self.pattern(pattern, self.value_type(value), domains.ref)!;
+        if otherwise.is_none() and not self.is_irrefutable_pat(p, domains.ref, 0usize) {
+            return error self
+                .reject(
+                    .NotExhaustive,
+                    luna_base.diag_codes.E2301,
+                    "refutable pattern in local binding without `else`",
+                    .hint = "add an `else` diverging branch or use `match`",
+                    .at = self.input.*.span(pattern),
+                );
+        }
         let items = [BodyOperand.expr(value), BodyOperand.absent, BodyOperand.word(encoded(otherwise))];
         self
             .unit
@@ -4238,9 +4287,263 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             )
     }
 
-    fn partial_move(*self, subject: TypeRef, field: TypeRef, id: HirNodeId) -> !ElabErr void {
-        let .pattern(p) = self.node(id).element else { return; }
-        return while not (self.input.hir.*.pat_tag(p).unwrap() matches .binding or .as_bind);
+    fn pat_moves_non_copy(*self, pat: PatId, depth: usize) -> bool {
+        return true while depth >= 256usize;
+        let body = self.unit.*.body.body;
+        let op? = body.pat_op(pat) else { return false; }
+        let data? = body.pat_data(pat) else { return false; }
+        let x = data'bitvec[0..32].as(u32);
+        let y = data'bitvec[32..64].as(usize);
+        op match {
+            .binding => {
+                if x.as(usize) < body.locals_slice().len() {
+                    let loc_ty = body.locals_slice()[x.as(usize)].ty.*;
+                    return true while self.needs_move(loc_ty);
+                }
+                if PatId.new(y.as(u32)) is inner? do {
+                    return self.pat_moves_non_copy(inner, depth + 1usize);
+                }
+                false
+            },
+            .observe => {
+                if PatId.new(y.as(u32)) is inner? do {
+                    return self.pat_moves_non_copy(inner, depth + 1usize);
+                }
+                false
+            },
+            .optional_present or .error_result or .guard or .remap or .then_op => {
+                if PatId.new(x) is inner? do {
+                    return self.pat_moves_non_copy(inner, depth + 1usize);
+                }
+                false
+            },
+            .variant_op => {
+                let count = body.pat_extra_slice().get(y + 1usize).unwrap_or(0u32).as(usize);
+                for i in 0usize..count {
+                    if body.pat_extra_slice().get(y + 2usize + i) is raw? do {
+                        if PatId.new(raw) is child? do {
+                            return true while self.pat_moves_non_copy(child, depth + 1usize);
+                        }
+                    }
+                }
+                false
+            },
+            .record or .nominal_type or .normal_form => {
+                let count = body.pat_extra_slice().get(y).unwrap_or(0u32).as(usize);
+                for i in 0usize..count {
+                    if body.pat_extra_slice().get(y + 1usize + i) is raw? do {
+                        if PatId.new(raw) is child? do {
+                            return true while self.pat_moves_non_copy(child, depth + 1usize);
+                        }
+                    }
+                }
+                false
+            },
+            .tuple or .or_op or .type_tuple => {
+                let count = x.as(usize);
+                for i in 0usize..count {
+                    if body.pat_extra_slice().get(y + i) is raw? do {
+                        if PatId.new(raw) is child? do {
+                            return true while self.pat_moves_non_copy(child, depth + 1usize);
+                        }
+                    }
+                }
+                false
+            },
+            .anon_record => {
+                let count = x.as(usize);
+                for i in 0usize..count {
+                    if body.pat_extra_slice().get(y + i * 2usize + 1usize) is raw? do {
+                        if PatId.new(raw) is child? do {
+                            return true while self.pat_moves_non_copy(child, depth + 1usize);
+                        }
+                    }
+                }
+                false
+            },
+            _ => false,
+        }
+    }
+
+    fn is_irrefutable_pat(*self, pat: PatId, domains: *PatternDomains, depth: usize) -> bool {
+        return false while depth >= 256usize;
+        let body = self.unit.*.body.body;
+        let op? = body.pat_op(pat) else { return false; }
+        let data? = body.pat_data(pat) else { return false; }
+        let x = data'bitvec[0..32].as(u32);
+        let y = data'bitvec[32..64].as(usize);
+        op match {
+            .wild or .unit => true,
+            .binding or .observe => {
+                let inner? = PatId.new(y.as(u32)) else { return false; }
+                self.is_irrefutable_pat(inner, domains, depth + 1usize)
+            },
+            .remap => {
+                let inner? = PatId.new(x) else { return false; }
+                self.is_irrefutable_pat(inner, domains, depth + 1usize)
+            },
+            .then_op => {
+                let first? = PatId.new(x) else { return false; }
+                let next_raw? = body.pat_extra_slice().get(y + 1usize) else { return false; }
+                let next? = PatId.new(next_raw) else { return false; }
+                self.is_irrefutable_pat(first, domains, depth + 1usize)
+                    and self.is_irrefutable_pat(next, domains, depth + 1usize)
+            },
+            .variant_unit => {
+                let decl? = luna_base.DeclId.new(x) else { return false; }
+                for i in 0usize..domains.variants.len() {
+                    let vd = domains.variants.get(i).unwrap();
+                    return vd.tag_count == 1u32 while vd.decl == decl;
+                }
+                false
+            },
+            .variant_op => {
+                let decl? = luna_base.DeclId.new(x) else { return false; }
+                var single = false;
+                for i in 0usize..domains.variants.len() {
+                    let vd = domains.variants.get(i).unwrap();
+                    if vd.decl == decl {
+                        single = vd.tag_count == 1u32;
+                        break;
+                    }
+                }
+                return false while not single;
+                let count = body.pat_extra_slice().get(y + 1usize).unwrap_or(0u32).as(usize);
+                for i in 0usize..count {
+                    let raw? = body.pat_extra_slice().get(y + 2usize + i) else { return false; }
+                    let child? = PatId.new(raw) else { return false; }
+                    return false while not self.is_irrefutable_pat(child, domains, depth + 1usize);
+                }
+                true
+            },
+            .error_result => {
+                var single = false;
+                for i in 0usize..domains.errors.ids.len() {
+                    if domains.errors.ids.get(i).unwrap() == pat {
+                        single = domains.errors.counts.get(i).unwrap() == 1u32;
+                        break;
+                    }
+                }
+                return false while not single;
+                let inner? = PatId.new(x) else { return false; }
+                self.is_irrefutable_pat(inner, domains, depth + 1usize)
+            },
+            .record or .nominal_type or .normal_form => {
+                let count = body.pat_extra_slice().get(y).unwrap_or(0u32).as(usize);
+                for i in 0usize..count {
+                    let raw? = body.pat_extra_slice().get(y + 1usize + i) else { return false; }
+                    let child? = PatId.new(raw) else { return false; }
+                    return false while not self.is_irrefutable_pat(child, domains, depth + 1usize);
+                }
+                true
+            },
+            .tuple or .type_tuple => {
+                let count = x.as(usize);
+                for i in 0usize..count {
+                    let raw? = body.pat_extra_slice().get(y + i) else { return false; }
+                    let child? = PatId.new(raw) else { return false; }
+                    return false while not self.is_irrefutable_pat(child, domains, depth + 1usize);
+                }
+                true
+            },
+            .anon_record => {
+                let count = x.as(usize);
+                for i in 0usize..count {
+                    let raw? = body.pat_extra_slice().get(y + i * 2usize + 1usize) else { return false; }
+                    let child? = PatId.new(raw) else { return false; }
+                    return false while not self.is_irrefutable_pat(child, domains, depth + 1usize);
+                }
+                true
+            },
+            .or_op => {
+                let count = x.as(usize);
+                for i in 0usize..count {
+                    let raw? = body.pat_extra_slice().get(y + i) else { return false; }
+                    let child? = PatId.new(raw) else { return false; }
+                    return true while self.is_irrefutable_pat(child, domains, depth + 1usize);
+                }
+                false
+            },
+            _ => false,
+        }
+    }
+
+    fn reject_guard_binding_move(
+        *self,
+        slot_start: usize,
+        slot_end: usize,
+        expr_start: usize,
+        guard_node: HirNodeId,
+    ) -> !ElabErr void {
+        let body = self.unit.*.body.body;
+        let expr_end = body.expr_count();
+        return while slot_start >= slot_end or expr_start >= expr_end;
+        var affine_slots = Vec<u32>.new();
+        for i in slot_start..slot_end {
+            let slot = self.unit.*.slots.get(i).unwrap();
+            let loc_ty = body.locals_slice()[slot.index()].ty.*;
+            if self.needs_move(loc_ty) {
+                affine_slots.push(slot.raw_u32());
+            }
+        }
+        return while affine_slots.is_empty();
+
+        let count = expr_end - expr_start;
+        var tracked = Vec<bool>.new();
+        var safe_used = Vec<bool>.new();
+        for _ in 0usize..count {
+            tracked.push(false);
+            safe_used.push(false);
+        }
+
+        for k in 0usize..count {
+            let eid = ExprId.new((expr_start + k).as(u32)).unwrap();
+            let op? = body.op_of(eid) else { continue; }
+            let data = body.data_slice()[expr_start + k].*;
+            let lo = data'bitvec[0..32].as(u32);
+            op match {
+                .local => {
+                    if affine_slots.as_slice().contains(lo.ref) {
+                        tracked.set(k, true);
+                    }
+                },
+                .field or .anon_field or .named_field or .index => {
+                    let base = lo.as(usize);
+                    if base >= expr_start and base < expr_end and tracked.get(base - expr_start).unwrap() {
+                        safe_used.set(base - expr_start, true);
+                        if body.ty_of(eid) is fty? do {
+                            if self.needs_move(fty) {
+                                tracked.set(k, true);
+                            }
+                        }
+                    }
+                },
+                .address_of or .take_view => {
+                    let base = lo.as(usize);
+                    if base >= expr_start and base < expr_end and tracked.get(base - expr_start).unwrap() {
+                        safe_used.set(base - expr_start, true);
+                    }
+                },
+                _ => {},
+            }
+        }
+
+        for k in 0usize..count {
+            if tracked.get(k).unwrap() and not safe_used.get(k).unwrap() {
+                return error self
+                    .reject(
+                        .InvalidPattern,
+                        luna_base.diag_codes.E7402,
+                        "cannot move non-`Copy` pattern binding inside a match guard or `then` pattern",
+                        .hint = "borrow the binding with `.ref` or read a `Copy` field instead",
+                        .at = self.input.*.span(guard_node),
+                    );
+            }
+        }
+    }
+
+    fn partial_move(*self, subject: TypeRef, field: TypeRef, pat: PatId, id: HirNodeId) -> !ElabErr void {
+        return while not self.pat_moves_non_copy(pat, 0usize);
         let u = self.unit.*;
         let traits = luna_resolution
             .classify_resource_traits(
@@ -4468,7 +4771,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     domains,
                 );
         if catch_all.guard is guard_id? do {
+            let slot_start = domains.slot_base.*.unwrap_or(self.unit.*.slots.len());
+            let slot_end = self.unit.*.slots.len();
+            let expr_start = self.unit.*.body.body.expr_count();
             let cond = self.check(guard_id, ty(TermId.ty_bool))!;
+            if self.phase() == .runtime_phase {
+                self.reject_guard_binding_move(slot_start, slot_end, expr_start, guard_id)!;
+            }
             return self
                 .unit
                 .*
@@ -5221,7 +5530,11 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             and fc.pool.tag_of(shape.core) != RawTermTag.optional;
         let mark = self.unit.*.slots.len();
         var arms = Vec<MatchArm>.new();
-        var domains = PatternDomains { first_pattern: self.unit.*.body.body.pat_count(), match_site: n }
+        var domains = PatternDomains {
+            first_pattern: self.unit.*.body.body.pat_count(),
+            match_site: n,
+            slot_base: mark,
+        }
 
         if tag == .matches_expr {
             let pat_id = self.child(n, 1usize)!;

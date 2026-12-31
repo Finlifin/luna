@@ -49,13 +49,20 @@ fn operation(fc: *Fcu, symbol: str, t: TermId) -> !ElabErr RawOp {
     }
 }
 
+fn is_signed_int(fc: *Fcu, t: TermId) -> bool {
+    let (_, signed)? = int_info(fc, t) else { return false; }
+    signed
+}
+
 fn scalar_cast_type(fc: *Fcu, t: TermId, source: bool) -> bool =
-    int_info(fc, t).is_some() or is_float(t) or t == TermId.ty_char or (source and t == TermId.ty_bool);
+    int_info(fc, t).is_some()
+        or is_float(t)
+        or (source and (t == TermId.ty_char or t == TermId.ty_bool));
 
 fn scalar_code(fc: *Fcu, symbol: str, t: TermId, unary: bool) -> ?RawOp {
     if unary {
         return RawOp.float_neg while symbol == "-" and is_float(t);
-        return RawOp.int_neg while symbol == "-" and int_info(fc, t).is_some();
+        return RawOp.int_neg while symbol == "-" and is_signed_int(fc, t);
         return RawOp.not_op while symbol == "not" and t == TermId.ty_bool;
         return null;
     }
@@ -382,6 +389,35 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                     scalar_cast_type(fc, known, source)
                 },
         }
+    }
+
+    -- Safe `.as(char)` accepts only `u8` and `char` (total Unicode scalar values).
+    fn allows_char_cast_source(*self, t: TermId) -> !ElabErr bool {
+        return true while t == TermId.ty_u8 or t == TermId.ty_char;
+        return false while not (fc.pool.tag_of(t)
+            matches .bound
+            or .bound_large
+            or .rigid_type
+            or .associated_type);
+        let unit = self.unit.*;
+        if self.unit.*.ptc.proven_constructor(fc.pool, t) is known? do {
+            return known == TermId.ty_u8 or known == TermId.ty_char;
+        }
+        let cases = requirements.by_cases<fc>(self.input.*, unit, 0u32)!;
+        cases.ref.prove_all()# {
+            prove_case(fact) =>
+                fact.begin<fc>(unit, self.input.*).check(unit) do || -> !ElabErr bool {
+                    let known? = self.unit.*.ptc.proven_constructor(fc.pool, t) else { return false; }
+                    known == TermId.ty_u8 or known == TermId.ty_char
+                },
+        }
+    }
+
+    fn allows_scalar_cast_pair(*self, src: TermId, dst: TermId) -> !ElabErr bool {
+        if dst == TermId.ty_char {
+            return self.allows_char_cast_source(src);
+        }
+        (self.allows_scalar_cast(src, true)!) and (self.allows_scalar_cast(dst, false)!)
     }
 
     -- A reachability clause belongs to the producing expression. Keep
@@ -867,17 +903,27 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 if t == base {
                     return self.emit(n, RawOp.unary_conv, pack_sub(0u8, value.raw_u32()), target);
                 }
-                if (self.allows_scalar_cast(base, true)!) and (self.allows_scalar_cast(t, false)!) {
+                if (self.allows_scalar_cast_pair(base, t)!) {
                     let raw = self.emit(n, RawOp.unary_conv, pack_sub(0u8, value.raw_u32()), ty(base));
                     return self.emit(n, RawOp.unary_conv, pack_sub(6u8, raw.raw_u32()), target);
                 }
             }
 
-            if not self.allows_scalar_cast(src, true)! or not (self.allows_scalar_cast(t, false)!) {
+            if not (self.allows_scalar_cast_pair(src, t)!) {
                 let source = self.value_type(value);
                 let unwrap_ok = self.representation(source)! == target;
                 let wrap_ok = self.representation(target)! == source;
-                return error ElabErr.TypeMismatch while not unwrap_ok and not wrap_ok;
+                if not unwrap_ok and not wrap_ok {
+                    let msg =
+                        std
+                            .fmt
+                            .format(
+                                "cannot cast `{}` to `{}` via `.as(...)`",
+                                self.printer().format(operand).as_str(),
+                                self.printer().format(target).as_str(),
+                            );
+                    return error self.reject(.TypeMismatch, luna_base.diag_codes.E2269, msg.as_str());
+                }
                 if unwrap_ok {
                     self.check_newtype_repr_access(source, true)!;
                 } else {
@@ -979,7 +1025,17 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
         let op = when {
             negative and is_float(t.core) => RawOp.float_neg,
-            negative and int_info(fc, t.core).is_some() => RawOp.int_neg,
+            negative and is_signed_int(fc, t.core) => RawOp.int_neg,
+            negative and int_info(fc, t.core).is_some() => {
+                let msg =
+                    std
+                        .fmt
+                        .format(
+                            "cannot apply unary `-` to unsigned integer type `{}`",
+                            self.printer().format(t).as_str(),
+                        );
+                return error self.reject(.TypeMismatch, luna_base.diag_codes.E2269, msg.as_str());
+            },
             (t.core == TermId.ty_bool or self.bit_vector(t))
                 and fc.strings.get(n.token.unwrap_or(SymId.empty)) == "not" => RawOp.not_op,
             negative =>
