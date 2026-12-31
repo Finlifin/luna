@@ -21107,46 +21107,19 @@ fn check_tuple_against_refined_expected(
                     let goal = fcu_tyres::TraitGoal::new(
                         TypeRef::from_closed(check_ty),
                         interface,
-                        goal_args.clone(),
+                        goal_args,
                         q_phase,
                     );
-                    let mut sat = !matches!(
-                        fcu_tyres::discharge_trait_goal(
-                            elab.pt,
-                            Some(exec),
-                            &qctx,
-                            &lex_caps,
-                            &goal,
-                            &mut ptc_adapter,
-                            &mut budget,
-                        ),
-                        fcu_tyres::CapabilityOutcome::Unsatisfied
+                    let outcome = fcu_tyres::discharge_trait_goal(
+                        elab.pt,
+                        Some(exec),
+                        &qctx,
+                        &lex_caps,
+                        &goal,
+                        &mut ptc_adapter,
+                        &mut budget,
                     );
-                    if !sat && q_phase == QueryPhase::Comptime {
-                        let mut world2 = FcuPtcWorld::new(elab.pt.fcu);
-                        let mut ptc_adapter2 =
-                            FcuPtcAdapter::new(&elab.ptc, &mut world2, elab.tid());
-                        let mut budget2 = TyBudget::default();
-                        let rt_goal = fcu_tyres::TraitGoal::new(
-                            TypeRef::from_closed(check_ty),
-                            interface,
-                            goal_args,
-                            QueryPhase::Runtime,
-                        );
-                        sat = !matches!(
-                            fcu_tyres::discharge_trait_goal(
-                                elab.pt,
-                                Some(exec),
-                                &qctx,
-                                &lex_caps,
-                                &rt_goal,
-                                &mut ptc_adapter2,
-                                &mut budget2,
-                            ),
-                            fcu_tyres::CapabilityOutcome::Unsatisfied
-                        );
-                    }
-                    if !sat {
+                    if trait_evidence(elab, span, goal.subject, interface, outcome)?.is_none() {
                         let subj_s = elab.format_type_ref(TypeRef::from_closed(act_ty));
                         let trait_s = elab
                             .pt
@@ -26196,6 +26169,39 @@ fn caller_proves_equality(
     ) == QueryOutcome::Valid
 }
 
+/// Only definite absence permits trying an alternative. Preserve an incomplete
+/// search as a diagnostic rather than committing another interpretation.
+fn trait_evidence(
+    elab: &mut UnitElab<'_, '_, '_>,
+    span: SourceSpan,
+    subject: TypeRef,
+    trait_id: DeclId,
+    outcome: fcu_tyres::CapabilityOutcome,
+) -> ElabResult<Option<fcu_tyres::CapabilityWitness>> {
+    use fcu_tyres::CapabilityOutcome;
+    let reason = match outcome {
+        CapabilityOutcome::Satisfied(witness) => return Ok(Some(witness)),
+        CapabilityOutcome::Unsatisfied => return Ok(None),
+        CapabilityOutcome::Pending(_) => "unresolved trait obligation",
+        CapabilityOutcome::Ambiguous { .. } => "ambiguous trait implementation",
+        CapabilityOutcome::Cycle => "cyclic trait obligation",
+        CapabilityOutcome::BudgetExhausted => "trait resolution budget exhausted",
+    };
+    let ty = elab.format_type_ref(subject);
+    let name = elab
+        .pt
+        .fcu
+        .decls
+        .meta(trait_id)
+        .map(|m| elab.pool().sym_str(m.name).to_owned())
+        .unwrap_or_else(|| format!("trait#{}", trait_id.0));
+    Err(ElabError::Failed(elab.emit_error(
+        span,
+        Some(2237),
+        format!("{reason}: cannot establish `{ty} :- {name}`"),
+    )))
+}
+
 fn enforce_instantiated_capabilities(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -26572,7 +26578,7 @@ fn enforce_instantiated_capabilities(
                            subj_env: fcu::RuntimeEnvId,
                            trait_id: DeclId,
                            inst_args: &SmallVec<[TermId; 4]>|
-     -> bool {
+     -> fcu_tyres::CapabilityOutcome {
         let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
             .with_caller_pkg(elab.pkg);
         let mut world = FcuPtcWorld::new(elab.pt.fcu);
@@ -26593,9 +26599,8 @@ fn enforce_instantiated_capabilities(
             &mut ptc_adapter,
             &mut budget,
         );
-        let sat_direct = !matches!(outcome, fcu_tyres::CapabilityOutcome::Unsatisfied);
-        if sat_direct {
-            return true;
+        if !matches!(outcome, fcu_tyres::CapabilityOutcome::Unsatisfied) {
+            return outcome;
         }
         // If `inst_subj` is a rigid type parameter constrained by `requires U == Concrete`
         // (e.g. `where U, requires U == i32`), retry against the equated type.
@@ -26612,33 +26617,28 @@ fn enforce_instantiated_capabilities(
                     && alt != inst_subj
                     && is_checkable_subj(elab.pool(), alt)
                 {
-                    let mut world3 = FcuPtcWorld::new(elab.pt.fcu);
-                    let mut ptc_adapter3 = FcuPtcAdapter::new(&elab.ptc, &mut world3, elab.tid());
-                    let mut budget3 = TyBudget::default();
                     let alt_goal = fcu_tyres::TraitGoal::new(
                         TypeRef::new(alt, subj_env),
                         trait_id,
                         inst_args.clone(),
                         phase,
                     );
-                    if !matches!(
-                        fcu_tyres::discharge_trait_goal(
-                            elab.pt,
-                            Some(exec),
-                            &qctx,
-                            &lex_caps,
-                            &alt_goal,
-                            &mut ptc_adapter3,
-                            &mut budget3,
-                        ),
-                        fcu_tyres::CapabilityOutcome::Unsatisfied
-                    ) {
-                        return true;
+                    let retry = fcu_tyres::discharge_trait_goal(
+                        elab.pt,
+                        Some(exec),
+                        &qctx,
+                        &lex_caps,
+                        &alt_goal,
+                        &mut ptc_adapter,
+                        &mut budget,
+                    );
+                    if !matches!(retry, fcu_tyres::CapabilityOutcome::Unsatisfied) {
+                        return retry;
                     }
                 }
             }
         }
-        false
+        outcome
     };
 
     for cap in caps {
@@ -26718,7 +26718,17 @@ fn enforce_instantiated_capabilities(
                         && args_rigid_checkable);
                 if should_check_bound {
                     let subj_env = env_for_subject(elab.pool(), subject);
-                    if !check_trait_sat(exec, elab, inst_subj, subj_env, trait_id, &inst_args) {
+                    let outcome =
+                        check_trait_sat(exec, elab, inst_subj, subj_env, trait_id, &inst_args);
+                    if trait_evidence(
+                        elab,
+                        span,
+                        TypeRef::new(inst_subj, subj_env),
+                        trait_id,
+                        outcome,
+                    )?
+                    .is_none()
+                    {
                         let subj_str = elab.format_term(inst_subj);
                         let trait_name = elab
                             .pt
@@ -29344,7 +29354,7 @@ fn try_elaborate_eq_via_protocol(
                 &mut budget,
             )
         };
-        if !matches!(outcome, fcu_tyres::CapabilityOutcome::Unsatisfied) {
+        if trait_evidence(elab, span, l_ty, eq_trait, outcome)?.is_some() {
             let eq_sym = elab.intern_sym("eq");
             if let Some(method_decl) =
                 find_member_in_trait_hierarchy(exec, elab.pt, eq_trait, eq_sym)
@@ -29721,7 +29731,7 @@ fn try_elaborate_binary_op_via_protocol(
                 &mut budget,
             )
         };
-        if !matches!(outcome, fcu_tyres::CapabilityOutcome::Unsatisfied) {
+        if trait_evidence(elab, span, l_ty, trait_decl, outcome)?.is_some() {
             if let Some(method_decl) =
                 find_member_in_trait_hierarchy(exec, elab.pt, trait_decl, method_sym)
             {
@@ -36311,7 +36321,7 @@ fn elaborate_dyn_cast_for_trait(
         let mut adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
         let mut budget = TyBudget::default();
         let ta4: SmallVec<[TermId; 4]> = trait_args.iter().copied().collect();
-        let goal = fcu_tyres::TraitGoal::new(TypeRef::from_closed(subj_core), iface, ta4, phase);
+        let goal = fcu_tyres::TraitGoal::new(TypeRef::new(subj_core, v_ty.env), iface, ta4, phase);
         let outcome = fcu_tyres::discharge_trait_goal(
             elab.pt,
             Some(exec),
@@ -36321,7 +36331,7 @@ fn elaborate_dyn_cast_for_trait(
             &mut adapter,
             &mut budget,
         );
-        if matches!(outcome, fcu_tyres::CapabilityOutcome::Unsatisfied) {
+        let Some(witness) = trait_evidence(elab, span, goal.subject, iface, outcome)? else {
             let subj_str = elab.format_term(subj_core);
             let trait_name = elab
                 .pt
@@ -36338,29 +36348,9 @@ fn elaborate_dyn_cast_for_trait(
                 ),
             );
             return Err(ElabError::Failed(diag));
-        }
-        let subj_inf = elab.inf.frozen(TypeRef::new(subj_core, v_ty.env));
-        let ta_inf: SmallVec<[semantic_pool::InferTermId; 4]> = trait_args
-            .iter()
-            .map(|&t| elab.inf.frozen(TypeRef::from_closed(t)))
-            .collect();
-        let mut world2 = FcuPtcWorld::new(elab.pt.fcu);
-        let mut adapter2 = FcuPtcAdapter::new(&elab.ptc, &mut world2, elab.tid());
-        let mut budget2 = TyBudget::default();
-        if let ImplSelection::Selected(sel) = select_impl_driving(
-            elab.pt,
-            exec,
-            &mut elab.inf,
-            &qctx,
-            &elab.capabilities,
-            iface,
-            subj_inf,
-            &ta_inf,
-            phase,
-            &mut adapter2,
-            &mut budget2,
-        ) && let Ok(imp_hdr) = elab.pt.ensure_impl_header(sel.impl_decl, exec)
-        {
+        };
+        if let fcu_tyres::CapabilityWitness::Impl { impl_decl, .. } = witness {
+            let imp_hdr = elab.pt.ensure_impl_header(impl_decl, exec)?;
             let imp_tparams = decode_param_decls(elab.pool(), imp_hdr.type_params);
             impl_requires_runtime_env = imp_tparams.iter().any(|pd| {
                 pd.sort == Sort::Runtime

@@ -1259,3 +1259,79 @@ fn main() -> i32 {
         2
     );
 }
+
+fn trait_diamond(depth: usize, missing_first: Option<bool>) -> String {
+    use std::fmt::Write;
+    let mut src = String::from("struct Leaf {}\ntrait Missing {}\n");
+    for level in 0..=depth {
+        for side in ["Left", "Right"] {
+            if level == depth && side == "Right" {
+                break;
+            }
+            let name = format!("{side}{level}");
+            if level == 0 {
+                writeln!(src, "trait {name} {{}}\nimpl {name} for Leaf {{}}").unwrap();
+                continue;
+            }
+            let prev = level - 1;
+            let mut bounds = format!("Left{prev} + Right{prev}");
+            if level == depth {
+                match missing_first {
+                    Some(true) => bounds.insert_str(0, "Missing + "),
+                    Some(false) => bounds.push_str(" + Missing"),
+                    None => {}
+                }
+                writeln!(src, "trait {name} {{ fn read(self) -> i32; }}").unwrap();
+                writeln!(
+                    src,
+                    "impl {name} for T where T :- {bounds} {{ fn read(self) -> i32 {{ 7 }} }}"
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    src,
+                    "trait {name} {{}}\nimpl {name} for T where T :- {bounds} {{}}"
+                )
+                .unwrap();
+            }
+        }
+    }
+    src
+}
+
+#[test]
+fn mandatory_trait_bounds_survive_unused_dictionaries_and_permutations() {
+    for first in [true, false] {
+        let mut src = trait_diamond(14, Some(first));
+        src.push_str("fn require_leaf() -> i32 where T :- Left14 { 7 }\n");
+        src.push_str("pub fn main() -> i32 { require_leaf<Leaf>() }");
+        let rep = check_source("missing_diamond_premise", &src);
+        let msg = rep.diagnostics.join("\n");
+        assert!(rep.error_count > 0 && msg.contains("Left14"), "{msg}");
+    }
+}
+
+#[test]
+fn mandatory_trait_bound_reports_depth_limit_even_without_a_method_call() {
+    use std::fmt::Write;
+    let mut src = String::from("struct Leaf {}\ntrait Link0 {}\nimpl Link0 for Leaf {}\n");
+    for i in 1..=132 {
+        writeln!(
+            src,
+            "trait Link{i} {{}}\nimpl Link{i} for T where T :- Link{} {{}}",
+            i - 1
+        )
+        .unwrap();
+    }
+    src.push_str(
+        "fn need() -> i32 where T :- Link132 { 7 }\npub fn main() -> i32 { need<Leaf>() }",
+    );
+    let rep = check_source("trait_depth_limit", &src);
+    let msg = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0
+            && msg.contains("trait resolution budget exhausted")
+            && msg.contains("Link132"),
+        "{msg}"
+    );
+}
