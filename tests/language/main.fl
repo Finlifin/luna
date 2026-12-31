@@ -18,7 +18,7 @@ fn mark(target: *bool) -> bool {
     true
 }
 
-fn build(...properties: T) -> T where T {
+fn build_props(...properties: T) -> T where T {
     properties
 }
 
@@ -78,7 +78,7 @@ impl Read for Box<bool> {
     }
 }
 
-fn read(value: T) -> bool where T :- Read {
+fn read_trait_box(value: T) -> bool where T :- Read {
     value.as(Read).read()
 }
 
@@ -194,7 +194,7 @@ test default_argument {
 }
 
 test trait_dispatch {
-    let result = read(Box<bool> { value: true });
+    let result = read_trait_box(Box<bool> { value: true });
     assumes result;
 }
 
@@ -232,7 +232,7 @@ test loop_state {
 }
 
 test extended_arguments {
-    let { flag, nested: { value } } = build { flag: true, nested: build { value: false } }
+    let { flag, nested: { value } } = build_props { flag: true, nested: build_props { value: false } }
     assumes flag and not value;
 }
 
