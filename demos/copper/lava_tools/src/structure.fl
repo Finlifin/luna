@@ -1,0 +1,155 @@
+use change.{interval, splice}
+use silver_editor.{Editor, Selection}
+use std.prelude.*;
+
+struct Opening {
+    pos: usize,
+    close: char,
+}
+
+derive Clone, Copy for Opening;
+
+-- Store only punctuation outside strings. Keep byte positions so that the
+-- resulting edit never re-encodes the copied arguments or their literals.
+fn punctuation(text: str) -> Vec<usize> {
+    var result = Vec<usize>.new();
+    var quoted: ?char = null;
+    var escaped = false;
+    var comment = false;
+    var block: ?str = null;
+    var skipped = false;
+    for (at, ch) in text.char_indices() {
+        if ch == '\n' {
+            comment = false;
+            quoted = null;
+        }
+        continue while comment;
+        if skipped {
+            skipped = false;
+            continue;
+        }
+        let tail = text.slice(at, text.byte_length()).unwrap();
+        if block is mark? do {
+            if tail.starts_with(mark) {
+                block = null;
+                skipped = true;
+            }
+            continue;
+        }
+        if quoted is q? do {
+            if not escaped and ch == q {
+                quoted = null;
+            }
+            escaped = not escaped and ch == '\\';
+            continue;
+        }
+        if tail.starts_with("/*") or tail.starts_with("{-") {
+            block = if ch == '{' { "-}" } else { "*/" }
+            skipped = true;
+            continue;
+        }
+        if tail.starts_with("--") or tail.starts_with("//") {
+            comment = true;
+            continue;
+        }
+        ch match {
+            '"' or '\x{27}' or '\x{60}' => {
+                quoted = ch;
+            },
+            '(' or '[' or '{' or ')' or ']' or '}' or ',' or ';' => result.push(at.as(usize)),
+            _ => {},
+        }
+    }
+    result
+}
+
+fn pair(text: str, caret: usize) -> ?Selection {
+    var stack = Vec<Opening>.new();
+    var next: ?Selection = null;
+    for pos in punctuation(text) {
+        let (ch, _) = builtin.text.decode_utf8_char(text, pos.as(u64)).unwrap();
+        ch match {
+            '(' => stack.push(Opening { pos: pos, close: ')' }),
+            '[' => stack.push(Opening { pos: pos, close: ']' }),
+            '{' => stack.push(Opening { pos: pos, close: '}' }),
+            ')' or ']' or '}' => {
+                let top? = stack.pop() else { continue; }
+                if ch != top.close {
+                    stack.clear();
+                    continue;
+                }
+                continue while pos < caret;
+                let span = Selection { anchor: top.pos + 1usize, caret: pos }
+                return span while top.pos <= caret;
+                if not interval(text, caret, top.pos).contains("\n") {
+                    if next.is_none() or span.start() < next.unwrap().start() {
+                        next = span;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    next
+}
+
+fn rewrite(inner: str, indent: str, newline: str, split: bool) -> String {
+    var out = String.new();
+    var depth = 0usize;
+    var cuts = Vec<usize>.new();
+    for pos in punctuation(inner) {
+        let (ch, _) = builtin.text.decode_utf8_char(inner, pos.as(u64)).unwrap();
+        ch match {
+            '(' or '[' or '{' => {
+                depth += 1usize;
+            },
+            ')' or ']' or '}' => {
+                depth = depth.saturating_sub(1usize);
+            },
+            _ => {
+                if depth == 0usize {
+                    cuts.push(pos + 1usize);
+                }
+            },
+        }
+    }
+    cuts.push(inner.len());
+    var start = 0usize;
+    for end in cuts {
+        let item = interval(inner, start, end).trim();
+        start = end;
+        continue while item.is_empty();
+        if split {
+            out.push_str(newline);
+            out.push_str(indent);
+            out.push_str(if indent.contains("\t") { "\t" } else { "    " });
+        } else if not out.is_empty() {
+            out.push_str(" ");
+        }
+        out.push_str(item);
+    }
+    if split {
+        out.push_str(newline);
+        out.push_str(indent);
+    }
+    out
+}
+
+fn treesj(ed: *Editor, cmd: str) -> String {
+    let source = ed.contents();
+    let text = source.as_str();
+    let caret = ed.selection().caret;
+    let span? = pair(text, caret) else { return String.from_str("No bracketed node"); }
+    let inner = interval(text, span.start(), span.end());
+    let split = not inner.contains("\n");
+    return String.from_str("Already formatted") while (split and cmd == "TSJJoin") or (not split and cmd == "TSJSplit");
+    return String
+        .from_str("Skipped commented node") while inner.contains("--") or inner.contains("//") or inner.contains("/*") or inner.contains("{-");
+    let before = interval(text, 0usize, span.start());
+    let (_, line) = before.rsplit_once("\n").unwrap_or(("", before));
+    let indent = interval(line, 0usize, line.len() - line.trim_start().len());
+    let result = rewrite(inner, indent, ed.line_ending(), split);
+    return String.from_str("Edit failed") while not splice(ed, span, result.as_str());
+    let _ = ed.move_to(caret.min(span.start() - 1usize), false);
+    String.from_str(if split { "Split node" } else { "Joined node" })
+}

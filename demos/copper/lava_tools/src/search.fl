@@ -1,0 +1,192 @@
+use change.{block, interval, splice}
+use regex_engine.{Captures, Regex}
+use silver_editor.{Editor, Selection}
+use std.prelude.*;
+
+-- Split at unescaped separators, retaining regex and replacement escapes.
+fn field(text: str, sep: char, at: *u64, required: bool) -> ?String {
+    var out = String.new();
+    var escaped = false;
+    let tail = text.slice(at.*, text.byte_length()).unwrap();
+    for (i, ch) in tail.char_indices() {
+        if escaped {
+            if ch != sep {
+                out.push_char('\\');
+            }
+            out.push_char(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == sep {
+            at.* += i + 1u64;
+            return out;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else {
+            out.push_char(ch);
+        }
+    }
+    return null while required or escaped;
+    at.* = text.byte_length();
+    out
+}
+
+fn expand(out: *String, replacement: str, caps: *Captures, row: str, eol: str) -> bool {
+    var escaped = false;
+    for ch in replacement.chars() {
+        if escaped {
+            ch match {
+                '0'..='9' => {
+                    let index = ch.as(usize) - '0'.as(usize);
+                    return false while index >= caps.group_count();
+                    if caps.span(index) is span? do {
+                        let value? = row.slice(span.start().as(u64), span.end().as(u64)) else { return false; }
+                        out.push_str(value);
+                    }
+                },
+                'r' or 'n' => out.push_str(eol),
+                't' => out.push_char('\t'),
+                _ => out.push_char(ch),
+            }
+            escaped = false;
+        } else {
+            ch match {
+                '&' => out.push_str(caps.full_str(row)),
+                '\\' => escaped = true,
+                _ => out.push_char(ch),
+            }
+        }
+    }
+    not escaped
+}
+
+fn rewrite(regex: *Regex, row: str, replacement: str, global: bool, out: *String, eol: str) -> ?usize {
+    var from = 0usize;
+    var emitted = 0usize;
+    var count = 0usize;
+    while from <= row.len() {
+        let caps? = regex.captures_at(row, from) else { break; }
+        let span = caps.ref.full_span();
+        let start = span.start();
+        let end = span.end();
+        return null while start < from or not row.is_char_boundary(start.as(u64)) or not row.is_char_boundary(end.as(u64));
+        out.push_str(interval(row, emitted, start));
+        return null while not expand(out, replacement, caps.ref, row, eol);
+        count += 1usize;
+        emitted = end;
+        break while not global or end == row.len();
+        -- An empty match advances the search only, never discarding a scalar.
+        from = if start == end { row.ceil_char_boundary(end.as(u64) + 1u64).as(usize) } else { end }
+    }
+    out.push_str(interval(row, emitted, row.len()));
+    count
+}
+
+fn address(ed: *Editor, text: str) -> ?usize {
+    return ed.cursor_line() while text == ".";
+    return ed.line_count() - 1usize while text == "$";
+    let value: usize = text.parse<usize>()! {
+        _ => return null,
+    }
+    return null while value == 0usize or value > ed.line_count();
+    value - 1usize
+}
+
+fn region(ed: *Editor, bounds: str) -> ?Selection {
+    return block(ed, true) while bounds == "%";
+    return block(ed, false) while bounds == "'<,'>" or bounds.is_empty();
+    let (a, b) = bounds.split_once(",").unwrap_or((bounds, bounds));
+    let first? = address(ed, a) else { return null; }
+    let last? = address(ed, b) else { return null; }
+    return null while last < first;
+    Selection { anchor: ed.line_start(first).unwrap(), caret: ed.line_start(last + 1usize).unwrap_or(ed.byte_len()) }
+}
+
+-- ASCII case folding preserves capture offsets in the original UTF-8 text.
+-- Escape sequences and character classes retain their regex semantics.
+fn insensitive(pattern: str) -> String {
+    var out = String.new();
+    var escaped = false;
+    var in_class = false;
+    for ch in pattern.chars() {
+        if not escaped and ch == ']' {
+            in_class = false;
+        }
+        if not escaped and ch == '[' {
+            in_class = true;
+        }
+        if not escaped and not in_class and ch.to_ascii_lowercase() != ch.to_ascii_uppercase() {
+            out.push_char('[');
+            out.push_char(ch.to_ascii_lowercase());
+            out.push_char(ch.to_ascii_uppercase());
+            out.push_char(']');
+        } else {
+            out.push_char(ch);
+        }
+        escaped = ch == '\\' and not escaped;
+    }
+    out
+}
+
+fn substitute(ed: *Editor, cmd: str) -> ?String {
+    let sep_at? = cmd.find("s") else { return null; }
+    let bounds = cmd.slice(0u64, sep_at).unwrap().trim_end();
+    let body = cmd.slice(sep_at, cmd.byte_length()).unwrap();
+    let tail = when {
+        body.starts_with("substitute") => body.strip_prefix("substitute").unwrap(),
+        body.starts_with("sub") => body.strip_prefix("sub").unwrap(),
+        else => body.strip_prefix("s").unwrap(),
+    }
+    let (sep, _)? = builtin.text.decode_utf8_char(tail, 0u64) else { return null; }
+    return null while sep.is_alphanumeric() or sep.is_whitespace() or sep.as(u32) > 127u32 or sep == '\\';
+    let addressed? = region(ed, bounds) else { return null; }
+    var range = addressed;
+    var pos = 1u64;
+    let pattern? = field(tail, sep, pos.ref, true) else { return String.from_str("Invalid search"); }
+    let replacement? = field(tail, sep, pos.ref, false) else { return String.from_str("Invalid replacement"); }
+    let flags = tail.slice(pos, tail.byte_length()).unwrap();
+    for flag in flags.chars() {
+        return String.from_str("Unsupported flags") while flag != 'g' and flag != 'i' and flag != 'I';
+    }
+    return String.from_str("Empty search") while pattern.is_empty();
+    let query = if flags.contains("i") and not flags.contains("I") { insensitive(pattern.as_str()) } else { pattern }
+    var regex = Regex.compile(query.as_str())! {
+        _ => return String.from_str("Invalid regular expression"),
+    }
+    -- Common single-line substitutions copy only that line of the rope.
+    let local = bounds.is_empty() and ed.selection().empty();
+    let source = if local { ed.line(ed.cursor_line()).unwrap() } else { ed.contents() }
+    if local {
+        range.caret = range.anchor + source.len();
+    }
+    let original = if local { source.as_str() } else { interval(source.as_str(), range.start(), range.end()) }
+    var out = String.new();
+    var count = 0usize;
+    var last = range.start();
+    if original.is_empty() {
+        let num? = rewrite(regex.ref, original, replacement.as_str(), false, out.ref, ed.line_ending()) else { return String
+            .from_str("Invalid capture"); }
+        count = num;
+    }
+    for part in original.split_inclusive("\n") {
+        continue while part.is_empty();
+        let raw = part.strip_suffix("\n").unwrap_or(part);
+        let row = raw.strip_suffix("\r").unwrap_or(raw);
+        let num? = rewrite(regex.ref, row, replacement.as_str(), flags.contains("g"), out.ref, ed.line_ending()) else {
+            return String.from_str("Invalid capture or UTF-8 boundary");
+        }
+        if num > 0usize {
+            last = range.start() + out.len();
+        }
+        count += num;
+        out.push_str(interval(part, row.len(), part.len()));
+    }
+    return String.from_str("Pattern not found") while count == 0usize;
+    if not out.equals_str(original) {
+        return String.from_str("Edit failed") while not splice(ed, range, out.as_str());
+        let _ = ed.move_to(last, false);
+        ed.navigate(.home);
+    }
+    std.fmt.format("{} substitutions", count)
+}

@@ -1,0 +1,87 @@
+use silver_editor.{Editor, Selection}
+use std.prelude.*;
+
+-- All tools share one transactional splice. Invalid input is rejected before
+-- moving the selection. Undo restores the original selection as well as text.
+fn splice(ed: *Editor, span: Selection, value: str) -> bool {
+    var ranges = [span];
+    ed.replace_ranges(ranges.as_slice(), value)! {
+        _ => return false,
+    }
+    true
+}
+
+fn block(ed: *Editor, all: bool) -> Selection {
+    if all { Selection { anchor: 0usize, caret: ed.byte_len() } } else { ed.whole_lines() }
+}
+
+fn interval(s: str, start: usize, end: usize) -> &s str = s.slice(start.as(u64), end.as(u64)).unwrap();
+
+fn lines(ed: *Editor, action: str) -> String
+where
+    outcomes ed.edit_effect() and io_effect() and read(action)
+{
+    let span = block(ed, ed.selection().empty());
+    let source = ed.contents();
+    let original = interval(source.as_str(), span.start(), span.end());
+    let eol = ed.line_ending();
+    var rows = Vec<str>.new();
+    for line in original.lines() {
+        rows.push(if action == "trim" { line.trim_ascii_end() } else { line });
+    }
+    if action != "trim" {
+        rows.as_slice().sort_unstable();
+    }
+    var text = String.new();
+    for i in 0usize..rows.len() {
+        let pos = if action == "sort!" { rows.len() - 1usize - i } else { i }
+        text.push_str(rows[pos].*);
+        if i + 1usize < rows.len() or original.ends_with("\n") {
+            text.push_str(eol);
+        }
+    }
+    return String.from_str("No changes") while text.equals_str(original);
+    return String.from_str("Edit failed") while not splice(ed, span, text.as_str());
+    let _ = ed.move_to(span.start(), false);
+    std.fmt.format("{} lines", rows.len())
+}
+
+fn move_lines(ed: *Editor, up: bool) -> String {
+    let sel = ed.selection();
+    let span = ed.whole_lines();
+    let source = ed.contents();
+    let text = source.as_str();
+    var start = span.start();
+    var end = span.end();
+    return String.from_str("At buffer edge") while span.empty() or (up and start == 0usize) or (not up and end == text.len());
+    let pivot = if up { start } else { end }
+    if up {
+        let prev = interval(text, 0usize, start - 1usize);
+        let (_, last) = prev.rsplit_once("\n").unwrap_or(("", prev));
+        start = prev.len() - last.len();
+    } else {
+        let rest = interval(text, end, text.len());
+        end += rest.find("\n").unwrap_or(rest.byte_length()).as(usize);
+        if end < text.len() {
+            end += 1usize;
+        }
+    }
+    let left = interval(text, start, pivot);
+    let right = interval(text, pivot, end);
+    let eol = if left.ends_with("\r\n") { "\r\n" } else { "\n" }
+    var out = String.new();
+    out.push_str(right);
+    if right.ends_with("\n") {
+        out.push_str(left);
+    } else {
+        out.push_str(eol);
+        out.push_str(left.strip_suffix(eol).unwrap());
+    }
+    let landing = if up { start } else { start + right.len() + if right.ends_with("\n") { 0usize } else { eol.len() } }
+    let region = Selection { anchor: start, caret: end }
+    return String.from_str("Edit failed") while not splice(ed, region, out.as_str());
+    let a = (landing + (sel.anchor - span.start())).min(end);
+    let b = (landing + (sel.caret - span.start())).min(end);
+    let _ = ed.select(a, b);
+    String.from_str("Moved lines")
+}

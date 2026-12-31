@@ -1,0 +1,127 @@
+use change.{interval, splice}
+use silver_editor.{Editor, Selection}
+use std.prelude.*;
+
+fn ident(ch: char) -> bool = ch == '_' or ch.is_alphanumeric();
+
+fn prefix_span(ed: *Editor) -> Selection {
+    let row = ed.cursor_line();
+    let base = ed.line_start(row).unwrap();
+    let source = ed.line(row).unwrap();
+    let text = source.as_str();
+    let end = (ed.selection().caret - base).min(text.len());
+    var start = end;
+    while start > 0usize {
+        let prev = text.floor_char_boundary(start.as(u64) - 1u64);
+        let (ch, _)? = builtin.text.decode_utf8_char(text, prev) else { break; }
+        break while not ident(ch);
+        start = prev.as(usize);
+    }
+    Selection { anchor: base + start, caret: base + end }
+}
+
+fn add(words: *Vec<String>, value: str, prefix: str) {
+    return while value.is_empty() or value.len() <= prefix.len() or not value.starts_with(prefix);
+    for i in 0usize..words.len() {
+        return while words[i].equals_str(value);
+    }
+    words.push(String.from_str(value));
+}
+
+-- Bound the popup and prefer the nearest preceding definitions. Scanning
+-- lines in widening rings avoids a second copy of a large document.
+fn collect(words: *Vec<String>, row: str, prefix: str) {
+    var start = 0usize;
+    for (offset, ch) in row.char_indices() {
+        if not ident(ch) {
+            let at = offset.as(usize);
+            add(words, interval(row, start, at), prefix);
+            return while words.len() >= 100usize;
+            start = row.ceil_char_boundary(offset + 1u64).as(usize);
+        }
+    }
+    add(words, interval(row, start, row.len()), prefix);
+}
+
+pub fn complete(ed: *Editor) -> Vec<String> {
+    let line = ed.cursor_line();
+    let first = ed.line_start(line).unwrap();
+    let span = prefix_span(ed);
+    let current = ed.line(line).unwrap();
+    let prefix = interval(current.as_str(), span.start() - first, span.end() - first);
+    var words = Vec<String>.new();
+    let limit = ed.line_count();
+    for offset in 0usize..limit.max(1usize) {
+        break while words.len() >= 100usize or (offset > line and line + offset >= limit);
+        if offset <= line {
+            let text = ed.line(line - offset).unwrap();
+            collect(words.ref, text.as_str(), prefix);
+        }
+        if offset != 0usize and line + offset < limit and words.len() < 100usize {
+            let text = ed.line(line + offset).unwrap();
+            collect(words.ref, text.as_str(), prefix);
+        }
+    }
+    words
+}
+
+pub fn accept(ed: *Editor, candidate: str) -> bool
+where
+    outcomes ed.edit_effect() and read(candidate)
+{
+    return false while candidate.is_empty();
+    let span = prefix_span(ed);
+    let source = ed.line(ed.cursor_line()).unwrap();
+    let first = ed.line_start(ed.cursor_line()).unwrap();
+    let prefix = interval(source.as_str(), span.start() - first, span.end() - first);
+    return false while candidate.len() <= prefix.len() or not candidate.starts_with(prefix);
+    splice(ed, span, candidate)
+}
+
+-- Flurry snippets use a single insertion point, inheriting the indentation
+-- of their line. No marker is ever stored in the document.
+fn template_for(trigger: str) -> ?str =
+    trigger match {
+        "fn" => "fn |name() -> void {\n    \n}",
+        "main" => "pub fn main() -> i32 {\n    |0i32\n}",
+        "struct" => "struct |Name {\n    \n}",
+        "test" => "test |name {\n    \n}",
+        "if" => "if |condition {\n    \n}",
+        "for" => "for i in 0usize..|count {\n    \n}",
+        "while" => "while |condition {\n    \n}",
+        "match" => "|value match {\n    _ => {},\n}",
+        "todo" => "-- TODO: |",
+        _ => null,
+    }
+
+fn snippet(ed: *Editor, name: str) -> String {
+    let row = ed.cursor_line();
+    let first = ed.line_start(row).unwrap();
+    let source = ed.line(row).unwrap();
+    let line = source.as_str();
+    var span = prefix_span(ed);
+    let word = interval(line, span.start() - first, span.end() - first);
+    let trigger = if name.is_empty() { word } else { name }
+    let body? = template_for(trigger) else { return String.from_str("Unknown snippet"); }
+    if word != trigger {
+        span = ed.selection();
+    }
+    let indent = interval(line, 0usize, line.len() - line.trim_ascii_start().len());
+    var text = String.new();
+    var caret = span.start();
+    for ch in body.chars() {
+        ch match {
+            '|' => {
+                caret += text.len();
+            },
+            '\n' => {
+                text.push_str(ed.line_ending());
+                text.push_str(indent);
+            },
+            _ => text.push_char(ch),
+        }
+    }
+    return String.from_str("Edit failed") while not splice(ed, span, text.as_str());
+    let _ = ed.move_to(caret, false);
+    std.fmt.format("Snippet {}", trigger)
+}

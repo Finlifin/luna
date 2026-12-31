@@ -1,0 +1,196 @@
+use change.{interval, splice}
+use silver_editor.{Editor, Selection}
+use std.prelude.*;
+use words.ident;
+
+fn word_at(text: str, pos: usize) -> bool {
+    let (ch, _)? = builtin.text.decode_utf8_char(text, pos.as(u64)) else { return false; }
+    ident(ch)
+}
+
+fn previous(text: str, pos: usize) -> usize = text.floor_char_boundary(pos.as(u64) - 1u64).as(usize);
+fn next(text: str, pos: usize) -> usize = text.ceil_char_boundary(pos.as(u64) + 1u64).as(usize);
+
+fn target(text: str, sel: Selection) -> Selection {
+    return sel while not sel.empty();
+    var start = sel.caret;
+    var end = start;
+    while start > 0usize and word_at(text, previous(text, start)) {
+        start = previous(text, start);
+    }
+    while end < text.len() and word_at(text, end) {
+        end = next(text, end);
+    }
+    Selection { anchor: start, caret: end }
+}
+
+fn whole(text: str, item: Selection) -> bool {
+    let a = item.start();
+    let b = item.end();
+    (a == 0usize or not word_at(text, previous(text, a))) and (b == text.len() or not word_at(text, b))
+}
+
+fn occurrences(ed: *Editor, skip: bool, replacement: str) -> String
+where
+    outcomes ed.edit_effect() and read(replacement)
+{
+    return String.from_str("Usage: MCReplaceAll <text>") while not skip and replacement.is_empty();
+    let source = ed.contents();
+    let text = source.as_str();
+    let item = target(text, ed.selection());
+    return String.from_str("No word at cursor") while item.empty();
+    let word = interval(text, item.start(), item.end());
+    let bounded = whole(text, item) and word_at(text, item.start()) and word_at(text, previous(text, item.end()));
+    var hits = Vec<Selection>.new();
+    var pos = 0usize;
+    while pos < text.len() {
+        let offset? = interval(text, pos, text.len()).find(word) else { break; }
+        let first = pos + offset.as(usize);
+        let hit = Selection { anchor: first, caret: first + word.len() }
+        pos = hit.end();
+        if not bounded or whole(text, hit) {
+            hits.push(hit);
+        }
+    }
+    return String.from_str("No hits") while hits.is_empty();
+    if skip {
+        var index = 0usize;
+        for i in 0usize..hits.len() {
+            if hits[i].start() >= item.end() {
+                index = i;
+                break;
+            }
+        }
+        let _ = ed.select(hits[index].start(), hits[index].end());
+        return std.fmt.format("Match {} of {}", index + 1usize, hits.len());
+    }
+    return String.from_str("No changes") while word == replacement;
+    ed.replace_ranges(hits.as_slice(), replacement)! {
+        _ => return String.from_str("Edit failed"),
+    }
+    std.fmt.format("{} replacements", hits.len())
+}
+
+fn toggle(word: str) -> ?String {
+    for pair in "true:false True:False TRUE:FALSE yes:no Yes:No YES:NO on:off On:Off ON:OFF enable:disable Enable:Disable ENABLE:DISABLE enabled:disabled Enabled:Disabled ENABLED:DISABLED and:or AND:OR pub:private let:var ==:!= <=:>= ===:!== &&:||"
+        .split_ascii_whitespace() {
+        let (a, b) = pair.split_once(":").unwrap();
+        return String.from_str(b) while a == word;
+        return String.from_str(a) while b == word;
+    }
+    null
+}
+
+-- Work directly in the written radix. This keeps padding, sign and
+-- letter case, including for literals wider than a machine integer.
+fn digit_step(token: str, down: bool) -> ?String {
+    let negative = token.starts_with("-");
+    let digits = token.strip_prefix("-").unwrap_or(token);
+    let hex = digits.starts_with("0x") or digits.starts_with("0X");
+    let prefix = if hex { 2usize } else { 0usize }
+    let values = interval(digits, prefix, digits.len());
+    return null while values.is_empty();
+    let alphabet = if hex { "0123456789abcdef" } else { "0123456789" }
+    var upper = false;
+    var zero = true;
+    var parts = Vec<usize>.new();
+    for ch in values.chars() {
+        if ch.is_ascii_uppercase() {
+            upper = true;
+        }
+        let n? = ch.to_digit(alphabet.len().as(u32)) else { return null; }
+        parts.push(n.as(usize));
+        if n != 0u32 {
+            zero = false;
+        }
+    }
+    let decrement = (down != negative) and not zero;
+    return String.from_str(token) while hex and zero and down;
+    var carry = true;
+    var i = parts.len();
+    while i > 0usize and carry {
+        i -= 1usize;
+        let n = parts[i].*;
+        if decrement {
+            carry = n == 0usize;
+            parts[i].* = if carry { alphabet.len() - 1usize } else { n - 1usize }
+        } else {
+            carry = n + 1usize == alphabet.len();
+            parts[i].* = if carry { 0usize } else { n + 1usize }
+        }
+    }
+    var out = String.new();
+    var result_zero = not carry;
+    for p in 0usize..parts.len() {
+        if parts[p].* != 0usize {
+            result_zero = false;
+        }
+    }
+    if (down and zero) or (negative and not zero and (down or not result_zero)) {
+        out.push_char('-');
+    }
+    out.push_str(interval(digits, 0usize, prefix));
+    if carry {
+        out.push_char('1');
+    }
+    let chars = if upper { "0123456789ABCDEF" } else { alphabet }
+    var start = 0usize;
+    if decrement and not hex and parts.len() > 1usize and parts[0usize].* == 0usize and not values.starts_with("0") {
+        start = 1usize;
+    }
+    for j in start..parts.len() {
+        let k = parts[j].*;
+        out.push_str(interval(chars, k, k + 1usize));
+    }
+    out
+}
+
+fn dial(ed: *Editor, down: bool) -> String {
+    let row = ed.cursor_line();
+    let start = ed.line_start(row).unwrap();
+    let source = ed.line(row).unwrap();
+    let text = source.as_str();
+    let col = ed.selection().caret - start;
+    var pos = 0usize;
+    while pos < text.len() {
+        let begin = pos;
+        let tail = interval(text, pos, text.len());
+        if tail.starts_with("===") or tail.starts_with("!==") {
+            pos += 3usize;
+        } else if
+            tail.starts_with("==")
+                or tail.starts_with("!=")
+                or tail.starts_with("<=")
+                or tail.starts_with(">=")
+                or tail.starts_with("&&")
+                or tail.starts_with("||")
+        {
+            pos += 2usize;
+        } else {
+            if tail.starts_with("-") and tail.len() > 1usize {
+                let (ch, _) = builtin.text.decode_utf8_char(tail, 1u64).unwrap();
+                if ch.is_ascii_digit() {
+                    pos += 1usize;
+                }
+            }
+            while pos < text.len() and word_at(text, pos) {
+                pos = next(text, pos);
+            }
+            if pos == begin {
+                pos = next(text, pos);
+                continue;
+            }
+        }
+        continue while pos <= col;
+        let token = interval(text, begin, pos);
+        let (ch, _) = builtin.text.decode_utf8_char(token, 0u64).unwrap();
+        let value = if ch.is_ascii_digit() or ch == '-' { digit_step(token, down) } else { toggle(token) }
+        let new_text? = value else { continue; }
+        return String.from_str("No changes") while new_text.equals_str(token);
+        let span = Selection { anchor: start + begin, caret: start + pos }
+        return String.from_str("Edit failed") while not splice(ed, span, new_text.as_str());
+        let _ = ed.move_to(start + begin, false);
+        return new_text;
+    }
+    String.from_str("No dial token")
+}

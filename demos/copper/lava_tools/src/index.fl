@@ -1,0 +1,223 @@
+use change.interval;
+use conflict;
+use silver_editor.Editor;
+use std.prelude.*;
+use words.ident;
+
+pub struct Outline {
+    pub names: Vec<String>,
+    pub lines: Vec<usize>,
+}
+
+impl Outline {
+    fn new() -> Self = Outline { names: Vec<String>.new(), lines: Vec<usize>.new() }
+
+    fn add(*self, row: usize, message: str) {
+        self.names.push(std.fmt.format("{}  {}", row + 1usize, message));
+        self.lines.push(row);
+    }
+
+    fn jump(*self, ed: *Editor, backward: bool) -> String {
+        return String.from_str("No entries") while self.lines.is_empty();
+        let current = ed.cursor_line();
+        let n = self.lines.len();
+        var index = if backward { n - 1usize } else { 0usize }
+        for i in 0usize..n {
+            let j = if backward { n - 1usize - i } else { i }
+            let row = self.lines[j].*;
+            if (backward and row < current) or (not backward and row > current) {
+                index = j;
+                break;
+            }
+        }
+        let _ = ed.move_to(ed.line_start(self.lines[index].*).unwrap(), false);
+        String.from_str(self.names[index].as_str())
+    }
+}
+
+fn tagged(word: str) -> bool =
+    word match {
+        "TODO" or "FIXME" or "HACK" or "NOTE" or "PERF" or "WARN" or "BUG" => true,
+        _ => false,
+    }
+
+fn todo(line: str) -> &line ?str {
+    var start = 0usize;
+    for (at, ch) in line.char_indices() {
+        if not ident(ch) {
+            if tagged(interval(line, start, at.as(usize))) {
+                return interval(line, start, line.len());
+            }
+            start = line.ceil_char_boundary(at + 1u64).as(usize);
+        }
+    }
+    let rest = interval(line, start, line.len());
+    if tagged(rest) { rest } else { null }
+}
+
+fn symbol(line: str) -> bool {
+    let text = line.trim_start();
+    return true while text.starts_with("# ") or text.starts_with("## ") or text.starts_with("### ");
+    for word in text.split_ascii_whitespace() {
+        word match {
+            "pub" or "private" or "unsafe" or "pure" or "comptime" or "inline" or "async" or "export" or "default" or "open" => {},
+            "fn"
+            or "struct"
+            or "enum"
+            or "typealias"
+            or "trait"
+            or "impl"
+            or "newtype"
+            or "const"
+            or "static"
+            or "effect"
+            or "test"
+            or "mod"
+            or "class"
+            or "interface"
+            or "func"
+            or "def"
+            or "function"
+            or "type" => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+pub fn outline(ed: *Editor, todos: bool) -> Outline {
+    var result = Outline.new();
+    for i in 0usize..ed.line_count() {
+        let source = ed.line(i).unwrap();
+        let line = source.as_str().trim();
+        if todos {
+            if todo(line) is tag? do {
+                result.add(i, tag);
+            }
+        } else if symbol(line) {
+            result.add(i, line);
+        }
+    }
+    result
+}
+
+struct Opening {
+    expected: char,
+    row: usize,
+}
+
+derive Clone, Copy for Opening;
+
+struct Scan {
+    stack: Vec<Opening>,
+    block: ?str = null,
+}
+
+impl Scan {
+    fn line(*self, list: *Outline, row: usize, text: str) {
+        if self.block.*.is_none() and conflict.marker(text) != conflict.Marker.content {
+            list.add(row, "ERROR  Unresolved merge conflict");
+            return;
+        }
+        let indent = interval(text, 0usize, text.len() - text.trim_ascii_start().len());
+        if indent.contains(" ") and indent.contains("\t") {
+            list.add(row, "WARN  Mixed tabs and spaces");
+        }
+        if text.len() > text.trim_ascii_end().len() {
+            list.add(row, "WARN  Trailing whitespace");
+        }
+        var quote_mark: ?char = null;
+        var escaped = false;
+        var skip = false;
+        for (n, ch) in text.char_indices() {
+            if skip {
+                skip = false;
+                continue;
+            }
+            let rest = text.slice(n, text.byte_length()).unwrap();
+            if self.block.* is end? do {
+                if rest.starts_with(end) {
+                    self.block.* = null;
+                    skip = true;
+                }
+                continue;
+            }
+            if quote_mark is q? do {
+                if not escaped and q == ch {
+                    quote_mark = null;
+                }
+                escaped = not escaped and ch == '\\';
+                continue;
+            }
+            break while rest.starts_with("--") or rest.starts_with("//");
+            if rest.starts_with("{-") or rest.starts_with("/*") {
+                self.block.* = if ch == '{' { "-}" } else { "*/" }
+                skip = true;
+                continue;
+            }
+            ch match {
+                '"' or '\x{27}' or '\x{60}' => {
+                    quote_mark = ch;
+                },
+                '(' => self.stack.push(Opening { expected: ')', row: row }),
+                '[' => self.stack.push(Opening { expected: ']', row: row }),
+                '{' => self.stack.push(Opening { expected: '}', row: row }),
+                ')' or ']' or '}' => {
+                    let top = self.stack.pop();
+                    if top.is_none() or top.unwrap().expected != ch {
+                        list.add(row, "ERROR  Mismatched closing delimiter");
+                    }
+                },
+                _ => {},
+            }
+            break while list.names.len() >= 2000usize;
+        }
+        if quote_mark == '"' {
+            list.add(row, "ERROR  Unclosed string");
+        }
+    }
+}
+
+pub fn trouble(ed: *Editor) -> Outline {
+    var list = Outline.new();
+    var scan = Scan { stack: Vec<Opening>.new() }
+    for i in 0usize..ed.line_count() {
+        let source = ed.line(i).unwrap();
+        scan.line(list.ref, i, source.as_str());
+        break while list.names.len() >= 2000usize;
+    }
+    if scan.block.is_some() {
+        list.add(ed.line_count().saturating_sub(1usize), "ERROR  Unclosed block comment");
+    }
+    return list while scan.stack.is_empty();
+    -- Merge unmatched opening delimiters into source order.
+    var result = Outline.new();
+    var next = 0usize;
+    for i in 0usize..scan.stack.len() {
+        let item = scan.stack[i].*;
+        while next < list.lines.len() and list.lines[next].* <= item.row {
+            result.names.push(String.from_str(list.names[next].as_str()));
+            result.lines.push(list.lines[next].*);
+            next += 1usize;
+        }
+        result.add(item.row, "ERROR  Unclosed delimiter");
+        return result while result.names.len() >= 2000usize;
+    }
+    for i in next..list.names.len() {
+        result.names.push(String.from_str(list.names[i].as_str()));
+        result.lines.push(list.lines[i].*);
+    }
+    result
+}
+
+fn hunk(ed: *Editor, backward: bool) -> String {
+    var headers = Outline.new();
+    for row in 0usize..ed.line_count() {
+        let source = ed.line(row).unwrap();
+        let line = source.as_str();
+        if line.starts_with("@@ -") and line.contains(" +") and line.contains(" @@") {
+            headers.add(row, line);
+        }
+    }
+    headers.jump(ed, backward)
+}

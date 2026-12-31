@@ -1,0 +1,49 @@
+use change.{lines, move_lines}
+use conflict.resolve;
+use index.{hunk, outline, trouble}
+use search.substitute;
+use silver_editor.{Editor, LineEdit}
+use std.prelude.*;
+use structure.treesj;
+use surround.surround;
+use tokens.{dial, occurrences}
+use words.snippet;
+
+fn modify_lines(ed: *Editor, action: LineEdit) -> String {
+    ed.edit_lines(action)! {
+        _ => return String.from_str("Edit failed"),
+    }
+    String.from_str("Lines edited")
+}
+
+pub fn command(ed: *Editor, command: str) -> ?String
+where
+    outcomes ed.edit_effect() and io_effect() and kill(ed.display_buffer()) and read(command)
+{
+    if substitute(ed, command) is msg? do {
+        return msg;
+    }
+    if resolve(ed, command) is msg? do {
+        return msg;
+    }
+    let (cmd, arg) = command.split_once(" ").unwrap_or((command, ""));
+    cmd match {
+        "DialIncrement" or "DialDecrement" => dial(ed, cmd == "DialDecrement"),
+        "MCSkip" => occurrences(ed, true, ""),
+        "MCReplaceAll" => occurrences(ed, false, arg),
+        "MoveLineUp" or "MoveLineDown" => move_lines(ed, cmd == "MoveLineUp"),
+        "DiffNextHunk" or "DiffPrevHunk" => hunk(ed, cmd == "DiffPrevHunk"),
+        "TSJToggle" or "TSJSplit" or "TSJJoin" => treesj(ed, cmd),
+        "sort" or "sort!" or "trim" => lines(ed, cmd),
+        "Indent" or ">" => modify_lines(ed, .indent),
+        "Outdent" or "<" => modify_lines(ed, .outdent),
+        "Comment" or "comment-toggle-line" or "comment-toggle-visual" => modify_lines(ed, .toggle_comment),
+        "Duplicate" => modify_lines(ed, .duplicate),
+        "Surround" or "SurroundDelete" or "SurroundChange" => surround(ed, cmd, arg),
+        "Snippet" or "SnippetExpand" or "snippet-expand-or-jump" => snippet(ed, arg),
+        "todo-next" or "todo-prev" => outline(ed, true).jump(ed, cmd == "todo-prev"),
+        "aerial-next-symbol" or "aerial-prev-symbol" => outline(ed, false).jump(ed, cmd == "aerial-prev-symbol"),
+        "trouble-next" or "trouble-prev" => trouble(ed).jump(ed, cmd == "trouble-prev"),
+        _ => null,
+    }
+}

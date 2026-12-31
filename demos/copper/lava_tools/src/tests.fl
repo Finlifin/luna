@@ -1,0 +1,209 @@
+use commands.command;
+use conflict;
+use index;
+use search;
+use silver_editor.Editor;
+use std.prelude.*;
+use words;
+
+test substitute_all {
+    var ed = Editor.new("hello hello\nhello\n");
+    assert(search.substitute(ed.ref, "%s/hello/world/g").unwrap().equals_str("3 substitutions"));
+    assert(ed.contents().equals_str("world world\nworld\n"));
+    assert(ed.undo() and not ed.dirty());
+}
+
+test completion {
+    var ed = Editor.new("alpha alpha alpine\nal");
+    ed.navigate(.last);
+    let candidates = words.complete(ed.ref);
+    assert(candidates.len() == 2usize);
+    assert(words.accept(ed.ref, "alpha") and ed.contents().equals_str("alpha alpha alpine\nalpha"));
+    assert(ed.undo() and ed.contents().equals_str("alpha alpha alpine\nal"));
+}
+
+test scanner {
+    var ed = Editor.new("pub fn first() {}\n-- TODOS, TODO: fix\n  struct Foo {}\n-- BUG");
+    let names = index.outline(ed.ref, false);
+    let marks = index.outline(ed.ref, true);
+    assert(names.lines.len() == 2usize and names.lines[1usize].* == 2usize);
+    assert(marks.lines.len() == 2usize and marks.names[0usize].contains("TODO: fix"));
+}
+
+test conflict_and_diagnostics {
+    var ed = Editor.new("foo\n<<<<<<< HEAD\nmine\n||||||| base\nbase\n=======\ntheirs\n>>>>>>> branch\nend");
+    assert(conflict.resolve(ed.ref, "GitConflictNextConflict").is_some());
+    assert(ed.cursor_line() == 1usize);
+    assert(conflict.resolve(ed.ref, "GitConflictChooseBoth").is_some());
+    assert(ed.contents().equals_str("foo\nmine\ntheirs\nend") and ed.undo());
+}
+
+test scan_diagnostics {
+    var ed = Editor.new("-- (\n{\n\"(\"\n{- ( -}\n\t  x \n<<<<<<< HEAD\n");
+    let list = index.trouble(ed.ref);
+    assert(list.lines.len() == 4usize);
+    assert(list.lines[0usize].* == 1usize and list.lines[3usize].* == 5usize);
+}
+
+test line_edits {
+    var ed = Editor.new("b \r\na\r\n");
+    assert(command(ed.ref, "trim").is_some());
+    assert(ed.contents().equals_str("b\r\na\r\n"));
+    assert(command(ed.ref, "sort").is_some());
+    assert(ed.contents().equals_str("a\r\nb\r\n"));
+    assert(command(ed.ref, "Comment").is_some());
+    assert(ed.contents().equals_str("-- a\r\nb\r\n"));
+    assert(command(ed.ref, "Indent").is_some());
+    assert(ed.contents().equals_str("    -- a\r\nb\r\n"));
+    assert(command(ed.ref, "Outdent").is_some() and ed.contents().equals_str("-- a\r\nb\r\n"));
+}
+
+test snippet_and_jump {
+    var ed = Editor.new("    main\n-- TODO: done");
+    ed.navigate(.end);
+    assert(command(ed.ref, "SnippetExpand").is_some());
+    assert(ed.contents().equals_str("    pub fn main() -> i32 {\n        0i32\n    }\n-- TODO: done"));
+    assert(ed.position().column == 8usize and ed.cursor_line() == 1usize);
+    assert(command(ed.ref, "todo-next").is_some() and ed.cursor_line() == 3usize);
+    assert(command(ed.ref, "aerial-prev-symbol").is_some() and ed.cursor_line() == 0usize);
+}
+
+test pair_editing {
+    var ed = Editor.new("  copper  \n次");
+    assert(command(ed.ref, "Surround (").is_some() and ed.contents().equals_str("  ( copper )  \n次"));
+    assert(command(ed.ref, "SurroundChange (]").is_some() and ed.contents().equals_str("  [copper]  \n次"));
+    assert(command(ed.ref, "SurroundDelete ]").is_some() and ed.contents().equals_str("  copper  \n次"));
+    assert(ed.undo() and ed.contents().equals_str("  [copper]  \n次"));
+    var nested = Editor.new("outer(inner(中文))");
+    assert(nested.move_to(12usize, false));
+    assert(command(nested.ref, "SurroundDelete b").is_some() and nested.contents().equals_str("outer(inner中文)"));
+}
+
+test substitute_scopes {
+    var ed = Editor.new("foo/one foo/two\r\nfoo/three\r\n");
+    assert(command(ed.ref, "s/foo\\/([a-z]+)/\\1/").unwrap().equals_str("1 substitutions"));
+    assert(ed.contents().equals_str("one foo/two\r\nfoo/three\r\n"));
+    assert(command(ed.ref, "%s#foo/#前#").is_some());
+    assert(ed.contents().equals_str("one 前two\r\n前three\r\n"));
+    assert(command(ed.ref, "%s/^/>> /g").is_some());
+    assert(ed.contents().equals_str(">> one 前two\r\n>> 前three\r\n"));
+    let revision = ed.revision();
+    assert(command(ed.ref, "%s/[bad/x/").unwrap().equals_str("Invalid regular expression"));
+    assert(command(ed.ref, "%s/foo/bar/x").unwrap().equals_str("Unsupported flags"));
+    assert(ed.revision() == revision);
+    assert(command(ed.ref, "split").is_none());
+}
+
+test rejected_and_noop_commands {
+    var ed = Editor.new("<<<<<<< HEAD\nbad\n>>>>>>> branch");
+    assert(command(ed.ref, "GitConflictChooseNone").unwrap().equals_str("No matching conflict"));
+    assert(command(ed.ref, "SurroundDelete ]").unwrap().equals_str("No enclosing pair"));
+    assert(command(ed.ref, "Snippet unknown").unwrap().equals_str("Unknown snippet"));
+    assert(command(ed.ref, "trim").unwrap().equals_str("No changes"));
+    assert(not ed.dirty());
+}
+
+test selected_lines {
+    var ed = Editor.new("first\nb\na\nlast");
+    assert(ed.select(10usize, 6usize));
+    assert(command(ed.ref, "sort").is_some());
+    assert(ed.contents().equals_str("first\na\nb\nlast"));
+    assert(ed.undo() and ed.selection().anchor == 10usize and ed.selection().caret == 6usize);
+    assert(command(ed.ref, "Surround ]").is_some() and ed.contents().equals_str("first\n[b\na\n]last"));
+}
+
+test explicit_range {
+    var ed = Editor.new("FOO\nFoO foo\nfOo");
+    assert(command(ed.ref, "2,\$substitute/foo/(&)/gi").is_some());
+    assert(ed.contents().equals_str("FOO\n(FoO) (foo)\n(fOo)"));
+    assert(ed.undo() and ed.contents().equals_str("FOO\nFoO foo\nfOo"));
+    assert(command(ed.ref, "3,1s/FOO/bad/").is_none() and not ed.dirty());
+}
+
+test empty_and_utf8 {
+    var blank = Editor.new("");
+    assert(command(blank.ref, "s/^/Hello/").is_some() and blank.contents().equals_str("Hello"));
+    var ed = Editor.new("foo\n中文\nbar");
+    ed.navigate(.down);
+    assert(command(ed.ref, "s/文/字/").is_some() and ed.contents().equals_str("foo\n中字\nbar"));
+    assert(ed.cursor_line() == 1usize and ed.undo() and not ed.dirty());
+}
+
+test treesj {
+    var ed = Editor.new("  f(\"x,y\", [0, 1], 世界)");
+    assert(command(ed.ref, "TSJToggle").is_some());
+    assert(ed.contents().equals_str("  f(\n      \"x,y\",\n      [0, 1],\n      世界\n  )"));
+    assert(command(ed.ref, "TSJJoin").is_some());
+    assert(ed.contents().equals_str("  f(\"x,y\", [0, 1], 世界)"));
+}
+
+test moving_lines {
+    var ed = Editor.new("α\r\nb\r\nlast");
+    let _ = ed.move_to(4usize, false);
+    assert(command(ed.ref, "MoveLineDown").is_some());
+    assert(ed.contents().equals_str("α\r\nlast\r\nb"));
+    assert(ed.cursor_line() == 2usize);
+    assert(command(ed.ref, "MoveLineUp").is_some());
+    assert(ed.contents().equals_str("α\r\nb\r\nlast"));
+}
+
+test diff_navigation {
+    var ed = Editor.new("--- file\n@@ -1 +1 @@\n-x\n+y\n@@ -4 +4 @@\n");
+    assert(command(ed.ref, "DiffPrevHunk").is_some() and ed.cursor_line() == 4usize);
+    assert(command(ed.ref, "DiffNextHunk").is_some() and ed.cursor_line() == 1usize);
+}
+
+test occurrences {
+    var ed = Editor.new("多 多个 多");
+    assert(command(ed.ref, "MCSkip").is_some() and ed.selection().start() == 11usize);
+    assert(command(ed.ref, "MCReplaceAll abc").is_some() and ed.contents().equals_str("abc 多个 abc"));
+    assert(ed.undo() and not ed.dirty() and ed.contents().equals_str("多 多个 多"));
+}
+
+test dial {
+    var ed = Editor.new("a = 0xAF");
+    assert(command(ed.ref, "DialIncrement").is_some() and ed.contents().equals_str("a = 0xB0"));
+    var sign = Editor.new("0");
+    assert(command(sign.ref, "DialDecrement").is_some() and sign.contents().equals_str("-1"));
+    assert(command(sign.ref, "DialIncrement").is_some() and sign.contents().equals_str("0"));
+    var flag = Editor.new("false");
+    assert(command(flag.ref, "DialIncrement").is_some() and flag.contents().equals_str("true"));
+}
+
+test signed_dial_and_width {
+    var ed = Editor.new("-10 009");
+    assert(command(ed.ref, "DialIncrement").is_some() and ed.contents().equals_str("-9 009"));
+}
+
+test dial_decrement {
+    var ed = Editor.new("-9 009");
+    assert(command(ed.ref, "DialDecrement").is_some() and ed.contents().equals_str("-10 009"));
+}
+
+test dial_padding {
+    var ed = Editor.new("-10 009");
+    let _ = ed.move_to(4usize, false);
+    assert(command(ed.ref, "DialIncrement").is_some() and ed.contents().equals_str("-10 010"));
+}
+
+test dial_huge {
+    var huge = Editor.new("999999999999999999999999999999");
+    assert(command(huge.ref, "DialIncrement").is_some() and huge.contents().equals_str("1000000000000000000000000000000"));
+}
+
+test tool_safety {
+    var ed = Editor.new("data(a, -- keep\n b)");
+    assert(command(ed.ref, "TSJJoin").is_some() and not ed.dirty());
+    assert(command(ed.ref, "MoveLineUp").is_some() and not ed.dirty());
+    assert(command(ed.ref, "MCReplaceAll").is_some() and not ed.dirty());
+    var malformed = Editor.new("f([a, b))");
+    assert(command(malformed.ref, "TSJToggle").is_some() and not malformed.dirty());
+}
+
+test move_block {
+    var ed = Editor.new("a\nb\nc\nd\n");
+    let _ = ed.select(6usize, 2usize);
+    assert(command(ed.ref, "MoveLineUp").is_some());
+    assert(ed.contents().equals_str("b\nc\na\nd\n") and ed.selected().equals_str("b\nc\n"));
+    assert(ed.undo() and not ed.dirty() and ed.selection().caret == 2usize);
+}
