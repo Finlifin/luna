@@ -66,6 +66,7 @@ pub struct Picker {
     open_paths: Vec<String> = Vec<String>.new(),
     ring: Vec<String> = Vec<String>.new(),
     moving: bool = false,
+    parent_index: usize = 0usize,
     siblings: Vec<Item> = Vec<Item>.new(),
     cached: ?usize = null,
     preview: Vec<String> = Vec<String>.new(),
@@ -102,6 +103,7 @@ impl Picker {
 
     pub fn new() -> Self = Picker { mode: .list }
 
+    pub fn is_directory(*self) -> bool = self.mode.* == Mode.directory;
     pub fn query(*self) -> &self str = self.line.text.as_str();
     pub fn count(*self) -> usize = self.hits.len();
 
@@ -220,6 +222,13 @@ impl Picker {
             }
             self.siblings.* = children(parent(path), self.hidden.*, false, 0usize, LIMIT)! {
                 _ => Vec<Item>.new(),
+            }
+            self.parent_index.* = 0usize;
+            for i in 0usize..self.siblings.len() {
+                if self.siblings[i].path.equals_str(path) {
+                    self.parent_index.* = i;
+                    break;
+                }
             }
         }
         self.refresh();

@@ -274,13 +274,7 @@ impl:paint Picker {
 
     fn show_parent(*self, screen: *Screen, area: Rect, theme: Theme) {
         let body = frame(screen, area, " Parent ", theme);
-        var center = 0usize;
-        for i in 0usize..self.siblings.len() {
-            if self.siblings[i].path.equals_str(self.root.as_str()) {
-                center = i;
-                break;
-            }
-        }
+        let center = self.parent_index.*;
         let win = VirtualWindow.new(self.siblings.len(), body.h, center.saturating_sub(body.h / 2usize));
         for i in win.first..win.end() {
             let y = body.y + i - win.first;
@@ -311,7 +305,11 @@ impl:paint Picker {
         }
         let tree = self.mode.* == Mode.tree;
         for i in win.first..win.end() {
-            let item = self.items.get_ref(self.hits[i].index.*).unwrap();
+            let index = self.hits[i].index.*;
+            if self.is_directory() {
+                self.items[index].measure();
+            }
+            let item = self.items.get_ref(index).unwrap();
             let y = body.y + i - win.first;
             let query = if self.operation.* == Operation.idle { self.line.text.as_str().trim() } else { "" }
             row(screen, Rect.new(body.x, y, body.w, 1usize), item, i == self.cursor.*, tree, theme, query, self.mode.* == Mode.grep);

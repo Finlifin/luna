@@ -62,6 +62,19 @@ test editor_syntax_viewport_cursor_and_status {
     assert(not screen.plain().as_str().contains("树"));
 }
 
+test compact_pane_retains_cursor_and_syntax {
+    var ed = Editor.new("let x = 42;\n");
+    let p = Palette.at(0usize);
+    let left = gutter(ed.ref);
+    let rect = Rect.new(0usize, 0usize, 90usize, 4usize);
+    var screen = Screen.new(rect.w, rect.h, p.base);
+    pane(screen.ref, rect, p, ed.ref, "test.fl", "NORMAL", true, 0usize, 0usize, .cursor_line_background = false);
+    assert(screen.style_at(left, 0usize).unwrap().bg == p.normal);
+    assert(screen.style_at(left + 1usize, 0usize).unwrap().fg == p.keyword);
+    assert(screen.style_at(left + 1usize, 0usize).unwrap().bg == p.base.bg);
+    assert(screen.style_at(89usize, 0usize).unwrap().bg == p.base.bg);
+}
+
 test editor_block_inclusive_selection_across_multibyte_lines {
     var ed = Editor.new("abcde\n树cde\nabcde");
     let rect = Rect.new(0usize, 0usize, 44usize, 4usize);

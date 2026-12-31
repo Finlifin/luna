@@ -277,7 +277,7 @@ impl Application for Lava {
         if not self.headless.* and self.lsp.running.* and self.ws.active().editing.editor.revision() != revision {
             frame.clock.debounce(frame.now.*, 180u64, 7u8);
         }
-        if before != self.panel.* and not self.headless.* {
+        if before != self.panel.* and not self.headless.* and not self.compact_output.* and not (self.panel.* == Panel.files and self.picker.is_directory()) {
             frame.clock.animate(frame.now.*, 96u64, 3u8);
         }
         if not self.echo.is_empty() {

@@ -19,6 +19,22 @@ struct Item {
     size: u64 = 0u64,
 }
 
+impl Item {
+    -- d_type gives us the kind for free on most Linux filesystems. Sizes
+    -- are only needed for visible file rows or an explicit size sort.
+    fn measure(*self) {
+        return while self.folder.* or not self.annotation.is_empty();
+        let info = std.fs.symlink_metadata(self.path.as_str())! {
+            _ => {
+                self.annotation.* = String.from_str("?");
+                return;
+            },
+        }
+        self.size.* = info.len();
+        self.annotation.* = badge(info.len());
+    }
+}
+
 fn absolute(path: str) -> String {
     let full = if Path.new(path).is_absolute() {
         String.from_str(path)
@@ -68,10 +84,8 @@ fn children(path: str, hidden: bool, recursive: bool, depth: usize, limit: usize
         continue while entry.is_symlink() or not hidden and name.starts_with(".");
         continue while recursive and ignored(name);
         let full = Path.new(path).join(name);
-        -- Directory entries usually carry d_type on Linux. A recursive
-        -- index needs no stat until a regular file is actually opened.
-        if recursive and (entry.is_dir() or entry.is_file()) {
-            items.push(Item { path: full.into_string(), label: String.from_str(name), folder: entry.is_dir() });
+        if entry.is_dir() or entry.is_file() {
+            items.push(Item { path: full.into_string(), label: String.from_str(name), folder: entry.is_dir(), depth: depth });
             continue;
         }
         let info = std.fs.symlink_metadata(full.as_str())! {
@@ -194,7 +208,12 @@ fn suffix_cmp(a: *Item, b: *Item) -> Order {
 
 fn sort(items: *Vec<Item>, key: char, descending: bool) {
     when {
-        key == 's' => items.as_slice().sort_unstable_by(size_cmp),
+        key == 's' => {
+            for i in 0usize..items.len() {
+                items[i].measure();
+            }
+            items.as_slice().sort_unstable_by(size_cmp);
+        },
         key == 'e' => items.as_slice().sort_unstable_by(suffix_cmp),
         else => items.as_slice().sort_unstable_by(less),
     }

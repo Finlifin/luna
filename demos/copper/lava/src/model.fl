@@ -44,7 +44,21 @@ struct Offset {
 
 derive Clone, Copy for Offset;
 
+fn low_bandwidth() -> bool {
+    if std.env.env_var("LAVA_LOW_BANDWIDTH") is setting! do {
+        return setting.equals_str("1");
+    }
+    if std.env.env_var("SSH_TTY") is tty! do {
+        return true while not tty.is_empty();
+    }
+    if std.env.env_var("SSH_CONNECTION") is connection! do {
+        return not connection.is_empty();
+    }
+    false
+}
+
 struct Lava {
+    compact_output: bool = false,
     root: String,
     ws: Workspace,
     registry: Kernel,
@@ -121,6 +135,7 @@ impl Lava {
             tree: Picker.new(),
             shell: Terminals.new(),
             prompt: persistence.prompt(persist),
+            compact_output: not headless and low_bandwidth(),
             headless: headless,
             persist: persist,
             theme: State<usize>.new(initial, 1u8),

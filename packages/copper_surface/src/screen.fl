@@ -1,4 +1,4 @@
-use ansi.{csi, position, set_style}
+use ansi.{change_style, csi, position, set_style}
 use clusters.cluster;
 use geometry.{Rect, Style}
 use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
@@ -295,7 +295,12 @@ impl Screen<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
                     position(out, x, y)!;
                     positioned = true;
                 }
-                if current.is_none() or current.unwrap() != cell.style {
+                if current is old? do {
+                    if old != cell.style {
+                        change_style(out, old, cell.style)!;
+                        current = cell.style;
+                    }
+                } else {
                     set_style(out, cell.style)!;
                     current = cell.style;
                 }
