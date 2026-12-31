@@ -76,13 +76,7 @@ pub enum BinaryOp {
     or_op,
 }
 
-derive Copy, Eq for BinaryOp;
-
-impl Clone for BinaryOp {
-    fn clone(*self) -> Self {
-        self.*
-    }
-}
+derive Copy, Clone, Eq for BinaryOp;
 
 pub enum ExprNode {
     int_lit(i64, Span),
@@ -96,13 +90,7 @@ pub enum ExprNode {
     error_node(Span),
 }
 
-derive Copy for ExprNode;
-
-impl Clone for ExprNode {
-    fn clone(*self) -> Self {
-        self.*
-    }
-}
+derive Copy, Clone for ExprNode;
 
 impl ExprNode {
     pub pure fn span(self) -> Span {

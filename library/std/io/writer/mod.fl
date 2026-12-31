@@ -20,7 +20,7 @@ pub unsafe fn write_all_raw_handle(handle: i64, addr: usize, count: usize) -> !I
 }
 
 pub fn write_all_str_handle(handle: i64, text: str) -> !IoErr void {
-    let len = builtin.compiler.str_byte_length(text).as(usize);
+    let len = text.byte_length().as(usize);
     return while len == 0usize;
     unsafe { write_all_raw_handle(handle, str_data_addr(text), len) }
 }

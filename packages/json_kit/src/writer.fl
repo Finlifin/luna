@@ -402,7 +402,7 @@ impl JsonRawSink {
                 let v = u8x64.load_masked_addr(src.addr(), Mask<64>.first_n(len), u8x64.splat(32u8));
                 cur.* = 34;
                 v.store_unaligned_addr(cur.padding_add(1).addr());
-                let active = JsonEscapePolicy.as(ByteEscapePolicy).mask_u8x64(v).to_bitmask();
+                let active = JsonEscapePolicy.as(ByteEscapePolicy).mask_simd(v).to_bitmask();
                 if active == 0 {
                     cur.padding_add(1usize.wrapping_add(len)).* = 34;
                     self.advance(len.wrapping_add(2));

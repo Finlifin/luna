@@ -32,8 +32,8 @@ pub pure fn is_separator(byte: u8) -> bool {
     inline if build.target.is_windows() { byte == SLASH or byte == BACKSLASH } else { byte == SLASH }
 }
 
-pure fn trim_trailing_seps(s: str) -> u64 {
-    var end = builtin.compiler.str_byte_length(s);
+pure fn trim_trailing_seps_to(s: str, limit: u64) -> u64 {
+    var end = limit;
     while end > 1u64 {
         let b? = s.byte(end - 1u64) else { break; }
         break while not is_separator(b);
@@ -41,6 +41,8 @@ pure fn trim_trailing_seps(s: str) -> u64 {
     }
     end
 }
+
+pure fn trim_trailing_seps(s: str) -> u64 = trim_trailing_seps_to(s, s.byte_length());
 
 pure fn rfind_sep(s: str, limit: u64) -> ?u64 {
     var i = limit;
@@ -66,8 +68,8 @@ pub pure comptime fn ct_is_separator(byte: u8) -> bool {
     if build.target.is_windows() { byte == SLASH or byte == BACKSLASH } else { byte == SLASH }
 }
 
-pure comptime fn ct_trim_trailing_seps(s: str) -> u64 {
-    var end = s.as(ComptimeTextBytes).byte_length();
+pure comptime fn ct_trim_trailing_seps_to(s: str, limit: u64) -> u64 {
+    var end = limit;
     while end > 1u64 {
         let b? = s.as(ComptimeTextBytes).byte(end - 1u64) else { break; }
         break while not ct_is_separator(b);
@@ -75,6 +77,8 @@ pure comptime fn ct_trim_trailing_seps(s: str) -> u64 {
     }
     end
 }
+
+pure comptime fn ct_trim_trailing_seps(s: str) -> u64 = ct_trim_trailing_seps_to(s, s.as(ComptimeTextBytes).byte_length());
 
 pure comptime fn ct_rfind_sep(s: str, limit: u64) -> ?u64 {
     var i = limit;
@@ -112,15 +116,7 @@ impl AsCell for OsPathBytes {
     }
 }
 
-impl Clone for OsPathBytes {
-    spec fn clone_view(*self) -> MemoryView {
-        self.*
-    }
-
-    fn clone(*self) -> Self = OsPathBytes { bytes: self.bytes.* }
-}
-
-impl Copy for OsPathBytes {}
+derive Clone, Copy for OsPathBytes;
 
 impl Eq for OsPathBytes {
     fn eq(*self, other: *Self) -> bool
@@ -311,22 +307,12 @@ impl AsCell for ComponentsIter {
     }
 }
 
-impl Clone for ComponentsIter {
-    spec fn clone_view(*self) -> MemoryView {
-        self.*
-    }
-
-    fn clone(*self) -> Self {
-        ComponentsIter { raw: self.raw.*, idx: self.idx.*, started: self.started.*, emitted_any: self.emitted_any.* }
-    }
-}
-
-impl Copy for ComponentsIter {}
+derive Clone, Copy for ComponentsIter;
 
 impl ComponentsIter {
     pub fn step(*self) -> &self.* ?Component {
         let s = self.raw.*;
-        let total = builtin.compiler.str_byte_length(s);
+        let total = s.byte_length();
         return null while total == 0u64;
         var idx = self.idx.*;
         if not self.started.* {
@@ -455,15 +441,15 @@ impl ConcatPatternView for Path {
     fn concat_pattern_view_strip_prefix(*self, part: str) -> &self.* ?Path {
         let s = self.*.raw;
         return null while not s.starts_with(part);
-        let rest? = s.slice(builtin.compiler.str_byte_length(part), builtin.compiler.str_byte_length(s)) else { return null; }
+        let rest? = s.slice(part.byte_length(), s.byte_length()) else { return null; }
         Path { raw: rest }
     }
 
     fn concat_pattern_view_strip_suffix(*self, part: str) -> &self.* ?Path {
         let s = self.*.raw;
         return null while not s.ends_with(part);
-        let total = builtin.compiler.str_byte_length(s);
-        let plen = builtin.compiler.str_byte_length(part);
+        let total = s.byte_length();
+        let plen = part.byte_length();
         return null while plen > total;
         let rest? = s.slice(0u64, total - plen) else { return null; }
         Path { raw: rest }
@@ -553,12 +539,7 @@ comptime impl ComptimePath for Path {
             let root? = self.raw.as(ComptimeTextBytes).slice(0u64, 1u64) else { return null; }
             return Path { raw: root }
         }
-        var parent_end = sep_pos;
-        while parent_end > 1u64 {
-            let prev? = self.raw.as(ComptimeTextBytes).byte(parent_end - 1u64) else { break; }
-            break while not ct_is_separator(prev);
-            parent_end -= 1u64;
-        }
+        let parent_end = ct_trim_trailing_seps_to(self.raw, sep_pos);
         let sliced? = self.raw.as(ComptimeTextBytes).slice(0u64, parent_end) else { return null; }
         Path { raw: sliced }
     }
@@ -624,7 +605,7 @@ impl Path {
 
     pub fn as_os_path_bytes(self) -> &self OsPathBytes = OsPathBytes.from_str(self.raw);
 
-    pub pure fn len(self) -> u64 = builtin.compiler.str_byte_length(self.raw);
+    pub pure fn len(self) -> u64 = self.raw.byte_length();
 
     pub pure fn is_empty(self) -> bool = self.len() == 0u64;
 
@@ -668,19 +649,14 @@ impl Path {
             let root? = self.raw.slice(0u64, 1u64) else { return null; }
             return Path { raw: root }
         }
-        var parent_end = sep_pos;
-        while parent_end > 1u64 {
-            let prev? = self.raw.byte(parent_end - 1u64) else { break; }
-            break while not is_separator(prev);
-            parent_end -= 1u64;
-        }
+        let parent_end = trim_trailing_seps_to(self.raw, sep_pos);
         let sliced? = self.raw.slice(0u64, parent_end) else { return null; }
         Path { raw: sliced }
     }
 
     pub pure fn extension(self) -> &self ?str {
         let name? = self.file_name() else { return null; }
-        let nlen = builtin.compiler.str_byte_length(name);
+        let nlen = name.byte_length();
         let dot_pos? = rfind_byte(name, nlen, DOT) else { return null; }
         return null while dot_pos == 0u64 or dot_pos + 1u64 >= nlen;
         name.slice(dot_pos + 1u64, nlen)
@@ -688,7 +664,7 @@ impl Path {
 
     pub pure fn file_stem(self) -> &self ?str {
         let name? = self.file_name() else { return null; }
-        let nlen = builtin.compiler.str_byte_length(name);
+        let nlen = name.byte_length();
         let dot_pos? = rfind_byte(name, nlen, DOT) else { return name; }
         return name while dot_pos == 0u64;
         name.slice(0u64, dot_pos)
@@ -699,8 +675,8 @@ impl Path {
     pub pure fn ends_with(self, suffix: str) -> bool = self.raw.ends_with(suffix);
 
     pub pure fn strip_prefix(self, prefix: str) -> &self ?Path {
-        let plen = builtin.compiler.str_byte_length(prefix);
-        let total = builtin.compiler.str_byte_length(self.raw);
+        let plen = prefix.byte_length();
+        let total = self.raw.byte_length();
         return null while not self.raw.starts_with(prefix);
         return Path { raw: "" } while plen == total;
         let last_was_sep = if plen > 0u64 {
@@ -760,7 +736,7 @@ where use mem.allocator.alloc_params
 fn push_alloc(buf: *String<.A = A, .allocator = a>, part: str) -> !AllocErr void
 where use mem.allocator.alloc_binding as { alloc = a }
 {
-    let plen = builtin.compiler.str_byte_length(part);
+    let plen = part.byte_length();
     return while plen == 0u64;
     let part_abs = part.byte(0u64) match {
         b? => is_separator(b),
@@ -797,7 +773,7 @@ where use mem.allocator.alloc_binding as { alloc = a }
 fn normalize_alloc(raw: str) -> !AllocErr PathBuf<.A = A, .allocator = a>
 where use mem.allocator.alloc_binding as { alloc = a }
 {
-    let total = builtin.compiler.str_byte_length(raw);
+    let total = raw.byte_length();
     if total == 0u64 {
         return PathBuf<.A = A, .allocator = a> { inner: String<.A = A, .allocator = a>.new() }
     }
@@ -1032,7 +1008,7 @@ where use mem.allocator.alloc_binding
             prefix? => out.try_push_str(prefix)!,
             null => {},
         }
-        let ext_len = builtin.compiler.str_byte_length(ext);
+        let ext_len = ext.byte_length();
         if ext_len > 0u64 {
             out.try_push_str(".")!;
             out.try_push_str(ext)!;

@@ -990,29 +990,36 @@ pub fn sys_exit_group(code: i32) {
 
 -- ── Path-Based Direct Linux Helpers ──────────────────────────────────────────
 pub unsafe fn copy_path_to_cstr(path: str, buf_addr: usize) -> i64 {
-    let len_u64 = builtin.compiler.str_byte_length(path);
+    let len_u64 = path.byte_length();
     let len? = builtin.compiler.try_int_cast<usize>(len_u64) else { return ENAMETOOLONG_ERR; }
     return ENAMETOOLONG_ERR while len >= PATH_MAX_BYTES;
     if len > 0usize {
         let src_addr = str_data_addr(path);
         for i in 0usize..len {
-            let b = builtin.mem.raw_read(u8, builtin.math.wrapping_add(src_addr, i));
+            let b = builtin.mem.raw_read(u8, src_addr +% i);
             return EINVAL_ERR while b == 0u8;
-            builtin.mem.raw_write(builtin.math.wrapping_add(buf_addr, i), b);
+            builtin.mem.raw_write(buf_addr +% i, b);
         }
     }
-    builtin.mem.raw_write(builtin.math.wrapping_add(buf_addr, len), 0u8);
+    builtin.mem.raw_write(buf_addr +% len, 0u8);
     len_u64'bitvec.as(i64)
+}
+
+inline fn with_stack_cstr(path: str, op: %c fn(usize) -> i64) -> i64
+where
+    c: Type.vars.Closure,
+{
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
+    let copied = unsafe { copy_path_to_cstr(path, buf_addr) }
+    return copied while copied < 0i64;
+    op(buf_addr)
 }
 
 pub fn stat_str(path: str, stat_buf: *LinuxStat, follow_symlinks: bool) -> i64 {
     inline if is_linux_native_arch() {
-        var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-        let copied = unsafe { copy_path_to_cstr(path, buf_addr) }
-        return copied while copied < 0i64;
         let flags: i32 = if follow_symlinks { 0i32 } else { AT_SYMLINK_NOFOLLOW }
-        unsafe { sys_newfstatat(AT_FDCWD, buf_addr, stat_buf, flags) }
+        with_stack_cstr(path, |buf_addr| unsafe { sys_newfstatat(AT_FDCWD, buf_addr, stat_buf, flags) })
     } else {
         let _ = path;
         let _ = stat_buf;
@@ -1023,11 +1030,7 @@ pub fn stat_str(path: str, stat_buf: *LinuxStat, follow_symlinks: bool) -> i64 {
 
 pub fn mkdir_str(path: str, mode: u32) -> i64 {
     inline if is_linux_native_arch() {
-        var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-        let copied = unsafe { copy_path_to_cstr(path, buf_addr) }
-        return copied while copied < 0i64;
-        unsafe { sys_mkdirat(AT_FDCWD, buf_addr, mode) }
+        with_stack_cstr(path, |buf_addr| unsafe { sys_mkdirat(AT_FDCWD, buf_addr, mode) })
     } else {
         let _ = path;
         let _ = mode;
@@ -1037,11 +1040,7 @@ pub fn mkdir_str(path: str, mode: u32) -> i64 {
 
 pub fn rmdir_str(path: str) -> i64 {
     inline if is_linux_native_arch() {
-        var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-        let copied = unsafe { copy_path_to_cstr(path, buf_addr) }
-        return copied while copied < 0i64;
-        unsafe { sys_unlinkat(AT_FDCWD, buf_addr, AT_REMOVEDIR) }
+        with_stack_cstr(path, |buf_addr| unsafe { sys_unlinkat(AT_FDCWD, buf_addr, AT_REMOVEDIR) })
     } else {
         let _ = path;
         ENOSYS_ERR
@@ -1050,15 +1049,9 @@ pub fn rmdir_str(path: str) -> i64 {
 
 pub fn rename_str(from: str, to: str) -> i64 {
     inline if is_linux_native_arch() {
-        var buf_from = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-        var buf_to = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-        let addr_from = unsafe { builtin.mem.ptr_addr(buf_from.as_mut_ptr()) }
-        let addr_to = unsafe { builtin.mem.ptr_addr(buf_to.as_mut_ptr()) }
-        let c1 = unsafe { copy_path_to_cstr(from, addr_from) }
-        return c1 while c1 < 0i64;
-        let c2 = unsafe { copy_path_to_cstr(to, addr_to) }
-        return c2 while c2 < 0i64;
-        unsafe { sys_renameat(AT_FDCWD, addr_from, AT_FDCWD, addr_to) }
+        with_stack_cstr(from, |addr_from| {
+            with_stack_cstr(to, |addr_to| unsafe { sys_renameat(AT_FDCWD, addr_from, AT_FDCWD, addr_to) })
+        })
     } else {
         let _ = from;
         let _ = to;
@@ -1068,11 +1061,7 @@ pub fn rename_str(from: str, to: str) -> i64 {
 
 pub fn chdir_str(path: str) -> i64 {
     inline if is_linux_native_arch() {
-        var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-        let copied = unsafe { copy_path_to_cstr(path, buf_addr) }
-        return copied while copied < 0i64;
-        unsafe { sys_chdir_raw(buf_addr) }
+        with_stack_cstr(path, |buf_addr| unsafe { sys_chdir_raw(buf_addr) })
     } else {
         let _ = path;
         ENOSYS_ERR
@@ -1080,19 +1069,11 @@ pub fn chdir_str(path: str) -> i64 {
 }
 
 pub fn sys_open_str(path: str, flags: i32, mode: u32) -> i64 {
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-    let copied = unsafe { copy_path_to_cstr(path, buf_addr) }
-    return copied while copied < 0i64;
-    unsafe { sys_openat(AT_FDCWD, buf_addr, flags, mode) }
+    with_stack_cstr(path, |buf_addr| unsafe { sys_openat(AT_FDCWD, buf_addr, flags, mode) })
 }
 
 pub fn sys_unlink_str(path: str) -> i64 {
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-    let copied = unsafe { copy_path_to_cstr(path, buf_addr) }
-    return copied while copied < 0i64;
-    unsafe { sys_unlinkat(AT_FDCWD, buf_addr, 0i32) }
+    with_stack_cstr(path, |buf_addr| unsafe { sys_unlinkat(AT_FDCWD, buf_addr, 0i32) })
 }
 
 -- ── High-Level Cross-Platform HAL Adapter Operations ─────────────────────────
@@ -1467,7 +1448,7 @@ enum EnvScanState {
     syscalls with zero heap allocation and ZERO `libc` `getenv` dependency.
 -}
 pub unsafe fn getenv_into(name: str, buf_addr: usize, cap: usize) -> ?usize {
-    let key_len = builtin.compiler.str_byte_length(name).as(usize);
+    let key_len = name.byte_length().as(usize);
     return null while key_len == 0usize;
     let key_src = str_data_addr(name);
     for k in 0usize..key_len {

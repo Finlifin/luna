@@ -5,30 +5,21 @@
     (`u8x16`, `u8x32`, `u8x64`, `i32x4`, `i32x8`, `u64x2`, `f64x2`, `f64x4`)
     lowering directly to LLVM `<N x T>` SSA registers with zero stack spills.
 -}
-use simd.backend.{
-    has_avx2 as backend_has_avx2,
-    has_avx512bw as backend_has_avx512bw,
-    has_avx512f as backend_has_avx512f,
-    has_bmi1 as backend_has_bmi1,
-    has_bmi2 as backend_has_bmi2,
-    has_pclmulqdq as backend_has_pclmulqdq,
-    has_sse2 as backend_has_sse2,
-    has_sse4_2 as backend_has_sse4_2,
-    has_ssse3 as backend_has_ssse3,
-}
 use simd.vec.{f64x2, f64x4, i32x4, i32x8, u64x2, u8x16, u8x32, u8x64}
 use std.asm.X86;
 
 -- ── Feature Detection (re-exported for convenience) ─────────────────────────
-pub pure comptime fn has_sse2() -> bool = backend_has_sse2();
-pub pure comptime fn has_ssse3() -> bool = backend_has_ssse3();
-pub pure comptime fn has_sse4_2() -> bool = backend_has_sse4_2();
-pub pure comptime fn has_avx2() -> bool = backend_has_avx2();
-pub pure comptime fn has_avx512f() -> bool = backend_has_avx512f();
-pub pure comptime fn has_avx512bw() -> bool = backend_has_avx512bw();
-pub pure comptime fn has_bmi1() -> bool = backend_has_bmi1();
-pub pure comptime fn has_bmi2() -> bool = backend_has_bmi2();
-pub pure comptime fn has_pclmulqdq() -> bool = backend_has_pclmulqdq();
+pub use simd.backend.{
+    has_avx2,
+    has_avx512bw,
+    has_avx512f,
+    has_bmi1,
+    has_bmi2,
+    has_pclmulqdq,
+    has_sse2,
+    has_sse4_2,
+    has_ssse3,
+}
 
 -- ── Architectural Barriers, Hints & BMI / PCLMUL ────────────────────────────
 pub unsafe fn pause() {

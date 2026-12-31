@@ -694,11 +694,7 @@ pub struct Xxh3_128 {
     acc_inited: bool,
 }
 
-impl Clone for Xxh3_128 {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for Xxh3_128 {}
+derive Clone, Copy for Xxh3_128;
 
 impl Eq for Xxh3_128 {
     spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);

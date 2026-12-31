@@ -44,97 +44,21 @@ impl JsonEncode for bool {
     }
 }
 
-impl JsonDecode for i64 {
-    fn decode_json(reader: *JsonReader, _d: usize, _m: usize) -> !JsonErr i64 {
-        reader.read_int(i64)
+impl JsonDecode for T
+where
+    T: Type,
+    requires Type.predicates.is_integer(T),
+{
+    fn decode_json(reader: *JsonReader, _d: usize, _m: usize) -> !JsonErr T {
+        reader.read_int(T)
     }
 }
 
-impl JsonEncode for i64 {
-    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
-    where use std.mem.alloc_binding
-    {
-        write_json_num(out, self)
-    }
-}
-
-impl JsonDecode for i32 {
-    fn decode_json(reader: *JsonReader, _d: usize, _m: usize) -> !JsonErr i32 {
-        reader.read_int(i32)
-    }
-}
-
-impl JsonEncode for i32 {
-    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
-    where use std.mem.alloc_binding
-    {
-        write_json_num(out, self)
-    }
-}
-
-impl JsonDecode for u64 {
-    fn decode_json(reader: *JsonReader, _d: usize, _m: usize) -> !JsonErr u64 {
-        reader.read_int(u64)
-    }
-}
-
-impl JsonEncode for u64 {
-    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
-    where use std.mem.alloc_binding
-    {
-        write_json_num(out, self)
-    }
-}
-
-impl JsonDecode for u32 {
-    fn decode_json(reader: *JsonReader, _d: usize, _m: usize) -> !JsonErr u32 {
-        reader.read_int(u32)
-    }
-}
-
-impl JsonEncode for u32 {
-    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
-    where use std.mem.alloc_binding
-    {
-        write_json_num(out, self)
-    }
-}
-
-impl JsonDecode for u16 {
-    fn decode_json(reader: *JsonReader, _d: usize, _m: usize) -> !JsonErr u16 {
-        reader.read_int(u16)
-    }
-}
-
-impl JsonEncode for u16 {
-    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
-    where use std.mem.alloc_binding
-    {
-        write_json_num(out, self)
-    }
-}
-
-impl JsonDecode for u8 {
-    fn decode_json(reader: *JsonReader, _d: usize, _m: usize) -> !JsonErr u8 {
-        reader.read_int(u8)
-    }
-}
-
-impl JsonEncode for u8 {
-    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
-    where use std.mem.alloc_binding
-    {
-        write_json_num(out, self)
-    }
-}
-
-impl JsonDecode for usize {
-    fn decode_json(reader: *JsonReader, _d: usize, _m: usize) -> !JsonErr usize {
-        reader.read_int(usize)
-    }
-}
-
-impl JsonEncode for usize {
+impl JsonEncode for T
+where
+    T: Type,
+    requires Type.predicates.is_integer(T),
+{
     fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
     where use std.mem.alloc_binding
     {
@@ -336,9 +260,10 @@ where
             const sym: Symbol = field_names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const key_name: str = sym'tag_name;
+                const fty = meta.structs.FieldType(Self, sym);
                 write_json_field_key(out, key_name, i > 0)!;
                 let fp = meta.structs.field_ptr(self, sym);
-                fp.encode_json(out)!;
+                fty.as(JsonEncode).encode_json(fp, out)!;
             }
         }
         write_byte(out, 0x7Du8) -- '}'

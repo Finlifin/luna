@@ -663,7 +663,7 @@ where
     where
         outcomes self.flush_effect() and read(text),
     {
-        let len_u64 = builtin.compiler.str_byte_length(text);
+        let len_u64 = text.byte_length();
         return while len_u64 == 0u64;
         let len? = builtin.compiler.try_int_cast<usize>(len_u64) else { builtin.control.runtime_abort(); }
         let src = unsafe { str_data_addr(text) }

@@ -36,9 +36,11 @@ pub spec fn quote_scan_effect(state: MemoryView, ptr: MemoryView) -> MemoryEffec
     scalar lanes.
 -}
 pub trait ByteEscapePolicy {
-    pure fn mask_u8x64(v: u8x64) -> Mask<64>;
-    pure fn mask_u8x32(v: u8x32) -> Mask<32>;
-    pure fn mask_u8x16(v: u8x16) -> Mask<16>;
+    pure fn mask_simd(v: Simd<u8, W>) -> Mask<W>
+    where
+        W: usize,
+        requires std.simd.backend.is_valid_lane_count(W),
+        requires Simd<u8, W> :- Copy;
     pure fn mask_swar(word: u64) -> u64;
     pure fn needs_escape(b: u8) -> bool;
 }
@@ -52,21 +54,14 @@ pub struct DelimAndCtrlPolicy where DELIM: u8, ESC: u8, CTRL_LIMIT: u8 {}
 
 impl ByteEscapePolicy for DelimAndCtrlPolicy<DELIM, ESC, CTRL_LIMIT> where DELIM: u8, ESC: u8, CTRL_LIMIT: u8 {
     ^inline_always
-    pure fn mask_u8x64(v: u8x64) -> Mask<64> {
-        let base = v.eq(u8x64.splat(DELIM)).bit_or(v.eq(u8x64.splat(ESC)));
-        inline if CTRL_LIMIT > 0u8 { base.bit_or(v.lt(u8x64.splat(CTRL_LIMIT))) } else { base }
-    }
-
-    ^inline_always
-    pure fn mask_u8x32(v: u8x32) -> Mask<32> {
-        let base = v.eq(u8x32.splat(DELIM)).bit_or(v.eq(u8x32.splat(ESC)));
-        inline if CTRL_LIMIT > 0u8 { base.bit_or(v.lt(u8x32.splat(CTRL_LIMIT))) } else { base }
-    }
-
-    ^inline_always
-    pure fn mask_u8x16(v: u8x16) -> Mask<16> {
-        let base = v.eq(u8x16.splat(DELIM)).bit_or(v.eq(u8x16.splat(ESC)));
-        inline if CTRL_LIMIT > 0u8 { base.bit_or(v.lt(u8x16.splat(CTRL_LIMIT))) } else { base }
+    pure fn mask_simd(v: Simd<u8, W>) -> Mask<W>
+    where
+        W: usize,
+        requires std.simd.backend.is_valid_lane_count(W),
+        requires Simd<u8, W> :- Copy,
+    {
+        let base = v.eq(Simd<u8, W>.splat(DELIM)).bit_or(v.eq(Simd<u8, W>.splat(ESC)));
+        inline if CTRL_LIMIT > 0u8 { base.bit_or(v.lt(Simd<u8, W>.splat(CTRL_LIMIT))) } else { base }
     }
 
     ^inline_always
@@ -86,13 +81,14 @@ pub struct SingleBytePolicy where TARGET: u8 {}
 
 impl ByteEscapePolicy for SingleBytePolicy<TARGET> where TARGET: u8 {
     ^inline_always
-    pure fn mask_u8x64(v: u8x64) -> Mask<64> = v.eq(u8x64.splat(TARGET));
-
-    ^inline_always
-    pure fn mask_u8x32(v: u8x32) -> Mask<32> = v.eq(u8x32.splat(TARGET));
-
-    ^inline_always
-    pure fn mask_u8x16(v: u8x16) -> Mask<16> = v.eq(u8x16.splat(TARGET));
+    pure fn mask_simd(v: Simd<u8, W>) -> Mask<W>
+    where
+        W: usize,
+        requires std.simd.backend.is_valid_lane_count(W),
+        requires Simd<u8, W> :- Copy,
+    {
+        v.eq(Simd<u8, W>.splat(TARGET))
+    }
 
     ^inline_always
     pure fn mask_swar(word: u64) -> u64 = swar.has_byte(word, TARGET);
@@ -106,13 +102,14 @@ pub struct TwoBytePolicy where A: u8, B: u8 {}
 
 impl ByteEscapePolicy for TwoBytePolicy<A, B> where A: u8, B: u8 {
     ^inline_always
-    pure fn mask_u8x64(v: u8x64) -> Mask<64> = v.eq(u8x64.splat(A)).bit_or(v.eq(u8x64.splat(B)));
-
-    ^inline_always
-    pure fn mask_u8x32(v: u8x32) -> Mask<32> = v.eq(u8x32.splat(A)).bit_or(v.eq(u8x32.splat(B)));
-
-    ^inline_always
-    pure fn mask_u8x16(v: u8x16) -> Mask<16> = v.eq(u8x16.splat(A)).bit_or(v.eq(u8x16.splat(B)));
+    pure fn mask_simd(v: Simd<u8, W>) -> Mask<W>
+    where
+        W: usize,
+        requires std.simd.backend.is_valid_lane_count(W),
+        requires Simd<u8, W> :- Copy,
+    {
+        v.eq(Simd<u8, W>.splat(A)).bit_or(v.eq(Simd<u8, W>.splat(B)))
+    }
 
     ^inline_always
     pure fn mask_swar(word: u64) -> u64 = (swar.has_byte(word, A)'bitvec or swar.has_byte(word, B)'bitvec).as(u64);
@@ -124,6 +121,80 @@ impl ByteEscapePolicy for TwoBytePolicy<A, B> where A: u8, B: u8 {
 -- ============================================================================
 -- 2. Speculative Overlapping Store-Then-Check Copy / Escape Kernels
 -- ============================================================================
+
+^inline_always
+unsafe fn try_copy_clean_overlap(dst: *u8, src: *u8, len: usize) -> bool
+where
+    P: Type,
+    W: usize,
+    requires P :- ByteEscapePolicy,
+    requires std.simd.backend.is_valid_lane_count(W),
+    requires Simd<u8, W> :- Copy,
+    outcomes copy_effect(src, dst),
+{
+    let tail_off = len - W;
+    let v0 = Simd<u8, W>.load_unaligned_addr(src.addr());
+    let v1 = Simd<u8, W>.load_unaligned_addr(src.padding_add(tail_off).addr());
+    v0.store_unaligned_addr(dst.addr());
+    v1.store_unaligned_addr(dst.padding_add(tail_off).addr());
+    P.as(ByteEscapePolicy).mask_simd(v0).bit_or(P.as(ByteEscapePolicy).mask_simd(v1)).none()
+}
+
+^inline_always
+unsafe fn copy_clean_prefix_simd(dst_addr: usize, src_addr: usize, len: usize) -> usize
+where
+    P: Type,
+    W: usize,
+    requires P :- ByteEscapePolicy,
+    requires std.simd.backend.is_valid_lane_count(W),
+    requires Simd<u8, W> :- Copy,
+{
+    var off: usize = 0usize;
+    while off + W <= len {
+        let v = Simd<u8, W>.load_unaligned_addr(src_addr +% off);
+        v.store_unaligned_addr(dst_addr +% off);
+        if P.as(ByteEscapePolicy).mask_simd(v).first_set() is idx? do {
+            return off + idx;
+        }
+        off += W;
+    }
+    if off < len {
+        let tail_off = len - W;
+        let v = Simd<u8, W>.load_unaligned_addr(src_addr +% tail_off);
+        v.store_unaligned_addr(dst_addr +% tail_off);
+        if P.as(ByteEscapePolicy).mask_simd(v).first_set() is idx? do {
+            return tail_off + idx;
+        }
+    }
+    len
+}
+
+^inline_always
+unsafe fn find_special_simd(base: usize, start: usize, len: usize) -> usize
+where
+    P: Type,
+    W: usize,
+    requires P :- ByteEscapePolicy,
+    requires std.simd.backend.is_valid_lane_count(W),
+    requires Simd<u8, W> :- Copy,
+{
+    var pos = start;
+    while pos + W <= len {
+        let v = Simd<u8, W>.load_unaligned_addr(base +% pos);
+        if P.as(ByteEscapePolicy).mask_simd(v).first_set() is idx? do {
+            return pos + idx;
+        }
+        pos += W;
+    }
+    if pos < len {
+        let tail_off = len - W;
+        let v = Simd<u8, W>.load_unaligned_addr(base +% tail_off);
+        if P.as(ByteEscapePolicy).mask_simd(v).first_set() is idx? do {
+            return tail_off + idx;
+        }
+    }
+    len
+}
 
 {-
     Speculatively copies `src[0..len]` into `dst[0..len]` (for `len <= 64`)
@@ -143,19 +214,9 @@ where
     return false while len > 64usize;
     if len >= 16usize {
         if len >= 32usize {
-            let tail_off = len - 32usize;
-            let v0 = u8x32.load_unaligned_addr(src.addr());
-            let v1 = u8x32.load_unaligned_addr(src.padding_add(tail_off).addr());
-            v0.store_unaligned_addr(dst.addr());
-            v1.store_unaligned_addr(dst.padding_add(tail_off).addr());
-            return P.as(ByteEscapePolicy).mask_u8x32(v0).bit_or(P.as(ByteEscapePolicy).mask_u8x32(v1)).none();
+            return try_copy_clean_overlap<P, 32usize>(dst, src, len);
         }
-        let tail_off = len - 16usize;
-        let v0 = u8x16.load_unaligned_addr(src.addr());
-        let v1 = u8x16.load_unaligned_addr(src.padding_add(tail_off).addr());
-        v0.store_unaligned_addr(dst.addr());
-        v1.store_unaligned_addr(dst.padding_add(tail_off).addr());
-        return P.as(ByteEscapePolicy).mask_u8x16(v0).bit_or(P.as(ByteEscapePolicy).mask_u8x16(v1)).none();
+        return try_copy_clean_overlap<P, 16usize>(dst, src, len);
     }
     if len >= 8usize {
         let tail_off = len - 8usize;
@@ -228,64 +289,16 @@ where
     let dst_addr = dst.addr();
     inline if N >= 64usize {
         if len >= 64usize {
-            while off + 64usize <= len {
-                let v = u8x64.load_unaligned_addr(src_addr +% off);
-                v.store_unaligned_addr(dst_addr +% off);
-                if P.as(ByteEscapePolicy).mask_u8x64(v).first_set() is idx? do {
-                    return off + idx;
-                }
-                off += 64usize;
-            }
-            if off < len {
-                let tail_off = len - 64usize;
-                let v = u8x64.load_unaligned_addr(src_addr +% tail_off);
-                v.store_unaligned_addr(dst_addr +% tail_off);
-                if P.as(ByteEscapePolicy).mask_u8x64(v).first_set() is idx? do {
-                    return tail_off + idx;
-                }
-            }
-            return len;
+            return copy_clean_prefix_simd<P, 64usize>(dst_addr, src_addr, len);
         }
     }
     inline if N >= 32usize {
         if len >= 32usize {
-            while off + 32usize <= len {
-                let v = u8x32.load_unaligned_addr(src_addr +% off);
-                v.store_unaligned_addr(dst_addr +% off);
-                if P.as(ByteEscapePolicy).mask_u8x32(v).first_set() is idx? do {
-                    return off + idx;
-                }
-                off += 32usize;
-            }
-            if off < len {
-                let tail_off = len - 32usize;
-                let v = u8x32.load_unaligned_addr(src_addr +% tail_off);
-                v.store_unaligned_addr(dst_addr +% tail_off);
-                if P.as(ByteEscapePolicy).mask_u8x32(v).first_set() is idx? do {
-                    return tail_off + idx;
-                }
-            }
-            return len;
+            return copy_clean_prefix_simd<P, 32usize>(dst_addr, src_addr, len);
         }
     }
     if len >= 16usize {
-        while off + 16usize <= len {
-            let v = u8x16.load_unaligned_addr(src_addr +% off);
-            v.store_unaligned_addr(dst_addr +% off);
-            if P.as(ByteEscapePolicy).mask_u8x16(v).first_set() is idx? do {
-                return off + idx;
-            }
-            off += 16usize;
-        }
-        if off < len {
-            let tail_off = len - 16usize;
-            let v = u8x16.load_unaligned_addr(src_addr +% tail_off);
-            v.store_unaligned_addr(dst_addr +% tail_off);
-            if P.as(ByteEscapePolicy).mask_u8x16(v).first_set() is idx? do {
-                return tail_off + idx;
-            }
-        }
-        return len;
+        return copy_clean_prefix_simd<P, 16usize>(dst_addr, src_addr, len);
     }
     if len >= 8usize {
         let w = src.read_padding(0usize, u64, .aligned = false);
@@ -595,54 +608,12 @@ where
     if len - pos >= 64usize {
         let base = src.addr();
         inline if N >= 64usize {
-            while pos + 64usize <= len {
-                let v = u8x64.load_unaligned_addr(base +% pos);
-                if P.as(ByteEscapePolicy).mask_u8x64(v).first_set() is idx? do {
-                    return pos + idx;
-                }
-                pos += 64usize;
-            }
-            if pos < len {
-                let tail_off = len - 64usize;
-                let v = u8x64.load_unaligned_addr(base +% tail_off);
-                if P.as(ByteEscapePolicy).mask_u8x64(v).first_set() is idx? do {
-                    return tail_off + idx;
-                }
-            }
-            return len;
+            return find_special_simd<P, 64usize>(base, pos, len);
         } else {
             inline if N >= 32usize {
-                while pos + 32usize <= len {
-                    let v = u8x32.load_unaligned_addr(base +% pos);
-                    if P.as(ByteEscapePolicy).mask_u8x32(v).first_set() is idx? do {
-                        return pos + idx;
-                    }
-                    pos += 32usize;
-                }
-                if pos < len {
-                    let tail_off = len - 32usize;
-                    let v = u8x32.load_unaligned_addr(base +% tail_off);
-                    if P.as(ByteEscapePolicy).mask_u8x32(v).first_set() is idx? do {
-                        return tail_off + idx;
-                    }
-                }
-                return len;
+                return find_special_simd<P, 32usize>(base, pos, len);
             } else {
-                while pos + 16usize <= len {
-                    let v = u8x16.load_unaligned_addr(base +% pos);
-                    if P.as(ByteEscapePolicy).mask_u8x16(v).first_set() is idx? do {
-                        return pos + idx;
-                    }
-                    pos += 16usize;
-                }
-                if pos < len {
-                    let tail_off = len - 16usize;
-                    let v = u8x16.load_unaligned_addr(base +% tail_off);
-                    if P.as(ByteEscapePolicy).mask_u8x16(v).first_set() is idx? do {
-                        return tail_off + idx;
-                    }
-                }
-                return len;
+                return find_special_simd<P, 16usize>(base, pos, len);
             }
         }
     }

@@ -59,30 +59,17 @@ unsafe impl Send for Shutdown {}
 unsafe impl Sync for Shutdown {}
 
 -- ── Pure Parsing Helpers ─────────────────────────────────────────────────────
-pure fn parse_dec_u8_range(s: str, start: u64, end: u64) -> ?u8 {
+pure fn parse_dec_uint_range(s: str, start: u64, end: u64) -> ?T
+where
+    T: Type,
+    requires Type.predicates.is_unsigned_integer(T),
+    requires Type.bit_width_of(T) <= 16,
+{
     return null while start >= end;
     let len = end - start;
-    return null while len > 3u64;
-    if len > 1u64 {
-        let first? = s.byte(start) else { return null; }
-        return null while first == 48u8;
-    }
-    var acc: u16 = 0u16;
-    var idx = start;
-    while idx < end {
-        let b? = s.byte(idx) else { return null; }
-        return null while b < 48u8 or b > 57u8 or acc > 255u16;
-        acc = acc * 10u16 + (b - 48u8)'bitvec.as(u16);
-        idx += 1u64;
-    }
-    return null while acc > 255u16;
-    acc'bitvec[0..8].as(u8)
-}
-
-pure fn parse_dec_u16_range(s: str, start: u64, end: u64) -> ?u16 {
-    return null while start >= end;
-    let len = end - start;
-    return null while len > 5u64;
+    let max_digits: u64 = inline if T == u8 { 3u64 } else { 5u64 }
+    let max_val: u32 = inline if T == u8 { 255u32 } else { 65535u32 }
+    return null while len > max_digits;
     if len > 1u64 {
         let first? = s.byte(start) else { return null; }
         return null while first == 48u8;
@@ -91,12 +78,12 @@ pure fn parse_dec_u16_range(s: str, start: u64, end: u64) -> ?u16 {
     var idx = start;
     while idx < end {
         let b? = s.byte(idx) else { return null; }
-        return null while b < 48u8 or b > 57u8 or acc > 65535u32;
+        return null while b < 48u8 or b > 57u8 or acc > max_val;
         acc = acc * 10u32 + (b - 48u8)'bitvec.as(u32);
         idx += 1u64;
     }
-    return null while acc > 65535u32;
-    acc'bitvec[0..16].as(u16)
+    return null while acc > max_val;
+    acc.as(T)
 }
 
 pure fn parse_hex_digit(b: u8) -> ?u16 {
@@ -139,7 +126,7 @@ fn parse_ipv4_octets_range(s: str, start: u64, end: u64) -> !AddrParseErr Array<
         }
         if at_dot {
             return error AddrParseErr.InvalidIp while count >= 4usize;
-            let oct? = parse_dec_u8_range(s, seg_start, idx) else { return error AddrParseErr.InvalidIp; }
+            let oct? = parse_dec_uint_range<u8>(s, seg_start, idx) else { return error AddrParseErr.InvalidIp; }
             out[count].* = oct;
             count += 1usize;
             break while idx >= end;
@@ -155,31 +142,6 @@ fn parse_ipv4_octets_range(s: str, start: u64, end: u64) -> !AddrParseErr Array<
 fn parse_ipv4_range(s: str, start: u64, end: u64) -> !AddrParseErr Ipv4Addr {
     let octets = parse_ipv4_octets_range(s, start, end)!;
     Ipv4Addr { raw_octets: octets }
-}
-
-pure fn str_find_byte(s: str, target: u8) -> ?u64 {
-    let len = builtin.compiler.str_byte_length(s);
-    var i: u64 = 0u64;
-    while i < len {
-        let b? = s.byte(i) else { return null; }
-        return i while b == target;
-        i += 1u64;
-    }
-    null
-}
-
-pure fn str_rfind_byte(s: str, target: u8) -> ?u64 {
-    var i = builtin.compiler.str_byte_length(s);
-    while i > 0u64 {
-        i -= 1u64;
-        let b? = s.byte(i) else { return null; }
-        return i while b == target;
-    }
-    null
-}
-
-pure fn str_contains_byte(s: str, target: u8) -> bool {
-    str_find_byte(s, target).is_some()
 }
 
 -- ── Ipv4Addr ─────────────────────────────────────────────────────────────────
@@ -225,8 +187,7 @@ impl Ipv4Addr {
     pub fn is_broadcast(self) -> bool = self.to_bits() == 4294967295u32;
 
     pub fn parse(s: str) -> !AddrParseErr Self {
-        let len = builtin.compiler.str_byte_length(s);
-        parse_ipv4_range(s, 0u64, len)
+        parse_ipv4_range(s, 0u64, s.byte_length())
     }
 }
 
@@ -405,8 +366,7 @@ impl Ipv6Addr {
     pub fn is_multicast(self) -> bool = self.raw_segments[0].*'bitvec[8..16].as(u8) == 255u8;
 
     pub fn parse(s: str) -> !AddrParseErr Self {
-        let len = builtin.compiler.str_byte_length(s);
-        parse_ipv6_range(s, 0u64, len)
+        parse_ipv6_range(s, 0u64, s.byte_length())
     }
 }
 
@@ -507,8 +467,8 @@ impl IpAddr {
     }
 
     pub fn parse(s: str) -> !AddrParseErr Self {
-        return error AddrParseErr.EmptyInput while builtin.compiler.str_byte_length(s) == 0u64;
-        if str_contains_byte(s, 58u8) { IpAddr.v6(Ipv6Addr.parse(s)!) } else { IpAddr.v4(Ipv4Addr.parse(s)!) }
+        return error AddrParseErr.EmptyInput while s.byte_length() == 0u64;
+        if s.contains(":") { IpAddr.v6(Ipv6Addr.parse(s)!) } else { IpAddr.v4(Ipv4Addr.parse(s)!) }
     }
 }
 
@@ -554,12 +514,12 @@ impl SocketAddrV4 {
     }
 
     pub fn parse(s: str) -> !AddrParseErr Self {
-        let len = builtin.compiler.str_byte_length(s);
+        let len = s.byte_length();
         return error AddrParseErr.EmptyInput while len == 0u64;
-        let colon? = str_find_byte(s, 58u8) else { return error AddrParseErr.InvalidSocketAddr; }
+        let colon? = s.find(":") else { return error AddrParseErr.InvalidSocketAddr; }
         return error AddrParseErr.InvalidSocketAddr while colon >= len;
         let ip = parse_ipv4_range(s, 0u64, colon)!;
-        let port? = parse_dec_u16_range(s, colon + 1u64, len) else { return error AddrParseErr.InvalidPort; }
+        let port? = parse_dec_uint_range<u16>(s, colon + 1u64, len) else { return error AddrParseErr.InvalidPort; }
         SocketAddrV4.new(ip, port)
     }
 }
@@ -620,16 +580,16 @@ impl SocketAddrV6 {
     }
 
     pub fn parse(s: str) -> !AddrParseErr Self {
-        let len = builtin.compiler.str_byte_length(s);
+        let len = s.byte_length();
         return error AddrParseErr.EmptyInput while len == 0u64;
         let open_b? = s.byte(0u64) else { return error AddrParseErr.InvalidSocketAddr; }
         return error AddrParseErr.InvalidSocketAddr while open_b != 91u8;
-        let close_b? = str_find_byte(s, 93u8) else { return error AddrParseErr.InvalidSocketAddr; }
+        let close_b? = s.find("]") else { return error AddrParseErr.InvalidSocketAddr; }
         return error AddrParseErr.InvalidSocketAddr while close_b + 1u64 >= len;
         let colon? = s.byte(close_b + 1u64) else { return error AddrParseErr.InvalidSocketAddr; }
         return error AddrParseErr.InvalidSocketAddr while colon != 58u8;
         let ip = parse_ipv6_range(s, 1u64, close_b)!;
-        let port? = parse_dec_u16_range(s, close_b + 2u64, len) else { return error AddrParseErr.InvalidPort; }
+        let port? = parse_dec_uint_range<u16>(s, close_b + 2u64, len) else { return error AddrParseErr.InvalidPort; }
         SocketAddrV6.new(ip, port, 0u32, 0u32)
     }
 }
@@ -696,7 +656,7 @@ impl SocketAddr {
     }
 
     pub fn parse(s: str) -> !AddrParseErr Self {
-        return error AddrParseErr.EmptyInput while builtin.compiler.str_byte_length(s) == 0u64;
+        return error AddrParseErr.EmptyInput while s.byte_length() == 0u64;
         let starts_bracket = s.byte(0u64) match {
             b? => b == 91u8,
             null => false,
@@ -751,7 +711,7 @@ impl UnixSocketAddr {
         (`"\0my-service"`). Zero heap allocation.
     -}
     pub fn from_str(path: str) -> !NetErr Self {
-        let raw_len = builtin.compiler.str_byte_length(path).as(usize);
+        let raw_len = path.byte_length().as(usize);
         return error NetErr.InvalidInput while raw_len == 0usize;
         let first? = path.byte(0u64) else { return error NetErr.InvalidInput; }
         if first == 0u8 {
@@ -777,7 +737,7 @@ impl UnixSocketAddr {
         } else {
             107usize
         }
-        let plen = builtin.compiler.str_byte_length(path).as(usize);
+        let plen = path.byte_length().as(usize);
         return error NetErr.InvalidInput while plen == 0usize or plen > max_path;
         var buf = Array<u8, 108>.from_repeat(0u8);
         let src = unsafe { str_data_addr(path) }
@@ -795,7 +755,7 @@ impl UnixSocketAddr {
     -}
     pub fn from_abstract_name(name: str) -> !NetErr Self {
         return error NetErr.InvalidInput while not build.target.is_linux();
-        let nlen = builtin.compiler.str_byte_length(name).as(usize);
+        let nlen = name.byte_length().as(usize);
         return error NetErr.InvalidInput while nlen == 0usize or nlen > 107usize;
         var buf = Array<u8, 108>.from_repeat(0u8);
         let src = unsafe { str_data_addr(name) }
@@ -929,23 +889,23 @@ pub effect enum DnsResolve {
     `(host, port)` without heap allocation.
 -}
 pub fn split_host_port(endpoint: str) -> &endpoint !AddrParseErr Tuple<str, u16> {
-    let len = builtin.compiler.str_byte_length(endpoint);
+    let len = endpoint.byte_length();
     return error AddrParseErr.EmptyInput while len == 0u64;
     let first? = endpoint.byte(0u64) else { return error AddrParseErr.InvalidSocketAddr; }
     let base = unsafe { str_data_addr(endpoint) }
     if first == 91u8 {
-        let close_b? = str_find_byte(endpoint, 93u8) else { return error AddrParseErr.InvalidSocketAddr; }
+        let close_b? = endpoint.find("]") else { return error AddrParseErr.InvalidSocketAddr; }
         return error AddrParseErr.InvalidSocketAddr while close_b <= 1u64 or close_b + 1u64 >= len;
         let colon? = endpoint.byte(close_b + 1u64) else { return error AddrParseErr.InvalidSocketAddr; }
         return error AddrParseErr.InvalidSocketAddr while colon != 58u8;
-        let port? = parse_dec_u16_range(endpoint, close_b + 2u64, len) else { return error AddrParseErr.InvalidPort; }
+        let port? = parse_dec_uint_range<u16>(endpoint, close_b + 2u64, len) else { return error AddrParseErr.InvalidPort; }
         let host_len = (close_b - 1u64).as(usize);
         let host = unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr(u8, base +% 1usize), base +% 1usize, host_len) }
         return (host, port);
     }
-    let colon? = str_rfind_byte(endpoint, 58u8) else { return error AddrParseErr.InvalidSocketAddr; }
+    let colon? = endpoint.rfind(":") else { return error AddrParseErr.InvalidSocketAddr; }
     return error AddrParseErr.InvalidSocketAddr while colon == 0u64 or colon + 1u64 >= len;
-    let port? = parse_dec_u16_range(endpoint, colon + 1u64, len) else { return error AddrParseErr.InvalidPort; }
+    let port? = parse_dec_uint_range<u16>(endpoint, colon + 1u64, len) else { return error AddrParseErr.InvalidPort; }
     let host_len = colon.as(usize);
     let host = unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr(u8, base), base, host_len) };
     (host, port)

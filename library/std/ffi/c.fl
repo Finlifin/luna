@@ -81,19 +81,7 @@ pub struct Ptr where T: Type {
     raw: usize,
 }
 
-impl Clone for Ptr<T> where T: Type {
-    fn clone(*self) -> Self {
-        Ptr<T> { raw: self.raw.* }
-    }
-}
-
-impl Copy for Ptr<T> where T: Type {}
-
-impl Eq for Ptr<T> where T: Type {
-    fn eq(*self, other: *Self) -> bool {
-        self.raw.* == other.raw.*
-    }
-}
+derive Clone, Copy, Eq for Ptr<T> where T: Type;
 
 impl Debug for Ptr<T> where T: Type {
     fn write_debug(*self, output: *W) -> !W.Err builtin.void where W :- ByteWriter {
@@ -176,19 +164,7 @@ pub struct ConstPtr where T: Type {
     raw: usize,
 }
 
-impl Clone for ConstPtr<T> where T: Type {
-    fn clone(*self) -> Self {
-        ConstPtr<T> { raw: self.raw.* }
-    }
-}
-
-impl Copy for ConstPtr<T> where T: Type {}
-
-impl Eq for ConstPtr<T> where T: Type {
-    fn eq(*self, other: *Self) -> bool {
-        self.raw.* == other.raw.*
-    }
-}
+derive Clone, Copy, Eq for ConstPtr<T> where T: Type;
 
 impl Debug for ConstPtr<T> where T: Type {
     fn write_debug(*self, output: *W) -> !W.Err builtin.void where W :- ByteWriter {

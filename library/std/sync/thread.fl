@@ -131,15 +131,7 @@ impl ThreadId {
     pub pure fn as_u64(self) -> u64 = self.as(u64);
 }
 
-impl Clone for ThreadId {
-    fn clone(*self) -> Self = self.*.as(u64).as(ThreadId);
-}
-
-impl Copy for ThreadId {}
-
-impl Eq for ThreadId {
-    fn eq(*self, other: *Self) -> bool = self.*.as(u64) == other.*.as(u64);
-}
+derive Clone, Copy, Eq for ThreadId;
 
 impl Debug for ThreadId {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
@@ -488,6 +480,23 @@ typealias LinuxCloneStubFn =
 static clone_stub_state: AtomicU32 = static_atomic_u32(0u32);
 static clone_stub_addr: AtomicU64 = static_atomic_u64(0u64);
 
+unsafe fn install_rx_trampoline(code_addr: usize, code_len: usize) -> !IoErr usize {
+    let page_sz = linux.runtime_page_size();
+    let page_res = linux.sys_mmap(0usize, page_sz, MemProt.READ_WRITE.to_linux_bits(), MmapFlags.PRIVATE_ANON.to_linux_bits(), -1i32, 0i64);
+    return error IoErr.Os(0i64 - page_res) while linux.is_syscall_err(page_res);
+    let page = page_res'bitvec.as(u64).as(usize);
+    builtin.mem.copy_bytes_nonoverlapping(page, code_addr, code_len);
+    let mp = linux.sys_mprotect(page, page_sz, MemProt.READ_EXEC.to_linux_bits());
+    if linux.is_syscall_err(mp) {
+        let _ = linux.sys_munmap(page, page_sz);
+        return error IoErr.Os(0i64 - mp);
+    }
+    inline if build.target.is_arch(.aarch64) {
+        asm_a64.clear_icache(page, code_len);
+    }
+    page
+}
+
 fn ensure_linux_clone_trampoline() -> !IoErr LinuxCloneStubFn {
     inline if use_linux_native_threads() {
         if clone_stub_state.load(AtomicOrdering.acquire) == 2u32 {
@@ -506,17 +515,7 @@ fn ensure_linux_clone_trampoline() -> !IoErr LinuxCloneStubFn {
                         -- Allocate one private OS page RW, emit the architecture-specific
                         -- `SYS_CLONE` trampoline, flip to RX (strict W^X), and synchronize
                         -- I/D caches on AArch64 (`dc cvau` + `dsb ish` + `ic ivau` + `isb`).
-                        let page_sz = linux.runtime_page_size();
-                        let page_res = unsafe {
-                            linux.sys_mmap(0usize, page_sz, MemProt.READ_WRITE.to_linux_bits(), MmapFlags.PRIVATE_ANON.to_linux_bits(), -1i32, 0i64)
-                        }
-                        if linux.is_syscall_err(page_res) {
-                            clone_stub_state.store(0u32, AtomicOrdering.release);
-                            futex_wake_all(clone_stub_state.ref);
-                            return error IoErr.Os(0i64 - page_res);
-                        }
-                        let page = page_res'bitvec.as(u64).as(usize);
-                        inline if build.target.is_arch(.aarch64) {
+                        let page_res: !IoErr usize = inline if build.target.is_arch(.aarch64) {
                             -- 60-byte BTI-safe AAPCS64 Linux `SYS_CLONE` trampoline:
                             --   bti c
                             --   stp x4, x5, [x1, #-16]!   -- push (entry, arg) on 16B-aligned child stack
@@ -597,20 +596,7 @@ fn ensure_linux_clone_trampoline() -> !IoErr LinuxCloneStubFn {
                                     0u8,
                                     212u8,
                                 ];
-                            let src = unsafe { builtin.mem.ptr_addr(code.ref) }
-                            unsafe {
-                                builtin.mem.copy_bytes_nonoverlapping(page, src, 60usize);
-                            }
-                            let mp = unsafe { linux.sys_mprotect(page, page_sz, MemProt.READ_EXEC.to_linux_bits()) }
-                            if linux.is_syscall_err(mp) {
-                                let _ = unsafe { linux.sys_munmap(page, page_sz) }
-                                clone_stub_state.store(0u32, AtomicOrdering.release);
-                                futex_wake_all(clone_stub_state.ref);
-                                return error IoErr.Os(0i64 - mp);
-                            }
-                            unsafe {
-                                asm_a64.clear_icache(page, 60usize);
-                            }
+                            unsafe { install_rx_trampoline(builtin.mem.ptr_addr(code.ref), 60usize) }
                         } else {
                             let code: Array<u8, 45> =
                                 [
@@ -660,17 +646,14 @@ fn ensure_linux_clone_trampoline() -> !IoErr LinuxCloneStubFn {
                                     15u8,
                                     5u8, -- syscall
                                 ];
-                            let src = unsafe { builtin.mem.ptr_addr(code.ref) }
-                            unsafe {
-                                builtin.mem.copy_bytes_nonoverlapping(page, src, 45usize);
-                            }
-                            let mp = unsafe { linux.sys_mprotect(page, page_sz, MemProt.READ_EXEC.to_linux_bits()) }
-                            if linux.is_syscall_err(mp) {
-                                let _ = unsafe { linux.sys_munmap(page, page_sz) }
+                            unsafe { install_rx_trampoline(builtin.mem.ptr_addr(code.ref), 45usize) }
+                        }
+                        let page = page_res! {
+                            err => {
                                 clone_stub_state.store(0u32, AtomicOrdering.release);
                                 futex_wake_all(clone_stub_state.ref);
-                                return error IoErr.Os(0i64 - mp);
-                            }
+                                return error err;
+                            },
                         }
                         clone_stub_addr.store(page.as(u64), AtomicOrdering.relaxed);
                         clone_stub_state.store(2u32, AtomicOrdering.release);
@@ -785,23 +768,31 @@ struct ThreadPacket where T: Type {
 
 struct ThreadStartHeader {
     run_fn: fn(usize) -> void,
-}
-
-struct ThreadStartBox where T: Type, C: Type {
-    header: ThreadStartHeader,
     pkt_addr: usize,
     alloc_addr: usize,
     active_counter_addr: usize,
     park_node_addr: usize,
+}
+
+impl ThreadStartHeader {
+    pure fn new(run_fn: fn(usize) -> void) -> Self {
+        ThreadStartHeader {
+            run_fn: run_fn,
+            pkt_addr: 0usize,
+            alloc_addr: 0usize,
+            active_counter_addr: 0usize,
+            park_node_addr: 0usize,
+        }
+    }
+}
+
+struct ThreadStartBox where T: Type, C: Type {
+    header: ThreadStartHeader,
     body: C,
 }
 
 struct ThreadStartBoxWith where Arg: Type, T: Type {
     header: ThreadStartHeader,
-    pkt_addr: usize,
-    alloc_addr: usize,
-    active_counter_addr: usize,
-    park_node_addr: usize,
     arg: Arg,
     body: fn(Arg) -> T,
 }
@@ -933,15 +924,12 @@ where
     requires A :- Allocator + Sync,
 {
     let start = unsafe { builtin.mem.raw_read(ThreadStartBox<T, %c fn() -> T>, box_addr) }
-    let pkt_addr = start.pkt_addr;
-    let alloc_addr = start.alloc_addr;
-    let active_addr = start.active_counter_addr;
-    let park_addr = start.park_node_addr;
+    let hdr = start.header;
     let body = start.body;
 
     Layout.of(ThreadStartBox<T, %c fn() -> T>) match {
         l? => {
-            let alloc = unsafe { builtin.mem.raw_ptr(A, alloc_addr) }
+            let alloc = unsafe { builtin.mem.raw_ptr(A, hdr.alloc_addr) }
             unsafe {
                 alloc.deallocate(RawBlock.from_raw_parts(box_addr, l));
             }
@@ -949,19 +937,19 @@ where
         null => {},
     }
 
-    if park_addr != 0usize {
-        install_current_park_node(park_addr);
-        set_current_os_thread_name(park_addr);
+    if hdr.park_node_addr != 0usize {
+        install_current_park_node(hdr.park_node_addr);
+        set_current_os_thread_name(hdr.park_node_addr);
     }
 
     let value = body();
     let outcome_ok: !ThreadJoinErr T = value;
-    let pkt = unsafe { builtin.mem.raw_ptr(ThreadPacket<T>, pkt_addr) }
+    let pkt = unsafe { builtin.mem.raw_ptr(ThreadPacket<T>, hdr.pkt_addr) }
     unsafe {
         let _ = pkt.outcome.write(outcome_ok);
     }
     pkt.outcome_present.store(true, AtomicOrdering.release);
-    finish_child_thread_common(pkt_addr, active_addr, park_addr);
+    finish_child_thread_common(hdr.pkt_addr, hdr.active_counter_addr, hdr.park_node_addr);
 }
 
 fn run_thread_start_box_with(box_addr: usize)
@@ -972,16 +960,13 @@ where
     requires A :- Allocator + Sync,
 {
     let start = unsafe { builtin.mem.raw_read(ThreadStartBoxWith<Arg, T>, box_addr) }
-    let pkt_addr = start.pkt_addr;
-    let alloc_addr = start.alloc_addr;
-    let active_addr = start.active_counter_addr;
-    let park_addr = start.park_node_addr;
+    let hdr = start.header;
     let arg = start.arg;
     let body = start.body;
 
     Layout.of(ThreadStartBoxWith<Arg, T>) match {
         l? => {
-            let alloc = unsafe { builtin.mem.raw_ptr(A, alloc_addr) }
+            let alloc = unsafe { builtin.mem.raw_ptr(A, hdr.alloc_addr) }
             unsafe {
                 alloc.deallocate(RawBlock.from_raw_parts(box_addr, l));
             }
@@ -989,19 +974,19 @@ where
         null => {},
     }
 
-    if park_addr != 0usize {
-        install_current_park_node(park_addr);
-        set_current_os_thread_name(park_addr);
+    if hdr.park_node_addr != 0usize {
+        install_current_park_node(hdr.park_node_addr);
+        set_current_os_thread_name(hdr.park_node_addr);
     }
 
     let value = body(arg);
     let outcome_ok: !ThreadJoinErr T = value;
-    let pkt = unsafe { builtin.mem.raw_ptr(ThreadPacket<T>, pkt_addr) }
+    let pkt = unsafe { builtin.mem.raw_ptr(ThreadPacket<T>, hdr.pkt_addr) }
     unsafe {
         let _ = pkt.outcome.write(outcome_ok);
     }
     pkt.outcome_present.store(true, AtomicOrdering.release);
-    finish_child_thread_common(pkt_addr, active_addr, park_addr);
+    finish_child_thread_common(hdr.pkt_addr, hdr.active_counter_addr, hdr.park_node_addr);
 }
 
 ^attrs.abi(.c)
@@ -1292,6 +1277,124 @@ fn allocate_thread_id() -> ThreadId {
     ThreadId.new(next_thread_id_seq.fetch_add(1u64, AtomicOrdering.relaxed))
 }
 
+unsafe fn rollback_spawn_packet(alloc: *A, block: RawBlock, box_block: RawBlock, park_addr: usize)
+where
+    StartBox: Type,
+    A: Type,
+    requires A :- Allocator,
+{
+    let _ = builtin.mem.raw_read(StartBox, box_block.address());
+    park_node_release(park_addr);
+    park_node_release(park_addr);
+    alloc.deallocate(box_block);
+    alloc.deallocate(block);
+}
+
+unsafe fn spawn_packet_raw(
+    name_opt: ?String<.A = A, .allocator = alloc>,
+    stack_sz: ?usize,
+    start: StartBox,
+    scope: ?*ThreadScope<.A = A, .allocator = alloc>,
+    comptime .hosted: bool = false,
+) -> ![IoErr, AllocErr] Tuple<usize, usize>
+where
+    T: Type,
+    StartBox: Type,
+    use mem.allocator.alloc_binding,
+    requires A :- Sync,
+{
+    inline if use_linux_native_threads() or use_posix_pthreads() {
+        let layout? = Layout.of(ThreadPacket<T>) else { return error AllocErr.InvalidLayout; }
+        let block = alloc.allocate(layout)!;
+        let pkt_addr = block.address();
+        let alloc_addr = builtin.mem.ptr_addr(alloc);
+        let tid = allocate_thread_id();
+
+        let box_layout? = Layout.of(StartBox) else {
+            alloc.deallocate(block);
+            return error AllocErr.InvalidLayout;
+        }
+        let box_block = alloc.allocate(box_layout)! {
+            err => {
+                alloc.deallocate(block);
+                return error err;
+            },
+        }
+        let box_addr = box_block.address();
+        let park_addr = name_opt match {
+            nm? => park_node_alloc(2usize, tid, nm.as_bytes_addr(), nm.len()),
+            null => park_node_alloc(2usize, tid, 0usize, 0usize),
+        }
+        let initial_refs = if scope.is_some() { 3usize } else { 2usize }
+        let active_addr = scope match {
+            sc? => builtin.mem.ptr_addr(sc.active_threads),
+            null => 0usize,
+        }
+        let pkt = ThreadPacket<T> {
+            header: ThreadPacketHeader {
+                thread_info: Thread { raw_id: tid, raw_thread_handle: 0usize, park_node_addr: park_addr },
+                raw_handle: 0usize,
+                finish_fn: finish_native_thread,
+                ctid: AtomicU32.new(0u32),
+                stack_base: AtomicUsize.new(0usize),
+                stack_map_len: 0usize,
+                reclaim_next: 0usize,
+                joined: AtomicBool.new(false),
+                finished: AtomicBool.new(false),
+                refs: AtomicUsize.new(initial_refs),
+                drop_fn: |a: usize, p: usize| {
+                    drop_thread_packet_typed<T, A>(a, p);
+                },
+                alloc_addr: alloc_addr,
+            },
+            outcome_present: AtomicBool.new(false),
+            outcome: MaybeUninit<!ThreadJoinErr T>.uninit(),
+        }
+        builtin.mem.raw_write(pkt_addr, pkt);
+        builtin.mem.raw_write(box_addr, start);
+        let start_hdr = builtin.mem.raw_ptr(ThreadStartHeader, box_addr);
+        start_hdr.pkt_addr.* = pkt_addr;
+        start_hdr.alloc_addr.* = alloc_addr;
+        start_hdr.active_counter_addr.* = active_addr;
+        start_hdr.park_node_addr.* = park_addr;
+        scope match {
+            sc? => {
+                sc.children.try_push(pkt_addr)! {
+                    err => {
+                        rollback_spawn_packet<StartBox, A>(alloc, block, box_block, park_addr);
+                        return error err;
+                    },
+                }
+                let _ = sc.active_threads.fetch_add(1usize, AtomicOrdering.acq_rel);
+            },
+            null => {},
+        }
+        let hdr = builtin.mem.raw_ptr(ThreadPacketHeader, pkt_addr);
+        let raw_h = spawn_os_thread_raw(hdr, stack_sz, box_addr, .hosted = hosted)! {
+            err => {
+                scope match {
+                    sc? => {
+                        let _ = sc.active_threads.fetch_sub(1usize, AtomicOrdering.acq_rel);
+                        let _ = sc.children.pop();
+                    },
+                    null => {},
+                }
+                rollback_spawn_packet<StartBox, A>(alloc, block, box_block, park_addr);
+                return error err;
+            },
+        }
+        hdr.raw_handle.* = raw_h;
+        hdr.thread_info.raw_thread_handle.* = raw_h;
+        (raw_h, pkt_addr)
+    } else {
+        let _ = name_opt;
+        let _ = stack_sz;
+        let _ = start;
+        let _ = scope;
+        error IoErr.Os(ENOSYS_OS_CODE)
+    }
+}
+
 impl ThreadBuilder<.A = A, .allocator = alloc>
 where
     use mem.allocator.alloc_binding,
@@ -1342,89 +1445,17 @@ where
         requires:lasting reach_static(arg),
         outcomes spawn_arg_effect(self'cell, arg, alloc),
     {
-        inline if use_linux_native_threads() or use_posix_pthreads() {
-            let name_opt = self.thread_name;
-            let stack_sz = self.thread_stack_size;
-            let layout? = Layout.of(ThreadPacket<T>) else { return error AllocErr.InvalidLayout; }
-            let block = alloc.allocate(layout)!;
-            let pkt_addr = block.address();
-            let alloc_addr = unsafe { builtin.mem.ptr_addr(alloc) }
-            let tid = allocate_thread_id();
-
-            let box_layout? = Layout.of(ThreadStartBoxWith<Arg, T>) else {
-                unsafe { alloc.deallocate(block) }
-                return error AllocErr.InvalidLayout;
-            }
-            let box_block = alloc.allocate(box_layout)! {
-                err => {
-                    unsafe { alloc.deallocate(block) }
-                    return error err;
-                },
-            }
-            let box_addr = box_block.address();
-            let park_addr = name_opt match {
-                nm? => park_node_alloc(2usize, tid, nm.as_bytes_addr(), nm.len()),
-                null => park_node_alloc(2usize, tid, 0usize, 0usize),
-            }
-            let pkt = ThreadPacket<T> {
-                header: ThreadPacketHeader {
-                    thread_info: Thread { raw_id: tid, raw_thread_handle: 0usize, park_node_addr: park_addr },
-                    raw_handle: 0usize,
-                    finish_fn: finish_native_thread,
-                    ctid: AtomicU32.new(0u32),
-                    stack_base: AtomicUsize.new(0usize),
-                    stack_map_len: 0usize,
-                    reclaim_next: 0usize,
-                    joined: AtomicBool.new(false),
-                    finished: AtomicBool.new(false),
-                    refs: AtomicUsize.new(2usize),
-                    drop_fn: |a: usize, p: usize| {
-                        drop_thread_packet_typed<T, A>(a, p);
-                    },
-                    alloc_addr: alloc_addr,
-                },
-                outcome_present: AtomicBool.new(false),
-                outcome: unsafe { MaybeUninit<!ThreadJoinErr T>.uninit() },
-            }
-            unsafe {
-                builtin.mem.raw_write(pkt_addr, pkt);
-            }
-            let start = ThreadStartBoxWith<Arg, T> {
-                header: ThreadStartHeader {
-                    run_fn: |addr: usize| {
-                        run_thread_start_box_with<Arg, T, A>(addr);
-                    },
-                },
-                pkt_addr: pkt_addr,
-                alloc_addr: alloc_addr,
-                active_counter_addr: 0usize,
-                park_node_addr: park_addr,
-                arg: arg,
-                body: body,
-            }
-            unsafe {
-                builtin.mem.raw_write(box_addr, start);
-            }
-            let hdr = unsafe { builtin.mem.raw_ptr(ThreadPacketHeader, pkt_addr) }
-            let raw_h = spawn_os_thread_raw(hdr, stack_sz, box_addr)! {
-                err => {
-                    let _ = unsafe { builtin.mem.raw_read(ThreadStartBoxWith<Arg, T>, box_addr) }
-                    park_node_release(park_addr);
-                    park_node_release(park_addr);
-                    unsafe { alloc.deallocate(box_block) }
-                    unsafe { alloc.deallocate(block) }
-                    return error err;
-                },
-            }
-            hdr.raw_handle.* = raw_h;
-            hdr.thread_info.raw_thread_handle.* = raw_h;
-            ThreadJoinHandle<T, .A = A, .allocator = alloc> { raw_handle: raw_h, state_addr: pkt_addr }
-        } else {
-            let _ = self;
-            let _ = arg;
-            let _ = body;
-            error IoErr.Os(ENOSYS_OS_CODE)
+        let start = ThreadStartBoxWith<Arg, T> {
+            header: ThreadStartHeader.new(|addr: usize| {
+                run_thread_start_box_with<Arg, T, A>(addr);
+            }),
+            arg: arg,
+            body: body,
         }
+        let (raw_h, pkt_addr) = unsafe {
+            spawn_packet_raw<T, ThreadStartBoxWith<Arg, T>, A, alloc>(self.thread_name, self.thread_stack_size, start, null)!
+        }
+        ThreadJoinHandle<T, .A = A, .allocator = alloc> { raw_handle: raw_h, state_addr: pkt_addr }
     }
 
     pub fn spawn_with(self, arg: Arg, body: fn(Arg) -> T) -> !DecideAllocErr(alloc) !IoErr ThreadJoinHandle<T, .A = A, .allocator = alloc>
@@ -1445,83 +1476,20 @@ where
         requires T :- Send,
         c: Type.vars.Closure,
     {
-        inline if use_linux_native_threads() or use_posix_pthreads() {
-            let name_opt = self.thread_name;
-            let stack_sz = self.thread_stack_size;
-            let layout? = Layout.of(ThreadPacket<T>) else { return error AllocErr.InvalidLayout; }
-            let block = alloc.allocate(layout)!;
-            let pkt_addr = block.address();
-            let alloc_addr = builtin.mem.ptr_addr(alloc);
-            let tid = allocate_thread_id();
-
-            let box_layout? = Layout.of(ThreadStartBox<T, %c fn() -> T>) else {
-                alloc.deallocate(block);
-                return error AllocErr.InvalidLayout;
-            }
-            let box_block = alloc.allocate(box_layout)! {
-                err => {
-                    alloc.deallocate(block);
-                    return error err;
-                },
-            }
-            let box_addr = box_block.address();
-            let park_addr = name_opt match {
-                nm? => park_node_alloc(2usize, tid, nm.as_bytes_addr(), nm.len()),
-                null => park_node_alloc(2usize, tid, 0usize, 0usize),
-            }
-            let pkt = ThreadPacket<T> {
-                header: ThreadPacketHeader {
-                    thread_info: Thread { raw_id: tid, raw_thread_handle: 0usize, park_node_addr: park_addr },
-                    raw_handle: 0usize,
-                    finish_fn: finish_native_thread,
-                    ctid: AtomicU32.new(0u32),
-                    stack_base: AtomicUsize.new(0usize),
-                    stack_map_len: 0usize,
-                    reclaim_next: 0usize,
-                    joined: AtomicBool.new(false),
-                    finished: AtomicBool.new(false),
-                    refs: AtomicUsize.new(2usize),
-                    drop_fn: |a: usize, p: usize| {
-                        drop_thread_packet_typed<T, A>(a, p);
-                    },
-                    alloc_addr: alloc_addr,
-                },
-                outcome_present: AtomicBool.new(false),
-                outcome: MaybeUninit<!ThreadJoinErr T>.uninit(),
-            }
-            builtin.mem.raw_write(pkt_addr, pkt);
-            let start = ThreadStartBox<T, %c fn() -> T> {
-                header: ThreadStartHeader {
-                    run_fn: |addr: usize| {
-                        run_thread_start_box<T, c, A>(addr);
-                    },
-                },
-                pkt_addr: pkt_addr,
-                alloc_addr: alloc_addr,
-                active_counter_addr: 0usize,
-                park_node_addr: park_addr,
-                body: body,
-            }
-            builtin.mem.raw_write(box_addr, start);
-            let hdr = builtin.mem.raw_ptr(ThreadPacketHeader, pkt_addr);
-            let raw_h = spawn_os_thread_raw(hdr, stack_sz, box_addr, .hosted = hosted)! {
-                err => {
-                    let _ = builtin.mem.raw_read(ThreadStartBox<T, %c fn() -> T>, box_addr);
-                    park_node_release(park_addr);
-                    park_node_release(park_addr);
-                    alloc.deallocate(box_block);
-                    alloc.deallocate(block);
-                    return error err;
-                },
-            }
-            hdr.raw_handle.* = raw_h;
-            hdr.thread_info.raw_thread_handle.* = raw_h;
-            ThreadJoinHandle<T, .A = A, .allocator = alloc> { raw_handle: raw_h, state_addr: pkt_addr }
-        } else {
-            let _ = self;
-            let _ = body;
-            error IoErr.Os(ENOSYS_OS_CODE)
+        let start = ThreadStartBox<T, %c fn() -> T> {
+            header: ThreadStartHeader.new(|addr: usize| {
+                run_thread_start_box<T, c, A>(addr);
+            }),
+            body: body,
         }
+        let (raw_h, pkt_addr) = spawn_packet_raw<T, ThreadStartBox<T, %c fn() -> T>, A, alloc>(
+            self.thread_name,
+            self.thread_stack_size,
+            start,
+            null,
+            .hosted = hosted,
+        )!;
+        ThreadJoinHandle<T, .A = A, .allocator = alloc> { raw_handle: raw_h, state_addr: pkt_addr }
     }
 
     pub unsafe fn spawn_unchecked(self, body: %c fn() -> T, comptime .hosted: bool = false) -> !DecideAllocErr(alloc) !IoErr ThreadJoinHandle<T, .A = A, .allocator = alloc>
@@ -1590,96 +1558,17 @@ where
         requires T :- Send,
         outcomes self.scoped_spawn_effect(alloc),
     {
-        inline if use_linux_native_threads() or use_posix_pthreads() {
-            let layout? = Layout.of(ThreadPacket<T>) else { return error AllocErr.InvalidLayout; }
-            let block = alloc.allocate(layout)!;
-            let pkt_addr = block.address();
-            let alloc_addr = unsafe { builtin.mem.ptr_addr(alloc) }
-            let tid = allocate_thread_id();
-
-            let box_layout? = Layout.of(ThreadStartBoxWith<Arg, T>) else {
-                unsafe { alloc.deallocate(block) }
-                return error AllocErr.InvalidLayout;
-            }
-            let box_block = alloc.allocate(box_layout)! {
-                err => {
-                    unsafe { alloc.deallocate(block) }
-                    return error err;
-                },
-            }
-            let box_addr = box_block.address();
-            let park_addr = park_node_alloc(2usize, tid, 0usize, 0usize);
-            let pkt = ThreadPacket<T> {
-                header: ThreadPacketHeader {
-                    thread_info: Thread { raw_id: tid, raw_thread_handle: 0usize, park_node_addr: park_addr },
-                    raw_handle: 0usize,
-                    finish_fn: finish_native_thread,
-                    ctid: AtomicU32.new(0u32),
-                    stack_base: AtomicUsize.new(0usize),
-                    stack_map_len: 0usize,
-                    reclaim_next: 0usize,
-                    joined: AtomicBool.new(false),
-                    finished: AtomicBool.new(false),
-                    refs: AtomicUsize.new(3usize),
-                    drop_fn: |a: usize, p: usize| {
-                        drop_thread_packet_typed<T, A>(a, p);
-                    },
-                    alloc_addr: alloc_addr,
-                },
-                outcome_present: AtomicBool.new(false),
-                outcome: unsafe { MaybeUninit<!ThreadJoinErr T>.uninit() },
-            }
-            let active_addr = unsafe { builtin.mem.ptr_addr(self.active_threads) }
-            let start = ThreadStartBoxWith<Arg, T> {
-                header: ThreadStartHeader {
-                    run_fn: |addr: usize| {
-                        run_thread_start_box_with<Arg, T, A>(addr);
-                    },
-                },
-                pkt_addr: pkt_addr,
-                alloc_addr: alloc_addr,
-                active_counter_addr: active_addr,
-                park_node_addr: park_addr,
-                arg: arg,
-                body: body,
-            }
-            unsafe {
-                builtin.mem.raw_write(pkt_addr, pkt);
-                builtin.mem.raw_write(box_addr, start);
-            }
-            self.children.try_push(pkt_addr)! {
-                err => {
-                    let _ = unsafe { builtin.mem.raw_read(ThreadStartBoxWith<Arg, T>, box_addr) }
-                    park_node_release(park_addr);
-                    park_node_release(park_addr);
-                    unsafe { alloc.deallocate(box_block) }
-                    unsafe { alloc.deallocate(block) }
-                    return error err;
-                },
-            }
-            let _ = self.active_threads.fetch_add(1usize, AtomicOrdering.acq_rel);
-            let hdr = unsafe { builtin.mem.raw_ptr(ThreadPacketHeader, pkt_addr) }
-            let raw_h = spawn_os_thread_raw(hdr, null, box_addr)! {
-                err => {
-                    let _ = self.active_threads.fetch_sub(1usize, AtomicOrdering.acq_rel);
-                    let _ = self.children.pop();
-                    let _ = unsafe { builtin.mem.raw_read(ThreadStartBoxWith<Arg, T>, box_addr) }
-                    park_node_release(park_addr);
-                    park_node_release(park_addr);
-                    unsafe { alloc.deallocate(box_block) }
-                    unsafe { alloc.deallocate(block) }
-                    return error err;
-                },
-            }
-            hdr.raw_handle.* = raw_h;
-            hdr.thread_info.raw_thread_handle.* = raw_h;
-            ScopedJoinHandle<T, .A = A, .allocator = alloc> { raw_handle: raw_h, state_addr: pkt_addr }
-        } else {
-            let _ = self;
-            let _ = arg;
-            let _ = body;
-            error IoErr.Os(ENOSYS_OS_CODE)
+        let start = ThreadStartBoxWith<Arg, T> {
+            header: ThreadStartHeader.new(|addr: usize| {
+                run_thread_start_box_with<Arg, T, A>(addr);
+            }),
+            arg: arg,
+            body: body,
         }
+        let (raw_h, pkt_addr) = unsafe {
+            spawn_packet_raw<T, ThreadStartBoxWith<Arg, T>, A, alloc>(null, null, start, self)!
+        }
+        ScopedJoinHandle<T, .A = A, .allocator = alloc> { raw_handle: raw_h, state_addr: pkt_addr }
     }
 
     pub fn spawn_with(*self, arg: Arg, body: fn(Arg) -> T) -> !DecideAllocErr(alloc) !IoErr ScopedJoinHandle<T, .A = A, .allocator = alloc>
@@ -1700,92 +1589,14 @@ where
         c: Type.vars.Closure,
         outcomes self.scoped_spawn_effect(alloc) and modify(body'reach),
     {
-        inline if use_linux_native_threads() or use_posix_pthreads() {
-            let layout? = Layout.of(ThreadPacket<T>) else { return error AllocErr.InvalidLayout; }
-            let block = alloc.allocate(layout)!;
-            let pkt_addr = block.address();
-            let alloc_addr = builtin.mem.ptr_addr(alloc);
-            let tid = allocate_thread_id();
-
-            let box_layout? = Layout.of(ThreadStartBox<T, %c fn() -> T>) else {
-                alloc.deallocate(block);
-                return error AllocErr.InvalidLayout;
-            }
-            let box_block = alloc.allocate(box_layout)! {
-                err => {
-                    alloc.deallocate(block);
-                    return error err;
-                },
-            }
-            let box_addr = box_block.address();
-            let park_addr = park_node_alloc(2usize, tid, 0usize, 0usize);
-            let pkt = ThreadPacket<T> {
-                header: ThreadPacketHeader {
-                    thread_info: Thread { raw_id: tid, raw_thread_handle: 0usize, park_node_addr: park_addr },
-                    raw_handle: 0usize,
-                    finish_fn: finish_native_thread,
-                    ctid: AtomicU32.new(0u32),
-                    stack_base: AtomicUsize.new(0usize),
-                    stack_map_len: 0usize,
-                    reclaim_next: 0usize,
-                    joined: AtomicBool.new(false),
-                    finished: AtomicBool.new(false),
-                    refs: AtomicUsize.new(3usize),
-                    drop_fn: |a: usize, p: usize| {
-                        drop_thread_packet_typed<T, A>(a, p);
-                    },
-                    alloc_addr: alloc_addr,
-                },
-                outcome_present: AtomicBool.new(false),
-                outcome: MaybeUninit<!ThreadJoinErr T>.uninit(),
-            }
-            let active_addr = builtin.mem.ptr_addr(self.active_threads);
-            let start = ThreadStartBox<T, %c fn() -> T> {
-                header: ThreadStartHeader {
-                    run_fn: |addr: usize| {
-                        run_thread_start_box<T, c, A>(addr);
-                    },
-                },
-                pkt_addr: pkt_addr,
-                alloc_addr: alloc_addr,
-                active_counter_addr: active_addr,
-                park_node_addr: park_addr,
-                body: body,
-            }
-            builtin.mem.raw_write(pkt_addr, pkt);
-            builtin.mem.raw_write(box_addr, start);
-            self.children.try_push(pkt_addr)! {
-                err => {
-                    let _ = builtin.mem.raw_read(ThreadStartBox<T, %c fn() -> T>, box_addr);
-                    park_node_release(park_addr);
-                    park_node_release(park_addr);
-                    alloc.deallocate(box_block);
-                    alloc.deallocate(block);
-                    return error err;
-                },
-            }
-            let _ = self.active_threads.fetch_add(1usize, AtomicOrdering.acq_rel);
-            let hdr = builtin.mem.raw_ptr(ThreadPacketHeader, pkt_addr);
-            let raw_h = spawn_os_thread_raw(hdr, null, box_addr)! {
-                err => {
-                    let _ = self.active_threads.fetch_sub(1usize, AtomicOrdering.acq_rel);
-                    let _ = self.children.pop();
-                    let _ = builtin.mem.raw_read(ThreadStartBox<T, %c fn() -> T>, box_addr);
-                    park_node_release(park_addr);
-                    park_node_release(park_addr);
-                    alloc.deallocate(box_block);
-                    alloc.deallocate(block);
-                    return error err;
-                },
-            }
-            hdr.raw_handle.* = raw_h;
-            hdr.thread_info.raw_thread_handle.* = raw_h;
-            ScopedJoinHandle<T, .A = A, .allocator = alloc> { raw_handle: raw_h, state_addr: pkt_addr }
-        } else {
-            let _ = self;
-            let _ = body;
-            error IoErr.Os(ENOSYS_OS_CODE)
+        let start = ThreadStartBox<T, %c fn() -> T> {
+            header: ThreadStartHeader.new(|addr: usize| {
+                run_thread_start_box<T, c, A>(addr);
+            }),
+            body: body,
         }
+        let (raw_h, pkt_addr) = spawn_packet_raw<T, ThreadStartBox<T, %c fn() -> T>, A, alloc>(null, null, start, self)!;
+        ScopedJoinHandle<T, .A = A, .allocator = alloc> { raw_handle: raw_h, state_addr: pkt_addr }
     }
 
     pub unsafe fn spawn_unchecked(*self, body: %c fn() -> T) -> !DecideAllocErr(alloc) !IoErr ScopedJoinHandle<T, .A = A, .allocator = alloc>

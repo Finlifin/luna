@@ -298,7 +298,7 @@ where use mem.allocator.alloc_binding
     }
 
     pub fn try_new(text: str) -> ![AllocErr, NulErr] Self {
-        let len = builtin.compiler.str_byte_length(text).as(usize);
+        let len = text.byte_length().as(usize);
         let slice = if len > 0usize {
             unsafe { Slice<u8>.from_raw_parts(str_data_addr(text), len) }
         } else {
@@ -466,7 +466,7 @@ where
     requires nonescaping_args(f),
     use mem.allocator.alloc_params,
 {
-    let len = builtin.compiler.str_byte_length(text).as(usize);
+    let len = text.byte_length().as(usize);
     if len < 4096usize {
         var stack_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
         let dst = unsafe { builtin.mem.ptr_addr(stack_buf.as_mut_ptr()) }
@@ -510,7 +510,7 @@ where
     requires nonescaping_args(f),
     use mem.allocator.alloc_params,
 {
-    let len = builtin.compiler.str_byte_length(text).as(usize);
+    let len = text.byte_length().as(usize);
     if len < 4096usize {
         var stack_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
         let dst = unsafe { builtin.mem.ptr_addr(stack_buf.as_mut_ptr()) }

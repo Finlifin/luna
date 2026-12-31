@@ -53,19 +53,7 @@ pub struct UringFlags32 where Tag: Type {
     bits: u32,
 }
 
-impl Clone for UringFlags32<Tag> where Tag: Type {
-    fn clone(*self) -> Self {
-        UringFlags32<Tag> { bits: self.bits.* }
-    }
-}
-
-impl Copy for UringFlags32<Tag> where Tag: Type {}
-
-impl Eq for UringFlags32<Tag> where Tag: Type {
-    fn eq(*self, other: *Self) -> bool {
-        self.bits.* == other.bits.*
-    }
-}
+derive Clone, Copy, Eq for UringFlags32<Tag> where Tag: Type;
 
 impl UringFlags32<Tag> where Tag: Type {
     pub pure fn empty() -> Self {

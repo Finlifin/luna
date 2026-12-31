@@ -227,7 +227,7 @@ pub unsafe fn read_raw(handle: i64, addr: usize, count: usize) -> !IoErr usize {
 }
 
 fn fill_path(text: str, dest: usize) -> !IoErr void {
-    let len = builtin.compiler.str_byte_length(text).as(usize);
+    let len = text.byte_length().as(usize);
     return error IoErr.Os(206i64) while len > 16380usize;
     let src = unsafe { str_data_addr(text) }
     for i in 0usize..len {
@@ -242,11 +242,18 @@ fn fill_path(text: str, dest: usize) -> !IoErr void {
     unsafe { builtin.mem.raw_write(dest +% (used.as(usize) * 2usize), 0u16) }
 }
 
-pub fn open_file(path: str, read: bool, write: bool, create: bool, truncate: bool, append: bool) -> !IoErr i64 {
+inline fn with_stack_wpath(path: str, op: %c fn(usize) -> !IoErr T) -> !IoErr T
+where
+    T: Type,
+    c: Type.vars.Closure,
+{
     var buf = unsafe { builtin.mem.MaybeUninit<Array<u16, 4096>>.uninit() }
     let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
     fill_path(path, buf_addr)!;
+    op(buf_addr)
+}
 
+pub fn open_file(path: str, read: bool, write: bool, create: bool, truncate: bool, append: bool) -> !IoErr i64 {
     var access: u32 = 0u32;
     if read {
         access = builtin.math.bit_or(access, GENERIC_READ);
@@ -262,10 +269,11 @@ pub fn open_file(path: str, read: bool, write: bool, create: bool, truncate: boo
         truncate => TRUNCATE_EXISTING,
         else => OPEN_EXISTING,
     }
-
-    let h = unsafe { CreateFileW(buf_addr, access, FILE_SHARE_ALL, 0usize, disposition, FILE_ATTRIBUTE_NORMAL, 0usize) }
-    return error last_os_err() while h == invalid_handle_value() or h == 0usize;
-    handle_to_raw(h)
+    with_stack_wpath(path, |buf_addr| {
+        let h = unsafe { CreateFileW(buf_addr, access, FILE_SHARE_ALL, 0usize, disposition, FILE_ATTRIBUTE_NORMAL, 0usize) }
+        return error last_os_err() while h == invalid_handle_value() or h == 0usize;
+        handle_to_raw(h)
+    })
 }
 
 pub fn close_handle(handle: i64) -> !IoErr void {
@@ -320,42 +328,29 @@ pub fn set_file_len(handle: i64, size: u64) -> !IoErr void {
 }
 
 pub fn unlink_file(path: str) -> !IoErr void {
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u16, 4096>>.uninit() }
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-    fill_path(path, buf_addr)!;
-    if unsafe { DeleteFileW(buf_addr) } == 0i32 {
-        return error last_os_err();
-    }
+    with_stack_wpath(path, |buf_addr| {
+        return error last_os_err() while unsafe { DeleteFileW(buf_addr) } == 0i32;
+    })
 }
 
 pub fn create_dir(path: str) -> !IoErr void {
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u16, 4096>>.uninit() }
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-    fill_path(path, buf_addr)!;
-    if unsafe { CreateDirectoryW(buf_addr, 0usize) } == 0i32 {
-        return error last_os_err();
-    }
+    with_stack_wpath(path, |buf_addr| {
+        return error last_os_err() while unsafe { CreateDirectoryW(buf_addr, 0usize) } == 0i32;
+    })
 }
 
 pub fn remove_dir(path: str) -> !IoErr void {
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u16, 4096>>.uninit() }
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-    fill_path(path, buf_addr)!;
-    if unsafe { RemoveDirectoryW(buf_addr) } == 0i32 {
-        return error last_os_err();
-    }
+    with_stack_wpath(path, |buf_addr| {
+        return error last_os_err() while unsafe { RemoveDirectoryW(buf_addr) } == 0i32;
+    })
 }
 
 pub fn rename_path(from: str, to: str) -> !IoErr void {
-    var src_buf = unsafe { builtin.mem.MaybeUninit<Array<u16, 4096>>.uninit() }
-    var dst_buf = unsafe { builtin.mem.MaybeUninit<Array<u16, 4096>>.uninit() }
-    let src_addr = unsafe { builtin.mem.ptr_addr(src_buf.as_mut_ptr()) }
-    let dst_addr = unsafe { builtin.mem.ptr_addr(dst_buf.as_mut_ptr()) }
-    fill_path(from, src_addr)!;
-    fill_path(to, dst_addr)!;
-    if unsafe { MoveFileExW(src_addr, dst_addr, MOVEFILE_REPLACE_EXISTING) } == 0i32 {
-        return error last_os_err();
-    }
+    with_stack_wpath(from, |src_addr| {
+        with_stack_wpath(to, |dst_addr| {
+            return error last_os_err() while unsafe { MoveFileExW(src_addr, dst_addr, MOVEFILE_REPLACE_EXISTING) } == 0i32;
+        })
+    })
 }
 
 pub unsafe fn alloc_pages(bytes: usize) -> !AllocErr usize {
@@ -461,12 +456,9 @@ pub unsafe fn getcwd(buf_addr: usize, cap: usize) -> !IoErr usize {
 }
 
 pub fn chdir(path: str) -> !IoErr void {
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u16, 4096>>.uninit() }
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-    fill_path(path, buf_addr)!;
-    if unsafe { SetCurrentDirectoryW(buf_addr) } == 0i32 {
-        return error last_os_err();
-    }
+    with_stack_wpath(path, |buf_addr| {
+        return error last_os_err() while unsafe { SetCurrentDirectoryW(buf_addr) } == 0i32;
+    })
 }
 
 {-
@@ -474,7 +466,7 @@ pub fn chdir(path: str) -> !IoErr void {
     so non-ASCII Unicode variables and empty `""` variables round-trip faithfully.
 -}
 pub unsafe fn getenv_into(name: str, buf_addr: usize, cap: usize) -> ?usize {
-    let key_len = builtin.compiler.str_byte_length(name).as(usize);
+    let key_len = name.byte_length().as(usize);
     return null while key_len == 0usize or key_len > 4094usize;
     let key_src = str_data_addr(name);
     for i in 0usize..key_len {

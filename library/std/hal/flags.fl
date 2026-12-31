@@ -10,19 +10,29 @@
 use builtin.fmt.{ByteWriter, Debug}
 use sync.marker.{Send, Sync}
 
-pure fn or_i16(a: i16, b: i16) -> i16 = builtin.math.bit_or(a, b);
+pure fn bit_or(a: T, b: T) -> T
+where
+    T: Type,
+    requires Type.predicates.is_integer(T),
+= builtin.math.bit_or(a, b);
 
-pure fn or_i32(a: i32, b: i32) -> i32 = builtin.math.bit_or(a, b);
+pure fn has_bit(bits: T, mask: T) -> bool
+where
+    T: Type,
+    requires Type.predicates.is_integer(T),
+= builtin.math.bit_and(bits, mask) != 0u8.as(T);
 
-pure fn or_u16(a: u16, b: u16) -> u16 = builtin.math.bit_or(a, b);
-
-pure fn or_u32(a: u32, b: u32) -> u32 = builtin.math.bit_or(a, b);
-
-pure fn has_i16(bits: i16, mask: i16) -> bool = builtin.math.bit_and(bits, mask) != 0i16;
-
-pure fn has_i32(bits: i32, mask: i32) -> bool = builtin.math.bit_and(bits, mask) != 0i32;
-
-pure fn has_u32(bits: u32, mask: u32) -> bool = builtin.math.bit_and(bits, mask) != 0u32;
+fn write_flag_debug(name: str, bits: T, output: *W) -> !W.Err void
+where
+    T: Type,
+    requires T :- Debug,
+    W :- ByteWriter,
+{
+    output.write_str(name)!;
+    output.write_byte(40u8)!;
+    bits.write_debug(output)!;
+    output.write_byte(41u8)
+}
 
 -- ── File Open Flags ──────────────────────────────────────────────────────────
 ^attrs.packed.bit
@@ -78,42 +88,21 @@ impl OpenFlags {
     }
 
     pub pure fn with_cloexec(self, enabled: bool) -> Self {
-        OpenFlags {
-            read: self.read,
-            write: self.write,
-            create: self.create,
-            exclusive: self.exclusive,
-            truncate: self.truncate,
-            append: self.append,
-            nonblock: self.nonblock,
-            cloexec: enabled,
-        }
+        var copy = self;
+        copy.cloexec = enabled;
+        copy
     }
 
     pub pure fn with_nonblock(self, enabled: bool) -> Self {
-        OpenFlags {
-            read: self.read,
-            write: self.write,
-            create: self.create,
-            exclusive: self.exclusive,
-            truncate: self.truncate,
-            append: self.append,
-            nonblock: enabled,
-            cloexec: self.cloexec,
-        }
+        var copy = self;
+        copy.nonblock = enabled;
+        copy
     }
 
     pub pure fn with_exclusive(self, enabled: bool) -> Self {
-        OpenFlags {
-            read: self.read,
-            write: self.write,
-            create: self.create,
-            exclusive: enabled,
-            truncate: self.truncate,
-            append: self.append,
-            nonblock: self.nonblock,
-            cloexec: self.cloexec,
-        }
+        var copy = self;
+        copy.exclusive = enabled;
+        copy
     }
 
     pub pure fn combine(self, other: Self) -> Self {
@@ -138,22 +127,22 @@ impl OpenFlags {
             else => 0i32,
         }
         if self.create {
-            mask = or_i32(mask, 64i32);
+            mask = bit_or(mask, 64i32);
         }
         if self.exclusive {
-            mask = or_i32(mask, 128i32);
+            mask = bit_or(mask, 128i32);
         }
         if self.truncate {
-            mask = or_i32(mask, 512i32);
+            mask = bit_or(mask, 512i32);
         }
         if self.append {
-            mask = or_i32(mask, 1024i32);
+            mask = bit_or(mask, 1024i32);
         }
         if self.nonblock {
-            mask = or_i32(mask, 2048i32);
+            mask = bit_or(mask, 2048i32);
         }
         if self.cloexec {
-            mask = or_i32(mask, 524288i32);
+            mask = bit_or(mask, 524288i32);
         }
         mask
     }
@@ -163,12 +152,12 @@ impl OpenFlags {
         OpenFlags {
             read: acc == 0i32 or acc == 2i32,
             write: acc == 1i32 or acc == 2i32,
-            create: has_i32(bits, 64i32),
-            exclusive: has_i32(bits, 128i32),
-            truncate: has_i32(bits, 512i32),
-            append: has_i32(bits, 1024i32),
-            nonblock: has_i32(bits, 2048i32),
-            cloexec: has_i32(bits, 524288i32),
+            create: has_bit(bits, 64i32),
+            exclusive: has_bit(bits, 128i32),
+            truncate: has_bit(bits, 512i32),
+            append: has_bit(bits, 1024i32),
+            nonblock: has_bit(bits, 2048i32),
+            cloexec: has_bit(bits, 524288i32),
         }
     }
 
@@ -197,22 +186,22 @@ impl OpenFlags {
             1048576i32
         }
         if self.create {
-            mask = or_i32(mask, o_creat);
+            mask = bit_or(mask, o_creat);
         }
         if self.exclusive {
-            mask = or_i32(mask, o_excl);
+            mask = bit_or(mask, o_excl);
         }
         if self.truncate {
-            mask = or_i32(mask, o_trunc);
+            mask = bit_or(mask, o_trunc);
         }
         if self.append {
-            mask = or_i32(mask, o_append);
+            mask = bit_or(mask, o_append);
         }
         if self.nonblock {
-            mask = or_i32(mask, o_nonblock);
+            mask = bit_or(mask, o_nonblock);
         }
         if self.cloexec {
-            mask = or_i32(mask, o_cloexec);
+            mask = bit_or(mask, o_cloexec);
         }
         mask
     }
@@ -221,13 +210,13 @@ impl OpenFlags {
     pub pure fn to_wasi_oflags(self) -> u16 {
         var mask: u16 = 0u16;
         if self.create {
-            mask = or_u16(mask, 1u16);
+            mask = bit_or(mask, 1u16);
         }
         if self.exclusive {
-            mask = or_u16(mask, 4u16);
+            mask = bit_or(mask, 4u16);
         }
         if self.truncate {
-            mask = or_u16(mask, 8u16);
+            mask = bit_or(mask, 8u16);
         }
         mask
     }
@@ -236,22 +225,17 @@ impl OpenFlags {
     pub pure fn to_wasi_fdflags(self) -> u16 {
         var mask: u16 = 0u16;
         if self.append {
-            mask = or_u16(mask, 1u16);
+            mask = bit_or(mask, 1u16);
         }
         if self.nonblock {
-            mask = or_u16(mask, 4u16);
+            mask = bit_or(mask, 4u16);
         }
         mask
     }
 }
 
 impl Debug for OpenFlags {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        let v = self.*;
-        output.write_str("OpenFlags(")!;
-        v.to_linux_bits().write_debug(output)!;
-        output.write_byte(41u8)
-    }
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter = write_flag_debug("OpenFlags", self.*.to_linux_bits(), output);
 }
 
 -- ── Memory Protection Flags ──────────────────────────────────────────────────
@@ -287,13 +271,13 @@ impl MemProt {
     pub pure fn to_linux_bits(self) -> i32 {
         var mask: i32 = 0i32;
         if self.read {
-            mask = or_i32(mask, 1i32);
+            mask = bit_or(mask, 1i32);
         }
         if self.write {
-            mask = or_i32(mask, 2i32);
+            mask = bit_or(mask, 2i32);
         }
         if self.exec {
-            mask = or_i32(mask, 4i32);
+            mask = bit_or(mask, 4i32);
         }
         mask
     }
@@ -302,12 +286,7 @@ impl MemProt {
 }
 
 impl Debug for MemProt {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        let v = self.*;
-        output.write_str("MemProt(")!;
-        v.to_linux_bits().write_debug(output)!;
-        output.write_byte(41u8)
-    }
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter = write_flag_debug("MemProt", self.*.to_linux_bits(), output);
 }
 
 -- ── Memory Mapping (`mmap`) Flags ────────────────────────────────────────────
@@ -374,22 +353,22 @@ impl MmapFlags {
     pub pure fn to_linux_bits(self) -> i32 {
         var mask: i32 = 0i32;
         if self.is_shared {
-            mask = or_i32(mask, 1i32);
+            mask = bit_or(mask, 1i32);
         }
         if self.is_private {
-            mask = or_i32(mask, 2i32);
+            mask = bit_or(mask, 2i32);
         }
         if self.fixed {
-            mask = or_i32(mask, 16i32);
+            mask = bit_or(mask, 16i32);
         }
         if self.anonymous {
-            mask = or_i32(mask, 32i32);
+            mask = bit_or(mask, 32i32);
         }
         if self.populate {
-            mask = or_i32(mask, 32768i32);
+            mask = bit_or(mask, 32768i32);
         }
         if self.hugetlb {
-            mask = or_i32(mask, 262144i32);
+            mask = bit_or(mask, 262144i32);
         }
         mask
     }
@@ -398,28 +377,23 @@ impl MmapFlags {
         var mask: i32 = 0i32;
         let map_anon: i32 = if build.target.is_linux() { 32i32 } else { 4096i32 }
         if self.is_shared {
-            mask = or_i32(mask, 1i32);
+            mask = bit_or(mask, 1i32);
         }
         if self.is_private {
-            mask = or_i32(mask, 2i32);
+            mask = bit_or(mask, 2i32);
         }
         if self.fixed {
-            mask = or_i32(mask, 16i32);
+            mask = bit_or(mask, 16i32);
         }
         if self.anonymous {
-            mask = or_i32(mask, map_anon);
+            mask = bit_or(mask, map_anon);
         }
         mask
     }
 }
 
 impl Debug for MmapFlags {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        let v = self.*;
-        output.write_str("MmapFlags(")!;
-        v.to_linux_bits().write_debug(output)!;
-        output.write_byte(41u8)
-    }
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter = write_flag_debug("MmapFlags", self.*.to_linux_bits(), output);
 }
 
 -- ── `poll` Readiness Events ──────────────────────────────────────────────────
@@ -456,60 +430,59 @@ impl PollEvents {
     }
 
     pub pure fn read_interest() -> Self {
-        PollEvents { readable: true, priority: false, writable: false, err: false, hup: false, nval: false, rdhup: false, reserved: 0u8'bitvec[0..1] }
+        var ev = Self.empty();
+        ev.readable = true;
+        ev
     }
 
     pub pure fn write_interest() -> Self {
-        PollEvents { readable: false, priority: false, writable: true, err: false, hup: false, nval: false, rdhup: false, reserved: 0u8'bitvec[0..1] }
+        var ev = Self.empty();
+        ev.writable = true;
+        ev
     }
 
     pub pure fn to_poll_bits(self) -> i16 {
         var mask: i16 = 0i16;
         if self.readable {
-            mask = or_i16(mask, 1i16);
+            mask = bit_or(mask, 1i16);
         }
         if self.priority {
-            mask = or_i16(mask, 2i16);
+            mask = bit_or(mask, 2i16);
         }
         if self.writable {
-            mask = or_i16(mask, 4i16);
+            mask = bit_or(mask, 4i16);
         }
         if self.err {
-            mask = or_i16(mask, 8i16);
+            mask = bit_or(mask, 8i16);
         }
         if self.hup {
-            mask = or_i16(mask, 16i16);
+            mask = bit_or(mask, 16i16);
         }
         if self.nval {
-            mask = or_i16(mask, 32i16);
+            mask = bit_or(mask, 32i16);
         }
         if self.rdhup {
-            mask = or_i16(mask, 8192i16);
+            mask = bit_or(mask, 8192i16);
         }
         mask
     }
 
     pub pure fn from_poll_bits(bits: i16) -> Self {
         PollEvents {
-            readable: has_i16(bits, 1i16),
-            priority: has_i16(bits, 2i16),
-            writable: has_i16(bits, 4i16),
-            err: has_i16(bits, 8i16),
-            hup: has_i16(bits, 16i16),
-            nval: has_i16(bits, 32i16),
-            rdhup: has_i16(bits, 8192i16),
+            readable: has_bit(bits, 1i16),
+            priority: has_bit(bits, 2i16),
+            writable: has_bit(bits, 4i16),
+            err: has_bit(bits, 8i16),
+            hup: has_bit(bits, 16i16),
+            nval: has_bit(bits, 32i16),
+            rdhup: has_bit(bits, 8192i16),
             reserved: 0u8'bitvec[0..1],
         }
     }
 }
 
 impl Debug for PollEvents {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        let v = self.*;
-        output.write_str("PollEvents(")!;
-        v.to_poll_bits().write_debug(output)!;
-        output.write_byte(41u8)
-    }
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter = write_flag_debug("PollEvents", self.*.to_poll_bits(), output);
 }
 
 -- ── Linux `epoll` Readiness & Trigger Events ─────────────────────────────────
@@ -548,53 +521,48 @@ impl EpollEvents {
     pub pure fn to_linux_bits(self) -> u32 {
         var mask: u32 = 0u32;
         if self.readable {
-            mask = or_u32(mask, 1u32);
+            mask = bit_or(mask, 1u32);
         }
         if self.writable {
-            mask = or_u32(mask, 4u32);
+            mask = bit_or(mask, 4u32);
         }
         if self.err {
-            mask = or_u32(mask, 8u32);
+            mask = bit_or(mask, 8u32);
         }
         if self.hup {
-            mask = or_u32(mask, 16u32);
+            mask = bit_or(mask, 16u32);
         }
         if self.rdhup {
-            mask = or_u32(mask, 8192u32);
+            mask = bit_or(mask, 8192u32);
         }
         if self.exclusive {
-            mask = or_u32(mask, 268435456u32);
+            mask = bit_or(mask, 268435456u32);
         }
         if self.oneshot {
-            mask = or_u32(mask, 1073741824u32);
+            mask = bit_or(mask, 1073741824u32);
         }
         if self.edge_triggered {
-            mask = or_u32(mask, 2147483648u32);
+            mask = bit_or(mask, 2147483648u32);
         }
         mask
     }
 
     pub pure fn from_linux_bits(bits: u32) -> Self {
         EpollEvents {
-            readable: has_u32(bits, 1u32),
-            writable: has_u32(bits, 4u32),
-            err: has_u32(bits, 8u32),
-            hup: has_u32(bits, 16u32),
-            rdhup: has_u32(bits, 8192u32),
-            exclusive: has_u32(bits, 268435456u32),
-            oneshot: has_u32(bits, 1073741824u32),
-            edge_triggered: has_u32(bits, 2147483648u32),
+            readable: has_bit(bits, 1u32),
+            writable: has_bit(bits, 4u32),
+            err: has_bit(bits, 8u32),
+            hup: has_bit(bits, 16u32),
+            rdhup: has_bit(bits, 8192u32),
+            exclusive: has_bit(bits, 268435456u32),
+            oneshot: has_bit(bits, 1073741824u32),
+            edge_triggered: has_bit(bits, 2147483648u32),
         }
     }
 }
 
 impl Debug for EpollEvents {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        let v = self.*;
-        output.write_str("EpollEvents(")!;
-        v.to_linux_bits().write_debug(output)!;
-        output.write_byte(41u8)
-    }
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter = write_flag_debug("EpollEvents", self.*.to_linux_bits(), output);
 }
 
 -- ── Socket Creation & Message Flags ──────────────────────────────────────────
@@ -640,10 +608,10 @@ impl SocketFlags {
     pub pure fn to_linux_sock_type(self, base_type: i32) -> i32 {
         var mask = base_type;
         if self.nonblock {
-            mask = or_i32(mask, 2048i32);
+            mask = bit_or(mask, 2048i32);
         }
         if self.cloexec {
-            mask = or_i32(mask, 524288i32);
+            mask = bit_or(mask, 524288i32);
         }
         mask
     }
@@ -655,23 +623,18 @@ impl SocketFlags {
     pub pure fn to_linux_msg_bits(self) -> i32 {
         var mask: i32 = 0i32;
         if self.msg_peek {
-            mask = or_i32(mask, 2i32);
+            mask = bit_or(mask, 2i32);
         }
         if self.msg_dontwait {
-            mask = or_i32(mask, 64i32);
+            mask = bit_or(mask, 64i32);
         }
         if self.msg_nosignal {
-            mask = or_i32(mask, 16384i32);
+            mask = bit_or(mask, 16384i32);
         }
         mask
     }
 }
 
 impl Debug for SocketFlags {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        let v = self.*;
-        output.write_str("SocketFlags(")!;
-        v.to_linux_sock_type(0i32).write_debug(output)!;
-        output.write_byte(41u8)
-    }
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter = write_flag_debug("SocketFlags", self.*.to_linux_sock_type(0i32), output);
 }

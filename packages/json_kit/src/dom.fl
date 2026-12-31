@@ -1271,6 +1271,67 @@ unsafe fn emit_depth_fallback_ctx(ctx: *EmitCtx, p_in: *u8, val_idx: usize) -> ?
     cp
 }
 
+^inline_always
+unsafe fn emit_string_val_ctx(ctx: *EmitCtx, p_in: *u8, s_src: *u8, raw_sl: u32) -> ?*u8 {
+    var p = p_in;
+    if raw_sl < STR_NEEDS_ESC_BIT {
+        let s_len = raw_sl.as(usize);
+        inline when {
+            simd.x86.has_avx512bw() => {
+                if s_len <= 64usize {
+                    p.* = 34u8;
+                    emit_clean_copy_64(p.padding_add(1usize), s_src);
+                    p.padding_add(1usize.wrapping_add(s_len)).* = 34u8;
+                    return p.padding_add(s_len.wrapping_add(2usize));
+                }
+                return emit_clean_long_ctx(ctx, p, s_src, s_len, false);
+            },
+            else => {
+                if s_len <= 32usize {
+                    p.* = 34u8;
+                    emit_clean_copy_32(p.padding_add(1usize), s_src);
+                    p.padding_add(1usize.wrapping_add(s_len)).* = 34u8;
+                    return p.padding_add(s_len.wrapping_add(2usize));
+                }
+                if s_len <= 64usize {
+                    p.* = 34u8;
+                    emit_clean_copy_32(p.padding_add(1usize), s_src);
+                    emit_clean_copy_32(p.padding_add(33usize), s_src.padding_add(32usize));
+                    p.padding_add(1usize.wrapping_add(s_len)).* = 34u8;
+                    return p.padding_add(s_len.wrapping_add(2usize));
+                }
+                return emit_clean_long_ctx(ctx, p, s_src, s_len, false);
+            },
+        }
+    }
+    let s_len = builtin.math.bit_and(raw_sl, STR_LEN_MASK).as(usize);
+    emit_str_esc_ctx(ctx, p, s_src, s_len, false)
+}
+
+^inline_always
+unsafe fn emit_lit_val(p: *u8, tag: u32, payload: u64, lit_lut: *u64) -> *u8 {
+    let lit_idx = if tag == TAG_BOOL and payload != 0u64 { 2usize } else { tag.as(usize) }
+    let packed = lit_lut.padding_add(lit_idx.wrapping_shl(3u32)).*;
+    p.write_padding(0, packed, .aligned = false);
+    p.padding_add(packed.wrapping_shr(56u32).as(usize))
+}
+
+^inline_always
+unsafe fn emit_nested_container_ctx(ctx: *EmitCtx, p: *u8, val_idx: usize, node: CompactNode, comptime is_obj: bool) -> ?*u8 {
+    let rem = ctx.rem_depth.*;
+    if rem > 0usize {
+        ctx.rem_depth.* = rem.wrapping_sub(1usize);
+        let r = inline if is_obj {
+            emit_object_rec(ctx, p, node.payload.as(usize), node.aux.as(usize))
+        } else {
+            emit_array_rec(ctx, p, node.payload.as(usize), node.aux.as(usize))
+        }
+        ctx.rem_depth.* = rem;
+        return r;
+    }
+    emit_depth_fallback_ctx(ctx, p, val_idx)
+}
+
 unsafe fn emit_object_rec(ctx: *EmitCtx, p_in: *u8, e_start: usize, e_count: usize) -> ?*u8 {
     var p = p_in;
     if ctx.p_end_addr.*.wrapping_sub(p.addr()) < 2usize {
@@ -1317,79 +1378,19 @@ unsafe fn emit_object_rec(ctx: *EmitCtx, p_in: *u8, e_start: usize, e_count: usi
         let tag = node.tag;
 
         if tag == TAG_STRING {
-            let s_src = slab_base.padding_add(node.payload.as(usize));
-            let raw_sl = node.aux;
-            if raw_sl < STR_NEEDS_ESC_BIT {
-                let s_len = raw_sl.as(usize);
-                inline when {
-                    simd.x86.has_avx512bw() => {
-                        if s_len <= 64usize {
-                            p.* = 34u8;
-                            emit_clean_copy_64(p.padding_add(1usize), s_src);
-                            p.padding_add(1usize.wrapping_add(s_len)).* = 34u8;
-                            p = p.padding_add(s_len.wrapping_add(2usize));
-                        } else {
-                            let np? = emit_clean_long_ctx(ctx, p, s_src, s_len, false) else { return null; }
-                            p = np;
-                        }
-                    },
-                    else => {
-                        if s_len <= 32usize {
-                            p.* = 34u8;
-                            emit_clean_copy_32(p.padding_add(1usize), s_src);
-                            p.padding_add(1usize.wrapping_add(s_len)).* = 34u8;
-                            p = p.padding_add(s_len.wrapping_add(2usize));
-                        } else if s_len <= 64usize {
-                            p.* = 34u8;
-                            emit_clean_copy_32(p.padding_add(1usize), s_src);
-                            emit_clean_copy_32(p.padding_add(33usize), s_src.padding_add(32usize));
-                            p.padding_add(1usize.wrapping_add(s_len)).* = 34u8;
-                            p = p.padding_add(s_len.wrapping_add(2usize));
-                        } else {
-                            let np? = emit_clean_long_ctx(ctx, p, s_src, s_len, false) else { return null; }
-                            p = np;
-                        }
-                    },
-                }
-            } else {
-                let s_len = builtin.math.bit_and(raw_sl, STR_LEN_MASK).as(usize);
-                let np? = emit_str_esc_ctx(ctx, p, s_src, s_len, false) else { return null; }
-                p = np;
-            }
+            let np? = emit_string_val_ctx(ctx, p, slab_base.padding_add(node.payload.as(usize)), node.aux) else { return null; }
+            p = np;
         } else if tag == TAG_INT {
             p = emit_int_fast_dom(p, node.payload, ctx.d100_lut.*);
         } else if tag == TAG_FLOAT {
             p = p.padding_add(write_f64_raw_compact(p, f64.from_bits(node.payload)));
         } else if builtin.math.bit_and(1u32.wrapping_shl(tag), 0x183u32) != 0u32 {
-            let lit_idx = if tag == TAG_BOOL and node.payload != 0u64 { 2usize } else { tag.as(usize) }
-            let packed = ctx.lit_lut.*.padding_add(lit_idx.wrapping_shl(3u32)).*;
-            p.write_padding(0, packed, .aligned = false);
-            p = p.padding_add(packed.wrapping_shr(56u32).as(usize));
+            p = emit_lit_val(p, tag, node.payload, ctx.lit_lut.*);
         } else if tag == TAG_OBJECT {
-            let rem = ctx.rem_depth.*;
-            let np? = if rem > 0usize {
-                ctx.rem_depth.* = rem.wrapping_sub(1usize);
-                let r = emit_object_rec(ctx, p, node.payload.as(usize), node.aux.as(usize));
-                ctx.rem_depth.* = rem;
-                r
-            } else {
-                emit_depth_fallback_ctx(ctx, p, val_idx)
-            } else {
-                return null;
-            }
+            let np? = emit_nested_container_ctx(ctx, p, val_idx, node, true) else { return null; }
             p = np;
         } else {
-            let rem = ctx.rem_depth.*;
-            let np? = if rem > 0usize {
-                ctx.rem_depth.* = rem.wrapping_sub(1usize);
-                let r = emit_array_rec(ctx, p, node.payload.as(usize), node.aux.as(usize));
-                ctx.rem_depth.* = rem;
-                r
-            } else {
-                emit_depth_fallback_ctx(ctx, p, val_idx)
-            } else {
-                return null;
-            }
+            let np? = emit_nested_container_ctx(ctx, p, val_idx, node, false) else { return null; }
             p = np;
         }
 
@@ -1445,79 +1446,19 @@ unsafe fn emit_array_rec(ctx: *EmitCtx, p_in: *u8, i_start: usize, i_count: usiz
         let tag = node.tag;
 
         if tag == TAG_STRING {
-            let s_src = slab_base.padding_add(node.payload.as(usize));
-            let raw_sl = node.aux;
-            if raw_sl < STR_NEEDS_ESC_BIT {
-                let s_len = raw_sl.as(usize);
-                inline when {
-                    simd.x86.has_avx512bw() => {
-                        if s_len <= 64usize {
-                            p.* = 34u8;
-                            emit_clean_copy_64(p.padding_add(1usize), s_src);
-                            p.padding_add(1usize.wrapping_add(s_len)).* = 34u8;
-                            p = p.padding_add(s_len.wrapping_add(2usize));
-                        } else {
-                            let np? = emit_clean_long_ctx(ctx, p, s_src, s_len, false) else { return null; }
-                            p = np;
-                        }
-                    },
-                    else => {
-                        if s_len <= 32usize {
-                            p.* = 34u8;
-                            emit_clean_copy_32(p.padding_add(1usize), s_src);
-                            p.padding_add(1usize.wrapping_add(s_len)).* = 34u8;
-                            p = p.padding_add(s_len.wrapping_add(2usize));
-                        } else if s_len <= 64usize {
-                            p.* = 34u8;
-                            emit_clean_copy_32(p.padding_add(1usize), s_src);
-                            emit_clean_copy_32(p.padding_add(33usize), s_src.padding_add(32usize));
-                            p.padding_add(1usize.wrapping_add(s_len)).* = 34u8;
-                            p = p.padding_add(s_len.wrapping_add(2usize));
-                        } else {
-                            let np? = emit_clean_long_ctx(ctx, p, s_src, s_len, false) else { return null; }
-                            p = np;
-                        }
-                    },
-                }
-            } else {
-                let s_len = builtin.math.bit_and(raw_sl, STR_LEN_MASK).as(usize);
-                let np? = emit_str_esc_ctx(ctx, p, s_src, s_len, false) else { return null; }
-                p = np;
-            }
+            let np? = emit_string_val_ctx(ctx, p, slab_base.padding_add(node.payload.as(usize)), node.aux) else { return null; }
+            p = np;
         } else if tag == TAG_OBJECT {
-            let rem = ctx.rem_depth.*;
-            let np? = if rem > 0usize {
-                ctx.rem_depth.* = rem.wrapping_sub(1usize);
-                let r = emit_object_rec(ctx, p, node.payload.as(usize), node.aux.as(usize));
-                ctx.rem_depth.* = rem;
-                r
-            } else {
-                emit_depth_fallback_ctx(ctx, p, val_idx)
-            } else {
-                return null;
-            }
+            let np? = emit_nested_container_ctx(ctx, p, val_idx, node, true) else { return null; }
             p = np;
         } else if tag == TAG_INT {
             p = emit_int_fast_dom(p, node.payload, ctx.d100_lut.*);
         } else if builtin.math.bit_and(1u32.wrapping_shl(tag), 0x183u32) != 0u32 {
-            let lit_idx = if tag == TAG_BOOL and node.payload != 0u64 { 2usize } else { tag.as(usize) }
-            let packed = ctx.lit_lut.*.padding_add(lit_idx.wrapping_shl(3u32)).*;
-            p.write_padding(0, packed, .aligned = false);
-            p = p.padding_add(packed.wrapping_shr(56u32).as(usize));
+            p = emit_lit_val(p, tag, node.payload, ctx.lit_lut.*);
         } else if tag == TAG_FLOAT {
             p = p.padding_add(write_f64_raw_compact(p, f64.from_bits(node.payload)));
         } else {
-            let rem = ctx.rem_depth.*;
-            let np? = if rem > 0usize {
-                ctx.rem_depth.* = rem.wrapping_sub(1usize);
-                let r = emit_array_rec(ctx, p, node.payload.as(usize), node.aux.as(usize));
-                ctx.rem_depth.* = rem;
-                r
-            } else {
-                emit_depth_fallback_ctx(ctx, p, val_idx)
-            } else {
-                return null;
-            }
+            let np? = emit_nested_container_ctx(ctx, p, val_idx, node, false) else { return null; }
             p = np;
         }
 
@@ -3366,36 +3307,11 @@ fn parse_root_leaf_flat(b: u8, p_in: *u8, end: *u8, cur: *DomCursors) -> u8 {
         node_tag = TAG_STRING;
         node_payload = ss.as(u64);
         node_aux = slen;
-    } else if b == 116u8 {
-        if unsafe { end.byte_diff(p) } >= 4usize and unsafe { p.read_padding(0, u32, .aligned = false) } == 0x65757274u32 {
-            p = unsafe { p.padding_add(4usize) }
-            node_tag = TAG_BOOL;
-            node_payload = 1u64;
-        } else {
-            return DOM_ERR_TOKEN;
-        }
-    } else if b == 102u8 {
-        if
-            unsafe { end.byte_diff(p) } >= 5usize
-                and unsafe { p.read_padding(0, u32, .aligned = false) } == 0x736C6166u32
-                and unsafe { p.padding_add(4usize).* } == 101u8
-        {
-            p = unsafe { p.padding_add(5usize) }
-            node_tag = TAG_BOOL;
-            node_payload = 0u64;
-        } else {
-            return DOM_ERR_TOKEN;
-        }
-    } else if b == 110u8 {
-        if unsafe { end.byte_diff(p) } >= 4usize and unsafe { p.read_padding(0, u32, .aligned = false) } == 0x6C6C756Eu32 {
-            p = unsafe { p.padding_add(4usize) }
-            node_tag = TAG_NULL;
-            node_payload = 0u64;
-        } else {
-            return DOM_ERR_TOKEN;
-        }
     } else {
-        return DOM_ERR_TOKEN;
+        var tp_k = p;
+        let rc = parse_keyword_flat(b, p, end, node_tag.ref, node_payload.ref, tp_k.ref);
+        return rc while rc != DOM_ERR_OK;
+        p = tp_k;
     }
 
     return DOM_ERR_OVERFLOW while cur.nodes_len.* >= cur.nodes_cap.*;
@@ -6831,31 +6747,28 @@ where use std.mem.alloc_params
     }
 }
 
+fn estimate_dom_caps(base: *u8, len: usize) -> Tuple<usize, usize, usize, usize> {
+    if len < 1024usize {
+        let (mn, me, mi, ms) = unsafe { simd_json.count_json_structure(base.addr(), len) }
+        return (mn, me, mi, if ms > 0usize { ms.wrapping_add(64usize) } else { 0usize });
+    }
+    -- Zero-prescan heuristic capacities (avoids full-input RAM pass & L1/L2 eviction);
+    -- pathological ultra-dense JSON falls back cleanly to the exact retry.
+    (
+        len.wrapping_shr(3u32).wrapping_add(64usize),
+        len.wrapping_mul(3usize).wrapping_shr(5u32).wrapping_add(64usize),
+        len.wrapping_shr(3u32).wrapping_add(64usize),
+        len.wrapping_add(64usize),
+    )
+}
+
 fn parse_json_alloc(input: str, max_depth: usize) -> ![AllocErr, JsonErr] JsonDoc<.A = A, .allocator = allocator>
 where use std.mem.alloc_params
 {
     let base = unsafe { input.ptr() }
     let len = input.len();
     let end = unsafe { base.padding_add(len) }
-
-    var max_nodes: usize = 0usize;
-    var max_entries: usize = 0usize;
-    var max_items: usize = 0usize;
-    var slab_cap_init: usize = 0usize;
-    if len < 1024usize {
-        let (mn, me, mi, ms) = unsafe { simd_json.count_json_structure(base.addr(), len) }
-        max_nodes = mn;
-        max_entries = me;
-        max_items = mi;
-        slab_cap_init = if ms > 0usize { ms.wrapping_add(64usize) } else { 0usize }
-    } else {
-        -- Zero-prescan heuristic capacities (avoids full-input RAM pass & L1/L2 eviction);
-        -- pathological ultra-dense JSON falls back cleanly to the exact retry below.
-        max_nodes = len.wrapping_shr(3u32).wrapping_add(64usize);
-        max_entries = len.wrapping_mul(3usize).wrapping_shr(5u32).wrapping_add(64usize);
-        max_items = len.wrapping_shr(3u32).wrapping_add(64usize);
-        slab_cap_init = len.wrapping_add(64usize);
-    }
+    let (max_nodes, max_entries, max_items, slab_cap_init) = estimate_dom_caps(base, len);
 
     parse_json_with_caps<.A = A, .allocator = allocator>(base, end, max_depth, max_nodes, max_entries, max_items, slab_cap_init)! match {
         doc? => doc,
@@ -7560,19 +7473,7 @@ where use std.mem.alloc_params
     let base = unsafe { input.ptr() }
     let len = input.len();
     let end = unsafe { base.padding_add(len) }
-    var max_nodes: usize = 0usize;
-    var max_entries: usize = 0usize;
-    var max_items: usize = 0usize;
-    if len < 1024usize {
-        let (mn, me, mi, _ms) = unsafe { simd_json.count_json_structure(base.addr(), len) }
-        max_nodes = mn;
-        max_entries = me;
-        max_items = mi;
-    } else {
-        max_nodes = len.wrapping_shr(3u32).wrapping_add(64usize);
-        max_entries = len.wrapping_mul(3usize).wrapping_shr(5u32).wrapping_add(64usize);
-        max_items = len.wrapping_shr(3u32).wrapping_add(64usize);
-    }
+    let (max_nodes, max_entries, max_items, _slab_cap) = estimate_dom_caps(base, len);
 
     parse_json_borrowed_with_caps<.A = A, .allocator = allocator>(base, end, max_depth, max_nodes, max_entries, max_items)! match {
         doc? => doc,

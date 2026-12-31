@@ -6,66 +6,31 @@
     `Simd<T, N>` (`u8x16`, `i32x4`, `u64x2`, `f32x4`, `f64x2`) lowering
     directly to LLVM `<N x T>` NEON registers with zero stack spills.
 -}
-use simd.backend.{
-    has_aes as backend_has_aes,
-    has_crc as backend_has_crc,
-    has_dotprod as backend_has_dotprod,
-    has_neon as backend_has_neon,
-    has_sha2 as backend_has_sha2,
-    has_sve as backend_has_sve,
-    has_sve2 as backend_has_sve2,
-}
 use simd.vec.{f32x4, f64x2, i32x4, u64x2, u8x16}
-use std.asm.aarch64 as asm_a64;
 
 -- ── Feature Detection (re-exported for convenience) ─────────────────────────
-pub pure comptime fn has_neon() -> bool = backend_has_neon();
-pub pure comptime fn has_crc() -> bool = backend_has_crc();
-pub pure comptime fn has_aes() -> bool = backend_has_aes();
-pub pure comptime fn has_sha2() -> bool = backend_has_sha2();
-pub pure comptime fn has_dotprod() -> bool = backend_has_dotprod();
-pub pure comptime fn has_sve() -> bool = backend_has_sve();
-pub pure comptime fn has_sve2() -> bool = backend_has_sve2();
+pub use simd.backend.{
+    has_aes,
+    has_crc,
+    has_dotprod,
+    has_neon,
+    has_sha2,
+    has_sve,
+    has_sve2,
+}
 
 -- ── Architectural Hints, Timers, Barriers & Cache Maintenance ───────────────
-pub unsafe fn yield_hint() {
-    asm_a64.yield_hint();
-}
-
-pub unsafe fn prefetch(addr: usize) {
-    asm_a64.prefetch(addr);
-}
-
-pub unsafe fn cntvct_el0() -> u64 {
-    asm_a64.cntvct_el0()
-}
-
-pub unsafe fn ctr_el0() -> u64 {
-    asm_a64.ctr_el0()
-}
-
-pub unsafe fn dmb_ish() {
-    asm_a64.dmb_ish();
-}
-
-pub unsafe fn dmb_ishld() {
-    asm_a64.dmb_ishld();
-}
-
-pub unsafe fn dmb_ishst() {
-    asm_a64.dmb_ishst();
-}
-
-pub unsafe fn dsb_ish() {
-    asm_a64.dsb_ish();
-}
-
-pub unsafe fn isb() {
-    asm_a64.isb();
-}
-
-pub unsafe fn clear_icache(start: usize, len: usize) {
-    asm_a64.clear_icache(start, len);
+pub use std.asm.aarch64.{
+    clear_icache,
+    cntvct_el0,
+    ctr_el0,
+    dmb_ish,
+    dmb_ishld,
+    dmb_ishst,
+    dsb_ish,
+    isb,
+    prefetch,
+    yield_hint,
 }
 
 -- ── 128-Bit Advanced SIMD (NEON) Vector Helpers ─────────────────────────────

@@ -162,27 +162,7 @@ pub struct VkHandle where Tag: Type {
     raw: u64,
 }
 
-impl Clone for VkHandle<Tag> where Tag: Type {
-    fn clone(*self) -> Self {
-        VkHandle<Tag> { raw: self.raw.* }
-    }
-}
-
-impl Copy for VkHandle<Tag> where Tag: Type {}
-
-impl Eq for VkHandle<Tag> where Tag: Type {
-    fn eq(*self, other: *Self) -> bool {
-        self.raw.* == other.raw.*
-    }
-}
-
-impl Debug for VkHandle<Tag> where Tag: Type {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("VkHandle(")!;
-        self.raw.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for VkHandle<Tag> where Tag: Type;
 
 unsafe impl OptionCase for VkHandle<Tag> where Tag: Type {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != 0u64;
@@ -367,27 +347,7 @@ pub struct VkFlags32 where Tag: Type {
     bits: u32,
 }
 
-impl Clone for VkFlags32<Tag> where Tag: Type {
-    fn clone(*self) -> Self {
-        VkFlags32<Tag> { bits: self.bits.* }
-    }
-}
-
-impl Copy for VkFlags32<Tag> where Tag: Type {}
-
-impl Eq for VkFlags32<Tag> where Tag: Type {
-    fn eq(*self, other: *Self) -> bool {
-        self.bits.* == other.bits.*
-    }
-}
-
-impl Debug for VkFlags32<Tag> where Tag: Type {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("VkFlags32(")!;
-        self.bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for VkFlags32<Tag> where Tag: Type;
 
 impl VkFlags32<Tag> where Tag: Type {
     pub pure fn empty() -> Self {
@@ -413,27 +373,7 @@ pub struct VkFlags64 where Tag: Type {
     bits: u64,
 }
 
-impl Clone for VkFlags64<Tag> where Tag: Type {
-    fn clone(*self) -> Self {
-        VkFlags64<Tag> { bits: self.bits.* }
-    }
-}
-
-impl Copy for VkFlags64<Tag> where Tag: Type {}
-
-impl Eq for VkFlags64<Tag> where Tag: Type {
-    fn eq(*self, other: *Self) -> bool {
-        self.bits.* == other.bits.*
-    }
-}
-
-impl Debug for VkFlags64<Tag> where Tag: Type {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("VkFlags64(")!;
-        self.bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
+derive Clone, Copy, Eq, Debug for VkFlags64<Tag> where Tag: Type;
 
 impl VkFlags64<Tag> where Tag: Type {
     pub pure fn empty() -> Self {

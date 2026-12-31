@@ -301,7 +301,7 @@ pub unsafe fn read_raw(fd: i32, addr: usize, len: u64) -> i64 {
 
 pub fn write_str(fd: i32, text: str, offset: u64) -> i64 {
     inline if hal_linux.is_linux_native_arch() or build.target.is_unix() {
-        let len = builtin.compiler.str_byte_length(text);
+        let len = text.byte_length();
         return EINVAL_ERR while offset > len;
         let remaining = len - offset;
         return 0i64 while remaining == 0u64;

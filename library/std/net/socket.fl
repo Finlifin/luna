@@ -178,6 +178,69 @@ unsafe fn owned_from_raw_i64(fd: i64) -> OwnedFd {
     OwnedFd.from_raw(RawFd.from_raw_unchecked(fd.as(i32)))
 }
 
+fn set_sockopt_bool(fd: BorrowedFd, level: i32, opt: i32, enabled: bool) -> !NetErr void {
+    set_sockopt_i32(fd, level, opt, if enabled { 1i32 } else { 0i32 })
+}
+
+fn read_slice_fd(fd: BorrowedFd, buf: Slice<u8>) -> !IoErr usize {
+    return 0usize while buf.is_empty();
+    unsafe { read_fd_raw(fd, buf.as_addr(), buf.len()) }
+}
+
+fn write_slice_fd(fd: BorrowedFd, buf: Slice<u8>) -> !IoErr usize {
+    return 0usize while buf.is_empty();
+    unsafe { write_fd_raw(fd, buf.as_addr(), buf.len()) }
+}
+
+fn write_all_slice_fd(fd: BorrowedFd, buf: Slice<u8>) -> !IoErr void {
+    return while buf.is_empty();
+    unsafe { write_all_fd_raw(fd, buf.as_addr(), buf.len()) }
+}
+
+fn resolve_and_try(host: str, port: u16, attempt: fn(SocketAddr) -> !NetErr T) -> #DnsResolve !NetErr T
+where
+    T: Type,
+{
+    IpAddr.parse(host) match {
+        ip! => return attempt(SocketAddr.new(ip, port)),
+        error _ => {},
+    }
+    var idx: usize = 0usize;
+    var last_err: ?NetErr = null;
+    while true {
+        let next? = DnsResolve.resolve_host(host, port, idx)#! else { break; }
+        attempt(next) match {
+            ok! => return ok,
+            error err => {
+                last_err = err;
+                idx += 1usize;
+            },
+        }
+    }
+    last_err match {
+        err? => error err,
+        null => error NetErr.DnsResolutionFailed(0i32),
+    }
+}
+
+fn bind_tcp_listener(sa: SocketAddr, reuseport: bool, backlog: i32) -> !NetErr TcpListener {
+    let owned = open_socket_owned(addr_domain(sa), sock_stream_const(), false)!;
+    let listener = TcpListener { fd: owned }
+    if reuseport {
+        set_sockopt_i32(listener.as_fd(), sol_socket_const(), so_reuseaddr_const(), 1i32)!;
+        set_sockopt_i32(listener.as_fd(), sol_socket_const(), so_reuseport_const(), 1i32)!;
+    } else {
+        let _ = set_sockopt_i32(listener.as_fd(), sol_socket_const(), so_reuseaddr_const(), 1i32);
+    }
+    var raw = RawSockAddr.zeroed();
+    let raw_len = encode_socket_addr(sa, raw.ref);
+    unsafe {
+        bind_fd(listener.as_fd(), raw.as_addr(), raw_len)!;
+    }
+    listen_fd(listener.as_fd(), backlog)!;
+    listener
+}
+
 -- ── `TcpListener` & `Incoming` ───────────────────────────────────────────────
 impl TcpListener {
     pub fn from_owned_fd(fd: OwnedFd) -> Self = TcpListener { fd: fd }
@@ -199,18 +262,7 @@ impl TcpListener {
         A: Type,
         requires A :- IntoSocketAddr,
     {
-        let sa = addr.into_socket_addr()!;
-        let domain = addr_domain(sa);
-        let owned = open_socket_owned(domain, sock_stream_const(), false)!;
-        let listener = TcpListener { fd: owned }
-        let _ = set_sockopt_i32(listener.as_fd(), sol_socket_const(), so_reuseaddr_const(), 1i32);
-        var raw = RawSockAddr.zeroed();
-        let raw_len = encode_socket_addr(sa, raw.ref);
-        unsafe {
-            bind_fd(listener.as_fd(), raw.as_addr(), raw_len)!;
-        }
-        listen_fd(listener.as_fd(), 128i32)!;
-        listener
+        bind_tcp_listener(addr.into_socket_addr()!, false, 128i32)
     }
 
     pub fn bind_reuseport(addr: A, backlog: i32) -> !NetErr Self
@@ -218,43 +270,12 @@ impl TcpListener {
         A: Type,
         requires A :- IntoSocketAddr,
     {
-        let sa = addr.into_socket_addr()!;
-        let domain = addr_domain(sa);
-        let owned = open_socket_owned(domain, sock_stream_const(), false)!;
-        let listener = TcpListener { fd: owned }
-        set_sockopt_i32(listener.as_fd(), sol_socket_const(), so_reuseaddr_const(), 1i32)!;
-        set_sockopt_i32(listener.as_fd(), sol_socket_const(), so_reuseport_const(), 1i32)!;
-        var raw = RawSockAddr.zeroed();
-        let raw_len = encode_socket_addr(sa, raw.ref);
-        unsafe {
-            bind_fd(listener.as_fd(), raw.as_addr(), raw_len)!;
-        }
         let effective_backlog = if backlog > 0i32 { backlog } else { 4096i32 }
-        listen_fd(listener.as_fd(), effective_backlog)!;
-        listener
+        bind_tcp_listener(addr.into_socket_addr()!, true, effective_backlog)
     }
 
     pub fn bind_host(host: str, port: u16) -> #DnsResolve !NetErr Self {
-        IpAddr.parse(host) match {
-            ip! => return TcpListener.bind(SocketAddr.new(ip, port)),
-            error _ => {},
-        }
-        var idx: usize = 0usize;
-        var last_err: ?NetErr = null;
-        while true {
-            let next? = DnsResolve.resolve_host(host, port, idx)#! else { break; }
-            TcpListener.bind(next) match {
-                listener! => return listener,
-                error err => {
-                    last_err = err;
-                    idx += 1usize;
-                },
-            }
-        }
-        last_err match {
-            err? => error err,
-            null => error NetErr.DnsResolutionFailed(0i32),
-        }
+        resolve_and_try(host, port, |sa: SocketAddr| TcpListener.bind(sa))#
     }
 
     pub fn bind_endpoint(endpoint: str) -> #DnsResolve !NetErr Self {
@@ -301,9 +322,7 @@ impl TcpListener {
         set_fd_nonblocking(self.as_fd(), nonblocking)
     }
 
-    pub fn set_reuseport(*self, reuse: bool) -> !NetErr void {
-        set_sockopt_i32(self.as_fd(), sol_socket_const(), so_reuseport_const(), if reuse { 1i32 } else { 0i32 })
-    }
+    pub fn set_reuseport(*self, reuse: bool) -> !NetErr void = set_sockopt_bool(self.as_fd(), sol_socket_const(), so_reuseport_const(), reuse);
 
     pub fn take_error(*self) -> !NetErr ?NetErr = take_fd_error(self.as_fd());
 }
@@ -376,26 +395,7 @@ impl TcpStream {
     }
 
     pub fn connect_host(host: str, port: u16) -> #DnsResolve !NetErr Self {
-        IpAddr.parse(host) match {
-            ip! => return TcpStream.connect(SocketAddr.new(ip, port)),
-            error _ => {},
-        }
-        var idx: usize = 0usize;
-        var last_err: ?NetErr = null;
-        while true {
-            let next? = DnsResolve.resolve_host(host, port, idx)#! else { break; }
-            TcpStream.connect(next) match {
-                stream! => return stream,
-                error err => {
-                    last_err = err;
-                    idx += 1usize;
-                },
-            }
-        }
-        last_err match {
-            err? => error err,
-            null => error NetErr.DnsResolutionFailed(0i32),
-        }
+        resolve_and_try(host, port, |sa: SocketAddr| TcpStream.connect(sa))#
     }
 
     pub fn connect_endpoint(endpoint: str) -> #DnsResolve !NetErr Self {
@@ -451,36 +451,19 @@ impl TcpStream {
         unsafe { recvfrom_fd(self.as_fd(), buf.as_addr(), buf.len(), msg_peek_const(), 0usize, dummy_len.ref) }
     }
 
-    pub fn read(*self, buf: Slice<u8>) -> !IoErr usize {
-        return 0usize while buf.is_empty();
-        unsafe { read_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
-    }
+    pub fn read(*self, buf: Slice<u8>) -> !IoErr usize = read_slice_fd(self.as_fd(), buf);
 
-    pub fn write(*self, buf: Slice<u8>) -> !IoErr usize {
-        return 0usize while buf.is_empty();
-        unsafe { write_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
-    }
+    pub fn write(*self, buf: Slice<u8>) -> !IoErr usize = write_slice_fd(self.as_fd(), buf);
 
-    pub fn write_all_slice(*self, buf: Slice<u8>) -> !IoErr void {
-        return while buf.is_empty();
-        unsafe { write_all_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
-    }
+    pub fn write_all_slice(*self, buf: Slice<u8>) -> !IoErr void = write_all_slice_fd(self.as_fd(), buf);
 
-    pub fn write_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr usize {
-        unsafe { write_fd_vectored(self.as_fd(), bufs) }
-    }
+    pub fn write_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr usize = unsafe { write_fd_vectored(self.as_fd(), bufs) }
 
-    pub fn write_all_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr void {
-        unsafe { write_all_fd_vectored(self.as_fd(), bufs) }
-    }
+    pub fn write_all_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr void = unsafe { write_all_fd_vectored(self.as_fd(), bufs) }
 
-    pub fn read_vectored(*self, bufs: Slice<IoSliceMut>) -> !IoErr usize {
-        unsafe { read_fd_vectored(self.as_fd(), bufs) }
-    }
+    pub fn read_vectored(*self, bufs: Slice<IoSliceMut>) -> !IoErr usize = unsafe { read_fd_vectored(self.as_fd(), bufs) }
 
-    pub fn set_nodelay(*self, nodelay: bool) -> !NetErr void {
-        set_sockopt_i32(self.as_fd(), ipproto_tcp_const(), tcp_nodelay_const(), if nodelay { 1i32 } else { 0i32 })
-    }
+    pub fn set_nodelay(*self, nodelay: bool) -> !NetErr void = set_sockopt_bool(self.as_fd(), ipproto_tcp_const(), tcp_nodelay_const(), nodelay);
 
     pub fn nodelay(*self) -> !NetErr bool {
         get_sockopt_i32(self.as_fd(), ipproto_tcp_const(), tcp_nodelay_const())! != 0i32
@@ -488,9 +471,7 @@ impl TcpStream {
 
     pub fn set_nonblocking(*self, nonblocking: bool) -> !NetErr void = set_fd_nonblocking(self.as_fd(), nonblocking);
 
-    pub fn set_keepalive(*self, keepalive: bool) -> !NetErr void {
-        set_sockopt_i32(self.as_fd(), sol_socket_const(), so_keepalive_const(), if keepalive { 1i32 } else { 0i32 })
-    }
+    pub fn set_keepalive(*self, keepalive: bool) -> !NetErr void = set_sockopt_bool(self.as_fd(), sol_socket_const(), so_keepalive_const(), keepalive);
 
     pub fn take_error(*self) -> !NetErr ?NetErr = take_fd_error(self.as_fd());
 }
@@ -498,14 +479,9 @@ impl TcpStream {
 impl Reader for TcpStream {
     assoc Err: Type = IoErr;
 
-    fn read_slice(*self, buf: Slice<u8>) -> !IoErr usize {
-        return 0usize while buf.is_empty();
-        unsafe { read_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
-    }
+    fn read_slice(*self, buf: Slice<u8>) -> !IoErr usize = read_slice_fd(self.as_fd(), buf);
 
-    unsafe fn read_raw(*self, dst: usize, len: usize) -> !IoErr usize {
-        read_fd_raw(self.as_fd(), dst, len)
-    }
+    unsafe fn read_raw(*self, dst: usize, len: usize) -> !IoErr usize = read_fd_raw(self.as_fd(), dst, len);
 
     fn read_byte(*self) -> !IoErr ?u8 = read_fd_byte(self.as_fd());
 }
@@ -513,23 +489,13 @@ impl Reader for TcpStream {
 impl Write for TcpStream {
     assoc Err: Type = IoErr;
 
-    fn write_slice(*self, buf: Slice<u8>) -> !IoErr usize {
-        return 0usize while buf.is_empty();
-        unsafe { write_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
-    }
+    fn write_slice(*self, buf: Slice<u8>) -> !IoErr usize = write_slice_fd(self.as_fd(), buf);
 
-    fn write_all_slice(*self, buf: Slice<u8>) -> !IoErr void {
-        return while buf.is_empty();
-        unsafe { write_all_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
-    }
+    fn write_all_slice(*self, buf: Slice<u8>) -> !IoErr void = write_all_slice_fd(self.as_fd(), buf);
 
-    unsafe fn write_raw(*self, src: usize, len: usize) -> !IoErr usize {
-        write_fd_raw(self.as_fd(), src, len)
-    }
+    unsafe fn write_raw(*self, src: usize, len: usize) -> !IoErr usize = write_fd_raw(self.as_fd(), src, len);
 
-    unsafe fn write_all_raw(*self, src: usize, len: usize) -> !IoErr void {
-        write_all_fd_raw(self.as_fd(), src, len)
-    }
+    unsafe fn write_all_raw(*self, src: usize, len: usize) -> !IoErr void = write_all_fd_raw(self.as_fd(), src, len);
 }
 
 -- ── `UdpSocket` ──────────────────────────────────────────────────────────────
@@ -566,26 +532,7 @@ impl UdpSocket {
     }
 
     pub fn bind_host(host: str, port: u16) -> #DnsResolve !NetErr Self {
-        IpAddr.parse(host) match {
-            ip! => return UdpSocket.bind(SocketAddr.new(ip, port)),
-            error _ => {},
-        }
-        var idx: usize = 0usize;
-        var last_err: ?NetErr = null;
-        while true {
-            let next? = DnsResolve.resolve_host(host, port, idx)#! else { break; }
-            UdpSocket.bind(next) match {
-                sock! => return sock,
-                error err => {
-                    last_err = err;
-                    idx += 1usize;
-                },
-            }
-        }
-        last_err match {
-            err? => error err,
-            null => error NetErr.DnsResolutionFailed(0i32),
-        }
+        resolve_and_try(host, port, |sa: SocketAddr| UdpSocket.bind(sa))#
     }
 
     pub fn connect(*self, addr: A) -> !NetErr void
@@ -639,13 +586,9 @@ impl UdpSocket {
         UdpSocket { fd: dup_fd_cloexec(self.as_fd())! }
     }
 
-    pub fn set_broadcast(*self, broadcast: bool) -> !NetErr void {
-        set_sockopt_i32(self.as_fd(), sol_socket_const(), so_broadcast_const(), if broadcast { 1i32 } else { 0i32 })
-    }
+    pub fn set_broadcast(*self, broadcast: bool) -> !NetErr void = set_sockopt_bool(self.as_fd(), sol_socket_const(), so_broadcast_const(), broadcast);
 
-    pub fn set_multicast_loop_v4(*self, on: bool) -> !NetErr void {
-        set_sockopt_i32(self.as_fd(), ipproto_ip_const(), ip_multicast_loop_const(), if on { 1i32 } else { 0i32 })
-    }
+    pub fn set_multicast_loop_v4(*self, on: bool) -> !NetErr void = set_sockopt_bool(self.as_fd(), ipproto_ip_const(), ip_multicast_loop_const(), on);
 
     pub fn join_multicast_v4(*self, multiaddr: Ipv4Addr, interface: Ipv4Addr) -> !NetErr void {
         var mreq = IpMreq { imr_multiaddr: multiaddr.octets(), imr_interface: interface.octets() }
@@ -800,45 +743,25 @@ impl UnixStream {
 
     pub fn take_error(*self) -> !NetErr ?NetErr = take_fd_error(self.as_fd());
 
-    pub fn read(*self, buf: Slice<u8>) -> !IoErr usize {
-        return 0usize while buf.is_empty();
-        unsafe { read_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
-    }
+    pub fn read(*self, buf: Slice<u8>) -> !IoErr usize = read_slice_fd(self.as_fd(), buf);
 
-    pub fn write(*self, buf: Slice<u8>) -> !IoErr usize {
-        return 0usize while buf.is_empty();
-        unsafe { write_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
-    }
+    pub fn write(*self, buf: Slice<u8>) -> !IoErr usize = write_slice_fd(self.as_fd(), buf);
 
-    pub fn write_all_slice(*self, buf: Slice<u8>) -> !IoErr void {
-        return while buf.is_empty();
-        unsafe { write_all_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
-    }
+    pub fn write_all_slice(*self, buf: Slice<u8>) -> !IoErr void = write_all_slice_fd(self.as_fd(), buf);
 
-    pub fn write_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr usize {
-        unsafe { write_fd_vectored(self.as_fd(), bufs) }
-    }
+    pub fn write_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr usize = unsafe { write_fd_vectored(self.as_fd(), bufs) }
 
-    pub fn write_all_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr void {
-        unsafe { write_all_fd_vectored(self.as_fd(), bufs) }
-    }
+    pub fn write_all_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr void = unsafe { write_all_fd_vectored(self.as_fd(), bufs) }
 
-    pub fn read_vectored(*self, bufs: Slice<IoSliceMut>) -> !IoErr usize {
-        unsafe { read_fd_vectored(self.as_fd(), bufs) }
-    }
+    pub fn read_vectored(*self, bufs: Slice<IoSliceMut>) -> !IoErr usize = unsafe { read_fd_vectored(self.as_fd(), bufs) }
 }
 
 impl Reader for UnixStream {
     assoc Err: Type = IoErr;
 
-    fn read_slice(*self, buf: Slice<u8>) -> !IoErr usize {
-        return 0usize while buf.is_empty();
-        unsafe { read_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
-    }
+    fn read_slice(*self, buf: Slice<u8>) -> !IoErr usize = read_slice_fd(self.as_fd(), buf);
 
-    unsafe fn read_raw(*self, dst: usize, len: usize) -> !IoErr usize {
-        read_fd_raw(self.as_fd(), dst, len)
-    }
+    unsafe fn read_raw(*self, dst: usize, len: usize) -> !IoErr usize = read_fd_raw(self.as_fd(), dst, len);
 
     fn read_byte(*self) -> !IoErr ?u8 = read_fd_byte(self.as_fd());
 }
@@ -846,23 +769,13 @@ impl Reader for UnixStream {
 impl Write for UnixStream {
     assoc Err: Type = IoErr;
 
-    fn write_slice(*self, buf: Slice<u8>) -> !IoErr usize {
-        return 0usize while buf.is_empty();
-        unsafe { write_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
-    }
+    fn write_slice(*self, buf: Slice<u8>) -> !IoErr usize = write_slice_fd(self.as_fd(), buf);
 
-    fn write_all_slice(*self, buf: Slice<u8>) -> !IoErr void {
-        return while buf.is_empty();
-        unsafe { write_all_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
-    }
+    fn write_all_slice(*self, buf: Slice<u8>) -> !IoErr void = write_all_slice_fd(self.as_fd(), buf);
 
-    unsafe fn write_raw(*self, src: usize, len: usize) -> !IoErr usize {
-        write_fd_raw(self.as_fd(), src, len)
-    }
+    unsafe fn write_raw(*self, src: usize, len: usize) -> !IoErr usize = write_fd_raw(self.as_fd(), src, len);
 
-    unsafe fn write_all_raw(*self, src: usize, len: usize) -> !IoErr void {
-        write_all_fd_raw(self.as_fd(), src, len)
-    }
+    unsafe fn write_all_raw(*self, src: usize, len: usize) -> !IoErr void = write_all_fd_raw(self.as_fd(), src, len);
 }
 
 -- ── `UnixDatagram` ───────────────────────────────────────────────────────────
@@ -982,36 +895,55 @@ fn try_send_nonblocking_fd(fd: BorrowedFd, buf: Slice<u8>) -> !NetErr usize {
     unsafe { sendto_fd(fd, buf.as_addr(), buf.len(), flags, 0usize, 0u32) }
 }
 
-impl TcpStream {
-    pub fn read_async(*self, buf: Slice<u8>) -> #[NetIoWait, AsyncRuntimeOps] !NetErr usize {
-        return 0usize while buf.is_empty();
-        let fd_i64 = self.as_raw_fd();
-        while true {
-            try_recv_nonblocking_fd(self.as_fd(), buf) match {
-                n! => return n,
-                error NetErr.WouldBlock => {
-                    NetIoWait.wait_readable(fd_i64)#.await!;
-                },
-                error err => return error err,
-            }
+fn read_async_fd(fd: BorrowedFd, buf: Slice<u8>) -> #[NetIoWait, AsyncRuntimeOps] !NetErr usize {
+    return 0usize while buf.is_empty();
+    let fd_i64 = fd.as_raw().as_i64();
+    while true {
+        try_recv_nonblocking_fd(fd, buf) match {
+            n! => return n,
+            error NetErr.WouldBlock => {
+                NetIoWait.wait_readable(fd_i64)#.await!;
+            },
+            error err => return error err,
         }
-        0usize
     }
+    0usize
+}
 
-    pub fn write_async(*self, buf: Slice<u8>) -> #[NetIoWait, AsyncRuntimeOps] !NetErr usize {
-        return 0usize while buf.is_empty();
-        let fd_i64 = self.as_raw_fd();
-        while true {
-            try_send_nonblocking_fd(self.as_fd(), buf) match {
-                n! => return n,
-                error NetErr.WouldBlock => {
-                    NetIoWait.wait_writable(fd_i64)#.await!;
-                },
-                error err => return error err,
-            }
+fn write_async_fd(fd: BorrowedFd, buf: Slice<u8>) -> #[NetIoWait, AsyncRuntimeOps] !NetErr usize {
+    return 0usize while buf.is_empty();
+    let fd_i64 = fd.as_raw().as_i64();
+    while true {
+        try_send_nonblocking_fd(fd, buf) match {
+            n! => return n,
+            error NetErr.WouldBlock => {
+                NetIoWait.wait_writable(fd_i64)#.await!;
+            },
+            error err => return error err,
         }
-        0usize
     }
+    0usize
+}
+
+unsafe fn sendto_async_fd(fd: BorrowedFd, buf: Slice<u8>, addr: usize, addr_len: u32) -> #[NetIoWait, AsyncRuntimeOps] !NetErr usize {
+    let fd_i64 = fd.as_raw().as_i64();
+    let flags = builtin.math.bit_or(msg_nosignal_const(), msg_dontwait_const());
+    while true {
+        sendto_fd(fd, buf.as_addr(), buf.len(), flags, addr, addr_len) match {
+            n! => return n,
+            error NetErr.WouldBlock => {
+                NetIoWait.wait_writable(fd_i64)#.await!;
+            },
+            error err => return error err,
+        }
+    }
+    0usize
+}
+
+impl TcpStream {
+    pub fn read_async(*self, buf: Slice<u8>) -> #[NetIoWait, AsyncRuntimeOps] !NetErr usize = read_async_fd(self.as_fd(), buf)#;
+
+    pub fn write_async(*self, buf: Slice<u8>) -> #[NetIoWait, AsyncRuntimeOps] !NetErr usize = write_async_fd(self.as_fd(), buf)#;
 }
 
 impl TcpListener {
@@ -1052,51 +984,14 @@ impl UdpSocket {
         let sa = addr.into_socket_addr()!;
         var raw = RawSockAddr.zeroed();
         let raw_len = encode_socket_addr(sa, raw.ref);
-        let fd_i64 = self.as_raw_fd();
-        let flags = builtin.math.bit_or(msg_nosignal_const(), msg_dontwait_const());
-        while true {
-            unsafe { sendto_fd(self.as_fd(), buf.as_addr(), buf.len(), flags, raw.as_addr(), raw_len) } match {
-                n! => return n,
-                error NetErr.WouldBlock => {
-                    NetIoWait.wait_writable(fd_i64)#.await!;
-                },
-                error err => return error err,
-            }
-        }
-        0usize
+        unsafe { sendto_async_fd(self.as_fd(), buf, raw.as_addr(), raw_len)# }
     }
 }
 
 impl UnixStream {
-    pub fn read_async(*self, buf: Slice<u8>) -> #[NetIoWait, AsyncRuntimeOps] !NetErr usize {
-        return 0usize while buf.is_empty();
-        let fd_i64 = self.as_raw_fd();
-        while true {
-            try_recv_nonblocking_fd(self.as_fd(), buf) match {
-                n! => return n,
-                error NetErr.WouldBlock => {
-                    NetIoWait.wait_readable(fd_i64)#.await!;
-                },
-                error err => return error err,
-            }
-        }
-        0usize
-    }
+    pub fn read_async(*self, buf: Slice<u8>) -> #[NetIoWait, AsyncRuntimeOps] !NetErr usize = read_async_fd(self.as_fd(), buf)#;
 
-    pub fn write_async(*self, buf: Slice<u8>) -> #[NetIoWait, AsyncRuntimeOps] !NetErr usize {
-        return 0usize while buf.is_empty();
-        let fd_i64 = self.as_raw_fd();
-        while true {
-            try_send_nonblocking_fd(self.as_fd(), buf) match {
-                n! => return n,
-                error NetErr.WouldBlock => {
-                    NetIoWait.wait_writable(fd_i64)#.await!;
-                },
-                error err => return error err,
-            }
-        }
-        0usize
-    }
+    pub fn write_async(*self, buf: Slice<u8>) -> #[NetIoWait, AsyncRuntimeOps] !NetErr usize = write_async_fd(self.as_fd(), buf)#;
 }
 
 impl UnixListener {
@@ -1134,17 +1029,6 @@ impl UnixDatagram {
     pub fn send_to_async(*self, buf: Slice<u8>, addr: *UnixSocketAddr) -> #[NetIoWait, AsyncRuntimeOps] !NetErr usize {
         var raw = RawSockAddr.zeroed();
         let raw_len = encode_unix_socket_addr(addr, raw.ref)!;
-        let fd_i64 = self.as_raw_fd();
-        let flags = builtin.math.bit_or(msg_nosignal_const(), msg_dontwait_const());
-        while true {
-            unsafe { sendto_fd(self.as_fd(), buf.as_addr(), buf.len(), flags, raw.as_addr(), raw_len) } match {
-                n! => return n,
-                error NetErr.WouldBlock => {
-                    NetIoWait.wait_writable(fd_i64)#.await!;
-                },
-                error err => return error err,
-            }
-        }
-        0usize
+        unsafe { sendto_async_fd(self.as_fd(), buf, raw.as_addr(), raw_len)# }
     }
 }

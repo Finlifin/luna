@@ -23,14 +23,14 @@ pub pure fn json_escape_mask(word: u64) -> u64 {
 ^inline_always
 pub unsafe fn find_json_escape_mask_16(addr: usize) -> u32 {
     let v = u8x16.load_unaligned_addr(addr);
-    JsonEscapePolicy.as(ByteEscapePolicy).mask_u8x16(v).to_bitmask().as(u32)
+    JsonEscapePolicy.as(ByteEscapePolicy).mask_simd(v).to_bitmask().as(u32)
 }
 
 ^inline_always
 pub unsafe fn find_json_escape_mask_32(addr: usize) -> u32 {
     inline if N >= 32usize {
         let v = u8x32.load_unaligned_addr(addr);
-        JsonEscapePolicy.as(ByteEscapePolicy).mask_u8x32(v).to_bitmask().as(u32)
+        JsonEscapePolicy.as(ByteEscapePolicy).mask_simd(v).to_bitmask().as(u32)
     } else {
         let low = find_json_escape_mask_16(addr);
         let high = find_json_escape_mask_16(addr +% 16usize);
@@ -42,7 +42,7 @@ pub unsafe fn find_json_escape_mask_32(addr: usize) -> u32 {
 pub unsafe fn find_json_escape_mask_64(addr: usize) -> u64 {
     inline if N >= 64usize {
         let v = u8x64.load_unaligned_addr(addr);
-        JsonEscapePolicy.as(ByteEscapePolicy).mask_u8x64(v).to_bitmask()
+        JsonEscapePolicy.as(ByteEscapePolicy).mask_simd(v).to_bitmask()
     } else {
         let low = find_json_escape_mask_32(addr);
         let high = find_json_escape_mask_32(addr +% 32usize);
@@ -84,7 +84,7 @@ pub unsafe fn write_escaped_copy_fast(dst: usize, src: usize, len: usize) -> usi
             let c_src = src +% pos;
             let v = u8x64.load_unaligned_addr(c_src);
             v.store_unaligned_addr(dst +% out);
-            var m = JsonEscapePolicy.as(ByteEscapePolicy).mask_u8x64(v).to_bitmask();
+            var m = JsonEscapePolicy.as(ByteEscapePolicy).mask_simd(v).to_bitmask();
             if m == 0u64 {
                 pos = pos.wrapping_add(64usize);
                 out = out.wrapping_add(64usize);
@@ -116,7 +116,7 @@ pub unsafe fn write_escaped_copy_fast(dst: usize, src: usize, len: usize) -> usi
             let c_src = src +% pos;
             let v = u8x64.load_unaligned_addr(c_src);
             v.store_unaligned_addr(dst +% out);
-            var m = JsonEscapePolicy.as(ByteEscapePolicy).mask_u8x64(v).to_bitmask();
+            var m = JsonEscapePolicy.as(ByteEscapePolicy).mask_simd(v).to_bitmask();
             if m == 0u64 {
                 pos = pos.wrapping_add(64usize);
                 out = out.wrapping_add(64usize);
@@ -153,7 +153,7 @@ pub unsafe fn write_escaped_copy_fast(dst: usize, src: usize, len: usize) -> usi
             let c_src = src +% pos;
             let v = u8x32.load_unaligned_addr(c_src);
             v.store_unaligned_addr(dst +% out);
-            var m = JsonEscapePolicy.as(ByteEscapePolicy).mask_u8x32(v).to_bitmask().as(u64);
+            var m = JsonEscapePolicy.as(ByteEscapePolicy).mask_simd(v).to_bitmask().as(u64);
             if m == 0u64 {
                 pos = pos.wrapping_add(32usize);
                 out = out.wrapping_add(32usize);
@@ -189,7 +189,7 @@ pub unsafe fn write_escaped_copy_fast(dst: usize, src: usize, len: usize) -> usi
         let c_src = src +% pos;
         let v = u8x16.load_unaligned_addr(c_src);
         v.store_unaligned_addr(dst +% out);
-        var m = JsonEscapePolicy.as(ByteEscapePolicy).mask_u8x16(v).to_bitmask().as(u64);
+        var m = JsonEscapePolicy.as(ByteEscapePolicy).mask_simd(v).to_bitmask().as(u64);
         if m == 0u64 {
             pos = pos.wrapping_add(16usize);
             out = out.wrapping_add(16usize);

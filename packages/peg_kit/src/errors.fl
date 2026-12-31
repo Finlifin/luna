@@ -187,28 +187,7 @@ pub struct PegDiagnostic {
     pub found_slice: ?str,
 }
 
-impl Clone for PegDiagnostic {
-    spec fn clone_view(*self) -> MemoryView {
-        self.*
-    }
-
-    fn clone(*self) -> Self {
-        PegDiagnostic {
-            err: self.err.*,
-            location: self.location.*,
-            fault_span: self.fault_span.*,
-            committed_rule: self.committed_rule.*,
-            committed_open_span: self.committed_open_span.*,
-            expected: self.expected.*,
-            expected_len: self.expected_len.*,
-            found_slice: self.found_slice.*,
-        }
-    }
-}
-
-impl Copy for PegDiagnostic {}
-
-derive Eq, Debug for PegDiagnostic;
+derive Clone, Copy, Eq, Debug for PegDiagnostic;
 
 -- Zero-allocation fixed stack UTF-8 formatting buffer for Ariadne labels.
 struct StackMsgBuf {

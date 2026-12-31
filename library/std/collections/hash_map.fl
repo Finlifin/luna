@@ -443,15 +443,15 @@ where
     }
 
     pub fn iter(*self) -> &self.buffer() HashMapRefIter<K, V> {
-        HashMapRefIter<K, V> { raw_addr: self.raw_addr.*, raw_cap: self.raw_cap.* }
+        HashMapRefIter<K, V> { cursor: HashMapCursor.new(self.raw_addr.*, self.raw_cap.*) }
     }
 
     pub fn keys(*self) -> &self.buffer() HashMapKeysIter<K, V> {
-        HashMapKeysIter<K, V> { raw_addr: self.raw_addr.*, raw_cap: self.raw_cap.* }
+        HashMapKeysIter<K, V> { cursor: HashMapCursor.new(self.raw_addr.*, self.raw_cap.*) }
     }
 
     pub fn values(*self) -> &self.buffer() HashMapValuesIter<K, V> {
-        HashMapValuesIter<K, V> { raw_addr: self.raw_addr.*, raw_cap: self.raw_cap.* }
+        HashMapValuesIter<K, V> { cursor: HashMapCursor.new(self.raw_addr.*, self.raw_cap.*) }
     }
 
     fn rehash_to(*self, new_cap: usize) -> !AllocErr void
@@ -1395,47 +1395,60 @@ where
 }
 
 -- ── Non-Consuming Borrowed Iterators ─────────────────────────────────────────
-pub struct HashMapRefIter where K, V {
+struct HashMapCursor {
     raw_addr: usize,
     raw_cap: usize,
 }
 
-impl Clone for HashMapRefIter<K, V> where K, V {
-    spec fn clone_view(*self) -> MemoryView {
-        self.*
-    }
+derive Clone, Copy for HashMapCursor;
 
-    fn clone(*self) -> Self {
-        HashMapRefIter<K, V> { raw_addr: self.raw_addr.*, raw_cap: self.raw_cap.* }
+impl HashMapCursor {
+    pure fn new(addr: usize, cap: usize) -> Self = HashMapCursor { raw_addr: addr, raw_cap: cap }
+
+    fn next_full_slot(self, from: usize) -> ?usize {
+        return null while self.raw_addr == 0usize or self.raw_cap == 0usize;
+        var i = from;
+        while i < self.raw_cap {
+            let st = unsafe { builtin.mem.raw_read(u8, ctrl_addr(self.raw_addr, i)) }
+            return i while is_ctrl_full(st);
+            i += 1usize;
+        }
+        null
     }
+}
+
+pub struct HashMapRefIter where K, V {
+    cursor: HashMapCursor,
+}
+
+impl Clone for HashMapRefIter<K, V> where K, V {
+    spec fn clone_view(*self) -> MemoryView = self.*;
+
+    fn clone(*self) -> Self = HashMapRefIter<K, V> { cursor: self.cursor.* }
 }
 
 impl Copy for HashMapRefIter<K, V> where K, V {}
 
 impl AsCell for HashMapRefIter<K, V> where K, V {
-    spec fn as_cell(self) -> MemoryView {
-        ptr_from_addr<u8>(self.raw_addr)'refcell
-    }
+    spec fn as_cell(self) -> MemoryView = ptr_from_addr<u8>(self.cursor.raw_addr)'refcell;
 }
 
 impl Iterator for HashMapRefIter<K, V> where K, V {
     assoc Item: Type = Tuple<*K, *V>;
 
     inline fn iterate(self) -> #emit_item<Tuple<*K, *V>> void {
-        let addr = self.raw_addr;
-        let cap = self.raw_cap;
+        let addr = self.cursor.raw_addr;
+        let cap = self.cursor.raw_cap;
         if addr != 0usize and cap != 0usize {
             let k_off = fast_keys_offset(K, cap);
             let v_off = fast_vals_offset(K, V, cap, k_off);
             var i: usize = 0usize;
-            while i < cap {
-                let st = unsafe { builtin.mem.raw_read(u8, ctrl_addr(addr, i)) }
-                if is_ctrl_full(st) {
-                    let k_ptr = unsafe { builtin.mem.raw_ptr(K, key_addr_fast(K, addr, k_off, i)) }
-                    let v_ptr = unsafe { builtin.mem.raw_ptr(V, val_addr_fast(V, addr, v_off, i)) }
-                    emit_item((k_ptr, v_ptr))#;
-                }
-                i += 1usize;
+            while true {
+                let slot? = self.cursor.next_full_slot(i) else { break; }
+                let k_ptr = unsafe { builtin.mem.raw_ptr(K, key_addr_fast(K, addr, k_off, slot)) }
+                let v_ptr = unsafe { builtin.mem.raw_ptr(V, val_addr_fast(V, addr, v_off, slot)) }
+                emit_item((k_ptr, v_ptr))#;
+                i = slot + 1usize;
             }
         }
     }
@@ -1444,52 +1457,41 @@ impl Iterator for HashMapRefIter<K, V> where K, V {
 impl IntoIterator for HashMapRefIter<K, V> where K, V {
     assoc Iter: Type = Self;
 
-    spec fn iter_view(self) -> MemoryView {
-        self
-    }
+    spec fn iter_view(self) -> MemoryView = self;
 
     inline fn into_iter(self) -> Self = self;
 }
 
 pub struct HashMapKeysIter where K, V {
-    raw_addr: usize,
-    raw_cap: usize,
+    cursor: HashMapCursor,
 }
 
 impl Clone for HashMapKeysIter<K, V> where K, V {
-    spec fn clone_view(*self) -> MemoryView {
-        self.*
-    }
+    spec fn clone_view(*self) -> MemoryView = self.*;
 
-    fn clone(*self) -> Self {
-        HashMapKeysIter<K, V> { raw_addr: self.raw_addr.*, raw_cap: self.raw_cap.* }
-    }
+    fn clone(*self) -> Self = HashMapKeysIter<K, V> { cursor: self.cursor.* }
 }
 
 impl Copy for HashMapKeysIter<K, V> where K, V {}
 
 impl AsCell for HashMapKeysIter<K, V> where K, V {
-    spec fn as_cell(self) -> MemoryView {
-        ptr_from_addr<u8>(self.raw_addr)'refcell
-    }
+    spec fn as_cell(self) -> MemoryView = ptr_from_addr<u8>(self.cursor.raw_addr)'refcell;
 }
 
 impl Iterator for HashMapKeysIter<K, V> where K, V {
     assoc Item: Type = *K;
 
     inline fn iterate(self) -> #emit_item<*K> void {
-        let addr = self.raw_addr;
-        let cap = self.raw_cap;
+        let addr = self.cursor.raw_addr;
+        let cap = self.cursor.raw_cap;
         if addr != 0usize and cap != 0usize {
             let k_off = fast_keys_offset(K, cap);
             var i: usize = 0usize;
-            while i < cap {
-                let st = unsafe { builtin.mem.raw_read(u8, ctrl_addr(addr, i)) }
-                if is_ctrl_full(st) {
-                    let k_ptr = unsafe { builtin.mem.raw_ptr(K, key_addr_fast(K, addr, k_off, i)) }
-                    emit_item(k_ptr)#;
-                }
-                i += 1usize;
+            while true {
+                let slot? = self.cursor.next_full_slot(i) else { break; }
+                let k_ptr = unsafe { builtin.mem.raw_ptr(K, key_addr_fast(K, addr, k_off, slot)) }
+                emit_item(k_ptr)#;
+                i = slot + 1usize;
             }
         }
     }
@@ -1498,53 +1500,42 @@ impl Iterator for HashMapKeysIter<K, V> where K, V {
 impl IntoIterator for HashMapKeysIter<K, V> where K, V {
     assoc Iter: Type = Self;
 
-    spec fn iter_view(self) -> MemoryView {
-        self
-    }
+    spec fn iter_view(self) -> MemoryView = self;
 
     inline fn into_iter(self) -> Self = self;
 }
 
 pub struct HashMapValuesIter where K, V {
-    raw_addr: usize,
-    raw_cap: usize,
+    cursor: HashMapCursor,
 }
 
 impl Clone for HashMapValuesIter<K, V> where K, V {
-    spec fn clone_view(*self) -> MemoryView {
-        self.*
-    }
+    spec fn clone_view(*self) -> MemoryView = self.*;
 
-    fn clone(*self) -> Self {
-        HashMapValuesIter<K, V> { raw_addr: self.raw_addr.*, raw_cap: self.raw_cap.* }
-    }
+    fn clone(*self) -> Self = HashMapValuesIter<K, V> { cursor: self.cursor.* }
 }
 
 impl Copy for HashMapValuesIter<K, V> where K, V {}
 
 impl AsCell for HashMapValuesIter<K, V> where K, V {
-    spec fn as_cell(self) -> MemoryView {
-        ptr_from_addr<u8>(self.raw_addr)'refcell
-    }
+    spec fn as_cell(self) -> MemoryView = ptr_from_addr<u8>(self.cursor.raw_addr)'refcell;
 }
 
 impl Iterator for HashMapValuesIter<K, V> where K, V {
     assoc Item: Type = *V;
 
     inline fn iterate(self) -> #emit_item<*V> void {
-        let addr = self.raw_addr;
-        let cap = self.raw_cap;
+        let addr = self.cursor.raw_addr;
+        let cap = self.cursor.raw_cap;
         if addr != 0usize and cap != 0usize {
             let k_off = fast_keys_offset(K, cap);
             let v_off = fast_vals_offset(K, V, cap, k_off);
             var i: usize = 0usize;
-            while i < cap {
-                let st = unsafe { builtin.mem.raw_read(u8, ctrl_addr(addr, i)) }
-                if is_ctrl_full(st) {
-                    let v_ptr = unsafe { builtin.mem.raw_ptr(V, val_addr_fast(V, addr, v_off, i)) }
-                    emit_item(v_ptr)#;
-                }
-                i += 1usize;
+            while true {
+                let slot? = self.cursor.next_full_slot(i) else { break; }
+                let v_ptr = unsafe { builtin.mem.raw_ptr(V, val_addr_fast(V, addr, v_off, slot)) }
+                emit_item(v_ptr)#;
+                i = slot + 1usize;
             }
         }
     }
@@ -1553,9 +1544,7 @@ impl Iterator for HashMapValuesIter<K, V> where K, V {
 impl IntoIterator for HashMapValuesIter<K, V> where K, V {
     assoc Iter: Type = Self;
 
-    spec fn iter_view(self) -> MemoryView {
-        self
-    }
+    spec fn iter_view(self) -> MemoryView = self;
 
     inline fn into_iter(self) -> Self = self;
 }

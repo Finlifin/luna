@@ -806,111 +806,14 @@ where
     }
 }
 
-fn decode_vec_i64_fast(reader: *JsonRawReader) -> !DeserializeErr Vec<i64, .A = A, .allocator = alloc>
-where use std.mem.alloc_binding
+^inline_always
+fn alloc_res_to_de(res: !AllocErr V) -> !DeserializeErr V
+where
+    V: Type,
+    use std.mem.alloc_binding,
 {
-    -- Fast stack-buffered path for short integer arrays (<= 16 elements):
-    -- zero capacity checks during parse + 1 exact-fit allocation at `]`.
-    var stack_buf = unsafe { builtin.mem.MaybeUninit<Array<i64, 16>>.uninit() }
-    let stack_ptr = unsafe { stack_buf.as_mut_ptr().cast_ptr(i64) }
-    var count: usize = 0usize;
-    let e = reader.end_ptr();
-    var p = reader.position();
-
-    while count < 16usize {
-        var v: i64 = 0i64;
-        var next_p = p;
-        unsafe { parse_i64_fast_inline(p, e, v.ref) } match {
-            fp? => {
-                next_p = fp;
-            },
-            null => {
-                reader.set_position(p);
-                reader.skip_ws();
-                let (sv, sp) = unsafe { parse_int_ptr(i64, reader.position(), e) }.use(num_err_to_deserialize_err)!;
-                v = sv;
-                next_p = sp;
-            },
-        }
-        unsafe {
-            stack_ptr.padding_add(count.wrapping_shl(3u32)).* = v;
-        }
-        count = count.wrapping_add(1usize);
-        p = next_p;
-        if unsafe { e.byte_diff(p) } > 0usize {
-            let sb = unsafe { p.* }
-            if sb == 44u8 {
-                p = unsafe { p.padding_add(1usize) }
-                if unsafe { e.byte_diff(p) } > 0usize {
-                    let nb = unsafe { p.* }
-                    continue while nb > 32u8 and nb != 93u8;
-                }
-                reader.set_position(p);
-                reader.skip_ws();
-                p = reader.position();
-                if unsafe { e.byte_diff(p) } == 0usize or unsafe { p.* } == 93u8 {
-                    return error DeserializeErr.SyntaxError;
-                }
-                continue;
-            }
-            if sb == 93u8 {
-                reader.set_position(unsafe { p.padding_add(1usize) });
-                var exact = Vec<i64, .A = A, .allocator = alloc>.try_with_capacity(count) match {
-                    vec! => vec,
-                    error _ => {
-                        inline if Id<alloc> == Id<DefaultAllocator.default> {
-                            std.process.abort()
-                        } else {
-                            return error DeserializeErr.AllocFailed;
-                        }
-                    },
-                }
-                unsafe {
-                    builtin.mem.copy_nonoverlapping(stack_ptr, exact.as_ptr(), count);
-                    exact.set_len(count);
-                }
-                return exact;
-            }
-        }
-        reader.set_position(p);
-        reader.skip_ws();
-        p = reader.position();
-        return error DeserializeErr.UnexpectedEof while unsafe { e.byte_diff(p) } == 0usize;
-        let sep = unsafe { p.* }
-        if sep == 93u8 {
-            reader.set_position(unsafe { p.padding_add(1usize) });
-            var exact = Vec<i64, .A = A, .allocator = alloc>.try_with_capacity(count) match {
-                vec! => vec,
-                error _ => {
-                    inline if Id<alloc> == Id<DefaultAllocator.default> {
-                        std.process.abort()
-                    } else {
-                        return error DeserializeErr.AllocFailed;
-                    }
-                },
-            }
-            unsafe {
-                builtin.mem.copy_nonoverlapping(stack_ptr, exact.as_ptr(), count);
-                exact.set_len(count);
-            }
-            return exact;
-        }
-        if sep == 44u8 {
-            p = unsafe { p.padding_add(1usize) }
-            reader.set_position(p);
-            reader.skip_ws();
-            p = reader.position();
-            if unsafe { e.byte_diff(p) } == 0usize or unsafe { p.* } == 93u8 {
-                return error DeserializeErr.SyntaxError;
-            }
-        } else {
-            return error DeserializeErr.SyntaxError;
-        }
-    }
-
-    -- Spill to heap Vec for arrays with > 16 elements
-    var items = Vec<i64, .A = A, .allocator = alloc>.try_with_capacity(32usize) match {
-        v! => v,
+    res match {
+        ok! => ok,
         error _ => {
             inline if Id<alloc> == Id<DefaultAllocator.default> {
                 std.process.abort()
@@ -919,120 +822,6 @@ where use std.mem.alloc_binding
             }
         },
     }
-    var cap = items.capacity();
-    var cur_len: usize = 16usize;
-    do {
-        var base_ptr = unsafe { items.as_ptr() }
-        unsafe {
-            builtin.mem.copy_nonoverlapping(stack_ptr, base_ptr, 16usize);
-        }
-        while true {
-            var v: i64 = 0i64;
-            var next_p = p;
-            let fast_i = unsafe { parse_i64_fast_inline(p, e, v.ref) }
-            fast_i match {
-                fp? => {
-                    next_p = fp;
-                },
-                null => {
-                    reader.set_position(p);
-                    reader.skip_ws();
-                    let (sv, sp) = unsafe { parse_int_ptr(i64, reader.position(), e) }.use(num_err_to_deserialize_err) match {
-                        ok! => ok,
-                        error err => {
-                            unsafe {
-                                items.set_len(cur_len);
-                            }
-                            return error err;
-                        },
-                    }
-                    v = sv;
-                    next_p = sp;
-                },
-            }
-            if cur_len >= cap {
-                unsafe {
-                    items.set_len(cur_len);
-                }
-                items.try_reserve(cur_len) match {
-                    _! => {},
-                    error _ => {
-                        inline if Id<alloc> == Id<DefaultAllocator.default> {
-                            std.process.abort()
-                        } else {
-                            return error DeserializeErr.AllocFailed;
-                        }
-                    },
-                }
-                base_ptr = unsafe { items.as_ptr() }
-                cap = items.capacity();
-            }
-            unsafe {
-                base_ptr.padding_add(cur_len.wrapping_shl(3u32)).* = v;
-            }
-            cur_len = cur_len.wrapping_add(1usize);
-            p = next_p;
-            if unsafe { e.byte_diff(p) } > 0usize {
-                let sb = unsafe { p.* }
-                if sb == 44u8 {
-                    p = unsafe { p.padding_add(1usize) }
-                    if unsafe { e.byte_diff(p) } > 0usize {
-                        let nb = unsafe { p.* }
-                        continue while nb > 32u8 and nb != 93u8;
-                    }
-                    reader.set_position(p);
-                    reader.skip_ws();
-                    p = reader.position();
-                    if unsafe { e.byte_diff(p) } == 0usize or unsafe { p.* } == 93u8 {
-                        unsafe {
-                            items.set_len(cur_len);
-                        }
-                        return error DeserializeErr.SyntaxError;
-                    }
-                    continue;
-                }
-                if sb == 93u8 {
-                    reader.set_position(unsafe { p.padding_add(1usize) });
-                    break;
-                }
-            }
-            reader.set_position(p);
-            reader.skip_ws();
-            p = reader.position();
-            if unsafe { e.byte_diff(p) } == 0usize {
-                unsafe {
-                    items.set_len(cur_len);
-                }
-                return error DeserializeErr.UnexpectedEof;
-            }
-            let sep = unsafe { p.* }
-            if sep == 93u8 {
-                reader.set_position(unsafe { p.padding_add(1usize) });
-                break;
-            }
-            if sep == 44u8 {
-                p = unsafe { p.padding_add(1usize) }
-                reader.set_position(p);
-                reader.skip_ws();
-                p = reader.position();
-                if unsafe { e.byte_diff(p) } == 0usize or unsafe { p.* } == 93u8 {
-                    unsafe {
-                        items.set_len(cur_len);
-                    }
-                    return error DeserializeErr.SyntaxError;
-                }
-            } else {
-                unsafe {
-                    items.set_len(cur_len);
-                }
-                return error DeserializeErr.SyntaxError;
-            }
-        }
-    }
-    unsafe {
-        items.set_len(cur_len);
-    }
-    items
 }
 
 ^inline_always
@@ -1052,31 +841,74 @@ where
     next
 }
 
--- Fill a nonempty span of uninitialized float slots. The reader stops
--- just after ']' or at the next element when the destination is full.
+-- Fill a nonempty span of uninitialized fast numeric slots (`i64`, `f32`, `f64`).
+-- The reader stops just after `]` or at the next element when the destination is full.
 ^inline_always
-unsafe fn fill_floats(reader: *JsonRawReader, base: *T, start: usize, limit: usize) -> !DeserializeErr Tuple<usize, bool>
+unsafe fn fill_fast_vec_elems(reader: *JsonRawReader, base: *T, start: usize, limit: usize) -> !DeserializeErr Tuple<usize, bool>
 where
     T: Type,
-    requires T == f32 or T == f64,
+    requires T == i64 or T == f32 or T == f64,
 {
     let stride = elem_stride_for(T);
     var count = start;
     var p = reader.position();
     let e = reader.end_ptr();
     while count < limit {
-        let (value, next) = parse_float_ptr(T, p, e).use(num_err_to_deserialize_err) match {
-            ok! => ok,
-            error err => {
-                reader.set_position(p);
-                return error err;
-            },
+        var next = p;
+        let value: T = inline if T == i64 {
+            var v: i64 = 0i64;
+            parse_i64_fast_inline(p, e, v.ref) match {
+                fp? => {
+                    next = fp;
+                    v
+                },
+                null => {
+                    let sp0 = skip_ws_ptr(p, e);
+                    let (sv, sp) = parse_int_ptr(i64, sp0, e).use(num_err_to_deserialize_err) match {
+                        ok! => ok,
+                        error err => {
+                            reader.set_position(sp0);
+                            return error err;
+                        },
+                    }
+                    next = sp;
+                    sv
+                },
+            }
+        } else if T == f32 or T == f64 {
+            let (fv, fp) = parse_float_ptr(T, p, e).use(num_err_to_deserialize_err) match {
+                ok! => ok,
+                error err => {
+                    reader.set_position(p);
+                    return error err;
+                },
+            }
+            next = fp;
+            fv
+        } else {
+            return error DeserializeErr.SyntaxError;
         }
         base.padding_add(count.wrapping_mul(stride)).* = value;
         count = count.wrapping_add(1usize);
-        if e.byte_diff(next) > 0usize and next.* == 44u8 {
-            p = skip_ws_ptr(next.padding_add(1usize), e);
-            continue;
+        if e.byte_diff(next) > 0usize {
+            let sb = next.*;
+            if sb == 44u8 {
+                let after = next.padding_add(1usize);
+                if e.byte_diff(after) > 0usize and after.* > 32u8 and after.* != 93u8 {
+                    p = after;
+                    continue;
+                }
+                p = skip_ws_ptr(after, e);
+                if e.byte_diff(p) == 0usize or p.* == 93u8 {
+                    reader.set_position(p);
+                    return error DeserializeErr.SyntaxError;
+                }
+                continue;
+            }
+            if sb == 93u8 {
+                reader.set_position(next.padding_add(1usize));
+                return (count, true);
+            }
         }
         let sep = skip_ws_ptr(next, e);
         if e.byte_diff(sep) == 0usize {
@@ -1093,27 +925,32 @@ where
             return error DeserializeErr.SyntaxError;
         }
         p = skip_ws_ptr(sep.padding_add(1usize), e);
+        if e.byte_diff(p) == 0usize or p.* == 93u8 {
+            reader.set_position(p);
+            return error DeserializeErr.SyntaxError;
+        }
     }
     reader.set_position(p);
     (count, false)
 }
 
-fn decode_vec_float(reader: *JsonRawReader, depth: usize) -> !DeserializeErr Vec<T, .A = A, .allocator = alloc>
+fn decode_fast_vec(reader: *JsonRawReader, depth: usize) -> !DeserializeErr Vec<T, .A = A, .allocator = alloc>
 where
     T: Type,
-    requires T == f32 or T == f64,
+    requires T == i64 or T == f32 or T == f64,
     use std.mem.alloc_binding,
 {
-    -- Estimate top-level capacity from the first token. Nested arrays
-    -- share the outer input's end, so stage up to 16 values instead.
+    -- Stage up to 16 elements on the stack for zero-realloc short arrays;
+    -- for top-level float arrays, estimate capacity after the first token.
     var buffer = unsafe { builtin.mem.MaybeUninit<Array<T, 16>>.uninit() }
     let stack = unsafe { buffer.as_mut_ptr().cast_ptr(T) }
     let first = reader.position();
-    let limit = if depth == 0usize { 1usize } else { 16usize }
-    let (initial, done) = unsafe { fill_floats<T>(reader, stack, 0usize, limit) }!;
+    let use_first_est = inline if T == i64 { false } else { depth == 0usize }
+    let limit = if use_first_est { 1usize } else { 16usize }
+    let (initial, done) = unsafe { fill_fast_vec_elems<T>(reader, stack, 0usize, limit) }!;
     let cap = if done {
         initial
-    } else if depth > 0usize {
+    } else if not use_first_est {
         32usize
     } else {
         let span = unsafe { reader.position().byte_diff(first) }
@@ -1132,7 +969,7 @@ where
         if count == items.capacity() {
             vec_reserve_de(items.ref, count)!;
         }
-        let (n, closed) = unsafe { fill_floats<T>(reader, items.as_ptr(), count, items.capacity()) }!;
+        let (n, closed) = unsafe { fill_fast_vec_elems<T>(reader, items.as_ptr(), count, items.capacity()) }!;
         unsafe {
             items.set_len(n);
         }
@@ -1143,7 +980,7 @@ where
 }
 
 ^inline_always
-unsafe fn decode_int_array_u32_elems(base: *u8, dst_in: *i64, rem_in: u64, m_minus: u64) {
+unsafe fn decode_int_array_elems(comptime wide: bool, base: *u8, dst_in: *i64, rem_in: u64, m_minus: u64) {
     var dst = dst_in;
     var rem = rem_in;
     var start: usize = 0usize;
@@ -1157,10 +994,18 @@ unsafe fn decode_int_array_u32_elems(base: *u8, dst_in: *i64, rem_in: u64, m_min
         let is_neg = builtin.math.bit_and(m_minus.wrapping_shr(start'bitvec[0..32].as(u32)), 1u64) != 0u64;
         let dstart = start.wrapping_add(if is_neg { 1usize } else { 0usize });
         let nd = delim.wrapping_sub(dstart)'bitvec[0..32].as(u32);
-        let w32 = base.padding_add(dstart).read_padding(0, u32, .aligned = false);
-        let sub32 = builtin.math.bit_xor(w32, 0x30303030u32).wrapping_shl(32u32.wrapping_sub(nd.wrapping_shl(3u32)));
-        let u0 = builtin.math.bit_and(sub32.wrapping_mul(2561u32).wrapping_shr(8u32), 0x00FF00FFu32);
-        let acc = u0.wrapping_mul(6553601u32).wrapping_shr(16u32).as(u64);
+        let acc: u64 = inline if wide {
+            let w64 = base.padding_add(dstart).read_padding(0, u64, .aligned = false);
+            let sub64 = builtin.math.bit_xor(w64, 0x3030303030303030u64).wrapping_shl(64u32.wrapping_sub(nd.wrapping_shl(3u32)));
+            let u0 = builtin.math.bit_and(sub64.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
+            let u1 = builtin.math.bit_and(u0.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
+            u1.wrapping_mul(42949672960001u64).wrapping_shr(32u32)
+        } else {
+            let w32 = base.padding_add(dstart).read_padding(0, u32, .aligned = false);
+            let sub32 = builtin.math.bit_xor(w32, 0x30303030u32).wrapping_shl(32u32.wrapping_sub(nd.wrapping_shl(3u32)));
+            let u0 = builtin.math.bit_and(sub32.wrapping_mul(2561u32).wrapping_shr(8u32), 0x00FF00FFu32);
+            u0.wrapping_mul(6553601u32).wrapping_shr(16u32).as(u64)
+        }
         let v: i64 = if is_neg { 0u64.wrapping_sub(acc)'bitvec.as(i64) } else { acc'bitvec.as(i64) }
         dst.* = v;
         dst = dst.padding_add(8usize);
@@ -1170,29 +1015,7 @@ unsafe fn decode_int_array_u32_elems(base: *u8, dst_in: *i64, rem_in: u64, m_min
 
 ^cold
 unsafe fn decode_int_array_u64_elems(base: *u8, dst_in: *i64, rem_in: u64, m_minus: u64) {
-    var dst = dst_in;
-    var rem = rem_in;
-    var start: usize = 0usize;
-    while rem != 0u64 {
-        let delim: usize = inline if simd.x86.has_bmi1() {
-            simd.x86.tzcnt64(rem)'bitvec[0..32].as(u32).as(usize)
-        } else {
-            rem.trailing_zeros().as(usize)
-        }
-        rem = inline if simd.x86.has_bmi1() { simd.x86.blsr64(rem) } else { builtin.math.bit_and(rem, rem.wrapping_sub(1u64)) }
-        let is_neg = builtin.math.bit_and(m_minus.wrapping_shr(start'bitvec[0..32].as(u32)), 1u64) != 0u64;
-        let dstart = start.wrapping_add(if is_neg { 1usize } else { 0usize });
-        let nd = delim.wrapping_sub(dstart)'bitvec[0..32].as(u32);
-        let w64 = base.padding_add(dstart).read_padding(0, u64, .aligned = false);
-        let sub64 = builtin.math.bit_xor(w64, 0x3030303030303030u64).wrapping_shl(64u32.wrapping_sub(nd.wrapping_shl(3u32)));
-        let u0 = builtin.math.bit_and(sub64.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
-        let u1 = builtin.math.bit_and(u0.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
-        let acc = u1.wrapping_mul(42949672960001u64).wrapping_shr(32u32);
-        let v: i64 = if is_neg { 0u64.wrapping_sub(acc)'bitvec.as(i64) } else { acc'bitvec.as(i64) }
-        dst.* = v;
-        dst = dst.padding_add(8usize);
-        start = delim.wrapping_add(1usize);
-    }
+    decode_int_array_elems(true, base, dst_in, rem_in, m_minus);
 }
 
 fn try_decode_vec_int64_inline_alloc(comptime signed: bool, p0: *u8, e: *u8, out: *Vec<T, .A = A, .allocator = alloc>) -> &p0 ?*u8
@@ -1231,7 +1054,7 @@ where
         unsafe {
             let dst = exact.as_ptr().cast_ptr(i64);
             if builtin.math.bit_and(scan, 256u64) != 0u64 {
-                decode_int_array_u32_elems(base, dst, m_delim, minus_mask);
+                decode_int_array_elems(false, base, dst, m_delim, minus_mask);
             } else {
                 decode_int_array_u64_elems(base, dst, m_delim, minus_mask);
             }
@@ -1383,16 +1206,7 @@ where
     T: Type,
     use std.mem.alloc_binding,
 {
-    Vec<T, .A = A, .allocator = alloc>.try_with_capacity(cap) match {
-        v! => v,
-        error _ => {
-            inline if Id<alloc> == Id<DefaultAllocator.default> {
-                std.process.abort()
-            } else {
-                return error DeserializeErr.AllocFailed;
-            }
-        },
-    }
+    alloc_res_to_de<Vec<T, .A = A, .allocator = alloc>, A, alloc>(Vec<T, .A = A, .allocator = alloc>.try_with_capacity(cap))
 }
 
 fn vec_reserve_de(v: *Vec<T, .A = A, .allocator = alloc>, extra: usize) -> !DeserializeErr void
@@ -1400,16 +1214,7 @@ where
     T: Type,
     use std.mem.alloc_binding,
 {
-    v.try_reserve(extra) match {
-        _! => {},
-        error _ => {
-            inline if Id<alloc> == Id<DefaultAllocator.default> {
-                std.process.abort()
-            } else {
-                return error DeserializeErr.AllocFailed;
-            }
-        },
-    }
+    alloc_res_to_de<void, A, alloc>(v.try_reserve(extra))
 }
 
 fn vec_push_de(v: *Vec<T, .A = A, .allocator = alloc>, elem: T) -> !DeserializeErr void
@@ -1417,16 +1222,7 @@ where
     T: Type,
     use std.mem.alloc_binding,
 {
-    v.try_push(elem) match {
-        _! => {},
-        error _ => {
-            inline if Id<alloc> == Id<DefaultAllocator.default> {
-                std.process.abort()
-            } else {
-                return error DeserializeErr.AllocFailed;
-            }
-        },
-    }
+    alloc_res_to_de<void, A, alloc>(v.try_push(elem))
 }
 
 fn box_new_de(inner: T) -> !DeserializeErr Box<T, .A = A, .allocator = alloc>
@@ -1434,16 +1230,7 @@ where
     T: Type,
     use std.mem.alloc_binding,
 {
-    Box<T, .A = A, .allocator = alloc>.try_new(inner) match {
-        b! => b,
-        error _ => {
-            inline if Id<alloc> == Id<DefaultAllocator.default> {
-                std.process.abort()
-            } else {
-                return error DeserializeErr.AllocFailed;
-            }
-        },
-    }
+    alloc_res_to_de<Box<T, .A = A, .allocator = alloc>, A, alloc>(Box<T, .A = A, .allocator = alloc>.try_new(inner))
 }
 
 -- A batch consumes its own separators. A scalar leaves the cursor after
@@ -1484,11 +1271,8 @@ where
             return Vec<T, .A = A, .allocator = alloc>.new();
         }
 
-        inline if T == i64 {
-            return decode_vec_i64_fast<A, alloc>(reader);
-        }
-        inline if T == f32 or T == f64 {
-            return decode_vec_float<T, A, alloc>(reader, depth);
+        inline if T == i64 or T == f32 or T == f64 {
+            return decode_fast_vec<T, A, alloc>(reader, depth);
         }
 
         let first_start = p0;

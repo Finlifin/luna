@@ -138,9 +138,7 @@ struct PageMeta {
     _reserved: u32,
 }
 
-pure fn usize_to_u64_raw(v: usize) -> u64 {
-    builtin.compiler.usize_representation(v)'bitvec[0..64].as(u64)
-}
+pure fn usize_to_u64_raw(v: usize) -> u64 = v.as(u128)'bitvec[0..64].as(u64);
 
 pure fn u64_to_usize_raw(v: u64) -> usize {
     builtin.compiler.try_int_cast<usize>(v) match {
@@ -149,21 +147,7 @@ pure fn u64_to_usize_raw(v: u64) -> usize {
     }
 }
 
-pure fn u32_to_usize_raw(v: u32) -> usize {
-    u64_to_usize_raw(v.as(u64))
-}
-
-pure fn usize_to_u32_raw(v: usize) -> u32 {
-    builtin.compiler.usize_representation(v)'bitvec[0..32].as(u32)
-}
-
-pure fn usize_to_u16_raw(v: usize) -> u16 {
-    builtin.compiler.usize_representation(v)'bitvec[0..16].as(u16)
-}
-
-pure fn u16_to_usize_raw(v: u16) -> usize {
-    u64_to_usize_raw(v.as(u64))
-}
+pure fn usize_to_u32_raw(v: usize) -> u32 = v.as(u128)'bitvec[0..32].as(u32);
 
 -- ── O(1) Size-Class Mapping (40 bins: 16 B .. 32 KiB) ────────────────────────
 pub pure fn size_to_bin(size: usize) -> usize {
@@ -255,7 +239,7 @@ pure fn find_contiguous_run(free_mask: u32, run_pages: usize) -> ?usize {
         return null while starts == 0u32;
         width = width + shift;
     }
-    u32_to_usize_raw(builtin.math.trailing_zeros<u32>(starts))
+    builtin.math.trailing_zeros<u32>(starts).as(usize)
 }
 
 -- ── Lightweight Atomic TTAS Spinlock (Bounded Spin + OS Yield Backoff) ───────
@@ -536,7 +520,7 @@ fn medium_clock_ms() -> u64 {
 unsafe fn discard_mask(seg: usize, mask: u32) {
     var remaining = mask;
     while remaining != 0u32 {
-        let start = u32_to_usize_raw(builtin.math.trailing_zeros<u32>(remaining));
+        let start = builtin.math.trailing_zeros<u32>(remaining).as(usize);
         var end = start + 1usize;
         while end < 32usize and builtin.math.bit_and(remaining, run_bitmask(end, 1usize)) != 0u32 {
             end = end + 1usize;
@@ -558,7 +542,7 @@ unsafe fn cool_segment(pool: *SegmentPool, seg: usize) {
     forget_segment(pool, seg);
     let mask = hdr.free_page_mask.*;
     return while mask == 0u32;
-    let count = u32_to_usize_raw(mask.count_ones());
+    let count = mask.count_ones().as(usize);
     claim_slices(pool, seg, mask, count);
     let lock = pool.addr();
     spin_unlock_addr(lock);
@@ -1224,7 +1208,7 @@ unsafe fn alloc_from_new_page(heap_addr: usize, bin_ptr: *BinState, bin: usize, 
     pm.block_size.* = usize_to_u32_raw(block_size);
     pm.used_count.* = 1;
     pm.capacity.* = usize_to_u32_raw(capacity);
-    pm.owner_slot.* = usize_to_u16_raw(slot);
+    pm.owner_slot.* = slot.as(u128)'bitvec[0..16].as(u16);
     pm.in_bin_list.* = 0;
     pm.page_idx.* = usize_to_u32_raw(page_idx);
     pm._reserved.* = 0;
@@ -1299,7 +1283,7 @@ pub fn mim_allocate(layout: Layout) -> !AllocErr RawBlock {
             let bump = pm.bump_ptr.*;
             let end = pm.bump_end.*;
             if bump < end {
-                let step = u32_to_usize_raw(pm.block_size.*);
+                let step = pm.block_size.*.as(usize);
                 let next_bump = builtin.math.wrapping_add(bump, step);
                 pm.bump_ptr.* = next_bump;
                 pm.used_count.* = pm.used_count.* + 1;
@@ -1376,7 +1360,7 @@ pub unsafe fn mim_deallocate(block: RawBlock) {
     let page_idx = page_index_of(addr, seg_addr);
     let meta_addr = page_meta_addr_of(seg_addr, page_idx);
     let pm = builtin.mem.raw_ptr(PageMeta, meta_addr);
-    let slot = u16_to_usize_raw(pm.owner_slot.*);
+    let slot = pm.owner_slot.*.as(usize);
     let bin_addr = builtin.math.wrapping_add(heap_addr, slot * BIN_STRIDE);
 
     -- Keep the aggregate magazine budget per size class unchanged.

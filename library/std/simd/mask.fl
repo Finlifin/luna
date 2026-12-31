@@ -143,27 +143,10 @@ where
     }
 }
 
-impl Clone for Mask<N>
+derive Clone, Copy, Eq for Mask<N>
 where
     N: usize,
-    requires is_valid_lane_count(N),
-{
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for Mask<N>
-where
-    N: usize,
-    requires is_valid_lane_count(N),
-{}
-
-impl Eq for Mask<N>
-where
-    N: usize,
-    requires is_valid_lane_count(N),
-{
-    fn eq(*self, other: *Self) -> bool = self.bits.* == other.bits.*;
-}
+    requires is_valid_lane_count(N);
 
 impl Not for Mask<N>
 where

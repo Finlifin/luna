@@ -9,47 +9,37 @@ pub const stdin: i32 = 0i32;
 pub const stdout: i32 = 1i32;
 pub const stderr: i32 = 2i32;
 
-pub fn write(fd: i32, offset: u64) -> !IoErr u64 where text: str {
+inline fn retry_eintr(op: %c fn() -> i64) -> !IoErr i64
+where
+    c: Type.vars.Closure,
+    requires repeatable(op),
+{
     while true {
-        let result = linux.write<text>(fd, offset);
+        let result = op();
         if result != linux.interrupted {
-            return check(result)!'bitvec.as(u64);
+            return check(result);
         }
     }
-    0u64
+    0i64
+}
+
+pub fn write(fd: i32, offset: u64) -> !IoErr u64 where text: str {
+    retry_eintr(|| linux.write<text>(fd, offset))!'bitvec.as(u64)
 }
 
 pub fn write_str(fd: i32, text: str, offset: u64) -> !IoErr u64 {
-    while true {
-        let result = linux.write_str(fd, text, offset);
-        if result != linux.interrupted {
-            return check(result)!'bitvec.as(u64);
-        }
-    }
-    0u64
+    retry_eintr(|| linux.write_str(fd, text, offset))!'bitvec.as(u64)
 }
 
 pub fn write_byte(fd: i32, byte: u8) -> !IoErr void {
-    while true {
-        let result = linux.write_byte(fd, byte);
-        if result != linux.interrupted {
-            let count = check(result)!;
-            return error IoErr.WriteZero while count == 0i64;
-            return;
-        }
-    }
+    let count = retry_eintr(|| linux.write_byte(fd, byte))!;
+    return error IoErr.WriteZero while count == 0i64;
 }
 
 pub fn read_byte(fd: i32) -> !IoErr ?u8 {
-    while true {
-        let result = linux.read_byte(fd);
-        if result != linux.interrupted {
-            let byte = check(result)!;
-            return null while byte == 256i64;
-            return byte'bitvec[0..8].as(u8);
-        }
-    }
-    null
+    let byte = retry_eintr(|| linux.read_byte(fd))!;
+    return null while byte == 256i64;
+    byte'bitvec[0..8].as(u8)
 }
 
 pub unsafe fn close(fd: i32) -> !IoErr void {
@@ -61,49 +51,25 @@ pub fn getpid() -> i64 {
 }
 
 pub unsafe fn write_raw(fd: i32, addr: usize, len: u64) -> !IoErr u64 {
-    while true {
-        let result = linux.write_raw(fd, addr, len);
-        if result != linux.interrupted {
-            return check(result)!'bitvec.as(u64);
-        }
-    }
-    0u64
+    retry_eintr(|| unsafe { linux.write_raw(fd, addr, len) })!'bitvec.as(u64)
 }
 
 pub unsafe fn read_raw(fd: i32, addr: usize, len: u64) -> !IoErr u64 {
-    while true {
-        let result = linux.read_raw(fd, addr, len);
-        if result != linux.interrupted {
-            return check(result)!'bitvec.as(u64);
-        }
-    }
-    0u64
+    retry_eintr(|| unsafe { linux.read_raw(fd, addr, len) })!'bitvec.as(u64)
 }
 
 pub unsafe fn writev(fd: i32, iov_addr: usize, iovcnt: i32) -> !IoErr usize {
-    while true {
-        let result = linux.writev(fd, iov_addr, iovcnt);
-        if result != linux.interrupted {
-            let n = check(result)!'bitvec.as(u64);
-            return builtin.compiler.try_int_cast<usize>(n) match {
-                v? => v,
-                null => error IoErr.Os(5i64),
-            }
-        }
+    let n = retry_eintr(|| unsafe { linux.writev(fd, iov_addr, iovcnt) })!'bitvec.as(u64);
+    builtin.compiler.try_int_cast<usize>(n) match {
+        v? => v,
+        null => error IoErr.Os(5i64),
     }
-    0usize
 }
 
 pub unsafe fn readv(fd: i32, iov_addr: usize, iovcnt: i32) -> !IoErr usize {
-    while true {
-        let result = linux.readv(fd, iov_addr, iovcnt);
-        if result != linux.interrupted {
-            let n = check(result)!'bitvec.as(u64);
-            return builtin.compiler.try_int_cast<usize>(n) match {
-                v? => v,
-                null => error IoErr.Os(5i64),
-            }
-        }
+    let n = retry_eintr(|| unsafe { linux.readv(fd, iov_addr, iovcnt) })!'bitvec.as(u64);
+    builtin.compiler.try_int_cast<usize>(n) match {
+        v? => v,
+        null => error IoErr.Os(5i64),
     }
-    0usize
 }

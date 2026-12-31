@@ -73,13 +73,7 @@ pub enum TokenKind {
     unknown,
 }
 
-derive Copy for TokenKind;
-
-impl Clone for TokenKind {
-    fn clone(*self) -> Self {
-        self.*
-    }
-}
+derive Copy, Clone for TokenKind;
 
 pub struct Token {
     kind: TokenKind,

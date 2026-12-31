@@ -101,11 +101,10 @@ where
     fn clone(*self) -> Self = self.*;
 }
 
-impl Copy for GlobalSpan<map, .A = A, .allocator = alloc>
+derive Copy for GlobalSpan<map, .A = A, .allocator = alloc>
 where
     use std.mem.alloc_binding,
-    quote map: *SourceMap<.A = A, .allocator = alloc>,
-{}
+    quote map: *SourceMap<.A = A, .allocator = alloc>;
 
 impl Eq for GlobalSpan<map, .A = A, .allocator = alloc>
 where
@@ -174,12 +173,11 @@ where
     fn clone(*self) -> Self = self.*;
 }
 
-impl Copy for SourceSpan<map, file, .A = A, .allocator = alloc>
+derive Copy for SourceSpan<map, file, .A = A, .allocator = alloc>
 where
     use std.mem.alloc_binding,
     quote map: *SourceMap<.A = A, .allocator = alloc>,
-    quote file: FileId,
-{}
+    quote file: FileId;
 
 impl Eq for SourceSpan<map, file, .A = A, .allocator = alloc>
 where

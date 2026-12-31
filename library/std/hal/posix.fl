@@ -366,7 +366,7 @@ fn last_io_err() -> IoErr = IoErr.Os(last_os_errno().as(i64));
 pure fn map_failed_addr() -> usize = 0usize -% 1usize;
 
 fn fill_cstr_buf(text: str, buf_addr: usize, buf_cap: usize) -> !IoErr usize {
-    let len = builtin.compiler.str_byte_length(text).as(usize);
+    let len = text.byte_length().as(usize);
     return error IoErr.Os(36i64) while len + 1usize > buf_cap;
     if len > 0usize {
         let src = unsafe { str_data_addr(text) }
@@ -378,6 +378,17 @@ fn fill_cstr_buf(text: str, buf_addr: usize, buf_cap: usize) -> !IoErr usize {
     }
     unsafe { builtin.mem.raw_write(buf_addr +% len, 0u8) }
     len
+}
+
+inline fn with_stack_cstr(path: str, op: %c fn(usize) -> !IoErr T) -> !IoErr T
+where
+    T: Type,
+    c: Type.vars.Closure,
+{
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
+    let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
+    op(buf_addr)
 }
 
 pub fn stdin_handle() -> i64 = 0i64;
@@ -411,26 +422,22 @@ pub unsafe fn read_raw(handle: i64, addr: usize, count: usize) -> !IoErr usize {
 }
 
 pub fn open_file(path: str, read_flag: bool, write_flag: bool, create_flag: bool, truncate_flag: bool, append_flag: bool) -> !IoErr i64 {
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-    let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
     let flags = OpenFlags.from_options(read_flag, write_flag, create_flag, truncate_flag, append_flag).to_posix_bits();
-    while true {
-        let fd = unsafe { c.open(buf_addr, flags, 438u32) }
-        if fd >= 0i32 {
-            return fd.as(i64);
+    with_stack_cstr(path, |buf_addr| {
+        while true {
+            let fd = unsafe { c.open(buf_addr, flags, 438u32) }
+            if fd >= 0i32 {
+                return fd.as(i64);
+            }
+            let err = last_os_errno();
+            return error IoErr.Os(err.as(i64)) while err != POSIX_EINTR;
         }
-        let err = last_os_errno();
-        return error IoErr.Os(err.as(i64)) while err != POSIX_EINTR;
-    }
-    error IoErr.Os(5i64)
+        error IoErr.Os(5i64)
+    })
 }
 
 pub fn open_with_flags(path: str, open_flags: OpenFlags, mode: u32) -> !IoErr OwnedFd {
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-    let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
-    unsafe { open_at_cstr(AT_FDCWD, buf_addr, open_flags, mode) }
+    with_stack_cstr(path, |buf_addr| unsafe { open_at_cstr(AT_FDCWD, buf_addr, open_flags, mode) })
 }
 
 pub unsafe fn open_at_cstr(dirfd: i32, path_addr: usize, open_flags: OpenFlags, mode: u32) -> !IoErr OwnedFd {
@@ -530,51 +537,37 @@ pub fn set_file_len(handle: i64, size: u64) -> !IoErr void {
 }
 
 pub fn unlink_file(path: str) -> !IoErr void {
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-    let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
-    if unsafe { c.unlink(buf_addr) } < 0i32 {
-        return error last_io_err();
-    }
+    with_stack_cstr(path, |buf_addr| {
+        return error last_io_err() while unsafe { c.unlink(buf_addr) } < 0i32;
+    })
 }
 
 pub fn create_dir(path: str) -> !IoErr void {
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-    let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
-    if unsafe { c.mkdir(buf_addr, 493u32) } < 0i32 {
-        return error last_io_err();
-    }
+    with_stack_cstr(path, |buf_addr| {
+        return error last_io_err() while unsafe { c.mkdir(buf_addr, 493u32) } < 0i32;
+    })
 }
 
 pub fn remove_dir(path: str) -> !IoErr void {
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-    let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
-    if unsafe { c.rmdir(buf_addr) } < 0i32 {
-        return error last_io_err();
-    }
+    with_stack_cstr(path, |buf_addr| {
+        return error last_io_err() while unsafe { c.rmdir(buf_addr) } < 0i32;
+    })
 }
 
 pub unsafe fn read_link_raw(path: str, dst_addr: usize, dst_cap: usize) -> !IoErr usize {
-    var buf = builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit();
-    let buf_addr = builtin.mem.ptr_addr(buf.as_mut_ptr());
-    let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
-    let n = c.readlink(buf_addr, dst_addr, dst_cap);
-    return error last_io_err() while n < 0isize;
-    n.as(usize)
+    with_stack_cstr(path, |buf_addr| {
+        let n = unsafe { c.readlink(buf_addr, dst_addr, dst_cap) }
+        return error last_io_err() while n < 0isize;
+        n.as(usize)
+    })
 }
 
 pub fn rename_path(from: str, to: str) -> !IoErr void {
-    var src_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-    var dst_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-    let src_addr = unsafe { builtin.mem.ptr_addr(src_buf.as_mut_ptr()) }
-    let dst_addr = unsafe { builtin.mem.ptr_addr(dst_buf.as_mut_ptr()) }
-    let _ = fill_cstr_buf(from, src_addr, 4096usize)!;
-    let _ = fill_cstr_buf(to, dst_addr, 4096usize)!;
-    if unsafe { c.rename(src_addr, dst_addr) } < 0i32 {
-        return error last_io_err();
-    }
+    with_stack_cstr(from, |src_addr| {
+        with_stack_cstr(to, |dst_addr| {
+            return error last_io_err() while unsafe { c.rename(src_addr, dst_addr) } < 0i32;
+        })
+    })
 }
 
 pub unsafe fn alloc_pages(bytes: usize) -> !AllocErr usize {
@@ -662,12 +655,9 @@ pub unsafe fn getcwd(buf_addr: usize, cap: usize) -> !IoErr usize {
 }
 
 pub fn chdir(path: str) -> !IoErr void {
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-    let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
-    if unsafe { c.chdir(buf_addr) } < 0i32 {
-        return error last_io_err();
-    }
+    with_stack_cstr(path, |buf_addr| {
+        return error last_io_err() while unsafe { c.chdir(buf_addr) } < 0i32;
+    })
 }
 
 pub unsafe fn getenv_into(name: str, buf_addr: usize, cap: usize) -> ?usize {

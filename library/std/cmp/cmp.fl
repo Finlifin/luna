@@ -80,45 +80,13 @@ impl Reverse<T> where T: Type {
     }
 }
 
-impl Clone for Reverse<T>
-where
-    T: Type,
-    requires T :- Clone,
-{
-    spec fn clone_view(*self) -> MemoryView {
-        T.as(Clone).clone_view(self.value)
-    }
+derive Clone for Reverse<T> where T :- Clone;
 
-    fn clone(*self) -> Self {
-        Reverse<T> { value: T.clone(self.value) }
-    }
-}
+derive Copy for Reverse<T> where T :- Copy;
 
-impl Copy for Reverse<T>
-where
-    T: Type,
-    requires T :- Copy,
-{}
+derive Default for Reverse<T> where T :- Default;
 
-impl Default for Reverse<T>
-where
-    T: Type,
-    requires T :- Default,
-{
-    fn default() -> Self {
-        Reverse<T> { value: T.default() }
-    }
-}
-
-impl Eq for Reverse<T>
-where
-    T: Type,
-    requires T :- Eq,
-{
-    fn eq(*self, other: *Self) -> bool {
-        T.eq(self.value, other.value)
-    }
-}
+derive Eq for Reverse<T> where T :- Eq;
 
 impl Ord for Reverse<T>
 where
@@ -130,19 +98,7 @@ where
     }
 }
 
-impl Hash for Reverse<T>
-where
-    T: Type,
-    requires T :- Hash,
-{
-    fn hash(*self, state: *H)
-    where
-        H: Type,
-        requires H :- Hasher,
-    {
-        self.value.as(Hash).hash(state);
-    }
-}
+derive Hash for Reverse<T> where T :- Hash;
 
 impl Debug for Reverse<T>
 where
