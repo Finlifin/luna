@@ -71,6 +71,9 @@ test panes_tabs_and_jumps {
     assert(w.active().editing.editor.move_to(2usize, false));
     w.split(true);
     assert(w.active().editing.editor.move_to(3usize, false));
+    let views = w.layout(Rect.new(0usize, 0usize, 80usize, 24usize));
+    assert(views[0usize].saved.*.unwrap().caret == 2usize);
+    assert(views[1usize].saved.*.is_none());
     w.focus('h');
     assert(w.active().editing.editor.selection().caret == 2usize);
     w.focus('l');

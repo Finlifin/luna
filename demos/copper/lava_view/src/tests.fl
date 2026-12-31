@@ -1,0 +1,122 @@
+use copper_surface.{Rect, Screen}
+use dashboard.{welcome, welcome_hit, welcome_key}
+use editor.{gutter, pane}
+use palette.Palette;
+use silver_editor.Editor;
+use std.prelude.*;
+use tabs_view.{tab_at, tabs}
+
+test dashboard_keyboard_mouse_and_adaptive_header {
+    let p = Palette.at(0usize);
+    var screen = Screen.new(100usize, 30usize, p.base);
+    var files = Vec<String>.new();
+    files.push(String.from_str("src/文档.fl"));
+    let rect = Rect.new(0usize, 0usize, 100usize, 30usize);
+    welcome(screen.ref, rect, p, .workspace = "/workspace", .recent = files.ref, .selected = 1usize);
+    let frame = screen.plain();
+    assert(frame.as_str().contains("Workspace: /workspace"));
+    assert(frame.as_str().contains("[n]  New Empty Buffer"));
+    assert(frame.as_str().contains("[1]  src/文档.fl"));
+    assert(frame.as_str().contains("NORMAL  *Dashboard* [RO]"));
+    assert(welcome_key(welcome_hit(rect, 14usize, 14usize).unwrap()).unwrap() == 'n');
+    assert(welcome_key(welcome_hit(rect, 20usize, 21usize).unwrap()).unwrap() == '1');
+    assert(welcome_hit(rect, 0usize, 29usize).is_none());
+    screen.clear(p.base);
+    let small = Rect.new(3usize, 1usize, 23usize, 8usize);
+    welcome(screen.ref, small, p);
+    assert(screen.plain().as_str().contains("[q]  Quit Lava"));
+    assert(welcome_key(welcome_hit(small, 5usize, 7usize).unwrap()).unwrap() == 'q');
+}
+
+test clipped_tabs_use_terminal_columns {
+    let p = Palette.at(7usize);
+    var screen = Screen.new(12usize, 1usize, p.base);
+    var names = Vec<String>.new();
+    names.push(String.from_str("long/directory/first.fl"));
+    names.push(String.from_str("src/树.fl"));
+    let rect = Rect.new(0usize, 0usize, 12usize, 1usize);
+    tabs(screen.ref, rect, p, names.ref, 1usize);
+    assert(screen.plain().as_str().contains("树.fl"));
+    assert(tab_at(rect, names.ref, 1usize, 8usize).unwrap() == 1usize);
+    assert(tab_at(rect, names.ref, 1usize, 9usize).is_none());
+}
+
+test editor_syntax_viewport_cursor_and_status {
+    var ed = Editor.new("let x = 42; -- hi\r\n树\tlog(\"ok\")\r\n");
+    let rect = Rect.new(0usize, 0usize, 90usize, 4usize);
+    let p = Palette.at(0usize);
+    var screen = Screen.new(rect.w, rect.h, p.base);
+    let left = gutter(ed.ref);
+    pane(screen.ref, rect, p, ed.ref, "src/test.fl", "NORMAL", true, 0usize, 0usize);
+    assert(screen.style_at(left, 0usize).unwrap().bg == p.normal);
+    assert(screen.style_at(left + 1usize, 0usize).unwrap().fg == p.keyword);
+    assert(screen.style_at(left + 8usize, 0usize).unwrap().fg == p.number);
+    assert(screen.style_at(left + 12usize, 0usize).unwrap().italic);
+    assert(screen.style_at(left + 4usize, 1usize).unwrap().fg == p.call);
+    let frame = screen.plain();
+    assert(frame.as_str().contains("树  log(\"ok\")"));
+    assert(frame.as_str().contains("UTF-8 | CRLF | flurry"));
+    assert(frame.as_str().contains("Ln 1, Col 1"));
+    pane(screen.ref, rect, p, ed.ref, "src/test.fl", "NORMAL", true, 1usize, 4usize, .query = "log");
+    assert(screen.style_at(left, 0usize).unwrap().bg == p.typename);
+    assert(not screen.plain().as_str().contains("树"));
+}
+
+test editor_block_inclusive_selection_across_multibyte_lines {
+    var ed = Editor.new("abcde\n树cde\nabcde");
+    let rect = Rect.new(0usize, 0usize, 44usize, 4usize);
+    let p = Palette.at(1usize);
+    var screen = Screen.new(rect.w, rect.h, p.base);
+    assert(ed.select(1usize, ed.line_start(2usize).unwrap() + 2usize));
+    pane(screen.ref, rect, p, ed.ref, "name.txt", "V-BLOCK", true, 0usize, 0usize);
+    let x = gutter(ed.ref);
+    assert(screen.style_at(x + 1usize, 0usize).unwrap().bg == p.selection);
+    assert(screen.style_at(x + 2usize, 1usize).unwrap().bg == p.selection);
+    assert(screen.style_at(x + 3usize, 1usize).unwrap().bg == p.base.bg);
+    assert(screen.style_at(x + 2usize, 2usize).unwrap().bg == p.visual);
+}
+
+test lava_themes_match_palette_order {
+    assert(Palette.at(0usize).name() == "catppuccin-mocha");
+    assert(Palette.at(7usize).name() == "solarized-light");
+    for i in 0usize..8usize {
+        let p = Palette.at(i);
+        assert(p.base.bg != p.base.fg);
+        assert(p.ui().accent == p.accent);
+        for j in 0usize..i {
+            assert(p.name() != Palette.at(j).name());
+        }
+    }
+}
+
+test dashboard_reveals_recent_file_on_short_terminal {
+    let p = Palette.at(2usize);
+    var screen = Screen.new(38usize, 5usize, p.base);
+    let area = Rect.new(0usize, 0usize, 38usize, 5usize);
+    var files = Vec<String>.new();
+    files.push(String.from_str("lava.ns"));
+    welcome(screen.ref, area, p, .recent = files.ref, .selected = 6usize);
+    assert(screen.plain().as_str().contains("[1]  lava.ns"));
+    assert(welcome_hit(area, 6usize, 3usize, .selected = 6usize).unwrap() == 6usize);
+}
+
+test copper_silver_agree_on_emoji_advance {
+    let p = Palette.at(0usize);
+    var editor = Editor.new("❤️1️⃣☝🏽👩‍💻é");
+    editor.navigate(.end);
+    var screen = Screen.new(30usize, 2usize, p.base);
+    pane(screen.ref, Rect.new(0usize, 0usize, 30usize, 2usize), p, editor.ref, "emoji", "NORMAL", true, 0usize, 0usize);
+    assert(screen.plain().as_str().contains("❤️1️⃣☝🏽👩‍💻é"));
+    assert(screen.style_at(gutter(editor.ref) + 9usize, 0usize).unwrap().bg == p.normal);
+}
+
+test inactive_pane_clamps_stale_byte_offsets {
+    var ed = Editor.new("铜a\nfoo");
+    let saved = silver_editor.Selection { anchor: 3usize, caret: 3usize }
+    let view = editor.Cursor.read(ed.ref, saved);
+    assert(view.position.column == 2usize and view.position.line == 0usize);
+    let invalid = silver_editor.Selection { anchor: 1usize, caret: 3usize }
+    let fallback = editor.Cursor.read(ed.ref, invalid);
+    assert(fallback.position.column == 3usize and fallback.position.line == 1usize);
+    assert(ed.selection().caret == 0usize);
+}

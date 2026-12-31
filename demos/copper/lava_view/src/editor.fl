@@ -1,0 +1,216 @@
+use copper_surface.{Rect, Screen, Style}
+use palette.Palette;
+use silver_editor.{Editor, LineWindow, Position, Selection, cluster_end, cluster_width}
+use status.status;
+use std.prelude.*;
+use syntax.{Ink, language}
+
+pub fn gutter(ed: *Editor) -> usize {
+    var digits = 1usize;
+    var count = ed.line_count();
+    while count >= 10usize {
+        digits += 1usize;
+        count /= 10usize;
+    }
+    digits.max(3usize) + 3usize
+}
+
+-- A visible pane has its own cursor even when several panes share a rope.
+pub struct Cursor {
+    selection: Selection,
+    pub position: Position,
+}
+
+derive Clone, Copy for Cursor;
+
+impl Cursor {
+    pub fn read(ed: *Editor, saved: ?Selection) -> Self
+    where
+        outcomes modify(ed) and kill(ed.display_buffer()) and heap_effect(),
+    {
+        let sel? = saved else { return Self { selection: ed.selection(), position: ed.position() } }
+        if ed.position_at(sel.caret) is pos? do {
+            if sel.empty() or ed.position_at(sel.anchor).is_some() {
+                return Self { selection: sel, position: pos }
+            }
+        }
+        let end = ed.byte_len();
+        Self { selection: Selection { anchor: end, caret: end }, position: ed.position_at(end).unwrap() }
+    }
+}
+
+enum Mark {
+    bytes(Selection),
+    lines { first: usize, last: usize },
+    block { first: usize, last: usize, left: usize, right: usize },
+}
+
+derive Clone, Copy for Mark;
+
+impl Mark {
+    fn from_editor(ed: *Editor, mode: str, cursor: Cursor) -> Self {
+        let sel = cursor.selection;
+        if mode == "V-LINE" or mode == "V-BLOCK" {
+            let anchor? = ed.position_at(sel.anchor) else { return Mark.bytes(Selection.default()); }
+            let a = anchor.line;
+            let pos = cursor.position;
+            let first = a.min(pos.line);
+            let last = a.max(pos.line);
+            if mode == "V-LINE" {
+                return Mark.lines { first: first, last: last }
+            }
+            let col = anchor.column;
+            return Mark.block { first: first, last: last, left: col.min(pos.column), right: col.max(pos.column) }
+        }
+        let end = if mode == "VISUAL" { sel.end().saturating_add(1usize) } else { sel.end() }
+        Mark.bytes(Selection { anchor: sel.start(), caret: end })
+    }
+
+    fn includes(self, line: usize, column: usize, offset: usize) -> bool {
+        self match {
+            .bytes(span) => offset >= span.anchor and offset < span.caret,
+            .lines { first, last } => line >= first and line <= last,
+            .block { first, last, left, right } => line >= first and line <= last and column >= left and column <= right,
+        }
+    }
+}
+
+struct View {
+    p: Palette,
+    mark: Mark,
+    cursor: usize,
+    cursor_line: usize,
+    cursor_fg: u32,
+    left: usize,
+    active: bool,
+}
+
+derive Clone, Copy for View;
+
+impl View {
+    fn paint_row(self, screen: *Screen, row: Rect, index: usize, window: *LineWindow, lang: str, query: str) {
+        let text = window.text.as_str();
+        let p = self.p;
+        let current = self.active and index == self.cursor_line;
+        let right = self.left.saturating_add(row.w);
+        var col = window.column.*;
+        var at = 0usize;
+        var found_end = 0usize;
+        var token = Ink { end: 0u64, style: p.base }
+        while at < text.len() and col < right {
+            if at.as(u64) >= token.end {
+                token = Ink.read(text, at.as(u64), lang, p);
+            }
+            let end = cluster_end(text, at);
+            let span = cluster_width(text, at, col);
+            let off = window.start.* + at;
+            if not query.is_empty() and at >= found_end and text.slice(at.as(u64), text.byte_length()).unwrap().starts_with(query) {
+                found_end = at + query.len();
+            }
+            var st = token.style;
+            if current {
+                st.bg = p.line.bg;
+            }
+            if at < found_end {
+                st = Style.new(p.base.bg, p.typename);
+            }
+            if self.mark.includes(index, col, off) {
+                st.bg = p.selection;
+            }
+            if current and off == self.cursor {
+                st = Style.new(p.base.bg, self.cursor_fg);
+            }
+            if col >= self.left {
+                let x = row.x + (col - self.left);
+                let cells = span.min(right - col);
+                if text.byte(at.as(u64)) == 9u8 {
+                    screen.fill(Rect.new(x, row.y, cells, 1usize), st);
+                } else {
+                    screen.text(x, row.y, cells, text.slice(at.as(u64), end.as(u64)).unwrap(), st);
+                }
+            }
+            at = end;
+            col += span;
+        }
+        return while col < self.left or col >= right;
+        let x = row.x + (col - self.left);
+        let offset = window.start.* + at;
+        if self.mark.includes(index, col, offset) {
+            screen.fill(Rect.new(x, row.y, 1usize, 1usize), Style.new(p.base.fg, p.selection));
+        }
+        if current and self.cursor == offset {
+            screen.fill(Rect.new(x, row.y, 1usize, 1usize), Style.new(p.base.bg, self.cursor_fg));
+        }
+    }
+}
+
+-- The last row belongs to this pane's mode line. Keep top and left aligned
+-- with the caller's scroll origin, including when scrolling past the caret.
+pub fn pane(
+    screen: *Screen,
+    rect: Rect,
+    p: Palette,
+    ed: *Editor,
+    path: str,
+    mode: str,
+    active: bool,
+    top: usize,
+    left: usize,
+    .query: str = "",
+    .extra: str = "",
+    .view_cursor: ?Cursor = null,
+)
+where
+    outcomes screen.paint_effect() and modify(ed) and kill(ed.display_buffer()) and read(path, mode, query, extra) and heap_effect(),
+{
+    let area = rect.intersect(Rect.new(0usize, 0usize, screen.width(), screen.height()));
+    return while area.is_empty();
+    let cursor = view_cursor match {
+        c? => c,
+        null => Cursor.read(ed, null),
+    }
+    let pos = cursor.position;
+    let view = View {
+        p: p,
+        mark: Mark.from_editor(ed, mode, cursor),
+        cursor: cursor.selection.caret,
+        cursor_line: pos.line,
+        cursor_fg: p.mode_color(mode),
+        active: active,
+        left: left,
+    }
+    let margin = gutter(ed).min(area.w);
+    let lang = language(path);
+    let rows = area.h - 1usize;
+    screen.fill(area, p.base);
+    screen.fill(Rect.new(area.x, area.y, margin, rows), p.gutter);
+    for i in 0usize..rows.min(ed.line_count().saturating_sub(top)) {
+        let index = top + i;
+        let y = area.y + i;
+        let current = active and index == pos.line;
+        let num = std.fmt.format("{}", index + 1usize);
+        let pad = margin.saturating_sub(num.len() + 2usize);
+        let style = if current { Style.new(p.focus.fg, p.gutter.bg) } else { p.gutter }
+        screen.text(area.x + pad, y, margin - pad, num.as_str(), style);
+        let row = Rect.new(area.x + margin, y, area.w - margin, 1usize);
+        if current {
+            screen.fill(row, p.line);
+        }
+        let window? = ed.viewport(index, left, row.w) else { continue; }
+        view.paint_row(screen, row, index, window.ref, lang, query);
+    }
+    status(
+        screen,
+        area,
+        p,
+        mode,
+        path,
+        ed.dirty(),
+        active,
+        ed.line_ending() == "\r\n",
+        pos.line + 1usize,
+        pos.column + 1usize,
+        ed.line_count(),
+        extra,
+    );
+}

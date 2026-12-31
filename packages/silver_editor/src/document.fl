@@ -231,9 +231,23 @@ impl Editor {
     where
         outcomes self.display_effect(),
     {
-        let index = self.cursor_line();
+        self.locate_position(self.cursor_line(), self.selection.caret.*)
+    }
+
+    -- Measure inactive views without changing selection or vertical goal.
+    pub fn position_at(*self, at: usize) -> ?Position
+    where
+        outcomes self.display_effect(),
+    {
+        return null while self.text.byte_to_char(at).is_none();
+        self.locate_position(self.text.line_at(at)?, at)
+    }
+
+    fn locate_position(*self, index: usize, at: usize) -> Position
+    where
+        outcomes self.display_effect(),
+    {
         let start = self.line_start(index).unwrap();
-        let at = self.selection.caret.*;
         let part = self.window(start, self.line_end(index, start), at, at, false);
         let (column, _) = measure(part.text.as_str(), at - part.start, part.column);
         Position { line: index, column: column }

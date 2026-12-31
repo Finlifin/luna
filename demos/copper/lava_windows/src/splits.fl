@@ -7,6 +7,7 @@ pub struct Pane {
     pub buffer: usize,
     pub rect: Rect,
     pub active: bool,
+    pub saved: ?Selection = null,
 }
 
 derive Clone, Copy for Pane;
@@ -162,7 +163,12 @@ impl Tab {
         for i in 0usize..self.nodes.len() {
             let item = self.nodes[i].*;
             let .leaf(v) = item.kind else { continue; }
-            out.push(Pane { id: v.id, buffer: v.buffer, rect: item.bounds.rect, active: i == self.focused.* });
+            out.push(Pane { id: v.id, buffer: v.buffer, rect: item.bounds.rect, active: i == self.focused.*, saved: if i == self.focused.* {
+                null
+            } else {
+                v.selection
+            }
+            });
         }
         out
     }

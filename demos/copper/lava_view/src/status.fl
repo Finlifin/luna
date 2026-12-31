@@ -1,0 +1,61 @@
+use copper_surface.{Rect, Screen, Style, width}
+use copper_ui.{Mount, hbox, label}
+use palette.Palette;
+use std.prelude.*;
+use syntax.{basename, language}
+
+-- Keep the mode and dirty flag legible before spending remaining cells on
+-- path, encoding, selection and progress information.
+fn status(
+    screen: *Screen,
+    rect: Rect,
+    p: Palette,
+    mode: str,
+    path: str,
+    dirty: bool,
+    active: bool,
+    crlf: bool,
+    line: usize,
+    col: usize,
+    count: usize,
+    extra: str,
+) {
+    return while rect.is_empty();
+    let bar = if active { p.status } else { p.gutter }
+    let mode_style = if active { Style { fg: p.base.bg, bg: p.mode_color(mode), bold: true } } else { p.gutter }
+    let dash = path == "*Dashboard*";
+    let name = if path.is_empty() { "[No Name]" } else { basename(path) }
+    let lang = if dash { "dashboard" } else { language(path) }
+    let flag = when {
+        dash => " [RO]",
+        dirty => " [+]",
+        else => "",
+    }
+    let badge = std.fmt.format(" {} ", mode);
+    let file = std.fmt.format(" {}", name);
+    let fixed = width(badge.as_str()) + width(flag);
+    let room = rect.w.saturating_sub(fixed);
+    let pct = line.saturating_mul(100usize) / count.max(1usize);
+    let location = when {
+        room >= 38usize => std.fmt.format("  Ln {}, Col {}  {}% ", line, col, pct),
+        room >= 18usize => std.fmt.format(" {}:{} ", line, col),
+        else => String.new(),
+    }
+    let encoding = if crlf { "CRLF" } else { "LF" }
+    let detail = if room > 60usize { std.fmt.format(" UTF-8 | {} | {} ", encoding, lang) } else { String.new() }
+    let available = room.saturating_sub(width(location.as_str()) + width(detail.as_str()));
+    let file_span = width(file.as_str()).min(available);
+    let info = if extra.is_empty() { String.new() } else { std.fmt.format("  {}", extra) }
+    let weak = Style.new(p.muted.fg, bar.bg);
+    let tree = hbox {
+        style: bar,
+        label { badge.as_str(), style: mode_style },
+        label { file.as_str(), style: bar, width: file_span },
+        label { flag, style: Style.new(p.replace_mode, bar.bg) },
+        label { info.as_str(), style: Style.new(p.typename, bar.bg), width: available - file_span },
+        label { detail.as_str(), style: weak },
+        label { location.as_str(), style: weak },
+    }
+    var ui = Mount.new();
+    ui.present(screen, Rect.new(rect.x, rect.bottom() - 1usize, rect.w, 1usize), tree, p.ui());
+}

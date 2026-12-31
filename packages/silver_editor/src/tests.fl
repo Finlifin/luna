@@ -185,3 +185,11 @@ test emoji_presentation_columns_and_hit_testing {
     ed.navigate(.right);
     assert(ed.position().column == 10usize);
 }
+
+test inactive_view_position {
+    var ed = Editor.new("铜a\nfoo");
+    assert(ed.position_at(3usize).unwrap().column == 2usize);
+    assert(ed.position_at(5usize).unwrap().line == 1usize);
+    assert(ed.position_at(1usize).is_none() and ed.position_at(9usize).is_none());
+    assert(ed.selection().caret == 0usize);
+}
