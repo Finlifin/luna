@@ -1,0 +1,62 @@
+use registry.{Action, Kernel, RegistryErr, token, valid}
+use std.prelude.*;
+
+impl:directives Kernel {
+    fn directive(*self, name: str, args: str) -> !RegistryErr void {
+        return error RegistryErr.Incomplete while args.is_empty();
+        let (key, body) = token(args);
+        name match {
+            "enable" => self.enable(args)!,
+            "disable" => self.disable(args)!,
+            "map" => self.bind("user", key, body)!,
+            "unmap" => {
+                return error RegistryErr.InvalidBinding while not body.is_empty();
+                self.bind_id(self.owner("user").unwrap(), key, "");
+            },
+            "command" => {
+                return error RegistryErr.InvalidName while not valid(key);
+                return error RegistryErr.Incomplete while body.is_empty();
+                return error RegistryErr.Duplicate while self.find(key).is_some();
+                self.add(self.owner("user").unwrap(), key, body, Action.redirect(String.from_str(body)));
+            },
+            _ => return error RegistryErr.InvalidDirective,
+        }
+    }
+
+    -- Configuration is parsed on a private copy. Invalid directives do not
+    -- partially rebind keys or deactivate modules in a running session.
+    pub fn configure(*self, source: str) -> String
+    where
+        outcomes modify(self) and kill(self) and read(source) and heap_effect()
+    {
+        var staged = Kernel.as(Clone).clone(self);
+        var number = 0usize;
+        for raw in source.lines() {
+            number += 1usize;
+            let line = raw.trim_ascii();
+            continue while line.is_empty() or line.starts_with("#") or line.starts_with("--");
+            let (name, args) = token(line.strip_prefix(":").unwrap_or(line));
+            staged.directive(name, args)! {
+                _ as e => return std.fmt.format("Error on line {} ({}) — {}", number, name, e.message()),
+            }
+        }
+        self.* = staged;
+        String.from_str("Configuration applied")
+    }
+
+    pub fn control(*self, command: str) -> ?String
+    where
+        outcomes modify(self) and kill(self) and read(command) and heap_effect()
+    {
+        let (head, args) = token(command);
+        head match {
+            "enable" or "disable" or "map" or "unmap" or "command" => {
+                self.directive(head, args)! {
+                    _ as e => return std.fmt.format("Error — {} ({})", e.message(), args),
+                }
+                std.fmt.format("{} {}", head, args)
+            },
+            _ => null,
+        }
+    }
+}

@@ -1,0 +1,134 @@
+use meta;
+use registry.{Action, Kernel, RegistryErr, valid}
+use std.prelude.*;
+
+-- The compiler specializes installation for the selected types and their
+-- dependencies. The resulting kernel owns only the live dispatch data.
+pub trait Plugin {
+    pure comptime fn name() -> str;
+    pure comptime fn dependencies() -> meta.List<Type> = [];
+    fn install(r: *Registrar) -> !RegistryErr void
+    where
+        outcomes r.changes();
+}
+
+-- Plugins may add commands and chords owned by their current extension.
+-- No plugin gets access to the partially built graph.
+pub struct Registrar {
+    kernel: *Kernel,
+    owner: usize,
+}
+
+impl Registrar {
+    pub spec fn changes(*self) -> MemoryEffect =
+        read(self) and modify(self.kernel.*) and kill(self.kernel.*.entries.buffer(), self.kernel.*.bindings_by_owner.buffer()) and heap_effect();
+
+    pub fn command(*self, name: str, summary: str, handler: fn(String) -> String, .aliases: str = "", .keys: str = "") -> !RegistryErr void
+    where
+        outcomes self.changes() and read(keys, name, summary, aliases)
+    {
+        self.declare(name, summary, Action.handler(handler), aliases, keys)!
+    }
+
+    pub fn host(*self, name: str, summary: str, .aliases: str = "", .keys: str = "") -> !RegistryErr void
+    where
+        outcomes self.changes() and read(keys, name, summary, aliases)
+    {
+        self.declare(name, summary, Action.host, aliases, keys)!
+    }
+
+    fn declare(*self, name: str, summary: str, action: Action, aliases: str, keys: str) -> !RegistryErr void {
+        let k = self.kernel.*;
+        if name.split_once(" ") is (head, tail)? do {
+            return error RegistryErr.InvalidName while not valid(head) or not valid(tail);
+        } else {
+            return error RegistryErr.InvalidName while not valid(name);
+        }
+        return error RegistryErr.Incomplete while summary.trim_ascii().is_empty();
+        return error RegistryErr.Duplicate while k.find(name).is_some();
+        for alias in aliases.split_ascii_whitespace() {
+            return error RegistryErr.InvalidName while not valid(alias);
+            return error RegistryErr.Duplicate while alias == name or k.find(alias).is_some();
+            var seen = false;
+            for other in aliases.split_ascii_whitespace() {
+                continue while alias != other;
+                return error RegistryErr.Duplicate while seen;
+                seen = true;
+            }
+        }
+        k.add(self.owner.*, name, summary, action, .aliases = aliases);
+        if not keys.is_empty() {
+            self.bind(keys, name)!;
+        }
+    }
+
+    pub fn bind(*self, keys: str, target: str) -> !RegistryErr void
+    where
+        outcomes self.changes() and read(keys, target)
+    {
+        let k = self.kernel.*;
+        return error RegistryErr.InvalidBinding while keys.trim_ascii().is_empty() or target.trim_ascii().is_empty();
+        for key in keys.split_ascii_whitespace() {
+            k.bind(k.modules[self.owner.*].name.as_str(), key, target)!;
+        }
+    }
+}
+
+pure comptime fn has(types: meta.List<Type>, p: Type) -> bool {
+    for i in 0..types.len() {
+        return true while types[i] == p;
+    }
+    false
+}
+
+impl:static_extensions Kernel {
+    -- Path is a compile-time stack. Type identity merges shared dependencies
+    -- while two different types claiming the same name remain a conflict.
+    fn attach(*self) -> !RegistryErr usize where P :- Plugin, Path: meta.List<Type> {
+        inline if has(Path, P) {
+            meta.compilation.err("Cyclic Lava plugin dependencies");
+        } else {
+            const NAME: str = P.as(Plugin).name();
+            const ID: u128 = meta.type_id(P);
+            if self.owner(NAME) is id? do {
+                return error RegistryErr.Duplicate while self.modules[id].plugin.* != ID;
+                return id;
+            }
+            return error RegistryErr.InvalidName while not valid(NAME);
+            const DEPS = P.as(Plugin).dependencies();
+            const NEXT: meta.List<Type> = Path.appended(P);
+            var deps = Vec<usize>.new();
+            inline for i in 0..DEPS.len() {
+                const D: Type = DEPS[i];
+                inline if D :- Plugin {
+                    deps.push(self.attach<D, NEXT>()!);
+                } else {
+                    meta.compilation.err("Expected a Lava Plugin");
+                }
+            }
+            return error RegistryErr.Duplicate while self.owner(NAME).is_some();
+            let owner = self.modules.len();
+            self.insert(NAME, deps, ID)!;
+            var r = Registrar { kernel: self, owner: owner }
+            P.as(Plugin).install(r.ref)!;
+            owner
+        }
+    }
+
+    fn mount(*self) -> !RegistryErr void where ...Ps: meta.List<Type> {
+        inline for i in 0..Ps.len() {
+            const P: Type = Ps[i];
+            inline if P :- Plugin {
+                let _ = self.attach<P, []>()!;
+            } else {
+                meta.compilation.err("Expected a Lava Plugin");
+            }
+        }
+    }
+
+    pub fn with_plugins() -> !RegistryErr Self where ...Ps: meta.List<Type> {
+        var kernel = Self.new();
+        kernel.ref.mount<.Ps = Ps>()!;
+        kernel
+    }
+}

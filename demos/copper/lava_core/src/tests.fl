@@ -1,0 +1,212 @@
+use meta;
+use plugins.{Plugin, Registrar}
+use registry.{Kernel, RegistryErr}
+use std.prelude.*;
+
+test default_bindings {
+    var k = Kernel.new();
+    assert(k.active("telescope"));
+    assert(k.prefix("<C-x>"));
+    assert(k.prefix("<Space>f"));
+    assert(not k.prefix("<Space>ff"));
+    assert(k.lookup("<Space>ff").unwrap().equals_str("Telescope find_files"));
+    assert(k.lookup("<C-x><C-f>").unwrap().equals_str("Telescope find_files"));
+    assert(k.lookup("<C-h>i").unwrap().equals_str("Info"));
+    assert(k.lookup("g").is_none());
+    assert(k.hints("<Space>").contains("f file"));
+    assert(k.hints("<C-x>").contains("<C-s> write"));
+    assert(k.hints("<Space>f").contains("f find_files"));
+    assert(k.resolve("q!").equals_str("quit!"));
+    assert(k.resolve("w! /tmp/My Files/日记").equals_str("write! /tmp/My Files/日记"));
+    assert(k.resolve("Telescope buffers").equals_str("Telescope buffers"));
+    assert(k.resolve("save-buffer").equals_str("write"));
+    assert(k.resolve("%s/a b/c/g").equals_str("%s/a b/c/g"));
+    assert(k.resolve("e  test.fl").equals_str("edit test.fl"));
+}
+
+test catalog_roundtrip {
+    var k = Kernel.new();
+    let commands = k.commands();
+    let bindings = k.bindings();
+    assert(commands.len() > 40usize);
+    for i in 0usize..commands.len() {
+        let (name, about) = commands.get_ref(i).unwrap().as_str().split_once("\t").unwrap();
+        assert(not about.is_empty());
+        assert(k.resolve(name).equals_str(name));
+    }
+    for i in 0usize..bindings.len() {
+        let (keys, target) = bindings.get_ref(i).unwrap().as_str().split_once("\t").unwrap();
+        assert(k.lookup(keys).unwrap().equals_str(target));
+        assert(not k.prefix(keys));
+    }
+    assert(k.help("").contains("C-z"));
+    assert(k.help("w").contains("write"));
+    assert(k.help("<Space>ff").contains("Find files"));
+    assert(k.extensions().contains("telescope   ←  window"));
+}
+
+test user_config_is_transactional {
+    var k = Kernel.new();
+    let cfg = "-- example\r\ncommand Local edit my file.txt\nmap <Space>ff Local\ncommand Store w\n";
+    assert(k.configure(cfg).equals_str("Configuration applied"));
+    let bound = k.lookup("<Space>ff").unwrap();
+    assert(k.resolve(bound.as_str()).equals_str("edit my file.txt"));
+    assert(k.resolve("Store 顶层目录").equals_str("write 顶层目录"));
+    assert(k.configure("disable telescope\ncommand quit w\n").contains("line 2"));
+    assert(k.active("telescope"));
+    assert(k.control("disable user").is_some());
+    assert(k.lookup("<Space>ff").unwrap().equals_str("Telescope find_files"));
+    assert(k.resolve("Local").is_empty());
+    assert(k.control("enable user").is_some());
+    assert(k.lookup("<Space>ff").unwrap().equals_str("Local"));
+    assert(k.control("unmap <Space>ff").is_some());
+    assert(k.lookup("<Space>ff").is_none());
+    assert(k.control("write").is_none());
+    assert(k.control("command AA BB").is_some());
+    assert(k.control("command BB AA").is_some());
+    assert(k.resolve("AA").is_empty());
+}
+
+fn user_command(args: String) -> String = std.fmt.format("edit docs/{}.md", args.as_str());
+
+test owner_activation_and_cleanup {
+    var k = Kernel.new();
+    k.register("manual", "window telescope")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    k.provide("manual", "Manual", "Open a document", user_command)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    k.bind("manual", "<Space>hm", "Manual intro")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(k.resolve("Manual intro").equals_str("edit docs/intro.md"));
+    assert(k.control("disable telescope").unwrap().contains("depends"));
+    assert(k.control("disable manual").is_some());
+    assert(k.lookup("<Space>hm").unwrap().equals_str("HarpoonMenu"));
+    assert(k.resolve("Manual intro").is_empty());
+    assert(k.control("disable telescope").is_some());
+    assert(not k.active("telescope"));
+    assert(k.resolve("Telescope find_files").is_empty());
+    assert(k.lookup("<Space>ff").is_none());
+    assert(not k.prefix("<Space>sH"));
+    assert(k.control("enable manual").is_some());
+    assert(k.active("telescope"));
+    assert(k.lookup("<Space>hm").unwrap().equals_str("Manual intro"));
+    assert(k.register("cycle", "cycle").contains_err(RegistryErr.Missing));
+    assert(k.register("manual", "").contains_err(RegistryErr.Duplicate));
+}
+
+test lava_chords_and_resolution_guards {
+    var k = Kernel.new();
+    assert(k.lookup("<Space>ha").unwrap().equals_str("HarpoonAdd"));
+    assert(k.lookup("<Space>1").unwrap().equals_str("HarpoonNav 1"));
+    assert(k.lookup("<Space>nt").unwrap().equals_str("Neotree"));
+    assert(k.lookup("<Space>ws").unwrap().equals_str("split"));
+    assert(k.lookup("<Space>sc").unwrap().equals_str("Telescope colorscheme"));
+    assert(k.lookup("<Space>st").unwrap().equals_str("TodoQuickfix"));
+    assert(k.lookup("<Space>sd").unwrap().equals_str("Dashboard"));
+    assert(k.control("map <Space>f quit").unwrap().contains("Error"));
+    assert(k.control("map <Space>ffa quit").unwrap().contains("Error"));
+    assert(k.control("command Docs edit my docs").is_some());
+    assert(k.resolve("Docs!").equals_str("edit! my docs"));
+    assert(k.control("disable telescope").is_some());
+    assert(k.expand("find-file").contains_err(RegistryErr.Disabled));
+}
+
+struct Notes {}
+
+impl Plugin for Notes {
+    pure comptime fn name() -> str = "notes";
+    pure comptime fn dependencies() -> meta.List<Type> = [catalog.Document];
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.bind("<Space>hN", "edit Notes.txt")!
+    }
+}
+
+struct Manual {}
+
+impl Plugin for Manual {
+    pure comptime fn name() -> str = "manual";
+    pure comptime fn dependencies() -> meta.List<Type> = [Notes, catalog.Telescope];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.command("Manual", "Read topic", user_command, .aliases = "Guide", .keys = "<Space>hM")!;
+        r.bind("<Space>hi", "Manual intro")!
+    }
+}
+
+test compiled_plugin {
+    var k = Kernel.with_plugins<.Ps = [Manual]>()! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(k.active("manual"));
+    assert(k.extensions().contains("manual   ←  notes, telescope"));
+    assert(k.active("notes"));
+    assert(k.resolve("Guide launch").equals_str("edit docs/launch.md"));
+    assert(k.lookup("<Space>hM").unwrap().equals_str("Manual"));
+    let chord = k.lookup("<Space>hi").unwrap();
+    assert(chord.equals_str("Manual intro"));
+    assert(k.resolve(chord.as_str()).equals_str("edit docs/intro.md"));
+    let page = k.help("<Space>hi");
+    assert(page.contains("Read topic") and page.contains("Guide"));
+    assert(page.contains("<Space>hi") and page.contains("<Space>hM"));
+    assert(k.hints("<Space>h").contains("M Manual"));
+    assert(k.disable("telescope").contains_err(RegistryErr.Required));
+    k.disable("manual")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(k.expand("Guide").contains_err(RegistryErr.Disabled));
+    assert(k.lookup("<Space>hi").unwrap().equals_str("Info"));
+    k.disable("notes")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    k.disable("telescope")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    k.enable("manual")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(k.active("notes") and k.active("telescope"));
+    assert(k.lookup("<Space>hM").unwrap().equals_str("Manual"));
+}
+
+struct SameName {}
+
+impl Plugin for SameName {
+    pure comptime fn name() -> str = "telescope";
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("Project", "Open the project")!
+    }
+}
+
+struct ReusedAlias {}
+
+impl Plugin for ReusedAlias {
+    pure comptime fn name() -> str = "docs";
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("Project", "Open the project", .aliases = "w")!
+    }
+}
+
+struct AmbiguousChord {}
+
+impl Plugin for AmbiguousChord {
+    pure comptime fn name() -> str = "bad_key";
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("Project", "Open the project", .keys = "<Space>f")!
+    }
+}
+
+test static_collisions_and_shared_dependencies {
+    assert(Kernel.with_plugins<.Ps = [SameName]>().contains_err(RegistryErr.Duplicate));
+    assert(Kernel.with_plugins<.Ps = [ReusedAlias]>().contains_err(RegistryErr.Duplicate));
+    assert(Kernel.with_plugins<.Ps = [AmbiguousChord]>().contains_err(RegistryErr.InvalidBinding));
+    var k = Kernel.with_plugins<.Ps = [Manual, Notes, Manual]>()! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(k.resolve("Guide key maps").equals_str("edit docs/key maps.md"));
+    assert(k.lookup("<Space>hN").unwrap().equals_str("edit Notes.txt"));
+    assert(k.lookup("<Space>th").unwrap().equals_str("TermSplit"));
+    assert(k.resolve("vterm 3").equals_str("terminal 3"));
+}

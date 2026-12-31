@@ -1,0 +1,188 @@
+use registry.Kernel;
+use std.prelude.*;
+
+fn next_key(rest: str) -> &rest str {
+    if rest.starts_with("<") {
+        if rest.find(">") is pos? do {
+            return rest.slice(0u64, pos + 1u64).unwrap();
+        }
+    }
+    rest.slice(0u64, rest.ceil_char_boundary(1u64)).unwrap_or(rest)
+}
+
+fn group(prefix: str) -> str {
+    prefix match {
+        "f" => "file",
+        "s" => "search",
+        "b" => "buffer",
+        "g" => "conflicts",
+        "q" => "session",
+        "t" => "terminal",
+        "h" => "help",
+        "m" => "bookmarks",
+        "w" => "window",
+        "n" => "tree",
+        "x" => "diagnostics",
+        "c" => "code",
+        _ => "…",
+    }
+}
+
+impl:pages Kernel {
+    fn visible(*self, i: usize) -> bool {
+        let b = self.bindings_by_owner.get_ref(i).unwrap();
+        not b.target.is_empty() and self.binding(b.keys.as_str()) == i
+    }
+
+    pub fn hints(*self, keys: str) -> String {
+        var out = String.new();
+        var shown = Vec<String>.new();
+        for i in 0usize..self.bindings_by_owner.len() {
+            let b = self.bindings_by_owner.get_ref(i).unwrap();
+            let rest? = b.keys.as_str().strip_prefix(keys) else { continue; }
+            continue while rest.is_empty() or not self.visible(i);
+            let next = next_key(rest);
+            var seen = false;
+            for j in 0usize..shown.len() {
+                if shown.get_ref(j).unwrap().equals_str(next) {
+                    seen = true;
+                    break;
+                }
+            }
+            continue while seen;
+            shown.push(String.from_str(next));
+            if not out.is_empty() {
+                out.push_str("   ");
+            }
+            out.push_str(next);
+            out.push_str(" ");
+            if rest == next {
+                out.push_str(b.target.as_str().strip_prefix("Telescope ").unwrap_or(b.target.as_str()));
+            } else {
+                out.push_str(group(next));
+            }
+        }
+        out
+    }
+
+    pub fn bindings(*self) -> Vec<String> {
+        var rows = Vec<String>.new();
+        for i in 0usize..self.bindings_by_owner.len() {
+            continue while not self.visible(i);
+            let b = self.bindings_by_owner.get_ref(i).unwrap();
+            rows.push(std.fmt.format("{}\t{}", b.keys.as_str(), b.target.as_str()));
+        }
+        rows
+    }
+
+    -- Resolve aliases and default arguments as dispatch would, without
+    -- running handlers to generate documentation.
+    fn keys_by_command(*self) -> Vec<String> {
+        var out = Vec<String>.new();
+        for i in 0usize..self.entries.len() {
+            out.push(String.new());
+        }
+        for i in 0usize..self.bindings_by_owner.len() {
+            continue while not self.visible(i);
+            let b = self.bindings_by_owner[i];
+            let (id, _, _) = self.identify(b.target.as_str());
+            let index? = id else { continue; }
+            let keys = out[index];
+            if not keys.is_empty() {
+                keys.push_str("  ");
+            }
+            keys.push_str(b.keys.as_str());
+        }
+        out
+    }
+
+    pub fn commands(*self) -> Vec<String> {
+        let mapped = self.keys_by_command();
+        var rows = Vec<String>.new();
+        for i in 0usize..self.entries.len() {
+            let cmd = self.entries.get_ref(i).unwrap();
+            continue while not self.enabled(cmd.owner.*);
+            let chords = mapped[i];
+            var row = std.fmt.format("{}\t{}", cmd.name.as_str(), cmd.summary.as_str());
+            if not chords.is_empty() {
+                row.push_str("  ·  ");
+                row.push_str(chords.as_str());
+            }
+            rows.push(row);
+        }
+        rows
+    }
+
+    pub fn extensions(*self) -> String {
+        var page = String.from_str("*Lazy*   /   Lava extensions\n\n:enable NAME    :disable NAME    :help NAME\n\n");
+        for i in 0usize..self.modules.len() {
+            let ext = self.modules.get_ref(i).unwrap();
+            let status = if ext.active.* { "●  active    " } else { "○  disabled  " }
+            page.push_str(status);
+            page.push_str(ext.name.as_str());
+            for j in 0usize..ext.deps.len() {
+                page.push_str(if j == 0usize { "   ←  " } else { ", " });
+                let dep = self.modules.get_ref(ext.deps.get(j).unwrap()).unwrap();
+                page.push_str(dep.name.as_str());
+            }
+            page.push_str("\n");
+        }
+        page
+    }
+
+    pub fn help(*self, topic: str) -> String {
+        let subject = topic.trim_ascii();
+        let bound = self.lookup(subject);
+        let query = bound match {
+            target? => target,
+            null => String.from_str(subject.strip_prefix(":").unwrap_or(subject)),
+        }
+        let needle = query.as_str();
+        let filter = self.owner(needle);
+        let (command, _, _) = self.identify(needle);
+        let mapped = self.keys_by_command();
+        var page = if needle.is_empty() {
+            String
+                .from_str(
+                    "*Info*   /   Lava on Copper\n\n"
+                    "  i  Insert     Esc  Normal     v  Visual     C-z  Evil / Emacs\n"
+                    "  :w PATH  Save     :q  Quit     :q!  Discard     /  Find\n"
+                    "  Space  Leader     M-x  Commands     C-h i  This guide\n"
+                    "  :help KEY    :help COMMAND    :help EXTENSION    :Lazy\n\n"
+                    "  :command Save write     :map <Space>fs Save     :unmap <Space>fs\n\n",
+                )
+        } else {
+            std.fmt.format("*Help*   /   {}\n\n", subject)
+        }
+        var count = 0usize;
+        for i in 0usize..self.entries.len() {
+            let cmd = self.entries.get_ref(i).unwrap();
+            let by_name = command == i or cmd.name.contains(needle) or cmd.summary.contains(needle);
+            continue while not needle.is_empty() and not by_name and filter != cmd.owner.*;
+            let owner = self.modules.get_ref(cmd.owner.*).unwrap();
+            let keys = mapped[i];
+            let status = if owner.active.* { "" } else { " · disabled" }
+            std
+                .fmt
+                .format_into(
+                    page.ref,
+                    ":{}   [{}{}]   {}\n    {}",
+                    cmd.name.as_str(),
+                    owner.name.as_str(),
+                    status,
+                    keys.as_str(),
+                    cmd.summary.as_str(),
+                );
+            if not cmd.aliases.is_empty() {
+                page.push_str("   ·  ");
+                page.push_str(cmd.aliases.as_str());
+            }
+            page.push_str("\n");
+            count += 1usize;
+        }
+        if count == 0usize {
+            page.push_str("No matching entries. Try :Info or :Lazy.\n");
+        }
+        page
+    }
+}
