@@ -229,6 +229,9 @@ fn status(a: *Lava, root: String) -> !GitErr void {
     let raw = porcelain(root.as_str())!;
     let (head, _) = raw.as_str().split_once("\x{0}").unwrap_or(("", ""));
     let rows = parse_status(raw.as_str())!;
+    if root.equals_str(a.root.as_str()) {
+        lualine.branch(a, head);
+    }
     let inside = a.panel.* == Panel.git and a.git.mode.* == Mode.status;
     let first = if inside { a.git.cursor.* } else { 1usize }
     a.git.title.* = std.fmt.format("Magit  ·  {}   {}", head.strip_prefix("## ").unwrap_or(head), escaped(root.as_str()).as_str());

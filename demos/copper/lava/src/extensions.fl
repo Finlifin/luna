@@ -19,6 +19,7 @@ fn registry() -> !RegistryErr Kernel =
                 AutoPairs,
                 Colorizer,
                 Folding,
+                lualine.Lualine,
                 remote.Remote,
                 oil.Oil,
                 spectre.Spectre,

@@ -127,6 +127,14 @@ class Plugins(accept.Fixture):
         self.show('gsneedlesx:w<Return>', path)
         self.assertEqual(path.read_text().splitlines(), ['start', 'needle one', 'eedle two'])
 
+    def test_status_segments_toggle_and_git_refresh(self):
+        self.git('init', '--quiet', '--template=', '-b', 'copper-test')
+        path = self.file('sample.fl', 'let value = 1;\n')
+        self.assertIn('⚡', self.show('', path))
+        self.assertNotIn('⚡', self.show('<Space>ul', path))
+        self.assertIn('git:copper-test', self.show(':LualineRefresh<Return>', path))
+        self.assertNotIn('git:copper-test', self.show(':LualineRefresh<Return>:disable lualine<Return>', path))
+
     def test_tablist_tracks_dirty_buffer(self):
         first = self.file('alpha.txt', 'first\n')
         second = self.file('beta.txt', 'second\n')

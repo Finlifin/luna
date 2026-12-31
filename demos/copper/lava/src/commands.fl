@@ -261,6 +261,11 @@ fn execute(a: *Lava, frame: *Frame, cmd: str) {
         return;
     }
     name match {
+        "LualineToggle" => {
+            a.segments.enabled.* = not a.segments.enabled.*;
+            a.message(if a.segments.enabled.* { "Lualine enabled" } else { "Lualine disabled" });
+        },
+        "LualineRefresh" => lualine.refresh(a),
         "AutopairsToggle" => {
             a.autopairs.* = not a.autopairs.*;
             a.message(if a.autopairs.* { "Autopairs enabled" } else { "Autopairs disabled" });

@@ -78,6 +78,9 @@ fn source_line(a: *Lava, cache: *lava_windows.Workspace, path: str, line: usize)
 }
 
 fn quickfix(a: *Lava, items: *Vec<Item>, uri: str, diagnostics: bool) {
+    if diagnostics {
+        lualine.diagnostics(a, items);
+    }
     var rows = Vec<String>.with_capacity(items.len());
     var cache = lava_windows.Workspace.new();
     for i in 0usize..items.len() {

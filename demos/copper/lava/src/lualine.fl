@@ -1,0 +1,93 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use lava_core.{Plugin, Registrar, RegistryErr}
+use lava_core.catalog.Document;
+use meta;
+use model.Lava;
+use std.prelude.*;
+
+struct Lualine {}
+
+impl Plugin for Lualine {
+    pure comptime fn name() -> str = "lualine";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("LualineToggle", "Toggle extra status line segments", .aliases = "lualine-toggle", .keys = "<Space>ul")!;
+        r.host("LualineRefresh", "Refresh workspace Git status", .aliases = "lualine-refresh")!;
+    }
+}
+
+struct Segments {
+    enabled: bool = true,
+    branch: String = String.new(),
+    counts: String = String.new(),
+    file: String = String.new(),
+    revision: u64 = 0u64,
+}
+
+-- Painting a status line never starts a child process.
+fn branch(a: *Lava, head: str) {
+    let label = head.strip_prefix("## ").unwrap_or(head);
+    let (name, _) = label.split_once("...").unwrap_or((label, ""));
+    a.segments.branch.* = String.from_str(name);
+}
+
+fn refresh(a: *Lava) {
+    let name = git_tools.git(a.root.as_str(), ["branch", "--show-current"])! {
+        _ as err => {
+            a.segments.branch.clear();
+            a.echo.* = err.message();
+            return;
+        },
+    }
+    branch(a, name.as_str().trim_ascii());
+    a.message("Lualine refreshed");
+}
+
+fn diagnostics(a: *Lava, items: *Vec<lava_lsp.protocol.Item>) {
+    var errors = 0usize;
+    var warnings = 0usize;
+    for i in 0usize..items.len() {
+        if items[i].kind.* == 1usize {
+            errors += 1usize;
+        } else if items[i].kind.* == 2usize {
+            warnings += 1usize;
+        }
+    }
+    a.segments.file.* = String.from_str(a.ws.active().path.as_str());
+    a.segments.revision.* = a.ws.active().editing.editor.revision();
+    a.segments.counts.* = std.fmt.format(" E:{} W:{}", errors, warnings);
+}
+
+fn badges(a: *Lava, extra: *String) {
+    let b = a.ws.active();
+    let ed = b.editing.editor;
+    let span = ed.selection();
+    if span.anchor != span.caret {
+        extra.push_str(std.fmt.format(" {}B", span.end() - span.start()).as_str());
+    }
+    if a.lsp.running.* and a.segments.revision.* == ed.revision() and a.segments.file.equals_str(b.path.as_str()) {
+        extra.push_str(a.segments.counts.as_str());
+    }
+    if not a.segments.branch.is_empty() {
+        extra.push_str(std.fmt.format(" git:{}", a.segments.branch.as_str()).as_str());
+    }
+    extra.push_str(std.fmt.format(" ⚡{}", a.registry.active_count()).as_str());
+}
+
+test statusline_segments_follow_document_revision {
+    var a = Lava.new(".", true, false);
+    branch(a.ref, "## dev...origin/dev");
+    a.lsp.running = true;
+    var items = Vec<lava_lsp.protocol.Item>.new();
+    items.push(lava_lsp.protocol.Item { kind: 1usize });
+    items.push(lava_lsp.protocol.Item { kind: 2usize });
+    diagnostics(a.ref, items.ref);
+    var text = String.new();
+    badges(a.ref, text.ref);
+    std.panic.assert(text.contains("E:1 W:1") and text.contains("dev") and not text.contains("origin"));
+    a.segments.revision += 1u64;
+    text.clear();
+    badges(a.ref, text.ref);
+    std.panic.assert(not text.contains("E:"));
+}

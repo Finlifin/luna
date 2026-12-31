@@ -68,6 +68,7 @@ struct Lava {
     remote: remote.Files = remote.Files {},
     oil: oil.Directory = oil.Directory {},
     spectre: spectre.Search = spectre.Search {},
+    segments: lualine.Segments = lualine.Segments {},
     flash: flash.Jump = flash.Jump {},
     noice: noice.Notices = noice.Notices {},
     git: git_tools.Repo = git_tools.Repo {},

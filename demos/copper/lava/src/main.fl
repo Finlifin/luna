@@ -17,6 +17,7 @@ mod noice;
 mod power;
 mod tablist;
 mod flash;
+mod lualine;
 mod remote;
 mod oil;
 mod spectre;

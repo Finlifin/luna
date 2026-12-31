@@ -84,6 +84,9 @@ fn editor(a: *Lava, screen: *Screen, p: Palette, pane: Pane) {
     if a.lsp.running.* and b.is_file() {
         extra.push_str(if a.lsp.waiting.* { "[LSP …]" } else { "[LSP]" });
     }
+    if pane.active and not preview and a.segments.enabled.* and a.registry.active("lualine") {
+        lualine.badges(a, extra.ref);
+    }
     lava_view
         .pane(
             screen,

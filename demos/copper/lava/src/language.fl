@@ -24,6 +24,7 @@ struct Service {
 }
 
 fn stop(a: *Lava) {
+    a.segments.counts.clear();
     a.lsp.waiting.* = false;
     a.lsp.running.* = false;
     var c? = a.lsp.client.take() else { return; }
