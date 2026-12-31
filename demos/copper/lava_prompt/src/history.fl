@@ -7,6 +7,17 @@ struct History {
 }
 
 impl History {
+    fn bonus(*self, name: str) -> usize {
+        var n = self.entries.len();
+        while n > 0usize {
+            n -= 1usize;
+            let saved = self.entries[n].as_str();
+            let (verb, _) = saved.split_once(" ").unwrap_or((saved, ""));
+            return 300usize - (self.entries.len() - n) while name == saved or name == verb;
+        }
+        0usize
+    }
+
     fn record(*self, value: str) {
         return while value.is_empty();
         for i in 0usize..self.entries.len() {

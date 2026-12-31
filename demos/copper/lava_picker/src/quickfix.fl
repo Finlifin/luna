@@ -40,7 +40,8 @@ pub fn quickfix_target(row: str) -> ?Choice {
     let (file, rest)? = row.split_once(":") else { return null; }
     return null while file.is_empty();
     let (number, _)? = rest.split_once(": ") else { return null; }
-    let line = number.parse<usize>()! {
+    let part = if number.split_once(":") is (n, _)? do { n } else { number }
+    let line = part.parse<usize>()! {
         _ => return null,
     }
     return null while line == 0usize;
@@ -53,7 +54,7 @@ impl:export_hits Picker {
     -- still have work queued when Ctrl-Q arrives in the same input batch.
     pub fn quickfix(*self) -> ?String
     where
-        outcomes modify(self) and kill(self.hits.buffer(), self.items.buffer()) and io_effect()
+        outcomes self.advance_effect()
     {
         return null while self.mode.* != Mode.files and self.mode.* != Mode.grep;
         while self.pending() {
@@ -65,15 +66,36 @@ impl:export_hits Picker {
             if i > 0usize {
                 out.push_char('\n');
             }
-            write_path(out.ref, item.path.as_str());
-            let line = std.fmt.format(":{}: ", item.line.* + 1usize);
-            out.push_str(line.as_str());
             let label = item.label.as_str();
             let snippet = label.slice(item.snippet_at.*.as(u64), label.byte_length()).unwrap();
-            for ch in snippet.chars() {
-                out.push_char(if ch == '\n' or ch == '\r' { ' ' } else { ch });
-            }
+            write_row(out.ref, item.path.as_str(), item.line.*, item.column.*, snippet);
         }
         out
     }
+}
+
+-- The original two-field format is accepted as a column-zero location.
+pub fn quickfix_column(row: str) -> usize {
+    let (_, rest)? = row.split_once(":") else { return 0usize; }
+    let (position, _)? = rest.split_once(": ") else { return 0usize; }
+    let (_, value)? = position.split_once(":") else { return 0usize; }
+    let n = value.parse<usize>()! {
+        _ => return 0usize,
+    }
+    n.saturating_sub(1usize)
+}
+
+fn write_row(out: *String, path: str, line: usize, column: usize, content: str) {
+    write_path(out, path);
+    let location = std.fmt.format(":{}:{}: ", line + 1usize, column + 1usize);
+    out.push_str(location.as_str());
+    for ch in content.chars() {
+        out.push_char(if ch == '\n' or ch == '\r' { ' ' } else { ch });
+    }
+}
+
+pub fn quickfix_row(path: str, line: usize, column: usize, content: str) -> String {
+    var out = String.new();
+    write_row(out.ref, path, line, column, content);
+    out
 }

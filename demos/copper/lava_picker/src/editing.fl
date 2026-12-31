@@ -1,0 +1,78 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use actions.Operation;
+use copper_input.{Event, Key}
+use picker.{Mode, Picker}
+use std.prelude.*;
+
+const QUERY_LIMIT: usize = 4096usize;
+
+impl:query_edit Picker {
+    pub fn insert_text(*self, text: str)
+    where
+        outcomes self.update_effect() and read(text)
+    {
+        return while self.operation.* == Operation.remove;
+        return while (self.mode.* == Mode.directory or self.mode.* == Mode.tree) and not self.filtering.* and self.operation.* == Operation.idle;
+        let remaining = QUERY_LIMIT.saturating_sub(self.line.text.len());
+        var pasted = String.new();
+        var cr = false;
+        for ch in text.chars() {
+            break while pasted.len() + ch.len_utf8() > remaining;
+            if not cr or ch != '\n' {
+                pasted.push_char(if ch == '\n' or ch == '\r' or ch == '\t' { ' ' } else { ch });
+            }
+            cr = ch == '\r';
+        }
+        if not pasted.is_empty() {
+            self.line.insert(pasted.as_str());
+            if self.operation.* == Operation.idle {
+                self.refresh();
+            }
+        }
+    }
+
+    pub fn take_killed(*self) -> ?String
+    where
+        outcomes self.line.update_effect()
+    {
+        return null while self.line.kill.is_empty();
+        let value = String.from_str(self.line.kill.as_str());
+        self.line.kill.clear();
+        value
+    }
+
+    fn edit_query(*self, e: Event) {
+        let i = self.line.pos.*;
+        let end = self.line.text.len();
+        when {
+            e.control('a') or e.key == Key.home => self.line.pos.* = 0usize,
+            e.control('e') or e.key == Key.end => self.line.pos.* = end,
+            e.key == Key.left or e.control('b') or e.meta_key('b') => self.line.pos.* = self.line.before(e.alt),
+            e.key == Key.right or e.control('f') or e.meta_key('f') => self.line.pos.* = self.line.after(e.alt),
+            e.control('c') => self.line.set(String.new()),
+            e.control('u') => self.line.cut(0usize, i, true),
+            e.control('l') or e.key == Key.backspace and e.alt and self.mode.* == Mode.files => {
+                let before = self.query().slice(0u64, i.as(u64)).unwrap().trim_end();
+                let prefix = before.strip_suffix("/").unwrap_or(before);
+                let start = if prefix.rfind("/") is slash? do { slash.as(usize) + 1usize } else { 0usize }
+                self.line.cut(start, i, false);
+            },
+            e.control('w') or e.key == Key.backspace and e.alt => self.line.cut(self.line.before(true), i, true),
+            e.meta_key('d') => self.line.cut(i, self.line.after(true), true),
+            e.key == Key.backspace or e.control('h') => self.line.cut(self.line.before(false), i, false),
+            e.key == Key.delete => self.line.cut(i, self.line.after(false), false),
+            e.key == Key.text and not e.ctrl and not e.alt and not e.super_mod and end + e.ch.len_utf8() <= QUERY_LIMIT => {
+                if e.pasted and e.ch.as(u32) < 32u32 {
+                    self.line.type_char(' ');
+                } else if e.ch.as(u32) >= 32u32 {
+                    self.line.type_char(e.ch);
+                }
+            },
+            else => {},
+        }
+        if self.operation.* == Operation.idle and self.line.text.len() != end {
+            self.refresh();
+        }
+    }
+}

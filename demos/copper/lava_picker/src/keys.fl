@@ -1,4 +1,5 @@
-use catalog.{LIMIT, children, parent, sort}
+use actions.Operation;
+use catalog.{LIMIT, absolute, children, parent, sort}
 use copper_input.{Event, Key}
 use picker.{Choice, Mode, Picker}
 use std.prelude.*;
@@ -13,6 +14,7 @@ fn common(lhs: str, rhs: str) -> usize {
 
 impl:navigation Picker {
     fn choose(*self) -> Choice {
+        return Choice.stay while self.mode.* == Mode.grep and self.query().trim().is_empty();
         while self.pending() and self.hits.is_empty() {
             self.advance();
         }
@@ -103,19 +105,58 @@ impl:navigation Picker {
     }
 
     fn complete(*self) {
-        return while self.mode.* == Mode.grep;
         let index? = self.selected() else { return; }
-        var value = String.from_str(self.items[index].label.as_str());
+        let current = self.items[index].label.as_str();
+        if self.mode.* == Mode.grep {
+            let from = self.items[index].snippet_at.*.as(u64);
+            let snippet = String.from_str(current.slice(from, current.byte_length()).unwrap());
+            self.change_query(snippet.as_str());
+            return;
+        }
+        let target = String.from_str(current);
+        var value = String.from_str(target.as_str());
         for i in 0usize..self.count() {
             let other = self.hits[i].index.*;
             let cut = common(value.as_str(), self.items[other].label.as_str());
             let _ = value.truncate(cut);
-            break while value.len() <= self.text.len();
+            break while value.len() <= self.line.text.len();
         }
-        if self.count() == 1usize or value.len() > self.text.len() {
+        if not self.line.text.is_empty() and value.len() > self.line.text.len() and value.starts_with(self.query()) {
             self.change_query(value.as_str());
-        } else {
-            self.step(true, 1usize);
+        } else if not target.equals_str(self.query()) {
+            self.change_query(target.as_str());
+        }
+    }
+
+    -- Follow path components only inside the current root. Reuse any open
+    -- branches and expand just the ancestors of the requested entry.
+    pub fn tree_reveal(*self, path: str)
+    where
+        outcomes self.update_effect() and read(path)
+    {
+        return while self.mode.* != Mode.tree or path.is_empty();
+        let full = absolute(path);
+        let target = full.as_str();
+        return while not target.starts_with(self.root.as_str());
+        if not self.line.text.is_empty() {
+            self.change_query("");
+        }
+        self.filtering.* = false;
+        var i = 0usize;
+        while i < self.items.len() {
+            let here = self.items[i].path.as_str();
+            if target == here {
+                self.cursor.* = i;
+                return;
+            }
+            if self.items[i].folder.* and not self.items[i].expanded.* {
+                if target.strip_prefix(here) is rest? do {
+                    if rest.starts_with("/") {
+                        self.toggle(i);
+                    }
+                }
+            }
+            i += 1usize;
         }
     }
 
@@ -123,6 +164,7 @@ impl:navigation Picker {
         let root = String.from_str(self.root.as_str());
         let selected = if self.selected() is index? do { String.from_str(self.items[index].path.as_str()) } else { String.new() }
         self.browse(root.as_str(), selected.as_str());
+        self.tree_reveal(selected.as_str());
     }
 
     fn ranger(*self, e: Event) -> Choice {
@@ -167,11 +209,15 @@ impl:navigation Picker {
             return Choice.stay;
         }
         when {
+            self.file_keys(e, prior) => {},
             e.is_char('q') => return Choice.cancel,
             e.is_char('j') => self.step(true, 1usize),
             e.is_char('k') => self.step(false, 1usize),
-            e.is_char('h') and prior != 'z' or e.is_char('-') or e.key == Key.left => self.up(),
-            e.is_char('l') or e.key == Key.right => return self.choose(),
+            e.is_char('h') and prior != 'z'
+                or e.is_char('-')
+                or e.key == Key.left
+                or self.mode.* == Mode.tree and e.key == Key.backspace => self.up(),
+            e.is_char('l') or e.key == Key.right or self.mode.* == Mode.tree and e.is_char('o') => return self.choose(),
             e.is_char('G') => self.cursor.* = self.count().saturating_sub(1usize),
             e.is_char('g')
                 or e.is_char('z')
@@ -189,7 +235,7 @@ impl:navigation Picker {
                 self.browse(dest.as_str(), "");
             },
             e.is_char('r') or e.is_char('R') => self.reload(),
-            e.is_char('.') or (prior == 'z' and e.is_char('h')) => {
+            e.is_char('.') or self.mode.* == Mode.tree and e.is_char('H') or (prior == 'z' and e.is_char('h')) => {
                 self.hidden.* = not self.hidden.*;
                 self.reload();
             },
@@ -216,8 +262,21 @@ impl:navigation Picker {
     where
         outcomes self.update_effect()
     {
+        if self.operation.* != Operation.idle {
+            self.answer(e);
+            return Choice.stay;
+        }
         let browser = self.mode.* == Mode.directory or self.mode.* == Mode.tree;
-        if e.key == Key.escape or e.control('g') or e.control('c') {
+        let navigating = browser and not self.filtering.*;
+        let empty_list = self.mode.* == Mode.list and self.line.text.is_empty();
+        if
+            e.key == Key.escape
+                or e.control('g')
+                or e.control('[')
+                or e.control('d')
+                or navigating and e.control('c')
+                or self.mode.* == Mode.tree and e.control('w')
+        {
             if browser and self.filtering.* {
                 self.change_query("");
                 self.filtering.* = false;
@@ -226,7 +285,7 @@ impl:navigation Picker {
             return Choice.cancel;
         }
         when {
-            e.key == Key.enter => return self.choose(),
+            e.key == Key.enter or e.control('m') => return self.choose(),
             e.key == Key.down or e.key == Key.wheel_down or e.control('n') or e.meta_key('n') or e.control('j') => self.step(true, 1usize),
             e.key == Key.up
                 or e.key == Key.wheel_up
@@ -234,10 +293,10 @@ impl:navigation Picker {
                 or e.meta_key('p')
                 or e.control('k')
                 or e.key == Key.tab and e.shift => self.step(false, 1usize),
-            e.key == Key.page_up or e.control('b') => self.step(false, self.rows.*.max(1usize)),
-            e.key == Key.page_down or e.control('f') => self.step(true, self.rows.*.max(1usize)),
-            e.key == Key.home => self.cursor.* = 0usize,
-            e.key == Key.end => self.cursor.* = self.count().saturating_sub(1usize),
+            e.key == Key.page_up or navigating and e.control('b') => self.step(false, self.rows.*.max(1usize)),
+            e.key == Key.page_down or navigating and e.control('f') => self.step(true, self.rows.*.max(1usize)),
+            e.key == Key.home and (navigating or empty_list) => self.cursor.* = 0usize,
+            e.key == Key.end and (navigating or empty_list) => self.cursor.* = self.count().saturating_sub(1usize),
             e.key == Key.click and e.button == 1usize => {
                 return Choice.stay while e.x < self.list_x.* or e.x >= self.list_x.* + self.list_w.*;
                 return Choice.stay while e.y < self.list_y.* or e.y >= self.list_y.* + self.rows.*;
@@ -248,23 +307,7 @@ impl:navigation Picker {
             },
             browser and not self.filtering.* => return self.ranger(e),
             e.key == Key.tab => self.complete(),
-            e.control('u') => self.change_query(""),
-            e.control('l') or e.key == Key.backspace and e.alt => {
-                let trimmed = self.text.as_str().trim_end();
-                let prefix = trimmed.strip_suffix("/").unwrap_or(trimmed);
-                let n = if prefix.rfind("/") is i? do { i.as(usize) + 1usize } else { 0usize }
-                let _ = self.text.truncate(n);
-                self.refresh();
-            },
-            e.key == Key.backspace or e.control('h') => {
-                let _ = self.text.pop_char();
-                self.refresh();
-            },
-            e.key == Key.text and not e.ctrl and not e.alt and e.ch.as(u32) >= 32u32 and self.text.len() < 1024usize => {
-                self.text.push_char(e.ch);
-                self.refresh();
-            },
-            else => {},
+            else => self.edit_query(e),
         }
         Choice.stay
     }

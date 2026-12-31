@@ -14,6 +14,7 @@ struct Item {
     expanded: bool = false,
     depth: usize = 0usize,
     line: usize = 0usize,
+    column: usize = 0usize,
     snippet_at: usize = 0usize,
     size: u64 = 0u64,
 }
@@ -37,6 +38,7 @@ fn parent(path: str) -> &path str {
 
 fn badge(size: u64) -> String {
     when {
+        size >= 1073741824u64 => std.fmt.format("{} GiB", size / 1073741824u64),
         size >= 1048576u64 => std.fmt.format("{} MiB", size / 1048576u64),
         size >= 1024u64 => std.fmt.format("{} KiB", size / 1024u64),
         else => std.fmt.format("{} B", size),
@@ -66,6 +68,12 @@ fn children(path: str, hidden: bool, recursive: bool, depth: usize, limit: usize
         continue while entry.is_symlink() or not hidden and name.starts_with(".");
         continue while recursive and ignored(name);
         let full = Path.new(path).join(name);
+        -- Directory entries usually carry d_type on Linux. A recursive
+        -- index needs no stat until a regular file is actually opened.
+        if recursive and (entry.is_dir() or entry.is_file()) {
+            items.push(Item { path: full.into_string(), label: String.from_str(name), folder: entry.is_dir() });
+            continue;
+        }
         let info = std.fs.symlink_metadata(full.as_str())! {
             _ => continue,
         }
@@ -88,44 +96,53 @@ fn children(path: str, hidden: bool, recursive: bool, depth: usize, limit: usize
     items
 }
 
-fn collect(root: str) -> !std.io.IoErr Vec<Item> {
-    var queue = Vec<String>.new();
-    queue.push(String.from_str(root));
-    var items = Vec<Item>.new();
-    var i = 0usize;
-    while i < queue.len() and items.len() < LIMIT {
-        let dir = queue[i].as_str();
-        let entries = children(dir, false, true, 0usize, LIMIT - items.len())! {
-            err => {
-                if i == 0usize {
-                    return error err;
-                }
-                i += 1usize;
-                continue;
-            },
+-- Process a breadth-first page per event-loop turn. No file descriptor
+-- survives the page, so dropping a picker cancels any outstanding work.
+struct Walker {
+    queue: Vec<String> = Vec<String>.new(),
+    cursor: usize = 0usize,
+    limited: bool = false,
+}
+
+impl Walker {
+    fn pending(*self) -> bool = not self.limited.* and (self.queue.is_empty() or self.cursor.* < self.queue.len());
+
+    fn page(*self, root: str, present: usize) -> !std.io.IoErr Vec<Item> {
+        if self.queue.is_empty() {
+            self.queue.push(String.from_str(root));
         }
-        i += 1usize;
-        for row in 0usize..entries.len() {
-            let item = entries.get_ref(row).unwrap();
-            let name = item.path.as_str();
-            if item.folder.* {
-                if queue.len() < LIMIT {
-                    queue.push(String.from_str(name));
-                }
-                continue;
-            }
-            let rel = name.strip_prefix(root).unwrap_or(name);
-            items
-                .push(
-                    Item {
-                        label: String.from_str(rel.strip_prefix("/").unwrap_or(rel)),
-                        path: String.from_str(name),
-                        size: item.size.*,
+        var items = Vec<Item>.new();
+        let allowed = LIMIT.saturating_sub(present);
+        for _ in 0usize..24usize {
+            break while not self.pending() or items.len() >= 512usize or items.len() == allowed;
+            let i = self.cursor.*;
+            self.cursor.* += 1usize;
+            let dir = self.queue[i].as_str();
+            let entries = children(dir, false, true, 0usize, LIMIT)! {
+                err => {
+                    if i == 0usize {
+                        return error err;
                     }
-                );
+                    continue;
+                },
+            }
+            for row in 0usize..entries.len() {
+                let item = entries.get_ref(row).unwrap();
+                let name = item.path.as_str();
+                if item.folder.* {
+                    if self.queue.len() < LIMIT {
+                        self.queue.push(String.from_str(name));
+                    }
+                    continue;
+                }
+                let rel = name.strip_prefix(root).unwrap_or(name);
+                items.push(Item { label: String.from_str(rel.strip_prefix("/").unwrap_or(rel)), path: String.from_str(name) });
+                break while items.len() == allowed;
+            }
         }
+        self.limited.* = items.len() == allowed;
+        items
     }
-    items
 }
 
 enum ReadErr {
@@ -135,11 +152,12 @@ enum ReadErr {
 
 derive Clone, Copy, Eq for ReadErr;
 
-fn read_text(path: str, limit: usize) -> !ReadErr String {
+fn read_text(path: str, limit: usize, .whole: bool = false) -> !ReadErr String {
     let info = std.fs.symlink_metadata(path)! {
         _ => return error ReadErr.Unreadable,
     }
     return error ReadErr.Unreadable while not info.is_file();
+    return error ReadErr.Unreadable while whole and info.len() > limit.as(u64);
     var file = std.fs.open(path)! {
         _ => return error ReadErr.Unreadable,
     }

@@ -1,4 +1,4 @@
-use completion.{Completions, argument, parent, submitted}
+use completion.{Completions, parent, submitted}
 use copper_input.{Event, Key}
 use copper_surface.{Rect, Screen}
 use copper_ui.Theme;
@@ -17,21 +17,45 @@ pub struct Prompt {
     input: Line = Line {},
     ex: History = History {},
     search: History = History {},
+    replacement: History = History {},
     menu: Completions = Completions {},
 }
 
 impl Prompt {
     pub fn new() -> Self = Self {}
 
-    pub spec fn update_effect(*self) -> MemoryEffect = modify(self) and kill(self.input, self.menu, self.ex, self.search) and io_effect();
+    pub spec fn update_effect(*self) -> MemoryEffect =
+        modify(self) and kill(self.input, self.menu, self.ex, self.search, self.replacement) and io_effect();
 
-    pub fn start(*self, prefix: char, initial: str, commands: Vec<String>, root: str, .buffers: Vec<String> = Vec<String>.new())
+    pub fn start(
+        *self,
+        prefix: char,
+        initial: str,
+        commands: Vec<String>,
+        root: str,
+        .buffers: Vec<String> = Vec<String>.new(),
+        .source: String = String.new(),
+        .recent: Vec<String> = Vec<String>.new(),
+        .themes: Vec<String> = Vec<String>.new(),
+        .origin: usize = 0usize,
+        .ignore_case: bool = false,
+        .smart_case: bool = true,
+        .options: Vec<String> = Vec<String>.new(),
+    )
     where
         outcomes self.update_effect() and read(initial, root)
     {
         self.prefix.* = prefix;
         self.input.set(String.from_str(initial));
         self.menu.* = Completions {
+            mode: prefix,
+            smart_case: smart_case,
+            options: options,
+            source: source,
+            origin: origin,
+            ignore_case: ignore_case,
+            themes: themes,
+            recent: recent,
             commands: commands,
             buffers: buffers,
             root: String.from_str(root),
@@ -43,11 +67,75 @@ impl Prompt {
     where
         outcomes read(self) and system() = self.input.text.as_str();
 
-    fn history(*self) -> &self *History = if self.prefix.* == ':' { self.ex } else { self.search }
+    pub fn count(*self) -> usize
+    where
+        outcomes read(self) and system() = self.menu.items.len();
+
+    pub fn selected(*self) -> usize
+    where
+        outcomes read(self) and system() = self.menu.index.*;
+
+    pub fn candidate(*self, index: usize) -> &self str
+    where
+        outcomes read(self) and system()
+    {
+        let item? = self.menu.items.get_ref(index) else { return ""; }
+        item.value.as_str()
+    }
+
+    pub fn preview(*self) -> &self str
+    where
+        outcomes read(self) and system()
+    {
+        return "" while not self.menu.touched.*;
+        self.candidate(self.selected())
+    }
+
+    pub fn match_offset(*self) -> ?usize
+    where
+        outcomes read(self) and system()
+    {
+        return null while not self.menu.touched.*;
+        let item? = self.menu.items.get_ref(self.selected()) else { return null; }
+        item.offset.*
+    }
+
+    pub fn history_entries(*self, search: bool) -> Vec<String>
+    where
+        outcomes read(self) and heap_effect()
+    {
+        let history = if search { self.search } else { self.ex }
+        var result = Vec<String>.new();
+        for i in 0usize..history.entries.len() {
+            result.push(String.from_str(history.entries[i].as_str()));
+        }
+        result
+    }
+
+    pub fn restore_history(*self, search: bool, data: *Vec<String>)
+    where
+        outcomes self.update_effect() and read(data)
+    {
+        let history = if search { self.search } else { self.ex }
+        history.entries.clear();
+        history.cursor.* = null;
+        for i in 0usize..data.len() {
+            history.record(data[i].as_str());
+        }
+    }
+
+    fn history(*self) -> &self *History =
+        self.prefix.* match {
+            'R' => self.replacement,
+            'r' or '/' or '?' => self.search,
+            _ => self.ex,
+        }
+
+    fn searching(*self) -> bool = self.prefix.* == '/' or self.prefix.* == '?';
 
     fn refresh(*self) {
-        if self.prefix.* == ':' {
-            self.menu.refresh(self.value());
+        if self.prefix.* != 'R' and self.prefix.* != 'r' {
+            self.menu.refresh(self.value(), self.ex);
         }
     }
 
@@ -70,18 +158,22 @@ impl Prompt {
     }
 
     fn tab(*self) {
+        if self.searching() and not self.menu.items.is_empty() {
+            self.menu.step(false);
+            return;
+        }
         if self.menu.items.is_empty() {
             if self.input.pos.* == self.input.text.len() {
                 self.extend_from_history();
             }
             return;
         }
-        if self.menu.current() == self.value() and not argument(self.value()) {
+        if self.menu.current() == self.value() and (self.prefix.* == 'x' or not self.menu.expects(self.value())) {
             self.menu.step(false);
         }
         var result = String.from_str(self.menu.current());
         let is_verb = not self.value().contains(" ");
-        if is_verb and argument(result.as_str()) {
+        if self.prefix.* == ':' and is_verb and self.menu.expects(result.as_str()) {
             result.push_char(' ');
         }
         let refresh = result.ends_with("/") or result.ends_with(" ");
@@ -96,16 +188,20 @@ impl Prompt {
 
     fn chosen(*self) -> String {
         let text = self.value();
-        return String.from_str(text) while self.prefix.* != ':';
+        if self.prefix.* == 'x' and not self.menu.items.is_empty() {
+            return String.from_str(self.menu.current());
+        }
+        return String.from_str(text) while self.searching() or self.prefix.* == 'r' or self.prefix.* == 'R';
         return submitted(self.menu.current()) while self.menu.touched.* and not self.menu.items.is_empty();
         if text.split_once(" ") is (verb, arg)? do {
-            let auto = verb == "Telescope" or verb == "colorscheme" or verb == "colo" or verb == "buffer" or verb == "b";
+            let auto = verb == "Telescope";
             return submitted(self.menu.current()) while auto and not arg.is_empty() and not self.menu.items.is_empty();
         }
         submitted(text)
     }
 
     fn accept(*self) -> Reply {
+        return .stay while self.prefix.* == 'x' and self.menu.items.is_empty();
         let text = self.chosen();
         self.history().record(text.as_str());
         Reply.submit(text)
@@ -153,7 +249,7 @@ impl Prompt {
             },
             e.key == .backspace or e.control('h') => line.cut(line.before(false), at, false),
             e.key == .delete or e.control('d') or e.meta_key('d') => line.cut(at, line.after(e.alt), e.alt),
-            e.is_char(' ') and self.menu.touched.* and not self.value().contains(" ") => {
+            e.is_char(' ') and self.prefix.* == ':' and self.menu.touched.* and not self.value().contains(" ") => {
                 var chosen = String.from_str(self.menu.current());
                 chosen.push_char(' ');
                 line.set(chosen);
@@ -175,16 +271,29 @@ impl Prompt {
         Reply.stay
     }
 
-    pub fn handle(*self, e: Event) -> Reply
+    pub fn handle(*self, e: Event, .area: Rect = Rect.new(0usize, 0usize, 0usize, 0usize)) -> Reply
     where
         outcomes self.update_effect()
     {
+        let view_h = if area.is_empty() { 13usize } else { area.h.saturating_sub(1usize) }
+        let (first, rows) = self.menu.page(view_h);
         when {
+            e.key == .click and area.contains(e.x, e.y) => {
+                let bottom = area.bottom() - 1usize;
+                if e.y < bottom and e.y >= bottom - rows {
+                    self.menu.index.* = first + (e.y - (bottom - rows));
+                    self.menu.touched.* = true;
+                }
+            },
             e.key == .escape or e.control('g') or e.control('c') => return .cancel,
             e.key == .enter or e.control('j') or e.control('m') => return self.accept(),
             e.key == .up or (e.meta_key('p') and self.menu.items.is_empty()) => self.recall(true),
             e.key == .down or (e.meta_key('n') and self.menu.items.is_empty()) => self.recall(false),
-            (e.control('s') or e.control('r')) and self.prefix.* != ':' and self.value().is_empty() => self.recall(true),
+            (e.control('s') or e.control('r')) and self.searching() and self.value().is_empty() => self.recall(true),
+            e.key == .page_up or e.meta_key('v') => self.menu.step(true, .amount = rows),
+            e.key == .page_down or e.control('v') => self.menu.step(false, .amount = rows),
+            e.control('s') and self.searching() => self.menu.step(false),
+            e.control('r') and self.searching() => self.menu.step(true),
             e.control('p') or e.meta_key('p') or e.key == .wheel_up or (e.key == .tab and e.shift) => self.menu.step(true),
             e.control('n') or e.meta_key('n') or e.key == .wheel_down => self.menu.step(false),
             e.key == .tab => self.tab(),
@@ -204,10 +313,14 @@ impl Prompt {
         let prefix = self.prefix.* match {
             '/' => "/",
             '?' => "?",
+            'x' => "M-x ",
+            'r' => "Query replace: ",
+            'R' => "Replace with: ",
             _ => ":"
         }
-        screen.text(rect.x, y, 1usize, prefix, theme.accent);
+        let len = prefix.len().min(rect.w);
+        screen.text(rect.x, y, len, prefix, theme.accent);
         let hint = self.history().hint(self.value());
-        self.input.paint(screen, Rect.new(rect.x + 1usize, y, rect.w - 1usize, 1usize), theme, hint);
+        self.input.paint(screen, Rect.new(rect.x + len, y, rect.w - len, 1usize), theme, hint);
     }
 }

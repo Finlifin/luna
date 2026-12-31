@@ -2,10 +2,10 @@ use copper_surface.{Rect, Screen, cluster_end, width}
 use copper_ui.Theme;
 use std.prelude.*;
 
-struct Line {
-    text: String = String.new(),
-    pos: usize = 0usize,
-    kill: String = String.new(),
+pub struct Line {
+    pub text: String = String.new(),
+    pub pos: usize = 0usize,
+    pub kill: String = String.new(),
 }
 
 fn delimiter(text: str, at: usize) -> bool {
@@ -16,12 +16,19 @@ fn delimiter(text: str, at: usize) -> bool {
 fn slice(text: str, a: usize, b: usize) -> &text str = text.slice(a.as(u64), b.as(u64)).unwrap();
 
 impl Line {
-    fn set(*self, value: String) {
+    pub spec fn update_effect(*self) -> MemoryEffect = modify(self) and kill(self.text, self.kill) and heap_effect();
+    pub fn set(*self, value: String)
+    where
+        outcomes self.update_effect()
+    {
         self.pos.* = value.len();
         self.text.* = value;
     }
 
-    fn before(*self, word: bool) -> usize {
+    pub fn before(*self, word: bool) -> usize
+    where
+        outcomes read(self) and system()
+    {
         let text = self.text.as_str();
         var prev = 0usize;
         var start = 0usize;
@@ -39,7 +46,10 @@ impl Line {
         if word { start } else { prev }
     }
 
-    fn after(*self, word: bool) -> usize {
+    pub fn after(*self, word: bool) -> usize
+    where
+        outcomes read(self) and system()
+    {
         let text = self.text.as_str();
         var i = self.pos.*;
         return i while i >= text.len();
@@ -56,8 +66,12 @@ impl Line {
         i
     }
 
-    fn cut(*self, a: usize, b: usize, save: bool) {
-        return while a == b;
+    pub fn cut(*self, a: usize, b: usize, save: bool)
+    where
+        outcomes self.update_effect()
+    {
+        return while a >= b;
+        return while self.text.as_str().slice(a.as(u64), b.as(u64)).is_none();
         let text = self.text.as_str();
         if save {
             self.kill.* = String.from_str(slice(text, a, b));
@@ -69,7 +83,10 @@ impl Line {
         }
     }
 
-    fn insert(*self, value: str) {
+    pub fn insert(*self, value: str)
+    where
+        outcomes self.update_effect() and read(value)
+    {
         return while value.is_empty();
         let end = self.text.len();
         let i = self.pos.*;
@@ -89,7 +106,10 @@ impl Line {
         }
     }
 
-    fn type_char(*self, ch: char) {
+    pub fn type_char(*self, ch: char)
+    where
+        outcomes self.update_effect()
+    {
         if self.pos.* == self.text.len() {
             self.text.push_char(ch);
             self.pos.* = self.text.len();
@@ -100,7 +120,7 @@ impl Line {
         self.insert(s.as_str());
     }
 
-    fn paint(*self, screen: *Screen, row: Rect, theme: Theme, hint: str)
+    pub fn paint(*self, screen: *Screen, row: Rect, theme: Theme, hint: str)
     where
         outcomes screen.paint_effect() and read(self) and read(hint)
     {

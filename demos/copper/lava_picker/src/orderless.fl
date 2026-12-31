@@ -116,13 +116,35 @@ fn matches_at(text: str, query: str, grep: bool) -> Vec<bool> {
     }
     let exact = smart(query);
     if grep {
-        if literal(text, query, exact) is pos? do {
-            let _ = range(bits.ref, pos, query, 0usize);
+        var start = 0u64;
+        while start < text.byte_length() and not query.is_empty() {
+            let rest = text.slice(start, text.byte_length()).unwrap();
+            let pos? = literal(rest, query, exact) else { break; }
+            let _ = range(bits.ref, start + pos, query, 0usize);
+            start += pos + query.byte_length();
         }
     } else {
         for token in query.split_whitespace() {
+            continue while weight(text, token, exact, null).is_none();
             let _ = weight(text, token, exact, bits.ref);
         }
     }
     bits
+}
+
+-- Require every term, allowing a candidate's name and metadata to satisfy
+-- different terms. Negation rejects a substring in either field.
+fn named_score(name: str, note: str, query: str, exact: bool) -> ?usize {
+    var total = 0usize;
+    for token in query.split_whitespace() {
+        let value = weight(name, token, exact, null);
+        if token.starts_with("!") {
+            return null while value.is_none() or weight(note, token, exact, null).is_none();
+        } else if value is rank? do {
+            total += rank;
+        } else {
+            total += weight(note, token, exact, null)? / 2usize;
+        }
+    }
+    total
 }

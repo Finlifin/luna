@@ -8,6 +8,7 @@ pub const PACKAGE = {
     implicit_prelude: false,
     dependencies: {
         std: { namespace: "lang.flurry" },
+        lava_prompt: { namespace: "lang.flurry.demos", version: "^0.1.0", path: "../lava_prompt" },
         copper_input: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/copper_input" },
         copper_ui: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/copper_ui" },
         copper_surface: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/copper_surface" },

@@ -1,0 +1,276 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use catalog.{absolute, parent}
+use copper_input.{Event, Key}
+use picker.{Mode, Picker}
+use std.path.Path;
+use std.prelude.*;
+use storage;
+
+enum Operation {
+    idle,
+    create,
+    mkdir,
+    rename,
+    stem,
+    remove
+}
+
+derive Clone, Copy, Eq for Operation;
+
+fn caption(action: Operation) -> str {
+    action match {
+        .idle => "",
+        .create => "New name (/ for directory)",
+        .mkdir => "New directory",
+        .rename => "Rename",
+        .stem => "Rename stem",
+        .remove => "Delete? y / n",
+    }
+}
+
+impl:manage Picker {
+    pub fn protect_open(*self, paths: Vec<String>)
+    where
+        outcomes modify(self) and kill(self.open_paths) and io_effect()
+    {
+        self.open_paths.clear();
+        for i in 0usize..paths.len() {
+            let path = absolute(paths[i].as_str());
+            self.open_paths.push(path);
+        }
+    }
+
+    fn protected(*self, path: str) -> bool {
+        for i in 0usize..self.open_paths.len() {
+            if self.open_paths[i].as_str().strip_prefix(path) is rest? do {
+                return true while rest.is_empty() or rest.starts_with("/");
+            }
+        }
+        false
+    }
+
+    fn targets(*self) -> Vec<String> {
+        var paths = Vec<String>.new();
+        if self.mode.* == Mode.directory {
+            for i in 0usize..self.items.len() {
+                if self.items[i].marked.* {
+                    paths.push(String.from_str(self.items[i].path.as_str()));
+                }
+            }
+        }
+        if paths.is_empty() {
+            if self.selected() is i? do {
+                paths.push(String.from_str(self.items[i].path.as_str()));
+            }
+        }
+        paths
+    }
+
+    fn begin(*self, op: Operation, fill: bool, home: bool) {
+        self.warning.clear();
+        var name = String.new();
+        if op == Operation.remove {
+            let paths = self.targets();
+            return while paths.is_empty();
+            name = if paths.len() == 1usize {
+                String.from_str(Path.new(paths[0usize].as_str()).file_name().unwrap_or(""))
+            } else {
+                std.fmt.format("{} marked items", paths.len())
+            }
+        } else if op == Operation.rename or op == Operation.stem {
+            let index? = self.selected() else { return; }
+            if fill {
+                let old = self.items[index].label.as_str();
+                name = String.from_str(if op == Operation.stem { Path.new(old).file_stem().unwrap_or(old) } else { old });
+            }
+        }
+        self.operation.* = op;
+        self.line.set(name);
+        if home {
+            self.line.pos.* = 0usize;
+        }
+    }
+
+    fn refresh_path(*self, path: str) {
+        let root = String.from_str(self.root.as_str());
+        self.browse(root.as_str(), path);
+        self.tree_reveal(path);
+    }
+
+    fn add_entry(*self, folder: bool) {
+        var dir = String.from_str(self.root.as_str());
+        if self.mode.* == Mode.tree {
+            if self.selected() is index? do {
+                let path = self.items[index].path.as_str();
+                dir = String.from_str(if self.items[index].folder.* { path } else { parent(path) });
+            }
+        }
+        let target = storage.create(dir.as_str(), self.query(), folder)! {
+            _ => {
+                self.warning.* = String.from_str("Cannot create · check name and permissions");
+                return;
+            },
+        }
+        self.refresh_path(target.as_str());
+    }
+
+    fn rename_entry(*self, stem: bool) {
+        let i? = self.selected() else { return; }
+        let old = String.from_str(self.items[i].path.as_str());
+        if self.protected(old.as_str()) {
+            self.warning.* = String.from_str("Close open buffer first");
+            return;
+        }
+        var name = String.from_str(self.query());
+        if not storage.valid_name(name.as_str()) {
+            self.warning.* = String.from_str("Enter a filename");
+            return;
+        }
+        if stem {
+            if Path.new(old.as_str()).extension() is ext? do {
+                name.push_char('.');
+                name.push_str(ext);
+            }
+        }
+        let path = Path.new(parent(old.as_str())).join(name.as_str());
+        storage.rename(old.as_str(), path.as_str())! {
+            _ => {
+                self.warning.* = String.from_str("Cannot rename · existing files are protected");
+                return;
+            },
+        }
+        self.refresh_path(path.as_str());
+    }
+
+    fn delete_entries(*self) {
+        let paths = self.targets();
+        for i in 0usize..paths.len() {
+            if self.protected(paths[i].as_str()) {
+                self.warning.* = String.from_str("Close open buffer first");
+                return;
+            }
+        }
+        for i in 0usize..paths.len() {
+            storage.remove(paths[i].as_str())! {
+                _ => {
+                    self.reload();
+                    self.warning.* = std.fmt.format("{} deleted · only files and empty directories", i);
+                    return;
+                },
+            }
+        }
+        self.reload();
+    }
+
+    fn answer(*self, e: Event) {
+        let action = self.operation.*;
+        let deleting = action == Operation.remove;
+        if e.key == Key.escape or e.control('g') or e.control('c') or deleting and e.is_char('n') {
+            self.operation.* = .idle;
+            self.line.set(String.new());
+            self.warning.clear();
+            return;
+        }
+        if deleting {
+            return while not e.is_char('y');
+        } else if e.key != Key.enter and not e.control('m') {
+            self.edit_query(e);
+            return;
+        }
+        action match {
+            .create => self.add_entry(false),
+            .mkdir => self.add_entry(true),
+            .rename => self.rename_entry(false),
+            .stem => self.rename_entry(true),
+            .remove => self.delete_entries(),
+            .idle => {},
+        }
+        self.operation.* = .idle;
+        self.line.set(String.new());
+    }
+
+    fn collect_ring(*self, moving: bool, append: bool) {
+        if not append or self.moving.* != moving {
+            self.ring.clear();
+        }
+        self.moving.* = moving;
+        var batch = self.targets();
+        self.ring.append(batch.ref);
+        let action = if moving { "cut" } else { "copied" }
+        self.warning.* = std.fmt.format("{} {} · pp paste", self.ring.len(), action);
+    }
+
+    fn paste_ring(*self) {
+        if self.ring.is_empty() {
+            self.warning.* = String.from_str("No files queued");
+            return;
+        }
+        let root = String.from_str(self.root.as_str());
+        var selected = String.new();
+        var n = 0usize;
+        var message = String.new();
+        for i in 0usize..self.ring.len() {
+            let source = self.ring[i].as_str();
+            if self.moving.* and self.protected(source) {
+                message = String.from_str("Close open buffer first");
+                break;
+            }
+            selected = storage.transfer(source, root.as_str(), self.moving.*)! {
+                _ => {
+                    message = std.fmt.format("Transfer stopped at item {} · check destination", i + 1usize);
+                    break;
+                },
+            }
+            n += 1usize;
+        }
+        if self.moving.* and n > 0usize {
+            let total = self.ring.len();
+            self.ring.as_slice().rotate_left(n);
+            self.ring.truncate(total - n);
+        }
+        self.refresh_path(selected.as_str());
+        self.warning.* = message;
+    }
+
+    fn file_keys(*self, e: Event, prior: ?char) -> bool {
+        if self.mode.* == Mode.tree {
+            when {
+                e.is_char('a') => self.begin(.create, false, false),
+                e.is_char('r') => self.begin(.rename, true, false),
+                e.is_char('d') => self.begin(.remove, false, false),
+                else => return false,
+            }
+            return true;
+        }
+        when {
+            prior == 'c' and e.is_char('w') or e.is_char('R') => self.begin(.rename, false, false),
+            prior == 'c' and e.is_char('f') or e.is_char('%') => self.begin(.create, false, false),
+            prior == 'm' and e.is_char('k') or e.is_char('+') => self.begin(.mkdir, false, false),
+            e.is_char('D') => self.begin(.remove, false, false),
+            prior == 'y' and (e.is_char('p') or e.is_char('d') or e.is_char('n')) => {
+                let i? = self.selected() else { return true; }
+                let text = when {
+                    e.is_char('d') => self.root.as_str(),
+                    e.is_char('n') => self.items[i].label.as_str(),
+                    else => self.items[i].path.as_str(),
+                }
+                self.line.kill.* = String.from_str(text);
+                self.warning.* = String.from_str("Copied to register");
+            },
+            prior == 'y' and (e.is_char('y') or e.is_char('a')) => self.collect_ring(false, e.is_char('a')),
+            prior == 'd' and (e.is_char('d') or e.is_char('a')) => self.collect_ring(true, e.is_char('a')),
+            prior == 'u' and e.is_char('y') => {
+                self.ring.clear();
+                self.warning.clear();
+            },
+            prior == 'p' and e.is_char('p') => self.paste_ring(),
+            prior == 'p' and e.is_char('o') => self.warning.* = String.from_str("Use pp to keep both files"),
+            e.is_char('a') => self.begin(.stem, true, false),
+            e.is_char('I') or e.is_char('A') => self.begin(.rename, true, e.is_char('I')),
+            e.is_char('c') or e.is_char('y') or e.is_char('d') or e.is_char('p') and prior != 'z' => self.chord.* = e.ch,
+            else => return false,
+        }
+        true
+    }
+}

@@ -1,7 +1,7 @@
 use catalog;
 use orderless.{literal, score, smart}
 use picker;
-use quickfix.quickfix_target;
+use quickfix.{quickfix_column, quickfix_row, quickfix_target}
 use std.prelude.*;
 
 test orderless {
@@ -17,7 +17,8 @@ test orderless {
 
 test workspace {
     let dir = catalog.absolute("demos/copper/lava_picker");
-    let items = catalog.collect(dir.as_str())! {
+    var walk = catalog.Walker {}
+    let items = walk.page(dir.as_str(), 0usize)! {
         _ => builtin.control.runtime_abort(),
     }
     assert(items.len() >= 4usize);
@@ -214,7 +215,7 @@ test quickfix_exports_filtered_files {
     for row in all.as_str().lines() {
         let .open(path, line)? = quickfix_target(row) else { builtin.control.runtime_abort(); }
         assert(path.starts_with(root.as_str()) and line == 0usize);
-        assert(row.contains(":1: src/"));
+        assert(row.contains(":1:1: src/"));
         assert(path.equals_str(model.items[model.hits[n].index.*].path.as_str()));
         n += 1usize;
     }
@@ -243,7 +244,10 @@ test quickfix_finishes_current_query {
         var i = 0usize;
         for text in src.as_str().lines() {
             if line == i {
-                let expected = std.fmt.format("{}:{}: {}", path.as_str(), i + 1usize, text.trim());
+                let pos = text.find("test quickfix_").unwrap();
+                let col = copper_surface.width(text.slice(0u64, pos).unwrap());
+                assert(quickfix_column(row) == col);
+                let expected = std.fmt.format("{}:{}:{}: {}", path.as_str(), i + 1usize, col + 1usize, text.trim());
                 assert(expected.equals_str(row));
                 n += 1usize;
                 break;
@@ -265,8 +269,230 @@ test quickfix_escaped_path {
     assert(not all.contains("\n"));
     let .open(decoded, line)? = quickfix_target(all.as_str()) else { builtin.control.runtime_abort(); }
     assert(decoded.equals_str(path) and line == 0usize);
+    let custom = quickfix_row(path, 4usize, 12usize, "source: line");
+    assert(quickfix_target(custom.as_str()) matches .open(_, 4usize)?);
+    assert(quickfix_column(custom.as_str()) == 12usize);
     assert(quickfix_target("header").is_none());
     assert(quickfix_target("/x:0: invalid").is_none());
     assert(quickfix_target("/x%:2: invalid").is_none());
     assert(quickfix_target("/x:1: row:2: sample") matches .open(_, 0usize)?);
+}
+
+test editable_query_and_kill_ring {
+    var model = picker.Picker.new();
+    model.files("demos/copper/lava_picker");
+    model.insert_text("a图\x{301}x");
+    assert(dispatch(model.ref, "<Left><BackSpace>") matches .stay);
+    assert(model.query() == "ax");
+    assert(dispatch(model.ref, "<C-a><Delete><C-e>yz<C-b><C-u>") matches .stay);
+    assert(model.query() == "z");
+    assert(model.take_killed().unwrap().equals_str("xy"));
+    assert(model.take_killed().is_none());
+    assert(dispatch(model.ref, "<C-c>") matches .stay);
+    assert(model.query().is_empty());
+    model.insert_text("a\r\nb\tc");
+    assert(model.query() == "a b c");
+    assert(dispatch(model.ref, "<C-w>") matches .stay);
+    assert(model.take_killed().unwrap().equals_str("c"));
+    assert(dispatch(model.ref, "<C-d>") matches .cancel);
+}
+
+test named_candidates {
+    var model = picker.Picker.new();
+    var rows = Vec<String>.new();
+    rows.push(String.from_str("open\tfiles\tDisk selection"));
+    rows.push(String.from_str("jump\tbookmarks\tStored paths"));
+    rows.push(String.from_str("select\tfiles\tRecent paths"));
+    model.list("Commands", rows);
+    model.change_query("files !op");
+    assert(model.count() == 1usize and model.hit(0usize) == 2usize);
+    let theme = copper_ui.Theme.dark();
+    var screen = copper_surface.Screen.new(96usize, 18usize, theme.base);
+    let box = copper_surface.Rect.new(0usize, 0usize, 96usize, 18usize);
+    model.draw(screen.ref, box, theme);
+    assert(screen.plain().contains("Recent paths"));
+    model.preview_text("Injected context");
+    model.draw(screen.ref, box, theme);
+    assert(screen.plain().contains("Injected context"));
+    model.change_query("files");
+    model.move_to(1usize);
+    assert(model.position() == 1usize and model.selected() == 2usize);
+    assert(dispatch(model.ref, "<C-p>") matches .stay);
+    model.draw(screen.ref, box, theme);
+    assert(screen.plain().contains("Disk selection"));
+    assert(dispatch(model.ref, "<C-m>") matches .pick(0usize));
+}
+
+test tree_reveals_and_refreshes {
+    var model = picker.Picker.new();
+    model.tree("demos/copper/lava_picker");
+    model.tree_reveal("demos/copper/lava_picker/src/tests.fl");
+    assert(dispatch(model.ref, "HR") matches .stay);
+    let .open(path, _) = dispatch(model.ref, "o") else { builtin.control.runtime_abort(); }
+    assert(path.ends_with("/src/tests.fl"));
+    assert(dispatch(model.ref, "<BackSpace>") matches .stay);
+    assert(model.position() == 0usize);
+    assert(dispatch(model.ref, "<C-w>") matches .cancel);
+}
+
+fn fixture() -> String {
+    let dir = std.env.temp_dir();
+    let name = std.fmt.format("lava-picker-{}", std.process.id());
+    let path = dir.join(name.as_str());
+    std.fs.create_dir(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    path.into_string()
+}
+
+test dirvish_file_actions {
+    let root = fixture();
+    var model = picker.Picker.new();
+    model.directory(root.as_str());
+    assert(dispatch(model.ref, "%note.fl<Return>") matches .stay);
+    let first = std.path.Path.new(root.as_str()).join("note.fl");
+    let next = std.path.Path.new(root.as_str()).join("second.fl");
+    assert(std.fs.path_exists(first.as_str()));
+    std.fs.write_str(first.as_str(), "hello")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(dispatch(model.ref, "cwsecond.fl<Return>") matches .stay);
+    assert(not std.fs.path_exists(first.as_str()) and std.fs.path_exists(next.as_str()));
+    assert(dispatch(model.ref, "Dn") matches .stay);
+    assert(std.fs.path_exists(next.as_str()));
+    assert(dispatch(model.ref, "yypp") matches .stay);
+    let duplicate = std.path.Path.new(root.as_str()).join("second.fl_copy");
+    let copied = std.fs.read_to_string(duplicate.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(copied.equals_str("hello"));
+    assert(dispatch(model.ref, "Rsecond.fl<Return>") matches .stay);
+    assert(std.fs.path_exists(duplicate.as_str()) and std.fs.path_exists(next.as_str()));
+    assert(dispatch(model.ref, "Dy") matches .stay);
+    assert(not std.fs.path_exists(duplicate.as_str()));
+    var protected = Vec<String>.new();
+    protected.push(String.from_str(next.as_str()));
+    model.protect_open(protected);
+    assert(dispatch(model.ref, "Dy") matches .stay);
+    assert(std.fs.path_exists(next.as_str()) and model.warning.contains("open buffer"));
+    model.protect_open(Vec<String>.new());
+    assert(dispatch(model.ref, "Dy") matches .stay);
+    assert(not std.fs.path_exists(next.as_str()));
+    std.fs.remove_dir(root.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+test paged_discovery {
+    let dir = catalog.absolute("demos/copper/lava_picker/src");
+    var walk = catalog.Walker {}
+    for _ in 0usize..30usize {
+        walk.queue.push(String.from_str(dir.as_str()));
+    }
+    let first = walk.page(dir.as_str(), 0usize)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(walk.pending() and not first.is_empty());
+    let last = walk.page(dir.as_str(), first.len())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(not walk.pending() and not last.is_empty());
+}
+
+test tree_creates_and_refuses_nonempty_delete {
+    let root = fixture();
+    var model = picker.Picker.new();
+    model.tree(root.as_str());
+    assert(dispatch(model.ref, "asrc/note<Return>") matches .stay);
+    let .open(path, _) = dispatch(model.ref, "o") else { builtin.control.runtime_abort(); }
+    assert(path.ends_with("/src/note"));
+    assert(dispatch(model.ref, "hdy") matches .stay);
+    assert(model.warning.contains("empty directories"));
+    assert(std.fs.path_exists(path.as_str()));
+    model.tree_reveal(path.as_str());
+    assert(dispatch(model.ref, "r-2<Return>") matches .stay);
+    let .open(renamed, _) = dispatch(model.ref, "o") else { builtin.control.runtime_abort(); }
+    assert(renamed.ends_with("/src/note-2"));
+    assert(dispatch(model.ref, "dydy") matches .stay);
+    assert(model.count() == 0usize);
+    std.fs.remove_dir(root.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+test ranger_transfer_and_path_ring {
+    let root = fixture();
+    var model = picker.Picker.new();
+    model.directory(root.as_str());
+    assert(dispatch(model.ref, "+dest<Return>%note<Return>yn") matches .stay);
+    assert(model.take_killed().unwrap().equals_str("note"));
+    assert(dispatch(model.ref, "ddgglpp") matches .stay);
+    let .open(moved, _) = dispatch(model.ref, "l") else { builtin.control.runtime_abort(); }
+    assert(moved.ends_with("/dest/note"));
+    assert(dispatch(model.ref, "hyypp") matches .stay);
+    assert(dispatch(model.ref, "ll") matches .open(_, 0usize));
+    assert(dispatch(model.ref, "DyhDygglDyhDy") matches .stay);
+    assert(model.count() == 0usize);
+    std.fs.remove_dir(root.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+test grep_display_columns {
+    let root = fixture();
+    let src = std.path.Path.new(root.as_str()).join("source");
+    std.fs.write_str(src.as_str(), "skip\n\t图纸 needle\n")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var model = picker.Picker.new();
+    model.grep(root.as_str());
+    model.change_query(" needle ");
+    while model.pending() {
+        model.advance();
+    }
+    assert(model.count() == 1usize and model.selected_column() == 9usize);
+    let text? = model.quickfix() else { builtin.control.runtime_abort(); }
+    assert(text.contains(":2:10: 图纸 needle"));
+    let theme = copper_ui.Theme.dark();
+    var screen = copper_surface.Screen.new(96usize, 18usize, theme.base);
+    model.draw(screen.ref, copper_surface.Rect.new(0usize, 0usize, 96usize, 18usize), theme);
+    assert(screen.plain().contains("needle"));
+    std.fs.remove_file(src.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    std.fs.remove_dir(root.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+test narrow_grep_centers_long_hits {
+    let root = fixture();
+    var content = String.new();
+    for _ in 0usize..1024usize {
+        content.push_str("long");
+    }
+    content.push_str("HIT");
+    let path = std.path.Path.new(root.as_str()).join("long-file-name");
+    std.fs.write_str(path.as_str(), content.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var model = picker.Picker.new();
+    model.grep(root.as_str());
+    model.change_query("hit");
+    while model.pending() {
+        model.advance();
+    }
+    assert(model.selected_column() == 4096usize);
+    let theme = copper_ui.Theme.dark();
+    var screen = copper_surface.Screen.new(64usize, 15usize, theme.base);
+    model.draw(screen.ref, copper_surface.Rect.new(0usize, 0usize, 64usize, 15usize), theme);
+    let plain = screen.plain();
+    let (_, rest)? = plain.as_str().split_once("HIT") else { builtin.control.runtime_abort(); }
+    assert(rest.contains("HIT"));
+    std.fs.remove_file(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    std.fs.remove_dir(root.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
 }

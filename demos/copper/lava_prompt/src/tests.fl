@@ -134,3 +134,194 @@ test select_annotated_command {
     type_keys(p.ref, "<Tab>");
     std.panic.assert_eq(p.value(), "Telescope find_files");
 }
+
+fn registry() -> Vec<String> {
+    var commands = catalog();
+    commands.push(String.from_str("w\tSave buffer  ·  <C-x><C-s>\talias\tfile\twrite"));
+    commands.push(String.from_str("<C-x><C-s>\tSave buffer\tkey\tfile\twrite"));
+    commands.push(String.from_str("project\tdisabled\text\tproject\tproject"));
+    commands.push(String.from_str("file\tactive\text\tfile\tfile"));
+    commands.push(String.from_str("relativenumber\tRelative line numbers\toption\tview\trelativenumber"));
+    commands.push(String.from_str("Tools format\tIndent lines\tcmd\ttools\tTools format"));
+    commands.push(String.from_str("Tools sort\tSort lines\tcmd\ttools\tTools sort"));
+    commands
+}
+
+test rich_sources_and_family_activation {
+    var p = Prompt.new();
+    p.start(':', "w", registry(), ".");
+    std.panic.assert_eq(p.candidate(0usize), "w");
+    std.panic.assert_eq(p.candidate(1000usize), "");
+    p.start(':', "enable ", registry(), ".");
+    std.panic.assert_eq(p.count(), 1usize);
+    std.panic.assert_eq(p.candidate(0usize), "enable project");
+    p.start(':', "disable ", registry(), ".");
+    std.panic.assert_eq(p.count(), 1usize);
+    std.panic.assert_eq(p.candidate(0usize), "disable file");
+    p.start(':', "unmap ", registry(), ".");
+    std.panic.assert_eq(p.candidate(0usize), "unmap <C-x><C-s>");
+    p.start(':', "help ", registry(), ".");
+    std.panic.assert_eq(p.count(), 12usize);
+    p.start(':', "set norel", registry(), ".");
+    std.panic.assert_eq(p.candidate(0usize), "set norelativenumber");
+    p.start(':', "2,12Too", registry(), ".");
+    type_keys(p.ref, "<Tab>");
+    std.panic.assert_eq(p.value(), "2,12Tools ");
+    std.panic.assert_eq(p.count(), 2usize);
+    type_keys(p.ref, "sort<Tab>");
+    std.panic.assert_eq(p.value(), "2,12Tools sort");
+}
+
+test mx_orderless_metadata_and_exact_alias {
+    var p = Prompt.new();
+    p.start('x', "grep ^Tele !find", registry(), ".");
+    std.panic.assert_eq(p.count(), 1usize);
+    std.panic.assert(submit(p.ref).equals_str("Telescope live_grep"));
+    p.start('x', "lines indent", registry(), ".");
+    std.panic.assert_eq(p.candidate(0usize), "Tools format");
+    p.start('x', "^w$", registry(), ".");
+    std.panic.assert_eq(p.count(), 1usize);
+    std.panic.assert(submit(p.ref).equals_str("w"));
+    p.start('x', "w", registry(), ".");
+    let theme = Theme.dark();
+    let screen = Screen.new(90usize, 7usize, theme.base);
+    p.draw(screen.ref, Rect.new(0usize, 0usize, 90usize, 7usize), theme);
+    let frame = screen.plain();
+    std.panic.assert(frame.contains("M-x w"));
+    std.panic.assert(frame.contains("[alias]"));
+    std.panic.assert(frame.contains("→ write"));
+    std.panic.assert(frame.contains("<C-x><C-s>"));
+}
+
+test twelve_row_popup_with_click_and_paging {
+    var p = Prompt.new();
+    var commands = Vec<String>.new();
+    for i in 100usize..140usize {
+        commands.push(std.fmt.format("sample{}\tAction", i));
+    }
+    p.start(':', "", commands, ".");
+    std.panic.assert_eq(p.count(), 40usize);
+    std.panic.assert_eq(p.preview(), "");
+    type_keys(p.ref, "<PageDown>");
+    std.panic.assert_eq(p.selected(), 12usize);
+    std.panic.assert_eq(p.preview(), "sample112");
+    let theme = Theme.dark();
+    let screen = Screen.new(90usize, 20usize, theme.base);
+    let area = Rect.new(0usize, 0usize, 90usize, 20usize);
+    p.draw(screen.ref, area, theme);
+    let frame = screen.plain();
+    std.panic.assert(frame.contains("[Ex] Completions (13/40)"));
+    std.panic.assert(frame.contains("sample106"));
+    std.panic.assert(frame.contains("sample117"));
+    std.panic.assert(not frame.contains("sample118"));
+    let _ = p.handle(Event { key: .click, x: 15usize, y: 7usize }, .area = area);
+    std.panic.assert_eq(p.preview(), "sample106");
+    std.panic.assert(submit(p.ref).equals_str("sample106"));
+}
+
+test search_hits_preview_and_offsets {
+    var p = Prompt.new();
+    let text = "界test\ntest Test\n";
+    p.start('/', "test", Vec<String>.new(), ".", .source = String.from_str(text), .origin = 4usize, .ignore_case = true);
+    std.panic.assert_eq(p.count(), 3usize);
+    std.panic.assert_eq(p.selected(), 1usize);
+    std.panic.assert(p.match_offset().is_none());
+    type_keys(p.ref, "<C-s>");
+    std.panic.assert_eq(p.match_offset().unwrap(), 13usize);
+    std.panic.assert(submit(p.ref).equals_str("test"));
+    std.panic.assert_eq(p.match_offset().unwrap(), 13usize);
+    p.start('?', "test", Vec<String>.new(), ".", .source = String.from_str(text), .origin = 4usize);
+    std.panic.assert_eq(p.count(), 2usize);
+    std.panic.assert_eq(p.selected(), 0usize);
+    type_keys(p.ref, "<C-r>");
+    std.panic.assert_eq(p.match_offset().unwrap(), 8usize);
+    let theme = Theme.dark();
+    let screen = Screen.new(60usize, 8usize, theme.base);
+    p.draw(screen.ref, Rect.new(0usize, 0usize, 60usize, 8usize), theme);
+    std.panic.assert(screen.plain().contains("L1:2"));
+    p.start('?', "Test", Vec<String>.new(), ".", .source = String.from_str(text), .ignore_case = true, .smart_case = true);
+    std.panic.assert_eq(p.count(), 1usize);
+}
+
+test session_round_trip_recency_and_custom_sources {
+    var p = Prompt.new();
+    p.start(':', "write", catalog(), ".");
+    let _ = submit(p.ref);
+    let history = p.history_entries(false);
+    var restored = Prompt.new();
+    restored.restore_history(false, history.ref);
+    restored.start(':', "", catalog(), ".");
+    std.panic.assert_eq(restored.candidate(0usize), "write");
+    let search = restored.history_entries(true);
+    std.panic.assert(search.is_empty());
+    var recent = Vec<String>.new();
+    recent.push(String.from_str("foo/bar.fl"));
+    p.start(':', "edit bar", catalog(), "/dev", .recent = recent);
+    std.panic.assert_eq(p.candidate(0usize), "edit foo/bar.fl");
+    var themes = Vec<String>.new();
+    themes.push(String.from_str("custom"));
+    p.start(':', "colorscheme ", catalog(), ".", .themes = themes);
+    std.panic.assert_eq(p.count(), 1usize);
+    std.panic.assert_eq(p.candidate(0usize), "colorscheme custom");
+    var opts = Vec<String>.new();
+    opts.push(String.from_str("smartcase\ton"));
+    p.start(':', "set ", registry(), ".", .options = opts);
+    std.panic.assert_eq(p.count(), 2usize);
+    std.panic.assert_eq(p.candidate(0usize), "set smartcase");
+    p.start('r', "edit ~/a", catalog(), ".");
+    std.panic.assert_eq(p.count(), 0usize);
+    std.panic.assert(submit(p.ref).equals_str("edit ~/a"));
+    p.start('R', "", catalog(), ".");
+    type_keys(p.ref, "<Up>");
+    std.panic.assert_eq(p.value(), "");
+}
+
+test long_query_and_bracketed_paste {
+    var p = Prompt.new();
+    var commands = Vec<String>.new();
+    for i in 0usize..256usize {
+        commands.push(std.fmt.format("sample{}\tAction", i));
+    }
+    p.start(':', "", commands, ".");
+    for i in 0usize..128usize {
+        let _ = p.handle(Event { key: .text, ch: 'a' });
+    }
+    for i in 0usize..4096usize {
+        let _ = p.handle(Event { key: .text, ch: '界', pasted: true });
+    }
+    let _ = p.handle(Event { key: .paste_end });
+    std.panic.assert_eq(p.value().len(), 12416usize);
+    std.panic.assert_eq(p.count(), 0usize);
+}
+
+test search_batch_and_exclusive_origin {
+    var text = String.new();
+    for i in 0usize..600usize {
+        text.push_str("a\n");
+    }
+    var p = Prompt.new();
+    p.start('/', "a", Vec<String>.new(), ".", .source = text, .origin = 1196usize);
+    std.panic.assert_eq(p.count(), 256usize);
+    type_keys(p.ref, "<C-r>");
+    std.panic.assert_eq(p.match_offset().unwrap(), 1196usize);
+    type_keys(p.ref, "<C-s><C-s>");
+    std.panic.assert_eq(p.match_offset().unwrap(), 0usize);
+    type_keys(p.ref, "<C-r>");
+    std.panic.assert_eq(p.match_offset().unwrap(), 1198usize);
+}
+
+test contextual_labels_stay_out_of_commands {
+    var p = Prompt.new();
+    var buffers = Vec<String>.new();
+    buffers.push(String.from_str("main.fl\t* 42 lines"));
+    p.start(':', "b ma", catalog(), ".", .buffers = buffers);
+    std.panic.assert_eq(p.candidate(0usize), "b main.fl");
+    std.panic.assert(submit(p.ref).equals_str("b ma"));
+    var themes = Vec<String>.new();
+    themes.push(String.from_str("nord\tCurrent"));
+    p.start(':', "colorscheme no", catalog(), ".", .themes = themes);
+    std.panic.assert_eq(p.preview(), "");
+    type_keys(p.ref, "<C-n>");
+    std.panic.assert_eq(p.preview(), "colorscheme nord");
+    std.panic.assert(submit(p.ref).equals_str("colorscheme nord"));
+}
