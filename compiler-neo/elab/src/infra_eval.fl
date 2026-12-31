@@ -414,7 +414,8 @@ fn builtin_value(fc: *Fcu, input: UnitInput, decl: DeclId, node: luna_hir.HirNod
     }
     return error ElabErr.InvalidType while sigs.function_core(fc, sig).is_none();
     if callable is rt_op? do {
-        if rt_op.is_runtime_callable() and not is_comptime_fn_sig(fc, sig) {
+        if rt_op.is_runtime_callable() {
+            return error ElabErr.InvalidDeclaration while is_comptime_fn_sig(fc, sig);
             return error ElabErr.InvalidDeclaration while not fc.decls.set_builtin_id(decl, rt_op);
         }
     }

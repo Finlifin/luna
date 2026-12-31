@@ -146,4 +146,4 @@ pub pure comptime fn try_isize_to_i16(value: isize) -> ?i16 { let out = value.as
 pub pure comptime fn try_isize_to_i32(value: isize) -> ?i32 { let out = value.as(i32); if out.as(isize) == value { out } else { null } }
 pub pure comptime fn try_isize_to_i64(value: isize) -> ?i64 { let out = value.as(i64); if out.as(isize) == value { out } else { null } }
 pub pure comptime fn try_isize_to_i128(value: isize) -> ?i128 { let out = value.as(i128); if out.as(isize) == value { out } else { null } }
-pub const try_u32_to_char: comptime fn(u32) -> ?char = .try_integer_convert'builtin;
+pub const try_u32_to_char: comptime fn(u32) -> ?char = .comptime_try_u32_to_char'builtin;

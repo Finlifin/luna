@@ -1270,7 +1270,8 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
 
         let ct = fc.pool.tag_of(unqualified) == RawTermTag.comptime_function;
-        return error ElabErr.InvalidCall while self.phase() == .comptime_phase and not ct;
+        return error ElabErr.InvalidDeclaration while ct;
+        return error ElabErr.InvalidCall while self.phase() == .comptime_phase;
         let core = sigs.function_core(fc, declared).ok_or(ElabErr.InvalidCall)!;
         let schema = if op == .try_integer_convert {
             return error ElabErr.TypeMismatch while fc.pool.extra_word(core, 1usize) != 1u32;
@@ -1602,9 +1603,9 @@ test staged_text_access_uses_the_declared_phase {
         "const cat: comptime fn(str,str) -> str = .str_concat'builtin; const single: comptime "
         "fn(char) -> str = .str_from_char'builtin; comptime fn f(s:str,c:char) -> str { "
         "cat(s,single(c)) }",
-        "const size: comptime fn(str) -> u64 = .str_byte_length'builtin; const byte: comptime "
-        "fn(str,u64) -> ?u8 = .str_byte'builtin; comptime fn f(s:str) -> ?u8 { byte(s,size(s)) }",
-        "const part: comptime fn(str,u64,u64) -> ?str = .str_slice'builtin; comptime fn f(s:str) "
+        "const size: comptime fn(str) -> u64 = .comptime_str_byte_length'builtin; const byte: comptime "
+        "fn(str,u64) -> ?u8 = .comptime_str_byte'builtin; comptime fn f(s:str) -> ?u8 { byte(s,size(s)) }",
+        "const part: comptime fn(str,u64,u64) -> ?str = .comptime_str_slice'builtin; comptime fn f(s:str) "
         "-> ?str { part(s,1u64,2u64) }",
     ];
     for i in 0usize..sources.len() {
@@ -1615,7 +1616,7 @@ test staged_text_access_uses_the_declared_phase {
         std.panic.assert(not expr_tests.contains(body.ref, RawOp.function));
     }
     let wrong =
-        "const byte: comptime fn(str,u32) -> ?u8 = .str_byte'builtin; comptime fn f(s:str) "
+        "const byte: comptime fn(str,u32) -> ?u8 = .comptime_str_byte'builtin; comptime fn f(s:str) "
         "-> ?u8 { byte(s,0u32) }";
     std
         .panic
