@@ -193,3 +193,68 @@ test inactive_view_position {
     assert(ed.position_at(1usize).is_none() and ed.position_at(9usize).is_none());
     assert(ed.selection().caret == 0usize);
 }
+
+test large_document_typing_and_branch_history {
+    var text = String.new();
+    for _ in 0usize..2000usize {
+        text.push_str("row contents 铜 λ text here.........0123456789\n");
+    }
+    var doc = Editor.from_string(text);
+    doc.navigate(.end);
+    let initial = doc.checkpoint();
+    let len = doc.byte_len();
+    let col = doc.position().column;
+    for i in 0usize..4096usize {
+        doc.insert("x")! {
+            _ => builtin.control.runtime_abort(),
+        }
+        assert(doc.position().column == col + i + 1usize);
+        if i == 1023usize {
+            let whole = doc.viewport(0usize, col + 900usize, 40usize).unwrap();
+            let part = doc.viewport(0usize, col + 900usize, 40usize, .bounded = true).unwrap();
+            assert(not whole.clipped and part.clipped and part.text.len() < 300usize);
+            assert(part.column <= col + 900usize and part.column + part.text.len() >= col + 940usize);
+        }
+    }
+    let typed = doc.checkpoint();
+    doc.mark_saved();
+    assert(doc.byte_len() == len + 4096usize and doc.position().column == col + 4096usize);
+    assert(doc.undo() and doc.dirty() and doc.byte_len() == len + 4095usize);
+    assert(doc.redo() and not doc.dirty());
+    assert(doc.checkout(initial) and doc.dirty() and doc.byte_len() == len);
+    assert(doc.checkout(typed) and not doc.dirty() and doc.byte_len() == len + 4096usize);
+    assert(doc.line(1usize).unwrap().equals_str("row contents 铜 λ text here.........0123456789"));
+}
+
+test byte_slices_and_line_ends {
+    var doc = Editor.new("a铜b\r\nxy");
+    assert(doc.select(4usize, 1usize));
+    assert(doc.slice(1usize, 4usize).unwrap().equals_str("铜"));
+    assert(doc.slice(1usize, 2usize).is_none() and doc.slice(3usize, 4usize).is_none());
+    assert(doc.slice(4usize, 1usize).is_none() and doc.slice(5usize, 10usize).is_none());
+    assert(doc.slice(5usize, 5usize).unwrap().is_empty());
+    assert(doc.byte_at(2usize) == 0x93u8 and doc.byte_at(9usize).is_none());
+    assert(doc.selection().anchor == 4usize and doc.selection().caret == 1usize and not doc.dirty());
+    assert(doc.hit(0usize, usize.MAX) == 5usize and doc.hit(1usize, usize.MAX) == 9usize);
+    assert(doc.hit(2usize, usize.MAX) == 9usize and doc.hit(usize.MAX, usize.MAX) == 9usize);
+}
+
+test viewport_block_boundary {
+    var text = String.new();
+    for _ in 0usize..4095usize {
+        text.push_str("a");
+    }
+    text.push_str("é");
+    for _ in 0usize..4096usize {
+        text.push_str("́");
+    }
+    text.push_str("水\tz");
+    var doc = Editor.from_string(text);
+    let first = doc.viewport(0usize, 0usize, 40usize, .bounded = true).unwrap();
+    assert(first.clipped and first.text.len() < 256usize);
+    assert(doc.hit(0usize, 4095usize) == 4095usize);
+    assert(doc.hit(0usize, 4096usize) == 12290usize);
+    assert(doc.position_at(12290usize).unwrap().column == 4096usize);
+    doc.navigate(.end);
+    assert(doc.position().column == 4101usize);
+}
