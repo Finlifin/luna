@@ -21,7 +21,7 @@ use mem.allocator.{
     is_default_allocator,
     realloc_effect,
 }
-use spawn_linux.{EnvMutation, try_spawn_linux}
+use spawn_linux.{EnvMutation, try_spawn_linux, try_spawn_linux_hosted}
 use spawn_other.try_spawn_other;
 use string.string.String;
 
@@ -217,11 +217,34 @@ where use mem.allocator.alloc_binding
     pub fn try_output(*self) -> ![AllocErr, IoErr] Output<.A = OA, .allocator = out_allocator>
     where use mem.allocator.alloc_params as { A = OA, allocator = out_allocator }
     {
+        self.try_capture<.OA = OA, .out_allocator = out_allocator>()
+    }
+
+    -- Safety: Linux callers must run on the initial C runtime thread or
+    -- a worker created with hosted TLS. Raw clone threads use try_output.
+    pub unsafe fn try_output_hosted(*self) -> ![AllocErr, IoErr] Output<.A = OA, .allocator = out_allocator>
+    where use mem.allocator.alloc_params as { A = OA, allocator = out_allocator }
+    {
+        self.try_capture<.OA = OA, .out_allocator = out_allocator>(.hosted = true)
+    }
+
+    fn try_capture(*self, comptime .hosted: bool = false) -> ![AllocErr, IoErr] Output<.A = OA, .allocator = out_allocator>
+    where use mem.allocator.alloc_params as { A = OA, allocator = out_allocator }
+    {
         let eff_stdin = self.stdin_cfg.* match {
             .inherit => Stdio.null_io,
             other => other,
         }
-        let child = self.try_spawn_with_stdio(eff_stdin, Stdio.piped, Stdio.piped)!;
+        let child = inline if hosted and hal.linux.is_linux_native_arch() {
+            unsafe {
+                try_spawn_linux_hosted<A, alloc>(
+                    self.program.as_str(), self.args, self.cwd, self.envs, self.env_cleared.*,
+                    eff_stdin, Stdio.piped, Stdio.piped,
+                )
+            }!
+        } else {
+            self.try_spawn_with_stdio(eff_stdin, Stdio.piped, Stdio.piped)!
+        }
         child.try_wait_with_output<.A = OA, .allocator = out_allocator>()
     }
 

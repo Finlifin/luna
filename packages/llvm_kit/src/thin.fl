@@ -15,10 +15,17 @@ static opt_cache_ver: AtomicU64 = static_atomic_u64(0u64);
 static opt_cache_kind: AtomicU32 = static_atomic_u32(0u32);
 static temp_seq: AtomicU64 = static_atomic_u64(0u64);
 
+-- These calls run on the same C-runtime threads as LLVM itself.
+-- Linux codegen workers use hosted pthreads and have independent libc TLS.
+fn tool_output(command: *Command) -> !std.io.IoErr Output {
+    let result = unsafe { command.try_output_hosted() }
+    std.mem.deliver_domain_alloc<std.mem.DefaultAllocator.default>(std.io.IoErr, result)
+}
+
 fn compatible(program: str, expected: str) -> bool {
     var probe = Command.new(program);
     let _ = probe.arg("--version");
-    let report = probe.output()! {
+    let report = tool_output(probe.ref)! {
         _ => return false,
     }
     return false while not report.status.success();
@@ -136,7 +143,7 @@ fn run(program: str, args: Slice<str>, data: Slice<u8>) -> !LlvmErr Output {
     }
     var command = Command.new(program);
     let _ = command.args(args).arg(input.path.as_str());
-    let output = command.output()! {
+    let output = tool_output(command.ref)! {
         _ => return error LlvmErr.Emit,
     }
     return error LlvmErr.Emit while not output.status.success();
@@ -517,6 +524,53 @@ impl:thin Module {
         }
         return error LlvmErr.Malformed while not has_thinlto_summary_and_hash(output.stdout_bytes());
         output.stdout
+    }
+}
+
+-- Run the libc regressions in the hosted LLVM package. Ordinary std
+-- command tests must still link without a C runtime.
+test hosted_tool_output_preserves_command_and_capture_semantics {
+    inline if build.target.is_linux() and (build.target.is_arch(.x86_64) or build.target.is_arch(.aarch64)) {
+        var cmd = Command.new("sh");
+        let _ = cmd.env_clear().env("PATH", "/dev/null:/bin").env("MARK", "first").env("MARK", "last");
+        let _ = cmd.arg("-c").arg("read line && exit 9; printenv MARK; printf detail >&2; exit 7");
+        let report = tool_output(cmd.ref).unwrap();
+        std.panic.assert(report.status.code() == 7i32);
+        std.panic.assert_eq(report.stdout_str().unwrap(), "last\n");
+        std.panic.assert_eq(report.stderr_str().unwrap(), "detail");
+
+        let _ = cmd.stdin(.piped);
+        let piped = tool_output(cmd.ref).unwrap();
+        std.panic.assert_eq(piped.stdout_bytes(), report.stdout_bytes());
+        std.panic.assert_eq(piped.stderr_bytes(), report.stderr_bytes());
+        std.panic.assert(piped.status.code() == 7i32);
+
+        var cwd = Command.new("/bin/pwd");
+        let _ = cwd.current_dir("/");
+        let changed = tool_output(cwd.ref).unwrap();
+        std.panic.assert_eq(changed.stdout_str().unwrap(), "/\n");
+    }
+}
+
+test hosted_tool_output_preserves_errno_and_allocator_failure {
+    inline if build.target.is_linux() and (build.target.is_arch(.x86_64) or build.target.is_arch(.aarch64)) {
+        -- ENOTDIR, EACCES on the directory /bin, then ENOENT.
+        var denied = Command.new("bin");
+        let _ = denied.env_clear().env("PATH", "/dev/null:/:/nonexistent-flurry");
+        std.panic.assert(tool_output(denied.ref) matches error std.io.IoErr.Os(13i64));
+        var missing = Command.new("unavailable-flurry-test-tool");
+        let _ = missing.env_clear().env("PATH", "/dev/null:/nonexistent-flurry");
+        std.panic.assert(tool_output(missing.ref) matches error std.io.IoErr.Os(2i64));
+
+        var cmd = Command.new("/bin/echo");
+        let _ = cmd.arg("restored");
+        var empty = std.mem.FixedBufferAllocator.from_slice(Slice<u8>.empty());
+        let failed = unsafe {
+            cmd.try_output_hosted<.OA = std.mem.FixedBufferAllocator, .out_allocator = empty.ref>()
+        }
+        std.panic.assert(failed matches error std.mem.AllocErr.OutOfMemory);
+        let next = tool_output(cmd.ref).unwrap();
+        std.panic.assert_eq(next.stdout_str().unwrap(), "restored\n");
     }
 }
 

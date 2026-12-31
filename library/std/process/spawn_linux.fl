@@ -1,8 +1,9 @@
 {-
-    Zero-`libc` Linux x86-64 subprocess spawner (`std.process.spawn_linux`).
+    Linux x86-64 / AArch64 subprocess spawner (`std.process.spawn_linux`).
 
-    Eliminates all 19 `libc` externs and the multi-threaded deadlock UB of
-    calling `clearenv` / `setenv` / `execvp` after `fork()`:
+    The default specialization uses only raw kernel syscalls. An explicit
+    hosted specialization may use posix_spawn on a thread with C TLS.
+    Both avoid calling clearenv / setenv / execvp after fork.
     - Parent pre-builds flat contiguous NUL-terminated `argv`, merged `envp`
       (from cached `/proc/self/environ` + command env mutations), and pure-Flurry
       `PATH` search candidates BEFORE `sys_fork`.
@@ -368,6 +369,82 @@ fn read_child_exec_errno(err_r: i32) -> ?i32 {
     if got >= 4usize { buf } else { null }
 }
 
+-- Linux LP64 libc ABI. File actions are opaque and are only accessed
+-- through libc. POSIX spawn functions return the errno value directly.
+mod spawn_c {
+    ^attrs.abi(.c)
+    pub unsafe fn posix_spawn_file_actions_init(actions: usize) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn posix_spawn_file_actions_destroy(actions: usize) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn posix_spawn_file_actions_adddup2(actions: usize, source: i32, target: i32) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn posix_spawn_file_actions_addopen(
+        actions: usize,
+        target: i32,
+        path: usize,
+        flags: i32,
+        mode: u32,
+    ) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn posix_spawn(
+        pid: *i32,
+        path: usize,
+        actions: usize,
+        attributes: usize,
+        argv: usize,
+        envp: usize,
+    ) -> i32;
+}
+
+fn add_stdio_action(actions: usize, cfg: Stdio, source: i32, target: i32, null_path: usize) -> !IoErr void {
+    let rc = cfg match {
+        .inherit => 0i32,
+        .piped => unsafe { spawn_c.posix_spawn_file_actions_adddup2(actions, source, target) },
+        .null_io => {
+            let flags = if target == 0i32 { hal.linux.read_only } else { hal.linux.write_only }
+            unsafe { spawn_c.posix_spawn_file_actions_addopen(actions, target, null_path, flags, 0u32) }
+        },
+    }
+    return error IoErr.Os(rc.as(i64)) while rc != 0i32;
+}
+
+fn spawn_with_actions(
+    actions: usize,
+    candidates: Slice<usize>,
+    argv: usize,
+    envp: usize,
+    stdin_cfg: Stdio,
+    stdout_cfg: Stdio,
+    stderr_cfg: Stdio,
+    stdin_r: i32,
+    stdout_w: i32,
+    stderr_w: i32,
+) -> !IoErr i32 {
+    var path: Array<u8, 10> = [47u8, 100u8, 101u8, 118u8, 47u8, 110u8, 117u8, 108u8, 108u8, 0u8];
+    let null_path = unsafe { builtin.mem.ptr_addr(path.ref) }
+    add_stdio_action(actions, stdin_cfg, stdin_r, 0i32, null_path)!;
+    add_stdio_action(actions, stdout_cfg, stdout_w, 1i32, null_path)!;
+    add_stdio_action(actions, stderr_cfg, stderr_w, 2i32, null_path)!;
+
+    -- The command's effective PATH may differ from the calling process.
+    -- Preserve the first substantive failure while trying later candidates.
+    var best = LINUX_ENOENT;
+    for i in 0usize..candidates.len() {
+        var pid = 0i32;
+        let rc = unsafe { spawn_c.posix_spawn(pid.ref, candidates[i].*, actions, 0usize, argv, envp) }
+        return pid while rc == 0i32;
+        if best == LINUX_ENOENT and rc != LINUX_ENOENT and rc != LINUX_ENOTDIR {
+            best = rc;
+        }
+    }
+    error IoErr.Os(best.as(i64))
+}
+
 pub fn try_spawn_linux(
     program: str,
     args: *Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
@@ -377,6 +454,40 @@ pub fn try_spawn_linux(
     stdin_cfg: Stdio,
     stdout_cfg: Stdio,
     stderr_cfg: Stdio,
+) -> ![AllocErr, IoErr] Child
+where use mem.allocator.alloc_binding
+{
+    spawn_linux_mode<A, alloc>(program, args, cwd, envs, env_cleared, stdin_cfg, stdout_cfg, stderr_cfg)
+}
+
+-- Safety: the calling thread must have a live libc TLS environment.
+pub unsafe fn try_spawn_linux_hosted(
+    program: str,
+    args: *Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
+    cwd: *?String<.A = A, .allocator = alloc>,
+    envs: *Vec<EnvMutation<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
+    env_cleared: bool,
+    stdin_cfg: Stdio,
+    stdout_cfg: Stdio,
+    stderr_cfg: Stdio,
+) -> ![AllocErr, IoErr] Child
+where use mem.allocator.alloc_binding
+{
+    spawn_linux_mode<A, alloc>(
+        program, args, cwd, envs, env_cleared, stdin_cfg, stdout_cfg, stderr_cfg, .hosted = true,
+    )
+}
+
+fn spawn_linux_mode(
+    program: str,
+    args: *Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
+    cwd: *?String<.A = A, .allocator = alloc>,
+    envs: *Vec<EnvMutation<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
+    env_cleared: bool,
+    stdin_cfg: Stdio,
+    stdout_cfg: Stdio,
+    stderr_cfg: Stdio,
+    comptime .hosted: bool = false,
 ) -> ![AllocErr, IoErr] Child
 where use mem.allocator.alloc_binding
 {
@@ -492,6 +603,34 @@ where use mem.allocator.alloc_binding
     let cand_ptrs_addr = cand_ptrs.as_addr();
     let cand_count = cand_ptrs.len();
     let ptr_stride = Type.size_of(usize);
+
+    inline if hosted and hal.linux.is_linux_native_arch() {
+        -- Preserve the fork setup for chdir and low-numbered descriptors.
+        -- Otherwise every pipe end is CLOEXEC and every dup2 target is
+        -- distinct from its source. No close actions can clobber a target.
+        if not has_cwd
+            and err_r_raw > 2i32 and err_w_raw > 2i32
+            and (stdin_r_raw < 0i32 or (stdin_r_raw > 2i32 and stdin_w_raw > 2i32))
+            and (stdout_r_raw < 0i32 or (stdout_r_raw > 2i32 and stdout_w_raw > 2i32))
+            and (stderr_r_raw < 0i32 or (stderr_r_raw > 2i32 and stderr_w_raw > 2i32))
+        {
+            -- Linux LP64 posix_spawn_file_actions_t is 80 bytes aligned
+            -- to 8. Keep its address stable until destruction on every exit.
+            var storage = unsafe { builtin.mem.zeroed(Array<u64, 10>) }
+            let actions = unsafe { builtin.mem.ptr_addr(storage.ref) }
+            let init = unsafe { spawn_c.posix_spawn_file_actions_init(actions) }
+            return error IoErr.Os(init.as(i64)) while init != 0i32;
+            let spawned = spawn_with_actions(
+                actions, cand_ptrs.as_slice(), argv_addr, envp_addr,
+                stdin_cfg, stdout_cfg, stderr_cfg, stdin_r_raw, stdout_w_raw, stderr_w_raw,
+            );
+            let _ = unsafe { spawn_c.posix_spawn_file_actions_destroy(actions) }
+            let pid = spawned!;
+            -- All unused OwnedFd guards drop before the caller drains
+            -- the pipes. From this point Child owns the wait obligation.
+            return Child.from_parts(pid, stdin_w_opt, stdout_r_opt, stderr_r_opt);
+        }
+    }
 
     let fork_res = unsafe { hal.linux.sys_fork() }
     if fork_res < 0i64 {
