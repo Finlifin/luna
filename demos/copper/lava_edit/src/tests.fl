@@ -219,3 +219,219 @@ test preview_keeps_confirmed_search {
     run(edit.ref, "N");
     assert(edit.editor.selection().caret == 3usize);
 }
+
+test emacs_narrow_search_and_replace {
+    var bank = RegisterBank.new();
+    var edit = Editing.new("tag\nfirst tag\nnext tag\ntag");
+    run_shared(edit.ref, bank.ref, "<C-z><C-n><C-Space><C-n>");
+    assert(edit.emacs_command("narrow-to-region", bank.ref));
+    run_shared(edit.ref, bank.ref, "<M-lt><BackSpace>");
+    assert(edit.editor.selection().caret == 4usize);
+    run_shared(edit.ref, bank.ref, "<M-gt><C-d><C-k>");
+    assert(edit.editor.selection().caret == 22usize);
+    assert(edit.preview_search("tag", false) and edit.editor.selection().caret == 10usize);
+    var pos = 0usize;
+    while edit.query_match("tag", pos) {
+        pos = edit.replace_match("TAGGED");
+    }
+    assert(edit.editor.contents().equals_str("tag\nfirst TAGGED\nnext TAGGED\ntag"));
+    assert(edit.emacs_command("widen", bank.ref));
+    assert(edit.query_match("tag", 0usize));
+    assert(edit.editor.selection().anchor == 0usize);
+}
+
+test emacs_macros_and_mark {
+    var bank = RegisterBank.new();
+    var edit = Editing.new("abc");
+    run_shared(edit.ref, bank.ref, "<C-z>");
+    assert(edit.emacs_command("mark-whole-buffer", bank.ref));
+    assert(edit.editor.selected().equals_str("abc"));
+    assert(edit.emacs_command("exchange-point-and-mark", bank.ref));
+    assert(edit.editor.selection().caret == 3usize);
+    run_shared(edit.ref, bank.ref, "<C-g>");
+    assert(edit.emacs_command("kmacro-start-macro", bank.ref));
+    run_shared(edit.ref, bank.ref, "xy");
+    assert(edit.emacs_command("kmacro-end-macro", bank.ref));
+    run_shared(edit.ref, bank.ref, "<C-u>2");
+    assert(edit.emacs_command("kmacro-end-and-call-macro", bank.ref));
+    assert(edit.editor.contents().equals_str("abcxyxyxy"));
+}
+
+test paging_unicode_search {
+    var text = String.new();
+    for _ in 0usize..8191usize {
+        text.push_char('a');
+    }
+    text.push_str("水b\ncd水b");
+    var edit = Editing.new(text.as_str());
+    assert(edit.query_match("水b\ncd", 0usize));
+    assert(edit.editor.selection().anchor == 8191usize);
+    assert(edit.search("水b", true) and edit.editor.selection().caret == 8191usize);
+    assert(edit.preview_search("水b", false) and edit.editor.selection().caret == 8198usize);
+}
+
+test paired_newline_and_indent_backspace {
+    var edit = Editing.new("    {  }");
+    run(edit.ref, "^a<Return>body<Escape>");
+    assert(edit.editor.contents().equals_str("    {\n        body\n    }"));
+    run(edit.ref, "I<BackSpace><Escape>");
+    assert(edit.editor.contents().equals_str("    {\n    body\n    }"));
+}
+
+test lava_motion_and_edit_sequences {
+    var edit = Editing.new("  alpha beta_2 gamma;   \nfn f() {\n    ok();\n}");
+    run(edit.ref, "^wewbge");
+    assert(edit.editor.position().column == 6usize);
+    run(edit.ref, "g_");
+    assert(edit.editor.position().column == 20usize);
+    run(edit.ref, "j0f{%");
+    assert(edit.editor.position().line == 3usize);
+    run(edit.ref, "%");
+    assert(edit.editor.position().line == 1usize);
+    run(edit.ref, "ggwB");
+    assert(edit.editor.position().column == 2usize);
+    run(edit.ref, "2WgE");
+    assert(edit.editor.position().column == 13usize);
+    var quote_edit = Editing.new("msg = \"secret payload\";");
+    run(quote_edit.ref, "0di\"");
+    assert(quote_edit.editor.contents().equals_str("msg = \"\";"));
+    var nested = Editing.new("res = outer(inner(1, 2), 3);");
+    run(nested.ref, "da(");
+    assert(nested.editor.contents().equals_str("res = outer;"));
+}
+
+test lava_visual_endpoints_and_marks {
+    var edit = Editing.new("abcdef");
+    run(edit.ref, "lv2loU");
+    assert(edit.editor.contents().equals_str("aBCDef"));
+    run(edit.ref, "gvu");
+    assert(edit.editor.contents().equals_str("abcdef"));
+    run(edit.ref, "A!<Escape>0gi?<Escape>");
+    assert(edit.editor.contents().equals_str("abcdef!?"));
+    var lines = Editing.new("left\n   right\nnext");
+    run(lines.ref, "gJ");
+    assert(lines.editor.contents().equals_str("left   right\nnext"));
+    run(lines.ref, "2J");
+    assert(lines.editor.contents().equals_str("left   right next"));
+}
+
+test lava_dot_count_and_register_append {
+    var edit = Editing.new("L1\nL2\nL3\nL4\nL5\nL6");
+    run(edit.ref, "2dd.1.");
+    assert(edit.editor.contents().equals_str("L6"));
+    var reg = Editing.new("first\nsecond\nthird\nanchor");
+    run(reg.ref, "\"ayyj\"AyjG\"ap");
+    assert(reg.editor.contents().equals_str("first\nsecond\nthird\nanchor\nfirst\nsecond\nthird"));
+    run(reg.ref, "gggUU");
+    assert(reg.editor.line(0usize).unwrap().equals_str("FIRST"));
+}
+
+test smart_case_and_confirmed_match {
+    var edit = Editing.new("CaT cat CAT");
+    assert(edit.search("cat", false, .ignore_case = true, .selected = 0usize));
+    assert(edit.editor.selection().caret == 0usize);
+    run(edit.ref, "nn");
+    assert(edit.editor.selection().caret == 8usize);
+    assert(edit.query_match("CAT", 0usize, .ignore_case = true));
+    assert(edit.editor.selection().anchor == 8usize);
+    assert(edit.query_match("CAT", 0usize, .ignore_case = true, .smart_case = false));
+    assert(edit.editor.selection().anchor == 0usize);
+}
+
+test align_range_and_indent_objects {
+    var edit = Editing.new("fn run() { -- note\r\nwrong();\r\n   if yes {\r\nno();\r\n}\r\n}");
+    run(edit.ref, "gg=G");
+    assert(edit.editor.contents().equals_str("fn run() { -- note\r\n    wrong();\r\n    if yes {\r\n        no();\r\n    }\r\n}"));
+    run(edit.ref, "4GdaI");
+    assert(edit.editor.contents().equals_str("fn run() { -- note\r\n    wrong();\r\n}"));
+    run(edit.ref, "ggjdii");
+    assert(edit.editor.contents().equals_str("fn run() { -- note\r\n}"));
+}
+
+test counted_objects_and_paragraphs {
+    var edit = Editing.new("one two three\n\n  \nfour");
+    run(edit.ref, "d2aw");
+    assert(edit.editor.contents().equals_str("three\n\n  \nfour"));
+    run(edit.ref, "dap");
+    assert(edit.editor.contents().equals_str("four"));
+    var sample = Editing.new("one-two: three");
+    run(sample.ref, "d3iw");
+    assert(sample.editor.contents().equals_str(": three"));
+}
+
+test visual_paste_register_rules {
+    var edit = Editing.new("abc def ghi");
+    run(edit.ref, "yiwwviwP");
+    assert(edit.editor.contents().equals_str("abc abc ghi"));
+    assert(edit.yank().equals_str("abc"));
+    run(edit.ref, "wviwp");
+    assert(edit.editor.contents().equals_str("abc abc abc"));
+    assert(edit.yank().equals_str("ghi"));
+    var lines = Editing.new("one\ntwo\nthree");
+    run(lines.ref, "yyjVp");
+    assert(lines.editor.contents().equals_str("one\none\nthree"));
+    assert(lines.yank().equals_str("two\n"));
+    var block = Editing.new("abc\ndef");
+    run(block.ref, "ylgg0l<C-v>jP");
+    assert(block.editor.contents().equals_str("aac\ndaf"));
+    assert(block.yank().equals_str("a"));
+}
+
+test viewport_motion_and_register_listing {
+    var edit = Editing.new("one\ntwo\n  three\nfour\nfive\nsix");
+    edit.page_top = 1usize;
+    edit.page_rows = 3usize;
+    run(edit.ref, "L");
+    assert(edit.editor.cursor_line() == 3usize);
+    run(edit.ref, "M");
+    assert(edit.editor.cursor_line() == 2usize and edit.editor.position().column == 2usize);
+    run(edit.ref, "H");
+    assert(edit.editor.cursor_line() == 1usize);
+    var bank = RegisterBank.new();
+    run_shared(edit.ref, bank.ref, "\"ayyjyy");
+    assert(bank.ring_count() == 2usize);
+    assert(bank.ring_text(0usize).unwrap().equals_str("  three\n"));
+    assert(bank.ring_text(1usize).unwrap().equals_str("two\n"));
+    assert(bank.clip_count() == 3usize and bank.clip_name(1usize) == 'a');
+}
+
+test jump_marks_and_page_count {
+    var edit = Editing.new("zero\n  one\ntwo\nthree\n   four\nfive");
+    edit.page_rows = 4usize;
+    run(edit.ref, "2<C-d>");
+    assert(edit.editor.cursor_line() == 4usize and edit.editor.position().column == 3usize);
+    run(edit.ref, "gg");
+    assert(edit.editor.cursor_line() == 0usize);
+    run(edit.ref, "''");
+    assert(edit.editor.cursor_line() == 4usize);
+    run(edit.ref, "vll<Escape>gg`<lt>");
+    assert(edit.editor.position().column == 3usize);
+    run(edit.ref, "`>");
+    assert(edit.editor.position().column == 5usize);
+}
+
+test emacs_kill_yank_pop_and_undo {
+    var edit = Editing.new("FIRST_ENTRY\nSECOND_PART_A\nSECOND_PART_B\nTARGET:");
+    run(edit.ref, "<C-z><C-k><C-n><C-k><C-k><C-k><M-gt><C-y>");
+    assert(edit.editor.contents().as_str().ends_with("TARGET:SECOND_PART_A\nSECOND_PART_B"));
+    run(edit.ref, "<M-y>");
+    assert(edit.editor.contents().as_str().ends_with("TARGET:FIRST_ENTRY"));
+    run(edit.ref, "<M-y><C-u>4!");
+    assert(edit.editor.contents().as_str().ends_with("SECOND_PART_B!!!!"));
+    run(edit.ref, "<C-/>");
+    assert(edit.editor.contents().as_str().ends_with("SECOND_PART_B"));
+}
+
+test exported_visual_text_preserves_caret {
+    var edit = Editing.new("abc\ndef\n水土");
+    run(edit.ref, "vl");
+    let cursor = edit.editor.selection();
+    assert(edit.selection_text().equals_str("ab"));
+    assert(edit.editor.selection().caret == cursor.caret);
+    run(edit.ref, "<Escape>0<C-v>jl");
+    assert(edit.selection_text().equals_str("ab\nde"));
+    run(edit.ref, "<Escape>G0v");
+    assert(edit.selection_text().equals_str("水"));
+    run(edit.ref, "<Escape>ggma");
+    assert(edit.list_marks().contains("  a "));
+}

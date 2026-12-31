@@ -207,3 +207,192 @@ test move_block {
     assert(ed.contents().equals_str("b\nc\na\nd\n") and ed.selected().equals_str("b\nc\n"));
     assert(ed.undo() and not ed.dirty() and ed.selection().caret == 2usize);
 }
+
+test multibyte_selections {
+    var ed = Editor.new("αβ β αβ\nαβ");
+    var state = snips.SnippetSession.new();
+    assert(state.command(ed.ref, "MCSelectAll", "").is_some());
+    assert(state.insert_all(ed.ref, "字"));
+    assert(ed.contents().equals_str("字 β 字\n字"));
+    assert(state.insert_all(ed.ref, "!"));
+    assert(ed.contents().equals_str("字! β 字!\n字!"));
+    assert(ed.undo() and not state.multi_active(ed.ref));
+    assert(not state.insert_all(ed.ref, "?"));
+    assert(ed.contents().equals_str("字 β 字\n字"));
+}
+
+test multicursor_skip {
+    var ed = Editor.new("a a a a");
+    var state = snips.SnippetSession.new();
+    assert(state.command(ed.ref, "MCAddNext", "").is_some());
+    assert(state.command(ed.ref, "MCSkip", "").is_some());
+    assert(state.command(ed.ref, "MCInsert z", "").is_some());
+    assert(ed.contents().equals_str("z a z a"));
+    assert(state.command(ed.ref, "MCClear", "").is_some() and not state.multi_active(ed.ref));
+    assert(ed.undo() and not ed.dirty());
+}
+
+test cursor_columns {
+    var ed = Editor.new("ab\n中\n1234");
+    let _ = ed.move_to(2usize, false);
+    var state = snips.SnippetSession.new();
+    assert(state.command(ed.ref, "MCAddDown", "").is_some());
+    assert(state.command(ed.ref, "MCAddDown", "").is_some());
+    assert(state.insert_all(ed.ref, "!"));
+    assert(ed.contents().equals_str("ab!\n中!\n12!34"));
+}
+
+test snippet_stops {
+    var ed = Editor.new("  def\r\n");
+    let _ = ed.move_to(5usize, false);
+    var state = snips.SnippetSession.new();
+    assert(state.command(ed.ref, "SnippetExpand", "test.py").is_some());
+    assert(ed.selected().equals_str("name"));
+    assert(change.splice(ed.ref, ed.selection(), "你好"));
+    let _ = state.jump(ed.ref, false);
+    assert(ed.selected().equals_str("args"));
+    let _ = state.jump(ed.ref, true);
+    assert(ed.selected().equals_str("你好"));
+    assert(ed.undo() and ed.undo());
+    assert(state.jump(ed.ref, false).equals_str("No active snippet"));
+}
+
+test filename_completion {
+    var ed = Editor.new("open(\"./com");
+    ed.navigate(.last);
+    let items = words.complete_for(ed.ref, "demos/copper/lava_tools/src/lib.fl");
+    var found = false;
+    for name in items {
+        if name.equals_str("commands.fl") {
+            found = true;
+        }
+    }
+    assert(found);
+    assert(words.accept_for(ed.ref, "commands.fl", "demos/copper/lava_tools/src/lib.fl"));
+    assert(ed.contents().equals_str("open(\"./commands.fl"));
+    var parent = Editor.new("../package.f");
+    parent.navigate(.last);
+    let files = words.complete_for(parent.ref, "demos/copper/lava_tools/src/lib.fl");
+    assert(files.len() == 1usize and files[0usize].equals_str("package.fl"));
+    assert(words.accept_for(parent.ref, "package.fl", "demos/copper/lava_tools/src/lib.fl"));
+    assert(parent.contents().equals_str("../package.fl"));
+}
+
+test keyword_completion {
+    var ed = Editor.new("retu");
+    ed.navigate(.last);
+    let options = words.complete_for(ed.ref, "lib.rs");
+    assert(options.len() == 1usize and options[0usize].equals_str("return"));
+}
+
+test comments_by_mode {
+    var state = snips.SnippetSession.new();
+    var rust = Editor.new("   a\r\n     b\r\n");
+    rust.select_all();
+    assert(state.command(rust.ref, "Comment", "one.rs").is_some());
+    assert(rust.contents().equals_str("   // a\r\n   //   b\r\n"));
+    assert(state.command(rust.ref, "Comment", "one.rs").is_some());
+    assert(rust.contents().equals_str("   a\r\n     b\r\n"));
+    var html = Editor.new("   Title ");
+    assert(state.command(html.ref, "comment-toggle-block", "index.html").is_some());
+    assert(html.contents().equals_str("   <!-- Title --> "));
+    assert(state.command(html.ref, "comment-toggle-block", "index.html").is_some());
+    assert(html.contents().equals_str("   Title "));
+    var region = Editor.new("a(b + c)");
+    let _ = region.select(2usize, 7usize);
+    assert(state.command(region.ref, "comment-toggle-block-visual", "main.c").is_some());
+    assert(region.contents().equals_str("a(/* b + c */)"));
+    assert(state.command(region.ref, "comment-toggle-block-visual", "main.c").is_some());
+    assert(region.contents().equals_str("a(b + c)"));
+    var py = Editor.new("    pass");
+    assert(state.command(py.ref, "comment-toggle-block", "main.py").is_some());
+    assert(py.contents().equals_str("    # pass"));
+}
+
+test heading_tasks {
+    var ed = Editor.new("# Heading\ntext\n- [ ] item\n~~~\n# sample\n~~~\n");
+    let _ = ed.move_to(11usize, false);
+    assert(command(ed.ref, "org-todo").unwrap().equals_str("TODO"));
+    assert(ed.line(0usize).unwrap().equals_str("# TODO Heading"));
+    assert(command(ed.ref, "org-todo").unwrap().equals_str("DONE"));
+    assert(ed.line(0usize).unwrap().equals_str("# DONE Heading"));
+    assert(command(ed.ref, "org-todo").unwrap().equals_str("NONE"));
+    assert(ed.line(0usize).unwrap().equals_str("# Heading"));
+    let _ = ed.move_to(ed.line_start(2usize).unwrap(), false);
+    assert(command(ed.ref, "org-todo").unwrap().equals_str("DONE"));
+    assert(ed.line(2usize).unwrap().equals_str("- [x] item"));
+    let _ = ed.move_to(ed.line_start(4usize).unwrap(), false);
+    assert(command(ed.ref, "org-todo").unwrap().equals_str("Inside code block"));
+    assert(index.outline(ed.ref, false).names.len() == 1usize);
+}
+
+test jump_columns {
+    var ed = Editor.new("   pub pure fn 加法(x:i32) -> i32 {\n -- 中文 TODO: test\n /*\n fn omit()\n */\n");
+    let symbols = index.outline(ed.ref, false);
+    assert(symbols.lines.len() == 1usize and symbols.columns[0usize].* == 15usize);
+    let tasks = index.outline(ed.ref, true);
+    assert(tasks.columns[0usize].* == 11usize);
+    assert(command(ed.ref, "todo-next").is_some());
+    assert(ed.selection().caret == ed.line_start(1usize).unwrap() + 11usize);
+    let diagnostics = index.trouble(ed.ref);
+    assert(diagnostics.names.len() == diagnostics.columns.len());
+    assert(diagnostics.columns[0usize].* == 36usize);
+}
+
+test local_code_help {
+    var ed = Editor.new("fn testfun(x:i32) -> i32 {\n}\nlet a = testfun(nested(1), ");
+    ed.navigate(.last);
+    assert(command(ed.ref, "cmp-signature-help").unwrap().equals_str("fn testfun(x:i32) -> i32"));
+    let _ = ed.move_to(3usize, false);
+    assert(command(ed.ref, "TSInspect").unwrap().contains("declaration"));
+    assert(command(ed.ref, "illuminate-next-ref").is_some());
+    assert(ed.cursor_line() == 2usize);
+    assert(command(ed.ref, "illuminate-prev-ref").is_some() and ed.selection().caret == 3usize);
+}
+
+test all_snippet_templates {
+    for path in "a.fl a.ns a.rs a.py a.ts a.c a.go a.sh a.md".split_ascii_whitespace() {
+        let keys = snips.snippets(path);
+        assert(keys.len() > 3usize);
+        for key in keys {
+            var state = snips.SnippetSession.new();
+            var ed = Editor.new("");
+            let cmd = std.fmt.format("Snippet {}", key.as_str());
+            assert(state.command(ed.ref, cmd.as_str(), path).is_some() and state.active());
+            assert(not ed.contents().contains("|"));
+            assert(ed.undo() and not ed.dirty());
+        }
+    }
+}
+
+test blank_comments {
+    var state = snips.SnippetSession.new();
+    var ed = Editor.new("   \r\nnext");
+    assert(state.command(ed.ref, "Comment", "a.py").is_some());
+    assert(ed.contents().equals_str("   # \r\nnext"));
+    assert(ed.selection().caret == 5usize);
+    assert(state.command(ed.ref, "Comment", "a.py").is_some());
+    assert(ed.contents().equals_str("   \r\nnext"));
+}
+
+test collapse_adjacent_ranges {
+    var state = snips.SnippetSession.new();
+    var ed = Editor.new("______");
+    let _ = ed.select(2usize, 4usize);
+    assert(state.command(ed.ref, "MCSelectAll", "").is_some());
+    assert(state.cursor_count(ed.ref) == 3usize);
+    assert(state.cursor(ed.ref, 2usize).unwrap().start() == 4usize);
+    assert(state.insert_all(ed.ref, "") and state.cursor_count(ed.ref) == 1usize);
+    assert(state.insert_all(ed.ref, "one") and ed.contents().equals_str("one"));
+    assert(ed.undo() and ed.undo() and not ed.dirty());
+}
+
+test stale_snippet_cursor {
+    var state = snips.SnippetSession.new();
+    var ed = Editor.new("def");
+    ed.navigate(.last);
+    assert(state.command(ed.ref, "SnippetExpand", "test.py").is_some());
+    let _ = ed.move_to(0usize, false);
+    assert(state.jump(ed.ref, false).equals_str("No active snippet"));
+    assert(not state.active() and ed.selection().caret == 0usize);
+}

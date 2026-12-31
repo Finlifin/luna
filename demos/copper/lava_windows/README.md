@@ -3,7 +3,8 @@
 `lava_windows` owns local buffers, jumps and tab layouts for the Copper editor.
 The application chooses the workspace root, handles input, and tracks visual
 scroll offsets by pane ID. Each buffer owns a single `lava_edit.Editing` so
-different panes can share text and its revision history.
+different panes can share text and its revision history. Snippet fields also
+belong to their buffer, so jumping between documents keeps sessions separate.
 
 ## Layout
 
@@ -13,23 +14,46 @@ reserves one cell for a divider whenever there is room. A pane can have zero
 width or height on a tiny terminal. Rendering should clip to its rectangle.
 
 - `split(true)` opens a pane on the right. `split(false)` opens one below.
-  The new pane receives focus. `focus` accepts h, j, k, l and w.
+  The new pane receives focus. `focus` accepts h, j, k and l for geometric
+  movement, w and W for cycling, and p for the previous pane in this tab.
 - `begin_drag(x, y)` captures the divider hit in the latest layout.
   Use `drag(x, y)` until `end_drag()`. `adjust(delta)` changes the active
   child's share in percentage points. `balance()` restores 50/50 splits.
 - Tabs keep their own trees. `close_pane()` and `close_tab()` refuse to
   remove the last pane and tab respectively. Neither discards a buffer.
+  `tab_only()` keeps all splits in the current tab. `move_tab(i)` moves
+  that tab to a zero-based index, clamped to the last available position.
 - Pane IDs stay stable. Buffer indices are dense and change on removal.
   Obtain a new layout after closing a buffer. Reacquire borrowed buffer
   handles after operations that can invalidate workspace storage.
 - `switch_to` automatically remembers the previous buffer and byte offset.
-  Call `remember()` before a same-buffer jump. Saved cursor positions are
-  byte offsets, not edit-tracking markers. Stale offsets outside the text
+  Call `remember()` before a same-buffer jump. Saved cursor positions use
+  fixed byte offsets. Stale offsets outside the text
   or inside a UTF-8 sequence fall back to the end of the document.
+
+## Buffers and sessions
+
+`titles()` and `tab_names()` use short labels with suffixes such as
+`notes<2>` for name collisions. `names()` keeps full paths for commands.
+`scratch("*Help*", text)` refreshes an existing unmodified help page.
+Pages named with surrounding asterisks follow this rule. `cycle_buffer`
+skips these pages unless they contain unsaved edits. `previous_buffer()`
+switches to the last ordinary buffer. `close_buffer_at(i, force)` updates
+all tabs and jump histories after removing a buffer.
+
+`snapshot(mapping)` records tabs, focus, split proportions, and selections.
+Each mapping entry translates a dense buffer index to a file index in the
+saved session. `restore(snapshot, mapping)` takes the reverse mapping and
+allocates fresh pane IDs. Use `usize.MAX` for a missing file or excluded
+buffer. Affected panes show the current buffer instead. Restore validates
+the full tree before replacing any live layouts. The snapshot omits text,
+revision history, snippet state, and application-owned viewport offsets.
 
 ## Files
 
 `open(path)` accepts regular UTF-8 files up to 64 MiB by reported size.
+File paths receive lexical normalization before lookup and writing.
+Supply paths relative to a consistent root or pass absolute paths.
 A missing path creates an in-memory buffer. Opening a file never writes
 it. Explicit saves follow Lava's logical-line model, including the final
 terminator for files originally lacking one. A file containing CRLF is
@@ -40,9 +64,15 @@ buffers.
 destination. Regular saves check the previously read contents with a
 64-bit fingerprint and reject overwriting a different existing file.
 `save_force` bypasses those two checks. Both reject a destination held by
-another open buffer under the same path string, symbolic links, and
+another open buffer under the same normalized path, symbolic links, and
 replacement of hard-linked files. Only successful saves mark revisions
 clean. `close_buffer(false)` preserves dirty buffers.
+
+`save_all(force)` writes dirty named files in buffer order. It leaves
+scratch buffers untouched and returns the number of written files on
+success. The first error stops the operation and earlier writes remain
+on disk. `reload(force)` rereads the active file. Without force it
+rejects dirty buffers. A failed read leaves edits intact in either mode.
 
 New files use exclusive creation. Existing files are replaced by renaming
 a flushed and closed sibling file. Replacement requests the old rwx mode,

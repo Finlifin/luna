@@ -1,0 +1,157 @@
+use editing.Editing;
+use silver_editor.Selection;
+use std.prelude.*;
+use typing.leading;
+
+fn columns(line: str) -> usize {
+    var col = 0usize;
+    var chars = leading(line).chars();
+    while chars.next() is c? do {
+        col += if c == '\t' { 4usize - col % 4usize } else { 1usize }
+    }
+    col
+}
+
+fn opens_block(line: str) -> bool {
+    let stop = line.find("//").unwrap_or(line.byte_length()).min(line.find("--").unwrap_or(line.byte_length()));
+    let code = line.slice(0u64, stop).unwrap().trim_end();
+    code.ends_with("{") or code.ends_with("(") or code.ends_with("[") or code.ends_with(":")
+}
+
+impl:lines Editing {
+    fn blank(*self, row: usize) -> bool = self.editor.line(row).unwrap().as_str().trim().is_empty();
+
+    fn paragraph(*self, row: usize, around: bool, n: usize) -> Selection {
+        let last = self.editor.line_count() - 1usize;
+        let blank = self.blank(row);
+        var a = row;
+        var b = row;
+        while a > 0usize and self.blank(a - 1usize) == blank {
+            a -= 1usize;
+        }
+        for i in 0usize..n {
+            break while b == last;
+            if i != 0usize {
+                b += 1usize;
+            }
+            let kind = self.blank(b);
+            while b < last and self.blank(b + 1usize) == kind {
+                b += 1usize;
+            }
+        }
+        if around {
+            if b < last and self.blank(b + 1usize) != blank {
+                while b < last and self.blank(b + 1usize) != blank {
+                    b += 1usize;
+                }
+            } else if not blank {
+                while a > 0usize and self.blank(a - 1usize) {
+                    a -= 1usize;
+                }
+            }
+        }
+        self.line_span(a, b)
+    }
+
+    fn indentation(*self, row: usize) -> usize = columns(self.editor.line(row).unwrap().as_str());
+
+    fn indent_block(*self, row: usize, around: bool, strict: bool, n: usize) -> Selection {
+        let last = self.editor.line_count() - 1usize;
+        var a = row;
+        var b = row;
+        var depth = self.indentation(row);
+        for _ in 0usize..n {
+            if depth == 0usize {
+                if strict {
+                    return self.line_span(0usize, last);
+                }
+                return self.paragraph(row, false, 1usize);
+            }
+            var before = a;
+            var after = b;
+            while before > 0usize {
+                before -= 1usize;
+                if self.blank(before) {
+                    break while strict and not around;
+                    continue;
+                }
+                break while self.indentation(before) < depth;
+                a = before;
+            }
+            while after < last {
+                after += 1usize;
+                if self.blank(after) {
+                    break while strict and not around;
+                    continue;
+                }
+                break while self.indentation(after) < depth;
+                b = after;
+            }
+            let up = if before < a { self.indentation(before) } else { 0usize }
+            let down = if after > b { self.indentation(after) } else { 0usize }
+            depth = up.max(down);
+        }
+        if around {
+            if a > 0usize and not self.blank(a - 1usize) {
+                a -= 1usize;
+            }
+            if strict and b < last and not self.blank(b + 1usize) {
+                b += 1usize;
+            }
+        }
+        self.line_span(a, b)
+    }
+
+    -- Build one replacement, preserving line endings and undo granularity.
+    fn align_range(*self) {
+        let area = self.editor.whole_lines();
+        let row = self.editor.position_at(area.start()).unwrap().line;
+        var previous = row;
+        var depth = 0usize;
+        while previous > 0usize {
+            previous -= 1usize;
+            let text = self.editor.line(previous).unwrap();
+            let line = text.as_str();
+            continue while line.trim().is_empty();
+            depth = columns(line);
+            if opens_block(line) {
+                depth += 4usize;
+            }
+            break;
+        }
+        let source = self.editor.slice(area.start(), area.end()).unwrap();
+        let text = source.as_str();
+        var pos = 0u64;
+        var out = String.new();
+        while pos < text.byte_length() {
+            let rest = text.slice(pos, text.byte_length()).unwrap();
+            let end = rest.find("\n").unwrap_or(rest.byte_length());
+            let line = rest.slice(0u64, end).unwrap();
+            let value = line.trim_start();
+            if not value.is_empty() {
+                if value.starts_with("}") or value.starts_with(")") or value.starts_with("]") {
+                    depth = depth.saturating_sub(4usize);
+                }
+                for _ in 0usize..depth {
+                    out.push_char(' ');
+                }
+                out.push_str(value);
+                if opens_block(value) {
+                    depth += 4usize;
+                }
+            } else if line.ends_with("\r") {
+                out.push_char('\r');
+            }
+            if end < rest.byte_length() {
+                out.push_char('\n');
+            }
+            pos += end + 1u64;
+        }
+        if out.as_str() != text {
+            let _ = self.editor.select(area.start(), area.end());
+            self.put(out.as_str());
+        }
+        self.go(area.start());
+        self.first_nonblank();
+    }
+}

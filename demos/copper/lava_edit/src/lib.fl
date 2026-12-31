@@ -1,3 +1,8 @@
+mod indent;
+mod pairs;
+mod words;
+mod emacs;
+mod search;
 mod vim;
 mod dispatch;
 mod actions;

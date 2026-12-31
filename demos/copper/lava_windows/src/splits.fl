@@ -110,6 +110,7 @@ struct Tab {
     nodes: Vec<Node>,
     focused: usize = 0usize,
     captured: ?usize = null,
+    prior: ?usize = null,
 }
 
 fn outside(center: usize, lo: usize, hi: usize) -> usize {
@@ -129,7 +130,10 @@ fn score(src: Rect, other: Rect, direction: char) -> ?usize {
         direction == 'k' and other.bottom() <= src.y => src.y - other.bottom(),
         else => return null,
     }
-    gap.saturating_add(cross.saturating_mul(4usize))
+    let cx = other.x.saturating_add(other.w / 2usize);
+    let cy = other.y.saturating_add(other.h / 2usize);
+    let distance = (x.max(cx) - x.min(cx)).saturating_add(y.max(cy) - y.min(cy));
+    gap.saturating_add(cross.saturating_mul(4usize)).saturating_mul(100usize).saturating_add(distance)
 }
 
 impl Tab {
@@ -159,7 +163,7 @@ impl Tab {
     }
 
     fn panes(*self) -> Vec<Pane> {
-        var out = Vec<Pane>.new();
+        var out = Vec<Pane>.with_capacity(self.nodes.len() / 2usize + 1usize);
         for i in 0usize..self.nodes.len() {
             let item = self.nodes[i].*;
             let .leaf(v) = item.kind else { continue; }
@@ -181,6 +185,7 @@ impl Tab {
         self.nodes[pos].kind.* = Kind.branch(Split { vertical: vertical });
         std.panic.assert(self.nodes.insert(pos + 1usize, node));
         std.panic.assert(self.nodes.insert(pos + 2usize, Node.leaf(fresh)));
+        self.prior.* = node.view().id;
         self.focused.* = pos + 2usize;
         self.captured.* = null;
     }
@@ -204,6 +209,7 @@ impl Tab {
         self.nodes.clear();
         self.nodes.push(Node.leaf(view));
         self.focused.* = 0usize;
+        self.prior.* = null;
         self.captured.* = null;
     }
 
@@ -224,7 +230,8 @@ impl Tab {
     fn activate(*self, id: usize) {
         for i in 0usize..self.nodes.len() {
             let .leaf(v) = self.nodes[i].kind.* else { continue; }
-            if v.id == id {
+            if v.id == id and self.focused.* != i {
+                self.prior.* = self.current().id;
                 self.focused.* = i;
                 return;
             }
@@ -232,20 +239,30 @@ impl Tab {
     }
 
     fn focus(*self, direction: char) {
+        if direction == 'p' {
+            if self.prior.* is id? do {
+                self.activate(id);
+            }
+            return;
+        }
         let current = self.focused.*;
+        let last = self.current().id;
         let bounds = self.nodes[current].bounds.rect.*;
         var best: ?usize = null;
         for step in 1usize..self.nodes.len() {
-            let i = (current + step) % self.nodes.len();
+            let delta = if direction == 'W' { self.nodes.len() - step } else { step }
+            let i = (current + delta) % self.nodes.len();
             let n = self.nodes[i].*;
             let .leaf(_) = n.kind else { continue; }
-            if direction == 'w' {
+            if direction == 'w' or direction == 'W' {
+                self.prior.* = last;
                 self.focused.* = i;
                 return;
             }
             let cost? = score(bounds, n.bounds.rect, direction) else { continue; }
             if cost < best.unwrap_or(usize.MAX) {
                 best = cost;
+                self.prior.* = last;
                 self.focused.* = i;
             }
         }
@@ -291,5 +308,85 @@ impl Tab {
 
     fn end_drag(*self) {
         self.captured.* = null;
+    }
+
+    -- Sessions store the layout in preorder. Allocate fresh pane ids on
+    -- restore so views cannot inherit stale UI state from an earlier pane.
+    fn encode(*self, out: *Vec<usize>, mapping: *Vec<usize>) {
+        out.push(self.nodes.len());
+        out.push(self.focused.*);
+        for i in 0usize..self.nodes.len() {
+            self.nodes[i].kind.* match {
+                .branch(s) => {
+                    out.push(if s.vertical { 1usize } else { 2usize });
+                    out.push(s.ratio);
+                },
+                .leaf(v) => {
+                    out.push(0usize);
+                    out.push(mapping.get(v.buffer).unwrap_or(usize.MAX));
+                    if v.selection is sel? do {
+                        out.push(sel.anchor);
+                        out.push(sel.caret);
+                    } else {
+                        out.push(usize.MAX);
+                        out.push(usize.MAX);
+                    }
+                },
+            }
+        }
+    }
+}
+
+struct Decoder {
+    index: usize = 0usize,
+    next_id: usize,
+    fallback: usize,
+    buffer_count: usize,
+}
+
+impl Decoder {
+    fn take(*self, data: *Vec<usize>) -> ?usize {
+        let n? = data.get(self.index.*) else { return null; }
+        self.index.* += 1usize;
+        n
+    }
+
+    fn tab(*self, data: *Vec<usize>, mapping: *Vec<usize>) -> ?Tab {
+        let n? = self.take(data) else { return null; }
+        let focused? = self.take(data) else { return null; }
+        return null while n % 2usize == 0usize or focused >= n or n > (data.len() - self.index.*) / 2usize;
+        var nodes = Vec<Node>.new();
+        -- Each branch consumes a pending slot and creates two child slots.
+        -- Reject both an unfinished tree and extra roots.
+        var slots = 1usize;
+        for i in 0usize..n {
+            return null while slots == 0usize;
+            let tag? = self.take(data) else { return null; }
+            let param? = self.take(data) else { return null; }
+            if tag == 0usize {
+                slots -= 1usize;
+                let anchor? = self.take(data) else { return null; }
+                let caret? = self.take(data) else { return null; }
+                return null while self.next_id.* == usize.MAX;
+                var view = View { id: self.next_id.*, buffer: self.fallback.* }
+                self.next_id.* += 1usize;
+                if mapping.get(param) is idx? do {
+                    if idx < self.buffer_count.* {
+                        view.buffer = idx;
+                        if anchor != usize.MAX and caret != usize.MAX {
+                            view.selection = Selection { anchor: anchor, caret: caret }
+                        }
+                    }
+                }
+                nodes.push(Node.leaf(view));
+            } else {
+                return null while tag > 2usize or param < 150usize or param > 850usize or i == focused;
+                slots += 1usize;
+                let s = Split { vertical: tag == 1usize, ratio: param }
+                nodes.push(Node { kind: Kind.branch(s), bounds: Bounds { rect: Rect.new(0usize, 0usize, 0usize, 0usize) } });
+            }
+        }
+        return null while slots != 0usize;
+        Tab { nodes: nodes, focused: focused }
     }
 }

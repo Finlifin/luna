@@ -1,7 +1,6 @@
 use editing.{Editing, Mode}
-use objects.{at, enclosed, find_on_line, search_at, word, word_target}
+use objects.{at, find_on_line, word}
 use silver_editor.{Move, Selection, cluster_end}
-use state.{Op}
 use std.prelude.*;
 
 impl:navigation Editing {
@@ -43,14 +42,15 @@ impl:navigation Editing {
     }
 
     fn match_pair(*self) -> bool {
-        let all = self.editor.contents();
+        let all = self.editor.line(self.editor.cursor_line()).unwrap();
         let text = all.as_str();
-        var i = self.caret();
+        let base = self.start();
+        var i = self.caret() - base;
         while at(text, i) is c? do {
             break while c == '\n';
             if c == '(' or c == ')' or c == '{' or c == '}' or c == '[' or c == ']' {
-                let span? = enclosed(text, i, c, true, 1usize) else { return false; }
-                self.go(if span.start() == i { span.end() - 1usize } else { span.start() });
+                let span? = self.pair_span(base + i, c, true, 1usize) else { return false; }
+                self.go(if span.start() == base + i { span.end() - 1usize } else { span.start() });
                 return true;
             }
             i = cluster_end(text, i);
@@ -63,45 +63,16 @@ impl:navigation Editing {
         if key == 'w' or key == 'W' {
             let line = self.editor.line(row).unwrap();
             let base = self.start();
-            let span? = word(line.as_str(), self.caret() - base, key == 'W', around) else { return null; }
+            let span? = word(line.as_str(), self.caret() - base, key == 'W', around, n) else { return null; }
             return Selection { anchor: span.anchor + base, caret: span.caret + base }
         }
         if key == 'p' {
-            var head = row;
-            var tail = row;
-            while head > 0usize and not self.editor.line(head - 1usize).unwrap().is_empty() {
-                head -= 1usize;
-            }
-            while tail < self.editor.line_count() and not self.editor.line(tail).unwrap().is_empty() {
-                tail += 1usize;
-            }
-            while around and tail < self.editor.line_count() and self.editor.line(tail).unwrap().is_empty() {
-                tail += 1usize;
-            }
-            return Selection { anchor: self.editor.line_start(head).unwrap(), caret: self.editor.line_start(tail).unwrap_or(self.editor.byte_len()) }
+            return self.paragraph(row, around, n);
         }
-        enclosed(self.editor.contents().as_str(), self.caret(), key, around, n)
-    }
-
-    pub fn search(*self, query: str, backward: bool) -> bool
-    where
-        outcomes self.changes() and read(query)
-    {
-        self.query.* = String.from_str(query);
-        self.backwards.* = backward;
-        self.find_again(false)
-    }
-
-    fn find_again(*self, reverse: bool) -> bool = self.preview_search(self.query.as_str(), self.backwards.* != reverse);
-
-    pub fn preview_search(*self, query: str, backward: bool) -> bool
-    where
-        outcomes modify(self.editor) and read(query) and heap_effect()
-    {
-        let all = self.editor.contents();
-        let hit? = search_at(all.as_str(), query, self.caret(), backward) else { return false; }
-        self.go(hit);
-        true
+        if key == 'i' or key == 'I' {
+            return self.indent_block(row, around, key == 'I', n);
+        }
+        self.pair_span(self.caret(), key, around, n)
     }
 
     fn find_char(*self, target: char, kind: char, n: usize) -> bool {
@@ -133,17 +104,37 @@ impl:navigation Editing {
             self.block_end.* = self.mode.* == Mode.visual_block;
             return true;
         }
-        if key == 'w' or key == 'W' or key == 'e' or key == 'E' {
-            let all = self.editor.contents();
-            let text = all.as_str();
-            var pos = self.caret();
-            for i in 0usize..n {
-                let change_word = self.op.* == Op.change and i + 1usize == n and (key == 'w' or key == 'W');
-                let next = word_target(text, pos, key, change_word);
-                break while pos == next;
+        if key == 'H' or key == 'M' or key == 'L' {
+            let top = self.page_top.*.min(last);
+            let bottom = (top + self.page_rows.*.max(1usize) - 1usize).min(last);
+            let target = key match {
+                'H' => (top + n - 1usize).min(bottom),
+                'L' => bottom.saturating_sub(n - 1usize).max(top),
+                _ => (top + bottom) / 2usize,
+            }
+            self.go(self.editor.line_start(target).unwrap());
+            self.first_nonblank();
+            return true;
+        }
+        if key == '_' {
+            let dest = (row + n - 1usize).min(last);
+            let line = self.editor.line(dest).unwrap();
+            let text = line.as_str().trim_end();
+            var pos = 0usize;
+            while pos < text.len() {
+                let next = cluster_end(text, pos);
+                break while next == text.len();
                 pos = next;
             }
-            self.go(pos);
+            self.go(self.editor.line_start(dest).unwrap() + pos);
+            return true;
+        }
+        if key == 'w' or key == 'W' or key == 'e' or key == 'E' {
+            self.forward_words(key, n);
+            return true;
+        }
+        if key == 'b' or key == 'B' {
+            self.backward_words(key == 'B', false, n);
             return true;
         }
         for _ in 0usize..n {
@@ -161,29 +152,10 @@ impl:navigation Editing {
                 'k' => self.step(.up),
                 '0' => self.step(.home),
                 '^' => self.first_nonblank(),
-                'b' => {
-                    if self.caret() == self.start() and self.editor.cursor_line() > 0usize {
-                        self.step(.left);
-                    }
-                    self.step(.word_left);
-                },
-                'B' => {
-                    let all = self.editor.contents();
-                    var pos = 0usize;
-                    var previous = 0usize;
-                    var space = true;
-                    while pos < before {
-                        let ch = at(all.as_str(), pos).unwrap();
-                        if space and not ch.is_whitespace() {
-                            previous = pos;
-                        }
-                        space = ch.is_whitespace();
-                        pos = cluster_end(all.as_str(), pos);
-                    }
-                    self.go(previous);
-                },
                 '%' => return self.match_pair(),
-                'n' or 'N' => return self.find_again(key == 'N'),
+                'n' or 'N' => {
+                    return false while not self.find_again(key == 'N');
+                },
                 '{' or '}' => {
                     let up = key == '{';
                     var empty = self.editor.line(self.editor.cursor_line()).unwrap().is_empty();

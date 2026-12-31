@@ -7,7 +7,6 @@ use std.prelude.*;
 use structure.treesj;
 use surround.surround;
 use tokens.{dial, occurrences}
-use words.snippet;
 
 fn modify_lines(ed: *Editor, action: LineEdit) -> String {
     ed.edit_lines(action)! {
@@ -16,9 +15,9 @@ fn modify_lines(ed: *Editor, action: LineEdit) -> String {
     String.from_str("Lines edited")
 }
 
-pub fn command(ed: *Editor, command: str) -> ?String
+fn dispatch(ed: *Editor, command: str, path: str) -> ?String
 where
-    outcomes ed.edit_effect() and io_effect() and kill(ed.display_buffer()) and read(command)
+    outcomes ed.edit_effect() and io_effect() and kill(ed.display_buffer()) and read(command, path)
 {
     if substitute(ed, command) is msg? do {
         return msg;
@@ -28,8 +27,11 @@ where
     }
     let (cmd, arg) = command.split_once(" ").unwrap_or((command, ""));
     cmd match {
+        "illuminate-next-ref" or "illuminate-prev-ref" => tokens.reference(ed, cmd == "illuminate-prev-ref"),
+        "org-todo" => index.org(ed),
+        "TSInspect" or "TSNode" => index.inspect(ed, path),
+        "cmp-signature-help" => index.signature(ed),
         "DialIncrement" or "DialDecrement" => dial(ed, cmd == "DialDecrement"),
-        "MCSkip" => occurrences(ed, true, ""),
         "MCReplaceAll" => occurrences(ed, false, arg),
         "MoveLineUp" or "MoveLineDown" => move_lines(ed, cmd == "MoveLineUp"),
         "DiffNextHunk" or "DiffPrevHunk" => hunk(ed, cmd == "DiffPrevHunk"),
@@ -37,13 +39,21 @@ where
         "sort" or "sort!" or "trim" => lines(ed, cmd),
         "Indent" or ">" => modify_lines(ed, .indent),
         "Outdent" or "<" => modify_lines(ed, .outdent),
-        "Comment" or "comment-toggle-line" or "comment-toggle-visual" => modify_lines(ed, .toggle_comment),
+        "Comment" or "comment-toggle-line" or "comment-toggle-visual" => comment.toggle(ed, path, false),
+        "comment-toggle-block" or "comment-toggle-block-visual" => comment.toggle(ed, path, true),
         "Duplicate" => modify_lines(ed, .duplicate),
-        "Surround" or "SurroundDelete" or "SurroundChange" => surround(ed, cmd, arg),
-        "Snippet" or "SnippetExpand" or "snippet-expand-or-jump" => snippet(ed, arg),
+        "Surround" or "surround-line" or "SurroundDelete" or "SurroundChange" => surround(ed, cmd, arg),
         "todo-next" or "todo-prev" => outline(ed, true).jump(ed, cmd == "todo-prev"),
         "aerial-next-symbol" or "aerial-prev-symbol" => outline(ed, false).jump(ed, cmd == "aerial-prev-symbol"),
         "trouble-next" or "trouble-prev" => trouble(ed).jump(ed, cmd == "trouble-prev"),
         _ => null,
     }
+}
+
+pub fn command(ed: *Editor, line: str) -> ?String
+where
+    outcomes ed.edit_effect() and io_effect() and kill(ed.display_buffer()) and read(line)
+{
+    var session = snips.SnippetSession.new();
+    session.command(ed, line, "")
 }

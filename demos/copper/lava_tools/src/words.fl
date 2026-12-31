@@ -1,4 +1,5 @@
 use change.{interval, splice}
+use language.{keywords, mode}
 use silver_editor.{Editor, Selection}
 use std.prelude.*;
 
@@ -78,50 +79,92 @@ where
     splice(ed, span, candidate)
 }
 
--- Flurry snippets use a single insertion point, inheriting the indentation
--- of their line. No marker is ever stored in the document.
-fn template_for(trigger: str) -> ?str =
-    trigger match {
-        "fn" => "fn |name() -> void {\n    \n}",
-        "main" => "pub fn main() -> i32 {\n    |0i32\n}",
-        "struct" => "struct |Name {\n    \n}",
-        "test" => "test |name {\n    \n}",
-        "if" => "if |condition {\n    \n}",
-        "for" => "for i in 0usize..|count {\n    \n}",
-        "while" => "while |condition {\n    \n}",
-        "match" => "|value match {\n    _ => {},\n}",
-        "todo" => "-- TODO: |",
-        _ => null,
-    }
-
-fn snippet(ed: *Editor, name: str) -> String {
-    let row = ed.cursor_line();
-    let first = ed.line_start(row).unwrap();
-    let source = ed.line(row).unwrap();
-    let line = source.as_str();
-    var span = prefix_span(ed);
-    let word = interval(line, span.start() - first, span.end() - first);
-    let trigger = if name.is_empty() { word } else { name }
-    let body? = template_for(trigger) else { return String.from_str("Unknown snippet"); }
-    if word != trigger {
-        span = ed.selection();
-    }
-    let indent = interval(line, 0usize, line.len() - line.trim_ascii_start().len());
-    var text = String.new();
-    var caret = span.start();
-    for ch in body.chars() {
-        ch match {
-            '|' => {
-                caret += text.len();
-            },
-            '\n' => {
-                text.push_str(ed.line_ending());
-                text.push_str(indent);
-            },
-            _ => text.push_char(ch),
+pub fn complete_for(ed: *Editor, path: str) -> Vec<String> {
+    if path_prefix(ed, path) is context? do {
+        if paths(context.ref) is matches_path? do {
+            return matches_path;
         }
     }
-    return String.from_str("Edit failed") while not splice(ed, span, text.as_str());
-    let _ = ed.move_to(caret, false);
-    std.fmt.format("Snippet {}", trigger)
+    var result = complete(ed);
+    let row = ed.cursor_line();
+    let source = ed.line(row).unwrap();
+    let base = ed.line_start(row).unwrap();
+    let span = prefix_span(ed);
+    let prefix = interval(source.as_str(), span.start() - base, span.end() - base);
+    if not prefix.is_empty() {
+        for key in snips.snippets(path) {
+            break while result.len() >= 100usize;
+            add(result.ref, key.as_str(), prefix);
+        }
+    }
+    for value in keywords(mode(path)).split_ascii_whitespace() {
+        break while result.len() >= 100usize;
+        add(result.ref, value, prefix);
+    }
+    result
+}
+
+pub fn accept_for(ed: *Editor, candidate: str, path: str) -> bool
+where
+    outcomes ed.edit_effect() and read(candidate, path)
+{
+    if path_prefix(ed, path) is context? do {
+        if candidate.starts_with(context.leaf.as_str()) and candidate.len() > context.leaf.len() {
+            return splice(ed, context.span, candidate);
+        }
+    }
+    accept(ed, candidate)
+}
+
+struct PathPrefix {
+    path: String,
+    leaf: String,
+    span: Selection,
+}
+
+fn path_prefix(ed: *Editor, path: str) -> ?PathPrefix {
+    let row = ed.cursor_line();
+    let source = ed.line(row).unwrap();
+    let first = ed.line_start(row).unwrap();
+    let end = (ed.selection().caret - first).min(source.len());
+    let text = interval(source.as_str(), 0usize, end);
+    var start = 0usize;
+    for (at, ch) in text.char_indices() {
+        ch match {
+            ' ' or '\t' or '"' or '\x{27}' or '\x{60}' or '(' or ')' or '[' or ']' or '{' or '}' or '<' or '>' or ':' or ';' or ',' or '=' => {
+                start = at.as(usize) + 1usize;
+            },
+            _ => {},
+        }
+    }
+    let token = interval(text, start, end);
+    return null while token.starts_with("//") or token.starts_with("/*");
+    let (folder, leaf)? = token.rsplit_once("/") else { return null; }
+    let (base, _) = path.rsplit_once("/").unwrap_or((".", ""));
+    let directory = if token.starts_with("/") { std.fmt.format("{}/", folder) } else { std.fmt.format("{}/{}/", base, folder) }
+    PathPrefix { path: directory, leaf: String.from_str(leaf), span: Selection { anchor: first + end - leaf.len(), caret: first + end } }
+}
+
+fn paths(prefix: *PathPrefix) -> ?Vec<String> {
+    var entries = std.fs.open_read_dir(prefix.path.as_str())! {
+        _ => return null,
+    }
+    let leaf = prefix.leaf.as_str();
+    var out = Vec<String>.new();
+    while out.len() < 100usize {
+        let result? = entries.next_entry() else { break; }
+        let entry = result! {
+            _ => break,
+        }
+        let name = entry.file_name()! {
+            _ => continue,
+        }
+        continue while not name.starts_with(leaf) or name == "." or name == ".." or (name.starts_with(".") and not leaf.starts_with("."));
+        if entry.is_dir() {
+            out.push(std.fmt.format("{}/", name));
+        } else if name != leaf {
+            out.push(String.from_str(name));
+        }
+    }
+    out
 }

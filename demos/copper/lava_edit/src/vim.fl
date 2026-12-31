@@ -8,6 +8,7 @@ fn operator(key: char) -> Op =
         'd' => .cut,
         'y' => .copy,
         'c' => .change,
+        '=' => .align,
         '>' => .indent,
         '<' => .outdent,
         _ => .none,
@@ -26,17 +27,20 @@ impl:normal_keys Editing {
 
     fn finish_motion(*self, key: char, start: usize, line: usize) {
         let op = self.op.*;
-        self.clear_command();
-        return while op == Op.none;
-        let dest = self.caret();
-        if key == 'j' or key == 'k' or key == 'g' or key == 'G' {
-            self.apply(op, self.line_span(line, self.editor.cursor_line()), true);
-            return;
+        if op != Op.none {
+            let dest = self.caret();
+            if key == 'j' or key == 'k' or key == 'g' or key == 'G' or key == 'H' or key == 'M' or key == 'L' {
+                self.apply(op, self.line_span(line, self.editor.cursor_line()), true);
+            } else {
+                let inclusive = key == '%' or key == '_' or key == 'e' or key == 'E' or key == 'f' or key == 'F' or key == 't' or key == 'T';
+                let end = dest.max(start);
+                let limit = if inclusive { self.next_byte(end) } else { end }
+                self.apply(op, Selection { anchor: start.min(dest), caret: limit }, false);
+            }
         }
-        let inclusive = key == '%' or key == 'e' or key == 'E' or key == 'f' or key == 'F' or key == 't' or key == 'T';
-        let end = dest.max(start);
-        let limit = if inclusive { self.next_byte(end) } else { end }
-        self.apply(op, Selection { anchor: start.min(dest), caret: limit }, false);
+        if self.prefix.* != Prefix.add_pair {
+            self.clear_command();
+        }
     }
 
     fn motion(*self, key: char, n: usize) -> bool {
@@ -59,6 +63,23 @@ impl:normal_keys Editing {
     }
 
     fn mark(*self, key: char, cmd: Prefix) {
+        if cmd != Prefix.mark and (key == '<' or key == '>') {
+            let span? = self.previous_visual.* else { return; }
+            let point = if key == '<' { span.start() } else { span.end() }
+            self.go(point.min(self.editor.byte_len()));
+            if cmd == Prefix.jump_line {
+                self.first_nonblank();
+            }
+            return;
+        }
+        if cmd != Prefix.mark and (key == '\'' or key == '`') {
+            let previous? = self.previous_jump.* else { return; }
+            self.go(previous.min(self.editor.byte_len()));
+            if cmd == Prefix.jump_line {
+                self.first_nonblank();
+            }
+            return;
+        }
         for i in 0usize..self.marks.len() {
             continue while self.marks[i].key.* != key;
             if cmd == Prefix.mark {
@@ -79,14 +100,15 @@ impl:normal_keys Editing {
 
     fn text_object(*self, key: char, around: bool, n: usize) {
         let span? = self.object(key, around, n) else { return; }
+        let line = key == 'p' or key == 'i' or key == 'I';
         if self.visual() {
-            self.mode.* = .visual;
+            self.mode.* = if line { Mode.visual_line } else { Mode.visual }
             let _ = self.editor.select(span.anchor, span.caret);
             if not span.empty() {
                 self.step(.left);
             }
         } else {
-            self.apply(self.op.*, span, false);
+            self.apply(self.op.*, span, line);
         }
     }
 
@@ -131,6 +153,21 @@ impl:normal_keys Editing {
                     'g' => {
                         let _ = self.motion('g', n);
                     },
+                    'e' or 'E' => {
+                        let start = self.caret();
+                        let line = self.editor.cursor_line();
+                        self.backward_words(key == 'E', true, n);
+                        self.finish_motion(key, start, line);
+                    },
+                    '_' => {
+                        let _ = self.motion(key, n);
+                    },
+                    'J' => self.join_rows(n, false),
+                    'i' => {
+                        self.mark('^', Prefix.jump);
+                        self.mode.* = .insert;
+                    },
+                    'v' => self.reselect(),
                     '-' or '+' => self.sibling(key == '+'),
                     'u' or 'U' or '~' or 'c' => {
                         let operation = key match {
@@ -242,7 +279,13 @@ impl:normal_keys Editing {
             }
             return true;
         }
-        let op = if key == 'c' and self.op.* == Op.comment { Op.comment } else { operator(key) }
+        let op = key match {
+            'c' if self.op.* == Op.comment => Op.comment,
+            'u' if self.op.* == Op.lower => Op.lower,
+            'U' if self.op.* == Op.upper => Op.upper,
+            '~' if self.op.* == Op.invert => Op.invert,
+            _ => operator(key),
+        }
         if op != Op.none {
             self.operate(op, n);
             return true;
@@ -274,26 +317,32 @@ impl:normal_keys Editing {
                     self.find_move(if key == ';' { kind } else { reverse(kind) }, c, n);
                 },
             'v' or 'V' => self.toggle(if key == 'v' { Mode.visual } else { Mode.visual_line }),
+            'o' or 'O' if self.visual() => self.swap_ends(key == 'O'),
             'i' or 'a' or 'A' or 'I' or 'o' or 'O' or 'R' => self.start_input(key),
             'x' or 'X' or 's' or 'S' or 'D' or 'C' or 'Y' or '~' => self.short_edit(key, n),
             'p' or 'P' => self.paste_clip(key == 'p', n),
-            'J' =>
-                for _ in 0usize..n {
-                    self.join();
-                },
+            'J' => self.join_rows(n, true),
             'u' or 'U' if self.visual() => self.operate(if key == 'u' { Op.lower } else { Op.upper }, n),
             'u' =>
                 for _ in 0usize..n {
                     break while not self.undo();
                 },
             '*' or '#' => self.select_word(key == '#'),
-            '.' => {
-                let events = self.bank.repeat.*.clone();
-                self.replay(events, n);
-            },
+            '.' => self.repeat_change(),
             _ => return self.motion(key, n),
         }
         self.clear_command();
         true
+    }
+}
+
+impl:inspection Editing {
+    pub fn list_marks(*self) -> String {
+        var page = String.from_str("Marks    Line   Column\n");
+        for i in 0usize..self.marks.len() {
+            let mark = self.marks[i].*;
+            page.push_str(std.fmt.format("\n  {}      {}      {}", mark.key, mark.at.line + 1usize, mark.at.column + 1usize).as_str());
+        }
+        page
     }
 }

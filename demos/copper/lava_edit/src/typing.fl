@@ -70,8 +70,12 @@ impl:typing_keys Editing {
             self.mode.* = .normal;
         }
         self.go(self.caret());
-        if (prev == Mode.insert or prev == Mode.replace) and self.caret() > self.start() {
-            self.step(.left);
+        if prev == Mode.insert or prev == Mode.replace {
+            self.mark('^', .mark);
+            if self.caret() > self.start() {
+                self.step(.left);
+            }
+            self.mark('.', .mark);
         }
         self.checkpoint();
     }
@@ -82,7 +86,27 @@ impl:typing_keys Editing {
         let end = if open { cur.len() } else { self.caret() - self.start() }
         let prefix = cur.as_str().slice(0u64, end.as(u64)).unwrap();
         var pad = String.from_str(leading(prefix));
-        if not above and (prefix.ends_with("{") or prefix.ends_with("[") or prefix.ends_with("(") or prefix.ends_with(":")) {
+        let code = prefix.trim_end();
+        if not above and (code.ends_with("{") or code.ends_with("[") or code.ends_with("(") or code.ends_with(":")) {
+            let suffix = cur.as_str().slice(end.as(u64), cur.as_str().byte_length()).unwrap();
+            let rest = suffix.trim_start();
+            let paired =
+                (code.ends_with("{") and rest.starts_with("}"))
+                    or (code.ends_with("[") and rest.starts_with("]"))
+                    or (code.ends_with("(") and rest.starts_with(")"));
+            if paired and not open and self.editor.selection().empty() {
+                let insert = self.caret();
+                let _ = self.editor.select(insert, insert + suffix.len() - rest.len());
+                var lines = String.from_str(self.editor.line_ending());
+                lines.push_str(pad.as_str());
+                lines.push_str("    ");
+                let inner = insert + lines.len();
+                lines.push_str(self.editor.line_ending());
+                lines.push_str(pad.as_str());
+                self.put(lines.as_str());
+                self.go(inner);
+                return;
+            }
             pad.push_str("    ");
         }
         if above {
@@ -133,12 +157,29 @@ impl:typing_keys Editing {
                 return;
             }
         }
+        if self.hidden.*.is_some() and self.editor.selection().empty() {
+            let area = self.limits();
+            return while (back and self.caret() <= area.anchor) or (not back and self.caret() >= area.caret);
+        }
+        if back and not by_word and self.mode.* == Mode.insert and self.editor.selection().empty() {
+            let start = self.start();
+            let col = self.caret() - start;
+            if col > 1usize {
+                let pre = self.editor.slice(start, self.caret()).unwrap();
+                if pre.as_str().trim().is_empty() and not pre.as_str().contains("\t") {
+                    let _ = self.editor.select(start + ((col - 1usize) / 4usize) * 4usize, self.caret());
+                    self.put("");
+                    return;
+                }
+            }
+        }
         self.editor.erase(.backward = back, .word = by_word)! {
             _ => builtin.control.runtime_abort(),
         }
     }
 
     fn kill(*self, copied: bool, append: bool) {
+        self.restrict_selection();
         let sel = self.editor.selection();
         return while sel.empty();
         let killed = self.editor.selected();

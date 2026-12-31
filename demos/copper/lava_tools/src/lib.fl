@@ -1,3 +1,7 @@
+mod multi;
+mod comment;
+mod language;
+mod snips;
 mod tokens;
 mod structure;
 mod surround;
@@ -11,4 +15,5 @@ mod tests;
 
 pub use commands.command;
 pub use index.{Outline, outline, trouble}
-pub use words.{accept, complete}
+pub use snips.{SnippetSession, snippets}
+pub use words.{accept, accept_for, complete, complete_for}

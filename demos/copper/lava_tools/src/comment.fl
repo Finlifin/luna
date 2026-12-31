@@ -1,0 +1,121 @@
+use change.{interval, splice}
+use language.mode;
+use silver_editor.Editor;
+use std.prelude.*;
+
+struct Syntax {
+    left: str,
+    right: str = "",
+}
+
+derive Clone, Copy for Syntax;
+
+impl Syntax {
+    fn for_path(path: str, block: bool) -> Self =
+        mode(path) match {
+            "rs"
+            or "c"
+            or "js"
+            or "java"
+            or "go"
+            or "swift"
+            or "kt"
+            or "cs" => if block { Syntax { left: "/*", right: "*/" } } else { Syntax { left: "//" } },
+            "py" or "sh" or "toml" or "yaml" or "yml" or "Makefile" or "conf" or "rb" => Syntax { left: "#" },
+            "lisp" or "el" or "scm" => if block { Syntax { left: "#|", right: "|#" } } else { Syntax { left: ";;" } },
+            "md" or "html" or "xml" => Syntax { left: "<!--", right: "-->" },
+            "css" => Syntax { left: "/*", right: "*/" },
+            "lua" => if block { Syntax { left: "--[[", right: "]]" } } else { Syntax { left: "--" } },
+            "sql" => if block { Syntax { left: "/*", right: "*/" } } else { Syntax { left: "--" } },
+            _ => if block { Syntax { left: "{-", right: "-}" } } else { Syntax { left: "--" } },
+        }
+
+    fn wrapped(self, text: str) -> bool =
+        text.len() >= self.left.len() + self.right.len() and text.starts_with(self.left) and text.ends_with(self.right);
+
+    fn emit(self, out: *String, body: str, remove: bool) {
+        if remove {
+            let inner = interval(body, self.left.len(), body.len() - self.right.len());
+            let start = inner.strip_prefix(" ").unwrap_or(inner);
+            if self.right.is_empty() {
+                out.push_str(start);
+            } else {
+                out.push_str(start.strip_suffix(" ").unwrap_or(start));
+            }
+        } else {
+            out.push_str(self.left);
+            out.push_str(" ");
+            out.push_str(body);
+            if not self.right.is_empty() {
+                out.push_str(" ");
+                out.push_str(self.right);
+            }
+        }
+    }
+}
+
+fn toggle(ed: *Editor, path: str, block: bool) -> String {
+    let syn = Syntax.for_path(path, block);
+    let region = ed.selection();
+    let single = block and not syn.right.is_empty();
+    let span = if single { surround.selected(ed) } else { ed.whole_lines() }
+    let source = ed.contents();
+    let text = interval(source.as_str(), span.start(), span.end());
+    var out = String.new();
+    var caret = span.start();
+    if single {
+        syn.emit(out.ref, text, syn.wrapped(text));
+        if text.is_empty() {
+            caret += syn.left.len() + 1usize;
+        }
+    } else {
+        var remove = true;
+        var indent = text.len();
+        for row in text.lines() {
+            let trimmed = row.trim_ascii();
+            continue while trimmed.is_empty();
+            indent = indent.min(row.len() - row.trim_ascii_start().len());
+            if not syn.wrapped(trimmed) {
+                remove = false;
+            }
+        }
+        if text.trim_ascii().is_empty() {
+            let (first, _) = text.split_once("\n").unwrap_or((text, ""));
+            let body = first.strip_suffix("\r").unwrap_or(first);
+            out.push_str(body);
+            syn.emit(out.ref, "", false);
+            out.push_str(interval(text, body.len(), text.len()));
+            caret += body.len() + syn.left.len() + 1usize;
+        } else {
+            var initial = true;
+            for row in text.lines() {
+                if not initial {
+                    out.push_str(ed.line_ending());
+                }
+                initial = false;
+                if row.trim_ascii().is_empty() {
+                    out.push_str(row);
+                    continue;
+                }
+                let start = if remove { row.len() - row.trim_ascii_start().len() } else { indent }
+                let end = if syn.right.is_empty() { row.len() } else { row.trim_ascii_end().len() }
+                out.push_str(interval(row, 0usize, start));
+                syn.emit(out.ref, interval(row, start, end), remove);
+                out.push_str(interval(row, end, row.len()));
+            }
+            if text.ends_with("\n") {
+                out.push_str(ed.line_ending());
+            }
+            caret += out.len() - out.as_str().trim_ascii_start().len();
+        }
+    }
+    return String.from_str("Edit failed") while not splice(ed, span, out.as_str());
+    if region.empty() {
+        let _ = ed.move_to(caret, false);
+    } else if region.anchor > region.caret {
+        let _ = ed.select(span.start() + out.len(), span.start());
+    } else {
+        let _ = ed.select(span.start(), span.start() + out.len());
+    }
+    String.from_str("Comment toggled")
+}

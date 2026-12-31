@@ -1,0 +1,96 @@
+use editing.Editing;
+use register.RegisterBank;
+use silver_editor.Selection;
+use std.prelude.*;
+
+impl:regions Editing {
+    -- Remember the sizes of the two hidden pieces. Edits inside the region
+    -- can grow or shrink it without rewriting an absolute end offset.
+    pub fn limits(*self) -> Selection {
+        let len = self.editor.byte_len();
+        if self.hidden.* is sides? do {
+            if
+                len >= sides.anchor + sides.caret
+                    and self.editor.slice(sides.anchor, sides.anchor).is_some()
+                    and self.editor.slice(len - sides.caret, len - sides.caret).is_some()
+            {
+                return Selection { anchor: sides.anchor, caret: len - sides.caret }
+            }
+        }
+        Selection { anchor: 0usize, caret: len }
+    }
+
+    fn restrict_selection(*self) {
+        return while self.hidden.* == null;
+        let area = self.limits();
+        let sel = self.editor.selection();
+        let a = sel.anchor.max(area.anchor).min(area.caret);
+        let b = sel.caret.max(area.anchor).min(area.caret);
+        if a != sel.anchor or b != sel.caret {
+            let _ = self.editor.select(a, b);
+        }
+    }
+
+    fn narrow(*self) -> bool {
+        let sel = self.editor.selection();
+        return false while sel.empty() and not self.mark_on.*;
+        let a = self.editor.position_at(sel.start()).unwrap();
+        let b = self.editor.position_at(sel.end()).unwrap();
+        let start = self.editor.line_start(a.line).unwrap();
+        let end = self.editor.hit(b.line, usize.MAX);
+        self.hidden.* = Selection { anchor: start, caret: self.editor.byte_len() - end }
+        self.mark_on.* = false;
+        self.go(sel.caret);
+        true
+    }
+
+    fn emacs_action(*self, name: str) -> bool {
+        when {
+            name == "exchange-point-and-mark" => {
+                let span = self.editor.selection();
+                self.mark_on.* = true;
+                return self.editor.select(span.caret, span.anchor);
+            },
+            name == "mark-whole-buffer" => {
+                let span = self.limits();
+                self.mark_on.* = true;
+                return self.editor.select(span.caret, span.anchor);
+            },
+            name == "narrow-to-region" => return self.narrow(),
+            name == "widen" => self.hidden.* = null,
+            name == "kmacro-start-macro" => {
+                return false while self.bank.recording.*.is_some();
+                self.bank.recorded.clear();
+                self.bank.recording.* = '\x{00}';
+            },
+            name == "kmacro-end-macro" => {
+                return false while self.bank.recording.* != '\x{00}';
+                self.bank.finish_macro();
+            },
+            name == "kmacro-end-and-call-macro" => {
+                if self.bank.recording.* == '\x{00}' {
+                    self.bank.finish_macro();
+                }
+                let n = self.argument.*.unwrap_or(1usize);
+                self.argument.* = null;
+                let events = self.bank.shared.playback('\x{00}');
+                return false while events.is_empty();
+                self.replay(events, n);
+            },
+            else => return false,
+        }
+        true
+    }
+
+    pub fn emacs_command(*self, name: str, bank: *RegisterBank) -> bool
+    where
+        requires separated(bank, self),
+        outcomes self.changes() and bank.changes() and read(name)
+    {
+        self.begin_shared(bank);
+        let ok = self.emacs_action(name);
+        -- begin_shared swapped in the caller's bank, with disjoint ownership.
+        unsafe { std.mem.swap(self.bank.shared, bank) }
+        ok
+    }
+}

@@ -33,6 +33,17 @@ impl RegisterBank {
 
     pub spec fn changes(*self) -> MemoryEffect = modify(self) and kill(self.clips, self.ring, self.macros) and heap_effect();
 
+    pub fn clip_count(*self) -> usize = self.clips.len();
+    pub fn clip_name(*self, i: usize) -> ?char {
+        if i < self.clips.len() { self.clips[i].name.* } else { null }
+    }
+
+    pub fn ring_count(*self) -> usize = self.ring.len();
+    pub fn ring_text(*self, i: usize) -> ?String {
+        return null while i >= self.ring.len();
+        self.ring[self.ring.len() - 1usize - i].*.clone()
+    }
+
     pub fn yank(*self) -> String = self.register_text('"');
     pub fn register_text(*self, name: char) -> String = self.read(name).text;
 
@@ -108,7 +119,9 @@ impl RegisterBank {
         let key = if name == '@' { self.last.*.unwrap_or(name) } else { name }
         for i in 0usize..self.macros.len() {
             if self.macros[i].name.* == key {
-                self.last.* = key;
+                if key != '\x{00}' {
+                    self.last.* = key;
+                }
                 return self.macros[i].events.*.clone();
             }
         }

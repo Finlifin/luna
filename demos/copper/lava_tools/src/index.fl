@@ -7,14 +7,20 @@ use words.ident;
 pub struct Outline {
     pub names: Vec<String>,
     pub lines: Vec<usize>,
+    pub columns: Vec<usize>,
 }
 
 impl Outline {
-    fn new() -> Self = Outline { names: Vec<String>.new(), lines: Vec<usize>.new() }
+    fn new() -> Self = Outline { names: Vec<String>.new(), lines: Vec<usize>.new(), columns: Vec<usize>.new() }
 
     fn add(*self, row: usize, message: str) {
+        self.at(row, 0usize, message);
+    }
+
+    fn at(*self, row: usize, col: usize, message: str) {
         self.names.push(std.fmt.format("{}  {}", row + 1usize, message));
         self.lines.push(row);
+        self.columns.push(col);
     }
 
     fn jump(*self, ed: *Editor, backward: bool) -> String {
@@ -30,14 +36,14 @@ impl Outline {
                 break;
             }
         }
-        let _ = ed.move_to(ed.line_start(self.lines[index].*).unwrap(), false);
+        let _ = ed.move_to(ed.line_start(self.lines[index].*).unwrap() + self.columns[index].*, false);
         String.from_str(self.names[index].as_str())
     }
 }
 
 fn tagged(word: str) -> bool =
     word match {
-        "TODO" or "FIXME" or "HACK" or "NOTE" or "PERF" or "WARN" or "BUG" => true,
+        "TODO" or "FIXME" or "HACK" or "NOTE" or "PERF" or "WARN" or "BUG" or "XXX" => true,
         _ => false,
     }
 
@@ -55,12 +61,40 @@ fn todo(line: str) -> &line ?str {
     if tagged(rest) { rest } else { null }
 }
 
-fn symbol(line: str) -> bool {
-    let text = line.trim_start();
-    return true while text.starts_with("# ") or text.starts_with("## ") or text.starts_with("### ");
+fn heading(text: str) -> ?usize {
+    return null while not text.starts_with("#") and not text.starts_with("*");
+    let (prefix, rest)? = text.split_once(" ") else { return null; }
+    let mark = if text.starts_with("#") { '#' } else { '*' }
+    for ch in prefix.chars() {
+        return null while ch != mark;
+    }
+    return null while rest.trim_start().is_empty();
+    text.len() - rest.trim_start().len()
+}
+
+fn symbol(line: str) -> ?usize {
+    var text = line.trim_start();
+    if heading(text) is n? do {
+        return line.len() - text.len() + n;
+    }
     for word in text.split_ascii_whitespace() {
+        let after = interval(text, word.len(), text.len()).trim_start();
         word match {
-            "pub" or "private" or "unsafe" or "pure" or "comptime" or "inline" or "async" or "export" or "default" or "open" => {},
+            "public"
+            or "protected"
+            or "local"
+            or "abstract"
+            or "pub(crate)"
+            or "pub"
+            or "private"
+            or "unsafe"
+            or "pure"
+            or "comptime"
+            or "inline"
+            or "async"
+            or "export"
+            or "default"
+            or "open" => {},
             "fn"
             or "struct"
             or "enum"
@@ -78,24 +112,88 @@ fn symbol(line: str) -> bool {
             or "func"
             or "def"
             or "function"
-            or "type" => return true,
-            _ => return false,
+            or "type"
+            or "namespace"
+            or "record"
+            or "union" => {
+                return null while after.is_empty();
+                if word == "func" and after.starts_with("(") {
+                    let (_, rest)? = after.split_once(")") else { return null; }
+                    return line.len() - rest.trim_start().len();
+                }
+                if word == "const" and after.starts_with("fn ") {
+                    return line.len() - interval(after, 3usize, after.len()).trim_start().len();
+                }
+                return line.len() - after.len();
+            },
+            _ => return null,
         }
+        text = after;
     }
-    false
+    null
+}
+
+struct Markdown {
+    fence: ?str = null,
+    front: bool = false,
+}
+
+impl Markdown {
+    fn skip(*self, row: usize, text: str) -> bool {
+        if row == 0usize and text == "---" {
+            self.front.* = true;
+            return true;
+        }
+        if self.front.* {
+            if text == "---" or text == "..." {
+                self.front.* = false;
+            }
+            return true;
+        }
+        if self.fence.* is tag? do {
+            if text.starts_with(tag) {
+                self.fence.* = null;
+            }
+            return true;
+        }
+        if text.starts_with("```") or text.starts_with("~~~") {
+            self.fence.* = if text.starts_with("```") { "```" } else { "~~~" }
+            return true;
+        }
+        false
+    }
 }
 
 pub fn outline(ed: *Editor, todos: bool) -> Outline {
     var result = Outline.new();
+    var doc = Markdown {}
+    var block: ?str = null;
     for i in 0usize..ed.line_count() {
         let source = ed.line(i).unwrap();
-        let line = source.as_str().trim();
+        let line = source.as_str().trim_end();
+        let text = line.trim_start();
         if todos {
             if todo(line) is tag? do {
-                result.add(i, tag);
+                result.at(i, line.len() - tag.len(), tag);
             }
-        } else if symbol(line) {
-            result.add(i, line);
+            continue;
+        }
+        if block is end? do {
+            if line.contains(end) {
+                block = null;
+            }
+            continue;
+        }
+        if text.starts_with("{-") or text.starts_with("/*") {
+            let end = if text.starts_with("{-") { "-}" } else { "*/" }
+            if not text.contains(end) {
+                block = end;
+            }
+            continue;
+        }
+        continue while doc.skip(i, text);
+        if symbol(line) is at? do {
+            result.at(i, at, text);
         }
     }
     result
@@ -103,6 +201,7 @@ pub fn outline(ed: *Editor, todos: bool) -> Outline {
 
 struct Opening {
     expected: char,
+    col: usize,
     row: usize,
 }
 
@@ -124,7 +223,7 @@ impl Scan {
             list.add(row, "WARN  Mixed tabs and spaces");
         }
         if text.len() > text.trim_ascii_end().len() {
-            list.add(row, "WARN  Trailing whitespace");
+            list.at(row, text.trim_ascii_end().len(), "WARN  Trailing whitespace");
         }
         var quote_mark: ?char = null;
         var escaped = false;
@@ -159,13 +258,13 @@ impl Scan {
                 '"' or '\x{27}' or '\x{60}' => {
                     quote_mark = ch;
                 },
-                '(' => self.stack.push(Opening { expected: ')', row: row }),
-                '[' => self.stack.push(Opening { expected: ']', row: row }),
-                '{' => self.stack.push(Opening { expected: '}', row: row }),
+                '(' => self.stack.push(Opening { expected: ')', row: row, col: n.as(usize) }),
+                '[' => self.stack.push(Opening { expected: ']', row: row, col: n.as(usize) }),
+                '{' => self.stack.push(Opening { expected: '}', row: row, col: n.as(usize) }),
                 ')' or ']' or '}' => {
                     let top = self.stack.pop();
                     if top.is_none() or top.unwrap().expected != ch {
-                        list.add(row, "ERROR  Mismatched closing delimiter");
+                        list.at(row, n.as(usize), "ERROR  Mismatched closing delimiter");
                     }
                 },
                 _ => {},
@@ -198,14 +297,16 @@ pub fn trouble(ed: *Editor) -> Outline {
         while next < list.lines.len() and list.lines[next].* <= item.row {
             result.names.push(String.from_str(list.names[next].as_str()));
             result.lines.push(list.lines[next].*);
+            result.columns.push(list.columns[next].*);
             next += 1usize;
         }
-        result.add(item.row, "ERROR  Unclosed delimiter");
+        result.at(item.row, item.col, "ERROR  Unclosed delimiter");
         return result while result.names.len() >= 2000usize;
     }
     for i in next..list.names.len() {
         result.names.push(String.from_str(list.names[i].as_str()));
         result.lines.push(list.lines[i].*);
+        result.columns.push(list.columns[i].*);
     }
     result
 }
@@ -220,4 +321,132 @@ fn hunk(ed: *Editor, backward: bool) -> String {
         }
     }
     headers.jump(ed, backward)
+}
+
+-- Operate on a Markdown checkbox before falling back to its nearest heading.
+fn org(ed: *Editor) -> String {
+    let row = ed.cursor_line();
+    var doc = Markdown {}
+    var anchor: ?usize = null;
+    for i in 0usize..row + 1usize {
+        let source = ed.line(i).unwrap();
+        let line = source.as_str();
+        let text = line.trim_start();
+        if doc.skip(i, text.trim_end()) {
+            return String.from_str("Inside code block") while i == row;
+            continue;
+        }
+        let pos = ed.line_start(i).unwrap() + line.len() - text.len();
+        if i == row and (text.starts_with("- [") or text.starts_with("* [") or text.starts_with("+ [")) {
+            let rest = interval(text, 3usize, text.len());
+            if rest.starts_with(" ]") or rest.starts_with("X]") or rest.starts_with("x]") {
+                let span = silver_editor.Selection { anchor: pos + 3usize, caret: pos + 4usize }
+                let done = rest.starts_with(" ]");
+                return String.from_str("Edit failed") while not change.splice(ed, span, if done { "x" } else { " " });
+                return String.from_str(if done { "DONE" } else { "TODO" });
+            }
+        }
+        if heading(text) is n? do {
+            anchor = pos + n;
+        }
+    }
+    let start? = anchor else { return String.from_str("No heading"); }
+    let source = ed.contents();
+    let after = interval(source.as_str(), start, source.len());
+    let (line, _) = after.split_once("\n").unwrap_or((after, ""));
+    let value = line.trim_end();
+    let todo = value == "TODO" or value.starts_with("TODO ");
+    let done = value == "DONE" or value.starts_with("DONE ");
+    let len = if todo {
+        4usize
+    } else if done {
+        value.len().min(5usize)
+    } else {
+        0usize
+    }
+    let span = silver_editor.Selection { anchor: start, caret: start + len }
+    let mark = if todo {
+        "DONE"
+    } else if done {
+        ""
+    } else {
+        "TODO "
+    }
+    let caret = ed.selection().caret;
+    return String.from_str("Edit failed") while not change.splice(ed, span, mark);
+    if caret >= span.end() {
+        let _ = ed.move_to(caret - len + mark.len(), false);
+    }
+    String
+        .from_str(
+            if todo {
+                "DONE"
+            } else if done {
+                "NONE"
+            } else {
+                "TODO"
+            }
+        )
+}
+
+fn inspect(ed: *Editor, path: str) -> String {
+    let row = ed.cursor_line();
+    let source = ed.line(row).unwrap();
+    let text = source.as_str();
+    let col = (ed.selection().caret - ed.line_start(row).unwrap()).min(text.len());
+    let item = tokens.target(text, silver_editor.Selection { anchor: col, caret: col });
+    let token = interval(text, item.start(), item.end());
+    let lang = language.mode(path);
+    var kind = "identifier";
+    if token.is_empty() {
+        kind = "punctuation";
+    } else if symbol(text) == item.start() {
+        kind = "declaration";
+    } else {
+        let (ch, _) = builtin.text.decode_utf8_char(token, 0u64).unwrap();
+        if ch.is_ascii_digit() {
+            kind = "number";
+        }
+        for word in language.keywords(lang).split_ascii_whitespace() {
+            if token == word {
+                kind = "keyword";
+                break;
+            }
+        }
+    }
+    std.fmt.format("{}  {}  {}:{}  {}", lang, kind, row + 1usize, item.start() + 1usize, token)
+}
+
+fn signature(ed: *Editor) -> String {
+    let source = ed.contents();
+    let text = source.as_str();
+    let pos = ed.selection().caret;
+    let before = interval(text, 0usize, pos);
+    var calls = Vec<usize>.new();
+    for i in structure.punctuation(before) {
+        let (ch, _) = builtin.text.decode_utf8_char(before, i.as(u64)).unwrap();
+        if ch == '(' {
+            calls.push(i);
+        }
+        if ch == ')' {
+            let _ = calls.pop();
+        }
+    }
+    let prefix = interval(text, 0usize, calls.pop().unwrap_or(pos)).trim_end();
+    let at = prefix.len();
+    let item = tokens.target(text, silver_editor.Selection { anchor: at, caret: at });
+    let name = interval(text, item.start(), item.end());
+    return String.from_str("No call at cursor") while name.is_empty();
+    let list = outline(ed, false);
+    for i in 0usize..list.lines.len() {
+        let line = ed.line(list.lines[i].*).unwrap();
+        let body = line.as_str();
+        let tail = interval(body, list.columns[i].*, body.len());
+        continue while not tail.starts_with(name);
+        let rest = interval(tail, name.len(), tail.len()).trim_start();
+        if rest.starts_with("(") or rest.starts_with("<") {
+            return String.from_str(body.trim().strip_suffix("{").unwrap_or(body.trim()).trim_end());
+        }
+    }
+    std.fmt.format("No local signature for {}", name)
 }

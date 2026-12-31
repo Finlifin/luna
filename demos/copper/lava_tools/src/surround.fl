@@ -84,7 +84,7 @@ fn surround(ed: *Editor, operation: str, arg: str) -> String {
     let text = source.as_str();
     var span = selected(ed);
     var replacement = String.new();
-    if operation == "Surround" {
+    if operation == "Surround" or operation == "surround-line" {
         return String.from_str("Expected one delimiter") while next != arg.byte_length();
         replacement = pair.wrap(interval(text, span.start(), span.end()));
     } else {

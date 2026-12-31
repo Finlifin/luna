@@ -1,6 +1,6 @@
 use copper_surface.Rect;
 use files.{Buffer, FileErr}
-use splits.{Pane, Tab, View}
+use splits.{Decoder, Pane, Tab, View}
 use std.prelude.*;
 
 struct Location {
@@ -10,11 +10,18 @@ struct Location {
 
 derive Clone, Copy, Eq for Location;
 
+fn file_path(path: str) -> !FileErr String {
+    return error FileErr.NoName while path.is_empty();
+    return error FileErr.NotFile while path.contains("\0") or path.ends_with("/") or path.ends_with("/.") or path.ends_with("/..");
+    std.path.normalize_path(path).into_string()
+}
+
 pub struct Workspace {
     buffers: Vec<Buffer>,
     tabs: Vec<Tab>,
     tab_index_value: usize = 0usize,
     next_id: usize = 2usize,
+    alternate: ?usize = null,
     area: Rect,
     back: Vec<Location>,
     forward: Vec<Location>,
@@ -34,6 +41,7 @@ impl Workspace {
         tabs.push(Tab.new(View { id: 1usize, buffer: 0usize }));
         var buffers = Vec<Buffer>.new();
         buffers.push(Buffer.new("", ""));
+        buffers[0usize].caption.* = String.from_str("*scratch*");
         Workspace {
             tabs: tabs,
             buffers: buffers,
@@ -46,17 +54,59 @@ impl Workspace {
     fn tab(*self) -> &self.tabs.buffer() *Tab = self.tabs[self.tab_index_value.*];
 
     pub fn index(*self) -> usize = self.tab().current().buffer;
+    pub fn pane_count(*self) -> usize = self.tab().nodes.len() / 2usize + 1usize;
     pub fn pane_id(*self) -> usize = self.tab().current().id;
     pub fn count(*self) -> usize = self.buffers.len();
     pub fn active(*self) -> &self.buffers.buffer() *Buffer = self.buffers[self.index()];
     pub fn buffer(*self, i: usize) -> &self.buffers.buffer() ?*Buffer = self.buffers.get_ref(i);
 
     pub fn names(*self) -> Vec<String> {
-        var result = Vec<String>.new();
+        var result = Vec<String>.with_capacity(self.count());
         for i in 0usize..self.count() {
             result.push(self.buffers[i].name());
         }
         result
+    }
+
+    pub fn titles(*self) -> Vec<String> {
+        var result = Vec<String>.with_capacity(self.count());
+        for i in 0usize..self.count() {
+            result.push(self.buffers[i].title());
+        }
+        result
+    }
+
+    -- At most count - 1 captions are occupied. Mark their decimal suffixes
+    -- in one pass to avoid rescanning every caption for every candidate.
+    fn assign_title(*self, i: usize) {
+        let name = self.buffers[i].name();
+        let base = std.path.Path.new(name.as_str()).file_name().unwrap_or(name.as_str());
+        var used = Vec<bool>.with_capacity(self.count() + 1usize);
+        for _ in 0usize..self.count() + 1usize {
+            used.push(false);
+        }
+        for j in 0usize..self.count() {
+            continue while j == i;
+            let tail? = self.buffers[j].caption.as_str().strip_prefix(base) else { continue; }
+            if tail.is_empty() {
+                used[1usize].* = true;
+                continue;
+            }
+            let rest? = tail.strip_prefix("<") else { continue; }
+            let digits? = rest.strip_suffix(">") else { continue; }
+            continue while digits.starts_with("0") or digits.starts_with("+");
+            let n = digits.parse<usize>()! {
+                _ => continue,
+            }
+            if n > 1usize and n <= self.count() {
+                used[n].* = true;
+            }
+        }
+        var serial = 1usize;
+        while used[serial].* {
+            serial += 1usize;
+        }
+        self.buffers[i].caption.* = if serial == 1usize { String.from_str(base) } else { std.fmt.format("{}<{}>", base, serial) }
     }
 
     pub fn any_dirty(*self) -> bool {
@@ -75,6 +125,9 @@ impl Workspace {
     }
 
     fn show(*self, idx: usize) {
+        if self.index() != idx and not self.active().special() {
+            self.alternate.* = self.index();
+        }
         self.tab().set_current(View { id: self.pane_id(), buffer: idx });
     }
 
@@ -87,6 +140,29 @@ impl Workspace {
         self.show(i);
     }
 
+    pub fn previous_buffer(*self) -> bool
+    where
+        outcomes self.jumps()
+    {
+        let i? = self.alternate.* else { return false; }
+        return false while self.index() == i;
+        self.switch_to(i);
+        true
+    }
+
+    pub fn cycle_buffer(*self, backward: bool)
+    where
+        outcomes self.jumps()
+    {
+        let n = self.count();
+        for step in 1usize..n {
+            let i = (self.index() + if backward { n - step } else { step }) % n;
+            continue while self.buffers[i].special() and not self.buffers[i].editing.editor.dirty();
+            self.switch_to(i);
+            return;
+        }
+    }
+
     fn attach(*self, buf: Buffer) {
         if
             self.count() == 1usize
@@ -97,12 +173,14 @@ impl Workspace {
                 and not self.active().editing.editor.dirty()
         {
             self.buffers[0usize].* = buf;
+            self.assign_title(0usize);
             self.back.clear();
             self.forward.clear();
             return;
         }
         let idx = self.count();
         self.buffers.push(buf);
+        self.assign_title(idx);
         self.switch_to(idx);
     }
 
@@ -110,11 +188,12 @@ impl Workspace {
     where
         outcomes self.changes() and read(path) and system()
     {
-        if self.file_index(path) is i? do {
+        let dest = file_path(path)!;
+        if self.file_index(dest.as_str()) is i? do {
             self.switch_to(i);
             return;
         }
-        let buf = Buffer.open(path)!;
+        let buf = Buffer.open(dest.as_str())!;
         self.attach(buf);
     }
 
@@ -122,16 +201,31 @@ impl Workspace {
     where
         outcomes self.changes() and read(name, content)
     {
-        self.attach(Buffer.scratch(name, content));
+        let fresh = Buffer.scratch(name, content);
+        if fresh.special() {
+            for i in 0usize..self.count() {
+                let old = self.buffers[i];
+                continue while old.is_file() or not old.path.equals_str(name) or old.editing.editor.dirty();
+                self.buffers[i].* = fresh;
+                self.assign_title(i);
+                self.switch_to(i);
+                return;
+            }
+        }
+        self.attach(fresh);
     }
 
     fn write(*self, path: str, force: bool) -> !FileErr void {
         return error FileErr.NoName while path.is_empty() and not self.active().is_file();
-        let dest = if path.is_empty() { self.active().name() } else { String.from_str(path) }
+        let dest = if path.is_empty() { self.active().name() } else { file_path(path)! }
         if self.file_index(dest.as_str()) is i? do {
             return error FileErr.AlreadyOpen while i != self.index();
         }
-        self.active().save(dest, force)
+        let rename = not self.active().is_file() or not self.active().path.equals_str(dest.as_str());
+        self.active().save(dest, force)!;
+        if rename {
+            self.assign_title(self.index());
+        }
     }
 
     pub fn save(*self, path: str) -> !FileErr void
@@ -141,15 +235,56 @@ impl Workspace {
     where
         outcomes self.changes() and read(path) and system() = self.write(path, true);
 
+    pub fn save_all(*self, force: bool) -> !FileErr usize
+    where
+        outcomes self.changes() and system()
+    {
+        var written = 0usize;
+        for i in 0usize..self.count() {
+            let buf = self.buffers[i];
+            continue while not buf.is_file() or not buf.editing.editor.dirty();
+            buf.save(buf.name(), force)!;
+            written += 1usize;
+        }
+        written
+    }
+
+    pub fn reload(*self, force: bool) -> !FileErr void
+    where
+        outcomes self.changes() and system()
+    {
+        let old = self.active();
+        return error FileErr.NoName while not old.is_file();
+        return error FileErr.Unsaved while not force and old.editing.editor.dirty();
+        let path = old.name();
+        let fresh = Buffer.open(path.as_str())!;
+        return error FileErr.ReadFailed while not fresh.has_baseline();
+        self.store_cursor();
+        self.buffers[self.index()].* = fresh;
+        self.assign_title(self.index());
+        self.restore_cursor();
+    }
+
     pub fn close_buffer(*self, force: bool) -> bool
+    where
+        outcomes self.changes() = self.close_buffer_at(self.index(), force);
+
+    pub fn close_buffer_at(*self, i: usize, force: bool) -> bool
     where
         outcomes self.changes()
     {
-        return false while not force and self.active().editing.editor.dirty();
-        let i = self.index();
+        return false while i >= self.count() or (not force and self.buffers[i].editing.editor.dirty());
+        if self.alternate.* is prev? do {
+            if prev == i {
+                self.alternate.* = null;
+            } else if prev > i {
+                self.alternate.* = prev - 1usize;
+            }
+        }
         let _ = self.buffers.remove(i);
         if self.buffers.is_empty() {
             self.buffers.push(Buffer.new("", ""));
+            self.assign_title(0usize);
         }
         let replacement = i.min(self.count() - 1usize);
         for j in 0usize..self.tab_count() {
@@ -229,9 +364,9 @@ impl Workspace {
     pub fn tab_index(*self) -> usize = self.tab_index_value.*;
 
     pub fn tab_names(*self) -> Vec<String> {
-        var result = Vec<String>.new();
+        var result = Vec<String>.with_capacity(self.tab_count());
         for i in 0usize..self.tab_count() {
-            result.push(self.buffers[self.tabs[i].current().buffer].name());
+            result.push(self.buffers[self.tabs[i].current().buffer].title());
         }
         result
     }
@@ -263,6 +398,31 @@ impl Workspace {
         true
     }
 
+    pub fn tab_only(*self)
+    where
+        outcomes self.panes()
+    {
+        let tab = self.tabs.remove(self.tab_index()).unwrap();
+        self.tabs.clear();
+        self.tabs.push(tab);
+        self.tab_index_value.* = 0usize;
+    }
+
+    pub fn move_tab(*self, i: usize)
+    where
+        outcomes self.panes()
+    {
+        let target = i.min(self.tab_count() - 1usize);
+        return while target == self.tab_index();
+        var current = self.tab_index();
+        while current != target {
+            let next = if current < target { current + 1usize } else { current - 1usize }
+            std.panic.assert(self.tabs.swap(current, next));
+            current = next;
+        }
+        self.tab_index_value.* = target;
+    }
+
     pub fn select_tab(*self, i: usize) {
         return while i >= self.tab_count() or i == self.tab_index();
         self.store_cursor();
@@ -284,7 +444,9 @@ impl Workspace {
 
     pub fn layout(*self, area: Rect) -> Vec<Pane> {
         self.area.* = area;
-        self.refresh();
+        if self.tab().nodes[0usize].bounds.rect.* != area {
+            self.refresh();
+        }
         self.tab().panes()
     }
 
@@ -317,15 +479,21 @@ impl Workspace {
     }
 
     pub fn focus(*self, dir: char) {
+        let before = self.pane_id();
         self.store_cursor();
         self.tab().focus(dir);
-        self.restore_cursor();
+        if self.pane_id() != before {
+            self.restore_cursor();
+        }
     }
 
     pub fn activate(*self, id: usize) {
+        return while self.pane_id() == id;
         self.store_cursor();
         self.tab().activate(id);
-        self.restore_cursor();
+        if self.pane_id() == id {
+            self.restore_cursor();
+        }
     }
 
     pub fn balance(*self) {
@@ -348,6 +516,41 @@ impl Workspace {
 
     pub fn end_drag(*self) {
         self.tab().end_drag();
+    }
+
+    pub fn snapshot(*self, mapping: *Vec<usize>) -> Vec<usize> {
+        self.store_cursor();
+        var out = Vec<usize>.new();
+        out.push(1usize);
+        out.push(self.tab_count());
+        out.push(self.tab_index());
+        for i in 0usize..self.tab_count() {
+            self.tabs[i].encode(out.ref, mapping);
+        }
+        out
+    }
+
+    pub fn restore(*self, snapshot: *Vec<usize>, mapping: *Vec<usize>) -> bool
+    where
+        outcomes self.panes() and read(snapshot, mapping, snapshot.buffer(), mapping.buffer())
+    {
+        var decoder = Decoder { next_id: self.next_id.*, fallback: self.index(), buffer_count: self.count() }
+        let version? = decoder.take(snapshot) else { return false; }
+        let count? = decoder.take(snapshot) else { return false; }
+        let active? = decoder.take(snapshot) else { return false; }
+        return false while version != 1usize or active >= count or count > snapshot.len() / 6usize;
+        var tabs = Vec<Tab>.new();
+        for _ in 0usize..count {
+            let tab? = decoder.tab(snapshot, mapping) else { return false; }
+            tabs.push(tab);
+        }
+        return false while decoder.index != snapshot.len();
+        self.tabs.* = tabs;
+        self.tab_index_value.* = active;
+        self.next_id.* = decoder.next_id;
+        self.restore_cursor();
+        self.refresh();
+        true
     }
 }
 

@@ -1,4 +1,5 @@
 use lava_edit.Editing;
+use lava_tools.SnippetSession;
 use std.fs.{File, Metadata, OpenOptions}
 use std.io.IoErrKind;
 use std.prelude.*;
@@ -11,6 +12,7 @@ pub enum FileErr {
     ReadFailed,
     WriteFailed,
     Changed,
+    Unsaved,
     AlreadyOpen,
     Exists,
     Linked,
@@ -28,6 +30,7 @@ impl FileErr {
             .InvalidText => "Expected UTF-8 text",
             .ReadFailed => "Cannot read file",
             .WriteFailed => "Cannot write file",
+            .Unsaved => "Unsaved changes. Use :e! to discard",
             .Changed => "File changed on disk, use :w! to overwrite",
             .AlreadyOpen => "Target already open in another buffer",
             .Exists => "File exists, use :w! to overwrite",
@@ -146,6 +149,8 @@ fn join_lines(text: str, sep: str) -> String {
 pub struct Buffer {
     pub path: String,
     pub editing: Editing,
+    caption: String = String.new(),
+    pub snippets: SnippetSession = SnippetSession.new(),
     named: bool,
     baseline: ?u64 = null,
     crlf: bool = false,
@@ -177,7 +182,14 @@ impl Buffer {
         buf
     }
 
+    fn has_baseline(*self) -> bool = self.baseline.is_some();
+    fn special(*self) -> bool = not self.named.* and self.path.starts_with("*") and self.path.ends_with("*");
+
     pub fn is_file(*self) -> bool = self.named.*;
+
+    pub fn title(*self) -> String {
+        if self.caption.is_empty() { self.name() } else { String.from_str(self.caption.as_str()) }
+    }
 
     pub fn name(*self) -> String {
         if self.path.is_empty() { String.from_str("*scratch*") } else { String.from_str(self.path.as_str()) }

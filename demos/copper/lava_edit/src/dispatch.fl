@@ -5,10 +5,52 @@ use state.Prefix;
 use std.prelude.*;
 
 impl:strokes Editing {
+    pub fn will_jump(*self, e: Event) -> bool {
+        return false while not e.is_char(e.ch) or self.mode.* != Mode.normal or self.op.* != state.Op.none;
+        self.prefix.* match {
+            .jump or .jump_line => true,
+            .go => e.ch == 'g' or e.ch == 'i' or e.ch == 'v',
+            .none => e.ch == 'G' or e.ch == '%' or e.ch == '*' or e.ch == '#' or e.ch == 'n' or e.ch == 'N',
+            _ => false,
+        }
+    }
+
     -- Nested macros and dot repeat share a single replay budget. A local
     -- event vector stays valid while the invoked command replaces the register.
     fn replay(*self, events: Vec<Event>, count: usize) {
         self.clear_command();
+        self.play(events, count, 0usize);
+    }
+
+    -- Dot overrides the outer count and register. Preserve any inner motion
+    -- count, insert-mode digits and literal characters in the recording.
+    fn repeat_change(*self) {
+        let events = self.bank.repeat.*.clone();
+        var i = 0usize;
+        var count = 0usize;
+        var name = '"';
+        while i < events.len() {
+            let e = events[i].*;
+            if e.is_char('"') and i + 1usize < events.len() {
+                name = events[i + 1usize].ch.*;
+                i += 2usize;
+            } else if e.is_char(e.ch) and e.ch >= '0' and e.ch <= '9' and (e.ch != '0' or count > 0usize) {
+                count = (count * 10usize + e.ch.as(usize) - '0'.as(usize)).min(100000usize);
+                i += 1usize;
+            } else {
+                break;
+            }
+        }
+        if self.count.* == 0usize {
+            self.count.* = count;
+        }
+        if self.reg.* == '"' {
+            self.reg.* = name;
+        }
+        self.play(events, 1usize, i);
+    }
+
+    fn play(*self, events: Vec<Event>, count: usize, first: usize) {
         return while events.is_empty() or self.bank.depth.* >= 16usize;
         if self.bank.depth.* == 0usize {
             self.bank.budget.* = 100000usize;
@@ -16,7 +58,7 @@ impl:strokes Editing {
         self.bank.depth.* += 1usize;
         for _ in 0usize..count {
             break while self.bank.budget.* == 0usize;
-            for i in 0usize..events.len() {
+            for i in first..events.len() {
                 break while self.bank.budget.* == 0usize;
                 self.bank.budget.* -= 1usize;
                 let _ = self.dispatch_event(events.get(i).unwrap());
@@ -33,10 +75,11 @@ impl:strokes Editing {
         if e.control('z') {
             let was = self.mode.*;
             self.escape();
+            self.hidden.* = null;
             self.mode.* = if was == Mode.emacs { Mode.normal } else { Mode.emacs }
             return true;
         }
-        if e.control('_') {
+        if e.control('_') or (self.mode.* == Mode.emacs and e.control('/')) {
             let _ = self.undo();
             return true;
         }
@@ -76,8 +119,15 @@ impl:strokes Editing {
         }
         if e.control('d') or e.control('u') or e.control('f') or e.control('b') or e.key == Key.page_down or e.key == Key.page_up {
             let dir = if e.control('d') or e.control('f') or e.key == Key.page_down { 'j' } else { 'k' }
-            let step = if e.control('d') or e.control('u') { self.page_rows.* / 2usize } else { self.page_rows.* }
-            return self.motion(dir, step.max(1usize));
+            let step = if e.control('d') or e.control('u') { self.page_rows.* / 2usize } else { self.page_rows.*.saturating_sub(2usize) }
+            let rows = step.max(1usize).saturating_mul(self.count_arg());
+            let line = self.editor.cursor_line();
+            let start = self.caret();
+            let dest = if dir == 'j' { line.saturating_add(rows).min(self.editor.line_count() - 1usize) } else { line.saturating_sub(rows) }
+            self.go(self.editor.line_start(dest).unwrap());
+            self.first_nonblank();
+            self.finish_motion(dir, start, line);
+            return true;
         }
         e.key match {
             .left or .backspace => self.motion('h', self.count_arg()),
@@ -129,6 +179,13 @@ impl:strokes Editing {
         requires separated(shared, self),
         outcomes self.changes() and shared.changes()
     {
+        self.begin_shared(shared);
+        let used = self.dispatch_event(e);
+        unsafe { std.mem.swap(self.bank.shared, shared) }
+        used
+    }
+
+    fn begin_shared(*self, shared: *RegisterBank) {
         -- An intervening event in another buffer ends C-k and M-y sequences.
         if self.bank.seen.* != shared.serial.* {
             self.bank.append_kill.* = false;
@@ -140,9 +197,6 @@ impl:strokes Editing {
         -- The editor's private bank and caller's bank are distinct initialized
         -- owners. Nested replay stays in dispatch_event with the same bank.
         unsafe { std.mem.swap(self.bank.shared, shared) }
-        let used = self.dispatch_event(e);
-        unsafe { std.mem.swap(self.bank.shared, shared) }
-        used
     }
 
     pub fn handle(*self, e: Event) -> bool
@@ -158,10 +212,11 @@ impl:strokes Editing {
     }
 
     fn dispatch_event(*self, e: Event) -> bool {
+        self.restrict_selection();
         return true while self.paste_key(e);
         let replaying = self.bank.depth.* > 0usize;
         if self.bank.recording.*.is_some() and not replaying {
-            if e.is_char('q') and self.idle() {
+            if self.bank.recording.* != '\x{00}' and e.is_char('q') and self.idle() {
                 self.bank.finish_macro();
                 return true;
             }
@@ -177,11 +232,28 @@ impl:strokes Editing {
         if not replaying {
             self.bank.pending.push(e);
         }
+        let visual = self.visual();
+        let old_mode = self.mode.*;
+        let jump = self.will_jump(e);
+        let old_selection = self.editor.selection();
+        let block = self.block_end.*;
         let id = self.editor.revision();
         let idx = self.current.*;
         let used = self.stroke(e);
+        self.restrict_selection();
+        if jump and self.caret() != old_selection.caret {
+            self.previous_jump.* = old_selection.caret;
+        }
+        if visual and not self.visual() {
+            self.previous_visual.* = old_selection;
+            self.previous_mode.* = old_mode;
+            self.previous_end.* = block;
+        }
         if used and self.mode.* == Mode.normal {
             self.clamp_normal();
+        }
+        if self.editor.revision() != id and idx == self.current.* and self.mode.* == Mode.normal {
+            self.mark('.', Prefix.mark);
         }
         if not replaying and self.editor.revision() != id and idx == self.current.* {
             self.bank.changes.* = true;

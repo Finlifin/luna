@@ -28,7 +28,13 @@ derive Clone, Copy for Branch;
 
 pub struct Editing {
     impl use motion.navigation;
+    impl use indent.lines;
+    impl use pairs.delimiters;
+    impl use words.words;
+    impl use emacs.regions;
+    impl use search.searching;
     impl use vim.normal_keys;
+    impl use vim.inspection;
     impl use dispatch.strokes;
     impl use actions.operators;
     impl use typing.typing_keys;
@@ -47,8 +53,13 @@ pub struct Editing {
     find_target: ?char = null,
     query: String,
     backwards: bool = false,
+    fold_search: bool = false,
     marks: Vec<Mark>,
     mark_on: bool = false,
+    previous_jump: ?usize = null,
+    previous_visual: ?Selection = null,
+    previous_mode: Mode = .visual,
+    previous_end: bool = false,
     block_end: bool = false,
     block_insert: ?Block = null,
     paste_mode: bool = false,
@@ -57,6 +68,8 @@ pub struct Editing {
     yank_span: ?Selection = null,
     argument: ?usize = null,
     digits: bool = false,
+    hidden: ?Selection = null,
+    pub page_top: usize = 0usize,
     pub page_rows: usize = 20usize,
     current: usize = 0usize,
 }
@@ -180,7 +193,9 @@ impl Editing {
 
     pub fn yank(*self) -> String = self.bank.shared.yank();
     pub fn register_text(*self, name: char) -> String = self.bank.shared.register_text(name);
-    pub fn recording(*self) -> ?char = self.bank.recording.*;
+    pub fn recording(*self) -> ?char {
+        if self.bank.recording.* == '\x{00}' { '(' } else { self.bank.recording.* }
+    }
 
     fn put(*self, text: str) {
         self.editor.insert(text)! {

@@ -30,15 +30,8 @@ fn whole(text: str, item: Selection) -> bool {
     (a == 0usize or not word_at(text, previous(text, a))) and (b == text.len() or not word_at(text, b))
 }
 
-fn occurrences(ed: *Editor, skip: bool, replacement: str) -> String
-where
-    outcomes ed.edit_effect() and read(replacement)
-{
-    return String.from_str("Usage: MCReplaceAll <text>") while not skip and replacement.is_empty();
-    let source = ed.contents();
-    let text = source.as_str();
-    let item = target(text, ed.selection());
-    return String.from_str("No word at cursor") while item.empty();
+fn find_all(text: str, item: Selection) -> Vec<Selection> {
+    return Vec<Selection>.new() while item.empty();
     let word = interval(text, item.start(), item.end());
     let bounded = whole(text, item) and word_at(text, item.start()) and word_at(text, previous(text, item.end()));
     var hits = Vec<Selection>.new();
@@ -52,6 +45,40 @@ where
             hits.push(hit);
         }
     }
+    hits
+}
+
+fn reference(ed: *Editor, back: bool) -> String {
+    let source = ed.contents();
+    let text = source.as_str();
+    let item = target(text, ed.selection());
+    let hits = find_all(text, item);
+    return String.from_str("No reference") while hits.is_empty();
+    let n = hits.len();
+    var index = if back { n - 1usize } else { 0usize }
+    for i in 0usize..n {
+        let j = if back { n - 1usize - i } else { i }
+        let hit = hits[j].*;
+        if (back and hit.end() <= item.start()) or (not back and hit.start() >= item.end()) {
+            index = j;
+            break;
+        }
+    }
+    let _ = ed.move_to(hits[index].start(), false);
+    std.fmt.format("Reference {} of {}", index + 1usize, n)
+}
+
+fn occurrences(ed: *Editor, skip: bool, replacement: str) -> String
+where
+    outcomes ed.edit_effect() and read(replacement)
+{
+    return String.from_str("Usage: MCReplaceAll <text>") while not skip and replacement.is_empty();
+    let source = ed.contents();
+    let text = source.as_str();
+    let item = target(text, ed.selection());
+    return String.from_str("No word at cursor") while item.empty();
+    let word = interval(text, item.start(), item.end());
+    let hits = find_all(text, item);
     return String.from_str("No hits") while hits.is_empty();
     if skip {
         var index = 0usize;
