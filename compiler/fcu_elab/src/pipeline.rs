@@ -842,23 +842,47 @@ fn verify_trait_impls_and_coherence(
                     &mut adapter,
                     &mut TyBudget::default(),
                 );
-                if !matches!(outcome, fcu_tyres::CapabilityOutcome::Satisfied(_)) {
-                    let super_name = fcu
-                        .decls
-                        .meta(goal.trait_id)
-                        .map(|m| fcu.pool.sym_str(m.name).to_string())
-                        .unwrap_or_else(|| "<unknown>".into());
-                    let subj_str = crate::type_display::format_term(fcu, subject);
-                    fcu.diags.emit(
-                        unit,
-                        impl_file,
-                        impl_span,
-                        Severity::Error,
-                        Some(2237),
-                        format!(
-                            "cannot implement `{trait_name}` for `{subj_str}`: required supertrait `{super_name}` is not proven"
-                        ),
-                    );
+                match outcome {
+                    fcu_tyres::CapabilityOutcome::Satisfied(_) => {}
+                    other => {
+                        let super_name = fcu
+                            .decls
+                            .meta(goal.trait_id)
+                            .map(|m| fcu.pool.sym_str(m.name).to_string())
+                            .unwrap_or_else(|| "<unknown>".into());
+                        let subj_str = crate::type_display::format_term(fcu, subject);
+                        let detail = match other {
+                            fcu_tyres::CapabilityOutcome::Unsatisfied => {
+                                "required supertrait is not proven"
+                            }
+                            fcu_tyres::CapabilityOutcome::Pending(_) => {
+                                "required supertrait obligation is unresolved"
+                            }
+                            fcu_tyres::CapabilityOutcome::Ambiguous { .. } => {
+                                "required supertrait implementation is ambiguous"
+                            }
+                            fcu_tyres::CapabilityOutcome::Cycle => {
+                                "required supertrait obligation is cyclic"
+                            }
+                            fcu_tyres::CapabilityOutcome::BudgetExhausted => {
+                                "trait resolution budget exhausted while checking supertrait"
+                            }
+                            fcu_tyres::CapabilityOutcome::ElabError(_) => {
+                                "failed to elaborate required supertrait"
+                            }
+                            fcu_tyres::CapabilityOutcome::Satisfied(_) => unreachable!(),
+                        };
+                        fcu.diags.emit(
+                            unit,
+                            impl_file,
+                            impl_span,
+                            Severity::Error,
+                            Some(2237),
+                            format!(
+                                "cannot implement `{trait_name}` for `{subj_str}`: `{super_name}` ({detail})"
+                            ),
+                        );
+                    }
                 }
             }
         }

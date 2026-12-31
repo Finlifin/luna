@@ -23,6 +23,7 @@
 
 pub mod associated;
 pub mod calls;
+pub mod canonical;
 pub mod capabilities;
 pub mod codec;
 pub mod coherence;
@@ -46,9 +47,14 @@ pub use calls::{
     ClauseParamSpec, EvalPlanStep, ExplicitClauseArg, FnLambdaChecker, LambdaChecker,
     NoLambdaChecker, ParamRole, ResolvedCall, RoutedParamSource, infer_call, route_call_arguments,
 };
+pub use canonical::{
+    CanonicalAnswer, CanonicalGoalKey, CanonicalOpenGoal, CanonicalTerm, ResolutionWorldStamp,
+    ValidatedSelectionCache, canonicalize_open_goal,
+};
 pub use capabilities::{
-    CapabilityEnv, CapabilityOutcome, CapabilityWitness, NegativeBoundOutcome, TraitGoal,
-    discharge_clauses, discharge_trait_goal, prove_negative_trait_bound,
+    CapabilityEnv, CapabilityOutcome, CapabilityWitness, NegativeBoundOutcome, SearchStats,
+    TraitGoal, discharge_clauses, discharge_trait_goal, discharge_trait_goal_with_stats,
+    prove_negative_trait_bound,
 };
 pub use codec::{
     ClauseItem, DecodedImplClauses, ParamDecl, clause_tag, decode_clauses, decode_decl_slice,

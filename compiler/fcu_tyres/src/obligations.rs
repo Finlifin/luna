@@ -70,6 +70,7 @@ pub enum ObligationError {
     },
     Cycle,
     BudgetExhausted,
+    ElabError(fcu::ElabError),
 }
 
 /// Current status of a queued obligation.
@@ -334,6 +335,9 @@ impl ObligationQueue {
                                 CapabilityOutcome::BudgetExhausted => {
                                     return SolveOutcome::BudgetExhausted;
                                 }
+                                CapabilityOutcome::ElabError(e) => {
+                                    ObligationStatus::Failed(ObligationError::ElabError(e))
+                                }
                                 CapabilityOutcome::Unsatisfied => {
                                     ObligationStatus::Failed(ObligationError::TraitUnsatisfied {
                                         trait_id,
@@ -426,7 +430,10 @@ impl ObligationQueue {
                                 AssocResolution::BudgetExhausted => {
                                     return SolveOutcome::BudgetExhausted;
                                 }
-                                AssocResolution::NotFound | AssocResolution::ElabError(_) => {
+                                AssocResolution::ElabError(e) => {
+                                    ObligationStatus::Failed(ObligationError::ElabError(e))
+                                }
+                                AssocResolution::NotFound => {
                                     ObligationStatus::Failed(ObligationError::AssocNotFound {
                                         trait_id,
                                         member,

@@ -43,8 +43,9 @@ pub use dep_graph::{
 };
 pub use diagnostics::{DiagNote, Diagnostic, DiagnosticStore, Severity, write_escaped_sexpr_str};
 pub use fcu::{
-    Fcu, FcuConfig, FcuTargetSpec, OptionCaseResolution, PatternEnumFieldSpec, PatternEnumLayout,
-    PatternEnumVariantSpec, StructuralNiche, complement_bit_ranges, min_ge_matching_mask,
+    CommittedImplOrigin, CommittedTraitWitness, Fcu, FcuConfig, FcuTargetSpec,
+    OptionCaseResolution, PatternEnumFieldSpec, PatternEnumLayout, PatternEnumVariantSpec,
+    StructuralNiche, TraitDispatchKey, complement_bit_ranges, min_ge_matching_mask,
     normalize_bit_ranges,
 };
 pub use flimg::{

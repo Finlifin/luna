@@ -515,6 +515,7 @@ fn project_associated_inner<E: UnitExecutor>(
             trait_id,
             candidates,
         },
+        ImplSelection::Cycle => AssocResolution::Cycle,
         ImplSelection::BudgetExhausted => AssocResolution::BudgetExhausted,
         ImplSelection::ElabError(e) => AssocResolution::ElabError(e),
         ImplSelection::NotFound => {

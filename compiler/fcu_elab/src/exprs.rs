@@ -12334,7 +12334,14 @@ fn elaborate_call_expr(
                             &mut ptc_adapter,
                             &mut budget,
                         );
-                        if !matches!(sel, ImplSelection::Selected(_)) {
+                        let selected_impl = impl_selection_evidence(
+                            elab,
+                            span,
+                            TypeRef::from_closed(subj_ty),
+                            trait_decl,
+                            sel,
+                        )?;
+                        if selected_impl.is_none() {
                             require_qualified_trait(
                                 exec,
                                 elab,
@@ -12345,8 +12352,21 @@ fn elaborate_call_expr(
                                 span,
                             )?;
                         }
+                        if let Some(ref s) = selected_impl {
+                            record_committed_impl_evidence(
+                                exec,
+                                elab,
+                                TypeRef::from_closed(subj_ty),
+                                trait_decl,
+                                &trait_args_vec,
+                                phase,
+                                s.impl_decl,
+                                &s.subst_args,
+                                s.source,
+                            );
+                        }
                         let mut selected_subst_args: Option<SmallVec<[TermId; 8]>> = None;
-                        if let ImplSelection::Selected(ref s) = sel
+                        if let Some(ref s) = selected_impl
                             && !fcu_tyres::is_impl_overridable_for_subject_driving(
                                 elab.pt,
                                 Some(exec),
@@ -13488,60 +13508,79 @@ fn elaborate_call_expr(
                             &mut ptc_adapter,
                             &mut budget,
                         );
-                        match sel {
-                            ImplSelection::Selected(s) => {
-                                if let Ok(hdr) =
-                                    elab.pt.ensure_impl_header(s.impl_decl, exec).copied()
-                                {
-                                    // Per Issue 0120 Defect B (matching `exprs.rs:27353`):
-                                    // Do NOT let an unconstrained blanket impl (`impl Trait for U`)
-                                    // steal a pointer receiver `*T` before auto-deref checks `T`!
-                                    let is_ptr_blanket_steal =
-                                        matches!(elab.pool().view(search_ty), TermData::Pointer(_))
-                                            && matches!(
-                                                elab.pool().view(hdr.subject),
-                                                TermData::Bound { index: 0, .. }
-                                            );
-                                    if !is_ptr_blanket_steal {
-                                        selected_any_impl = true;
-                                        // Do NOT hard-wire an overridable blanket/generic impl
-                                        // method when `search_ty` is still symbolic/rigid; fall
-                                        // through to the trait member so monomorphization
-                                        // dispatches to the most-specific specialization!
-                                        if !fcu_tyres::is_impl_overridable_for_subject_driving(
-                                            elab.pt,
-                                            Some(exec),
-                                            trait_decl,
-                                            search_ty,
-                                            s.impl_decl,
-                                        ) {
-                                            let methods =
-                                                decode_decl_slice(elab.pool(), hdr.methods);
-                                            for m_decl in methods {
-                                                if elab
-                                                    .pt
-                                                    .fcu
-                                                    .decls
-                                                    .meta(m_decl)
-                                                    .is_some_and(|m| m.name == method_sym)
-                                                {
-                                                    target_method = Some(m_decl);
-                                                    selected_subst_args = Some(
-                                                        s.subst_args
-                                                            .iter()
-                                                            .map(|tr| tr.core)
-                                                            .collect(),
-                                                    );
-                                                    break;
-                                                }
+                        if let Some(s) = impl_selection_evidence(
+                            elab,
+                            span,
+                            compact_projected_type_ref(
+                                elab.pool(),
+                                elab.tid(),
+                                search_ty,
+                                inner_ty.env,
+                            ),
+                            trait_decl,
+                            sel,
+                        )? {
+                            record_committed_impl_evidence(
+                                exec,
+                                elab,
+                                compact_projected_type_ref(
+                                    elab.pool(),
+                                    elab.tid(),
+                                    search_ty,
+                                    inner_ty.env,
+                                ),
+                                trait_decl,
+                                &trait_args_vec,
+                                phase,
+                                s.impl_decl,
+                                &s.subst_args,
+                                s.source,
+                            );
+                            if let Ok(hdr) = elab.pt.ensure_impl_header(s.impl_decl, exec).copied()
+                            {
+                                // Per Issue 0120 Defect B (matching `exprs.rs:27353`):
+                                // Do NOT let an unconstrained blanket impl (`impl Trait for U`)
+                                // steal a pointer receiver `*T` before auto-deref checks `T`!
+                                let is_ptr_blanket_steal =
+                                    matches!(elab.pool().view(search_ty), TermData::Pointer(_))
+                                        && matches!(
+                                            elab.pool().view(hdr.subject),
+                                            TermData::Bound { index: 0, .. }
+                                        );
+                                if !is_ptr_blanket_steal {
+                                    selected_any_impl = true;
+                                    // Do NOT hard-wire an overridable blanket/generic impl
+                                    // method when `search_ty` is still symbolic/rigid; fall
+                                    // through to the trait member so monomorphization
+                                    // dispatches to the most-specific specialization!
+                                    if !fcu_tyres::is_impl_overridable_for_subject_driving(
+                                        elab.pt,
+                                        Some(exec),
+                                        trait_decl,
+                                        search_ty,
+                                        s.impl_decl,
+                                    ) {
+                                        let methods = decode_decl_slice(elab.pool(), hdr.methods);
+                                        for m_decl in methods {
+                                            if elab
+                                                .pt
+                                                .fcu
+                                                .decls
+                                                .meta(m_decl)
+                                                .is_some_and(|m| m.name == method_sym)
+                                            {
+                                                target_method = Some(m_decl);
+                                                selected_subst_args = Some(
+                                                    s.subst_args.iter().map(|tr| tr.core).collect(),
+                                                );
+                                                break;
                                             }
-                                        } else {
-                                            break;
                                         }
+                                    } else {
+                                        break;
                                     }
                                 }
                             }
-                            _ => {}
                         }
                         if selected_any_impl {
                             break;
@@ -14635,7 +14674,14 @@ fn elaborate_call_expr(
                         {
                             let inputs: SmallVec<[TypeRef; 8]> = eff_args
                                 .iter()
-                                .map(|&core| TypeRef::new(core, res_ty.env))
+                                .map(|&core| {
+                                    let env = if term_contains_hole(elab.pool(), core, 0) {
+                                        res_ty.env
+                                    } else {
+                                        fcu::RuntimeEnvId::EMPTY
+                                    };
+                                    TypeRef::new(core, env)
+                                })
                                 .collect();
                             enforce_instantiated_capabilities(
                                 exec,
@@ -14836,7 +14882,14 @@ fn elaborate_call_expr(
                         {
                             let inputs: SmallVec<[TypeRef; 8]> = eff_args
                                 .iter()
-                                .map(|&core| TypeRef::new(core, res_ty.env))
+                                .map(|&core| {
+                                    let env = if term_contains_hole(elab.pool(), core, 0) {
+                                        res_ty.env
+                                    } else {
+                                        fcu::RuntimeEnvId::EMPTY
+                                    };
+                                    TypeRef::new(core, env)
+                                })
                                 .collect();
                             enforce_instantiated_capabilities(
                                 exec,
@@ -26182,6 +26235,7 @@ fn trait_evidence(
     let reason = match outcome {
         CapabilityOutcome::Satisfied(witness) => return Ok(Some(witness)),
         CapabilityOutcome::Unsatisfied => return Ok(None),
+        CapabilityOutcome::ElabError(err) => return Err(err),
         CapabilityOutcome::Pending(_) => "unresolved trait obligation",
         CapabilityOutcome::Ambiguous { .. } => "ambiguous trait implementation",
         CapabilityOutcome::Cycle => "cyclic trait obligation",
@@ -26200,6 +26254,123 @@ fn trait_evidence(
         Some(2237),
         format!("{reason}: cannot establish `{ty} :- {name}`"),
     )))
+}
+
+/// Only definite `NotFound` permits trying a fallback path (such as lexical bounds
+/// or built-in primitive operations). Preserve ambiguity, cycles, pending metas,
+/// budget exhaustion, and underlying header errors as hard diagnostics.
+fn impl_selection_evidence(
+    elab: &mut UnitElab<'_, '_, '_>,
+    span: SourceSpan,
+    subject: TypeRef,
+    trait_id: DeclId,
+    selection: ImplSelection,
+) -> ElabResult<Option<fcu_tyres::SelectedImpl>> {
+    let reason = match selection {
+        ImplSelection::Selected(sel) => return Ok(Some(sel)),
+        ImplSelection::NotFound => return Ok(None),
+        ImplSelection::ElabError(err) => return Err(err),
+        ImplSelection::Pending { .. } => "unresolved trait obligation",
+        ImplSelection::Ambiguous { .. } => "ambiguous trait implementation",
+        ImplSelection::Cycle => "cyclic trait obligation",
+        ImplSelection::BudgetExhausted => "trait resolution budget exhausted",
+    };
+    let ty = elab.format_type_ref(subject);
+    let name = elab
+        .pt
+        .fcu
+        .decls
+        .meta(trait_id)
+        .map(|m| elab.pool().sym_str(m.name).to_owned())
+        .unwrap_or_else(|| format!("trait#{}", trait_id.0));
+    Err(ElabError::Failed(elab.emit_error(
+        span,
+        Some(2237),
+        format!("{reason}: cannot establish `{ty} :- {name}`"),
+    )))
+}
+
+/// Commit a verified trait selection witness onto the `Fcu` evidence tables so downstream
+/// dispatch and monomorphization consume the exact proved implementation without re-searching,
+/// and transport local/named impls across generic call boundaries.
+#[allow(clippy::too_many_arguments)]
+fn record_committed_impl_evidence(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    subject: TypeRef,
+    trait_decl: DeclId,
+    trait_args: &[TermId],
+    phase: QueryPhase,
+    impl_decl: DeclId,
+    subst_args: &[TypeRef],
+    source: fcu_tyres::ImplSource,
+) {
+    if elab.undo.in_speculative_probe() {
+        return;
+    }
+    let norm_subj = fcu::UnitExecutor::normalize_term(exec, elab.pt, subject.core);
+    let norm_args: SmallVec<[TermId; 4]> = trait_args
+        .iter()
+        .map(|&a| fcu::UnitExecutor::normalize_term(exec, elab.pt, a))
+        .collect();
+    let is_closed = norm_subj != TermId::ANY_TYPE
+        && !fcu_tyres::contains_symbolic_param(elab.pool(), norm_subj)
+        && norm_args
+            .iter()
+            .all(|&a| a != TermId::ANY_TYPE && !fcu_tyres::contains_symbolic_param(elab.pool(), a));
+    let is_scoped = matches!(
+        source,
+        fcu_tyres::ImplSource::LocalOverlay | fcu_tyres::ImplSource::NamedMount(_)
+    ) || elab.local_impl_overlay.checkpoint() > 0
+        || elab.mounted_named_impls.checkpoint() > 0;
+    if !is_closed && !is_scoped {
+        return;
+    }
+    let impl_phase = match phase {
+        QueryPhase::Runtime => fcu::ImplPhase::Runtime,
+        QueryPhase::Comptime => fcu::ImplPhase::Comptime,
+    };
+    let origin = match source {
+        fcu_tyres::ImplSource::LocalOverlay => fcu::CommittedImplOrigin::LocalOverlay,
+        fcu_tyres::ImplSource::NamedMount(sym) => fcu::CommittedImplOrigin::NamedMount(sym),
+        fcu_tyres::ImplSource::FrozenIndex | fcu_tyres::ImplSource::BlanketIndex => {
+            fcu::CommittedImplOrigin::Global
+        }
+    };
+    let key = fcu::TraitDispatchKey {
+        trait_decl,
+        subject: TypeRef::new(norm_subj, subject.env),
+        trait_args: norm_args,
+        phase: impl_phase,
+    };
+    let witness = fcu::CommittedTraitWitness {
+        impl_decl,
+        subst_args: SmallVec::from_slice(subst_args),
+        origin,
+    };
+    if is_scoped {
+        elab.pt
+            .fcu
+            .record_body_scoped_trait_evidence(elab.body.header.decl, key, witness);
+    } else {
+        elab.pt.fcu.record_global_trait_evidence(key, witness);
+    }
+}
+
+fn record_committed_witness(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    subject: TypeRef,
+    trait_decl: DeclId,
+    trait_args: &[TermId],
+    phase: QueryPhase,
+    witness: &fcu_tyres::CapabilityWitness,
+) {
+    if let Some((impl_decl, subst_args, source)) = witness.resolved_impl() {
+        record_committed_impl_evidence(
+            exec, elab, subject, trait_decl, trait_args, phase, impl_decl, subst_args, source,
+        );
+    }
 }
 
 fn enforce_instantiated_capabilities(
@@ -26558,20 +26729,25 @@ fn enforce_instantiated_capabilities(
         }
         eqs
     };
-    let env_for_subject =
-        |pool: &semantic_pool::SemanticPool, subj_template: TermId| -> fcu::RuntimeEnvId {
-            match pool.view(subj_template) {
-                TermData::Bound {
-                    depth: 0, index, ..
-                } => inputs
-                    .get(index as usize)
-                    .map_or(fcu::RuntimeEnvId::EMPTY, |tr| tr.env),
-                _ => inputs
-                    .iter()
-                    .find(|tr| !tr.env.is_empty())
-                    .map_or(fcu::RuntimeEnvId::EMPTY, |tr| tr.env),
-            }
-        };
+    let env_for_subject = |pool: &semantic_pool::SemanticPool,
+                           subj_template: TermId,
+                           inst_subj: TermId|
+     -> fcu::RuntimeEnvId {
+        if !term_contains_hole(pool, inst_subj, 0) {
+            return fcu::RuntimeEnvId::EMPTY;
+        }
+        match pool.view(subj_template) {
+            TermData::Bound {
+                depth: 0, index, ..
+            } => inputs
+                .get(index as usize)
+                .map_or(fcu::RuntimeEnvId::EMPTY, |tr| tr.env),
+            _ => inputs
+                .iter()
+                .find(|tr| !tr.env.is_empty())
+                .map_or(fcu::RuntimeEnvId::EMPTY, |tr| tr.env),
+        }
+    };
     let check_trait_sat = |exec: &FcuElabExecutor,
                            elab: &mut UnitElab<'_, '_, '_>,
                            inst_subj: TermId,
@@ -26717,18 +26893,17 @@ fn enforce_instantiated_capabilities(
                         && is_ordinary_checkable_subj(elab.pool(), inst_subj)
                         && args_rigid_checkable);
                 if should_check_bound {
-                    let subj_env = env_for_subject(elab.pool(), subject);
+                    let subj_env = env_for_subject(elab.pool(), subject, inst_subj);
                     let outcome =
                         check_trait_sat(exec, elab, inst_subj, subj_env, trait_id, &inst_args);
-                    if trait_evidence(
+                    let Some(witness) = trait_evidence(
                         elab,
                         span,
                         TypeRef::new(inst_subj, subj_env),
                         trait_id,
                         outcome,
                     )?
-                    .is_none()
-                    {
+                    else {
                         let subj_str = elab.format_term(inst_subj);
                         let trait_name = elab
                             .pt
@@ -26745,7 +26920,16 @@ fn enforce_instantiated_capabilities(
                             ),
                         );
                         return Err(ElabError::Failed(diag));
-                    }
+                    };
+                    record_committed_witness(
+                        exec,
+                        elab,
+                        TypeRef::new(inst_subj, subj_env),
+                        trait_id,
+                        &inst_args,
+                        phase,
+                        &witness,
+                    );
                 }
             }
             fcu_tyres::ClauseItem::NotTraitBound {
@@ -26776,7 +26960,7 @@ fn enforce_instantiated_capabilities(
                         && is_ordinary_checkable_subj(elab.pool(), inst_subj)
                         && args_rigid_checkable);
                 if checkable {
-                    let subj_env = env_for_subject(elab.pool(), subject);
+                    let subj_env = env_for_subject(elab.pool(), subject, inst_subj);
                     let qctx =
                         ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
                             .with_caller_pkg(elab.pkg);
@@ -26817,9 +27001,7 @@ fn enforce_instantiated_capabilities(
                             );
                             return Err(ElabError::Failed(diag));
                         }
-                        fcu_tyres::NegativeBoundOutcome::Unproved
-                        | fcu_tyres::NegativeBoundOutcome::Pending(_)
-                        | fcu_tyres::NegativeBoundOutcome::BudgetExhausted => {
+                        fcu_tyres::NegativeBoundOutcome::Unproved => {
                             let subj_str = elab.format_term(inst_subj);
                             let diag = elab.emit_error(
                                 span,
@@ -26830,6 +27012,33 @@ fn enforce_instantiated_capabilities(
                                 ),
                             );
                             return Err(ElabError::Failed(diag));
+                        }
+                        fcu_tyres::NegativeBoundOutcome::Pending(_) => {
+                            let subj_str = elab.format_term(inst_subj);
+                            let diag = elab.emit_error(
+                                span,
+                                Some(2237),
+                                format!(
+                                    "unresolved trait obligation: cannot prove `not ({subj_str} :- {})`",
+                                    trait_name()
+                                ),
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
+                        fcu_tyres::NegativeBoundOutcome::BudgetExhausted => {
+                            let subj_str = elab.format_term(inst_subj);
+                            let diag = elab.emit_error(
+                                span,
+                                Some(2237),
+                                format!(
+                                    "trait resolution budget exhausted: cannot prove `not ({subj_str} :- {})`",
+                                    trait_name()
+                                ),
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
+                        fcu_tyres::NegativeBoundOutcome::ElabError(err) => {
+                            return Err(err);
                         }
                     }
                 }
@@ -28631,7 +28840,7 @@ fn elaborate_binary_expr(
                         &mut budget,
                     )
                 };
-                if let ImplSelection::Selected(s) = sel {
+                if let Some(s) = impl_selection_evidence(elab, span, l_ty, ord_trait, sel)? {
                     let m_sym = elab.intern_sym(ord_method);
                     let m_decl = elab
                         .pt
@@ -29222,7 +29431,7 @@ fn try_elaborate_eq_via_protocol(
         sel = run_select(elab, &[]);
     }
 
-    if let ImplSelection::Selected(s) = sel {
+    if let Some(s) = impl_selection_evidence(elab, span, l_ty, eq_trait, sel)? {
         let eq_sym = elab.intern_sym("eq");
         let ne_sym = elab.intern_sym("ne");
         let impl_methods = elab
@@ -29673,7 +29882,7 @@ fn try_elaborate_binary_op_via_protocol(
         )
     };
 
-    if let ImplSelection::Selected(s) = sel {
+    if let Some(s) = impl_selection_evidence(elab, span, l_ty, trait_decl, sel)? {
         if let Ok(hdr) = elab.pt.ensure_impl_header(s.impl_decl, exec) {
             let methods = decode_decl_slice(elab.pool(), hdr.methods);
             if let Some(method_decl) = methods.into_iter().find(|&m_decl| {
@@ -33421,18 +33630,16 @@ fn check_view_argument(
         let mut world = FcuPtcWorld::new(elab.pt.fcu);
         let mut adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
         let goal = fcu_tyres::TraitGoal::new(ty, protocol, SmallVec::new(), QueryPhase::Runtime);
-        if matches!(
-            fcu_tyres::discharge_trait_goal(
-                elab.pt,
-                Some(exec),
-                &qctx,
-                &caps,
-                &goal,
-                &mut adapter,
-                &mut TyBudget::default(),
-            ),
-            fcu_tyres::CapabilityOutcome::Satisfied(_)
-        ) {
+        let outcome = fcu_tyres::discharge_trait_goal(
+            elab.pt,
+            Some(exec),
+            &qctx,
+            &caps,
+            &goal,
+            &mut adapter,
+            &mut TyBudget::default(),
+        );
+        if trait_evidence(elab, span, ty, protocol, outcome)?.is_some() {
             return Ok(());
         }
     }
@@ -35647,6 +35854,7 @@ fn resolve_trait_member(
                     };
                     let detail = match reason {
                         ImplSelection::Pending { .. } => "unresolved trait obligation",
+                        ImplSelection::Cycle => "cyclic trait obligation",
                         ImplSelection::BudgetExhausted => "trait resolution budget exhausted",
                         _ => "ambiguous trait implementation",
                     };
@@ -35809,7 +36017,10 @@ fn require_qualified_trait(
     );
     use fcu_tyres::CapabilityOutcome;
     let reason = match outcome {
-        CapabilityOutcome::Satisfied(_) => return Ok(()),
+        CapabilityOutcome::Satisfied(witness) => {
+            record_committed_witness(exec, elab, subject, trait_decl, args, phase, &witness);
+            return Ok(());
+        }
         CapabilityOutcome::Unsatisfied | CapabilityOutcome::Pending(_)
             if phase == QueryPhase::Comptime
                 && can_replay_computed_receiver(elab, subject.core) =>
@@ -35825,6 +36036,7 @@ fn require_qualified_trait(
         CapabilityOutcome::Pending(_) => "unresolved trait obligation",
         CapabilityOutcome::Cycle => "cyclic trait obligation",
         CapabilityOutcome::BudgetExhausted => "trait resolution budget exhausted",
+        CapabilityOutcome::ElabError(err) => return Err(err),
     };
     let receiver = elab.format_term(subject.core);
     let name = elab

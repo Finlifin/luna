@@ -3424,3 +3424,1211 @@ fn multiparam_trait_precision_accepts_specialization_and_rejects_equal_depth_ove
         other => panic!("expected Ambiguous COHERENCE_OVERLAP at precision 1, got {other:?}"),
     }
 }
+
+#[test]
+fn shared_premises_use_one_proof_per_goal_and_never_cache_exhaustion() {
+    let fcu = Fcu::new(1);
+    let (pkg, module) = add_pkg(&fcu, "app", PackageFlags::IS_PRIMARY);
+    let tid = ThreadId::MAIN;
+    let pool = &fcu.pool;
+    let leaf = add_decl(
+        &fcu,
+        pkg,
+        module,
+        DeclKind::Struct,
+        DeclFlags::empty(),
+        "Leaf",
+    );
+    let subject = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: leaf,
+            args: &[],
+        },
+    );
+    let mut prev = Vec::new();
+    for depth in 0..=24 {
+        let mut next = Vec::new();
+        for side in ["Left", "Right"] {
+            let name = format!("{side}{depth}");
+            let iface = add_decl(
+                &fcu,
+                pkg,
+                module,
+                DeclKind::Trait,
+                DeclFlags::empty(),
+                &name,
+            );
+            let imp = add_decl(
+                &fcu,
+                pkg,
+                module,
+                DeclKind::Impl,
+                DeclFlags::empty(),
+                &format!("impl_{name}"),
+            );
+            fcu.decls.impls.publish(
+                imp.0,
+                ImplHeaderData {
+                    trait_decl: iface,
+                    subject,
+                    type_params: ExtraSlice::EMPTY,
+                    clauses: encode_clauses(pool, tid, &prev),
+                    phase: ImplPhase::Runtime,
+                    named_impl: OptSymId::NONE,
+                    assoc_recipes: ExtraSlice::EMPTY,
+                    methods: ExtraSlice::EMPTY,
+                },
+            );
+            fcu.impl_index
+                .publish_bucket(iface, TypeHeadKey::nominal(leaf), vec![imp]);
+            next.push(ClauseItem::TraitBound {
+                subject,
+                trait_id: iface,
+                trait_args: SmallVec::new(),
+            });
+        }
+        prev = next;
+    }
+    fcu.impl_index.freeze();
+    let mut pt = fcu.per_thread(tid);
+    let overlay = LocalImplOverlay::new();
+    let named = MountedNamedImpls::new();
+    let ctx = ImplQueryContext::new(&overlay, &named);
+    let caps = CapabilityEnv::new();
+    let mut solve = |steps| {
+        discharge_clauses::<fcu_tyres::impl_select::NoExec>(
+            &mut pt,
+            None,
+            &ctx,
+            &caps,
+            &prev,
+            &[],
+            QueryPhase::Runtime,
+            &[],
+            &mut NoPtcOracle,
+            &mut Budget::new(steps, 64),
+        )
+    };
+    assert_eq!(solve(8), Err(CapabilityOutcome::BudgetExhausted));
+    let proofs = solve(512).unwrap();
+    let children = |w: &CapabilityWitness| match w {
+        CapabilityWitness::Impl { sub_witnesses, .. } => sub_witnesses.clone(),
+        _ => panic!("expected a selected impl"),
+    };
+    let mut left = children(&proofs[0]);
+    let mut right = children(&proofs[1]);
+    for _ in 0..24 {
+        for i in 0..2 {
+            assert!(std::sync::Arc::ptr_eq(
+                &children(&left[i]),
+                &children(&right[i])
+            ));
+        }
+        right = children(&left[1]);
+        left = children(&left[0]);
+    }
+    assert!(left.is_empty() && right.is_empty());
+    assert_eq!(solve(8), Err(CapabilityOutcome::BudgetExhausted));
+}
+
+#[test]
+fn diamond_exact_expansion_and_edge_counts_for_depth_n() {
+    for depth in [1usize, 4, 8, 24] {
+        let fcu = Fcu::new(1);
+        let (pkg, module) = add_pkg(&fcu, "app", PackageFlags::IS_PRIMARY);
+        let tid = ThreadId::MAIN;
+        let pool = &fcu.pool;
+        let leaf = add_decl(
+            &fcu,
+            pkg,
+            module,
+            DeclKind::Struct,
+            DeclFlags::empty(),
+            "Leaf",
+        );
+        let subject = pool.intern_term(
+            tid,
+            &TermKey::Nominal {
+                decl: leaf,
+                args: &[],
+            },
+        );
+        let mut prev = Vec::new();
+        let mut top_left = DeclId(0);
+        for level in 0..=depth {
+            let mut next = Vec::new();
+            for side in ["Left", "Right"] {
+                if level == depth && side == "Right" {
+                    break;
+                }
+                let name = format!("{side}{level}");
+                let iface = add_decl(
+                    &fcu,
+                    pkg,
+                    module,
+                    DeclKind::Trait,
+                    DeclFlags::empty(),
+                    &name,
+                );
+                if level == depth && side == "Left" {
+                    top_left = iface;
+                }
+                let imp = add_decl(
+                    &fcu,
+                    pkg,
+                    module,
+                    DeclKind::Impl,
+                    DeclFlags::empty(),
+                    &format!("impl_{name}"),
+                );
+                fcu.decls.impls.publish(
+                    imp.0,
+                    ImplHeaderData {
+                        trait_decl: iface,
+                        subject,
+                        type_params: ExtraSlice::EMPTY,
+                        clauses: encode_clauses(pool, tid, &prev),
+                        phase: ImplPhase::Runtime,
+                        named_impl: OptSymId::NONE,
+                        assoc_recipes: ExtraSlice::EMPTY,
+                        methods: ExtraSlice::EMPTY,
+                    },
+                );
+                fcu.impl_index
+                    .publish_bucket(iface, TypeHeadKey::nominal(leaf), vec![imp]);
+                next.push(ClauseItem::TraitBound {
+                    subject,
+                    trait_id: iface,
+                    trait_args: SmallVec::new(),
+                });
+            }
+            prev = next;
+        }
+        fcu.impl_index.freeze();
+        let mut pt = fcu.per_thread(tid);
+        let overlay = LocalImplOverlay::new();
+        let named = MountedNamedImpls::new();
+        let ctx = ImplQueryContext::new(&overlay, &named);
+        let caps = CapabilityEnv::new();
+        let goal = TraitGoal::new(
+            TypeRef::from_closed(subject),
+            top_left,
+            SmallVec::new(),
+            QueryPhase::Runtime,
+        );
+        let (outcome, stats) = discharge_trait_goal_with_stats::<fcu_tyres::impl_select::NoExec>(
+            &mut pt,
+            None,
+            &ctx,
+            &caps,
+            &goal,
+            &mut NoPtcOracle,
+            &mut Budget::new(1024, 64),
+        );
+        assert!(
+            matches!(outcome, CapabilityOutcome::Satisfied(_)),
+            "depth {depth}: got {outcome:?}"
+        );
+        assert_eq!(
+            stats.unique_expansions,
+            2 * depth + 1,
+            "depth {depth}: expected 2n+1 unique expansions"
+        );
+        assert_eq!(
+            stats.dependency_edges,
+            4 * depth - 2,
+            "depth {depth}: expected 4n-2 dependency edges"
+        );
+        assert_eq!(stats.scc_fixpoint_rounds, 0);
+    }
+}
+
+#[test]
+fn positive_recursion_with_exit_succeeds_in_both_rule_orders() {
+    // Models the SLG counterexample:
+    //   Q <- A & B (and Q <- B & A)
+    //   A <- B (blanket prec 0), A <- C (specific prec 1) — tested in BOTH candidate orders!
+    //   B <- A
+    //   C (fact)
+    for (q_b_first, a_c_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let fcu = Fcu::new(1);
+        let (pkg, module) = add_pkg(&fcu, "app", PackageFlags::IS_PRIMARY);
+        let tid = ThreadId::MAIN;
+        let pool = &fcu.pool;
+        let leaf = add_decl(
+            &fcu,
+            pkg,
+            module,
+            DeclKind::Struct,
+            DeclFlags::empty(),
+            "Leaf",
+        );
+        let subject = pool.intern_term(
+            tid,
+            &TermKey::Nominal {
+                decl: leaf,
+                args: &[],
+            },
+        );
+        let bound_t = pool.intern_term(
+            tid,
+            &TermKey::Bound {
+                depth: 0,
+                index: 0,
+                sort: Sort::Type,
+            },
+        );
+
+        let tr_q = add_decl(&fcu, pkg, module, DeclKind::Trait, DeclFlags::empty(), "Q");
+        let tr_a = add_decl(&fcu, pkg, module, DeclKind::Trait, DeclFlags::empty(), "A");
+        let tr_b = add_decl(&fcu, pkg, module, DeclKind::Trait, DeclFlags::empty(), "B");
+        let tr_c = add_decl(&fcu, pkg, module, DeclKind::Trait, DeclFlags::empty(), "C");
+
+        let imp_c = add_decl(
+            &fcu,
+            pkg,
+            module,
+            DeclKind::Impl,
+            DeclFlags::empty(),
+            "impl_C",
+        );
+        fcu.decls.impls.publish(
+            imp_c.0,
+            ImplHeaderData {
+                trait_decl: tr_c,
+                subject,
+                type_params: ExtraSlice::EMPTY,
+                clauses: ExtraSlice::EMPTY,
+                phase: ImplPhase::Runtime,
+                named_impl: OptSymId::NONE,
+                assoc_recipes: ExtraSlice::EMPTY,
+                methods: ExtraSlice::EMPTY,
+            },
+        );
+        fcu.impl_index
+            .publish_bucket(tr_c, TypeHeadKey::nominal(leaf), vec![imp_c]);
+
+        // B <- A
+        let imp_b = add_decl(
+            &fcu,
+            pkg,
+            module,
+            DeclKind::Impl,
+            DeclFlags::empty(),
+            "impl_B",
+        );
+        fcu.decls.impls.publish(
+            imp_b.0,
+            ImplHeaderData {
+                trait_decl: tr_b,
+                subject,
+                type_params: ExtraSlice::EMPTY,
+                clauses: encode_clauses(
+                    pool,
+                    tid,
+                    &[ClauseItem::TraitBound {
+                        subject,
+                        trait_id: tr_a,
+                        trait_args: SmallVec::new(),
+                    }],
+                ),
+                phase: ImplPhase::Runtime,
+                named_impl: OptSymId::NONE,
+                assoc_recipes: ExtraSlice::EMPTY,
+                methods: ExtraSlice::EMPTY,
+            },
+        );
+        fcu.impl_index
+            .publish_bucket(tr_b, TypeHeadKey::nominal(leaf), vec![imp_b]);
+
+        // A <- B (prec 0 blanket) and A <- C (prec 1 specific)
+        let imp_a_from_b = add_decl(
+            &fcu,
+            pkg,
+            module,
+            DeclKind::Impl,
+            DeclFlags::empty(),
+            "impl_A_B",
+        );
+        fcu.decls.impls.publish(
+            imp_a_from_b.0,
+            ImplHeaderData {
+                trait_decl: tr_a,
+                subject: bound_t,
+                type_params: encode_param_decls(pool, tid, &[ParamDecl::ty()]),
+                clauses: encode_clauses(
+                    pool,
+                    tid,
+                    &[ClauseItem::TraitBound {
+                        subject: bound_t,
+                        trait_id: tr_b,
+                        trait_args: SmallVec::new(),
+                    }],
+                ),
+                phase: ImplPhase::Runtime,
+                named_impl: OptSymId::NONE,
+                assoc_recipes: ExtraSlice::EMPTY,
+                methods: ExtraSlice::EMPTY,
+            },
+        );
+        let imp_a_from_c = add_decl(
+            &fcu,
+            pkg,
+            module,
+            DeclKind::Impl,
+            DeclFlags::empty(),
+            "impl_A_C",
+        );
+        fcu.decls.impls.publish(
+            imp_a_from_c.0,
+            ImplHeaderData {
+                trait_decl: tr_a,
+                subject,
+                type_params: ExtraSlice::EMPTY,
+                clauses: encode_clauses(
+                    pool,
+                    tid,
+                    &[ClauseItem::TraitBound {
+                        subject,
+                        trait_id: tr_c,
+                        trait_args: SmallVec::new(),
+                    }],
+                ),
+                phase: ImplPhase::Runtime,
+                named_impl: OptSymId::NONE,
+                assoc_recipes: ExtraSlice::EMPTY,
+                methods: ExtraSlice::EMPTY,
+            },
+        );
+        // Put both in the exact bucket in the requested order to exercise SCC wakeups!
+        let a_bucket = if a_c_first {
+            vec![imp_a_from_c, imp_a_from_b]
+        } else {
+            vec![imp_a_from_b, imp_a_from_c]
+        };
+        fcu.impl_index
+            .publish_bucket(tr_a, TypeHeadKey::nominal(leaf), a_bucket);
+
+        // Q <- A & B (or B & A)
+        let q_clauses = if q_b_first {
+            vec![
+                ClauseItem::TraitBound {
+                    subject,
+                    trait_id: tr_b,
+                    trait_args: SmallVec::new(),
+                },
+                ClauseItem::TraitBound {
+                    subject,
+                    trait_id: tr_a,
+                    trait_args: SmallVec::new(),
+                },
+            ]
+        } else {
+            vec![
+                ClauseItem::TraitBound {
+                    subject,
+                    trait_id: tr_a,
+                    trait_args: SmallVec::new(),
+                },
+                ClauseItem::TraitBound {
+                    subject,
+                    trait_id: tr_b,
+                    trait_args: SmallVec::new(),
+                },
+            ]
+        };
+        let imp_q = add_decl(
+            &fcu,
+            pkg,
+            module,
+            DeclKind::Impl,
+            DeclFlags::empty(),
+            "impl_Q",
+        );
+        fcu.decls.impls.publish(
+            imp_q.0,
+            ImplHeaderData {
+                trait_decl: tr_q,
+                subject,
+                type_params: ExtraSlice::EMPTY,
+                clauses: encode_clauses(pool, tid, &q_clauses),
+                phase: ImplPhase::Runtime,
+                named_impl: OptSymId::NONE,
+                assoc_recipes: ExtraSlice::EMPTY,
+                methods: ExtraSlice::EMPTY,
+            },
+        );
+        fcu.impl_index
+            .publish_bucket(tr_q, TypeHeadKey::nominal(leaf), vec![imp_q]);
+        fcu.impl_index.freeze();
+
+        let mut pt = fcu.per_thread(tid);
+        let overlay = LocalImplOverlay::new();
+        let named = MountedNamedImpls::new();
+        let ctx = ImplQueryContext::new(&overlay, &named);
+        let caps = CapabilityEnv::new();
+        let goal = TraitGoal::new(
+            TypeRef::from_closed(subject),
+            tr_q,
+            SmallVec::new(),
+            QueryPhase::Runtime,
+        );
+        let (outcome, stats) = discharge_trait_goal_with_stats::<fcu_tyres::impl_select::NoExec>(
+            &mut pt,
+            None,
+            &ctx,
+            &caps,
+            &goal,
+            &mut NoPtcOracle,
+            &mut Budget::new(512, 64),
+        );
+        assert!(
+            matches!(outcome, CapabilityOutcome::Satisfied(_)),
+            "order (q_b_first={q_b_first}, a_c_first={a_c_first}) failed: {outcome:?}"
+        );
+        if !q_b_first && !a_c_first {
+            assert!(
+                stats.scc_fixpoint_rounds >= 1,
+                "expected SCC fixpoint wakeup when B failed provisionally before A's exit C"
+            );
+        }
+    }
+}
+
+#[test]
+fn pure_cycle_without_exit_and_higher_specificity_cycle_never_self_prove_or_fallback() {
+    let fcu = Fcu::new(1);
+    let (pkg, module) = add_pkg(&fcu, "app", PackageFlags::IS_PRIMARY);
+    let tid = ThreadId::MAIN;
+    let pool = &fcu.pool;
+    let leaf = add_decl(
+        &fcu,
+        pkg,
+        module,
+        DeclKind::Struct,
+        DeclFlags::empty(),
+        "Leaf",
+    );
+    let subject = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: leaf,
+            args: &[],
+        },
+    );
+    let bound_t = pool.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 0,
+            index: 0,
+            sort: Sort::Type,
+        },
+    );
+
+    // Pure cycle: P1 <- P2, P2 <- P1
+    let tr_p1 = add_decl(&fcu, pkg, module, DeclKind::Trait, DeclFlags::empty(), "P1");
+    let tr_p2 = add_decl(&fcu, pkg, module, DeclKind::Trait, DeclFlags::empty(), "P2");
+    let imp_p1 = add_decl(
+        &fcu,
+        pkg,
+        module,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_P1",
+    );
+    let imp_p2 = add_decl(
+        &fcu,
+        pkg,
+        module,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_P2",
+    );
+    fcu.decls.impls.publish(
+        imp_p1.0,
+        ImplHeaderData {
+            trait_decl: tr_p1,
+            subject,
+            type_params: ExtraSlice::EMPTY,
+            clauses: encode_clauses(
+                pool,
+                tid,
+                &[ClauseItem::TraitBound {
+                    subject,
+                    trait_id: tr_p2,
+                    trait_args: SmallVec::new(),
+                }],
+            ),
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+    fcu.decls.impls.publish(
+        imp_p2.0,
+        ImplHeaderData {
+            trait_decl: tr_p2,
+            subject,
+            type_params: ExtraSlice::EMPTY,
+            clauses: encode_clauses(
+                pool,
+                tid,
+                &[ClauseItem::TraitBound {
+                    subject,
+                    trait_id: tr_p1,
+                    trait_args: SmallVec::new(),
+                }],
+            ),
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+    fcu.impl_index
+        .publish_bucket(tr_p1, TypeHeadKey::nominal(leaf), vec![imp_p1]);
+    fcu.impl_index
+        .publish_bucket(tr_p2, TypeHeadKey::nominal(leaf), vec![imp_p2]);
+
+    // Higher-specificity cycle blocking lower-specificity blanket:
+    //   impl S for Leaf where Leaf :- P1   (prec 1 -> Cycle!)
+    //   impl S for T                       (prec 0 blanket)
+    let tr_s = add_decl(&fcu, pkg, module, DeclKind::Trait, DeclFlags::empty(), "S");
+    let imp_s_spec = add_decl(
+        &fcu,
+        pkg,
+        module,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_S_spec",
+    );
+    let imp_s_blanket = add_decl(
+        &fcu,
+        pkg,
+        module,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_S_blanket",
+    );
+    fcu.decls.impls.publish(
+        imp_s_spec.0,
+        ImplHeaderData {
+            trait_decl: tr_s,
+            subject,
+            type_params: ExtraSlice::EMPTY,
+            clauses: encode_clauses(
+                pool,
+                tid,
+                &[ClauseItem::TraitBound {
+                    subject,
+                    trait_id: tr_p1,
+                    trait_args: SmallVec::new(),
+                }],
+            ),
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+    fcu.decls.impls.publish(
+        imp_s_blanket.0,
+        ImplHeaderData {
+            trait_decl: tr_s,
+            subject: bound_t,
+            type_params: encode_param_decls(pool, tid, &[ParamDecl::ty()]),
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+    fcu.impl_index
+        .publish_bucket(tr_s, TypeHeadKey::nominal(leaf), vec![imp_s_spec]);
+    fcu.impl_index.publish_blankets(tr_s, vec![imp_s_blanket]);
+    fcu.impl_index.freeze();
+
+    let mut pt = fcu.per_thread(tid);
+    let overlay = LocalImplOverlay::new();
+    let named = MountedNamedImpls::new();
+    let ctx = ImplQueryContext::new(&overlay, &named);
+    let caps = CapabilityEnv::new();
+
+    let g_pure = TraitGoal::new(
+        TypeRef::from_closed(subject),
+        tr_p1,
+        SmallVec::new(),
+        QueryPhase::Runtime,
+    );
+    assert_eq!(
+        discharge_trait_goal::<fcu_tyres::impl_select::NoExec>(
+            &mut pt,
+            None,
+            &ctx,
+            &caps,
+            &g_pure,
+            &mut NoPtcOracle,
+            &mut Budget::new(256, 64),
+        ),
+        CapabilityOutcome::Cycle
+    );
+
+    let g_spec = TraitGoal::new(
+        TypeRef::from_closed(subject),
+        tr_s,
+        SmallVec::new(),
+        QueryPhase::Runtime,
+    );
+    assert_eq!(
+        discharge_trait_goal::<fcu_tyres::impl_select::NoExec>(
+            &mut pt,
+            None,
+            &ctx,
+            &caps,
+            &g_spec,
+            &mut NoPtcOracle,
+            &mut Budget::new(256, 64),
+        ),
+        CapabilityOutcome::Cycle
+    );
+}
+
+#[test]
+fn canonical_open_goal_cache_replays_pending_respects_budget_and_revalidates_world() {
+    let fcu = Fcu::new(1);
+    let (pkg, module) = add_pkg(&fcu, "app", PackageFlags::IS_PRIMARY);
+    let tid = ThreadId::MAIN;
+    let pool = &fcu.pool;
+
+    let sample = add_decl(
+        &fcu,
+        pkg,
+        module,
+        DeclKind::Struct,
+        DeclFlags::empty(),
+        "Sample",
+    );
+    let tr = add_decl(
+        &fcu,
+        pkg,
+        module,
+        DeclKind::Trait,
+        DeclFlags::empty(),
+        "Describe",
+    );
+    let bound_t = pool.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 0,
+            index: 0,
+            sort: Sort::Type,
+        },
+    );
+    let sample_t = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: sample,
+            args: &[bound_t],
+        },
+    );
+    let sample_i32 = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: sample,
+            args: &[TermId::I32],
+        },
+    );
+    let imp_gen = add_decl(
+        &fcu,
+        pkg,
+        module,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_gen",
+    );
+    let imp_i32 = add_decl(
+        &fcu,
+        pkg,
+        module,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_i32",
+    );
+    let imp_local = add_decl(
+        &fcu,
+        pkg,
+        module,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_local",
+    );
+    fcu.decls.impls.publish(
+        imp_gen.0,
+        ImplHeaderData {
+            trait_decl: tr,
+            subject: sample_t,
+            type_params: encode_param_decls(pool, tid, &[ParamDecl::ty()]),
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+    fcu.decls.impls.publish(
+        imp_i32.0,
+        ImplHeaderData {
+            trait_decl: tr,
+            subject: sample_i32,
+            type_params: ExtraSlice::EMPTY,
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+    fcu.decls.impls.publish(
+        imp_local.0,
+        ImplHeaderData {
+            trait_decl: tr,
+            subject: sample_i32,
+            type_params: ExtraSlice::EMPTY,
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+    fcu.impl_index
+        .publish_bucket(tr, TypeHeadKey::nominal(sample), vec![imp_gen, imp_i32]);
+    fcu.impl_index.freeze();
+
+    let mut pt = fcu.per_thread(tid);
+    let mut overlay = LocalImplOverlay::new();
+    let named = MountedNamedImpls::new();
+    let caps = CapabilityEnv::new();
+    let mut cache = ValidatedSelectionCache::new();
+
+    let bump = BumpArena::new();
+    let mut arena = InferenceArena::new(&bump);
+    let m0 = arena.fresh_meta(Sort::Type, false);
+    let m1 = arena.fresh_meta(Sort::Type, false);
+    let m0_term = arena.meta_term(m0);
+    let m1_term = arena.meta_term(m1);
+    let q0 = arena.instantiate(sample_t, RuntimeEnvId::EMPTY, &[m0_term]);
+    let q1 = arena.instantiate(sample_t, RuntimeEnvId::EMPTY, &[m1_term]);
+
+    // 1. First open query: misses cache, higher-specificity Sample<i32> blocks Sample<T> -> Pending([m0])!
+    let ctx = ImplQueryContext::new(&overlay, &named);
+    let sel0 = cache.select::<fcu_tyres::impl_select::NoExec>(
+        &mut pt,
+        None,
+        &mut arena,
+        &ctx,
+        &caps,
+        tr,
+        q0,
+        &[],
+        QueryPhase::Runtime,
+        &mut NoPtcOracle,
+        &mut Budget::new(256, 64),
+    );
+    assert_eq!(
+        sel0,
+        ImplSelection::Pending {
+            trait_id: tr,
+            blocked_on: SmallVec::from_elem(m0, 1),
+        }
+    );
+    assert_eq!(cache.misses, 1);
+    assert_eq!(cache.hits, 0);
+
+    // 2. Second alpha-equivalent open query Sample<?m1> hits the SAME canonical entry and
+    //    replays `blocked_on` back to `m1`!
+    let sel1 = cache.select::<fcu_tyres::impl_select::NoExec>(
+        &mut pt,
+        None,
+        &mut arena,
+        &ctx,
+        &caps,
+        tr,
+        q1,
+        &[],
+        QueryPhase::Runtime,
+        &mut NoPtcOracle,
+        &mut Budget::new(256, 64),
+    );
+    assert_eq!(
+        sel1,
+        ImplSelection::Pending {
+            trait_id: tr,
+            blocked_on: SmallVec::from_elem(m1, 1),
+        }
+    );
+    assert_eq!(cache.hits, 1);
+
+    // 3. Warm cache with insufficient budget STILL returns BudgetExhausted!
+    let sel_tight = cache.select::<fcu_tyres::impl_select::NoExec>(
+        &mut pt,
+        None,
+        &mut arena,
+        &ctx,
+        &caps,
+        tr,
+        q1,
+        &[],
+        QueryPhase::Runtime,
+        &mut NoPtcOracle,
+        &mut Budget::new(1, 64),
+    );
+    assert_eq!(sel_tight, ImplSelection::BudgetExhausted);
+
+    // 4. Adding a local impl in overlay changes ResolutionWorldStamp -> triggers revalidation!
+    let concrete_i32 = arena.frozen(TypeRef::from_closed(sample_i32));
+    let sel_before = cache.select::<fcu_tyres::impl_select::NoExec>(
+        &mut pt,
+        None,
+        &mut arena,
+        &ctx,
+        &caps,
+        tr,
+        concrete_i32,
+        &[],
+        QueryPhase::Runtime,
+        &mut NoPtcOracle,
+        &mut Budget::new(256, 64),
+    );
+    assert!(matches!(sel_before, ImplSelection::Selected(s) if s.impl_decl == imp_i32));
+    let misses_before = cache.misses;
+
+    overlay.push(tr, TypeHeadKey::nominal(sample), imp_local);
+    let ctx_with_local = ImplQueryContext::new(&overlay, &named);
+    let sel_after = cache.select::<fcu_tyres::impl_select::NoExec>(
+        &mut pt,
+        None,
+        &mut arena,
+        &ctx_with_local,
+        &caps,
+        tr,
+        concrete_i32,
+        &[],
+        QueryPhase::Runtime,
+        &mut NoPtcOracle,
+        &mut Budget::new(256, 64),
+    );
+    assert!(matches!(sel_after, ImplSelection::Ambiguous { .. }));
+    assert_eq!(cache.misses, misses_before + 1);
+}
+
+#[test]
+fn same_core_different_runtime_env_never_collides_in_goal_or_cache() {
+    let fcu = Fcu::new(1);
+    let (pkg, module) = add_pkg(&fcu, "app", PackageFlags::IS_PRIMARY);
+    let tid = ThreadId::MAIN;
+    let pool = &fcu.pool;
+
+    let buf = add_decl(
+        &fcu,
+        pkg,
+        module,
+        DeclKind::Struct,
+        DeclFlags::empty(),
+        "Buf",
+    );
+    let tr = add_decl(
+        &fcu,
+        pkg,
+        module,
+        DeclKind::Trait,
+        DeclFlags::empty(),
+        "PoolAware",
+    );
+    let hole0 = pool.intern_term(
+        tid,
+        &TermKey::Hole {
+            index: 0,
+            sort: Sort::Runtime,
+        },
+    );
+    let core = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: buf,
+            args: &[hole0],
+        },
+    );
+    let env_a = pool.intern_env(tid, &[RuntimeAtom::local(0, 0)]);
+    let env_b = pool.intern_env(tid, &[RuntimeAtom::local(0, 1)]);
+    assert_ne!(env_a, env_b);
+    let ty_a = TypeRef::new(core, env_a);
+    let ty_b = TypeRef::new(core, env_b);
+
+    fcu.impl_index.freeze();
+    let mut pt = fcu.per_thread(tid);
+    let overlay = LocalImplOverlay::new();
+    let named = MountedNamedImpls::new();
+    let ctx = ImplQueryContext::new(&overlay, &named);
+
+    // Only `ty_a` (env_a) is assumed in `caps`; `ty_b` (same core, env_b) MUST NOT match!
+    let mut caps = CapabilityEnv::new();
+    caps.push(TraitGoal::new(
+        ty_a,
+        tr,
+        SmallVec::new(),
+        QueryPhase::Runtime,
+    ));
+
+    let g_a = TraitGoal::new(ty_a, tr, SmallVec::new(), QueryPhase::Runtime);
+    let g_b = TraitGoal::new(ty_b, tr, SmallVec::new(), QueryPhase::Runtime);
+    assert!(matches!(
+        discharge_trait_goal::<fcu_tyres::impl_select::NoExec>(
+            &mut pt,
+            None,
+            &ctx,
+            &caps,
+            &g_a,
+            &mut NoPtcOracle,
+            &mut Budget::new(256, 64),
+        ),
+        CapabilityOutcome::Satisfied(CapabilityWitness::Given { .. })
+    ));
+    assert_eq!(
+        discharge_trait_goal::<fcu_tyres::impl_select::NoExec>(
+            &mut pt,
+            None,
+            &ctx,
+            &caps,
+            &g_b,
+            &mut NoPtcOracle,
+            &mut Budget::new(256, 64),
+        ),
+        CapabilityOutcome::Unsatisfied
+    );
+
+    // Also verify `ValidatedSelectionCache` keeps `ty_a` and `ty_b` distinct.
+    let bump = BumpArena::new();
+    let mut arena = InferenceArena::new(&bump);
+    let mut cache = ValidatedSelectionCache::new();
+    let inf_a = arena.frozen(ty_a);
+    let inf_b = arena.frozen(ty_b);
+    let _ = cache.select::<fcu_tyres::impl_select::NoExec>(
+        &mut pt,
+        None,
+        &mut arena,
+        &ctx,
+        &caps,
+        tr,
+        inf_a,
+        &[],
+        QueryPhase::Runtime,
+        &mut NoPtcOracle,
+        &mut Budget::new(256, 64),
+    );
+    let _ = cache.select::<fcu_tyres::impl_select::NoExec>(
+        &mut pt,
+        None,
+        &mut arena,
+        &ctx,
+        &caps,
+        tr,
+        inf_b,
+        &[],
+        QueryPhase::Runtime,
+        &mut NoPtcOracle,
+        &mut Budget::new(256, 64),
+    );
+    assert_eq!(cache.misses, 2);
+    assert_eq!(cache.hits, 0);
+}
+
+#[test]
+fn open_world_negative_bound_and_stratified_negation() {
+    let fcu = Fcu::new(1);
+    let (app_pkg, app_mod) = add_pkg(&fcu, "app", PackageFlags::IS_PRIMARY);
+    let (foreign_pkg, foreign_mod) = add_pkg(&fcu, "foreign", PackageFlags::empty());
+    let tid = ThreadId::MAIN;
+    let pool = &fcu.pool;
+
+    let local_ty = add_decl(
+        &fcu,
+        app_pkg,
+        app_mod,
+        DeclKind::Struct,
+        DeclFlags::empty(),
+        "LocalTy",
+    );
+    let wrap_ty = add_decl(
+        &fcu,
+        app_pkg,
+        app_mod,
+        DeclKind::Struct,
+        DeclFlags::empty(),
+        "Wrap",
+    );
+    let local_tr = add_decl(
+        &fcu,
+        app_pkg,
+        app_mod,
+        DeclKind::Trait,
+        DeclFlags::empty(),
+        "LocalTr",
+    );
+    let foreign_tr = add_decl(
+        &fcu,
+        foreign_pkg,
+        foreign_mod,
+        DeclKind::Trait,
+        DeclFlags::empty(),
+        "ForeignTr",
+    );
+    let self_neg_tr = add_decl(
+        &fcu,
+        app_pkg,
+        app_mod,
+        DeclKind::Trait,
+        DeclFlags::empty(),
+        "SelfNeg",
+    );
+
+    let local_subj = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: local_ty,
+            args: &[],
+        },
+    );
+    let rigid_t = pool.intern_term(
+        tid,
+        &TermKey::Rigid {
+            decl: local_tr,
+            sort: Sort::Type,
+        },
+    );
+    let symbolic_wrap = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: wrap_ty,
+            args: &[rigid_t],
+        },
+    );
+
+    // Unstratified negative self-cycle: `impl SelfNeg for LocalTy where not (LocalTy :- SelfNeg)`
+    let imp_self_neg = add_decl(
+        &fcu,
+        app_pkg,
+        app_mod,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_self_neg",
+    );
+    fcu.decls.impls.publish(
+        imp_self_neg.0,
+        ImplHeaderData {
+            trait_decl: self_neg_tr,
+            subject: local_subj,
+            type_params: ExtraSlice::EMPTY,
+            clauses: encode_clauses(
+                pool,
+                tid,
+                &[ClauseItem::NotTraitBound {
+                    subject: local_subj,
+                    trait_id: self_neg_tr,
+                    trait_args: SmallVec::new(),
+                }],
+            ),
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+    fcu.impl_index.publish_bucket(
+        self_neg_tr,
+        TypeHeadKey::nominal(local_ty),
+        vec![imp_self_neg],
+    );
+    fcu.impl_index.freeze();
+
+    let mut pt = fcu.per_thread(tid);
+    let overlay = LocalImplOverlay::new();
+    let named = MountedNamedImpls::new();
+    let ctx = ImplQueryContext::new(&overlay, &named).with_caller_pkg(app_pkg);
+    let caps = CapabilityEnv::new();
+
+    // 1. Closed local orphan pair (concrete local subject + local trait) -> Proved!
+    assert_eq!(
+        prove_negative_trait_bound::<fcu_tyres::impl_select::NoExec>(
+            &mut pt,
+            None,
+            &ctx,
+            &caps,
+            TypeRef::from_closed(local_subj),
+            local_tr,
+            &[],
+            QueryPhase::Runtime,
+            &mut NoPtcOracle,
+            &mut Budget::new(256, 64),
+        ),
+        NegativeBoundOutcome::Proved
+    );
+
+    // 2. Cross-package pair (local subject + foreign trait, no `impl not`) -> Unproved!
+    assert_eq!(
+        prove_negative_trait_bound::<fcu_tyres::impl_select::NoExec>(
+            &mut pt,
+            None,
+            &ctx,
+            &caps,
+            TypeRef::from_closed(local_subj),
+            foreign_tr,
+            &[],
+            QueryPhase::Runtime,
+            &mut NoPtcOracle,
+            &mut Budget::new(256, 64),
+        ),
+        NegativeBoundOutcome::Unproved
+    );
+
+    // 3. Symbolic subject Wrap<T> even in local package -> Unproved!
+    assert_eq!(
+        prove_negative_trait_bound::<fcu_tyres::impl_select::NoExec>(
+            &mut pt,
+            None,
+            &ctx,
+            &caps,
+            TypeRef::from_closed(symbolic_wrap),
+            local_tr,
+            &[],
+            QueryPhase::Runtime,
+            &mut NoPtcOracle,
+            &mut Budget::new(256, 64),
+        ),
+        NegativeBoundOutcome::Unproved
+    );
+
+    // 4. Unstratified negative self-cycle `SelfNeg <- not SelfNeg` -> NEVER Satisfied!
+    let g_neg = TraitGoal::new(
+        TypeRef::from_closed(local_subj),
+        self_neg_tr,
+        SmallVec::new(),
+        QueryPhase::Runtime,
+    );
+    let neg_out = discharge_trait_goal::<fcu_tyres::impl_select::NoExec>(
+        &mut pt,
+        None,
+        &ctx,
+        &caps,
+        &g_neg,
+        &mut NoPtcOracle,
+        &mut Budget::new(256, 64),
+    );
+    assert!(
+        !matches!(neg_out, CapabilityOutcome::Satisfied(_)),
+        "unstratified negative self-cycle must never self-prove, got {neg_out:?}"
+    );
+}

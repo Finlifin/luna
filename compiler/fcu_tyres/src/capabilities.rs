@@ -6,6 +6,9 @@
 //! - Fuel exhaustion returns `CapabilityOutcome::BudgetExhausted` — NEVER `Unsatisfied`.
 //! - `dyn Trait<args>` inherently satisfies `Trait<args>`.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use fcu::{
     DeclId, DeclKind, Dependee, PackageId, PerThread, RuntimeEnvId, TermId, TypeRef, UnitExecutor,
 };
@@ -16,7 +19,7 @@ use smallvec::SmallVec;
 
 use crate::codec::{ClauseItem, decode_clauses, decode_impl_clauses, decode_param_decls};
 use crate::error::{Budget, QueryPhase};
-use crate::impl_select::{ImplQueryContext, ImplSelection, select_impl_with_caps};
+use crate::impl_select::{ImplQueryContext, ImplSelection, ImplSource, select_impl_with_caps};
 use crate::matching::type_head_key_of_term;
 use crate::ptc_bridge::{PtcDecision, PtcOracle};
 use crate::unify::{UnifyOptions, freeze_type_ref, unify_with_ptc};
@@ -59,8 +62,9 @@ impl TraitGoal {
         ptc: &mut dyn PtcOracle,
         budget: &mut Budget,
     ) -> CapabilityOutcome {
-        let mut active = vec![self.clone()];
-        discharge_trait_goal_inner(pt, exec, qctx, caps, requirement, &mut active, ptc, budget)
+        let mut search = GoalSearch::default();
+        search.seed_forbidden(self.clone());
+        discharge_trait_goal_inner(pt, exec, qctx, caps, requirement, &mut search, ptc, budget)
     }
 
     /// Instantiate the positive requirements of this trait application.
@@ -153,6 +157,17 @@ impl CapabilityEnv {
     #[inline]
     pub fn rollback(&mut self, len: usize) {
         self.assumptions.truncate(len);
+    }
+
+    /// Deterministic fingerprint of all active lexical capability assumptions (including `RuntimeEnvId`).
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::Hash;
+        let mut h = crate::canonical::FnvHasher64::new();
+        self.assumptions.len().hash(&mut h);
+        for goal in &self.assumptions {
+            goal.hash(&mut h);
+        }
+        h.finish_u64()
     }
 
     /// Keep the bound subjects in signature coordinates. Both callers and
@@ -250,22 +265,40 @@ pub enum CapabilityWitness {
     Impl {
         impl_decl: DeclId,
         subst_args: SmallVec<[TypeRef; 4]>,
-        sub_witnesses: Vec<CapabilityWitness>,
+        source: ImplSource,
+        sub_witnesses: Arc<[CapabilityWitness]>,
     },
     /// `dyn Trait<args>` inherently satisfies `Trait<args>`.
     TraitObjectSelf { interface: DeclId },
     /// Structural marker-trait propagation across a closure's captured environment
     /// (`Closure` / `ContextualClosure` satisfies `Send`/`Sync` iff every capture does).
     ClosureStructural {
-        sub_witnesses: Vec<CapabilityWitness>,
+        sub_witnesses: Arc<[CapabilityWitness]>,
     },
     /// Structural `Copy` propagation for built-in compound types (`Tuple`, `Record`,
     /// `ErrorResult`, `Closure`, `Array`, pointers, function pointers, and scalar primitives).
     StructuralCopy {
-        sub_witnesses: Vec<CapabilityWitness>,
+        sub_witnesses: Arc<[CapabilityWitness]>,
     },
     /// Proved by `PtcOracle` from lexical type propositions.
     PtcProved,
+}
+
+impl CapabilityWitness {
+    /// Extract the selected concrete `impl` declaration, substitution arguments, and provenance
+    /// if this witness was discharged by an implementation.
+    #[inline]
+    pub fn resolved_impl(&self) -> Option<(DeclId, &[TypeRef], ImplSource)> {
+        match self {
+            Self::Impl {
+                impl_decl,
+                subst_args,
+                source,
+                ..
+            } => Some((*impl_decl, subst_args.as_slice(), *source)),
+            _ => None,
+        }
+    }
 }
 
 /// Outcome of discharging a capability goal.
@@ -280,6 +313,7 @@ pub enum CapabilityOutcome {
     Unsatisfied,
     Cycle,
     BudgetExhausted,
+    ElabError(fcu::ElabError),
 }
 
 /// A signature may spell a projection as Self.'member before resolution.
@@ -318,6 +352,19 @@ fn same_self_projection(pt: &PerThread<'_>, left: TypeRef, right: TypeRef) -> bo
             if pt.fcu.decls.meta(member).is_some_and(|m| m.parent.get() == Some(interface) && m.name == name))
 }
 
+/// Diagnostic/instrumentation counters for one tabled trait search.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchStats {
+    /// Distinct goals expanded for the first time.
+    pub unique_expansions: usize,
+    /// Table hits on completed or active goals.
+    pub table_hits: usize,
+    /// Total dependency edges traversed between goals (subgoal queries from an active goal).
+    pub dependency_edges: usize,
+    /// SCC fixed-point re-evaluation passes performed.
+    pub scc_fixpoint_rounds: usize,
+}
+
 /// Discharge a [`TraitGoal`] using lexical assumptions, `dyn Trait` reflexivity, PTC premises,
 /// and `Fcu::impl_index` selection (recursively discharging the selected impl's `requires` clauses).
 pub fn discharge_trait_goal<E: UnitExecutor>(
@@ -329,8 +376,130 @@ pub fn discharge_trait_goal<E: UnitExecutor>(
     ptc: &mut dyn PtcOracle,
     budget: &mut Budget,
 ) -> CapabilityOutcome {
-    let mut active_goals = Vec::new();
-    discharge_trait_goal_inner(pt, exec, qctx, caps, goal, &mut active_goals, ptc, budget)
+    let mut search = GoalSearch::default();
+    discharge_trait_goal_inner(pt, exec, qctx, caps, goal, &mut search, ptc, budget)
+}
+
+/// Discharge a [`TraitGoal`] and return both its outcome and intra-query tabling statistics.
+#[allow(clippy::too_many_arguments)]
+pub fn discharge_trait_goal_with_stats<E: UnitExecutor>(
+    pt: &mut PerThread<'_>,
+    exec: Option<&E>,
+    qctx: &ImplQueryContext<'_>,
+    caps: &CapabilityEnv,
+    goal: &TraitGoal,
+    ptc: &mut dyn PtcOracle,
+    budget: &mut Budget,
+) -> (CapabilityOutcome, SearchStats) {
+    let mut search = GoalSearch::default();
+    let outcome = discharge_trait_goal_inner(pt, exec, qctx, caps, goal, &mut search, ptc, budget);
+    (outcome, search.stats)
+}
+
+#[derive(Clone, Debug)]
+enum GoalEntryState {
+    /// Pre-seeded ancestor (e.g. an `impl` currently under validation) that must never
+    /// supply its own proof.
+    ForbiddenCycle,
+    /// Currently on the Tarjan SCC stack (either actively executing or waiting in an open SCC).
+    Active {
+        dfs_index: u32,
+        lowlink: u32,
+        /// Grounded, cycle-free proof established in a previous or current SCC iteration.
+        answer: Option<CapabilityWitness>,
+        /// True iff the latest evaluation encountered an unfinished active goal with no answer.
+        saw_unfinished_cycle: bool,
+        /// True iff this goal invoked stratified negation (forbids naive positive monotonicity).
+        touched_negation: bool,
+        /// Most recent non-`Satisfied` outcome produced while expanding this goal.
+        last_outcome: Option<CapabilityOutcome>,
+    },
+    /// Permanently finalized within this query (NEVER caches `BudgetExhausted` or `ElabError`).
+    Complete(CapabilityOutcome),
+}
+
+/// Intra-query tabled solver with Tarjan SCC fixed-point iteration, dependency tracking,
+/// and waiter wakeup.
+///
+/// One top-level search borrows a fixed impl world, lexical environment, oracle and
+/// dependency recorder. A table never crosses a caller checkpoint or an independent query.
+#[derive(Default)]
+pub(crate) struct GoalSearch {
+    goal_ids: HashMap<TraitGoal, usize>,
+    goals: Vec<TraitGoal>,
+    states: Vec<GoalEntryState>,
+    /// Tarjan stack of active SCC members.
+    scc_stack: Vec<usize>,
+    /// Active call stack of currently expanding goals (for depth tracking and edge attribution).
+    call_stack: Vec<usize>,
+    next_dfs_index: u32,
+    pub stats: SearchStats,
+}
+
+impl GoalSearch {
+    pub(crate) fn seed_forbidden(&mut self, goal: TraitGoal) {
+        if self.goal_ids.contains_key(&goal) {
+            return;
+        }
+        let id = self.goals.len();
+        self.goal_ids.insert(goal.clone(), id);
+        self.goals.push(goal);
+        self.states.push(GoalEntryState::ForbiddenCycle);
+    }
+
+    fn is_active_or_forbidden(&self, goal: &TraitGoal) -> bool {
+        self.goal_ids.get(goal).is_some_and(|&id| {
+            matches!(
+                self.states[id],
+                GoalEntryState::Active { .. } | GoalEntryState::ForbiddenCycle
+            )
+        })
+    }
+
+    fn push_temp_forbidden(&mut self, goal: TraitGoal) -> Option<(usize, GoalEntryState)> {
+        if let Some(&id) = self.goal_ids.get(&goal) {
+            let prev = std::mem::replace(&mut self.states[id], GoalEntryState::ForbiddenCycle);
+            Some((id, prev))
+        } else {
+            let id = self.goals.len();
+            self.goal_ids.insert(goal.clone(), id);
+            self.goals.push(goal);
+            self.states.push(GoalEntryState::ForbiddenCycle);
+            None
+        }
+    }
+
+    fn pop_temp_forbidden(&mut self, goal: &TraitGoal, saved: Option<(usize, GoalEntryState)>) {
+        if let Some((id, prev)) = saved {
+            self.states[id] = prev;
+        } else {
+            self.goal_ids.remove(goal);
+        }
+    }
+
+    fn mark_caller_negation(&mut self) {
+        if let Some(&caller) = self.call_stack.last()
+            && let GoalEntryState::Active {
+                touched_negation, ..
+            } = &mut self.states[caller]
+        {
+            *touched_negation = true;
+        }
+    }
+
+    fn abort_scc_from_pos(&mut self, scc_start: usize) {
+        for member in self.scc_stack.drain(scc_start..) {
+            self.goal_ids.remove(&self.goals[member]);
+        }
+    }
+
+    fn abort_goal(&mut self, gid: usize) {
+        if let Some(pos) = self.scc_stack.iter().position(|&id| id == gid) {
+            self.abort_scc_from_pos(pos);
+        } else {
+            self.goal_ids.remove(&self.goals[gid]);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -340,19 +509,266 @@ pub(crate) fn discharge_trait_goal_inner<E: UnitExecutor>(
     qctx: &ImplQueryContext<'_>,
     caps: &CapabilityEnv,
     goal: &TraitGoal,
-    active_goals: &mut Vec<TraitGoal>,
+    search: &mut GoalSearch,
     ptc: &mut dyn PtcOracle,
     budget: &mut Budget,
 ) -> CapabilityOutcome {
-    if budget.tick(active_goals.len()).is_err() {
+    if !search.call_stack.is_empty() {
+        search.stats.dependency_edges += 1;
+    }
+    if budget.tick(search.call_stack.len()).is_err() {
         return CapabilityOutcome::BudgetExhausted;
     }
 
-    // 1. Cycle detection: a recursive goal is NEVER evidence for itself!
-    if active_goals.contains(goal) {
-        return CapabilityOutcome::Cycle;
+    if let Some(&gid) = search.goal_ids.get(goal) {
+        match &search.states[gid] {
+            GoalEntryState::Complete(outcome) => {
+                search.stats.table_hits += 1;
+                return outcome.clone();
+            }
+            GoalEntryState::ForbiddenCycle => {
+                search.stats.table_hits += 1;
+                if let Some(&caller) = search.call_stack.last()
+                    && let GoalEntryState::Active {
+                        saw_unfinished_cycle,
+                        ..
+                    } = &mut search.states[caller]
+                {
+                    *saw_unfinished_cycle = true;
+                }
+                return CapabilityOutcome::Cycle;
+            }
+            GoalEntryState::Active {
+                dfs_index, answer, ..
+            } => {
+                search.stats.table_hits += 1;
+                if let Some(witness) = answer.clone() {
+                    return CapabilityOutcome::Satisfied(witness);
+                }
+                let target_dfs = *dfs_index;
+                if let Some(&caller) = search.call_stack.last()
+                    && let GoalEntryState::Active {
+                        lowlink,
+                        saw_unfinished_cycle,
+                        ..
+                    } = &mut search.states[caller]
+                {
+                    *lowlink = (*lowlink).min(target_dfs);
+                    *saw_unfinished_cycle = true;
+                }
+                return CapabilityOutcome::Cycle;
+            }
+        }
     }
 
+    let gid = search.goals.len();
+    let dfs = search.next_dfs_index;
+    search.next_dfs_index = search.next_dfs_index.saturating_add(1);
+    search.goal_ids.insert(goal.clone(), gid);
+    search.goals.push(goal.clone());
+    search.states.push(GoalEntryState::Active {
+        dfs_index: dfs,
+        lowlink: dfs,
+        answer: None,
+        saw_unfinished_cycle: false,
+        touched_negation: false,
+        last_outcome: None,
+    });
+    search.scc_stack.push(gid);
+    search.call_stack.push(gid);
+    search.stats.unique_expansions += 1;
+
+    let result = expand_goal(pt, exec, qctx, caps, goal, search, ptc, budget);
+    search.call_stack.pop();
+
+    if matches!(
+        result,
+        CapabilityOutcome::BudgetExhausted | CapabilityOutcome::ElabError(_)
+    ) {
+        search.abort_goal(gid);
+        return result;
+    }
+
+    let (gid_low, gid_saw_cycle, gid_neg) = match &mut search.states[gid] {
+        GoalEntryState::Active {
+            lowlink,
+            answer,
+            saw_unfinished_cycle,
+            touched_negation,
+            last_outcome,
+            ..
+        } => {
+            match &result {
+                CapabilityOutcome::Satisfied(w) => {
+                    *answer = Some(w.clone());
+                    *last_outcome = None;
+                }
+                other => {
+                    *last_outcome = Some(other.clone());
+                }
+            }
+            (*lowlink, *saw_unfinished_cycle, *touched_negation)
+        }
+        _ => return result,
+    };
+
+    if let Some(&parent) = search.call_stack.last()
+        && let GoalEntryState::Active {
+            lowlink,
+            saw_unfinished_cycle,
+            touched_negation,
+            ..
+        } = &mut search.states[parent]
+    {
+        *lowlink = (*lowlink).min(gid_low);
+        if gid_saw_cycle && !matches!(result, CapabilityOutcome::Satisfied(_)) {
+            *saw_unfinished_cycle = true;
+        }
+        if gid_neg {
+            *touched_negation = true;
+        }
+    }
+
+    // If `gid` is not the root of its SCC, leave it on `scc_stack` so the SCC root can
+    // wake it up if another member establishes a grounded proof.
+    if gid_low < dfs {
+        return result;
+    }
+
+    // `gid` is the root of a closed Tarjan SCC: no member has an unresolved edge to any
+    // ancestor outside this SCC. Iterate to least fixed point over positive cyclic waiters!
+    let Some(scc_start) = search.scc_stack.iter().position(|&id| id == gid) else {
+        return result;
+    };
+
+    if search.scc_stack.len() - scc_start > 1 {
+        loop {
+            let member_count = search.scc_stack.len() - scc_start;
+            let mut has_proved = false;
+            let mut has_waiting = false;
+            let mut has_negation = false;
+            for offset in 0..member_count {
+                let m = search.scc_stack[scc_start + offset];
+                if let GoalEntryState::Active {
+                    answer,
+                    saw_unfinished_cycle,
+                    touched_negation,
+                    ..
+                } = &search.states[m]
+                {
+                    if answer.is_some() {
+                        has_proved = true;
+                    } else if *saw_unfinished_cycle {
+                        has_waiting = true;
+                    }
+                    if *touched_negation {
+                        has_negation = true;
+                    }
+                }
+            }
+            if !has_proved || !has_waiting || has_negation {
+                break;
+            }
+
+            search.stats.scc_fixpoint_rounds += 1;
+            let mut any_new_answer = false;
+            let snapshot: SmallVec<[usize; 8]> = search.scc_stack[scc_start..].into();
+            for m in snapshot {
+                let should_retry = matches!(
+                    search.states[m],
+                    GoalEntryState::Active {
+                        answer: None,
+                        saw_unfinished_cycle: true,
+                        ..
+                    }
+                );
+                if !should_retry {
+                    continue;
+                }
+                if budget.charge(1).is_err() {
+                    search.abort_scc_from_pos(scc_start);
+                    return CapabilityOutcome::BudgetExhausted;
+                }
+                let m_goal = search.goals[m].clone();
+                if let GoalEntryState::Active {
+                    saw_unfinished_cycle,
+                    ..
+                } = &mut search.states[m]
+                {
+                    *saw_unfinished_cycle = false;
+                }
+                search.call_stack.push(m);
+                let retry_res = expand_goal(pt, exec, qctx, caps, &m_goal, search, ptc, budget);
+                search.call_stack.pop();
+
+                if matches!(
+                    retry_res,
+                    CapabilityOutcome::BudgetExhausted | CapabilityOutcome::ElabError(_)
+                ) {
+                    search.abort_scc_from_pos(scc_start);
+                    return retry_res;
+                }
+                if let GoalEntryState::Active {
+                    answer,
+                    last_outcome,
+                    ..
+                } = &mut search.states[m]
+                {
+                    if let CapabilityOutcome::Satisfied(w) = retry_res {
+                        *answer = Some(w);
+                        *last_outcome = None;
+                        any_new_answer = true;
+                    } else {
+                        *last_outcome = Some(retry_res);
+                    }
+                }
+            }
+            if !any_new_answer {
+                break;
+            }
+        }
+    }
+
+    // Finalize every member of the stabilized SCC.
+    for member in search.scc_stack.drain(scc_start..) {
+        let final_outcome = match &search.states[member] {
+            GoalEntryState::Active {
+                answer: Some(w), ..
+            } => CapabilityOutcome::Satisfied(w.clone()),
+            GoalEntryState::Active {
+                answer: None,
+                last_outcome: Some(out),
+                ..
+            } => out.clone(),
+            GoalEntryState::Active {
+                answer: None,
+                saw_unfinished_cycle: true,
+                ..
+            } => CapabilityOutcome::Cycle,
+            GoalEntryState::Active { .. } => CapabilityOutcome::Unsatisfied,
+            GoalEntryState::Complete(out) => out.clone(),
+            GoalEntryState::ForbiddenCycle => CapabilityOutcome::Cycle,
+        };
+        search.states[member] = GoalEntryState::Complete(final_outcome);
+    }
+
+    match &search.states[gid] {
+        GoalEntryState::Complete(out) => out.clone(),
+        _ => result,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_goal<E: UnitExecutor>(
+    pt: &mut PerThread<'_>,
+    exec: Option<&E>,
+    qctx: &ImplQueryContext<'_>,
+    caps: &CapabilityEnv,
+    goal: &TraitGoal,
+    search: &mut GoalSearch,
+    ptc: &mut dyn PtcOracle,
+    budget: &mut Budget,
+) -> CapabilityOutcome {
     // 2. Check lexical `requires` assumptions (including expanded super-traits).
     let expanded = caps.expand_super_traits(pt);
     for (idx, assumed, via_super) in &expanded {
@@ -417,10 +833,17 @@ pub(crate) fn discharge_trait_goal_inner<E: UnitExecutor>(
     }
 
     // 4. Ask PTC oracle for direct premise entailment.
-    match ptc.prove_trait_bound(goal.subject.core, goal.trait_id, &goal.trait_args, budget) {
-        PtcDecision::Valid => return CapabilityOutcome::Satisfied(CapabilityWitness::PtcProved),
-        PtcDecision::BudgetExhausted => return CapabilityOutcome::BudgetExhausted,
-        PtcDecision::Refuted | PtcDecision::Unknown => {}
+    //    `fcu_ptc::Atom::HasTrait` is keyed by `TermId` (no `RuntimeEnvId`), so only consult it
+    //    when the subject carries the empty runtime environment; non-empty runtime environments
+    //    are matched with full `TypeRef` identity in lexical `caps` (step 2).
+    if goal.subject.env == RuntimeEnvId::EMPTY {
+        match ptc.prove_trait_bound(goal.subject.core, goal.trait_id, &goal.trait_args, budget) {
+            PtcDecision::Valid => {
+                return CapabilityOutcome::Satisfied(CapabilityWitness::PtcProved);
+            }
+            PtcDecision::BudgetExhausted => return CapabilityOutcome::BudgetExhausted,
+            PtcDecision::Refuted | PtcDecision::Unknown => {}
+        }
     }
 
     // 4.5. General structural marker-trait propagation for closures (`TermData::Closure` and
@@ -430,7 +853,6 @@ pub(crate) fn discharge_trait_goal_inner<E: UnitExecutor>(
     //      NOT propagated and require an explicit lexical `requires` bound.
     if goal.trait_args.is_empty() && is_structural_closure_marker_trait(pt, goal.trait_id) {
         if let Some(captures) = extract_concrete_closure_captures(&pt.fcu.pool, goal.subject.core) {
-            active_goals.push(goal.clone());
             let mut sub_witnesses = Vec::with_capacity(captures.len());
             for cap_ty in captures {
                 let cap_goal = TraitGoal {
@@ -440,25 +862,15 @@ pub(crate) fn discharge_trait_goal_inner<E: UnitExecutor>(
                     phase: goal.phase,
                 };
                 match discharge_trait_goal_inner(
-                    pt,
-                    exec,
-                    qctx,
-                    caps,
-                    &cap_goal,
-                    active_goals,
-                    ptc,
-                    budget,
+                    pt, exec, qctx, caps, &cap_goal, search, ptc, budget,
                 ) {
                     CapabilityOutcome::Satisfied(w) => sub_witnesses.push(w),
-                    other => {
-                        active_goals.pop();
-                        return other;
-                    }
+                    other => return other,
                 }
             }
-            active_goals.pop();
+
             return CapabilityOutcome::Satisfied(CapabilityWitness::ClosureStructural {
-                sub_witnesses,
+                sub_witnesses: sub_witnesses.into(),
             });
         }
     }
@@ -468,14 +880,14 @@ pub(crate) fn discharge_trait_goal_inner<E: UnitExecutor>(
     //      optionals, error rows, tuples, records, closures, and builtin `Array`).
     if goal.trait_args.is_empty() && pt.fcu.protocols.copy_trait == Some(goal.trait_id) {
         if let Some(structural_outcome) =
-            discharge_structural_copy_goal(pt, exec, qctx, caps, goal, active_goals, ptc, budget)
+            discharge_structural_copy_goal(pt, exec, qctx, caps, goal, search, ptc, budget)
         {
             return structural_outcome;
         }
     }
 
     // 5. Select a matching implementation from `Fcu::impl_index` + overlays, guarding recursion.
-    active_goals.push(goal.clone());
+
     let bump = BumpArena::new();
     let mut arena = InferenceArena::new(&bump);
     let subj_infer = arena.frozen(goal.subject);
@@ -495,17 +907,17 @@ pub(crate) fn discharge_trait_goal_inner<E: UnitExecutor>(
         subj_infer,
         &arg_infers,
         goal.phase,
-        active_goals,
+        search,
         ptc,
         budget,
     );
-    active_goals.pop();
 
     match selection {
         ImplSelection::Selected(sel) => CapabilityOutcome::Satisfied(CapabilityWitness::Impl {
             impl_decl: sel.impl_decl,
             subst_args: sel.subst_args,
-            sub_witnesses: sel.witnesses,
+            source: sel.source,
+            sub_witnesses: sel.witnesses.into(),
         }),
         ImplSelection::Pending { blocked_on, .. } => CapabilityOutcome::Pending(blocked_on),
         ImplSelection::Ambiguous {
@@ -516,8 +928,10 @@ pub(crate) fn discharge_trait_goal_inner<E: UnitExecutor>(
             trait_id,
             candidates,
         },
+        ImplSelection::Cycle => CapabilityOutcome::Cycle,
         ImplSelection::BudgetExhausted => CapabilityOutcome::BudgetExhausted,
-        ImplSelection::NotFound | ImplSelection::ElabError(_) => CapabilityOutcome::Unsatisfied,
+        ImplSelection::ElabError(e) => CapabilityOutcome::ElabError(e),
+        ImplSelection::NotFound => CapabilityOutcome::Unsatisfied,
     }
 }
 
@@ -536,6 +950,8 @@ pub enum NegativeBoundOutcome {
     Pending(SmallVec<[MetaId; 4]>),
     /// Solver budget exhausted.
     BudgetExhausted,
+    /// Underlying elaboration error while checking candidates.
+    ElabError(fcu::ElabError),
 }
 
 fn subject_owned_by_pkg(fcu: &fcu::Fcu, subject: TermId, pkg: PackageId) -> bool {
@@ -569,7 +985,7 @@ pub fn prove_negative_trait_bound<E: UnitExecutor>(
     ptc: &mut dyn PtcOracle,
     budget: &mut Budget,
 ) -> NegativeBoundOutcome {
-    let mut active_goals = Vec::new();
+    let mut search = GoalSearch::default();
     prove_negative_trait_bound_inner(
         pt,
         exec,
@@ -579,7 +995,7 @@ pub fn prove_negative_trait_bound<E: UnitExecutor>(
         trait_id,
         trait_args,
         phase,
-        &mut active_goals,
+        &mut search,
         ptc,
         budget,
     )
@@ -595,7 +1011,7 @@ fn prove_negative_trait_bound_inner<E: UnitExecutor>(
     trait_id: DeclId,
     trait_args: &[TermId],
     phase: QueryPhase,
-    active_goals: &mut Vec<TraitGoal>,
+    search: &mut GoalSearch,
     ptc: &mut dyn PtcOracle,
     budget: &mut Budget,
 ) -> NegativeBoundOutcome {
@@ -611,13 +1027,17 @@ fn prove_negative_trait_bound_inner<E: UnitExecutor>(
         phase,
     };
 
+    // Mark stratified negation boundary on any enclosing active goal.
+    search.mark_caller_negation();
+
     // Step 0: Positive satisfaction immediately violates `not (T :- C)`.
-    match discharge_trait_goal_inner(pt, exec, qctx, caps, &sub_goal, active_goals, ptc, budget) {
+    match discharge_trait_goal_inner(pt, exec, qctx, caps, &sub_goal, search, ptc, budget) {
         CapabilityOutcome::Satisfied(_)
         | CapabilityOutcome::Ambiguous { .. }
         | CapabilityOutcome::Cycle => return NegativeBoundOutcome::Violated,
         CapabilityOutcome::Pending(metas) => return NegativeBoundOutcome::Pending(metas),
         CapabilityOutcome::BudgetExhausted => return NegativeBoundOutcome::BudgetExhausted,
+        CapabilityOutcome::ElabError(e) => return NegativeBoundOutcome::ElabError(e),
         CapabilityOutcome::Unsatisfied => {}
     }
 
@@ -629,7 +1049,7 @@ fn prove_negative_trait_bound_inner<E: UnitExecutor>(
     }
 
     // Rule 2: Explicit negative trait implementation (`impl not C for T where ...`).
-    if !active_goals.contains(&sub_goal) {
+    if !search.is_active_or_forbidden(&sub_goal) {
         let head = pt
             .fcu
             .canonicalize_type_head(type_head_key_of_term(&pt.fcu.pool, inst_subj));
@@ -746,8 +1166,8 @@ fn prove_negative_trait_bound_inner<E: UnitExecutor>(
             if impl_clauses.requirements.is_empty() {
                 return NegativeBoundOutcome::Proved;
             }
-            active_goals.push(sub_goal.clone());
-            let req_res = discharge_clauses(
+            let saved_guard = search.push_temp_forbidden(sub_goal.clone());
+            let req_res = discharge_clauses_inner(
                 pt,
                 exec,
                 qctx,
@@ -755,15 +1175,22 @@ fn prove_negative_trait_bound_inner<E: UnitExecutor>(
                 &impl_clauses.requirements,
                 &subst_args,
                 phase,
-                active_goals,
+                search,
                 ptc,
                 budget,
             );
-            active_goals.pop();
+
+            search.pop_temp_forbidden(&sub_goal, saved_guard);
             match req_res {
                 Ok(_) => return NegativeBoundOutcome::Proved,
+                Err(CapabilityOutcome::Pending(metas)) => {
+                    return NegativeBoundOutcome::Pending(metas);
+                }
                 Err(CapabilityOutcome::BudgetExhausted) => {
                     return NegativeBoundOutcome::BudgetExhausted;
+                }
+                Err(CapabilityOutcome::ElabError(e)) => {
+                    return NegativeBoundOutcome::ElabError(e);
                 }
                 Err(_) => {}
             }
@@ -780,31 +1207,58 @@ fn prove_negative_trait_bound_inner<E: UnitExecutor>(
     let drop_trait = pt.fcu.protocols.drop_trait;
     let linear_trait = pt.fcu.protocols.linear_trait;
     let check_positive = |pt: &mut PerThread<'_>,
-                          active_goals: &mut Vec<TraitGoal>,
+                          search: &mut GoalSearch,
                           ptc: &mut dyn PtcOracle,
                           budget: &mut Budget,
-                          opt_tr: Option<DeclId>| {
-        opt_tr.is_some_and(|tr| {
-            let g = TraitGoal::new(subject, tr, SmallVec::new(), phase);
-            matches!(
-                discharge_trait_goal_inner(pt, exec, qctx, caps, &g, active_goals, ptc, budget),
-                CapabilityOutcome::Satisfied(_)
-            )
-        })
+                          opt_tr: Option<DeclId>|
+     -> Result<bool, NegativeBoundOutcome> {
+        let Some(tr) = opt_tr else {
+            return Ok(false);
+        };
+        let g = TraitGoal::new(subject, tr, SmallVec::new(), phase);
+        match discharge_trait_goal_inner(pt, exec, qctx, caps, &g, search, ptc, budget) {
+            CapabilityOutcome::Satisfied(_) => Ok(true),
+            CapabilityOutcome::Pending(metas) => Err(NegativeBoundOutcome::Pending(metas)),
+            CapabilityOutcome::BudgetExhausted => Err(NegativeBoundOutcome::BudgetExhausted),
+            CapabilityOutcome::ElabError(e) => Err(NegativeBoundOutcome::ElabError(e)),
+            CapabilityOutcome::Unsatisfied
+            | CapabilityOutcome::Ambiguous { .. }
+            | CapabilityOutcome::Cycle => Ok(false),
+        }
     };
-    let mutually_excluded = (is_subj_exact
+    let mutually_excluded = if is_subj_exact
         && (copy_trait == Some(trait_id)
             || clone_trait == Some(trait_id)
             || once_trait == Some(trait_id)
-            || drop_trait == Some(trait_id)))
-        || (drop_trait == Some(trait_id)
-            && check_positive(pt, active_goals, ptc, budget, copy_trait))
-        || (copy_trait == Some(trait_id)
-            && check_positive(pt, active_goals, ptc, budget, drop_trait))
-        || (linear_trait == Some(trait_id)
-            && (check_positive(pt, active_goals, ptc, budget, copy_trait)
-                || check_positive(pt, active_goals, ptc, budget, clone_trait)
-                || check_positive(pt, active_goals, ptc, budget, drop_trait)));
+            || drop_trait == Some(trait_id))
+    {
+        true
+    } else if drop_trait == Some(trait_id) {
+        match check_positive(pt, search, ptc, budget, copy_trait) {
+            Ok(v) => v,
+            Err(early) => return early,
+        }
+    } else if copy_trait == Some(trait_id) {
+        match check_positive(pt, search, ptc, budget, drop_trait) {
+            Ok(v) => v,
+            Err(early) => return early,
+        }
+    } else if linear_trait == Some(trait_id) {
+        let mut found = false;
+        for tr in [copy_trait, clone_trait, drop_trait] {
+            match check_positive(pt, search, ptc, budget, tr) {
+                Ok(true) => {
+                    found = true;
+                    break;
+                }
+                Ok(false) => {}
+                Err(early) => return early,
+            }
+        }
+        found
+    } else {
+        false
+    };
     if mutually_excluded {
         return NegativeBoundOutcome::Proved;
     }
@@ -841,21 +1295,71 @@ pub fn discharge_clauses<E: UnitExecutor>(
     clauses: &[ClauseItem],
     subst_args: &[TypeRef],
     phase: QueryPhase,
-    active_goals: &mut Vec<TraitGoal>,
+    ancestors: &[TraitGoal],
+    ptc: &mut dyn PtcOracle,
+    budget: &mut Budget,
+) -> Result<Vec<CapabilityWitness>, CapabilityOutcome> {
+    let mut search = GoalSearch::default();
+    for ancestor in ancestors {
+        search.seed_forbidden(ancestor.clone());
+    }
+    discharge_clauses_inner(
+        pt,
+        exec,
+        qctx,
+        caps,
+        clauses,
+        subst_args,
+        phase,
+        &mut search,
+        ptc,
+        budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn discharge_clauses_inner<E: UnitExecutor>(
+    pt: &mut PerThread<'_>,
+    exec: Option<&E>,
+    qctx: &ImplQueryContext<'_>,
+    caps: &CapabilityEnv,
+    clauses: &[ClauseItem],
+    subst_args: &[TypeRef],
+    phase: QueryPhase,
+    search: &mut GoalSearch,
     ptc: &mut dyn PtcOracle,
     budget: &mut Budget,
 ) -> Result<Vec<CapabilityWitness>, CapabilityOutcome> {
     let core_args: SmallVec<[TermId; 4]> = subst_args.iter().map(|tr| tr.core).collect();
-    let default_env = subst_args
+    let has_non_empty_env = subst_args
         .iter()
-        .find(|tr| tr.env != fcu::RuntimeEnvId::EMPTY)
-        .map(|tr| tr.env)
-        .unwrap_or(fcu::RuntimeEnvId::EMPTY);
+        .any(|tr| tr.env != fcu::RuntimeEnvId::EMPTY);
     let normalize = |pt: &mut PerThread<'_>, term: TermId| -> TermId {
         match exec {
             Some(e) => e.normalize_term(pt, term),
             None => term,
         }
+    };
+    let instantiate_type_ref = |pt: &mut PerThread<'_>, template: TermId| -> TypeRef {
+        if !has_non_empty_env {
+            let raw = if core_args.is_empty() {
+                template
+            } else {
+                subst_term(&pt.fcu.pool, pt.tid, template, 0, &core_args)
+            };
+            return TypeRef::from_closed(normalize(pt, raw));
+        }
+        let bump = BumpArena::new();
+        let mut arena = InferenceArena::new(&bump);
+        let frozen_args: SmallVec<[InferTermId; 4]> =
+            subst_args.iter().map(|&tr| arena.frozen(tr)).collect();
+        let inst = arena.instantiate(template, RuntimeEnvId::EMPTY, &frozen_args);
+        let tr = freeze_type_ref(&arena, &pt.fcu.pool, pt.tid, inst).unwrap_or_else(|_| {
+            let raw = subst_term(&pt.fcu.pool, pt.tid, template, 0, &core_args);
+            TypeRef::from_closed(raw)
+        });
+        let norm_core = normalize(pt, tr.core);
+        TypeRef::new(norm_core, tr.env)
     };
 
     let mut witnesses = Vec::new();
@@ -867,12 +1371,7 @@ pub fn discharge_clauses<E: UnitExecutor>(
                 trait_id,
                 trait_args,
             } => {
-                let raw_subj = if core_args.is_empty() {
-                    *subject
-                } else {
-                    subst_term(&pt.fcu.pool, pt.tid, *subject, 0, &core_args)
-                };
-                let inst_subj = normalize(pt, raw_subj);
+                let inst_subj_tr = instantiate_type_ref(pt, *subject);
                 let mut inst_args: SmallVec<[TermId; 4]> =
                     SmallVec::with_capacity(trait_args.len());
                 for &a in trait_args {
@@ -888,11 +1387,11 @@ pub fn discharge_clauses<E: UnitExecutor>(
                     exec,
                     qctx,
                     caps,
-                    TypeRef::new(inst_subj, default_env),
+                    inst_subj_tr,
                     *trait_id,
                     &inst_args,
                     phase,
-                    active_goals,
+                    search,
                     ptc,
                     budget,
                 ) {
@@ -905,6 +1404,9 @@ pub fn discharge_clauses<E: UnitExecutor>(
                     NegativeBoundOutcome::BudgetExhausted => {
                         return Err(CapabilityOutcome::BudgetExhausted);
                     }
+                    NegativeBoundOutcome::ElabError(e) => {
+                        return Err(CapabilityOutcome::ElabError(e));
+                    }
                     NegativeBoundOutcome::Violated | NegativeBoundOutcome::Unproved => {
                         return Err(CapabilityOutcome::Unsatisfied);
                     }
@@ -915,12 +1417,7 @@ pub fn discharge_clauses<E: UnitExecutor>(
                 trait_id,
                 trait_args,
             } => {
-                let raw_subj = if core_args.is_empty() {
-                    *subject
-                } else {
-                    subst_term(&pt.fcu.pool, pt.tid, *subject, 0, &core_args)
-                };
-                let inst_subj = normalize(pt, raw_subj);
+                let inst_subj_tr = instantiate_type_ref(pt, *subject);
                 let mut inst_args: SmallVec<[TermId; 4]> =
                     SmallVec::with_capacity(trait_args.len());
                 for &a in trait_args {
@@ -932,40 +1429,21 @@ pub fn discharge_clauses<E: UnitExecutor>(
                     inst_args.push(normalize(pt, raw_a));
                 }
                 let sub_goal = TraitGoal {
-                    subject: TypeRef::new(inst_subj, default_env),
+                    subject: inst_subj_tr,
                     trait_id: *trait_id,
                     trait_args: inst_args,
                     phase,
                 };
                 match discharge_trait_goal_inner(
-                    pt,
-                    exec,
-                    qctx,
-                    caps,
-                    &sub_goal,
-                    active_goals,
-                    ptc,
-                    budget,
+                    pt, exec, qctx, caps, &sub_goal, search, ptc, budget,
                 ) {
                     CapabilityOutcome::Satisfied(w) => witnesses.push(w),
                     other => return Err(other),
                 }
             }
             ClauseItem::TypeEq { left, right } => {
-                let raw_l = if core_args.is_empty() {
-                    *left
-                } else {
-                    subst_term(&pt.fcu.pool, pt.tid, *left, 0, &core_args)
-                };
-                let raw_r = if core_args.is_empty() {
-                    *right
-                } else {
-                    subst_term(&pt.fcu.pool, pt.tid, *right, 0, &core_args)
-                };
-                let l = normalize(pt, raw_l);
-                let r = normalize(pt, raw_r);
-                let tl = TypeRef::new(l, default_env);
-                let tr = TypeRef::new(r, default_env);
+                let tl = instantiate_type_ref(pt, *left);
+                let tr = instantiate_type_ref(pt, *right);
                 if tl != tr {
                     match ptc.prove_type_eq(tl, tr, budget) {
                         PtcDecision::Valid => witnesses.push(CapabilityWitness::PtcProved),
@@ -979,20 +1457,8 @@ pub fn discharge_clauses<E: UnitExecutor>(
                 }
             }
             ClauseItem::TypeNeq { left, right } => {
-                let raw_l = if core_args.is_empty() {
-                    *left
-                } else {
-                    subst_term(&pt.fcu.pool, pt.tid, *left, 0, &core_args)
-                };
-                let raw_r = if core_args.is_empty() {
-                    *right
-                } else {
-                    subst_term(&pt.fcu.pool, pt.tid, *right, 0, &core_args)
-                };
-                let l = normalize(pt, raw_l);
-                let r = normalize(pt, raw_r);
-                let tl = TypeRef::new(l, default_env);
-                let tr = TypeRef::new(r, default_env);
+                let tl = instantiate_type_ref(pt, *left);
+                let tr = instantiate_type_ref(pt, *right);
                 if tl == tr {
                     return Err(CapabilityOutcome::Unsatisfied);
                 }
@@ -1005,20 +1471,8 @@ pub fn discharge_clauses<E: UnitExecutor>(
                 }
             }
             ClauseItem::Subtype { sub, sup } => {
-                let raw_s = if core_args.is_empty() {
-                    *sub
-                } else {
-                    subst_term(&pt.fcu.pool, pt.tid, *sub, 0, &core_args)
-                };
-                let raw_u = if core_args.is_empty() {
-                    *sup
-                } else {
-                    subst_term(&pt.fcu.pool, pt.tid, *sup, 0, &core_args)
-                };
-                let s = normalize(pt, raw_s);
-                let u = normalize(pt, raw_u);
-                let ts = TypeRef::new(s, default_env);
-                let tu = TypeRef::new(u, default_env);
+                let ts = instantiate_type_ref(pt, *sub);
+                let tu = instantiate_type_ref(pt, *sup);
                 if ts != tu {
                     match ptc.prove_subtype(ts, tu, budget) {
                         PtcDecision::Valid => witnesses.push(CapabilityWitness::PtcProved),
@@ -1185,7 +1639,7 @@ fn discharge_structural_copy_goal<E: UnitExecutor>(
     qctx: &ImplQueryContext<'_>,
     caps: &CapabilityEnv,
     goal: &TraitGoal,
-    active_goals: &mut Vec<TraitGoal>,
+    search: &mut GoalSearch,
     ptc: &mut dyn PtcOracle,
     budget: &mut Budget,
 ) -> Option<CapabilityOutcome> {
@@ -1209,7 +1663,7 @@ fn discharge_structural_copy_goal<E: UnitExecutor>(
         | TermData::NormalFormFunction { .. } => {
             return Some(CapabilityOutcome::Satisfied(
                 CapabilityWitness::StructuralCopy {
-                    sub_witnesses: Vec::new(),
+                    sub_witnesses: Arc::default(),
                 },
             ));
         }
@@ -1239,7 +1693,7 @@ fn discharge_structural_copy_goal<E: UnitExecutor>(
             if context == TermId::VAL_EMPTY_CLOSURE_CTX {
                 return Some(CapabilityOutcome::Satisfied(
                     CapabilityWitness::StructuralCopy {
-                        sub_witnesses: Vec::new(),
+                        sub_witnesses: Arc::default(),
                     },
                 ));
             }
@@ -1253,7 +1707,7 @@ fn discharge_structural_copy_goal<E: UnitExecutor>(
                 TermData::Primitive(Primitive::Unit | Primitive::Void) | TermData::ValUnit => {
                     return Some(CapabilityOutcome::Satisfied(
                         CapabilityWitness::StructuralCopy {
-                            sub_witnesses: Vec::new(),
+                            sub_witnesses: Arc::default(),
                         },
                     ));
                 }
@@ -1291,7 +1745,6 @@ fn discharge_structural_copy_goal<E: UnitExecutor>(
         _ => return None,
     }
 
-    active_goals.push(goal.clone());
     let mut sub_witnesses = Vec::with_capacity(sub_terms.len());
     for sub_ty in sub_terms {
         let sub_goal = TraitGoal {
@@ -1300,17 +1753,15 @@ fn discharge_structural_copy_goal<E: UnitExecutor>(
             trait_args: SmallVec::new(),
             phase: goal.phase,
         };
-        match discharge_trait_goal_inner(pt, exec, qctx, caps, &sub_goal, active_goals, ptc, budget)
-        {
+        match discharge_trait_goal_inner(pt, exec, qctx, caps, &sub_goal, search, ptc, budget) {
             CapabilityOutcome::Satisfied(w) => sub_witnesses.push(w),
-            other => {
-                active_goals.pop();
-                return Some(other);
-            }
+            other => return Some(other),
         }
     }
-    active_goals.pop();
+
     Some(CapabilityOutcome::Satisfied(
-        CapabilityWitness::StructuralCopy { sub_witnesses },
+        CapabilityWitness::StructuralCopy {
+            sub_witnesses: sub_witnesses.into(),
+        },
     ))
 }

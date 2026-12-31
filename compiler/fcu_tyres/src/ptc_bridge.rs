@@ -97,6 +97,12 @@ pub trait PtcOracle {
     fn is_builtin_bitvec_head(&self, _decl: DeclId) -> bool {
         false
     }
+
+    /// Deterministic fingerprint of the active external PTC premise stack so cross-transaction
+    /// selection caches invalidate whenever external assumptions change.
+    fn premise_stamp(&self) -> u64 {
+        0
+    }
 }
 
 /// Zero-cost no-op PTC oracle for purely syntactic/structural queries (no lexical premises).
@@ -329,5 +335,16 @@ impl<W: PtcQueryWorld + ?Sized> PtcOracle for FcuPtcAdapter<'_, W> {
 
     fn is_builtin_bitvec_head(&self, decl: DeclId) -> bool {
         self.world.is_builtin_bitvec_head(decl)
+    }
+
+    fn premise_stamp(&self) -> u64 {
+        use std::hash::Hash;
+        let mut h = crate::canonical::FnvHasher64::new();
+        let assumptions = self.stack.assumptions();
+        assumptions.len().hash(&mut h);
+        for fact in assumptions {
+            fact.hash(&mut h);
+        }
+        h.finish_u64()
     }
 }

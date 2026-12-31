@@ -1352,3 +1352,78 @@ pub fn main() -> i32 { call(Leaf {}) }
         7
     );
 }
+
+#[test]
+fn diamond_evidence_reaches_direct_and_generic_dispatch() {
+    let mut src = trait_diamond(24, None);
+    src.push_str(
+        r#"
+fn call(x: T) -> i32 where T :- Left24 { x.as(Left24).read() }
+pub fn main() -> i32 { call(Leaf {}) + Leaf {}.as(Left24).read() }
+"#,
+    );
+    assert_eq!(
+        build_and_run_exit_code("shared_trait_proofs", &src, OptimizationLevel::O0),
+        14
+    );
+}
+
+#[test]
+fn local_impl_evidence_transports_across_generic_call_boundary() {
+    let src = r#"
+struct Token {}
+trait Mark { fn mark(self) -> i32; }
+fn invoke(x: T) -> i32 where T :- Mark { x.as(Mark).mark() }
+pub fn main() -> i32 {
+    comptime { impl Mark for Token { fn mark(self) -> i32 = 17i32; } }
+    invoke(Token {})
+}
+"#;
+    assert_eq!(
+        build_and_run_exit_code("local_impl_generic_transport", src, OptimizationLevel::O0),
+        17
+    );
+}
+
+#[test]
+fn pure_cyclic_trait_obligation_is_rejected_and_never_self_proves() {
+    let src = r#"
+struct Leaf {}
+trait CycA { fn val(self) -> i32; }
+trait CycB {}
+impl CycA for Leaf where requires Leaf :- CycB { fn val(self) -> i32 { 1i32 } }
+impl CycB for Leaf where requires Leaf :- CycA {}
+fn call(x: T) -> i32 where T :- CycA { x.as(CycA).val() }
+pub fn main() -> i32 { call(Leaf {}) }
+"#;
+    let rep = check_source("pure_cyclic_trait", src);
+    let msg = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && msg.contains("cyclic trait obligation"),
+        "expected cyclic trait obligation diagnostic, got:\n{msg}"
+    );
+}
+
+#[test]
+fn positive_recursion_with_exit_resolves_and_runs_end_to_end() {
+    let src = r#"
+struct Leaf {}
+trait Base {}
+trait RecA { fn val(self) -> i32; }
+trait RecB { fn val(self) -> i32; }
+trait Top { fn val(self) -> i32; }
+impl Base for Leaf {}
+impl RecA for T where T :- RecB { fn val(self) -> i32 { 10i32 } }
+impl RecA for Leaf where requires Leaf :- Base { fn val(self) -> i32 { 3i32 } }
+impl RecB for Leaf where requires Leaf :- RecA { fn val(self) -> i32 { 4i32 } }
+impl Top for Leaf where requires Leaf :- RecA, requires Leaf :- RecB {
+    fn val(self) -> i32 { Leaf {}.as(RecA).val() + self.as(RecB).val() }
+}
+fn call(x: T) -> i32 where T :- Top { x.as(Top).val() }
+pub fn main() -> i32 { call(Leaf {}) }
+"#;
+    assert_eq!(
+        build_and_run_exit_code("positive_recursion_exit", src, OptimizationLevel::O0),
+        7
+    );
+}

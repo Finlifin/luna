@@ -685,6 +685,34 @@ thread_local! {
     static RECENT_SAT: RecentTraits<bool> = const { RecentTraits::new() };
 }
 
+/// Key identifying a concrete trait implementation obligation `(trait_decl, subject, trait_args)`
+/// in a specific `ImplPhase`. Includes full `TypeRef` (`core` + `RuntimeEnvId`) so distinct
+/// runtime environments never collide.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TraitDispatchKey {
+    pub trait_decl: semantic_pool::DeclId,
+    pub subject: semantic_pool::TypeRef,
+    pub trait_args: smallvec::SmallVec<[semantic_pool::TermId; 4]>,
+    pub phase: crate::decl_table::ImplPhase,
+}
+
+/// Provenance of a committed trait implementation witness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CommittedImplOrigin {
+    Global,
+    LocalOverlay,
+    NamedMount(semantic_pool::SymId),
+}
+
+/// Verifiable committed selection evidence produced during elaboration / resolution and
+/// consumed by associated type reduction, method dispatch, and monomorphization.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CommittedTraitWitness {
+    pub impl_decl: semantic_pool::DeclId,
+    pub subst_args: smallvec::SmallVec<[semantic_pool::TypeRef; 4]>,
+    pub origin: CommittedImplOrigin,
+}
+
 /// The Flurry Compilation Unit (`Fcu`) — Layer 1 shared compilation database.
 ///
 /// Strictly `Send + Sync` with zero `unsafe impl Sync` hacks and zero global cloning
@@ -773,6 +801,17 @@ pub struct Fcu {
         parking_lot::RwLock<rustc_hash::FxHashMap<(semantic_pool::DeclId, u32), u8>>,
     /// Native libraries requested at comptime (e.g. via `meta.bindings.link_library` / `StaticLink`).
     pub link_libs: parking_lot::RwLock<Vec<String>>,
+    /// Global committed trait evidence table for concrete canonical selections.
+    pub trait_evidence:
+        parking_lot::RwLock<rustc_hash::FxHashMap<TraitDispatchKey, CommittedTraitWitness>>,
+    /// Per-caller-body scoped trait evidence (local impl overlays & mounted named impls)
+    /// transported across generic call boundaries during monomorphization.
+    pub body_scoped_trait_evidence: parking_lot::RwLock<
+        rustc_hash::FxHashMap<
+            semantic_pool::DeclId,
+            Vec<(TraitDispatchKey, CommittedTraitWitness)>,
+        >,
+    >,
 
     // ── Parallel single-flight execution & incremental dependency engine ─────
     pub units: UnitTable,
@@ -865,6 +904,8 @@ impl Fcu {
             param_refinements: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
             field_call_contracts: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
             link_libs: parking_lot::RwLock::new(Vec::new()),
+            trait_evidence: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
+            body_scoped_trait_evidence: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
             units: UnitTable::new(),
             wait_graph: Mutex::new(WaitGraph::new()),
             deps: DepGraph::new(config.track_deps),
@@ -891,6 +932,54 @@ impl Fcu {
         if !libs.iter().any(|l| l == lib) {
             libs.push(lib.to_string());
         }
+    }
+
+    /// Record a verified concrete global trait selection witness for downstream delivery.
+    pub fn record_global_trait_evidence(
+        &self,
+        key: TraitDispatchKey,
+        witness: CommittedTraitWitness,
+    ) {
+        debug_assert_eq!(witness.origin, CommittedImplOrigin::Global);
+        let mut table = self.trait_evidence.write();
+        table.entry(key).or_insert(witness);
+    }
+
+    /// Look up an already-verified concrete global trait selection witness.
+    pub fn lookup_global_trait_evidence(
+        &self,
+        key: &TraitDispatchKey,
+    ) -> Option<CommittedTraitWitness> {
+        self.trait_evidence.read().get(key).cloned()
+    }
+
+    /// Record a caller-scoped (local impl overlay or mounted named impl) trait selection witness
+    /// so monomorphization transports it across generic call boundaries.
+    pub fn record_body_scoped_trait_evidence(
+        &self,
+        caller: semantic_pool::DeclId,
+        key: TraitDispatchKey,
+        witness: CommittedTraitWitness,
+    ) {
+        let mut map = self.body_scoped_trait_evidence.write();
+        let list = map.entry(caller).or_default();
+        if let Some((_, existing)) = list.iter_mut().find(|(k, _)| *k == key) {
+            *existing = witness;
+        } else {
+            list.push((key, witness));
+        }
+    }
+
+    /// Retrieve all caller-scoped trait witnesses recorded while elaborating `caller`.
+    pub fn body_scoped_evidence_for(
+        &self,
+        caller: semantic_pool::DeclId,
+    ) -> Vec<(TraitDispatchKey, CommittedTraitWitness)> {
+        self.body_scoped_trait_evidence
+            .read()
+            .get(&caller)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Process-local identity for bounded caches of FCU-relative IDs.

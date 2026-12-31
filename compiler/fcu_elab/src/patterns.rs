@@ -3746,20 +3746,50 @@ fn verify_handler_bind_capabilities(
                     goal_args,
                     phase,
                 );
-                if matches!(
-                    fcu_tyres::discharge_trait_goal(
-                        elab.pt,
-                        Some(exec),
-                        &qctx,
-                        &lex_caps,
-                        &goal,
-                        &mut ptc_adapter,
-                        &mut budget,
-                    ),
-                    fcu_tyres::CapabilityOutcome::Satisfied(_)
+                match fcu_tyres::discharge_trait_goal(
+                    elab.pt,
+                    Some(exec),
+                    &qctx,
+                    &lex_caps,
+                    &goal,
+                    &mut ptc_adapter,
+                    &mut budget,
                 ) {
-                    satisfied = true;
-                    break;
+                    fcu_tyres::CapabilityOutcome::Satisfied(_) => {
+                        satisfied = true;
+                        break;
+                    }
+                    fcu_tyres::CapabilityOutcome::Unsatisfied => {}
+                    fcu_tyres::CapabilityOutcome::ElabError(err) => return Err(err),
+                    other => {
+                        let reason = match other {
+                            fcu_tyres::CapabilityOutcome::Pending(_) => {
+                                "unresolved trait obligation"
+                            }
+                            fcu_tyres::CapabilityOutcome::Ambiguous { .. } => {
+                                "ambiguous trait implementation"
+                            }
+                            fcu_tyres::CapabilityOutcome::Cycle => "cyclic trait obligation",
+                            fcu_tyres::CapabilityOutcome::BudgetExhausted => {
+                                "trait resolution budget exhausted"
+                            }
+                            _ => unreachable!(),
+                        };
+                        let subj_str = elab.format_type_ref(scrutinee_ty);
+                        let trait_name = elab
+                            .pt
+                            .fcu
+                            .decls
+                            .meta(trait_id)
+                            .map(|m| elab.pool().sym_str(m.name).to_string())
+                            .unwrap_or_else(|| format!("trait#{}", trait_id.0));
+                        let diag = elab.emit_error(
+                            leaf_span,
+                            Some(2237),
+                            format!("{reason}: cannot establish `{subj_str} :- {trait_name}`"),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
                 }
                 match elab.pool().view(search_ty) {
                     TermData::Pointer(inner) | TermData::Lift(inner) => search_ty = inner,

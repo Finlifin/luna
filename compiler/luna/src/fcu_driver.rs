@@ -3480,13 +3480,55 @@ fn env_shape_is_default_allocator(shape_id: RuntimeEnvShapeId) -> bool {
     })
 }
 
+fn lookup_committed_impl_for_mono(
+    pt: &mut PerThread<'_>,
+    exec: &FcuElabExecutor,
+    scoped: &[(fcu::TraitDispatchKey, fcu::CommittedTraitWitness)],
+    trait_decl: DeclId,
+    subject_ty: TermId,
+    trait_args: &[TermId],
+) -> Option<(DeclId, Vec<TermId>)> {
+    let norm_subject = fcu::UnitExecutor::normalize_term(exec, pt, subject_ty);
+    let norm_args: Vec<TermId> = trait_args
+        .iter()
+        .map(|&t| fcu::UnitExecutor::normalize_term(exec, pt, t))
+        .collect();
+    // 1. Caller-scoped local impl overlay / mounted named impl evidence takes precedence.
+    for (k, w) in scoped {
+        if k.trait_decl == trait_decl
+            && k.phase == fcu::ImplPhase::Runtime
+            && k.subject.core == norm_subject
+            && k.trait_args.as_slice() == norm_args.as_slice()
+        {
+            let subst = w.subst_args.iter().map(|tr| tr.core).collect();
+            return Some((w.impl_decl, subst));
+        }
+    }
+    // 2. Global canonical evidence committed during elaboration or earlier in monomorphization.
+    let key = fcu::TraitDispatchKey {
+        trait_decl,
+        subject: TypeRef::from_closed(norm_subject),
+        trait_args: norm_args.into_iter().collect(),
+        phase: fcu::ImplPhase::Runtime,
+    };
+    pt.fcu
+        .lookup_global_trait_evidence(&key)
+        .map(|w| (w.impl_decl, w.subst_args.iter().map(|tr| tr.core).collect()))
+}
+
 fn select_impl_for_mono(
     pt: &mut PerThread<'_>,
     exec: &FcuElabExecutor,
+    scoped: &[(fcu::TraitDispatchKey, fcu::CommittedTraitWitness)],
     trait_decl: DeclId,
     subject_ty: TermId,
     trait_args: &[TermId],
 ) -> Result<Option<(DeclId, Vec<TermId>)>, String> {
+    if let Some(hit) =
+        lookup_committed_impl_for_mono(pt, exec, scoped, trait_decl, subject_ty, trait_args)
+    {
+        return Ok(Some(hit));
+    }
     let norm_subject = fcu::UnitExecutor::normalize_term(exec, pt, subject_ty);
     let norm_args: Vec<TermId> = trait_args
         .iter()
@@ -3521,10 +3563,23 @@ fn select_impl_for_mono(
         &mut budget,
     ) {
         fcu_tyres::ImplSelection::Selected(sel) => {
+            let key = fcu::TraitDispatchKey {
+                trait_decl,
+                subject: TypeRef::from_closed(norm_subject),
+                trait_args: norm_args.iter().copied().collect(),
+                phase: fcu::ImplPhase::Runtime,
+            };
+            let witness = fcu::CommittedTraitWitness {
+                impl_decl: sel.impl_decl,
+                subst_args: sel.subst_args.clone(),
+                origin: fcu::CommittedImplOrigin::Global,
+            };
+            pt.fcu.record_global_trait_evidence(key, witness);
             let subst: Vec<TermId> = sel.subst_args.iter().map(|tr| tr.core).collect();
             return Ok(Some((sel.impl_decl, subst)));
         }
         fcu_tyres::ImplSelection::NotFound => return Ok(None),
+        fcu_tyres::ImplSelection::Cycle => "cyclic trait obligation",
         fcu_tyres::ImplSelection::BudgetExhausted => "trait resolution budget exhausted",
         fcu_tyres::ImplSelection::Pending { .. } => "unresolved trait obligation",
         fcu_tyres::ImplSelection::Ambiguous { .. } => "ambiguous trait implementation",
@@ -3537,9 +3592,37 @@ fn select_impl_for_mono(
     ))
 }
 
+fn instantiate_scoped_evidence(
+    pt: &mut PerThread<'_>,
+    exec: &FcuElabExecutor,
+    raw: Vec<(fcu::TraitDispatchKey, fcu::CommittedTraitWitness)>,
+    type_args: &[TermId],
+) -> Vec<(fcu::TraitDispatchKey, fcu::CommittedTraitWitness)> {
+    if raw.is_empty() || type_args.is_empty() {
+        return raw;
+    }
+    let pool = &pt.fcu.pool;
+    raw.into_iter()
+        .map(|(mut k, mut w)| {
+            let sub_subj = semantic_pool::subst_term(pool, pt.tid, k.subject.core, 0, type_args);
+            k.subject.core = fcu::UnitExecutor::normalize_term(exec, pt, sub_subj);
+            for arg in &mut k.trait_args {
+                let s = semantic_pool::subst_term(pool, pt.tid, *arg, 0, type_args);
+                *arg = fcu::UnitExecutor::normalize_term(exec, pt, s);
+            }
+            for sarg in &mut w.subst_args {
+                let s = semantic_pool::subst_term(pool, pt.tid, sarg.core, 0, type_args);
+                sarg.core = fcu::UnitExecutor::normalize_term(exec, pt, s);
+            }
+            (k, w)
+        })
+        .collect()
+}
+
 fn resolve_trait_method_target(
     pt: &mut PerThread<'_>,
     exec: &FcuElabExecutor,
+    scoped: &[(fcu::TraitDispatchKey, fcu::CommittedTraitWitness)],
     trait_method_decl: DeclId,
     type_args: &[TermId],
 ) -> Result<Option<(DeclId, Vec<TermId>)>, String> {
@@ -3582,7 +3665,7 @@ fn resolve_trait_method_target(
     }
     let mut selected = None;
     for &cand in &subject_candidates {
-        let hit = select_impl_for_mono(pt, exec, parent_trait, cand, trait_args)?;
+        let hit = select_impl_for_mono(pt, exec, scoped, parent_trait, cand, trait_args)?;
         if let Some((id, subst)) = hit {
             selected = Some((cand, id, subst));
             break;
@@ -3921,14 +4004,33 @@ fn lower_reachable_mono_units(
     const MAX_MONO_TYPE_DEPTH: u32 = 48;
     const MAX_MONO_PER_DECL: usize = 65536;
 
+    let scoped_evidence_map: std::sync::RwLock<
+        fcu_iir::FxHashMap<
+            fcu_iir::mono::MonoLookupKey,
+            Vec<(fcu::TraitDispatchKey, fcu::CommittedTraitWitness)>,
+        >,
+    > = std::sync::RwLock::new(fcu_iir::FxHashMap::default());
+    let outgoing_scoped_map: std::sync::RwLock<
+        fcu_iir::FxHashMap<
+            fcu_iir::mono::MonoLookupKey,
+            Vec<(fcu::TraitDispatchKey, fcu::CommittedTraitWitness)>,
+        >,
+    > = std::sync::RwLock::new(fcu_iir::FxHashMap::default());
+
     let lower_one_key = |pt: &mut PerThread<'_>, key: MonoKey| -> Result<Option<IirUnit>, String> {
         let orig_meta = fcu.decls.meta(key.decl).copied();
         let orig_type_args: Vec<TermId> = fcu.pool.term_slice(key.type_args).into_iter().collect();
+        let inherited_scoped = scoped_evidence_map
+            .read()
+            .expect("scoped_evidence_map lock")
+            .get(&key.lookup_key(&fcu.pool))
+            .cloned()
+            .unwrap_or_default();
 
         // Resolve trait method calls (`Trait.method`) to their concrete `impl` method target!
         let (target_decl, concrete_type_args, is_trait_redirect) =
             if let Some((impl_method, impl_args)) =
-                resolve_trait_method_target(pt, exec, key.decl, &orig_type_args)?
+                resolve_trait_method_target(pt, exec, &inherited_scoped, key.decl, &orig_type_args)?
             {
                 (impl_method, impl_args, impl_method != key.decl)
             } else {
@@ -4073,6 +4175,22 @@ fn lower_reachable_mono_units(
             (body, sum)
         };
 
+        // Global delivery invariant: no artifact with an unresolved deferred trait obligation
+        // may ever be lowered or emitted to codegen.
+        if body_arc
+            .header
+            .flags
+            .contains(body_ir::BodyFlags::DEFERRED_TRAIT_GOAL)
+        {
+            let path = fcu
+                .cold_meta
+                .decl_path(target_decl)
+                .unwrap_or_else(|| format!("decl#{}", target_decl.0));
+            return Err(format!(
+                "cannot emit `{path}`: unresolved deferred trait obligation remained before codegen"
+            ));
+        }
+
         // Skip comptime/normal-form/spec/contract-only bodies if accidentally enqueued.
         if body_arc.root.is_none()
             || matches!(
@@ -4139,6 +4257,22 @@ fn lower_reachable_mono_units(
             unit.link_attrs.is_test = true;
         }
 
+        // Merge caller-inherited scoped evidence with any local/named impls proved inside this body.
+        let mut active_scoped = inherited_scoped;
+        let own_scoped = instantiate_scoped_evidence(
+            pt,
+            exec,
+            fcu.body_scoped_evidence_for(target_decl),
+            &concrete_type_args,
+        );
+        for (k, w) in own_scoped {
+            if let Some((_, existing)) = active_scoped.iter_mut().find(|(ek, _)| *ek == k) {
+                *existing = w;
+            } else {
+                active_scoped.push((k, w));
+            }
+        }
+
         // Rewrite trait-method callees in-place to their concrete `impl` method `MonoKey`s
         // so `plan_cgus` and `CguSymbolResolver` link directly against the lowered `IirUnit`!
         {
@@ -4147,7 +4281,7 @@ fn lower_reachable_mono_units(
             for callee in &mut unit.callees {
                 let c_args = fcu.pool.term_slice(callee.type_args);
                 if let Some((impl_method, impl_args)) =
-                    resolve_trait_method_target(pt, exec, callee.decl, &c_args)?
+                    resolve_trait_method_target(pt, exec, &active_scoped, callee.decl, &c_args)?
                 {
                     if impl_method != callee.decl {
                         let args_slice = if impl_args.is_empty() {
@@ -4163,6 +4297,12 @@ fn lower_reachable_mono_units(
             if callees_rewritten {
                 unit.recompute_hashes(fcu);
             }
+        }
+        if !active_scoped.is_empty() {
+            outgoing_scoped_map
+                .write()
+                .expect("outgoing_scoped_map lock")
+                .insert(unit.key.lookup_key(&fcu.pool), active_scoped);
         }
         Ok(Some(unit))
     };
@@ -4211,8 +4351,32 @@ fn lower_reachable_mono_units(
                 wave.push(key);
             }
 
+            let mut scoped_conflict: Option<String> = None;
             lower_mono_wave(scope, &mut workers, &mut pt, wave, &lower_one_key, |unit| {
+                let caller_scoped = outgoing_scoped_map
+                    .write()
+                    .expect("outgoing_scoped_map lock")
+                    .remove(&unit.key.lookup_key(&fcu.pool));
                 for &callee in &unit.callees {
+                    if let Some(ref ev) = caller_scoped {
+                        let callee_lk = callee.lookup_key(&fcu.pool);
+                        let mut guard = scoped_evidence_map
+                            .write()
+                            .expect("scoped_evidence_map lock");
+                        let entry = guard.entry(callee_lk).or_default();
+                        for (k, w) in ev {
+                            if let Some((_, existing)) = entry.iter().find(|(ek, _)| ek == k) {
+                                if existing.impl_decl != w.impl_decl && scoped_conflict.is_none() {
+                                    scoped_conflict = Some(format!(
+                                        "conflicting scoped trait implementations ({:?} vs {:?}) delivered to generic callee {:?}",
+                                        existing.impl_decl, w.impl_decl, callee.decl
+                                    ));
+                                }
+                            } else {
+                                entry.push((k.clone(), w.clone()));
+                            }
+                        }
+                    }
                     worklist.enqueue_mono(&fcu.pool, callee);
                 }
                 for &dg in &unit.drop_glues {
@@ -4223,6 +4387,9 @@ fn lower_reachable_mono_units(
                 }
                 units.push(unit);
             })?;
+            if let Some(conflict_msg) = scoped_conflict {
+                return Err(conflict_msg);
+            }
 
             // Drain ONLY newly discovered `DropGlueRoot`s since the previous wave (via an
             // incremental cursor over `worklist.drop_glues()`, which is already structurally
@@ -4605,7 +4772,7 @@ fn synthesize_drop_glue_unit(
     //    type before recursively dropping its fields!).
     if let Some(drop_tr) = fcu.protocols.drop_trait {
         if let Some((impl_decl, impl_subst)) =
-            select_impl_for_mono(pt, exec, drop_tr, root.ty, &[])?
+            select_impl_for_mono(pt, exec, &[], drop_tr, root.ty, &[])?
         {
             let mut drop_method_decl = None;
             for raw in 0..fcu.decls.decl_count() {

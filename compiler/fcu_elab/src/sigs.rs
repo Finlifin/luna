@@ -8279,7 +8279,7 @@ fn check_nominal_formation(
             std::slice::from_ref(goal),
             &inputs,
             phase,
-            &mut Vec::new(),
+            &[],
             &mut oracle,
             &mut budget,
         );
@@ -8290,7 +8290,24 @@ fn check_nominal_formation(
                 return Err(format!("{description} not satisfied"));
             }
             Ok(_) => return Err(format!("negated {description} violated")),
-            Err(_) => return Err(format!("could not establish {description}")),
+            Err(CapabilityOutcome::Pending(_)) => {
+                return Err(format!("unresolved trait obligation for {description}"));
+            }
+            Err(CapabilityOutcome::Ambiguous { .. }) => {
+                return Err(format!("ambiguous trait implementation for {description}"));
+            }
+            Err(CapabilityOutcome::Cycle) => {
+                return Err(format!("cyclic trait obligation for {description}"));
+            }
+            Err(CapabilityOutcome::BudgetExhausted) => {
+                return Err(format!(
+                    "trait resolution budget exhausted for {description}"
+                ));
+            }
+            Err(CapabilityOutcome::ElabError(err)) => {
+                return Err(format!("failed to elaborate {description}: {err:?}"));
+            }
+            Err(CapabilityOutcome::Satisfied(_)) => unreachable!(),
         }
     }
     Ok(())

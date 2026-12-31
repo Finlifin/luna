@@ -26,7 +26,7 @@ use semantic_pool::{InferTermId, InferenceArena, MetaId};
 use smallvec::SmallVec;
 
 use crate::capabilities::{
-    CapabilityEnv, CapabilityOutcome, CapabilityWitness, TraitGoal, discharge_clauses,
+    CapabilityEnv, CapabilityOutcome, CapabilityWitness, GoalSearch, discharge_clauses_inner,
 };
 use crate::codec::{decode_impl_clauses, decode_param_decls};
 use crate::coherence::check_impl_ownership;
@@ -64,6 +64,19 @@ impl LocalImplOverlay {
     #[inline]
     pub fn rollback(&mut self, len: usize) {
         self.entries.truncate(len);
+    }
+
+    /// Deterministic fingerprint of all active local impl entries.
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::Hash;
+        let mut h = crate::canonical::FnvHasher64::new();
+        self.entries.len().hash(&mut h);
+        for &(tid, head, decl) in &self.entries {
+            tid.hash(&mut h);
+            head.hash(&mut h);
+            decl.hash(&mut h);
+        }
+        h.finish_u64()
     }
 
     /// Retrieve local candidates matching `trait_id` and compatible with `head`.
@@ -130,6 +143,18 @@ impl MountedNamedImpls {
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (SymId, DeclId)> + '_ {
         self.mounts.iter().copied()
+    }
+
+    /// Deterministic fingerprint of all mounted named impls.
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::Hash;
+        let mut h = crate::canonical::FnvHasher64::new();
+        self.mounts.len().hash(&mut h);
+        for &(name, decl) in &self.mounts {
+            name.hash(&mut h);
+            decl.hash(&mut h);
+        }
+        h.finish_u64()
     }
 }
 
@@ -206,6 +231,8 @@ pub enum ImplSelection {
     },
     /// No compatible implementation exists in the current world.
     NotFound,
+    /// Selection encountered an unresolved recursive trait cycle.
+    Cycle,
     /// Deterministic solver fuel exhausted (NEVER converted to `NotFound`!).
     BudgetExhausted,
     /// Underlying single-flight elaboration error while driving a bucket/impl header.
@@ -356,7 +383,7 @@ pub fn select_impl<'bump>(
     ptc: &mut dyn PtcOracle,
     budget: &mut Budget,
 ) -> ImplSelection {
-    let mut active = Vec::new();
+    let mut active = GoalSearch::default();
     select_impl_with_caps::<NoExec>(
         pt,
         None,
@@ -389,7 +416,7 @@ pub fn select_impl_driving<'bump, E: UnitExecutor>(
     ptc: &mut dyn PtcOracle,
     budget: &mut Budget,
 ) -> ImplSelection {
-    let mut active = Vec::new();
+    let mut active = GoalSearch::default();
     select_impl_with_caps(
         pt,
         Some(exec),
@@ -561,8 +588,17 @@ enum TrialOutcome {
         precision: u32,
         blocked_on: SmallVec<[MetaId; 4]>,
     },
+    Ambiguous {
+        precision: u32,
+        trait_id: DeclId,
+        candidates: SmallVec<[DeclId; 4]>,
+    },
+    Cycle {
+        precision: u32,
+    },
     Excluded,
     BudgetExhausted,
+    ElabError(ElabError),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -576,7 +612,7 @@ pub(crate) fn select_impl_with_caps<'bump, E: UnitExecutor>(
     query_subject: InferTermId,
     query_trait_args: &[InferTermId],
     phase: QueryPhase,
-    active_goals: &mut Vec<TraitGoal>,
+    search: &mut GoalSearch,
     ptc: &mut dyn PtcOracle,
     budget: &mut Budget,
 ) -> ImplSelection {
@@ -596,6 +632,8 @@ pub(crate) fn select_impl_with_caps<'bump, E: UnitExecutor>(
 
     let mut applicable: Vec<SelectedImpl> = Vec::new();
     let mut pending: Vec<(u32, SmallVec<[MetaId; 4]>)> = Vec::new();
+    let mut ambiguous_subgoals: Vec<(u32, DeclId, SmallVec<[DeclId; 4]>)> = Vec::new();
+    let mut cycles: Vec<u32> = Vec::new();
 
     for cand in candidates {
         let hdr = match fetch_impl_header(pt, exec, cand.decl) {
@@ -618,7 +656,7 @@ pub(crate) fn select_impl_with_caps<'bump, E: UnitExecutor>(
             query_subject,
             query_trait_args,
             phase,
-            active_goals,
+            search,
             ptc,
             budget,
         );
@@ -629,15 +667,25 @@ pub(crate) fn select_impl_with_caps<'bump, E: UnitExecutor>(
                 precision,
                 blocked_on,
             } => pending.push((precision, blocked_on)),
+            TrialOutcome::Ambiguous {
+                precision,
+                trait_id: amb_trait,
+                candidates: amb_cands,
+            } => ambiguous_subgoals.push((precision, amb_trait, amb_cands)),
+            TrialOutcome::Cycle { precision } => cycles.push(precision),
             TrialOutcome::Excluded => {}
             TrialOutcome::BudgetExhausted => return ImplSelection::BudgetExhausted,
+            TrialOutcome::ElabError(e) => return ImplSelection::ElabError(e),
         }
     }
 
     let max_app_prec = applicable.iter().map(|s| s.precision).max();
     let max_pend_prec = pending.iter().map(|(p, _)| *p).max();
+    let max_amb_prec = ambiguous_subgoals.iter().map(|(p, _, _)| *p).max();
+    let max_cyc_prec = cycles.iter().copied().max();
     // Flurry candidate-solving rule (`docs/compilation/candidate-solving.md`):
-    // NEVER commit a broader candidate if a more-specific or equal-precision candidate is Pending!
+    // NEVER commit a broader candidate if a more-specific or equal-precision candidate is
+    // Pending, Ambiguous, or Cycle!
     match (max_app_prec, max_pend_prec) {
         (Some(rp), Some(pp)) if pp >= rp => {
             let mut blocked = SmallVec::new();
@@ -670,6 +718,27 @@ pub(crate) fn select_impl_with_caps<'bump, E: UnitExecutor>(
             };
         }
         _ => {}
+    }
+
+    if let Some(ap) = max_amb_prec
+        && max_app_prec.is_none_or(|rp| ap >= rp)
+    {
+        let (_, amb_trait, amb_cands) = ambiguous_subgoals
+            .into_iter()
+            .find(|(p, _, _)| *p == ap)
+            .unwrap();
+        return ImplSelection::Ambiguous {
+            trait_id: amb_trait,
+            precision: ap,
+            candidates: amb_cands,
+            code: COHERENCE_OVERLAP_CODE,
+        };
+    }
+
+    if let Some(cp) = max_cyc_prec
+        && max_app_prec.is_none_or(|rp| cp >= rp)
+    {
+        return ImplSelection::Cycle;
     }
 
     if let Some(best_prec) = max_app_prec {
@@ -715,7 +784,7 @@ fn evaluate_candidate<'bump, E: UnitExecutor>(
     query_subject: InferTermId,
     query_trait_args: &[InferTermId],
     phase: QueryPhase,
-    active_goals: &mut Vec<TraitGoal>,
+    search: &mut GoalSearch,
     ptc: &mut dyn PtcOracle,
     budget: &mut Budget,
 ) -> TrialOutcome {
@@ -802,7 +871,7 @@ fn evaluate_candidate<'bump, E: UnitExecutor>(
         });
     }
 
-    match discharge_clauses(
+    match discharge_clauses_inner(
         pt,
         exec,
         qctx,
@@ -810,7 +879,7 @@ fn evaluate_candidate<'bump, E: UnitExecutor>(
         &clauses.requirements,
         &subst_args,
         phase,
-        active_goals,
+        search,
         ptc,
         budget,
     ) {
@@ -827,8 +896,19 @@ fn evaluate_candidate<'bump, E: UnitExecutor>(
             precision,
             blocked_on,
         },
+        Err(CapabilityOutcome::Ambiguous {
+            trait_id: amb_trait,
+            candidates: amb_cands,
+        }) => TrialOutcome::Ambiguous {
+            precision,
+            trait_id: amb_trait,
+            candidates: amb_cands,
+        },
+        Err(CapabilityOutcome::Cycle) => TrialOutcome::Cycle { precision },
         Err(CapabilityOutcome::BudgetExhausted) => TrialOutcome::BudgetExhausted,
-        Err(_) => TrialOutcome::Excluded,
+        Err(CapabilityOutcome::ElabError(e)) => TrialOutcome::ElabError(e),
+        Err(CapabilityOutcome::Unsatisfied) => TrialOutcome::Excluded,
+        Err(CapabilityOutcome::Satisfied(_)) => unreachable!(),
     }
 }
 
