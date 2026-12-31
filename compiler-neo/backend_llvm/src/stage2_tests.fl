@@ -1737,7 +1737,11 @@ fn nested_handler(abi: u32, accepts: bool, resumes: bool) {
     let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
     let number = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
     let flag = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
-    let signature = pool.intern(.function, 0u32, [TermId.ty_u32.raw_u32(), 0u32].as_slice());
+    let signature = if abi == 2u32 {
+        pool.intern(.function, 0u32, [TermId.ty_u32.raw_u32(), 1u32, TermId.ty_continuation.raw_u32()].as_slice())
+    } else {
+        pool.intern(.function, 0u32, [TermId.ty_u32.raw_u32(), 0u32].as_slice())
+    }
     let op = 1u32;
     let pat = push_pat(u.ref, RawPatOp.tuple, 0u64, s);
     let request = [op, abi, 0u32, 0u32, signature.raw_u32(), 0u32];
