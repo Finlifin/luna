@@ -30,6 +30,7 @@ pub struct Editing {
     impl use motion.navigation;
     impl use indent.lines;
     impl use pairs.delimiters;
+    impl use autopairs.pair_input;
     impl use words.words;
     impl use emacs.regions;
     impl use search.searching;
@@ -40,6 +41,8 @@ pub struct Editing {
     impl use typing.typing_keys;
     pub editor: Editor,
     pub mode: Mode = .normal,
+    pub autopairs: bool = false,
+    pub rust_lifetimes: bool = false,
     branches: Vec<Branch>,
     bank: Registers,
     count: usize = 0usize,

@@ -1,0 +1,94 @@
+use copper_input.{Event, Key}
+use editing.{Editing, Mode}
+use objects.at;
+use std.prelude.*;
+
+fn brackets(left: char, right: char) -> bool = (left == '(' and right == ')') or (left == '[' and right == ']') or (left == '{' and right == '}');
+
+fn symmetric(c: char) -> bool = c == '"' or c == '\'' or c == '`';
+
+fn word_char(c: char) -> bool = c == '_' or c.is_alphanumeric();
+
+impl:pair_input Editing {
+    -- Keep the common ASCII path allocation-free. Decode at most one
+    -- UTF-8 scalar for the word checks on either side of the caret.
+    fn neighbour(*self, pos: usize, before: bool) -> char {
+        return '\x{00}' while before and pos == 0usize;
+        let i = if before { pos - 1usize } else { pos }
+        let byte? = self.editor.byte_at(i) else { return '\x{00}'; }
+        return byte.as(char) while byte < 128u8;
+        var start = i;
+        while start > 0usize and self.editor.byte_at(start).unwrap() < 192u8 {
+            start -= 1usize;
+        }
+        var end = i + 1usize;
+        while self.editor.byte_at(end) is b? do {
+            break while b < 128u8 or b >= 192u8;
+            end += 1usize;
+        }
+        let value = self.editor.slice(start, end).unwrap();
+        at(value.as_str(), 0usize).unwrap()
+    }
+
+    fn escaped_input(*self, caret: usize) -> bool {
+        var start = caret;
+        while start > 0usize and self.editor.byte_at(start - 1usize) == 92u8 {
+            start -= 1usize;
+        }
+        (caret - start) % 2usize == 1usize
+    }
+
+    fn auto_pair(*self, e: Event) -> bool {
+        return false while self.mode.* != Mode.insert or self.block_insert.*.is_some() or not self.editor.selection().empty();
+        return false while e.ctrl or e.alt or e.super_mod or e.pasted;
+        let erase = e.key == Key.backspace;
+        let c = e.ch;
+        if not erase {
+            return false while e.key != Key.text;
+            c match {
+                '(' or ')' or '[' or ']' or '{' or '}' or '"' or '\'' or '`' or ' ' => {},
+                _ => return false,
+            }
+        }
+        let pos = self.caret();
+        let left = self.neighbour(pos, true);
+        let right = self.neighbour(pos, false);
+        if erase {
+            let pair = brackets(left, right) or (symmetric(left) and left == right);
+            let spaces = left == ' ' and right == ' ' and brackets(self.neighbour(pos - 1usize, true), self.neighbour(pos + 1usize, false));
+            return false while not pair and not spaces;
+            let _ = self.editor.select(pos - 1usize, pos + 1usize);
+            self.put("");
+            return true;
+        }
+        if c == ' ' {
+            return false while not brackets(left, right);
+            self.put("  ");
+            self.go(pos + 1usize);
+            return true;
+        }
+        return false while self.escaped_input(pos);
+        if c == right and (symmetric(c) or c == ')' or c == ']' or c == '}') {
+            self.go(pos + 1usize);
+            return true;
+        }
+        return false while word_char(right);
+        if c == '\'' {
+            return false while word_char(left) or (self.rust_lifetimes.* and (left == '&' or left == '<'));
+        }
+        let text = c match {
+            '(' => "()",
+            '[' => "[]",
+            '{' => "{}",
+            '"' => "\"\"",
+            '\'' => "''",
+            '`' => "``",
+            _ => return false,
+        }
+        -- One splice creates both delimiters, and replay records only
+        -- the user's key. The synthetic closer never enters dispatch.
+        self.put(text);
+        self.go(pos + 1usize);
+        true
+    }
+}

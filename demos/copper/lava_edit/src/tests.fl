@@ -435,3 +435,101 @@ test exported_visual_text_preserves_caret {
     run(edit.ref, "<Escape>ggma");
     assert(edit.list_marks().contains("  a "));
 }
+
+test autopairs_insert_history_and_repeat {
+    var edit = Editing.new("");
+    edit.autopairs = true;
+    run(edit.ref, "ifn foo(");
+    assert(edit.editor.contents().equals_str("fn foo()"));
+    assert(edit.editor.selection().caret == 7usize);
+    let revision = edit.editor.revision();
+    run(edit.ref, ")");
+    assert(edit.editor.revision() == revision and edit.editor.selection().caret == 8usize);
+    run(edit.ref, " {<Return>return 1<Escape>");
+    assert(edit.editor.contents().equals_str("fn foo() {\n    return 1\n}"));
+    run(edit.ref, "u");
+    assert(edit.editor.contents().is_empty());
+    run(edit.ref, "<C-r>");
+    assert(edit.editor.contents().equals_str("fn foo() {\n    return 1\n}"));
+
+    var repeat = Editing.new("one\ntwo");
+    repeat.autopairs = true;
+    run(repeat.ref, "A([x])<Escape>j.");
+    assert(repeat.editor.contents().equals_str("one([x])\ntwo([x])"));
+}
+
+test autopairs_spacing_and_pair_erase {
+    var edit = Editing.new("");
+    edit.autopairs = true;
+    run(edit.ref, "i([<Space>");
+    assert(edit.editor.contents().equals_str("([  ])") and edit.editor.selection().caret == 3usize);
+    run(edit.ref, "<BackSpace>");
+    assert(edit.editor.contents().equals_str("([])") and edit.editor.selection().caret == 2usize);
+    run(edit.ref, "<BackSpace>");
+    assert(edit.editor.contents().equals_str("()") and edit.editor.selection().caret == 1usize);
+    run(edit.ref, "<BackSpace>\"<Space>");
+    assert(edit.editor.contents().equals_str("\" \""));
+    run(edit.ref, "<BackSpace><BackSpace>'<BackSpace>`<BackSpace>");
+    assert(edit.editor.contents().is_empty());
+    run(edit.ref, "{<Space>x<Right>}<Escape>");
+    assert(edit.editor.contents().equals_str("{ x }"));
+}
+
+test autopairs_quoted_text_and_escapes {
+    var edit = Editing.new("");
+    edit.autopairs = true;
+    run(edit.ref, "i\"say \\\"hi\\\"\" don't 水's `code`<Escape>");
+    assert(edit.editor.contents().equals_str("\"say \\\"hi\\\"\" don't 水's `code`"));
+
+    var escaped = Editing.new("");
+    escaped.autopairs = true;
+    run(escaped.ref, "i\\( \\\\[<Escape>");
+    assert(escaped.editor.contents().equals_str("\\( \\\\[]"));
+
+    var rust = Editing.new("");
+    rust.autopairs = true;
+    rust.rust_lifetimes = true;
+    run(rust.ref, "ifn ref_it<lt>'a>(&'a str)<Escape>");
+    assert(rust.editor.contents().equals_str("fn ref_it<'a>(&'a str)"));
+}
+
+test autopairs_word_edges_and_toggle {
+    var edit = Editing.new("");
+    run(edit.ref, "i([\"");
+    assert(edit.editor.contents().equals_str("([\""));
+    edit.autopairs = true;
+    run(edit.ref, "(");
+    assert(edit.editor.contents().equals_str("([\"()"));
+    edit.autopairs = false;
+    run(edit.ref, "<BackSpace><Escape>");
+    assert(edit.editor.contents().equals_str("([\")"));
+
+    var word = Editing.new("水word");
+    word.autopairs = true;
+    run(word.ref, "i(\"<Escape>");
+    assert(word.editor.contents().equals_str("(\"水word"));
+    run(word.ref, "A[<Escape>");
+    assert(word.editor.contents().equals_str("(\"水word[]"));
+}
+
+test autopairs_ignore_paste_and_other_modes {
+    var edit = Editing.new("");
+    edit.autopairs = true;
+    run(edit.ref, "i");
+    assert(edit.handle(Event { key: .paste_start }));
+    assert(edit.handle(Event { key: .text, ch: '(' }));
+    assert(edit.handle(Event { key: .text, ch: '[', pasted: true }));
+    assert(edit.handle(Event { key: .paste_end }));
+    assert(edit.handle(Event { key: .text, ch: '"', pasted: true }));
+    edit.paste("{");
+    assert(edit.editor.contents().equals_str("([\"{"));
+
+    var block = Editing.new(".\n.");
+    block.autopairs = true;
+    run(block.ref, "<C-v>jI(<Escape>");
+    assert(block.editor.contents().equals_str("(.\n(."));
+    var modes = Editing.new("");
+    modes.autopairs = true;
+    run(modes.ref, "R(<Escape><C-z><C-e>[");
+    assert(modes.editor.contents().equals_str("(["));
+}

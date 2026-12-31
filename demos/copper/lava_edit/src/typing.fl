@@ -224,6 +224,10 @@ impl:typing_keys Editing {
         if not e.meta_key('y') {
             self.yank_span.* = null;
         }
+        if self.autopairs.* and self.auto_pair(e) {
+            self.mark_on.* = false;
+            return true;
+        }
         if navigation(e) is dir? do {
             self.editor.navigate(dir, .selecting = self.mark_on.* or e.shift);
             self.replace_stack.clear();
