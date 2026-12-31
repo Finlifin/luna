@@ -1320,6 +1320,11 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         let count = entry.children.len();
         if args is call? do {
+            let .expr(call_expr) = call.element else { return error ElabErr.InvalidCall; }
+            let call_tag = self.input.hir.*.expr_tag(call_expr).ok_or(ElabErr.InvalidCall)!;
+            let is_product = call_tag == .ext_call;
+            return error ElabErr.InvalidCall while (entry.named and not is_product)
+                or (not entry.named and call_tag != .call);
             return error ElabErr.InvalidCall while call.children.len_usize() != count + 1usize;
 
             var words = Vec<BodyOperand>.new();
@@ -1339,13 +1344,29 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let encoding_leaf = infra_headers.variant_encoding_leaf(fc, id, index.as(usize));
 
             for i in 0usize..count {
-                var source = self.child(call, i + 1usize)!;
+                let field_id = self.child(call, i + 1usize)!;
+                var source = field_id;
                 var at = i;
 
                 if entry.named {
-                    let field = self.node(source);
-                    at = self.payload_index(entry.ref, field.name.ok_or(ElabErr.InvalidCall)!)!;
-                    source = self.child(field, 0usize)!;
+                    let field = self.node(field_id);
+                    if field.element matches .clause(.property) {
+                        at = self.payload_index(entry.ref, field.name.ok_or(ElabErr.InvalidCall)!)!;
+                        source = self.child(field, 0usize)!;
+                    } else if
+                        field.children.is_empty()
+                            and (self.kind(field_id)
+                                matches .resolved_local
+                                or .resolved_param
+                                or .resolved_def
+                                or .resolved_clause_param
+                                or .path)
+                    {
+                        at = self.payload_index(entry.ref, field.name.ok_or(ElabErr.InvalidCall)!)!;
+                        source = field_id;
+                    } else {
+                        return error ElabErr.InvalidCall;
+                    }
                 }
 
                 return error ElabErr.InvalidCall while values.get(at).unwrap().is_some();

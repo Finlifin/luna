@@ -29,12 +29,23 @@ fn single_payload_type(pool: *SemanticPool, payload: TermId) -> !ComptimeErr Ter
     ty
 }
 
-fn bit_field(pool: *SemanticPool, payload: TermId, index: usize) -> !ComptimeErr TermId {
+fn bitfield_width(pool: *SemanticPool, ty: TermId) -> ?u32 {
+    return null while not pool.contains(ty);
+    if pool.tag_of(ty) == .primitive_bitvec {
+        let width = pool.data_of(ty);
+        return null while width == 0u32 or width > 128u32;
+        return width;
+    }
+    let shape = pool.integer_shape(ty)?;
+    return null while shape.signed or shape.width == 0u16 or shape.width > 128u16;
+    shape.width.as(u32)
+}
+
+fn bit_field(pool: *SemanticPool, payload: TermId, index: usize) -> !ComptimeErr Tuple<TermId, u32> {
     let raw = pool.extra_word(payload, index * 2usize + 2usize).ok_or(ComptimeErr.InvalidValue)!;
     let ty = TermId.from_raw(raw).ok_or(ComptimeErr.InvalidValue)!;
-    return error ComptimeErr.InvalidValue while not pool.contains(ty)
-        or pool.tag_of(ty) != .primitive_bitvec;
-    ty
+    let width = bitfield_width(pool, ty).ok_or(ComptimeErr.InvalidValue)!;
+    (ty, width)
 }
 
 impl:encoded Vm {
@@ -57,6 +68,22 @@ impl:encoded Vm {
             self.arena.data[row.words + i].* = part'bitvec[0..32].as(u32);
         }
         value
+    }
+
+    fn store_unsigned(*self, raw: u128, ty: TermId) -> !ComptimeErr ComptimeVal {
+        if self.pool.*.tag_of(ty) == .primitive_bitvec {
+            return self.word_bits(raw, ty);
+        }
+        let words = [
+            raw'bitvec[0..32].as(u32),
+            raw.wrapping_shr(32u32)'bitvec[0..32].as(u32),
+            raw.wrapping_shr(64u32)'bitvec[0..32].as(u32),
+            raw.wrapping_shr(96u32)'bitvec[0..32].as(u32),
+        ];
+        let big = num_big.BigInt.from_words(words.as_slice())! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        self.store_number(big.ref, ty)
     }
 
     fn unsigned_word(*self, value: ComptimeVal, width: u32) -> !ComptimeErr u128 {
@@ -103,8 +130,7 @@ impl:encoded Vm {
             and not repr.valid_residue(leaf, raw, row.width);
         raw += if leaf.is_range { leaf.range_lo } else { leaf.value }
         for i in 0usize..row.count {
-            let ty = bit_field(pool, payload, i)!;
-            let width = pool.data_of(ty);
+            let (ty, width) = bit_field(pool, payload, i)!;
             let start = fields.consume(width).ok_or(ComptimeErr.InvalidValue)!;
             let field = self.unpack(self.arena.field(value, i)!, ty)!;
             raw += self.unsigned_word(field, width)!.wrapping_shl(start);
@@ -131,20 +157,7 @@ impl:encoded Vm {
             if count == 1usize and (leaf.is_range or leaf.captures == 0u128) {
                 let field_ty = single_payload_type(pool, payload)!;
                 let result = self.arena.allocate(ArenaObjKind.ENUM, ty, i.as(u32), 1usize, 0usize)!;
-                let whole = if pool.tag_of(field_ty) == .primitive_bitvec {
-                    self.word_bits(raw, field_ty)!
-                } else {
-                    let words = [
-                        raw'bitvec[0..32].as(u32),
-                        raw.wrapping_shr(32u32)'bitvec[0..32].as(u32),
-                        raw.wrapping_shr(64u32)'bitvec[0..32].as(u32),
-                        raw.wrapping_shr(96u32)'bitvec[0..32].as(u32),
-                    ];
-                    let big = num_big.BigInt.from_words(words.as_slice())! {
-                        _ => return error ComptimeErr.AllocationFailed,
-                    }
-                    self.store_number(big.ref, field_ty)!
-                }
+                let whole = self.store_unsigned(raw, field_ty)!;
                 self.arena.replace(result, 0usize, whole)!;
                 return result;
             }
@@ -161,12 +174,11 @@ impl:encoded Vm {
             }
             var fields = CaptureFields.new(repr, leaf);
             for j in 0usize..count {
-                let field = bit_field(pool, payload, j)!;
-                let width = pool.data_of(field);
+                let (field, width) = bit_field(pool, payload, j)!;
                 let start = fields.consume(width).ok_or(ComptimeErr.InvalidValue)!;
                 let mask = u128.MAX.wrapping_shr(128u32 - width);
                 let data = builtin.math.bit_and(raw.wrapping_shr(start), mask);
-                self.arena.replace(result, j, self.word_bits(data, field)!)!;
+                self.arena.replace(result, j, self.store_unsigned(data, field)!)!;
             }
             return error ComptimeErr.InvalidValue while not fields.empty();
             return result;

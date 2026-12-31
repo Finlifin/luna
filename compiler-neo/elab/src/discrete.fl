@@ -21,9 +21,78 @@ fn unsigned(b: *Binder, id: HirNodeId) -> !ElabErr u128 {
 fn width_of(b: *Binder, base: TermId) -> !ElabErr u32 {
     let fc = b.fc.*;
     return fc.pool.data_of(base) while fc.pool.tag_of(base) == RawTermTag.primitive_bitvec;
-    let (width, signed) = literals.int_info(fc, base).ok_or(ElabErr.InvalidType)!;
-    return error ElabErr.InvalidType while signed;
-    width
+    let shape = fc.pool.integer_shape(base).ok_or(ElabErr.InvalidType)!;
+    return error ElabErr.InvalidType while shape.signed;
+    shape.width.as(u32)
+}
+
+fn expr_segment_type(b: *Binder, edge: HirNodeId) -> !ElabErr TermId {
+    let fc = b.fc.*;
+    let h = b.input.hir.*;
+    let node = h.node(edge).ok_or(ElabErr.InvalidPattern)!;
+    let .expr(e) = node.element else { return error ElabErr.InvalidPattern; }
+    let tag = h.expr_tag(e).ok_or(ElabErr.InvalidPattern)!;
+    if tag matches .lit or .lit_conv {
+        let suffix = node.name.ok_or(ElabErr.InvalidPattern)!;
+        return infra_scopes
+            .integer_or_primitive(fc, fc.strings.get(suffix).unwrap())
+            .ok_or(ElabErr.InvalidType);
+    }
+    if tag matches .resolved_def or .path or .projection {
+        var decl = b.input.*.resolved(edge);
+        if decl.is_none() {
+            if node.name is name? do {
+                decl = sigs.reference(fc, b.input.*, edge, name);
+            }
+        }
+        if decl is d? do {
+            if fc.signature(d) is saved! do {
+                if saved is sig? do {
+                    return sig.term();
+                }
+            }
+            if b.input.*.for_decl(d) is scope? do {
+                if scope.owner(d) is owner? do {
+                    if owner.item_tag == .const_def {
+                        var nested = b.nested(d)!;
+                        if nested.expression(owner.node, 0usize) is expected? do {
+                            return nested.resolve(expected);
+                        }
+                        if owner.body is body_id? do {
+                            return expr_segment_type(nested.ref, body_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    error ElabErr.InvalidPattern
+}
+
+fn expr_segment(b: *Binder, edge: HirNodeId) -> !ElabErr Tuple<u32, u128> {
+    let term = b.resolve(edge)!;
+    let pool = b.fc.*.pool;
+    if pool.tag_of(term) == RawTermTag.val_bitvec {
+        let seg_width = pool.extra_word(term, 0usize).ok_or(ElabErr.InvalidPattern)!;
+        return error ElabErr.InvalidPattern while seg_width == 0u32 or seg_width > 128u32;
+        let limbs = (seg_width.as(usize) + 31usize) / 32usize;
+        var seg_val = 0u128;
+        for k in 0usize..limbs {
+            seg_val +=
+                pool
+                    .extra_word(term, 1usize + k)
+                    .ok_or(ElabErr.InvalidPattern)!
+                    .as(u128)
+                    .wrapping_shl(k.as(u32) * 32u32);
+        }
+        return (seg_width, seg_val);
+    }
+    return error ElabErr.InvalidPattern while not (pool.tag_of(term) matches .val_int or .val_int_big);
+    let n = flat_numbers.read(pool, term).ok_or(ElabErr.InvalidPattern)!;
+    return error ElabErr.InvalidPattern while n.negative;
+    let ty = expr_segment_type(b, edge)!;
+    let seg_width = width_of(b, ty)!;
+    (seg_width, n.magnitude)
 }
 
 struct Pattern {
@@ -151,11 +220,15 @@ fn bitvec_leaf(
     for i in 0usize..node.children.len_usize() {
         let edge = b.input.hir.*.child(root, i).unwrap();
         let child = b.input.hir.*.node(edge).unwrap();
+        if child.element matches .expr(_) {
+            let (seg_width, seg_val) = expr_segment(b, edge)!;
+            result.ref.segment(seg_width, seg_val)!;
+            continue;
+        }
         let .pattern(p) = child.element else { return error ElabErr.InvalidPattern; }
         b.input.hir.*.pat_tag(p).ok_or(ElabErr.InvalidPattern)! match {
             .typed_pat => {
                 let field = b.resolve(b.child(edge, 1usize)!)!;
-                return error ElabErr.InvalidPattern while b.fc.*.pool.tag_of(field) != .primitive_bitvec;
                 let seg_width = width_of(b, field)!;
                 result.ref.segment(seg_width, null)!;
                 let key = b.input.hir.*.node(b.child(edge, 0usize)!).unwrap();
@@ -217,8 +290,11 @@ fn leaf(b: *Binder, id: HirNodeId, width: u32, base: TermId) -> !ElabErr BitEnco
                 .range(width, 0u128, max_val, .captures = max_val)
                 .ok_or(ElabErr.InvalidPattern);
         }
+        if inner_tag == .const_pat {
+            return BitEncoding.fixed(width, pattern_unsigned(b, inner)!).ok_or(ElabErr.InvalidPattern);
+        }
         if inner_tag == .bitvec_pat {
-            let enc = bitvec_leaf(b, inner, width, base, false)!;
+            let enc = bitvec_leaf(b, inner, width, base, true)!;
             return error ElabErr.InvalidPattern while enc.captures != 0u128;
             return enc;
         }
@@ -270,11 +346,15 @@ fn dst_variant_width(b: *Binder, id: HirNodeId) -> !ElabErr u32 {
     for i in 0usize..node.children.len_usize() {
         let edge = b.input.hir.*.child(root, i).unwrap();
         let child = b.input.hir.*.node(edge).unwrap();
+        if child.element matches .expr(_) {
+            let (seg_width, _) = expr_segment(b, edge)!;
+            total = total.checked_add(seg_width).ok_or(ElabErr.InvalidPattern)!;
+            continue;
+        }
         let .pattern(p) = child.element else { return error ElabErr.InvalidPattern; }
         b.input.hir.*.pat_tag(p).ok_or(ElabErr.InvalidPattern)! match {
             .typed_pat => {
                 let field = b.resolve(b.child(edge, 1usize)!)!;
-                return error ElabErr.InvalidPattern while b.fc.*.pool.tag_of(field) != .primitive_bitvec;
                 let seg_width = width_of(b, field)!;
                 total = total.checked_add(seg_width).ok_or(ElabErr.InvalidPattern)!;
             },

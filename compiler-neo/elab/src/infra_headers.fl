@@ -380,7 +380,9 @@ fn variant_payload(
         var has_wild_segment = false;
         for i in 0usize..segments.len_usize() {
             let edge = h.child(first, i).ok_or(ElabErr.InvalidPattern)!;
-            let .pattern(part) = h.element(edge).unwrap() else { return error ElabErr.InvalidPattern; }
+            let elem = h.element(edge).unwrap();
+            continue while elem matches .expr(_);
+            let .pattern(part) = elem else { return error ElabErr.InvalidPattern; }
             if h.pat_tag(part) != .typed_pat {
                 return error ElabErr.InvalidPattern while not h.node(edge).unwrap().children.is_empty();
                 continue;

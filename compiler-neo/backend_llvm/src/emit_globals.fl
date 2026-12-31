@@ -286,6 +286,91 @@ impl:globals FnCtx {
         }
     }
 
+    fn eval_const_u128(
+        *self,
+        unit_index: usize,
+        inst: IirInstId,
+        ty: TermId,
+        width: u32,
+        depth: u32,
+    ) -> ?u128 {
+        return null while width == 0u32 or width > 128u32;
+        let m = self.module.*;
+        let layout = m.layout(ty) match {
+            ok! => ok,
+            error _ => return null,
+        }
+        let needed = (width.as(usize) + 7usize) / 8usize;
+        let size = layout.size.as(usize).max(needed);
+        var tmp = Image {}
+        for _ in 0usize..size {
+            tmp.bytes.push(0u8);
+        }
+        return null while not self.eval_const_inst(tmp.ref, unit_index, inst, ty, 0u32, depth);
+        return null while not tmp.texts.is_empty() or not tmp.option_relocs.is_empty();
+        var raw = 0u128;
+        for i in 0usize..needed {
+            raw += tmp.bytes.get(i).unwrap().as(u128).wrapping_shl(i.as(u32) * 8u32);
+        }
+        let limit = if width == 128u32 { u128.MAX } else { 1u128.wrapping_shl(width) - 1u128 }
+        return null while raw > limit;
+        raw
+    }
+
+    fn eval_const_encoded_variant(
+        *self,
+        out: *Image,
+        unit_index: usize,
+        c: luna_iir.Construct,
+        repr: luna_pool.EnumRepr,
+        code: u32,
+        at: u32,
+        depth: u32,
+    ) -> bool {
+        let m = self.module.*;
+        let pool = m.pool.*;
+        return false while repr.is_dst(pool);
+        let leaf? = repr.leaf(pool, code.as(usize)) else { return false; }
+        let u = m.cgu.*.units[unit_index];
+        let raw = if c.fields.len() == 0usize {
+            return false while leaf.is_range and leaf.range_lo != leaf.range_hi;
+            if leaf.is_range { leaf.range_lo } else { leaf.value }
+        } else if c.fields.len() == 1usize and (leaf.is_range or leaf.captures == 0u128) {
+            let child? = u.input(c.fields, 0usize) else { return false; }
+            let c_ty? = u.ty_of(child) else { return false; }
+            let val? = self.eval_const_u128(unit_index, child, c_ty.term(), repr.width, depth + 1u32) else {
+                return false;
+            }
+            return false while not leaf.accepts(val);
+            val
+        } else {
+            var acc = leaf.value;
+            var remaining = luna_pool.CaptureFields.new(repr, leaf);
+            for i in 0usize..c.fields.len() {
+                let unit = m.cgu.*.units[unit_index];
+                let child? = unit.input(c.fields, i) else { return false; }
+                let c_ty? = unit.ty_of(child) else { return false; }
+                let width? = emit_encoding.bitfield_width(m.pool.*, c_ty.term()) else { return false; }
+                let offset? = remaining.ref.consume(width) else { return false; }
+                let part? = self.eval_const_u128(unit_index, child, c_ty.term(), width, depth + 1u32) else {
+                    return false;
+                }
+                acc += part.wrapping_shl(offset);
+            }
+            return false while not remaining.empty();
+            acc
+        }
+        if out.add(at, repr.width.min(64u32), raw'bitvec[0..64].as(u64)) matches error _ {
+            return false;
+        }
+        if repr.width > 64u32 {
+            if out.add(at + 64u32, repr.width - 64u32, raw'bitvec[64..128].as(u64)) matches error _ {
+                return false;
+            }
+        }
+        true
+    }
+
     fn eval_const_inst(
         *self,
         out: *Image,
@@ -409,8 +494,8 @@ impl:globals FnCtx {
                     error _ => return false,
                 }
                 if m.nominal(ty) is desc? do {
-                    if desc.encoding.is_some() {
-                        return false;
+                    if desc.encoding is repr? do {
+                        return self.eval_const_encoded_variant(out, unit_index, c, repr, code, at, depth);
                     }
                 }
                 if out.add(at, layout.tagged_payload_offset() * 8u32, code.as(u64)) matches error _ {
@@ -616,7 +701,11 @@ impl:globals FnCtx {
         if index != u32.MAX {
             if m.nominal(ty) is decl? do {
                 if decl.encoding is repr? do {
-                    let raw = repr.frozen_word(p, t).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let payload_ty = m.member(ty, index.as(usize))!;
+                    let raw =
+                        repr
+                            .frozen_word_with_payload(p, t, payload_ty)
+                            .ok_or(LlvmBackendErr.VerificationFailed)!;
                     out.add(at, repr.width.min(64u32), raw'bitvec[0..64].as(u64))!;
                     if repr.width > 64u32 {
                         out.add(at + 64u32, repr.width - 64u32, raw'bitvec[64..128].as(u64))!;

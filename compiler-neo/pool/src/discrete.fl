@@ -625,6 +625,24 @@ impl CaptureFields {
 
     pub fn empty(*self) -> bool = self.bits.* == 0u128;
 
+    pub fn next_run_width(*self) -> ?u32 {
+        var high = self.cursor.*;
+        while high > 0u32 {
+            let bit = 1u128.wrapping_shl(high - 1u32);
+            break while builtin.math.bit_and(bit, self.bits.*) != 0u128;
+            high -= 1u32;
+        }
+        return null while high == 0u32;
+        var width = 0u32;
+        while high > 0u32 {
+            let bit = 1u128.wrapping_shl(high - 1u32);
+            break while builtin.math.bit_and(bit, self.bits.*) == 0u128;
+            high -= 1u32;
+            width += 1u32;
+        }
+        width
+    }
+
     pub fn consume(*self, width: u32) -> ?u32 {
         var high = self.cursor.*;
         while high > 0u32 {
@@ -678,6 +696,29 @@ fn int_or_bit_value(pool: *SemanticPool, term: TermId, expected_width: u32) -> ?
     }
 }
 
+fn bitfield_width(pool: *SemanticPool, ty: TermId) -> ?u32 {
+    return null while not pool.contains(ty);
+    if pool.tag_of(ty) == .primitive_bitvec {
+        let width = pool.data_of(ty);
+        return null while width == 0u32 or width > 128u32;
+        return width;
+    }
+    let shape = pool.integer_shape(ty)?;
+    return null while shape.signed or shape.width == 0u16 or shape.width > 128u16;
+    shape.width.as(u32)
+}
+
+fn payload_field_width(pool: *SemanticPool, payload: TermId, index: usize) -> ?u32 {
+    return null while not pool.contains(payload);
+    let field_ty = if pool.tag_of(payload) == .record {
+        TermId.from_raw(pool.extra_word(payload, index * 2usize + 2usize)?)?
+    } else {
+        return null while index != 0usize;
+        payload
+    }
+    bitfield_width(pool, field_ty)
+}
+
 impl EnumRepr {
     pub fn valid_residue(self, leaf: BitEncoding, value: u128, words: usize) -> bool =
         words == limbs(self.width)
@@ -687,7 +728,13 @@ impl EnumRepr {
     -- Rebuild the representation once for both static initializers
     -- and function-local constants. The trailer cannot change the tag
     -- or override the initializer for any declared field.
-    pub fn frozen_word(self, pool: *SemanticPool, term: TermId) -> ?u128 {
+    pub fn frozen_word(self, pool: *SemanticPool, term: TermId) -> ?u128 =
+        self.frozen_word_inner(pool, term, null);
+
+    pub fn frozen_word_with_payload(self, pool: *SemanticPool, term: TermId, payload: TermId) -> ?u128 =
+        self.frozen_word_inner(pool, term, payload);
+
+    fn frozen_word_inner(self, pool: *SemanticPool, term: TermId, payload: ?TermId) -> ?u128 {
         return null while not pool.contains(term) or pool.tag_of(term) != .val_nominal;
         let index = pool.extra_word(term, 1usize)?;
         let count = pool.extra_word(term, 2usize)?.as(usize);
@@ -706,7 +753,21 @@ impl EnumRepr {
         var fields = CaptureFields.new(self, leaf);
         for i in 0usize..count {
             let child = TermId.from_raw(pool.extra_word(term, 3usize + i)?)?;
-            let (value, width) = bit_value(pool, child)?;
+            var value = 0u128;
+            var width = 0u32;
+            if bit_value(pool, child) is (v, w)? do {
+                value = v;
+                width = w;
+            } else {
+                var expected = 0u32;
+                if payload is p? do {
+                    expected = payload_field_width(pool, p, i)?;
+                } else {
+                    expected = fields.next_run_width()?;
+                }
+                value = int_or_bit_value(pool, child, expected)?;
+                width = expected;
+            }
             let at = fields.consume(width)?;
             raw += value.wrapping_shl(at);
         }

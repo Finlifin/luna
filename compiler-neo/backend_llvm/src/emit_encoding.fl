@@ -11,6 +11,18 @@ use luna_pool.{EnumRepr, RawTermTag, TermId}
 use std.prelude.*;
 use types.LlvmTypeKind;
 
+fn bitfield_width(pool: *luna_pool.SemanticPool, ty: TermId) -> ?u32 {
+    return null while not pool.contains(ty);
+    if pool.tag_of(ty) == .primitive_bitvec {
+        let width = pool.data_of(ty);
+        return null while width == 0u32 or width > 128u32;
+        return width;
+    }
+    let shape = pool.integer_shape(ty)?;
+    return null while shape.signed or shape.width == 0u16 or shape.width > 128u16;
+    shape.width.as(u32)
+}
+
 impl:discrete Writer {
     fn enum_word(*self, repr: EnumRepr, raw: u128) -> !LlvmBackendErr Operand {
         let kind = LlvmTypeKind.integer(repr.width);
@@ -75,13 +87,9 @@ impl:discrete Writer {
         for i in 0usize..c.fields.len() {
             let child = self.frame.unit.*.input(c.fields, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let ty = self.frame.core(child)!;
-            return error LlvmBackendErr.VerificationFailed while self.frame.module.*.pool.*.tag_of(ty)
-                != .primitive_bitvec;
-            let offset =
-                remaining
-                    .ref
-                    .consume(self.frame.module.*.pool.*.data_of(ty))
-                    .ok_or(LlvmBackendErr.VerificationFailed)!;
+            let width =
+                bitfield_width(self.frame.module.*.pool.*, ty).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let offset = remaining.ref.consume(width).ok_or(LlvmBackendErr.VerificationFailed)!;
             result = self.ir.put(result, self.visit(child)!, offset, false)!;
         }
         return error LlvmBackendErr.VerificationFailed while not remaining.empty();
@@ -205,9 +213,7 @@ impl:discrete Writer {
         var result = 0u64;
         for i in 0usize..count {
             let field = if record { m.member(payload, i)! } else { payload }
-            return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(field)
-                != .primitive_bitvec;
-            let width = m.pool.*.data_of(field);
+            let width = bitfield_width(m.pool.*, field).ok_or(LlvmBackendErr.VerificationFailed)!;
             let offset = remaining.ref.consume(width).ok_or(LlvmBackendErr.VerificationFailed)!;
             continue while i != index;
             let layout = m.layout(field)!;
@@ -255,10 +261,8 @@ impl:discrete Writer {
         var out = self.ir.number(m.kind(member)!, 0u64);
         for i in 0usize..count {
             let child = if record { m.member(member, i)! } else { member }
-            let pool = m.pool.*;
-            return error LlvmBackendErr.VerificationFailed while pool.tag_of(child) != .primitive_bitvec;
-            let offset =
-                remaining.ref.consume(pool.data_of(child)).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let width = bitfield_width(m.pool.*, child).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let offset = remaining.ref.consume(width).ok_or(LlvmBackendErr.VerificationFailed)!;
             let field = self.ir.take(input, offset, m.kind(child)!)!;
             let pos = if record { self.frame.field_offset(member, i)! } else { 0u32 }
             out = self.ir.put(out, field, pos, false)!;
