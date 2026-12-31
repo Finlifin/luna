@@ -246,6 +246,12 @@ where
     use std.mem.alloc_binding as { A = OA, alloc = oa },
     use std.mem.alloc_binding as { A = IA, alloc = ia },
     use std.mem.alloc_binding as { A = PA, alloc = pa },
+    requires separated(fcu.pool.intern_view(), oa),
+    requires separated(fcu.pool.intern_view(), ia),
+    requires separated(fcu.pool.intern_view(), pa),
+    requires separated(fcu.pool.intern_view(), overlay),
+    requires separated(fcu.pool.intern_view(), inf),
+    requires separated(fcu.pool.intern_view(), ptc),
     outcomes
         modify(pt, inf, ptc, fcu)
             and read(overlay, trait_args)
@@ -286,6 +292,13 @@ where
     use std.mem.alloc_binding as { A = PA, alloc = pa },
     N: Type,
     requires N :- TermNormalizer,
+    requires separated(fcu.pool.intern_view(), normalizer),
+    requires separated(fcu.pool.intern_view(), oa),
+    requires separated(fcu.pool.intern_view(), ia),
+    requires separated(fcu.pool.intern_view(), pa),
+    requires separated(fcu.pool.intern_view(), overlay),
+    requires separated(fcu.pool.intern_view(), inf),
+    requires separated(fcu.pool.intern_view(), ptc),
     outcomes
         modify(pt, inf, ptc, fcu)
             and read(overlay, trait_args)
