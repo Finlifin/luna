@@ -269,6 +269,9 @@ impl Application for Lava {
         let before = self.panel.*;
         let revision = self.ws.active().editing.editor.revision();
         route(self, frame, event, gesture);
+        if before == Panel.files and self.panel.* != Panel.files {
+            self.picker.stop_scan();
+        }
         -- Hidden rows must open when the caret enters them, even if several
         -- motions are coalesced into one paint.
         if not self.ws.active().folds.closed.is_empty() {

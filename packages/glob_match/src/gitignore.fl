@@ -236,6 +236,29 @@ where use std.mem.alloc_binding
         deliver_alloc<alloc>(self.evaluate_raw(path, is_dir))
     }
 
+    -- A directory walker has already checked every ancestor before
+    -- descending. Match only this entry, starting with the highest-priority
+    -- rule. Directory-only rules do not apply to regular files.
+    fn evaluate_entry_raw(*self, path: str, is_dir: bool) -> !AllocErr RuleMatch {
+        let norm = strip_leading_slash_or_dot_slash(path);
+        var i = self.rules.len();
+        while i > 0usize {
+            i -= 1usize;
+            let rule = self.rules[i];
+            continue while rule.dir_only.* and not is_dir;
+            let matched = rule.direct_glob.is_match_raw(norm)!;
+            if matched {
+                return if rule.negated.* { RuleMatch.unignored(i) } else { RuleMatch.ignored(i) }
+            }
+        }
+        RuleMatch.no_match
+    }
+
+    -- Use evaluate() for standalone paths whose parents were not visited.
+    pub fn evaluate_entry(*self, path: str, .is_dir: bool = false) -> !DecideAllocErr(alloc) RuleMatch {
+        deliver_alloc<alloc>(self.evaluate_entry_raw(path, is_dir))
+    }
+
     fn is_ignored_raw(*self, path: str, is_dir: bool) -> !AllocErr bool {
         self.evaluate_raw(path, is_dir)! match {
             .ignored(_) => true,

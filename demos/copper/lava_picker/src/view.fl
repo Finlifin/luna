@@ -130,7 +130,7 @@ impl:paint Picker {
     where
         outcomes modify(self) and kill(self.preview) and read(text) and heap_effect()
     {
-        return while self.mode.* != Mode.list;
+        return while self.mode.* != Mode.list and not self.supplied.*;
         let index? = self.selected() else { return; }
         self.dual_list.* = true;
         self.cached.* = index;
@@ -166,6 +166,10 @@ impl:paint Picker {
         self.preview.clear();
         self.cached.* = index;
         self.preview_first.* = 0usize;
+        if self.supplied.* {
+            self.preview.push(String.from_str("Loading…"));
+            return;
+        }
         if self.mode.* == Mode.list {
             let text = String.from_str(self.details[index].as_str());
             self.preview_text(text.as_str());
@@ -173,6 +177,20 @@ impl:paint Picker {
         }
         let path = String.from_str(self.items[index].path.as_str());
         if self.items[index].folder.* {
+            -- A recursive preview must respect the same nested ignore rules
+            -- as its results. Reuse the index rather than reopening the folder.
+            if self.recursive.* {
+                let prefix = std.fmt.format("{}/", path.as_str());
+                for i in 0usize..self.items.len() {
+                    let row = self.items[i];
+                    let name? = row.path.as_str().strip_prefix(prefix.as_str()) else { continue; }
+                    continue while name.contains("/");
+                    let icon = if row.folder.* { "▸ " } else { "  " }
+                    self.preview.push(std.fmt.format("{}{}", icon, name));
+                    break while self.preview.len() == 120usize;
+                }
+                return;
+            }
             let items = children(path.as_str(), self.hidden.*, false, 0usize, 120usize)! {
                 _ => {
                     self.preview.push(String.from_str("Cannot read directory"));
@@ -290,7 +308,10 @@ impl:paint Picker {
         self.list_w.* = body.w;
         self.rows.* = body.h;
         let n = self.count();
-        let win = VirtualWindow.new(n, body.h, self.cursor.*.saturating_sub(body.h / 2usize));
+        var win = VirtualWindow.new(n, body.h, self.first.*);
+        if self.cursor.* < win.first or self.cursor.* >= win.end() {
+            win = VirtualWindow.new(n, body.h, self.cursor.*.saturating_sub(body.h / 2usize));
+        }
         self.first.* = win.first;
         return while body.is_empty();
         if n == 0usize {
@@ -306,7 +327,7 @@ impl:paint Picker {
         let tree = self.mode.* == Mode.tree;
         for i in win.first..win.end() {
             let index = self.hits[i].index.*;
-            if self.is_directory() {
+            if self.is_directory() and not self.supplied.* {
                 self.items[index].measure();
             }
             let item = self.items.get_ref(index).unwrap();
@@ -324,7 +345,10 @@ impl:paint Picker {
             self.mode.* == Mode.grep and n == MAX_HITS => "+",
             else => "",
         }
-        let title = if self.operation.* != Operation.idle {
+        let title = if self.recursive.* {
+            let pattern = if self.query().is_empty() { "*" } else { self.query() }
+            std.fmt.format(" Dirvish fd:{} {}/{}{} ", pattern, current, n, status)
+        } else if self.operation.* != Operation.idle {
             std.fmt.format(" {} ", caption(self.operation.*))
         } else {
             std.fmt.format(" {}  {}/{}{} ", self.title.as_str(), current, n, status)

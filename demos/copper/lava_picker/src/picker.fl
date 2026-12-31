@@ -60,6 +60,9 @@ pub struct Picker {
     reverse: bool = false,
     hidden: bool = false,
     filtering: bool = false,
+    recursive: bool = false,
+    supplied: bool = false,
+    indexed: usize = 0usize,
     single: bool = false,
     chord: ?char = null,
     operation: Operation = .idle,
@@ -92,6 +95,9 @@ impl Picker {
                 self.siblings,
                 self.fileset,
                 self.walk.queue,
+                self.walk.stream,
+                self.walk.scopes,
+                self.walk.parents,
                 self.root,
                 self.warning,
                 self.past,
@@ -110,7 +116,7 @@ impl Picker {
     -- Only an idle directory browser owns the S shortcut. In a name,
     -- filter or multi-key chord it must remain ordinary input.
     pub fn terminal_directory(*self) -> ?String {
-        return null while self.mode.* != Mode.directory or self.filtering.* or self.operation.* != Operation.idle or self.chord.*.is_some();
+        return null while self.supplied.* or self.mode.* != Mode.directory or self.filtering.* or self.operation.* != Operation.idle or self.chord.*.is_some();
         String.from_str(self.root.as_str())
     }
 
@@ -156,7 +162,7 @@ impl Picker {
 
     fn discover(*self) {
         return while not self.walk.pending();
-        let files = self.mode.* == Mode.files;
+        let files = self.mode.* == Mode.files or self.recursive.*;
         let seen = if files { self.items.len() } else { self.fileset.len() }
         let root = String.from_str(self.root.as_str());
         var batch = self.walk.page(root.as_str(), seen)! {
@@ -165,16 +171,73 @@ impl Picker {
                 return;
             },
         }
-        if self.walk.limited.* {
-            self.warning.* = String.from_str("File limit reached");
-        }
         if files {
+            if self.cached.* is i? do {
+                if self.recursive.* and self.items[i].folder.* {
+                    self.cached.* = null;
+                }
+            }
             self.items.append(batch.ref);
             self.filter_from(seen);
         } else {
             self.fileset.append(batch.ref);
         }
     }
+
+    -- External providers own I/O. Keep their indices stable across filters.
+    pub fn external(*self, root: str, recursive: bool)
+    where
+        outcomes self.update_effect() and read(root)
+    {
+        self.* = Picker {
+            mode: .directory,
+            supplied: true,
+            recursive: recursive,
+            root: String.from_str(root),
+            title: String.from_str("Dirvish · SFTP"),
+        }
+    }
+
+    pub fn external_row(*self, label: str, path: str, folder: bool, annotation: str, parent: bool)
+    where
+        outcomes modify(self) and kill(self.items, self.siblings) and read(label, path, annotation) and heap_effect()
+    {
+        let item = Item {
+            label: String.from_str(label),
+            path: String.from_str(path),
+            folder: folder,
+            annotation: String.from_str(annotation),
+        }
+        if parent {
+            if self.root.equals_str(path) {
+                self.parent_index.* = self.siblings.len();
+            }
+            self.siblings.push(item);
+        } else {
+            self.items.push(item);
+        }
+    }
+
+    pub fn external_ready(*self)
+    where
+        outcomes modify(self) and kill(self.hits) and io_effect()
+    {
+        self.filter_from(self.indexed.*);
+        self.indexed.* = self.items.len();
+    }
+
+    pub fn external_status(*self, text: str)
+    where
+        outcomes modify(self) and kill(self.warning) and read(text) and heap_effect()
+    {
+        self.warning.* = String.from_str(text);
+    }
+
+    pub fn external_filter(*self, active: bool) {
+        self.filtering.* = active;
+    }
+
+    pub fn external_filtering(*self) -> bool = self.filtering.*;
 
     pub fn directory(*self, root: str)
     where
@@ -195,6 +258,27 @@ impl Picker {
         self.home.* = String.from_str(self.root.as_str());
     }
 
+    pub fn find_here(*self, pattern: str, prompt: bool)
+    where
+        outcomes self.update_effect() and read(pattern)
+    {
+        return while not self.is_directory() or self.supplied.*;
+        self.recursive.* = true;
+        self.filtering.* = prompt;
+        self.walk.* = Walker { folders: true, hidden: self.hidden.* }
+        self.warning.clear();
+        self.items.clear();
+        self.change_query(pattern);
+        self.discover();
+    }
+
+    pub fn stop_scan(*self)
+    where
+        outcomes modify(self) and kill(self.walk.stream) and io_effect()
+    {
+        self.walk.cancel();
+    }
+
     pub fn tree(*self, root: str)
     where
         outcomes self.update_effect() and read(root)
@@ -206,6 +290,8 @@ impl Picker {
     }
 
     fn browse(*self, path: str, select: str) {
+        self.stop_scan();
+        self.recursive.* = false;
         self.root.* = String.from_str(path);
         self.line.set(String.new());
         self.warning.clear();
@@ -251,7 +337,9 @@ impl Picker {
     }
 
     fn refresh(*self) {
-        self.cached.* = null;
+        if not self.supplied.* {
+            self.cached.* = null;
+        }
         self.cursor.* = 0usize;
         self.first.* = 0usize;
         self.hits.clear();
@@ -261,6 +349,25 @@ impl Picker {
             return;
         }
         self.filter_from(0usize);
+    }
+
+    -- Appending a plain positive search term can only remove candidates.
+    -- Compact the old hits in place. Edits that can broaden the match are
+    -- handled by refresh(), including exclusions and end anchors.
+    fn narrow_files(*self) {
+        self.cursor.* = 0usize;
+        self.first.* = 0usize;
+        let query = self.line.text.as_str().trim();
+        let sensitive = smart(query);
+        var kept = 0usize;
+        for pos in 0usize..self.hits.len() {
+            let index = self.hits[pos].index.*;
+            let rank? = score(self.items[index].label.as_str(), query, sensitive) else { continue; }
+            self.hits[kept].* = Hit { index: index, rank: rank }
+            kept += 1usize;
+        }
+        self.hits.truncate(kept);
+        self.hits.as_slice().sort_unstable_by(compare);
     }
 
     fn filter_from(*self, start: usize) {
@@ -296,13 +403,14 @@ impl Picker {
     }
 
     pub fn pending(*self) -> bool {
-        return self.walk.pending() while self.mode.* == Mode.files;
+        return false while self.supplied.*;
+        return self.walk.pending() while self.mode.* == Mode.files or self.recursive.*;
         return false while self.mode.* != Mode.grep or self.hits.len() >= MAX_HITS;
         self.walk.pending() or not self.line.text.as_str().trim().is_empty() and self.scan.* < self.fileset.len()
     }
 
     spec fn advance_effect(*self) -> MemoryEffect =
-        modify(self) and kill(self.hits.buffer(), self.items.buffer(), self.fileset.buffer(), self.walk.queue.buffer(), self.warning) and io_effect();
+        modify(self) and kill(self.hits.buffer(), self.items.buffer(), self.fileset.buffer(), self.walk.queue.buffer(), self.walk.stream.buffer(), self.walk.scopes.buffer(), self.walk.parents.buffer(), self.warning) and io_effect();
 
     -- Work in bounded batches. A query change drops all older hits and
     -- rewinds the scan so stale work cannot race the visible selection.
@@ -311,7 +419,7 @@ impl Picker {
         outcomes self.advance_effect()
     {
         return while not self.pending();
-        if self.mode.* == Mode.files {
+        if self.mode.* == Mode.files or self.recursive.* {
             self.discover();
             return;
         }

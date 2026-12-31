@@ -53,6 +53,39 @@ class Plugins(accept.Fixture):
             self.assertEqual(len(text.splitlines()), 30)
         return text
 
+    def test_dirvish_directory_arguments_and_fd(self):
+        core = self.cwd / 'src' / 'core'
+        core.mkdir(parents=True, exist_ok=True)
+        (core / 'engine.fl').write_text('engine preview text\n')
+        for keys, args in [('', ['.']), (':e src<Return>', []), (':Ex src<Return>', []),
+                           (':Ranger src<Return>', []), (':Explore src<Return>', [])]:
+            with self.subTest(keys=keys):
+                frame = self.show(keys, *args)
+                self.assertIn('Dirvish', frame)
+                self.assertIn('Preview', frame)
+        for keys in ('-F<Return>/engine<Return>', '-gfengine<Return>',
+                     ':DirvishFd . engine<Return>', '<Space>fFengine<Return>'):
+            with self.subTest(keys=keys):
+                frame = self.show(keys)
+                self.assertIn('fd:engine', frame)
+                self.assertIn('src/core/engine.fl', frame)
+                self.assertIn('engine preview text', frame)
+                self.assertIn(str(core), self.show(keys + 'gd'))
+                self.assertIn('NORMAL', self.show(keys + '<Return>'))
+
+    def test_telescope_and_dirvish_fd_respect_nested_ignores(self):
+        (self.cwd / '.gitignore').write_text('build/\n*.tmp\n')
+        for name in ('build', 'lib'):
+            (self.cwd / name).mkdir(exist_ok=True)
+        (self.cwd / 'lib/.gitignore').write_text('!keep.tmp\n')
+        for name in ('lib/keep.tmp', 'lib/discard.tmp', 'build/ignore.txt'):
+            (self.cwd / name).write_text('sample\n')
+        for keys in ('<Space>sf', '-F<Return>'):
+            frame = self.show(keys)
+            self.assertIn('lib/keep.tmp', frame)
+            self.assertNotIn('discard.tmp', frame)
+            self.assertNotIn('ignore.txt', frame)
+
     def test_autopairs_default_toggle_skip_and_delete(self):
         cases = [
             ('i(铜', '(铜)'),

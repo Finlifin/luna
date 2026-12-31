@@ -69,13 +69,25 @@ fn launch(opts: *Options) -> i32 {
     if opts.list.* or opts.check.* {
         return print_text(app.registry.extensions().as_str());
     }
+    var directory = String.new();
     for i in 0usize..opts.files.len() {
-        if not app.ref.open(opts.files[i].as_str()) {
+        let arg = opts.files[i].as_str();
+        if cli.directory(app.root.as_str(), arg) or arg.starts_with("ssh://") and arg.ends_with("/") {
+            if directory.is_empty() {
+                directory = String.from_str(arg);
+            }
+            continue;
+        }
+        if not app.ref.open(arg) {
             return report(app.echo.as_str());
         }
     }
     if not opts.files.is_empty() {
         app.ws.switch_to(0usize);
+    }
+    if not directory.is_empty() {
+        var frame = copper_tui.Frame.new(opts.cols.*, opts.rows.*);
+        choose.dirvish(app.ref, frame.ref, directory.as_str());
     }
     if opts.headless.* {
         var screen = copper_tui.replay(app.ref, opts.keys.as_str(), opts.cols.*, opts.rows.*, .batched = true);

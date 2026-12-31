@@ -54,9 +54,11 @@ impl RemoteErr {
     }
 }
 
-const MAX_LIST: usize = 1024usize * 1024usize;
+const MAX_LIST: usize = 4usize * 1024usize * 1024usize;
 const MAX_FILE: u64 = 8u64 * 1024u64 * 1024u64;
-const MAX_ROWS: usize = 10000usize;
+const MAX_ROWS: usize = 65536usize;
+const PREVIEW_BYTES: u64 = 262144u64;
+const PREVIEW_DELAY: u64 = 110u64;
 
 fn identifier(name: str) -> bool {
     return false while name.is_empty() or name.len() > 255usize or name.starts_with("-") or name.starts_with(".");
@@ -121,6 +123,13 @@ struct Entry {
     label: String,
     uri: String,
     directory: bool,
+    size: u64 = 0u64,
+}
+
+fn entry_order(a: *Entry, b: *Entry) -> Order {
+    return Order.less while a.directory.* and not b.directory.*;
+    return Order.greater while b.directory.* and not a.directory.*;
+    a.label.cmp_ref(b.label)
 }
 
 fn profiles(text: str) -> !RemoteErr Vec<Entry> {
@@ -158,20 +167,27 @@ fn entries(t: *Target, listing: str, hidden: bool) -> !RemoteErr Vec<Entry> {
     for line in listing.lines() {
         continue while line.trim_ascii().is_empty();
         let directory = line.starts_with("d");
-        continue while line.starts_with("l");
+        continue while line.starts_with("l") or line.starts_with("s") or line.starts_with("p") or line.starts_with("c") or line.starts_with("b");
         return error RemoteErr.Text while not directory and not line.starts_with("-");
         var rest = line;
+        var size = 0u64;
         for column in 0usize..8usize {
-            let (_, tail)? = rest.split_once(" ") else { return error RemoteErr.Text; }
+            let (part, tail)? = rest.split_once(" ") else { return error RemoteErr.Text; }
+            if column == 4usize {
+                size = part.parse<u64>()! {
+                    _ => return error RemoteErr.Text,
+                }
+            }
             rest = if column == 7usize { tail } else { tail.trim_start() }
         }
-        continue while rest == "." or rest == ".." or not hidden and rest.starts_with(".");
+        continue while rest == "." or rest == ".." or (not hidden and rest.starts_with("."));
         continue while rest.contains("/") or not literal(rest);
         return error RemoteErr.TooLarge while out.len() >= MAX_ROWS;
         let child = std.path.join_paths(t.path.as_str(), rest);
         let uri = std.fmt.format("ssh://{}{}", t.authority.as_str(), child.as_str());
-        out.push(Entry { label: String.from_str(rest), uri: uri, directory: directory });
+        out.push(Entry { label: String.from_str(rest), uri: uri, directory: directory, size: size });
     }
+    out.as_slice().sort_unstable_by(entry_order);
     out
 }
 
@@ -203,10 +219,20 @@ impl Drop for Stage {
 enum Action {
     browse,
     filter,
+    search,
+    descend,
+    preview_file,
+    preview_directory,
     open
 }
 
 derive Clone, Copy, Eq for Action;
+
+impl Action {
+    fn downloads(self) -> bool = self == .open or self == .preview_file;
+
+    fn limit(self) -> u64 = if self == .preview_file { PREVIEW_BYTES } else { MAX_FILE }
+}
 
 struct Transfer {
     child: Child,
@@ -228,7 +254,7 @@ impl Drop for Transfer {
 impl Transfer {
     fn start(program: str, target: Target, action: Action) -> !RemoteErr Self {
         let stage = Stage.create()!;
-        let batch = if action == Action.open {
+        let batch = if action.downloads() {
             std.fmt.format("@get \"{}\" download\n", target.path.as_str())
         } else {
             std.fmt.format("@cd \"{}\"\n@ls -lan\n", target.path.as_str())
@@ -266,9 +292,9 @@ impl Transfer {
 
     fn poll(*self) -> !RemoteErr bool {
         return error RemoteErr.Timeout while self.started.*.elapsed().as_millis() >= 15000u128;
-        if self.action.* == Action.open {
+        if self.action.*.downloads() {
             if std.fs.symlink_metadata(self.stage.path("download").as_str()) is info! do {
-                return error RemoteErr.TooLarge while not info.is_file() or info.len() > MAX_FILE;
+                return error RemoteErr.TooLarge while not info.is_file() or info.len() > self.action.*.limit();
             }
         }
         var chunk = Array<u8, 8192>.from_repeat(0u8);
@@ -295,7 +321,7 @@ impl Transfer {
     }
 
     fn result(*self) -> !RemoteErr String {
-        if self.action.* != Action.open {
+        if not self.action.*.downloads() {
             return String.from_utf8(self.bytes.as_slice())! {
                 _ => return error RemoteErr.Text,
             }
@@ -304,7 +330,7 @@ impl Transfer {
         let info = std.fs.symlink_metadata(path.as_str())! {
             _ => return error RemoteErr.Failed,
         }
-        return error RemoteErr.TooLarge while not info.is_file() or info.len() > MAX_FILE;
+        return error RemoteErr.TooLarge while not info.is_file() or info.len() > self.action.*.limit();
         let data = std.fs.read_to_string(path.as_str())! {
             _ => return error RemoteErr.Text,
         }
@@ -321,26 +347,32 @@ struct Files {
     rows: Vec<Entry> = Vec<Entry>.new(),
     hidden: bool = false,
     filtering: bool = false,
-    status: bool = true,
     pending: Vec<Transfer> = Vec<Transfer>.new(),
+    program: String = String.from_str("/usr/bin/sftp"),
+    recursive: bool = false,
+    seek: String = String.new(),
+    prefix_g: bool = false,
+    next_dir: usize = 0usize,
+    skipped: usize = 0usize,
+    preview_index: ?usize = null,
+    preview_due: ?u64 = null,
+    preview: Vec<Transfer> = Vec<Transfer>.new(),
 }
 
-fn show(a: *Lava, title: str, rows: Vec<Entry>, status: bool, filtering: bool) {
-    var labels = Vec<String>.new();
-    for i in 0usize..rows.len() {
-        let entry = rows[i];
-        let annotation = when {
-            status => entry.uri.as_str(),
-            entry.directory => "directory",
-            else => "local copy",
-        }
-        labels.push(std.fmt.format("{}\t{}", entry.label.as_str(), annotation));
+impl Files {
+    fn cancel_preview(*self) {
+        self.preview.clear();
+        self.preview_due.* = null;
+        self.preview_index.* = null;
     }
-    a.remote.rows.* = rows;
-    a.remote.status.* = status;
-    a.remote.filtering.* = filtering;
-    a.panel.* = .remote;
-    a.picker.list(title, labels);
+
+    fn cancel(*self) {
+        self.cancel_preview();
+        self.pending.clear();
+        self.prefix_g.* = false;
+    }
+
+    fn uri(*self) -> String = std.fmt.format("ssh://{}{}", self.authority.as_str(), self.directory.as_str());
 }
 
 fn status(a: *Lava) {
@@ -362,15 +394,54 @@ fn status(a: *Lava) {
     }
     rows.push(Entry { label: String.from_str("Connect to ssh://host/directory"), uri: String.new(), directory: true });
     rows.push(Entry { label: String.from_str("Load local profile list"), uri: String.new(), directory: false });
-    show(a, "Remote · SFTP · Enter select · q close", rows, true, false);
+    var labels = Vec<String>.new();
+    for i in 0usize..rows.len() {
+        let entry = rows[i];
+        labels.push(std.fmt.format("{}\t{}", entry.label.as_str(), entry.uri.as_str()));
+    }
+    a.remote.rows.* = rows;
+    a.remote.filtering.* = false;
+    a.panel.* = .remote;
+    a.picker.list("Remote · SFTP · Enter select · q close", labels);
 }
 
-fn browse(a: *Lava, t: *Target, text: str, filtering: bool) -> !RemoteErr void {
-    let rows = entries(t, text, a.remote.hidden.*)!;
-    a.remote.authority.* = String.from_str(t.authority.as_str());
-    a.remote.directory.* = String.from_str(t.path.as_str());
-    let title = std.fmt.format("SFTP · {} · {}", t.uri().as_str(), if filtering { "filter" } else { "h up  / filter  . hidden" });
-    show(a, title.as_str(), rows, false, filtering);
+-- Keep source indices stable while appending descendants. The display order
+-- belongs to the picker, which can rerank an active query as results arrive.
+fn publish(a: *Lava, job: *Transfer, text: str) -> !RemoteErr void {
+    let t = job.target;
+    if job.action.* != Action.descend {
+        a.remote.authority.* = String.from_str(t.authority.as_str());
+        a.remote.directory.* = String.from_str(t.path.as_str());
+    }
+    let children = entries(t, text, a.remote.hidden.*)!;
+    return error RemoteErr.TooLarge while children.len() > MAX_ROWS.saturating_sub(a.remote.rows.len());
+    let base = a.remote.uri();
+    let folder = t.uri();
+    let nested = folder.as_str().strip_prefix(base.as_str()).unwrap_or("");
+    let prefix = nested.strip_prefix("/").unwrap_or(nested);
+    for i in 0usize..children.len() {
+        let entry = children[i];
+        let name = entry.label.as_str();
+        if a.remote.recursive.* and entry.directory.* {
+            continue while name == ".git" or name == "node_modules" or name == "target";
+        }
+        let label = if prefix.is_empty() { String.from_str(name) } else { std.fmt.format("{}/{}", prefix, name) }
+        let path = entry.uri.as_str();
+        let annotation = if entry.directory.* { String.new() } else { std.fmt.format("{} B", entry.size.*) }
+        a.picker.external_row(label.as_str(), path, entry.directory.*, annotation.as_str(), false);
+        a.remote.rows.push(Entry { uri: String.from_str(path), label: label, directory: entry.directory.*, size: entry.size.* });
+    }
+    a.picker.external_ready();
+    if not a.remote.seek.is_empty() {
+        for i in 0usize..a.remote.rows.len() {
+            if a.remote.rows[i].uri.equals_str(a.remote.seek.as_str()) {
+                a.picker.move_to(i);
+                break;
+            }
+        }
+        a.remote.seek.clear();
+    }
+    a.picker.external_status("");
 }
 
 fn existing(a: *Lava, uri: str) -> bool {
@@ -402,7 +473,7 @@ fn complete(a: *Lava, job: *Transfer) -> !RemoteErr void {
         a.panel.* = .edit;
         a.message("SFTP · local copy · :write local-path to save");
     } else {
-        browse(a, job.target, data.as_str(), job.action.* == Action.filter)!;
+        publish(a, job, data.as_str())!;
     }
 }
 
@@ -411,49 +482,206 @@ fn defer_poll(frame: *Frame) {
 }
 
 fn fail(a: *Lava, err: RemoteErr) {
+    a.remote.cancel();
     a.panel.* = .edit;
     a.message(err.message());
 }
 
-fn update(a: *Lava, frame: *Frame) {
-    var job? = a.remote.pending.pop() else { return; }
-    return while a.panel.* != Panel.remote;
-    let finished = job.poll()! {
-        err => {
-            fail(a, err);
-            frame.refresh();
-            return;
-        },
-    }
-    if not finished {
+-- Breadth-first discovery uses the already displayed rows as its queue.
+-- One listing and at most one preview may be in flight, independently.
+fn descend(a: *Lava, frame: *Frame) {
+    return while not a.remote.recursive.* or not a.remote.pending.is_empty();
+    while a.remote.next_dir.* < a.remote.rows.len() {
+        let index = a.remote.next_dir.*;
+        a.remote.next_dir.* += 1usize;
+        let row = a.remote.rows[index];
+        continue while not row.directory.*;
+        let target? = Target.parse(row.uri.as_str()) else {
+            a.remote.skipped.* += 1usize;
+            continue;
+        }
+        let job = Transfer.start(a.remote.program.as_str(), target, .descend)! {
+            err => {
+                a.picker.external_status(err.message());
+                return;
+            },
+        }
         a.remote.pending.push(job);
+        let label = std.fmt.format("SFTP · searching {} entries · Esc cancel", a.remote.rows.len());
+        a.picker.external_status(label.as_str());
         defer_poll(frame);
         return;
     }
-    complete(a, job.ref)! {
-        err => fail(a, err),
+    if a.remote.skipped.* > 0usize {
+        let label = std.fmt.format("SFTP · skipped {} unreadable directories", a.remote.skipped.*);
+        a.picker.external_status(label.as_str());
     }
-    frame.refresh();
 }
 
-fn start(a: *Lava, frame: *Frame, uri: str, action: Action, .program: str = "/usr/bin/sftp") {
-    return while not a.remote.pending.is_empty();
+fn preview_content(job: *Transfer, hidden: bool) -> !RemoteErr String {
+    let text = job.result()!;
+    return text while job.action.* == Action.preview_file;
+    let children = entries(job.target, text.as_str(), hidden)!;
+    var listing = String.new();
+    for i in 0usize..children.len().min(120usize) {
+        listing.push_str(if children[i].directory.* { "▸ " } else { "  " });
+        listing.push_str(children[i].label.as_str());
+        listing.push_char('\n');
+    }
+    listing
+}
+
+fn preview(a: *Lava, frame: *Frame) -> !RemoteErr void {
+    let selected = a.picker.selected();
+    if selected != a.remote.preview_index.* {
+        a.remote.cancel_preview();
+        let index? = selected else { return; }
+        a.remote.preview_index.* = index;
+        let row? = a.remote.rows.get_ref(index) else { return; }
+        if not row.directory.* and row.size.* > PREVIEW_BYTES {
+            a.picker.preview_text("Large file · Enter to open");
+            return;
+        }
+        a.picker.preview_text("SFTP · loading…");
+        a.remote.preview_due.* = frame.now.*.saturating_add(PREVIEW_DELAY);
+    }
+    if a.remote.preview_due.* is due? do {
+        if frame.now.* < due {
+            frame.clock.debounce(frame.now.*, due - frame.now.*, 10u8);
+            return;
+        }
+        a.remote.preview_due.* = null;
+        let index? = selected else { return; }
+        let row? = a.remote.rows.get_ref(index) else { return; }
+        let target? = Target.parse(row.uri.as_str()) else { return error RemoteErr.Address; }
+        let action = if row.directory.* { Action.preview_directory } else { Action.preview_file }
+        let job = Transfer.start(a.remote.program.as_str(), target, action)!;
+        a.remote.preview.push(job);
+    }
+    var pending? = a.remote.preview.pop() else { return; }
+    if not (pending.poll()!) {
+        a.remote.preview.push(pending);
+        defer_poll(frame);
+        return;
+    }
+    let data = preview_content(pending.ref, a.remote.hidden.*)!;
+    a.picker.preview_text(data.as_str());
+}
+
+fn update(a: *Lava, frame: *Frame) {
+    if a.panel.* != Panel.remote {
+        if not a.remote.pending.is_empty() or a.remote.preview_index.*.is_some() {
+            a.remote.cancel();
+        }
+        return;
+    }
+    if a.remote.pending.pop() is job? do {
+        let child = job.action == Action.descend;
+        let done = job.poll() match {
+            ready! => ready,
+            error err => {
+                if child {
+                    a.remote.skipped.* += 1usize;
+                    descend(a, frame);
+                } else {
+                    fail(a, err);
+                }
+                return;
+            },
+        }
+        if done {
+            complete(a, job.ref)! {
+                err => {
+                    if child {
+                        a.remote.skipped.* += 1usize;
+                    } else {
+                        fail(a, err);
+                        return;
+                    }
+                },
+            }
+            if a.panel.* == Panel.remote and a.picker.is_directory() {
+                descend(a, frame);
+            }
+        } else {
+            a.remote.pending.push(job);
+            defer_poll(frame);
+        }
+    }
+    if a.panel.* == Panel.remote and a.picker.is_directory() {
+        preview(a, frame)! {
+            err => a.picker.preview_text(err.message()),
+        }
+    }
+}
+
+fn parent_column(a: *Lava, target: *Target) {
+    let path = std.path.Path.new(target.path.as_str());
+    let dir? = path.parent() else { return; }
+    let uri = target.uri();
+    if not a.remote.recursive.* and a.remote.authority.equals_str(target.authority.as_str()) and a.remote.directory.equals_str(dir.as_str()) {
+        for i in 0usize..a.remote.rows.len() {
+            let row = a.remote.rows[i];
+            a.picker.external_row(row.label.as_str(), row.uri.as_str(), row.directory.*, "", true);
+        }
+    } else {
+        a.picker.external_row(path.file_name().unwrap_or("/"), uri.as_str(), true, "", true);
+    }
+}
+
+fn start(
+    a: *Lava,
+    frame: *Frame,
+    uri: str,
+    action: Action,
+    .program: str = "",
+    .pattern: str = "",
+    .prompt: bool = false,
+    .seek: str = "",
+) {
     let target? = Target.parse(uri) else { return a.message(RemoteErr.Address.message()); }
+    a.remote.cancel();
     if action == Action.open {
         if target.path.equals_str("/") {
             return a.message("Expected a remote file path");
         }
         return while existing(a, target.uri().as_str());
     }
-    let job = Transfer.start(program, target, action)! {
+    if not program.is_empty() {
+        a.remote.program.* = String.from_str(program);
+    }
+    let job = Transfer.start(a.remote.program.as_str(), target, action)! {
         err => return fail(a, err),
     }
-    let title = std.fmt.format("SFTP · {} · Esc cancel", job.target.uri().as_str());
-    a.picker.list(title.as_str(), Vec<String>.new());
+    a.remote.filtering.* = false;
+    let display = job.target.uri();
+    if action == Action.open {
+        let title = std.fmt.format("SFTP · {} · Esc cancel", display.as_str());
+        a.picker.list(title.as_str(), Vec<String>.new());
+    } else {
+        a.picker.external(display.as_str(), action == Action.search);
+        parent_column(a, job.target.ref);
+        a.picker.external_filter(prompt or action == Action.filter);
+        a.picker.change_query(pattern);
+        a.picker.external_status("SFTP · loading… · Esc cancel");
+        a.remote.rows.clear();
+        a.remote.seek.* = String.from_str(seek);
+        a.remote.recursive.* = action == Action.search;
+        a.remote.next_dir.* = 0usize;
+        a.remote.skipped.* = 0usize;
+    }
     a.remote.pending.push(job);
     a.panel.* = .remote;
     defer_poll(frame);
     frame.refresh();
+}
+
+fn dirvish(a: *Lava, frame: *Frame, uri: str, recursive: bool, pattern: str, prompt: bool) {
+    if not a.registry.active("remote") {
+        a.message("Remote extension disabled");
+        return;
+    }
+    start(a, frame, uri, if recursive { Action.search } else { Action.browse }, .pattern = pattern, .prompt = prompt);
 }
 
 fn directory(a: *Lava, frame: *Frame, path: str, filter: bool) {
@@ -466,7 +694,7 @@ fn directory(a: *Lava, frame: *Frame, path: str, filter: bool) {
 }
 
 fn disconnect(a: *Lava) {
-    a.remote.pending.clear();
+    a.remote.cancel();
     a.remote.authority.clear();
     a.remote.directory.clear();
     a.remote.rows.clear();
@@ -531,6 +759,7 @@ fn execute(a: *Lava, frame: *Frame, name: str, arg: str) -> bool {
         },
         "RemoteConnect" or "RemoteBrowse" or "RemoteFiles" or "RemoteOpen" or "edit" if name != "edit" or uri => {
             let action = when {
+                name == "edit" and (arg.ends_with("/") or not arg.strip_prefix("ssh://").unwrap_or("").contains("/")) => Action.browse,
                 name == "RemoteOpen" or name == "edit" => Action.open,
                 name == "RemoteFiles" => Action.filter,
                 else => Action.browse,
@@ -570,15 +799,94 @@ fn select(a: *Lava, frame: *Frame, i: usize) {
     }
 }
 
+fn up(a: *Lava, frame: *Frame, uri: str) {
+    let target? = Target.parse(uri) else { return; }
+    let parent? = std.path.Path.new(target.path.as_str()).parent() else { return; }
+    let dest = std.fmt.format("ssh://{}{}", target.authority.as_str(), parent.as_str());
+    start(a, frame, dest.as_str(), .browse, .seek = uri);
+}
+
+fn navigate(a: *Lava, frame: *Frame, e: Event) {
+    if a.picker.external_filtering() {
+        if e.key == Key.enter or e.control('m') {
+            a.picker.external_filter(false);
+            return;
+        }
+    } else {
+        let chord = a.remote.prefix_g.*;
+        a.remote.prefix_g.* = false;
+        when {
+            e.is_char('g') and chord => return a.picker.move_to(0usize),
+            e.is_char('g') => {
+                a.remote.prefix_g.* = true;
+                return;
+            },
+            e.is_char('d') and chord => {
+                let index? = a.picker.selected() else { return; }
+                let uri = String.from_str(a.remote.rows[index].uri.as_str());
+                return up(a, frame, uri.as_str());
+            },
+            e.is_char('F') or (chord and e.is_char('f')) => {
+                let root = a.remote.uri();
+                return start(a, frame, root.as_str(), .search, .prompt = true);
+            },
+            e.is_char('f') or e.is_char('/') => {
+                a.picker.change_query("");
+                return a.picker.external_filter(true);
+            },
+            e.is_char('.') or e.is_char('r') or e.is_char('R') => {
+                if e.is_char('.') {
+                    a.remote.hidden.* = not a.remote.hidden.*;
+                }
+                let root = a.remote.uri();
+                let query = String.from_str(a.picker.query());
+                let action = if a.remote.recursive.* { Action.search } else { Action.browse }
+                return start(a, frame, root.as_str(), action, .pattern = query.as_str());
+            },
+            e.is_char('h') or e.is_char('-') or e.key == Key.left => {
+                let uri = a.remote.uri();
+                return up(a, frame, uri.as_str());
+            },
+            e.is_char('l') or e.key == Key.right => {
+                let index? = a.picker.selected() else { return; }
+                return select(a, frame, index);
+            },
+            else => {},
+        }
+    }
+    a.picker.handle(e) match {
+        .cancel => {
+            a.remote.cancel();
+            a.panel.* = .edit;
+        },
+        .pick(i) => select(a, frame, i),
+        _ => {},
+    }
+}
+
 fn input(a: *Lava, frame: *Frame, e: Event) -> bool {
     return false while a.panel.* != Panel.remote;
-    if e.key == Key.escape or e.control('g') or not a.remote.filtering.* and e.is_char('q') {
-        a.remote.pending.clear();
+    let browser = a.picker.is_directory();
+    let filtering = if browser { a.picker.external_filtering() } else { a.remote.filtering.* }
+    frame.refresh();
+    if e.control('g') or (not filtering and (e.is_char('q') or e.key == Key.escape)) {
+        a.remote.cancel();
         a.panel.* = .edit;
-        frame.refresh();
         return true;
     }
-    return true while not a.remote.pending.is_empty();
+    -- A pending recursive listing must not lock the already delivered rows.
+    if a.remote.pending.get_ref(0usize) is job? do {
+        if job.action.* != Action.descend {
+            if filtering {
+                navigate(a, frame, e);
+            }
+            return true;
+        }
+    }
+    if browser {
+        navigate(a, frame, e);
+        return true;
+    }
     var key = e;
     if not a.remote.filtering.* {
         when {
@@ -592,23 +900,8 @@ fn input(a: *Lava, frame: *Frame, e: Event) -> bool {
                 a.message("Filter remote files");
                 return true;
             },
-            a.remote.status.* and (e.is_char('d') or e.is_char('x')) => {
+            e.is_char('d') or e.is_char('x') => {
                 disconnect(a);
-                return true;
-            },
-            not a.remote.status.* and (e.is_char('.') or e.is_char('R')) => {
-                if e.is_char('.') {
-                    a.remote.hidden.* = not a.remote.hidden.*;
-                }
-                let path = String.from_str(a.remote.directory.as_str());
-                directory(a, frame, path.as_str(), false);
-                return true;
-            },
-            not a.remote.status.* and (e.is_char('h') or e.is_char('-') or e.key == Key.left) => {
-                let path = std.path.Path.new(a.remote.directory.as_str());
-                let parent? = path.parent() else { return true; }
-                let dest = String.from_str(parent.as_str());
-                directory(a, frame, dest.as_str(), false);
                 return true;
             },
             else => {},
@@ -619,7 +912,6 @@ fn input(a: *Lava, frame: *Frame, e: Event) -> bool {
         .pick(i) => select(a, frame, i),
         _ => {},
     }
-    frame.refresh();
     true
 }
 
@@ -670,7 +962,7 @@ fn fake_client(stage: *Stage) -> String {
     let source =
         String
             .from_str(
-                "#!/bin/sh\nset -eu\n[ \"\x{24}1\" = '-F' ] && [ \"\x{24}2\" = /dev/null ] || exit 2\nwhile [ \"\x{24}1\" != '-P' ]; do shift; done\n[ \"\x{24}2\" = 2200 ] && [ \"\x{24}3\" = '--' ] && [ \"\x{24}4\" = editor@sample.invalid ] || exit 3\nIFS= read -r request < batch\ncase \"\x{24}request\" in\n'@cd \"/root\"') printf '%s\\n' '-rw-r--r-- 1 2 3 13 May 12 12:12 my notes' ;;\n'@get \"/root/my notes\" download') printf 'hello\\n世界\\n' > download ;;\n'@get \"/root/bad\" download') printf 'binary\\000data' > download ;;\n*) exit 4 ;;\nesac\n",
+                "#!/bin/sh\nset -eu\n[ \"\x{24}1\" = '-F' ] && [ \"\x{24}2\" = /dev/null ] || exit 2\nwhile [ \"\x{24}1\" != '-P' ]; do shift; done\n[ \"\x{24}2\" = 2200 ] && [ \"\x{24}3\" = '--' ] && [ \"\x{24}4\" = editor@sample.invalid ] || exit 3\nIFS= read -r request < batch\ncase \"\x{24}request\" in\n'@cd \"/root\"') printf '%s\\n' '-rw-r--r-- 1 2 3 13 May 12 12:12 my notes' ;;\n'@get \"/root/my notes\" download') printf 'hello\\n世界\\n' > download ;;\n'@get \"/root/bad\" download') printf 'binary\\000data' > download ;;\n'@cd \"/project\"') printf '%s\\n' 'drwxr-xr-x 1 2 3 0 May 12 12:12 src' '-rw-r--r-- 1 2 3 13 May 12 12:12 readme' '-rw-r--r-- 1 2 3 9000000 May 12 12:12 big' ;;\n'@cd \"/project/src\"') printf '%s\\n' '-rw-r--r-- 1 2 3 2 May 12 12:12 other' '-rw-r--r-- 1 2 3 13 May 12 12:12 worker.fl' ;;\n'@get \"/project/src/worker.fl\" download') printf 'remote_worker_ok\\n' > download ;;\n*) exit 4 ;;\nesac\n",
             );
     let file = std.fs.File.open_with_flags(program.as_str(), std.hal.OpenFlags.create_truncate().with_exclusive(true), .mode = 0o700u32).unwrap();
     file.write_string(source.ref).unwrap();
@@ -715,4 +1007,74 @@ test remote_local_transport {
     assert(a.remote.pending.is_empty() and a.panel == Panel.edit);
     assert(execute(a.ref, frame.ref, "RemoteDisconnect", ""));
     assert(a.remote.authority.is_empty() and a.ws.active().path.equals_str(name.as_str()));
+}
+
+fn remote_keys(a: *Lava, frame: *Frame, sequence: str)
+where
+    requires separated(a, frame),
+{
+    let events = copper_tui.keys(sequence);
+    for i in 0usize..events.len() {
+        assert(input(a, frame, events[i].*));
+    }
+}
+
+fn settle(a: *Lava, frame: *Frame) {
+    for _ in 0usize..1000usize {
+        frame.now.* += 10u64;
+        update(a, frame);
+        return while a.remote.pending.is_empty() and a.remote.preview.is_empty() and a.remote.preview_due.*.is_none();
+        std.hal.sleep_ns(0u64, 1000000u32);
+    }
+    assert(false);
+}
+
+fn panel_text(a: *Lava) -> String {
+    let theme = lava_view.Palette.at(0usize).ui();
+    var screen = copper_tui.Screen.new(120usize, 24usize, theme.base);
+    a.picker.draw(screen.ref, copper_tui.Rect.new(0usize, 0usize, 120usize, 24usize), theme);
+    screen.plain()
+}
+
+test remote_dirvish_recursion_and_preview {
+    let stage = Stage.create().unwrap();
+    var a = Lava.new("/tmp", true, false);
+    var frame = Frame.new(120usize, 24usize);
+    a.remote.program = fake_client(stage.ref);
+    start(a.ref, frame.ref, "ssh://editor@sample.invalid:2200/project", .browse);
+    drive(a.ref, frame.ref);
+    assert(a.picker.is_directory() and a.remote.rows.len() == 3usize);
+    assert(a.remote.preview.is_empty() and a.remote.preview_due.is_some());
+    remote_keys(a.ref, frame.ref, "j");
+    update(a.ref, frame.ref);
+    assert(panel_text(a.ref).contains("Large file"));
+    assert(a.remote.preview.is_empty() and a.remote.preview_due.is_none());
+    remote_keys(a.ref, frame.ref, "k");
+    settle(a.ref, frame.ref);
+    let first = panel_text(a.ref);
+    assert(first.contains("Parent") and first.contains("Dirvish") and first.contains("worker.fl"));
+    remote_keys(a.ref, frame.ref, "gf<Return>");
+    settle(a.ref, frame.ref);
+    assert(a.remote.recursive and panel_text(a.ref).contains("src/worker.fl"));
+    remote_keys(a.ref, frame.ref, "/worker<Return>");
+    settle(a.ref, frame.ref);
+    assert(a.picker.count() == 1usize and panel_text(a.ref).contains("remote_worker_ok"));
+    remote_keys(a.ref, frame.ref, "gd");
+    settle(a.ref, frame.ref);
+    assert(not a.remote.recursive and a.remote.directory.equals_str("/project/src"));
+    assert(a.picker.position() == 1usize and panel_text(a.ref).contains("remote_worker_ok"));
+    remote_keys(a.ref, frame.ref, "h");
+    drive(a.ref, frame.ref);
+    remote_keys(a.ref, frame.ref, "Fworker<Return>");
+    settle(a.ref, frame.ref);
+    assert(a.picker.count() == 1usize and panel_text(a.ref).contains("remote_worker_ok"));
+    remote_keys(a.ref, frame.ref, "<Return>");
+    drive(a.ref, frame.ref);
+    assert(a.panel == Panel.edit and a.ws.active().path.equals_str("ssh://editor@sample.invalid:2200/project/src/worker.fl"));
+    start(a.ref, frame.ref, "ssh://editor@sample.invalid:2200/project", .browse);
+    drive(a.ref, frame.ref);
+    frame.now += PREVIEW_DELAY;
+    update(a.ref, frame.ref);
+    remote_keys(a.ref, frame.ref, "q");
+    assert(a.panel == Panel.edit and a.remote.pending.is_empty() and a.remote.preview.is_empty());
 }
