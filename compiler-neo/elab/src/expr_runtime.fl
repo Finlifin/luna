@@ -884,6 +884,289 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         TypeRef.pure_core(carrier)
     }
 
+    fn validate_clause_term(
+        *self,
+        value: TermId,
+        expected: TermId,
+        meta: infra_binders.ArgMeta,
+    ) -> !ElabErr TermId {
+        let unit = self.unit.*;
+        var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+        binder.evidence = unit;
+        if not self.tx.indices.is_empty() {
+            binder.inline_indices = self.tx.indices.as_slice();
+        }
+        if self.input.default_owner.*.is_some() {
+            binder.scope_start = self.scope_start.*;
+        }
+        binder.trait_subject = self.probe_receiver.*;
+        if self.quote_scope.* is scope? do {
+            binder.quote_captures = cmtt.QuoteCaptures { scope: scope, locals: self.tx.quote_captures }
+        }
+        let field_args = self.field_arguments()!;
+        if not field_args.is_empty() {
+            binder.alias_args = field_args.as_slice();
+        } else if self.input.default_owner.*.is_none() or unit.owner.* == self.source_owner() {
+            binder.alias_args = sigs.unit_alias_args(unit);
+        }
+        binder.ref.validate_argument(value, expected, meta)
+    }
+
+    fn expand_clause_spread(
+        *self,
+        spread_val: TermId,
+    ) -> !ElabErr Tuple<Vec<TermId>, Vec<infra_binders.ArgMeta>> {
+        let unit = self.unit.*;
+        var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+        binder.evidence = unit;
+        if not self.tx.indices.is_empty() {
+            binder.inline_indices = self.tx.indices.as_slice();
+        }
+        if self.input.default_owner.*.is_some() {
+            binder.scope_start = self.scope_start.*;
+        }
+        binder.trait_subject = self.probe_receiver.*;
+        if self.quote_scope.* is scope? do {
+            binder.quote_captures = cmtt.QuoteCaptures { scope: scope, locals: self.tx.quote_captures }
+        }
+        let field_args = self.field_arguments()!;
+        if not field_args.is_empty() {
+            binder.alias_args = field_args.as_slice();
+        } else if self.input.default_owner.*.is_none() or unit.owner.* == self.source_owner() {
+            binder.alias_args = sigs.unit_alias_args(unit);
+        }
+        var items = Vec<TermId>.new();
+        var metas = Vec<infra_binders.ArgMeta>.new();
+        binder.ref.expand(spread_val, items.ref, .out_meta = metas.ref)!;
+        (items, metas)
+    }
+
+    fn validate_clause_value(
+        *self,
+        d: DeclId,
+        param_id: HirNodeId,
+        src: HirNodeId,
+        value: TermId,
+        metas: Slice<InferTermId>,
+        env: RuntimeEnvId,
+    ) -> !ElabErr TypeRef {
+        let callee = self.input.*.for_decl(d).ok_or(ElabErr.InvalidDeclaration)!;
+        var formal = sigs.Binder.open(fc, callee, d)!;
+        let raw_domain = formal.ref.parameter(param_id)!;
+        let limit = self.unit.*.body.body.locals_slice().len().as(u32);
+        let domain? = self
+            .unit
+            .*
+            .inf
+            .try_freeze_application(fc.pool, TypeRef.with_env(raw_domain, env), metas, limit) match {
+            resolved! => resolved,
+            error _ => null,
+        } else {
+            return ty(value);
+        }
+        return ty(value) while domain.has_runtime_env();
+
+        let checked =
+            self
+                .validate_clause_term(value, domain.core, infra_binders.ArgMeta { source: src })!;
+        ty(checked)
+    }
+
+    fn collect_clause_pack(
+        *self,
+        raw_domain: TermId,
+        metas: Slice<InferTermId>,
+        env: RuntimeEnvId,
+        positional: Slice<HirNodeId>,
+        start: usize,
+        end: usize,
+    ) -> !ElabErr TermId {
+        let limit = self.unit.*.body.body.locals_slice().len().as(u32);
+        let domain_core = self
+            .unit
+            .*
+            .inf
+            .try_freeze_application(fc.pool, TypeRef.with_env(raw_domain, env), metas, limit) match {
+            resolved! => {
+                return error ElabErr.InvalidType while resolved.has_runtime_env();
+                resolved.core
+            },
+            error _ => raw_domain,
+        }
+
+        var owned_pos = Vec<HirNodeId>.with_capacity(end - start);
+        for k in start..end {
+            owned_pos.push(positional[k].*);
+        }
+
+        let elem_ty = do {
+            var probe = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+            probe.ref.list_element_type(domain_core)
+        }
+        var direct_items = Vec<TermId>.new();
+        var direct_metas = Vec<infra_binders.ArgMeta>.new();
+        var parts = Vec<TermId>.new();
+        var has_open_spread = false;
+
+        for k in 0usize..owned_pos.len() {
+            let edge = owned_pos.get(k).unwrap();
+            let edge_node = self.node(edge);
+            if edge_node.element matches .clause(.expand_argument) {
+                let inner = self.child(edge_node, 0usize)!;
+                let inner_kind = self.kind(inner);
+                if inner_kind == .unit_val {
+                    continue;
+                }
+                if inner_kind == .tuple_expr or inner_kind == .list_expr {
+                    let inner_node = self.node(inner);
+                    let is_tuple = inner_kind == .tuple_expr;
+                    for m in 0usize..inner_node.children.len_usize() {
+                        let elem_id = self.child(inner_node, m)!;
+                        let resolved = self.local_type(elem_id)!;
+                        let item = if fc.pool.sort(resolved.core) == .ty {
+                            self.reduce_type_call(resolved)!
+                        } else {
+                            resolved
+                        }
+                        return error ElabErr.InvalidType while item.has_runtime_env();
+                        let meta =
+                            infra_binders.ArgMeta { source: elem_id, from_tuple_spread: is_tuple };
+                        if has_open_spread {
+                            let checked = if elem_ty is et? do {
+                                self.validate_clause_term(item.core, et, meta)!
+                            } else {
+                                item.core
+                            }
+                            parts.push(checked);
+                        } else {
+                            direct_items.push(item.core);
+                            direct_metas.push(meta);
+                        }
+                    }
+                    continue;
+                }
+
+                let spread_ref = self.local_type(inner)!;
+                return error ElabErr.InvalidType while spread_ref.has_runtime_env();
+                let spread_val = spread_ref.core;
+                let stag = fc.pool.tag_of(spread_val);
+                let expandable = (stag == RawTermTag.val_nominal or stag == RawTermTag.val_list_concat)
+                    and luna_pool.all_closed(fc.pool, [spread_val].as_slice());
+                if not has_open_spread and expandable {
+                    let (expanded_items, expanded_metas) = self.expand_clause_spread(spread_val)!;
+                    direct_items.extend_from_slice(expanded_items.as_slice());
+                    direct_metas.extend_from_slice(expanded_metas.as_slice());
+                    continue;
+                }
+
+                if not has_open_spread {
+                    has_open_spread = true;
+                    for m in 0usize..direct_items.len() {
+                        let item = direct_items.get(m).unwrap();
+                        let meta = direct_metas.get(m).unwrap_or(infra_binders.ArgMeta {});
+                        let checked = if elem_ty is et? do {
+                            self.validate_clause_term(item, et, meta)!
+                        } else {
+                            item
+                        }
+                        parts.push(checked);
+                    }
+                    direct_items.clear();
+                    direct_metas.clear();
+                }
+
+                let validated_spread =
+                    self
+                        .validate_clause_term(
+                            spread_val,
+                            domain_core,
+                            infra_binders.ArgMeta { source: inner },
+                        )!;
+                parts.push(validated_spread);
+                continue;
+            }
+
+            let resolved = self.local_type(edge)!;
+            let item = if fc.pool.sort(resolved.core) == .ty {
+                self.reduce_type_call(resolved)!
+            } else {
+                resolved
+            }
+            return error ElabErr.InvalidType while item.has_runtime_env();
+            let meta = infra_binders.ArgMeta { source: edge };
+            if has_open_spread {
+                let checked = if elem_ty is et? do {
+                    self.validate_clause_term(item.core, et, meta)!
+                } else {
+                    item.core
+                }
+                parts.push(checked);
+            } else {
+                direct_items.push(item.core);
+                direct_metas.push(meta);
+            }
+        }
+
+        if has_open_spread {
+            if parts.len() == 1usize {
+                return parts.get(0usize).unwrap();
+            }
+            return fc.pool.list_concat(domain_core, parts.as_slice(), .local = self.pt.*.pool_local);
+        }
+
+        var calls = infra_invocations.Invocations.new();
+        while true {
+            let cur_unit = self.unit.*;
+            var retry_binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+            retry_binder.evidence = cur_unit;
+            if not self.tx.indices.is_empty() {
+                retry_binder.inline_indices = self.tx.indices.as_slice();
+            }
+            if self.input.default_owner.*.is_some() {
+                retry_binder.scope_start = self.scope_start.*;
+            }
+            retry_binder.trait_subject = self.probe_receiver.*;
+            if self.quote_scope.* is scope? do {
+                retry_binder.quote_captures =
+                    cmtt.QuoteCaptures { scope: scope, locals: self.tx.quote_captures }
+            }
+            let retry_field_args = self.field_arguments()!;
+            if not retry_field_args.is_empty() {
+                retry_binder.alias_args = retry_field_args.as_slice();
+            } else if self.input.default_owner.*.is_none() or cur_unit.owner.* == self.source_owner() {
+                retry_binder.alias_args = sigs.unit_alias_args(cur_unit);
+            }
+            retry_binder.collectors = calls.ref;
+            let res =
+                retry_binder
+                    .ref
+                    .collected_argument(
+                        domain_core,
+                        Slice<TypeRef>.empty(),
+                        direct_items.as_slice(),
+                        .item_metas = direct_metas.as_slice(),
+                    );
+            return res! {
+                .UnresolvedMandatoryObligation if calls.pending.is_some() => {
+                    let site = calls.pending.unwrap();
+                    let scope =
+                        self.input.*.for_decl(site.caller).ok_or(ElabErr.InvalidDeclaration)!;
+                    let mark = self.unit.*.body.checkpoint();
+                    let answer =
+                        calls.ref.collect(self.pt.*, scope, site, self.unit.*) match {
+                            root! => self.fold_term(root, .failure = luna_base.diag_codes.E2502),
+                            error err => error err,
+                        }
+                    self.unit.*.body.rollback(mark);
+                    calls.ref.complete(site, answer!);
+                    continue;
+                },
+                err => return error err,
+            }
+        }
+        error ElabErr.UnresolvedMandatoryObligation
+    }
+
     fn call_parameters(
         *self,
         d: DeclId,
@@ -902,7 +1185,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let root = input.hir.node(owner.node).unwrap();
         var parameters = Vec<HirNodeId>.new();
         var items = Vec<HirNodeId>.new();
-        var given = Vec<?HirNodeId>.new();
+        var named_given = Vec<?HirNodeId>.new();
 
         for i in 0usize..root.children.len_usize() {
             let id = input.hir.child(owner.node, i).unwrap();
@@ -911,58 +1194,59 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 .clause(.parameter) => parameters.push(id),
                 .clause(.clause_parameter) => {
                     items.push(id);
-                    given.push(null);
+                    named_given.push(null);
                 },
 
                 _ => {},
             }
         }
 
+        var positional = Vec<HirNodeId>.new();
         if explicit is head? do {
-            var next = 0usize;
             for i in 1usize..head.children.len_usize() {
-                var edge = self.child(head, i)!;
+                let edge = self.child(head, i)!;
                 let node = self.node(edge);
-                var at = next;
-
                 if node.element matches .clause(.named_argument) {
-                    at = items.len();
+                    var found = items.len();
                     for j in 0usize..items.len() {
                         if input.hir.node(items.get(j).unwrap()).unwrap().name == node.name {
-                            at = j;
+                            found = j;
                             break;
                         }
                     }
-
-                    edge = self.child(node, 0usize)!;
+                    return error ElabErr.InvalidCall while found >= items.len()
+                        or named_given.get(found).unwrap().is_some();
+                    named_given.set(found, self.child(node, 0usize)!);
                 } else {
-                    while at < items.len() and given.get(at).unwrap().is_some() {
-                        at += 1usize;
-                    }
-
-                    next = at + 1usize;
+                    positional.push(edge);
                 }
-                return error ElabErr.InvalidCall while at >= items.len()
-                    or given.get(at).unwrap().is_some();
-                given.set(at, edge);
             }
         }
 
         var atoms = Vec<RuntimeAtom>.new();
         var non_quote_slot = 0usize;
+        var at = 0usize;
         for i in 0usize..items.len() {
             let id = items.get(i).unwrap();
             let file = self.input.*.for_decl(d).ok_or(ElabErr.InvalidDeclaration)!;
             var binder = sigs.Binder.open(fc, file, d)!;
             let node = file.hir.node(id).unwrap();
-            var value = given.get(i).unwrap();
-            let defaulted = value.is_none();
-
-            if defaulted and has(node.flags, 128u16) {
-                value = file.hir.child(id, 1usize);
-            }
+            let pflags = node.parameter_flags();
+            let named_src = named_given.get(i).unwrap();
 
             if has(node.flags, 1u16) {
+                var value = named_src;
+                if value.is_none() and at < positional.len() {
+                    let pos_edge = positional.get(at).unwrap();
+                    return error ElabErr.InvalidCall
+                        while self.node(pos_edge).element matches .clause(.expand_argument);
+                    value = pos_edge;
+                    at += 1usize;
+                }
+                let defaulted = value.is_none();
+                if defaulted and has(node.flags, 128u16) {
+                    value = file.hir.child(id, 1usize);
+                }
                 let src? = value else {
                     clauses.infer_runtime.* = true;
                     atoms
@@ -986,16 +1270,69 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             } else {
                 .comptime_val
             }
+            let span = node.span;
+
+            if named_src.is_none() and pflags.is_variadic and explicit.is_some() {
+                var suffix = 0usize;
+                for j in i + 1usize..items.len() {
+                    let tail = file.hir.node(items.get(j).unwrap()).unwrap();
+                    let tflags = tail.parameter_flags();
+                    return error ElabErr.InvalidDeclaration while tflags.is_variadic;
+                    continue while tflags.is_optional;
+                    if named_given.get(j).unwrap().is_none() {
+                        suffix += 1usize;
+                    }
+                }
+                let end = positional.len().checked_sub(suffix).ok_or(ElabErr.InvalidCall)!;
+                return error ElabErr.InvalidCall while at > end;
+                let raw_domain = binder.ref.parameter(id)!;
+                let env_now = fc.pool.intern_env(atoms.as_slice());
+                let collected =
+                    self
+                        .collect_clause_pack(
+                            raw_domain,
+                            clauses.metas.as_slice(),
+                            env_now,
+                            positional.as_slice(),
+                            at,
+                            end,
+                        )!;
+                at = end;
+                non_quote_slot += 1usize;
+
+                let meta = self.unit.*.inf.fresh_meta(sort, span);
+                let t = self.unit.*.inf.try_intern_term(.meta(meta)).unwrap();
+                let actual = self.unit.*.inf.try_intern_term(.frozen(ty(collected))).unwrap();
+                let ok = self.unit.*.inf.unify_in(fc.pool, t, actual)! {
+                    _ => return error ElabErr.InvalidType,
+                }
+                return error ElabErr.InvalidType while not ok;
+                clauses.metas.push(t);
+                continue;
+            }
+
+            var value = named_src;
+            if value.is_none() and at < positional.len() {
+                let pos_edge = positional.get(at).unwrap();
+                return error ElabErr.InvalidCall
+                    while self.node(pos_edge).element matches .clause(.expand_argument);
+                value = pos_edge;
+                at += 1usize;
+            }
+            let defaulted = value.is_none();
+
+            if defaulted and has(node.flags, 128u16) {
+                value = file.hir.child(id, 1usize);
+            }
 
             -- Proposal 0016 §4: before falling back to a default for an omitted
             -- type clause parameter `A`, inspect later explicitly supplied
             -- arguments whose formal domain is `*A` (or `lift *A`) and solve
             -- `A = B` from their independently known pointer type `*B`.
-            let span = node.span;
             var inferred_from_later: ?TypeRef = null;
             if defaulted and sort == .ty {
                 for j in i + 1usize..items.len() {
-                    let arg_src? = given.get(j).unwrap() else { continue; }
+                    let arg_src? = named_given.get(j).unwrap() else { continue; }
                     let item_j = items.get(j).unwrap();
                     let later = self.input.*.for_decl(d).ok_or(ElabErr.InvalidDeclaration)!;
                     let j_node = later.hir.node(item_j).unwrap();
@@ -1072,7 +1409,22 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     -- An explicit operand belongs to the caller. Reduce
                     -- available type computations before fixing the meta.
                     let resolved = self.local_type(src)!;
-                    let argument = if sort == .ty { self.reduce_type_call(resolved)! } else { resolved }
+                    let argument = if sort == .ty {
+                        self.reduce_type_call(resolved)!
+                    } else if not resolved.has_runtime_env() {
+                        let env_now = fc.pool.intern_env(atoms.as_slice());
+                        self
+                            .validate_clause_value(
+                                d,
+                                id,
+                                src,
+                                resolved.core,
+                                clauses.metas.as_slice(),
+                                env_now,
+                            )!
+                    } else {
+                        resolved
+                    }
                     self.unit.*.inf.try_intern_term(.frozen(argument)).unwrap()
                 }
                 let ok = self.unit.*.inf.unify_in(fc.pool, t, actual)! {
@@ -1083,6 +1435,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
             clauses.metas.push(t);
         }
+        return error ElabErr.InvalidCall while at != positional.len();
         clauses.params.append(parameters.ref);
         clauses.env.* = fc.pool.intern_env(atoms.as_slice());
     }
@@ -1815,4 +2168,91 @@ test local_annotations_use_unrolled_indices_and_reduce_nested_type_calls {
             );
     std.panic.assert(expr_tests.program(nf.as_str(), code.ref).is_err());
     std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
+}
+
+test positional_variadic_type_pack_clause_arguments {
+    var code = 0u16;
+    let defs =
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "fn count() -> usize where ...Ps: List<Type> { 0usize } "
+        "fn forward() -> usize where ...Ps: List<Type> { count<...Ps>() } "
+        "fn prepend() -> usize where ...Ps: List<Type> { count<u8, ...Ps, u16>() } ";
+
+    let c_empty = std.fmt.format("{}fn run() -> usize {{ count<>() }}", defs);
+    let b0 = expr_tests.program(c_empty.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("count<>() failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(b0.ref, RawOp.function_instance));
+
+    let c_one = std.fmt.format("{}fn run() -> usize {{ count<u8>() }}", defs);
+    let _ = expr_tests.program(c_one.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("count<u8>() failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+
+    let c_two = std.fmt.format("{}fn run() -> usize {{ count<u8, u16>() }}", defs);
+    let _ = expr_tests.program(c_two.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("count<u8, u16>() failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+
+    let c_named = std.fmt.format("{}fn run() -> usize {{ count<.Ps = [u8]>() + count<.Ps = [u8, u16]>() }}", defs);
+    let _ = expr_tests.program(c_named.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("count<.Ps = ...>() failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+
+    let c_fwd = std.fmt.format("{}fn run() -> usize {{ forward<>() + forward<u8, u16>() + prepend<bool>() }}", defs);
+    let _ = expr_tests.program(c_fwd.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("forward/prepend failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+
+    -- Also elaborate the generic forwarding bodies directly to verify open-pack forwarding.
+    let open_fwd =
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "fn count() -> usize where ...Ps: List<Type> { 0usize } "
+        "fn run() -> usize where ...Ps: List<Type> { count<...Ps>() + count<u8, ...Ps, u16>() }";
+    let fwd_body = expr_tests.program(open_fwd, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("open pack forwarding failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(fwd_body.ref, RawOp.function_instance));
+
+    let dup_named =
+        std
+            .fmt
+            .format("{}fn run() -> usize {{ count<.Ps = [u8], .Ps = [u16]>() }}", defs);
+    std.panic.assert(
+        expr_tests.program(dup_named.as_str(), code.ref, .builtin_protocols = true)
+            matches error ElabErr.InvalidCall,
+    );
+
+    let unknown_named =
+        std
+            .fmt
+            .format("{}fn run() -> usize {{ count<.Qs = [u8]>() }}", defs);
+    std.panic.assert(
+        expr_tests.program(unknown_named.as_str(), code.ref, .builtin_protocols = true)
+            matches error ElabErr.InvalidCall,
+    );
+
+    let bad_elem =
+        std
+            .fmt
+            .format("{}fn run() -> usize {{ count<1u32>() }}", defs);
+    std.panic.assert(
+        expr_tests.program(bad_elem.as_str(), code.ref, .builtin_protocols = true)
+            matches error ElabErr.TypeMismatch,
+    );
+
+    let bad_named_elem =
+        std
+            .fmt
+            .format("{}fn run() -> usize {{ count<.Ps = [1u32]>() }}", defs);
+    std.panic.assert(
+        expr_tests.program(bad_named_elem.as_str(), code.ref, .builtin_protocols = true)
+            matches error ElabErr.TypeMismatch,
+    );
 }

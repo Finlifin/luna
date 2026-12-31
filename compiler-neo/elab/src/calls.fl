@@ -2478,6 +2478,62 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.packet(n, operation, .decl(decl), words.as_slice(), self.value_type(callee))
     }
 
+    fn not_callable(*self, n: HirNode, candidate: HirNodeId, operand: TypeRef) -> ElabErr {
+        let ty_str = self.printer().format(operand);
+        let cand_span = self.input.*.span(candidate);
+        let is_ext = if n.element is .expr(expr_id) do {
+            self.input.hir.*.expr_tag(expr_id) matches .ext_call?
+        } else {
+            false
+        }
+        if is_ext {
+            let whole_span = self.input.*.span(self.site.*);
+            let whole_end = whole_span.start + whole_span.len;
+            let cand_end = cand_span.start + cand_span.len;
+            let block_span = if whole_end > cand_end {
+                luna_base
+                    .DiagSpan
+                    .new(
+                        cand_span.file,
+                        cand_end,
+                        whole_end - cand_end,
+                        .expansion = cand_span.expansion,
+                    )
+            } else {
+                whole_span
+            }
+            let msg =
+                std
+                    .fmt
+                    .format(
+                        "cannot apply property block to non-callable value of type `{}`",
+                        ty_str.as_str(),
+                    );
+            var d =
+                luna_base
+                    .CompilerDiag
+                    .new(luna_base.diag_codes.E2267, .error_sev, block_span, msg.as_str());
+            let note = std.fmt.format("this expression has type `{}`", ty_str.as_str());
+            diagnostics.label(d.ref, cand_span, note.as_str());
+            if self.kind(candidate) == .call {
+                diagnostics
+                    .help(
+                        d.ref,
+                        "pass positional and property arguments in a single extended call: `callee { arg, k: v }`",
+                    );
+            }
+            self.tx.issues.push(d);
+        } else {
+            let msg = std.fmt.format("cannot call non-callable value of type `{}`", ty_str.as_str());
+            var d =
+                luna_base
+                    .CompilerDiag
+                    .new(luna_base.diag_codes.E2267, .error_sev, cand_span, msg.as_str());
+            self.tx.issues.push(d);
+        }
+        ElabErr.InvalidCall
+    }
+
     fn call(*self, n: HirNode, want: ?TypeRef, trailing: ?HirNodeId) -> !ElabErr ExprId {
         let mark = self.unit.*.body.checkpoint();
         let candidate = self.child(n, 0usize)!;
@@ -2594,7 +2650,10 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
 
-        var sig = self.callable(core).ok_or(ElabErr.InvalidCall)!;
+        let sig_opt? = self.callable(core) else {
+            return error self.not_callable(n, candidate, operand);
+        }
+        var sig = sig_opt;
         let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
         var clauses = Clauses.new(self.input.default_owner.*);
         var args = Vec<Argument>.new();
@@ -4602,4 +4661,69 @@ test closed_value_defaults_are_reduced_before_inherent_method_selection {
         saw_buffer = true;
     }
     std.panic.assert(saw_buffer);
+}
+
+test chained_property_application_supports_callable_returns_and_diagnoses_non_callable {
+    var code = 0u16;
+    let valid =
+        "pub typealias str = .str'builtin; "
+        "struct UiNode { tag: usize } "
+        "fn apply_props(...props: P) -> UiNode where P { UiNode { tag: 3usize } } "
+        "fn make_builder(label: str, proto: P) -> fn(...props: P) -> UiNode where P { apply_props<P> } "
+        "fn run() -> UiNode { let proto = { tag: 0usize }; make_builder(\"Save\", proto) { tag: 3usize } }";
+    let body = expr_tests.program(valid, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("callable-returning extended call failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.anon_record));
+
+    let invalid =
+        "pub typealias str = .str'builtin; "
+        "struct UiNode { tag: usize } "
+        "fn button(label: str) -> UiNode { UiNode { tag: 0usize } } "
+        "fn run() -> UiNode { button(\"Save\") { tag: 3usize } }";
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file = expr_tests.frontend(invalid, fc.ref.strings);
+    let range = ingest.ingest_file(fc.ref, file.ref);
+    var input = UnitInput.new(file.ref, range).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
+        infra_tests.register(input, pt.ref);
+    }
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
+    let run = infra_tests.find(fc.ref, input, "run");
+    var diag_code = 0u16;
+    var diag_msg = String.new();
+    var saw_label = false;
+    var saw_help = false;
+    let res = freeze.elaborate_fn_body(pt.ref, input, run)# {
+        luna_base.emit_diag(d) => {
+            diag_code = d.code.number;
+            diag_msg = String.from_str(d.message.as_str());
+            for i in 0usize..d.labels.len() {
+                if d.labels.get_ref(i).unwrap().message.as_str() == "this expression has type `UiNode`" {
+                    saw_label = true;
+                }
+            }
+            for i in 0usize..d.helps.len() {
+                if
+                    d.helps.get_ref(i).unwrap().as_str()
+                        == "pass positional and property arguments in a single extended call: `callee { arg, k: v }`"
+                {
+                    saw_help = true;
+                }
+            }
+            resume;
+        },
+    }
+    std.panic.assert(res matches error ElabErr.InvalidCall);
+    std.panic.assert_eq(diag_code, luna_base.diag_codes.E2267.number);
+    std.panic.assert_eq(
+        diag_msg.as_str(),
+        "cannot apply property block to non-callable value of type `UiNode`",
+    );
+    std.panic.assert(saw_label);
+    std.panic.assert(saw_help);
 }

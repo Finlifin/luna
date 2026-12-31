@@ -850,6 +850,47 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         false
     }
 
+    fn value_ext_head(*self, head: HirNodeId) -> bool {
+        self.kind(head) match {
+            .call
+            or .ext_call
+            or .resolved_local
+            or .resolved_param
+            or .self_value
+            or .index_expr
+            or .if_expr
+            or .when_expr
+            or .block_expr
+            or .unsafe_block
+            or .comptime_block
+            or .match_expr
+            or .closure
+            or .deref
+            or .refer
+            or .cast_expr
+            or .dyn_cast
+            or .binary
+            or .unary
+            or .lit
+            or .lit_conv
+            or .tuple_expr
+            or .list_expr
+            or .object_expr
+            or .opt_prop
+            or .error_prop
+            or .error_handle
+            or .effect_handle
+            or .await_expr => true,
+            .path => {
+                if self.node(head).name is name? do {
+                    return self.local(name).is_some();
+                }
+                false
+            },
+            _ => false,
+        }
+    }
+
     fn product(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         let head = self.child(n, 0usize)!;
         if self.kind(head) == .symbol {
@@ -871,7 +912,20 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if self.callable_ext_head(head) {
             return self.call(n, want, null);
         }
-        let annotation = self.local_type(self.child(n, 0usize)!)!;
+        let issue_mark = self.tx.issues.len();
+        let annotation = self.local_type(head)! {
+            err => {
+                if self.value_ext_head(head) {
+                    self.tx.issues.truncate(issue_mark);
+                    return self.call(n, want, null);
+                }
+                return error err;
+            },
+        }
+        if fc.pool.sort(annotation.core) != .ty and self.value_ext_head(head) {
+            self.tx.issues.truncate(issue_mark);
+            return self.call(n, want, null);
+        }
         self.record(n, 1usize, annotation)
     }
 
