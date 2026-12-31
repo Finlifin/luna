@@ -1,0 +1,250 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_host.{TermErr, Terminal}
+use copper_input.{Decoder, Event, keys}
+use copper_runtime.{DirtyMask, FrameClock, Gesture, StackInstance, WidgetEvent, WidgetId, gesture_controller}
+use copper_surface.{Screen, Style}
+use std.prelude.*;
+use std.runtime.BoundedStackPool;
+use std.time.Instant;
+
+pub trait Application {
+    fn input(*self, event: Event, gesture: *Gesture, frame: *Frame)
+    where
+        requires separated(self, frame),
+        requires separated(self, gesture),
+        outcomes read(gesture) and modify(self, frame) and io_effect();
+    fn update(*self, frame: *Frame, pending: DirtyMask)
+    where
+        requires separated(self, frame),
+        outcomes modify(self, frame) and io_effect();
+    fn paint(*self, frame: *Frame, screen: *Screen)
+    where
+        requires separated(self, frame),
+        requires separated(self, screen),
+        requires separated(frame, screen),
+        outcomes modify(self, frame) and screen.paint_effect() and io_effect();
+}
+
+-- now is measured in milliseconds relative to this session. Bit 0 is the
+-- default redraw request. Other bits are available to application controls.
+pub struct Frame {
+    pub width: usize,
+    pub height: usize,
+    pub now: u64 = 0u64,
+    pub clock: FrameClock,
+    pub finished: bool = false,
+}
+
+impl Frame {
+    pub fn new(cols: usize, rows: usize) -> Self {
+        var frame = Frame { width: cols, height: rows, clock: FrameClock.new() }
+        frame.ref.refresh();
+        frame
+    }
+
+    pub fn refresh(*self) {
+        self.clock.invalidate(0u8);
+    }
+
+    fn resize(*self, cols: usize, rows: usize) {
+        return while self.width.* == cols and self.height.* == rows;
+        self.width.* = cols;
+        self.height.* = rows;
+        self.refresh();
+    }
+
+    fn draw(*self, app: *T, screen: *Screen) -> bool
+    where
+        T :- Application,
+        requires separated(self, app),
+        requires separated(app, screen),
+        requires separated(self, screen),
+    {
+        let pending = self.clock.take(self.now.*);
+        return false while not pending.any_dirty();
+        app.update(self, pending);
+        if screen.width() != self.width.* or screen.height() != self.height.* {
+            screen.* = Screen.new(self.width.*, self.height.*, base());
+        } else {
+            screen.clear(base());
+        }
+        app.paint(self, screen);
+        true
+    }
+}
+
+pure fn base() -> Style = Style.new(0xeeeeeeu32, 0x161616u32);
+const ESCAPE_MS: u64 = 32u64;
+
+-- Only the fixed-depth gesture coroutine runs here. Application code and
+-- drawing execute on the caller's stack after each suspension.
+fn gesture_pool() -> BoundedStackPool<65536usize> {
+    unsafe { BoundedStackPool<65536usize>.new(1usize) }! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+-- A deterministic event trace advances one virtual millisecond per input.
+-- The controller is unmounted before the pool or the gesture storage expires.
+pub fn replay_events(app: *T, events: Slice<Event>, cols: usize, rows: usize) -> Screen where T :- Application {
+    var pool = gesture_pool();
+    var gesture = Gesture.new();
+    let state = gesture.ref;
+    var stack = StackInstance.spawn_on_pool<BoundedStackPool<65536usize>>(WidgetId.from_index(0usize), pool.ref, || gesture_controller(state)#);
+    var frame = Frame.new(cols, rows);
+    var screen = Screen.new(cols, rows, base());
+    let _ = frame.ref.draw(app, screen.ref);
+    for i in 0usize..events.len() {
+        break while frame.finished;
+        let e = events.get(i).unwrap();
+        frame.now += 1u64;
+        if not stack.send(WidgetEvent.input(e)) {
+            builtin.control.runtime_abort();
+        }
+        app.input(e, state, frame.ref);
+        frame.ref.refresh();
+        let _ = frame.ref.draw(app, screen.ref);
+    }
+    stack.unmount();
+    screen
+}
+
+pub fn replay(app: *T, notation: str, cols: usize, rows: usize) -> Screen where T :- Application {
+    let events = keys(notation);
+    replay_events(app, events.as_slice(), cols, rows)
+}
+
+-- Keep the deadline across unrelated resize and animation wakeups. Polling
+-- with an infinite timeout is safe when both the decoder and clock are idle.
+struct InputStream {
+    decoder: Decoder,
+    bytes: Vec<u8>,
+    events: Vec<Event>,
+    expires: ?u64 = null,
+}
+
+impl InputStream {
+    fn new() -> Self {
+        InputStream { decoder: Decoder.new(), bytes: Vec<u8>.new(), events: Vec<Event>.new() }
+    }
+
+    fn timeout(*self, now: u64) -> i32 {
+        let until? = self.expires.* else { return -1i32; }
+        until.saturating_sub(now).as(i32)
+    }
+
+    fn decode(*self, now: u64) {
+        self.events.clear();
+        if self.expires.* is until? do {
+            if now >= until {
+                self.decoder.flush_escape(self.events);
+                self.expires.* = null;
+            }
+        }
+        return while self.bytes.is_empty();
+        self.decoder.feed(self.bytes.as_slice(), self.events);
+        self.expires.* = if self.decoder.pending_escape() { now.saturating_add(ESCAPE_MS) } else { null }
+        self.bytes.clear();
+    }
+}
+
+struct Pages {
+    a: Screen,
+    b: Screen,
+    first: bool = true,
+    paint_a: bool = true,
+}
+
+impl Pages {
+    fn new() -> Self {
+        Pages { a: Screen.new(0usize, 0usize, base()), b: Screen.new(0usize, 0usize, base()) }
+    }
+
+    fn present(*self, app: *T, frame: *Frame, terminal: *Terminal) -> !TermErr void
+    where
+        T :- Application,
+        requires separated(self, app),
+        requires separated(app, frame),
+        requires separated(self, frame),
+        requires separated(terminal, app),
+        requires separated(self, terminal),
+    {
+        let patch = if self.paint_a.* {
+            return while not frame.draw(app, self.a);
+            self.a.ansi(if self.first.* { null } else { self.b })
+        } else {
+            return while not frame.draw(app, self.b);
+            self.b.ansi(self.a)
+        }
+        if not patch.is_empty() {
+            terminal.write(patch.as_str())!;
+        }
+        self.first.* = false;
+        self.paint_a.* = not self.paint_a.*;
+    }
+}
+
+-- Linux allows a pair of 16-bit dimensions. Check their product before
+-- allocating either page, including after a signal-driven geometry change.
+fn geometry(terminal: *Terminal) -> !TermErr Tuple<usize, usize> {
+    let (width, height) = terminal.size();
+    return error TermErr.Unsupported while width.saturating_mul(height) > 1048576usize;
+    (width, height)
+}
+
+pub fn run(app: *T) -> !TermErr void where T :- Application {
+    var pool = gesture_pool();
+    var gesture = Gesture.new();
+    let state = gesture.ref;
+    var stack = StackInstance.spawn_on_pool<BoundedStackPool<65536usize>>(WidgetId.from_index(0usize), pool.ref, || gesture_controller(state)#);
+    var terminal = Terminal.open()!;
+    let (cols, rows) = geometry(terminal.ref)!;
+    var frame = Frame.new(cols, rows);
+    var stream = InputStream.new();
+    var pages = Pages.new();
+    let origin = Instant.now();
+    while not frame.finished {
+        pages.present(app, frame.ref, terminal.ref)!;
+        break while frame.finished;
+        let now = origin.elapsed().as_millis().as(u64);
+        let timeout = frame.clock.timeout_ms(now, stream.timeout(now));
+        break while not (terminal.read(timeout, stream.bytes.ref)!);
+        frame.now = origin.elapsed().as_millis().as(u64);
+        let (width, height) = geometry(terminal.ref)!;
+        frame.resize(width, height);
+        stream.decode(frame.now);
+        for i in 0usize..stream.events.len() {
+            let e = stream.events[i].*;
+            if not stack.send(WidgetEvent.input(e)) {
+                builtin.control.runtime_abort();
+            }
+            app.input(e, state, frame.ref);
+            frame.refresh();
+            break while frame.finished;
+        }
+    }
+    stack.unmount();
+}
+
+test escape_deadline_survives_animation_wakeups {
+    var stream = InputStream.new();
+    stream.bytes.push(27u8);
+    stream.decode(5u64);
+    assert(stream.events.is_empty() and stream.timeout(7u64) == 30i32);
+    stream.decode(19u64);
+    assert(stream.events.is_empty() and stream.timeout(19u64) == 18i32);
+    stream.decode(37u64);
+    assert(stream.events.len() == 1usize and stream.events[0].key.* == copper_input.Key.escape);
+    assert(stream.timeout(37u64) == -1i32);
+}
+
+test input_burst_and_resize_are_coalesced {
+    var frame = Frame.new(2usize, 3usize);
+    frame.resize(4usize, 3usize);
+    frame.resize(4usize, 5usize);
+    assert(frame.width == 4usize and frame.height == 5usize);
+    assert(frame.clock.take(0u64).has(0u8));
+    frame.resize(4usize, 5usize);
+    assert(frame.clock.timeout_ms(0u64, -1i32) == -1i32);
+}

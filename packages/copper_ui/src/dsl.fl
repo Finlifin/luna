@@ -1,0 +1,307 @@
+-- Copper follows Silver's independent child and property collectors.
+-- Text and children are owned, including fragments built from borrowed models.
+use copper_surface.{Rect, Style}
+use silver_i18n.{FormatArg, I18nErr, MessageKey, is_rtl, locale_ctx, translate}
+use std.prelude.*;
+
+pub struct Theme {
+    pub base: Style,
+    pub accent: Style,
+    pub muted: Style,
+    pub focus: Style,
+}
+
+derive Clone, Copy for Theme;
+
+impl Theme {
+    pub fn dark() -> Self =
+        Theme {
+            base: Style.new(0xc0caf5u32, 0x1a1b26u32),
+            accent: Style.new(0x7aa2f7u32, 0x24283bu32),
+            muted: Style.new(0x8d99bfu32, 0x1a1b26u32),
+            focus: Style.new(0x1a1b26u32, 0x7dcfffu32),
+        }
+}
+
+^attrs.effects.direct_passing
+pub effect theme_ctx() -> Theme;
+
+pub trait Component {
+    fn view(*self) -> #[theme_ctx, locale_ctx] UiNode;
+}
+
+pub enum Role {
+    column,
+    row,
+    grid,
+    stack,
+    panel,
+    label,
+    button,
+    region,
+    spacer,
+    progress
+}
+
+derive Clone, Copy, Eq, Debug for Role;
+
+pub struct Props {
+    pub width: ?usize = null,
+    pub height: ?usize = null,
+    pub grow: usize = 0usize,
+    pub gap: usize = 0usize,
+    pub padding: usize = 0usize,
+    pub columns: usize = 1usize,
+    pub tag: ?usize = null,
+    pub style: ?Style = null,
+    pub border: bool = false,
+    pub center: bool = false,
+    pub right: bool = false,
+    pub disabled: bool = false,
+    pub modal: bool = false,
+}
+
+derive Clone, Copy for Props;
+
+pub struct WidgetProps where kind: Symbol {
+    props: Props,
+}
+
+impl WidgetProps<kind> where kind: Symbol {
+    fn defaults() -> Props {
+        var p = Props {};
+        inline if kind == .panel {
+            p.border = true;
+        }
+        inline if kind == .button {
+            p.center = true;
+        }
+        inline if kind == .region {
+            p.grow = 1usize;
+        }
+        p
+    }
+}
+
+fn assign_prop(dst: *D, src: *F) where F :- Copy, D {
+    inline if D == F or D == ?F {
+        dst.* = src.*;
+    } else {
+        meta.compilation.err("incompatible Copper property type")
+    }
+}
+
+impl ExtendedVariadicCollector for WidgetProps<kind> where kind: Symbol {
+    assoc Tmp: for<Ps: Type> Type = |_ps: Type| -> Type { void }
+
+    fn extended_variadic_init() -> Tmp<Ps> where Ps {
+        ()
+    }
+
+    fn extended_variadic_collect(_tmp: *Tmp<Ps>, properties: Ps) -> Self where Ps {
+        var p = WidgetProps<kind>.defaults();
+        const names = meta.reflection.record_field_names(Ps);
+        inline for i in 0..names.len() {
+            const key: Symbol = names[i];
+            inline if Type.predicates.has_field(Ps, key) {
+                inline if key == .columns and kind != .grid {
+                    meta.compilation.err("columns requires a Copper grid")
+                }
+                inline if key == .tag and kind == .region {
+                    meta.compilation.err("pass a region tag as its first argument")
+                }
+                inline if Type.predicates.has_field(Props, key) {
+                    const F = meta.structs.FieldType(Ps, key);
+                    inline if F :- Copy {
+                        assign_prop(meta.structs.field_ptr(p.ref, key), meta.structs.field_ptr(properties.ref, key));
+                    } else {
+                        meta.compilation.err("Copper properties must be Copy")
+                    }
+                } else {
+                    meta.compilation.err("unknown Copper property")
+                }
+            }
+        }
+        WidgetProps<kind> { props: p }
+    }
+}
+
+pub struct UiNode {
+    role: Role,
+    props: Props,
+    caption: String,
+    children: Vec<UiNode>,
+    placement: ?Rect = null,
+    percent: usize = 0usize,
+    natural_w: usize = 0usize,
+    natural_h: usize = 0usize,
+}
+
+impl UiNode {
+    fn leaf(role: Role, p: Props, text: str) -> Self = UiNode { role: role, props: p, caption: String.from_str(text), children: Vec<UiNode>.new() }
+
+    fn group(role: Role, p: Props, children: UiChildren) -> &children Self =
+        UiNode { role: role, props: p, caption: String.new(), children: children.items }
+
+    pub fn kind(*self) -> Role = self.role.*;
+    pub fn properties(*self) -> Props = self.props.*;
+    pub fn text(*self) -> &self str = self.caption.as_str();
+    pub fn child_count(*self) -> usize = self.children.len();
+    pub fn child_at(*self, idx: usize) -> &self *UiNode = self.children[idx];
+}
+
+pub struct UiChildren {
+    items: Vec<UiNode>,
+}
+
+-- A fragment contributes children to the enclosing container without a layout node.
+impl UiChildren {
+    pub fn new() -> Self = Self.with_capacity(0usize);
+    pub fn with_capacity(count: usize) -> Self = UiChildren { items: Vec<UiNode>.with_capacity(count) }
+    pub fn len(*self) -> usize = self.items.len();
+
+    pub fn push(*self, node: UiNode)
+    where
+        outcomes modify(self) and kill(self.items.buffer()) and connect(node'reach, self.items) and heap_effect(),
+    {
+        self.items.push(node);
+    }
+
+    pub fn append(*self, group: UiChildren)
+    where
+        outcomes modify(self) and kill(self.items.buffer()) and heap_effect(),
+    {
+        if self.items.len() == 0usize {
+            self.items.* = group.items;
+        } else {
+            self.items.append(group.items.ref);
+        }
+    }
+
+    pub fn from_fn(count: usize, build: %c fn(usize) -> UiNode) -> Self
+    where
+        c: Type.vars.Closure,
+        requires repeatable(build),
+    {
+        var items = Vec<UiNode>.with_capacity(count);
+        for index in 0usize..count {
+            items.push(build(index));
+        }
+        UiChildren { items: items }
+    }
+}
+
+impl VariadicCollector for UiChildren {
+    assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { void }
+
+    fn variadic_init() -> Tmp(S) where S {
+        ()
+    }
+
+    fn variadic_collect(_tmp: *Tmp(S), args: S) -> Self where S {
+        var children = UiChildren.new();
+        inline if Type.predicates.is_tuple(S) {
+            inline for (_idx, elem) in args'tuple_indexed {
+                inline if elem'type == UiChildren {
+                    children.append(elem);
+                } else {
+                    inline if elem'type == UiNode {
+                        children.push(elem);
+                    } else {
+                        inline if elem'type == ?UiNode {
+                            let child: ?UiNode = elem;
+                            child match {
+                                node? => children.push(node),
+                                null => {},
+                            }
+                        } else {
+                            meta.compilation.err("expected UiNode, ?UiNode or UiChildren");
+                        }
+                    }
+                }
+            }
+        }
+        children
+    }
+}
+
+pub fn vbox(...children: UiChildren, ...props: WidgetProps<.vbox>) -> &children UiNode = UiNode.group(Role.column, props.props, children);
+
+pub fn hbox(...children: UiChildren, ...props: WidgetProps<.hbox>) -> &children UiNode = UiNode.group(Role.row, props.props, children);
+
+pub fn grid(...children: UiChildren, ...props: WidgetProps<.grid>) -> &children UiNode = UiNode.group(Role.grid, props.props, children);
+
+pub fn stack(...children: UiChildren, ...props: WidgetProps<.stack>) -> &children UiNode = UiNode.group(Role.stack, props.props, children);
+
+pub fn panel(...children: UiChildren, ...props: WidgetProps<.panel>) -> &children UiNode = UiNode.group(Role.panel, props.props, children);
+
+pub fn button(content: str, ...props: WidgetProps<.button>) -> UiNode = UiNode.leaf(Role.button, props.props, content);
+
+pub fn label(content: str, ...props: WidgetProps<.label>) -> UiNode = UiNode.leaf(Role.label, props.props, content);
+
+pub fn localized(key: MessageKey, args: Slice<FormatArg>) -> #[locale_ctx, theme_ctx] !I18nErr UiNode {
+    let rendered = translate(key, args)#!;
+    UiNode.leaf(Role.label, Props { style: theme_ctx()#.base, right: is_rtl()# }, rendered.as_str())
+}
+
+pub fn region(id: usize, ...props: WidgetProps<.region>) -> UiNode {
+    var p = props.props;
+    p.tag = id;
+    UiNode.leaf(Role.region, p, "")
+}
+
+pub fn progress(percent: usize, ...props: WidgetProps<.progress>) -> UiNode {
+    var item = UiNode.leaf(Role.progress, props.props, "");
+    item.percent = percent.min(100usize);
+    item
+}
+
+pub fn spacer() -> UiNode = UiNode.leaf(Role.spacer, Props { grow: 1usize }, "");
+
+pub fn overlay(rect: Rect, item: UiNode) -> &item UiNode {
+    var result = item;
+    result.placement = rect;
+    result
+}
+
+pub fn show_if(visible: bool, item: UiNode) -> &item ?UiNode = if visible { item } else { null }
+
+pub fn each(count: usize, key: %k fn(usize) -> usize, build: %c fn(usize) -> UiNode) -> UiChildren
+where
+    k: Type.vars.Closure,
+    c: Type.vars.Closure,
+    requires repeatable(key),
+    requires repeatable(build),
+{
+    var group = UiChildren.with_capacity(count);
+    for index in 0usize..count {
+        var child = build(index);
+        child.props.tag = key(index);
+        group.push(child);
+    }
+    group
+}
+
+-- The positional shorthand is for a precomputed style. In a container
+-- the positional collector remains UiChildren; use the style property there.
+impl VariadicCollector for WidgetProps<kind> where kind: Symbol {
+    assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { void }
+
+    fn variadic_init() -> Tmp(S) where S {
+        ()
+    }
+
+    fn variadic_collect(_tmp: *Tmp(S), args: S) -> Self where S {
+        var p = WidgetProps<kind>.defaults();
+        inline if Type.predicates.is_tuple(S) {
+            inline for (i, elem) in args'tuple_indexed {
+                inline if i == 0 and elem'type == Style {
+                    p.style = elem;
+                } else {
+                    meta.compilation.err("expected a single Copper style")
+                }
+            }
+        }
+        WidgetProps<kind> { props: p }
+    }
+}

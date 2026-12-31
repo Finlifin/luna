@@ -38,6 +38,19 @@ test lava_keymap_and_text_spaces {
     assert(b[1usize].is_char('<') and b[2usize].is_char('>') and b[9usize].is_char('<'));
 }
 
+test literal_angle_keys_after_modifiers {
+    let got = keys("<M-<><M->><C-M->><M-->>");
+    let expected = keys("<M-lt><M-gt><C-M-gt><M-->>");
+    assert(got.len() == 5usize and got.len() == expected.len());
+    for i in 0usize..got.len() {
+        assert(got[i].* == expected[i].*);
+    }
+    assert(got[0usize].meta_key('<') and got[1usize].meta_key('>'));
+    assert(got[3usize].meta_key('-') and got[4usize].is_char('>'));
+    let literal = keys("<X-<><body->>");
+    assert(literal.len() == 13usize);
+}
+
 test paste_is_literal_and_streamed {
     let stream = "\x{1b}[200~水\x{1b}[A\x{03}\r\n\t\x{1b}[20\x{1b}[201~x";
     for at in 0usize..=stream.len() {

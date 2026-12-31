@@ -1,0 +1,217 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_input.{Event, Key}
+use gesture.{Gesture, gesture_controller}
+use runtime.{StackInstance, WidgetEvent, WidgetId}
+use std.prelude.*;
+use std.runtime.BoundedStackPool;
+
+test pooled_drag {
+    var pool = unsafe { BoundedStackPool<65536usize>.new(2usize) }! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var drag = Gesture.new();
+    let state = drag.ref;
+    var inst = StackInstance.spawn_on_pool<BoundedStackPool<65536usize>>(WidgetId.from_index(0usize), pool.ref, || gesture_controller(state)#);
+    assert(inst.send(WidgetEvent.input(Event { key: Key.click, x: 2usize })));
+    assert(drag.active and drag.pressed);
+    assert(inst.send(WidgetEvent.input(Event { key: Key.drag, x: 12usize })));
+    assert(drag.x == 12usize and not drag.pressed);
+    assert(inst.send(WidgetEvent.input(Event { key: Key.release, x: 18usize })));
+    assert(not drag.active and drag.released and drag.x == 18usize);
+    inst.unmount();
+    assert(pool.active_slots() == 0usize);
+}
+
+use clock.{DirtyMask, FrameClock, FrameTick, State}
+use runtime.{CoroutineStep, await_completion, frame_yield, next_frame, pull_event, widget_wait}
+use scheduler.{FrameScheduler, VirtualRange}
+
+test reactive_deadlines_and_last_change_wins {
+    var view = State<usize>.new(1usize, 5u8);
+    var dirty = DirtyMask.empty();
+    assert(not view.set(1usize, dirty.ref));
+    assert(not dirty.any_dirty());
+    assert(view.set(2usize, dirty.ref));
+    assert(view.set(3usize, dirty.ref));
+    assert(view.read() == 3usize and view.write_count() == 2u64);
+    var clock = FrameClock.new();
+    assert(clock.timeout_ms(0u64, -1i32) == -1i32);
+    clock.publish(dirty);
+    clock.invalidate(3u8);
+    assert(clock.timeout_ms(0u64, 50i32) == 0i32);
+    let now = clock.take(0u64);
+    assert(now.has(3u8) and now.has(5u8));
+    assert(not clock.take(0u64).any_dirty());
+    clock.debounce(0u64, 60u64, 63u8);
+    clock.debounce(20u64, 60u64, 63u8);
+    clock.debounce(50u64, 10u64, 3u8);
+    assert(clock.timeout_ms(50u64, -1i32) == 10i32);
+    assert(clock.timeout_ms(50u64, 4i32) == 4i32);
+    clock.cancel(3u8);
+    assert(not clock.take(60u64).any_dirty());
+    assert(clock.take(80u64).has(63u8));
+    assert(clock.timeout_ms(80u64, -1i32) == -1i32);
+    clock.animate(100u64, 20u64, 6u8);
+    assert(clock.take(100u64).has(6u8));
+    assert(clock.progress(110u64) == 0.5f32);
+    assert(clock.timeout_ms(110u64, -1i32) == 6i32);
+    assert(clock.take(117u64).has(6u8));
+    assert(clock.timeout_ms(117u64, -1i32) == 3i32);
+    assert(clock.take(125u64).has(6u8));
+    assert(clock.timeout_ms(125u64, -1i32) == -1i32);
+}
+
+struct Guard {
+    dropped: *u64,
+    digit: u64,
+}
+
+impl Drop for Guard {
+    fn drop(*self) {
+        self.dropped.*.* = self.dropped.*.* * 10u64 + self.digit.*;
+    }
+}
+
+fn wait_row(log: *u64, digit: u64) -> #widget_wait CoroutineStep {
+    let _guard = Guard { dropped: log, digit: digit }
+    let tick = next_frame()#;
+    assert(tick.frame_index() == 1u64);
+    frame_yield()#;
+    let token = await_completion()#;
+    assert(token == 7u64);
+    let .input(event) = pull_event()# else { builtin.control.runtime_abort(); }
+    assert(event.key == Key.drag and event.x == 8usize);
+    let .state_update(mask) = pull_event()# else { builtin.control.runtime_abort(); }
+    assert(mask.has(2u8) and mask.has(3u8));
+    log.* = 9u64;
+    let _ = next_frame()#;
+    CoroutineStep.done
+}
+
+typealias Pool = BoundedStackPool<65536usize>;
+
+test lanes_park_queue_and_cancel {
+    var pool = unsafe { Pool.new(4usize) }! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var log = 0u64;
+    let trace = log.ref;
+    var queue = FrameScheduler.new();
+    let root = queue.mount(StackInstance.spawn_on_pool<Pool>(WidgetId.from_index(0usize), pool.ref, || wait_row(trace, 1u64)#), null);
+    let child = queue.mount(StackInstance.spawn_on_pool<Pool>(WidgetId.from_index(1usize), pool.ref, || wait_row(trace, 2u64)#), root);
+    assert(queue.needs_frame() and pool.active_slots() == 2usize);
+    queue.set_visible(root, false);
+    queue.post(child, WidgetEvent.input(Event { key: Key.drag, x: 7usize }));
+    queue.post(child, WidgetEvent.input(Event { key: Key.drag, x: 8usize }));
+    queue.complete(child, 7u64);
+    queue.invalidate(child, 2u8);
+    queue.invalidate(child, 3u8);
+    queue.drain_input();
+    queue.flush_updates();
+    queue.pulse(FrameTick.new(0.016f32, 1u64, 16000000u64));
+    queue.drain_input();
+    assert(log == 0u64 and queue.has_idle());
+    queue.run_idle(100000u64);
+    assert(log == 9u64 and queue.needs_frame());
+    queue.unmount(root);
+    assert(not queue.active(child) and log == 921u64);
+    assert(pool.active_slots() == 0usize);
+    queue.complete(child, 8u64);
+    queue.flush_updates();
+    assert(log == 921u64);
+}
+
+fn row() -> #widget_wait CoroutineStep {
+    var clicks = 0u32;
+    while true {
+        pull_event()# match {
+            .input(_) => {
+                clicks += 1u32;
+            },
+            .action(n) => assert(n == clicks),
+            .unmount => return CoroutineStep.done,
+            _ => {},
+        }
+    }
+    CoroutineStep.done
+}
+
+fn mount_row(pool: *Pool, key: u64) -> &pool StackInstance {
+    StackInstance.spawn_on_pool<Pool>(WidgetId.from_index(key.as(usize)), pool, || row()#)
+}
+
+test stable_keys_and_virtualization {
+    var pool = unsafe { Pool.new(8usize) }! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let p = pool.ref;
+    var queue = FrameScheduler.new();
+    let list = queue.keyed_list(null);
+    var keys = [10u64, 20u64, 30u64];
+    assert(queue.reconcile(list, keys.as_slice(), |k| mount_row(p, k)));
+    let first = queue.list(list).at(0usize).unwrap();
+    queue.post(first, WidgetEvent.input(Event { key: Key.click }));
+    queue.drain_input();
+    var moved = [20u64, 10u64];
+    assert(queue.reconcile(list, moved.as_slice(), |k| mount_row(p, k)));
+    var duplicate = [11u64, 11u64];
+    assert(not queue.reconcile(list, duplicate.as_slice(), |k| mount_row(p, k)));
+    assert(queue.list(list).at(1usize).contains(first));
+    queue.post(first, WidgetEvent.action(1u32));
+    queue.drain_input();
+    queue.post(first, WidgetEvent.action(1u32));
+    for offset in [300usize, 301usize, 0usize, 49999usize] {
+        let window = VirtualRange.fit(50000usize, offset, 6usize, 1usize);
+        assert(queue.virtual_list(list, window, |k| mount_row(p, k)));
+        assert(queue.allocated_slots() <= 8usize);
+        assert(pool.active_slots() == window.end - window.start);
+    }
+    queue.drain_input();
+    assert(not queue.active(first));
+    queue.clear_list(list);
+    assert(pool.active_slots() == 0usize);
+}
+
+test capture_restarts_and_cancels_without_release {
+    var pool = unsafe { Pool.new(1usize) }! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var drag = Gesture.new();
+    let state = drag.ref;
+    do {
+        var inst = StackInstance.spawn_on_pool<Pool>(WidgetId.from_index(0usize), pool.ref, || gesture_controller(state)#);
+        assert(inst.send(WidgetEvent.input(Event { key: .click, button: 1usize, x: 3usize })));
+        assert(inst.send(WidgetEvent.input(Event { key: .drag, button: 2usize, x: 4usize })));
+        assert(drag.x == 3usize and drag.active);
+        assert(inst.send(WidgetEvent.input(Event { key: .click, button: 1usize, x: 6usize })));
+        assert(drag.pressed and drag.origin_x == 6usize);
+        assert(inst.send(WidgetEvent.focus(false)));
+        assert(not drag.active and not drag.released);
+        assert(inst.send(WidgetEvent.input(Event { key: .click, x: 8usize })));
+        assert(drag.active);
+    }
+    assert(not drag.active and pool.active_slots() == 0usize);
+}
+
+test unmount_preempts_frame_wait_and_queue_reuse {
+    var pool = unsafe { Pool.new(2usize) }! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var log = 0u64;
+    let trace = log.ref;
+    var queue = FrameScheduler.new();
+    let parked = queue.mount(StackInstance.spawn_on_pool<Pool>(WidgetId.from_index(1usize), pool.ref, || wait_row(trace, 1u64)#), null);
+    queue.post(parked, WidgetEvent.unmount);
+    queue.drain_input();
+    assert(log == 1u64 and not queue.needs_frame());
+    let fresh = queue.mount(StackInstance.spawn_on_pool<Pool>(WidgetId.from_index(1usize), pool.ref, || wait_row(trace, 2u64)#), null);
+    assert(parked != fresh and queue.allocated_slots() == 1usize);
+    queue.post(parked, WidgetEvent.unmount);
+    queue.drain_input();
+    assert(queue.active(fresh) and queue.needs_frame());
+    queue.set_visible(fresh, false);
+    assert(not queue.needs_frame());
+    queue.unmount(fresh);
+    assert(log == 12u64 and pool.active_slots() == 0usize);
+}

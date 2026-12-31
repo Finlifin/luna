@@ -1,0 +1,37 @@
+use dsl.{UiChildren, UiNode}
+use std.prelude.*;
+
+-- Saturate at the last full page, including after model shrinkage.
+pub struct VirtualWindow {
+    pub first: usize,
+    pub total: usize,
+    pub rows: usize,
+}
+
+derive Clone, Copy, Eq, Debug for VirtualWindow;
+
+impl VirtualWindow {
+    pub fn new(total: usize, rows: usize, first: usize) -> Self =
+        VirtualWindow { first: first.min(total.saturating_sub(rows)), total: total, rows: rows }
+
+    pub fn end(*self) -> usize = self.first.*.saturating_add(self.rows.*).min(self.total.*);
+
+    pub fn reveal(*self, index: usize) {
+        let last = index.min(self.total.*.saturating_sub(1usize));
+        let first = last.saturating_add(1usize).saturating_sub(self.rows.*);
+        self.first.* = self.first.*.min(last).max(first).min(self.total.*.saturating_sub(self.rows.*));
+    }
+
+    pub fn items(*self, build: %c fn(usize) -> UiNode) -> UiChildren
+    where
+        c: Type.vars.Closure,
+        requires repeatable(build),
+    {
+        let end = self.end();
+        var children = UiChildren.with_capacity(end.saturating_sub(self.first.*));
+        for index in self.first.*..end {
+            children.push(build(index));
+        }
+        children
+    }
+}

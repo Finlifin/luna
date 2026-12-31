@@ -1,0 +1,71 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_input.{Event, Key}
+use runtime.{CoroutineStep, WidgetEvent, pull_event, widget_wait}
+
+pub struct Gesture {
+    pub active: bool = false,
+    pub pressed: bool = false,
+    pub released: bool = false,
+    pub origin_x: usize = 0usize,
+    pub origin_y: usize = 0usize,
+    pub x: usize = 0usize,
+    pub y: usize = 0usize,
+    pub button: usize = 0usize,
+}
+
+impl Gesture {
+    pub pure fn new() -> Self = Gesture {}
+
+    fn capture(*self, event: Event) {
+        self.origin_x.* = event.x;
+        self.origin_y.* = event.y;
+        self.x.* = event.x;
+        self.y.* = event.y;
+        self.button.* = event.button;
+        self.active.* = true;
+        self.pressed.* = true;
+    }
+}
+
+pub fn gesture_controller(state: *Gesture) -> #widget_wait CoroutineStep {
+    while true {
+        let message = pull_event()#;
+        state.pressed.* = false;
+        state.released.* = false;
+        if message matches .unmount {
+            state.active.* = false;
+            return CoroutineStep.done;
+        }
+        let .input(event) = message else { continue; }
+        continue while event.key != Key.click;
+        state.capture(event);
+        while true {
+            let next = pull_event()#;
+            state.pressed.* = false;
+            if next matches .unmount {
+                state.active.* = false;
+                return CoroutineStep.done;
+            }
+            break while next matches .focus(false);
+            let .input(sample) = next else { continue; }
+            break while sample.key == Key.escape or sample.key == Key.focus_out;
+            -- A terminal can lose the previous release during a resize or
+            -- detachment. A fresh down starts a fresh capture immediately.
+            if sample.key == Key.click {
+                state.capture(sample);
+                continue;
+            }
+            continue while sample.button != state.button.*;
+            continue while sample.key != Key.drag and sample.key != Key.release;
+            state.x.* = sample.x;
+            state.y.* = sample.y;
+            if sample.key == Key.release {
+                state.released.* = true;
+                break;
+            }
+        }
+        state.active.* = false;
+    }
+    CoroutineStep.done
+}

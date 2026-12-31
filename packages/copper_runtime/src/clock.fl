@@ -1,0 +1,295 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+
+-- Adapted from Silver’s reactive mask and spring integrator.
+pub struct DirtyMask {
+    bits: u64,
+}
+
+derive Clone, Copy, Eq, Debug for DirtyMask;
+
+impl DirtyMask {
+    pub pure fn empty() -> Self {
+        DirtyMask { bits: 0u64 }
+    }
+
+    pub fn merge(*self, other: DirtyMask) {
+        self.bits.* = builtin.math.bit_or(self.bits.*, other.bits);
+    }
+
+    pub fn mark(*self, slot: u8) {
+        if slot >= 64u8 {
+            builtin.control.runtime_abort();
+        }
+        let shift = slot.as(u32);
+        let bit = (1u64).wrapping_shl(shift);
+        self.bits.* = builtin.math.bit_or(self.bits.*, bit);
+    }
+
+    pub fn has(*self, slot: u8) -> bool {
+        if slot >= 64u8 {
+            builtin.control.runtime_abort();
+        }
+        let shift = slot.as(u32);
+        let bit = (1u64).wrapping_shl(shift);
+        builtin.math.bit_and(self.bits.*, bit) != 0u64
+    }
+
+    pub fn any_dirty(*self) -> bool {
+        self.bits.* != 0u64
+    }
+
+    pub fn clear(*self) {
+        self.bits.* = 0u64;
+    }
+}
+
+{-
+    Stack-local reactive state cell linked to a `DirtyMask` slot.
+    Multiple writes within the same frame coalesce to a single bit flip,
+    triggering at most ONE layout + render pass per VSync!
+-}
+pub struct State
+where
+    T: Type,
+    requires T :- Copy + Eq,
+{
+    value: T,
+    dirty_slot: u8,
+    writes: u64,
+}
+
+impl State<T>
+where
+    T: Type,
+    requires T :- Copy + Eq,
+{
+    pub fn new(initial: T, dirty_slot: u8) -> &initial Self {
+        State<T> { value: initial, dirty_slot: dirty_slot, writes: 0u64 }
+    }
+
+    pub fn read(*self) -> T {
+        self.value.*
+    }
+
+    pub fn set(*self, next: T, mask: *DirtyMask) -> bool
+    where
+        outcomes modify(self, mask) and connect(next'cell, self) and kill(self.value) and read(.heap) and write(.heap) and system(),
+    {
+        if self.value.* != next {
+            self.value.* = next;
+            self.writes.* = self.writes.* + 1u64;
+            mask.mark(self.dirty_slot.*);
+            return true;
+        }
+        false
+    }
+
+    pub fn write_count(*self) -> u64 {
+        self.writes.*
+    }
+}
+
+pub struct FrameTick {
+    dt_secs: f32,
+    frame_index: u64,
+    timestamp_ns: u64,
+}
+
+derive Clone, Copy, Debug for FrameTick;
+
+impl FrameTick {
+    pub pure fn new(dt_secs: f32, frame_index: u64, timestamp_ns: u64) -> Self {
+        FrameTick { dt_secs: dt_secs, frame_index: frame_index, timestamp_ns: timestamp_ns }
+    }
+
+    pub pure fn dt_secs(self) -> f32 {
+        self.dt_secs
+    }
+
+    pub pure fn frame_index(self) -> u64 {
+        self.frame_index
+    }
+
+    pub pure fn timestamp_ns(self) -> u64 {
+        self.timestamp_ns
+    }
+}
+
+pub struct SpringState {
+    pos: f32,
+    vel: f32,
+}
+
+derive Clone, Copy, Debug for SpringState;
+
+impl SpringState {
+    pub pure fn new(pos: f32, vel: f32) -> Self {
+        SpringState { pos: pos, vel: vel }
+    }
+
+    pub pure fn at_rest(pos: f32) -> Self {
+        SpringState { pos: pos, vel: 0.0f32 }
+    }
+
+    pub pure fn pos(self) -> f32 {
+        self.pos
+    }
+
+    pub pure fn vel(self) -> f32 {
+        self.vel
+    }
+
+    -- Integrate elapsed frame time in bounded steps. A slow frame must
+    -- not amplify the spring or discard all time beyond the first step.
+    -- Limit catch-up after a long pause to avoid unbounded work.
+    pub fn advance(*self, target: f32, stiffness: f32, damping: f32, elapsed: f32) -> bool {
+        var remaining = f32_clamp(elapsed, 0.0f32, 0.125f32);
+        while remaining > 0.0000001f32 {
+            let dt = f32_clamp(remaining, 0.0f32, 0.008333333f32);
+            if not self.step(target, stiffness, damping, dt) {
+                return false;
+            }
+            remaining -= dt;
+        }
+        self.pos.* != target or self.vel.* != 0.0f32
+    }
+
+    {-
+        Advance one semi-implicit Euler spring integration step.
+        Returns `true` while still animating, `false` once settled at `target`.
+    -}
+    pub fn step(*self, target: f32, stiffness: f32, damping: f32, dt_secs: f32) -> bool {
+        let dt = f32_clamp(dt_secs, 0.0001f32, 0.0333f32);
+        let force = (target - self.pos.*) * stiffness - self.vel.* * damping;
+        let next_vel = self.vel.* + force * dt;
+        let next_pos = self.pos.* + next_vel * dt;
+        if f32_abs(target - next_pos) < 0.001f32 and f32_abs(next_vel) < 0.001f32 {
+            self.pos.* = target;
+            self.vel.* = 0.0f32;
+            false
+        } else {
+            self.pos.* = next_pos;
+            self.vel.* = next_vel;
+            true
+        }
+    }
+}
+
+pure fn f32_min(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+pure fn f32_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+pure fn f32_abs(x: f32) -> f32 {
+    if x < 0.0f32 { 0.0f32 - x } else { x }
+}
+
+pure fn f32_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    f32_min(f32_max(x, lo), hi)
+}
+
+-- Deadlines use the same monotonic millisecond origin as the poll loop.
+-- One deadline per signal, plus an independently interruptible animation.
+struct Animation {
+    start: u64,
+    finish: u64,
+    next: u64,
+    bit: u8,
+}
+
+derive Clone, Copy for Animation;
+
+pub struct FrameClock {
+    dirty: DirtyMask,
+    deadlines: Array<?u64, 64usize>,
+    animation: ?Animation,
+}
+
+impl FrameClock {
+    pub fn new() -> Self {
+        FrameClock {
+            dirty: DirtyMask.empty(),
+            deadlines: Array<?u64, 64usize>.from_repeat(null),
+            animation: null,
+        }
+    }
+
+    pub fn invalidate(*self, bit: u8) {
+        self.dirty.mark(bit);
+    }
+
+    pub fn publish(*self, mask: DirtyMask) {
+        self.dirty.merge(mask);
+    }
+
+    pub fn debounce(*self, now_ms: u64, delay_ms: u64, bit: u8) {
+        self.deadlines[bit.as(usize)].* = now_ms.saturating_add(delay_ms);
+    }
+
+    pub fn cancel(*self, bit: u8) {
+        self.deadlines[bit.as(usize)].* = null;
+        if self.animation.* is anim? do {
+            if anim.bit == bit {
+                self.animation.* = null;
+            }
+        }
+    }
+
+    pub fn animate(*self, now_ms: u64, duration_ms: u64, bit: u8) {
+        self.invalidate(bit);
+        self.animation.* = Animation {
+            start: now_ms,
+            finish: now_ms.saturating_add(duration_ms),
+            next: now_ms,
+            bit: bit,
+        }
+    }
+
+    pub fn progress(*self, now_ms: u64) -> f32 {
+        let a? = self.animation.* else { return 1.0f32; }
+        return 1.0f32 while now_ms >= a.finish;
+        now_ms.saturating_sub(a.start).as(f32) / (a.finish - a.start).as(f32)
+    }
+
+    -- A negative maximum means an unlimited poll when nothing is scheduled.
+    pub fn timeout_ms(*self, now_ms: u64, maximum: i32) -> i32 {
+        return 0i32 while self.dirty.any_dirty();
+        var deadline: ?u64 = null;
+        if self.animation.* is a? do {
+            deadline = a.next;
+        }
+        for i in 0usize..64usize {
+            let due? = self.deadlines[i].* else { continue; }
+            deadline = deadline.unwrap_or(due).min(due);
+        }
+        let until? = deadline else { return maximum; }
+        let delay = until.saturating_sub(now_ms).min(2147483647u64).as(i32);
+        if maximum < 0i32 { delay } else { maximum.min(delay) }
+    }
+
+    pub fn take(*self, now_ms: u64) -> DirtyMask {
+        var mask = self.dirty.*;
+        self.dirty.clear();
+        for i in 0usize..64usize {
+            let due? = self.deadlines[i].* else { continue; }
+            continue while due > now_ms;
+            self.deadlines[i].* = null;
+            mask.mark(i.as(u8));
+        }
+        let anim? = self.animation.* else { return mask; }
+        return mask while now_ms < anim.next;
+        mask.mark(anim.bit);
+        if now_ms >= anim.finish {
+            self.animation.* = null;
+        } else {
+            var next = anim;
+            next.next = now_ms.saturating_add(16u64).min(anim.finish);
+            self.animation.* = next;
+        }
+        mask
+    }
+}

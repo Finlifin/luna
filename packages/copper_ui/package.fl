@@ -1,0 +1,16 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "copper_ui",
+    version: "0.1.0",
+    license: "MPL-2.0",
+    authors: ["Finlifin"],
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Copper terminal components, cell layout and retained semantic input routing",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        copper_surface: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../copper_surface" },
+        copper_input: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../copper_input" },
+        silver_i18n: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_i18n" },
+    },
+}

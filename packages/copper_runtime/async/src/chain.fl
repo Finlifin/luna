@@ -1,0 +1,90 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+
+-- Terminal controls race input against owned tasks in the same async scope.
+-- Cancellation joins the losing subtree before the caller can start a successor.
+use async_rt.{ChannelErr, Either, Receiver, Sender, await_first, channel, sleep_ns}
+use builtin.{AsyncHandle, AsyncRuntimeOps}
+use copper_runtime.{SpringState, WidgetEvent}
+
+pub effect render_dirty(value: f32);
+async effect read_next() -> WidgetEvent;
+async effect delay(ns: u64);
+
+pub struct ControlChain {
+    tx: Sender<WidgetEvent>,
+    rx: Receiver<WidgetEvent>,
+}
+
+impl ControlChain {
+    pub fn new(capacity: usize) -> Self {
+        let (tx, rx) = channel<WidgetEvent>(capacity);
+        ControlChain { tx: tx, rx: rx }
+    }
+
+    pub fn post(*self, event: WidgetEvent) -> !ChannelErr void {
+        self.tx.try_send(event)
+    }
+
+    pub fn next(*self) -> #AsyncRuntimeOps WidgetEvent {
+        self.rx.recv()# match {
+            event! => event,
+            error _ => WidgetEvent.unmount,
+        }
+    }
+
+    pub fn interrupt(*self, work: AsyncHandle<T>) -> #AsyncRuntimeOps Either<T, WidgetEvent> where T {
+        do {
+            let pending = read_next()#;
+            await_first<T, WidgetEvent>(work, pending)#
+        }# {
+            async read_next() => self.next()#,
+        }
+    }
+
+    -- Each race owns its own timer. The component remains the sole writer
+    -- of the spring, even when a timer and input become ready together.
+    pub fn wait_for(*self, delay_ns: u64) -> #AsyncRuntimeOps ?WidgetEvent {
+        let result = do {
+            let alarm = delay(delay_ns)#;
+            self.interrupt<void>(alarm)#
+        }# {
+            async delay(ns) => sleep_ns(ns)#,
+        }
+        result match {
+            .left(_) => null,
+            .right(event) => event,
+        }
+    }
+
+    -- Return the last action once the stream has been quiet for delay_ns.
+    -- Non-action messages interrupt immediately, including unmount.
+    pub fn debounced(*self, delay_ns: u64) -> #AsyncRuntimeOps WidgetEvent {
+        var current = self.next()#;
+        while current matches .action(_) {
+            let next? = self.wait_for(delay_ns)# else { break; }
+            current = next;
+        }
+        current
+    }
+
+    -- The spring survives interruptions so a reversal keeps the current velocity.
+    -- Rendering is emitted only when a spring step ran. No idle frame task remains.
+    pub fn spring(
+        *self,
+        state: *SpringState,
+        target: f32,
+        .stiffness: f32 = 260.0f32,
+        .damping: f32 = 24.0f32,
+    ) -> #[AsyncRuntimeOps, render_dirty] ?WidgetEvent {
+        while true {
+            if self.wait_for(16000000u64)# is message? do {
+                return message;
+            }
+            let moving = state.advance(target, stiffness, damping, 0.016f32);
+            render_dirty(state.pos())#;
+            break while not moving;
+        }
+        null
+    }
+}

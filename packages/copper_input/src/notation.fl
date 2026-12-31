@@ -38,6 +38,14 @@ fn bracket(input: str, start: u64) -> ?Tuple<Event, u64> {
     var end = start;
     while end < input.byte_length() and end - start < 48u64 {
         let b = input.byte(end).unwrap();
+        -- In <M-<> and <C-M->> the key itself precedes the delimiter.
+        -- Let named validate the entire modifier chain before consuming it.
+        if (b == 60u8 or b == 62u8) and end > start and input.byte(end - 1u64) == 45u8 and input.byte(end + 1u64) == 62u8 {
+            let candidate? = input.slice(start, end + 1u64) else { return null; }
+            if named(candidate) is stroke? do {
+                return (stroke, end + 2u64);
+            }
+        }
         return null while b == 60u8;
         if b == 62u8 {
             let body? = input.slice(start, end) else { return null; }

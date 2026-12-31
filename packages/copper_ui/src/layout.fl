@@ -1,0 +1,125 @@
+-- Layout is in terminal cells. Measure and arrange are linear in the
+-- materialized nodes, including only the visible rows of virtual lists.
+use copper_surface.{Rect, width}
+use dsl.{Props, Role, UiNode}
+use std.prelude.*;
+
+fn padding(p: Props) -> usize = p.padding.saturating_add(if p.border { 1usize } else { 0usize });
+
+fn span(unit: usize, count: usize, gap: usize) -> usize = unit.saturating_mul(count).saturating_add(gap.saturating_mul(count.saturating_sub(1usize)));
+
+fn grid_rows(n: usize, columns: usize) -> usize = if n == 0usize { 0usize } else { 1usize + (n - 1usize) / columns }
+
+fn measure(node: *UiNode) {
+    let p = node.props.*;
+    let role = node.role.*;
+    let n = node.child_count();
+    var w = width(node.text());
+    var h = if role == .label or role == .button or role == .progress { 1usize } else { 0usize }
+    for i in 0usize..n {
+        let child = node.child_at(i);
+        measure(child);
+        let cw = child.natural_w.*;
+        let ch = child.natural_h.*;
+        if role == .row {
+            w = w.saturating_add(cw);
+        } else {
+            w = w.max(cw);
+        }
+        if role == .column or role == .panel {
+            h = h.saturating_add(ch);
+        } else {
+            h = h.max(ch);
+        }
+    }
+    let gaps = p.gap.saturating_mul(n.saturating_sub(1usize));
+    role match {
+        .grid => {
+            let cols = p.columns.max(1usize);
+            w = span(w, cols, p.gap);
+            h = span(h, grid_rows(n, cols), p.gap);
+        },
+        .row => w = w.saturating_add(gaps),
+        .column or .panel => h = h.saturating_add(gaps),
+        _ => {},
+    }
+    let rim = padding(p).saturating_mul(2usize);
+    node.natural_w.* = p.width.unwrap_or(w.saturating_add(rim));
+    node.natural_h.* = p.height.unwrap_or(h.saturating_add(rim));
+}
+
+fn cell(index: usize, count: usize, available: usize, gap: usize) -> Tuple<usize, usize> {
+    let usable = available.saturating_sub(gap.saturating_mul(count - 1usize));
+    let base = usable / count;
+    let extra = usable % count;
+    let offset = index.saturating_mul(base.saturating_add(gap)).saturating_add(index.min(extra)).min(available);
+    (offset, if index < extra { base + 1usize } else { base })
+}
+
+fn grid_cell(area: Rect, p: Props, i: usize, n: usize) -> Rect {
+    let cols = p.columns.max(1usize);
+    let (x, w) = cell(i % cols, cols, area.w, p.gap);
+    let (y, h) = cell(i / cols, grid_rows(n, cols), area.h, p.gap);
+    Rect.new(area.x + x, area.y + y, w, h)
+}
+
+fn layer(area: Rect, child: *UiNode) -> Rect {
+    let pos? = child.placement.* else { return area; }
+    Rect.new(area.x.saturating_add(pos.x), area.y.saturating_add(pos.y), pos.w, pos.h).intersect(area)
+}
+
+fn basis(child: *UiNode, row: bool) -> usize {
+    if row {
+        child.props.width.*.unwrap_or(if child.props.grow.* > 0usize { 0usize } else { child.natural_w.* })
+    } else {
+        child.props.height.*.unwrap_or(if child.props.grow.* > 0usize { 0usize } else { child.natural_h.* })
+    }
+}
+
+-- Fixed-size children reserve cells before remaining space is divided.
+-- Carry remainders forward so equal-weight children fill the whole track.
+struct Flex {
+    area: Rect,
+    row: bool,
+    gap: usize,
+    space: usize,
+    weight: u128,
+    cursor: usize,
+}
+
+impl Flex {
+    fn new(node: *UiNode, area: Rect) -> Self {
+        let row = node.role.* == .row;
+        let gap = node.props.gap.*;
+        let n = node.child_count();
+        let extent = if row { area.w } else { area.h }
+        var space = extent.saturating_sub(gap.saturating_mul(n.saturating_sub(1usize)));
+        var weight = 0u128;
+        for i in 0usize..n {
+            let child = node.child_at(i);
+            space = space.saturating_sub(basis(child, row));
+            weight += child.props.grow.*.as(u128);
+        }
+        Flex { area: area, row: row, gap: gap, space: space, weight: weight, cursor: 0usize }
+    }
+
+    fn next(*self, child: *UiNode) -> Rect {
+        let area = self.area.*;
+        let row = self.row.*;
+        let limit = if row { area.w } else { area.h }
+        let offset = self.cursor.*;
+        let grow = child.props.grow.*.as(u128);
+        let extra = if grow == 0u128 { 0usize } else { (self.space.*.as(u128) * grow / self.weight.*).as(usize) }
+        self.space.* -= extra;
+        self.weight.* -= grow;
+        let length = basis(child, row).saturating_add(extra).min(limit - offset);
+        self.cursor.* = (offset + length).saturating_add(self.gap.*).min(limit);
+        if row {
+            let h = child.props.height.*.unwrap_or(area.h).min(area.h);
+            Rect.new(area.x + offset, area.y, length, h)
+        } else {
+            let w = child.props.width.*.unwrap_or(area.w).min(area.w);
+            Rect.new(area.x, area.y + offset, w, length)
+        }
+    }
+}
