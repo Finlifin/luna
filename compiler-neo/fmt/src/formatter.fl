@@ -77,7 +77,9 @@ fn render(
     var layout =
         Layout<A, alloc>.new(source, snapshot.marks.as_slice(), snapshot.trivia.as_slice(), lines, style);
     layout.run()!;
-    layout.lines.output
+    var out = String<.A = A, .allocator = alloc>.new();
+    out.push_str(layout.lines.output.as_str())!;
+    out
 }
 
 impl FormatOutput<.A = A, .allocator = alloc> where use std.mem.alloc_binding {

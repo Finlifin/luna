@@ -573,6 +573,11 @@ impl:drops Writer {
             .field(p) or .anon_field(p) => p.base,
             _ => return error LlvmBackendErr.VerificationFailed,
         }
+        let is_addr = source matches .address_of(_);
+        let proj_index: ?usize = source match {
+            .field(p) or .anon_field(p) => p.index.as(usize),
+            _ => null,
+        }
         let view = IirInstView<.unit = u> { id: base }
         let .local(slot) = view else { return error LlvmBackendErr.VerificationFailed; }
         let index = guards.first.* + guards.slots.len();
@@ -580,21 +585,18 @@ impl:drops Writer {
         guards.slots.push(slot.index());
         let offset = index.as(u32) * WORD_BYTES;
         let ptr = self.ir.load(.pointer, self.ir.at_offset(addr_of(guards.record.*), offset));
-        return ptr while source matches .address_of(_);
+        return ptr while is_addr;
         let value = self.ir.load(self.frame.kind(base)!, addr_of(ptr));
-        source match {
-            .local(_) => value,
-            .field(p)
-            or .anon_field(p) =>
-                self
-                    .project_value(
-                        value,
-                        self.frame.core(base)!,
-                        p.index.as(usize),
-                        self.frame.kind(arg)!,
-                    )!,
-            _ => return error LlvmBackendErr.VerificationFailed,
+        if proj_index is field_idx? do {
+            return self
+                .project_value(
+                    value,
+                    self.frame.core(base)!,
+                    field_idx,
+                    self.frame.kind(arg)!,
+                )!;
         }
+        value
     }
 
     fn invoke_dynamic_drop(*self, target: Operand, done: cf_builder.BlockRef) -> !LlvmBackendErr void {

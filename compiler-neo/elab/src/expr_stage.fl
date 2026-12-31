@@ -2373,11 +2373,11 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         proof: luna_body_ir.BodyWitnessRecord,
         requested: ?DeclId,
     ) -> !ElabErr WitnessIdx {
-        let source = self.source.*;
         let caller = self.caller.*;
         let subject = self.caller.*.captured_type(self.witness.*, proof.subject)!;
         return error ElabErr.InvalidType while subject == proof.subject and requested.is_some();
         let method = ExprId.new(self.extra(call.arguments.start_usize())!).ok_or(ElabErr.InvalidCall)!;
+        let source = self.source.*;
         let view = BodyExprView<.body = source> { id: method }
         let .call(
             .method { member: original, iface, subject: abstract, interface_arguments, method_arguments },

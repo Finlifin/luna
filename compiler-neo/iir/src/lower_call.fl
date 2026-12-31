@@ -361,16 +361,21 @@ impl:calls Lower {
         var delivered = Vec<ExprId>.new();
         var carried = Vec<luna_pool.RuntimeAtom>.new();
 
-        if reference is .call(.function { arguments, ... }) do {
+        let ref_body = self.body.*;
+        let reference2 = BodyExprView<.body = ref_body> { id: callee }
+        let frozen = reference2 match {
+            .call(.function { decl: _, arguments }) => arguments.runtime,
+            _ => RuntimeEnvId.empty,
+        }
+        let fn_decl: ?DeclId = reference2 match {
+            .constant(.function(decl)) or .call(.function { decl, ... }) => decl,
+            _ => null,
+        }
+        if reference2 is .call(.function { arguments, ... }) do {
             carried = self.carried_atoms(arguments)!;
         }
 
         if op == RawIirOp.call_direct {
-            let frozen = reference match {
-                .call(.function { decl: _, arguments }) => arguments.runtime,
-                _ => RuntimeEnvId.empty,
-            }
-
             runtime = self.runtime_arguments(f, env, frozen, carried.ref, delivered.ref)!;
         } else {
             for i in env.start_usize()..env.end_usize() {
@@ -378,7 +383,7 @@ impl:calls Lower {
             }
         }
 
-        let omit = if reference is .constant(.function(decl)) or .call(.function { decl, ... }) do {
+        let omit = if fn_decl is decl? do {
             self.static_positions(decl)!
         } else {
             ExtraSlice.EMPTY

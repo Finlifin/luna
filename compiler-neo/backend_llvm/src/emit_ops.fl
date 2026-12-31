@@ -64,7 +64,8 @@ impl:ops Writer {
                 let base = self.address(b.left)!;
                 let desc = self.frame.module.*.nominal(core).ok_or(LlvmBackendErr.UnsupportedIirOp)!;
                 if desc.kind == .product {
-                    let index = IirInstView<.unit = unit> { id: b.right }
+                    let cur_unit = self.frame.unit.*;
+                    let index = IirInstView<.unit = cur_unit> { id: b.right }
                     let .lit_u64(at) = index else { return error LlvmBackendErr.VerificationFailed; }
                     if self.frame.field_byte_offset(core, at.as(usize))! is byte_off? do {
                         return emit_fn.pointer(self.ir.at_offset_u64(addr_of(base), byte_off));
