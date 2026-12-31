@@ -1,0 +1,271 @@
+use ansi.{csi, position, set_style}
+use clusters.cluster;
+use geometry.{Rect, Style}
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
+use std.prelude.*;
+
+-- A lead has one or two columns. Only a double-width lead may be
+-- followed by a continuation. Multi-scalar tails share a frame arena.
+enum Span {
+    single,
+    wide,
+    continuation,
+}
+
+derive Clone, Copy, Eq for Span;
+
+struct Cell {
+    style: Style,
+    head: char = ' ',
+    span: Span = .single,
+    start: u64 = 0u64,
+    end: u64 = 0u64,
+}
+
+derive Clone, Copy for Cell;
+
+pub struct Screen where use std.mem.alloc_params {
+    cols: usize,
+    rows: usize,
+    cells: Vec<Cell, .A = A, .allocator = allocator>,
+    tails: String<.A = A, .allocator = allocator>,
+}
+
+impl Screen<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
+    pub fn try_new(w: usize, h: usize, base: Style) -> !AllocErr Self {
+        let size? = w.checked_mul(h) else { return error AllocErr.InvalidLayout; }
+        var cells = Vec<Cell, .A = A, .allocator = alloc>.try_with_capacity(size)!;
+        for _ in 0usize..size {
+            cells.try_push(Cell { style: base })!;
+        }
+        Self { cols: w, rows: h, cells: cells, tails: String<.A = A, .allocator = alloc>.new() }
+    }
+
+    pub fn new(w: usize, h: usize, base: Style) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(w, h, base))
+    }
+
+    pub fn width(*self) -> usize
+    where
+        outcomes read(self) = self.cols.*;
+    pub fn height(*self) -> usize
+    where
+        outcomes read(self) = self.rows.*;
+
+    pub fn style_at(*self, x: usize, y: usize) -> ?Style
+    where
+        outcomes read(self, self.cells.buffer())
+    {
+        return null while x >= self.width() or y >= self.height();
+        self.cells[y * self.width() + x].*.style
+    }
+
+    pub spec fn paint_effect(*self) -> MemoryEffect {
+        std.mem.realloc_effect(self, self.tails.buffer(), alloc) and kill(self.tails.live_view())
+    }
+
+    pub fn clear(*self, base: Style)
+    where
+        outcomes self.paint_effect()
+    {
+        self.tails.clear();
+        for i in 0usize..self.cells.len() {
+            self.cells[i].* = Cell { style: base }
+        }
+    }
+
+    -- Break a double-width cluster only where the write crosses its interior.
+    fn split_at(*self, i: usize) {
+        return while i >= self.cells.len();
+        let cell = self.cells[i].*;
+        return while cell.span != .continuation;
+        self.cells[i - 1usize].* = Cell { style: cell.style }
+        self.cells[i].* = Cell { style: cell.style }
+    }
+
+    fn put(*self, i: usize, cell: Cell) {
+        self.split_at(i);
+        if cell.span == .wide {
+            self.split_at(i + 2usize);
+            self.cells[i + 1usize].* = Cell { style: cell.style, span: .continuation }
+        } else {
+            self.split_at(i + 1usize);
+        }
+        self.cells[i].* = cell;
+    }
+
+    pub fn fill(*self, rect: Rect, style: Style) {
+        let area = rect.intersect(Rect.new(0usize, 0usize, self.width(), self.height()));
+        return while area.is_empty();
+        for y in area.y..area.bottom() {
+            let start = y * self.width() + area.x;
+            self.split_at(start);
+            self.split_at(start + area.w);
+            for offset in 0usize..area.w {
+                self.cells[start + offset].* = Cell { style: style }
+            }
+        }
+    }
+
+    pub fn border(*self, rect: Rect, style: Style) {
+        let area = rect.intersect(Rect.new(0usize, 0usize, self.width(), self.height()));
+        return while area.is_empty();
+        let right = rect.right() - 1usize;
+        let bottom = rect.bottom() - 1usize;
+        for y in area.y..area.bottom() {
+            let start = y * self.width();
+            if y == rect.y or y == bottom {
+                for x in area.x..area.right() {
+                    let head = when {
+                        rect.h == 1usize => '─',
+                        rect.w == 1usize => '│',
+                        x == rect.x => if y == rect.y { '┌' } else { '└' },
+                        x == right => if y == rect.y { '┐' } else { '┘' },
+                        else => '─',
+                    }
+                    self.put(start + x, Cell { head: head, style: style });
+                }
+            } else {
+                self.put(start + rect.x, Cell { head: '│', style: style });
+                if right < area.right() and right > rect.x {
+                    self.put(start + right, Cell { head: '│', style: style });
+                }
+            }
+        }
+    }
+
+    pub fn text(*self, x: usize, y: usize, limit: usize, text: str, style: Style) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.paint_effect() and read(text)
+    {
+        deliver_alloc<alloc>(self.try_text(x, y, limit, text, style))
+    }
+
+    pub fn try_text(*self, x: usize, y: usize, limit: usize, text: str, style: Style) -> !AllocErr void
+    where
+        outcomes self.paint_effect() and read(text)
+    {
+        return while y >= self.height() or x >= self.width();
+        let n = limit.min(self.width() - x);
+        let start = y * self.width() + x;
+        var at = 0u64;
+        var col = 0usize;
+        while at < text.byte_length() and col < n {
+            let item = cluster(text, at, col);
+            if item.head == ' ' and item.tail == item.end {
+                for offset in 0usize..item.span.min(n - col) {
+                    self.put(start + col + offset, Cell { style: style });
+                }
+            } else {
+                break while item.span > n - col;
+                var cell = Cell { style: style, head: item.head }
+                if item.span == 2usize {
+                    cell.span = .wide;
+                }
+                if item.tail != item.end {
+                    cell.start = self.tails.len().as(u64);
+                    self.tails.try_push_str(text.slice(item.tail, item.end).unwrap())!;
+                    cell.end = self.tails.len().as(u64);
+                }
+                self.put(start + col, cell);
+            }
+            at = item.end;
+            col += item.span;
+        }
+    }
+
+    fn write_cell(*self, out: *String<.A = B, .allocator = b>, cell: Cell) -> !AllocErr void
+    where
+        use std.mem.alloc_binding as { A = B, alloc = b },
+        outcomes read(self, self.tails.buffer()) and out.grow_effect(b),
+    {
+        out.try_push_char(cell.head)!;
+        if cell.start != cell.end {
+            out.try_push_str(self.tails.as_str().slice(cell.start, cell.end).unwrap())!;
+        }
+    }
+
+    pub fn plain(*self) -> !DecideAllocErr(alloc) String<.A = A, .allocator = alloc> {
+        var out = String<.A = A, .allocator = alloc>.with_capacity(self.cells.len())!;
+        deliver_alloc<alloc>(self.try_plain_into(out.ref))!;
+        out
+    }
+
+    pub fn try_plain_into(*self, out: *String<.A = B, .allocator = b>) -> !AllocErr void
+    where
+        use std.mem.alloc_binding as { A = B, alloc = b },
+        outcomes read(self, self.cells.buffer(), self.tails.buffer()) and out.grow_effect(b),
+    {
+        return while self.cells.is_empty();
+        for y in 0usize..self.height() {
+            if y != 0usize {
+                out.try_push_char('\n')!;
+            }
+            for x in 0usize..self.width() {
+                let cell = self.cells[y * self.width() + x].*;
+                if cell.span != .continuation {
+                    self.write_cell(out, cell)!;
+                }
+            }
+        }
+    }
+
+    fn unchanged(*self, i: usize, cell: Cell, previous: ?*Self) -> bool {
+        let prev? = previous else { return false; }
+        let old = prev.cells[i].*;
+        return false while cell.head != old.head or cell.span != old.span or cell.style != old.style;
+        return false while cell.end - cell.start != old.end - old.start;
+        return true while cell.end == cell.start;
+        self.tails.as_str().slice(cell.start, cell.end).unwrap() == prev.tails.as_str().slice(old.start, old.end).unwrap()
+    }
+
+    pub fn ansi(*self, previous: ?*Self) -> !DecideAllocErr(alloc) String<.A = A, .allocator = alloc> {
+        var out = String<.A = A, .allocator = alloc>.new();
+        deliver_alloc<alloc>(self.try_ansi_into(previous, out.ref))!;
+        out
+    }
+
+    pub fn try_ansi_into(*self, previous: ?*Self, out: *String<.A = B, .allocator = b>) -> !AllocErr void
+    where
+        use std.mem.alloc_binding as { A = B, alloc = b },
+        outcomes read(self, previous, self.cells.buffer(), self.tails.buffer()) and out.grow_effect(b),
+    {
+        var prev = previous;
+        if previous is old? do {
+            if old.width() != self.width() or old.height() != self.height() {
+                prev = null;
+                csi(out)!;
+                out.try_push_str("0m")!;
+                csi(out)!;
+                out.try_push_str("2J")!;
+            }
+        }
+        return while self.cells.is_empty();
+        var current: ?Style = null;
+        for y in 0usize..self.height() {
+            var positioned = false;
+            for x in 0usize..self.width() {
+                let i = y * self.width() + x;
+                let cell = self.cells[i].*;
+                continue while cell.span == .continuation;
+                if self.unchanged(i, cell, prev) {
+                    positioned = false;
+                    continue;
+                }
+                if not positioned {
+                    position(out, x, y)!;
+                    positioned = true;
+                }
+                if current.is_none() or current.unwrap() != cell.style {
+                    set_style(out, cell.style)!;
+                    current = cell.style;
+                }
+                self.write_cell(out, cell)!;
+            }
+        }
+        if current.is_some() {
+            csi(out)!;
+            out.try_push_str("0m")!;
+        }
+    }
+}

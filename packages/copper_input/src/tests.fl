@@ -1,0 +1,148 @@
+use decoder.Decoder;
+use event.{Event, Key, on_input}
+use notation.{chords, keys, replay}
+use std.prelude.*;
+
+fn split(input: str, at: usize) -> Vec<Event> {
+    let data = String.from_str(input);
+    var d = Decoder.new();
+    var out = Vec<Event>.new();
+    d.feed(data.as_bytes().slice(0usize, at).unwrap(), out.ref);
+    d.feed(data.as_bytes().slice(at, data.len()).unwrap(), out.ref);
+    d.finish(out.ref);
+    out
+}
+
+test text_matches_headless_at_every_split {
+    let stream = "i中🙂 a\x{18}\x{1b}x\x{1b}[1;5C\x{1b}OP\x{1b}[24~\x{1b}[Z\r\t\x{7f}\x{1b}";
+    let expected = keys("i中🙂 a<C-x><M-x><C-Right><F1><F12><S-Tab><Return><Tab><BS><Escape>");
+    assert(expected.len() == 15usize);
+    for at in 0usize..=stream.len() {
+        let got = split(stream, at);
+        assert(got.len() == expected.len());
+        for i in 0usize..got.len() {
+            assert(got[i].* == expected[i].*);
+        }
+    }
+}
+
+test lava_keymap_and_text_spaces {
+    let a = chords("<Space> f f <C-x> <C-f><C-\\><C-M-s><S-g><M-中><CR>");
+    assert(a.len() == 10usize);
+    assert(a[0usize].is_char(' ') and a[2usize].is_char('f'));
+    assert(a[3usize].control('x') and a[4usize].control('f') and a[5usize].control('\\'));
+    assert(a[6usize].ctrl.* and a[6usize].alt.* and not a[6usize].control('s'));
+    assert(a[7usize].is_char('G') and a[8usize].meta_key('中') and a[9usize].key.* == Key.enter);
+    let b = keys(" <lt><gt><body><");
+    assert(b.len() == 10usize and b[0usize].is_char(' '));
+    assert(b[1usize].is_char('<') and b[2usize].is_char('>') and b[9usize].is_char('<'));
+}
+
+test paste_is_literal_and_streamed {
+    let stream = "\x{1b}[200~水\x{1b}[A\x{03}\r\n\t\x{1b}[20\x{1b}[201~x";
+    for at in 0usize..=stream.len() {
+        let got = split(stream, at);
+        assert(got.len() == 15usize);
+        assert(got[0usize].key.* == Key.paste_start);
+        var body = String.new();
+        for i in 1usize..13usize {
+            assert(got[i].key.* == Key.text and got[i].pasted.*);
+            body.push_char(got[i].ch.*);
+        }
+        assert(body.equals_str("水\x{1b}[A\x{03}\r\n\t\x{1b}[20"));
+        assert(got[13usize].key.* == Key.paste_end and got[14usize].is_char('x'));
+    }
+}
+
+test mouse_and_focus_stream {
+    let stream = "\x{1b}[I\x{1b}[<0;1;2M\x{1b}[<52;7;9M\x{1b}[<0;7;9m\x{1b}[<64;2;3M\x{1b}[<65;2;3M\x{1b}[O";
+    for at in 0usize..=stream.len() {
+        let got = split(stream, at);
+        assert(got.len() == 7usize);
+        assert(got[0usize].key.* == Key.focus_in and got[6usize].key.* == Key.focus_out);
+        assert(got[1usize].key.* == Key.click and got[1usize].button.* == 1usize);
+        assert(got[1usize].x.* == 0usize and got[1usize].y.* == 1usize);
+        assert(got[2usize].key.* == Key.drag and got[2usize].ctrl.* and got[2usize].shift.*);
+        assert(got[2usize].x.* == 6usize and got[2usize].y.* == 8usize);
+        assert(got[3usize].key.* == Key.release);
+        assert(got[4usize].key.* == Key.wheel_up and got[5usize].key.* == Key.wheel_down);
+    }
+}
+
+test kitty_modifiers_repeat_and_release {
+    let got = split("\x{1b}[105;5u\x{1b}[97:65;2:2u\x{1b}[97;1:3u\x{1b}[27;3;120~\x{1b}中", 1usize);
+    assert(got.len() == 4usize);
+    assert(got[0usize].control('i') and got[1usize].is_char('A'));
+    assert(got[2usize].meta_key('x') and got[3usize].meta_key('中'));
+}
+
+test invalid_input_does_not_steal_next_key {
+    let got = split("\x{1b}[9999999999999Ax\x{1b}[<0;0;0My\x{1b}[55296uz", 4usize);
+    assert(got.len() == 3usize and got[0usize].is_char('x') and got[2usize].is_char('z'));
+    var bytes = [0xc0u8, 0x80u8, 0xe4u8, 65u8, 0x1bu8];
+    var d = Decoder.new();
+    var out = Vec<Event>.new();
+    d.feed(bytes.as_slice(), out.ref);
+    assert(d.pending_escape());
+    d.flush_escape(out.ref);
+    assert(not d.pending_escape());
+    assert(out.len() == 4usize and out[0usize].is_char('�') and out[1usize].is_char('�'));
+    assert(out[2usize].is_char('A') and out[3usize].key.* == Key.escape);
+}
+
+test direct_events_and_eof_are_observable_once {
+    var d = Decoder.new();
+    let buf = String.from_str("a\x{1b}[200~🙂\x{1b}[20");
+    var seen = 0usize;
+    for i in 0usize..buf.len() {
+        d.stream(buf.as_bytes().slice(i, i + 1usize).unwrap())# {
+            on_input(e) => {
+                if seen == 0usize {
+                    assert(e.is_char('a'));
+                }
+                if seen == 1usize {
+                    assert(e.key == Key.paste_start);
+                }
+                if seen == 2usize {
+                    assert(e.pasted and e.ch == '🙂');
+                }
+                seen += 1usize;
+            },
+        }
+    }
+    assert(seen == 3usize and not d.pending_escape());
+    var out = Vec<Event>.new();
+    d.flush_escape(out.ref);
+    assert(out.is_empty());
+    d.finish(out.ref);
+    d.finish(out.ref);
+    assert(out.len() == 5usize and out[4usize].key.* == Key.paste_end);
+    assert(out[0usize].pasted.* and out[0usize].ch.* == '\x{1b}' and out[3usize].ch.* == '0');
+    var letters = String.new();
+    replay("a b<Space>c", .separated_keys = true)# {
+        on_input(e) => letters.push_char(e.ch),
+    }
+    assert(letters.equals_str("ab c"));
+}
+
+test timeout_keeps_split_scalars_and_disambiguates_prefixes {
+    let data = String.from_str("\x{1b}中");
+    var d = Decoder.new();
+    var out = Vec<Event>.new();
+    d.feed(data.as_bytes().slice(0usize, 2usize).unwrap(), out.ref);
+    d.flush_escape(out.ref);
+    assert(out.is_empty());
+    d.feed(data.as_bytes().slice(2usize, data.len()).unwrap(), out.ref);
+    assert(out[0usize].meta_key('中'));
+    let prefix = String.from_str("\x{1b}[");
+    d.feed(prefix.as_bytes(), out.ref);
+    assert(d.pending_escape());
+    d.flush_escape(out.ref);
+    assert(out[1usize].meta_key('['));
+}
+
+test unsupported_reports_do_not_trigger_shortcuts {
+    let stream = "\x{1b}[<66;3;1M\x{1b}[<128;1;1M\x{1b}[200;5~\x{1b}[27~\x{1b}[uc";
+    let got = split(stream, 1usize);
+    assert(got.len() == 1usize and got[0usize].is_char('c'));
+}

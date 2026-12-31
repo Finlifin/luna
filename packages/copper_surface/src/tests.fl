@@ -1,0 +1,126 @@
+use clusters.width;
+use geometry.{Rect, Style}
+use screen.Screen;
+use std.prelude.*;
+
+test first_frame {
+    let style = Style.new(0xabcdefu32, 0x010203u32);
+    var screen = Screen.new(3usize, 2usize, style);
+    screen.text(0usize, 0usize, 3usize, "a水", style);
+    assert(screen.plain().equals_str("a水\n   "));
+    let image = screen.ansi(null);
+    assert(image.as_str().contains("[0;38;2;171;205;239;48;2;1;2;3m"));
+    assert(screen.ansi(screen.ref).is_empty());
+}
+
+test widths_and_clipping {
+    let style = Style.new(0u32, 0u32);
+    var s = Screen.new(10usize, 1usize, style);
+    assert(width("é") == 1usize and width("1️⃣") == 2usize);
+    assert(width("👩🏾‍💻") == 2usize and width("🇨🇳") == 2usize);
+    assert(width("水\tx") == 5usize);
+    s.text(1usize, 0usize, 7usize, "é👩🏾‍💻🇨🇳水X", style);
+    assert(s.plain().equals_str(" é👩🏾‍💻🇨🇳水  "));
+    s.text(9usize, 0usize, 9usize, "大", style);
+    s.text(6usize, 0usize, 1usize, "大", style);
+    assert(s.plain().equals_str(" é👩🏾‍💻🇨🇳水  "));
+    s.clear(style);
+    s.text(1usize, 0usize, 9usize, "水\tx", style);
+    assert(s.plain().equals_str(" 水  x    "));
+    assert(clusters.cluster_end("水X", 1usize) == 1usize);
+    assert(clusters.cluster_end("水X", 0usize) == 3usize);
+    assert(clusters.cluster_end("🇨🇳X", 0usize) == 8usize);
+}
+
+test split_clusters {
+    let style = Style.new(0u32, 0u32);
+    var s = Screen.new(6usize, 1usize, style);
+    s.text(0usize, 0usize, 6usize, "水水水", style);
+    s.text(1usize, 0usize, 2usize, "文", style);
+    assert(s.plain().equals_str(" 文 水"));
+    s.fill(Rect.new(2usize, 0usize, 3usize, 1usize), style);
+    assert(s.plain().equals_str("      "));
+    s.text(0usize, 0usize, 6usize, "水水水", style);
+    s.text(0usize, 0usize, 1usize, "a", style);
+    s.text(5usize, 0usize, 1usize, "b", style);
+    assert(s.plain().equals_str("a 水 b"));
+}
+
+test frame_delta {
+    let style = Style.new(0u32, 0u32);
+    var before = Screen.new(5usize, 1usize, style);
+    var after = Screen.new(5usize, 1usize, style);
+    before.text(0usize, 0usize, 5usize, "aé水b", style);
+    after.text(0usize, 0usize, 5usize, "aè水b", style);
+    let changes = after.ansi(before.ref);
+    assert(changes.as_str().contains("[1;2H") and changes.as_str().contains("è"));
+    assert(not changes.as_str().contains("水"));
+    before.text(1usize, 0usize, 1usize, "è", style);
+    assert(after.ansi(before.ref).is_empty());
+    let selected = Style { fg: 0u32, bg: 0u32, bold: true, italic: true, underline: true, reverse: true }
+    before.text(2usize, 0usize, 2usize, "水", selected);
+    assert(before.style_at(3usize, 0usize).unwrap() == selected);
+    assert(before.style_at(5usize, 0usize).is_none());
+    let attrs = before.ansi(after.ref);
+    assert(attrs.as_str().contains("[1;3H") and attrs.as_str().contains("[0;1;3;4;7;38;"));
+    var resized = Screen.new(1usize, 1usize, style);
+    assert(resized.ansi(before.ref).as_str().contains("[2J"));
+}
+
+test borders_and_bounds {
+    let style = Style.new(0u32, 0u32);
+    var s = Screen.new(4usize, 3usize, style);
+    let bounds = Rect.new(0usize, 0usize, 4usize, 3usize);
+    assert(bounds.contains(3usize, 2usize) and not bounds.contains(4usize, 0usize));
+    assert(bounds.inset(1usize) == Rect.new(1usize, 1usize, 2usize, 1usize));
+    assert(bounds.inset(usize.MAX).is_empty());
+    s.border(bounds, style);
+    s.fill(Rect.new(usize.MAX, 0usize, 3usize, 3usize), style);
+    assert(s.plain().equals_str("┌──┐\n│  │\n└──┘"));
+    s.clear(style);
+    s.border(Rect.new(1usize, 1usize, usize.MAX, usize.MAX), style);
+    assert(s.plain().equals_str("    \n ┌──\n │  "));
+    let empty = Screen.new(0usize, usize.MAX, style);
+    assert(empty.plain().is_empty() and empty.ansi(null).is_empty());
+    assert(Screen.try_new(usize.MAX, 2usize, style) matches error std.mem.AllocErr.InvalidLayout);
+}
+
+test controls_are_inert {
+    let style = Style.new(0u32, 0u32);
+    var s = Screen.new(8usize, 1usize, style);
+    var text = String.new();
+    text.push_char(char.from_u32(27u32).unwrap());
+    text.push_str("[2J");
+    text.push_char(char.from_u32(0x9bu32).unwrap());
+    text.push_str("X\nY");
+    s.text(0usize, 0usize, 8usize, text.as_str(), style);
+    assert(s.plain().equals_str(" [2J X Y"));
+}
+
+test allocator_and_reusable_output {
+    var bytes = Array<u8, 1024>.from_repeat(0u8);
+    var alloc = std.mem.FixedBufferAllocator.from_array(bytes.ref);
+    let style = Style.new(0u32, 1u32);
+    let big = Screen<.A = std.mem.FixedBufferAllocator, .allocator = alloc.ref>.new(128usize, 128usize, style);
+    assert(big matches error std.mem.AllocErr.OutOfMemory);
+    var small = Screen<.A = std.mem.FixedBufferAllocator, .allocator = alloc.ref>.new(3usize, 1usize, style)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    small.text(0usize, 0usize, 3usize, "水é", style)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let result = small.plain()! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(result.equals_str("水é"));
+    var out = String.from_str("prefix ");
+    small.try_plain_into(out.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(out.equals_str("prefix 水é"));
+    out.clear();
+    small.try_ansi_into(null, out.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(out.as_str().contains("水é"));
+}

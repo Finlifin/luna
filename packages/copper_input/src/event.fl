@@ -1,0 +1,89 @@
+pub enum Key {
+    text,
+    escape,
+    enter,
+    tab,
+    backspace,
+    delete,
+    left,
+    right,
+    up,
+    down,
+    home,
+    end,
+    page_up,
+    page_down,
+    insert,
+    function,
+    click,
+    release,
+    drag,
+    wheel_up,
+    wheel_down,
+    paste_start,
+    paste_end,
+    focus_in,
+    focus_out,
+}
+
+derive Clone, Copy, Eq, Debug for Key;
+
+pub struct Event {
+    pub key: Key,
+    pub ch: char = ' ',
+    pub ctrl: bool = false,
+    pub alt: bool = false,
+    pub shift: bool = false,
+    pub super_mod: bool = false,
+    pub x: usize = 0usize,
+    pub y: usize = 0usize,
+    pub button: usize = 0usize,
+    pub pasted: bool = false,
+}
+
+derive Clone, Copy, Eq, Debug for Event;
+
+impl Event {
+    pub fn is_char(*self, ch: char) -> bool =
+        self.key.* == Key.text and self.ch.* == ch and not self.ctrl.* and not self.alt.* and not self.pasted.* and not self.super_mod.*;
+
+    pub fn control(*self, ch: char) -> bool =
+        self.key.* == Key.text and self.ch.* == ch and self.ctrl.* and not self.alt.* and not self.pasted.* and not self.super_mod.*;
+
+    pub fn meta_key(*self, ch: char) -> bool =
+        self.key.* == Key.text and self.ch.* == ch and self.alt.* and not self.ctrl.* and not self.pasted.* and not self.super_mod.*;
+}
+
+fn modified(ev: Event) -> Event {
+    var result = ev;
+    return result while result.key != Key.text;
+    if result.ctrl or result.alt or result.super_mod {
+        result.ch = result.ch.to_ascii_lowercase();
+    } else {
+        if result.shift {
+            result.ch = result.ch.to_ascii_uppercase();
+            result.shift = false;
+        }
+    }
+    result
+}
+
+fn single(ch: char) -> Event =
+    ch match {
+        '\r' or '\n' => Event { key: .enter },
+        '\t' => Event { key: .tab },
+        '\x{1b}' => Event { key: .escape },
+        '\x{7f}' => Event { key: .backspace },
+        '\x{00}' => Event { key: .text, ch: ' ', ctrl: true },
+        _ => {
+            let cp = ch.as(u32);
+            when {
+                cp <= 26u32 => Event { key: .text, ch: char.from_u32(cp + 96u32).unwrap(), ctrl: true },
+                cp <= 31u32 => Event { key: .text, ch: char.from_u32(cp + 64u32).unwrap(), ctrl: true },
+                else => Event { key: .text, ch: ch },
+            }
+        },
+    }
+
+-- One event at a time for direct dispatch or collection in an application-owned sink.
+pub effect on_input(stroke: Event);

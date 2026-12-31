@@ -1,0 +1,222 @@
+use event.{Event, Key, modified, on_input, single}
+use sequence.Params;
+use std.prelude.*;
+use std.text.utf8.utf8_byte;
+
+enum Phase {
+    ground,
+    escape,
+    csi,
+    ss3,
+    discard,
+    paste
+}
+
+derive Clone, Copy, Eq for Phase;
+
+const ESC: u8 = 0x1bu8;
+const END_PASTE: str = "\x{1b}[201~";
+
+-- Bounded incremental state. Neither paste contents nor control strings are
+-- accumulated. UTF-8 continuations take precedence over escape recognition.
+pub struct Decoder {
+    phase: Phase = .ground,
+    params: Params = Params {},
+    prefix: u64 = 0u64,
+    remaining: u8 = 0u8,
+    scalar: u32 = 0u32,
+    minimum: u32 = 0u32,
+    meta_pending: bool = false,
+}
+
+impl Decoder {
+    pub fn new() -> Self = Decoder {}
+
+    pub fn feed(*self, bytes: Slice<u8>, out: *Vec<Event>)
+    where
+        requires separated(bytes, out.storage_view()),
+        outcomes read(bytes) and modify(self, out) and kill(out.storage_view()) and heap_effect(),
+    {
+        self.stream(bytes)# {
+            on_input(stroke) => out.push(stroke),
+        }
+    }
+
+    pub fn stream(*self, bytes: Slice<u8>) -> #on_input void
+    where
+        outcomes read(bytes) and modify(self) and system()
+    {
+        for i in 0usize..bytes.len() {
+            self.advance(bytes.get(i).unwrap())#;
+        }
+    }
+
+    pub fn pending_escape(*self) -> bool = self.phase.* != Phase.ground and self.phase.* != Phase.paste;
+
+    -- Called by the event loop after a short inter-byte timeout. A partial
+    -- paste terminator and UTF-8 scalar are deliberately retained.
+    pub fn flush_escape(*self, out: *Vec<Event>)
+    where
+        outcomes modify(self, out) and kill(out.storage_view()) and heap_effect()
+    {
+        self.timeout()# {
+            on_input(stroke) => out.push(stroke),
+        }
+    }
+
+    pub fn timeout(*self) -> #on_input void {
+        return while not self.pending_escape();
+        self.phase.* match {
+            .escape => on_input(Event { key: .escape })#,
+            .csi if self.params.len.* == 0usize => on_input(Event { key: .text, ch: '[', alt: true })#,
+            .ss3 => on_input(Event { key: .text, ch: 'o', alt: true, shift: true })#,
+            _ => {},
+        }
+        self.phase.* = .ground;
+    }
+
+    pub fn finish(*self, out: *Vec<Event>)
+    where
+        outcomes modify(self, out) and kill(out.storage_view()) and heap_effect()
+    {
+        self.eof()# {
+            on_input(stroke) => out.push(stroke),
+        }
+    }
+
+    pub fn eof(*self) -> #on_input void {
+        self.timeout()#;
+        self.truncated()#;
+        if self.phase.* == Phase.paste {
+            self.replay_prefix()#;
+            self.phase.* = .ground;
+            on_input(Event { key: .paste_end })#;
+        }
+    }
+
+    fn advance(*self, b: u8) -> #on_input void {
+        if self.remaining.* != 0u8 {
+            if utf8_byte(b) is .cont { bits } do {
+                self.scalar.* = (self.scalar.*'bitvec[0..26] ++ bits).as(u32);
+                self.remaining.* -= 1u8;
+                if self.remaining.* == 0u8 {
+                    let cp = self.scalar.*;
+                    let ch = if cp < self.minimum.* { '�' } else { char.from_u32(cp).unwrap_or('�') }
+                    self.emit(ch)#;
+                }
+                return;
+            }
+            self.truncated()#;
+        }
+        if self.phase.* == Phase.paste {
+            self.paste_byte(b)#;
+            return;
+        }
+        if b == ESC {
+            self.timeout()#;
+            self.phase.* = .escape;
+            return;
+        }
+        self.phase.* match {
+            .ground => self.scalar_start(b)#,
+            .escape => {
+                self.params.* = Params {}
+                b match {
+                    91u8 => self.phase.* = .csi,
+                    79u8 => self.phase.* = .ss3,
+                    _ => {
+                        self.phase.* = .ground;
+                        self.meta_pending.* = true;
+                        self.scalar_start(b)#;
+                    },
+                }
+            },
+            .csi or .ss3 or .discard => self.sequence_byte(b)#,
+            .paste => {},
+        }
+    }
+
+    fn sequence_byte(*self, b: u8) -> #on_input void {
+        if b < 32u8 or b >= 127u8 {
+            self.phase.* = .ground;
+            self.scalar_start(b)#;
+            return;
+        }
+        if b < 64u8 {
+            if self.phase.* != Phase.discard and not self.params.push(b) {
+                self.phase.* = .discard;
+            }
+            return;
+        }
+        let discard = self.phase.* == Phase.discard;
+        self.phase.* = .ground;
+        return while discard;
+        let stroke? = self.params.finish(b) else { return; }
+        if stroke.key == Key.paste_start {
+            self.phase.* = .paste;
+        }
+        on_input(stroke)#;
+    }
+
+    fn paste_byte(*self, b: u8) -> #on_input void {
+        if b == END_PASTE.byte(self.prefix.*).unwrap() {
+            self.prefix.* += 1u64;
+            if self.prefix.* == END_PASTE.byte_length() {
+                self.prefix.* = 0u64;
+                self.phase.* = .ground;
+                on_input(Event { key: .paste_end })#;
+            }
+            return;
+        }
+        self.replay_prefix()#;
+        if b == ESC {
+            self.prefix.* = 1u64;
+        } else {
+            self.scalar_start(b)#;
+        }
+    }
+
+    fn replay_prefix(*self) -> #on_input void {
+        for i in 0u64..self.prefix.* {
+            self.emit(char.from_u32(END_PASTE.byte(i).unwrap().as(u32)).unwrap())#;
+        }
+        self.prefix.* = 0u64;
+    }
+
+    fn truncated(*self) -> #on_input void {
+        return while self.remaining.* == 0u8;
+        self.remaining.* = 0u8;
+        self.emit('�')#;
+    }
+
+    fn start(*self, bits: u32, min_value: u32, remaining: u8) {
+        self.scalar.* = bits;
+        self.minimum.* = min_value;
+        self.remaining.* = remaining;
+    }
+
+    fn scalar_start(*self, b: u8) -> #on_input void {
+        utf8_byte(b) match {
+            .ascii { bits } => self.emit(char.from_u32(bits.as(u32)).unwrap())#,
+            .lead2 { bits } => self.start(bits.as(u32), 0x80u32, 1u8),
+            .lead3 { bits } => self.start(bits.as(u32), 0x800u32, 2u8),
+            .lead4 { bits } => self.start(bits.as(u32), 0x10000u32, 3u8),
+            _ => self.emit('�')#,
+        }
+    }
+
+    fn emit(*self, ch: char) -> #on_input void {
+        if self.phase.* == Phase.paste {
+            on_input(Event { key: .text, ch: ch, pasted: true })#;
+            return;
+        }
+        var e = single(ch);
+        if self.meta_pending.* {
+            self.meta_pending.* = false;
+            e.alt = true;
+            e.shift = ch >= 'A' and ch <= 'Z';
+            e = modified(e);
+        }
+        on_input(e)#;
+    }
+}

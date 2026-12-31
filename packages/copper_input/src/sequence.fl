@@ -1,0 +1,147 @@
+use event.{Event, Key, modified}
+
+-- Only fields needed for key translation are collected. A third Kitty
+-- parameter (associated text) can contain many scalars, which we skip.
+struct Params {
+    len: usize = 0usize,
+    mouse: bool = false,
+    slot: usize = 0usize,
+    sub: usize = 0usize,
+    first: u32 = 0u32,
+    shifted: u32 = 0u32,
+    second: u32 = 0u32,
+    action: u32 = 0u32,
+    third: u32 = 0u32,
+}
+
+impl Params {
+    fn push(*self, b: u8) -> bool {
+        return false while self.len.* >= 128usize;
+        self.len.* += 1usize;
+        b match {
+            60u8 => {
+                return false while self.len.* != 1usize;
+                self.mouse.* = true;
+            },
+            59u8 => {
+                return false while self.slot.* == 2usize;
+                self.slot.* += 1usize;
+                self.sub.* = 0usize;
+            },
+            58u8 => {
+                return false while self.mouse.*;
+                self.sub.* += 1usize;
+            },
+            48u8..=57u8 => {
+                let digit = (b - 48u8).as(u32);
+                return (self.slot.*, self.sub.*) match {
+                    (0usize, 0usize) => append_digit(self.first, digit),
+                    (0usize, 1usize) => append_digit(self.shifted, digit),
+                    (1usize, 0usize) => append_digit(self.second, digit),
+                    (1usize, 1usize) => append_digit(self.action, digit),
+                    (2usize, 0usize) => append_digit(self.third, digit),
+                    _ => true,
+                }
+            },
+            _ => return false,
+        }
+        true
+    }
+
+    fn finish(*self, final: u8) -> ?Event {
+        if self.mouse.* {
+            return mouse_event(self.first.*, self.second.*, self.third.*, final);
+        }
+        -- Ignore releases. Repeats act like ordinary key presses.
+        return null while self.action.* >= 3u32;
+        let code = self.first.*;
+        return null while final == 126u8 and code == 200u32 and self.slot.* != 0usize;
+        return null while final == 126u8 and code == 27u32 and self.slot.* != 2usize;
+        return null while final == 117u8 and code == 0u32;
+        let e? = final match {
+            65u8 => Event { key: .up },
+            66u8 => Event { key: .down },
+            67u8 => Event { key: .right },
+            68u8 => Event { key: .left },
+            70u8 => Event { key: .end },
+            72u8 => Event { key: .home },
+            73u8 => Event { key: .focus_in },
+            79u8 => Event { key: .focus_out },
+            80u8..=83u8 => Event { key: .function, button: (final - 79u8).as(usize) },
+            90u8 => Event { key: .tab, shift: true },
+            117u8 => extended(code),
+            126u8 => if code == 27u32 { extended(self.third.*) } else { tilde(code) },
+            _ => null,
+        } else {
+            return null;
+        }
+        var stroke = e;
+        let mods = if self.second.* == 0u32 { 0u32 } else { self.second.* - 1u32 }
+        stroke.shift = stroke.shift or mods'bitvec[0..1].as(u8) != 0u8;
+        stroke.alt = mods'bitvec[1..2].as(u8) != 0u8;
+        stroke.ctrl = mods'bitvec[2..3].as(u8) != 0u8;
+        stroke.super_mod = mods'bitvec[3..4].as(u8) != 0u8;
+        if stroke.key == Key.text and stroke.shift and self.shifted.* != 0u32 and not stroke.alt and not stroke.ctrl and not stroke.super_mod {
+            stroke.ch = char.from_u32(self.shifted.*).unwrap_or(stroke.ch);
+        }
+        modified(stroke)
+    }
+}
+
+fn append_digit(value: *u32, digit: u32) -> bool {
+    return false while value.* > 9999999u32;
+    value.* = value.* * 10u32 + digit;
+    true
+}
+
+fn tilde(code: u32) -> ?Event =
+    code match {
+        1u32 or 7u32 => Event { key: .home },
+        2u32 => Event { key: .insert },
+        3u32 => Event { key: .delete },
+        4u32 or 8u32 => Event { key: .end },
+        5u32 => Event { key: .page_up },
+        6u32 => Event { key: .page_down },
+        11u32..=15u32 => Event { key: .function, button: (code - 10u32).as(usize) },
+        17u32..=21u32 => Event { key: .function, button: (code - 11u32).as(usize) },
+        23u32 or 24u32 => Event { key: .function, button: (code - 12u32).as(usize) },
+        200u32 => Event { key: .paste_start },
+        _ => null,
+    }
+
+fn extended(cp: u32) -> ?Event =
+    cp match {
+        9u32 => Event { key: .tab },
+        13u32 => Event { key: .enter },
+        27u32 => Event { key: .escape },
+        127u32 => Event { key: .backspace },
+        57364u32..=57398u32 => Event { key: .function, button: (cp - 57363u32).as(usize) },
+        57344u32..=57363u32 or 57399u32..=63743u32 => null,
+        _ => {
+            let ch? = char.from_u32(cp) else { return null; }
+            Event { key: .text, ch: ch }
+        },
+    }
+
+fn mouse_event(bits: u32, col: u32, row: u32, final: u8) -> ?Event {
+    return null while col == 0u32 or row == 0u32 or (final != 77u8 and final != 109u8);
+    let button = bits'bitvec[0..2].as(usize);
+    -- Do not misreport a horizontal wheel or extended button as a click.
+    let wheel = bits'bitvec[6..7].as(u8) != 0u8;
+    return null while bits > 127u32 or (wheel and button >= 2usize);
+    let kind: Key = when {
+        final == 109u8 => .release,
+        wheel => if button == 0usize { Key.wheel_up } else { Key.wheel_down },
+        bits'bitvec[5..6].as(u8) != 0u8 => .drag,
+        else => .click,
+    }
+    Event {
+        key: kind,
+        button: if button == 3usize { 0usize } else { button + 1usize },
+        x: (col - 1u32).as(usize),
+        y: (row - 1u32).as(usize),
+        shift: bits'bitvec[2..3].as(u8) != 0u8,
+        alt: bits'bitvec[3..4].as(u8) != 0u8,
+        ctrl: bits'bitvec[4..5].as(u8) != 0u8,
+    }
+}

@@ -1,0 +1,104 @@
+use event.{Event, Key, modified, on_input, single}
+use std.prelude.*;
+
+-- Replay text keeps every space, including spaces in file names and inserted text.
+pub fn keys(notation: str) -> Vec<Event> = parse(notation, false);
+
+-- Like Lava's keymap reader, raw spaces separate strokes. <Space> always emits one.
+pub fn chords(notation: str) -> Vec<Event> = parse(notation, true);
+
+fn parse(input: str, separated_keys: bool) -> Vec<Event> {
+    var result = Vec<Event>.new();
+    replay(input, .separated_keys = separated_keys)# {
+        on_input(stroke) => result.push(stroke),
+    }
+    result
+}
+
+pub fn replay(input: str, .separated_keys: bool = false) -> #on_input void {
+    var i = 0u64;
+    while i < input.byte_length() {
+        let (ch, next)? = builtin.text.decode_utf8_char(input, i) else { break; }
+        i = next;
+        continue while separated_keys and ch == ' ';
+        if ch == '<' {
+            if bracket(input, i) is (stroke, after)? do {
+                on_input(stroke)#;
+                i = after;
+                continue;
+            }
+        }
+        on_input(single(ch))#;
+    }
+}
+
+-- Keep unrecognized strings like "<body>" literal. Bounded lookahead also
+-- keeps a long run of '<' linear and allows an incomplete suffix.
+fn bracket(input: str, start: u64) -> ?Tuple<Event, u64> {
+    var end = start;
+    while end < input.byte_length() and end - start < 48u64 {
+        let b = input.byte(end).unwrap();
+        return null while b == 60u8;
+        if b == 62u8 {
+            let body? = input.slice(start, end) else { return null; }
+            let stroke? = named(body) else { return null; }
+            return (stroke, end + 1u64);
+        }
+        end += 1u64;
+    }
+    null
+}
+
+fn named(body: str) -> ?Event {
+    var e = Event { key: .text }
+    var pos = 0u64;
+    while pos + 2u64 < body.byte_length() and body.byte(pos + 1u64).unwrap() == 45u8 {
+        let prefix? = body.slice(pos, pos + 1u64) else { return null; }
+        prefix match {
+            "C" or "c" => e.ctrl = true,
+            "M" or "m" or "A" or "a" => e.alt = true,
+            "S" or "s" => e.shift = true,
+            "D" or "d" => e.super_mod = true,
+            _ => return null,
+        }
+        pos += 2u64;
+    }
+    let name? = body.slice(pos, body.byte_length()) else { return null; }
+    name match {
+        "lt" => e.ch = '<',
+        "gt" => e.ch = '>',
+        "Space" or "SPC" or "space" => e.ch = ' ',
+        "Return" or "Enter" or "CR" or "RET" => e.key = .enter,
+        "Esc" or "Escape" or "ESC" => e.key = .escape,
+        "BS" or "BackSpace" or "Backspace" => e.key = .backspace,
+        "Delete" or "Del" => e.key = .delete,
+        "Insert" or "Ins" => e.key = .insert,
+        "Tab" or "TAB" => e.key = .tab,
+        "Left" => e.key = .left,
+        "Right" => e.key = .right,
+        "Up" => e.key = .up,
+        "Down" => e.key = .down,
+        "Home" => e.key = .home,
+        "End" => e.key = .end,
+        "Page_Up" or "PageUp" or "Prior" => e.key = .page_up,
+        "Page_Down" or "PageDown" or "Next" => e.key = .page_down,
+        _ => {
+            let (ch, end)? = builtin.text.decode_utf8_char(name, 0u64) else { return null; }
+            if end == name.byte_length() {
+                e.ch = ch;
+            } else {
+                return null while ch != 'F' or name.len() > 3usize;
+                var number = 0usize;
+                for i in 1usize..name.len() {
+                    let b = name.byte(i.as(u64)).unwrap();
+                    return null while b < 48u8 or b > 57u8;
+                    number = number * 10usize + (b - 48u8).as(usize);
+                }
+                return null while number == 0usize or number > 35usize;
+                e.key = .function;
+                e.button = number;
+            }
+        },
+    }
+    modified(e)
+}

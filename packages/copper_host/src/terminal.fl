@@ -1,0 +1,190 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use builtin.math.{bit_and, bit_or, bit_xor}
+use builtin.mem.ptr_addr;
+use signals.SignalPort;
+use std.mem.DecideAllocErr;
+use std.os.linux;
+use std.prelude.*;
+
+pub enum TermErr {
+    Unsupported,
+    NotTerminal,
+    InUse,
+    Attributes(i64),
+    Signal(i64),
+    Poll(i64),
+    Read(i64),
+    Write(i64),
+}
+
+derive Clone, Copy, Eq, Debug for TermErr;
+
+const STDIN: i32 = 0i32;
+const STDOUT: i32 = 1i32;
+const TCSETS: u64 = 0x5402u64;
+const TIOCGWINSZ: u64 = 0x5413u64;
+const VTIME: usize = 5usize;
+const VMIN: usize = 6usize;
+const WOULD_BLOCK: i64 = -11i64;
+
+-- Linux x86-64 kernel termios. TCGETS/TCSETS omit the glibc speed fields.
+struct Attributes {
+    input: u32,
+    output_flags: u32,
+    control: u32,
+    local: u32,
+    line: u8,
+    cc: Array<u8, 19>,
+}
+
+derive Clone, Copy for Attributes;
+
+impl Attributes {
+    fn current() -> !TermErr Self {
+        -- Zero is valid for this integer record. The kernel fills all fields.
+        var attr = unsafe { builtin.mem.zeroed(Attributes) }
+        let rc = unsafe { linux.ioctl(STDIN, linux.TCGETS, ptr_addr(attr.ref).as(u64)) }
+        return error TermErr.NotTerminal while rc == -25i64;
+        return error TermErr.Attributes(rc) while rc < 0i64;
+        attr
+    }
+
+    fn raw(self) -> Self {
+        var next = self;
+        -- Drop input translations, parity marks and XON/XOFF. Preserve baud.
+        next.input = bit_and(self.input, bit_xor(0x1fffu32, u32.MAX));
+        next.output_flags = bit_and(self.output_flags, bit_xor(0x1u32, u32.MAX));
+        next.control = bit_or(bit_and(self.control, bit_xor(0x130u32, u32.MAX)), 0x30u32);
+        -- Disable ISIG, ICANON, ECHO, ECHONL and IEXTEN.
+        next.local = bit_and(self.local, bit_xor(0x804bu32, u32.MAX));
+        next.cc[VTIME].* = 0u8;
+        next.cc[VMIN].* = 1u8;
+        next
+    }
+
+    fn install(*self) -> !TermErr void {
+        while true {
+            -- TCSETS only reads the saved attributes during this call.
+            let rc = unsafe { linux.ioctl(STDIN, TCSETS, ptr_addr(self).as(u64)) }
+            continue while rc == linux.interrupted;
+            return error TermErr.Attributes(rc) while rc < 0i64;
+            return;
+        }
+    }
+}
+
+-- Synchronous output. Advance by bytes even when a short write splits UTF-8.
+pub fn output(text: str) -> !TermErr void {
+    var offset = 0u64;
+    while offset < text.len().as(u64) {
+        let n = linux.write_str(STDOUT, text, offset);
+        continue while n == linux.interrupted;
+        if n == WOULD_BLOCK {
+            var fd = linux.PollFd.new(STDOUT, linux.POLLOUT);
+            -- One writable pollfd on the stack, borrowed for the poll.
+            let ready = unsafe { linux.poll(ptr_addr(fd.ref), 1u64, -1i32) }
+            continue while ready == linux.interrupted;
+            return error TermErr.Poll(ready) while ready < 0i64;
+            return error TermErr.Write(n) while bit_and(fd.revents().as(i32), linux.POLLOUT.as(i32)) == 0i32;
+            continue;
+        }
+        return error TermErr.Write(n) while n <= 0i64;
+        offset += n.as(u64);
+    }
+}
+
+const ENTER: str = "\x{1b}[?1049h\x{1b}[?25l\x{1b}[?1002h\x{1b}[?1006h\x{1b}[?1004h\x{1b}[?2004h";
+const LEAVE: str = "\x{1b}[0m\x{1b}[?2004l\x{1b}[?1004l\x{1b}[?1006l\x{1b}[?1002l\x{1b}[?25h\x{1b}[?1049l";
+
+pub struct Terminal {
+    saved: Attributes,
+    signals: SignalPort,
+}
+
+impl Drop for Terminal {
+    fn drop(*self) {
+        -- Best effort during unwinding. Restore the keyboard even if stdout broke.
+        let _ = self.saved.install();
+        let _ = output(LEAVE);
+    }
+}
+
+impl Terminal {
+    pub fn open() -> !TermErr Self {
+        inline if not build.target.is_linux() or not build.target.is_arch(.x86_64) {
+            return error TermErr.Unsupported;
+        }
+        return error TermErr.NotTerminal while not std.hal.linux.is_terminal(STDOUT.as(i64));
+        let signals = SignalPort.open()!;
+        let saved = Attributes.current()!;
+        var raw = saved.raw();
+        raw.install()!;
+        let guard = Terminal { saved: saved, signals: signals }
+        output(ENTER)!;
+        guard
+    }
+
+    -- The kernel record contains rows, cols, xpixel and ypixel in that order.
+    pub fn size(*self) -> Tuple<usize, usize> {
+        var ws = Array<u16, 4>.from_repeat(0u16);
+        -- The writable buffer matches struct winsize on Linux x86-64.
+        let rc = unsafe { linux.ioctl(STDOUT, TIOCGWINSZ, ptr_addr(ws.ref).as(u64)) }
+        if rc < 0i64 or ws[0].* == 0u16 or ws[1].* == 0u16 {
+            return (80usize, 24usize);
+        }
+        (ws[1].*.as(usize), ws[0].*.as(usize))
+    }
+
+    pub fn write(*self, text: str) -> !TermErr void = output(text);
+
+    {-
+        Append one chunk of input. A negative timeout waits indefinitely.
+        A timeout or resize wakes the caller with true and no new bytes.
+        Return false for hangup, EOF or an external termination request.
+    -}
+    pub fn read(*self, timeout_ms: i32, out: *Vec<u8, .A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) !TermErr bool
+    where
+        use std.mem.alloc_binding,
+        outcomes out.grow_effect(alloc) and modify(self),
+    {
+        var fds = [linux.PollFd.new(STDIN, linux.POLLIN), linux.PollFd.new(self.signals.fd(), linux.POLLIN)];
+        -- Both records live through poll. Polling the signal fd avoids a race
+        -- between checking for a resize and entering a blocking wait.
+        let ready = unsafe { linux.poll(ptr_addr(fds.ref), 2u64, timeout_ms) }
+        return true while ready == 0i64 or ready == linux.interrupted;
+        return error TermErr.Poll(ready) while ready < 0i64;
+        return self.signals.receive() while fds[1].*.revents() != 0i16;
+        let events = fds[0].*.revents().as(i32);
+        return false while bit_and(events, linux.POLLIN.as(i32)) == 0i32;
+        -- Reserve before consuming terminal input so a recoverable allocation
+        -- failure leaves those bytes available to a retry.
+        out.reserve(4096usize)!;
+        var chunk = Array<u8, 4096>.from_repeat(0u8);
+        -- One system read can write at most the size of the stack array.
+        let n = unsafe { linux.read_raw(STDIN, ptr_addr(chunk.ref), 4096u64) }
+        return true while n == linux.interrupted or n == WOULD_BLOCK;
+        return false while n == 0i64;
+        return error TermErr.Read(n) while n < 0i64;
+        out.extend_from_slice(chunk.as_slice().slice(0usize, n.as(usize)).unwrap())!;
+        true
+    }
+}
+
+test raw_attributes_preserve_kernel_record {
+    assert(Type.size_of(Attributes) == 36usize);
+    let saved = Attributes {
+        input: u32.MAX,
+        output_flags: u32.MAX,
+        control: u32.MAX,
+        local: u32.MAX,
+        line: 0u8,
+        cc: Array<u8, 19>.from_repeat(4u8),
+    }
+    let raw = saved.raw();
+    assert(raw.cc[VMIN].* == 1u8 and raw.cc[VTIME].* == 0u8);
+    assert(saved.cc[VMIN].* == 4u8 and saved.cc[VTIME].* == 4u8);
+    assert(bit_and(raw.local, 0x804bu32) == 0u32);
+    assert(bit_and(raw.control, 0x130u32) == 0x30u32);
+    assert(bit_and(raw.input, 0x4000u32) != 0u32);
+}
