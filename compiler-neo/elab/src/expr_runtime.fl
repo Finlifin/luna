@@ -1146,8 +1146,9 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         direct_items.as_slice(),
                         .item_metas = direct_metas.as_slice(),
                     );
-            return res! {
-                .UnresolvedMandatoryObligation if calls.pending.is_some() => {
+            res match {
+                ok! => return ok,
+                error .UnresolvedMandatoryObligation if calls.pending.is_some() => {
                     let site = calls.pending.unwrap();
                     let scope =
                         self.input.*.for_decl(site.caller).ok_or(ElabErr.InvalidDeclaration)!;
@@ -1161,7 +1162,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     calls.ref.complete(site, answer!);
                     continue;
                 },
-                err => return error err,
+                error err => return error err,
             }
         }
         error ElabErr.UnresolvedMandatoryObligation

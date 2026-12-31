@@ -477,6 +477,10 @@ fn has_comptime_only_type(fc: *Fcu, root: TermId) -> bool {
                 todo.push(inner);
             }
         }
+        -- An unreduced type-level comptime call (e.g. `RegexCaptureType(pattern)`)
+        -- produces a runtime type once reduced; its comptime-only arguments do not
+        -- make the result type comptime-only.
+        continue while tag == .comptime_call;
         let extra_len = pool.extra_len(id);
         for i in 0usize..extra_len {
             -- Comptime value containers (`val_nominal`, `val_list_concat`, `val_closure`)

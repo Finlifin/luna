@@ -213,10 +213,18 @@ impl Invocations {
         }
         let call =
             state.ref.protocol_call(result, .variadic_collector, .comptime_phase, Slice<TypeRef>.empty())!;
+        let list_elem = state.ref.list_element(result);
         var fields = Vec<ExprId>.new();
         for i in 0usize..self.args.len() {
             let item = self.args.get(i).unwrap();
-            let domain = frozen_domain(fc, item)!;
+            var domain = frozen_domain(fc, item)!;
+            if list_elem is elem? do {
+                if domain == TermId.ty_integer and literals.int_info(fc, elem.core).is_some() {
+                    domain = elem.core;
+                } else if domain == TermId.ty_float and literals.is_float(elem.core) {
+                    domain = elem.core;
+                }
+            }
             let op = if domain == TermId.ty_type { RawOp.type_value } else { RawOp.comptime_value }
             fields.push(state.ref.emit(n, op, item.raw_u32().as(u64), TypeRef.pure_core(domain)));
         }

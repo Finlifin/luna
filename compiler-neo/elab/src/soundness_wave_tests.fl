@@ -1127,11 +1127,13 @@ test m2_mounted_flimg_open_tuple_variadic_collector_evaluates_without_source_hir
     let down_src =
         "use up.List; "
         "pure comptime fn count_syms(...xs: List<Symbol>) -> Integer { xs.len() } "
+        "pure comptime fn count_types() -> Integer where ...Ps: List<Type> { Ps.len() } "
         "pub comptime fn make_ty() -> Type { "
         "    let a = count_syms(); "
         "    let b = count_syms(.x); "
         "    let c = count_syms(.x, .y); "
-        "    if a == 0 and b == 1 and c == 2 { u64 } else { u8 } "
+        "    let d = count_types<u8, u16>(); "
+        "    if a == 0 and b == 1 and c == 2 and d == 2 { u64 } else { u8 } "
         "} "
         "typealias Chosen = make_ty(); "
         "struct Boxed { v: Chosen, }";
