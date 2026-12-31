@@ -2,6 +2,7 @@ use copper_input.{Event, Key}
 use copper_surface.{Rect, Screen, Style}
 use keys.encode;
 use paint.{history, render, snapshot}
+use pointer.Pointer;
 use silver_vterm.{TermGrid, VtParser}
 use std.prelude.*;
 use transport.{PtyErr, Transport}
@@ -16,9 +17,11 @@ fn geometry(cols: usize, rows: usize) -> bool =
 pub struct Shell {
     grid: TermGrid,
     parser: VtParser,
+    pointer: Pointer = Pointer {},
     incoming: Vec<u8>,
     outgoing: Vec<u8>,
     sent: usize = 0usize,
+    backlogged: bool = false,
     encoded: String,
     port: Transport,
 }
@@ -59,6 +62,7 @@ impl Shell {
         let h = rows.as(u16);
         return while w == self.grid.cols() and h == self.grid.rows();
         self.port.resize(w, h)!;
+        self.pointer.reset();
         self.grid.resize(w, h)! {
             _ => return error PtyErr.InvalidGeometry,
         }
@@ -66,9 +70,20 @@ impl Shell {
 
     pub fn scroll(*self, lines: i32) {
         return while self.grid.modes().alt_screen;
+        self.pointer.reset();
         let at = self.grid.offset();
         let off = if lines >= 0i32 { at.saturating_add(lines.as(usize)) } else { at.saturating_sub((-lines.as(i64)).as(usize)) }
         self.grid.set_scroll_offset(off);
+    }
+
+    pub fn title(*self) -> &self str = self.grid.title_str();
+    pub fn directory(*self) -> ?String = self.port.directory();
+
+    pub fn pointer_event(*self, e: Event, now_ms: u64) -> Tuple<bool, ?String>
+    where
+        outcomes modify(self) and heap_effect()
+    {
+        self.pointer.handle(self.grid, e, now_ms)
     }
 
     pub fn offset(*self) -> usize = self.grid.offset();
@@ -82,9 +97,9 @@ impl Shell {
 
     pub fn draw(*self, screen: *Screen, rect: Rect, style: Style)
     where
-        outcomes modify(self.grid) and screen.paint_effect() and heap_effect()
+        outcomes read(self.pointer.selection) and modify(self.grid) and screen.paint_effect() and heap_effect()
     {
-        render(self.grid, screen, rect, style);
+        render(self.grid, screen, rect, style, .selection = self.pointer.selection.*);
     }
 
     pub fn send(*self, e: Event) -> !PtyErr void
@@ -101,7 +116,8 @@ impl Shell {
             }
             return;
         }
-        enqueue(self.outgoing, self.encoded.as_str())!;
+        self.pointer.reset();
+        enqueue(self.outgoing, self.sent, self.encoded.as_str())!;
         self.grid.set_scroll_offset(0usize);
     }
 
@@ -109,7 +125,8 @@ impl Shell {
     where
         outcomes read(text) and modify(self) and kill(self.outgoing.storage_view()) and heap_effect()
     {
-        enqueue(self.outgoing, text)!;
+        self.pointer.reset();
+        enqueue(self.outgoing, self.sent, text)!;
         self.grid.set_scroll_offset(0usize);
     }
 
@@ -120,27 +137,65 @@ impl Shell {
         if self.sent.* == self.outgoing.len() {
             self.sent.* = 0usize;
             self.outgoing.clear();
+        } else if self.sent.* >= READ_LIMIT and self.sent.* >= self.outgoing.len() - self.sent.* {
+            -- Replies from the inner VT bypass ordinary key enqueueing, so
+            -- continuous request/reply traffic needs the same reclamation.
+            reclaim(self.outgoing, self.sent);
         }
     }
 
-    -- One read per tick leaves time for input and the containing UI.
+    -- PTY reads often return a single short kernel packet. Drain a bounded
+    -- burst, then yield to the containing UI even for a continuous producer.
+    pub fn backlogged(*self) -> bool = self.backlogged.*;
+
     pub fn poll(*self) -> !PtyErr bool
     where
         outcomes modify(self) and kill(self.outgoing.storage_view(), self.incoming.storage_view(), self.grid, self.parser) and io_effect()
     {
         self.flush()!;
-        let changed = self.port.read(self.incoming)!;
-        return false while not changed;
-        self.parser.feed_bytes(self.incoming.as_slice(), self.grid);
-        -- Silver's reply queue is individually bounded to 64 KiB.
-        let _ = self.grid.drain_replies(self.outgoing);
-        return error PtyErr.QueueFull while self.outgoing.len() > QUEUE_LIMIT;
-        self.flush()!;
+        var remaining = READ_LIMIT;
+        self.backlogged.* = false;
+        for _ in 0usize..16usize {
+            let ready = self.port.read(self.incoming, .limit = remaining)! {
+                PtyErr.Closed => {
+                    -- Publish the child's last frame once before reporting EOF.
+                    return true while remaining < READ_LIMIT;
+                    return error PtyErr.Closed;
+                },
+                err => return error err,
+            }
+            return remaining < READ_LIMIT while not ready;
+            self.parser.feed_bytes(self.incoming.as_slice(), self.grid);
+            if not self.pointer.pressed.* {
+                self.pointer.reset();
+            }
+            let _ = self.grid.drain_replies(self.outgoing);
+            return error PtyErr.QueueFull while self.outgoing.len() - self.sent.* > QUEUE_LIMIT;
+            self.flush()!;
+            remaining -= self.incoming.len();
+            break while remaining == 0usize;
+        }
+        self.backlogged.* = true;
         true
     }
 }
 
-fn enqueue(out: *Vec<u8>, text: str) -> !PtyErr void {
-    return error PtyErr.QueueFull while text.len() > QUEUE_LIMIT.saturating_sub(out.len());
+fn enqueue(out: *Vec<u8>, sent: *usize, text: str) -> !PtyErr void {
+    let pending = out.len() - sent.*;
+    return error PtyErr.QueueFull while text.len() > QUEUE_LIMIT.saturating_sub(pending);
+    -- Reclaim the written prefix only when large or necessary. A partially
+    -- written paste must not permanently consume the input queue's quota.
+    if sent.* != 0usize and (sent.* >= pending or text.len() > QUEUE_LIMIT.saturating_sub(out.len())) {
+        reclaim(out, sent);
+    }
     out.extend_from_str(text);
+}
+
+fn reclaim(out: *Vec<u8>, sent: *usize) {
+    let pending = out.len() - sent.*;
+    for i in 0usize..pending {
+        out[i].* = out[sent.* + i].*;
+    }
+    out.truncate(pending);
+    sent.* = 0usize;
 }

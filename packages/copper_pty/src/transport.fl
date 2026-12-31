@@ -211,6 +211,15 @@ impl Transport {
         Transport { child: child, master: master }
     }
 
+    -- Query the actual child, never change our own working directory.
+    fn directory(*self) -> ?String {
+        return null while self.child.pid.* == 0i32;
+        let path = std.fmt.format("/proc/{}/cwd", self.child.pid.*);
+        std.fs.read_link(path.as_str())! {
+            _ => return null,
+        }
+    }
+
     fn resize(*self, cols: u16, rows: u16) -> !PtyErr void = set_size(self.master.as_raw_i32(), cols, rows);
 
     fn write(*self, data: Slice<u8>) -> !PtyErr usize {
@@ -223,9 +232,9 @@ impl Transport {
         n.as(usize)
     }
 
-    fn read(*self, buf: *Vec<u8>) -> !PtyErr bool {
+    fn read(*self, buf: *Vec<u8>, .limit: usize = usize.MAX) -> !PtyErr bool {
         -- Exactly n bytes are initialized by the kernel within capacity.
-        let n = unsafe { linux.sys_read_raw(self.master.as_raw_i32(), buf.as_addr(), buf.capacity().as(u64)) }
+        let n = unsafe { linux.sys_read_raw(self.master.as_raw_i32(), buf.as_addr(), buf.capacity().min(limit).as(u64)) }
         if n == EAGAIN or n == EINTR {
             return error PtyErr.Closed while self.child.exited();
             return false;

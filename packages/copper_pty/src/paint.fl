@@ -1,5 +1,5 @@
 use copper_surface.{Rect, Screen, Style}
-use silver_vterm.{Rgb8, TermCell, TermGrid, TermPalette}
+use silver_vterm.{CellSelection, Rgb8, TermCell, TermGrid, TermPalette}
 use std.prelude.*;
 
 fn append(cell: TermCell, text: *String) {
@@ -54,7 +54,7 @@ fn history(grid: *TermGrid) -> String {
     text
 }
 
-fn render(grid: *TermGrid, screen: *Screen, rect: Rect, base: Style) {
+fn render(grid: *TermGrid, screen: *Screen, rect: Rect, base: Style, .selection: CellSelection = CellSelection.none()) {
     let area = rect.intersect(Rect.new(0usize, 0usize, screen.width(), screen.height()));
     let w = area.w.min(grid.cols().as(usize));
     let h = area.h.min(grid.rows().as(usize));
@@ -76,7 +76,8 @@ fn render(grid: *TermGrid, screen: *Screen, rect: Rect, base: Style) {
             let cell = grid.visible_cell(x.as(u16), y.as(u16));
             continue while cell.attrs.wide_cont;
             let active = visible and cursor.col == x.as(u16) and cursor.row == y.as(u16);
-            let (fg, bg, _) = palette.resolve_cell(cell, false, active);
+            let selected = selection.contains(x.as(u16), y.as(u16), grid.cols());
+            let (fg, bg, _) = palette.resolve_cell(cell, selected, active);
             let next = Style {
                 fg: fg.rgb(),
                 bg: bg.rgb(),

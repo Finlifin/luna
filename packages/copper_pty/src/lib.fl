@@ -1,6 +1,7 @@
 mod transport;
 mod keys;
 mod paint;
+mod pointer;
 mod shell;
 mod tests;
 

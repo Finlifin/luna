@@ -1,0 +1,102 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_input.{Event, Key}
+use silver_vterm.{CellPos, CellSelection, TermGrid}
+use std.prelude.*;
+
+-- Coordinates are terminal cells, including wide continuation cells.
+-- Snap either half of a double-width glyph back to its leading cell.
+fn position(grid: *TermGrid, x: usize, y: usize) -> CellPos {
+    let row = y.min(grid.rows().as(usize) - 1usize).as(u16);
+    let col = x.min(grid.cols().as(usize) - 1usize).as(u16);
+    if col > 0u16 and grid.visible_cell(col, row).attrs.wide_cont {
+        return CellPos.new(col - 1u16, row);
+    }
+    CellPos.new(col, row)
+}
+
+fn word_cell(grid: *TermGrid, col: u16, row: u16) -> bool {
+    let p = position(grid, col.as(usize), row.as(usize));
+    let ch = char.from_u32(grid.visible_cell(p.col, p.row).ch).unwrap_or(' ');
+    ch.is_alphanumeric() or ch == '_' or ch == '.' or ch == '-' or ch == '/'
+}
+
+fn word(grid: *TermGrid, p: CellPos) -> CellSelection {
+    var left = p.col;
+    var right = p.col;
+    if word_cell(grid, p.col, p.row) {
+        while left > 0u16 and word_cell(grid, left - 1u16, p.row) {
+            left -= 1u16;
+        }
+        while right + 1u16 < grid.cols() and word_cell(grid, right + 1u16, p.row) {
+            right += 1u16;
+        }
+    }
+    CellSelection { anchor: CellPos.new(left, p.row), focus: CellPos.new(right, p.row), active: true }
+}
+
+struct Pointer {
+    selection: CellSelection = CellSelection.none(),
+    pressed: bool = false,
+    last: CellPos = CellPos.default(),
+    count: u8 = 0u8,
+    time: u64 = 0u64,
+}
+
+impl Pointer {
+    fn reset(*self) {
+        self.* = Pointer {}
+    }
+
+    fn copy(*self, grid: *TermGrid) -> ?String {
+        grid.select(self.selection.*);
+        let value = grid.extract_selection_text();
+        if value.is_empty() { null } else { value }
+    }
+
+    -- The first result tells the caller whether to suppress VT forwarding.
+    -- With mouse reporting active, Shift explicitly chooses local selection.
+    fn handle(*self, grid: *TermGrid, e: Event, now: u64) -> Tuple<bool, ?String> {
+        let p = position(grid, e.x, e.y);
+        if e.key == Key.click {
+            self.pressed.* = false;
+            return (false, null) while e.button > 1usize;
+            if not e.shift and grid.report_mouse(0u8, p, false, false) != null {
+                self.reset();
+                return (false, null);
+            }
+            let count = if self.last.* == p and now.saturating_sub(self.time.*) <= 400u64 { self.count.* % 3u8 + 1u8 } else { 1u8 }
+            self.last.* = p;
+            self.count.* = count;
+            self.time.* = now;
+            self.pressed.* = true;
+            self.selection.* = count match {
+                2u8 => word(grid, p),
+                3u8 =>
+                    CellSelection {
+                        anchor: CellPos.new(0u16, p.row),
+                        focus: CellPos.new(grid.cols() - 1u16, p.row),
+                        active: true,
+                    },
+                _ => CellSelection { anchor: p, focus: p, active: false },
+            }
+            if count > 1u8 {
+                return (true, self.copy(grid));
+            }
+            return (true, null);
+        }
+        return (false, null) while not self.pressed.* or (e.key != Key.drag and e.key != Key.release);
+        if self.count.* == 1u8 and (p != self.selection.anchor.* or e.key == Key.drag) {
+            self.selection.focus.* = p;
+            self.selection.active.* = true;
+        }
+        if e.key == Key.release {
+            self.pressed.* = false;
+            if self.count.* == 1u8 and self.selection.active.* {
+                self.count.* = 0u8;
+                return (true, self.copy(grid));
+            }
+        }
+        (true, null)
+    }
+}

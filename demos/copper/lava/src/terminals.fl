@@ -2,7 +2,7 @@
 -- SPDX-License-Identifier: MPL-2.0
 use copper_pty.{PtyErr, Shell}
 use copper_tui.{Event, Frame, Key, Rect, Screen, Theme}
-use silver_editor.{Editor, Move, cluster_end, cluster_width}
+use silver_editor.{Editor, Move, Position, cluster_end, cluster_width}
 use std.prelude.*;
 
 struct TerminalSession {
@@ -66,6 +66,8 @@ struct Terminals {
     input: bool = false,
     chord: Chord = .none,
     cwd: String = String.new(),
+    current_dir: String = String.new(),
+    probe_at: u64 = 0u64,
     deadline: ?u64 = null,
     notice: ?String = null,
     copied: ?String = null,
@@ -79,7 +81,7 @@ fn number(arg: str) -> ?usize {
     if b >= 49u8 and b <= 57u8 { b.as(usize) - 48usize } else { null }
 }
 
-fn directory(root: str, arg: str) -> ?String {
+fn directory(root: str, arg: str, .allow_file: bool = false) -> ?String {
     return null while arg.is_empty();
     let path = cli.path(root, arg);
     var bytes = path.as_str().bytes();
@@ -88,6 +90,10 @@ fn directory(root: str, arg: str) -> ?String {
     }
     let info = std.fs.metadata(path.as_str())! {
         _ => return null,
+    }
+    if allow_file and info.is_file() {
+        let parent? = std.path.Path.new(path.as_str()).parent() else { return null; }
+        return String.from_str(parent.as_str());
     }
     if info.is_dir() { path } else { null }
 }
@@ -151,7 +157,8 @@ impl Terminals {
         while i < self.sessions.len() and self.sessions[i].number.* < id {
             i += 1usize;
         }
-        assert(self.sessions.insert(i, TerminalSession { number: id, shell: shell }));
+        let inserted = self.sessions.insert(i, TerminalSession { number: id, shell: shell });
+        assert(inserted);
         i
     }
 
@@ -171,6 +178,8 @@ impl Terminals {
     fn activate(*self, frame: *Frame, layout: Layout, id: usize, cmd: str) -> ?String {
         let i? = self.ensure(frame, layout, id, self.cwd.as_str()) else { return String.from_str("Cannot start terminal"); }
         self.layout.* = layout;
+        self.current_dir.clear();
+        self.probe_at.* = 0u64;
         self.selected.* = id;
         self.shown.* = true;
         self.input.* = true;
@@ -185,12 +194,15 @@ impl Terminals {
 
     fn cycle(*self, frame: *Frame, previous: bool) -> ?String {
         let n = self.sessions.len();
-        let i = self.index(self.selected.*).unwrap_or(0usize);
+        let current = self.index(self.selected.*);
         let id = if n == 0usize {
             1usize
+        } else if current == null {
+            self.sessions[if previous { n - 1usize } else { 0usize }].number.*
         } else if n == 1usize and not previous {
             if self.selected.* == 1usize { 2usize } else { 1usize }
         } else {
+            let i = current.unwrap();
             self.sessions[if previous { (i + n - 1usize) % n } else { (i + 1usize) % n }].number.*
         }
         let review = self.normal.*;
@@ -234,11 +246,13 @@ impl Terminals {
             },
             _ => return String.from_str("Unknown terminal command"),
         }
-        let requested = number(arg);
-        return String.from_str("Terminal number must be 1..9") while requested == null and cli.number(arg) != null;
+        let here = name == "terminal-here";
+        let requested = if here { null } else { number(arg) }
+        return String.from_str("Terminal number must be 1..9") while not here and requested == null and cli.number(arg) != null;
         let id = requested.unwrap_or(self.selected.*);
-        if layout == Layout.buffer and not arg.is_empty() and requested == null {
-            if directory(root, arg) is dir? do {
+        if layout == Layout.buffer and (here or not arg.is_empty()) and requested == null {
+            let target = if arg.is_empty() { "." } else { arg }
+            if directory(root, target, .allow_file = here) is dir? do {
                 if self.index(id) != null {
                     let cd = change_directory(dir.as_str());
                     return self.activate(frame, layout, id, cd.as_str());
@@ -246,7 +260,7 @@ impl Terminals {
                 self.cwd.* = dir;
                 return self.activate(frame, layout, id, "");
             }
-            return String.from_str("Not a directory") while name == "terminal-here";
+            return String.from_str("Not a directory") while here;
         }
         let cmd = if requested == null { arg } else { "" }
         if self.focused() and layout != Layout.buffer and self.layout.* == layout and id == self.selected.* and cmd.is_empty() {
@@ -283,6 +297,9 @@ impl Terminals {
     fn normal_key(*self, e: Event, frame: *Frame) -> bool {
         if self.review.searching.* {
             self.review.input_query(e);
+            if self.review.jumping.* {
+                self.review.find_labels(self.layout.*.content(frame));
+            }
             return true;
         }
         let chord = self.chord.*;
@@ -345,13 +362,25 @@ impl Terminals {
         true
     }
 
+    fn tabs_width(*self, area: Rect) -> usize {
+        let w = self.sessions.len() * 3usize;
+        if self.sessions.len() > 1usize and area.w >= w + 17usize { w } else { 0usize }
+    }
+
     fn handle(*self, event: Event, frame: *Frame) -> bool {
         return false while not self.shown.*;
         let area = self.layout.*.content(frame);
+        if event.key == Key.click and event.y == area.y.saturating_sub(1usize) {
+            let left = area.right() - self.tabs_width(area);
+            if event.x >= left and event.x < area.right() {
+                let id = self.sessions[(event.x - left) / 3usize].number.*;
+                self.notice.* = self.activate(frame, self.layout.*, id, "");
+                return true;
+            }
+        }
         if not self.input.* {
             return false while event.key != Key.click or not area.contains(event.x, event.y);
             self.input.* = true;
-            return true;
         }
         let i = self.index(self.selected.*).unwrap();
         let toggle = event.control('\\') or event.meta_key('\\');
@@ -384,6 +413,11 @@ impl Terminals {
             self.notice.* = self.activate(frame, self.layout.*, event.ch.as(usize) - 48usize, "");
             return true;
         }
+        if not self.normal.* and event.shift and (event.key == Key.page_up or event.key == Key.page_down) {
+            let page = area.h.saturating_sub(1usize).max(1usize).min(4096usize).as(i32);
+            self.sessions[i].shell.scroll(if event.key == Key.page_up { page } else { -page });
+            return true;
+        }
         var local = event;
         if event.key == Key.click or event.key == Key.drag or event.key == Key.release or event.key == Key.wheel_up or event.key == Key.wheel_down {
             if not area.contains(event.x, event.y) {
@@ -391,10 +425,19 @@ impl Terminals {
                     self.leave();
                     return not self.layout.*.split();
                 }
-                return true;
+                return true while area.is_empty() or (event.key != Key.drag and event.key != Key.release);
             }
-            local.x -= area.x;
-            local.y -= area.y;
+            -- A drag captured in the terminal owns its release even if the
+            -- pointer leaves the panel. Clamp to the nearest visible cell.
+            local.x = event.x.saturating_sub(area.x).min(area.w - 1usize);
+            local.y = event.y.saturating_sub(area.y).min(area.h - 1usize);
+            if not self.normal.* {
+                let (handled, copied) = self.sessions[i].shell.pointer_event(local, frame.now.*);
+                if handled {
+                    self.copied.* = copied;
+                    return true;
+                }
+            }
         }
         if self.normal.* {
             return self.normal_key(local, frame);
@@ -414,6 +457,7 @@ impl Terminals {
         -- Hidden sessions still own live shells. Drain them so an offscreen
         -- pipeline cannot block indefinitely on a full PTY output queue.
         let count = self.sessions.len();
+        var backlog = false;
         for step in 0usize..count {
             let i = count - step - 1usize;
             let current = self.sessions[i].number.* == self.selected.*;
@@ -433,9 +477,21 @@ impl Terminals {
                     continue;
                 },
             }
+            backlog = backlog or self.sessions[i].shell.backlogged();
+            if current and self.shown.* and frame.now.* >= self.probe_at.* {
+                self.current_dir.* = self.sessions[i].shell.directory().unwrap_or(String.new());
+                self.probe_at.* = frame.now.*.saturating_add(500u64);
+            }
         }
         if not self.sessions.is_empty() {
-            frame.clock.debounce(frame.now.*, if self.shown.* { 16u64 } else { 100u64 }, 4u8);
+            let delay = if backlog {
+                1u64
+            } else if self.shown.* {
+                16u64
+            } else {
+                100u64
+            }
+            frame.clock.debounce(frame.now.*, delay, 4u8);
         }
         self.notice.take()
     }
@@ -464,6 +520,18 @@ impl Terminals {
                     .buffer => " · Buffer ",
                 }
             );
+        let shell = self.sessions[i].shell;
+        if not self.normal.* and shell.offset() > 0usize {
+            title.push_str(std.fmt.format("↑{} ", shell.offset()).as_str());
+        }
+        if not shell.title().is_empty() and shell.title() != "silver-term" {
+            title.push_str(shell.title());
+            title.push_char(' ');
+        }
+        if not self.current_dir.is_empty() {
+            title.push_str(self.current_dir.as_str());
+            title.push_char(' ');
+        }
         let badge = if not self.input.* {
             theme.muted
         } else if self.normal.* {
@@ -471,7 +539,16 @@ impl Terminals {
         } else {
             theme.focus
         }
-        screen.text(area.x, rect.y, area.w, title.as_str(), badge);
+        let tabs = self.tabs_width(area);
+        screen.text(area.x, rect.y, area.w - tabs, title.as_str(), badge);
+        if tabs > 0usize {
+            for n in 0usize..self.sessions.len() {
+                let id = self.sessions[n].number.*;
+                let tag = std.fmt.format(" {} ", id);
+                let style = if id == self.selected.* { theme.focus } else { theme.accent }
+                screen.text(area.right() - tabs + 3usize * n, rect.y, 3usize, tag.as_str(), style);
+            }
+        }
         let hint = if not self.input.* {
             " Click to focus "
         } else if self.deadline.* != null {
@@ -482,7 +559,17 @@ impl Terminals {
             " Ctrl-\\ hide · F7 review · Alt-1…9 switch "
         }
         if self.normal.* and self.review.searching.* {
-            var prompt = String.from_str(if self.review.backwards.* { " ?" } else { " /" });
+            var prompt =
+                String
+                    .from_str(
+                        if self.review.jumping.* {
+                            " Flash "
+                        } else if self.review.backwards.* {
+                            " ?"
+                        } else {
+                            " /"
+                        }
+                    );
             prompt.push_str(self.review.query.as_str());
             screen.text(area.x, area.bottom(), area.w, prompt.as_str(), theme.focus);
         } else {
@@ -493,6 +580,15 @@ impl Terminals {
 
 -- Freeze only the view while reviewing output. The underlying PTY continues
 -- to process bytes, cursor movement and replies, even during a search.
+struct JumpLabel {
+    byte: usize,
+    row: usize,
+    col: usize,
+    label: char = ' ',
+}
+
+const LABELS: str = "asdfghjklqwertyuiopzxcvbnmASDFGHJKLQWERTYUIOPZXCVBNM";
+
 struct Review {
     doc: Editor = Editor.new(""),
     top: usize = 0usize,
@@ -502,6 +598,9 @@ struct Review {
     query: String = String.new(),
     selecting: bool = false,
     linewise: bool = false,
+    column_anchor: ?Position = null,
+    jumping: bool = false,
+    labels: Vec<JumpLabel> = Vec<JumpLabel>.new(),
     prefix: bool = false,
 }
 
@@ -517,12 +616,51 @@ impl Review {
         self.selecting.* = false;
         self.linewise.* = false;
         self.searching.* = false;
+        self.jumping.* = false;
+        self.column_anchor.* = null;
+        self.labels.clear();
         self.prefix.* = false;
+    }
+
+    fn block(*self) -> ?Rect {
+        let a? = self.column_anchor.* else { return null; }
+        let b = self.doc.position();
+        let x = a.column.min(b.column);
+        let y = a.line.min(b.line);
+        Rect.new(x, y, a.column.max(b.column) - x + 1usize, a.line.max(b.line) - y + 1usize)
+    }
+
+    fn yank_block(*self, r: Rect) -> String {
+        var result = String.new();
+        for y in r.y..r.bottom() {
+            if y > r.y {
+                result.push_char('\n');
+            }
+            let row = self.doc.line(y).unwrap();
+            let s = row.as_str();
+            var col = 0usize;
+            var at = 0usize;
+            while at < s.len() and col < r.right() {
+                let next = cluster_end(s, at);
+                col += cluster_width(s, at, col);
+                if col > r.x {
+                    result.push_str(s.slice(at.as(u64), next.as(u64)).unwrap());
+                }
+                at = next;
+            }
+        }
+        let _ = self.doc.move_to(self.doc.hit(r.y, r.x), false);
+        self.selecting.* = false;
+        self.column_anchor.* = null;
+        result
     }
 
     -- Vim's visual endpoint is inclusive. The editor uses a half-open
     -- interval, so advance to the end of the entire last grapheme once.
     fn yank(*self, linewise: bool) -> String {
+        if self.block() is area? do {
+            return self.yank_block(area);
+        }
         let sel = self.doc.selection();
         let _ = self.doc.select(sel.start(), sel.end());
         self.doc.navigate(.right, .selecting = true);
@@ -563,7 +701,71 @@ impl Review {
         let _ = self.doc.move_to(dest.as(usize), self.selecting.*);
     }
 
+    -- A label must not consume a character that could extend the query.
+    -- Only visible positions participate and each label follows its match.
+    fn find_labels(*self, area: Rect) {
+        self.labels.clear();
+        return while self.query.is_empty();
+        var excluded = String.new();
+        let query = self.query.as_str();
+        let width = copper_tui.width(query);
+        for y in 0usize..area.h {
+            let line? = self.doc.line(self.top.* + y) else { break; }
+            let text = line.as_str();
+            var start = 0u64;
+            var col = 0usize;
+            while start < text.byte_length() and col < self.left.* + area.w {
+                let rest = text.slice(start, text.byte_length()).unwrap();
+                let offset? = rest.find(query) else { break; }
+                col += copper_tui.width(rest.slice(0u64, offset).unwrap());
+                let at = start + offset;
+                start = at + query.byte_length();
+                if col >= self.left.* and col + width < self.left.* + area.w {
+                    self
+                        .labels
+                        .push(
+                            JumpLabel {
+                                byte: self.doc.line_start(self.top.* + y).unwrap() + at.as(usize),
+                                row: y,
+                                col: col - self.left.*,
+                            }
+                        );
+                    if start < text.byte_length() {
+                        let b = text.byte(start).unwrap();
+                        if b < 128u8 {
+                            excluded.push_char(char.from_u32(b.as(u32)).unwrap());
+                        }
+                    }
+                }
+                col += width;
+            }
+        }
+        var i = 0usize;
+        for j in 0u64..LABELS.byte_length() {
+            break while i >= self.labels.len();
+            continue while excluded.contains(LABELS.slice(j, j + 1u64).unwrap());
+            self.labels[i].label.* = char.from_u32(LABELS.byte(j).unwrap().as(u32)).unwrap();
+            i += 1usize;
+        }
+    }
+
     fn input_query(*self, e: Event) {
+        if self.jumping.* {
+            for i in 0usize..self.labels.len() {
+                let label = self.labels[i].label.*;
+                if (label != ' ' and e.is_char(label)) or e.key == Key.enter {
+                    let _ = self.doc.move_to(self.labels[i].byte.*, self.selecting.*);
+                    self.searching.* = false;
+                    self.jumping.* = false;
+                    return;
+                }
+            }
+            if e.key == Key.escape or e.key == Key.enter {
+                self.searching.* = false;
+                self.jumping.* = false;
+                return;
+            }
+        }
         e.key match {
             .text =>
                 if not e.ctrl and not e.alt {
@@ -584,7 +786,9 @@ impl Review {
     fn handle(*self, e: Event, rows: usize) {
         let prefix = self.prefix.*;
         self.prefix.* = false;
-        if e.is_char('/') or e.is_char('?') {
+        if e.is_char('/') or e.is_char('?') or (prefix and e.is_char('s')) {
+            self.jumping.* = e.is_char('s');
+            self.labels.clear();
             self.query.clear();
             self.searching.* = true;
             self.backwards.* = e.ch == '?';
@@ -594,14 +798,16 @@ impl Review {
             self.seek(self.backwards.* != e.is_char('N'));
             return;
         }
-        if e.key == Key.escape or e.is_char('v') or e.is_char('V') {
+        if e.key == Key.escape or e.is_char('v') or e.is_char('V') or e.control('v') {
             self.selecting.* = e.key != Key.escape and not self.selecting.*;
+            self.column_anchor.* = if self.selecting.* and e.control('v') { self.doc.position() } else { null };
             self.linewise.* = self.selecting.* and e.is_char('V');
             let _ = self.doc.move_to(self.doc.selection().caret, false);
             return;
         }
         if e.key == Key.click or e.key == Key.drag {
             self.selecting.* = e.key == Key.drag;
+            self.column_anchor.* = null;
             self.linewise.* = false;
             let p = self.doc.hit(self.top.* + e.y, self.left.* + e.x);
             let _ = self.doc.move_to(p, self.selecting.*);
@@ -613,13 +819,13 @@ impl Review {
         }
         let step = when {
             e.control('u') or e.control('d') => (rows / 2usize).max(1usize),
-            e.key == Key.page_up or e.key == Key.page_down => rows,
+            e.key == Key.page_up or e.key == Key.page_down or e.control('b') or e.control('f') => rows,
             e.key == Key.wheel_up or e.key == Key.wheel_down => 3usize,
             else => 1usize,
         }
         let movement: Move = when {
-            e.control('u') or e.is_char('k') or e.key == Key.up or e.key == Key.page_up or e.key == Key.wheel_up => .up,
-            e.control('d') or e.is_char('j') or e.key == Key.down or e.key == Key.page_down or e.key == Key.wheel_down => .down,
+            e.control('u') or e.control('b') or e.is_char('k') or e.key == Key.up or e.key == Key.page_up or e.key == Key.wheel_up => .up,
+            e.control('d') or e.control('f') or e.is_char('j') or e.key == Key.down or e.key == Key.page_down or e.key == Key.wheel_down => .down,
             e.is_char('h') or e.key == Key.left => .left,
             e.is_char('l') or e.key == Key.right => .right,
             e.is_char('b') => .word_left,
@@ -640,6 +846,7 @@ impl Review {
         self.top.* = self.top.*.min(pos.line).max((pos.line + 1usize).saturating_sub(area.h));
         self.left.* = self.left.*.min(pos.column).max((pos.column + 1usize).saturating_sub(area.w));
         let sel = self.doc.selection();
+        let block = self.block();
         for y in 0usize..area.h {
             let line? = self.doc.viewport(self.top.* + y, self.left.*, area.w) else { break; }
             let text = line.text.as_str();
@@ -654,7 +861,10 @@ impl Review {
                 let width = cluster_width(text, at, col);
                 if col >= self.left.* {
                     let byte = line.start + at;
-                    let selected = full or (self.selecting.* and byte >= sel.start() and byte <= sel.end());
+                    let selected = block match {
+                        r? => self.top.* + y >= r.y and self.top.* + y < r.bottom() and col < r.right() and col + width > r.x,
+                        null => full or (self.selecting.* and byte >= sel.start() and byte <= sel.end()),
+                    }
                     let style = if byte == sel.caret {
                         theme.focus
                     } else if selected {
@@ -670,6 +880,21 @@ impl Review {
             }
             if line.start + at == sel.caret and col >= self.left.* and col < self.left.* + area.w {
                 screen.text(area.x + col - self.left.*, area.y + y, 1usize, " ", theme.focus);
+            }
+        }
+        if self.jumping.* {
+            let w = copper_tui.width(self.query.as_str());
+            for i in 0usize..self.labels.len() {
+                let dest = self.labels[i];
+                continue while dest.row.* >= area.h or dest.col.* + w >= area.w;
+                let x = area.x + dest.col.*;
+                let y = area.y + dest.row.*;
+                screen.text(x, y, w, self.query.as_str(), theme.accent);
+                if dest.label.* != ' ' {
+                    var label = String.new();
+                    label.push_char(dest.label.*);
+                    screen.text(x + w, y, 1usize, label.as_str(), theme.focus);
+                }
             }
         }
     }
@@ -800,4 +1025,114 @@ test terminal_review_yank {
     assert(review.yank(true).equals_str("铜色\n"));
     review.handle(Event { key: .text, ch: 'G' }, 3usize);
     assert(review.yank(true).equals_str("last\n"));
+}
+
+test terminal_pointer_copy_and_eof {
+    var t = Terminals.new();
+    var f = Frame.new(100usize, 30usize);
+    let theme = Theme.dark();
+    var screen = Screen.new(100usize, 30usize, theme.base);
+    t.sessions.push(TerminalSession { number: 1usize, shell: Shell.open_program(88usize, 22usize, "/bin/sh", .cwd = "/tmp").unwrap() });
+    assert(t.toggle(f.ref, "/tmp", "printf '\\033[2J\\033[H\\033]2;task complete\\007%s%s\\n' FLOAT _SELECT_TARGET_OK") == null);
+    var ready = false;
+    for _ in 0usize..400usize {
+        assert(t.update(f.ref) == null);
+        if t.sessions[0usize].shell.viewport().contains("FLOAT_SELECT_TARGET_OK") {
+            ready = true;
+            break;
+        }
+        std.hal.sleep_ns(0u64, 5000000u32);
+    }
+    assert(ready);
+    t.draw(screen.ref, theme);
+    let frame = screen.plain();
+    assert(frame.contains("task complete"));
+    assert(frame.contains("TERM-INSERT"));
+    let area = t.layout.content(f.ref);
+    assert(t.handle(Event { key: .click, button: 1usize, x: area.x, y: area.y }, f.ref));
+    let end = area.x + "FLOAT_SELECT_TARGET_OK".len() - 1usize;
+    assert(t.handle(Event { key: .drag, button: 1usize, x: end, y: area.y }, f.ref));
+    assert(t.handle(Event { key: .release, button: 1usize, x: end, y: area.y }, f.ref));
+    assert(t.take_yank().unwrap().equals_str("FLOAT_SELECT_TARGET_OK"));
+    assert(not t.normal and t.focused());
+    assert(t.handle(Event { key: .text, ch: 'd', ctrl: true }, f.ref));
+    for _ in 0usize..400usize {
+        if t.update(f.ref) is status? do {
+            assert(status.equals_str("Terminal closed"));
+            break;
+        }
+        std.hal.sleep_ns(0u64, 5000000u32);
+    }
+    assert(not t.visible());
+    assert(t.sessions.is_empty());
+}
+
+test terminal_nine_sessions_drain_and_switch {
+    var t = Terminals.new();
+    var frame = Frame.new(101usize, 40usize);
+    for id in 1usize..10usize {
+        let shell = Shell.open_program(48usize, 12usize, "/bin/sh").unwrap();
+        t.sessions.push(TerminalSession { number: id, shell: shell });
+        let cmd = std.fmt.format("printf '%s%s\\n' session- {}", id);
+        assert(t.submit(id - 1usize, cmd.as_str()) == null);
+    }
+    assert(not t.visible());
+    var ready = false;
+    for _ in 0usize..400usize {
+        assert(t.update(frame.ref) == null);
+        ready = true;
+        for i in 0usize..9usize {
+            let expected = std.fmt.format("session-{}", i + 1usize);
+            if not t.sessions[i].shell.viewport().contains(expected.as_str()) {
+                ready = false;
+                break;
+            }
+        }
+        break while ready;
+        std.hal.sleep_ns(0u64, 5000000u32);
+    }
+    assert(ready);
+    assert(t.command(frame.ref, "/tmp", "TermVSplit", "1") == null);
+    let area = t.layout.content(frame.ref);
+    let x = area.right() - 2usize;
+    assert(t.handle(Event { key: .click, button: 1usize, x: x, y: area.y - 1usize }, frame.ref));
+    assert(t.selected == 9usize);
+    assert(t.command(frame.ref, "/tmp", "TermNext", "") == null);
+    assert(t.selected == 1usize);
+    for i in 0usize..9usize {
+        assert(t.submit(i, "exit") == null);
+    }
+    for _ in 0usize..400usize {
+        let _ = t.update(frame.ref);
+        break while t.sessions.is_empty();
+        std.hal.sleep_ns(0u64, 5000000u32);
+    }
+    assert(t.sessions.is_empty());
+}
+
+test terminal_review_block_and_labels {
+    var r = Review.new();
+    r.load(String.from_str("left 铜 gap\nleft ab cd\nleft é! gh"), 3usize, 0usize, 5usize, 0usize);
+    r.handle(Event { key: .text, ctrl: true, ch: 'v' }, 3usize);
+    r.handle(Event { key: .text, ch: 'j' }, 3usize);
+    r.handle(Event { key: .text, ch: 'j' }, 3usize);
+    r.handle(Event { key: .text, ch: 'l' }, 3usize);
+    assert(r.yank(false).equals_str("铜\nab\né!"));
+    r.load(String.from_str("aa first\na second"), 2usize, 0usize, 0usize, 0usize);
+    r.handle(Event { key: .text, ch: 'g' }, 2usize);
+    r.handle(Event { key: .text, ch: 's' }, 2usize);
+    r.input_query(Event { key: .text, ch: 'a' });
+    r.find_labels(Rect.new(0usize, 0usize, 22usize, 2usize));
+    assert(r.jumping and r.labels.len() == 3usize);
+    assert(r.labels[0usize].label != 'a');
+    let last = r.labels[2usize].label;
+    r.input_query(Event { key: .text, ch: last });
+    assert(not r.jumping and r.doc.cursor_line() == 1usize);
+}
+
+test terminal_here_resolution {
+    assert(directory("/", "bin/sh", .allow_file = true).unwrap().equals_str("/bin"));
+    assert(directory("/", "bin/sh") == null);
+    assert(directory("/", "tmp").unwrap().equals_str("/tmp"));
+    assert(change_directory("/tmp/a'b c").equals_str("cd '/tmp/a'\\''b c'"));
 }

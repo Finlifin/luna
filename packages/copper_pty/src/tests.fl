@@ -85,3 +85,112 @@ test interactive_shell_and_resize {
     shell.scroll(-1i32);
     assert(shell.offset() == 0usize);
 }
+
+test pointer_selects_in_cells {
+    var g = TermGrid.new(32u16, 3u16, 8usize).unwrap();
+    var pointer = pointer.Pointer {};
+    feed(g.ref, "first 铜é\r\nsee ./src/main.fl now");
+    let press = Event { key: .click, button: 1usize, x: 7usize, y: 0usize }
+    let (active, _) = pointer.handle(g.ref, press, 10u64);
+    assert(active);
+    let _ = pointer.handle(g.ref, Event { key: .drag, x: 8usize }, 15u64);
+    let (_, text) = pointer.handle(g.ref, Event { key: .release, x: 8usize }, 20u64);
+    assert(text.unwrap().equals_str("铜é"));
+    let click = Event { key: .click, button: 1usize, x: 12usize, y: 1usize }
+    let _ = pointer.handle(g.ref, click, 100u64);
+    let (_, filename) = pointer.handle(g.ref, click, 200u64);
+    assert(filename.unwrap().equals_str("./src/main.fl"));
+    let (_, line) = pointer.handle(g.ref, click, 300u64);
+    assert(line.unwrap().equals_str("see ./src/main.fl now"));
+    let _ = pointer.handle(g.ref, click, 800u64);
+    let (_, reversed) = pointer.handle(g.ref, Event { key: .release, x: 6usize }, 900u64);
+    assert(reversed.unwrap().equals_str("铜é\nsee ./src/mai"));
+}
+
+test mouse_reporting_and_shift_override {
+    var g = TermGrid.new(8u16, 3u16, 4usize).unwrap();
+    var pointer = pointer.Pointer {};
+    feed(g.ref, "\x{1b}[?1002h\x{1b}[?1006h");
+    var e = Event { key: .click, button: 1usize, x: 4usize, y: 2usize }
+    let (handled, _) = pointer.handle(g.ref, e, 1u64);
+    assert(not handled);
+    var seq = String.new();
+    encode(g.ref, e, seq.ref);
+    assert(seq.equals_str("\x{1b}[<0;5;3M"));
+    e.shift = true;
+    let (local, _) = pointer.handle(g.ref, e, 2u64);
+    assert(local);
+}
+
+test partial_writes_reclaim_queue_space {
+    var bytes = Vec<u8>.new();
+    bytes.extend_from_str("sent-pending");
+    var sent = 5usize;
+    shell.enqueue(bytes.ref, sent.ref, "-more").unwrap();
+    assert(sent == 5usize);
+    sent = 9usize;
+    shell.enqueue(bytes.ref, sent.ref, "!").unwrap();
+    assert(sent == 0usize);
+    assert(String.from_utf8_vec_lossy(bytes).equals_str("ing-more!"));
+}
+
+test burst_output_and_history_wrap {
+    var s = Shell.open_program(40usize, 6usize, "/bin/sh", .cwd = "/tmp").unwrap();
+    -- More than a 64 KiB read burst and a full 2048-row history ring.
+    s
+        .send_text(
+            "i=0; while [ \"\$i\" -lt 3100 ]; do printf '%04d--0123456789abcdef01\\n' \"\$i\"; i=\$((i+1)); done; printf '\\033]2;build done\\007%s%s\\n' ALL _LINES\r",
+        )
+        .unwrap();
+    var done = false;
+    for _ in 0usize..1000usize {
+        if s.poll().unwrap() {
+            if s.viewport().contains("ALL_LINES") {
+                done = true;
+                break;
+            }
+        } else {
+            std.hal.sleep_ns(0u64, 2000000u32);
+        }
+    }
+    assert(done);
+    assert(s.title() == "build done");
+    assert(s.viewport().contains("3099--0123456789abcdef01"));
+    s.scroll(4096i32);
+    assert(s.offset() == 2048usize);
+    let text = s.history_text();
+    assert(not text.contains("0001--0123456789abcdef01"));
+    assert(text.contains("1055--0123456789abcdef01"));
+    assert(text.contains("3099--0123456789abcdef01"));
+    assert(s.offset() == 2048usize);
+    s.scroll(-4096i32);
+    assert(s.offset() == 0usize);
+}
+
+test alternate_screen_and_main_history_are_separate {
+    var grid = TermGrid.new(16u16, 3u16, 10usize).unwrap();
+    feed(grid.ref, "1\r\n2\r\n3\r\n4");
+    feed(grid.ref, "\x{1b}[?1049hfull-screen");
+    assert(history(grid.ref).equals_str("full-screen\n\n"));
+    feed(grid.ref, "\x{1b}[?1049l");
+    assert(history(grid.ref).equals_str("1\n2\n3\n4"));
+}
+
+test full_queue_rejects_atomically_and_recovers {
+    var packet = String.with_capacity(4096usize);
+    for _ in 0usize..64usize {
+        packet.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    }
+    var bytes = Vec<u8>.new();
+    var sent = 0usize;
+    for _ in 0usize..256usize {
+        shell.enqueue(bytes.ref, sent.ref, packet.as_str()).unwrap();
+    }
+    assert(bytes.len() == 1048576usize);
+    assert(shell.enqueue(bytes.ref, sent.ref, "x").contains_err(PtyErr.QueueFull));
+    assert(bytes.len() == 1048576usize and sent == 0usize);
+    sent = 1usize;
+    shell.enqueue(bytes.ref, sent.ref, "x").unwrap();
+    assert(sent == 0usize and bytes.len() == 1048576usize);
+    assert(bytes[0usize] == 49u8 and bytes[1048575usize] == 120u8);
+}
