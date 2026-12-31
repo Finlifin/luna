@@ -1657,6 +1657,10 @@ pub struct Protocols {
     pub tuple_pattern_prefix_type: Option<DeclId>,
     pub tuple_pattern_start_type: Option<DeclId>,
     pub tuple_pattern_slot_type: Option<DeclId>,
+    /// LEGACY (Stage-0 only, scheduled for retirement): Neo has removed all
+    /// allocator privileges and uses general `RuntimeAtom` / `Id<x> == Id<y>` /
+    /// `stateless_global_singleton`. Do not invest further refactoring here
+    /// unless a concrete bootstrap regression arises.
     pub default_allocator_decl: Option<DeclId>,
     pub runtime_abort_fn: Option<DeclId>,
     pub await_trait: Option<DeclId>,

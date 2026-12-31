@@ -138,6 +138,8 @@ pub enum BuiltinAttrId {
     LangCompileErr = 323,
     LangIirFunc = 324,
     LangIirSeal = 325,
+    // LEGACY (Stage-0 only, scheduled for retirement): removed in Neo; kept
+    // frozen here only until Stage-0 is retired.
     LangDefaultAllocator = 326,
     LangStackPoolReceipt = 327,
     LangNfArray = 330,

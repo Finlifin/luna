@@ -15,6 +15,5 @@ const lang_send: Object = .lang_send'builtin;
 const lang_sync: Object = .lang_sync'builtin;
 const lang_stack_pool: Object = .lang_stack_pool'builtin;
 const lang_stack_pool_receipt: Object = .lang_stack_pool_receipt'builtin;
-const lang_default_allocator: Object = .lang_default_allocator'builtin;
 const lang_stack_pool_vtable_acquire: Object = .lang_stack_pool_vtable_acquire'builtin;
 const lang_stack_pool_vtable_release: Object = .lang_stack_pool_vtable_release'builtin;

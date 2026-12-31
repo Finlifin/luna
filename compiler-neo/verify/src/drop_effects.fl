@@ -102,7 +102,6 @@ where
 
 fn delivery_origin(body: *BodyIr, source: EnvDeliverySource, at: ExprId) -> !VerifyErr ?Place {
     source match {
-        .omitted_default_global => null,
         .from_env_param(k) => Place { root: .env_param, ordinal: k.as(u32) },
         .from_global_static(d) or .from_global_val(d) => Place { root: .global, ordinal: d.raw_u32() },
         .from_local_addr(i) => Place { root: .stack, ordinal: i },
@@ -532,7 +531,6 @@ test implicit_drop_relocates_env_not_receiver {
             dropper.relocate(body.ref, pool.ref, via).unwrap().unwrap(),
             Place { root: .env_param, ordinal: 4u32 },
         );
-    std.panic.assert(delivery_origin(body.ref, .omitted_default_global, expr).unwrap().is_none());
     let gid = GlobalRuntimeId.new(9u32).unwrap();
     std
         .panic

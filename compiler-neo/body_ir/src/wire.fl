@@ -169,10 +169,6 @@ fn emit_delivery(
 ) -> !W.as(BodyWordSink).Err void where W :- BodyWordSink {
     out.put(delivery.target_hole.as(u32))!;
     delivery.source match {
-        .omitted_default_global => {
-            out.put(0u32)!;
-            out.put(0u32)!;
-        },
         .from_env_param(i) => {
             out.put(1u32)!;
             out.put(i.as(u32))!;
@@ -344,10 +340,6 @@ fn read_delivery(
     return error BodyErr.InvalidWireData while tag == 1u32 and payload.as(usize) >= params;
     let source: EnvDeliverySource = tag match {
         6u32 => .from_local_field { local: payload, field: ordinal },
-        0u32 => {
-            return error BodyErr.InvalidWireData while payload != 0u32;
-            .omitted_default_global
-        },
         1u32 => {
             return error BodyErr.InvalidWireData while payload > u16.MAX.as(u32);
             .from_env_param(payload.as(u16))

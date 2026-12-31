@@ -1538,7 +1538,6 @@ fn delivery_subject(
             }
             null
         },
-        .omitted_default_global => null,
     }
 }
 

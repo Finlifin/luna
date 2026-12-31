@@ -106,7 +106,6 @@ pub struct OpenInstanceKey {
 derive Clone, Copy, Eq, Hash, Debug for OpenInstanceKey;
 
 pub enum EnvDeliverySource {
-    omitted_default_global,
     from_env_param(u16),
     from_local_addr(u32),
     from_local_value(u32),

@@ -420,7 +420,6 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where use std.mem.alloc_binding 
             h.write_str(item.source'tag_name);
 
             let source = item.source match {
-                .omitted_default_global => 0u32,
                 .from_local_addr(x) or .from_local_value(x) => x,
                 .from_local_field { local, field } => {
                     h.write_u32(field);

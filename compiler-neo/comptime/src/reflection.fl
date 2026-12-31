@@ -868,7 +868,7 @@ impl:reflection Vm {
         }
         let out = self.arena.allocate(ArenaObjKind.OBJECT, TermId.ty_object, u32.MAX, 1usize, 2usize)!;
         let row = self.arena.row(out)!;
-        self.arena.data[row.words].* = 0u32;
+        self.arena.data[row.words].* = key;
         self.arena.data[row.words + 1usize].* = wanted.raw_u32();
         self.arena.replace(out, 0usize, matched_val)!;
         out
@@ -899,11 +899,18 @@ impl:reflection Vm {
         let level = if fatal { 0u32 } else { self.index_of(self.arena.field(tup, 0usize)!)! }
         let msg_raw = self.index_of(self.arena.field(tup, fatal.select(0usize, 1usize))!)!;
         let msg = SymId.new(msg_raw).ok_or(ComptimeErr.InvalidValue)!;
+        let start = self.index_of(self.arena.field(tup, fatal.select(2usize, 3usize))!)!;
+        let end = self.index_of(self.arena.field(tup, fatal.select(3usize, 4usize))!)!;
+        let span = if end > start {
+            ItemRelSpan.direct(start, end - start).unwrap_or(ItemRelSpan.SYNTHETIC)
+        } else {
+            ItemRelSpan.SYNTHETIC
+        }
         let owner = luna_base.DeclId.new(0u32).unwrap();
         let event: ComptimeSideEffect = if level == 0u32 {
-            .emit_compile_err { owner: owner, span: ItemRelSpan.SYNTHETIC, msg: msg }
+            .emit_compile_err { owner: owner, span: span, msg: msg }
         } else {
-            .emit_compile_warn { owner: owner, span: ItemRelSpan.SYNTHETIC, msg: msg }
+            .emit_compile_warn { owner: owner, span: span, msg: msg }
         }
         self.replayable.* = false;
         let _ = comptime_side_effect(event)#!;

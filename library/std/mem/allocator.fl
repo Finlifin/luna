@@ -1,4 +1,3 @@
-use bindings.lang_default_allocator;
 use builtin.fmt.Debug;
 use hal;
 use mem.layout.Layout;
@@ -121,7 +120,6 @@ impl Splice for SystemAllocator {
     }
 }
 
-^lang_default_allocator
 pub typealias DefaultAllocator = SystemAllocator;
 
 -- Export optional policy and identity slots. An explicit handle can infer A.

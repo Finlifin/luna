@@ -167,7 +167,6 @@ impl Print<A, alloc> where use std.mem.alloc_binding {
         self.head(source'tag_name)!;
         self.line.push_str(" ")!;
         source match {
-            .omitted_default_global => self.line.push_str(")")!,
             .from_env_param(i) => format_into(self.line, "{})", i)!,
             .from_local_field { local, field } => format_into(self.line, "{} {})", local, field)!,
             .from_local_addr(i) or .from_local_value(i) => format_into(self.line, "{})", i)!,

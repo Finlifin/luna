@@ -1789,7 +1789,12 @@ where
         let md = fc.metadata(owner)! {
             _ => return .ready(ComptimeVal.FALSE),
         }
-        return .ready(ComptimeVal.from_bool(md.kind == .shared_storage));
+        let is_c = md.kind == .shared_storage
+            and (md.abi match {
+                abi_sym? => fc.strings.get(abi_sym).unwrap_or("") == "c",
+                null => false,
+            });
+        return .ready(ComptimeVal.from_bool(is_c));
     }
     if selector == luna_comptime.SEL_ENUM_ENCODING.as(u32) {
         let owner? = d else { return .ready(ComptimeVal.from_u64(0u64).unwrap()); }

@@ -3867,7 +3867,6 @@ impl:calls FlowLowerer {
             let u = self.unit.*;
             let item = u.deliveries.get(deliveries.start_usize() + i).ok_or(LoweringErr.InvalidLowering)!;
             item.source match {
-                .omitted_default_global => {},
                 .from_global_static(gref) or .from_global_val(gref) => {
                     let decl = DeclId.new(gref.raw_u32()).ok_or(LoweringErr.InvalidLowering)!;
                     let addr = self.lower_static_addr(rid, decl, self.ty_u64.*, span, inst);

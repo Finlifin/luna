@@ -133,7 +133,10 @@ test first_open_type_and_backpressure {
 
 test witness_and_match_replay_can_read_their_own_growing_tables {
     var b = BodyIrBuilder.new(owner());
-    let init = RuntimeDelivery { target_hole: 7u16, source: .omitted_default_global }
+    let init = RuntimeDelivery {
+        target_hole: 7u16,
+        source: .from_global_static(luna_base.GlobalRuntimeId.new(1u32).unwrap()),
+    }
     let _ = b.push_delivery(init).unwrap();
     let value = b.push_expr(RawOp.lit_i64, 9u64, num());
     let wild = b.push_pattern(RawPatOp.wild, 0u64);

@@ -74,7 +74,6 @@ fn remap_env_slot(
         let entry = src.deliveries.get(i).unwrap();
         continue while entry.target_hole.as(u32) != hole;
         return entry.source match {
-            .omitted_default_global => RuntimeAtom.global_addr(GlobalRuntimeId.new(0u32).unwrap()),
             .from_global_static(gid) => RuntimeAtom.global_addr(gid),
             .from_global_val(gid) => RuntimeAtom.global_val(gid),
             .from_local_value(loc_raw) => {
