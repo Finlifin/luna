@@ -3220,8 +3220,9 @@ impl:aggregates FlowLowerer {
         var captures = Vec<Tuple<usize, i32>>.with_capacity(n_captures);
         let imp_idx = self.intern_import(thunk_sym);
         let code_ptr = self.emit_inline(rid, .fn_addr, self.ty_u64.*, imp_idx.as(u64), span, inst);
+        let ptr_bytes = self.fc.*.target.pointer_bits.*.as(u32) / 8u32;
         let closure_sz = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, core);
-        let result_val = if is_closure_struct and closure_sz > 8u32 {
+        let result_val = if is_closure_struct and closure_sz > ptr_bytes {
             let slot = self.alloc_root_stack_slot(closure_sz, span);
             let fn_off = closure_fn_offset(self.layouts.*, self.fc.*, core);
             self.emit_mem_store(rid, slot, code_ptr, self.ty_u64.*, fn_off, false, span, inst);
@@ -3239,7 +3240,7 @@ impl:aggregates FlowLowerer {
             }
             slot
         } else {
-            -- Bare function pointer or 0-non-ZST-capture closure struct (`<= 8B`).
+            -- Bare function pointer or 0-non-ZST-capture closure struct (`<= ptr_bytes`).
             for j in 0usize..n_captures {
                 let capture = self.unit.*.capture_slot(cl, j).ok_or(LoweringErr.InvalidLowering)!;
                 if capture.initial is init? do {

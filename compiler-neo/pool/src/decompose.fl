@@ -337,25 +337,10 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where use std.mem.
                 continue;
             }
 
-            if tag matches .bound or .bound_large {
-                let rhs = pool.tag_of(b);
-                return false while rhs != RawTermTag.bound and rhs != RawTermTag.bound_large;
-
-                let (level, index, sort) = pool.bound_parts(a);
-                let (rlevel, rindex, rsort) = pool.bound_parts(b);
-                let l = level - (level > pair.depth and not args.is_empty()).select(1u32, 0u32);
-                let r = rlevel - (rlevel > pair.depth and not other.is_empty()).select(1u32, 0u32);
-                return false while index != rindex or sort != rsort or l != r;
-                continue;
-            }
-
-            -- Substitution erases an empty context. Invert only that
-            -- identity, checking the signature at its original binder depth.
+            -- Substitution erases an empty context for any subject. Invert only
+            -- that identity, checking the subject at its original binder depth.
             let right = pool.tag_of(b);
-            if
-                (tag == .contextual_closure and right == .function)
-                    or (right == .contextual_closure and tag == .function)
-            {
+            if tag != right and (tag == .contextual_closure or right == .contextual_closure) {
                 let forward = tag == .contextual_closure;
                 let wrapped = if forward { a } else { b }
                 return false while pool.extra_slice(wrapped).len() != 2u32;
@@ -377,6 +362,17 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where use std.mem.
                             },
                         )!;
                 }
+                continue;
+            }
+
+            if tag matches .bound or .bound_large {
+                return false while right != RawTermTag.bound and right != RawTermTag.bound_large;
+
+                let (level, index, sort) = pool.bound_parts(a);
+                let (rlevel, rindex, rsort) = pool.bound_parts(b);
+                let l = level - (level > pair.depth and not args.is_empty()).select(1u32, 0u32);
+                let r = rlevel - (rlevel > pair.depth and not other.is_empty()).select(1u32, 0u32);
+                return false while index != rindex or sort != rsort or l != r;
                 continue;
             }
             -- Match a compact scalar against an open constructor in
@@ -612,5 +608,55 @@ test infer_width_from_compact_scalar_in_either_direction {
             _ => std.panic.panic("missing inferred width"),
         }
         std.panic.assert_eq(result.core, expected);
+    }
+}
+
+test contextual_closure_empty_identity_unifies_for_any_subject_in_both_directions {
+    var pool = SemanticPool.new();
+    let ctx_var = pool.try_bound(0u32, 0u32, 1u32).unwrap();
+    let base_fn = pool.intern(RawTermTag.function, 0u32, [TermId.ty_u32.raw_u32(), 0u32].as_slice());
+    let pure_fn = pool.alloc_term(RawTermTag.pure_function, base_fn.raw_u32());
+    let unsafe_fn = pool.alloc_term(RawTermTag.unsafe_function, base_fn.raw_u32());
+    let comptime_fn = pool.alloc_term(RawTermTag.comptime_function, base_fn.raw_u32());
+    let dyn_obj = pool.alloc_term(RawTermTag.trait_object_nullary, 77u32);
+    let nonempty_ctx =
+        pool.intern(RawTermTag.closure_context_value, 0u32, [1u32, TermId.ty_u32.raw_u32()].as_slice());
+    let subjects = [pure_fn, unsafe_fn, comptime_fn, dyn_obj, TermId.ty_u32];
+
+    for subject in subjects {
+        let open_clos =
+            pool.intern(RawTermTag.contextual_closure, 0u32, [ctx_var.raw_u32(), subject.raw_u32()].as_slice());
+        let nonempty_clos = pool
+            .intern(
+                RawTermTag.contextual_closure,
+                0u32,
+                [nonempty_ctx.raw_u32(), subject.raw_u32()].as_slice(),
+            );
+        for reverse in [false, true] {
+            var inf = InferenceArena.new();
+            let m = inf.fresh_meta(.comptime_val, luna_base.ItemRelSpan.SYNTHETIC);
+            let c = inf.try_intern_term(.meta(m)).unwrap();
+            let app = inf.try_instantiate(open_clos, .empty, [c].as_slice()).unwrap();
+            let plain = inf.try_intern_term(.frozen(TypeRef.pure_core(subject))).unwrap();
+            let ok = if reverse {
+                inf.unify_in(pool.ref, plain, app).unwrap()
+            } else {
+                inf.unify_in(pool.ref, app, plain).unwrap()
+            }
+            std.panic.assert(ok);
+            let inferred_ctx = inf.try_freeze_to_type_ref(pool.ref, c, 0u32)! {
+                _ => std.panic.panic("missing inferred closure context"),
+            }
+            std.panic.assert_eq(inferred_ctx.core, TermId.val_empty_closure_ctx);
+
+            -- Non-empty context must not match plain subject in either direction.
+            let closed_nonempty = inf.try_intern_term(.frozen(TypeRef.pure_core(nonempty_clos))).unwrap();
+            let bad = if reverse {
+                inf.unify_in(pool.ref, plain, closed_nonempty).unwrap()
+            } else {
+                inf.unify_in(pool.ref, closed_nonempty, plain).unwrap()
+            }
+            std.panic.assert(not bad);
+        }
     }
 }

@@ -2633,10 +2633,25 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
             }
         } else if not self.unsafe_access() {
-            var item = core;
+            var item = fc.pool.callback_base(core);
 
-            while fc.pool.tag_of(item) == RawTermTag.pure_function {
-                item = TermId.from_raw(fc.pool.data_of(item)).ok_or(ElabErr.InvalidType)!;
+            while true {
+                let tag = fc.pool.tag_of(item);
+                if tag == RawTermTag.contextual_closure or tag == RawTermTag.closure_qualified {
+                    let slot = (tag == RawTermTag.contextual_closure).select(1usize, 0usize);
+                    item = TermId
+                        .from_raw(fc.pool.extra_word(item, slot).ok_or(ElabErr.InvalidType)!)
+                        .ok_or(ElabErr.InvalidType)!;
+                    item = fc.pool.callback_base(item);
+                } else if
+                    tag == RawTermTag.pure_function
+                        or tag == RawTermTag.comptime_function
+                        or tag == RawTermTag.nf_function
+                {
+                    item = TermId.from_raw(fc.pool.data_of(item)).ok_or(ElabErr.InvalidType)!;
+                } else {
+                    break;
+                }
             }
 
             if fc.pool.tag_of(item) == RawTermTag.unsafe_function {

@@ -460,6 +460,7 @@ fn certify(
         or (not sig.comptime_phase.* and violates_declared_tier)
         or (flags.is_spec and behavior.purity < 3u8)
         or (not sig.comptime_phase.* and (violates_read_only or violates_delegated));
+    check_pure_closures(fc, body, graph)!;
     var bytes: ?u32 = null;
 
     if behavior.stack is callee? do {
@@ -611,7 +612,15 @@ fn safety(fc: *Fcu, body: *BodyIr, graph: *Cfg, sig: *Signature) -> !VerifyErr v
         var parent = graph.parent(id);
         while parent is current? do {
             let op = body.op_of(current).unwrap();
-            break while op == RawOp.closure;
+            if op == RawOp.closure {
+                let closure_ty = body.ty_of(current).ok_or(VerifyErr.CfgMalformed)!;
+                let closure_sig =
+                    Signature.decode_shape(fc.pool, fc.pool.callback_base(closure_ty.core))!;
+                if closure_sig.info.is_unsafe {
+                    allowed = true;
+                }
+                break;
+            }
 
             if op == RawOp.unsafe_scope {
                 allowed = true;
@@ -621,6 +630,138 @@ fn safety(fc: *Fcu, body: *BodyIr, graph: *Cfg, sig: *Signature) -> !VerifyErr v
             parent = graph.parent(current);
         }
         return error VerifyErr.UnsafeOperation(id) while not allowed;
+    }
+}
+
+fn enclosing_runtime_pure_closure(fc: *Fcu, body: *BodyIr, graph: *Cfg, id: ExprId) -> !VerifyErr bool {
+    var parent = graph.parent(id);
+    while parent is current? do {
+        if body.op_of(current) == RawOp.closure {
+            let closure_ty = body.ty_of(current).ok_or(VerifyErr.CfgMalformed)!;
+            let closure_sig =
+                Signature.decode_shape(fc.pool, fc.pool.callback_base(closure_ty.core))!;
+            return closure_sig.info.pure_call and not closure_sig.info.comptime_phase;
+        }
+        parent = graph.parent(current);
+    }
+    false
+}
+
+fn check_pure_closures(fc: *Fcu, body: *BodyIr, graph: *Cfg) -> !VerifyErr void {
+    let ops = body.ops_slice();
+    let words = body.extra_slice();
+    for i in 0usize..ops.len() {
+        let op = ops[i].*;
+        continue while not (op
+            matches .write_ptr
+            or .bit_write_ptr
+            or .assign_capture
+            or .effect_request
+            or .effect_using
+            or .async_effect
+            or .effect_resume
+            or .effect_handle
+            or .intrinsic_op
+            or .builtin_op
+            or .call_simple
+            or .call
+            or .call_trait_witness
+            or .dyn_call);
+        let id = ExprId.new(i.as(u32)).unwrap();
+        continue while graph.reachable(id) or not graph.reachable_including_closures(id);
+        continue while not enclosing_runtime_pure_closure(fc, body, graph, id)!;
+
+        op match {
+            .write_ptr
+            or .bit_write_ptr
+            or .assign_capture
+            or .effect_request
+            or .effect_using
+            or .async_effect
+            or .effect_resume => return error VerifyErr.PurityViolation(id),
+
+            .effect_handle => {
+                let v = BodyExprView<.body = body> { id: id }
+                if v is .effect_op(.handle { handlers, ... }) do {
+                    var at = handlers.start_usize();
+                    while at < handlers.end_usize() {
+                        return error VerifyErr.CfgMalformed while at + 7usize > handlers.end_usize();
+                        return error VerifyErr.PurityViolation(id) while words[at + 2usize].* >= 2u32;
+                        at += 7usize + words[at + 6usize].*.as(usize) * 3usize;
+                    }
+                }
+            },
+
+            .intrinsic_op => {
+                let v = BodyExprView<.body = body> { id: id }
+                if v is .call(.intrinsic { family, variant, inputs }) do {
+                    if fc.host_bindings.resolve(family, variant) is host_op? do {
+                        let count = inputs.len_usize();
+                        continue while (host_op == .mem_representation_byte and host_op.arity() == count)
+                            or value_operation(host_op.code(), count);
+                    }
+                    return error VerifyErr.PurityViolation(id);
+                }
+            },
+
+            .builtin_op => {
+                let v = BodyExprView<.body = body> { id: id }
+                if v is .call(.builtin_call { operation, inputs, ... }) do {
+                    return error VerifyErr.PurityViolation(id) while not (operation.is_runtime()
+                        and operation.arity() == inputs.len_usize());
+                }
+            },
+
+            .call_simple or .call => {
+                let v = BodyExprView<.body = body> { id: id }
+                let callee = v match {
+                    .call(.simple { callee, ... }) or .call(.general { callee, ... }) => callee,
+                    _ => return error VerifyErr.CfgMalformed,
+                }
+                let t = body.ty_of(callee).ok_or(VerifyErr.CfgMalformed)!;
+                let call = Signature.decode(fc.pool, fc.pool.callback_base(t.core))!;
+                continue while call.pure_call and call.effects == EffectRowId.EMPTY;
+                if calls.target(body, callee) is decl? do {
+                    let decl_sig = Signature.read(fc, decl)!;
+                    continue while decl_sig.pure_call and decl_sig.effects == EffectRowId.EMPTY;
+                    if fc.summary(decl) is found! do {
+                        if found is s? do {
+                            continue while s.flags.is_pure;
+                        }
+                    }
+                }
+                return error VerifyErr.PurityViolation(id);
+            },
+
+            .call_trait_witness => {
+                let site = calls.Call.read(body, id)!.ok_or(VerifyErr.CfgMalformed)!;
+                let head = site.function.ok_or(VerifyErr.CfgMalformed)!;
+                let t = body.ty_of(head).ok_or(VerifyErr.CfgMalformed)!;
+                let applied = Signature.decode(fc.pool, fc.pool.callback_base(t.core))!;
+                continue while applied.pure_call and applied.effects == EffectRowId.EMPTY;
+                if site.callee is member? do {
+                    let decl_sig = Signature.read(fc, member)!;
+                    continue while decl_sig.pure_call and decl_sig.effects == EffectRowId.EMPTY;
+                    if fc.summary(member) is found! do {
+                        if found is s? do {
+                            continue while s.flags.is_pure;
+                        }
+                    }
+                }
+                return error VerifyErr.PurityViolation(id);
+            },
+
+            .dyn_call => {
+                let v = BodyExprView<.body = body> { id: id }
+                if v is .call(.dyn_call { member, ... }) do {
+                    let call = Signature.read(fc, member)!;
+                    continue while call.pure_call and call.effects == EffectRowId.EMPTY;
+                    return error VerifyErr.PurityViolation(id);
+                }
+            },
+
+            _ => {},
+        }
     }
 }
 

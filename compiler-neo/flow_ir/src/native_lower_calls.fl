@@ -614,8 +614,9 @@ impl:calls FlowLowerer {
             callee_tag == RawTermTag.closure_qualified or callee_tag == RawTermTag.contextual_closure;
 
         let (code_ptr, env_ptr_opt): Tuple<FlowValId, ?FlowValId> = if is_closure_struct {
+            let ptr_bytes = self.fc.*.target.pointer_bits.*.as(u32) / 8u32;
             let closure_sz = flow_value_size_bytes(pool, self.layouts.*, callee_core);
-            if closure_sz > 8u32 {
+            if closure_sz > ptr_bytes {
                 let subject = self.unit.*;
                 let cview = IirInstView<.unit = subject> { id: ind.callee }
                 let env_ptr = if cview is .local(lidx) do {

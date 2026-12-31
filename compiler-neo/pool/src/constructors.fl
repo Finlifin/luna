@@ -383,13 +383,32 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where use std.mem.all
         current
     }
 
-    -- Only the outer purity guarantee may be forgotten. The underlying
-    -- function identity includes its ABI, parameter modes and result.
+    -- Only the outer purity guarantee may be forgotten, either on a bare
+    -- callable (`pure fn` -> `fn`, `pure unsafe fn` -> `unsafe fn`,
+    -- `pure comptime fn` -> `comptime fn`) or on the subject of a
+    -- contextual closure with the same environment context.
     -- Callers must also preserve the runtime environment.
     pub fn forgets_purity(*self, source: TermId, target: TermId) -> bool {
-        self.tag_of(source) == RawTermTag.pure_function
-            and self.tag_of(target) == RawTermTag.function
-            and self.data_of(source) == target.raw_u32()
+        if self.tag_of(source) == RawTermTag.pure_function {
+            return (self.tag_of(target) matches .function or .unsafe_function or .comptime_function)
+                and self.data_of(source) == target.raw_u32();
+        }
+        if
+            self.tag_of(source) == RawTermTag.contextual_closure
+                and self.tag_of(target) == RawTermTag.contextual_closure
+                and self.extra_slice(source).len() == 2u32
+                and self.extra_slice(target).len() == 2u32
+                and self.extra_word(source, 0usize) == self.extra_word(target, 0usize)
+        {
+            let src_raw? = self.extra_word(source, 1usize) else { return false; }
+            let tgt_raw? = self.extra_word(target, 1usize) else { return false; }
+            let src_sub? = TermId.from_raw(src_raw) else { return false; }
+            let tgt_sub? = TermId.from_raw(tgt_raw) else { return false; }
+            return self.tag_of(src_sub) == RawTermTag.pure_function
+                and (self.tag_of(tgt_sub) matches .function or .unsafe_function or .comptime_function)
+                and self.data_of(src_sub) == tgt_sub.raw_u32();
+        }
+        false
     }
 
     pub fn callback_guarantee(*self, t: TermId, required: CallbackPredicate) -> bool {
@@ -1214,4 +1233,40 @@ impl IntegerShape {
         return null while shape.reserved().is_some();
         shape
     }
+}
+
+test forgets_purity_covers_qualified_functions_and_contextual_closures {
+    var pool = SemanticPool.new();
+    let base_fn = pool.intern(RawTermTag.function, 0u32, [TermId.ty_u32.raw_u32(), 0u32].as_slice());
+    let pure_fn = pool.alloc_term(RawTermTag.pure_function, base_fn.raw_u32());
+    let unsafe_fn = pool.alloc_term(RawTermTag.unsafe_function, base_fn.raw_u32());
+    let pure_unsafe_fn = pool.alloc_term(RawTermTag.pure_function, unsafe_fn.raw_u32());
+    let comptime_fn = pool.alloc_term(RawTermTag.comptime_function, base_fn.raw_u32());
+    let pure_comptime_fn = pool.alloc_term(RawTermTag.pure_function, comptime_fn.raw_u32());
+
+    std.panic.assert(pool.forgets_purity(pure_fn, base_fn));
+    std.panic.assert(pool.forgets_purity(pure_unsafe_fn, unsafe_fn));
+    std.panic.assert(pool.forgets_purity(pure_comptime_fn, comptime_fn));
+    std.panic.assert(not pool.forgets_purity(pure_unsafe_fn, base_fn));
+    std.panic.assert(not pool.forgets_purity(base_fn, pure_fn));
+
+    let ctx_a =
+        pool.intern(RawTermTag.closure_context_value, 0u32, [1u32, TermId.ty_u32.raw_u32()].as_slice());
+    let ctx_b =
+        pool.intern(RawTermTag.closure_context_value, 0u32, [1u32, TermId.ty_u64.raw_u32()].as_slice());
+    let clos_pure =
+        pool.intern(RawTermTag.contextual_closure, 0u32, [ctx_a.raw_u32(), pure_fn.raw_u32()].as_slice());
+    let clos_base =
+        pool.intern(RawTermTag.contextual_closure, 0u32, [ctx_a.raw_u32(), base_fn.raw_u32()].as_slice());
+    let clos_pure_unsafe = pool
+        .intern(RawTermTag.contextual_closure, 0u32, [ctx_a.raw_u32(), pure_unsafe_fn.raw_u32()].as_slice());
+    let clos_unsafe =
+        pool.intern(RawTermTag.contextual_closure, 0u32, [ctx_a.raw_u32(), unsafe_fn.raw_u32()].as_slice());
+    let clos_other_ctx =
+        pool.intern(RawTermTag.contextual_closure, 0u32, [ctx_b.raw_u32(), base_fn.raw_u32()].as_slice());
+
+    std.panic.assert(pool.forgets_purity(clos_pure, clos_base));
+    std.panic.assert(pool.forgets_purity(clos_pure_unsafe, clos_unsafe));
+    std.panic.assert(not pool.forgets_purity(clos_pure, clos_other_ctx));
+    std.panic.assert(not pool.forgets_purity(clos_pure, base_fn));
 }

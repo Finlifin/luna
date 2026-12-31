@@ -198,13 +198,16 @@ impl Rewrite<A, alloc> where use std.mem.alloc_binding {
         }
 
         -- The empty context is the identity of environment qualification.
-        -- This must also hold inside a result type or another callable.
-        if
-            tag == RawTermTag.contextual_closure
-                and n == 2usize
-                and buf[0usize].* == TermId.val_empty_closure_ctx.raw_u32()
-        {
-            return TermId.from_raw(buf[1usize].*).unwrap();
+        -- This must also hold for any subject, including qualified functions
+        -- and non-function types, and inside a result type or another callable.
+        if tag == RawTermTag.contextual_closure and n == 2usize {
+            let ctx_term = TermId.from_raw(buf[0usize].*).unwrap();
+            let is_empty_ctx = ctx_term == TermId.val_empty_closure_ctx
+                or (pool.tag_of(ctx_term) == RawTermTag.closure_context_value
+                    and pool.extra_word(ctx_term, 0usize) == 0u32);
+            if is_empty_ctx {
+                return TermId.from_raw(buf[1usize].*).unwrap();
+            }
         }
 
         return id while not changed;
@@ -780,4 +783,40 @@ test scoped_lifting_round_trips_without_capturing_inner_parameters {
     let lifted = pool.try_lift_under_binders(term, 2u32).unwrap();
     std.panic.assert_eq(pool.extra_word(lifted, 2usize), own.raw_u32());
     std.panic.assert_eq(pool.try_lower_under_binders(lifted, 2u32).unwrap(), term);
+}
+
+test empty_closure_context_eliminates_for_all_subject_kinds {
+    var pool = SemanticPool.new();
+    let open_ctx = pool.try_bound(0u32, 0u32, 1u32).unwrap();
+    let base_fn = pool.intern(RawTermTag.function, 0u32, [TermId.ty_u32.raw_u32(), 0u32].as_slice());
+    let pure_fn = pool.alloc_term(RawTermTag.pure_function, base_fn.raw_u32());
+    let unsafe_fn = pool.alloc_term(RawTermTag.unsafe_function, base_fn.raw_u32());
+    let comptime_fn = pool.alloc_term(RawTermTag.comptime_function, base_fn.raw_u32());
+    let dyn_obj = pool.alloc_term(RawTermTag.trait_object_nullary, 42u32);
+    let subjects = [base_fn, pure_fn, unsafe_fn, comptime_fn, dyn_obj, TermId.ty_u32];
+    let empty_ctx_val = pool.intern(RawTermTag.closure_context_value, 0u32, [0u32].as_slice());
+
+    for subject in subjects {
+        let open_clos =
+            pool.intern(RawTermTag.contextual_closure, 0u32, [open_ctx.raw_u32(), subject.raw_u32()].as_slice());
+        let inst_sentinel =
+            pool
+                .try_instantiate(
+                    TypeRef.pure_core(open_clos),
+                    [TypeRef.pure_core(TermId.val_empty_closure_ctx)].as_slice(),
+                )
+                .unwrap()
+                .core;
+        std.panic.assert_eq(inst_sentinel, subject);
+
+        let inst_zero_fields =
+            pool
+                .try_instantiate(
+                    TypeRef.pure_core(open_clos),
+                    [TypeRef.pure_core(empty_ctx_val)].as_slice(),
+                )
+                .unwrap()
+                .core;
+        std.panic.assert_eq(inst_zero_fields, subject);
+    }
 }
