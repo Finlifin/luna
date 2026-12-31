@@ -190,9 +190,6 @@ impl:values Reader {
             or .type_kind
             or .type_qualified
             or .type_layout
-            or .object_edit
-            or .object_query
-            or .text_query
             or .build_nominal => .query { op: op, selector: self.sub()?, operand: self.expr(y)? },
             .construct_struct
             or .compile_error

@@ -1,5 +1,5 @@
 use bindings.{lang_call_context, lang_call_description, lang_implicit_passing}
-use implicit_bindings.{implicit_caller, implicit_file, implicit_line, implicit_module, implicit_package}
+use implicit_bindings.{implicit_file, implicit_line}
 use primitives.{Symbol, Type, str, u32}
 use staging.Splice;
 
@@ -30,7 +30,7 @@ impl ImplicitPassing<.__caller__> for str {
     assoc ArgType: Type = str;
 
     pure comptime fn pass(caller: Context, callee: Context, calling: CallDescription) -> < |- str > {
-        let caller_name = implicit_caller(caller);
+        let caller_name = caller.callable_name_val;
         '(caller_name)
     }
 }
@@ -47,7 +47,7 @@ impl ImplicitPassing<.__module__> for str {
     assoc ArgType: Type = str;
 
     pure comptime fn pass(caller: Context, callee: Context, calling: CallDescription) -> < |- str > {
-        let mod_path = implicit_module(caller);
+        let mod_path = caller.module_path_val;
         '(mod_path)
     }
 }
@@ -56,7 +56,7 @@ impl ImplicitPassing<.__package__> for str {
     assoc ArgType: Type = str;
 
     pure comptime fn pass(caller: Context, callee: Context, calling: CallDescription) -> < |- str > {
-        let pkg_name = implicit_package(caller);
+        let pkg_name = caller.package_name_val;
         '(pkg_name)
     }
 }

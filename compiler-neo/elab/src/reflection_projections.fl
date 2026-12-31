@@ -653,9 +653,6 @@ impl:project_definition_ops Expressions<fc, Phase> where quote fc: *Fcu, Phase: 
         let file = self.input.*;
         let item = file.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
         return error ElabErr.InvalidDeclaration while binding(fc, file, item) != op;
-        if op == .append_product {
-            return self.product_definition(n, out);
-        }
         if op == .concat_product {
             return self.concat_definition(n, out);
         }
@@ -814,16 +811,6 @@ where
     let op? = resolve_binding(fc, file, decl) else { return null; }
     let body = state.unit.*.body.body;
     let target = state.value_operand(out).ok_or(ElabErr.InvalidType)!;
-    if op == .append_product {
-        let left = argument(args, 0usize)!;
-        let right = argument(args, 1usize)!;
-        return null while not deferred(body, left) and not deferred(body, right);
-        let lhs = state.value_operand(state.value_type(left)).ok_or(ElabErr.InvalidType)!;
-        let rhs = state.value_operand(state.value_type(right)).ok_or(ElabErr.InvalidType)!;
-        return error ElabErr.TypeMismatch while not reflection_products
-            .result_type(fc, state.input.*, target.core, lhs.core, rhs.core);
-        return state.emit(n, RawOp.tuple_append, pack2(left.raw_u32(), right.raw_u32()), ty(TermId.ty_any));
-    }
     if op == .concat_product {
         let left = argument(args, 0usize)!;
         let right = argument(args, 1usize)!;

@@ -396,7 +396,6 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     unsafe_scope: ?usize = null,
     template_exit: ?LocalIdx = null,
 
-    impl use reflection_products.product_definition_ops;
     impl use reflection_products.concat_definition_ops;
     impl use reflection_construction.construct_definition_ops;
     impl use reflection_projections.project_definition_ops;

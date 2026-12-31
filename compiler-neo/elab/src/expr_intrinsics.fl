@@ -314,7 +314,6 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         for i in 0usize..arity {
             let domain = op match {
                 .iir_emit_artifact => if i == 0usize { TermId.ty_usize } else { TermId.ty_str },
-                .product_append_type => TermId.ty_type,
                 .code_wrap_expr => TermId.ty_any,
                 .code_bind_port =>
                     i match {
@@ -350,7 +349,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         return error ElabErr.TypeMismatch while out.has_runtime_env();
         let valid = op match {
             .iir_emit_artifact => out.core == TermId.ty_bool,
-            .product_append_type or .code_binding_type => out.core == TermId.ty_type,
+            .code_binding_type => out.core == TermId.ty_type,
             .code_wrap_expr
             or .code_bind_port
             or .code_from_binding
@@ -457,9 +456,6 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             return self.emit(n, RawOp.reflect_unary, data, out);
         }
 
-        if symbol == "tuple_append" {
-            return self.product_definition(n, out);
-        }
         if symbol == "tuple_concat" {
             return self.concat_definition(n, out);
         }
@@ -578,12 +574,21 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let sig = self.staged_signature(n, d, op.arity())!;
         let source = op match {
             .symbol_to_str => TermId.ty_symbol,
-            .str_to_symbol or .str_concat => TermId.ty_str,
+            .str_to_symbol
+            or .str_concat
+            or .comptime_str_byte_length
+            or .comptime_str_byte
+            or .comptime_str_slice => TermId.ty_str,
             .str_from_char => TermId.ty_char,
+            .comptime_try_u32_to_char => TermId.ty_u32,
             _ => return error ElabErr.InvalidDeclaration,
         }
         let result = op match {
             .str_to_symbol => TermId.ty_symbol,
+            .comptime_str_byte_length => TermId.ty_u64,
+            .comptime_str_byte => fc.pool.alloc_term(RawTermTag.optional, TermId.ty_u8.raw_u32()),
+            .comptime_str_slice => fc.pool.alloc_term(RawTermTag.optional, TermId.ty_str.raw_u32()),
+            .comptime_try_u32_to_char => fc.pool.alloc_term(RawTermTag.optional, TermId.ty_char.raw_u32()),
             _ => TermId.ty_str,
         }
         return error ElabErr.InvalidDeclaration while self.signature_term(sig, 0usize)! != result;
@@ -881,22 +886,9 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             or self.nominal(domain.core).is_none();
         let value = self.check(self.child(n, 1usize)!, domain)!;
 
-        if name == "implicit_file" or name == "implicit_line" {
-            return error ElabErr.InvalidDeclaration while not self.field_names(domain)!.is_empty();
-            let selector = if name == "implicit_file" { RawOp.IMPLICIT_FILE } else { RawOp.IMPLICIT_LINE }
-            return self.emit(n, RawOp.reflect_unary, luna_body_ir.pack_sub(selector, value.raw_u32()), out);
-        }
-
-        let field_name = name match {
-            "implicit_caller" => "callable_name_val",
-            "implicit_package" => "package_name_val",
-            "implicit_module" => "module_path_val",
-            _ => return error ElabErr.InvalidDeclaration,
-        }
-        let key = fc.strings.lookup(field_name).ok_or(ElabErr.InvalidDeclaration)!;
-        let field = self.field(domain, key)!;
-        return error ElabErr.InvalidDeclaration while field.t != out;
-        self.emit(n, RawOp.field, luna_body_ir.pack2(value.raw_u32(), field.index.as(u32)), out)
+        return error ElabErr.InvalidDeclaration while not self.field_names(domain)!.is_empty();
+        let selector = if name == "implicit_file" { RawOp.IMPLICIT_FILE } else { RawOp.IMPLICIT_LINE }
+        self.emit(n, RawOp.reflect_unary, luna_body_ir.pack_sub(selector, value.raw_u32()), out)
     }
 
     fn staged_unary_reflect(*self, n: HirNode, d: DeclId, selector: u8) -> !ElabErr ExprId {
@@ -1073,10 +1065,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 return self.fold_call(n, call, mark) while self.phase() == .runtime_phase;
                 return call;
             },
-            "implicit_caller"
-            or "implicit_package"
-            or "implicit_module"
-            or "implicit_file"
+            "implicit_file"
             or "implicit_line" => return self.implicit_source(n, d, name),
             "value_type" => {
                 let sig = self.staged_signature(n, d, 1usize)!;

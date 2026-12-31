@@ -45,7 +45,7 @@ pub unsafe fn raw_read(comptime T: Type, addr: usize) -> T
 where
     outcomes mem_read_eff(ptr_from_addr<T>(addr)),
 {
-    target.Memory.raw_read'intrinsic(addr).as(T)
+    target.Memory.ptr_read'intrinsic(raw_ptr(T, addr)).as(T)
 }
 
 pub unsafe fn raw_ptr(comptime T: Type, addr: usize) -> *T
@@ -60,7 +60,7 @@ where
     T,
     outcomes mem_write_eff(ptr_from_addr<T>(addr)),
 {
-    target.Memory.raw_write'intrinsic(addr, value)
+    target.Memory.ptr_write'intrinsic(raw_ptr(T, addr), value)
 }
 
 pub unsafe fn raw_volatile_read(comptime T: Type, addr: usize) -> T

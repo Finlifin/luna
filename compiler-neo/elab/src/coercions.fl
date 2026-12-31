@@ -417,12 +417,6 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                         matches .proved(_));
             }
         }
-        if fc.pool.tag_of(target.core) == RawTermTag.comptime_call {
-            return reflection_products.observed_product(fc, self.input.*, self.unit.*, target, actual);
-        }
-        if fc.pool.tag_of(actual.core) == RawTermTag.comptime_call {
-            return reflection_products.observed_product(fc, self.input.*, self.unit.*, actual, target);
-        }
         false
     }
 

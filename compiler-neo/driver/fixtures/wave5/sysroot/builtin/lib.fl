@@ -85,14 +85,11 @@ impl ImplicitPassing<.chosen> for u32 {
 
 -- These five operations are only consumed through the provider. The
 -- operand names intentionally do not match the public arguments.
-const fetch_caller: comptime fn(Context) -> str = .implicit_caller'builtin;
-const fetch_module: comptime fn(Context) -> str = .implicit_module'builtin;
-const fetch_package: comptime fn(Context) -> str = .implicit_package'builtin;
 const fetch_file: comptime fn(CallDescription) -> str = .implicit_file'builtin;
 const fetch_line: comptime fn(CallDescription) -> u32 = .implicit_line'builtin;
 
 pure comptime fn read_caller(metadata: Context) -> str {
-    fetch_caller(metadata)
+    metadata.callable_name_val
 }
 
 impl ImplicitPassing<.__caller__> for str {
@@ -109,7 +106,7 @@ pub fn capture_caller(expected: str, implicit __caller__: str) -> bool {
 }
 
 pure comptime fn read_module(metadata: Context) -> str {
-    fetch_module(metadata)
+    metadata.module_path_val
 }
 
 impl ImplicitPassing<.__module__> for str {
@@ -126,7 +123,7 @@ pub fn capture_module(expected: str, implicit __module__: str) -> bool {
 }
 
 pure comptime fn read_package(metadata: Context) -> str {
-    fetch_package(metadata)
+    metadata.package_name_val
 }
 
 impl ImplicitPassing<.__package__> for str {

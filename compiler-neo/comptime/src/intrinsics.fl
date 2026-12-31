@@ -93,13 +93,16 @@ impl:target_ops Vm {
         args: Slice<ComptimeVal>,
     ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
         let first = args[0usize].*;
-        let optional = op == .str_slice or op == .str_byte;
-        let length = op == .str_byte_length;
+        if op == .comptime_try_u32_to_char {
+            return self.convert_integer(first, ty)#;
+        }
+        let optional = op == .str_slice or op == .str_byte or op == .comptime_str_slice or op == .comptime_str_byte;
+        let length = op == .str_byte_length or op == .comptime_str_byte_length;
         let dest = when {
             optional => {
                 return error ComptimeErr.InvalidBody while self.pool.*.tag_of(ty) != RawTermTag.optional;
 
-                let inner = if op == .str_slice { TermId.ty_str } else { TermId.ty_u8 }
+                let inner = if op == .str_slice or op == .comptime_str_slice { TermId.ty_str } else { TermId.ty_u8 }
                 return error ComptimeErr.InvalidBody while self.pool.*.data_of(ty) != inner.raw_u32();
                 ty
             },
@@ -146,7 +149,7 @@ impl:target_ops Vm {
             return self.publish_text(source.as_str())#;
         }
         let start = self.identity(args[1usize].*)!;
-        let item = if op == .str_slice {
+        let item = if op == .str_slice or op == .comptime_str_slice {
             let end = self.identity(args[2usize].*)!;
             let bytes = source.as_str();
 

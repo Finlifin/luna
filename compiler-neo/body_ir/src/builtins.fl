@@ -42,7 +42,10 @@ pub enum BuiltinOperation {
     symbol_to_str = 149,
     str_concat = 150,
     str_from_char = 151,
-    product_append_type = 302,
+    comptime_str_byte_length = 154,
+    comptime_str_byte = 155,
+    comptime_str_slice = 156,
+    comptime_try_u32_to_char = 157,
     flat_encode = 303,
     flat_decode = 304,
     flat_cache_key = 305,
@@ -67,7 +70,7 @@ unsafe impl Send for Binding {}
 
 unsafe impl Sync for Binding {}
 
-static BINDINGS: Array<Binding, 42usize> = [
+static BINDINGS: Array<Binding, 45usize> = [
     Binding { family: "builtin", member: "str_byte_length", op: .str_byte_length },
     Binding { family: "builtin", member: "str_byte", op: .str_byte },
     Binding { family: "builtin", member: "str_slice", op: .str_slice },
@@ -102,7 +105,10 @@ static BINDINGS: Array<Binding, 42usize> = [
     Binding { family: "text", member: "symbol_to_str", op: .symbol_to_str },
     Binding { family: "text", member: "str_concat", op: .str_concat },
     Binding { family: "text", member: "str_from_char", op: .str_from_char },
-    Binding { family: "meta", member: "tuple_append_type", op: .product_append_type },
+    Binding { family: "text", member: "comptime_str_byte_length", op: .comptime_str_byte_length },
+    Binding { family: "text", member: "comptime_str_byte", op: .comptime_str_byte },
+    Binding { family: "text", member: "comptime_str_slice", op: .comptime_str_slice },
+    Binding { family: "text", member: "comptime_try_u32_to_char", op: .comptime_try_u32_to_char },
     Binding { family: "meta", member: "meta_runtime_encode_flat", op: .flat_encode },
     Binding { family: "meta", member: "meta_runtime_decode_flat", op: .flat_decode },
     Binding { family: "meta", member: "meta_runtime_cache_key", op: .flat_cache_key },
@@ -159,10 +165,10 @@ impl BuiltinOperation {
             .invoke_pipeline => 3usize,
             .iir_emit_artifact => 4usize,
             .code_binding_tuple_elem or .pattern_input_constant_as => 3usize,
-            .flat_decode or .flat_cache_key or .product_append_type or .code_from_binding or .code_binding_type or .tuple_pat_prep_bind or .tuple_pat_prep_try_bind or .tuple_pat_prep_test => 2usize,
-            .str_slice => 3usize,
+            .flat_decode or .flat_cache_key or .code_from_binding or .code_binding_type or .tuple_pat_prep_bind or .tuple_pat_prep_try_bind or .tuple_pat_prep_test => 2usize,
+            .str_slice or .comptime_str_slice => 3usize,
             .str_concat => 2usize,
-            .str_byte => 2usize,
+            .str_byte or .comptime_str_byte => 2usize,
             _ => 1usize,
         }
     }
