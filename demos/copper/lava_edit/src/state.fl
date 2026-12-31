@@ -1,0 +1,53 @@
+use silver_editor.Position;
+
+enum Op {
+    none,
+    surround,
+    cut,
+    change,
+    copy,
+    indent,
+    outdent,
+    comment,
+    upper,
+    lower,
+    invert
+}
+
+enum Prefix {
+    none,
+    add_pair,
+    remove_pair,
+    change_pair,
+    go,
+    replace,
+    find,
+    register,
+    record,
+    replay,
+    inner,
+    around,
+    mark,
+    jump,
+    jump_line
+}
+
+derive Clone, Copy, Eq for Op;
+derive Clone, Copy, Eq for Prefix;
+
+struct Mark {
+    key: char,
+    at: Position
+}
+
+derive Clone, Copy for Mark;
+
+struct Block {
+    top: usize,
+    bottom: usize,
+    left: usize,
+    right: usize,
+    to_end: bool
+}
+
+derive Clone, Copy for Block;

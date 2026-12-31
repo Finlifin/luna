@@ -1,0 +1,366 @@
+use copper_surface.Rect;
+use files.{Buffer, FileErr}
+use splits.{Pane, Tab, View}
+use std.prelude.*;
+
+struct Location {
+    buffer: usize,
+    caret: usize,
+}
+
+derive Clone, Copy, Eq for Location;
+
+pub struct Workspace {
+    buffers: Vec<Buffer>,
+    tabs: Vec<Tab>,
+    tab_index_value: usize = 0usize,
+    next_id: usize = 2usize,
+    area: Rect,
+    back: Vec<Location>,
+    forward: Vec<Location>,
+}
+
+impl Workspace {
+    pub spec fn jumps(*self) -> MemoryEffect =
+        modify(self) and kill(self.back.live_view(), self.back.buffer(), self.forward.live_view(), self.forward.buffer()) and heap_effect();
+
+    pub spec fn panes(*self) -> MemoryEffect = modify(self) and kill(self.tabs, self.tabs.live_view(), self.tabs.buffer()) and heap_effect();
+
+    pub spec fn changes(*self) -> MemoryEffect =
+        self.jumps() and self.panes() and kill(self.buffers, self.buffers.live_view(), self.buffers.buffer());
+
+    pub fn new() -> Self {
+        var tabs = Vec<Tab>.new();
+        tabs.push(Tab.new(View { id: 1usize, buffer: 0usize }));
+        var buffers = Vec<Buffer>.new();
+        buffers.push(Buffer.new("", ""));
+        Workspace {
+            tabs: tabs,
+            buffers: buffers,
+            area: Rect.new(0usize, 0usize, 80usize, 24usize),
+            back: Vec<Location>.new(),
+            forward: Vec<Location>.new(),
+        }
+    }
+
+    fn tab(*self) -> &self.tabs.buffer() *Tab = self.tabs[self.tab_index_value.*];
+
+    pub fn index(*self) -> usize = self.tab().current().buffer;
+    pub fn pane_id(*self) -> usize = self.tab().current().id;
+    pub fn count(*self) -> usize = self.buffers.len();
+    pub fn active(*self) -> &self.buffers.buffer() *Buffer = self.buffers[self.index()];
+    pub fn buffer(*self, i: usize) -> &self.buffers.buffer() ?*Buffer = self.buffers.get_ref(i);
+
+    pub fn names(*self) -> Vec<String> {
+        var result = Vec<String>.new();
+        for i in 0usize..self.count() {
+            result.push(self.buffers[i].name());
+        }
+        result
+    }
+
+    pub fn any_dirty(*self) -> bool {
+        for i in 0usize..self.count() {
+            return true while self.buffers[i].editing.editor.dirty();
+        }
+        false
+    }
+
+    fn file_index(*self, path: str) -> ?usize {
+        for i in 0usize..self.count() {
+            let b = self.buffers[i];
+            return i while b.is_file() and b.path.equals_str(path);
+        }
+        null
+    }
+
+    fn show(*self, idx: usize) {
+        self.tab().set_current(View { id: self.pane_id(), buffer: idx });
+    }
+
+    pub fn switch_to(*self, i: usize)
+    where
+        outcomes self.jumps()
+    {
+        return while i >= self.count() or i == self.index();
+        self.remember();
+        self.show(i);
+    }
+
+    fn attach(*self, buf: Buffer) {
+        if
+            self.count() == 1usize
+                and self.tab_count() == 1usize
+                and self.tab().nodes.len() == 1usize
+                and self.active().path.is_empty()
+                and self.active().editing.editor.byte_len() == 0usize
+                and not self.active().editing.editor.dirty()
+        {
+            self.buffers[0usize].* = buf;
+            self.back.clear();
+            self.forward.clear();
+            return;
+        }
+        let idx = self.count();
+        self.buffers.push(buf);
+        self.switch_to(idx);
+    }
+
+    pub fn open(*self, path: str) -> !FileErr void
+    where
+        outcomes self.changes() and read(path) and system()
+    {
+        if self.file_index(path) is i? do {
+            self.switch_to(i);
+            return;
+        }
+        let buf = Buffer.open(path)!;
+        self.attach(buf);
+    }
+
+    pub fn scratch(*self, name: str, content: str)
+    where
+        outcomes self.changes() and read(name, content)
+    {
+        self.attach(Buffer.scratch(name, content));
+    }
+
+    fn write(*self, path: str, force: bool) -> !FileErr void {
+        return error FileErr.NoName while path.is_empty() and not self.active().is_file();
+        let dest = if path.is_empty() { self.active().name() } else { String.from_str(path) }
+        if self.file_index(dest.as_str()) is i? do {
+            return error FileErr.AlreadyOpen while i != self.index();
+        }
+        self.active().save(dest, force)
+    }
+
+    pub fn save(*self, path: str) -> !FileErr void
+    where
+        outcomes self.changes() and read(path) and system() = self.write(path, false);
+    pub fn save_force(*self, path: str) -> !FileErr void
+    where
+        outcomes self.changes() and read(path) and system() = self.write(path, true);
+
+    pub fn close_buffer(*self, force: bool) -> bool
+    where
+        outcomes self.changes()
+    {
+        return false while not force and self.active().editing.editor.dirty();
+        let i = self.index();
+        let _ = self.buffers.remove(i);
+        if self.buffers.is_empty() {
+            self.buffers.push(Buffer.new("", ""));
+        }
+        let replacement = i.min(self.count() - 1usize);
+        for j in 0usize..self.tab_count() {
+            self.tabs[j].remove_buffer(i, replacement);
+        }
+        forget(self.back, i);
+        forget(self.forward, i);
+        true
+    }
+
+    fn location(*self) -> Location = Location { buffer: self.index(), caret: self.active().editing.editor.selection().caret }
+
+    pub fn remember(*self)
+    where
+        outcomes self.jumps()
+    {
+        let at = self.location();
+        self.forward.clear();
+        if self.back.is_empty() or self.back.last().unwrap() != at {
+            self.back.push(at);
+        }
+    }
+
+    fn jump(*self, dest: Location) {
+        self.show(dest.buffer);
+        let ed = self.active().editing.editor;
+        if not ed.move_to(dest.caret, false) {
+            let _ = ed.move_to(ed.byte_len(), false);
+        }
+    }
+
+    pub fn jump_back(*self) -> bool
+    where
+        outcomes self.jumps()
+    {
+        let at = self.location();
+        while self.back.pop() is dest? do {
+            continue while dest == at;
+            self.forward.push(at);
+            self.jump(dest);
+            return true;
+        }
+        false
+    }
+
+    pub fn jump_forward(*self) -> bool
+    where
+        outcomes self.jumps()
+    {
+        let at = self.location();
+        while self.forward.pop() is dest? do {
+            continue while dest == at;
+            self.back.push(at);
+            self.jump(dest);
+            return true;
+        }
+        false
+    }
+
+    -- Each view has its own cursor over the shared document. Restore only
+    -- valid offsets, since another view may have shortened the text.
+    fn store_cursor(*self) {
+        var view = self.tab().current();
+        view.selection = self.active().editing.editor.selection();
+        self.tab().set_current(view);
+    }
+
+    fn restore_cursor(*self) {
+        let sel? = self.tab().current().selection else { return; }
+        let ed = self.active().editing.editor;
+        if not ed.select(sel.anchor, sel.caret) {
+            let _ = ed.move_to(ed.byte_len(), false);
+        }
+    }
+
+    pub fn tab_count(*self) -> usize = self.tabs.len();
+    pub fn tab_index(*self) -> usize = self.tab_index_value.*;
+
+    pub fn tab_names(*self) -> Vec<String> {
+        var result = Vec<String>.new();
+        for i in 0usize..self.tab_count() {
+            result.push(self.buffers[self.tabs[i].current().buffer].name());
+        }
+        result
+    }
+
+    pub fn new_tab(*self)
+    where
+        outcomes self.panes()
+    {
+        self.store_cursor();
+        self.end_drag();
+        let next = self.next_id.*;
+        self.next_id.* += 1usize;
+        let view = View { id: next, buffer: self.index() }
+        self.tabs.push(Tab.new(view));
+        self.tab_index_value.* = self.tab_count() - 1usize;
+        self.refresh();
+    }
+
+    pub fn close_tab(*self) -> bool
+    where
+        outcomes self.panes()
+    {
+        return false while self.tab_count() == 1usize;
+        let i = self.tab_index();
+        let _ = self.tabs.remove(i);
+        self.tab_index_value.* = i.min(self.tab_count() - 1usize);
+        self.restore_cursor();
+        self.refresh();
+        true
+    }
+
+    pub fn select_tab(*self, i: usize) {
+        return while i >= self.tab_count() or i == self.tab_index();
+        self.store_cursor();
+        self.end_drag();
+        self.tab_index_value.* = i;
+        self.restore_cursor();
+        self.refresh();
+    }
+
+    pub fn next_tab(*self, backward: bool) {
+        let n = self.tab_count();
+        let delta = if backward { n - 1usize } else { 1usize }
+        self.select_tab((self.tab_index() + delta) % n);
+    }
+
+    fn refresh(*self) {
+        self.tab().refresh(self.area.*);
+    }
+
+    pub fn layout(*self, area: Rect) -> Vec<Pane> {
+        self.area.* = area;
+        self.refresh();
+        self.tab().panes()
+    }
+
+    pub fn split(*self, vertical: bool)
+    where
+        outcomes self.panes()
+    {
+        self.store_cursor();
+        self.tab().split(vertical, self.next_id.*);
+        self.next_id.* += 1usize;
+        self.refresh();
+    }
+
+    pub fn close_pane(*self) -> bool
+    where
+        outcomes self.panes()
+    {
+        return false while not self.tab().close();
+        self.restore_cursor();
+        self.refresh();
+        true
+    }
+
+    pub fn only(*self)
+    where
+        outcomes self.panes()
+    {
+        self.tab().only();
+        self.refresh();
+    }
+
+    pub fn focus(*self, dir: char) {
+        self.store_cursor();
+        self.tab().focus(dir);
+        self.restore_cursor();
+    }
+
+    pub fn activate(*self, id: usize) {
+        self.store_cursor();
+        self.tab().activate(id);
+        self.restore_cursor();
+    }
+
+    pub fn balance(*self) {
+        self.tab().balance();
+        self.refresh();
+    }
+
+    pub fn adjust(*self, delta: i32) {
+        self.tab().adjust(delta);
+        self.refresh();
+    }
+
+    pub fn begin_drag(*self, x: usize, y: usize) -> bool = self.tab().begin_drag(x, y);
+
+    pub fn drag(*self, x: usize, y: usize) -> bool {
+        return false while not self.tab().drag(x, y);
+        self.refresh();
+        true
+    }
+
+    pub fn end_drag(*self) {
+        self.tab().end_drag();
+    }
+}
+
+fn forget(stack: *Vec<Location>, index: usize) {
+    var used = 0usize;
+    for i in 0usize..stack.len() {
+        var item = stack[i].*;
+        continue while item.buffer == index;
+        if item.buffer > index {
+            item.buffer -= 1usize;
+        }
+        stack[used].* = item;
+        used += 1usize;
+    }
+    stack.truncate(used);
+}

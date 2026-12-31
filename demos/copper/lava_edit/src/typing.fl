@@ -1,0 +1,234 @@
+use copper_input.{Event, Key}
+use editing.{Editing, Mode}
+use silver_editor.{Move, Selection}
+use std.prelude.*;
+
+fn navigation(e: Event) -> ?Move {
+    if e.meta_key('f') {
+        return .word_right;
+    }
+    if e.meta_key('b') {
+        return .word_left;
+    }
+    if e.meta_key('<') {
+        return .first;
+    }
+    if e.meta_key('>') {
+        return .last;
+    }
+    e.key match {
+        .left => if e.ctrl { Move.word_left } else { Move.left },
+        .right => if e.ctrl { Move.word_right } else { Move.right },
+        .up => .up,
+        .down => .down,
+        .home => if e.ctrl { Move.first } else { Move.home },
+        .end => if e.ctrl { Move.last } else { Move.end },
+        .text
+            if e.ctrl =>
+            e.ch match {
+                'f' => .right,
+                'b' => .left,
+                'a' => .home,
+                'e' => .end,
+                'p' => .up,
+                'n' => .down,
+                _ => null,
+            },
+        _ => null,
+    }
+}
+
+fn leading(text: str) -> &text str {
+    var i = 0u64;
+    while text.byte(i) == 32u8 or text.byte(i) == 9u8 {
+        i += 1u64;
+    }
+    text.slice(0u64, i).unwrap()
+}
+
+impl:typing_keys Editing {
+    fn clear_command(*self) {
+        self.count.* = 0usize;
+        self.factor.* = 0usize;
+        self.prefix.* = .none;
+        self.op.* = .none;
+        self.reg.* = '"';
+    }
+
+    pub fn escape(*self)
+    where
+        outcomes self.changes()
+    {
+        let prev = self.mode.*;
+        self.argument.* = null;
+        self.clear_command();
+        self.mark_on.* = false;
+        self.block_end.* = false;
+        self.block_insert.* = null;
+        self.replace_stack.clear();
+        if prev != Mode.emacs {
+            self.mode.* = .normal;
+        }
+        self.go(self.caret());
+        if (prev == Mode.insert or prev == Mode.replace) and self.caret() > self.start() {
+            self.step(.left);
+        }
+        self.checkpoint();
+    }
+
+    fn newline(*self, open: bool, above: bool) {
+        let row = self.editor.cursor_line();
+        let cur = self.editor.line(row).unwrap();
+        let end = if open { cur.len() } else { self.caret() - self.start() }
+        let prefix = cur.as_str().slice(0u64, end.as(u64)).unwrap();
+        var pad = String.from_str(leading(prefix));
+        if not above and (prefix.ends_with("{") or prefix.ends_with("[") or prefix.ends_with("(") or prefix.ends_with(":")) {
+            pad.push_str("    ");
+        }
+        if above {
+            self.step(.home);
+            let at_start = self.caret();
+            let n = pad.len();
+            pad.push_str(self.editor.line_ending());
+            self.put(pad.as_str());
+            self.go(at_start + n);
+            return;
+        }
+        if open {
+            self.step(.end);
+        }
+        var result = String.from_str(self.editor.line_ending());
+        result.push_str(pad.as_str());
+        self.put(result.as_str());
+    }
+
+    fn type_text(*self, text: str) {
+        if self.block_insert.* is block? do {
+            self.replace_stack.push(self.editor.checkpoint());
+            let pos = self.editor.position();
+            var ranges = Vec<Selection>.new();
+            for row in block.top..(block.bottom + 1usize) {
+                let col = if block.to_end { usize.MAX } else { pos.column }
+                let p = self.editor.hit(row, col);
+                ranges.push(Selection { anchor: p, caret: p });
+            }
+            self.editor.replace_ranges(ranges.as_slice(), text)! {
+                _ => builtin.control.runtime_abort(),
+            }
+            return;
+        }
+        if self.mode.* == Mode.replace {
+            self.replace_stack.push(self.editor.checkpoint());
+            if self.caret() < self.end() {
+                self.editor.navigate(.right, .selecting = true);
+            }
+        }
+        self.put(text);
+    }
+
+    fn erase(*self, back: bool, by_word: bool) {
+        if back and (self.mode.* == Mode.replace or self.block_insert.*.is_some()) {
+            if self.replace_stack.pop() is prev? do {
+                assert(self.editor.checkout(prev));
+                return;
+            }
+        }
+        self.editor.erase(.backward = back, .word = by_word)! {
+            _ => builtin.control.runtime_abort(),
+        }
+    }
+
+    fn kill(*self, copied: bool, append: bool) {
+        let sel = self.editor.selection();
+        return while sel.empty();
+        let killed = self.editor.selected();
+        var text = String.new();
+        if append and self.bank.append_kill.* {
+            if self.bank.shared.ring.pop() is last? do {
+                text.push_str(last.as_str());
+            }
+        }
+        text.push_str(killed.as_str());
+        self.bank.shared.save('"', text.as_str(), false, false, copied);
+        self.bank.append_kill.* = append;
+        if copied {
+            self.go(sel.caret);
+        } else {
+            self.put("");
+        }
+        self.mark_on.* = false;
+    }
+
+    fn yank_pop(*self, cycle: bool) {
+        let n = self.bank.shared.ring.len();
+        return while n == 0usize;
+        if cycle {
+            let span? = self.yank_span.* else { return; }
+            return while not self.editor.select(span.anchor, span.caret);
+            self.bank.shared.ring_pos.* = (self.bank.shared.ring_pos.* + 1usize) % n;
+        } else {
+            self.bank.shared.ring_pos.* = 0usize;
+        }
+        let start = self.editor.selection().start();
+        let value = self.bank.shared.ring[n - 1usize - self.bank.shared.ring_pos.*].*.clone();
+        self.put(value.as_str());
+        self.yank_span.* = Selection { anchor: start, caret: self.caret() }
+    }
+
+    fn typing(*self, e: Event) -> bool {
+        let emacs = self.mode.* == Mode.emacs;
+        if not e.control('k') {
+            self.bank.append_kill.* = false;
+        }
+        if not e.meta_key('y') {
+            self.yank_span.* = null;
+        }
+        if navigation(e) is dir? do {
+            self.editor.navigate(dir, .selecting = self.mark_on.* or e.shift);
+            self.replace_stack.clear();
+            self.block_insert.* = null;
+            return true;
+        }
+        when {
+            e.control(' ') or e.control('@') => {
+                self.mark_on.* = not self.mark_on.*;
+                self.go(self.caret());
+            },
+            e.control('k') => {
+                let dest = if self.caret() < self.end() { Move.end } else { Move.right }
+                self.editor.navigate(dest, .selecting = true);
+                self.kill(false, true);
+            },
+            emacs and (e.control('w') or e.meta_key('w')) => self.kill(e.alt, false),
+            e.meta_key('d') or (e.key == Key.backspace and e.alt) => {
+                self.editor.navigate(if e.key == Key.backspace { Move.word_left } else { Move.word_right }, .selecting = true);
+                self.kill(false, false);
+            },
+            e.control('u') and not emacs => {
+                self.editor.navigate(.home, .selecting = true);
+                self.put("");
+            },
+            e.control('y') or e.meta_key('y') => self.yank_pop(e.alt),
+            e.control('d') or e.key == Key.delete => self.erase(false, e.ctrl and e.key == Key.delete),
+            e.control('w') or e.key == Key.backspace or e.control('h') => self.erase(true, e.control('w') or e.key == Key.backspace and e.ctrl),
+            e.key == Key.enter or e.control('m') or e.control('j') => {
+                self.block_insert.* = null;
+                self.newline(false, false);
+            },
+            e.key == Key.tab => self.type_text("    "),
+            (e.key == Key.page_down or e.key == Key.page_up or e.control('v') or e.meta_key('v')) => {
+                for _ in 0usize..self.page_rows.* {
+                    self.editor.navigate(if e.alt or e.key == Key.page_up { Move.up } else { Move.down }, .selecting = self.mark_on.*);
+                }
+            },
+            e.key == Key.text and not e.ctrl and not e.alt and not e.super_mod => {
+                var chunk = String.new();
+                chunk.push_char(e.ch);
+                self.type_text(chunk.as_str());
+                self.mark_on.* = false;
+            },
+            else => return false,
+        }
+        true
+    }
+}

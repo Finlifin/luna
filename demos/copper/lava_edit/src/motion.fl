@@ -1,0 +1,206 @@
+use editing.{Editing, Mode}
+use objects.{at, enclosed, find_on_line, search_at, word, word_target}
+use silver_editor.{Move, Selection, cluster_end}
+use state.{Op}
+use std.prelude.*;
+
+impl:navigation Editing {
+    fn visual(*self) -> bool = self.mode.* == Mode.visual or self.mode.* == Mode.visual_line or self.mode.* == Mode.visual_block;
+    fn caret(*self) -> usize = self.editor.selection().caret;
+    fn go(*self, offset: usize) {
+        let _ = self.editor.move_to(offset, self.visual());
+    }
+
+    fn start(*self) -> usize = self.editor.line_start(self.editor.cursor_line()).unwrap();
+    fn end(*self) -> usize = self.editor.hit(self.editor.cursor_line(), usize.MAX);
+    fn step(*self, m: Move) {
+        self.editor.navigate(m, .selecting = self.visual());
+    }
+
+    fn first_nonblank(*self) {
+        let line = self.editor.line(self.editor.cursor_line()).unwrap();
+        var i = 0usize;
+        while at(line.as_str(), i) is c? do {
+            break while not c.is_whitespace();
+            i = cluster_end(line.as_str(), i);
+        }
+        self.go(self.start() + i);
+    }
+
+    fn clamp_normal(*self) {
+        if (self.mode.* == Mode.normal or self.visual()) and self.caret() > self.start() and self.caret() == self.end() {
+            self.step(.left);
+        }
+    }
+
+    fn next_byte(*self, pos: usize) -> usize {
+        let prev = self.editor.selection();
+        let _ = self.editor.move_to(pos, false);
+        self.editor.navigate(.right);
+        let end = self.caret();
+        let _ = self.editor.select(prev.anchor, prev.caret);
+        end
+    }
+
+    fn match_pair(*self) -> bool {
+        let all = self.editor.contents();
+        let text = all.as_str();
+        var i = self.caret();
+        while at(text, i) is c? do {
+            break while c == '\n';
+            if c == '(' or c == ')' or c == '{' or c == '}' or c == '[' or c == ']' {
+                let span? = enclosed(text, i, c, true, 1usize) else { return false; }
+                self.go(if span.start() == i { span.end() - 1usize } else { span.start() });
+                return true;
+            }
+            i = cluster_end(text, i);
+        }
+        false
+    }
+
+    fn object(*self, key: char, around: bool, n: usize) -> ?Selection {
+        let row = self.editor.cursor_line();
+        if key == 'w' or key == 'W' {
+            let line = self.editor.line(row).unwrap();
+            let base = self.start();
+            let span? = word(line.as_str(), self.caret() - base, key == 'W', around) else { return null; }
+            return Selection { anchor: span.anchor + base, caret: span.caret + base }
+        }
+        if key == 'p' {
+            var head = row;
+            var tail = row;
+            while head > 0usize and not self.editor.line(head - 1usize).unwrap().is_empty() {
+                head -= 1usize;
+            }
+            while tail < self.editor.line_count() and not self.editor.line(tail).unwrap().is_empty() {
+                tail += 1usize;
+            }
+            while around and tail < self.editor.line_count() and self.editor.line(tail).unwrap().is_empty() {
+                tail += 1usize;
+            }
+            return Selection { anchor: self.editor.line_start(head).unwrap(), caret: self.editor.line_start(tail).unwrap_or(self.editor.byte_len()) }
+        }
+        enclosed(self.editor.contents().as_str(), self.caret(), key, around, n)
+    }
+
+    pub fn search(*self, query: str, backward: bool) -> bool
+    where
+        outcomes self.changes() and read(query)
+    {
+        self.query.* = String.from_str(query);
+        self.backwards.* = backward;
+        self.find_again(false)
+    }
+
+    fn find_again(*self, reverse: bool) -> bool = self.preview_search(self.query.as_str(), self.backwards.* != reverse);
+
+    pub fn preview_search(*self, query: str, backward: bool) -> bool
+    where
+        outcomes modify(self.editor) and read(query) and heap_effect()
+    {
+        let all = self.editor.contents();
+        let hit? = search_at(all.as_str(), query, self.caret(), backward) else { return false; }
+        self.go(hit);
+        true
+    }
+
+    fn find_char(*self, target: char, kind: char, n: usize) -> bool {
+        let line = self.editor.line(self.editor.cursor_line()).unwrap();
+        let base = self.start();
+        let hit? = find_on_line(line.as_str(), self.caret() - base, target, kind, n) else { return false; }
+        self.go(base + hit);
+        true
+    }
+
+    fn move_key(*self, key: char, n: usize, explicit: bool) -> bool {
+        let last = self.editor.line_count() - 1usize;
+        let row = self.editor.cursor_line();
+        if key == 'G' or key == 'g' {
+            let dest = if explicit {
+                (n - 1usize).min(last)
+            } else if key == 'g' {
+                0usize
+            } else {
+                last
+            }
+            self.go(self.editor.line_start(dest).unwrap());
+            self.first_nonblank();
+            return true;
+        }
+        if key == '$' {
+            let dest = (row + n - 1usize).min(last);
+            self.go(self.editor.hit(dest, usize.MAX));
+            self.block_end.* = self.mode.* == Mode.visual_block;
+            return true;
+        }
+        if key == 'w' or key == 'W' or key == 'e' or key == 'E' {
+            let all = self.editor.contents();
+            let text = all.as_str();
+            var pos = self.caret();
+            for i in 0usize..n {
+                let change_word = self.op.* == Op.change and i + 1usize == n and (key == 'w' or key == 'W');
+                let next = word_target(text, pos, key, change_word);
+                break while pos == next;
+                pos = next;
+            }
+            self.go(pos);
+            return true;
+        }
+        for _ in 0usize..n {
+            let before = self.caret();
+            key match {
+                'h' =>
+                    if before > self.start() {
+                        self.step(.left);
+                    },
+                'l' =>
+                    if before < self.end() {
+                        self.step(.right);
+                    },
+                'j' => self.step(.down),
+                'k' => self.step(.up),
+                '0' => self.step(.home),
+                '^' => self.first_nonblank(),
+                'b' => {
+                    if self.caret() == self.start() and self.editor.cursor_line() > 0usize {
+                        self.step(.left);
+                    }
+                    self.step(.word_left);
+                },
+                'B' => {
+                    let all = self.editor.contents();
+                    var pos = 0usize;
+                    var previous = 0usize;
+                    var space = true;
+                    while pos < before {
+                        let ch = at(all.as_str(), pos).unwrap();
+                        if space and not ch.is_whitespace() {
+                            previous = pos;
+                        }
+                        space = ch.is_whitespace();
+                        pos = cluster_end(all.as_str(), pos);
+                    }
+                    self.go(previous);
+                },
+                '%' => return self.match_pair(),
+                'n' or 'N' => return self.find_again(key == 'N'),
+                '{' or '}' => {
+                    let up = key == '{';
+                    var empty = self.editor.line(self.editor.cursor_line()).unwrap().is_empty();
+                    while true {
+                        let line = self.editor.cursor_line();
+                        break while (up and line == 0usize) or (not up and line == last);
+                        self.step(if up { Move.up } else { Move.down });
+                        let blank = self.editor.line(self.editor.cursor_line()).unwrap().is_empty();
+                        break while blank and not empty;
+                        empty = blank;
+                    }
+                    self.step(.home);
+                },
+                _ => return false,
+            }
+            break while self.caret() == before;
+        }
+        true
+    }
+}

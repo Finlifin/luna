@@ -1,0 +1,14 @@
+mod vim;
+mod dispatch;
+mod actions;
+mod typing;
+mod objects;
+mod motion;
+mod register;
+mod state;
+mod editing;
+
+pub use editing.{Editing, Mode}
+pub use register.RegisterBank;
+
+mod tests;

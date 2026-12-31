@@ -1,0 +1,221 @@
+use copper_input.{Event, Key, keys}
+use editing.Editing;
+use register.RegisterBank;
+use std.prelude.*;
+
+fn run(edit: *Editing, keys_text: str) {
+    let events = keys(keys_text);
+    for i in 0usize..events.len() {
+        assert(edit.handle(events[i].*));
+    }
+}
+
+test insert_and_history {
+    var edit = Editing.new("");
+    run(edit.ref, "iHello 水<Escape>");
+    assert(edit.editor.contents().equals_str("Hello 水"));
+    assert(edit.editor.position().column == 6usize);
+    edit.mark_saved();
+    run(edit.ref, "u");
+    assert(edit.editor.contents().is_empty() and edit.editor.dirty());
+    run(edit.ref, "iSecond<Escape>g-");
+    assert(edit.editor.contents().equals_str("Hello 水") and not edit.editor.dirty());
+    run(edit.ref, "g+u<C-r>");
+    assert(edit.editor.contents().equals_str("Second") and edit.history_count() == 3usize);
+}
+
+test text_objects_and_repeat {
+    var edit = Editing.new("a(b(c)d) e");
+    run(edit.ref, "4lci(X<Escape>");
+    assert(edit.editor.contents().equals_str("a(b(X)d) e"));
+    run(edit.ref, "d2i(");
+    assert(edit.editor.contents().equals_str("a() e"));
+    var words = Editing.new("one two three four five six seven");
+    run(words.ref, "2d3w");
+    assert(words.editor.contents().equals_str("seven"));
+    run(words.ref, "u0cwfoo<Escape>w.");
+    assert(words.editor.contents().equals_str("foo foo three four five six seven"));
+}
+
+test register_and_macro {
+    var edit = Editing.new("first\nsecond");
+    run(edit.ref, "\"ayyG\"ap");
+    assert(edit.editor.contents().equals_str("first\nsecond\nfirst"));
+    run(edit.ref, "ggqaA!<Escape>jq2@a");
+    assert(edit.editor.contents().equals_str("first!\nsecond!\nfirst!"));
+}
+
+test visual_modes {
+    var edit = Editing.new("one\ntwo\nthree");
+    run(edit.ref, "<C-v>jjI> <Escape>");
+    assert(edit.editor.contents().equals_str("> one\n> two\n> three"));
+    run(edit.ref, "ggVjd");
+    assert(edit.editor.contents().equals_str("> three"));
+    run(edit.ref, "0vld");
+    assert(edit.editor.contents().equals_str("three"));
+}
+
+test emacs_kill_ring {
+    var edit = Editing.new("abc\ndef");
+    run(edit.ref, "<C-z><C-k><C-k><C-e><C-y>");
+    assert(edit.editor.contents().equals_str("defabc\n"));
+    run(edit.ref, "<M-lt><C-Space><C-f><C-f><C-w><C-y>");
+    assert(edit.editor.contents().equals_str("defabc\n"));
+}
+
+test paste_and_find {
+    var edit = Editing.new("abc def abc");
+    assert(edit.search("abc", false) and edit.editor.selection().caret == 8usize);
+    run(edit.ref, "N");
+    assert(edit.editor.selection().caret == 0usize);
+    assert(edit.handle(Event { key: .paste_start }));
+    assert(edit.handle(Event { key: .text, ch: 'd', pasted: true }));
+    assert(edit.handle(Event { key: .text, ch: 'd', pasted: true }));
+    assert(edit.handle(Event { key: .paste_end }));
+    assert(edit.editor.contents().equals_str("ddabc def abc"));
+}
+
+test repeat_and_replace {
+    var edit = Editing.new("a水c");
+    run(edit.ref, "RZQ<BackSpace><Escape>");
+    assert(edit.editor.contents().equals_str("Z水c"));
+    run(edit.ref, "u");
+    assert(edit.editor.contents().equals_str("a水c"));
+    run(edit.ref, "vfcy");
+    assert(edit.yank().equals_str("a水c"));
+    run(edit.ref, "f水r!0");
+    assert(edit.editor.contents().equals_str("a!c"));
+}
+
+test change_and_indent {
+    var edit = Editing.new("one\ntwo\nthree");
+    run(edit.ref, "ccx<Escape>j>>");
+    assert(edit.editor.contents().equals_str("x\n    two\nthree"));
+    run(edit.ref, "0gcc");
+    assert(edit.editor.contents().equals_str("x\n--     two\nthree"));
+}
+
+test visual_case_and_clip {
+    var edit = Editing.new("one\ntwo\nthree");
+    run(edit.ref, "viwU");
+    assert(edit.editor.contents().equals_str("ONE\ntwo\nthree"));
+    run(edit.ref, "gg<C-v>jld");
+    assert(edit.editor.contents().equals_str("E\no\nthree"));
+    run(edit.ref, "P");
+    assert(edit.editor.contents().equals_str("ONE\ntwo\nthree"));
+}
+
+test block_and_nested_delimiters {
+    var edit = Editing.new("foo\nbar\nbaz");
+    run(edit.ref, "<C-v>jjIXY<BackSpace><Escape>");
+    assert(edit.editor.contents().equals_str("Xfoo\nXbar\nXbaz"));
+    var doc = Editing.new("x(a(b)c)d");
+    run(doc.ref, "l%");
+    assert(doc.editor.position().column == 7usize);
+    run(doc.ref, "di(");
+    assert(doc.editor.contents().equals_str("x()d"));
+}
+
+test crlf_keep_and_marks {
+    var edit = Editing.new("  aa\r\n  bb");
+    run(edit.ref, "^maofoo<Escape>'a");
+    assert(edit.editor.contents().equals_str("  aa\r\n  foo\r\n  bb"));
+    assert(edit.editor.position().line == 0usize and edit.editor.position().column == 2usize);
+}
+
+test emacs_universal_argument {
+    var edit = Editing.new("");
+    run(edit.ref, "<C-z><C-u>5x<C-u><C-b>!");
+    assert(edit.editor.contents().equals_str("x!xxxx"));
+}
+
+test surround {
+    var edit = Editing.new("xyz");
+    run(edit.ref, "ysiw)");
+    assert(edit.editor.contents().equals_str("(xyz)"));
+    run(edit.ref, "cs)]");
+    assert(edit.editor.contents().equals_str("[xyz]"));
+    run(edit.ref, "ds]");
+    assert(edit.editor.contents().equals_str("xyz"));
+    run(edit.ref, "viwS'");
+    assert(edit.editor.contents().equals_str("'xyz'"));
+}
+
+test command_guard_and_indent {
+    var edit = Editing.new("    foo\nbar");
+    run(edit.ref, "ccxyz<Escape>");
+    assert(edit.editor.contents().equals_str("    xyz\nbar"));
+    run(edit.ref, "gg\"ayyj\"_dd");
+    assert(edit.yank().equals_str("    xyz\n"));
+    run(edit.ref, "qa@aq@a");
+    assert(edit.editor.contents().equals_str("    xyz"));
+}
+
+fn run_shared(edit: *Editing, bank: *RegisterBank, keys_text: str) where requires separated(bank, edit) {
+    let events = keys(keys_text);
+    for i in 0usize..events.len() {
+        assert(edit.handle_shared(events[i].*, bank));
+    }
+}
+
+fn record_and_close(bank: *RegisterBank) {
+    var src = Editing.new("first\nsecond");
+    run_shared(src.ref, bank, "\"ayyjqbA!<Escape>q");
+}
+
+test shared_registers_survive_close {
+    var bank = RegisterBank.new();
+    record_and_close(bank.ref);
+    assert(bank.yank().equals_str("first\n"));
+    assert(bank.register_text('a').equals_str("first\n"));
+    var dst = Editing.new("new");
+    run_shared(dst.ref, bank.ref, "p@b");
+    assert(dst.editor.contents().equals_str("new\nfirst!"));
+    run_shared(dst.ref, bank.ref, "ggyy\"ap");
+    assert(dst.editor.contents().equals_str("new\nfirst\nfirst!"));
+    assert(bank.yank().equals_str("new\n"));
+    assert(dst.yank().is_empty());
+}
+
+test external_register_copy {
+    var bank = RegisterBank.new();
+    var dst = Editing.new("ab");
+    bank.copy_text("水");
+    run_shared(dst.ref, bank.ref, "p");
+    assert(dst.editor.contents().equals_str("a水b"));
+    bank.copy_text("from terminal\n");
+    assert(bank.register_text('0').equals_str("from terminal\n"));
+    run_shared(dst.ref, bank.ref, "p");
+    assert(dst.editor.contents().equals_str("a水b\nfrom terminal"));
+}
+
+test shared_kill_ring {
+    var bank = RegisterBank.new();
+    var a = Editing.new("one\ntwo");
+    var b = Editing.new("three");
+    run_shared(a.ref, bank.ref, "<C-z><C-k>");
+    run_shared(b.ref, bank.ref, "<C-z><C-k>");
+    run_shared(a.ref, bank.ref, "<C-k><C-k>");
+    assert(bank.yank().equals_str("\ntwo"));
+    run_shared(b.ref, bank.ref, "<C-y>");
+    assert(b.editor.contents().equals_str("\ntwo"));
+    run_shared(b.ref, bank.ref, "<M-y>");
+    assert(b.editor.contents().equals_str("three"));
+    run_shared(b.ref, bank.ref, "<M-y>");
+    assert(b.editor.contents().equals_str("one"));
+    run_shared(a.ref, bank.ref, "<C-y>");
+    run_shared(b.ref, bank.ref, "<M-y>");
+    assert(b.editor.contents().equals_str("one"));
+}
+
+test preview_keeps_confirmed_search {
+    var edit = Editing.new("aX aX aX");
+    assert(edit.search("a", false) and edit.editor.selection().caret == 3usize);
+    assert(edit.preview_search("X", true) and edit.editor.selection().caret == 1usize);
+    assert(not edit.preview_search("missing", true) and edit.editor.selection().caret == 1usize);
+    assert(edit.editor.move_to(3usize, false));
+    run(edit.ref, "n");
+    assert(edit.editor.selection().caret == 6usize);
+    run(edit.ref, "N");
+    assert(edit.editor.selection().caret == 3usize);
+}

@@ -1,0 +1,212 @@
+use lava_edit.Editing;
+use std.fs.{File, Metadata, OpenOptions}
+use std.io.IoErrKind;
+use std.prelude.*;
+
+pub enum FileErr {
+    NoName,
+    NotFile,
+    TooLarge,
+    InvalidText,
+    ReadFailed,
+    WriteFailed,
+    Changed,
+    AlreadyOpen,
+    Exists,
+    Linked,
+    CleanupFailed,
+}
+
+derive Clone, Copy, Eq, Debug for FileErr;
+
+impl FileErr {
+    pub fn message(self) -> str {
+        self match {
+            .NoName => "No file name",
+            .NotFile => "Expected a regular file",
+            .TooLarge => "File exceeds the 64 MiB editor limit",
+            .InvalidText => "Expected UTF-8 text",
+            .ReadFailed => "Cannot read file",
+            .WriteFailed => "Cannot write file",
+            .Changed => "File changed on disk, use :w! to overwrite",
+            .AlreadyOpen => "Target already open in another buffer",
+            .Exists => "File exists, use :w! to overwrite",
+            .Linked => "Refusing to replace a symbolic or multiply linked file",
+            .CleanupFailed => "Write failed, could not remove incomplete file",
+        }
+    }
+}
+
+fn inspect(path: str) -> !FileErr ?Metadata {
+    return error FileErr.NoName while path.is_empty();
+    let info = std.fs.symlink_metadata(path)! {
+        _ as e => {
+            return null while e.kind() == IoErrKind.not_found;
+            return error FileErr.ReadFailed;
+        },
+    }
+    return error FileErr.Linked while info.is_symlink();
+    return error FileErr.NotFile while not info.is_file();
+    info
+}
+
+fn read_text(path: str, info: Metadata) -> !FileErr String {
+    return error FileErr.TooLarge while info.len() > 67108864u64;
+    let bytes = std.fs.read(path)! {
+        _ => return error FileErr.ReadFailed,
+    }
+    String.from_utf8_vec(bytes)! {
+        _ => return error FileErr.InvalidText,
+    }
+}
+
+fn write_and_close(file: File, content: *String) -> !FileErr void {
+    file.write_string(content)! {
+        _ => return error FileErr.WriteFailed,
+    }
+    file.sync_all()! {
+        _ => return error FileErr.WriteFailed,
+    }
+    file.close()! {
+        _ => return error FileErr.WriteFailed,
+    }
+}
+
+fn discard(path: str) -> !FileErr void {
+    std.fs.remove_file(path)! {
+        _ => return error FileErr.CleanupFailed,
+    }
+}
+
+fn create(path: str, content: *String, mode: u32) -> !FileErr void {
+    var opts = OpenOptions.new();
+    opts.write(true);
+    opts.create_new(true);
+    opts.mode(mode);
+    let file = opts.open(path)! {
+        _ as e => {
+            return error FileErr.Exists while e.kind() == IoErrKind.already_exists;
+            return error FileErr.WriteFailed;
+        },
+    }
+    write_and_close(file, content)! {
+        _ => {
+            discard(path)!;
+            return error FileErr.WriteFailed;
+        },
+    }
+}
+
+-- Stage replacements next to the destination. Never truncate the live file
+-- before the new content is flushed and closed.
+fn publish(path: str, info: ?Metadata, content: *String) -> !FileErr void {
+    let old? = info else {
+        if std.path.Path.new(path).parent() is parent? do {
+            std.fs.create_dir_all(parent.as_str())! {
+                _ => return error FileErr.WriteFailed,
+            }
+        }
+        return create(path, content, 438u32);
+    }
+    return error FileErr.Linked while old.nlink() != 1u64;
+    -- A writable parent directory alone does not authorize editing this file.
+    var access = OpenOptions.new();
+    access.write(true);
+    let original = access.open(path)! {
+        _ => return error FileErr.WriteFailed,
+    }
+    original.close()! {
+        _ => return error FileErr.WriteFailed,
+    }
+    let (sec, ns) = std.hal.monotonic_now();
+    let staging = std.fmt.format("{}.copper.{}.{}", path, sec, ns);
+    create(staging.as_str(), content, old.permissions() % 512u32)!;
+    std.fs.rename(staging.as_str(), path)! {
+        _ => {
+            discard(staging.as_str())!;
+            return error FileErr.WriteFailed;
+        },
+    }
+}
+
+-- Lava stores logical lines without a final separator. Normalize line
+-- endings on input and restore one separator per line on serialization.
+fn join_lines(text: str, sep: str) -> String {
+    var out = String.with_capacity(text.len());
+    var rest = text;
+    while rest.split_once("\n") is (line, tail)? do {
+        out.push_str(line.strip_suffix("\r").unwrap_or(line));
+        out.push_str(sep);
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
+pub struct Buffer {
+    pub path: String,
+    pub editing: Editing,
+    named: bool,
+    baseline: ?u64 = null,
+    crlf: bool = false,
+}
+
+impl Buffer {
+    pub fn new(path: str, text: str) -> Self {
+        Buffer { path: String.from_str(path), editing: Editing.new(text), named: not path.is_empty() }
+    }
+
+    fn scratch(name: str, text: str) -> Self {
+        Buffer { path: String.from_str(name), editing: Editing.new(text), named: false }
+    }
+
+    fn open(path: str) -> !FileErr Self {
+        let info? = inspect(path)! else { return Self.new(path, ""); }
+        let content = read_text(path, info)!;
+        let raw = content.as_str();
+        let body = raw.strip_suffix("\n").unwrap_or(raw);
+        let crlf = raw.contains("\r\n");
+        var buf = if crlf {
+            let normalized = join_lines(body.strip_suffix("\r").unwrap_or(body), "\n");
+            Self.new(path, normalized.as_str())
+        } else {
+            Self.new(path, body)
+        }
+        buf.crlf = crlf;
+        buf.baseline = content.hash_bytes();
+        buf
+    }
+
+    pub fn is_file(*self) -> bool = self.named.*;
+
+    pub fn name(*self) -> String {
+        if self.path.is_empty() { String.from_str("*scratch*") } else { String.from_str(self.path.as_str()) }
+    }
+
+    fn save(*self, dest: String, force: bool) -> !FileErr void {
+        let path = dest.as_str();
+        let info = inspect(path)!;
+        if not force {
+            let same = self.named.* and self.path.equals_str(path);
+            if info is old? do {
+                return error FileErr.Exists while not same;
+                let saved? = self.baseline.* else { return error FileErr.Changed; }
+                let disk = read_text(path, old)!;
+                return error FileErr.Changed while disk.hash_bytes() != saved;
+            } else if same and self.baseline.is_some() {
+                return error FileErr.Changed;
+            }
+        }
+        let doc = self.editing.editor.contents();
+        let crlf = self.crlf.* or doc.contains("\r\n");
+        let sep = if crlf { "\r\n" } else { "\n" }
+        var text = if crlf { join_lines(doc.as_str(), sep) } else { doc }
+        text.push_str(sep);
+        publish(path, info, text.ref)!;
+        self.named.* = true;
+        self.path.* = dest;
+        self.crlf.* = crlf;
+        self.baseline.* = text.hash_bytes();
+        self.editing.mark_saved();
+    }
+}

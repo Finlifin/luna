@@ -1,0 +1,8 @@
+mod splits;
+mod files;
+mod workspace;
+mod tests;
+
+pub use files.{Buffer, FileErr}
+pub use splits.Pane;
+pub use workspace.Workspace;

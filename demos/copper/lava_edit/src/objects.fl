@@ -1,0 +1,169 @@
+use silver_editor.{Selection, cluster_end}
+use std.prelude.*;
+
+fn at(text: str, offset: usize) -> ?char {
+    let (c, _)? = builtin.text.decode_utf8_char(text, offset.as(u64)) else { return null; }
+    c
+}
+
+fn class(c: char, big: bool) -> u8 {
+    return 0u8 while c.is_whitespace();
+    if big or c == '_' or c.is_alphanumeric() { 1u8 } else { 2u8 }
+}
+
+fn word(text: str, offset: usize, big: bool, around: bool) -> ?Selection {
+    let first? = at(text, offset) else { return null; }
+    let kind = class(first, big);
+    var left = 0usize;
+    var leading = 0usize;
+    var pos = 0usize;
+    while pos < offset {
+        let cur = class(at(text, pos).unwrap(), big);
+        pos = cluster_end(text, pos);
+        if cur != kind {
+            left = pos;
+            if cur != 0u8 {
+                leading = left;
+            }
+        }
+    }
+    pos = offset;
+    while at(text, pos) is c? do {
+        break while class(c, big) != kind;
+        pos = cluster_end(text, pos);
+    }
+    if around {
+        let end = pos;
+        while at(text, pos) is ch? do {
+            break while not ch.is_whitespace();
+            pos = cluster_end(text, pos);
+        }
+        if pos == end {
+            left = leading;
+        }
+    }
+    Selection { anchor: left, caret: pos }
+}
+
+fn pair(c: char) -> ?Tuple<char, char> =
+    c match {
+        '(' or ')' or 'b' => ('(', ')'),
+        '[' or ']' => ('[', ']'),
+        '{' or '}' or 'B' => ('{', '}'),
+        '<' or '>' => ('<', '>'),
+        '"' or '\'' or '`' => (c, c),
+        _ => null,
+    }
+
+fn enclosed(text: str, offset: usize, key: char, around: bool, level: usize) -> ?Selection {
+    let (a, b)? = pair(key) else { return null; }
+    var stack = Vec<usize>.new();
+    var pos = 0usize;
+    var escaped = false;
+    var remaining = level;
+    while at(text, pos) is c? do {
+        let start = pos;
+        pos = cluster_end(text, start);
+        if a == b and c == '\n' {
+            stack.clear();
+            escaped = false;
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if c == a and (a != b or stack.is_empty()) {
+            stack.push(start);
+            continue;
+        }
+        continue while c != b;
+        let open? = stack.pop() else { continue; }
+        continue while open > offset or start < offset;
+        remaining -= 1usize;
+        continue while remaining > 0usize;
+        let left = if around { open } else { cluster_end(text, open) }
+        return Selection { anchor: left, caret: if around { pos } else { start } }
+    }
+    null
+}
+
+fn search_at(text: str, query: str, offset: usize, backwards: bool) -> ?usize {
+    return null while query.is_empty();
+    var first: ?usize = null;
+    var last: ?usize = null;
+    var prior: ?usize = null;
+    var pos = 0usize;
+    while pos < text.len() {
+        let rel? = text.slice(pos.as(u64), text.byte_length()).unwrap().find(query) else { break; }
+        let hit = pos + rel.as(usize);
+        if first == null {
+            first = hit;
+        }
+        return hit while not backwards and hit > offset;
+        if hit < offset {
+            prior = hit;
+        }
+        last = hit;
+        pos = cluster_end(text, hit);
+    }
+    return first while not backwards;
+    if prior == null { last } else { prior }
+}
+
+fn word_target(text: str, offset: usize, key: char, changing: bool) -> usize {
+    let big = key == 'W' or key == 'B' or key == 'E';
+    let start? = at(text, offset) else { return offset; }
+    let end = key == 'e' or key == 'E' or (changing and not start.is_whitespace());
+    var pos = offset;
+    var kind = class(start, big);
+    if end and not changing {
+        pos = cluster_end(text, offset);
+    }
+    if not end {
+        while at(text, pos) is c? do {
+            break while class(c, big) != kind;
+            pos = cluster_end(text, pos);
+        }
+    }
+    while at(text, pos) is ch? do {
+        break while not ch.is_whitespace();
+        pos = cluster_end(text, pos);
+    }
+    return pos while not end or pos == text.len();
+    kind = class(at(text, pos).unwrap(), big);
+    var last = pos;
+    while at(text, pos) is ch? do {
+        break while class(ch, big) != kind;
+        last = pos;
+        pos = cluster_end(text, pos);
+    }
+    if changing { pos } else { last }
+}
+
+fn find_on_line(text: str, offset: usize, target: char, kind: char, count: usize) -> ?usize {
+    let backwards = kind == 'T' or kind == 'F';
+    var hits = Vec<usize>.new();
+    var pos = 0usize;
+    var prev = 0usize;
+    while at(text, pos) is c? do {
+        let next = cluster_end(text, pos);
+        if c == target and (if backwards { pos < offset } else { pos > offset }) {
+            let dest = kind match {
+                't' => prev,
+                'T' => next,
+                _ => pos,
+            }
+            hits.push(dest);
+        }
+        prev = pos;
+        pos = next;
+    }
+    return null while hits.len() < count;
+    let i = if backwards { hits.len() - count } else { count - 1usize }
+    hits[i].*
+}

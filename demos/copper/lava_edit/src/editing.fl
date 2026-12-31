@@ -1,0 +1,198 @@
+use register.Registers;
+use silver_editor.{Editor, Revision, Selection}
+use state.{Block, Mark, Op, Prefix}
+use std.prelude.*;
+
+pub enum Mode {
+    normal,
+    insert,
+    visual,
+    visual_line,
+    visual_block,
+    replace,
+    emacs
+}
+
+derive Clone, Copy, Eq, Debug for Mode;
+
+-- Keep the active child independently of insertion order so an undo followed
+-- by a new edit does not discard siblings or move the saved revision.
+struct Branch {
+    revision: Revision,
+    id: u64,
+    parent: ?usize = null,
+    active: ?usize = null,
+}
+
+derive Clone, Copy for Branch;
+
+pub struct Editing {
+    impl use motion.navigation;
+    impl use vim.normal_keys;
+    impl use dispatch.strokes;
+    impl use actions.operators;
+    impl use typing.typing_keys;
+    pub editor: Editor,
+    pub mode: Mode = .normal,
+    branches: Vec<Branch>,
+    bank: Registers,
+    count: usize = 0usize,
+    factor: usize = 0usize,
+    prefix: Prefix = .none,
+    op: Op = .none,
+    surround_range: ?Selection = null,
+    strip: bool = false,
+    reg: char = '"',
+    find_kind: char = 'f',
+    find_target: ?char = null,
+    query: String,
+    backwards: bool = false,
+    marks: Vec<Mark>,
+    mark_on: bool = false,
+    block_end: bool = false,
+    block_insert: ?Block = null,
+    paste_mode: bool = false,
+    paste_data: String,
+    replace_stack: Vec<Revision>,
+    yank_span: ?Selection = null,
+    argument: ?usize = null,
+    digits: bool = false,
+    pub page_rows: usize = 20usize,
+    current: usize = 0usize,
+}
+
+impl Editing {
+    pub fn new(text: str) -> Self {
+        var doc = Editor.new(text);
+        var branches = Vec<Branch>.new();
+        branches.push(Branch { revision: doc.checkpoint(), id: doc.revision() });
+        Editing {
+            editor: doc,
+            branches: branches,
+            bank: Registers.new(),
+            marks: Vec<Mark>.new(),
+            query: String.new(),
+            paste_data: String.new(),
+            replace_stack: Vec<Revision>.new(),
+        }
+    }
+
+    pub fn label(*self) -> str =
+        self.mode.* match {
+            .normal => if self.op.* == Op.none { "NORMAL" } else { "OP-PENDING" },
+            .insert => "INSERT",
+            .visual => "VISUAL",
+            .visual_line => "V-LINE",
+            .visual_block => "V-BLOCK",
+            .replace => "REPLACE",
+            .emacs => "EMACS",
+        }
+
+    pub fn idle(*self) -> bool =
+        self.mode.* == Mode.normal and self.prefix.* == Prefix.none and self.count.* == 0usize and self.op.* == Op.none and self.reg.* == '"';
+    pub fn history_index(*self) -> usize = self.current.*;
+    pub fn history_count(*self) -> usize = self.branches.len();
+    pub fn history_parent(*self, i: usize) -> ?usize {
+        if i < self.branches.len() { self.branches[i].parent.* } else { null }
+    }
+
+    pub fn checkpoint(*self)
+    where
+        outcomes modify(self) and kill(self.branches.buffer()) and heap_effect()
+    {
+        let current = self.current.*;
+        let revision = self.editor.checkpoint();
+        let id = self.editor.revision();
+        if self.branches[current].id.* == id {
+            self.branches[current].revision.* = revision;
+            return;
+        }
+        let next = self.branches.len();
+        self.branches.push(Branch { revision: revision, id: id, parent: current });
+        self.branches[current].active.* = next;
+        self.current.* = next;
+    }
+
+    pub fn mark_saved(*self)
+    where
+        outcomes modify(self) and kill(self.branches.buffer()) and heap_effect()
+    {
+        self.checkpoint();
+        self.editor.mark_saved();
+    }
+
+    pub spec fn changes(*self) -> MemoryEffect =
+        modify(self)
+            and kill(
+                self.branches.buffer(),
+                self.editor,
+                self.bank,
+                self.query,
+                self.marks.buffer(),
+                self.paste_data,
+                self.replace_stack.live_view(),
+                self.replace_stack.buffer(),
+            )
+            and heap_effect();
+
+    pub fn checkout(*self, i: usize) -> bool
+    where
+        outcomes self.changes()
+    {
+        return false while i >= self.branches.len() or not self.editor.checkout(self.branches[i].revision.*);
+        if self.history_parent(i) is parent? do {
+            self.branches[parent].active.* = i;
+        }
+        self.current.* = i;
+        true
+    }
+
+    pub fn undo(*self) -> bool
+    where
+        outcomes self.changes()
+    {
+        self.checkpoint();
+        let parent? = self.history_parent(self.current.*) else { return false; }
+        self.checkout(parent)
+    }
+
+    pub fn redo(*self) -> bool
+    where
+        outcomes self.changes()
+    {
+        self.checkpoint();
+        let next? = self.branches[self.current.*].active.* else { return false; }
+        self.checkout(next)
+    }
+
+    fn sibling(*self, forward: bool) {
+        let current = self.current.*;
+        let parent? = self.history_parent(current) else { return; }
+        let n = self.history_count();
+        for step in 1usize..n {
+            let candidate = if forward { (current + step) % n } else { (current + n - step) % n }
+            if self.history_parent(candidate) == parent {
+                let _ = self.checkout(candidate);
+                return;
+            }
+        }
+    }
+
+    pub fn yank(*self) -> String = self.bank.shared.yank();
+    pub fn register_text(*self, name: char) -> String = self.bank.shared.register_text(name);
+    pub fn recording(*self) -> ?char = self.bank.recording.*;
+
+    fn put(*self, text: str) {
+        self.editor.insert(text)! {
+            _ => builtin.control.runtime_abort(),
+        }
+    }
+
+    pub fn paste(*self, text: str)
+    where
+        outcomes self.changes() and read(text)
+    {
+        self.put(text);
+        self.checkpoint();
+    }
+}
