@@ -12,16 +12,7 @@ pub enum GeneratedKind {
     linker_script,
 }
 
-comptime impl ComptimeEq for GeneratedKind {
-    comptime fn eq(self, other: Self) -> bool {
-        self match {
-            GeneratedKind.flurry_source => other matches GeneratedKind.flurry_source,
-            GeneratedKind.config_module => other matches GeneratedKind.config_module,
-            GeneratedKind.binary_asset => other matches GeneratedKind.binary_asset,
-            GeneratedKind.linker_script => other matches GeneratedKind.linker_script,
-        }
-    }
-}
+comptime derive ComptimeEq for GeneratedKind;
 
 {- Validated descriptor of a single generated source or asset artifact. -}
 pub struct GeneratedEntry {

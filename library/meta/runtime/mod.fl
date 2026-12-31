@@ -31,7 +31,7 @@ pub enum HostCapability {
 }
 
 comptime impl ComptimeEq for HostCapability {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self match {
             HostCapability.filesystem => other matches HostCapability.filesystem,
             HostCapability.network => other matches HostCapability.network,

@@ -630,8 +630,8 @@ where use mem.allocator.alloc_binding as { A = Backing, alloc = backing }
 
         -- Ensure chunk_bytes is a multiple of 8 so data_end is always 8-byte aligned
         let chunk_bytes? = fast_align_up(raw_chunk_bytes, 8) else { return error AllocErr.InvalidLayout; }
-        let chunk_bytes_u64? = builtin.compiler.try_usize_to_u64(chunk_bytes) else { return error AllocErr.InvalidLayout; }
-        let align_u64? = builtin.compiler.try_usize_to_u64(align) else { return error AllocErr.InvalidLayout; }
+        let chunk_bytes_u64? = builtin.compiler.try_int_cast<u64>(chunk_bytes) else { return error AllocErr.InvalidLayout; }
+        let align_u64? = builtin.compiler.try_int_cast<u64>(align) else { return error AllocErr.InvalidLayout; }
         let hdr_align_u64 = hdr_layout.byte_alignment();
         let chunk_align = if hdr_align_u64 >= align_u64 { hdr_align_u64 } else { align_u64 }
         let chunk_layout? = Layout.new(chunk_bytes_u64, chunk_align) else { return error AllocErr.InvalidLayout; }

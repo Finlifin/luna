@@ -20,31 +20,7 @@ pub enum BuildTaskErr {
     UnknownPackageId,
 }
 
-comptime impl ComptimeEq for BuildTaskErr {
-    comptime fn eq(self, other: Self) -> bool {
-        self match {
-            BuildTaskErr.EmptyTaskId => other matches BuildTaskErr.EmptyTaskId,
-            BuildTaskErr.DuplicateTaskId => other matches BuildTaskErr.DuplicateTaskId,
-            BuildTaskErr.UnknownTaskId => other matches BuildTaskErr.UnknownTaskId,
-            BuildTaskErr.SelfDependency => other matches BuildTaskErr.SelfDependency,
-            BuildTaskErr.CyclicDependency => other matches BuildTaskErr.CyclicDependency,
-            BuildTaskErr.MissingInput => other matches BuildTaskErr.MissingInput,
-            BuildTaskErr.TaskFailed(
-                a,
-            ) =>
-                other match {
-                    BuildTaskErr.TaskFailed(b) => a == b,
-                    _ => false,
-                },
-            BuildTaskErr.InvalidArtifactPath => other matches BuildTaskErr.InvalidArtifactPath,
-            BuildTaskErr.DuplicateGeneratedPath => other matches BuildTaskErr.DuplicateGeneratedPath,
-            BuildTaskErr.EmptyModulePath => other matches BuildTaskErr.EmptyModulePath,
-            BuildTaskErr.CacheKeyMismatch => other matches BuildTaskErr.CacheKeyMismatch,
-            BuildTaskErr.SandboxViolation => other matches BuildTaskErr.SandboxViolation,
-            BuildTaskErr.UnknownPackageId => other matches BuildTaskErr.UnknownPackageId,
-        }
-    }
-}
+comptime derive ComptimeEq for BuildTaskErr;
 
 {- Stable identifier for a build task node inside a `BuildDag`. -}
 pub struct TaskId {
@@ -64,11 +40,7 @@ impl TaskId {
     }
 }
 
-comptime impl ComptimeEq for TaskId {
-    comptime fn eq(self, other: Self) -> bool {
-        self.raw == other.raw
-    }
-}
+comptime derive ComptimeEq for TaskId;
 
 {- Phase/kind of work performed by a build task node. -}
 pub enum TaskKind {

@@ -281,7 +281,7 @@ where use mem.allocator.alloc_binding as { alloc = a }
     where
         outcomes modify(self) and read(text) and write(self.sub_view(self.length(), self.cap())) and system(),
     {
-        let count? = builtin.compiler.try_u64_to_usize(text.byte_length()) else { return false; }
+        let count? = builtin.compiler.try_int_cast<usize>(text.byte_length()) else { return false; }
         return true while count == 0usize;
         return false while count > self.bytes.spare_capacity_len();
         let start = self.bytes.len();

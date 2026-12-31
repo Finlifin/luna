@@ -33,7 +33,7 @@ pure fn slot_address(comptime T: Type, base: usize, index: usize) -> usize {
 }
 
 fn buffer_layout(comptime T: Type, cap: usize) -> ?Layout {
-    let count_u64? = builtin.compiler.try_usize_to_u64(cap) else { return null; }
+    let count_u64? = builtin.compiler.try_int_cast<u64>(cap) else { return null; }
     let layout? = Layout.array(T, count_u64) else { return null; }
     let _? = layout.byte_size_usize() else { return null; }
     layout

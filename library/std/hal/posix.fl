@@ -339,7 +339,7 @@ pub fn macos_argc_argv() -> Tuple<usize, usize> {
     }
 }
 
-fn last_os_errno() -> i32 {
+pub fn last_os_errno() -> i32 {
     inline if build.target.is_linux() {
         let p = unsafe { c.__errno_location() }
         let e = unsafe { p.* }

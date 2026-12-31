@@ -65,7 +65,7 @@ unsafe fn read_small(base: usize, len: usize) -> u64 {
 
 {- One-shot RapidHash / WyHash over raw memory `[base, base + len)`. -}
 pub unsafe fn rapid_hash_bytes(base: usize, len: usize, seed_in: u64) -> u64 {
-    let len_u64 = builtin.compiler.try_usize_to_u64(len) match {
+    let len_u64 = builtin.compiler.try_int_cast<u64>(len) match {
         v? => v,
         null => 0,
     }
@@ -140,7 +140,7 @@ pub fn rapid_hash_slice(bytes: Slice<u8>, .seed: u64 = DEFAULT_SEED) -> u64 {
 
 pub fn rapid_hash_str(text: str, .seed: u64 = DEFAULT_SEED) -> u64 {
     let len_u64 = builtin.compiler.str_byte_length(text);
-    let len = builtin.compiler.try_u64_to_usize(len_u64) match {
+    let len = builtin.compiler.try_int_cast<usize>(len_u64) match {
         v? => v,
         null => 0,
     }
@@ -178,7 +178,7 @@ impl RapidHasher {
 
     unsafe fn write_raw_bytes(*self, base: usize, len: usize) -> void {
         return while len == 0usize;
-        let len_u64 = builtin.compiler.try_usize_to_u64(len).unwrap_or(0u64);
+        let len_u64 = builtin.compiler.try_int_cast<u64>(len).unwrap_or(0u64);
         var pos: usize = 0usize;
         let nt = self.length.*'bitvec[0..3].as(u8);
         if nt != 0u8 {
@@ -347,7 +347,7 @@ impl Hasher for RapidHasher {
     fn write_str(*self, value: str) -> void {
         let len_u64 = builtin.compiler.str_byte_length(value);
         if len_u64 > 0u64 {
-            let len = builtin.compiler.try_u64_to_usize(len_u64).unwrap_or(0usize);
+            let len = builtin.compiler.try_int_cast<usize>(len_u64).unwrap_or(0usize);
             if len > 0usize {
                 let addr = unsafe { str_data_addr(value) }
                 unsafe {

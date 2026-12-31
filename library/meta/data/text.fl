@@ -1508,7 +1508,7 @@ comptime impl ComptimeFromStr for u8 {
 
     comptime fn from_str(input: str) -> !ParseIntErr Self {
         let v = ct_parse_u128_radix(input, 10)!;
-        num_bindings.try_u128_to_u8(v) match {
+        num_bindings.try_int_cast<u8>(v) match {
             out? => out,
             null => error ParseIntErr.PosOverflow,
         }
@@ -1520,7 +1520,7 @@ comptime impl ComptimeFromStr for u16 {
 
     comptime fn from_str(input: str) -> !ParseIntErr Self {
         let v = ct_parse_u128_radix(input, 10)!;
-        num_bindings.try_u128_to_u16(v) match {
+        num_bindings.try_int_cast<u16>(v) match {
             out? => out,
             null => error ParseIntErr.PosOverflow,
         }
@@ -1532,7 +1532,7 @@ comptime impl ComptimeFromStr for u32 {
 
     comptime fn from_str(input: str) -> !ParseIntErr Self {
         let v = ct_parse_u128_radix(input, 10)!;
-        num_bindings.try_u128_to_u32(v) match {
+        num_bindings.try_int_cast<u32>(v) match {
             out? => out,
             null => error ParseIntErr.PosOverflow,
         }
@@ -1544,7 +1544,7 @@ comptime impl ComptimeFromStr for u64 {
 
     comptime fn from_str(input: str) -> !ParseIntErr Self {
         let v = ct_parse_u128_radix(input, 10)!;
-        num_bindings.try_u128_to_u64(v) match {
+        num_bindings.try_int_cast<u64>(v) match {
             out? => out,
             null => error ParseIntErr.PosOverflow,
         }
@@ -1564,7 +1564,7 @@ comptime impl ComptimeFromStr for usize {
 
     comptime fn from_str(input: str) -> !ParseIntErr Self {
         let v = ct_parse_u128_radix(input, 10)!;
-        num_bindings.try_u128_to_usize(v) match {
+        num_bindings.try_int_cast<usize>(v) match {
             out? => out,
             null => error ParseIntErr.PosOverflow,
         }
@@ -1576,7 +1576,7 @@ comptime impl ComptimeFromStr for i8 {
 
     comptime fn from_str(input: str) -> !ParseIntErr Self {
         let v = ct_parse_i128_radix(input, 10)!;
-        num_bindings.try_i128_to_i8(v) match {
+        num_bindings.try_int_cast<i8>(v) match {
             out? => out,
             null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
         }
@@ -1588,7 +1588,7 @@ comptime impl ComptimeFromStr for i16 {
 
     comptime fn from_str(input: str) -> !ParseIntErr Self {
         let v = ct_parse_i128_radix(input, 10)!;
-        num_bindings.try_i128_to_i16(v) match {
+        num_bindings.try_int_cast<i16>(v) match {
             out? => out,
             null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
         }
@@ -1600,7 +1600,7 @@ comptime impl ComptimeFromStr for i32 {
 
     comptime fn from_str(input: str) -> !ParseIntErr Self {
         let v = ct_parse_i128_radix(input, 10)!;
-        num_bindings.try_i128_to_i32(v) match {
+        num_bindings.try_int_cast<i32>(v) match {
             out? => out,
             null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
         }
@@ -1612,7 +1612,7 @@ comptime impl ComptimeFromStr for i64 {
 
     comptime fn from_str(input: str) -> !ParseIntErr Self {
         let v = ct_parse_i128_radix(input, 10)!;
-        num_bindings.try_i128_to_i64(v) match {
+        num_bindings.try_int_cast<i64>(v) match {
             out? => out,
             null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
         }
@@ -1632,7 +1632,7 @@ comptime impl ComptimeFromStr for isize {
 
     comptime fn from_str(input: str) -> !ParseIntErr Self {
         let v = ct_parse_i128_radix(input, 10)!;
-        num_bindings.try_i128_to_isize(v) match {
+        num_bindings.try_int_cast<isize>(v) match {
             out? => out,
             null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
         }

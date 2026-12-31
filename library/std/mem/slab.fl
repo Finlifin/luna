@@ -143,7 +143,7 @@ pure fn usize_to_u64_raw(v: usize) -> u64 {
 }
 
 pure fn u64_to_usize_raw(v: u64) -> usize {
-    builtin.compiler.try_u64_to_usize(v) match {
+    builtin.compiler.try_int_cast<usize>(v) match {
         val? => val,
         null => 0,
     }

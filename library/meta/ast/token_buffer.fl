@@ -331,7 +331,7 @@ impl TokenBuffer {
 }
 
 comptime impl ComptimeEq for TokenBuffer {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self.tokens.as(ComptimeEq).eq(other.tokens)
     }
 }

@@ -284,7 +284,7 @@ impl IntrinsicCall {
         let first = args[0usize].*;
 
         op match {
-            .try_integer_convert => self.convert(first),
+            .try_u32_to_char => self.try_u32_to_char(first),
             .wrapping_add or .wrapping_sub or .wrapping_mul => self.wrapping(first, args[1usize].*),
             .wrapping_shl or .wrapping_shr => self.wrapping_shift(first, args[1usize].*),
             .bit_and

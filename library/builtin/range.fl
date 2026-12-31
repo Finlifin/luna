@@ -578,7 +578,7 @@ impl RangeIntegerStep for isize {
             self + 1
         } else {
             raw_mem.checked_add_usize(self.as(usize), 1) match {
-                n? => bindings.try_usize_to_isize(n),
+                n? => bindings.try_int_cast<isize>(n),
                 null => null,
             }
         }

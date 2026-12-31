@@ -49,7 +49,7 @@ impl Seek for File {
 fn compute_memory_seek(cur_pos: usize, total_len: usize, pos: SeekFrom) -> !IoErr Tuple<usize, u64> {
     let base_i64: i64 = pos match {
         SeekFrom.start(n) => {
-            let target? = builtin.compiler.try_u64_to_usize(n) else { return error IoErr.Os(22i64); }
+            let target? = builtin.compiler.try_int_cast<usize>(n) else { return error IoErr.Os(22i64); }
             return (target, n);
         },
         SeekFrom.current(delta) => cur_pos.as(i64) + delta,
@@ -57,7 +57,7 @@ fn compute_memory_seek(cur_pos: usize, total_len: usize, pos: SeekFrom) -> !IoEr
     }
     return error IoErr.Os(22i64) while base_i64 < 0i64;
     let target_u64 = base_i64.as(u64);
-    let target_usize? = builtin.compiler.try_u64_to_usize(target_u64) else { return error IoErr.Os(22i64); }
+    let target_usize? = builtin.compiler.try_int_cast<usize>(target_u64) else { return error IoErr.Os(22i64); }
     (target_usize, target_u64)
 }
 

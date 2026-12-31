@@ -6,34 +6,18 @@ use std.prelude.*;
 use types.LlvmTypeKind;
 
 impl:numeric IntrinsicCall {
-    fn convert(*self, first: Operand) -> !LlvmBackendErr Operand {
+    fn try_u32_to_char(*self, first: Operand) -> !LlvmBackendErr Operand {
         let w = self.writer.*;
         let m = w.frame.module.*;
-        let source = self.input_core(0usize)!;
         let core = w.frame.core(self.id.*)!;
         return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(core) != RawTermTag.optional;
         let target = TermId.from_raw(m.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
-        let src_signed = m.signed(source)!;
-        let dst_signed = m.signed(target)!;
-        let narrowed = w.ir.cast(first, m.kind(target)!, src_signed, dst_signed)!;
-        let back = w.ir.cast(narrowed, kind_of(first), dst_signed, src_signed)!;
-        var valid = w.ir.cmp(.eq, first, back);
-
-        -- Round trips alone accept the high half across sign changes.
-        if src_signed != dst_signed {
-            let signed = if src_signed { first } else { narrowed }
-            let non_negative = w.ir.cmp(.sge, signed, w.ir.number(kind_of(signed), 0u64));
-            valid = w.ir.math(.bit_and, valid, non_negative);
-        }
-        if target == TermId.ty_char {
-            let below = w.ir.cmp(.ult, narrowed, w.ir.number(kind_of(narrowed), 0xd800u64));
-            let above = w.ir.cmp(.ugt, narrowed, w.ir.number(kind_of(narrowed), 0xdfffu64));
-            let bounded = w.ir.cmp(.ule, narrowed, w.ir.number(kind_of(narrowed), 0x10ffffu64));
-            let scalar = w.ir.math(.bit_and, bounded, w.ir.math(.bit_or, below, above));
-            valid = w.ir.math(.bit_and, valid, scalar);
-        }
-
-        w.ir.choose(valid, w.optional_image(core, narrowed)!, w.optional_image(core, null)!)
+        return error LlvmBackendErr.VerificationFailed while target != TermId.ty_char;
+        let below = w.ir.cmp(.ult, first, w.ir.number(kind_of(first), 0xd800u64));
+        let above = w.ir.cmp(.ugt, first, w.ir.number(kind_of(first), 0xdfffu64));
+        let bounded = w.ir.cmp(.ule, first, w.ir.number(kind_of(first), 0x10ffffu64));
+        let valid = w.ir.math(.bit_and, bounded, w.ir.math(.bit_or, below, above));
+        w.ir.choose(valid, w.optional_image(core, first)!, w.optional_image(core, null)!)
     }
 
     fn wrapping(*self, first: Operand, other: Operand) -> !LlvmBackendErr Operand {

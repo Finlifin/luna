@@ -1706,7 +1706,7 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
             );
         std.panic.assert(upstream.ref.decls.set_call_attributes(mut_static, c, false));
         let binding = upstream.ref.decls.add();
-        std.panic.assert(upstream.ref.decls.set_builtin_id(binding, .rt_try_integer_convert));
+        std.panic.assert(upstream.ref.decls.set_builtin_id(binding, .rt_try_u32_to_char));
         std.panic.assert(not upstream.ref.decls.set_builtin_id(binding, .build_mode));
         let aligned = upstream.ref.decls.add();
         -- Reproduce the source constructor flag set by register_hir.
@@ -1761,7 +1761,7 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
     std.panic.assert_eq(fc.field_alignment(aligned, 1usize), 16u32);
     std.panic.assert(fc.field_alignment(aligned, 2usize).is_none());
     let binding = fc.metadata(DeclId.new(9u32).unwrap()).unwrap();
-    std.panic.assert_eq(binding.builtin_id, BuiltinId.rt_try_integer_convert);
+    std.panic.assert_eq(binding.builtin_id, BuiltinId.rt_try_u32_to_char);
     std.panic.assert(binding.abi.is_none() and binding.operation_abi.is_none());
     std.panic.assert_eq(row.operation_abi, 1u8);
     std.panic.assert(fc.contract_words(DeclId.new(0u32).unwrap()).unwrap().is_none());
@@ -1893,7 +1893,7 @@ test final_headers_and_reserved_bits_are_checked_independently {
     -- Bits 8..=31 carry the unified closed `BuiltinId` (0 = none).
     -- Intrinsic-family anchors require an enumeration role, unknown codes and retired op==7 are rejected.
     check_roles(role(.enumeration) + INTRINSIC_ENUM, 256u32, u32.MAX, 0u32).unwrap();
-    check_roles(0u32, BuiltinId.rt_try_integer_convert.code() * BUILTIN_ID_SHIFT, u32.MAX, 0u32).unwrap();
+    check_roles(0u32, BuiltinId.rt_try_u32_to_char.code() * BUILTIN_ID_SHIFT, u32.MAX, 0u32).unwrap();
     std.panic.assert(check_roles(0u32, 256u32, u32.MAX, 0u32) matches error FlimgErr.InvalidRecord);
     std.panic.assert(check_roles(0u32, 7u32 * 8u32, 1u32, 0u32) matches error FlimgErr.InvalidRecord);
     std

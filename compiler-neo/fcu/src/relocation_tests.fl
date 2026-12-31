@@ -891,7 +891,7 @@ test open_primitive_dispatch_survives_lane_relocation_without_a_callable_hint {
     let iface = source.ref.decls.add();
     let symbol = source.ref.strings.intern("BitVec").unwrap();
     let alias = source.ref.decls.add(.name = symbol);
-    std.panic.assert(source.ref.decls.set_builtin_id(alias, luna_base.BuiltinId.rt_try_integer_convert));
+    std.panic.assert(source.ref.decls.set_builtin_id(alias, luna_base.BuiltinId.rt_try_u32_to_char));
     let width = source.ref.pool.try_bound(0u32, 0u32, 1u32).unwrap();
     var item = ImplEntry {
         impl_decl: source.ref.decls.add(),

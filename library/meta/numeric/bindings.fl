@@ -1,4 +1,4 @@
-use builtin.{Integer, char, i128, i16, i32, i64, i8, isize, u128, u16, u32, u64, u8, usize}
+use builtin.{Integer, Type, char, isize, u128, u32, u8, usize}
 
 -- Package-private comptime scalar intrinsic enum anchor (never re-exported).
 typealias BuiltinAttrObject = .Object'builtin;
@@ -14,136 +14,26 @@ pub const integer_div_trunc: comptime fn(Integer, Integer) -> Integer = .comptim
 pub const integer_rem_trunc: comptime fn(Integer, Integer) -> Integer = .comptime_integer_rem_trunc'builtin;
 
 {- Checked machine-integer conversions at comptime in pure Flurry. -}
-pub pure comptime fn try_u8_to_u16(value: u8) -> ?u16 { let out = value.as(u16); if out.as(u8) == value { out } else { null } }
-pub pure comptime fn try_u8_to_u32(value: u8) -> ?u32 { let out = value.as(u32); if out.as(u8) == value { out } else { null } }
-pub pure comptime fn try_u8_to_u64(value: u8) -> ?u64 { let out = value.as(u64); if out.as(u8) == value { out } else { null } }
-pub pure comptime fn try_u8_to_u128(value: u8) -> ?u128 { let out = value.as(u128); if out.as(u8) == value { out } else { null } }
-pub pure comptime fn try_u8_to_usize(value: u8) -> ?usize { let out = value.as(usize); if out.as(u8) == value { out } else { null } }
-pub pure comptime fn try_u8_to_i8(value: u8) -> ?i8 { let out = value.as(i8); if out >= 0 and out.as(u8) == value { out } else { null } }
-pub pure comptime fn try_u8_to_i16(value: u8) -> ?i16 { let out = value.as(i16); if out >= 0 and out.as(u8) == value { out } else { null } }
-pub pure comptime fn try_u8_to_i32(value: u8) -> ?i32 { let out = value.as(i32); if out >= 0 and out.as(u8) == value { out } else { null } }
-pub pure comptime fn try_u8_to_i64(value: u8) -> ?i64 { let out = value.as(i64); if out >= 0 and out.as(u8) == value { out } else { null } }
-pub pure comptime fn try_u8_to_i128(value: u8) -> ?i128 { let out = value.as(i128); if out >= 0 and out.as(u8) == value { out } else { null } }
-pub pure comptime fn try_u8_to_isize(value: u8) -> ?isize { let out = value.as(isize); if out >= 0 and out.as(u8) == value { out } else { null } }
-pub pure comptime fn try_u16_to_u8(value: u16) -> ?u8 { let out = value.as(u8); if out.as(u16) == value { out } else { null } }
-pub pure comptime fn try_u16_to_u32(value: u16) -> ?u32 { let out = value.as(u32); if out.as(u16) == value { out } else { null } }
-pub pure comptime fn try_u16_to_u64(value: u16) -> ?u64 { let out = value.as(u64); if out.as(u16) == value { out } else { null } }
-pub pure comptime fn try_u16_to_u128(value: u16) -> ?u128 { let out = value.as(u128); if out.as(u16) == value { out } else { null } }
-pub pure comptime fn try_u16_to_usize(value: u16) -> ?usize { let out = value.as(usize); if out.as(u16) == value { out } else { null } }
-pub pure comptime fn try_u16_to_i8(value: u16) -> ?i8 { let out = value.as(i8); if out >= 0 and out.as(u16) == value { out } else { null } }
-pub pure comptime fn try_u16_to_i16(value: u16) -> ?i16 { let out = value.as(i16); if out >= 0 and out.as(u16) == value { out } else { null } }
-pub pure comptime fn try_u16_to_i32(value: u16) -> ?i32 { let out = value.as(i32); if out >= 0 and out.as(u16) == value { out } else { null } }
-pub pure comptime fn try_u16_to_i64(value: u16) -> ?i64 { let out = value.as(i64); if out >= 0 and out.as(u16) == value { out } else { null } }
-pub pure comptime fn try_u16_to_i128(value: u16) -> ?i128 { let out = value.as(i128); if out >= 0 and out.as(u16) == value { out } else { null } }
-pub pure comptime fn try_u16_to_isize(value: u16) -> ?isize { let out = value.as(isize); if out >= 0 and out.as(u16) == value { out } else { null } }
-pub pure comptime fn try_u32_to_u8(value: u32) -> ?u8 { let out = value.as(u8); if out.as(u32) == value { out } else { null } }
-pub pure comptime fn try_u32_to_u16(value: u32) -> ?u16 { let out = value.as(u16); if out.as(u32) == value { out } else { null } }
-pub pure comptime fn try_u32_to_u64(value: u32) -> ?u64 { let out = value.as(u64); if out.as(u32) == value { out } else { null } }
-pub pure comptime fn try_u32_to_u128(value: u32) -> ?u128 { let out = value.as(u128); if out.as(u32) == value { out } else { null } }
-pub pure comptime fn try_u32_to_usize(value: u32) -> ?usize { let out = value.as(usize); if out.as(u32) == value { out } else { null } }
-pub pure comptime fn try_u32_to_i8(value: u32) -> ?i8 { let out = value.as(i8); if out >= 0 and out.as(u32) == value { out } else { null } }
-pub pure comptime fn try_u32_to_i16(value: u32) -> ?i16 { let out = value.as(i16); if out >= 0 and out.as(u32) == value { out } else { null } }
-pub pure comptime fn try_u32_to_i32(value: u32) -> ?i32 { let out = value.as(i32); if out >= 0 and out.as(u32) == value { out } else { null } }
-pub pure comptime fn try_u32_to_i64(value: u32) -> ?i64 { let out = value.as(i64); if out >= 0 and out.as(u32) == value { out } else { null } }
-pub pure comptime fn try_u32_to_i128(value: u32) -> ?i128 { let out = value.as(i128); if out >= 0 and out.as(u32) == value { out } else { null } }
-pub pure comptime fn try_u32_to_isize(value: u32) -> ?isize { let out = value.as(isize); if out >= 0 and out.as(u32) == value { out } else { null } }
-pub pure comptime fn try_u64_to_u8(value: u64) -> ?u8 { let out = value.as(u8); if out.as(u64) == value { out } else { null } }
-pub pure comptime fn try_u64_to_u16(value: u64) -> ?u16 { let out = value.as(u16); if out.as(u64) == value { out } else { null } }
-pub pure comptime fn try_u64_to_u32(value: u64) -> ?u32 { let out = value.as(u32); if out.as(u64) == value { out } else { null } }
-pub pure comptime fn try_u64_to_u128(value: u64) -> ?u128 { let out = value.as(u128); if out.as(u64) == value { out } else { null } }
-pub pure comptime fn try_u64_to_usize(value: u64) -> ?usize { let out = value.as(usize); if out.as(u64) == value { out } else { null } }
-pub pure comptime fn try_u64_to_i8(value: u64) -> ?i8 { let out = value.as(i8); if out >= 0 and out.as(u64) == value { out } else { null } }
-pub pure comptime fn try_u64_to_i16(value: u64) -> ?i16 { let out = value.as(i16); if out >= 0 and out.as(u64) == value { out } else { null } }
-pub pure comptime fn try_u64_to_i32(value: u64) -> ?i32 { let out = value.as(i32); if out >= 0 and out.as(u64) == value { out } else { null } }
-pub pure comptime fn try_u64_to_i64(value: u64) -> ?i64 { let out = value.as(i64); if out >= 0 and out.as(u64) == value { out } else { null } }
-pub pure comptime fn try_u64_to_i128(value: u64) -> ?i128 { let out = value.as(i128); if out >= 0 and out.as(u64) == value { out } else { null } }
-pub pure comptime fn try_u64_to_isize(value: u64) -> ?isize { let out = value.as(isize); if out >= 0 and out.as(u64) == value { out } else { null } }
-pub pure comptime fn try_u128_to_u8(value: u128) -> ?u8 { let out = value.as(u8); if out.as(u128) == value { out } else { null } }
-pub pure comptime fn try_u128_to_u16(value: u128) -> ?u16 { let out = value.as(u16); if out.as(u128) == value { out } else { null } }
-pub pure comptime fn try_u128_to_u32(value: u128) -> ?u32 { let out = value.as(u32); if out.as(u128) == value { out } else { null } }
-pub pure comptime fn try_u128_to_u64(value: u128) -> ?u64 { let out = value.as(u64); if out.as(u128) == value { out } else { null } }
-pub pure comptime fn try_u128_to_usize(value: u128) -> ?usize { let out = value.as(usize); if out.as(u128) == value { out } else { null } }
-pub pure comptime fn try_u128_to_i8(value: u128) -> ?i8 { let out = value.as(i8); if out >= 0 and out.as(u128) == value { out } else { null } }
-pub pure comptime fn try_u128_to_i16(value: u128) -> ?i16 { let out = value.as(i16); if out >= 0 and out.as(u128) == value { out } else { null } }
-pub pure comptime fn try_u128_to_i32(value: u128) -> ?i32 { let out = value.as(i32); if out >= 0 and out.as(u128) == value { out } else { null } }
-pub pure comptime fn try_u128_to_i64(value: u128) -> ?i64 { let out = value.as(i64); if out >= 0 and out.as(u128) == value { out } else { null } }
-pub pure comptime fn try_u128_to_i128(value: u128) -> ?i128 { let out = value.as(i128); if out >= 0 and out.as(u128) == value { out } else { null } }
-pub pure comptime fn try_u128_to_isize(value: u128) -> ?isize { let out = value.as(isize); if out >= 0 and out.as(u128) == value { out } else { null } }
-pub pure comptime fn try_usize_to_u8(value: usize) -> ?u8 { let out = value.as(u8); if out.as(usize) == value { out } else { null } }
-pub pure comptime fn try_usize_to_u16(value: usize) -> ?u16 { let out = value.as(u16); if out.as(usize) == value { out } else { null } }
-pub pure comptime fn try_usize_to_u32(value: usize) -> ?u32 { let out = value.as(u32); if out.as(usize) == value { out } else { null } }
-pub pure comptime fn try_usize_to_u64(value: usize) -> ?u64 { let out = value.as(u64); if out.as(usize) == value { out } else { null } }
-pub pure comptime fn try_usize_to_u128(value: usize) -> ?u128 { let out = value.as(u128); if out.as(usize) == value { out } else { null } }
-pub pure comptime fn try_usize_to_i8(value: usize) -> ?i8 { let out = value.as(i8); if out >= 0 and out.as(usize) == value { out } else { null } }
-pub pure comptime fn try_usize_to_i16(value: usize) -> ?i16 { let out = value.as(i16); if out >= 0 and out.as(usize) == value { out } else { null } }
-pub pure comptime fn try_usize_to_i32(value: usize) -> ?i32 { let out = value.as(i32); if out >= 0 and out.as(usize) == value { out } else { null } }
-pub pure comptime fn try_usize_to_i64(value: usize) -> ?i64 { let out = value.as(i64); if out >= 0 and out.as(usize) == value { out } else { null } }
-pub pure comptime fn try_usize_to_i128(value: usize) -> ?i128 { let out = value.as(i128); if out >= 0 and out.as(usize) == value { out } else { null } }
-pub pure comptime fn try_usize_to_isize(value: usize) -> ?isize { let out = value.as(isize); if out >= 0 and out.as(usize) == value { out } else { null } }
-pub pure comptime fn try_i8_to_u8(value: i8) -> ?u8 { if value < 0 { return null; } let out = value.as(u8); if out.as(i8) == value { out } else { null } }
-pub pure comptime fn try_i8_to_u16(value: i8) -> ?u16 { if value < 0 { return null; } let out = value.as(u16); if out.as(i8) == value { out } else { null } }
-pub pure comptime fn try_i8_to_u32(value: i8) -> ?u32 { if value < 0 { return null; } let out = value.as(u32); if out.as(i8) == value { out } else { null } }
-pub pure comptime fn try_i8_to_u64(value: i8) -> ?u64 { if value < 0 { return null; } let out = value.as(u64); if out.as(i8) == value { out } else { null } }
-pub pure comptime fn try_i8_to_u128(value: i8) -> ?u128 { if value < 0 { return null; } let out = value.as(u128); if out.as(i8) == value { out } else { null } }
-pub pure comptime fn try_i8_to_usize(value: i8) -> ?usize { if value < 0 { return null; } let out = value.as(usize); if out.as(i8) == value { out } else { null } }
-pub pure comptime fn try_i8_to_i16(value: i8) -> ?i16 { let out = value.as(i16); if out.as(i8) == value { out } else { null } }
-pub pure comptime fn try_i8_to_i32(value: i8) -> ?i32 { let out = value.as(i32); if out.as(i8) == value { out } else { null } }
-pub pure comptime fn try_i8_to_i64(value: i8) -> ?i64 { let out = value.as(i64); if out.as(i8) == value { out } else { null } }
-pub pure comptime fn try_i8_to_i128(value: i8) -> ?i128 { let out = value.as(i128); if out.as(i8) == value { out } else { null } }
-pub pure comptime fn try_i8_to_isize(value: i8) -> ?isize { let out = value.as(isize); if out.as(i8) == value { out } else { null } }
-pub pure comptime fn try_i16_to_u8(value: i16) -> ?u8 { if value < 0 { return null; } let out = value.as(u8); if out.as(i16) == value { out } else { null } }
-pub pure comptime fn try_i16_to_u16(value: i16) -> ?u16 { if value < 0 { return null; } let out = value.as(u16); if out.as(i16) == value { out } else { null } }
-pub pure comptime fn try_i16_to_u32(value: i16) -> ?u32 { if value < 0 { return null; } let out = value.as(u32); if out.as(i16) == value { out } else { null } }
-pub pure comptime fn try_i16_to_u64(value: i16) -> ?u64 { if value < 0 { return null; } let out = value.as(u64); if out.as(i16) == value { out } else { null } }
-pub pure comptime fn try_i16_to_u128(value: i16) -> ?u128 { if value < 0 { return null; } let out = value.as(u128); if out.as(i16) == value { out } else { null } }
-pub pure comptime fn try_i16_to_usize(value: i16) -> ?usize { if value < 0 { return null; } let out = value.as(usize); if out.as(i16) == value { out } else { null } }
-pub pure comptime fn try_i16_to_i8(value: i16) -> ?i8 { let out = value.as(i8); if out.as(i16) == value { out } else { null } }
-pub pure comptime fn try_i16_to_i32(value: i16) -> ?i32 { let out = value.as(i32); if out.as(i16) == value { out } else { null } }
-pub pure comptime fn try_i16_to_i64(value: i16) -> ?i64 { let out = value.as(i64); if out.as(i16) == value { out } else { null } }
-pub pure comptime fn try_i16_to_i128(value: i16) -> ?i128 { let out = value.as(i128); if out.as(i16) == value { out } else { null } }
-pub pure comptime fn try_i16_to_isize(value: i16) -> ?isize { let out = value.as(isize); if out.as(i16) == value { out } else { null } }
-pub pure comptime fn try_i32_to_u8(value: i32) -> ?u8 { if value < 0 { return null; } let out = value.as(u8); if out.as(i32) == value { out } else { null } }
-pub pure comptime fn try_i32_to_u16(value: i32) -> ?u16 { if value < 0 { return null; } let out = value.as(u16); if out.as(i32) == value { out } else { null } }
-pub pure comptime fn try_i32_to_u32(value: i32) -> ?u32 { if value < 0 { return null; } let out = value.as(u32); if out.as(i32) == value { out } else { null } }
-pub pure comptime fn try_i32_to_u64(value: i32) -> ?u64 { if value < 0 { return null; } let out = value.as(u64); if out.as(i32) == value { out } else { null } }
-pub pure comptime fn try_i32_to_u128(value: i32) -> ?u128 { if value < 0 { return null; } let out = value.as(u128); if out.as(i32) == value { out } else { null } }
-pub pure comptime fn try_i32_to_usize(value: i32) -> ?usize { if value < 0 { return null; } let out = value.as(usize); if out.as(i32) == value { out } else { null } }
-pub pure comptime fn try_i32_to_i8(value: i32) -> ?i8 { let out = value.as(i8); if out.as(i32) == value { out } else { null } }
-pub pure comptime fn try_i32_to_i16(value: i32) -> ?i16 { let out = value.as(i16); if out.as(i32) == value { out } else { null } }
-pub pure comptime fn try_i32_to_i64(value: i32) -> ?i64 { let out = value.as(i64); if out.as(i32) == value { out } else { null } }
-pub pure comptime fn try_i32_to_i128(value: i32) -> ?i128 { let out = value.as(i128); if out.as(i32) == value { out } else { null } }
-pub pure comptime fn try_i32_to_isize(value: i32) -> ?isize { let out = value.as(isize); if out.as(i32) == value { out } else { null } }
-pub pure comptime fn try_i64_to_u8(value: i64) -> ?u8 { if value < 0 { return null; } let out = value.as(u8); if out.as(i64) == value { out } else { null } }
-pub pure comptime fn try_i64_to_u16(value: i64) -> ?u16 { if value < 0 { return null; } let out = value.as(u16); if out.as(i64) == value { out } else { null } }
-pub pure comptime fn try_i64_to_u32(value: i64) -> ?u32 { if value < 0 { return null; } let out = value.as(u32); if out.as(i64) == value { out } else { null } }
-pub pure comptime fn try_i64_to_u64(value: i64) -> ?u64 { if value < 0 { return null; } let out = value.as(u64); if out.as(i64) == value { out } else { null } }
-pub pure comptime fn try_i64_to_u128(value: i64) -> ?u128 { if value < 0 { return null; } let out = value.as(u128); if out.as(i64) == value { out } else { null } }
-pub pure comptime fn try_i64_to_usize(value: i64) -> ?usize { if value < 0 { return null; } let out = value.as(usize); if out.as(i64) == value { out } else { null } }
-pub pure comptime fn try_i64_to_i8(value: i64) -> ?i8 { let out = value.as(i8); if out.as(i64) == value { out } else { null } }
-pub pure comptime fn try_i64_to_i16(value: i64) -> ?i16 { let out = value.as(i16); if out.as(i64) == value { out } else { null } }
-pub pure comptime fn try_i64_to_i32(value: i64) -> ?i32 { let out = value.as(i32); if out.as(i64) == value { out } else { null } }
-pub pure comptime fn try_i64_to_i128(value: i64) -> ?i128 { let out = value.as(i128); if out.as(i64) == value { out } else { null } }
-pub pure comptime fn try_i64_to_isize(value: i64) -> ?isize { let out = value.as(isize); if out.as(i64) == value { out } else { null } }
-pub pure comptime fn try_i128_to_u8(value: i128) -> ?u8 { if value < 0 { return null; } let out = value.as(u8); if out.as(i128) == value { out } else { null } }
-pub pure comptime fn try_i128_to_u16(value: i128) -> ?u16 { if value < 0 { return null; } let out = value.as(u16); if out.as(i128) == value { out } else { null } }
-pub pure comptime fn try_i128_to_u32(value: i128) -> ?u32 { if value < 0 { return null; } let out = value.as(u32); if out.as(i128) == value { out } else { null } }
-pub pure comptime fn try_i128_to_u64(value: i128) -> ?u64 { if value < 0 { return null; } let out = value.as(u64); if out.as(i128) == value { out } else { null } }
-pub pure comptime fn try_i128_to_u128(value: i128) -> ?u128 { if value < 0 { return null; } let out = value.as(u128); if out.as(i128) == value { out } else { null } }
-pub pure comptime fn try_i128_to_usize(value: i128) -> ?usize { if value < 0 { return null; } let out = value.as(usize); if out.as(i128) == value { out } else { null } }
-pub pure comptime fn try_i128_to_i8(value: i128) -> ?i8 { let out = value.as(i8); if out.as(i128) == value { out } else { null } }
-pub pure comptime fn try_i128_to_i16(value: i128) -> ?i16 { let out = value.as(i16); if out.as(i128) == value { out } else { null } }
-pub pure comptime fn try_i128_to_i32(value: i128) -> ?i32 { let out = value.as(i32); if out.as(i128) == value { out } else { null } }
-pub pure comptime fn try_i128_to_i64(value: i128) -> ?i64 { let out = value.as(i64); if out.as(i128) == value { out } else { null } }
-pub pure comptime fn try_i128_to_isize(value: i128) -> ?isize { let out = value.as(isize); if out.as(i128) == value { out } else { null } }
-pub pure comptime fn try_isize_to_u8(value: isize) -> ?u8 { if value < 0 { return null; } let out = value.as(u8); if out.as(isize) == value { out } else { null } }
-pub pure comptime fn try_isize_to_u16(value: isize) -> ?u16 { if value < 0 { return null; } let out = value.as(u16); if out.as(isize) == value { out } else { null } }
-pub pure comptime fn try_isize_to_u32(value: isize) -> ?u32 { if value < 0 { return null; } let out = value.as(u32); if out.as(isize) == value { out } else { null } }
-pub pure comptime fn try_isize_to_u64(value: isize) -> ?u64 { if value < 0 { return null; } let out = value.as(u64); if out.as(isize) == value { out } else { null } }
-pub pure comptime fn try_isize_to_u128(value: isize) -> ?u128 { if value < 0 { return null; } let out = value.as(u128); if out.as(isize) == value { out } else { null } }
-pub pure comptime fn try_isize_to_usize(value: isize) -> ?usize { if value < 0 { return null; } let out = value.as(usize); if out.as(isize) == value { out } else { null } }
-pub pure comptime fn try_isize_to_i8(value: isize) -> ?i8 { let out = value.as(i8); if out.as(isize) == value { out } else { null } }
-pub pure comptime fn try_isize_to_i16(value: isize) -> ?i16 { let out = value.as(i16); if out.as(isize) == value { out } else { null } }
-pub pure comptime fn try_isize_to_i32(value: isize) -> ?i32 { let out = value.as(i32); if out.as(isize) == value { out } else { null } }
-pub pure comptime fn try_isize_to_i64(value: isize) -> ?i64 { let out = value.as(i64); if out.as(isize) == value { out } else { null } }
-pub pure comptime fn try_isize_to_i128(value: isize) -> ?i128 { let out = value.as(i128); if out.as(isize) == value { out } else { null } }
+pub pure comptime fn try_int_cast(value: Src) -> ?Dst
+where
+    Dst: Type,
+    Src: Type,
+    requires Type.predicates.is_integer(Src),
+    requires Type.predicates.is_integer(Dst),
+{
+    if Src == Dst {
+        value
+    } else {
+        let out = value.as(Dst);
+        when {
+            Type.predicates.is_signed_integer(Src) == Type.predicates.is_signed_integer(Dst) =>
+                if out.as(Src) == value { out } else { null },
+            Type.predicates.is_signed_integer(Src) =>
+                if value >= 0 and out.as(Src) == value { out } else { null },
+            else =>
+                if out >= 0 and out.as(Src) == value { out } else { null },
+        }
+    }
+}
+
 pub const try_u32_to_char: comptime fn(u32) -> ?char = .comptime_try_u32_to_char'builtin;

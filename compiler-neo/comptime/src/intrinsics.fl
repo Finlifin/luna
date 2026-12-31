@@ -42,31 +42,15 @@ impl:target_ops Vm {
             .ok_or(ComptimeErr.InvalidValue)!;
     }
 
-    fn convert_integer(
-        *self,
-        input: ComptimeVal,
-        out: TermId,
-    ) -> #[comptime_host_observe] !ComptimeErr ComptimeVal {
+    fn try_u32_to_char(*self, input: ComptimeVal, out: TermId) -> !ComptimeErr ComptimeVal {
         return error ComptimeErr.InvalidBody while self.pool.*.tag_of(out) != RawTermTag.optional;
-        let dest =
-            self
-                .layout_integer(
-                    TermId.from_raw(self.pool.*.data_of(out)).ok_or(ComptimeErr.InvalidBody)!,
-                )#!;
+        let dest = TermId.from_raw(self.pool.*.data_of(out)).ok_or(ComptimeErr.InvalidBody)!;
+        return error ComptimeErr.InvalidBody while dest != TermId.ty_char;
         let n = self.big(input)!;
         let none = ComptimeVal.null_of(out);
-        let value = if dest == TermId.ty_char {
-            return none while n.is_negative() or n.bit_len() > 21usize;
-            let scalar? = ComptimeVal.from_char(n.magnitude_word(0usize)) else { return none; }
-            scalar
-        } else {
-            return error ComptimeErr.InvalidValue while self.pool.*.integer_shape(dest).is_none();
-            self.store_number(n.ref, dest)! {
-                .IntegerOverflow => return none,
-                e => return error e,
-            }
-        }
-        self.arena.aggregate(ArenaObjKind.OPTIONAL, out, u32.MAX, [value].as_slice())
+        return none while n.is_negative() or n.bit_len() > 21usize;
+        let scalar? = ComptimeVal.from_char(n.magnitude_word(0usize)) else { return none; }
+        self.arena.aggregate(ArenaObjKind.OPTIONAL, out, u32.MAX, [scalar].as_slice())
     }
 
     fn read_text(*self, input: ComptimeVal, symbol: bool) -> #comptime_host_observe !ComptimeErr String {
@@ -94,7 +78,7 @@ impl:target_ops Vm {
     ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
         let first = args[0usize].*;
         if op == .comptime_try_u32_to_char {
-            return self.convert_integer(first, ty)#;
+            return self.try_u32_to_char(first, ty);
         }
         let optional = op == .comptime_str_slice or op == .comptime_str_byte;
         let length = op == .comptime_str_byte_length;
@@ -199,7 +183,7 @@ impl:target_ops Vm {
         tail: *Vec<u32>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         let op = BuiltinOperation.from_code(i.x).ok_or(ComptimeErr.UnsupportedOp)!;
-        if op.family() == "text" or op == .str_byte or op == .str_byte_length or op == .str_slice {
+        if op.family() == "text" {
             return error ComptimeErr.InvalidBody while tail.len() != op.arity();
 
             let args = self.arguments(f, tail.as_slice())!;

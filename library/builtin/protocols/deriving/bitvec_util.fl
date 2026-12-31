@@ -32,12 +32,12 @@ use range.Range;
 
 pure fn bits_to_usize(bits: u128) -> usize {
     inline if Type.size_of(usize) == 8usize {
-        bindings.try_u64_to_usize(bits'bitvec[0..64].as(u64)) match {
+        bindings.try_int_cast<usize>(bits'bitvec[0..64].as(u64)) match {
             v? => v,
             null => 0usize,
         }
     } else {
-        bindings.try_u32_to_usize(bits'bitvec[0..32].as(u32)) match {
+        bindings.try_int_cast<usize>(bits'bitvec[0..32].as(u32)) match {
             v? => v,
             null => 0usize,
         }
@@ -46,12 +46,12 @@ pure fn bits_to_usize(bits: u128) -> usize {
 
 pure fn bits_to_isize(bits: u128) -> isize {
     inline if Type.size_of(isize) == 8usize {
-        bindings.try_i64_to_isize(bits'bitvec[0..64].as(i64)) match {
+        bindings.try_int_cast<isize>(bits'bitvec[0..64].as(i64)) match {
             v? => v,
             null => 0isize,
         }
     } else {
-        bindings.try_i32_to_isize(bits'bitvec[0..32].as(i32)) match {
+        bindings.try_int_cast<isize>(bits'bitvec[0..32].as(i32)) match {
             v? => v,
             null => 0isize,
         }

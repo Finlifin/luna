@@ -865,8 +865,8 @@ impl:intrinsics FlowLowerer {
                     inst,
                 )!;
         }
-        if op == .try_integer_convert and not args.is_empty() {
-            return self.try_lower_intrinsic_try_convert(rid, call, args[0usize].*, ty, span, inst)!;
+        if op == .try_u32_to_char and not args.is_empty() {
+            return self.try_lower_intrinsic_try_u32_to_char(rid, args[0usize].*, ty, span, inst)!;
         }
         if self.try_lower_intrinsic_float_bits(rid, op, call, args, ty, span, inst) is fv? do {
             return fv;
@@ -1848,10 +1848,9 @@ impl:intrinsics FlowLowerer {
         FlowValId.out_at(gnid.raw_u32()).unwrap()
     }
 
-    fn try_lower_intrinsic_try_convert(
+    fn try_lower_intrinsic_try_u32_to_char(
         *self,
         rid: FlowRegionId,
-        call: Call,
         v: FlowValId,
         ty: TypeId,
         span: ItemRelSpan,
@@ -1860,145 +1859,47 @@ impl:intrinsics FlowLowerer {
         let pool = self.fc.*.pool;
         return null while pool.tag_of(ty.term()) != RawTermTag.optional;
         let dst_term = TermId.from_raw(pool.data_of(ty.term())).ok_or(LoweringErr.InvalidLowering)!;
-        let src_term = self.intrinsic_arg_term(call, 0usize);
+        return null while dst_term != TermId.ty_char;
         let dst_ty = TypeId.from_term(pool, dst_term).unwrap_or(self.ty_u64.*);
 
-        let src_w = int_bit_width(src_term).unwrap_or(64u32);
-        let dst_w = int_bit_width(dst_term).unwrap_or(64u32);
-        let src_signed = is_signed_int_term(src_term);
-        let dst_signed = is_signed_int_term(dst_term);
-
-        var cond_opt: ?FlowValId = null;
-        var converted = v;
-        if wide_integer(src_term) or wide_integer(dst_term) {
-            let word = self.ty_u64.*;
-            let flag = self.ty_bool.*;
-            let zero = self.emit_const_int(rid, word, 0u64, span);
-            if wide_integer(dst_term) {
-                if not wide_integer(src_term) {
-                    converted = self.widen_word(rid, v, src_signed, span, inst);
-                }
-                if
-                    (src_signed and not dst_signed)
-                        or (wide_integer(src_term) and not src_signed and dst_signed)
-                {
-                    let high = self.emit_mem_load(rid, converted, 8i32, word, false, span, inst);
-                    cond_opt = self.emit_scalar_cmp(rid, .sge, flag, high, zero, span, inst);
-                }
-            } else {
-                let lo = self.emit_mem_load(rid, v, 0i32, word, false, span, inst);
-                let hi = self.emit_mem_load(rid, v, 8i32, word, false, span, inst);
-                converted = self.emit_canonicalize_int(rid, lo, dst_ty, span, inst);
-                let same = self.emit_scalar_cmp(rid, .eq, flag, converted, lo, span, inst);
-                let expected = if dst_signed and src_signed {
-                    let shift = self.emit_const_int(rid, word, 63u64, span);
-                    self.emit_int_binop(rid, .bit_sar, .wrapping, word, lo, shift, span, inst)
-                } else {
-                    zero
-                }
-                let fits = self.emit_scalar_cmp(rid, .eq, flag, hi, expected, span, inst);
-                var ok = self.emit_int_binop(rid, .bit_and, .wrapping, flag, same, fits, span, inst);
-                if dst_signed and not src_signed {
-                    let positive = self.emit_scalar_cmp(rid, .sge, flag, lo, zero, span, inst);
-                    ok = self.emit_int_binop(rid, .bit_and, .wrapping, flag, ok, positive, span, inst);
-                }
-                cond_opt = ok;
-            }
-        } else if not src_signed and not dst_signed {
-            if dst_w < src_w and dst_w < 64u32 {
-                let max_u = self.emit_const_int(rid, self.ty_u64.*, 1u64.wrapping_shl(dst_w) - 1u64, span);
-                cond_opt = self.emit_scalar_cmp(rid, FlowCmpKind.ule, self.ty_bool.*, v, max_u, span, inst);
-            }
-        } else if not src_signed and dst_signed {
-            if dst_w <= src_w {
-                let max_s = if dst_w >= 64u32 {
-                    0x7FFF_FFFF_FFFF_FFFFu64
-                } else {
-                    1u64.wrapping_shl(dst_w - 1u32) - 1u64
-                }
-                let max_c = self.emit_const_int(rid, self.ty_u64.*, max_s, span);
-                cond_opt = self.emit_scalar_cmp(rid, FlowCmpKind.ule, self.ty_bool.*, v, max_c, span, inst);
-            }
-        } else if src_signed and not dst_signed {
-            if dst_w >= src_w {
-                let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
-                cond_opt = self.emit_scalar_cmp(rid, FlowCmpKind.sge, self.ty_bool.*, v, zero, span, inst);
-            } else {
-                let max_u = self.emit_const_int(rid, self.ty_u64.*, 1u64.wrapping_shl(dst_w) - 1u64, span);
-                cond_opt = self.emit_scalar_cmp(rid, FlowCmpKind.ule, self.ty_bool.*, v, max_u, span, inst);
-            }
-        } else if dst_w < src_w and dst_w < 64u32 {
-            let min_s = 0u64.wrapping_sub(1u64.wrapping_shl(dst_w - 1u32));
-            let max_s = 1u64.wrapping_shl(dst_w - 1u32) - 1u64;
-            let min_c = self.emit_const_int(rid, self.ty_u64.*, min_s, span);
-            let max_c = self.emit_const_int(rid, self.ty_u64.*, max_s, span);
-            let ge_min = self.emit_scalar_cmp(rid, FlowCmpKind.sge, self.ty_bool.*, v, min_c, span, null);
-            let le_max = self.emit_scalar_cmp(rid, FlowCmpKind.sle, self.ty_bool.*, v, max_c, span, null);
-            cond_opt =
-                self
-                    .emit_int_binop(
-                        rid,
-                        FlowIntBinOp.bit_and,
-                        .wrapping,
-                        self.ty_bool.*,
-                        ge_min,
-                        le_max,
-                        span,
-                        inst,
-                    );
-        }
-
-        if dst_term == TermId.ty_char {
-            let limit = self.emit_const_int(rid, self.ty_u64.*, 0x11_0000u64, span);
-            let in_upper =
-                self.emit_scalar_cmp(rid, FlowCmpKind.ult, self.ty_bool.*, converted, limit, span, null);
-            let surr_mask = self.emit_const_int(rid, self.ty_u64.*, 0xFFFF_FFFF_FFFF_F800u64, span);
-            let surr_base = self.emit_const_int(rid, self.ty_u64.*, 0xD800u64, span);
-            let masked =
-                self
-                    .emit_int_binop(
-                        rid,
-                        FlowIntBinOp.bit_and,
-                        .wrapping,
-                        self.ty_u64.*,
-                        converted,
-                        surr_mask,
-                        span,
-                        null,
-                    );
-            let not_surr =
-                self.emit_scalar_cmp(rid, FlowCmpKind.ne, self.ty_bool.*, masked, surr_base, span, null);
-            let valid_char =
-                self
-                    .emit_int_binop(
-                        rid,
-                        FlowIntBinOp.bit_and,
-                        .wrapping,
-                        self.ty_bool.*,
-                        in_upper,
-                        not_surr,
-                        span,
-                        inst,
-                    );
-            cond_opt = if cond_opt is prior? do {
-                self.emit_int_binop(rid, .bit_and, .wrapping, self.ty_bool.*, prior, valid_char, span, inst)
-            } else {
-                valid_char
-            }
-        }
-        if cond_opt is cond? do {
-            let t_rid = self.alloc_child_region(rid, .gamma);
-            let f_rid = self.alloc_child_region(rid, .gamma);
-            let cv = self.emit_canonicalize_int(t_rid, converted, dst_ty, span, inst);
-            let some_v = self.lower_optional_present_val(t_rid, cv, ty, span, inst)!;
-            let none_v = self.lower_optional_absent(f_rid, ty, span, inst)!;
-            self.set_region_results(t_rid, [some_v].as_slice())!;
-            self.set_region_results(f_rid, [none_v].as_slice())!;
-            let gnid = self.emit_gamma_branch(rid, cond, t_rid, f_rid, false, span, inst, .result_ty = ty)!;
-            return FlowValId.out_at(gnid.raw_u32()).unwrap();
-        }
-        let cv = self.emit_canonicalize_int(rid, converted, dst_ty, span, inst);
-        self.lower_optional_present_val(rid, cv, ty, span, inst)!
+        let limit = self.emit_const_int(rid, self.ty_u64.*, 0x11_0000u64, span);
+        let in_upper = self.emit_scalar_cmp(rid, FlowCmpKind.ult, self.ty_bool.*, v, limit, span, null);
+        let surr_mask = self.emit_const_int(rid, self.ty_u64.*, 0xFFFF_FFFF_FFFF_F800u64, span);
+        let surr_base = self.emit_const_int(rid, self.ty_u64.*, 0xD800u64, span);
+        let masked =
+            self
+                .emit_int_binop(
+                    rid,
+                    FlowIntBinOp.bit_and,
+                    .wrapping,
+                    self.ty_u64.*,
+                    v,
+                    surr_mask,
+                    span,
+                    null,
+                );
+        let not_surr = self.emit_scalar_cmp(rid, FlowCmpKind.ne, self.ty_bool.*, masked, surr_base, span, null);
+        let cond =
+            self
+                .emit_int_binop(
+                    rid,
+                    FlowIntBinOp.bit_and,
+                    .wrapping,
+                    self.ty_bool.*,
+                    in_upper,
+                    not_surr,
+                    span,
+                    inst,
+                );
+        let t_rid = self.alloc_child_region(rid, .gamma);
+        let f_rid = self.alloc_child_region(rid, .gamma);
+        let cv = self.emit_canonicalize_int(t_rid, v, dst_ty, span, inst);
+        let some_v = self.lower_optional_present_val(t_rid, cv, ty, span, inst)!;
+        let none_v = self.lower_optional_absent(f_rid, ty, span, inst)!;
+        self.set_region_results(t_rid, [some_v].as_slice())!;
+        self.set_region_results(f_rid, [none_v].as_slice())!;
+        let gnid = self.emit_gamma_branch(rid, cond, t_rid, f_rid, false, span, inst, .result_ty = ty)!;
+        FlowValId.out_at(gnid.raw_u32()).unwrap()
     }
 
     -- One physical SIMD packet spans `self.simd_packet_bytes` (32B on SSE2/AVX2/NEON,

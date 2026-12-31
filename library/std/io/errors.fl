@@ -226,7 +226,7 @@ impl IoErr {
                     classify_windows_err(code)
                 } else if build.target.is_wasi() {
                     classify_wasi_errno(code)
-                } else if build.target.is_macos() {
+                } else if build.target.is_macos() or build.target.is_os(.freebsd) or build.target.is_os(.openbsd) or build.target.is_os(.netbsd) {
                     classify_bsd_errno(code)
                 } else {
                     classify_linux_errno(code)

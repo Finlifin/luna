@@ -1273,16 +1273,16 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         return error ElabErr.InvalidDeclaration while ct;
         return error ElabErr.InvalidCall while self.phase() == .comptime_phase;
         let core = sigs.function_core(fc, declared).ok_or(ElabErr.InvalidCall)!;
-        let schema = if op == .try_integer_convert {
+        let schema = if op == .try_u32_to_char {
             return error ElabErr.TypeMismatch while fc.pool.extra_word(core, 1usize) != 1u32;
 
             let out = self.signature_term(core, 0usize)!;
             let source = self.signature_term(core, 2usize)!;
-            return error ElabErr.TypeMismatch while fc.pool.tag_of(out) != RawTermTag.optional;
+            return error ElabErr.TypeMismatch while source != TermId.ty_u32
+                or fc.pool.tag_of(out) != RawTermTag.optional;
 
             let target = TermId.from_raw(fc.pool.data_of(out)).ok_or(ElabErr.TypeMismatch)!;
-            return error ElabErr.TypeMismatch while not operation_signatures.integer(fc, source)
-                or not (operation_signatures.integer(fc, target) or target == TermId.ty_char);
+            return error ElabErr.TypeMismatch while target != TermId.ty_char;
             core
         } else {
             sigs
@@ -1444,11 +1444,11 @@ test official_entry_binding_requires_the_attribute_provider_even_when_unused {
 test checked_conversions_validate_both_sides_of_the_binding {
     var code = 0u16;
     let bad_source =
-        "const convert: pure fn(bool) -> ?i8 = .try_integer_convert'builtin; fn f() -> ?i8 { "
+        "const convert: pure fn(bool) -> ?char = .try_u32_to_char'builtin; fn f() -> ?char { "
         "convert(false) }";
     let bad_dest =
-        "const convert: pure fn(i8) -> ?bool = .try_integer_convert'builtin; fn f() -> ?bool { "
-        "convert(0i8) }";
+        "const convert: pure fn(u32) -> ?bool = .try_u32_to_char'builtin; fn f() -> ?bool { "
+        "convert(0u32) }";
     std
         .panic
         .assert(

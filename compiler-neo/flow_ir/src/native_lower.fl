@@ -2256,9 +2256,7 @@ test scalar_bitrev_sat_overflow_funnel_and_try_convert_lower_without_imports {
     let c7 = push_test_intrinsic(ir.ref, target, .scalar_mul_overflow, [a_i64, b_i64].as_slice(), ty_bool);
     let c8 = push_test_intrinsic(ir.ref, target, .scalar_fshl, [a_u64, b_u64, b_u64].as_slice(), ty_u64);
     let c9 = push_test_intrinsic(ir.ref, target, .scalar_fshr, [a_u8, b_u8, a_u8].as_slice(), ty_u8);
-    let c10 = push_test_intrinsic(ir.ref, target, .try_integer_convert, [a_u32].as_slice(), ty_opt_char);
-    let c11 = push_test_intrinsic(ir.ref, target, .try_integer_convert, [a_i64].as_slice(), ty_opt_u8);
-    let c12 = push_test_intrinsic(ir.ref, target, .try_integer_convert, [a_u64].as_slice(), ty_opt_usize);
+    let c10 = push_test_intrinsic(ir.ref, target, .try_u32_to_char, [a_u32].as_slice(), ty_opt_char);
     let c13 = push_test_intrinsic(ir.ref, target, .float_abs, [a_f32].as_slice(), ty_f32);
     let c14 = push_test_intrinsic(ir.ref, target, .float_copysign, [b_f32, a_f32].as_slice(), ty_f32);
     let c15 = push_test_intrinsic(ir.ref, target, .scalar_signbit, [a_f32].as_slice(), ty_bool);
@@ -2297,8 +2295,6 @@ test scalar_bitrev_sat_overflow_funnel_and_try_convert_lower_without_imports {
         c7,
         c9,
         c10,
-        c11,
-        c12,
         c13,
         c14,
         c15,

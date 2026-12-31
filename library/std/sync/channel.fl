@@ -136,7 +136,7 @@ fn slot_addr_at(base: usize, index: usize) -> usize where T {
 }
 
 fn ring_layout(cap: usize) -> ?Layout where T {
-    let count_u64? = builtin.compiler.try_usize_to_u64(cap) else { return null; }
+    let count_u64? = builtin.compiler.try_int_cast<u64>(cap) else { return null; }
     Layout.array(T, count_u64)
 }
 
@@ -1482,9 +1482,9 @@ where
                 return error SendErr<T>.new(value);
             }
             let seq = st.tail_seq.*;
-            let cap_u64 = builtin.compiler.try_usize_to_u64(st.cap.*).unwrap_or(1u64);
+            let cap_u64 = builtin.compiler.try_int_cast<u64>(st.cap.*).unwrap_or(1u64);
             let slot_u64: u64 = if cap_u64 == 0u64 { 0u64 } else { seq % cap_u64 }
-            let idx = builtin.compiler.try_u64_to_usize(slot_u64).unwrap_or(0usize);
+            let idx = builtin.compiler.try_int_cast<usize>(slot_u64).unwrap_or(0usize);
             let slot_addr = slot_addr_at<BroadcastSlot<T>>(st.buf_addr.*, idx);
             let old = unsafe { builtin.mem.raw_read(BroadcastSlot<T>, slot_addr) }
             retire_opt(old.value);
@@ -1553,7 +1553,7 @@ where
         let guard = shared.state.lock();
         let st = guard.as_ptr();
         let tail = st.tail_seq.*;
-        let cap_u64 = builtin.compiler.try_usize_to_u64(st.cap.*).unwrap_or(1u64);
+        let cap_u64 = builtin.compiler.try_int_cast<u64>(st.cap.*).unwrap_or(1u64);
         if tail > cap_u64 and self.cursor.* < tail - cap_u64 {
             let oldest = tail - cap_u64;
             let skipped = oldest - self.cursor.*;
@@ -1566,7 +1566,7 @@ where
             return error TryRecvErr.Empty;
         }
         let slot_u64: u64 = if cap_u64 == 0u64 { 0u64 } else { self.cursor.* % cap_u64 }
-        let idx = builtin.compiler.try_u64_to_usize(slot_u64).unwrap_or(0usize);
+        let idx = builtin.compiler.try_int_cast<usize>(slot_u64).unwrap_or(0usize);
         let slot_addr = slot_addr_at<BroadcastSlot<T>>(st.buf_addr.*, idx);
 
         -- Clone in place via `builtin.Clone` while protected by the lock, supporting

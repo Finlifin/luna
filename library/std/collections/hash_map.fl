@@ -72,7 +72,7 @@ fn table_layout(comptime K: Type, comptime V: Type, cap: usize) -> ?TableLayout 
     let k_align = Type.align_of(K);
     let v_align = Type.align_of(V);
     let max_align_usize = max_usize(16usize, max_usize(u64_align, max_usize(k_align, v_align)));
-    let align_u64? = builtin.compiler.try_usize_to_u64(max_align_usize) else { return null; }
+    let align_u64? = builtin.compiler.try_int_cast<u64>(max_align_usize) else { return null; }
     let key_stride? = elem_stride(K) else { return null; }
     let keys_offset? = builtin.mem.align_up_usize(ctrl_bytes, k_align) else { return null; }
     let keys_bytes? = builtin.mem.checked_mul_usize(cap, key_stride) else { return null; }
@@ -84,13 +84,13 @@ fn table_layout(comptime K: Type, comptime V: Type, cap: usize) -> ?TableLayout 
     let hashes_offset? = builtin.mem.align_up_usize(after_vals, u64_align) else { return null; }
     let hashes_bytes? = builtin.mem.checked_mul_usize(cap, 8usize) else { return null; }
     let total_bytes? = builtin.mem.checked_add_usize(hashes_offset, hashes_bytes) else { return null; }
-    let total_u64? = builtin.compiler.try_usize_to_u64(total_bytes) else { return null; }
+    let total_u64? = builtin.compiler.try_int_cast<u64>(total_bytes) else { return null; }
     let _? = Layout.new(total_u64, align_u64) else { return null; }
     TableLayout { total_bytes: total_bytes, align: align_u64, keys_offset: keys_offset, vals_offset: vals_offset, hashes_offset: hashes_offset }
 }
 
 fn layout_for_table(tl: TableLayout) -> ?Layout {
-    let total_u64? = builtin.compiler.try_usize_to_u64(tl.total_bytes) else { return null; }
+    let total_u64? = builtin.compiler.try_int_cast<u64>(tl.total_bytes) else { return null; }
     Layout.new(total_u64, tl.align)
 }
 

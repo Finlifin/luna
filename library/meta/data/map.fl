@@ -274,7 +274,7 @@ where
     K :- ComptimeEq,
     V :- ComptimeEq,
 {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self.key.as(ComptimeEq).eq(other.key) and self.value.as(ComptimeEq).eq(other.value)
     }
 }
@@ -301,7 +301,7 @@ where
     K :- ComptimeEq,
     V :- ComptimeEq,
 {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         let left = self;
         let right = other;
         let count = left.raw_keys.len();

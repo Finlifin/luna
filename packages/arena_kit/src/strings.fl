@@ -71,7 +71,7 @@ where use std.mem.alloc_binding
     }
 
     fn append(*self, text: str) -> !AllocErr StringKey {
-        let bytes? = builtin.compiler.try_u64_to_usize(text.byte_length()) else { return error AllocErr.InvalidLayout; }
+        let bytes? = builtin.compiler.try_int_cast<usize>(text.byte_length()) else { return error AllocErr.InvalidLayout; }
         let count = self.slab_count();
         if count > 0usize {
             let last = self.slabs.get_ref(count - 1usize).unwrap();

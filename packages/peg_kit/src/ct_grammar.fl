@@ -79,7 +79,7 @@ pub struct CtByteSet {
 derive Clone, Copy, Eq for CtByteSet;
 
 comptime impl meta.ComptimeEq for CtByteSet {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self.w0 == other.w0 and self.w1 == other.w1 and self.w2 == other.w2 and self.w3 == other.w3
     }
 }

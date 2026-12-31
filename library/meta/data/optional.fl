@@ -364,7 +364,7 @@ comptime impl ComptimeDefault for ?T where T {
 
 {- Compare only matching present layers, using the payload's own protocol. -}
 comptime impl ComptimeEq for ?T where T :- ComptimeEq {
-    comptime fn eq(self, other: Self) -> bool =
+    pure comptime fn eq(self, other: Self) -> bool =
         self match {
             left? =>
                 other match {

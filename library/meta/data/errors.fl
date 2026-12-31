@@ -296,7 +296,7 @@ where
     E :- ComptimeEq,
     requires not Type.predicates.is_error(T),
 {
-    comptime fn eq(self, other: Self) -> bool =
+    pure comptime fn eq(self, other: Self) -> bool =
         self match {
             left! =>
                 other match {

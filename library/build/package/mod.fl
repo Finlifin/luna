@@ -26,32 +26,7 @@ pub enum PackageErr {
     ConflictingLegacyAndNewField,
 }
 
-comptime impl ComptimeEq for PackageErr {
-    comptime fn eq(self, other: Self) -> bool {
-        self match {
-            PackageErr.EmptyPackageId => other matches PackageErr.EmptyPackageId,
-            PackageErr.EmptyPackageName => other matches PackageErr.EmptyPackageName,
-            PackageErr.EmptyDependencyAlias => other matches PackageErr.EmptyDependencyAlias,
-            PackageErr.DuplicatePackageId => other matches PackageErr.DuplicatePackageId,
-            PackageErr.DuplicateDependencyAlias => other matches PackageErr.DuplicateDependencyAlias,
-            PackageErr.UnknownPackageId => other matches PackageErr.UnknownPackageId,
-            PackageErr.SelfDependency => other matches PackageErr.SelfDependency,
-            PackageErr.CyclicPackageDependency => other matches PackageErr.CyclicPackageDependency,
-            PackageErr.ForbiddenTierField => other matches PackageErr.ForbiddenTierField,
-            PackageErr.ForbiddenImplicitBuiltin => other matches PackageErr.ForbiddenImplicitBuiltin,
-            PackageErr.UnknownManifestField => other matches PackageErr.UnknownManifestField,
-            PackageErr.InvalidManifestFieldType => other matches PackageErr.InvalidManifestFieldType,
-            PackageErr.DuplicateTargetName => other matches PackageErr.DuplicateTargetName,
-            PackageErr.ConflictingTargetRoot => other matches PackageErr.ConflictingTargetRoot,
-            PackageErr.InvalidRelativePath => other matches PackageErr.InvalidRelativePath,
-            PackageErr.DuplicateObjectKey => other matches PackageErr.DuplicateObjectKey,
-            PackageErr.ConflictingFeatureParam => other matches PackageErr.ConflictingFeatureParam,
-            PackageErr.InvalidFeatureValue => other matches PackageErr.InvalidFeatureValue,
-            PackageErr.LossyLegacyConversion => other matches PackageErr.LossyLegacyConversion,
-            PackageErr.ConflictingLegacyAndNewField => other matches PackageErr.ConflictingLegacyAndNewField,
-        }
-    }
-}
+comptime derive ComptimeEq for PackageErr;
 
 {- Semantic identity of a package, distinct from per-session resolver IDs. -}
 pub struct PackageId {
@@ -71,11 +46,7 @@ impl PackageId {
     }
 }
 
-comptime impl ComptimeEq for PackageId {
-    comptime fn eq(self, other: Self) -> bool {
-        self.raw == other.raw
-    }
-}
+comptime derive ComptimeEq for PackageId;
 
 {- Role classification of a package within a Flurry workspace or sysroot. -}
 pub enum PackageKind {
@@ -422,17 +393,7 @@ pub pure comptime fn check_unique_object_keys(obj: Object) -> !PackageErr void {
     }
 }
 
-comptime impl ComptimeEq for PackageKind {
-    comptime fn eq(self, other: Self) -> bool {
-        self match {
-            PackageKind.binary_app => other matches PackageKind.binary_app,
-            PackageKind.library_pkg => other matches PackageKind.library_pkg,
-            PackageKind.macro_pkg => other matches PackageKind.macro_pkg,
-            PackageKind.pipeline_backend_pkg => other matches PackageKind.pipeline_backend_pkg,
-            PackageKind.builtin_sysroot_pkg => other matches PackageKind.builtin_sysroot_pkg,
-        }
-    }
-}
+comptime derive ComptimeEq for PackageKind;
 
 {- Author-facing dependency source selector (`build.package.Source`). -}
 pub enum Source {
@@ -442,41 +403,7 @@ pub enum Source {
     locked { locator: str, digest: str },
 }
 
-comptime impl ComptimeEq for Source {
-    comptime fn eq(self, other: Self) -> bool {
-        self match {
-            Source.path(
-                a,
-            ) =>
-                other match {
-                    Source.path(b) => a == b,
-                    _ => false,
-                },
-            Source.member(
-                a,
-            ) =>
-                other match {
-                    Source.member(b) => a == b,
-                    _ => false,
-                },
-            Source.sysroot(
-                a,
-            ) =>
-                other match {
-                    Source.sysroot(b) => a == b,
-                    _ => false,
-                },
-            Source.locked {
-                locator: la,
-                digest: da,
-            } =>
-                other match {
-                    Source.locked { locator: lb, digest: db } => la == lb and da == db,
-                    _ => false,
-                },
-        }
-    }
-}
+comptime derive ComptimeEq for Source;
 
 {- Named binary, library, or example target declared inside `Package`. -}
 pub struct NamedTarget {

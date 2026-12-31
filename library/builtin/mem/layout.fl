@@ -1,4 +1,4 @@
-use bindings.{try_u64_to_usize, try_usize_to_u64}
+use bindings.try_int_cast;
 use mem.raw.align_up_usize;
 use numeric.comparison.Eq;
 use primitives.{Type, bool, u64, usize}
@@ -56,11 +56,11 @@ impl Layout {
     }
 
     pub pure fn byte_size_usize(self) -> ?usize {
-        try_u64_to_usize(self.size)
+        try_int_cast<usize>(self.size)
     }
 
     pub pure fn byte_alignment_usize(self) -> ?usize {
-        try_u64_to_usize(self.alignment)
+        try_int_cast<usize>(self.alignment)
     }
 
     pub pure fn repeat(self, count: u64) -> ?Self {
@@ -140,7 +140,7 @@ impl Layout {
 }
 
 pure fn usize_to_u64(value: usize) -> ?u64 {
-    try_usize_to_u64(value)
+    try_int_cast<u64>(value)
 }
 
 impl Eq for Layout {

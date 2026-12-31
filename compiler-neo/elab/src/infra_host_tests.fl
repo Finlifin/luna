@@ -174,9 +174,10 @@ test checked_conversions_freeze_scalars_and_reject_invalid_ranges {
     var fc = Fcu.new(target);
     let file =
         frontend(
-            "const scalar: comptime fn(u32) -> ?char = .try_integer_convert'builtin; const signed: "
-            "comptime fn(u32) -> ?i8 = .try_integer_convert'builtin; const offset: comptime fn(u64) "
-            "-> ?usize = .try_integer_convert'builtin; const max = scalar(1114111u32); const "
+            "const scalar: comptime fn(u32) -> ?char = .comptime_try_u32_to_char'builtin; "
+            "pure comptime fn signed(v: u32) -> ?i8 { let o = v.as(i8); if o >= 0 and o.as(u32) == v { o } else { null } } "
+            "pure comptime fn offset(v: u64) -> ?usize { let o = v.as(usize); if o.as(u64) == v { o } else { null } } "
+            "const max = scalar(1114111u32); const "
             "surrogate = scalar(55296u32); const limit = scalar(1114112u32); const valid = "
             "signed(127u32); const invalid = signed(128u32); const fits = offset(4294967295u64); "
             "const over = offset(4294967296u64);",

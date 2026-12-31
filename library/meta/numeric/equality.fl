@@ -40,8 +40,8 @@ use numeric.ordering.ComptimeTotalOrd;
 -}
 ^lang_comptime_eq
 pub comptime trait ComptimeEq where .Rhs: Type = Self {
-    comptime fn eq(self, other: Rhs) -> bool;
-    comptime fn ne(self, other: Rhs) -> bool = not self.as(ComptimeEq<.Rhs = Rhs>).eq(other);
+    pure comptime fn eq(self, other: Rhs) -> bool;
+    pure comptime fn ne(self, other: Rhs) -> bool = not self.as(ComptimeEq<.Rhs = Rhs>).eq(other);
 }
 
 comptime impl ComptimeEq for T
@@ -49,66 +49,6 @@ where
     T: builtin.Type,
     requires builtin.Type.predicates.is_integer(T),
 {
-    pure comptime fn eq(self, other: Self) -> bool {
-        self == other
-    }
-}
-
-comptime impl ComptimeEq for u8 {
-    pure comptime fn eq(self, other: Self) -> bool {
-        self == other
-    }
-}
-
-comptime impl ComptimeEq for u16 {
-    pure comptime fn eq(self, other: Self) -> bool {
-        self == other
-    }
-}
-
-comptime impl ComptimeEq for u32 {
-    pure comptime fn eq(self, other: Self) -> bool {
-        self == other
-    }
-}
-
-comptime impl ComptimeEq for u64 {
-    pure comptime fn eq(self, other: Self) -> bool {
-        self == other
-    }
-}
-
-comptime impl ComptimeEq for u128 {
-    pure comptime fn eq(self, other: Self) -> bool {
-        self == other
-    }
-}
-
-comptime impl ComptimeEq for i8 {
-    pure comptime fn eq(self, other: Self) -> bool {
-        self == other
-    }
-}
-
-comptime impl ComptimeEq for i16 {
-    pure comptime fn eq(self, other: Self) -> bool {
-        self == other
-    }
-}
-
-comptime impl ComptimeEq for i32 {
-    pure comptime fn eq(self, other: Self) -> bool {
-        self == other
-    }
-}
-
-comptime impl ComptimeEq for i64 {
-    pure comptime fn eq(self, other: Self) -> bool {
-        self == other
-    }
-}
-
-comptime impl ComptimeEq for i128 {
     pure comptime fn eq(self, other: Self) -> bool {
         self == other
     }
@@ -131,18 +71,6 @@ comptime impl ComptimeEq for char {
 }
 
 comptime impl ComptimeEq for Symbol {
-    pure comptime fn eq(self, other: Self) -> bool {
-        self == other
-    }
-}
-
-comptime impl ComptimeEq for usize {
-    pure comptime fn eq(self, other: Self) -> bool {
-        self == other
-    }
-}
-
-comptime impl ComptimeEq for isize {
     pure comptime fn eq(self, other: Self) -> bool {
         self == other
     }
@@ -172,7 +100,7 @@ where
 }
 
 comptime impl ComptimeEq for Bound<T> where T :- ComptimeEq {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self match {
             .included(
                 a,
@@ -200,31 +128,31 @@ comptime impl ComptimeEq for RangeFull {
 }
 
 comptime impl ComptimeEq for RangeFrom<T> where T :- ComptimeEq {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self.start.as(ComptimeEq).eq(other.start)
     }
 }
 
 comptime impl ComptimeEq for RangeTo<T> where T :- ComptimeEq {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self.end.as(ComptimeEq).eq(other.end)
     }
 }
 
 comptime impl ComptimeEq for RangeToInclusive<T> where T :- ComptimeEq {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self.end.as(ComptimeEq).eq(other.end)
     }
 }
 
 comptime impl ComptimeEq for Range<T> where T :- ComptimeEq {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self.start.as(ComptimeEq).eq(other.start) and self.end.as(ComptimeEq).eq(other.end)
     }
 }
 
 comptime impl ComptimeEq for RangeInclusive<T> where T :- ComptimeEq {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         let (a_start, a_end, a_exhausted) = self.deconstruct();
         let (b_start, b_end, b_exhausted) = other.deconstruct();
         if a_exhausted != b_exhausted {

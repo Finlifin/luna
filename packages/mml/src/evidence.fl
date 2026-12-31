@@ -9,7 +9,7 @@ enum Step {
 }
 
 comptime impl ComptimeEq for Step {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self match {
             .premise(a) => other matches .premise(b) if a == b,
             .identity(a) => other matches .identity(b) if a.nodes.as(ComptimeEq).eq(b.nodes),

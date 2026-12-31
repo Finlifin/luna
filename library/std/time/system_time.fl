@@ -145,11 +145,7 @@ impl Splice for SystemTime {
 
 derive Clone, Copy, Eq, Ord, Hash for SystemTime;
 
-comptime impl ComptimeEq for SystemTime {
-    pure comptime fn eq(self, other: Self) -> bool {
-        self.raw_secs == other.raw_secs and self.raw_nanos == other.raw_nanos
-    }
-}
+comptime derive ComptimeEq for SystemTime;
 
 comptime impl ComptimeOrd for SystemTime {
     pure comptime fn cmp(self, other: Self) -> Order {

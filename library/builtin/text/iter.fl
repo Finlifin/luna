@@ -1,4 +1,4 @@
-use bindings.{str_byte, str_byte_length, str_slice, try_u64_to_usize}
+use bindings.{str_byte, str_byte_length, str_slice, try_int_cast}
 use primitives.{Type, bool, char, str, u64, u8, usize, void}
 use protocols.iterator.{DoubleEndedIterator, ExactSizeIterator, FusedIterator, Iterator, StepIterator, emit_item}
 use protocols.resources.{Clone, Copy}
@@ -161,7 +161,7 @@ impl DoubleEndedIterator for BytesIter {
 impl ExactSizeIterator for BytesIter {
     fn exact_len(*self) -> usize {
         let rem = if self.end.* > self.start.* { self.end.* - self.start.* } else { 0 }
-        try_u64_to_usize(rem) match {
+        try_int_cast<usize>(rem) match {
             v? => v,
             null => 0,
         }

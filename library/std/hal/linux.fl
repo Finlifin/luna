@@ -991,7 +991,7 @@ pub fn sys_exit_group(code: i32) {
 -- ── Path-Based Direct Linux Helpers ──────────────────────────────────────────
 pub unsafe fn copy_path_to_cstr(path: str, buf_addr: usize) -> i64 {
     let len_u64 = builtin.compiler.str_byte_length(path);
-    let len? = builtin.compiler.try_u64_to_usize(len_u64) else { return ENAMETOOLONG_ERR; }
+    let len? = builtin.compiler.try_int_cast<usize>(len_u64) else { return ENAMETOOLONG_ERR; }
     return ENAMETOOLONG_ERR while len >= PATH_MAX_BYTES;
     if len > 0usize {
         let src_addr = str_data_addr(path);

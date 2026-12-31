@@ -8,7 +8,7 @@ use numeric.equality.ComptimeEq;
     Both inputs remain snapshots even when an element comparison has effects.
 -}
 comptime impl ComptimeEq for List<T> where T :- ComptimeEq {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         let left = self;
         let right = other;
         let count = left.len();

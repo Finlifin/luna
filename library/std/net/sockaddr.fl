@@ -133,26 +133,14 @@ pub pure comptime fn msg_nosignal_const() -> i32 {
     if build.target.is_linux() { 16384i32 } else { 0i32 }
 }
 
--- ── Network Byte Order Helpers (`'bitvec` `++`) ──────────────────────────────
-pub pure fn u16_to_be_bytes(v: u16) -> Array<u8, 2> {
-    let bv = v'bitvec;
-    [bv[8..16].as(u8), bv[0..8].as(u8)]
-}
+-- ── Network Byte Order Helpers ───────────────────────────────────────────────
+pub fn u16_to_be_bytes(v: u16) -> Array<u8, 2> = v.to_be_bytes();
 
-pub fn u16_from_be_bytes(b: Array<u8, 2>) -> u16 {
-    (b[0].*'bitvec ++ b[1].*'bitvec).as(u16)
-}
+pub fn u16_from_be_bytes(b: Array<u8, 2>) -> u16 = u16.from_be_bytes(b);
 
-pub pure fn u32_to_be_bytes(v: u32) -> Array<u8, 4> {
-    let bv = v'bitvec;
-    [bv[24..32].as(u8), bv[16..24].as(u8), bv[8..16].as(u8), bv[0..8].as(u8)]
-}
+pub fn u32_to_be_bytes(v: u32) -> Array<u8, 4> = v.to_be_bytes();
 
-pub fn u32_from_be_bytes(b: Array<u8, 4>) -> u32 {
-    let hi = b[0].*'bitvec ++ b[1].*'bitvec;
-    let lo = b[2].*'bitvec ++ b[3].*'bitvec;
-    (hi ++ lo).as(u32)
-}
+pub fn u32_from_be_bytes(b: Array<u8, 4>) -> u32 = u32.from_be_bytes(b);
 
 -- ── C-ABI / Byte-Packed `sockaddr` Wire Layouts ──────────────────────────────
 ^attrs.packed.byte
@@ -412,39 +400,29 @@ pub fn decode_unix_socket_addr(raw: *RawSockAddr, len: u32) -> UnixSocketAddr {
 -- ── Portable Error Mapping ───────────────────────────────────────────────────
 pub fn net_enosys() -> NetErr = NetErr.Io(IoErr.Os(38i64));
 
-pub fn map_linux_errno(errno: i64) -> NetErr {
-    errno match {
-        11i64 => NetErr.WouldBlock, -- EAGAIN / EWOULDBLOCK
-        98i64 => NetErr.AddrInUse,
-        99i64 => NetErr.AddrNotAvailable,
-        103i64 => NetErr.ConnectionAborted,
-        104i64 => NetErr.ConnectionReset,
-        107i64 => NetErr.NotConnected,
-        110i64 => NetErr.TimedOut,
-        111i64 => NetErr.ConnectionRefused,
-        22i64 => NetErr.InvalidInput,
-        _ => NetErr.Io(IoErr.Os(errno)),
+pub fn map_io_err_to_net(err: IoErr) -> NetErr {
+    err.kind() match {
+        .would_block => NetErr.WouldBlock,
+        .addr_in_use => NetErr.AddrInUse,
+        .addr_not_available => NetErr.AddrNotAvailable,
+        .connection_aborted => NetErr.ConnectionAborted,
+        .connection_reset => NetErr.ConnectionReset,
+        .not_connected => NetErr.NotConnected,
+        .timed_out => NetErr.TimedOut,
+        .connection_refused => NetErr.ConnectionRefused,
+        .invalid_input => NetErr.InvalidInput,
+        _ => NetErr.Io(err),
     }
 }
+
+pub fn map_linux_errno(errno: i64) -> NetErr = map_io_err_to_net(IoErr.Os(errno));
 
 pub fn check_linux_net(res: i64) -> !NetErr i64 {
     return error map_linux_errno(0i64 - res) while res < 0i64;
     res
 }
 
-pub fn is_would_block_io_err(err: IoErr) -> bool {
-    err match {
-        .Os(code) => code == 11i64 or code == 35i64 or code == 10035i64,
-        _ => false,
-    }
-}
-
-pub fn map_io_err_to_net(err: IoErr) -> NetErr {
-    err match {
-        .Os(code) => map_linux_errno(code),
-        other => NetErr.Io(other),
-    }
-}
+pub fn is_would_block_io_err(err: IoErr) -> bool = err.is_would_block();
 
 -- ── Non-Linux POSIX Socket Fallback Bindings ─────────────────────────────────
 mod posix_net {
@@ -498,42 +476,9 @@ mod posix_net {
 
     ^attrs.abi(.c)
     pub unsafe fn writev(fd: i32, iov: usize, iovcnt: i32) -> isize;
-
-    ^attrs.abi(.c)
-    pub unsafe fn __error() -> *i32;
-
-    ^attrs.abi(.c)
-    pub unsafe fn __errno_location() -> *i32;
 }
 
-fn posix_errno() -> i64 {
-    inline if build.target.is_macos() or build.target.is_os(.freebsd) {
-        let p = unsafe { posix_net.__error() }
-        unsafe { p.* }.as(i64)
-    } else if build.target.is_linux() {
-        let p = unsafe { posix_net.__errno_location() }
-        unsafe { p.* }.as(i64)
-    } else {
-        5i64
-    }
-}
-
-fn map_posix_errno(e: i64) -> NetErr {
-    when {
-        e == 11i64 or e == 35i64 => NetErr.WouldBlock,
-        e == 48i64 or e == 98i64 => NetErr.AddrInUse,
-        e == 49i64 or e == 99i64 => NetErr.AddrNotAvailable,
-        e == 53i64 or e == 103i64 => NetErr.ConnectionAborted,
-        e == 54i64 or e == 104i64 => NetErr.ConnectionReset,
-        e == 57i64 or e == 107i64 => NetErr.NotConnected,
-        e == 60i64 or e == 110i64 => NetErr.TimedOut,
-        e == 61i64 or e == 111i64 => NetErr.ConnectionRefused,
-        e == 22i64 => NetErr.InvalidInput,
-        else => NetErr.Io(IoErr.Os(e)),
-    }
-}
-
-fn posix_net_err() -> NetErr = map_posix_errno(posix_errno());
+fn posix_net_err() -> NetErr = map_io_err_to_net(IoErr.Os(hal.posix.last_os_errno().as(i64)));
 
 const DARWIN_SO_NOSIGPIPE: i32 = 4130i32; -- 0x1022
 
@@ -615,8 +560,8 @@ pub unsafe fn connect_fd(fd: BorrowedFd, addr_ptr: usize, addr_len: u32) -> !Net
     } else if use_posix_net_fallback() {
         while true {
             return while posix_net.connect(fd.as_raw_i32(), addr_ptr, addr_len) >= 0i32;
-            let e = posix_errno();
-            return error posix_net_err() while e != 4i64;
+            let e = hal.posix.last_os_errno().as(i64);
+            return error map_io_err_to_net(IoErr.Os(e)) while e != 4i64;
         }
     } else {
         let _ = fd;
@@ -659,7 +604,7 @@ pub unsafe fn connect_fd_timeout(fd: BorrowedFd, addr_ptr: usize, addr_len: u32,
         let ready = check_linux_net(pr)!;
         return error NetErr.TimedOut while ready == 0i64;
         let so_err = get_sockopt_i32(fd, sol_socket_const(), so_error_const())!;
-        return error map_posix_errno(so_err.as(i64)) while so_err != 0i32;
+        return error map_io_err_to_net(IoErr.Os(so_err.as(i64))) while so_err != 0i32;
         set_fd_nonblocking(fd, false)!;
     } else if use_posix_net_fallback() {
         let raw = fd.as_raw_i32();
@@ -668,8 +613,8 @@ pub unsafe fn connect_fd_timeout(fd: BorrowedFd, addr_ptr: usize, addr_len: u32,
             set_fd_nonblocking(fd, false)!;
             return;
         }
-        let err = posix_errno();
-        return error posix_net_err() while err != 36i64 and err != 115i64;
+        let err = hal.posix.last_os_errno().as(i64);
+        return error map_io_err_to_net(IoErr.Os(err)) while err != 36i64 and err != 115i64;
         let ms_u128 = timeout.as_millis();
         let ms_i32: i32 = if ms_u128 > 2147483647u128 {
             2147483647i32
@@ -683,7 +628,7 @@ pub unsafe fn connect_fd_timeout(fd: BorrowedFd, addr_ptr: usize, addr_len: u32,
         return error posix_net_err() while ready < 0i32;
         return error NetErr.TimedOut while ready == 0i32;
         let so_err = get_sockopt_i32(fd, sol_socket_const(), so_error_const())!;
-        return error map_posix_errno(so_err.as(i64)) while so_err != 0i32;
+        return error map_io_err_to_net(IoErr.Os(so_err.as(i64))) while so_err != 0i32;
         set_fd_nonblocking(fd, false)!;
     } else {
         let _ = fd;
@@ -715,7 +660,8 @@ pub unsafe fn accept_fd(fd: BorrowedFd, peer_addr: usize, peer_len_ptr: *u32) ->
                 let rfd? = RawFd.try_from_raw(raw) else { return error NetErr.InvalidInput; }
                 return OwnedFd.from_raw(rfd);
             }
-            return error posix_net_err() while posix_errno() != 4i64;
+            let e = hal.posix.last_os_errno().as(i64);
+            return error map_io_err_to_net(IoErr.Os(e)) while e != 4i64;
         }
         error net_enosys()
     } else {
@@ -751,12 +697,13 @@ pub unsafe fn accept_fd_nonblocking(fd: BorrowedFd, peer_addr: usize, peer_len_p
                 set_fd_nonblocking(owned.borrow(), true)!;
                 return owned;
             }
-            let e = posix_errno();
+            let e = hal.posix.last_os_errno().as(i64);
             if e == 4i64 {
                 continue;
             }
-            return null while e == 11i64 or e == 35i64;
-            return error posix_net_err();
+            let io_err = IoErr.Os(e);
+            return null while io_err.is_would_block();
+            return error map_io_err_to_net(io_err);
         }
         null
     } else {
@@ -781,7 +728,8 @@ pub unsafe fn sendto_fd(fd: BorrowedFd, buf_addr: usize, len: usize, flags: i32,
         while true {
             let n = posix_net.sendto(fd.as_raw_i32(), buf_addr, len, flags, dest_addr, dest_len);
             return n.as(usize) while n >= 0isize;
-            return error posix_net_err() while posix_errno() != 4i64;
+            let e = hal.posix.last_os_errno().as(i64);
+            return error map_io_err_to_net(IoErr.Os(e)) while e != 4i64;
         }
         0usize
     } else {
@@ -810,7 +758,8 @@ pub unsafe fn recvfrom_fd(fd: BorrowedFd, buf_addr: usize, len: usize, flags: i3
         while true {
             let n = posix_net.recvfrom(fd.as_raw_i32(), buf_addr, len, flags, src_addr, src_len_ptr);
             return n.as(usize) while n >= 0isize;
-            return error posix_net_err() while posix_errno() != 4i64;
+            let e = hal.posix.last_os_errno().as(i64);
+            return error map_io_err_to_net(IoErr.Os(e)) while e != 4i64;
         }
         0usize
     } else {
@@ -938,7 +887,7 @@ pub fn dup_fd_cloexec(fd: BorrowedFd) -> !NetErr OwnedFd {
 pub fn take_fd_error(fd: BorrowedFd) -> !NetErr ?NetErr {
     let code = get_sockopt_i32(fd, sol_socket_const(), so_error_const())!;
     return null while code == 0i32;
-    inline if use_linux_net_hal() { map_linux_errno(code.as(i64)) } else { map_posix_errno(code.as(i64)) }
+    map_io_err_to_net(IoErr.Os(code.as(i64)))
 }
 
 pub fn shutdown_fd(fd: BorrowedFd, how: Shutdown) -> !NetErr void {
@@ -1097,7 +1046,7 @@ pub unsafe fn write_fd_vectored(fd: BorrowedFd, bufs: Slice<IoSlice>) -> !IoErr 
         while true {
             let n = posix_net.writev(fd.as_raw_i32(), bufs.as_addr(), eff);
             return n.as(usize) while n >= 0isize;
-            let e = posix_errno();
+            let e = hal.posix.last_os_errno().as(i64);
             return error IoErr.Os(e) while e != 4i64;
         }
         0usize
@@ -1133,7 +1082,7 @@ pub unsafe fn read_fd_vectored(fd: BorrowedFd, bufs: Slice<IoSliceMut>) -> !IoEr
         while true {
             let n = posix_net.readv(fd.as_raw_i32(), bufs.as_addr(), eff);
             return n.as(usize) while n >= 0isize;
-            let e = posix_errno();
+            let e = hal.posix.last_os_errno().as(i64);
             return error IoErr.Os(e) while e != 4i64;
         }
         0usize

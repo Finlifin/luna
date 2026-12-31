@@ -157,11 +157,7 @@ impl BuildPath {
     }
 }
 
-comptime impl ComptimeEq for BuildPath {
-    comptime fn eq(self, other: Self) -> bool {
-        self.raw == other.raw
-    }
-}
+comptime derive ComptimeEq for BuildPath;
 
 {- Declarative specification of a tracked external build tool invocation. -}
 pub struct ToolInvocation {

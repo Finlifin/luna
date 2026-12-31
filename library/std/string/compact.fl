@@ -206,7 +206,7 @@ where use mem.allocator.alloc_binding
     -- Allocates an exact-length heap payload (`len > CAPACITY`). Callers must
     -- initialize all `len` bytes before exposing the value.
     unsafe fn spill(len: usize, tagged: bool) -> !AllocErr Self {
-        let count_u64? = builtin.compiler.try_usize_to_u64(len) else { return error AllocErr.InvalidLayout; }
+        let count_u64? = builtin.compiler.try_int_cast<u64>(len) else { return error AllocErr.InvalidLayout; }
         let layout? = Layout.array(u8, count_u64) else { return error AllocErr.InvalidLayout; }
         let block = alloc.allocate(layout)!;
         let tag_byte = HEAP_KIND + Self.tag_flag(tagged);

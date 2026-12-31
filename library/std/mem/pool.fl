@@ -139,7 +139,7 @@ where
             v? => v,
             null => hdr_size,
         }
-        let block_bytes = builtin.compiler.try_u64_to_usize(hdr_ptr.block_size.*) match {
+        let block_bytes = builtin.compiler.try_int_cast<usize>(hdr_ptr.block_size.*) match {
             v? => v,
             null => data_offset,
         }
@@ -196,8 +196,8 @@ where
         let slots = self.next_slab_slots.*;
         let payload_bytes? = builtin.mem.checked_mul_usize(slots, slot_bytes) else { return error AllocErr.OutOfMemory; }
         let total_bytes? = builtin.mem.checked_add_usize(data_offset, payload_bytes) else { return error AllocErr.OutOfMemory; }
-        let total_u64? = builtin.compiler.try_usize_to_u64(total_bytes) else { return error AllocErr.InvalidLayout; }
-        let align_u64? = builtin.compiler.try_usize_to_u64(slab_align) else { return error AllocErr.InvalidLayout; }
+        let total_u64? = builtin.compiler.try_int_cast<u64>(total_bytes) else { return error AllocErr.InvalidLayout; }
+        let align_u64? = builtin.compiler.try_int_cast<u64>(slab_align) else { return error AllocErr.InvalidLayout; }
         let slab_layout? = Layout.new(total_u64, align_u64) else { return error AllocErr.InvalidLayout; }
         let block = backing.allocate(slab_layout)!;
         let base = block.address();

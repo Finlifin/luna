@@ -103,9 +103,9 @@ test builtin_overloads_keep_decl_identity_and_type_constants_keep_their_sort {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
-            "pub const Opaque: Type = .Any'builtin; const narrow: pure fn(u32) -> ?u8 = "
-            ".try_integer_convert'builtin; const wide: pure fn(i32) -> ?i64 = "
-            ".try_integer_convert'builtin;",
+            "pub const Opaque: Type = .Any'builtin; const narrow: pure fn(u32) -> ?char = "
+            ".try_u32_to_char'builtin; const wide: pure fn(u32) -> ?char = "
+            ".try_u32_to_char'builtin;",
             fc.ref.strings,
         );
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();

@@ -1,4 +1,4 @@
-use bindings.{str_byte_length, try_u32_to_usize, try_usize_to_u32}
+use bindings.{str_byte_length, try_int_cast}
 use numeric.comparison.Eq;
 use primitives.{Type, bool, char, str, u32, u8, usize, void}
 use protocols.formatting.debug.Debug;
@@ -236,8 +236,8 @@ where
     }
 
     pub fn with_options(output: *W, options: FormatOptions) -> &output Self {
-        let width: ?usize = if options.has_len { try_u32_to_usize(options.len) } else { null }
-        let precision: ?usize = if options.has_precision { try_u32_to_usize(options.precision) } else { null }
+        let width: ?usize = if options.has_len { try_int_cast<usize>(options.len) } else { null }
+        let precision: ?usize = if options.has_precision { try_int_cast<usize>(options.precision) } else { null }
         let align = align_from_code(options.align);
         let zero_pad = options.align == 0 and options.placeholder == '0';
         Formatter<W> {
@@ -304,7 +304,7 @@ where
     }
 
     fn write_fill_repeat(*self, ch: char, count: usize) -> !FormatErr void {
-        let count_u32 = try_usize_to_u32(count) match {
+        let count_u32 = try_int_cast<u32>(count) match {
             v? => v,
             null => 0,
         }
@@ -317,7 +317,7 @@ where
             null => return self.write_str(s),
         }
         let char_count_u32 = count_str_chars(s);
-        let char_count = try_u32_to_usize(char_count_u32) match {
+        let char_count = try_int_cast<usize>(char_count_u32) match {
             v? => v,
             null => return self.write_str(s),
         }
@@ -362,11 +362,11 @@ where
             },
         }
         let sign_len: usize = if str_byte_length(sign_str) > 0 { 1 } else { 0 }
-        let prefix_len = try_u32_to_usize(count_str_chars(prefix)) match {
+        let prefix_len = try_int_cast<usize>(count_str_chars(prefix)) match {
             v? => v,
             null => 0,
         }
-        let buf_len = try_u32_to_usize(count_str_chars(buf)) match {
+        let buf_len = try_int_cast<usize>(count_str_chars(buf)) match {
             v? => v,
             null => 0,
         }

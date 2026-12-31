@@ -14,8 +14,8 @@ pub pure fn align_up_validated(value: usize, align: usize) -> usize {
 }
 
 pub fn make_layout(total_bytes: usize, max_align: usize) -> ?Layout {
-    let bytes? = builtin.compiler.try_usize_to_u64(total_bytes) else { return null; }
-    let align? = builtin.compiler.try_usize_to_u64(max_align) else { return null; }
+    let bytes? = builtin.compiler.try_int_cast<u64>(total_bytes) else { return null; }
+    let align? = builtin.compiler.try_int_cast<u64>(max_align) else { return null; }
     Layout.new(bytes, align)
 }
 

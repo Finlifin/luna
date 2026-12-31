@@ -532,7 +532,7 @@ where use mem.allocator.alloc_binding
                         self.done.* = true;
                         return null;
                     }
-                    let new_limit? = builtin.compiler.try_u64_to_usize(nread'bitvec.as(u64)) else {
+                    let new_limit? = builtin.compiler.try_int_cast<usize>(nread'bitvec.as(u64)) else {
                         self.done.* = true;
                         let res: ![IoErr, AllocErr] DirEntry<.A = A, .allocator = alloc> = error IoErr.Os(5i64);
                         return res;
@@ -549,7 +549,7 @@ where use mem.allocator.alloc_binding
                 let rec_addr = builtin.math.wrapping_add(buf_addr, pos);
                 let d_ino = unsafe { builtin.mem.raw_read_unaligned(u64, rec_addr) }
                 let d_reclen_u16 = unsafe { builtin.mem.raw_read_unaligned(u16, builtin.math.wrapping_add(rec_addr, 16usize)) }
-                let d_reclen? = builtin.compiler.try_u64_to_usize(d_reclen_u16.as(u64)) else {
+                let d_reclen? = builtin.compiler.try_int_cast<usize>(d_reclen_u16.as(u64)) else {
                     self.pos.* = limit;
                     continue;
                 }
@@ -605,39 +605,21 @@ where use mem.allocator.alloc_binding
     DirEntry<.A = A, .allocator = alloc> { raw_name: name_buf, raw_ino: d_ino, raw_type: FileType.from_dirent_type(d_type) }
 }
 
-impl Iterator for ReadDir {
-    assoc Item: Type = !IoErr DirEntry;
+impl Iterator for ReadDir<.A = A, .allocator = alloc>
+where
+    use mem.allocator.alloc_binding,
+{
+    assoc Item: Type = !DecideAllocErr(alloc) !IoErr DirEntry<.A = A, .allocator = alloc>;
 
-    inline fn iterate(self) -> #emit_item<!IoErr DirEntry> void {
+    inline fn iterate(self) -> #emit_item<!DecideAllocErr(alloc) !IoErr DirEntry<.A = A, .allocator = alloc>> void {
         var it = self;
         var has_next = true;
         while has_next {
             it.ref.next_entry() match {
                 res? => {
-                    let item: !IoErr DirEntry = deliver_domain_alloc<DefaultAllocator.default>(IoErr, res);
+                    let item = deliver_domain_alloc<alloc>(IoErr, res);
                     emit_item(item)#;
                 },
-                null => {
-                    has_next = false;
-                },
-            }
-        }
-    }
-}
-
-impl Iterator for ReadDir<.A = A, .allocator = alloc>
-where
-    use mem.allocator.alloc_binding,
-    requires Id<alloc> != Id<DefaultAllocator.default>,
-{
-    assoc Item: Type = ![IoErr, AllocErr] DirEntry<.A = A, .allocator = alloc>;
-
-    inline fn iterate(self) -> #emit_item<![IoErr, AllocErr] DirEntry<.A = A, .allocator = alloc>> void {
-        var it = self;
-        var has_next = true;
-        while has_next {
-            it.ref.next_entry() match {
-                item? => emit_item(item)#,
                 null => {
                     has_next = false;
                 },
@@ -718,7 +700,11 @@ where
     rename_os_path_at(target_at_fdcwd(), from_bytes, target_at_fdcwd(), to_bytes)
 }
 
-pub fn read_link(path: P) -> !IoErr String where P :- AsPath {
+pub fn read_link(path: P) -> !DecideAllocErr(allocator) !IoErr String<.A = A, .allocator = allocator>
+where
+    P :- AsPath,
+    use mem.allocator.alloc_params,
+{
     let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
     var out = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
     let out_addr = unsafe { builtin.mem.ptr_addr(out.as_mut_ptr()) }
@@ -727,7 +713,7 @@ pub fn read_link(path: P) -> !IoErr String where P :- AsPath {
         let path_addr = unsafe { builtin.mem.ptr_addr(path_buf.as_mut_ptr()) }
         let _ = unsafe { fs.file.copy_os_path_to_cstr(os_bytes, path_addr, 4096usize) }!;
         let raw = check(unsafe { hal.linux.sys_readlinkat(hal.linux.AT_FDCWD, path_addr, out_addr, 4096usize) })!;
-        builtin.compiler.try_u64_to_usize(raw'bitvec.as(u64)) match {
+        builtin.compiler.try_int_cast<usize>(raw'bitvec.as(u64)) match {
             len? => len,
             null => return error IoErr.Os(5i64),
         }
@@ -746,7 +732,7 @@ pub fn read_link(path: P) -> !IoErr String where P :- AsPath {
     } else {
         unsafe { builtin.mem.borrow_str<u8>(slice.as_ptr(), out_addr, n) }
     }
-    String.from_str(text)
+    String<.A = A, .allocator = allocator>.from_str(text)
 }
 
 pub fn open_read_dir(path: P) -> !IoErr ReadDir<.A = A, .allocator = allocator>
@@ -768,13 +754,13 @@ where use mem.allocator.alloc_binding as { alloc = allocator }
         while true {
             let nread = check(unsafe { hal.linux.sys_getdents64(dir_fd.as_raw_i32(), buf_addr, 4096usize) })!;
             break while nread == 0i64;
-            let limit? = builtin.compiler.try_u64_to_usize(nread'bitvec.as(u64)) else { return error IoErr.Os(5i64); }
+            let limit? = builtin.compiler.try_int_cast<usize>(nread'bitvec.as(u64)) else { return error IoErr.Os(5i64); }
             var pos: usize = 0usize;
             while pos + 19usize <= limit {
                 let rec_addr = builtin.math.wrapping_add(buf_addr, pos);
                 let d_ino = unsafe { builtin.mem.raw_read_unaligned(u64, rec_addr) }
                 let d_reclen_u16 = unsafe { builtin.mem.raw_read_unaligned(u16, builtin.math.wrapping_add(rec_addr, 16usize)) }
-                let d_reclen? = builtin.compiler.try_u64_to_usize(d_reclen_u16.as(u64)) else { break; }
+                let d_reclen? = builtin.compiler.try_int_cast<usize>(d_reclen_u16.as(u64)) else { break; }
                 break while d_reclen < 19usize or pos + d_reclen > limit;
                 let d_type = unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(rec_addr, 18usize)) }
                 let name_start = builtin.math.wrapping_add(rec_addr, 19usize);

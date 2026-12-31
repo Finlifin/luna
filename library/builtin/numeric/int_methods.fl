@@ -1,4 +1,4 @@
-use bindings.{try_u128_to_usize, usize_representation}
+use bindings.{try_int_cast, usize_representation}
 use control.runtime_panic;
 use mem.array.Array;
 use mem.raw;
@@ -3377,7 +3377,7 @@ impl usize {
 
     pub pure fn isqrt(self) -> Self {
         let r = u128_isqrt(usize_representation(self));
-        try_u128_to_usize(r) match {
+        try_int_cast<usize>(r) match {
             v? => v,
             null => 0,
         }

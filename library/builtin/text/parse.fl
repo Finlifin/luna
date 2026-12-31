@@ -1,16 +1,7 @@
 use bindings.{
     str_byte,
     str_byte_length,
-    try_i128_to_i16,
-    try_i128_to_i32,
-    try_i128_to_i64,
-    try_i128_to_i8,
-    try_i128_to_isize,
-    try_u128_to_u16,
-    try_u128_to_u32,
-    try_u128_to_u64,
-    try_u128_to_u8,
-    try_u128_to_usize,
+    try_int_cast,
 }
 use mem.array.Array;
 use mem.raw;
@@ -1329,7 +1320,7 @@ impl FromStr for u8 {
 
     fn from_str(input: str) -> !ParseIntErr Self {
         let v = parse_u128_radix(input, 10)!;
-        try_u128_to_u8(v) match {
+        try_int_cast<u8>(v) match {
             out? => out,
             null => error ParseIntErr.PosOverflow,
         }
@@ -1341,7 +1332,7 @@ impl FromStr for u16 {
 
     fn from_str(input: str) -> !ParseIntErr Self {
         let v = parse_u128_radix(input, 10)!;
-        try_u128_to_u16(v) match {
+        try_int_cast<u16>(v) match {
             out? => out,
             null => error ParseIntErr.PosOverflow,
         }
@@ -1353,7 +1344,7 @@ impl FromStr for u32 {
 
     fn from_str(input: str) -> !ParseIntErr Self {
         let v = parse_u128_radix(input, 10)!;
-        try_u128_to_u32(v) match {
+        try_int_cast<u32>(v) match {
             out? => out,
             null => error ParseIntErr.PosOverflow,
         }
@@ -1365,7 +1356,7 @@ impl FromStr for u64 {
 
     fn from_str(input: str) -> !ParseIntErr Self {
         let v = parse_u128_radix(input, 10)!;
-        try_u128_to_u64(v) match {
+        try_int_cast<u64>(v) match {
             out? => out,
             null => error ParseIntErr.PosOverflow,
         }
@@ -1385,7 +1376,7 @@ impl FromStr for usize {
 
     fn from_str(input: str) -> !ParseIntErr Self {
         let v = parse_u128_radix(input, 10)!;
-        try_u128_to_usize(v) match {
+        try_int_cast<usize>(v) match {
             out? => out,
             null => error ParseIntErr.PosOverflow,
         }
@@ -1397,7 +1388,7 @@ impl FromStr for i8 {
 
     fn from_str(input: str) -> !ParseIntErr Self {
         let v = parse_i128_radix(input, 10)!;
-        try_i128_to_i8(v) match {
+        try_int_cast<i8>(v) match {
             out? => out,
             null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
         }
@@ -1409,7 +1400,7 @@ impl FromStr for i16 {
 
     fn from_str(input: str) -> !ParseIntErr Self {
         let v = parse_i128_radix(input, 10)!;
-        try_i128_to_i16(v) match {
+        try_int_cast<i16>(v) match {
             out? => out,
             null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
         }
@@ -1421,7 +1412,7 @@ impl FromStr for i32 {
 
     fn from_str(input: str) -> !ParseIntErr Self {
         let v = parse_i128_radix(input, 10)!;
-        try_i128_to_i32(v) match {
+        try_int_cast<i32>(v) match {
             out? => out,
             null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
         }
@@ -1433,7 +1424,7 @@ impl FromStr for i64 {
 
     fn from_str(input: str) -> !ParseIntErr Self {
         let v = parse_i128_radix(input, 10)!;
-        try_i128_to_i64(v) match {
+        try_int_cast<i64>(v) match {
             out? => out,
             null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
         }
@@ -1453,7 +1444,7 @@ impl FromStr for isize {
 
     fn from_str(input: str) -> !ParseIntErr Self {
         let v = parse_i128_radix(input, 10)!;
-        try_i128_to_isize(v) match {
+        try_int_cast<isize>(v) match {
             out? => out,
             null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
         }

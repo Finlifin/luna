@@ -48,9 +48,9 @@ pub trait Drop {
 
 pub const Any: Type = .Any'builtin;
 
-pub const try_scalar: pure fn(u32) -> ?char = .try_integer_convert'builtin;
-pub const try_signed: pure fn(u8) -> ?i8 = .try_integer_convert'builtin;
-pub const try_byte: pure fn(i16) -> ?u8 = .try_integer_convert'builtin;
+pub const try_scalar: pure fn(u32) -> ?char = .try_u32_to_char'builtin;
+pub pure fn try_signed(value: u8) -> ?i8 { let out = value.as(i8); if out >= 0 and out.as(u8) == value { out } else { null } }
+pub pure fn try_byte(value: i16) -> ?u8 { if value < 0 { return null; } let out = value.as(u8); if out.as(i16) == value { out } else { null } }
 
 pub fn tuple_elem_ptr(ptr: *T, comptime index: usize) -> &ptr *U where T: Type, U: Type {
     .tuple_elem_ptr'builtin(ptr, index)

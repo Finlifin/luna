@@ -1917,7 +1917,7 @@ fn intrinsic_is_pure(op: luna_host_ops.HostOperation) -> bool {
     op matches .str_byte_length
         or .str_byte
         or .str_slice
-        or .try_integer_convert
+        or .try_u32_to_char
         or .mem_ptr_addr
         or .mem_compare_bytes
         or .mem_borrow_str

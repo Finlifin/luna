@@ -13,7 +13,7 @@ pub fn slot_ptr(base: *T, index: usize) -> &base *T where T {
 }
 
 pub fn buffer_layout(cap: usize) -> ?Layout where T {
-    let count_u64 = builtin.compiler.try_usize_to_u64(cap) match {
+    let count_u64 = builtin.compiler.try_int_cast<u64>(cap) match {
         value? => value,
         null => return null,
     }

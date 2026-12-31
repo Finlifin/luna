@@ -7,7 +7,7 @@ pub derive fn by_fields for ComptimeEq
 where
     requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self),
 {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         if Type.predicates.is_struct(Self) {
             const fields = Self.fields(.include_private = true);
             for i in 0..fields.len() {

@@ -266,7 +266,7 @@ impl Set<T> where T :- ComptimeEq {
 }
 
 comptime impl ComptimeEq for Set<T> where T :- ComptimeEq {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         let left = self;
         let right = other;
         if left.raw_elements.len() != right.raw_elements.len() {

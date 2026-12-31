@@ -67,11 +67,11 @@ pub fn thin_block_layout(cap: usize) -> ?Layout where T {
         v? => v,
         null => return null,
     }
-    let total_u64 = builtin.compiler.try_usize_to_u64(total_bytes) match {
+    let total_u64 = builtin.compiler.try_int_cast<u64>(total_bytes) match {
         v? => v,
         null => return null,
     }
-    let align_u64 = builtin.compiler.try_usize_to_u64(block_align_of<T>()) match {
+    let align_u64 = builtin.compiler.try_int_cast<u64>(block_align_of<T>()) match {
         v? => v,
         null => return null,
     }

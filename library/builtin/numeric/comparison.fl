@@ -300,7 +300,7 @@ where
     }
 }
 
--- Arbitrary-width and fixed-width integer equality (covers `u1..u128`, `i1..i128`, `usize`, `isize`).
+-- Arbitrary-width and fixed-width integer equality and ordering (covers `u1..u128`, `i1..i128`, `usize`, `isize`).
 impl Eq for T
 where
     T,
@@ -315,17 +315,11 @@ where
     }
 }
 
-impl Eq for u8 {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
-        read(self) and read(other)
-    }
-
-    fn eq(*self, other: *Self) -> bool {
-        self.* == other.*
-    }
-}
-
-impl Ord for u8 {
+impl Ord for T
+where
+    T,
+    requires Type.predicates.is_integer(T),
+{
     fn cmp(*self, other: *Self) -> Order
     where
         outcomes read(self) and read(other),
@@ -340,27 +334,12 @@ impl Ord for u8 {
     }
 }
 
-impl TotalOrd for u8 {
+impl TotalOrd for T
+where
+    T,
+    requires Type.predicates.is_integer(T),
+{
     fn total_cmp(*self, other: *Self) -> Order {
-        self.cmp(other)
-    }
-}
-
-impl Eq for u16 {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
-        read(self) and read(other)
-    }
-
-    fn eq(*self, other: *Self) -> bool {
-        self.* == other.*
-    }
-}
-
-impl Ord for u16 {
-    fn cmp(*self, other: *Self) -> Order
-    where
-        outcomes read(self) and read(other),
-    {
         if self.* < other.* {
             .less
         } else if self.* == other.* {
@@ -368,260 +347,6 @@ impl Ord for u16 {
         } else {
             .greater
         }
-    }
-}
-
-impl TotalOrd for u16 {
-    fn total_cmp(*self, other: *Self) -> Order {
-        self.cmp(other)
-    }
-}
-
-impl Eq for u32 {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
-        read(self) and read(other)
-    }
-
-    fn eq(*self, other: *Self) -> bool {
-        self.* == other.*
-    }
-}
-
-impl Ord for u32 {
-    fn cmp(*self, other: *Self) -> Order
-    where
-        outcomes read(self) and read(other),
-    {
-        if self.* < other.* {
-            .less
-        } else if self.* == other.* {
-            .equal
-        } else {
-            .greater
-        }
-    }
-}
-
-impl TotalOrd for u32 {
-    fn total_cmp(*self, other: *Self) -> Order {
-        self.cmp(other)
-    }
-}
-
-impl Eq for u64 {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
-        read(self) and read(other)
-    }
-
-    fn eq(*self, other: *Self) -> bool {
-        self.* == other.*
-    }
-}
-
-impl Ord for u64 {
-    fn cmp(*self, other: *Self) -> Order
-    where
-        outcomes read(self) and read(other),
-    {
-        if self.* < other.* {
-            .less
-        } else if self.* == other.* {
-            .equal
-        } else {
-            .greater
-        }
-    }
-}
-
-impl TotalOrd for u64 {
-    fn total_cmp(*self, other: *Self) -> Order {
-        self.cmp(other)
-    }
-}
-
-impl Eq for u128 {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
-        read(self) and read(other)
-    }
-
-    fn eq(*self, other: *Self) -> bool {
-        self.* == other.*
-    }
-}
-
-impl Ord for u128 {
-    fn cmp(*self, other: *Self) -> Order
-    where
-        outcomes read(self) and read(other),
-    {
-        if self.* < other.* {
-            .less
-        } else if self.* == other.* {
-            .equal
-        } else {
-            .greater
-        }
-    }
-}
-
-impl TotalOrd for u128 {
-    fn total_cmp(*self, other: *Self) -> Order {
-        self.cmp(other)
-    }
-}
-
-impl Eq for i8 {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
-        read(self) and read(other)
-    }
-
-    fn eq(*self, other: *Self) -> bool {
-        self.* == other.*
-    }
-}
-
-impl Ord for i8 {
-    fn cmp(*self, other: *Self) -> Order
-    where
-        outcomes read(self) and read(other),
-    {
-        if self.* < other.* {
-            .less
-        } else if self.* == other.* {
-            .equal
-        } else {
-            .greater
-        }
-    }
-}
-
-impl TotalOrd for i8 {
-    fn total_cmp(*self, other: *Self) -> Order {
-        self.cmp(other)
-    }
-}
-
-impl Eq for i16 {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
-        read(self) and read(other)
-    }
-
-    fn eq(*self, other: *Self) -> bool {
-        self.* == other.*
-    }
-}
-
-impl Ord for i16 {
-    fn cmp(*self, other: *Self) -> Order
-    where
-        outcomes read(self) and read(other),
-    {
-        if self.* < other.* {
-            .less
-        } else if self.* == other.* {
-            .equal
-        } else {
-            .greater
-        }
-    }
-}
-
-impl TotalOrd for i16 {
-    fn total_cmp(*self, other: *Self) -> Order {
-        self.cmp(other)
-    }
-}
-
-impl Eq for i32 {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
-        read(self) and read(other)
-    }
-
-    fn eq(*self, other: *Self) -> bool {
-        self.* == other.*
-    }
-}
-
-impl Ord for i32 {
-    fn cmp(*self, other: *Self) -> Order
-    where
-        outcomes read(self) and read(other),
-    {
-        if self.* < other.* {
-            .less
-        } else if self.* == other.* {
-            .equal
-        } else {
-            .greater
-        }
-    }
-}
-
-impl TotalOrd for i32 {
-    fn total_cmp(*self, other: *Self) -> Order {
-        self.cmp(other)
-    }
-}
-
-impl Eq for i64 {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
-        read(self) and read(other)
-    }
-
-    fn eq(*self, other: *Self) -> bool {
-        self.* == other.*
-    }
-}
-
-impl Ord for i64 {
-    fn cmp(*self, other: *Self) -> Order
-    where
-        outcomes read(self) and read(other),
-    {
-        if self.* < other.* {
-            .less
-        } else if self.* == other.* {
-            .equal
-        } else {
-            .greater
-        }
-    }
-}
-
-impl TotalOrd for i64 {
-    fn total_cmp(*self, other: *Self) -> Order {
-        self.cmp(other)
-    }
-}
-
-impl Eq for i128 {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
-        read(self) and read(other)
-    }
-
-    fn eq(*self, other: *Self) -> bool {
-        self.* == other.*
-    }
-}
-
-impl Ord for i128 {
-    fn cmp(*self, other: *Self) -> Order
-    where
-        outcomes read(self) and read(other),
-    {
-        if self.* < other.* {
-            .less
-        } else if self.* == other.* {
-            .equal
-        } else {
-            .greater
-        }
-    }
-}
-
-impl TotalOrd for i128 {
-    fn total_cmp(*self, other: *Self) -> Order {
-        self.cmp(other)
     }
 }
 
@@ -697,68 +422,6 @@ impl Eq for Symbol {
 
     fn eq(*self, other: *Self) -> bool {
         self.* == other.*
-    }
-}
-
-impl Eq for usize {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
-        read(self) and read(other)
-    }
-
-    fn eq(*self, other: *Self) -> bool {
-        self.* == other.*
-    }
-}
-
-impl Ord for usize {
-    fn cmp(*self, other: *Self) -> Order
-    where
-        outcomes read(self) and read(other),
-    {
-        if self.* < other.* {
-            .less
-        } else if self.* == other.* {
-            .equal
-        } else {
-            .greater
-        }
-    }
-}
-
-impl TotalOrd for usize {
-    fn total_cmp(*self, other: *Self) -> Order {
-        self.cmp(other)
-    }
-}
-
-impl Eq for isize {
-    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
-        read(self) and read(other)
-    }
-
-    fn eq(*self, other: *Self) -> bool {
-        self.* == other.*
-    }
-}
-
-impl Ord for isize {
-    fn cmp(*self, other: *Self) -> Order
-    where
-        outcomes read(self) and read(other),
-    {
-        if self.* < other.* {
-            .less
-        } else if self.* == other.* {
-            .equal
-        } else {
-            .greater
-        }
-    }
-}
-
-impl TotalOrd for isize {
-    fn total_cmp(*self, other: *Self) -> Order {
-        self.cmp(other)
     }
 }
 

@@ -183,7 +183,7 @@ pub mod IIR {
     }
 
     comptime impl ComptimeEq for Func {
-        comptime fn eq(self, other: Self) -> bool {
+        pure comptime fn eq(self, other: Self) -> bool {
             self.raw_id == other.raw_id
                 and self.raw_name == other.raw_name
                 and self.raw_param_count == other.raw_param_count
@@ -321,7 +321,7 @@ pub mod IIR {
     }
 
     comptime impl ComptimeEq for AccessToken {
-        comptime fn eq(self, other: Self) -> bool {
+        pure comptime fn eq(self, other: Self) -> bool {
             self.raw_func_id == other.raw_func_id and self.raw_func_name == other.raw_func_name and self.raw_is_verified == other.raw_is_verified
         }
     }

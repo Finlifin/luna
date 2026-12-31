@@ -29,10 +29,10 @@ pub pure fn h2_tag(hash: u64) -> u8 {
 
 {- Initial bucket index `h1(hash) & (cap - 1)`. -}
 pub pure fn h1_index(hash: u64, cap: usize) -> usize {
-    let low = builtin.compiler.try_u64_to_usize(hash) match {
+    let low = builtin.compiler.try_int_cast<usize>(hash) match {
         v? => v,
         null =>
-            builtin.compiler.try_u64_to_usize(hash'bitvec[0..32].as(u64)) match {
+            builtin.compiler.try_int_cast<usize>(hash'bitvec[0..32].as(u64)) match {
                 v32? => v32,
                 null => 0,
             },
@@ -84,7 +84,7 @@ pub unsafe fn group_match_empty_or_deleted(ctrl_base: usize, pos: usize) -> u32 
 
 pub pure fn mask_lowest_bit_index(mask: u32) -> usize {
     let tz = builtin.math.trailing_zeros<u32>(mask);
-    builtin.compiler.try_u64_to_usize(tz.as(u64)) match {
+    builtin.compiler.try_int_cast<usize>(tz.as(u64)) match {
         v? => v,
         null => 0,
     }

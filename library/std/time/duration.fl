@@ -296,11 +296,7 @@ comptime impl ComptimeDuration for Duration {
     pure comptime fn is_zero(self) -> bool = self.raw_secs == 0u64 and self.raw_nanos == 0u32;
 }
 
-comptime impl ComptimeEq for Duration {
-    pure comptime fn eq(self, other: Self) -> bool {
-        self.raw_secs == other.raw_secs and self.raw_nanos == other.raw_nanos
-    }
-}
+comptime derive ComptimeEq for Duration;
 
 comptime impl ComptimeOrd for Duration {
     pure comptime fn cmp(self, other: Self) -> Order {

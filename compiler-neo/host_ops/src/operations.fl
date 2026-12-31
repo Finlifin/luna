@@ -82,7 +82,7 @@ pub enum HostOperation {
     mem_manually_drop_wrap = 70,
     mem_manually_drop_unwrap = 71,
     mem_representation_byte = 72,
-    try_integer_convert = 73,
+    try_u32_to_char = 73,
     scalar_powi = 74,
     scalar_ldexp = 75,
     scalar_minimum = 76,
@@ -447,7 +447,7 @@ static BINDINGS: Array<Binding, 348usize> = [
     Binding { family: "Memory", member: "manually_drop_wrap", op: .mem_manually_drop_wrap },
     Binding { family: "Memory", member: "manually_drop_unwrap", op: .mem_manually_drop_unwrap },
     Binding { family: "Memory", member: "representation_byte", op: .mem_representation_byte },
-    Binding { family: "builtin", member: "try_integer_convert", op: .try_integer_convert },
+    Binding { family: "builtin", member: "try_u32_to_char", op: .try_u32_to_char },
     Binding { family: "Scalar", member: "powi", op: .scalar_powi },
     Binding { family: "Scalar", member: "ldexp", op: .scalar_ldexp },
     Binding { family: "Scalar", member: "minimum", op: .scalar_minimum },
@@ -753,13 +753,13 @@ impl HostOperation {
             .str_byte_length => .str_byte_length,
             .str_byte => .str_byte,
             .str_slice => .str_slice,
-            .try_integer_convert => .try_integer_convert,
+            .try_u32_to_char => .try_u32_to_char,
             _ => null,
         }
     }
 
     pub fn is_runtime_binding(self) -> bool {
-        self matches .str_byte_length or .str_byte or .str_slice or .try_integer_convert
+        self matches .str_byte_length or .str_byte or .str_slice or .try_u32_to_char
     }
 
     pub fn is_aarch64(self) -> bool = self.family() == "AArch64";

@@ -8,14 +8,7 @@ pub enum Endianness {
     big_endian,
 }
 
-comptime impl ComptimeEq for Endianness {
-    comptime fn eq(self, other: Self) -> bool {
-        self match {
-            Endianness.little_endian => other matches Endianness.little_endian,
-            Endianness.big_endian => other matches Endianness.big_endian,
-        }
-    }
-}
+comptime derive ComptimeEq for Endianness;
 
 {-
     An immutable snapshot of the source package's host pipeline target. These

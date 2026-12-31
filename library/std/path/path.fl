@@ -437,9 +437,7 @@ impl Display for Path {
     }
 }
 
-comptime impl ComptimeEq for Path {
-    pure comptime fn eq(self, other: Self) -> bool = self.raw == other.raw;
-}
+comptime derive ComptimeEq for Path;
 
 comptime impl ComptimeOrd for Path {
     comptime fn cmp(self, other: Self) -> Order = self.raw.as(ComptimeOrd).cmp(other.raw);
@@ -1000,7 +998,7 @@ where use mem.allocator.alloc_binding
             p? => p.len(),
             null => return false,
         }
-        let target? = builtin.compiler.try_u64_to_usize(parent_len) else { return false; }
+        let target? = builtin.compiler.try_int_cast<usize>(parent_len) else { return false; }
         let _ = self.inner.truncate(target);
         true
     }

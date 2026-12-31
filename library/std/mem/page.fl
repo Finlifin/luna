@@ -41,7 +41,7 @@ pure fn is_aligned_usize(addr: usize, align: usize) -> bool {
 }
 
 pure fn i64_to_usize_raw(v: i64) -> usize {
-    builtin.compiler.try_u64_to_usize(v'bitvec.as(u64)) match {
+    builtin.compiler.try_int_cast<usize>(v'bitvec.as(u64)) match {
         val? => val,
         null => 0,
     }

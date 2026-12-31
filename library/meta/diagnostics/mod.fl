@@ -14,7 +14,7 @@ pub enum DiagnosticLevel {
 }
 
 comptime impl ComptimeEq for DiagnosticLevel {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         (self, other) match {
             (DiagnosticLevel.err, DiagnosticLevel.err) => true,
             (DiagnosticLevel.warning, DiagnosticLevel.warning) => true,
@@ -32,7 +32,7 @@ pub enum LabelStyle {
 }
 
 comptime impl ComptimeEq for LabelStyle {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         (self, other) match {
             (LabelStyle.primary, LabelStyle.primary) => true,
             (LabelStyle.secondary, LabelStyle.secondary) => true,

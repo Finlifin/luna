@@ -275,7 +275,7 @@ pub unsafe fn write_raw(fd: i32, addr: usize, len: u64) -> i64 {
     inline if hal_linux.is_linux_native_arch() {
         hal_linux.sys_write_raw(fd, addr, len)
     } else if build.target.is_unix() {
-        let count? = builtin.compiler.try_u64_to_usize(len) else { return EINVAL_ERR; }
+        let count? = builtin.compiler.try_int_cast<usize>(len) else { return EINVAL_ERR; }
         hal_posix.write_raw(fd.as(i64), addr, count) match {
             n! => n.as(i64),
             error err => posix_err_code(err),
@@ -289,7 +289,7 @@ pub unsafe fn read_raw(fd: i32, addr: usize, len: u64) -> i64 {
     inline if hal_linux.is_linux_native_arch() {
         hal_linux.sys_read_raw(fd, addr, len)
     } else if build.target.is_unix() {
-        let count? = builtin.compiler.try_u64_to_usize(len) else { return EINVAL_ERR; }
+        let count? = builtin.compiler.try_int_cast<usize>(len) else { return EINVAL_ERR; }
         hal_posix.read_raw(fd.as(i64), addr, count) match {
             n! => n.as(i64),
             error err => posix_err_code(err),
@@ -306,7 +306,7 @@ pub fn write_str(fd: i32, text: str, offset: u64) -> i64 {
         let remaining = len - offset;
         return 0i64 while remaining == 0u64;
         let count = if remaining > MAX_RW_COUNT { MAX_RW_COUNT } else { remaining }
-        let off_usize? = builtin.compiler.try_u64_to_usize(offset) else { return EINVAL_ERR; }
+        let off_usize? = builtin.compiler.try_int_cast<usize>(offset) else { return EINVAL_ERR; }
         let base = unsafe { str_data_addr(text) }
         let start = builtin.math.wrapping_add(base, off_usize);
         unsafe { write_raw(fd, start, count) }

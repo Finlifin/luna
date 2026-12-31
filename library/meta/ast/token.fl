@@ -145,7 +145,7 @@ pub enum TokenSpacing {
 }
 
 comptime impl ComptimeEq for TokenKind {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self match {
             TokenKind.ident => other matches TokenKind.ident,
             TokenKind.keyword => other matches TokenKind.keyword,
@@ -160,7 +160,7 @@ comptime impl ComptimeEq for TokenKind {
 }
 
 comptime impl ComptimeEq for TokenSpacing {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self match {
             TokenSpacing.alone => other matches TokenSpacing.alone,
             TokenSpacing.joint => other matches TokenSpacing.joint,
@@ -335,7 +335,7 @@ impl Token {
 }
 
 comptime impl ComptimeEq for Token {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self.kind == other.kind and self.text == other.text and self.spacing == other.spacing and self.span.as(ComptimeEq).eq(other.span)
     }
 }

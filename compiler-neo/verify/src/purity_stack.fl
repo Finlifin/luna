@@ -145,7 +145,7 @@ fn value_operation(code: ?u32, count: usize, .variant: u32 = 0u32) -> bool {
         .str_byte_length
         or .str_byte
         or .str_slice
-        or .try_integer_convert => variant == 0u32,
+        or .try_u32_to_char => variant == 0u32,
         _ => op.family() == "Scalar" or op.register_operation(),
     }
 }
@@ -154,7 +154,7 @@ test direct_value_operations_require_both_a_valid_selector_and_arity {
     let length = luna_host_ops.HostOperation.str_byte_length.code();
     let byte = luna_host_ops.HostOperation.str_byte.code();
     let slice = luna_host_ops.HostOperation.str_slice.code();
-    let convert = luna_host_ops.HostOperation.try_integer_convert.code();
+    let convert = luna_host_ops.HostOperation.try_u32_to_char.code();
     std.panic.assert(value_operation(length, 1usize));
     std.panic.assert(value_operation(byte, 2usize));
     std.panic.assert(value_operation(slice, 3usize));
