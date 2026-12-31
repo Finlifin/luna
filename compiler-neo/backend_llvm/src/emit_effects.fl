@@ -304,7 +304,7 @@ impl CaptureScan {
         }
     }
 
-    fn walk_switch(*self, u: *luna_iir.IirUnit, s: luna_iir.Switch) {
+    fn walk_switch(*self, u: *luna_iir.IirUnit, origin: IirInstId, s: luna_iir.Switch) {
         for i in 0usize..(s.root.as(usize) + 1usize) {
             let d? = u.decision(s, luna_body_ir.DecisionIdx.new(i).unwrap()) else { continue; }
             d.action match {
@@ -321,6 +321,15 @@ impl CaptureScan {
                 .guard { condition, ... } => self.walk_inst(u, condition),
                 .new_subject { value, ... } => self.walk_inst(u, value),
                 .bind { local_pattern, ... } => self.walk_pat(u, local_pattern, 0u32),
+                .switch_tag { ... } => {
+                    if u.find_switch_tag_call(origin, i.as(u32)) is edge? do {
+                        for k in edge.carried_insts.start_usize()..edge.carried_insts.end_usize() {
+                            if u.switch_tag_env_insts.get(k) is arg? do {
+                                self.walk_inst(u, arg);
+                            }
+                        }
+                    }
+                },
                 _ => {},
             }
         }
@@ -406,7 +415,7 @@ impl CaptureScan {
                 return;
             },
             .let_pattern(b) => self.walk_pat(u, b.pat, 0u32),
-            .match_op(s) => self.walk_switch(u, s),
+            .match_op(s) => self.walk_switch(u, id, s),
             .error_elim(e) => {
                 if not self.in_closure.* {
                     self.has_return.* = true;
@@ -441,7 +450,7 @@ impl CaptureScan {
                                             decisions: range,
                                             branches: pkt.inputs,
                                         }
-                                        self.walk_switch(u, tree);
+                                        self.walk_switch(u, id, tree);
                                     }
                                     cursor = range.end_usize();
                                 }
