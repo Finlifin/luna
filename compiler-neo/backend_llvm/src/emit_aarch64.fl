@@ -1,0 +1,288 @@
+{-
+    Target-specific AArch64 syscalls (`svc #0`), memory/cache barriers,
+    NEON vector intrinsics, and ARMv8 CRC32 intrinsics. Lower faithfully to
+    native LLVM IR, inline assembly, and AArch64 LLVM intrinsics.
+-}
+use backend.LlvmBackendErr;
+use emit_intrinsics.IntrinsicCall;
+use ir_helpers.{Operand, kind_of}
+use luna_iir.HostOperation;
+use std.prelude.*;
+use types.LlvmTypeKind;
+
+fn is_aarch64_arch_op(op: HostOperation) -> bool {
+    op match {
+        .aarch64_svc0
+        or .aarch64_svc1
+        or .aarch64_svc2
+        or .aarch64_svc3
+        or .aarch64_svc4
+        or .aarch64_svc5
+        or .aarch64_svc6
+        or .aarch64_dmb_ish
+        or .aarch64_dmb_ishld
+        or .aarch64_dmb_ishst
+        or .aarch64_dsb_ish
+        or .aarch64_isb
+        or .aarch64_dc_cvau
+        or .aarch64_ic_ivau
+        or .aarch64_neon_vld1q_u8
+        or .aarch64_neon_vst1q_u8
+        or .aarch64_neon_vdupq_n_u8
+        or .aarch64_neon_vandq_u8
+        or .aarch64_neon_vorrq_u8
+        or .aarch64_neon_veorq_u8
+        or .aarch64_neon_vbicq_u8
+        or .aarch64_neon_vaddq_u8
+        or .aarch64_neon_vsubq_u8
+        or .aarch64_neon_vminq_u8
+        or .aarch64_neon_vmaxq_u8
+        or .aarch64_neon_vceqq_u8
+        or .aarch64_neon_vqtbl1q_u8
+        or .aarch64_neon_vaddq_s32
+        or .aarch64_neon_vsubq_s32
+        or .aarch64_neon_vaddq_u64
+        or .aarch64_neon_vaddq_f32
+        or .aarch64_neon_vmulq_f32
+        or .aarch64_neon_vaddq_f64
+        or .aarch64_neon_vsubq_f64
+        or .aarch64_neon_vmulq_f64
+        or .aarch64_neon_vdivq_f64
+        or .aarch64_neon_vaddvq_u8
+        or .aarch64_neon_vmaxvq_u8
+        or .aarch64_crc32_b
+        or .aarch64_crc32_h
+        or .aarch64_crc32_w
+        or .aarch64_crc32_x
+        or .aarch64_crc32_cb
+        or .aarch64_crc32_ch
+        or .aarch64_crc32_cw
+        or .aarch64_crc32_cx => true,
+        _ => false,
+    }
+}
+
+fn svc_constraints(arity: usize) -> ?str {
+    arity match {
+        1usize => "={x0},{x8},~{memory},~{cc}",
+        2usize => "={x0},{x8},{x0},~{memory},~{cc}",
+        3usize => "={x0},{x8},{x0},{x1},~{memory},~{cc}",
+        4usize => "={x0},{x8},{x0},{x1},{x2},~{memory},~{cc}",
+        5usize => "={x0},{x8},{x0},{x1},{x2},{x3},~{memory},~{cc}",
+        6usize => "={x0},{x8},{x0},{x1},{x2},{x3},{x4},~{memory},~{cc}",
+        7usize => "={x0},{x8},{x0},{x1},{x2},{x3},{x4},{x5},~{memory},~{cc}",
+        _ => null,
+    }
+}
+
+impl:aarch64_intrinsics IntrinsicCall {
+    fn aarch64_operation(*self) -> !LlvmBackendErr Operand {
+        let w = self.writer.*;
+        let arch = w.frame.module.*.cfg.*.target.arch.*;
+        return error LlvmBackendErr.UnsupportedIirOp while arch != .aarch64;
+
+        let op = self.op.*;
+        let args = self.arguments.*;
+        let output = self.ty.*;
+        let ir = w.ir;
+        let word = LlvmTypeKind.integer(64u32);
+
+        -- Linux AArch64 syscalls (`svc #0`: nr in x8, args in x0..x5, result in x0)
+        if
+            op
+                matches .aarch64_svc0
+                or .aarch64_svc1
+                or .aarch64_svc2
+                or .aarch64_svc3
+                or .aarch64_svc4
+                or .aarch64_svc5
+                or .aarch64_svc6
+        {
+            let constraints? = svc_constraints(args.len()) else {
+                return error LlvmBackendErr.VerificationFailed;
+            }
+            return error LlvmBackendErr.VerificationFailed while output != word;
+            var values = Vec<Operand>.with_capacity(args.len());
+            for i in 0usize..args.len() {
+                let value = args[i].*;
+                return error LlvmBackendErr.VerificationFailed while not (kind_of(value)
+                    matches .integer(_)
+                    or .pointer);
+                values.push(ir.cast(value, word, false, false)!);
+            }
+            let result = do {
+                let inputs = w.operands(values.as_slice());
+                let instruction = llvm_kit.InlineAsm { source: "svc #0", constraints: constraints }
+                unsafe { ir.builder.inline_asm(instruction, inputs.as_slice(), ir.ty(word)) }! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+            }
+            return ir.keep(word, result);
+        }
+
+        -- Architectural memory barriers & cache maintenance
+        if
+            op
+                matches .aarch64_dmb_ish
+                or .aarch64_dmb_ishld
+                or .aarch64_dmb_ishst
+                or .aarch64_dsb_ish
+                or .aarch64_isb
+                or .aarch64_dc_cvau
+                or .aarch64_ic_ivau
+        {
+            return error LlvmBackendErr.VerificationFailed while output != .unit_type;
+            var address = Vec<Operand>.new();
+            if op matches .aarch64_dc_cvau or .aarch64_ic_ivau {
+                let value = args[0usize].*;
+                return error LlvmBackendErr.VerificationFailed while not (kind_of(value)
+                    matches .integer(_)
+                    or .pointer);
+                address.push(ir.cast(value, word, false, false)!);
+            }
+            let source = op match {
+                .aarch64_dmb_ish => "dmb ish",
+                .aarch64_dmb_ishld => "dmb ishld",
+                .aarch64_dmb_ishst => "dmb ishst",
+                .aarch64_dsb_ish => "dsb ish",
+                .aarch64_isb => "isb",
+                .aarch64_dc_cvau => "dc cvau, $0",
+                .aarch64_ic_ivau => "ic ivau, $0",
+                _ => return error LlvmBackendErr.UnsupportedIirOp,
+            }
+            let inputs = w.operands(address.as_slice());
+            let constraints = if address.is_empty() { "~{memory}" } else { "r,~{memory}" }
+            let instruction = llvm_kit.InlineAsm { source: source, constraints: constraints }
+            unsafe { ir.builder.inline_asm_void(instruction, inputs.as_slice()) }! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            return null;
+        }
+
+        -- ARMv8 CRC32 / CRC32C instructions
+        if
+            op
+                matches .aarch64_crc32_b
+                or .aarch64_crc32_h
+                or .aarch64_crc32_w
+                or .aarch64_crc32_x
+                or .aarch64_crc32_cb
+                or .aarch64_crc32_ch
+                or .aarch64_crc32_cw
+                or .aarch64_crc32_cx
+        {
+            let i32_ty = LlvmTypeKind.integer(32u32);
+            let wide_rhs = op matches .aarch64_crc32_x or .aarch64_crc32_cx;
+            let rhs_ty = if wide_rhs { word } else { i32_ty }
+            let name = op match {
+                .aarch64_crc32_b => "llvm.aarch64.crc32b",
+                .aarch64_crc32_h => "llvm.aarch64.crc32h",
+                .aarch64_crc32_w => "llvm.aarch64.crc32w",
+                .aarch64_crc32_x => "llvm.aarch64.crc32x",
+                .aarch64_crc32_cb => "llvm.aarch64.crc32cb",
+                .aarch64_crc32_ch => "llvm.aarch64.crc32ch",
+                .aarch64_crc32_cw => "llvm.aarch64.crc32cw",
+                _ => "llvm.aarch64.crc32cx",
+            }
+            let crc = ir.cast(args[0usize].*, i32_ty, false, false)!;
+            let data = ir.cast(args[1usize].*, rhs_ty, false, false)!;
+            let sig = [i32_ty, rhs_ty];
+            let f = w.frame.module.*.declare(name, i32_ty, sig.as_slice(), .c)!;
+            let inputs = [ir.resolve_value(crc), ir.resolve_value(data)];
+            let res = ir.builder.call(f, inputs.as_slice())! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            return ir.cast(ir.keep(i32_ty, res), output, false, false);
+        }
+
+        -- NEON memory load / store
+        if op == .aarch64_neon_vld1q_u8 {
+            let .vector(shape) = output else { return error LlvmBackendErr.VerificationFailed; }
+            return simd_memory.access(w, .simd_load_unaligned, shape, args);
+        }
+        if op == .aarch64_neon_vst1q_u8 {
+            let .vector(shape) = kind_of(args[1usize].*) else {
+                return error LlvmBackendErr.VerificationFailed;
+            }
+            return simd_memory.access(w, .simd_store_unaligned, shape, args);
+        }
+
+        -- NEON splat
+        if op == .aarch64_neon_vdupq_n_u8 {
+            let .vector(shape) = output else { return error LlvmBackendErr.VerificationFailed; }
+            let scalar = ir.cast(args[0usize].*, shape.lane(), shape.signed, shape.signed)!;
+            return emit_simd.splat(ir, shape, scalar);
+        }
+
+        -- NEON bitwise
+        if op == .aarch64_neon_vandq_u8 {
+            return ir.math(.bit_and, args[0usize].*, args[1usize].*);
+        }
+        if op == .aarch64_neon_vorrq_u8 {
+            return ir.math(.bit_or, args[0usize].*, args[1usize].*);
+        }
+        if op == .aarch64_neon_veorq_u8 {
+            return ir.math(.bit_xor, args[0usize].*, args[1usize].*);
+        }
+        if op == .aarch64_neon_vbicq_u8 {
+            let .vector(shape) = output else { return error LlvmBackendErr.VerificationFailed; }
+            let all = emit_simd.splat(ir, shape, ir.number(shape.lane(), u64.MAX));
+            let inv = ir.math(.bit_xor, args[1usize].*, all);
+            return ir.math(.bit_and, args[0usize].*, inv);
+        }
+
+        -- NEON byte equality mask (0xFF / 0x00)
+        if op == .aarch64_neon_vceqq_u8 {
+            let .vector(shape) = output else { return error LlvmBackendErr.VerificationFailed; }
+            let flags = simd_compare.integer_test(ir, shape, .eq, args[0usize].*, args[1usize].*);
+            return ir.convert(.sext, flags, output);
+        }
+
+        -- NEON table lookup (`tbl`)
+        if op == .aarch64_neon_vqtbl1q_u8 {
+            let sig = [output, output];
+            let f = w.frame.module.*.declare("llvm.aarch64.neon.tbl1.v16i8", output, sig.as_slice(), .c)!;
+            let inputs = [ir.resolve_value(args[0usize].*), ir.resolve_value(args[1usize].*)];
+            let res = ir.builder.call(f, inputs.as_slice())! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            return ir.keep(output, res);
+        }
+
+        -- NEON horizontal reductions (`addv` / `umaxv`)
+        if op matches .aarch64_neon_vaddvq_u8 or .aarch64_neon_vmaxvq_u8 {
+            let vec_ty = kind_of(args[0usize].*);
+            let i8_ty = LlvmTypeKind.integer(8u32);
+            let name = if op == .aarch64_neon_vaddvq_u8 {
+                "llvm.vector.reduce.add.v16i8"
+            } else {
+                "llvm.vector.reduce.umax.v16i8"
+            }
+            let sig = [vec_ty];
+            let f = w.frame.module.*.declare(name, i8_ty, sig.as_slice(), .c)!;
+            let inputs = [ir.resolve_value(args[0usize].*)];
+            let res = ir.builder.call(f, inputs.as_slice())! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            return ir.cast(ir.keep(i8_ty, res), output, false, false);
+        }
+
+        -- NEON lane arithmetic & min/max
+        op match {
+            .aarch64_neon_vaddq_u8
+            or .aarch64_neon_vaddq_s32
+            or .aarch64_neon_vaddq_u64 => ir.math(.add, args[0usize].*, args[1usize].*),
+            .aarch64_neon_vsubq_u8 or .aarch64_neon_vsubq_s32 =>
+                ir.math(.sub, args[0usize].*, args[1usize].*),
+            .aarch64_neon_vaddq_f32 or .aarch64_neon_vaddq_f64 =>
+                ir.math(.fadd, args[0usize].*, args[1usize].*),
+            .aarch64_neon_vsubq_f64 => ir.math(.fsub, args[0usize].*, args[1usize].*),
+            .aarch64_neon_vmulq_f32 or .aarch64_neon_vmulq_f64 =>
+                ir.math(.fmul, args[0usize].*, args[1usize].*),
+            .aarch64_neon_vdivq_f64 => ir.math(.fdiv, args[0usize].*, args[1usize].*),
+            .aarch64_neon_vminq_u8 => simd_math.invoke(w, .umin, args),
+            .aarch64_neon_vmaxq_u8 => simd_math.invoke(w, .umax, args),
+            _ => error LlvmBackendErr.UnsupportedIirOp,
+        }
+    }
+}

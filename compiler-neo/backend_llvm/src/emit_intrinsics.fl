@@ -70,6 +70,8 @@ struct IntrinsicCall {
     impl use emit_scalar.scalar;
     impl use emit_simd.vectors;
     impl use emit_x86.x86_intrinsics;
+    impl use emit_aarch64.aarch64_intrinsics;
+    impl use emit_system.system_intrinsics;
     impl use emit_text.text_intrinsics;
     impl use emit_atomic.atomic_intrinsics;
     impl use emit_memory.memory_intrinsics;
@@ -212,6 +214,8 @@ impl IntrinsicCall {
         return self.continuation_operation() while op.is_continuation();
         return self.vector_operation() while op.simd_signature().is_some();
         return self.x86_operation() while emit_x86.is_x86_arch_op(op);
+        return self.aarch64_operation() while emit_aarch64.is_aarch64_arch_op(op);
+        return self.system_operation() while emit_system.is_system_op(op);
         op match {
             .abort or .control_panic => {
                 self.writer.*.trap();

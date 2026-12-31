@@ -1,0 +1,139 @@
+{-
+    Host `target.System` (`sys_*`) pipeline intrinsic lowering for non-native
+    targets, delegating faithfully to standard C/POSIX runtime entry points.
+-}
+use backend.LlvmBackendErr;
+use emit_intrinsics.IntrinsicCall;
+use ir_helpers.{Operand, addr_of, kind_of}
+use luna_iir.HostOperation;
+use std.prelude.*;
+use types.LlvmTypeKind;
+
+fn is_system_op(op: HostOperation) -> bool {
+    op match {
+        .sys_write
+        or .sys_write_byte
+        or .sys_read_byte
+        or .sys_open
+        or .sys_close
+        or .sys_unlink
+        or .sys_getpid
+        or .sys_alloc
+        or .sys_dealloc
+        or .sys_write_raw
+        or .sys_read_raw => true,
+        _ => false,
+    }
+}
+
+impl:system_intrinsics IntrinsicCall {
+    fn system_operation(*self) -> !LlvmBackendErr Operand {
+        let w = self.writer.*;
+        let ir = w.ir;
+        let op = self.op.*;
+        let args = self.arguments.*;
+        let output = self.ty.*;
+        let bits = w.frame.module.*.bits();
+        let word = LlvmTypeKind.integer(bits);
+        let i32_ty = LlvmTypeKind.integer(32u32);
+        let i64_ty = LlvmTypeKind.integer(64u32);
+        let i8_ty = LlvmTypeKind.integer(8u32);
+
+        op match {
+            .sys_write or .sys_write_raw or .sys_read_raw => {
+                let fd = ir.cast(args[0usize].*, i32_ty, true, true)!;
+                let buf = ir.transfer(args[1usize].*, .pointer);
+                let len = ir.cast(args[2usize].*, word, false, false)!;
+                let name = if op == .sys_read_raw { "read" } else { "write" }
+                let params = [fd, buf, len];
+                let res = w.simple(word, name, params.as_slice(), .c)!;
+                ir.cast(res, output, true, true)
+            },
+
+            .sys_write_byte => {
+                let fd = ir.cast(args[0usize].*, i32_ty, true, true)!;
+                let byte = ir.cast(args[1usize].*, i8_ty, false, false)!;
+                let slot = w.effect_slot(i8_ty);
+                ir.store(slot, byte);
+                let one = ir.number(word, 1u64);
+                let params = [fd, emit_fn.pointer(slot), one];
+                let res = w.simple(word, "write", params.as_slice(), .c)!;
+                ir.cast(res, output, true, true)
+            },
+
+            .sys_read_byte => {
+                let fd = ir.cast(args[0usize].*, i32_ty, true, true)!;
+                let slot = w.effect_slot(i8_ty);
+                ir.store(slot, ir.number(i8_ty, 0u64));
+                let one = ir.number(word, 1u64);
+                let params = [fd, emit_fn.pointer(slot), one];
+                let n = w.simple(word, "read", params.as_slice(), .c)!;
+                let res_slot = w.effect_slot(i64_ty);
+                let got_byte = w.fresh();
+                let not_one = w.fresh();
+                let is_eof = w.fresh();
+                let is_err = w.fresh();
+                let done = w.fresh();
+                w.branch(ir.cmp(.eq, n, one), got_byte, not_one);
+                w.mark(got_byte);
+                let b = ir.load(i8_ty, slot);
+                ir.store(res_slot, ir.cast(b, i64_ty, false, false)!);
+                w.jump(done);
+                w.mark(not_one);
+                w.branch(ir.cmp(.eq, n, ir.number(word, 0u64)), is_eof, is_err);
+                w.mark(is_eof);
+                ir.store(res_slot, ir.number(i64_ty, 256u64));
+                w.jump(done);
+                w.mark(is_err);
+                ir.store(res_slot, ir.cast(n, i64_ty, true, true)!);
+                w.jump(done);
+                w.mark(done);
+                ir.cast(ir.load(i64_ty, res_slot), output, true, true)
+            },
+
+            .sys_open => {
+                let ptr = ir.take(args[0usize].*, 0u32, .pointer)!;
+                let flags = ir.cast(args[1usize].*, i32_ty, true, true)!;
+                let mode = ir.cast(args[2usize].*, i32_ty, false, false)!;
+                let params = [ptr, flags, mode];
+                let res = w.simple(i32_ty, "open", params.as_slice(), .c)!;
+                ir.cast(res, output, true, true)
+            },
+
+            .sys_close => {
+                let fd = ir.cast(args[0usize].*, i32_ty, true, true)!;
+                let params = [fd];
+                let res = w.simple(i32_ty, "close", params.as_slice(), .c)!;
+                ir.cast(res, output, true, true)
+            },
+
+            .sys_unlink => {
+                let ptr = ir.take(args[0usize].*, 0u32, .pointer)!;
+                let params = [ptr];
+                let res = w.simple(i32_ty, "unlink", params.as_slice(), .c)!;
+                ir.cast(res, output, true, true)
+            },
+
+            .sys_getpid => {
+                let res = w.simple(i32_ty, "getpid", Slice<Operand>.empty(), .c)!;
+                ir.cast(res, output, true, true)
+            },
+
+            .sys_alloc => {
+                let size = ir.cast(args[0usize].*, word, false, false)!;
+                let params = [size];
+                let ptr = w.simple(.pointer, "malloc", params.as_slice(), .c)!;
+                ir.transfer(ptr, output)
+            },
+
+            .sys_dealloc => {
+                let ptr = ir.transfer(args[0usize].*, .pointer);
+                let params = [ptr];
+                let _ = w.simple(.unit_type, "free", params.as_slice(), .c)!;
+                null
+            },
+
+            _ => error LlvmBackendErr.UnsupportedIirOp,
+        }
+    }
+}
