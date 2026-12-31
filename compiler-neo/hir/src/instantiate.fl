@@ -161,6 +161,9 @@ impl Expansion {
         if node.element is .item(i) do {
             key = self.fresh()!;
             owner = src.owner(i);
+            if owner is original? do {
+                node = src.node(original.node).ok_or(DeriveErr.InvalidTemplate)!;
+            }
         }
 
         for i in 0usize..node.children.len_usize() {
