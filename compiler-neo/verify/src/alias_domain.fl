@@ -1882,6 +1882,7 @@ fn collect_pointer_targets(
     env: Slice<TermId>,
     out: *Vec<TermId>,
     depth: u32,
+    .drop_trait: ?DeclId = null,
 ) -> bool {
     return false while depth >= 24u32;
     let rt = resolve_in_env(fc.pool, raw_container, env);
@@ -1899,13 +1900,44 @@ fn collect_pointer_targets(
     var step = SubobjectStep {}
     return false while not expand_subobjects(fc, rt, step.ref);
     let child_env = stable_child_args(step.ref, rt.env);
+    var owned_paths = Vec<Place>.new();
+    if drop_trait.is_some() and tag == RawTermTag.nominal {
+        if owned_allocations(fc, drop_trait, rt.core) is paths! do {
+            owned_paths = paths;
+        }
+    }
     for i in 0usize..step.items.len() {
+        let item = step.items.get(i).unwrap();
+        var is_owned_buf_ptr = false;
+        for k in 0usize..owned_paths.len() {
+            if owned_paths.get(k).unwrap().field_from_end(1u32) == i.as(u32) {
+                is_owned_buf_ptr = true;
+                break;
+            }
+        }
+        if is_owned_buf_ptr {
+            let rfield = resolve_in_env(fc.pool, item, child_env);
+            if rfield.tag == RawTermTag.pointer {
+                if TermId.from_raw(fc.pool.data_of(rfield.core)) is elem? do {
+                    return false while not collect_pointer_targets(
+                        fc,
+                        elem,
+                        rfield.env,
+                        out,
+                        depth + 1u32,
+                        .drop_trait = drop_trait,
+                    );
+                    continue;
+                }
+            }
+        }
         return false while not collect_pointer_targets(
             fc,
-            step.items.get(i).unwrap(),
+            item,
             child_env,
             out,
             depth + 1u32,
+            .drop_trait = drop_trait,
         );
     }
     true
@@ -3492,8 +3524,8 @@ fn borrowed_targets_disjoint(
         or is_opaque_or_raw(fc.pool, rb.core, true);
     var a_ptrs = Vec<TermId>.new();
     var b_ptrs = Vec<TermId>.new();
-    return false while not collect_pointer_targets(fc, ra.core, ra.env, a_ptrs.ref, 0u32)
-        or not collect_pointer_targets(fc, rb.core, rb.env, b_ptrs.ref, 0u32);
+    return false while not collect_pointer_targets(fc, ra.core, ra.env, a_ptrs.ref, 0u32, .drop_trait = drop_trait)
+        or not collect_pointer_targets(fc, rb.core, rb.env, b_ptrs.ref, 0u32, .drop_trait = drop_trait);
     var a_bufs = Vec<TermId>.new();
     var b_bufs = Vec<TermId>.new();
     return false while not collect_non_owning_buffer_elems(

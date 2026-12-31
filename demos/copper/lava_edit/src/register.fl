@@ -89,9 +89,13 @@ impl RegisterBank {
         if not copied and line {
             var i = '9'.as(u32);
             while i > '1'.as(u32) {
-                let prev = self.read((i - 1u32).as(char));
-                if not prev.text.is_empty() {
-                    self.store(i.as(char), prev.text.as_str(), true, false);
+                if builtin.try_u32_to_char(i - 1u32) is prev_ch? do {
+                    let prev = self.read(prev_ch);
+                    if not prev.text.is_empty() {
+                        if builtin.try_u32_to_char(i) is cur_ch? do {
+                            self.store(cur_ch, prev.text.as_str(), true, false);
+                        }
+                    }
                 }
                 i -= 1u32;
             }
