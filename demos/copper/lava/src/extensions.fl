@@ -51,6 +51,12 @@ impl Plugin for Occurrences {
     pure comptime fn name() -> str = "occurrences";
     pure comptime fn dependencies() -> meta.List<Type> = [Document];
     fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("MCAddNext", "Select the next match", .aliases = "mc-add-next-match", .keys = "<Space>mN")!;
+        r.host("MCSelectAll", "Select all matches", .aliases = "mc-add-all-matches", .keys = "<Space>ma")!;
+        r.host("MCAddDown", "Add a cursor below", .aliases = "mc-add-cursor-down", .keys = "<Space>mj")!;
+        r.host("MCAddUp", "Add a cursor above", .aliases = "mc-add-cursor-up", .keys = "<Space>mk")!;
+        r.host("MCClear", "Remove additional cursors", .aliases = "mc-clear", .keys = "<Space>mc")!;
+        r.host("MCInsert", "Insert at every cursor")!;
         r.host("MCSkip", "Next occurrence of the selection or word", .keys = "<Space>mn")!;
         r.host("MCReplaceAll", "Replace all occurrences in one edit")!;
     }

@@ -23,6 +23,7 @@ fn write_buffer(a: *Lava, arg: str, force: bool) -> bool {
         }
     }
     a.visit();
+    language.saved(a);
     a.echo.* = std.fmt.format("Written  {}", a.ws.active().path.as_str());
     true
 }
@@ -55,6 +56,14 @@ fn switch_buffer(a: *Lava, frame: *Frame, arg: str) {
         choose.show(a, frame, "buffers");
         return;
     }
+    if arg == "#" {
+        if a.ws.previous_buffer() {
+            a.visit();
+        } else {
+            a.message("No alternate buffer");
+        }
+        return;
+    }
     if cli.number(arg) is n? do {
         if n == 0usize or n > a.ws.count() {
             a.message("No such buffer");
@@ -66,10 +75,11 @@ fn switch_buffer(a: *Lava, frame: *Frame, arg: str) {
     }
     let path = cli.path(a.root.as_str(), arg);
     let names = a.ws.names();
+    let titles = a.ws.titles();
     var found: ?usize = null;
     var ambiguous = false;
     for i in 0usize..names.len() {
-        if names[i].equals_str(arg) or names[i].equals_str(path.as_str()) {
+        if titles[i].equals_str(arg) or names[i].equals_str(arg) or names[i].equals_str(path.as_str()) {
             a.ws.switch_to(i);
             a.visit();
             return;
@@ -119,6 +129,8 @@ fn window(a: *Lava, arg: str) {
         "j" => a.ws.focus('j'),
         "k" => a.ws.focus('k'),
         "l" => a.ws.focus('l'),
+        "W" => a.ws.focus('W'),
+        "p" => a.ws.focus('p'),
         "w" => a.ws.focus('w'),
         "=" => a.ws.balance(),
         "+" or ">" => a.ws.adjust(1i32),
@@ -129,23 +141,6 @@ fn window(a: *Lava, arg: str) {
         },
     }
     a.visit();
-}
-
-fn telescope(a: *Lava, frame: *Frame, arg: str) {
-    let which = arg match {
-        "" or "commands" => "commands",
-        "find_files" => "files",
-        "live_grep" => "grep",
-        "buffers" => "buffers",
-        "keymaps" => "bindings",
-        "colorscheme" => "themes",
-        "help_tags" => "docs",
-        _ => {
-            a.message("Unknown Telescope picker");
-            return;
-        },
-    }
-    choose.show(a, frame, which);
 }
 
 fn colorscheme(a: *Lava, frame: *Frame, arg: str) {
@@ -165,8 +160,9 @@ fn colorscheme(a: *Lava, frame: *Frame, arg: str) {
 }
 
 fn tool(a: *Lava, line: str) {
-    let editing = a.ws.active().editing;
-    let result? = lava_tools.command(editing.editor, line) else {
+    let buf = a.ws.active();
+    let editing = buf.editing;
+    let result? = buf.snippets.command(editing.editor, line, buf.path.as_str()) else {
         a.echo.* = std.fmt.format("Unknown command: {}", line);
         return;
     }
@@ -227,6 +223,9 @@ fn execute(a: *Lava, frame: *Frame, cmd: str) {
     let line = resolved.as_str();
     if a.registry.control(line) is status? do {
         a.echo.* = status;
+        if a.lsp.running.* and not a.registry.active("lsp") {
+            language.stop(a);
+        }
         refresh_extensions(a);
         return;
     }
@@ -241,7 +240,36 @@ fn execute(a: *Lava, frame: *Frame, cmd: str) {
     let name = head.strip_suffix("!").unwrap_or(head);
     let force = name != head;
     name match {
-        "write" or "wq" => {
+        "set" => minibuffer.set_option(a, arg),
+        "query-replace" => minibuffer.begin(a, 'r', .initial = arg),
+        "find-file-prompt" => minibuffer.begin(a, ':', .initial = "edit "),
+        "switch-buffer-prompt" => minibuffer.begin(a, ':', .initial = "buffer "),
+        "registers" => registers(a),
+        "marks" => {
+            let text = a.ws.active().editing.list_marks();
+            a.ws.scratch("*Marks*", text.as_str());
+            a.visit();
+        },
+        "YankyHistory" => yanks(a),
+        "exchange-point-and-mark"
+        or "mark-whole-buffer"
+        or "narrow-to-region"
+        or "widen"
+        or "kmacro-start-macro"
+        or "kmacro-end-macro"
+        or "kmacro-end-and-call-macro" => {
+            if not emacs(a.ws, name, a.registers) {
+                a.message("No active region or recorded macro");
+            }
+        },
+        "write-file" if arg.is_empty() => minibuffer.begin(a, ':', .initial = "write "),
+        "wall" => {
+            let n = a.ws.save_all(force)! {
+                e => return a.message(e.message()),
+            }
+            a.echo.* = std.fmt.format("Written {} buffers", n);
+        },
+        "write" or "write-file" or "wq" => {
             if write_buffer(a, arg, force) and name == "wq" {
                 -- :wq! forces this write only. Never discard other buffers.
                 quit(a, frame, false, false);
@@ -255,7 +283,12 @@ fn execute(a: *Lava, frame: *Frame, cmd: str) {
             }
         },
         "edit" => {
-            if arg.is_empty() {
+            if arg.is_empty() and a.ws.active().is_file() {
+                a.ws.reload(force)! {
+                    e => return a.message(e.message()),
+                }
+                a.message("Reloaded");
+            } else if arg.is_empty() {
                 choose.show(a, frame, "files");
             } else {
                 let _ = a.open(arg);
@@ -266,9 +299,23 @@ fn execute(a: *Lava, frame: *Frame, cmd: str) {
             a.visit();
         },
         "bdelete" => {
-            if not arg.is_empty() {
-                a.message("Use :buffer first to select a buffer");
-            } else if a.ws.close_buffer(force) {
+            let target = if arg.is_empty() {
+                a.ws.index()
+            } else {
+                let n = cli.number(arg).unwrap_or(0usize);
+                if n == 0usize or n > a.ws.count() {
+                    a.message("Expected a buffer number");
+                    return;
+                }
+                n - 1usize
+            }
+            let buf = a.ws.buffer(target).unwrap();
+            let previous = buf.name();
+            let file = buf.is_file();
+            if a.ws.close_buffer_at(target, force) {
+                if file {
+                    language.closed(a, previous.as_str());
+                }
                 a.visit();
             } else {
                 a.message("Unsaved changes. Use :w or :bd!");
@@ -277,9 +324,7 @@ fn execute(a: *Lava, frame: *Frame, cmd: str) {
         "buffers" => choose.show(a, frame, "buffers"),
         "b" or "buffer" => switch_buffer(a, frame, arg),
         "bnext" or "bprevious" => {
-            let n = a.ws.count();
-            let delta = if name == "bnext" { 1usize } else { n - 1usize }
-            a.ws.switch_to((a.ws.index() + delta) % n);
+            a.ws.cycle_buffer(name == "bprevious");
             a.visit();
         },
         "undo" or "redo" => {
@@ -297,6 +342,11 @@ fn execute(a: *Lava, frame: *Frame, cmd: str) {
             a.visit();
         },
         "wincmd" => window(a, arg),
+        "tabonly" => a.ws.tab_only(),
+        "tabmove" => {
+            let i = cli.number(arg).unwrap_or(a.ws.tab_count());
+            a.ws.move_tab(i.min(a.ws.tab_count() - 1usize));
+        },
         "tabclose" => {
             if a.ws.close_tab() {
                 a.visit();
@@ -308,9 +358,27 @@ fn execute(a: *Lava, frame: *Frame, cmd: str) {
             a.ws.next_tab(name == "tabprevious");
             a.visit();
         },
-        "Telescope" => telescope(a, frame, arg),
-        "Dirvish" => choose.show(a, frame, "directory"),
-        "Neotree" => choose.show(a, frame, "tree"),
+        "Telescope" => choose.telescope(a, frame, arg),
+        "Snippets" => choose.show(a, frame, "snippets"),
+        "copen" => choose.reopen_quickfix(a),
+        "cnext" or "cprev" => choose.quickfix_step(a, name == "cprev"),
+        "LspStart"
+        or "LspStop"
+        or "LspInfo"
+        or "LspRestart"
+        or "LspHover"
+        or "LspDefinition"
+        or "LspReferences"
+        or "LspFormat"
+        or "LspComplete"
+        or "LspSymbols"
+        or "LspDiagnostics" => language.execute(a, frame, name),
+        "Dirvish" => choose.dirvish(a, frame, arg),
+        "Neotree" => choose.tree(a, frame, arg),
+        "HarpoonNext" or "HarpoonPrev" => persistence.cycle(a, name == "HarpoonPrev"),
+        "HarpoonClear" => persistence.clear_marks(a),
+        "HarpoonSave" => persistence.export_marks(a, arg),
+        "HarpoonLoad" => persistence.import_marks(a, arg),
         "HarpoonAdd" => persistence.bookmark(a),
         "HarpoonMenu" => choose.show(a, frame, "marks"),
         "HarpoonNav" => {
@@ -332,6 +400,7 @@ fn execute(a: *Lava, frame: *Frame, cmd: str) {
             a.visit();
             a.jump(4usize, 0usize);
         },
+        "TermExec" if arg.is_empty() => minibuffer.begin(a, ':', .initial = "TermExec "),
         "terminal"
         or "terminal-here"
         or "TermInsert"
@@ -344,9 +413,12 @@ fn execute(a: *Lava, frame: *Frame, cmd: str) {
         or "TermNormal"
         or "TermSend" => {
             var input = String.from_str(arg);
+            if name == "terminal-here" and input.is_empty() and a.ws.active().is_file() {
+                input = String.from_str(a.ws.active().path.as_str());
+            }
             if name == "TermSend" and input.is_empty() {
                 let doc = a.ws.active().editing.editor;
-                input = doc.selected();
+                input = a.ws.active().editing.selection_text();
                 if input.is_empty() {
                     input = doc.line(doc.cursor_line()).unwrap_or(String.new());
                 }
@@ -359,12 +431,9 @@ fn execute(a: *Lava, frame: *Frame, cmd: str) {
             a.dashboard.* = true;
             a.choice.* = 0usize;
         },
-        "SessionSave" => {
-            if persistence.save(a) {
-                a.message("Session saved");
-            }
-        },
-        "SessionRestore" => persistence.restore(a, frame),
+        "SessionSave" => persistence.save_command(a, arg),
+        "SessionRestore" => persistence.restore_command(a, frame, arg),
+        "SessionDelete" => persistence.delete(a, arg),
         "colorscheme" => colorscheme(a, frame, arg),
         "ZenMode" => a.session.zen.* = not a.session.zen.*,
         "Aerial" => choose.show(a, frame, "symbols"),
@@ -372,5 +441,54 @@ fn execute(a: *Lava, frame: *Frame, cmd: str) {
         "TodoQuickfix" => choose.show(a, frame, "todos"),
         "Complete" => choose.show(a, frame, "complete"),
         _ => tool(a, line),
+    }
+}
+
+fn emacs(ws: *lava_windows.Workspace, name: str, bank: *lava_edit.RegisterBank) -> bool where requires separated(ws, bank) {
+    ws.active().editing.emacs_command(name, bank)
+}
+
+fn registers(a: *Lava) {
+    var page = String.from_str("Registers\n");
+    for i in 0usize..a.registers.clip_count() {
+        let ch? = a.registers.clip_name(i) else { continue; }
+        let clip = a.registers.register_text(ch);
+        page.push_str(std.fmt.format("\n  {}   {}", ch, clip.as_str()).as_str());
+    }
+    a.ws.scratch("*Registers*", page.as_str());
+    a.visit();
+}
+
+fn yanks(a: *Lava) {
+    var rows = Vec<String>.new();
+    for i in 0usize..a.registers.ring_count() {
+        let clip? = a.registers.ring_text(i) else { continue; }
+        let (first, _) = clip.as_str().split_once("\n").unwrap_or((clip.as_str(), ""));
+        rows.push(std.fmt.format("{}\t{} B", first, clip.len()));
+    }
+    if rows.is_empty() {
+        a.message("Kill ring is empty");
+        return;
+    }
+    a.picker.list("Yanky History", rows);
+    a.panel.* = .yank;
+}
+
+fn yank_input(a: *Lava, e: copper_tui.Event) {
+    let choice = a.picker.handle(e);
+    choice match {
+        .stay => {},
+        .pick(i) => {
+            a.panel.* = .edit;
+            let text? = a.registers.ring_text(i) else { return; }
+            let editing = a.ws.active().editing;
+            editing.editor.insert(text.as_str())! {
+                _ => return a.message("Cannot paste"),
+            }
+            editing.checkpoint();
+            a.registers.copy_text(text.as_str());
+            a.dashboard.* = false;
+        },
+        _ => a.panel.* = .edit,
     }
 }

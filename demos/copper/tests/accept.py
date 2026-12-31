@@ -115,6 +115,63 @@ class Replay(Fixture):
 
 
 class Headless(Fixture):
+    def test_which_key_uses_a_separate_paged_surface(self):
+        sample = self.file('motion', 'one\ntwo\nthree\n')
+        def show(keys, width=100):
+            return headless(self.cwd, keys, sample, cols=width, rows=12)
+        first = show('<Space>', 52)
+        self.assertIn('Which-Key', first)
+        self.assertIn('+buffer', first)
+        self.assertEqual(first.splitlines()[-1].strip(), '')
+        second = show('<Space><Tab>', 52)
+        self.assertNotEqual(first, second)
+        self.assertEqual(first, show('<Space><Tab><S-Tab>', 52))
+        self.assertEqual(first, show('<Space>c<BackSpace>', 52))
+        self.assertNotIn('Which-Key', show('<Space>c<Escape>'))
+        self.assertIn('Emacs', show('<C-x>'))
+        self.assertIn('Ln 1, Col 1', show('Ggg'))
+        self.assertIn('k -> Start an empty buffer', show(':map <lt>Space>fk enew<Return><Space>f'))
+        self.assertIn('Request completions', show('<Space>c'))
+        self.assertNotIn('Request completions', show(':disable lsp<Return><Space>c'))
+
+    def test_minibuffer_sources_and_key_lookup(self):
+        sample = self.file('alpha.fl', 'alpha beta\nALPHA\n')
+        other = self.file('beta.fl', 'beta\n')
+        def show(keys):
+            return headless(self.cwd, keys, sample, other)
+        panel = show(':')
+        count = re.search(r'Completions \(1/(\d+)\)', panel)
+        self.assertGreater(int(count[1]), 150)
+        self.assertGreaterEqual(panel.count('[cmd]') + panel.count('[ex]'), 12)
+        self.assertIn('ToggleTerm', show('<M-x>tog term'))
+        self.assertIn('gd', show(':LspDef'))
+        self.assertIn('live_grep', show(':Telescope '))
+        self.assertRegex(show(':set rnu<Return>:set '), r'relativenumber +Current: true')
+        self.assertIn('[buf]', show('<C-x>b'))
+        self.assertIn('beta.fl', show('<C-x><C-f>bet'))
+        self.assertIn('[hit]', show('/alpha'))
+        self.assertIn('Ln 1, Col 1', show('/alpha<C-s><C-g>'))
+
+    def test_multi_edit_query_and_snippet_fields(self):
+        sample = self.file('word.fl', 'alpha alpha alphabet\n')
+        frame = headless(self.cwd, '<Space>ma', sample)
+        self.assertIn('[2 cursors]', frame)
+        headless(self.cwd, '<Space>ma铜X<Escape>:w<Return>', sample)
+        self.assertEqual(sample.read_text(), '铜X 铜X alphabet\n')
+        keys = ':query-replace<Return>铜X<Return>z<Return>n!:w<Return>'
+        headless(self.cwd, keys, sample)
+        self.assertEqual(sample.read_text(), '铜X z alphabet\n')
+        self.assertIn('Field 2', headless(self.cwd, ':Snippet fn<Return><Tab>', sample))
+
+    def test_tree_toggle_key_and_open_command(self):
+        sample = self.file('first.txt', 'content\n')
+        self.file('neighbour.txt', 'another\n')
+        self.assertIn('neighbour.txt', headless(self.cwd, '<Space>nt', sample))
+        closed = headless(self.cwd, '<Space>nt<Escape><Space>nt', sample)
+        self.assertNotIn('neighbour.txt', closed)
+        opened = headless(self.cwd, ':Neotree<Return><Escape>:Neotree<Return>', sample)
+        self.assertIn('neighbour.txt', opened)
+
     def test_extension_browser(self):
         locate = 'l/workspace_docs<Return>'
         frame = headless(self.cwd, locate + '<Return>')

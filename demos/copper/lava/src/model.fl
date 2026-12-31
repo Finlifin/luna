@@ -23,7 +23,11 @@ enum Panel {
     docs,
     marks,
     undo,
-    tree
+    tree,
+    language,
+    hover,
+    yank,
+    confirm
 }
 
 derive Clone, Copy, Eq for Panel;
@@ -50,6 +54,16 @@ struct Lava {
     mounted_theme: ?usize = null,
     registers: lava_edit.RegisterBank = lava_edit.RegisterBank.new(),
     prompt: Prompt,
+    which: lava_view.WhichKey = lava_view.WhichKey.new(),
+    telescope: choose.Telescope = choose.Telescope.new(),
+    settings: minibuffer.Settings = minibuffer.Settings {},
+    lsp: language.Service = language.Service {},
+    preview: ?usize = null,
+    saved_top: usize = 0usize,
+    saved_left: usize = 0usize,
+    replace_from: String = String.new(),
+    replace_with: String = String.new(),
+    replaced: usize = 0usize,
     prefix: String = String.new(),
     echo: String = String.new(),
     panel: Panel = .edit,
@@ -89,7 +103,7 @@ impl Lava {
             picker: Picker.new(),
             tree: Picker.new(),
             shell: Terminals.new(),
-            prompt: Prompt.new(),
+            prompt: persistence.prompt(persist),
             headless: headless,
             persist: persist,
             theme: State<usize>.new(initial, 1u8),

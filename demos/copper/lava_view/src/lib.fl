@@ -4,6 +4,7 @@ mod syntax;
 mod editor;
 mod dashboard;
 mod tabs_view;
+mod which;
 mod tests;
 
 pub use dashboard.{welcome, welcome_hit, welcome_key}
@@ -11,3 +12,4 @@ pub use editor.{Cursor, gutter, pane}
 
 pub use palette.Palette;
 pub use tabs_view.{tab_at, tabs}
+pub use which.WhichKey;

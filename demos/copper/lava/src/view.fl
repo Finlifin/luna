@@ -23,8 +23,8 @@ fn offset(a: *Lava, id: usize, buffer: usize) -> usize {
 fn editor(a: *Lava, screen: *Screen, p: Palette, pane: Pane) {
     let r = pane.rect;
     return while r.is_empty();
-    let preview = pane.active and a.panel.* == Panel.buffers;
-    let index = if preview { a.picker.selected().unwrap_or(pane.buffer) } else { pane.buffer }
+    let preview = pane.active and (a.panel.* == Panel.buffers or a.preview.*.is_some());
+    let index = if preview { a.preview.*.unwrap_or(a.picker.selected().unwrap_or(pane.buffer)) } else { pane.buffer }
     let slot = offset(a, pane.id, pane.buffer);
     let b? = a.ws.buffer(index) else { return; }
     if pane.active and not preview {
@@ -36,21 +36,57 @@ fn editor(a: *Lava, screen: *Screen, p: Palette, pane: Pane) {
     let v = a.offsets[slot];
     var window = VirtualWindow.new(doc.line_count(), r.h.saturating_sub(1usize), v.top.*);
     window.ref.reveal(pos.line);
+    let bounds = b.editing.limits();
+    if bounds.start() != 0usize {
+        window.first = window.first.max(doc.position_at(bounds.start()).unwrap().line);
+    }
+    if pane.active and not preview {
+        b.editing.page_top.* = window.first;
+    }
     let w = r.w.saturating_sub(lava_view.gutter(doc)).max(1usize);
     let left = v.left.*.min(pos.column).max((pos.column + 1usize).saturating_sub(w));
     if not preview {
         v.top.* = window.first;
         v.left.* = left;
     }
-    let search = a.panel.* == Panel.prompt and a.marker.* != ':';
+    let search = a.panel.* == Panel.prompt and (a.marker.* == '/' or a.marker.* == '?');
     let query = if search { a.prompt.value() } else { a.query.as_str() }
     let mode = if a.panel.* == Panel.prompt { "COMMAND" } else { b.editing.label() }
-    lava_view.pane(screen, r, p, doc, b.path.as_str(), mode, pane.active, window.first, left, .query = query, .view_cursor = cursor);
+    let selections = if pane.active { b.snippets.selections(doc) } else { null }
+    var extra = String.new();
+    if b.editing.recording() is reg? do {
+        extra = std.fmt.format("[REC @{}] ", reg);
+    }
+    if selections is ranges? do {
+        extra.push_str(std.fmt.format("[{} cursors] ", ranges.len()).as_str());
+    }
+    if a.lsp.running.* and b.is_file() {
+        extra.push_str(if a.lsp.waiting.* { "[LSP …]" } else { "[LSP]" });
+    }
+    lava_view
+        .pane(
+            screen,
+            r,
+            p,
+            doc,
+            b.path.as_str(),
+            mode,
+            pane.active,
+            window.first,
+            left,
+            .query = query,
+            .ranges = selections,
+            .extra = extra.as_str(),
+            .view_cursor = cursor,
+            .narrowed = bounds,
+            .relative_numbers = a.settings.relative.*,
+            .indent_guides = a.settings.guides.*,
+        );
 }
 
 fn bar(a: *Lava, screen: *Screen, p: Palette, r: Rect) {
     let tabs = a.ws.tab_count() > 1usize;
-    var names = if tabs { a.ws.tab_names() } else { a.ws.names() }
+    var names = if tabs { a.ws.tab_names() } else { a.ws.titles() }
     let index = if tabs { a.ws.tab_index() } else { a.ws.index() }
     lava_view.tabs(screen, r, p, names.ref, index);
 }
@@ -92,8 +128,17 @@ fn paint(a: *Lava, frame: *Frame, screen: *Screen) {
     if a.tree_open.* {
         a.tree.draw(screen, Rect.new(0usize, head, side, rect.h), p.ui());
     }
-    if a.dashboard.* and a.panel.* != Panel.buffers {
-        lava_view.welcome(screen, rect, p, .workspace = a.root.as_str(), .recent = a.session.recent, .selected = a.choice.*);
+    if a.dashboard.* and a.preview.*.is_none() and a.panel.* != Panel.buffers {
+        lava_view
+            .welcome(
+                screen,
+                rect,
+                p,
+                .workspace = a.root.as_str(),
+                .recent = a.session.recent,
+                .selected = a.choice.*,
+                .extensions = a.registry.active_count(),
+            );
     } else {
         screen.fill(rect, p.panel);
         a.panes.* = a.ws.layout(rect);
@@ -102,7 +147,12 @@ fn paint(a: *Lava, frame: *Frame, screen: *Screen) {
         }
     }
     a.panel.* match {
-        .edit or .tree => {},
+        .edit or .tree or .confirm => {
+            if not a.prefix.is_empty() {
+                a.which.draw(screen, body, p);
+            }
+        },
+        .hover => lsp_view.draw(a, screen, body, p),
         .prompt => a.prompt.draw(screen, area, p.ui()),
         _ => {
             let t = frame.clock.progress(frame.now.*);
@@ -122,7 +172,7 @@ fn mouse(a: *Lava, e: Event, gesture: *Gesture) -> bool {
     }
     if e.key == Key.click and a.tabbar.*.contains(e.x, e.y) {
         let tabs = a.ws.tab_count() > 1usize;
-        var names = if tabs { a.ws.tab_names() } else { a.ws.names() }
+        var names = if tabs { a.ws.tab_names() } else { a.ws.titles() }
         let index = if tabs { a.ws.tab_index() } else { a.ws.index() }
         if lava_view.tab_at(a.tabbar.*, names.ref, index, e.x) is i? do {
             if tabs {

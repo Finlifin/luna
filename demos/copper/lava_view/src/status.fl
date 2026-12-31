@@ -22,7 +22,7 @@ fn status(
 ) {
     return while rect.is_empty();
     let bar = if active { p.status } else { p.gutter }
-    let mode_style = if active { Style { fg: p.base.bg, bg: p.mode_color(mode), bold: true } } else { p.gutter }
+    let mode_style = if active { Style { fg: p.base.bg, bg: p.mode_color(mode), bold: true } } else { Style.new(p.base.fg, p.border.fg) }
     let dash = path == "*Dashboard*";
     let name = if path.is_empty() { "[No Name]" } else { basename(path) }
     let lang = if dash { "dashboard" } else { language(path) }
@@ -31,7 +31,7 @@ fn status(
         dirty => " [+]",
         else => "",
     }
-    let badge = std.fmt.format(" {} ", mode);
+    let badge = std.fmt.format(" {} ", if active { mode } else { "WIN" });
     let file = std.fmt.format(" {}", name);
     let fixed = width(badge.as_str()) + width(flag);
     let room = rect.w.saturating_sub(fixed);
@@ -45,13 +45,13 @@ fn status(
     let detail = if room > 60usize { std.fmt.format(" UTF-8 | {} | {} ", encoding, lang) } else { String.new() }
     let available = room.saturating_sub(width(location.as_str()) + width(detail.as_str()));
     let file_span = width(file.as_str()).min(available);
-    let info = if extra.is_empty() { String.new() } else { std.fmt.format("  {}", extra) }
+    let info = if extra.is_empty() or not active { String.new() } else { std.fmt.format("  {}", extra) }
     let weak = Style.new(p.muted.fg, bar.bg);
     let tree = hbox {
         style: bar,
         label { badge.as_str(), style: mode_style },
         label { file.as_str(), style: bar, width: file_span },
-        label { flag, style: Style.new(p.replace_mode, bar.bg) },
+        label { flag, style: Style.new(if dirty { p.typename } else { p.replace_mode }, bar.bg) },
         label { info.as_str(), style: Style.new(p.typename, bar.bg), width: available - file_span },
         label { detail.as_str(), style: weak },
         label { location.as_str(), style: weak },

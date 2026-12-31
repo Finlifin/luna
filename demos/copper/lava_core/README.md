@@ -35,6 +35,8 @@ The compiler specializes the installer for the plugin types and their transitive
 - `r.command` links a Flurry function that receives the argument tail and produces an Ex command. The returned command goes through normal alias, recursion and activation checks.
 - `r.host` declares a command implemented directly by the editor. It accepts the same metadata as `r.command` without the handler. Add the matching action to the host dispatcher.
 - `r.bind` assigns one or more whitespace-separated chords to a command with optional arguments. The plugin owns these bindings and its help entries.
+- `r.group("<Space>f", "file")` labels a prefix in the key guide. Each group can contain commands and deeper groups. A group only appears when it has visible bindings.
+- `r.option("smartcase", "Match case when the pattern contains uppercase letters")` adds a host setting to prompt completion and help. The host applies the value.
 
 The [compiled plugin test](src/tests.fl) exercises dependencies, command execution, help, shadowed shortcuts, activation and rejection paths. No script interpreter or runtime extension loader is required.
 
@@ -44,6 +46,7 @@ The [compiled plugin test](src/tests.fl) exercises dependencies, command executi
 
 ```text
 command Guide edit docs/index.md
+group <Space>f project files
 map <Space>fG Guide
 map <Space>ff Telescope live_grep
 unmap <Space>go
@@ -57,3 +60,11 @@ Use compact Lava chord notation without spaces between keys. An exact binding sh
 `enable` activates transitive dependencies in registration order. `disable` rejects removal when an active extension still depends on the provider. Disabled providers disappear from lookup and completion. Their records remain available to `extensions()` and `help(topic)` for inspection and reactivation.
 
 Use `lookup(keys)` followed by `expand(command)` before dispatch. The latter returns a typed error for a disabled or recursive action and preserves unregistered text for the host's Ex parser. `resolve(command)` returns an empty string on either failure. `commands()` and `bindings()` return rows with a tab between the primary item and annotation. `prefix(keys)` and `hints(keys)` describe the next possible keystrokes.
+
+## Live key guide and prompt metadata
+
+Press Space in Normal mode for leader groups, Ctrl-W for windows, Ctrl-X for Emacs commands or Ctrl-H for help. The guide lists groups first, then commands. Each group shows the number of reachable bindings below it. Use `:help SPC f` for the file group, `:help C-x C-f` for the minibuffer file command, `:help <Space>ff` for the Telescope picker, or `:help set` for editor options.
+
+`Kernel.which(prefix)` returns an owned snapshot of the next keystrokes. Each `KeyHint` contains the next `key`, display `label`, target `command`, a `group` flag and a leaf `count`. `Kernel.group(prefix)` returns the title of a named group. Query again after activation or mapping changes. A modifier token such as `<C-h>` is one key, so `<C-w><` and `<C-w><C-h>` can coexist.
+
+`Kernel.completions()` emits five tab-separated fields per row in the order name, annotated summary, kind, owner and canonical target. The kinds are `cmd`, `alias`, `key`, `option` and `ext`. Alias targets give the canonical command name. Key targets retain any preset arguments. Disabled extensions remain available as `ext` rows for `:enable`. Neither completion nor `Kernel.describe(command)` executes a plugin handler.

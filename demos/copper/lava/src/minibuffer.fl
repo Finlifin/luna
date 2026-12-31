@@ -1,0 +1,452 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_tui.{Event, Frame, Key, Rect}
+use lava_view.Palette;
+use model.{Lava, Panel}
+use std.prelude.*;
+
+struct Settings {
+    relative: bool = false,
+    guides: bool = true,
+    ignore_case: bool = true,
+    smart_case: bool = true,
+}
+
+impl Settings {
+    fn option(*self, name: str) -> &self ?*bool {
+        name match {
+            "rnu" or "relativenumber" => self.relative,
+            "indentguides" or "indent_guides" => self.guides,
+            "ic" or "ignorecase" => self.ignore_case,
+            "scs" or "smartcase" => self.smart_case,
+            _ => null,
+        }
+    }
+
+    fn completions(*self) -> Vec<String> {
+        var result = Vec<String>.new();
+        for name in ["relativenumber", "indentguides", "ignorecase", "smartcase"] {
+            result.push(std.fmt.format("{}\t{}", name, self.option(name).unwrap().*));
+        }
+        result
+    }
+}
+
+fn set_option(a: *Lava, arg: str) {
+    if arg.is_empty() or arg == "all" {
+        a.echo.* =
+            std
+                .fmt
+                .format(
+                    "relativenumber={} indentguides={} ignorecase={} smartcase={}",
+                    a.settings.relative.*,
+                    a.settings.guides.*,
+                    a.settings.ignore_case.*,
+                    a.settings.smart_case.*,
+                );
+        return;
+    }
+    for token in arg.split_ascii_whitespace() {
+        let bare = token.strip_suffix("!").unwrap_or(token.strip_suffix("?").unwrap_or(token));
+        let name = bare.strip_prefix("no").unwrap_or(bare.strip_prefix("inv").unwrap_or(bare));
+        let value? = a.settings.option(name) else {
+            a.echo.* = std.fmt.format("Unknown option {}", token);
+            return;
+        }
+        if not token.ends_with("?") {
+            value.* = if token.ends_with("!") or token.starts_with("inv") { not value.* } else { not token.starts_with("no") }
+        }
+        a.echo.* = std.fmt.format("{}={}", name, value.*);
+    }
+}
+
+fn buffers(a: *Lava) -> Vec<String> {
+    var rows = Vec<String>.new();
+    var order = Vec<usize>.new();
+    -- A smaller index wins ties in the prompt's ranking. Prioritize recent
+    -- files without changing the workspace order or recording a visit.
+    for j in 0usize..a.session.recent.len() {
+        for i in 0usize..a.ws.count() {
+            let buf = a.ws.buffer(i).unwrap();
+            if buf.is_file() and buf.path.equals_str(a.session.recent[j].as_str()) {
+                order.push(i);
+                break;
+            }
+        }
+    }
+    let recent = order.len();
+    for i in 0usize..a.ws.count() {
+        var seen = false;
+        for j in 0usize..recent {
+            if order[j].* == i {
+                seen = true;
+                break;
+            }
+        }
+        if not seen {
+            order.push(i);
+        }
+    }
+    for j in 0usize..order.len() {
+        let buf = a.ws.buffer(order[j].*).unwrap();
+        let name = buf.name();
+        -- Keep tabs reserved for the separator before display-only metadata.
+        continue while name.contains("\t") or name.contains("\n") or name.contains("\r");
+        let dirty = if buf.editing.editor.dirty() { "+" } else { "-" }
+        let kind = std.path.Path.new(name.as_str()).extension().unwrap_or("text");
+        let badge = if j < recent { " [recent]" } else { "" }
+        rows.push(std.fmt.format("{}\t{} {}  {} lines{}", name.as_str(), dirty, kind, buf.editing.editor.line_count(), badge));
+    }
+    rows
+}
+
+fn themes(a: *Lava) -> Vec<String> {
+    var rows = Vec<String>.new();
+    for i in 0usize..8usize {
+        let note = if a.theme.read() == i { "Current" } else { "" }
+        rows.push(std.fmt.format("{}\t{}", Palette.at(i).name(), note));
+    }
+    rows
+}
+
+fn searching(marker: char) -> bool = marker == '/' or marker == '?';
+
+fn begin(a: *Lava, marker: char, .initial: str = "") {
+    a.saved.* = a.ws.active().editing.editor.selection();
+    a.saved_top.* = 0usize;
+    a.saved_left.* = 0usize;
+    for i in 0usize..a.offsets.len() {
+        let v = a.offsets[i];
+        if v.id.* == a.ws.pane_id() and v.buffer.* == a.ws.index() {
+            a.saved_top.* = v.top.*;
+            a.saved_left.* = v.left.*;
+            break;
+        }
+    }
+    a.preview.* = null;
+    a.panel.* = Panel.prompt;
+    a.marker.* = marker;
+    a.echo.clear();
+    if marker == 'r' {
+        a.replaced.* = 0usize;
+        a.replace_from.clear();
+        a.replace_with.clear();
+    }
+    if marker == ':' {
+        var recent = Vec<String>.new();
+        for i in 0usize..a.session.recent.len() {
+            recent.push(String.from_str(a.session.recent[i].as_str()));
+        }
+        a
+            .prompt
+            .start(
+                marker,
+                initial,
+                a.registry.completions(),
+                a.root.as_str(),
+                .buffers = buffers(a),
+                .themes = themes(a),
+                .recent = recent,
+                .options = a.settings.completions(),
+                .ignore_case = a.settings.ignore_case.*,
+                .smart_case = a.settings.smart_case.*,
+            );
+    } else if marker == 'x' {
+        a
+            .prompt
+            .start(
+                marker,
+                initial,
+                a.registry.completions(),
+                a.root.as_str(),
+                .ignore_case = a.settings.ignore_case.*,
+                .smart_case = a.settings.smart_case.*,
+            );
+    } else {
+        -- Materialize a document snapshot only for incremental search.
+        let source = if searching(marker) { a.ws.active().editing.editor.contents() } else { String.new() }
+        a
+            .prompt
+            .start(
+                marker,
+                initial,
+                Vec<String>.new(),
+                a.root.as_str(),
+                .source = source,
+                .origin = a.saved.caret.*,
+                .ignore_case = a.settings.ignore_case.*,
+                .smart_case = a.settings.smart_case.*,
+            );
+    }
+}
+
+-- Start afresh at the same point on each edit, including horizontal scroll.
+fn restore_origin(a: *Lava) {
+    let _ = a.ws.active().editing.editor.select(a.saved.anchor.*, a.saved.caret.*);
+    for i in 0usize..a.offsets.len() {
+        let v = a.offsets[i];
+        if v.id.* == a.ws.pane_id() and v.buffer.* == a.ws.index() {
+            v.top.* = a.saved_top.*;
+            v.left.* = a.saved_left.*;
+            break;
+        }
+    }
+}
+
+fn preview(a: *Lava, frame: *Frame) {
+    if searching(a.marker.*) {
+        let query = a.prompt.value();
+        return while query.is_empty();
+        let editing = a.ws.active().editing;
+        if a.prompt.match_offset() is at? do {
+            let area = editing.limits();
+            if at >= area.start() and at + query.len() <= area.end() {
+                let _ = editing.editor.move_to(at, false);
+                return;
+            }
+        }
+        let _ = editing.preview_search(query, a.marker.* == '?', .ignore_case = a.settings.ignore_case.*, .smart_case = a.settings.smart_case.*);
+        return;
+    }
+    return while a.marker.* != ':';
+    let (verb, arg)? = a.prompt.preview().split_once(" ") else { return; }
+    verb match {
+        "b" or "buffer" => {
+            for i in 0usize..a.ws.count() {
+                if a.ws.buffer(i).unwrap().name().equals_str(arg) {
+                    a.preview.* = i;
+                    return;
+                }
+            }
+        },
+        "colorscheme" or "theme" or "colo" => {
+            for i in 0usize..8usize {
+                if Palette.at(i).name() == arg {
+                    a.recolor(i, frame);
+                    return;
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn ask(a: *Lava, from: usize, .interactive: bool = true) -> bool {
+    if
+        not a
+            .ws
+            .active()
+            .editing
+            .query_match(a.replace_from.as_str(), from, .ignore_case = a.settings.ignore_case.*, .smart_case = a.settings.smart_case.*)
+    {
+        return false;
+    }
+    return true while not interactive;
+    a.panel.* = Panel.confirm;
+    a.echo.* = std.fmt.format("Replace {} with {}?  y yes   n skip   ! all   q quit", a.replace_from.as_str(), a.replace_with.as_str());
+    true
+}
+
+fn finish(a: *Lava) {
+    a.panel.* = Panel.edit;
+    a.ws.active().editing.checkpoint();
+    a.echo.* = std.fmt.format("Replaced {} matches", a.replaced.*);
+}
+
+fn confirm(a: *Lava, e: Event) {
+    let all = e.is_char('!');
+    let skip = e.is_char('n');
+    if e.is_char('q') or e.key == Key.escape or e.control('g') or e.control('c') {
+        let doc = a.ws.active().editing.editor;
+        let _ = doc.move_to(doc.selection().start(), false);
+        finish(a);
+        return;
+    }
+    if not all and not skip and not e.is_char('y') {
+        a.message("Press y to replace, n to skip, ! for all or q to quit");
+        return;
+    }
+    -- Never search inside the replacement, even if it contains the query.
+    -- Deletions resume at the same byte offset in the shortened document.
+    while true {
+        let editing = a.ws.active().editing;
+        let next = if skip {
+            let end = editing.editor.selection().end();
+            let _ = editing.editor.move_to(end, false);
+            end
+        } else {
+            let after = editing.replace_match(a.replace_with.as_str());
+            a.replaced.* += 1usize;
+            after
+        }
+        if not ask(a, next, .interactive = not all) {
+            finish(a);
+            return;
+        }
+        return while not all;
+    }
+}
+
+fn submit(a: *Lava, frame: *Frame, text: String) {
+    a.panel.* = Panel.edit;
+    persistence.record_history(a);
+    a.marker.* match {
+        '/' or '?' => {
+            if not text.is_empty() {
+                a.query.* = text;
+            } else if a.query.is_empty() {
+                var history = a.prompt.history_entries(true);
+                let previous? = history.pop() else {
+                    a.message("No previous search");
+                    return;
+                }
+                a.query.* = previous;
+            }
+            a.ws.remember();
+            if
+                not a
+                    .ws
+                    .active()
+                    .editing
+                    .search(
+                        a.query.as_str(),
+                        a.marker.* == '?',
+                        .ignore_case = a.settings.ignore_case.*,
+                        .smart_case = a.settings.smart_case.*,
+                        .selected = a.prompt.match_offset(),
+                    )
+            {
+                a.message("Pattern not found");
+            }
+        },
+        'r' => {
+            if text.is_empty() {
+                a.message("Enter a nonempty search pattern");
+                return;
+            }
+            a.replace_from.* = text;
+            begin(a, 'R');
+        },
+        'R' => {
+            a.replace_with.* = text;
+            a.ws.active().editing.checkpoint();
+            if not ask(a, a.saved.caret.*) {
+                a.message("Pattern not found");
+            }
+        },
+        _ => commands.execute(a, frame, text.as_str()),
+    }
+}
+
+fn input(a: *Lava, frame: *Frame, e: Event) {
+    if a.panel.* == Panel.confirm {
+        confirm(a, e);
+        return;
+    }
+    if searching(a.marker.*) {
+        restore_origin(a);
+    } else if a.marker.* == ':' {
+        a.preview.* = null;
+        a.recolor(a.session.theme.* % 8usize, frame);
+    }
+    let area = a.shell.available(Rect.new(0usize, 0usize, frame.width.*, frame.height.*));
+    a.prompt.handle(e, .area = area) match {
+        .stay => preview(a, frame),
+        .cancel => a.panel.* = Panel.edit,
+        .submit(text) => submit(a, frame, text),
+    }
+}
+
+fn type_keys(a: *Lava, frame: *Frame, notation: str)
+where
+    requires separated(a, frame),
+{
+    let events = copper_tui.keys(notation);
+    for i in 0usize..events.len() {
+        input(a, frame, events[i].*);
+    }
+}
+
+test settings_aliases_and_status {
+    var a = Lava.new(".", true, false);
+    assert(a.settings.ignore_case and a.settings.smart_case and a.settings.guides and not a.settings.relative);
+    set_option(a.ref, "rnu noindentguides noic scs!");
+    assert(a.settings.relative and not a.settings.guides and not a.settings.ignore_case and not a.settings.smart_case);
+    set_option(a.ref, "relativenumber?");
+    assert(a.settings.relative and a.echo.equals_str("relativenumber=true"));
+    set_option(a.ref, "nornu indent_guides ignorecase smartcase");
+    assert(not a.settings.relative and a.settings.guides and a.settings.ignore_case and a.settings.smart_case);
+}
+
+test search_preview_cancel_and_explicit_hit {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(80usize, 20usize);
+    a.ws.scratch("test", "a One b one c");
+    a.offsets.push(model.Offset { id: a.ws.pane_id(), buffer: a.ws.index(), top: 3usize, left: 7usize });
+    begin(a.ref, '/');
+    type_keys(a.ref, frame.ref, "one");
+    assert(a.ws.active().editing.editor.selection().caret == 2usize);
+    a.offsets[0].top.* = 13usize;
+    a.offsets[0].left.* = 11usize;
+    type_keys(a.ref, frame.ref, "<C-g>");
+    assert(a.ws.active().editing.editor.selection().caret == 0usize and a.query.is_empty());
+    assert(a.offsets[0].top.* == 3usize and a.offsets[0].left.* == 7usize);
+    begin(a.ref, '/');
+    type_keys(a.ref, frame.ref, "one<C-s><Enter>");
+    assert(a.ws.active().editing.editor.selection().caret == 8usize and a.query.equals_str("one"));
+    assert(a.ws.jump_back() and a.ws.active().editing.editor.selection().caret == 0usize);
+}
+
+test consult_cancel_restores_theme_and_buffer {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(80usize, 20usize);
+    a.ws.scratch("alpha", "");
+    let alpha = a.ws.index();
+    a.ws.scratch("beta", "");
+    let beta = a.ws.index();
+    begin(a.ref, ':', .initial = "b alp");
+    type_keys(a.ref, frame.ref, "<Tab>");
+    assert(a.preview == alpha and a.ws.index() == beta);
+    type_keys(a.ref, frame.ref, "<Esc>");
+    assert(a.preview == null and a.ws.index() == beta);
+    begin(a.ref, ':', .initial = "colorscheme tokyo");
+    type_keys(a.ref, frame.ref, "<Tab>");
+    assert(a.theme.read() == 1usize and a.session.theme == 0usize);
+    type_keys(a.ref, frame.ref, "<C-g>");
+    assert(a.theme.read() == 0usize and a.panel == Panel.edit);
+}
+
+test query_replace_skip_accept_all_and_quit {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(80usize, 20usize);
+    a.ws.scratch("test", "aaa");
+    begin(a.ref, 'r');
+    type_keys(a.ref, frame.ref, "a<Enter>aa<Enter>?");
+    assert(a.panel == Panel.confirm and a.echo.contains("skip"));
+    type_keys(a.ref, frame.ref, "ny!");
+    assert(a.panel == Panel.edit and a.replaced == 2usize);
+    assert(a.ws.active().editing.editor.contents().equals_str("aaaaa"));
+    assert(a.ws.active().editing.history_count() == 2usize);
+    let _ = a.ws.active().editing.editor.move_to(0usize, false);
+    begin(a.ref, 'r');
+    type_keys(a.ref, frame.ref, "a<Enter><Enter>yq");
+    assert(a.panel == Panel.edit and a.replaced == 1usize);
+    assert(a.ws.active().editing.editor.contents().equals_str("aaaa"));
+}
+
+test extended_command_and_consult_commit {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(80usize, 20usize);
+    begin(a.ref, 'x');
+    type_keys(a.ref, frame.ref, "ZenMode<Enter>");
+    assert(a.session.zen and a.panel == Panel.edit);
+    begin(a.ref, ':');
+    type_keys(a.ref, frame.ref, "colorscheme tokyo<Tab><Enter>");
+    assert(a.session.theme == 1usize and a.theme.read() == 1usize);
+    a.ws.scratch("alpha", "first");
+    let first = a.ws.index();
+    a.ws.scratch("beta", "second");
+    begin(a.ref, ':');
+    type_keys(a.ref, frame.ref, "b alp<Tab><Enter>");
+    assert(a.preview == null and a.ws.index() == first and a.panel == Panel.edit);
+}

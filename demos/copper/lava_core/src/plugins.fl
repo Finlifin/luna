@@ -1,5 +1,5 @@
 use meta;
-use registry.{Action, Kernel, RegistryErr, valid}
+use registry.{Action, Kernel, RegistryErr, Setting, valid}
 use std.prelude.*;
 
 -- The compiler specializes installation for the selected types and their
@@ -21,7 +21,35 @@ pub struct Registrar {
 
 impl Registrar {
     pub spec fn changes(*self) -> MemoryEffect =
-        read(self) and modify(self.kernel.*) and kill(self.kernel.*.entries.buffer(), self.kernel.*.bindings_by_owner.buffer()) and heap_effect();
+        read(self) and modify(self.kernel.*)
+            and kill(
+                self.kernel.*.settings.buffer(),
+                self.kernel.*.groups.buffer(),
+                self.kernel.*.entries.buffer(),
+                self.kernel.*.bindings_by_owner.buffer(),
+            )
+            and heap_effect();
+
+    pub fn option(*self, name: str, summary: str) -> !RegistryErr void
+    where
+        outcomes self.changes() and read(name, summary)
+    {
+        return error RegistryErr.InvalidName while not valid(name);
+        return error RegistryErr.Incomplete while summary.trim_ascii().is_empty();
+        let k = self.kernel.*;
+        for i in 0usize..k.settings.len() {
+            return error RegistryErr.Duplicate while k.settings[i].name.equals_str(name);
+        }
+        k.settings.push(Setting { owner: self.owner.*, name: String.from_str(name), summary: String.from_str(summary) });
+    }
+
+    pub fn group(*self, keys: str, label: str) -> !RegistryErr void
+    where
+        outcomes self.changes() and read(keys, label)
+    {
+        let k = self.kernel.*;
+        k.define_group(k.modules[self.owner.*].name.as_str(), keys, label)!
+    }
 
     pub fn command(*self, name: str, summary: str, handler: fn(String) -> String, .aliases: str = "", .keys: str = "") -> !RegistryErr void
     where
@@ -40,7 +68,11 @@ impl Registrar {
     fn declare(*self, name: str, summary: str, action: Action, aliases: str, keys: str) -> !RegistryErr void {
         let k = self.kernel.*;
         if name.split_once(" ") is (head, tail)? do {
-            return error RegistryErr.InvalidName while not valid(head) or not valid(tail);
+            -- Subcommands may use one punctuation key (e.g. wincmd =).
+            return error RegistryErr.InvalidName while not valid(head) or tail.is_empty();
+            for c in tail.chars() {
+                return error RegistryErr.InvalidName while c.is_whitespace();
+            }
         } else {
             return error RegistryErr.InvalidName while not valid(name);
         }

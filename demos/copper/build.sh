@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $# -gt 0 && $1 != test ]]; then
-    echo "Usage: $0 [test [--reference /path/to/lava]]" >&2
+if [[ $# -gt 0 && $1 != test && $1 != stress && $1 != lsp ]]; then
+    echo "Usage: $0 [test [--reference /path/to/lava] | stress [--scale smoke|regular|soak] | lsp [--stress N]]" >&2
     exit 2
 fi
 if [[ -n ${STAGE1:-} ]]; then STAGE1=$(realpath "$STAGE1"); fi
@@ -30,7 +30,13 @@ compile() {
 }
 
 compile build demos/copper/lava -o "$out/lava"
-if [[ ${1:-} == test ]]; then
+if [[ ${1:-} == stress ]]; then
+    shift
+    exec python3 -B demos/copper/tests/stress.py --bin "$out/lava" "$@"
+elif [[ ${1:-} == lsp ]]; then
+    shift
+    exec python3 -B demos/copper/tests/lsp.py --bin "$out/lava" --stage1 "$STAGE1" "$@"
+elif [[ ${1:-} == test ]]; then
     shift
     for package in packages/{silver_editor,copper_input,copper_host,copper_surface,copper_runtime,copper_runtime/async,copper_ui,copper_tui,copper_pty} demos/copper/lava*; do
         compile test "$package"

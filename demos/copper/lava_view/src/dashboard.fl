@@ -88,7 +88,7 @@ fn entry(index: usize, selected: usize, name: str, hint: str, p: Palette, cols: 
     }
 }
 
-fn heading(row: usize, n: usize, workspace: str, p: Palette) -> UiNode {
+fn heading(row: usize, n: usize, workspace: str, extensions: ?usize, p: Palette) -> UiNode {
     if row + 1usize == n {
         return label { "Quick Actions:", style: p.focus }
     }
@@ -99,7 +99,10 @@ fn heading(row: usize, n: usize, workspace: str, p: Palette) -> UiNode {
         1usize..=6usize => label { logo(row - 1usize), style: p.accent },
         7usize => label { "Interactive Editor  /  Copper TUI", style: p.muted },
         9usize => {
-            let path = std.fmt.format("Workspace: {}", workspace);
+            let path = extensions match {
+                count? => std.fmt.format("Loaded {} extensions   |   Workspace: {}", count, workspace),
+                null => std.fmt.format("Workspace: {}", workspace),
+            }
             label { path.as_str(), style: p.base }
         },
         10usize => label { "──────────────────────────────────────────────────────────", style: p.border },
@@ -113,6 +116,7 @@ pub fn welcome(
     p: Palette,
     .recent: ?*Vec<String> = null,
     .workspace: str = ".",
+    .extensions: ?usize = null,
     .selected: usize = 0usize,
 )
 where
@@ -132,7 +136,7 @@ where
     var items = UiChildren.new();
     for row in view.first..last {
         if row < header {
-            items.push(heading(row, header, workspace, p));
+            items.push(heading(row, header, workspace, extensions, p));
             continue;
         }
         let i = row - header;

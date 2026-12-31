@@ -9,6 +9,9 @@ mod persistence;
 mod controller;
 mod view;
 mod terminals;
+mod language;
+mod lsp_view;
+mod minibuffer;
 
 use cli.Options;
 use model.Lava;
@@ -64,7 +67,8 @@ fn launch(opts: *Options) -> i32 {
         app.ws.switch_to(0usize);
     }
     if opts.headless.* {
-        var screen = copper_tui.replay(app.ref, opts.keys.as_str(), opts.cols.*, opts.rows.*);
+        var screen = copper_tui.replay(app.ref, opts.keys.as_str(), opts.cols.*, opts.rows.*, .batched = true);
+        language.stop(app.ref);
         let text = if opts.ansi.* { screen.ref.ansi(null) } else { screen.ref.plain() }
         if opts.dump.is_empty() or opts.dump.equals_str("-") {
             return print_text(text.as_str());
@@ -74,10 +78,11 @@ fn launch(opts: *Options) -> i32 {
         }
         return 0i32;
     }
-    copper_tui.run(app.ref, .initial = opts.keys.as_str())! {
+    copper_tui.run(app.ref, .initial = opts.keys.as_str(), .batched = true)! {
         _ => return report("Terminal unavailable. Use --headless for replay."),
     }
-    if app.persist and not persistence.save(app.ref) {
+    language.stop(app.ref);
+    if app.persist and not persistence.autosave(app.ref) {
         return report(app.echo.as_str());
     }
     0i32

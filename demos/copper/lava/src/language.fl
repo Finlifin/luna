@@ -1,0 +1,340 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_tui.Frame;
+use lava_lsp.protocol.{Item, Operation, Reply, byte_at, file_uri, position_at}
+use lava_lsp.{Client, ClientErr}
+use model.{Lava, Panel}
+use std.prelude.*;
+
+struct Service {
+    client: ?Client = null,
+    program: String = String.new(),
+    path: String = String.new(),
+    revision: u64 = 0u64,
+    caret: usize = 0usize,
+    op: Operation = .initialize,
+    waiting: bool = false,
+    diagnostics_since: ?std.time.Instant = null,
+    running: bool = false,
+    items: Vec<Item> = Vec<Item>.new(),
+    hover: String = String.new(),
+    top: usize = 0usize,
+}
+
+fn env(key: str) -> String =
+    std.env.env_var(key)! {
+        _ => String.new(),
+    }
+
+fn launch(a: *Lava) -> !ClientErr Client {
+    var program = env("LAVA_LSP_SERVER");
+    var args = Vec<String>.new();
+    if program.is_empty() {
+        program = env("LAVA_STAGE1");
+        let home = env("HOME");
+        if program.is_empty() {
+            program = std.path.join_paths(home.as_str(), ".vscode/flurry/stage1").into_string();
+        }
+        var library = env("LAVA_SYSROOT");
+        if library.is_empty() {
+            library = std.path.join_paths(home.as_str(), "luna/library").into_string();
+        }
+        args.push(String.from_str("serve"));
+        args.push(String.from_str("lsp"));
+        args.push(String.from_str("--stdio"));
+        args.push(String.from_str("--sysroot"));
+        args.push(library);
+        args.push(String.from_str("-j"));
+        args.push(String.from_str("4"));
+    }
+    a.lsp.program.* = program;
+    Client.start(a.lsp.program.as_str(), args.ref, a.root.as_str())
+}
+
+fn stop(a: *Lava) {
+    a.lsp.waiting.* = false;
+    a.lsp.running.* = false;
+    var c? = a.lsp.client.take() else { return; }
+    c.ref.stop()! {
+        e => a.echo.* = std.fmt.format("LSP: {}", e.message()),
+    }
+}
+
+fn language_id(path: str) -> str {
+    when {
+        path.ends_with(".fl") => "flurry",
+        path.ends_with(".rs") => "rust",
+        path.ends_with(".py") => "python",
+        path.ends_with(".js") => "javascript",
+        path.ends_with(".ts") => "typescript",
+        path.ends_with(".c") => "c",
+        path.ends_with(".cpp") => "cpp",
+        path.ends_with(".go") => "go",
+        else => "plaintext",
+    }
+}
+
+fn failed(a: *Lava, e: ClientErr) {
+    a.lsp.running.* = false;
+    a.lsp.waiting.* = false;
+    a.echo.* = std.fmt.format("LSP: {}", e.message());
+}
+
+-- Lava treats the last newline as a file terminator, outside the rope.
+-- Language servers see the complete document, normalized to LF.
+fn source_text(doc: *silver_editor.Editor) -> String {
+    var source = doc.contents();
+    source.push_char('\n');
+    source
+}
+
+fn saved(a: *Lava) {
+    var c? = a.lsp.client.take() else { return; }
+    let buf = a.ws.active();
+    let path = buf.path.as_str();
+    if c.ready and buf.is_file() {
+        let uri = file_uri(path);
+        c.ref.sync(uri.as_str(), language_id(path), source_text(buf.editing.editor))! {
+            e => return failed(a, e),
+        }
+        c.ref.saved(uri.as_str())! {
+            e => return failed(a, e),
+        }
+    }
+    a.lsp.client.* = c;
+}
+
+-- Keep live, attached documents current after a burst of typing. Queries
+-- always synchronize immediately, independent of this timer.
+fn changed(a: *Lava) {
+    return while not a.lsp.running.*;
+    let buf = a.ws.active();
+    return while not buf.is_file() or not buf.path.equals_str(a.lsp.path.as_str());
+    var c? = a.lsp.client.take() else { return; }
+    if c.ready {
+        let buf = a.ws.active();
+        let uri = file_uri(buf.path.as_str());
+        c.ref.sync(uri.as_str(), language_id(buf.path.as_str()), source_text(buf.editing.editor))! {
+            e => return failed(a, e),
+        }
+        if not c.busy() {
+            let _ = c.ref.poll(0usize)! {
+                e => return failed(a, e),
+            }
+        }
+    }
+    a.lsp.client.* = c;
+}
+
+fn closed(a: *Lava, path: str) {
+    var c? = a.lsp.client.take() else { return; }
+    let uri = file_uri(path);
+    c.ref.close(uri.as_str())! {
+        e => return failed(a, e),
+    }
+    a.lsp.client.* = c;
+}
+
+fn current(a: *Lava) -> bool {
+    let buf = a.ws.active();
+    a.panel.* == Panel.edit
+        and buf.path.equals_str(a.lsp.path.as_str())
+        and buf.editing.editor.revision() == a.lsp.revision.*
+        and buf.editing.editor.selection().caret == a.lsp.caret.*
+}
+
+fn complete(a: *Lava, answer: Reply) {
+    a.lsp.waiting.* = false;
+    return while not current(a);
+    when {
+        answer.failed => a.echo.* = std.fmt.format("LSP: {}", answer.message.as_str()),
+        a.lsp.op.* == Operation.formatting => format_buffer(a, answer.items),
+        else => lsp_view.apply(a, answer),
+    }
+}
+
+-- Headless replay waits for the result before processing the next key.
+-- Interactive clients only drain ready packets and resume from the clock.
+fn drive(a: *Lava, c: *Client) -> !ClientErr ?Reply where requires separated(a, c) {
+    let delay = if a.headless.* { 50usize } else { 0usize }
+    while a.lsp.waiting.* {
+        if c.busy() {
+            let starting = not c.ready.*;
+            if (c.poll(delay)!) is answer? do {
+                if not starting or answer.failed {
+                    return answer;
+                }
+            }
+            return null while c.busy() and not a.headless.*;
+            continue;
+        }
+        if not current(a) {
+            a.lsp.waiting.* = false;
+            return null;
+        }
+        let path = a.lsp.path.as_str();
+        let uri = file_uri(path);
+        if a.lsp.diagnostics_since.* is start? do {
+            let _ = c.poll(delay)!;
+            if c.diagnostics(uri.as_str()) is report? do {
+                return report;
+            }
+            return Reply {} while start.elapsed().as_millis() >= 1200;
+            return null while not a.headless.*;
+            continue;
+        }
+        let source = source_text(a.ws.active().editing.editor);
+        let pos = position_at(source.as_str(), a.lsp.caret.*);
+        c.sync(uri.as_str(), language_id(path), source)!;
+        if a.lsp.op.* == Operation.initialize {
+            a.lsp.waiting.* = false;
+
+            return null;
+        }
+        if a.lsp.op.* == Operation.diagnostic and not c.pull.* {
+            a.lsp.diagnostics_since.* = std.time.Instant.now();
+            continue;
+        }
+        c.submit(a.lsp.op.*, uri.as_str(), pos)!;
+    }
+    null
+}
+
+fn update(a: *Lava, frame: *Frame) {
+    return while not a.lsp.waiting.*;
+    var c? = a.lsp.client.take() else { return; }
+    let result = drive(a, c.ref)! {
+        e => return failed(a, e),
+    }
+    if c.ready or c.busy() {
+        a.lsp.client.* = c;
+    } else {
+        a.lsp.running.* = false;
+    }
+    if result is answer? do {
+        complete(a, answer);
+    } else if not a.lsp.waiting.* and a.lsp.op.* == Operation.initialize {
+        a.echo.* = std.fmt.format("LSP ready · {}", a.lsp.program.as_str());
+    }
+    if a.lsp.waiting.* {
+        frame.clock.debounce(frame.now.*, 12u64, 6u8);
+    }
+}
+
+fn execute(a: *Lava, frame: *Frame, name: str) {
+    if name == "LspInfo" {
+        let status = when {
+            a.lsp.waiting.* => "busy",
+            a.lsp.running.* => "running",
+            else => "stopped",
+        }
+        a.echo.* = std.fmt.format("LSP {} · {}", status, a.lsp.program.as_str());
+        return;
+    }
+    if name == "LspStop" or name == "LspRestart" {
+        a.message("LSP stopped");
+        stop(a);
+        return while name == "LspStop";
+    }
+    if a.lsp.waiting.* {
+        a.message("LSP busy");
+        return;
+    }
+    if not a.ws.active().is_file() {
+        a.message("LSP needs a file buffer");
+        return;
+    }
+    if not a.lsp.running.* {
+        let client = launch(a)! {
+            e => {
+                a.echo.* = std.fmt.format("Cannot start language server: {}", e.message());
+                return;
+            },
+        }
+        a.lsp.client.* = client;
+        a.lsp.running.* = true;
+    }
+    a.lsp.op.* = name match {
+        "LspHover" => Operation.hover,
+        "LspDefinition" => Operation.definition,
+        "LspReferences" => Operation.references,
+        "LspComplete" => Operation.completion,
+        "LspSymbols" => Operation.document_symbol,
+        "LspDiagnostics" => Operation.diagnostic,
+        "LspFormat" => Operation.formatting,
+        _ => Operation.initialize,
+    }
+    let buf = a.ws.active();
+    a.lsp.path.* = String.from_str(buf.path.as_str());
+    a.lsp.caret.* = buf.editing.editor.selection().caret;
+    a.lsp.revision.* = buf.editing.editor.revision();
+    a.lsp.diagnostics_since.* = null;
+    a.lsp.waiting.* = true;
+    a.message("LSP …");
+    update(a, frame);
+}
+
+struct Span {
+    start: usize,
+    end: usize,
+    index: usize,
+}
+
+derive Clone, Copy for Span;
+
+fn compare(a: *Span, b: *Span) -> Order {
+    if a.start.* == b.start.* { a.index.cmp(b.index) } else { a.start.cmp(b.start) }
+}
+
+-- TextEdit ranges refer to one version. Validate and compose them before
+-- touching the live rope so a failure never applies a partial formatting.
+fn formatted(source: str, edits: *Vec<Item>) -> ?String {
+    var spans = Vec<Span>.new();
+    for i in 0usize..edits.len() {
+        let item = edits[i];
+        let start = byte_at(source, item.start.*);
+        let end = byte_at(source, item.end.*);
+        return null while end < start or position_at(source, start) != item.start.* or position_at(source, end) != item.end.*;
+        spans.push(Span { start: start, end: end, index: i });
+    }
+    spans.ref.as_slice().sort_unstable_by(compare);
+    var text = String.new();
+    var from = 0usize;
+    for i in 0usize..spans.len() {
+        let span = spans[i].*;
+        return null while span.start < from;
+        text.push_str(source.slice(from.as(u64), span.start.as(u64))?);
+        text.push_str(edits[span.index].text.as_str());
+        from = span.end;
+    }
+    text.push_str(source.slice(from.as(u64), source.byte_length())?);
+    text
+}
+
+fn format_buffer(a: *Lava, edits: Vec<Item>) {
+    let editing = a.ws.active().editing;
+    let doc = editing.editor;
+    let before = source_text(doc);
+    let after? = formatted(before.as_str(), edits.ref) else {
+        a.message("LSP: invalid or overlapping edits");
+        return;
+    }
+    if after.equals_str(before.as_str()) {
+        a.message("Already formatted");
+        return;
+    }
+    let old = doc.selection();
+    let pos = position_at(before.as_str(), old.caret);
+    let body = after.as_str().strip_suffix("\n").unwrap_or(after.as_str());
+    doc.select_all();
+    doc.insert(body)! {
+        _ => {
+            let _ = doc.select(old.anchor, old.caret);
+            a.message("Cannot apply formatting");
+            return;
+        },
+    }
+    let _ = doc.move_to(byte_at(body, pos), false);
+    editing.checkpoint();
+    a.message("Formatted");
+}

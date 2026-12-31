@@ -5,41 +5,6 @@ use lava_edit.Mode;
 use model.{Lava, Panel}
 use std.prelude.*;
 
-fn begin(a: *Lava, marker: char) {
-    a.saved.* = a.ws.active().editing.editor.selection();
-    a.panel.* = Panel.prompt;
-    a.marker.* = marker;
-    a.prompt.start(marker, "", a.registry.commands(), a.root.as_str(), .buffers = a.ws.names());
-}
-
-fn prompt_key(a: *Lava, frame: *Frame, e: Event) {
-    let searching = a.marker.* != ':';
-    if searching {
-        let _ = a.ws.active().editing.editor.select(a.saved.anchor.*, a.saved.caret.*);
-    }
-    a.prompt.handle(e) match {
-        .stay => {
-            if searching and not a.prompt.value().is_empty() {
-                let _ = a.ws.active().editing.preview_search(a.prompt.value(), a.marker.* == '?');
-            }
-        },
-        .cancel => a.panel.* = .edit,
-        .submit(text) => {
-            a.panel.* = .edit;
-            if searching {
-                if not text.is_empty() {
-                    a.query.* = text;
-                }
-                if not a.ws.active().editing.search(a.query.as_str(), a.marker.* == '?') {
-                    a.message("Pattern not found");
-                }
-            } else {
-                commands.execute(a, frame, text.as_str());
-            }
-        },
-    }
-}
-
 fn dashboard(a: *Lava, frame: *Frame, ch: char) -> bool {
     ch match {
         'q' => commands.execute(a, frame, "quit"),
@@ -60,6 +25,37 @@ fn dashboard(a: *Lava, frame: *Frame, ch: char) -> bool {
 
 fn chord(a: *Lava, frame: *Frame, e: Event) -> bool {
     let continuing = not a.prefix.is_empty();
+    if continuing {
+        when {
+            e.key == Key.tab or e.key == Key.page_down or e.key == Key.page_up or e.key == Key.wheel_down or e.key == Key.wheel_up => {
+                a.which.turn(not e.shift and e.key != Key.page_up and e.key != Key.wheel_up);
+                return true;
+            },
+            e.key == Key.backspace => {
+                let prefix = a.prefix.as_str();
+                let cut = if prefix.ends_with(">") {
+                    prefix.rfind("<").unwrap_or(0u64)
+                } else {
+                    prefix.floor_char_boundary(prefix.byte_length() - 1u64)
+                }
+                a.prefix.* = String.from_str(prefix.slice(0u64, cut).unwrap());
+                if not a.prefix.is_empty() {
+                    a.which.open(a.registry, a.prefix.as_str());
+                }
+                return true;
+            },
+            e.key == Key.click => {
+                let i? = a.which.hit(e.x, e.y) else {
+                    a.prefix.clear();
+                    return true;
+                }
+                let next = String.from_str(a.which.key(i));
+                a.prefix.push_str(next.as_str());
+                return resolve_chord(a, frame, true);
+            },
+            else => {},
+        }
+    }
     if e.key != Key.text or e.pasted or e.control('g') {
         a.prefix.clear();
         return continuing;
@@ -79,14 +75,23 @@ fn chord(a: *Lava, frame: *Frame, e: Event) -> bool {
         e.ch == ' ' => a.prefix.push_str("<Space>"),
         else => a.prefix.push_char(e.ch),
     }
+    resolve_chord(a, frame, continuing)
+}
+
+fn resolve_chord(a: *Lava, frame: *Frame, continuing: bool) -> bool {
     if a.registry.lookup(a.prefix.as_str()) is action? do {
         a.prefix.clear();
         commands.execute(a, frame, action.as_str());
         return true;
     }
     if a.registry.prefix(a.prefix.as_str()) {
-        a.echo.* = a.registry.hints(a.prefix.as_str());
+        a.which.open(a.registry, a.prefix.as_str());
         return true;
+    }
+    if continuing and a.prefix.starts_with("g") {
+        a.prefix.clear();
+        edit(a.ws, Event { key: .text, ch: 'g' }, a.registers);
+        return false;
     }
     if continuing {
         a.echo.* = std.fmt.format("Unbound  {}", a.prefix.as_str());
@@ -117,6 +122,9 @@ fn edit(ws: *lava_windows.Workspace, event: Event, bank: *lava_edit.RegisterBank
 where
     requires separated(ws, bank),
 {
+    if ws.active().editing.will_jump(event) {
+        ws.remember();
+    }
     let _ = ws.active().editing.handle_shared(event, bank);
 }
 
@@ -131,8 +139,16 @@ fn route(a: *Lava, frame: *Frame, e: Event, gesture: *Gesture) {
         commands.execute(a, frame, "ToggleTerm");
         return;
     }
-    if a.panel.* == Panel.prompt {
-        prompt_key(a, frame, e);
+    if a.panel.* == Panel.language or a.panel.* == Panel.hover {
+        lsp_view.input(a, frame, e);
+        return;
+    }
+    if a.panel.* == Panel.yank {
+        commands.yank_input(a, e);
+        return;
+    }
+    if a.panel.* == Panel.prompt or a.panel.* == Panel.confirm {
+        minibuffer.input(a, frame, e);
         return;
     }
     if a.panel.* != Panel.edit {
@@ -149,6 +165,13 @@ fn route(a: *Lava, frame: *Frame, e: Event, gesture: *Gesture) {
         return;
     }
     a.echo.clear();
+    if not a.prefix.is_empty() {
+        if chord(a, frame, e) {
+            return;
+        }
+        edit(a.ws, e, a.registers);
+        return;
+    }
     if e.key == Key.click and a.tree_open.* and e.x < a.content.x.* {
         a.panel.* = .tree;
         choose.input(a, frame, e);
@@ -160,17 +183,37 @@ fn route(a: *Lava, frame: *Frame, e: Event, gesture: *Gesture) {
     if view.mouse(a, e, gesture) {
         return;
     }
+    let buf = a.ws.active();
+    if e.key == Key.tab and buf.snippets.active() {
+        a.echo.* = buf.snippets.jump(buf.editing.editor, e.shift);
+        return;
+    }
+    if e.key == Key.escape {
+        buf.snippets.clear_multi();
+    } else if e.key == Key.text and not e.ctrl and not e.alt and buf.snippets.multi_active(buf.editing.editor) {
+        var text = String.new();
+        text.push_char(e.ch);
+        if buf.snippets.insert_all(buf.editing.editor, text.as_str()) {
+            a.ws.active().editing.checkpoint();
+            return;
+        }
+    }
     if chord(a, frame, e) {
         return;
     }
     let idle = a.ws.active().editing.idle();
     when {
-        e.meta_key('x') => choose.show(a, frame, "commands"),
-        e.control('s') and a.ws.active().editing.mode.* == Mode.emacs => begin(a, '/'),
+        e.meta_key('x') => minibuffer.begin(a, 'x'),
+        e.control('r') and a.ws.active().editing.mode.* == Mode.emacs => minibuffer.begin(a, '?'),
+        e.control('s') and a.ws.active().editing.mode.* == Mode.emacs => minibuffer.begin(a, '/'),
         e.control('s') => commands.execute(a, frame, "write"),
         (e.control(' ') and a.ws.active().editing.mode.* != Mode.emacs) or e.meta_key('n') => choose.show(a, frame, "complete"),
-        idle and (e.is_char(':') or e.is_char('/') or e.is_char('?')) => begin(a, e.ch),
+        idle and (e.is_char(':') or e.is_char('/') or e.is_char('?')) => minibuffer.begin(a, e.ch),
         idle and e.is_char('-') => choose.show(a, frame, "directory"),
+        idle
+            and e.is_char('K')
+            and a.ws.active().is_file()
+            and (a.lsp.running.* or a.ws.active().path.ends_with(".fl")) => commands.execute(a, frame, "LspHover"),
         idle and e.is_char('K') => commands.inspect(a, frame, false),
         idle and e.key == Key.enter and a.ws.active().path.equals_str("*Lazy*") => commands.inspect(a, frame, true),
         idle
@@ -194,7 +237,11 @@ fn route(a: *Lava, frame: *Frame, e: Event, gesture: *Gesture) {
 impl Application for Lava {
     fn input(*self, event: Event, gesture: *Gesture, frame: *Frame) {
         let before = self.panel.*;
+        let revision = self.ws.active().editing.editor.revision();
         route(self, frame, event, gesture);
+        if not self.headless.* and self.lsp.running.* and self.ws.active().editing.editor.revision() != revision {
+            frame.clock.debounce(frame.now.*, 180u64, 7u8);
+        }
         if before != self.panel.* and not self.headless.* {
             frame.clock.animate(frame.now.*, 96u64, 3u8);
         }
@@ -204,7 +251,13 @@ impl Application for Lava {
     }
 
     fn update(*self, frame: *Frame, pending: DirtyMask) {
-        if pending.has(2u8) and self.prefix.is_empty() {
+        if pending.has(7u8) {
+            language.changed(self);
+        }
+        if pending.has(6u8) {
+            language.update(self, frame);
+        }
+        if self.panel.* != Panel.confirm and pending.has(2u8) and self.prefix.is_empty() {
             self.echo.clear();
         }
         if self.picker.pending() and self.panel.* == Panel.files {

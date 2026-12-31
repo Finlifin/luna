@@ -8,6 +8,7 @@ impl:directives Kernel {
         name match {
             "enable" => self.enable(args)!,
             "disable" => self.disable(args)!,
+            "group" => self.define_group("user", key, body)!,
             "map" => self.bind("user", key, body)!,
             "unmap" => {
                 return error RegistryErr.InvalidBinding while not body.is_empty();
@@ -50,7 +51,7 @@ impl:directives Kernel {
     {
         let (head, args) = token(command);
         head match {
-            "enable" or "disable" or "map" or "unmap" or "command" => {
+            "enable" or "disable" or "group" or "map" or "unmap" or "command" => {
                 self.directive(head, args)! {
                     _ as e => return std.fmt.format("Error — {} ({})", e.message(), args),
                 }
