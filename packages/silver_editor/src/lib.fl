@@ -11,6 +11,6 @@ mod document;
 mod motion;
 mod tests;
 
-pub use document.{Editor, LineEdit, LineWindow, Move, Position, Selection}
+pub use document.{Editor, LineEdit, LineWindow, Move, Position, Revision, Selection}
 pub use motion.{cluster_end, cluster_width}
 pub use rope.EditErr;

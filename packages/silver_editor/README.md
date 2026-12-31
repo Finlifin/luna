@@ -6,6 +6,8 @@ insert 替换当前选区。replace_ranges 对原文中按升序排列、互不�
 
 运行 `luna test packages/silver_editor --sysroot library`。
 
+分支历史由应用保存 `Editor.checkpoint()` 返回的轻量 `Revision`。调用 `checkout(revision)` 可恢复相应的文本根、选区和修订号，并清空当前线性 undo/redo 栈。保存点和新修订号的分配不受影响。其他文档或 `compact()` 之前的检查点会返回 false，当前状态不变。
+
 word_left 和 word_right 按标识符、标点和空白移动，erase 支持 .word = true。
 whole_lines 排除选区末端刚好到达的下一行。edit_lines 提供缩进、反缩进、切换 Flurry
 行注释、复制和删除整行，每次只进入一次撤销历史。新增换行采用初始文档的首个换行格式。

@@ -1,6 +1,30 @@
 use document.{Editor, Selection}
 use std.prelude.*;
 
+test persistent_branch_history {
+    var doc = Editor.new("文");
+    doc.navigate(.end);
+    let root = doc.checkpoint();
+    doc.insert("甲")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    doc.mark_saved();
+    let saved_id = doc.revision();
+    let saved = doc.checkpoint();
+    assert(doc.checkout(root) and doc.dirty() and not doc.undo());
+    doc.insert("乙")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let sibling = doc.checkpoint();
+    assert(doc.revision() != saved_id and doc.dirty());
+    var other = Editor.new("");
+    assert(not doc.checkout(other.checkpoint()) and doc.undo());
+    assert(doc.checkout(saved) and not doc.redo() and not doc.dirty());
+    assert(doc.contents().equals_str("文甲") and doc.position().column == 4usize);
+    doc.compact();
+    assert(not doc.checkout(sibling) and doc.contents().equals_str("文甲"));
+}
+
 test history {
     var ed = Editor.new("A水\nb");
     ed.navigate(.right);
