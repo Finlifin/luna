@@ -2211,7 +2211,8 @@ fn finish_analysis(
     }
 
     if code != 0i32 and not native and not has_errors(diags) and sources.len() != 0usize {
-        let at = DiagSpan.new(source_map.FileId.from_raw(0u32).unwrap(), 0u32, 0u32);
+        let last_file = (sources.len() - 1usize).as(u32);
+        let at = DiagSpan.new(source_map.FileId.from_raw(last_file).unwrap(), 0u32, 0u32);
         diags
             .push(
                 CompilerDiag

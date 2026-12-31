@@ -378,8 +378,17 @@ fn check_method(
         .body = body,
     )!;
     let value_receiver = receiver_input(fc, required)!;
-    if interface_pure or value_receiver {
+    let required_tier = purity_stack.declared_purity_tier(fc, required);
+    if interface_pure or value_receiver or required_tier.is_some() {
         let sig = signatures.Signature.read(fc, member)!;
+        let member_tier = purity_stack.declared_purity_tier(fc, member).unwrap_or(
+            if sig.pure_call { 4u8 } else { 0u8 },
+        );
+        let tier_short = if required_tier is req_t? do {
+            member_tier < req_t
+        } else {
+            false
+        }
         return error VerifyErr
             .TraitContract(
                 passes.MemoryIssue {
@@ -388,7 +397,8 @@ fn check_method(
                     declaration: required,
                     missing_purity: true,
                 },
-            ) while not sig.pure_call or (trusted and not sig.comptime_phase);
+            ) while ((interface_pure or value_receiver) and (not sig.pure_call or (trusted and not sig.comptime_phase)))
+            or tier_short;
         if value_receiver {
             resources.value_receiver.* = true;
         }

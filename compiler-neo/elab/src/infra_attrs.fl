@@ -701,6 +701,7 @@ struct Attributes {
     layout: ?NominalKind = null,
     alignment: ?u32 = null,
     abi: ?SymId = null,
+    purity: ?u8 = null,
     value_receiver: bool = false,
     intrinsic_enum: bool = false,
     builtin_id: ?luna_base.BuiltinId = null,
@@ -1209,6 +1210,112 @@ fn uint_value(fc: *Fcu, value: TermId) -> !ElabErr u32 {
     n.magnitude.as(u32)
 }
 
+fn is_ascii_digit(b: u8) -> bool = b >= 48u8 and b <= 57u8;
+
+fn is_ascii_semver_ident_char(b: u8) -> bool {
+    (b >= 48u8 and b <= 57u8)
+        or (b >= 65u8 and b <= 90u8)
+        or (b >= 97u8 and b <= 122u8)
+        or b == 45u8
+}
+
+fn valid_semver_numeric_part(bytes: Slice<u8>, start: usize, end: usize) -> bool {
+    return false while end <= start;
+    return false while end - start > 1usize and bytes[start].* == 48u8;
+    for i in start..end {
+        return false while not is_ascii_digit(bytes[i].*);
+    }
+    true
+}
+
+fn valid_semver_dot_idents(bytes: Slice<u8>, start: usize, end: usize, forbid_leading_zero_numeric: bool) -> bool {
+    return false while end <= start;
+    var seg_start = start;
+    for i in start..end + 1usize {
+        if i == end or bytes[i].* == 46u8 {
+            return false while i <= seg_start;
+            var all_digits = true;
+            for j in seg_start..i {
+                let b = bytes[j].*;
+                return false while not is_ascii_semver_ident_char(b);
+                if not is_ascii_digit(b) {
+                    all_digits = false;
+                }
+            }
+            if forbid_leading_zero_numeric and all_digits and i - seg_start > 1usize and bytes[seg_start].* == 48u8 {
+                return false;
+            }
+            seg_start = i + 1usize;
+        }
+    }
+    true
+}
+
+-- Validate strict SemVer 2.0.0 syntax (`MAJOR.MINOR.PATCH[-prerelease][+build]`).
+fn is_valid_semver(raw: str) -> bool {
+    let bytes = luna_base.str_as_bytes(raw);
+    let len = bytes.len();
+    return false while len == 0usize;
+    var plus_pos = len;
+    for i in 0usize..len {
+        let b = bytes[i].*;
+        return false while b >= 128u8;
+        if b == 43u8 and plus_pos == len {
+            plus_pos = i;
+        }
+    }
+    if plus_pos < len {
+        return false while not valid_semver_dot_idents(bytes, plus_pos + 1usize, len, false);
+    }
+    var dash_pos = plus_pos;
+    for i in 0usize..plus_pos {
+        if bytes[i].* == 45u8 {
+            dash_pos = i;
+            break;
+        }
+    }
+    if dash_pos < plus_pos {
+        return false while not valid_semver_dot_idents(bytes, dash_pos + 1usize, plus_pos, true);
+    }
+    var dot1 = dash_pos;
+    var dot2 = dash_pos;
+    for i in 0usize..dash_pos {
+        if bytes[i].* == 46u8 {
+            if dot1 == dash_pos {
+                dot1 = i;
+            } else if dot2 == dash_pos {
+                dot2 = i;
+            } else {
+                return false;
+            }
+        }
+    }
+    return false while dot1 == dash_pos or dot2 == dash_pos;
+    valid_semver_numeric_part(bytes, 0usize, dot1)
+        and valid_semver_numeric_part(bytes, dot1 + 1usize, dot2)
+        and valid_semver_numeric_part(bytes, dot2 + 1usize, dash_pos)
+}
+
+fn parse_purity_tier(fc: *Fcu, value: TermId) -> !ElabErr u8 {
+    let symbol = symbol_value(fc, value, .val_symbol)!;
+    fc.strings.get(symbol).unwrap_or("") match {
+        "p0" => 0u8,
+        "p1" => 1u8,
+        "p2" => 2u8,
+        "p3" => 3u8,
+        "p4" => 4u8,
+        "p5" => 5u8,
+        _ => error ElabErr.InvalidType,
+    }
+}
+
+pub fn declared_purity_tier(fc: *Fcu, decl: DeclId) -> ?u8 {
+    let meta = fc.decls.metadata(decl)?;
+    let object = meta.attributes.merged?;
+    let value = stored_entry(fc, object, fc.strings.lookup("__flurry_purity"))?;
+    parse_purity_tier(fc, value).ok()
+}
+
 fn symbol_value(fc: *Fcu, value: TermId, kind: RawTermTag) -> !ElabErr SymId {
     return error ElabErr.InvalidType while fc.pool.tag_of(value) != kind;
     SymId.new(fc.pool.data_of(value)).ok_or(ElabErr.InvalidType)
@@ -1337,8 +1444,24 @@ fn consume(
                 return error ElabErr.InvalidType while e.value != TermId.val_true;
                 attributes.volatile_access.* = true;
             },
+            "__flurry_purity" => {
+                return error ElabErr.InvalidDeclaration while not runtime_fn;
+                attributes.purity.* = parse_purity_tier(fc, e.value)!;
+            },
             "__flurry_stable_since" => {
-                attributes.stable_since.* = symbol_value(fc, e.value, .val_str)!;
+                let sym = symbol_value(fc, e.value, .val_str)!;
+                let raw = fc.strings.get(sym).unwrap_or("");
+                if not is_valid_semver(raw) {
+                    let diag = luna_base.CompilerDiag.new(
+                        luna_base.diag_codes.E2510,
+                        .error_sev,
+                        input.span(e.site),
+                        "stable_since requires a valid SemVer string",
+                    );
+                    fc.report(diag);
+                    return error ElabErr.InvalidType;
+                }
+                attributes.stable_since.* = sym;
                 attributes.stable.* = true;
             },
             "__flurry_stable" or "__flurry_experimental" or "__flurry_deprecated" => {

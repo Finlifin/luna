@@ -447,17 +447,54 @@ fn fragment_contains_unsafe(
     false
 }
 
+fn has_comptime_only_type(fc: *Fcu, root: TermId) -> bool {
+    let pool = fc.pool;
+    var todo = Vec<TermId>.new();
+    todo.push(root);
+    var steps = 0usize;
+    while todo.pop() is id? do {
+        steps += 1usize;
+        break while steps > 512usize;
+        let tag = pool.tag_of(id);
+        return true while (tag matches .contextual_code or .code_pattern or .comptime_function)
+            or (id
+                matches TermId.ty_type
+                or TermId.ty_integer
+                or TermId.ty_float
+                or TermId.ty_object
+                or TermId.ty_symbol);
+        if tag
+            matches .optional
+            or .pointer
+            or .lift_op
+            or .comptime_function
+            or .unsafe_function
+            or .pure_function
+            or .nf_function
+            or .val_opt_none
+        {
+            if TermId.from_raw(pool.data_of(id)) is inner? do {
+                todo.push(inner);
+            }
+        }
+        let extra_len = pool.extra_len(id);
+        for i in 0usize..extra_len {
+            -- Comptime value containers (`val_nominal`, `val_list_concat`, `val_closure`)
+            -- carry their comptime type header (e.g. `meta.List<Type>` in `Tuple<u32, i32>`)
+            -- at word 0; skip that header while still checking their element terms.
+            continue while i == 0usize and (tag matches .val_nominal or .val_list_concat or .val_closure);
+            continue while not pool.extra_is_term(id, i);
+            if TermId.from_raw(pool.extra_word(id, i).unwrap()) is inner? do {
+                todo.push(inner);
+            }
+        }
+    }
+    false
+}
+
 impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn runtime_port(*self, t: TermId) -> !ElabErr TypeRef {
-        let k = fc.pool.tag_of(t);
-        if
-            k == RawTermTag.contextual_code
-                or k == RawTermTag.code_pattern
-                or k == RawTermTag.comptime_function
-                or t == TermId.ty_type
-                or t == TermId.ty_integer
-                or t == TermId.ty_float
-        {
+        if has_comptime_only_type(fc, t) {
             let display = self.printer().format(ty(t));
             let msg =
                 std

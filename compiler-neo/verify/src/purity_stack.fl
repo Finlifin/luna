@@ -5,7 +5,7 @@
 -}
 use cfg.Cfg;
 use flow_slots.{non_direct_row, nonreturning}
-use luna_base.{DeclId, PurityTier}
+use luna_base.{DeclId, PurityTier, SymId}
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, RawOp}
 use luna_fcu.{Fcu, VerifyFlags}
 use luna_pool.{EffectRowId, PoolLayoutWorld, RawTermTag, TermId, TypeLayout}
@@ -440,6 +440,12 @@ fn certify(
     }
 
     flags.is_pure = behavior.purity >= 4u8;
+    let declared_tier = declared_purity_tier(fc, body.owner.*);
+    let violates_declared_tier = if declared_tier is req? do {
+        behavior.purity < req
+    } else {
+        false
+    }
     let violates_read_only =
         memory.resources.forbids_sync_and_free() and (not flags.no_sync or not flags.no_free);
     let violates_delegated =
@@ -452,6 +458,7 @@ fn certify(
         .PurityViolation(
             memory.volatile_site.*.unwrap_or_else(|| impure_site(body, graph, memory, root)),
         ) while (not sig.comptime_phase.* and sig.pure_call.* and not flags.is_pure)
+        or (not sig.comptime_phase.* and violates_declared_tier)
         or (flags.is_spec and behavior.purity < 3u8)
         or (not sig.comptime_phase.* and (violates_read_only or violates_delegated));
     var bytes: ?u32 = null;
@@ -474,6 +481,29 @@ fn certify(
         stack_kind: bound,
         bounded_stack_bytes: bytes,
     }
+}
+
+pub fn declared_purity_tier(fc: *Fcu, decl: DeclId) -> ?u8 {
+    let meta = fc.decls.metadata(decl)?;
+    let object = meta.attributes.merged?;
+    let sym = fc.strings.lookup("__flurry_purity")?;
+    let count = fc.pool.extra_word(object, 0usize)?.as(usize);
+    for i in 0usize..count {
+        continue while fc.pool.extra_word(object, 1usize + 2usize * i) != sym.raw_u32();
+        let val = TermId.from_raw(fc.pool.extra_word(object, 2usize + 2usize * i)?)?;
+        return null while fc.pool.tag_of(val) != RawTermTag.val_symbol;
+        let name_sym = SymId.new(fc.pool.data_of(val))?;
+        return fc.strings.get(name_sym).unwrap_or("") match {
+            "p0" => 0u8,
+            "p1" => 1u8,
+            "p2" => 2u8,
+            "p3" => 3u8,
+            "p4" => 4u8,
+            "p5" => 5u8,
+            _ => null,
+        }
+    }
+    null
 }
 
 pub fn verify_purity_and_stack(
