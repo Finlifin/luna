@@ -1,0 +1,146 @@
+use copper_input.{Event, Key}
+use copper_surface.{Rect, Screen, Style}
+use keys.encode;
+use paint.{history, render, snapshot}
+use silver_vterm.{TermGrid, VtParser}
+use std.prelude.*;
+use transport.{PtyErr, Transport}
+
+const HISTORY: usize = 2048usize;
+const QUEUE_LIMIT: usize = 1048576usize;
+const READ_LIMIT: usize = 65536usize;
+
+fn geometry(cols: usize, rows: usize) -> bool =
+    cols > 0usize and rows > 0usize and cols <= 4096usize and rows <= 4096usize and HISTORY + 2usize * rows <= 16000000usize / cols;
+
+pub struct Shell {
+    grid: TermGrid,
+    parser: VtParser,
+    incoming: Vec<u8>,
+    outgoing: Vec<u8>,
+    sent: usize = 0usize,
+    encoded: String,
+    port: Transport,
+}
+
+impl Shell {
+    pub fn open(cols: usize, rows: usize) -> !PtyErr Self = Self.open_in(cols, rows, "");
+
+    pub fn open_in(cols: usize, rows: usize, cwd: str) -> !PtyErr Self {
+        -- A missing SHELL is ordinary when launched outside a login session.
+        let path = std.env.env_var("SHELL")! {
+            _ => String.from_str("/bin/sh"),
+        }
+        Self.open_program(cols, rows, path.as_str(), .cwd = cwd)
+    }
+
+    pub fn open_program(cols: usize, rows: usize, path: str, .cwd: str = "") -> !PtyErr Self {
+        return error PtyErr.InvalidGeometry while not geometry(cols, rows);
+        let grid = TermGrid.new(cols.as(u16), rows.as(u16), HISTORY)! {
+            _ => return error PtyErr.InvalidGeometry,
+        }
+        let port = Transport.launch(cols.as(u16), rows.as(u16), path, cwd)!;
+        Shell {
+            grid: grid,
+            parser: VtParser.new(),
+            incoming: Vec<u8>.with_capacity(READ_LIMIT),
+            outgoing: Vec<u8>.new(),
+            encoded: String.with_capacity(32usize),
+            port: port,
+        }
+    }
+
+    pub fn resize(*self, cols: usize, rows: usize) -> !PtyErr void
+    where
+        outcomes modify(self) and kill(self.grid) and io_effect()
+    {
+        return error PtyErr.InvalidGeometry while not geometry(cols, rows);
+        let w = cols.as(u16);
+        let h = rows.as(u16);
+        return while w == self.grid.cols() and h == self.grid.rows();
+        self.port.resize(w, h)!;
+        self.grid.resize(w, h)! {
+            _ => return error PtyErr.InvalidGeometry,
+        }
+    }
+
+    pub fn scroll(*self, lines: i32) {
+        return while self.grid.modes().alt_screen;
+        let at = self.grid.offset();
+        let off = if lines >= 0i32 { at.saturating_add(lines.as(usize)) } else { at.saturating_sub((-lines.as(i64)).as(usize)) }
+        self.grid.set_scroll_offset(off);
+    }
+
+    pub fn offset(*self) -> usize = self.grid.offset();
+    pub fn viewport(*self) -> String = snapshot(self.grid);
+    pub fn history_text(*self) -> String = history(self.grid);
+    -- Zero-based coordinates within the live viewport, excluding scrollback.
+    pub fn cursor(*self) -> Tuple<usize, usize> {
+        let at = self.grid.cursor();
+        (at.col.as(usize), at.row.as(usize))
+    }
+
+    pub fn draw(*self, screen: *Screen, rect: Rect, style: Style)
+    where
+        outcomes modify(self.grid) and screen.paint_effect() and heap_effect()
+    {
+        render(self.grid, screen, rect, style);
+    }
+
+    pub fn send(*self, e: Event) -> !PtyErr void
+    where
+        outcomes modify(self) and kill(self.encoded, self.outgoing.storage_view()) and heap_effect()
+    {
+        encode(self.grid, e, self.encoded);
+        if self.encoded.is_empty() {
+            if e.key == Key.wheel_up {
+                self.scroll(3i32);
+            }
+            if e.key == Key.wheel_down {
+                self.scroll(-3i32);
+            }
+            return;
+        }
+        enqueue(self.outgoing, self.encoded.as_str())!;
+        self.grid.set_scroll_offset(0usize);
+    }
+
+    pub fn send_text(*self, text: str) -> !PtyErr void
+    where
+        outcomes read(text) and modify(self) and kill(self.outgoing.storage_view()) and heap_effect()
+    {
+        enqueue(self.outgoing, text)!;
+        self.grid.set_scroll_offset(0usize);
+    }
+
+    fn flush(*self) -> !PtyErr void {
+        return while self.outgoing.is_empty();
+        let left = self.outgoing.as_slice().slice(self.sent.*, self.outgoing.len()).unwrap();
+        self.sent.* += self.port.write(left)!;
+        if self.sent.* == self.outgoing.len() {
+            self.sent.* = 0usize;
+            self.outgoing.clear();
+        }
+    }
+
+    -- One read per tick leaves time for input and the containing UI.
+    pub fn poll(*self) -> !PtyErr bool
+    where
+        outcomes modify(self) and kill(self.outgoing.storage_view(), self.incoming.storage_view(), self.grid, self.parser) and io_effect()
+    {
+        self.flush()!;
+        let changed = self.port.read(self.incoming)!;
+        return false while not changed;
+        self.parser.feed_bytes(self.incoming.as_slice(), self.grid);
+        -- Silver's reply queue is individually bounded to 64 KiB.
+        let _ = self.grid.drain_replies(self.outgoing);
+        return error PtyErr.QueueFull while self.outgoing.len() > QUEUE_LIMIT;
+        self.flush()!;
+        true
+    }
+}
+
+fn enqueue(out: *Vec<u8>, text: str) -> !PtyErr void {
+    return error PtyErr.QueueFull while text.len() > QUEUE_LIMIT.saturating_sub(out.len());
+    out.extend_from_str(text);
+}

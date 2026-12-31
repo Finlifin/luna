@@ -1,0 +1,87 @@
+use copper_input.Event;
+use copper_surface.{Rect, Screen, Style}
+use keys.encode;
+use paint.{history, render, snapshot}
+use shell.Shell;
+use silver_vterm.{TermGrid, VtParser}
+use std.prelude.*;
+use transport.PtyErr;
+
+fn feed(grid: *TermGrid, text: str) {
+    var vt = VtParser.new();
+    let raw = String.from_str(text);
+    vt.feed_bytes(raw.as_bytes(), grid);
+}
+
+test mode_sensitive_keyboard {
+    var g = TermGrid.new(8u16, 8u16, 0usize).unwrap();
+    var seq = String.new();
+    encode(g.ref, Event { key: .up }, seq.ref);
+    assert(seq.equals_str("\x{1b}[A"));
+    feed(g.ref, "\x{1b}[?1h\x{1b}[?2004h");
+    encode(g.ref, Event { key: .up }, seq.ref);
+    assert(seq.equals_str("\x{1b}OA"));
+    encode(g.ref, Event { key: .paste_start }, seq.ref);
+    assert(seq.equals_str("\x{1b}[200~"));
+    encode(g.ref, Event { key: .text, ch: '\x{1b}', pasted: true }, seq.ref);
+    assert(seq.is_empty());
+    encode(g.ref, Event { key: .text, ctrl: true, ch: 'c' }, seq.ref);
+    assert(seq.equals_str("\x{3}"));
+    encode(g.ref, Event { key: .left, ctrl: true }, seq.ref);
+    assert(seq.equals_str("\x{1b}[1;5D"));
+    encode(g.ref, Event { key: .function, button: 2usize, shift: true }, seq.ref);
+    assert(seq.equals_str("\x{1b}[1;2Q"));
+    encode(g.ref, Event { key: .page_down, alt: true }, seq.ref);
+    assert(seq.equals_str("\x{1b}[6;3~"));
+    encode(g.ref, Event { key: .backspace, alt: true }, seq.ref);
+    assert(seq.equals_str("\x{1b}\x{7f}"));
+}
+
+test history_and_color_projection {
+    var g = TermGrid.new(12u16, 2u16, 4usize).unwrap();
+    feed(g.ref, "top\r\n\x{1b}[38;2;12;34;56m铜é\r\nbottom");
+    assert(snapshot(g.ref).equals_str("铜é\nbottom"));
+    g.set_scroll_offset(1usize);
+    assert(history(g.ref).equals_str("top\n铜é\nbottom"));
+    assert(g.offset() == 1usize);
+    assert(snapshot(g.ref).equals_str("top\n铜é"));
+    let style = Style.new(0xffffffu32, 0u32);
+    var screen = Screen.new(20usize, 4usize, style);
+    render(g.ref, screen.ref, Rect.new(1usize, 1usize, 12usize, 2usize), style);
+    assert(screen.plain().contains(" 铜é"));
+    assert(screen.ansi(null).contains("12;34;56"));
+}
+
+test refuses_invalid_geometry_and_failed_exec {
+    let bad = Shell.open_program(0usize, 1usize, "/bin/sh");
+    assert(bad.contains_err(PtyErr.InvalidGeometry));
+    let failed = Shell.open_program(4usize, 3usize, "/no-such-copper-pty-program");
+    assert(failed.contains_err(PtyErr.SpawnFailed));
+    let bad_dir = Shell.open_program(4usize, 3usize, "/bin/sh", .cwd = "/dev/null");
+    assert(bad_dir.contains_err(PtyErr.SpawnFailed));
+}
+
+test interactive_shell_and_resize {
+    var shell = Shell.open_program(70usize, 6usize, "/bin/sh", .cwd = "/tmp").unwrap();
+    shell.resize(74usize, 8usize).unwrap();
+    shell.send_text("printf '\\033[2J\\033[H%s:%s\\n' \"\$TERM\" \"\$COLORTERM\"; stty size; pwd").unwrap();
+    shell.send(Event { key: .enter }).unwrap();
+    var found = false;
+    for _ in 0usize..400usize {
+        if shell.poll().unwrap() {
+            let snapshot = shell.viewport();
+            if snapshot.contains("xterm-256color:truecolor") and snapshot.contains("8 74") and snapshot.contains("/tmp") {
+                found = true;
+                break;
+            }
+        }
+        std.hal.sleep_ns(0u64, 5000000u32);
+    }
+    assert(found);
+    let style = Style.new(0xffffffu32, 0x101010u32);
+    var screen = Screen.new(80usize, 12usize, style);
+    shell.draw(screen.ref, Rect.new(2usize, 1usize, 74usize, 8usize), style);
+    assert(screen.plain().contains("xterm-256color:truecolor"));
+    shell.scroll(-1i32);
+    assert(shell.offset() == 0usize);
+}

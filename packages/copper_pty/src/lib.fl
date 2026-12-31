@@ -1,0 +1,8 @@
+mod transport;
+mod keys;
+mod paint;
+mod shell;
+mod tests;
+
+pub use shell.Shell;
+pub use transport.PtyErr;

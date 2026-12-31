@@ -1,0 +1,101 @@
+use copper_surface.{Rect, Screen, Style}
+use silver_vterm.{Rgb8, TermCell, TermGrid, TermPalette}
+use std.prelude.*;
+
+fn append(cell: TermCell, text: *String) {
+    return while cell.attrs.wide_cont or cell.ch == 0u32;
+    text.push_char(char.from_u32(cell.ch).unwrap_or('�'));
+    if cell.mark != 0u32 {
+        text.push_char(char.from_u32(cell.mark).unwrap_or('�'));
+    }
+}
+
+fn append_rows(grid: *TermGrid, text: *String, count: u16) {
+    for y in 0u16..count {
+        if y != 0u16 {
+            text.push_char('\n');
+        }
+        var end = text.len();
+        for x in 0u16..grid.cols() {
+            let cell = grid.visible_cell(x, y);
+            append(cell, text);
+            if cell.ch != 32u32 {
+                end = text.len();
+            }
+        }
+        -- end always lies on a complete glyph boundary.
+        let _ = text.truncate(end);
+    }
+}
+
+fn snapshot(grid: *TermGrid) -> String {
+    var text = String.new();
+    append_rows(grid, text.ref, grid.rows());
+    text
+}
+
+-- Read history one viewport at a time. The last historical page may be
+-- short. In the alternate screen the main ring stays private.
+fn history(grid: *TermGrid) -> String {
+    return snapshot(grid) while grid.modes().alt_screen;
+    let saved = grid.offset();
+    var remaining = grid.history_len();
+    var text = String.new();
+    while remaining > 0usize {
+        let lines = remaining.min(grid.rows().as(usize));
+        grid.set_scroll_offset(remaining);
+        append_rows(grid, text.ref, lines.as(u16));
+        text.push_char('\n');
+        remaining -= lines;
+    }
+    grid.set_scroll_offset(0usize);
+    append_rows(grid, text.ref, grid.rows());
+    grid.set_scroll_offset(saved);
+    text
+}
+
+fn render(grid: *TermGrid, screen: *Screen, rect: Rect, base: Style) {
+    let area = rect.intersect(Rect.new(0usize, 0usize, screen.width(), screen.height()));
+    let w = area.w.min(grid.cols().as(usize));
+    let h = area.h.min(grid.rows().as(usize));
+    return while w == 0usize or h == 0usize;
+    let cursor = grid.cursor();
+    let visible = grid.offset() == 0usize and grid.modes().cursor_visible;
+    var palette = TermPalette.silver_obsidian();
+    palette.fg_default = Rgb8.hex(base.fg);
+    palette.bg_default = Rgb8.hex(base.bg);
+    screen.fill(area, base);
+    -- Reuse a UTF-8 scratch buffer across all runs. A style boundary may
+    -- never bisect a wide character or separate a combining mark.
+    var run = String.with_capacity(w);
+    for y in 0usize..h {
+        var first = 0usize;
+        var style = base;
+        run.clear();
+        for x in 0usize..w {
+            let cell = grid.visible_cell(x.as(u16), y.as(u16));
+            continue while cell.attrs.wide_cont;
+            let active = visible and cursor.col == x.as(u16) and cursor.row == y.as(u16);
+            let (fg, bg, _) = palette.resolve_cell(cell, false, active);
+            let next = Style {
+                fg: fg.rgb(),
+                bg: bg.rgb(),
+                bold: cell.attrs.bold,
+                italic: cell.attrs.italic,
+                underline: cell.attrs.underline,
+            }
+            if style != next {
+                if not run.is_empty() {
+                    screen.text(area.x + first, area.y + y, x - first, run.as_str(), style);
+                    run.clear();
+                }
+                first = x;
+                style = next;
+            }
+            append(cell, run.ref);
+        }
+        if not run.is_empty() {
+            screen.text(area.x + first, area.y + y, w - first, run.as_str(), style);
+        }
+    }
+}
