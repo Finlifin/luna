@@ -343,7 +343,16 @@ where use std.mem.alloc_binding
 pub fn parse_pattern(pattern: str, dot_matches_newline: bool) -> ![AllocErr, RegexErr] ParsedAst<.A = A, .allocator = allocator>
 where use std.mem.alloc_params
 {
-    var parser = ParserState<.A = A, .allocator = allocator>.new(pattern, dot_matches_newline);
+    var parser = ParserState<.A = A, .allocator = allocator> {
+        pattern: pattern,
+        depth: 0,
+        pos: 0,
+        dot_matches_newline: dot_matches_newline,
+        next_group: 1,
+        nodes: Vec<AstNode, .A = A, .allocator = allocator>.new(),
+        children: Vec<usize, .A = A, .allocator = allocator>.new(),
+        classes: Vec<CharClass, .A = A, .allocator = allocator>.new(),
+    };
     let root = parser.ref.parse_alternation()!;
     return error RegexErr.UnmatchedRightParen while parser.ref.peek().is_some();
     ParsedAst<
