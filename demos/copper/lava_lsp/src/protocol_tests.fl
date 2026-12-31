@@ -1,0 +1,213 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use json_kit_neo.JsonReader;
+use protocol.*;
+use std.prelude.*;
+
+test local_uri_roundtrip {
+    let path = "/tmp/中文 ⚡?+%#";
+    let uri = file_uri(path);
+    assert(uri.equals_str("file:///tmp/%E4%B8%AD%E6%96%87%20%E2%9A%A1%3F%2B%25%23"));
+    assert(uri_path(uri.as_str()).unwrap().equals_str(path));
+    assert(uri_path("file://localhost/tmp/%2b").unwrap().equals_str("/tmp/+"));
+    assert(uri_path("FILE://LOCALHOST/path").unwrap().equals_str("/path"));
+    assert(file_uri("relative").is_empty());
+    assert(file_uri("/foo\x{00}bar").is_empty());
+    for bad in ["http://x", "file://remote/etc", "file:///a%00", "file:///a%ff", "file:///a%", "file:///a%zz", "file:///a#b"] {
+        assert(uri_path(bad) matches null);
+    }
+}
+
+test utf16_and_line_breaks {
+    let text = "A中😀\r\nX\rY\n";
+    let after = Position { character: 4usize }
+    assert(position_at(text, 8usize) == after);
+    assert(position_at(text, 9usize) == after);
+    assert(byte_at(text, after) == 8usize);
+    assert(byte_at(text, Position { character: 3usize }) == 4usize);
+    assert(byte_at(text, Position { character: 40usize }) == 8usize);
+    for at in [0usize, 1usize, 4usize, 8usize, 10usize, 11usize, 12usize, 13usize, 14usize] {
+        assert(byte_at(text, position_at(text, at)) == at);
+    }
+}
+
+fn valid(packet: String) {
+    var rd = JsonReader.from_str(packet.as_str());
+    rd.skip_value(0usize, 64usize)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    rd.expect_eof()! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+test json_rpc_requests_and_sync {
+    let uri = "file:///tmp/a.fl";
+    valid(initialize(1usize, uri));
+    valid(initialized());
+    valid(did_open(uri, "flurry", 2usize, "\"\\\n中😀"));
+    valid(did_change(uri, 3usize, "foo"));
+    let incremental = did_replace(uri, 4usize, "a\r\n中😀", "new");
+    assert(incremental.as_str().contains("\"end\":{\"line\":1,\"character\":3}"));
+    valid(incremental);
+    valid(did_save(uri));
+    valid(did_close(uri));
+    for op in [
+        Operation.definition,
+        Operation.references,
+        Operation.hover,
+        Operation.completion,
+        Operation.diagnostic,
+        Operation.formatting,
+        Operation.document_symbol,
+    ] {
+        valid(request(5usize, op, uri, Position {}));
+    }
+    valid(shutdown(6usize));
+    valid(exit_notification());
+    valid(respond(42usize, "workspace/configuration"));
+    valid(respond_string("天\"地", "workspace/unsupported"));
+}
+
+fn decoded(body: str, op: Operation) -> Reply {
+    decode(body, op)! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+test rpc_envelope_and_server_messages {
+    let init =
+        decoded(
+            "{\"id\":2,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"diagnosticProvider\":{},\"textDocumentSync\":{\"change\":2}}},\"jsonrpc\":\"2.0\"}",
+            Operation.initialize,
+        );
+    assert(init.id.unwrap() == 2usize and init.incremental and init.pull_diagnostics and init.encoding.equals_str("utf-16"));
+    let configure =
+        decoded("{\"jsonrpc\":\"2.0\",\"id\":\"s-1\",\"method\":\"workspace/configuration\",\"params\":{\"items\":[{},{}]}}", Operation.hover);
+    assert(configure.configuration_count == 2usize);
+    assert(configure.server_id.unwrap().equals_str("s-1"));
+    let answer = respond_string("s-1", "workspace/configuration", .configuration_count = 2usize);
+    assert(answer.as_str().contains("\"result\":[null,null]"));
+    let failure = decoded("{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"message\":\"not ready\",\"code\":-32002}}", Operation.definition);
+    assert(failure.failed and failure.message.equals_str("not ready") and failure.code == -32002i64);
+    let hover = decoded("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"contents\":[\"intro\",{\"value\":\"\\uD83D\\uDE00\"}]}}", Operation.hover);
+    assert(hover.message.equals_str("intro\n😀"));
+}
+
+fn response(result: str, op: Operation) -> Reply {
+    var body = String.from_str("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":");
+    body.push_str(result);
+    body.push_char('}');
+    decoded(body.as_str(), op)
+}
+
+test locations_links_and_nested_symbols {
+    let one =
+        response(
+            "{\"uri\":\"file:///tmp/a\",\"range\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":0,\"character\":4}}}",
+            Operation.definition,
+        );
+    assert(one.items.len() == 1usize and one.items[0usize].uri.equals_str("file:///tmp/a"));
+    assert(one.items[0usize].start.character.* == 1usize and one.items[0usize].end.character.* == 4usize);
+    let links =
+        response(
+            "[{\"targetUri\":\"file:///tmp/b\",\"targetRange\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":4,\"character\":1}},\"targetSelectionRange\":{\"start\":{\"line\":2,\"character\":4},\"end\":{\"line\":2,\"character\":5}}}]",
+            Operation.definition,
+        );
+    assert(links.items[0usize].uri.equals_str("file:///tmp/b") and links.items[0usize].start.line.* == 2usize);
+    let refs =
+        response(
+            "[{\"uri\":\"file:///tmp/a\",\"range\":{\"start\":{\"line\":3,\"character\":5},\"end\":{\"line\":4,\"character\":1}}}]",
+            Operation.references,
+        );
+    assert(refs.items.len() == 1usize and refs.items[0usize].end.line.* == 4usize);
+    let tree =
+        response(
+            "[{\"name\":\"type\",\"kind\":23,\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":5,\"character\":0}},\"children\":[{\"name\":\"method\",\"kind\":6,\"selectionRange\":{\"start\":{\"line\":1,\"character\":3},\"end\":{\"line\":1,\"character\":9}}}]}]",
+            Operation.document_symbol,
+        );
+    assert(tree.items.len() == 2usize);
+    assert(tree.items[0usize].text.equals_str("type") and tree.items[1usize].text.equals_str("method"));
+    assert(tree.items[1usize].kind.* == 6usize and tree.items[1usize].start.line.* == 1usize);
+    let flat =
+        response(
+            "[{\"name\":\"foo\",\"kind\":12,\"location\":{\"uri\":\"file:///tmp/a\",\"range\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":0,\"character\":4}}}}]",
+            Operation.document_symbol,
+        );
+    assert(flat.items[0usize].uri.equals_str("file:///tmp/a") and flat.items[0usize].text.equals_str("foo"));
+}
+
+test push_and_pull_diagnostics {
+    let push =
+        decoded(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///a\",\"version\":2,\"diagnostics\":[{\"message\":\"oops\",\"severity\":1,\"source\":\"luna\",\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":4}}}]}}",
+            Operation.hover,
+        );
+    assert(push.version.unwrap() == 2usize and push.uri.equals_str("file:///a"));
+    assert(push.items[0usize].text.equals_str("oops") and push.items[0usize].kind.* == 1usize and push.items[0usize].detail.equals_str("luna"));
+    let pull =
+        response(
+            "{\"kind\":\"full\",\"items\":[{\"message\":\"next\",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}}}]}",
+            Operation.diagnostic,
+        );
+    assert(pull.items.len() == 1usize and pull.items[0usize].text.equals_str("next") and not pull.unchanged);
+    let same = response("{\"kind\":\"unchanged\",\"resultId\":\"token\"}", Operation.diagnostic);
+    assert(same.unchanged and same.items.is_empty());
+}
+
+test completion_and_edits {
+    let list =
+        response(
+            "{\"items\":[{\"label\":\"a\"},{\"label\":\"fn\",\"insertText\":\"fn \"},{\"label\":\"edit\",\"kind\":3,\"detail\":\"signature\",\"textEdit\":{\"range\":{\"start\":{\"line\":0,\"character\":2},\"end\":{\"line\":0,\"character\":5}},\"newText\":\"added\"}}],\"isIncomplete\":true}",
+            Operation.completion,
+        );
+    assert(list.incomplete and list.items.len() == 3usize);
+    assert(list.items[0usize].text.equals_str("a") and list.items[1usize].text.equals_str("fn "));
+    assert(list.items[2usize].edit.* and list.items[2usize].text.equals_str("added") and list.items[2usize].label.equals_str("edit"));
+    let other =
+        response(
+            "[{\"label\":\"x\",\"textEdit\":{\"replace\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":0,\"character\":6}},\"newText\":\"xyz\"}}]",
+            Operation.completion,
+        );
+    assert(other.items[0usize].end.character.* == 6usize);
+    let fmt =
+        response(
+            "[{\"newText\":\"\",\"range\":{\"start\":{\"line\":0,\"character\":3},\"end\":{\"line\":0,\"character\":5}}}]",
+            Operation.formatting,
+        );
+    assert(fmt.items[0usize].text.is_empty() and fmt.items[0usize].edit.*);
+}
+
+test malformed_and_stale_replies {
+    let op = Operation.formatting;
+    let trailing = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}true";
+    assert(decode(trailing, op).contains_err(ProtocolErr.InvalidJson));
+    assert(decode("{\"jsonrpc\":\"2.0\",\"id\":1,\"\\u0069d\":2,\"result\":null}", op).contains_err(ProtocolErr.InvalidJson));
+    assert(decode("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null,\"error\":{}}", op).contains_err(ProtocolErr.InvalidMessage));
+    assert(decode("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"newText\":\"\"}]}", op).contains_err(ProtocolErr.InvalidPayload));
+    let reversed =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"newText\":\"\",\"range\":{\"start\":{\"line\":3,\"character\":5},\"end\":{\"line\":0,\"character\":2}}}]}";
+    assert(decode(reversed, op).contains_err(ProtocolErr.InvalidPayload));
+    let stale = decode("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":[{\"label\":\"delayed\"}]}", Operation.shutdown, .expected_id = 5usize)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(stale.id.unwrap() == 4usize and stale.items.is_empty());
+    let done = response("null", Operation.shutdown);
+    assert(done.id.unwrap() == 7usize and not done.failed);
+}
+
+test save_text_negotiation {
+    let init = response("{\"capabilities\":{\"textDocumentSync\":{\"save\":{\"includeText\":true},\"change\":1}}}", Operation.initialize);
+    assert(init.save_text and not init.incremental);
+    let uri = "file:///tmp/file.fl";
+    let body = did_save(uri, .text = "a\"b\n中");
+    assert(
+        body
+            .equals_str(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/file.fl\"},\"text\":\"a\\\"b\\n中\"}}",
+            ),
+    );
+    let plain = response("{\"capabilities\":{\"textDocumentSync\":2}}", Operation.initialize);
+    assert(not plain.save_text and plain.incremental);
+    assert(not did_save(uri).as_str().contains("\"text\":"));
+}

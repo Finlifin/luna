@@ -1,0 +1,519 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use builtin.math.{bit_and, bit_or}
+use builtin.mem.ptr_addr;
+use std.hal.{OwnedFd, linux}
+use std.prelude.*;
+use std.process.Child;
+use std.time.Instant;
+
+pub enum LspErr {
+    Unsupported,
+    InvalidCommand,
+    SpawnFailed,
+    WriteFailed,
+    ReadFailed,
+    Timeout,
+    Closed,
+    Exited,
+    Truncated,
+    InvalidHeader,
+    TooLarge,
+    InvalidUtf8,
+}
+
+derive Clone, Copy, Eq, Debug for LspErr;
+
+impl LspErr {
+    pub fn message(self) -> str {
+        self match {
+            LspErr.Unsupported => "Unsupported language server platform",
+            LspErr.InvalidCommand => "Invalid language server command or directory",
+            LspErr.SpawnFailed => "Cannot start language server",
+            LspErr.WriteFailed => "Cannot write to language server",
+            LspErr.ReadFailed => "Cannot read from language server",
+            LspErr.Timeout => "Language server timed out",
+            LspErr.Closed => "Language server connection closed",
+            LspErr.Exited => "Language server exited with an error",
+            LspErr.Truncated => "Language server sent a partial frame",
+            LspErr.InvalidHeader => "Invalid language server frame header",
+            LspErr.TooLarge => "Language server frame too large",
+            LspErr.InvalidUtf8 => "Invalid UTF-8 from language server",
+        }
+    }
+}
+
+const MAX_HEADER: usize = 8192usize;
+const MAX_BODY: usize = 16usize * 1024usize * 1024usize;
+const CHUNK: usize = 16384usize;
+const DEADLINE_MS: usize = 1000usize;
+const EAGAIN: i64 = -11i64;
+
+fn length_value(text: str) -> !LspErr usize {
+    return error LspErr.InvalidHeader while text.is_empty();
+    var value = 0usize;
+    for i in 0usize..text.len() {
+        let byte = text.byte(i.as(u64)).unwrap();
+        return error LspErr.InvalidHeader while byte < 48u8 or byte > 57u8;
+        -- The previous value is at most MAX_BODY, so this step cannot overflow.
+        value = value * 10usize + (byte - 48u8).as(usize);
+        return error LspErr.TooLarge while value > MAX_BODY;
+    }
+    return error LspErr.InvalidHeader while value == 0usize;
+    value
+}
+
+fn is_length(name: str) -> bool {
+    let standard = "content-length";
+    return false while name.len() != standard.len();
+    for i in 0usize..name.len() {
+        let byte = name.byte(i.as(u64)).unwrap();
+        let lower = if byte >= 65u8 and byte <= 90u8 { byte + 32u8 } else { byte }
+        return false while lower != standard.byte(i.as(u64)).unwrap();
+    }
+    true
+}
+
+fn body_size(header: str) -> !LspErr usize {
+    var rest = header;
+    var size: ?usize = null;
+    while not rest.is_empty() {
+        let (line, tail)? = rest.split_once("\r\n") else { return error LspErr.InvalidHeader; }
+        rest = tail;
+        let (name, value)? = line.split_once(":") else { return error LspErr.InvalidHeader; }
+        return error LspErr.InvalidHeader while name.is_empty();
+        for i in 0usize..line.len() {
+            let byte = line.byte(i.as(u64)).unwrap();
+            return error LspErr.InvalidHeader while byte > 126u8 or (byte < 32u8 and byte != 9u8);
+            return error LspErr.InvalidHeader while i < name.len() and byte <= 32u8;
+        }
+        continue while not is_length(name);
+        return error LspErr.InvalidHeader while size.is_some();
+        size = length_value(value.trim())!;
+    }
+    let n? = size else { return error LspErr.InvalidHeader; }
+    n
+}
+
+-- Keep a bounded undecoded suffix. Only a partial frame may survive a
+-- timeout. A complete second frame never waits for a third pipe read.
+struct Frames {
+    bytes: Vec<u8>,
+    first: usize = 0usize,
+    scan: usize = 0usize,
+    body: ?usize = null,
+}
+
+impl Frames {
+    fn new() -> Self = Frames { bytes: Vec<u8>.new() }
+
+    fn partial(*self) -> bool = self.body.*.is_some() or self.first.* < self.bytes.len();
+
+    fn compact(*self) {
+        if self.first.* > 0usize {
+            let remaining = self.bytes.len() - self.first.*;
+            for i in 0usize..remaining {
+                self.bytes[i].* = self.bytes[self.first.* + i].*;
+            }
+            self.bytes.truncate(remaining);
+            self.scan.* -= self.first.*;
+            self.first.* = 0usize;
+        }
+    }
+
+    fn append(*self, data: Slice<u8>) {
+        self.bytes.extend_from_slice(data);
+    }
+
+    fn find_header(*self) -> !LspErr void {
+        while self.scan.* < self.bytes.len() {
+            self.scan.* += 1usize;
+            let i = self.scan.*;
+            return error LspErr.TooLarge while i - self.first.* > MAX_HEADER;
+            continue while i - self.first.* < 4usize or self.bytes[i - 1usize].* != 10u8;
+            continue while self.bytes[i - 2usize].* != 13u8 or self.bytes[i - 3usize].* != 10u8 or self.bytes[i - 4usize].* != 13u8;
+            let header = String.from_utf8(self.bytes.as_slice().slice(self.first.*, i - 2usize).unwrap())! {
+                _ => return error LspErr.InvalidHeader,
+            }
+            self.body.* = body_size(header.as_str())!;
+            self.first.* = i;
+            return;
+        }
+    }
+
+    fn take(*self) -> !LspErr ?String {
+        if self.body.*.is_none() {
+            self.find_header()!;
+        }
+        let size? = self.body.* else { return null; }
+        let end = self.first.* + size;
+        return null while self.bytes.len() < end;
+        let text = String.from_utf8(self.bytes.as_slice().slice(self.first.*, end).unwrap())! {
+            _ => return error LspErr.InvalidUtf8,
+        }
+        self.first.* = end;
+        self.scan.* = end;
+        self.body.* = null;
+        text
+    }
+}
+
+fn nonblocking(fd: i32) -> !LspErr void {
+    -- Both pipe ends are fresh, so no other caller can race F_SETFL.
+    let flags = unsafe { linux.sys_fcntl(fd, linux.F_GETFL, 0u64) }
+    return error LspErr.SpawnFailed while flags < 0i64;
+    let rc = unsafe { linux.sys_fcntl(fd, linux.F_SETFL, bit_or(flags.as(i32), linux.nonblock).as(u64)) }
+    return error LspErr.SpawnFailed while rc < 0i64;
+}
+
+-- Linux x86-64. Block SIGPIPE only for this thread and only during write.
+-- If the caller had it blocked, leave its pending signal alone.
+const SIGPIPE_MASK: u64 = 4096u64;
+const RT_SIGPENDING: u64 = 127u64;
+const RT_SIGTIMEDWAIT: u64 = 128u64;
+const EPIPE: i64 = -32i64;
+
+fn write_some(fd: i32, text: str, sent: usize) -> !LspErr i64 {
+    var previous = 0u64;
+    var signal = SIGPIPE_MASK;
+    -- All pointers refer to live, disjoint stack records or the remaining
+    -- immutable text bytes. A zero timespec makes sigtimedwait nonblocking.
+    unsafe {
+        let blocked = linux.sys_rt_sigprocmask(0i32, ptr_addr(signal.ref), ptr_addr(previous.ref), 8usize);
+        return error LspErr.WriteFailed while blocked < 0i64;
+        var pending = 0u64;
+        if bit_and(previous, SIGPIPE_MASK) != 0u64 {
+            -- A pending standard signal is coalesced by the kernel. Do not
+            -- consume an older SIGPIPE that belongs to the caller.
+            let rc = linux.raw_syscall2(RT_SIGPENDING, ptr_addr(pending.ref).as(u64), 8u64);
+            return error LspErr.WriteFailed while rc < 0i64;
+        }
+        let n = linux.sys_write_raw(fd, text.ptr().addr() + sent, (text.len() - sent).as(u64));
+        if n == EPIPE and bit_and(pending, SIGPIPE_MASK) == 0u64 {
+            var zero = [0i64, 0i64];
+            while linux.raw_syscall4(RT_SIGTIMEDWAIT, ptr_addr(signal.ref).as(u64), 0u64, ptr_addr(zero.ref).as(u64), 8u64) == linux.interrupted {}
+        }
+        let restored = linux.sys_rt_sigprocmask(2i32, ptr_addr(previous.ref), 0usize, 8usize);
+        return error LspErr.WriteFailed while restored < 0i64;
+        n
+    }
+}
+
+fn null_device() -> !LspErr OwnedFd {
+    let fd = linux.sys_open_str("/dev/null", bit_or(linux.write_only, linux.close_on_exec), 0u32);
+    -- A nonnegative open result is a new descriptor owned by this call.
+    let sink? = unsafe { OwnedFd.try_from_raw_i32(fd.as(i32)) } else { return error LspErr.SpawnFailed; }
+    sink
+}
+
+fn terminated(text: str) -> !LspErr String {
+    return error LspErr.InvalidCommand while text.contains("\x{0}");
+    var owned = String.from_str(text);
+    owned.push_char('\x{0}');
+    owned
+}
+
+fn candidates(program: str) -> !LspErr Vec<String> {
+    var paths = Vec<String>.new();
+    if program.contains("/") {
+        paths.push(terminated(program)!);
+        return paths;
+    }
+    let search = std.env.env_var("PATH")! {
+        _ => String.from_str("/usr/bin:/bin"),
+    }
+    var rest = search.as_str();
+    while true {
+        let next = rest.split_once(":");
+        let (dir, tail) = next.unwrap_or((rest, ""));
+        var path = String.from_str(dir);
+        if not path.is_empty() {
+            path.push_char('/');
+        }
+        path.push_str(program);
+        path.push_char('\x{0}');
+        paths.push(path);
+        break while next.is_none();
+        rest = tail;
+    }
+    paths
+}
+
+fn environment(cwd: str) -> !LspErr Vec<String> {
+    var pairs = std.env.vars()! {
+        _ => return error LspErr.SpawnFailed,
+    }
+    var env = Vec<String>.new();
+    while pairs.pop() is (name, value)? do {
+        continue while name.equals_str("PWD") and not cwd.is_empty();
+        var entry = name;
+        entry.push_char('=');
+        entry.push_str(value.as_str());
+        entry.push_char('\x{0}');
+        env.push(entry);
+    }
+    if cwd.starts_with("/") {
+        env.push(terminated(std.fmt.format("PWD={}", cwd).as_str())!);
+    }
+    env
+}
+
+fn pointers(entries: *Vec<String>) -> Vec<usize> {
+    var result = Vec<usize>.with_capacity(entries.len() + 1usize);
+    for i in 0usize..entries.len() {
+        result.push(entries[i].as_bytes_addr());
+    }
+    result.push(0usize);
+    result
+}
+
+-- The CLOEXEC status pipe reports EOF on exec, one byte on setup failure.
+fn child_error(status: i32) -> NoReturn {
+    var failed = 1u8;
+    -- Only a single stack byte is borrowed by this write.
+    while unsafe { linux.sys_write_raw(status, ptr_addr(failed.ref), 1u64) } == linux.interrupted {}
+    linux.sys_exit(127i32)
+}
+
+fn exec_server(input: i32, output: i32, sink: i32, status: i32, directory: usize, paths: Slice<usize>, argv: usize, envp: usize) -> NoReturn {
+    -- Only direct syscalls in the child. All strings and pointer vectors
+    -- were terminated and pinned before fork. All original fds are CLOEXEC.
+    unsafe {
+        var empty = 0u64;
+        if linux.sys_rt_sigprocmask(2i32, ptr_addr(empty.ref), 0usize, 8usize) < 0i64 {
+            child_error(status);
+        }
+        if linux.sys_dup2(input, 0i32) < 0i64 or linux.sys_dup2(output, 1i32) < 0i64 or linux.sys_dup2(sink, 2i32) < 0i64 {
+            child_error(status);
+        }
+        if directory != 0usize and linux.sys_chdir_raw(directory) < 0i64 {
+            child_error(status);
+        }
+        for i in 0usize..paths.len() - 1usize {
+            let rc = linux.sys_execve(paths.get(i).unwrap(), argv, envp);
+            -- Continue only on ENOENT, EACCES or ENOTDIR.
+            break while rc != -2i64 and rc != -13i64 and rc != -20i64;
+        }
+    }
+    child_error(status)
+}
+
+fn ready(fd: i32, events: i16, start: Instant, timeout_ms: usize) -> !LspErr bool {
+    while true {
+        let elapsed = start.elapsed().as_millis();
+        let remaining = if elapsed >= timeout_ms.as(u128) { 0usize } else { timeout_ms - elapsed.as(usize) }
+        var item = linux.PollFd.new(fd, events);
+        -- The kernel borrows a single pollfd for this bounded wait.
+        let rc = unsafe { linux.sys_poll(ptr_addr(item.ref), 1u64, remaining.min(i32.MAX.as(usize)).as(i32)) }
+        continue while rc == linux.interrupted;
+        return error LspErr.ReadFailed while rc < 0i64;
+        return rc != 0i64;
+    }
+    false
+}
+
+fn handoff(fd: i32) -> !LspErr void {
+    let start = Instant.now();
+    var byte = 0u8;
+    while true {
+        return error LspErr.Timeout while not (ready(fd, linux.POLLIN, start, DEADLINE_MS)!);
+        -- No other reader can consume a reported byte or EOF.
+        let rc = unsafe { linux.sys_read_raw(fd, ptr_addr(byte.ref), 1u64) }
+        continue while rc == linux.interrupted;
+        return error LspErr.SpawnFailed while rc != 0i64;
+        return;
+    }
+}
+
+pub struct Transport {
+    child: Child,
+    -- Non-owning descriptors, valid until Child closes its pipes.
+    input: i32,
+    output: i32,
+    pending: Frames,
+    failure: ?LspErr = null,
+}
+
+impl Drop for Transport {
+    fn drop(*self) {
+        -- Allow the server to finish on EOF, then bound teardown. Child owns
+        -- the final blocking wait after a successful kill or concurrent exit.
+        if self.child.take_stdin() is writer? do {
+            let _ = writer.close();
+        }
+        if self.child.take_stdout() is reader? do {
+            let _ = reader.close();
+        }
+        for _ in 0usize..10usize {
+            let exited = self.child.try_wait()! {
+                _ => return,
+            }
+            return while exited.is_some();
+            std.hal.sleep_ns(0u64, 1000000u32);
+        }
+        let _ = self.child.kill();
+    }
+}
+
+impl Transport {
+    pub fn start(program: str, args: *Vec<String>, cwd: str) -> !LspErr Self {
+        inline if not (build.target.is_linux() and build.target.is_arch(.x86_64)) {
+            return error LspErr.Unsupported;
+        }
+        return error LspErr.InvalidCommand while program.is_empty() or program.contains("\x{0}");
+        let dir = terminated(cwd)!;
+        let directory = if cwd.is_empty() { 0usize } else { dir.as_bytes_addr() }
+        var strings = Vec<String>.new();
+        strings.push(terminated(program)!);
+        for i in 0usize..args.len() {
+            strings.push(terminated(args[i].as_str())!);
+        }
+        let paths = candidates(program)!;
+        let env = environment(cwd)!;
+        let argv = pointers(strings.ref);
+        let envp = pointers(env.ref);
+        let file_names = pointers(paths.ref);
+        let (stdin_reader, input) = linux.pipe_cloexec()! {
+            _ => return error LspErr.SpawnFailed,
+        }
+        let (output, stdout_writer) = linux.pipe_cloexec()! {
+            _ => return error LspErr.SpawnFailed,
+        }
+        let send_fd = input.as_raw_i32();
+        let recv_fd = output.as_raw_i32();
+        nonblocking(send_fd)!;
+        nonblocking(recv_fd)!;
+        let sink = null_device()!;
+        let (reader, writer) = linux.pipe_cloexec()! {
+            _ => return error LspErr.SpawnFailed,
+        }
+        let stdin = stdin_reader.as_raw_i32();
+        let stdout = stdout_writer.as_raw_i32();
+        let stderr = sink.as_raw_i32();
+        let status = writer.as_raw_i32();
+        return error LspErr.SpawnFailed while stdin < 3i32 or stdout < 3i32 or stderr < 3i32 or status < 3i32;
+        -- No child path can unwind into the parent's live Flurry resources.
+        let pid = unsafe { linux.sys_fork() }
+        return error LspErr.SpawnFailed while pid < 0i64;
+        if pid == 0i64 {
+            exec_server(stdin, stdout, stderr, status, directory, file_names.as_slice(), argv.as_addr(), envp.as_addr());
+        }
+        let port = Transport {
+            child: Child.from_parts(pid.as(i32), input, output, null),
+            input: send_fd,
+            output: recv_fd,
+            pending: Frames.new(),
+        }
+        writer.close()! {
+            _ => return error LspErr.SpawnFailed,
+        }
+        stdin_reader.close()! {
+            _ => return error LspErr.SpawnFailed,
+        }
+        stdout_writer.close()! {
+            _ => return error LspErr.SpawnFailed,
+        }
+        handoff(reader.as_raw_i32())!;
+        port
+    }
+
+    fn disconnected(*self) -> LspErr {
+        -- The kernel closes pipes before publishing the child's exit
+        -- status. Allow a short interval for wait4 to observe that exit.
+        for i in 0usize..3usize {
+            if i > 0usize {
+                std.hal.sleep_ns(0u64, 1000000u32);
+            }
+            let status = self.child.try_wait()! {
+                _ => return LspErr.ReadFailed,
+            }
+            if status is s? do {
+                return LspErr.Exited while not s.success();
+                return LspErr.Closed;
+            }
+        }
+        LspErr.Closed
+    }
+
+    fn transfer(*self, text: str, start: Instant) -> !LspErr void {
+        let fd = self.input.*;
+        var sent = 0usize;
+        while sent < text.len() {
+            return error LspErr.Timeout while start.elapsed().as_millis() >= DEADLINE_MS.as(u128);
+            let n = write_some(fd, text, sent)!;
+            continue while n == linux.interrupted;
+            if n == EAGAIN {
+                return error LspErr.Timeout while not (ready(fd, linux.POLLOUT, start, DEADLINE_MS)!);
+                continue;
+            }
+            return error self.disconnected() while n == EPIPE;
+            return error LspErr.WriteFailed while n <= 0i64;
+            sent += n.as(usize);
+        }
+    }
+
+    pub fn send(*self, body: str) -> !LspErr void {
+        if self.failure.* is failure? do {
+            return error failure;
+        }
+        return error LspErr.TooLarge while body.len() > MAX_BODY;
+        return error LspErr.InvalidHeader while body.is_empty();
+        let header = std.fmt.format("Content-Length: {}\r\n\r\n", body.len());
+        let start = Instant.now();
+        self.transfer(header.as_str(), start)! {
+            _ as err => {
+                self.failure.* = err;
+                return error err;
+            },
+        }
+        self.transfer(body, start)! {
+            _ as err => {
+                self.failure.* = err;
+                return error err;
+            },
+        }
+    }
+
+    fn next_frame(*self, timeout_ms: usize) -> !LspErr ?String {
+        let start = Instant.now();
+        let fd = self.output.*;
+        var buf = Array<u8, CHUNK>.from_repeat(0u8);
+        while true {
+            let frame = self.pending.take()!;
+            if frame is text? do {
+                return text;
+            }
+            self.pending.compact();
+            return null while not (ready(fd, linux.POLLIN, start, timeout_ms)!);
+            -- read writes at most CHUNK bytes into our stack buffer.
+            let n = unsafe { linux.sys_read_raw(fd, ptr_addr(buf.ref), CHUNK.as(u64)) }
+            if n == linux.interrupted or n == EAGAIN {
+                return null while start.elapsed().as_millis() >= timeout_ms.as(u128);
+                continue;
+            }
+            if n == 0i64 {
+                return error LspErr.Truncated while self.pending.partial();
+                return error self.disconnected();
+            }
+            return error LspErr.ReadFailed while n < 0i64;
+            self.pending.append(buf.as_slice().slice(0usize, n.as(usize)).unwrap());
+            return self.pending.take() while start.elapsed().as_millis() >= timeout_ms.as(u128);
+        }
+        null
+    }
+
+    pub fn receive(*self, timeout_ms: usize) -> !LspErr ?String
+    where
+        outcomes modify(self) and kill(self.pending.bytes.storage_view()) and io_effect()
+    {
+        if self.failure.* is failure? do {
+            return error failure;
+        }
+        self.next_frame(timeout_ms)! {
+            _ as err => {
+                self.failure.* = err;
+                return error err;
+            },
+        }
+    }
+}

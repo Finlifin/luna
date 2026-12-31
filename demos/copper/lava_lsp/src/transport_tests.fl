@@ -1,0 +1,141 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use std.hal.linux;
+use std.prelude.*;
+use transport.{Frames, LspErr, Transport}
+
+test every_split_and_coalesced_utf8_frames {
+    let raw =
+        String.from_str("Content-Type: application/vscode-jsonrpc; charset=utf-8\r\ncOnTeNt-LeNgTh:\t5 \r\n\r\n\"铜\"Content-Length: 2\r\n\r\n[]");
+    for split in 0usize..raw.len() + 1usize {
+        var frames = Frames.new();
+        frames.append(raw.as_bytes().slice(0usize, split).unwrap());
+        let first = frames.take().unwrap();
+        frames.compact();
+        frames.append(raw.as_bytes().slice(split, raw.len()).unwrap());
+        let body = first match {
+            text? => text,
+            null => frames.take().unwrap().unwrap(),
+        }
+        assert(body.equals_str("\"铜\""));
+        assert(frames.take().unwrap().unwrap().equals_str("[]"));
+        assert(frames.take().unwrap().is_none());
+        assert(not frames.partial());
+    }
+}
+
+fn rejected(text: str, expected: LspErr) {
+    var frames = Frames.new();
+    let raw = String.from_str(text);
+    frames.append(raw.as_bytes());
+    assert(frames.take().contains_err(expected));
+}
+
+test bound_headers_and_reject_ambiguous_lengths {
+    rejected("X: 1\r\n\r\n", LspErr.InvalidHeader);
+    rejected("Content-Length: 2\r\ncontent-length: 2\r\n\r\n{}", LspErr.InvalidHeader);
+    rejected("Content-Length: 2\nX: 1\r\n\r\n{}", LspErr.InvalidHeader);
+    rejected("Content-Length: +2\r\n\r\n", LspErr.InvalidHeader);
+    rejected("Content-Length: 0\r\n\r\n", LspErr.InvalidHeader);
+    rejected("Content-Length: 16777217\r\n\r\n", LspErr.TooLarge);
+    rejected("Content-Length: 999999999999999999999999\r\n\r\n", LspErr.TooLarge);
+    var long = String.new();
+    for _ in 0usize..8193usize {
+        long.push_char('a');
+    }
+    rejected(long.as_str(), LspErr.TooLarge);
+    var frames = Frames.new();
+    let header = String.from_str("Content-Length: 1\r\n\r\n");
+    frames.append(header.as_bytes());
+    var invalid = [255u8];
+    frames.append(invalid.as_slice());
+    assert(frames.take().contains_err(LspErr.InvalidUtf8));
+}
+
+test server_round_trip {
+    var args = Vec<String>.new();
+    var client = Transport.start("cat", args.ref, "/tmp").unwrap();
+    assert(client.receive(0usize).unwrap().is_none());
+    client.send("{\"文\":1}").unwrap();
+    client.send("{\"ok\":true}").unwrap();
+    assert(client.receive(1000usize).unwrap().unwrap().equals_str("{\"文\":1}"));
+    assert(client.receive(1000usize).unwrap().unwrap().equals_str("{\"ok\":true}"));
+    assert(client.receive(1usize).unwrap().is_none());
+}
+
+test literal_argv_and_partial_frame_on_exit {
+    var args = Vec<String>.new();
+    args.push(String.from_str("%s"));
+    args.push(String.from_str("Content-Length: 7\r\n\r\n\"a ; *\"Content-Length: 2\r\n\r\n["));
+    var client = Transport.start("/usr/bin/printf", args.ref, "").unwrap();
+    assert(client.receive(1000usize).unwrap().unwrap().equals_str("\"a ; *\""));
+    assert(client.receive(1000usize).contains_err(LspErr.Truncated));
+    assert(client.receive(0usize).contains_err(LspErr.Truncated));
+}
+
+test startup_rejects_invalid_argv_cwd_and_exec {
+    var args = Vec<String>.new();
+    assert(Transport.start("", args.ref, "").contains_err(LspErr.InvalidCommand));
+    assert(Transport.start("no-such-copper-lsp-server", args.ref, "").contains_err(LspErr.SpawnFailed));
+    assert(Transport.start("/bin/cat", args.ref, "/dev/null").contains_err(LspErr.SpawnFailed));
+    args.push(String.from_str("first\x{0}second"));
+    assert(Transport.start("/bin/cat", args.ref, "").contains_err(LspErr.InvalidCommand));
+}
+
+test peer_exit_and_sigpipe {
+    var args = Vec<String>.new();
+    var failed = Transport.start("/bin/false", args.ref, "").unwrap();
+    for _ in 0usize..500usize {
+        break while failed.child.try_wait().unwrap().is_some();
+        std.hal.sleep_ns(0u64, 1000000u32);
+    }
+    assert(not failed.child.try_wait().unwrap().unwrap().success());
+    assert(failed.send("[]").contains_err(LspErr.Exited));
+    assert(failed.receive(1usize).contains_err(LspErr.Exited));
+    var closed = Transport.start("/bin/true", args.ref, "").unwrap();
+    assert(closed.receive(1000usize).contains_err(LspErr.Closed));
+}
+
+fn drop_unresponsive() -> i32 {
+    var args = Vec<String>.new();
+    args.push(String.from_str("10"));
+    var client = Transport.start("/bin/sleep", args.ref, "").unwrap();
+    assert(client.receive(1usize).unwrap().is_none());
+    client.child.id().as(i32)
+}
+
+test teardown_reaps_unresponsive_server {
+    let pid = drop_unresponsive();
+    -- ECHILD proves that the transport already waited for its exact child.
+    let rc = unsafe { linux.sys_wait4(pid, 0usize, linux.WNOHANG, 0usize) }
+    assert(rc == -10i64);
+}
+
+test nonzero_exit_via_stdout_eof {
+    var args = Vec<String>.new();
+    var failed = Transport.start("/bin/false", args.ref, "").unwrap();
+    assert(failed.receive(1000usize).contains_err(LspErr.Exited));
+}
+
+test fragmented_large_frame_and_zero_timeout {
+    var args = Vec<String>.new();
+    args.push(String.from_str("Content-Length: 65536\r\n\r\n%65536s"));
+    args.push(String.from_str("[]"));
+    var client = Transport.start("/usr/bin/printf", args.ref, "").unwrap();
+    assert(client.receive(0usize).unwrap().is_none());
+    let body = client.receive(1000usize).unwrap().unwrap();
+    assert(body.len() == 65536usize);
+    assert(body.as_str().trim() == "[]");
+}
+
+test write_deadline_prevents_reuse_of_partial_frame {
+    var args = Vec<String>.new();
+    args.push(String.from_str("10"));
+    var client = Transport.start("/bin/sleep", args.ref, "").unwrap();
+    var text = String.new();
+    for _ in 0usize..32768usize {
+        text.push_str("0123456789abcdef");
+    }
+    assert(client.send(text.as_str()).contains_err(LspErr.Timeout));
+    assert(client.send("[]").contains_err(LspErr.Timeout));
+}

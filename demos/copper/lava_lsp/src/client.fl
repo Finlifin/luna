@@ -1,0 +1,206 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use protocol.{Operation, Position, Reply}
+use std.prelude.*;
+use std.time.Instant;
+use transport.{LspErr, Transport}
+
+pub enum ClientErr {
+    Transport(LspErr),
+    Malformed,
+    UnsupportedEncoding,
+    TimedOut,
+    Busy,
+    NoDocument
+}
+
+impl ClientErr {
+    pub fn message(self) -> str {
+        self match {
+            .Transport(e) => e.message(),
+            .Malformed => "Invalid language server reply",
+            .UnsupportedEncoding => "Server did not negotiate UTF-16",
+            .TimedOut => "Language server request timed out",
+            .Busy => "Language server busy",
+            .NoDocument => "Document is not open",
+        }
+    }
+}
+
+struct Document {
+    uri: String,
+    version: usize,
+    text: String,
+    diagnostics: ?Reply = null,
+}
+
+pub struct Client {
+    wire: Transport,
+    docs: Vec<Document> = Vec<Document>.new(),
+    pending: ?Operation = null,
+    started: Instant = Instant.now(),
+    serial: usize = 0usize,
+    save_text: bool = false,
+    incremental: bool = false,
+    pub pull: bool = false,
+    pub ready: bool = false,
+}
+
+impl Client {
+    pub spec fn update_effect(*self) -> MemoryEffect = modify(self) and kill(self.docs, self.wire) and io_effect();
+    pub fn start(program: str, args: *Vec<String>, root: str) -> !ClientErr Self {
+        let wire = Transport.start(program, args, root)! {
+            e => return error ClientErr.Transport(e),
+        }
+        var client = Self { wire: wire }
+        let uri = protocol.file_uri(root);
+        client.ref.begin(.initialize, protocol.initialize(1usize, uri.as_str()))!;
+        client
+    }
+
+    fn send(*self, body: String) -> !ClientErr void {
+        self.wire.send(body.as_str())! {
+            e => return error ClientErr.Transport(e),
+        }
+    }
+
+    fn begin(*self, op: Operation, body: String) -> !ClientErr void {
+        return error ClientErr.Busy while self.busy();
+        self.send(body)!;
+        self.serial.* += 1usize;
+        self.pending.* = op;
+        self.started.* = Instant.now();
+    }
+
+    pub fn busy(*self) -> bool = self.pending.*.is_some();
+
+    fn index(*self, uri: str) -> ?usize {
+        for i in 0usize..self.docs.len() {
+            return i while self.docs[i].uri.equals_str(uri);
+        }
+        null
+    }
+
+    pub fn sync(*self, uri: str, language: str, text: String) -> !ClientErr void
+    where
+        outcomes self.update_effect() and read(uri, language)
+    {
+        return error ClientErr.Busy while not self.ready.*;
+        let i? = self.index(uri) else {
+            self.send(protocol.did_open(uri, language, 1usize, text.as_str()))!;
+            self.docs.push(Document { uri: String.from_str(uri), version: 1usize, text: text });
+            return;
+        }
+        let doc = self.docs[i];
+        return while doc.text.equals_str(text.as_str());
+        let version = doc.version.* + 1usize;
+        let body = if self.incremental.* {
+            protocol.did_replace(uri, version, doc.text.as_str(), text.as_str())
+        } else {
+            protocol.did_change(uri, version, text.as_str())
+        }
+        self.send(body)!;
+        self.docs[i].version.* = version;
+        self.docs[i].text.* = text;
+        self.docs[i].diagnostics.* = null;
+    }
+
+    pub fn saved(*self, uri: str) -> !ClientErr void {
+        let i? = self.index(uri) else { return; }
+        let body = if self.save_text.* { protocol.did_save(uri, .text = self.docs[i].text.as_str()) } else { protocol.did_save(uri) }
+        self.send(body)!;
+    }
+
+    pub fn close(*self, uri: str) -> !ClientErr void
+    where
+        outcomes self.update_effect() and read(uri)
+    {
+        let i? = self.index(uri) else { return; }
+        self.send(protocol.did_close(uri))!;
+        let _ = self.docs.remove(i);
+    }
+
+    pub fn submit(*self, op: Operation, uri: str, pos: Position) -> !ClientErr void {
+        return error ClientErr.NoDocument while self.index(uri).is_none();
+        self.begin(op, protocol.request(self.serial.* + 1usize, op, uri, pos))!;
+    }
+
+    -- A push-only server need not republish a report until the next edit.
+    pub fn diagnostics(*self, uri: str) -> ?Reply {
+        let i? = self.index(uri) else { return null; }
+        self.docs[i].diagnostics.*.clone()
+    }
+
+    fn notify(*self, reply: Reply) -> !ClientErr void {
+        if reply.id is id? do {
+            self.send(protocol.respond(id, reply.method.as_str(), .configuration_count = reply.configuration_count))!;
+            return;
+        }
+        var packet = reply;
+        if packet.server_id.ref.take() is key? do {
+            self.send(protocol.respond_string(key.as_str(), packet.method.as_str(), .configuration_count = packet.configuration_count))!;
+            return;
+        }
+        return while not packet.method.equals_str("textDocument/publishDiagnostics");
+        let i? = self.index(packet.uri.as_str()) else { return; }
+        let doc = self.docs[i];
+        return while packet.version.unwrap_or(doc.version.*) != doc.version.*;
+        doc.diagnostics.* = packet;
+    }
+
+    -- Bound each pass so a noisy server cannot starve key events.
+    pub fn poll(*self, wait_ms: usize) -> !ClientErr ?Reply
+    where
+        outcomes self.update_effect()
+    {
+        var wait = wait_ms;
+        for _ in 0usize..32usize {
+            return error ClientErr.TimedOut while self.busy() and self.started.elapsed().as_millis() >= 15000;
+            let op = self.pending.*.unwrap_or(Operation.diagnostic);
+            let packet = self.wire.receive(wait)! {
+                e => return error ClientErr.Transport(e),
+            }
+            let body? = packet else { return null; }
+            wait = 0usize;
+            let answer = protocol.decode(body.as_str(), op, .expected_id = self.serial.*)! {
+                _ => return error ClientErr.Malformed,
+            }
+            if not answer.method.is_empty() {
+                self.notify(answer)!;
+                continue;
+            }
+            continue while not self.busy() or answer.id != self.serial.*;
+            self.pending.* = null;
+            if op == Operation.initialize and not answer.failed {
+                return error ClientErr.UnsupportedEncoding while not answer.encoding.is_empty() and not answer.encoding.equals_str("utf-16");
+                self.incremental.* = answer.incremental;
+                self.save_text.* = answer.save_text;
+                self.pull.* = answer.pull_diagnostics;
+                self.send(protocol.initialized())!;
+                self.ready.* = true;
+            }
+            return answer;
+        }
+        null
+    }
+
+    pub fn stop(*self) -> !ClientErr void
+    where
+        outcomes self.update_effect()
+    {
+        return while not self.ready.*;
+        self.pending.* = null;
+        for i in 0usize..self.docs.len() {
+            let body = protocol.did_close(self.docs[i].uri.as_str());
+            self.send(body)!;
+        }
+        self.docs.clear();
+        self.begin(.shutdown, protocol.shutdown(self.serial.* + 1usize))!;
+        let start = Instant.now();
+        while self.busy() and start.elapsed().as_millis() < 500 {
+            let _ = self.poll(20usize)!;
+        }
+        self.send(protocol.exit_notification())!;
+        self.ready.* = false;
+    }
+}
