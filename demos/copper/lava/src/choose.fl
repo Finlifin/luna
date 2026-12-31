@@ -130,7 +130,9 @@ fn builtin_modes(a: *Lava) {
 }
 
 -- Keep dispatch targets separate from labels, descriptions and previews.
-fn catalog(a: *Lava, which: str, rows: *Vec<String>) {
+fn catalog(a: *Lava, which: str, rows: *Vec<String>)
+where requires separated(a, rows)
+{
     let source = a.registry.completions();
     for i in 0usize..source.len() {
         let (name, rest)? = source[i].as_str().split_once("\t") else { continue; }

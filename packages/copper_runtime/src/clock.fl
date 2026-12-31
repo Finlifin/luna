@@ -74,7 +74,7 @@ where
 
     pub fn set(*self, next: T, mask: *DirtyMask) -> bool
     where
-        outcomes modify(self, mask) and connect(next'cell, self) and kill(self.value) and read(.heap) and write(.heap) and system(),
+        outcomes modify(self, mask) and connect(next'cell, self) and kill(self.value) and verification.read(.heap) and write(.heap) and system(),
     {
         if self.value.* != next {
             self.value.* = next;

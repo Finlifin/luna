@@ -76,15 +76,13 @@ impl GitErr {
 
 -- No shell, no inherited Git directory/index redirect and no pathspec magic.
 -- Use NUL records for paths. Display sanitization must never affect argv.
-fn command(root: str) -> Command {
-    var cmd = Command.new("git");
+fn configure(cmd: *Command, root: str) {
     let _ = cmd.stdin(.null_io).stdout(.piped).stderr(.piped);
     let _ = cmd.env_remove("GIT_COMMON_DIR").env_remove("GIT_OBJECT_DIRECTORY");
     let _ = cmd.env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_INDEX_FILE");
     let _ = cmd.env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0");
     let _ = cmd.arg("--no-pager").arg("--literal-pathspecs").arg("-C").arg(root);
     let _ = cmd.arg("-c").arg("color.ui=false").arg("-c").arg("core.fsmonitor=false");
-    cmd
 }
 
 fn capture(cmd: *Command) -> !GitErr String {
@@ -109,7 +107,8 @@ fn capture(cmd: *Command) -> !GitErr String {
 }
 
 fn git(root: str, args: Array<str, N>) -> !GitErr String where N: usize {
-    var cmd = command(root);
+    var cmd = Command.new("git");
+    configure(cmd.ref, root);
     for i in 0usize..N {
         let _ = cmd.arg(args[i].*);
     }
@@ -254,7 +253,8 @@ fn change_index(repo: *Repo, stage: bool, all: bool) -> !GitErr void {
     let current = repo.rows[repo.cursor.*];
     let mutating_section = current.heading.*;
     let unborn = latest.starts_with("## No commits yet on ") or latest.starts_with("## Initial commit on ");
-    var cmd = command(root);
+    var cmd = Command.new("git");
+    configure(cmd.ref, root);
     if stage {
         let _ = cmd.arg("add").arg("--");
     } else if unborn {

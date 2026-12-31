@@ -86,7 +86,7 @@ fn rewrite(regex: *Regex, row: str, replacement: str, global: bool, out: *String
 fn address(ed: *Editor, text: str) -> ?usize {
     return ed.cursor_line() while text == ".";
     return ed.line_count() - 1usize while text == "$";
-    let value: usize = text.parse<usize>()! {
+    let value: usize = usize.as(FromStr).from_str(text)! {
         _ => return null,
     }
     return null while value == 0usize or value > ed.line_count();

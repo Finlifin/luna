@@ -59,7 +59,9 @@ fn diagnostics(a: *Lava, items: *Vec<lava_lsp.protocol.Item>) {
     a.segments.counts.* = std.fmt.format(" E:{} W:{}", errors, warnings);
 }
 
-fn badges(a: *Lava, extra: *String) {
+fn badges(a: *Lava, extra: *String)
+where requires separated(a, extra)
+{
     let b = a.ws.active();
     let ed = b.editing.editor;
     let span = ed.selection();

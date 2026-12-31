@@ -174,7 +174,7 @@ fn entries(t: *Target, listing: str, hidden: bool) -> !RemoteErr Vec<Entry> {
         for column in 0usize..8usize {
             let (part, tail)? = rest.split_once(" ") else { return error RemoteErr.Text; }
             if column == 4usize {
-                size = part.parse<u64>()! {
+                size = u64.as(FromStr).from_str(part)! {
                     _ => return error RemoteErr.Text,
                 }
             }

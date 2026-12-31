@@ -34,7 +34,7 @@ impl Hit {
     }
 }
 
-impl Completions {
+impl:search_hits Completions {
     fn hits(*self, query: str, .target: ?usize = null) {
         return while query.is_empty() or self.source.is_empty();
         self.query.* = String.from_str(query);

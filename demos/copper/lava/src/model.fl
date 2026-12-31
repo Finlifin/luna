@@ -1,6 +1,6 @@
 -- Copyright (c) 2026 Finlifin
 -- SPDX-License-Identifier: MPL-2.0
-use copper_tui.{DirtyMask, Frame, Mount, Rect, State}
+use copper_tui.{Application, Event, Gesture, Screen, DirtyMask, Frame, Mount, Rect, State}
 use lava_core.Kernel;
 use lava_picker.Picker;
 use lava_prompt.Prompt;
@@ -178,5 +178,61 @@ impl Lava {
         }
         self.visit();
         true
+    }
+}
+
+impl Application for Lava {
+    fn input(*self, event: Event, gesture: *Gesture, frame: *Frame) {
+        let before = self.panel.*;
+        let revision = self.ws.active().editing.editor.revision();
+        controller.route(self, frame, event, gesture);
+        if before == Panel.files and self.panel.* != Panel.files {
+            self.picker.stop_scan();
+        }
+        -- Hidden rows must open when the caret enters them, even if several
+        -- motions are coalesced into one paint.
+        if not self.ws.active().folds.closed.is_empty() {
+            self.ws.active().sync_folds();
+        }
+        if not self.headless.* and self.lsp.running.* and self.ws.active().editing.editor.revision() != revision {
+            frame.clock.debounce(frame.now.*, 180u64, 7u8);
+        }
+        if before != self.panel.* and not self.headless.* and not self.compact_output.* and not (self.panel.* == Panel.files and self.picker.is_directory()) {
+            frame.clock.animate(frame.now.*, 96u64, 3u8);
+        }
+        if not self.echo.is_empty() {
+            frame.clock.debounce(frame.now.*, 3500u64, 2u8);
+        }
+    }
+
+    fn update(*self, frame: *Frame, pending: DirtyMask) {
+        remote.update(self, frame);
+        noice.update(self, frame, pending);
+        if pending.has(7u8) {
+            language.changed(self);
+        }
+        if pending.has(6u8) {
+            language.update(self, frame);
+        }
+        if self.panel.* != Panel.confirm and pending.has(2u8) and self.prefix.is_empty() {
+            self.echo.clear();
+        }
+        if self.picker.pending() and self.panel.* == Panel.files {
+            self.picker.advance();
+            while self.headless.* and self.picker.pending() {
+                self.picker.advance();
+            }
+            if self.picker.pending() {
+                frame.clock.debounce(frame.now.*, 1u64, 5u8);
+            }
+        }
+        if self.shell.update(frame) is msg? do {
+            self.echo.* = msg;
+        }
+        overseer.update(self, frame);
+    }
+
+    fn paint(*self, frame: *Frame, screen: *Screen) {
+        view.paint(self, frame, screen);
     }
 }

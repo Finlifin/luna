@@ -5,10 +5,10 @@ use model.{Session, SessionErr}
 use std.prelude.*;
 
 struct Mark {
-    file_path: String,
-    buf_name: String,
-    row: ?i64,
-    col: ?i64,
+    pub file_path: String,
+    pub buf_name: String,
+    pub row: ?i64,
+    pub col: ?i64,
 }
 
 derive JsonDecode, JsonEncode for Mark;
@@ -74,7 +74,10 @@ impl:marks_io Session {
         storage.write_path(path, data.ref)
     }
 
-    pub fn load_marks(*self, path: str) -> !SessionErr void {
+    pub fn load_marks(*self, path: str) -> !SessionErr void
+    where
+        outcomes self.marks() and read(path) and io_effect()
+    {
         let data = storage.read_path(path)!;
         self.decode_marks(data.as_str())
     }
@@ -121,6 +124,8 @@ fn history_values(reader: *JsonReader) -> !JsonErr Vec<String> {
 }
 
 impl History {
+    pub fn new() -> Self = History {}
+
     fn decode(data: str) -> !JsonErr Self {
         var reader = JsonReader.from_str(data);
         var history = History {}

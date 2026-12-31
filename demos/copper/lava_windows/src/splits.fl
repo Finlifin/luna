@@ -345,13 +345,19 @@ struct Decoder {
 }
 
 impl Decoder {
-    fn take(*self, data: *Vec<usize>) -> ?usize {
+    fn take(*self, data: *Vec<usize>) -> ?usize
+    where
+        outcomes modify(self) and read(data, data.buffer()) and system()
+    {
         let n? = data.get(self.index.*) else { return null; }
         self.index.* += 1usize;
         n
     }
 
-    fn tab(*self, data: *Vec<usize>, mapping: *Vec<usize>) -> ?Tab {
+    fn tab(*self, data: *Vec<usize>, mapping: *Vec<usize>) -> ?Tab
+    where
+        outcomes modify(self) and read(data, mapping, data.buffer(), mapping.buffer()) and heap_effect()
+    {
         let n? = self.take(data) else { return null; }
         let focused? = self.take(data) else { return null; }
         return null while n % 2usize == 0usize or focused >= n or n > (data.len() - self.index.*) / 2usize;

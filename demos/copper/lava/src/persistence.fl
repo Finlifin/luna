@@ -21,7 +21,7 @@ fn prompt(persist: bool, .path: String = history_path()) -> Prompt {
 fn record_history(a: *Lava, .path: String = history_path()) {
     return while not a.persist.*;
     return while path.is_empty();
-    var history = History {}
+    var history = History.new();
     history.commands = a.prompt.history_entries(false);
     history.search = a.prompt.history_entries(true);
     history.save(path.as_str())! {

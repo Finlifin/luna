@@ -46,7 +46,7 @@ fn highlighted(screen: *Screen, row: Rect, label: str, query: str, base: Style, 
     }
 }
 
-impl Item {
+impl:paint_item Item {
     fn paint(*self, screen: *Screen, row: Rect, theme: Theme, query: str, selected: bool) {
         let normal = if selected { theme.focus } else { theme.base }
         let muted = if selected { normal } else { theme.muted }
@@ -86,7 +86,7 @@ impl Item {
     }
 }
 
-impl Completions {
+impl:paint_completion Completions {
     fn page(*self, height: usize) -> Tuple<usize, usize> {
         let n = self.items.len();
         let rows = n.min(height.saturating_sub(if height > 1usize { 1usize } else { 0usize })).min(12usize);

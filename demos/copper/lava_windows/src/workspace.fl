@@ -95,7 +95,7 @@ impl Workspace {
             let rest? = tail.strip_prefix("<") else { continue; }
             let digits? = rest.strip_suffix(">") else { continue; }
             continue while digits.starts_with("0") or digits.starts_with("+");
-            let n = digits.parse<usize>()! {
+            let n = usize.as(FromStr).from_str(digits)! {
                 _ => continue,
             }
             if n > 1usize and n <= self.count() {

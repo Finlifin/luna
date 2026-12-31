@@ -25,7 +25,7 @@ impl:strokes Editing {
     -- Dot overrides the outer count and register. Preserve any inner motion
     -- count, insert-mode digits and literal characters in the recording.
     fn repeat_change(*self) {
-        let events = self.bank.repeat.*.clone();
+        let events = Vec<Event>.as(Clone).clone(self.bank.repeat);
         var i = 0usize;
         var count = 0usize;
         var name = '"';
@@ -151,7 +151,7 @@ impl:strokes Editing {
         }
         if e.key == Key.paste_end {
             if self.paste_mode.* {
-                let value = self.paste_data.*.clone();
+                let value = String.as(Clone).clone(self.paste_data);
                 self.put(value.as_str());
                 self.paste_data.clear();
                 self.paste_mode.* = false;
@@ -261,7 +261,7 @@ impl:strokes Editing {
         if self.idle() or self.mode.* == Mode.emacs {
             self.checkpoint();
             if not replaying and self.bank.changes.* {
-                self.bank.repeat.* = self.bank.pending.*.clone();
+                self.bank.repeat.* = Vec<Event>.as(Clone).clone(self.bank.pending);
             }
         }
         used

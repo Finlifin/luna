@@ -33,12 +33,15 @@ impl History {
         self.cursor.* = null;
     }
 
-    fn hint(*self, current: str) -> &self str {
+    fn hint(*self, current: str) -> &self str
+    where
+        outcomes read(self, current) and system()
+    {
         return "" while current.is_empty();
         var i = self.entries.len();
         while i != 0usize {
             i -= 1usize;
-            let past = self.entries[i].as_str();
+            let past = self.entries.get_ref(i).unwrap().as_str();
             if past.len() > current.len() and past.starts_with(current) {
                 return past.slice(current.byte_length(), past.byte_length()).unwrap();
             }
@@ -56,7 +59,7 @@ impl History {
         var i = self.cursor.*.unwrap_or(total);
         while (older and i > 0usize) or (not older and i + 1usize < total) {
             i = if older { i - 1usize } else { i + 1usize }
-            let entry = self.entries[i].as_str();
+            let entry = self.entries.get_ref(i).unwrap().as_str();
             continue while entry == current;
             let prefix? = entry.slice(0u64, self.draft.len().as(u64)) else { continue; }
             continue while not prefix.eq_ignore_ascii_case(self.draft.as_str());

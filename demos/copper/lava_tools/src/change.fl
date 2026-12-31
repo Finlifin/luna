@@ -25,9 +25,9 @@ where
     let source = ed.contents();
     let original = interval(source.as_str(), span.start(), span.end());
     let eol = ed.line_ending();
-    var rows = Vec<str>.new();
+    var rows = Vec<String>.new();
     for line in original.lines() {
-        rows.push(if action == "trim" { line.trim_ascii_end() } else { line });
+        rows.push(String.from_str(if action == "trim" { line.trim_ascii_end() } else { line }));
     }
     if action != "trim" {
         rows.as_slice().sort_unstable();
@@ -35,7 +35,7 @@ where
     var text = String.new();
     for i in 0usize..rows.len() {
         let pos = if action == "sort!" { rows.len() - 1usize - i } else { i }
-        text.push_str(rows[pos].*);
+        text.push_str(rows[pos].as_str());
         if i + 1usize < rows.len() or original.ends_with("\n") {
             text.push_str(eol);
         }

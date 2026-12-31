@@ -44,6 +44,8 @@ struct Mode {
     rust: bool,
 }
 
+derive Clone, Copy for Mode;
+
 impl Mode {
     fn for_path(path: str) -> Self {
         let ext = std.path.Path.new(path).extension().unwrap_or("");

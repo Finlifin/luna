@@ -225,16 +225,16 @@ fn diagnostic(root: str, raw: str, headline: str) -> ?String {
 
 fn diagnostics(root: str, log: str) -> Vec<String> {
     var fixes = Vec<String>.new();
-    var headline = "";
+    var headline = String.new();
     for raw in log.lines() {
         break while fixes.len() >= 512usize;
         let line = raw.trim();
         if line.starts_with("error") or line.starts_with("warning") or line.starts_with("[E") {
-            headline = line;
+            headline = String.from_str(line);
         }
-        if diagnostic(root, line, headline) is item? do {
+        if diagnostic(root, line, headline.as_str()) is item? do {
             fixes.push(item);
-            headline = "";
+            headline.clear();
         }
     }
     fixes
@@ -363,7 +363,8 @@ impl Tasks {
                 labels.push(std.fmt.format("    ↗ {}", run.fixes[n].as_str()));
                 self.rows.push(Row { run: i, fix: n });
             }
-            for line in run.log.as_str().lines() {
+            let log = String.from_str(run.log.as_str());
+            for line in log.as_str().lines() {
                 labels.push(std.fmt.format("    {}", line));
                 self.rows.push(Row { run: i });
             }

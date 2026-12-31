@@ -202,8 +202,9 @@ impl Terminals {
         } else if n == 1usize and not previous {
             if self.selected.* == 1usize { 2usize } else { 1usize }
         } else {
-            let i = current.unwrap();
-            self.sessions[if previous { (i + n - 1usize) % n } else { (i + 1usize) % n }].number.*
+            let i = current;
+            let next = if previous { (i + n - 1usize) % n } else { (i + 1usize) % n }
+            self.sessions[next].number.*
         }
         let review = self.normal.*;
         if self.activate(frame, self.layout.*, id, "") is msg? do {
@@ -1124,8 +1125,8 @@ test terminal_review_block_and_labels {
     r.input_query(Event { key: .text, ch: 'a' });
     r.find_labels(Rect.new(0usize, 0usize, 22usize, 2usize));
     assert(r.jumping and r.labels.len() == 3usize);
-    assert(r.labels[0usize].label != 'a');
-    let last = r.labels[2usize].label;
+    assert(r.labels[0usize].label.* != 'a');
+    let last = r.labels[2usize].label.*;
     r.input_query(Event { key: .text, ch: last });
     assert(not r.jumping and r.doc.cursor_line() == 1usize);
 }

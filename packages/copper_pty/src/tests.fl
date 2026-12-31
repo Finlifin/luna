@@ -192,5 +192,5 @@ test full_queue_rejects_atomically_and_recovers {
     sent = 1usize;
     shell.enqueue(bytes.ref, sent.ref, "x").unwrap();
     assert(sent == 0usize and bytes.len() == 1048576usize);
-    assert(bytes[0usize] == 49u8 and bytes[1048575usize] == 120u8);
+    assert(bytes[0usize].* == 49u8 and bytes[1048575usize].* == 120u8);
 }

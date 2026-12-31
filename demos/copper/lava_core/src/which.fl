@@ -81,11 +81,12 @@ impl:guide Kernel {
             let row = rows[i];
             let key = row.key.as_str();
             let label = row.label.as_str();
-            if row.group.* {
-                std.fmt.format_into(page.ref, ":{}{}   [group]   {}  ({})\n", keys, key, label, row.count.*);
+            let entry = if row.group.* {
+                std.fmt.format(":{}{}   [group]   {}  ({})\n", keys, key, label, row.count.*)
             } else {
-                std.fmt.format_into(page.ref, ":{}   [{}{}]   {}\n", row.command.as_str(), keys, key, label);
+                std.fmt.format(":{}   [{}{}]   {}\n", row.command.as_str(), keys, key, label)
             }
+            page.push_str(entry.as_str());
         }
         page
     }
