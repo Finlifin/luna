@@ -310,7 +310,7 @@ fn callee_captures_params(
             }
             var draft_idx: ?usize = null;
             if oracle is table? do {
-                draft_idx = table.lookup(callee);
+                draft_idx = table.lookup(callee, .channel = .captures);
             }
             if draft_idx is idx? do {
                 let saved = oracle.unwrap().source().table.get_ref(idx).unwrap().captured_params.as_slice();
@@ -1688,7 +1688,7 @@ fn refresh_empty_views(
             site.callee
         }
         let callee? = callee_opt else { continue; }
-        let idx? = oracle.lookup(callee) else { continue; }
+        let idx? = oracle.lookup(callee, .channel = .projections) else { continue; }
         continue while not boundary(fc, callee) and (call_projections.declared(fc, callee)!);
         let count = oracle.source().table.get_ref(idx).ok_or(VerifyErr.CfgMalformed)!.facts.len();
         for j in 0usize..count {

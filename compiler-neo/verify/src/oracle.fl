@@ -81,6 +81,41 @@ impl Behavior {
     }
 }
 
+-- These are views of a private draft. Resolution reads behavior and
+-- all facts together. Overlay selection only inspects projected facts.
+enum DraftRead {
+    summary,
+    projections,
+    callbacks,
+    captures,
+    all,
+}
+
+derive Clone, Copy for DraftRead;
+
+struct Channels {
+    summary: bool = false,
+    projections: bool = false,
+    callbacks: bool = false,
+    captures: bool = false,
+}
+
+derive Clone, Copy for Channels;
+
+impl Channels {
+    fn any(self) -> bool = self.summary or self.projections or self.callbacks or self.captures;
+
+    fn include(*self, read: DraftRead) {
+        read match {
+            .summary => self.summary.* = true,
+            .projections => self.projections.* = true,
+            .callbacks => self.callbacks.* = true,
+            .captures => self.captures.* = true,
+            .all => self.* = Self { summary: true, projections: true, callbacks: true, captures: true },
+        }
+    }
+}
+
 struct Draft {
     behavior: Behavior,
     effects: luna_pool.EffectRowId = luna_pool.EffectRowId.EMPTY,
@@ -111,20 +146,25 @@ impl Draft {
 
     fn seed() -> Self = Self { behavior: Behavior.identity() }
 
-    fn join(*self, next: *Self) -> bool {
+    fn join(*self, next: *Self) -> bool = self.join_changes(next).any();
+
+    fn join_changes(*self, next: *Self) -> Channels {
         let old = self.behavior.*;
         self.behavior.absorb(next.behavior.*);
-        var changed = old != self.behavior.*;
+        var changed = Channels { summary: old != self.behavior.* }
         for i in 0usize..next.required_callbacks.len() {
             if callbacks.add(self.required_callbacks, next.required_callbacks.get(i).unwrap()) {
-                changed = true;
+                changed.callbacks = true;
             }
         }
         for i in 0usize..next.facts.len() {
             let item = next.facts.get(i).unwrap();
             continue while item.permits(self.facts.as_slice());
             self.facts.push(item);
-            changed = true;
+            changed.summary = true;
+            if item.place.projection.is_some() {
+                changed.projections = true;
+            }
         }
         for i in 0usize..next.captured_params.len() {
             let bits = builtin.math.bit_and(next.captured_params.get(i).unwrap(), 12u32);
@@ -135,7 +175,7 @@ impl Draft {
             let merged = builtin.math.bit_or(prev, bits);
             if merged != prev {
                 self.captured_params.set(i, merged);
-                changed = true;
+                changed.captures = true;
             }
         }
         changed
@@ -735,7 +775,7 @@ struct Oracle {
     -- During cyclic inference each task owns its read log. The parent
     -- table remains frozen through dispatch, including callback lookups.
     parent: ?*Oracle = null,
-    reads: ?*Vec<usize> = null,
+    reads: ?*HashMap<usize, Channels> = null,
     final_round: bool = true,
     indices: HashMap<DeclId, usize> = HashMap<DeclId, usize>.new(),
     table: Vec<Draft> = Vec<Draft>.new(),
@@ -789,10 +829,18 @@ impl Oracle {
         self
     }
 
-    fn lookup(*self, id: DeclId) -> ?usize {
+    -- Unknown consumers must wake on any change. Combine repeated
+    -- lookups in this task, including reads made through other callees.
+    fn lookup(*self, id: DeclId, .channel: DraftRead = .all) -> ?usize {
         let idx? = self.source().indices.get(id) else { return null; }
         if self.reads.* is log? do {
-            log.push(idx);
+            if log.get_mut(idx.ref) is seen? do {
+                seen.include(channel);
+            } else {
+                var first = Channels {}
+                first.include(channel);
+                let _ = log.insert(idx, first);
+            }
         }
         idx
     }
@@ -812,7 +860,7 @@ impl Oracle {
         if not boundary(fc, id) and (call_projections.declared(fc, id)!) {
             return Draft.from_declaration(fc, id);
         }
-        if self.lookup(id) is idx? do {
+        if self.lookup(id, .channel = .summary) is idx? do {
             let item = self.source().table.get_ref(idx).ok_or(VerifyErr.CfgMalformed)!;
             var d = Draft { behavior: item.behavior.*, effects: item.effects.* }
             d.facts.extend_from_slice(item.facts.as_slice());

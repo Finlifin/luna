@@ -9,7 +9,8 @@ use luna_body_ir.BodyIr;
 use luna_fcu.{BodyRead, BodySource, Fcu, PerThread}
 use luna_hir.FileHir;
 use luna_resolution.{BodyAssumptions, ImplOverlay}
-use oracle.{Behavior, Draft, Oracle}
+use oracle.{Behavior, Channels, Draft, Oracle}
+use std.collections.HashMap;
 use passes.{MAX_SCC_SUMMARY_ENTRIES, VerifyErr, VerifyOutput, pt_verify_outcomes}
 use pipeline.{
     LocalEvidence,
@@ -101,7 +102,7 @@ struct Member {
     deferred: callbacks.CallbackChecks = callbacks.CallbackChecks.new(),
     failure: ?VerifyErr = null,
     cyclic: bool = false,
-    reads: Vec<usize> = Vec<usize>.new(),
+    reads: HashMap<usize, Channels> = HashMap<usize, Channels>.new(),
     edges: Vec<scc.RawEdge> = Vec<scc.RawEdge>.new(),
     dirty: bool = true,
 }
@@ -271,15 +272,50 @@ fn merge_summary(
     current: *Draft,
     next: *Draft,
     .limit: usize = MAX_SCC_SUMMARY_ENTRIES,
-) -> !VerifyErr bool {
-    return false while not current.join(next);
+) -> !VerifyErr Channels {
+    let changes = current.join_changes(next);
+    return changes while not changes.any();
 
     -- Captures and behavior are finite bitsets. Recursive stack bounds
     -- are unbounded from the first pass. Bound growth in the two sets
     -- that can acquire new facts during specialization across an edge.
     return error VerifyErr.SccBudgetExceeded while current.facts.len() > limit
         or current.required_callbacks.len() > limit;
-    true
+    changes
+}
+
+-- Keep the last change to each view, not just the mask of the latest
+-- merge. A reader may have missed several dispatches before its turn.
+struct Versions {
+    summary: usize = 0usize,
+    projections: usize = 0usize,
+    callbacks: usize = 0usize,
+    captures: usize = 0usize,
+}
+
+derive Clone, Copy for Versions;
+
+impl Versions {
+    fn advance(*self, changes: Channels, epoch: usize) {
+        if changes.summary {
+            self.summary.* = epoch;
+        }
+        if changes.projections {
+            self.projections.* = epoch;
+        }
+        if changes.callbacks {
+            self.callbacks.* = epoch;
+        }
+        if changes.captures {
+            self.captures.* = epoch;
+        }
+    }
+
+    fn changed(*self, read: Channels, epoch: usize) -> bool =
+        (read.summary and self.summary.* > epoch)
+            or (read.projections and self.projections.* > epoch)
+            or (read.callbacks and self.callbacks.* > epoch)
+            or (read.captures and self.captures.* > epoch);
 }
 
 impl Wave {
@@ -318,7 +354,7 @@ impl Wave {
         plan: *scc.Schedule,
     ) -> #run_verification !VerifyErr void {
         var failed = Vec<bool>.new();
-        var versions = Vec<usize>.new();
+        var versions = Vec<Versions>.new();
         var layers = Vec<usize>.new();
         var batches = Vec<Vec<usize>>.new();
         -- A member observes the version before its wave is dispatched.
@@ -331,7 +367,7 @@ impl Wave {
         var observed = Vec<usize>.new();
         for _ in 0usize..self.members.len() {
             failed.push(false);
-            versions.push(0usize);
+            versions.push(Versions {});
             observed.push(0usize);
             layers.push(0usize);
         }
@@ -358,7 +394,7 @@ impl Wave {
                     let level = if item.dirty.* {
                         0usize
                     } else {
-                        read_level(item.reads.as_slice(), layers.as_slice())
+                        read_level(item.reads, layers.as_slice())
                     }
                     while batches.len() <= level {
                         batches.push(Vec<usize>.new());
@@ -383,7 +419,7 @@ impl Wave {
                     -- input; a new dynamic edge takes effect no later than next round.
                     item.dirty.* =
                         item.dirty.*
-                            or reads_changed(item.reads.as_slice(), versions.as_slice(), observed[k].*);
+                            or reads_changed(item.reads, versions.as_slice(), observed[k].*);
                     if item.dirty.* {
                         observed.set(k, epoch);
                         self.enqueue(k, .infer);
@@ -409,9 +445,7 @@ impl Wave {
                                 continue;
                             },
                         }
-                        if changed {
-                            versions.set(k, epoch);
-                        }
+                        versions[k].advance(changed, epoch);
                     }
                     wave_members.clear();
                 }
@@ -435,7 +469,7 @@ impl Wave {
                         let k = component.members[j].*;
                         if
                             reads_changed(
-                                self.members[k].reads.as_slice(),
+                                self.members[k].reads,
                                 versions.as_slice(),
                                 observed[k].*,
                             )
@@ -652,17 +686,21 @@ where
 -- Zero marks an input that has not yet been scheduled. A scheduled
 -- input stores its one-based level, so the maximum is the earliest
 -- zero-based level at which all earlier callees are visible.
-fn read_level(reads: Slice<usize>, layers: Slice<usize>) -> usize {
+fn read_level(reads: *HashMap<usize, Channels>, layers: Slice<usize>) -> usize {
     var level = 0usize;
-    for i in 0usize..reads.len() {
-        level = level.max(layers[reads[i].*].*);
+    for slot in reads.keys() {
+        level = level.max(layers[slot.*].*);
     }
     level
 }
 
-fn reads_changed(reads: Slice<usize>, versions: Slice<usize>, epoch: usize) -> bool {
-    for i in 0usize..reads.len() {
-        return true while versions[reads[i].*].* > epoch;
+fn reads_changed(
+    reads: *HashMap<usize, Channels>,
+    versions: Slice<Versions>,
+    epoch: usize,
+) -> bool {
+    for (slot, channels) in reads.iter() {
+        return true while versions[slot.*].changed(channels.*, epoch);
     }
     false
 }
@@ -673,19 +711,102 @@ test cyclic_inference_tracks_exact_draft_reads {
     var table = Oracle { final_round: false }
     let _ = table.indices.insert(a, 0usize);
     let _ = table.indices.insert(b, 1usize);
-    var log = Vec<usize>.new();
+    var log = HashMap<usize, Channels>.new();
     var view = Oracle { parent: table.ref, reads: log.ref, final_round: false }
     std.panic.assert(view.lookup(b).unwrap() == 1usize);
-    var versions = Vec<usize>.new();
-    versions.push(1usize);
-    versions.push(2usize);
-    std.panic.assert(reads_changed(log.as_slice(), versions.as_slice(), 1usize));
-    std.panic.assert(not reads_changed(log.as_slice(), versions.as_slice(), 2usize));
-    versions.set(0usize, 3usize);
-    std.panic.assert(not reads_changed(log.as_slice(), versions.as_slice(), 2usize));
-    versions.set(1usize, 4usize);
-    std.panic.assert(reads_changed(log.as_slice(), versions.as_slice(), 2usize));
+    var versions = Vec<Versions>.new();
+    versions.push(Versions { summary: 3usize });
+    versions.push(Versions { captures: 2usize });
+    std.panic.assert(reads_changed(log.ref, versions.as_slice(), 1usize));
+    std.panic.assert(not reads_changed(log.ref, versions.as_slice(), 2usize));
+    versions[1usize].advance(Channels { callbacks: true }, 4usize);
+    std.panic.assert(reads_changed(log.ref, versions.as_slice(), 2usize));
     std.panic.assert(table.reads.is_none());
+}
+
+test cyclic_inference_wakes_only_readers_of_changed_views {
+    var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let caller = fc.decls.add();
+    let callee = fc.decls.add();
+    let ty = luna_pool.TypeRef.pure_core(luna_pool.TermId.ty_ptr_u8);
+    var b = luna_body_ir.BodyIrBuilder.new(caller);
+    let local =
+        b.push_local(
+            luna_body_ir.LocalMeta {
+                name: luna_base.SymId.empty,
+                ty: ty,
+                is_param: true,
+                is_env_param: false,
+                is_comptime: false,
+                is_mutable: false,
+            },
+        ).unwrap();
+    let arg = b.local_read(local).unwrap();
+    let head = b.push_expr(.function, callee.raw_u32().as(u64), ty);
+    let call = b.call(head, [arg].as_slice(), ty).unwrap();
+    let body = b.finish(call).unwrap();
+
+    var table = Oracle { final_round: false }
+    let _ = table.indices.insert(callee, 0usize);
+    table.table.push(Draft.seed());
+    var log = HashMap<usize, Channels>.new();
+    var view = Oracle { parent: table.ref, reads: log.ref, final_round: false }
+    var versions = Vec<Versions>.new();
+    versions.push(Versions {});
+    var next = Draft.seed();
+
+    -- The first lookup observes an empty set. It must still subscribe.
+    let before = callbacks.demands(fc, callee, view.ref).unwrap();
+    std.panic.assert(before.is_empty());
+    next.behavior.recurse();
+    versions[0usize].advance(merge_summary(table.table[0usize], next.ref).unwrap(), 2usize);
+    std.panic.assert(not reads_changed(log.ref, versions.as_slice(), 1usize));
+    next.required_callbacks.push(callbacks.Requirement { ordinal: 0u32, kind: .repeatable });
+    versions[0usize].advance(merge_summary(table.table[0usize], next.ref).unwrap(), 3usize);
+    std.panic.assert(reads_changed(log.ref, versions.as_slice(), 1usize));
+    let after = callbacks.demands(fc, callee, view.ref).unwrap();
+    std.panic.assert(after.len() == 1usize);
+
+    -- A second lookup of the same slot keeps both subscriptions. A
+    -- later capture update must not overwrite the earlier callback epoch.
+    var words = Vec<u32>.new();
+    words.push(0u32);
+    pipeline.callee_captures_params(fc, body.ref, words.ref, .oracle = view.ref).unwrap();
+    std.panic.assert(log.len() == 1usize and words[0usize].* == 0u32);
+    next.captured_params.push(12u32);
+    versions[0usize].advance(merge_summary(table.table[0usize], next.ref).unwrap(), 4usize);
+    std.panic.assert(reads_changed(log.ref, versions.as_slice(), 3usize));
+    log.clear();
+    pipeline.callee_captures_params(fc, body.ref, words.ref, .oracle = view.ref).unwrap();
+    std.panic.assert(words[0usize].* == 12u32);
+    std.panic.assert(not reads_changed(log.ref, versions.as_slice(), 4usize));
+    let _ = callbacks.demands(fc, callee, view.ref).unwrap();
+    std.panic.assert(log.len() == 1usize);
+
+    -- Overlay selection consumes projections even before any are known.
+    log.clear();
+    var pt = PerThread<fc>.new(0u16);
+    var overlay = ImplOverlay.new();
+    var views = pipeline.EmptyViews {}
+    refresh_empty_views(pt.ref, body.ref, overlay.ref, view.ref, views.ref).unwrap();
+    let place = places.Place { root: .param, ordinal: 0u32 }
+    next.facts.push(places.Fact { action: .read, place: place });
+    versions[0usize].advance(merge_summary(table.table[0usize], next.ref).unwrap(), 5usize);
+    std.panic.assert(not reads_changed(log.ref, versions.as_slice(), 1usize));
+    let projected = places.Place { root: .param, ordinal: 0u32, projection: callee }
+    next.facts.push(places.Fact { action: .trait_effect, place: projected });
+    versions[0usize].advance(merge_summary(table.table[0usize], next.ref).unwrap(), 6usize);
+    std.panic.assert(reads_changed(log.ref, versions.as_slice(), 5usize));
+
+    log.clear();
+    let _ = callbacks.demands(fc, callee, view.ref).unwrap();
+    std.panic.assert(reads_changed(log.ref, versions.as_slice(), 2usize));
+    std.panic.assert(not reads_changed(log.ref, versions.as_slice(), 3usize));
+    let resolved = view.resolve(fc, caller, callee).unwrap();
+    std.panic.assert(resolved.facts.len() == 2usize);
+    std.panic.assert(reads_changed(log.ref, versions.as_slice(), 5usize));
+    std.panic.assert(not reads_changed(log.ref, versions.as_slice(), 6usize));
 }
 
 test cyclic_inference_bounds_distinct_facts_and_callbacks_not_replays {
@@ -694,10 +815,10 @@ test cyclic_inference_bounds_distinct_facts_and_callbacks_not_replays {
     let place = places.Place { root: .param, ordinal: 0u32 }
     incoming.facts.push(places.Fact { action: .read, place: place });
     incoming.required_callbacks.push(callbacks.Requirement { ordinal: 1u32, kind: .repeatable });
-    std.panic.assert(merge_summary(current.ref, incoming.ref, .limit = 1usize).unwrap());
-    std.panic.assert(not merge_summary(current.ref, incoming.ref, .limit = 1usize).unwrap());
+    std.panic.assert(merge_summary(current.ref, incoming.ref, .limit = 1usize).unwrap().any());
+    std.panic.assert(not merge_summary(current.ref, incoming.ref, .limit = 1usize).unwrap().any());
     var other = Draft.seed();
-    std.panic.assert(merge_summary(other.ref, incoming.ref, .limit = 1usize).unwrap());
+    std.panic.assert(merge_summary(other.ref, incoming.ref, .limit = 1usize).unwrap().any());
     incoming.facts.push(places.Fact { action: .write, place: place });
     std
         .panic

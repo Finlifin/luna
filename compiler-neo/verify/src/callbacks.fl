@@ -158,7 +158,7 @@ fn interface(fc: *Fcu, target: DeclId) -> !VerifyErr Vec<Requirement> {
 
 fn demands(fc: *Fcu, target: DeclId, oracle: *Oracle) -> !VerifyErr Vec<Requirement> {
     var out = Vec<Requirement>.new();
-    if oracle.lookup(target) is index? do {
+    if oracle.lookup(target, .channel = .callbacks) is index? do {
         let draft = oracle.source().table.get_ref(index).ok_or(VerifyErr.CfgMalformed)!;
         out.extend_from_slice(draft.required_callbacks.as_slice());
         return out;
