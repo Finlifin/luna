@@ -95,12 +95,12 @@ function currentDocument(doc, version) {
  * @param {vscode.ExtensionContext} context
  */
 async function activate(context) {
-  outputChannel = vscode.window.createOutputChannel("Flurry Language Server (luna lsp)");
+  outputChannel = vscode.window.createOutputChannel("Flurry Language Server");
   diagnosticCollection = vscode.languages.createDiagnosticCollection(LANGUAGE_ID);
   statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 10);
   statusBarItem.command = "flurry.showOutputChannel";
   statusBarItem.text = "$(sync~spin) Flurry: starting";
-  statusBarItem.tooltip = "Flurry Language Server (luna lsp)";
+  statusBarItem.tooltip = "Flurry Language Server";
   statusBarItem.show();
 
   context.subscriptions.push(outputChannel, diagnosticCollection, statusBarItem);
@@ -285,7 +285,7 @@ async function restartLanguageServer(context, notifyUser) {
 async function startLanguageServer(context, notifyUser) {
   const cfg = vscode.workspace.getConfiguration("flurry");
   if (!cfg.get("anar.enable", true)) {
-    updateStatusBar("$(circle-slash) Flurry: LSP disabled", "luna lsp language server is disabled");
+    updateStatusBar("$(circle-slash) Flurry: LSP disabled", "Flurry language server is disabled");
     return;
   }
 
@@ -294,9 +294,9 @@ async function startLanguageServer(context, notifyUser) {
   const legacyConfigured = isLegacyAnarBinary(configuredPath);
   const binaryPath = resolveLunaBinary(context.extensionPath, configuredPath, sysrootPath);
   if (!binaryPath) {
-    const msg = legacyConfigured
-      ? `Setting \`flurry.anar.path\` points to a retired standalone \`anar\` binary (${configuredPath}), and no \`luna\` executable was found. Build \`luna\` (\`cargo build --release -p luna\`) and clear or update \`flurry.anar.path\` in Settings.`
-      : "Could not find the `luna` executable. Build luna with `cargo build --release -p luna` (or `python3 -B development/cargo.py build --release -p luna`) or set `flurry.anar.path` in Settings.";
+    const msg = configuredPath
+      ? `Cannot use ${configuredPath} as the Flurry compiler. Set flurry.anar.path to a Stage-1 executable or clear it for automatic discovery.`
+      : "No Flurry compiler found. Build Stage-1 or set flurry.anar.path to its executable.";
     logLine(`[warn] ${msg}`);
     updateStatusBar("$(warning) Flurry: luna not found", msg);
     if (notifyUser || legacyConfigured) {
@@ -370,7 +370,7 @@ async function startLanguageServer(context, notifyUser) {
   client.on("exit", ({ code, signal, intentional }) => {
     subscriptions.dispose();
     if (!intentional && activeClient === client) {
-      const detail = `luna lsp exited unexpectedly (code=${code}, signal=${signal || "none"})`;
+      const detail = `Flurry language server exited unexpectedly (code=${code}, signal=${signal || "none"})`;
       logLine(`[error] ${detail}`);
       activeClient = null;
       disposeFeatureProviders();
@@ -389,7 +389,7 @@ async function startLanguageServer(context, notifyUser) {
         crashTimestamps.push(now);
         const attempt = crashTimestamps.length;
         const delayMs = attempt * 500;
-        logLine(`[info] Scheduling automatic luna lsp restart (${attempt}/${MAX_AUTO_RESTARTS}) in ${delayMs}ms`);
+        logLine(`[info] Scheduling automatic language server restart (${attempt}/${MAX_AUTO_RESTARTS}) in ${delayMs}ms`);
         updateStatusBar("$(sync~spin) Flurry: restarting", detail);
         setTimeout(() => {
           if (!activeClient) {
@@ -463,7 +463,7 @@ async function startLanguageServer(context, notifyUser) {
       vscode.window.showInformationMessage(`Flurry language server restarted (${activeServerLabel}).`);
     }
   } catch (err) {
-    logLine(`[error] Failed to initialize luna lsp: ${err.message}`);
+    logLine(`[error] Failed to initialize Flurry language server: ${err.message}`);
     updateStatusBar("$(error) Flurry: init failed", err.message);
     if (activeClient === client) {
       activeClient = null;
@@ -489,7 +489,7 @@ function refreshRunningStatusBar() {
 }
 
 /**
- * Format a Flurry document via live `luna lsp` (fast-path, non-blocking) with timeout & cancellation
+ * Format a Flurry document via the live server (fast-path, non-blocking) with timeout & cancellation
  * safety, falling back to `luna fmt --emit stdout` when the language server is disabled/unavailable.
  *
  * @param {string} extensionPath
@@ -663,7 +663,7 @@ async function requestRename(doc, pos, token, newName) {
   if (token?.isCancellationRequested) return null;
   const client = activeClient;
   if (!client?.isRunning()) {
-    throw new Error("luna lsp language server is not running");
+    throw new Error("Flurry language server is not running");
   }
   externalChanges.flush();
   const version = doc.version;
@@ -1368,10 +1368,45 @@ function isLegacyAnarBinary(filePath) {
   return base === "anar" || base === "anar.exe";
 }
 
+function newestExecutable(candidates) {
+  let newest = null;
+  let newestTime = -Infinity;
+  for (const full of candidates) {
+    const time = executableMtimeMs(full);
+    if (time !== null && time > newestTime) {
+      newest = full;
+      newestTime = time;
+    }
+  }
+  return newest;
+}
+
+// Bootstrap output directories are revision-specific. Only consider the
+// stage1 executable, never stage2, test binaries or arbitrary scratch output.
+function stageOneBinary(root) {
+  const target = path.join(root, "target");
+  const suffix = process.platform === "win32" ? ".exe" : "";
+  const candidates = [
+    path.join(target, "stage1", "luna" + suffix),
+    path.join(target, "release", "luna-stage1" + suffix),
+  ];
+  let entries = [];
+  try {
+    entries = fs.readdirSync(target, { withFileTypes: true });
+  } catch (_) {
+    // The target directory may be absent or only searchable by name.
+  }
+  for (const entry of entries) {
+    if (entry.isDirectory() && entry.name.startsWith("bootstrap-")) {
+      candidates.push(path.join(target, entry.name, "stage1" + suffix));
+    }
+  }
+  return newestExecutable(candidates);
+}
+
 /**
- * Discover the `luna` executable across explicit setting, workspace builds, sysroot parent, dev cache, and PATH.
- * Checks both `target/cargo/{release,debug}` (used by `development/cargo.py`) and standard `target/{release,debug}`,
- * picking the most recently built executable when multiple exist in the same root.
+ * Prefer an explicit setting, then Stage-1 in workspace, sysroot or extension
+ * roots. Keep ordinary Cargo builds, the dev cache and PATH as fallbacks.
  * If `configuredPath` points to a retired standalone `anar` binary, ignores it and falls back to `luna` discovery.
  *
  * @param {string} extensionPath
@@ -1423,6 +1458,11 @@ function resolveLunaBinary(extensionPath, configuredPath, resolvedSysroot = null
     dir = parent;
   }
 
+  for (const root of candidateRoots) {
+    const stageOne = stageOneBinary(root);
+    if (stageOne) return stageOne;
+  }
+
   const targetRelPaths = [
     path.join("target", "cargo", "release", exeName),
     path.join("target", "release", exeName),
@@ -1431,18 +1471,8 @@ function resolveLunaBinary(extensionPath, configuredPath, resolvedSysroot = null
   ];
 
   for (const root of candidateRoots) {
-    const found = [];
-    for (const rel of targetRelPaths) {
-      const full = path.join(root, rel);
-      const mtime = executableMtimeMs(full);
-      if (mtime !== null) {
-        found.push({ full, mtime });
-      }
-    }
-    if (found.length > 0) {
-      found.sort((a, b) => b.mtime - a.mtime);
-      return found[0].full;
-    }
+    const found = newestExecutable(targetRelPaths.map((rel) => path.join(root, rel)));
+    if (found) return found;
   }
 
   // Check shared Luna dev build cache if present on Linux/macOS.
