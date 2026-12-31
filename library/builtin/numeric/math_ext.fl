@@ -10,10 +10,10 @@ use types.tuple.Tuple;
 pub pure fn tan(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { math_intrinsics.target.Scalar.tan'intrinsic(value.as(f32)).as(f32).as(T) }
+        tan(value.as(f32)).as(T)
     } else {
         unsafe { math_intrinsics.target.Scalar.tan'intrinsic(value).as(T) }
     }
@@ -22,10 +22,10 @@ where
 pub pure fn asin(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { math_intrinsics.target.Scalar.asin'intrinsic(value.as(f32)).as(f32).as(T) }
+        asin(value.as(f32)).as(T)
     } else {
         unsafe { math_intrinsics.target.Scalar.asin'intrinsic(value).as(T) }
     }
@@ -34,10 +34,10 @@ where
 pub pure fn acos(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { math_intrinsics.target.Scalar.acos'intrinsic(value.as(f32)).as(f32).as(T) }
+        acos(value.as(f32)).as(T)
     } else {
         unsafe { math_intrinsics.target.Scalar.acos'intrinsic(value).as(T) }
     }
@@ -46,10 +46,10 @@ where
 pub pure fn atan(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { math_intrinsics.target.Scalar.atan'intrinsic(value.as(f32)).as(f32).as(T) }
+        atan(value.as(f32)).as(T)
     } else {
         unsafe { math_intrinsics.target.Scalar.atan'intrinsic(value).as(T) }
     }
@@ -58,10 +58,10 @@ where
 pub pure fn atan2(y: T, x: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { math_intrinsics.target.Scalar.atan2'intrinsic(y.as(f32), x.as(f32)).as(f32).as(T) }
+        atan2(y.as(f32), x.as(f32)).as(T)
     } else {
         unsafe { math_intrinsics.target.Scalar.atan2'intrinsic(y, x).as(T) }
     }
@@ -70,7 +70,7 @@ where
 pub pure fn sincos(value: T) -> Tuple<T, T>
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     (math_intrinsics.sin(value), math_intrinsics.cos(value))
 }
@@ -78,10 +78,10 @@ where
 pub pure fn sinh(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { math_intrinsics.target.Scalar.sinh'intrinsic(value.as(f32)).as(f32).as(T) }
+        sinh(value.as(f32)).as(T)
     } else {
         unsafe { math_intrinsics.target.Scalar.sinh'intrinsic(value).as(T) }
     }
@@ -90,10 +90,10 @@ where
 pub pure fn cosh(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { math_intrinsics.target.Scalar.cosh'intrinsic(value.as(f32)).as(f32).as(T) }
+        cosh(value.as(f32)).as(T)
     } else {
         unsafe { math_intrinsics.target.Scalar.cosh'intrinsic(value).as(T) }
     }
@@ -102,10 +102,10 @@ where
 pub pure fn tanh(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { math_intrinsics.target.Scalar.tanh'intrinsic(value.as(f32)).as(f32).as(T) }
+        tanh(value.as(f32)).as(T)
     } else {
         unsafe { math_intrinsics.target.Scalar.tanh'intrinsic(value).as(T) }
     }
@@ -114,10 +114,10 @@ where
 pub pure fn asinh(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { math_intrinsics.target.Scalar.asinh'intrinsic(value.as(f32)).as(f32).as(T) }
+        asinh(value.as(f32)).as(T)
     } else {
         unsafe { math_intrinsics.target.Scalar.asinh'intrinsic(value).as(T) }
     }
@@ -126,10 +126,10 @@ where
 pub pure fn acosh(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { math_intrinsics.target.Scalar.acosh'intrinsic(value.as(f32)).as(f32).as(T) }
+        acosh(value.as(f32)).as(T)
     } else {
         unsafe { math_intrinsics.target.Scalar.acosh'intrinsic(value).as(T) }
     }
@@ -138,10 +138,10 @@ where
 pub pure fn atanh(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { math_intrinsics.target.Scalar.atanh'intrinsic(value.as(f32)).as(f32).as(T) }
+        atanh(value.as(f32)).as(T)
     } else {
         unsafe { math_intrinsics.target.Scalar.atanh'intrinsic(value).as(T) }
     }
@@ -150,10 +150,10 @@ where
 pub pure fn cbrt(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { math_intrinsics.target.Scalar.cbrt'intrinsic(value.as(f32)).as(f32).as(T) }
+        cbrt(value.as(f32)).as(T)
     } else {
         unsafe { math_intrinsics.target.Scalar.cbrt'intrinsic(value).as(T) }
     }
@@ -162,10 +162,10 @@ where
 pub pure fn hypot(x: T, y: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { math_intrinsics.target.Scalar.hypot'intrinsic(x.as(f32), y.as(f32)).as(f32).as(T) }
+        hypot(x.as(f32), y.as(f32)).as(T)
     } else {
         unsafe { math_intrinsics.target.Scalar.hypot'intrinsic(x, y).as(T) }
     }
@@ -174,10 +174,10 @@ where
 pub pure fn expm1(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { math_intrinsics.target.Scalar.expm1'intrinsic(value.as(f32)).as(f32).as(T) }
+        expm1(value.as(f32)).as(T)
     } else {
         unsafe { math_intrinsics.target.Scalar.expm1'intrinsic(value).as(T) }
     }
@@ -186,10 +186,10 @@ where
 pub pure fn log1p(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { math_intrinsics.target.Scalar.log1p'intrinsic(value.as(f32)).as(f32).as(T) }
+        log1p(value.as(f32)).as(T)
     } else {
         unsafe { math_intrinsics.target.Scalar.log1p'intrinsic(value).as(T) }
     }
@@ -198,7 +198,7 @@ where
 pub pure fn fdim(x: T, y: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     unsafe { math_intrinsics.target.Scalar.fdim'intrinsic(x, y).as(T) }
 }
@@ -206,7 +206,7 @@ where
 pub pure fn nextafter(x: T, y: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     unsafe { math_intrinsics.target.Scalar.nextafter'intrinsic(x, y).as(T) }
 }
@@ -214,7 +214,7 @@ where
 pub pure fn erf(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     unsafe { math_intrinsics.target.Scalar.erf'intrinsic(value).as(T) }
 }
@@ -222,7 +222,7 @@ where
 pub pure fn erfc(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     unsafe { math_intrinsics.target.Scalar.erfc'intrinsic(value).as(T) }
 }
@@ -230,7 +230,7 @@ where
 pub pure fn tgamma(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     unsafe { math_intrinsics.target.Scalar.tgamma'intrinsic(value).as(T) }
 }
@@ -238,7 +238,7 @@ where
 pub pure fn lgamma_val(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     unsafe { math_intrinsics.target.Scalar.lgamma'intrinsic(value).as(T) }
 }
@@ -246,7 +246,7 @@ where
 pub pure fn lgamma_sign(value: T) -> i32
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     unsafe { math_intrinsics.target.Scalar.lgamma_sign'intrinsic(value).as(i32) }
 }
@@ -254,7 +254,7 @@ where
 pub pure fn lgamma(value: T) -> Tuple<T, i32>
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     (lgamma_val(value), lgamma_sign(value))
 }
@@ -262,7 +262,7 @@ where
 pub pure fn remquo_rem(x: T, y: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     unsafe { math_intrinsics.target.Scalar.remquo_rem'intrinsic(x, y).as(T) }
 }
@@ -270,7 +270,7 @@ where
 pub pure fn remquo_quo(x: T, y: T) -> i32
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     unsafe { math_intrinsics.target.Scalar.remquo_quo'intrinsic(x, y).as(i32) }
 }
@@ -278,7 +278,7 @@ where
 pub pure fn remquo(x: T, y: T) -> Tuple<T, i32>
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     (remquo_rem(x, y), remquo_quo(x, y))
 }
@@ -320,19 +320,7 @@ pub pure fn f64_from_bits(bits: u64) -> f64 {
 pub pure fn wrapping_add(a: T, b: T) -> T
 where
     T,
-    requires
-        T == u8
-            or T == u16
-            or T == u32
-            or T == u64
-            or T == u128
-            or T == i8
-            or T == i16
-            or T == i32
-            or T == i64
-            or T == i128
-            or T == usize
-            or T == isize,
+    requires Type.predicates.is_integer(T),
 {
     unsafe { math_intrinsics.target.Scalar.wrapping_add'intrinsic(a, b).as(T) }
 }
@@ -340,19 +328,7 @@ where
 pub pure fn wrapping_sub(a: T, b: T) -> T
 where
     T,
-    requires
-        T == u8
-            or T == u16
-            or T == u32
-            or T == u64
-            or T == u128
-            or T == i8
-            or T == i16
-            or T == i32
-            or T == i64
-            or T == i128
-            or T == usize
-            or T == isize,
+    requires Type.predicates.is_integer(T),
 {
     unsafe { math_intrinsics.target.Scalar.wrapping_sub'intrinsic(a, b).as(T) }
 }
@@ -360,19 +336,7 @@ where
 pub pure fn wrapping_mul(a: T, b: T) -> T
 where
     T,
-    requires
-        T == u8
-            or T == u16
-            or T == u32
-            or T == u64
-            or T == u128
-            or T == i8
-            or T == i16
-            or T == i32
-            or T == i64
-            or T == i128
-            or T == usize
-            or T == isize,
+    requires Type.predicates.is_integer(T),
 {
     unsafe { math_intrinsics.target.Scalar.wrapping_mul'intrinsic(a, b).as(T) }
 }
@@ -380,19 +344,7 @@ where
 pub pure fn add_overflow(a: T, b: T) -> bool
 where
     T,
-    requires
-        T == u8
-            or T == u16
-            or T == u32
-            or T == u64
-            or T == u128
-            or T == i8
-            or T == i16
-            or T == i32
-            or T == i64
-            or T == i128
-            or T == usize
-            or T == isize,
+    requires Type.predicates.is_integer(T),
 {
     unsafe { math_intrinsics.target.Scalar.add_overflow'intrinsic(a, b).as(bool) }
 }
@@ -400,19 +352,7 @@ where
 pub pure fn sub_overflow(a: T, b: T) -> bool
 where
     T,
-    requires
-        T == u8
-            or T == u16
-            or T == u32
-            or T == u64
-            or T == u128
-            or T == i8
-            or T == i16
-            or T == i32
-            or T == i64
-            or T == i128
-            or T == usize
-            or T == isize,
+    requires Type.predicates.is_integer(T),
 {
     unsafe { math_intrinsics.target.Scalar.sub_overflow'intrinsic(a, b).as(bool) }
 }
@@ -420,19 +360,7 @@ where
 pub pure fn mul_overflow(a: T, b: T) -> bool
 where
     T,
-    requires
-        T == u8
-            or T == u16
-            or T == u32
-            or T == u64
-            or T == u128
-            or T == i8
-            or T == i16
-            or T == i32
-            or T == i64
-            or T == i128
-            or T == usize
-            or T == isize,
+    requires Type.predicates.is_integer(T),
 {
     unsafe { math_intrinsics.target.Scalar.mul_overflow'intrinsic(a, b).as(bool) }
 }
@@ -440,19 +368,7 @@ where
 pub pure fn wrapping_shl(a: T, rhs: u32) -> T
 where
     T,
-    requires
-        T == u8
-            or T == u16
-            or T == u32
-            or T == u64
-            or T == u128
-            or T == i8
-            or T == i16
-            or T == i32
-            or T == i64
-            or T == i128
-            or T == usize
-            or T == isize,
+    requires Type.predicates.is_integer(T),
 {
     unsafe { math_intrinsics.target.Scalar.wrapping_shl'intrinsic(a, rhs).as(T) }
 }
@@ -460,19 +376,7 @@ where
 pub pure fn wrapping_shr(a: T, rhs: u32) -> T
 where
     T,
-    requires
-        T == u8
-            or T == u16
-            or T == u32
-            or T == u64
-            or T == u128
-            or T == i8
-            or T == i16
-            or T == i32
-            or T == i64
-            or T == i128
-            or T == usize
-            or T == isize,
+    requires Type.predicates.is_integer(T),
 {
     unsafe { math_intrinsics.target.Scalar.wrapping_shr'intrinsic(a, rhs).as(T) }
 }
@@ -480,7 +384,7 @@ where
 pub pure fn wrapping_lshr(a: T, rhs: u32) -> T
 where
     T,
-    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+    requires Type.predicates.is_unsigned_integer(T),
 {
     wrapping_shr(a, rhs)
 }
@@ -488,7 +392,7 @@ where
 pub pure fn wrapping_ashr(a: T, rhs: u32) -> T
 where
     T,
-    requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
+    requires Type.predicates.is_signed_integer(T),
 {
     wrapping_shr(a, rhs)
 }
@@ -496,19 +400,7 @@ where
 pub pure fn mul_high(a: T, b: T) -> T
 where
     T,
-    requires
-        T == u8
-            or T == u16
-            or T == u32
-            or T == u64
-            or T == u128
-            or T == i8
-            or T == i16
-            or T == i32
-            or T == i64
-            or T == i128
-            or T == usize
-            or T == isize,
+    requires Type.predicates.is_integer(T),
 {
     unsafe { math_intrinsics.target.Scalar.mul_high'intrinsic(a, b).as(T) }
 }
@@ -516,19 +408,7 @@ where
 pub pure fn overflowing_add(a: T, b: T) -> Tuple<T, bool>
 where
     T,
-    requires
-        T == u8
-            or T == u16
-            or T == u32
-            or T == u64
-            or T == u128
-            or T == i8
-            or T == i16
-            or T == i32
-            or T == i64
-            or T == i128
-            or T == usize
-            or T == isize,
+    requires Type.predicates.is_integer(T),
 {
     (wrapping_add(a, b), add_overflow(a, b))
 }
@@ -536,19 +416,7 @@ where
 pub pure fn overflowing_sub(a: T, b: T) -> Tuple<T, bool>
 where
     T,
-    requires
-        T == u8
-            or T == u16
-            or T == u32
-            or T == u64
-            or T == u128
-            or T == i8
-            or T == i16
-            or T == i32
-            or T == i64
-            or T == i128
-            or T == usize
-            or T == isize,
+    requires Type.predicates.is_integer(T),
 {
     (wrapping_sub(a, b), sub_overflow(a, b))
 }
@@ -556,19 +424,7 @@ where
 pub pure fn overflowing_mul(a: T, b: T) -> Tuple<T, bool>
 where
     T,
-    requires
-        T == u8
-            or T == u16
-            or T == u32
-            or T == u64
-            or T == u128
-            or T == i8
-            or T == i16
-            or T == i32
-            or T == i64
-            or T == i128
-            or T == usize
-            or T == isize,
+    requires Type.predicates.is_integer(T),
 {
     (wrapping_mul(a, b), mul_overflow(a, b))
 }
@@ -576,7 +432,7 @@ where
 pub pure fn uadd_with_overflow(a: T, b: T) -> Tuple<T, bool>
 where
     T,
-    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+    requires Type.predicates.is_unsigned_integer(T),
 {
     overflowing_add(a, b)
 }
@@ -584,7 +440,7 @@ where
 pub pure fn sadd_with_overflow(a: T, b: T) -> Tuple<T, bool>
 where
     T,
-    requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
+    requires Type.predicates.is_signed_integer(T),
 {
     overflowing_add(a, b)
 }
@@ -592,7 +448,7 @@ where
 pub pure fn usub_with_overflow(a: T, b: T) -> Tuple<T, bool>
 where
     T,
-    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+    requires Type.predicates.is_unsigned_integer(T),
 {
     overflowing_sub(a, b)
 }
@@ -600,7 +456,7 @@ where
 pub pure fn ssub_with_overflow(a: T, b: T) -> Tuple<T, bool>
 where
     T,
-    requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
+    requires Type.predicates.is_signed_integer(T),
 {
     overflowing_sub(a, b)
 }
@@ -608,7 +464,7 @@ where
 pub pure fn umul_with_overflow(a: T, b: T) -> Tuple<T, bool>
 where
     T,
-    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+    requires Type.predicates.is_unsigned_integer(T),
 {
     overflowing_mul(a, b)
 }
@@ -616,7 +472,7 @@ where
 pub pure fn smul_with_overflow(a: T, b: T) -> Tuple<T, bool>
 where
     T,
-    requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
+    requires Type.predicates.is_signed_integer(T),
 {
     overflowing_mul(a, b)
 }
@@ -624,7 +480,7 @@ where
 pub pure fn uadd_sat(a: T, b: T) -> T
 where
     T,
-    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+    requires Type.predicates.is_unsigned_integer(T),
 {
     math_intrinsics.saturating_add(a, b)
 }
@@ -632,7 +488,7 @@ where
 pub pure fn sadd_sat(a: T, b: T) -> T
 where
     T,
-    requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
+    requires Type.predicates.is_signed_integer(T),
 {
     math_intrinsics.saturating_add(a, b)
 }
@@ -640,7 +496,7 @@ where
 pub pure fn usub_sat(a: T, b: T) -> T
 where
     T,
-    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+    requires Type.predicates.is_unsigned_integer(T),
 {
     math_intrinsics.saturating_sub(a, b)
 }
@@ -648,7 +504,7 @@ where
 pub pure fn ssub_sat(a: T, b: T) -> T
 where
     T,
-    requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
+    requires Type.predicates.is_signed_integer(T),
 {
     math_intrinsics.saturating_sub(a, b)
 }
@@ -656,7 +512,7 @@ where
 pub pure fn umin(a: T, b: T) -> T
 where
     T,
-    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+    requires Type.predicates.is_unsigned_integer(T),
 {
     math_intrinsics.min(a, b)
 }
@@ -664,7 +520,7 @@ where
 pub pure fn umax(a: T, b: T) -> T
 where
     T,
-    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+    requires Type.predicates.is_unsigned_integer(T),
 {
     math_intrinsics.max(a, b)
 }
@@ -672,7 +528,7 @@ where
 pub pure fn smin(a: T, b: T) -> T
 where
     T,
-    requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
+    requires Type.predicates.is_signed_integer(T),
 {
     math_intrinsics.min(a, b)
 }
@@ -680,7 +536,7 @@ where
 pub pure fn smax(a: T, b: T) -> T
 where
     T,
-    requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
+    requires Type.predicates.is_signed_integer(T),
 {
     math_intrinsics.max(a, b)
 }
@@ -688,7 +544,7 @@ where
 pub pure fn uint_widening_mul(a: T, b: T) -> Tuple<T, T>
 where
     T,
-    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+    requires Type.predicates.is_unsigned_integer(T),
 {
     (wrapping_mul(a, b), mul_high(a, b))
 }
@@ -696,7 +552,7 @@ where
 pub pure fn sint_widening_mul(a: T, b: T) -> Tuple<T, T>
 where
     T,
-    requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
+    requires Type.predicates.is_signed_integer(T),
 {
     (wrapping_mul(a, b), mul_high(a, b))
 }
@@ -704,7 +560,7 @@ where
 pub pure fn uint_carrying_add(a: T, b: T, carry: bool) -> Tuple<T, bool>
 where
     T,
-    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+    requires Type.predicates.is_unsigned_integer(T),
 {
     let one: T = 1;
     let zero: T = 0;
@@ -719,7 +575,7 @@ where
 pub pure fn uint_borrowing_sub(a: T, b: T, borrow: bool) -> Tuple<T, bool>
 where
     T,
-    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+    requires Type.predicates.is_unsigned_integer(T),
 {
     let one: T = 1;
     let zero: T = 0;

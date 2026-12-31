@@ -14,6 +14,7 @@ use protocols.formatting.options.{
 }
 use protocols.formatting.radix.{write_signed_formatted, write_unsigned_formatted}
 use protocols.formatting.writer.ByteWriter;
+use protocols.resources.Copy;
 
 {-
     Human-facing formatting protocol. Implementations borrow `*self` and
@@ -32,134 +33,59 @@ impl Display for bool {
     }
 }
 
-impl Display for u8 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let opts: FormatOptions = parse_int_options(format);
-        write_unsigned_formatted(self.*'bitvec.as(u128), opts, output)
+fn write_signed_i128_formatted(v: i128, twos: u128, opts: FormatOptions, output: *W) -> !W.Err void where W :- ByteWriter {
+    if v < 0i128 {
+        let inv = (-(v + 1i128)).as(u128);
+        assumes inv < 340282366920938463463374607431768211455;
+        write_signed_formatted(true, inv + 1, twos, opts, output)
+    } else {
+        write_signed_formatted(false, v.as(u128), twos, opts, output)
     }
 }
 
-impl Display for u16 {
+impl Display for T
+where
+    T: Type,
+    requires Type.predicates.is_integer(T) or Type.predicates.is_float(T),
+    requires T :- Copy,
+{
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let opts: FormatOptions = parse_int_options(format);
-        write_unsigned_formatted(self.*'bitvec.as(u128), opts, output)
-    }
-}
-
-impl Display for u32 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let opts: FormatOptions = parse_int_options(format);
-        write_unsigned_formatted(self.*'bitvec.as(u128), opts, output)
-    }
-}
-
-impl Display for u64 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let opts: FormatOptions = parse_int_options(format);
-        write_unsigned_formatted(self.*'bitvec.as(u128), opts, output)
-    }
-}
-
-impl Display for u128 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let opts: FormatOptions = parse_int_options(format);
-        write_unsigned_formatted(self.*'bitvec.as(u128), opts, output)
-    }
-}
-
-impl Display for usize {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let opts: FormatOptions = parse_int_options(format);
-        write_unsigned_formatted(builtin.compiler.usize_representation(self.*), opts, output)
-    }
-}
-
-impl Display for i8 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let opts: FormatOptions = parse_int_options(format);
-        let v = self.*;
-        let twos = v'bitvec.as(u128);
-        if v < 0 {
-            let inv = (-(v + 1))'bitvec.as(u128);
-            assumes inv < 340282366920938463463374607431768211455;
-            write_signed_formatted(true, inv + 1, twos, opts, output)
+        inline if Type.predicates.is_float(T) {
+            let opts: FormatOptions = parse_float_options(format);
+            inline when {
+                T == f16 => float.write_f16_formatted(self.*, opts, output),
+                T == bf16 => float.write_bf16_formatted(self.*, opts, output),
+                T == f32 => float.write_f32_formatted(self.*, opts, output),
+                T == f64 => float.write_f64_formatted(self.*, opts, output),
+                else => {},
+            }
         } else {
-            write_signed_formatted(false, twos, twos, opts, output)
-        }
-    }
-}
-
-impl Display for i16 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let opts: FormatOptions = parse_int_options(format);
-        let v = self.*;
-        let twos = v'bitvec.as(u128);
-        if v < 0 {
-            let inv = (-(v + 1))'bitvec.as(u128);
-            assumes inv < 340282366920938463463374607431768211455;
-            write_signed_formatted(true, inv + 1, twos, opts, output)
-        } else {
-            write_signed_formatted(false, twos, twos, opts, output)
-        }
-    }
-}
-
-impl Display for i32 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let opts: FormatOptions = parse_int_options(format);
-        let v = self.*;
-        let twos = v'bitvec.as(u128);
-        if v < 0 {
-            let inv = (-(v + 1))'bitvec.as(u128);
-            assumes inv < 340282366920938463463374607431768211455;
-            write_signed_formatted(true, inv + 1, twos, opts, output)
-        } else {
-            write_signed_formatted(false, twos, twos, opts, output)
-        }
-    }
-}
-
-impl Display for i64 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let opts: FormatOptions = parse_int_options(format);
-        let v = self.*;
-        let twos = v'bitvec.as(u128);
-        if v < 0 {
-            let inv = (-(v + 1))'bitvec.as(u128);
-            assumes inv < 340282366920938463463374607431768211455;
-            write_signed_formatted(true, inv + 1, twos, opts, output)
-        } else {
-            write_signed_formatted(false, twos, twos, opts, output)
-        }
-    }
-}
-
-impl Display for i128 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let opts: FormatOptions = parse_int_options(format);
-        let v = self.*'bitvec.as(i128);
-        let twos = self.*'bitvec.as(u128);
-        if v < 0 {
-            let inv = (-(v + 1))'bitvec.as(u128);
-            assumes inv < 340282366920938463463374607431768211455;
-            write_signed_formatted(true, inv + 1, twos, opts, output)
-        } else {
-            write_signed_formatted(false, twos, twos, opts, output)
-        }
-    }
-}
-
-impl Display for isize {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let opts: FormatOptions = parse_int_options(format);
-        let v = self.*;
-        let twos = builtin.compiler.isize_representation(v);
-        if v < 0 {
-            let inv = builtin.compiler.isize_representation(-(v + 1));
-            assumes inv < 340282366920938463463374607431768211455;
-            write_signed_formatted(true, inv + 1, twos, opts, output)
-        } else {
-            write_signed_formatted(false, twos, twos, opts, output)
+            let opts: FormatOptions = parse_int_options(format);
+            inline when {
+                T == u8 => write_unsigned_formatted(self.*.as(u128), opts, output),
+                T == u16 => write_unsigned_formatted(self.*.as(u128), opts, output),
+                T == u32 => write_unsigned_formatted(self.*.as(u128), opts, output),
+                T == u64 => write_unsigned_formatted(self.*.as(u128), opts, output),
+                T == u128 => write_unsigned_formatted(self.*, opts, output),
+                T == usize => write_unsigned_formatted(builtin.compiler.usize_representation(self.*), opts, output),
+                T == i8 => write_signed_i128_formatted(self.*.as(i128), self.*.as(u8).as(u128), opts, output),
+                T == i16 => write_signed_i128_formatted(self.*.as(i128), self.*.as(u16).as(u128), opts, output),
+                T == i32 => write_signed_i128_formatted(self.*.as(i128), self.*.as(u32).as(u128), opts, output),
+                T == i64 => write_signed_i128_formatted(self.*.as(i128), self.*.as(u64).as(u128), opts, output),
+                T == i128 => write_signed_i128_formatted(self.*, self.*.as(u128), opts, output),
+                T == isize => {
+                    let v = self.*;
+                    let twos = builtin.compiler.isize_representation(v);
+                    if v < 0isize {
+                        let inv = builtin.compiler.isize_representation(-(v + 1isize));
+                        assumes inv < 340282366920938463463374607431768211455;
+                        write_signed_formatted(true, inv + 1, twos, opts, output)
+                    } else {
+                        write_signed_formatted(false, twos, twos, opts, output)
+                    }
+                },
+                else => {},
+            }
         }
     }
 }
@@ -192,33 +118,5 @@ impl Display for Symbol {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_plain_options(format);
         write_padded_str(self.*'tag_name, opts, false, output)
-    }
-}
-
-impl Display for f16 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let opts: FormatOptions = parse_float_options(format);
-        float.write_f16_formatted(self.*, opts, output)
-    }
-}
-
-impl Display for bf16 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let opts: FormatOptions = parse_float_options(format);
-        float.write_bf16_formatted(self.*, opts, output)
-    }
-}
-
-impl Display for f32 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let opts: FormatOptions = parse_float_options(format);
-        float.write_f32_formatted(self.*, opts, output)
-    }
-}
-
-impl Display for f64 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let opts: FormatOptions = parse_float_options(format);
-        float.write_f64_formatted(self.*, opts, output)
     }
 }

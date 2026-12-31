@@ -30,6 +30,7 @@ use primitives.{
     usize as IterationIndex,
     void as IterationUnit,
 }
+use protocols.ops.{Add, Mul}
 use protocols.resources.{Clone, Copy}
 use protocols.traits.Default;
 use types.tuple.Tuple;
@@ -2826,512 +2827,72 @@ where
 {}
 
 -- ── Sum & Product numeric implementations ──────────────────────────────────
-impl Sum for u8 {
+fn numeric_unit(comptime T: IterationType, one: bool) -> T
+where
+    requires IterationType.predicates.is_integer(T) or IterationType.predicates.is_float(T),
+{
+    let v: u8 = if one { 1u8 } else { 0u8 }
+    inline when {
+        T == u8 => v,
+        T == u16 => v.as(u16),
+        T == u32 => v.as(u32),
+        T == u64 => v.as(u64),
+        T == u128 => v.as(u128),
+        T == usize => v.as(usize),
+        T == i8 => v.as(i8),
+        T == i16 => v.as(i16),
+        T == i32 => v.as(i32),
+        T == i64 => v.as(i64),
+        T == i128 => v.as(i128),
+        T == isize => v.as(isize),
+        T == f16 => if one { 1.0f16 } else { 0.0f16 },
+        T == bf16 => if one { 1.0bf16 } else { 0.0bf16 },
+        T == f32 => if one { 1.0f32 } else { 0.0f32 },
+        T == f64 => if one { 1.0f64 } else { 0.0f64 },
+        else => unsafe { mem.raw.zeroed(T) },
+    }
+}
+
+impl Sum for T
+where
+    T: IterationType,
+    requires IterationType.predicates.is_integer(T) or IterationType.predicates.is_float(T),
+    requires T :- Add,
+    requires T.as(Add).Output == T,
+{
     inline fn sum(iter: I) -> Self
     where
         I :- Iterator,
-        requires I.Item == u8,
+        requires I.Item == T,
     {
-        var acc: u8 = 0;
+        var acc: T = numeric_unit(T, false);
         iter.as(Iterator).iterate()# {
             emit_item(x) => {
-                acc = acc + x;
+                let v: T = x;
+                acc = acc.as(Add).add(v);
             },
         }
         acc
     }
 }
 
-impl Product for u8 {
+impl Product for T
+where
+    T: IterationType,
+    requires IterationType.predicates.is_integer(T) or IterationType.predicates.is_float(T),
+    requires T :- Mul,
+    requires T.as(Mul).Output == T,
+{
     inline fn product(iter: I) -> Self
     where
         I :- Iterator,
-        requires I.Item == u8,
+        requires I.Item == T,
     {
-        var acc: u8 = 1;
+        var acc: T = numeric_unit(T, true);
         iter.as(Iterator).iterate()# {
             emit_item(x) => {
-                acc = acc * x;
-            },
-        }
-        acc
-    }
-}
-
-impl Sum for u16 {
-    inline fn sum(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == u16,
-    {
-        var acc: u16 = 0;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc + x;
-            },
-        }
-        acc
-    }
-}
-
-impl Product for u16 {
-    inline fn product(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == u16,
-    {
-        var acc: u16 = 1;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc * x;
-            },
-        }
-        acc
-    }
-}
-
-impl Sum for u32 {
-    inline fn sum(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == u32,
-    {
-        var acc: u32 = 0;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc + x;
-            },
-        }
-        acc
-    }
-}
-
-impl Product for u32 {
-    inline fn product(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == u32,
-    {
-        var acc: u32 = 1;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc * x;
-            },
-        }
-        acc
-    }
-}
-
-impl Sum for u64 {
-    inline fn sum(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == u64,
-    {
-        var acc: u64 = 0;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc + x;
-            },
-        }
-        acc
-    }
-}
-
-impl Product for u64 {
-    inline fn product(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == u64,
-    {
-        var acc: u64 = 1;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc * x;
-            },
-        }
-        acc
-    }
-}
-
-impl Sum for u128 {
-    inline fn sum(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == u128,
-    {
-        var acc: u128 = 0;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc + x;
-            },
-        }
-        acc
-    }
-}
-
-impl Product for u128 {
-    inline fn product(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == u128,
-    {
-        var acc: u128 = 1;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc * x;
-            },
-        }
-        acc
-    }
-}
-
-impl Sum for IterationIndex {
-    inline fn sum(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == IterationIndex,
-    {
-        var acc: IterationIndex = 0;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc + x;
-            },
-        }
-        acc
-    }
-}
-
-impl Product for IterationIndex {
-    inline fn product(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == IterationIndex,
-    {
-        var acc: IterationIndex = 1;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc * x;
-            },
-        }
-        acc
-    }
-}
-
-impl Sum for i8 {
-    inline fn sum(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == i8,
-    {
-        var acc: i8 = 0;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc + x;
-            },
-        }
-        acc
-    }
-}
-
-impl Product for i8 {
-    inline fn product(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == i8,
-    {
-        var acc: i8 = 1;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc * x;
-            },
-        }
-        acc
-    }
-}
-
-impl Sum for i16 {
-    inline fn sum(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == i16,
-    {
-        var acc: i16 = 0;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc + x;
-            },
-        }
-        acc
-    }
-}
-
-impl Product for i16 {
-    inline fn product(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == i16,
-    {
-        var acc: i16 = 1;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc * x;
-            },
-        }
-        acc
-    }
-}
-
-impl Sum for i32 {
-    inline fn sum(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == i32,
-    {
-        var acc: i32 = 0;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc + x;
-            },
-        }
-        acc
-    }
-}
-
-impl Product for i32 {
-    inline fn product(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == i32,
-    {
-        var acc: i32 = 1;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc * x;
-            },
-        }
-        acc
-    }
-}
-
-impl Sum for i64 {
-    inline fn sum(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == i64,
-    {
-        var acc: i64 = 0;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc + x;
-            },
-        }
-        acc
-    }
-}
-
-impl Product for i64 {
-    inline fn product(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == i64,
-    {
-        var acc: i64 = 1;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc * x;
-            },
-        }
-        acc
-    }
-}
-
-impl Sum for i128 {
-    inline fn sum(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == i128,
-    {
-        var acc: i128 = 0;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc + x;
-            },
-        }
-        acc
-    }
-}
-
-impl Product for i128 {
-    inline fn product(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == i128,
-    {
-        var acc: i128 = 1;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc * x;
-            },
-        }
-        acc
-    }
-}
-
-impl Sum for isize {
-    inline fn sum(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == isize,
-    {
-        var acc: isize = 0;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc + x;
-            },
-        }
-        acc
-    }
-}
-
-impl Product for isize {
-    inline fn product(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == isize,
-    {
-        var acc: isize = 1;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc * x;
-            },
-        }
-        acc
-    }
-}
-
-impl Sum for f16 {
-    inline fn sum(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == f16,
-    {
-        var acc: f16 = 0.0;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc + x;
-            },
-        }
-        acc
-    }
-}
-
-impl Product for f16 {
-    inline fn product(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == f16,
-    {
-        var acc: f16 = 1.0;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc * x;
-            },
-        }
-        acc
-    }
-}
-
-impl Sum for bf16 {
-    inline fn sum(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == bf16,
-    {
-        var acc: bf16 = 0.0;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc + x;
-            },
-        }
-        acc
-    }
-}
-
-impl Product for bf16 {
-    inline fn product(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == bf16,
-    {
-        var acc: bf16 = 1.0;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc * x;
-            },
-        }
-        acc
-    }
-}
-
-impl Sum for f32 {
-    inline fn sum(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == f32,
-    {
-        var acc: f32 = 0.0;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc + x;
-            },
-        }
-        acc
-    }
-}
-
-impl Product for f32 {
-    inline fn product(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == f32,
-    {
-        var acc: f32 = 1.0;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc * x;
-            },
-        }
-        acc
-    }
-}
-
-impl Sum for f64 {
-    inline fn sum(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == f64,
-    {
-        var acc: f64 = 0.0;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc + x;
-            },
-        }
-        acc
-    }
-}
-
-impl Product for f64 {
-    inline fn product(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.Item == f64,
-    {
-        var acc: f64 = 1.0;
-        iter.as(Iterator).iterate()# {
-            emit_item(x) => {
-                acc = acc * x;
+                let v: T = x;
+                acc = acc.as(Mul).mul(v);
             },
         }
         acc

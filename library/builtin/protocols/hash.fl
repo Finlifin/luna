@@ -173,123 +173,32 @@ impl Hash for bool {
     }
 }
 
-impl Hash for u8 {
+impl Hash for T
+where
+    T: Type,
+    requires Type.predicates.is_integer(T),
+    requires T :- Copy,
+{
     fn hash(*self, state: *H) -> void
     where
         H: Type,
         requires H :- Hasher,
     {
-        state.as(Hasher).write_u8(self.*);
-    }
-}
-
-impl Hash for u16 {
-    fn hash(*self, state: *H) -> void
-    where
-        H: Type,
-        requires H :- Hasher,
-    {
-        state.as(Hasher).write_u16(self.*);
-    }
-}
-
-impl Hash for u32 {
-    fn hash(*self, state: *H) -> void
-    where
-        H: Type,
-        requires H :- Hasher,
-    {
-        state.as(Hasher).write_u32(self.*);
-    }
-}
-
-impl Hash for u64 {
-    fn hash(*self, state: *H) -> void
-    where
-        H: Type,
-        requires H :- Hasher,
-    {
-        state.as(Hasher).write_u64(self.*);
-    }
-}
-
-impl Hash for u128 {
-    fn hash(*self, state: *H) -> void
-    where
-        H: Type,
-        requires H :- Hasher,
-    {
-        state.as(Hasher).write_u128(self.*);
-    }
-}
-
-impl Hash for usize {
-    fn hash(*self, state: *H) -> void
-    where
-        H: Type,
-        requires H :- Hasher,
-    {
-        state.as(Hasher).write_usize(self.*);
-    }
-}
-
-impl Hash for i8 {
-    fn hash(*self, state: *H) -> void
-    where
-        H: Type,
-        requires H :- Hasher,
-    {
-        state.as(Hasher).write_i8(self.*);
-    }
-}
-
-impl Hash for i16 {
-    fn hash(*self, state: *H) -> void
-    where
-        H: Type,
-        requires H :- Hasher,
-    {
-        state.as(Hasher).write_i16(self.*);
-    }
-}
-
-impl Hash for i32 {
-    fn hash(*self, state: *H) -> void
-    where
-        H: Type,
-        requires H :- Hasher,
-    {
-        state.as(Hasher).write_i32(self.*);
-    }
-}
-
-impl Hash for i64 {
-    fn hash(*self, state: *H) -> void
-    where
-        H: Type,
-        requires H :- Hasher,
-    {
-        state.as(Hasher).write_i64(self.*);
-    }
-}
-
-impl Hash for i128 {
-    fn hash(*self, state: *H) -> void
-    where
-        H: Type,
-        requires H :- Hasher,
-    {
-        state.as(Hasher).write_i128(self.*);
-    }
-}
-
-impl Hash for isize {
-    fn hash(*self, state: *H) -> void
-    where
-        H: Type,
-        requires H :- Hasher,
-    {
-        state.as(Hasher).write_isize(self.*);
+        inline when {
+            T == u8 => state.as(Hasher).write_u8(self.*),
+            T == u16 => state.as(Hasher).write_u16(self.*),
+            T == u32 => state.as(Hasher).write_u32(self.*),
+            T == u64 => state.as(Hasher).write_u64(self.*),
+            T == u128 => state.as(Hasher).write_u128(self.*),
+            T == usize => state.as(Hasher).write_usize(self.*),
+            T == i8 => state.as(Hasher).write_i8(self.*),
+            T == i16 => state.as(Hasher).write_i16(self.*),
+            T == i32 => state.as(Hasher).write_i32(self.*),
+            T == i64 => state.as(Hasher).write_i64(self.*),
+            T == i128 => state.as(Hasher).write_i128(self.*),
+            T == isize => state.as(Hasher).write_isize(self.*),
+            else => state.as(Hasher).write_u128(self.*.as(u128)),
+        }
     }
 }
 
@@ -303,43 +212,35 @@ impl Hash for char {
     }
 }
 
-impl Hash for TotalFloat<primitives.f16> {
+impl Hash for TotalFloat<F>
+where
+    F: Type,
+    requires F == primitives.f16 or F == primitives.bf16 or F == primitives.f32 or F == primitives.f64,
+{
     fn hash(*self, state: *H) -> void
     where
         H: Type,
         requires H :- Hasher,
     {
-        state.as(Hasher).write_u16(self.*.value'bitvec.as(u16));
-    }
-}
-
-impl Hash for TotalFloat<primitives.bf16> {
-    fn hash(*self, state: *H) -> void
-    where
-        H: Type,
-        requires H :- Hasher,
-    {
-        state.as(Hasher).write_u16(self.*.value'bitvec.as(u16));
-    }
-}
-
-impl Hash for TotalFloat<primitives.f32> {
-    fn hash(*self, state: *H) -> void
-    where
-        H: Type,
-        requires H :- Hasher,
-    {
-        state.as(Hasher).write_u32(self.*.value'bitvec.as(u32));
-    }
-}
-
-impl Hash for TotalFloat<primitives.f64> {
-    fn hash(*self, state: *H) -> void
-    where
-        H: Type,
-        requires H :- Hasher,
-    {
-        state.as(Hasher).write_u64(self.*.value'bitvec.as(u64));
+        inline when {
+            F == primitives.f16 => {
+                let v: primitives.f16 = self.*.value;
+                state.as(Hasher).write_u16(v'bitvec.as(u16));
+            },
+            F == primitives.bf16 => {
+                let v: primitives.bf16 = self.*.value;
+                state.as(Hasher).write_u16(v'bitvec.as(u16));
+            },
+            F == primitives.f32 => {
+                let v: primitives.f32 = self.*.value;
+                state.as(Hasher).write_u32(v'bitvec.as(u32));
+            },
+            F == primitives.f64 => {
+                let v: primitives.f64 = self.*.value;
+                state.as(Hasher).write_u64(v'bitvec.as(u64));
+            },
+            else => {},
+        }
     }
 }
 

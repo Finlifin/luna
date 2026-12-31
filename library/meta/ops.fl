@@ -18,7 +18,7 @@ use bindings.{
     lang_comptime_sub,
     lang_comptime_sub_assign,
 }
-use builtin.{Float, Integer, Type, bf16, bool, f16, f32, f64, str, void}
+use builtin.{Float, Integer, Type, bool, str, void}
 use data.object.Object;
 use data.text.ComptimeTextBytes;
 
@@ -199,194 +199,62 @@ comptime impl ComptimeNeg for Integer {
     }
 }
 
-comptime impl ComptimeAdd for f16 {
-    assoc Output: Type = f16;
+comptime impl ComptimeAdd for T
+where
+    T: Type,
+    requires Type.predicates.is_float(T),
+{
+    assoc Output: Type = T;
 
-    pure comptime fn add(self, rhs: f16) -> f16 {
+    pure comptime fn add(self, rhs: T) -> T {
         self + rhs
     }
 }
 
-comptime impl ComptimeSub for f16 {
-    assoc Output: Type = f16;
+comptime impl ComptimeSub for T
+where
+    T: Type,
+    requires Type.predicates.is_float(T),
+{
+    assoc Output: Type = T;
 
-    pure comptime fn sub(self, rhs: f16) -> f16 {
+    pure comptime fn sub(self, rhs: T) -> T {
         self - rhs
     }
 }
 
-comptime impl ComptimeMul for f16 {
-    assoc Output: Type = f16;
+comptime impl ComptimeMul for T
+where
+    T: Type,
+    requires Type.predicates.is_float(T),
+{
+    assoc Output: Type = T;
 
-    pure comptime fn mul(self, rhs: f16) -> f16 {
+    pure comptime fn mul(self, rhs: T) -> T {
         self * rhs
     }
 }
 
-comptime impl ComptimeDiv for f16 {
-    assoc Output: Type = f16;
+comptime impl ComptimeDiv for T
+where
+    T: Type,
+    requires Type.predicates.is_float(T) and T != Float,
+{
+    assoc Output: Type = T;
 
-    pure comptime fn div(self, rhs: f16) -> f16 {
+    pure comptime fn div(self, rhs: T) -> T {
         self / rhs
     }
 }
 
-comptime impl ComptimeNeg for f16 {
-    assoc Output: Type = f16;
+comptime impl ComptimeNeg for T
+where
+    T: Type,
+    requires Type.predicates.is_float(T),
+{
+    assoc Output: Type = T;
 
-    pure comptime fn neg(self) -> f16 {
-        -self
-    }
-}
-
-comptime impl ComptimeAdd for bf16 {
-    assoc Output: Type = bf16;
-
-    pure comptime fn add(self, rhs: bf16) -> bf16 {
-        self + rhs
-    }
-}
-
-comptime impl ComptimeSub for bf16 {
-    assoc Output: Type = bf16;
-
-    pure comptime fn sub(self, rhs: bf16) -> bf16 {
-        self - rhs
-    }
-}
-
-comptime impl ComptimeMul for bf16 {
-    assoc Output: Type = bf16;
-
-    pure comptime fn mul(self, rhs: bf16) -> bf16 {
-        self * rhs
-    }
-}
-
-comptime impl ComptimeDiv for bf16 {
-    assoc Output: Type = bf16;
-
-    pure comptime fn div(self, rhs: bf16) -> bf16 {
-        self / rhs
-    }
-}
-
-comptime impl ComptimeNeg for bf16 {
-    assoc Output: Type = bf16;
-
-    pure comptime fn neg(self) -> bf16 {
-        -self
-    }
-}
-
-comptime impl ComptimeAdd for f32 {
-    assoc Output: Type = f32;
-
-    pure comptime fn add(self, rhs: f32) -> f32 {
-        self + rhs
-    }
-}
-
-comptime impl ComptimeSub for f32 {
-    assoc Output: Type = f32;
-
-    pure comptime fn sub(self, rhs: f32) -> f32 {
-        self - rhs
-    }
-}
-
-comptime impl ComptimeMul for f32 {
-    assoc Output: Type = f32;
-
-    pure comptime fn mul(self, rhs: f32) -> f32 {
-        self * rhs
-    }
-}
-
-comptime impl ComptimeDiv for f32 {
-    assoc Output: Type = f32;
-
-    pure comptime fn div(self, rhs: f32) -> f32 {
-        self / rhs
-    }
-}
-
-comptime impl ComptimeNeg for f32 {
-    assoc Output: Type = f32;
-
-    pure comptime fn neg(self) -> f32 {
-        -self
-    }
-}
-
-comptime impl ComptimeAdd for f64 {
-    assoc Output: Type = f64;
-
-    pure comptime fn add(self, rhs: f64) -> f64 {
-        self + rhs
-    }
-}
-
-comptime impl ComptimeSub for f64 {
-    assoc Output: Type = f64;
-
-    pure comptime fn sub(self, rhs: f64) -> f64 {
-        self - rhs
-    }
-}
-
-comptime impl ComptimeMul for f64 {
-    assoc Output: Type = f64;
-
-    pure comptime fn mul(self, rhs: f64) -> f64 {
-        self * rhs
-    }
-}
-
-comptime impl ComptimeDiv for f64 {
-    assoc Output: Type = f64;
-
-    pure comptime fn div(self, rhs: f64) -> f64 {
-        self / rhs
-    }
-}
-
-comptime impl ComptimeNeg for f64 {
-    assoc Output: Type = f64;
-
-    pure comptime fn neg(self) -> f64 {
-        -self
-    }
-}
-
-comptime impl ComptimeAdd for Float {
-    assoc Output: Type = Float;
-
-    pure comptime fn add(self, rhs: Float) -> Float {
-        self + rhs
-    }
-}
-
-comptime impl ComptimeSub for Float {
-    assoc Output: Type = Float;
-
-    pure comptime fn sub(self, rhs: Float) -> Float {
-        self - rhs
-    }
-}
-
-comptime impl ComptimeMul for Float {
-    assoc Output: Type = Float;
-
-    pure comptime fn mul(self, rhs: Float) -> Float {
-        self * rhs
-    }
-}
-
-comptime impl ComptimeNeg for Float {
-    assoc Output: Type = Float;
-
-    pure comptime fn neg(self) -> Float {
+    pure comptime fn neg(self) -> T {
         -self
     }
 }

@@ -1,8 +1,8 @@
 use bindings;
 use bindings.{lang_range, lang_range_from, lang_range_full, lang_range_inclusive, lang_range_to, lang_range_to_inclusive}
-use mem.raw as raw_mem;
 use numeric.comparison.{Eq, Ord}
-use primitives.{Type, bool, i128, i16, i32, i64, i8, isize, u128, u16, u32, u64, u8, usize, void}
+use numeric.math_ext;
+use primitives.{Type, bool, i128, u128, u8, void}
 use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
 use protocols.iterator.{Iterator, emit_item}
@@ -422,166 +422,27 @@ trait RangeIntegerStep :- Copy + Eq + Ord {
     pure fn checked_next(self) -> ?Self;
 }
 
-impl RangeIntegerStep for u8 {
-    pure fn step_lt(self, bound: Self) -> bool = self < bound;
-    pure fn step_gt(self, bound: Self) -> bool = self > bound;
+impl RangeIntegerStep for T
+where
+    T :- Copy + Eq + Ord,
+    requires Type.predicates.is_integer(T),
+    requires Type.predicates.is_signed_integer(T) or Type.predicates.is_unsigned_integer(T),
+{
+    pure fn step_lt(self, bound: Self) -> bool {
+        inline if Type.predicates.is_signed_integer(T) { self.as(i128) < bound.as(i128) } else { self.as(u128) < bound.as(u128) }
+    }
+
+    pure fn step_gt(self, bound: Self) -> bool {
+        inline if Type.predicates.is_signed_integer(T) { self.as(i128) > bound.as(i128) } else { self.as(u128) > bound.as(u128) }
+    }
 
     pure fn next_before(self, bound: Self) -> Self {
-        if self < bound { self + 1 } else { self }
+        if self.as(RangeIntegerStep).step_lt(bound) { math_ext.wrapping_add(self, 1u8.as(T)) } else { self }
     }
 
     pure fn checked_next(self) -> ?Self {
-        if self < 255 { self + 1 } else { null }
-    }
-}
-
-impl RangeIntegerStep for u16 {
-    pure fn step_lt(self, bound: Self) -> bool = self < bound;
-    pure fn step_gt(self, bound: Self) -> bool = self > bound;
-
-    pure fn next_before(self, bound: Self) -> Self {
-        if self < bound { self + 1 } else { self }
-    }
-
-    pure fn checked_next(self) -> ?Self {
-        if self < 65535 { self + 1 } else { null }
-    }
-}
-
-impl RangeIntegerStep for u32 {
-    pure fn step_lt(self, bound: Self) -> bool = self < bound;
-    pure fn step_gt(self, bound: Self) -> bool = self > bound;
-
-    pure fn next_before(self, bound: Self) -> Self {
-        if self < bound { self + 1 } else { self }
-    }
-
-    pure fn checked_next(self) -> ?Self {
-        if self < 4294967295 { self + 1 } else { null }
-    }
-}
-
-impl RangeIntegerStep for u64 {
-    pure fn step_lt(self, bound: Self) -> bool = self < bound;
-    pure fn step_gt(self, bound: Self) -> bool = self > bound;
-
-    pure fn next_before(self, bound: Self) -> Self {
-        if self < bound { self + 1 } else { self }
-    }
-
-    pure fn checked_next(self) -> ?Self {
-        if self < 18446744073709551615 { self + 1 } else { null }
-    }
-}
-
-impl RangeIntegerStep for u128 {
-    pure fn step_lt(self, bound: Self) -> bool = self < bound;
-    pure fn step_gt(self, bound: Self) -> bool = self > bound;
-
-    pure fn next_before(self, bound: Self) -> Self {
-        if self < bound { self + 1 } else { self }
-    }
-
-    pure fn checked_next(self) -> ?Self {
-        if self < 340282366920938463463374607431768211455 { self + 1 } else { null }
-    }
-}
-
-impl RangeIntegerStep for usize {
-    pure fn step_lt(self, bound: Self) -> bool = self < bound;
-    pure fn step_gt(self, bound: Self) -> bool = self > bound;
-
-    pure fn next_before(self, bound: Self) -> Self {
-        if self < bound { self + 1 } else { self }
-    }
-
-    pure fn checked_next(self) -> ?Self {
-        raw_mem.checked_add_usize(self, 1)
-    }
-}
-
-impl RangeIntegerStep for i8 {
-    pure fn step_lt(self, bound: Self) -> bool = self < bound;
-    pure fn step_gt(self, bound: Self) -> bool = self > bound;
-
-    pure fn next_before(self, bound: Self) -> Self {
-        if self < bound { self + 1 } else { self }
-    }
-
-    pure fn checked_next(self) -> ?Self {
-        if self < 127 { self + 1 } else { null }
-    }
-}
-
-impl RangeIntegerStep for i16 {
-    pure fn step_lt(self, bound: Self) -> bool = self < bound;
-    pure fn step_gt(self, bound: Self) -> bool = self > bound;
-
-    pure fn next_before(self, bound: Self) -> Self {
-        if self < bound { self + 1 } else { self }
-    }
-
-    pure fn checked_next(self) -> ?Self {
-        if self < 32767 { self + 1 } else { null }
-    }
-}
-
-impl RangeIntegerStep for i32 {
-    pure fn step_lt(self, bound: Self) -> bool = self < bound;
-    pure fn step_gt(self, bound: Self) -> bool = self > bound;
-
-    pure fn next_before(self, bound: Self) -> Self {
-        if self < bound { self + 1 } else { self }
-    }
-
-    pure fn checked_next(self) -> ?Self {
-        if self < 2147483647 { self + 1 } else { null }
-    }
-}
-
-impl RangeIntegerStep for i64 {
-    pure fn step_lt(self, bound: Self) -> bool = self < bound;
-    pure fn step_gt(self, bound: Self) -> bool = self > bound;
-
-    pure fn next_before(self, bound: Self) -> Self {
-        if self < bound { self + 1 } else { self }
-    }
-
-    pure fn checked_next(self) -> ?Self {
-        if self < 9223372036854775807 { self + 1 } else { null }
-    }
-}
-
-impl RangeIntegerStep for i128 {
-    pure fn step_lt(self, bound: Self) -> bool = self < bound;
-    pure fn step_gt(self, bound: Self) -> bool = self > bound;
-
-    pure fn next_before(self, bound: Self) -> Self {
-        if self < bound { self + 1 } else { self }
-    }
-
-    pure fn checked_next(self) -> ?Self {
-        if self < 170141183460469231731687303715884105727 { self + 1 } else { null }
-    }
-}
-
-impl RangeIntegerStep for isize {
-    pure fn step_lt(self, bound: Self) -> bool = self < bound;
-    pure fn step_gt(self, bound: Self) -> bool = self > bound;
-
-    pure fn next_before(self, bound: Self) -> Self {
-        if self < bound { self + 1 } else { self }
-    }
-
-    pure fn checked_next(self) -> ?Self {
-        if self < 0 {
-            self + 1
-        } else {
-            raw_mem.checked_add_usize(self.as(usize), 1) match {
-                n? => bindings.try_int_cast<isize>(n),
-                null => null,
-            }
-        }
+        let (next, overflow) = math_ext.overflowing_add(self, 1u8.as(T));
+        if overflow { null } else { next }
     }
 }
 

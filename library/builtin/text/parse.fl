@@ -1315,138 +1315,26 @@ impl FromStr for char {
     }
 }
 
-impl FromStr for u8 {
+impl FromStr for T
+where
+    T: Type,
+    requires Type.predicates.is_integer(T),
+{
     assoc Err: Type = ParseIntErr;
 
     fn from_str(input: str) -> !ParseIntErr Self {
-        let v = parse_u128_radix(input, 10)!;
-        try_int_cast<u8>(v) match {
-            out? => out,
-            null => error ParseIntErr.PosOverflow,
-        }
-    }
-}
-
-impl FromStr for u16 {
-    assoc Err: Type = ParseIntErr;
-
-    fn from_str(input: str) -> !ParseIntErr Self {
-        let v = parse_u128_radix(input, 10)!;
-        try_int_cast<u16>(v) match {
-            out? => out,
-            null => error ParseIntErr.PosOverflow,
-        }
-    }
-}
-
-impl FromStr for u32 {
-    assoc Err: Type = ParseIntErr;
-
-    fn from_str(input: str) -> !ParseIntErr Self {
-        let v = parse_u128_radix(input, 10)!;
-        try_int_cast<u32>(v) match {
-            out? => out,
-            null => error ParseIntErr.PosOverflow,
-        }
-    }
-}
-
-impl FromStr for u64 {
-    assoc Err: Type = ParseIntErr;
-
-    fn from_str(input: str) -> !ParseIntErr Self {
-        let v = parse_u128_radix(input, 10)!;
-        try_int_cast<u64>(v) match {
-            out? => out,
-            null => error ParseIntErr.PosOverflow,
-        }
-    }
-}
-
-impl FromStr for u128 {
-    assoc Err: Type = ParseIntErr;
-
-    fn from_str(input: str) -> !ParseIntErr Self {
-        parse_u128_radix(input, 10)
-    }
-}
-
-impl FromStr for usize {
-    assoc Err: Type = ParseIntErr;
-
-    fn from_str(input: str) -> !ParseIntErr Self {
-        let v = parse_u128_radix(input, 10)!;
-        try_int_cast<usize>(v) match {
-            out? => out,
-            null => error ParseIntErr.PosOverflow,
-        }
-    }
-}
-
-impl FromStr for i8 {
-    assoc Err: Type = ParseIntErr;
-
-    fn from_str(input: str) -> !ParseIntErr Self {
-        let v = parse_i128_radix(input, 10)!;
-        try_int_cast<i8>(v) match {
-            out? => out,
-            null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
-        }
-    }
-}
-
-impl FromStr for i16 {
-    assoc Err: Type = ParseIntErr;
-
-    fn from_str(input: str) -> !ParseIntErr Self {
-        let v = parse_i128_radix(input, 10)!;
-        try_int_cast<i16>(v) match {
-            out? => out,
-            null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
-        }
-    }
-}
-
-impl FromStr for i32 {
-    assoc Err: Type = ParseIntErr;
-
-    fn from_str(input: str) -> !ParseIntErr Self {
-        let v = parse_i128_radix(input, 10)!;
-        try_int_cast<i32>(v) match {
-            out? => out,
-            null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
-        }
-    }
-}
-
-impl FromStr for i64 {
-    assoc Err: Type = ParseIntErr;
-
-    fn from_str(input: str) -> !ParseIntErr Self {
-        let v = parse_i128_radix(input, 10)!;
-        try_int_cast<i64>(v) match {
-            out? => out,
-            null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
-        }
-    }
-}
-
-impl FromStr for i128 {
-    assoc Err: Type = ParseIntErr;
-
-    fn from_str(input: str) -> !ParseIntErr Self {
-        parse_i128_radix(input, 10)
-    }
-}
-
-impl FromStr for isize {
-    assoc Err: Type = ParseIntErr;
-
-    fn from_str(input: str) -> !ParseIntErr Self {
-        let v = parse_i128_radix(input, 10)!;
-        try_int_cast<isize>(v) match {
-            out? => out,
-            null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
+        inline if Type.predicates.is_signed_integer(T) {
+            let v = parse_i128_radix(input, 10)!;
+            try_int_cast<T>(v) match {
+                out? => out,
+                null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
+            }
+        } else {
+            let v = parse_u128_radix(input, 10)!;
+            try_int_cast<T>(v) match {
+                out? => out,
+                null => error ParseIntErr.PosOverflow,
+            }
         }
     }
 }

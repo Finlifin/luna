@@ -22,129 +22,58 @@ comptime impl ComptimeDisplay for bool {
     }
 }
 
-comptime impl ComptimeDisplay for u8 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        let opts: FormatOptions = parse_int_options(format);
-        format_unsigned_comptime(self'bitvec.as(u128), opts)
+comptime fn fmt_signed_comptime(val: i128, twos: u128, opts: FormatOptions) -> str {
+    if val < 0 {
+        let inv = (-(val + 1))'bitvec.as(u128);
+        assumes inv < 340282366920938463463374607431768211455;
+        format_signed_comptime(true, inv + 1, twos, opts)
+    } else {
+        format_signed_comptime(false, val'bitvec.as(u128), twos, opts)
     }
 }
 
-comptime impl ComptimeDisplay for u16 {
+comptime impl ComptimeDisplay for T
+where
+    T: Type,
+    requires Type.predicates.is_integer(T) or Type.predicates.is_float(T),
+{
     comptime fn fmt(self, .format: str = "") -> str {
-        let opts: FormatOptions = parse_int_options(format);
-        format_unsigned_comptime(self'bitvec.as(u128), opts)
-    }
-}
-
-comptime impl ComptimeDisplay for u32 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        let opts: FormatOptions = parse_int_options(format);
-        format_unsigned_comptime(self'bitvec.as(u128), opts)
-    }
-}
-
-comptime impl ComptimeDisplay for u64 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        let opts: FormatOptions = parse_int_options(format);
-        format_unsigned_comptime(self'bitvec.as(u128), opts)
-    }
-}
-
-comptime impl ComptimeDisplay for u128 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        let opts: FormatOptions = parse_int_options(format);
-        format_unsigned_comptime(self'bitvec.as(u128), opts)
-    }
-}
-
-comptime impl ComptimeDisplay for usize {
-    comptime fn fmt(self, .format: str = "") -> str {
-        let opts: FormatOptions = parse_int_options(format);
-        format_unsigned_comptime(comptime_usize_representation(self), opts)
-    }
-}
-
-comptime impl ComptimeDisplay for i8 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        let opts: FormatOptions = parse_int_options(format);
-        let twos = self'bitvec.as(u128);
-        if self < 0 {
-            let inv = (-(self + 1))'bitvec.as(u128);
-            assumes inv < 340282366920938463463374607431768211455;
-            format_signed_comptime(true, inv + 1, twos, opts)
+        if Type.predicates.is_float(T) {
+            let opts: FormatOptions = parse_float_options(format);
+            when {
+                T == f16 => format_f16_formatted_comptime(self, opts),
+                T == bf16 => format_bf16_formatted_comptime(self, opts),
+                T == f32 => format_f32_formatted_comptime(self, opts),
+                T == f64 => format_f64_formatted_comptime(self, opts),
+                else => "",
+            }
         } else {
-            format_signed_comptime(false, twos, twos, opts)
-        }
-    }
-}
-
-comptime impl ComptimeDisplay for i16 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        let opts: FormatOptions = parse_int_options(format);
-        let twos = self'bitvec.as(u128);
-        if self < 0 {
-            let inv = (-(self + 1))'bitvec.as(u128);
-            assumes inv < 340282366920938463463374607431768211455;
-            format_signed_comptime(true, inv + 1, twos, opts)
-        } else {
-            format_signed_comptime(false, twos, twos, opts)
-        }
-    }
-}
-
-comptime impl ComptimeDisplay for i32 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        let opts: FormatOptions = parse_int_options(format);
-        let twos = self'bitvec.as(u128);
-        if self < 0 {
-            let inv = (-(self + 1))'bitvec.as(u128);
-            assumes inv < 340282366920938463463374607431768211455;
-            format_signed_comptime(true, inv + 1, twos, opts)
-        } else {
-            format_signed_comptime(false, twos, twos, opts)
-        }
-    }
-}
-
-comptime impl ComptimeDisplay for i64 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        let opts: FormatOptions = parse_int_options(format);
-        let twos = self'bitvec.as(u128);
-        if self < 0 {
-            let inv = (-(self + 1))'bitvec.as(u128);
-            assumes inv < 340282366920938463463374607431768211455;
-            format_signed_comptime(true, inv + 1, twos, opts)
-        } else {
-            format_signed_comptime(false, twos, twos, opts)
-        }
-    }
-}
-
-comptime impl ComptimeDisplay for i128 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        let opts: FormatOptions = parse_int_options(format);
-        let twos = self'bitvec.as(u128);
-        if self < 0 {
-            let inv = (-(self + 1))'bitvec.as(u128);
-            assumes inv < 340282366920938463463374607431768211455;
-            format_signed_comptime(true, inv + 1, twos, opts)
-        } else {
-            format_signed_comptime(false, twos, twos, opts)
-        }
-    }
-}
-
-comptime impl ComptimeDisplay for isize {
-    comptime fn fmt(self, .format: str = "") -> str {
-        let opts: FormatOptions = parse_int_options(format);
-        let twos = comptime_isize_representation(self);
-        let value = self.as(Integer);
-        if value < 0 {
-            let inv = comptime_isize_representation((-(value + 1)).as(isize));
-            assumes inv < 340282366920938463463374607431768211455;
-            format_signed_comptime(true, inv + 1, twos, opts)
-        } else {
-            format_signed_comptime(false, twos, twos, opts)
+            let opts: FormatOptions = parse_int_options(format);
+            when {
+                T == u8 => format_unsigned_comptime(self.as(u128), opts),
+                T == u16 => format_unsigned_comptime(self.as(u128), opts),
+                T == u32 => format_unsigned_comptime(self.as(u128), opts),
+                T == u64 => format_unsigned_comptime(self.as(u128), opts),
+                T == u128 => format_unsigned_comptime(self, opts),
+                T == usize => format_unsigned_comptime(comptime_usize_representation(self), opts),
+                T == i8 => fmt_signed_comptime(self.as(i128), self.as(u8).as(u128), opts),
+                T == i16 => fmt_signed_comptime(self.as(i128), self.as(u16).as(u128), opts),
+                T == i32 => fmt_signed_comptime(self.as(i128), self.as(u32).as(u128), opts),
+                T == i64 => fmt_signed_comptime(self.as(i128), self.as(u64).as(u128), opts),
+                T == i128 => fmt_signed_comptime(self, self.as(u128), opts),
+                T == isize => {
+                    let twos = comptime_isize_representation(self);
+                    let value = self.as(Integer);
+                    if value < 0 {
+                        let inv = comptime_isize_representation((-(value + 1)).as(isize));
+                        assumes inv < 340282366920938463463374607431768211455;
+                        format_signed_comptime(true, inv + 1, twos, opts)
+                    } else {
+                        format_signed_comptime(false, twos, twos, opts)
+                    }
+                },
+                else => "",
+            }
         }
     }
 }
@@ -174,33 +103,5 @@ comptime impl ComptimeDisplay for Symbol {
     comptime fn fmt(self, .format: str = "") -> str {
         let opts: FormatOptions = parse_plain_options(format);
         pad_comptime_str("", self'tag_name, opts, false, false)
-    }
-}
-
-comptime impl ComptimeDisplay for f16 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        let opts: FormatOptions = parse_float_options(format);
-        format_f16_formatted_comptime(self, opts)
-    }
-}
-
-comptime impl ComptimeDisplay for bf16 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        let opts: FormatOptions = parse_float_options(format);
-        format_bf16_formatted_comptime(self, opts)
-    }
-}
-
-comptime impl ComptimeDisplay for f32 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        let opts: FormatOptions = parse_float_options(format);
-        format_f32_formatted_comptime(self, opts)
-    }
-}
-
-comptime impl ComptimeDisplay for f64 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        let opts: FormatOptions = parse_float_options(format);
-        format_f64_formatted_comptime(self, opts)
     }
 }

@@ -8,6 +8,7 @@
     `^attrs.packed.bit` struct or single-word packed representation!
 -}
 use bindings;
+use mem.raw as mem_raw;
 use numeric.bitvec.{
     BitIndexIter,
     BitVecUtil,
@@ -65,6 +66,91 @@ pure fn bits_to_char(bits: u128) -> char {
     }
 }
 
+fn to_raw_u128(val: T) -> u128 where T {
+    inline when {
+        T == usize => bindings.usize_representation(val),
+        T == isize => bindings.isize_representation(val),
+        T == bool => if val { 1u128 } else { 0u128 },
+        T == char => val.as(u32).as(u128),
+        T == f32 => val.to_bits().as(u128),
+        T == f64 => val.to_bits().as(u128),
+        else => {
+            var tmp = val;
+            var out: u128 = 0u128;
+            unsafe {
+                mem_raw.copy_bytes_nonoverlapping(mem_raw.ptr_addr(out.ref), mem_raw.ptr_addr(tmp.ref), Type.size_of(T));
+            }
+            out
+        },
+    }
+}
+
+fn from_raw_u128(raw: u128) -> T where T: Type {
+    inline when {
+        T == bool => math_intrinsics.bit_and(raw, 1u128) != 0u128,
+        T == usize => bits_to_usize(raw),
+        T == isize => bits_to_isize(raw),
+        T == char => bits_to_char(raw),
+        else => {
+            var src = raw;
+            var out = unsafe { mem_raw.zeroed(T) }
+            unsafe {
+                mem_raw.copy_bytes_nonoverlapping(mem_raw.ptr_addr(out.ref), mem_raw.ptr_addr(src.ref), Type.size_of(T));
+            }
+            out
+        },
+    }
+}
+
+pure fn mask_low_unsigned(shifted: u128) -> UnsignedIntForWidth(W) where W: Integer {
+    inline when {
+        W <= 8 => {
+            let v: u8 = shifted'bitvec[0..8].as(u8);
+            inline if W == 8 {
+                v
+            } else {
+                const M: u8 = low_bits_mask_integer(W).to_u8();
+                math_intrinsics.bit_and(v, M)
+            }
+        },
+        W <= 16 => {
+            let v: u16 = shifted'bitvec[0..16].as(u16);
+            inline if W == 16 {
+                v
+            } else {
+                const M: u16 = low_bits_mask_integer(W).to_u16();
+                math_intrinsics.bit_and(v, M)
+            }
+        },
+        W <= 32 => {
+            let v: u32 = shifted'bitvec[0..32].as(u32);
+            inline if W == 32 {
+                v
+            } else {
+                const M: u32 = low_bits_mask_integer(W).to_u32();
+                math_intrinsics.bit_and(v, M)
+            }
+        },
+        W <= 64 => {
+            let v: u64 = shifted'bitvec[0..64].as(u64);
+            inline if W == 64 {
+                v
+            } else {
+                const M: u64 = low_bits_mask_integer(W).to_u64();
+                math_intrinsics.bit_and(v, M)
+            }
+        },
+        else => {
+            inline if W == 128 {
+                shifted
+            } else {
+                const M: u128 = low_bits_mask_integer(W).to_u128();
+                math_intrinsics.bit_and(shifted, M)
+            }
+        },
+    }
+}
+
 ^attrs.derivation.default
 pub derive fn by_bitvec for BitVecUtil {
     assoc BitsResult: pure comptime fn(r: Range<Integer>) -> Type = |r: Range<Integer>| -> Type { UnsignedInteger(r) }
@@ -81,12 +167,7 @@ pub derive fn by_bitvec for BitVecUtil {
         if index >= w_usize {
             return false;
         }
-        let raw: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
+        let raw: u128 = to_raw_u128(self.*);
         let sh: u32 = bindings.usize_representation(index)'bitvec[0..32].as(u32);
         math_intrinsics.bit_and(math_ext.wrapping_shr(raw, sh), 1u128) != 0u128
     }
@@ -96,29 +177,10 @@ pub derive fn by_bitvec for BitVecUtil {
         if index >= w_usize {
             return self.*;
         }
-        let raw: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
+        let raw: u128 = to_raw_u128(self.*);
         let m = bit_mask_u128(w_usize, index);
         let updated: u128 = if value { math_intrinsics.bit_or(raw, m) } else { (raw'bitvec and (not m'bitvec)).as(u128) }
-        const w_int: Integer = bit_width_of(Self);
-        inline when {
-            Self == bool => math_intrinsics.bit_and(updated, 1u128) != 0u128,
-            Self == usize => bits_to_usize(updated),
-            Self == isize => bits_to_isize(updated),
-            Self == char => bits_to_char(updated),
-            w_int == 1 => unsafe { updated'bitvec[0..1].as(Self) },
-            w_int == 2 => unsafe { updated'bitvec[0..2].as(Self) },
-            w_int == 4 => unsafe { updated'bitvec[0..4].as(Self) },
-            w_int == 8 => unsafe { updated'bitvec[0..8].as(Self) },
-            w_int == 16 => unsafe { updated'bitvec[0..16].as(Self) },
-            w_int == 32 => unsafe { updated'bitvec[0..32].as(Self) },
-            w_int == 64 => unsafe { updated'bitvec[0..64].as(Self) },
-            else => unsafe { updated'bitvec[0..128].as(Self) },
-        }
+        from_raw_u128<Self>(updated)
     }
 
     fn set_bit(*self, index: usize) {
@@ -141,57 +203,26 @@ pub derive fn by_bitvec for BitVecUtil {
         }
         const start_u32: u32 = range.start.to_u32();
         const bit_width: Integer = range.end - range.start;
-        let raw: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
-        let shifted: u128 = math_ext.wrapping_shr(raw, start_u32);
+        let shifted: u128 = math_ext.wrapping_shr(to_raw_u128(self.*), start_u32);
         inline when {
             bit_width <= 8 => {
                 let v: u8 = shifted'bitvec[0..8].as(u8);
-                inline if bit_width == 8 {
-                    v
-                } else {
-                    const M: u8 = low_bits_mask_integer(bit_width).to_u8();
-                    math_intrinsics.bit_and(v, M)
-                }
+                inline if bit_width == 8 { v } else { math_intrinsics.bit_and(v, low_bits_mask_integer(bit_width).to_u8()) }
             },
             bit_width <= 16 => {
                 let v: u16 = shifted'bitvec[0..16].as(u16);
-                inline if bit_width == 16 {
-                    v
-                } else {
-                    const M: u16 = low_bits_mask_integer(bit_width).to_u16();
-                    math_intrinsics.bit_and(v, M)
-                }
+                inline if bit_width == 16 { v } else { math_intrinsics.bit_and(v, low_bits_mask_integer(bit_width).to_u16()) }
             },
             bit_width <= 32 => {
                 let v: u32 = shifted'bitvec[0..32].as(u32);
-                inline if bit_width == 32 {
-                    v
-                } else {
-                    const M: u32 = low_bits_mask_integer(bit_width).to_u32();
-                    math_intrinsics.bit_and(v, M)
-                }
+                inline if bit_width == 32 { v } else { math_intrinsics.bit_and(v, low_bits_mask_integer(bit_width).to_u32()) }
             },
             bit_width <= 64 => {
                 let v: u64 = shifted'bitvec[0..64].as(u64);
-                inline if bit_width == 64 {
-                    v
-                } else {
-                    const M: u64 = low_bits_mask_integer(bit_width).to_u64();
-                    math_intrinsics.bit_and(v, M)
-                }
+                inline if bit_width == 64 { v } else { math_intrinsics.bit_and(v, low_bits_mask_integer(bit_width).to_u64()) }
             },
             else => {
-                inline if bit_width == 128 {
-                    shifted
-                } else {
-                    const M: u128 = low_bits_mask_integer(bit_width).to_u128();
-                    math_intrinsics.bit_and(shifted, M)
-                }
+                inline if bit_width == 128 { shifted } else { math_intrinsics.bit_and(shifted, low_bits_mask_integer(bit_width).to_u128()) }
             },
         }
     }
@@ -204,13 +235,7 @@ pub derive fn by_bitvec for BitVecUtil {
         const start_u32: u32 = range.start.to_u32();
         const bit_width: Integer = range.end - range.start;
         const width_u32: u32 = bit_width.to_u32();
-        let raw: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
-        let shifted: u128 = math_ext.wrapping_shr(raw, start_u32);
+        let shifted: u128 = math_ext.wrapping_shr(to_raw_u128(self.*), start_u32);
         let extended: i128 = sign_extend_u128_to_i128(shifted, width_u32);
         inline when {
             bit_width <= 8 => extended'bitvec[0..8].as(i8),
@@ -231,62 +256,14 @@ pub derive fn by_bitvec for BitVecUtil {
         const field_mask: u128 = low_bits_mask_integer(bit_width).to_u128();
         let val128: u128 = math_intrinsics.bit_and(unsigned_value_to_u128(value), field_mask);
         let shifted_mask: u128 = math_ext.wrapping_shl(field_mask, start_u32);
-        let raw: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
+        let raw: u128 = to_raw_u128(self.*);
         let cleared: u128 = (raw'bitvec and (not shifted_mask'bitvec)).as(u128);
         let merged: u128 = math_intrinsics.bit_or(cleared, math_ext.wrapping_shl(val128, start_u32));
-        inline when {
-            Self == bool => math_intrinsics.bit_and(merged, 1u128) != 0u128,
-            Self == usize => bits_to_usize(merged),
-            Self == isize => bits_to_isize(merged),
-            Self == char => bits_to_char(merged),
-            total == 1 => unsafe { merged'bitvec[0..1].as(Self) },
-            total == 2 => unsafe { merged'bitvec[0..2].as(Self) },
-            total == 4 => unsafe { merged'bitvec[0..4].as(Self) },
-            total == 8 => unsafe { merged'bitvec[0..8].as(Self) },
-            total == 16 => unsafe { merged'bitvec[0..16].as(Self) },
-            total == 32 => unsafe { merged'bitvec[0..32].as(Self) },
-            total == 64 => unsafe { merged'bitvec[0..64].as(Self) },
-            else => unsafe { merged'bitvec[0..128].as(Self) },
-        }
+        from_raw_u128<Self>(merged)
     }
 
     fn set_bits_range(*self, value: BitsResult(range)) where range: Range<Integer> {
-        const total: Integer = bit_width_of(Self);
-        inline if range.start < 0 or range.end <= range.start or range.end > total {
-            const _ERR: bool = validate_bit_bounds(total, range.start, range.end);
-        }
-        const start_u32: u32 = range.start.to_u32();
-        const bit_width: Integer = range.end - range.start;
-        const field_mask: u128 = low_bits_mask_integer(bit_width).to_u128();
-        let val128: u128 = math_intrinsics.bit_and(unsigned_value_to_u128(value), field_mask);
-        let shifted_mask: u128 = math_ext.wrapping_shl(field_mask, start_u32);
-        let raw: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
-        let cleared: u128 = (raw'bitvec and (not shifted_mask'bitvec)).as(u128);
-        let merged: u128 = math_intrinsics.bit_or(cleared, math_ext.wrapping_shl(val128, start_u32));
-        self.* = inline when {
-            Self == bool => math_intrinsics.bit_and(merged, 1u128) != 0u128,
-            Self == usize => bits_to_usize(merged),
-            Self == isize => bits_to_isize(merged),
-            Self == char => bits_to_char(merged),
-            total == 1 => unsafe { merged'bitvec[0..1].as(Self) },
-            total == 2 => unsafe { merged'bitvec[0..2].as(Self) },
-            total == 4 => unsafe { merged'bitvec[0..4].as(Self) },
-            total == 8 => unsafe { merged'bitvec[0..8].as(Self) },
-            total == 16 => unsafe { merged'bitvec[0..16].as(Self) },
-            total == 32 => unsafe { merged'bitvec[0..32].as(Self) },
-            total == 64 => unsafe { merged'bitvec[0..64].as(Self) },
-            else => unsafe { merged'bitvec[0..128].as(Self) },
-        }
+        self.* = self.as(BitVecUtil).with_bits<range>(value);
     }
 
     fn low_bits(*self) -> WidthResult(W) where W: Integer {
@@ -294,58 +271,7 @@ pub derive fn by_bitvec for BitVecUtil {
         inline if W <= 0 or W > total {
             const _ERR: bool = validate_bit_bounds(total, 0, W);
         }
-        let raw: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
-        inline when {
-            W <= 8 => {
-                let v: u8 = raw'bitvec[0..8].as(u8);
-                inline if W == 8 {
-                    v
-                } else {
-                    const M: u8 = low_bits_mask_integer(W).to_u8();
-                    math_intrinsics.bit_and(v, M)
-                }
-            },
-            W <= 16 => {
-                let v: u16 = raw'bitvec[0..16].as(u16);
-                inline if W == 16 {
-                    v
-                } else {
-                    const M: u16 = low_bits_mask_integer(W).to_u16();
-                    math_intrinsics.bit_and(v, M)
-                }
-            },
-            W <= 32 => {
-                let v: u32 = raw'bitvec[0..32].as(u32);
-                inline if W == 32 {
-                    v
-                } else {
-                    const M: u32 = low_bits_mask_integer(W).to_u32();
-                    math_intrinsics.bit_and(v, M)
-                }
-            },
-            W <= 64 => {
-                let v: u64 = raw'bitvec[0..64].as(u64);
-                inline if W == 64 {
-                    v
-                } else {
-                    const M: u64 = low_bits_mask_integer(W).to_u64();
-                    math_intrinsics.bit_and(v, M)
-                }
-            },
-            else => {
-                inline if W == 128 {
-                    raw
-                } else {
-                    const M: u128 = low_bits_mask_integer(W).to_u128();
-                    math_intrinsics.bit_and(raw, M)
-                }
-            },
-        }
+        mask_low_unsigned<W>(to_raw_u128(self.*))
     }
 
     fn high_bits(*self) -> WidthResult(W) where W: Integer {
@@ -355,259 +281,43 @@ pub derive fn by_bitvec for BitVecUtil {
             const _ERR: bool = validate_bit_bounds(total, bit_start, total);
         }
         const start_u32: u32 = bit_start.to_u32();
-        let raw: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
-        let shifted: u128 = math_ext.wrapping_shr(raw, start_u32);
-        inline when {
-            W <= 8 => {
-                let v: u8 = shifted'bitvec[0..8].as(u8);
-                inline if W == 8 {
-                    v
-                } else {
-                    const M: u8 = low_bits_mask_integer(W).to_u8();
-                    math_intrinsics.bit_and(v, M)
-                }
-            },
-            W <= 16 => {
-                let v: u16 = shifted'bitvec[0..16].as(u16);
-                inline if W == 16 {
-                    v
-                } else {
-                    const M: u16 = low_bits_mask_integer(W).to_u16();
-                    math_intrinsics.bit_and(v, M)
-                }
-            },
-            W <= 32 => {
-                let v: u32 = shifted'bitvec[0..32].as(u32);
-                inline if W == 32 {
-                    v
-                } else {
-                    const M: u32 = low_bits_mask_integer(W).to_u32();
-                    math_intrinsics.bit_and(v, M)
-                }
-            },
-            W <= 64 => {
-                let v: u64 = shifted'bitvec[0..64].as(u64);
-                inline if W == 64 {
-                    v
-                } else {
-                    const M: u64 = low_bits_mask_integer(W).to_u64();
-                    math_intrinsics.bit_and(v, M)
-                }
-            },
-            else => {
-                inline if W == 128 {
-                    shifted
-                } else {
-                    const M: u128 = low_bits_mask_integer(W).to_u128();
-                    math_intrinsics.bit_and(shifted, M)
-                }
-            },
-        }
+        let shifted: u128 = math_ext.wrapping_shr(to_raw_u128(self.*), start_u32);
+        mask_low_unsigned<W>(shifted)
     }
 
     fn bit_and(*self, other: Self) -> Self {
-        const w_int: Integer = bit_width_of(Self);
-        let a: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
-        let b: u128 = inline when {
-            Self == usize => bindings.usize_representation(other),
-            Self == isize => bindings.isize_representation(other),
-            Self == bool => if other { 1u128 } else { 0u128 },
-            else => other'bitvec.as(u128),
-        }
-        let res = math_intrinsics.bit_and(a, b);
-        inline when {
-            Self == bool => res != 0u128,
-            Self == usize => bits_to_usize(res),
-            Self == isize => bits_to_isize(res),
-            Self == char => bits_to_char(res),
-            w_int == 1 => unsafe { res'bitvec[0..1].as(Self) },
-            w_int == 2 => unsafe { res'bitvec[0..2].as(Self) },
-            w_int == 4 => unsafe { res'bitvec[0..4].as(Self) },
-            w_int == 8 => unsafe { res'bitvec[0..8].as(Self) },
-            w_int == 16 => unsafe { res'bitvec[0..16].as(Self) },
-            w_int == 32 => unsafe { res'bitvec[0..32].as(Self) },
-            w_int == 64 => unsafe { res'bitvec[0..64].as(Self) },
-            else => unsafe { res'bitvec[0..128].as(Self) },
-        }
+        from_raw_u128<Self>(math_intrinsics.bit_and(to_raw_u128(self.*), to_raw_u128(other)))
     }
 
     fn bit_or(*self, other: Self) -> Self {
-        const w_int: Integer = bit_width_of(Self);
-        let a: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
-        let b: u128 = inline when {
-            Self == usize => bindings.usize_representation(other),
-            Self == isize => bindings.isize_representation(other),
-            Self == bool => if other { 1u128 } else { 0u128 },
-            else => other'bitvec.as(u128),
-        }
-        let res = math_intrinsics.bit_or(a, b);
-        inline when {
-            Self == bool => res != 0u128,
-            Self == usize => bits_to_usize(res),
-            Self == isize => bits_to_isize(res),
-            Self == char => bits_to_char(res),
-            w_int == 1 => unsafe { res'bitvec[0..1].as(Self) },
-            w_int == 2 => unsafe { res'bitvec[0..2].as(Self) },
-            w_int == 4 => unsafe { res'bitvec[0..4].as(Self) },
-            w_int == 8 => unsafe { res'bitvec[0..8].as(Self) },
-            w_int == 16 => unsafe { res'bitvec[0..16].as(Self) },
-            w_int == 32 => unsafe { res'bitvec[0..32].as(Self) },
-            w_int == 64 => unsafe { res'bitvec[0..64].as(Self) },
-            else => unsafe { res'bitvec[0..128].as(Self) },
-        }
+        from_raw_u128<Self>(math_intrinsics.bit_or(to_raw_u128(self.*), to_raw_u128(other)))
     }
 
     fn bit_xor(*self, other: Self) -> Self {
-        const w_int: Integer = bit_width_of(Self);
-        let a: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
-        let b: u128 = inline when {
-            Self == usize => bindings.usize_representation(other),
-            Self == isize => bindings.isize_representation(other),
-            Self == bool => if other { 1u128 } else { 0u128 },
-            else => other'bitvec.as(u128),
-        }
-        let res = math_intrinsics.bit_xor(a, b);
-        inline when {
-            Self == bool => res != 0u128,
-            Self == usize => bits_to_usize(res),
-            Self == isize => bits_to_isize(res),
-            Self == char => bits_to_char(res),
-            w_int == 1 => unsafe { res'bitvec[0..1].as(Self) },
-            w_int == 2 => unsafe { res'bitvec[0..2].as(Self) },
-            w_int == 4 => unsafe { res'bitvec[0..4].as(Self) },
-            w_int == 8 => unsafe { res'bitvec[0..8].as(Self) },
-            w_int == 16 => unsafe { res'bitvec[0..16].as(Self) },
-            w_int == 32 => unsafe { res'bitvec[0..32].as(Self) },
-            w_int == 64 => unsafe { res'bitvec[0..64].as(Self) },
-            else => unsafe { res'bitvec[0..128].as(Self) },
-        }
+        from_raw_u128<Self>(math_intrinsics.bit_xor(to_raw_u128(self.*), to_raw_u128(other)))
     }
 
     fn bit_not(*self) -> Self {
         const w_int: Integer = bit_width_of(Self);
         const all_mask: u128 = low_bits_mask_integer(w_int).to_u128();
-        let a: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
-        let res = math_intrinsics.bit_xor(a, all_mask);
-        inline when {
-            Self == bool => res != 0u128,
-            Self == usize => bits_to_usize(res),
-            Self == isize => bits_to_isize(res),
-            Self == char => bits_to_char(res),
-            w_int == 1 => unsafe { res'bitvec[0..1].as(Self) },
-            w_int == 2 => unsafe { res'bitvec[0..2].as(Self) },
-            w_int == 4 => unsafe { res'bitvec[0..4].as(Self) },
-            w_int == 8 => unsafe { res'bitvec[0..8].as(Self) },
-            w_int == 16 => unsafe { res'bitvec[0..16].as(Self) },
-            w_int == 32 => unsafe { res'bitvec[0..32].as(Self) },
-            w_int == 64 => unsafe { res'bitvec[0..64].as(Self) },
-            else => unsafe { res'bitvec[0..128].as(Self) },
-        }
+        from_raw_u128<Self>(math_intrinsics.bit_xor(to_raw_u128(self.*), all_mask))
     }
 
     fn andnot(*self, other: Self) -> Self {
-        const w_int: Integer = bit_width_of(Self);
-        let a: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
-        let b: u128 = inline when {
-            Self == usize => bindings.usize_representation(other),
-            Self == isize => bindings.isize_representation(other),
-            Self == bool => if other { 1u128 } else { 0u128 },
-            else => other'bitvec.as(u128),
-        }
-        let res = ((not a'bitvec) and b'bitvec).as(u128);
-        inline when {
-            Self == bool => res != 0u128,
-            Self == usize => bits_to_usize(res),
-            Self == isize => bits_to_isize(res),
-            Self == char => bits_to_char(res),
-            w_int == 1 => unsafe { res'bitvec[0..1].as(Self) },
-            w_int == 2 => unsafe { res'bitvec[0..2].as(Self) },
-            w_int == 4 => unsafe { res'bitvec[0..4].as(Self) },
-            w_int == 8 => unsafe { res'bitvec[0..8].as(Self) },
-            w_int == 16 => unsafe { res'bitvec[0..16].as(Self) },
-            w_int == 32 => unsafe { res'bitvec[0..32].as(Self) },
-            w_int == 64 => unsafe { res'bitvec[0..64].as(Self) },
-            else => unsafe { res'bitvec[0..128].as(Self) },
-        }
+        let a = to_raw_u128(self.*);
+        let b = to_raw_u128(other);
+        from_raw_u128<Self>(((not a'bitvec) and b'bitvec).as(u128))
     }
 
     fn bit_select(*self, mask: Self, other: Self) -> Self {
-        const w_int: Integer = bit_width_of(Self);
-        let a: BitVec<128> =
-            (inline when {
-                Self == usize => bindings.usize_representation(self.*),
-                Self == isize => bindings.isize_representation(self.*),
-                Self == bool => if self.* { 1u128 } else { 0u128 },
-                else => self.*'bitvec.as(u128),
-            })'bitvec;
-        let m: BitVec<128> =
-            (inline when {
-                Self == usize => bindings.usize_representation(mask),
-                Self == isize => bindings.isize_representation(mask),
-                Self == bool => if mask { 1u128 } else { 0u128 },
-                else => mask'bitvec.as(u128),
-            })'bitvec;
-        let b: BitVec<128> =
-            (inline when {
-                Self == usize => bindings.usize_representation(other),
-                Self == isize => bindings.isize_representation(other),
-                Self == bool => if other { 1u128 } else { 0u128 },
-                else => other'bitvec.as(u128),
-            })'bitvec;
-        let res = ((a and m) or (b and (not m))).as(u128);
-        inline when {
-            Self == bool => res != 0u128,
-            Self == usize => bits_to_usize(res),
-            Self == isize => bits_to_isize(res),
-            Self == char => bits_to_char(res),
-            w_int == 1 => unsafe { res'bitvec[0..1].as(Self) },
-            w_int == 2 => unsafe { res'bitvec[0..2].as(Self) },
-            w_int == 4 => unsafe { res'bitvec[0..4].as(Self) },
-            w_int == 8 => unsafe { res'bitvec[0..8].as(Self) },
-            w_int == 16 => unsafe { res'bitvec[0..16].as(Self) },
-            w_int == 32 => unsafe { res'bitvec[0..32].as(Self) },
-            w_int == 64 => unsafe { res'bitvec[0..64].as(Self) },
-            else => unsafe { res'bitvec[0..128].as(Self) },
-        }
+        let a: BitVec<128> = to_raw_u128(self.*)'bitvec;
+        let m: BitVec<128> = to_raw_u128(mask)'bitvec;
+        let b: BitVec<128> = to_raw_u128(other)'bitvec;
+        from_raw_u128<Self>(((a and m) or (b and (not m))).as(u128))
     }
 
     fn any_bit(*self) -> bool {
-        let a: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
-        a != 0u128
+        to_raw_u128(self.*) != 0u128
     }
 
     fn no_bits(*self) -> bool {
@@ -617,231 +327,66 @@ pub derive fn by_bitvec for BitVecUtil {
     fn all_bits(*self) -> bool {
         const w_int: Integer = bit_width_of(Self);
         const all_mask: u128 = low_bits_mask_integer(w_int).to_u128();
-        let a: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
-        a == all_mask
+        to_raw_u128(self.*) == all_mask
     }
 
     fn test_mask(*self, mask: Self) -> bool {
-        let a: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
-        let m: u128 = inline when {
-            Self == usize => bindings.usize_representation(mask),
-            Self == isize => bindings.isize_representation(mask),
-            Self == bool => if mask { 1u128 } else { 0u128 },
-            else => mask'bitvec.as(u128),
-        }
-        math_intrinsics.bit_and(a, m) == m
+        let m = to_raw_u128(mask);
+        math_intrinsics.bit_and(to_raw_u128(self.*), m) == m
     }
 
     fn test_any(*self, mask: Self) -> bool {
-        let a: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
-        let m: u128 = inline when {
-            Self == usize => bindings.usize_representation(mask),
-            Self == isize => bindings.isize_representation(mask),
-            Self == bool => if mask { 1u128 } else { 0u128 },
-            else => mask'bitvec.as(u128),
-        }
-        math_intrinsics.bit_and(a, m) != 0u128
+        math_intrinsics.bit_and(to_raw_u128(self.*), to_raw_u128(mask)) != 0u128
     }
 
     fn popcount(*self) -> u32 {
-        inline when {
-            Self == u8 => self.count_ones(),
-            Self == u16 => self.count_ones(),
-            Self == u32 => self.count_ones(),
-            Self == u64 => self.count_ones(),
-            Self == u128 => self.count_ones(),
-            Self == usize => bindings.usize_representation(self.*).count_ones(),
-            Self == isize => bindings.isize_representation(self.*).count_ones(),
-            Self == bool => if self.* { 1u32 } else { 0u32 },
-            else => self.*'bitvec.as(u128).count_ones(),
-        }
+        to_raw_u128(self.*).count_ones()
     }
 
     fn ctz(*self) -> u32 {
         const w_u32: u32 = bit_width_of(Self).to_u32();
-        inline when {
-            Self == u8 => self.trailing_zeros(),
-            Self == u16 => self.trailing_zeros(),
-            Self == u32 => self.trailing_zeros(),
-            Self == u64 => self.trailing_zeros(),
-            Self == u128 => self.trailing_zeros(),
-            Self == usize => {
-                let raw = bindings.usize_representation(self.*);
-                if raw == 0u128 { w_u32 } else { raw.trailing_zeros() }
-            },
-            Self == isize => {
-                let raw = bindings.isize_representation(self.*);
-                if raw == 0u128 { w_u32 } else { raw.trailing_zeros() }
-            },
-            Self == bool => if self.* { 0u32 } else { 1u32 },
-            else => {
-                let raw = self.*'bitvec.as(u128);
-                if raw == 0u128 { w_u32 } else { raw.trailing_zeros() }
-            },
-        }
+        let raw = to_raw_u128(self.*);
+        if raw == 0u128 { w_u32 } else { raw.trailing_zeros() }
     }
 
     fn clz(*self) -> u32 {
         const w_u32: u32 = bit_width_of(Self).to_u32();
         const pad: u32 = 128u32 - w_u32;
-        inline when {
-            Self == u8 => self.leading_zeros(),
-            Self == u16 => self.leading_zeros(),
-            Self == u32 => self.leading_zeros(),
-            Self == u64 => self.leading_zeros(),
-            Self == u128 => self.leading_zeros(),
-            Self == usize => {
-                let raw = bindings.usize_representation(self.*);
-                if raw == 0u128 { w_u32 } else { raw.leading_zeros() - pad }
-            },
-            Self == isize => {
-                let raw = bindings.isize_representation(self.*);
-                if raw == 0u128 { w_u32 } else { raw.leading_zeros() - pad }
-            },
-            Self == bool => if self.* { 0u32 } else { 1u32 },
-            else => {
-                let raw = self.*'bitvec.as(u128);
-                if raw == 0u128 { w_u32 } else { raw.leading_zeros() - pad }
-            },
-        }
+        let raw = to_raw_u128(self.*);
+        if raw == 0u128 { w_u32 } else { raw.leading_zeros() - pad }
     }
 
     fn first_set_bit(*self) -> ?usize {
-        let raw: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
+        let raw = to_raw_u128(self.*);
         if raw == 0u128 { null } else { raw.trailing_zeros().as(usize) }
     }
 
     fn last_set_bit(*self) -> ?usize {
-        let raw: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
+        let raw = to_raw_u128(self.*);
         if raw == 0u128 { null } else { (127u32 - raw.leading_zeros()).as(usize) }
     }
 
     fn lowest_set_bit(*self) -> Self {
-        const w_int: Integer = bit_width_of(Self);
-        let raw: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
-        let res = math_intrinsics.bit_and(raw, 0u128.wrapping_sub(raw));
-        inline when {
-            Self == bool => res != 0u128,
-            Self == usize => bits_to_usize(res),
-            Self == isize => bits_to_isize(res),
-            Self == char => bits_to_char(res),
-            w_int == 1 => unsafe { res'bitvec[0..1].as(Self) },
-            w_int == 2 => unsafe { res'bitvec[0..2].as(Self) },
-            w_int == 4 => unsafe { res'bitvec[0..4].as(Self) },
-            w_int == 8 => unsafe { res'bitvec[0..8].as(Self) },
-            w_int == 16 => unsafe { res'bitvec[0..16].as(Self) },
-            w_int == 32 => unsafe { res'bitvec[0..32].as(Self) },
-            w_int == 64 => unsafe { res'bitvec[0..64].as(Self) },
-            else => unsafe { res'bitvec[0..128].as(Self) },
-        }
+        let raw = to_raw_u128(self.*);
+        from_raw_u128<Self>(math_intrinsics.bit_and(raw, 0u128.wrapping_sub(raw)))
     }
 
     fn clear_lowest_bit(*self) -> Self {
-        const w_int: Integer = bit_width_of(Self);
-        let raw: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
-        let res = math_intrinsics.bit_and(raw, raw.wrapping_sub(1u128));
-        inline when {
-            Self == bool => res != 0u128,
-            Self == usize => bits_to_usize(res),
-            Self == isize => bits_to_isize(res),
-            Self == char => bits_to_char(res),
-            w_int == 1 => unsafe { res'bitvec[0..1].as(Self) },
-            w_int == 2 => unsafe { res'bitvec[0..2].as(Self) },
-            w_int == 4 => unsafe { res'bitvec[0..4].as(Self) },
-            w_int == 8 => unsafe { res'bitvec[0..8].as(Self) },
-            w_int == 16 => unsafe { res'bitvec[0..16].as(Self) },
-            w_int == 32 => unsafe { res'bitvec[0..32].as(Self) },
-            w_int == 64 => unsafe { res'bitvec[0..64].as(Self) },
-            else => unsafe { res'bitvec[0..128].as(Self) },
-        }
+        let raw = to_raw_u128(self.*);
+        from_raw_u128<Self>(math_intrinsics.bit_and(raw, raw.wrapping_sub(1u128)))
     }
 
     fn lowest_zero_mask(*self) -> Self {
         const w_int: Integer = bit_width_of(Self);
         const all_mask: u128 = low_bits_mask_integer(w_int).to_u128();
-        let raw: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
-        let res = math_intrinsics.bit_and(math_intrinsics.bit_xor(raw, raw.wrapping_sub(1u128)), all_mask);
-        inline when {
-            Self == bool => res != 0u128,
-            Self == usize => bits_to_usize(res),
-            Self == isize => bits_to_isize(res),
-            Self == char => bits_to_char(res),
-            w_int == 1 => unsafe { res'bitvec[0..1].as(Self) },
-            w_int == 2 => unsafe { res'bitvec[0..2].as(Self) },
-            w_int == 4 => unsafe { res'bitvec[0..4].as(Self) },
-            w_int == 8 => unsafe { res'bitvec[0..8].as(Self) },
-            w_int == 16 => unsafe { res'bitvec[0..16].as(Self) },
-            w_int == 32 => unsafe { res'bitvec[0..32].as(Self) },
-            w_int == 64 => unsafe { res'bitvec[0..64].as(Self) },
-            else => unsafe { res'bitvec[0..128].as(Self) },
-        }
+        let raw = to_raw_u128(self.*);
+        from_raw_u128<Self>(math_intrinsics.bit_and(math_intrinsics.bit_xor(raw, raw.wrapping_sub(1u128)), all_mask))
     }
 
     fn reverse_all_bits(*self) -> Self {
-        const w_int: Integer = bit_width_of(Self);
-        const w_u32: u32 = w_int.to_u32();
+        const w_u32: u32 = bit_width_of(Self).to_u32();
         const shift: u32 = 128u32 - w_u32;
-        let raw: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
-        let res = math_ext.wrapping_shr(raw.reverse_bits(), shift);
-        inline when {
-            Self == bool => res != 0u128,
-            Self == usize => bits_to_usize(res),
-            Self == isize => bits_to_isize(res),
-            Self == char => bits_to_char(res),
-            w_int == 1 => unsafe { res'bitvec[0..1].as(Self) },
-            w_int == 2 => unsafe { res'bitvec[0..2].as(Self) },
-            w_int == 4 => unsafe { res'bitvec[0..4].as(Self) },
-            w_int == 8 => unsafe { res'bitvec[0..8].as(Self) },
-            w_int == 16 => unsafe { res'bitvec[0..16].as(Self) },
-            w_int == 32 => unsafe { res'bitvec[0..32].as(Self) },
-            w_int == 64 => unsafe { res'bitvec[0..64].as(Self) },
-            else => unsafe { res'bitvec[0..128].as(Self) },
-        }
+        from_raw_u128<Self>(math_ext.wrapping_shr(to_raw_u128(self.*).reverse_bits(), shift))
     }
 
     fn extract_byte(*self, byte_index: usize) -> u8 {
@@ -850,97 +395,36 @@ pub derive fn by_bitvec for BitVecUtil {
         if bit_off >= w_usize {
             return 0u8;
         }
-        let raw: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
         let sh: u32 = bindings.usize_representation(bit_off)'bitvec[0..32].as(u32);
-        math_ext.wrapping_shr(raw, sh)'bitvec[0..8].as(u8)
+        math_ext.wrapping_shr(to_raw_u128(self.*), sh)'bitvec[0..8].as(u8)
     }
 
     fn set_bits(*self) -> BitIndexIter {
         const w_int: Integer = bit_width_of(Self);
-        let raw: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
+        let raw = to_raw_u128(self.*);
         inline if w_int <= 64 { BitIndexIter.from_u64(raw'bitvec[0..64].as(u64)) } else { BitIndexIter.from_u128(raw) }
     }
 
     fn set_bits_rev(*self) -> RevBitIndexIter {
         const w_int: Integer = bit_width_of(Self);
-        let raw: u128 = inline when {
-            Self == usize => bindings.usize_representation(self.*),
-            Self == isize => bindings.isize_representation(self.*),
-            Self == bool => if self.* { 1u128 } else { 0u128 },
-            else => self.*'bitvec.as(u128),
-        }
+        let raw = to_raw_u128(self.*);
         inline if w_int <= 64 { RevBitIndexIter.from_u64(raw'bitvec[0..64].as(u64)) } else { RevBitIndexIter.from_u128(raw) }
     }
 
     fn low_mask(count: usize) -> Self {
-        const w_int: Integer = bit_width_of(Self);
-        const w_usize: usize = w_int.to_usize();
+        const w_usize: usize = bit_width_of(Self).to_usize();
         let clamped = if count > w_usize { w_usize } else { count }
-        let res = low_mask_u128(clamped);
-        inline when {
-            Self == bool => res != 0u128,
-            Self == usize => bits_to_usize(res),
-            Self == isize => bits_to_isize(res),
-            Self == char => bits_to_char(res),
-            w_int == 1 => unsafe { res'bitvec[0..1].as(Self) },
-            w_int == 2 => unsafe { res'bitvec[0..2].as(Self) },
-            w_int == 4 => unsafe { res'bitvec[0..4].as(Self) },
-            w_int == 8 => unsafe { res'bitvec[0..8].as(Self) },
-            w_int == 16 => unsafe { res'bitvec[0..16].as(Self) },
-            w_int == 32 => unsafe { res'bitvec[0..32].as(Self) },
-            w_int == 64 => unsafe { res'bitvec[0..64].as(Self) },
-            else => unsafe { res'bitvec[0..128].as(Self) },
-        }
+        from_raw_u128<Self>(low_mask_u128(clamped))
     }
 
     fn high_mask(count: usize) -> Self {
-        const w_int: Integer = bit_width_of(Self);
-        const w_usize: usize = w_int.to_usize();
-        let res = high_mask_u128(w_usize, count);
-        inline when {
-            Self == bool => res != 0u128,
-            Self == usize => bits_to_usize(res),
-            Self == isize => bits_to_isize(res),
-            Self == char => bits_to_char(res),
-            w_int == 1 => unsafe { res'bitvec[0..1].as(Self) },
-            w_int == 2 => unsafe { res'bitvec[0..2].as(Self) },
-            w_int == 4 => unsafe { res'bitvec[0..4].as(Self) },
-            w_int == 8 => unsafe { res'bitvec[0..8].as(Self) },
-            w_int == 16 => unsafe { res'bitvec[0..16].as(Self) },
-            w_int == 32 => unsafe { res'bitvec[0..32].as(Self) },
-            w_int == 64 => unsafe { res'bitvec[0..64].as(Self) },
-            else => unsafe { res'bitvec[0..128].as(Self) },
-        }
+        const w_usize: usize = bit_width_of(Self).to_usize();
+        from_raw_u128<Self>(high_mask_u128(w_usize, count))
     }
 
     fn bit_mask(index: usize) -> Self {
-        const w_int: Integer = bit_width_of(Self);
-        const w_usize: usize = w_int.to_usize();
-        let res = bit_mask_u128(w_usize, index);
-        inline when {
-            Self == bool => res != 0u128,
-            Self == usize => bits_to_usize(res),
-            Self == isize => bits_to_isize(res),
-            Self == char => bits_to_char(res),
-            w_int == 1 => unsafe { res'bitvec[0..1].as(Self) },
-            w_int == 2 => unsafe { res'bitvec[0..2].as(Self) },
-            w_int == 4 => unsafe { res'bitvec[0..4].as(Self) },
-            w_int == 8 => unsafe { res'bitvec[0..8].as(Self) },
-            w_int == 16 => unsafe { res'bitvec[0..16].as(Self) },
-            w_int == 32 => unsafe { res'bitvec[0..32].as(Self) },
-            w_int == 64 => unsafe { res'bitvec[0..64].as(Self) },
-            else => unsafe { res'bitvec[0..128].as(Self) },
-        }
+        const w_usize: usize = bit_width_of(Self).to_usize();
+        from_raw_u128<Self>(bit_mask_u128(w_usize, index))
     }
 }
 

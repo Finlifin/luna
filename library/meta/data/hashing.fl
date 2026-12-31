@@ -229,146 +229,32 @@ comptime impl ComptimeHash for bool {
     }
 }
 
-comptime impl ComptimeHash for u8 {
+comptime impl ComptimeHash for T
+where
+    T: Type,
+    requires Type.predicates.is_integer(T),
+{
     comptime fn hash(self, state: H) -> H
     where
         H: Type,
         requires H :- ComptimeHasher,
     {
         var acc = state;
-        acc.as(ComptimeHasher).write_u8(self);
-        acc
-    }
-}
-
-comptime impl ComptimeHash for u16 {
-    comptime fn hash(self, state: H) -> H
-    where
-        H: Type,
-        requires H :- ComptimeHasher,
-    {
-        var acc = state;
-        acc.as(ComptimeHasher).write_u16(self);
-        acc
-    }
-}
-
-comptime impl ComptimeHash for u32 {
-    comptime fn hash(self, state: H) -> H
-    where
-        H: Type,
-        requires H :- ComptimeHasher,
-    {
-        var acc = state;
-        acc.as(ComptimeHasher).write_u32(self);
-        acc
-    }
-}
-
-comptime impl ComptimeHash for u64 {
-    comptime fn hash(self, state: H) -> H
-    where
-        H: Type,
-        requires H :- ComptimeHasher,
-    {
-        var acc = state;
-        acc.as(ComptimeHasher).write_u64(self);
-        acc
-    }
-}
-
-comptime impl ComptimeHash for u128 {
-    comptime fn hash(self, state: H) -> H
-    where
-        H: Type,
-        requires H :- ComptimeHasher,
-    {
-        var acc = state;
-        acc.as(ComptimeHasher).write_u128(self);
-        acc
-    }
-}
-
-comptime impl ComptimeHash for usize {
-    comptime fn hash(self, state: H) -> H
-    where
-        H: Type,
-        requires H :- ComptimeHasher,
-    {
-        var acc = state;
-        acc.as(ComptimeHasher).write_usize(self);
-        acc
-    }
-}
-
-comptime impl ComptimeHash for i8 {
-    comptime fn hash(self, state: H) -> H
-    where
-        H: Type,
-        requires H :- ComptimeHasher,
-    {
-        var acc = state;
-        acc.as(ComptimeHasher).write_i8(self);
-        acc
-    }
-}
-
-comptime impl ComptimeHash for i16 {
-    comptime fn hash(self, state: H) -> H
-    where
-        H: Type,
-        requires H :- ComptimeHasher,
-    {
-        var acc = state;
-        acc.as(ComptimeHasher).write_i16(self);
-        acc
-    }
-}
-
-comptime impl ComptimeHash for i32 {
-    comptime fn hash(self, state: H) -> H
-    where
-        H: Type,
-        requires H :- ComptimeHasher,
-    {
-        var acc = state;
-        acc.as(ComptimeHasher).write_i32(self);
-        acc
-    }
-}
-
-comptime impl ComptimeHash for i64 {
-    comptime fn hash(self, state: H) -> H
-    where
-        H: Type,
-        requires H :- ComptimeHasher,
-    {
-        var acc = state;
-        acc.as(ComptimeHasher).write_i64(self);
-        acc
-    }
-}
-
-comptime impl ComptimeHash for i128 {
-    comptime fn hash(self, state: H) -> H
-    where
-        H: Type,
-        requires H :- ComptimeHasher,
-    {
-        var acc = state;
-        acc.as(ComptimeHasher).write_i128(self);
-        acc
-    }
-}
-
-comptime impl ComptimeHash for isize {
-    comptime fn hash(self, state: H) -> H
-    where
-        H: Type,
-        requires H :- ComptimeHasher,
-    {
-        var acc = state;
-        acc.as(ComptimeHasher).write_isize(self);
+        when {
+            T == u8 => acc.as(ComptimeHasher).write_u8(self),
+            T == u16 => acc.as(ComptimeHasher).write_u16(self),
+            T == u32 => acc.as(ComptimeHasher).write_u32(self),
+            T == u64 => acc.as(ComptimeHasher).write_u64(self),
+            T == u128 => acc.as(ComptimeHasher).write_u128(self),
+            T == usize => acc.as(ComptimeHasher).write_usize(self),
+            T == i8 => acc.as(ComptimeHasher).write_i8(self),
+            T == i16 => acc.as(ComptimeHasher).write_i16(self),
+            T == i32 => acc.as(ComptimeHasher).write_i32(self),
+            T == i64 => acc.as(ComptimeHasher).write_i64(self),
+            T == i128 => acc.as(ComptimeHasher).write_i128(self),
+            T == isize => acc.as(ComptimeHasher).write_isize(self),
+            else => acc.as(ComptimeHasher).write_u128(self.as(u128)),
+        }
         acc
     }
 }
@@ -385,50 +271,36 @@ comptime impl ComptimeHash for char {
     }
 }
 
-comptime impl ComptimeHash for TotalFloat<builtin.f16> {
+comptime impl ComptimeHash for TotalFloat<F>
+where
+    F: Type,
+    requires F == builtin.f16 or F == builtin.bf16 or F == builtin.f32 or F == builtin.f64,
+{
     comptime fn hash(self, state: H) -> H
     where
         H: Type,
         requires H :- ComptimeHasher,
     {
         var acc = state;
-        acc.as(ComptimeHasher).write_u16(self.comptime_into_inner()'bitvec.as(u16));
-        acc
-    }
-}
-
-comptime impl ComptimeHash for TotalFloat<builtin.bf16> {
-    comptime fn hash(self, state: H) -> H
-    where
-        H: Type,
-        requires H :- ComptimeHasher,
-    {
-        var acc = state;
-        acc.as(ComptimeHasher).write_u16(self.comptime_into_inner()'bitvec.as(u16));
-        acc
-    }
-}
-
-comptime impl ComptimeHash for TotalFloat<builtin.f32> {
-    comptime fn hash(self, state: H) -> H
-    where
-        H: Type,
-        requires H :- ComptimeHasher,
-    {
-        var acc = state;
-        acc.as(ComptimeHasher).write_u32(self.comptime_into_inner()'bitvec.as(u32));
-        acc
-    }
-}
-
-comptime impl ComptimeHash for TotalFloat<builtin.f64> {
-    comptime fn hash(self, state: H) -> H
-    where
-        H: Type,
-        requires H :- ComptimeHasher,
-    {
-        var acc = state;
-        acc.as(ComptimeHasher).write_u64(self.comptime_into_inner()'bitvec.as(u64));
+        when {
+            F == builtin.f16 => {
+                let v: builtin.f16 = self.comptime_into_inner();
+                acc.as(ComptimeHasher).write_u16(v'bitvec.as(u16));
+            },
+            F == builtin.bf16 => {
+                let v: builtin.bf16 = self.comptime_into_inner();
+                acc.as(ComptimeHasher).write_u16(v'bitvec.as(u16));
+            },
+            F == builtin.f32 => {
+                let v: builtin.f32 = self.comptime_into_inner();
+                acc.as(ComptimeHasher).write_u32(v'bitvec.as(u32));
+            },
+            F == builtin.f64 => {
+                let v: builtin.f64 = self.comptime_into_inner();
+                acc.as(ComptimeHasher).write_u64(v'bitvec.as(u64));
+            },
+            else => {},
+        }
         acc
     }
 }

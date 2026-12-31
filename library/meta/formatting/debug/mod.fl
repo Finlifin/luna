@@ -48,75 +48,19 @@ comptime impl ComptimeDebug for void {
     }
 }
 
-comptime impl ComptimeDebug for u8 {
+comptime impl ComptimeDebug for T
+where
+    T: Type,
+    requires Type.predicates.is_integer(T) or Type.predicates.is_float(T),
+{
     comptime fn fmt(self, .format: str = "") -> str {
-        self.as(ComptimeDisplay).fmt()
-    }
-}
-
-comptime impl ComptimeDebug for u16 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        self.as(ComptimeDisplay).fmt()
-    }
-}
-
-comptime impl ComptimeDebug for u32 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        self.as(ComptimeDisplay).fmt()
-    }
-}
-
-comptime impl ComptimeDebug for u64 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        self.as(ComptimeDisplay).fmt()
-    }
-}
-
-comptime impl ComptimeDebug for u128 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        self.as(ComptimeDisplay).fmt()
-    }
-}
-
-comptime impl ComptimeDebug for usize {
-    comptime fn fmt(self, .format: str = "") -> str {
-        self.as(ComptimeDisplay).fmt()
-    }
-}
-
-comptime impl ComptimeDebug for i8 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        self.as(ComptimeDisplay).fmt()
-    }
-}
-
-comptime impl ComptimeDebug for i16 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        self.as(ComptimeDisplay).fmt()
-    }
-}
-
-comptime impl ComptimeDebug for i32 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        self.as(ComptimeDisplay).fmt()
-    }
-}
-
-comptime impl ComptimeDebug for i64 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        self.as(ComptimeDisplay).fmt()
-    }
-}
-
-comptime impl ComptimeDebug for i128 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        self.as(ComptimeDisplay).fmt()
-    }
-}
-
-comptime impl ComptimeDebug for isize {
-    comptime fn fmt(self, .format: str = "") -> str {
-        self.as(ComptimeDisplay).fmt()
+        when {
+            T == f16 => format_f16_comptime(self, true),
+            T == bf16 => format_bf16_comptime(self, true),
+            T == f32 => format_f32_comptime(self, true),
+            T == f64 => format_f64_comptime(self, true),
+            else => self.as(ComptimeDisplay).fmt(),
+        }
     }
 }
 
@@ -191,30 +135,6 @@ where
             value! => value.as(ComptimeDebug).fmt().as(ComptimeTextBytes).concat("!"),
             error err => "error ".as(ComptimeTextBytes).concat(err.as(ComptimeDebug).fmt()),
         }
-    }
-}
-
-comptime impl ComptimeDebug for f16 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        format_f16_comptime(self, true)
-    }
-}
-
-comptime impl ComptimeDebug for bf16 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        format_bf16_comptime(self, true)
-    }
-}
-
-comptime impl ComptimeDebug for f32 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        format_f32_comptime(self, true)
-    }
-}
-
-comptime impl ComptimeDebug for f64 {
-    comptime fn fmt(self, .format: str = "") -> str {
-        format_f64_comptime(self, true)
     }
 }
 

@@ -28,7 +28,7 @@ impl Clone for FpCategory {
     }
 }
 
-impl Copy for FpCategory {}
+derive Copy for FpCategory;
 
 impl Eq for FpCategory {
     fn eq(*self, other: *Self) -> bool {
@@ -55,27 +55,11 @@ impl Debug for FpCategory {
     }
 }
 
-pure fn order_u16_key(a: u16, b: u16) -> Order {
-    if a < b {
-        .less
-    } else if a == b {
-        .equal
-    } else {
-        .greater
-    }
-}
-
-pure fn order_u32_key(a: u32, b: u32) -> Order {
-    if a < b {
-        .less
-    } else if a == b {
-        .equal
-    } else {
-        .greater
-    }
-}
-
-pure fn order_u64_key(a: u64, b: u64) -> Order {
+pure fn order_key(a: T, b: T) -> Order
+where
+    T: Type,
+    requires Type.predicates.is_unsigned_integer(T),
+{
     if a < b {
         .less
     } else if a == b {
@@ -183,7 +167,7 @@ impl f16 {
     }
 
     pub pure fn total_cmp(self, other: Self) -> Order {
-        order_u16_key(float16_total_key(self), float16_total_key(other))
+        order_key(float16_total_key(self), float16_total_key(other))
     }
 
     pub pure fn min(self, other: Self) -> Self {
@@ -551,7 +535,7 @@ impl bf16 {
     }
 
     pub pure fn total_cmp(self, other: Self) -> Order {
-        order_u16_key(bfloat16_total_key(self), bfloat16_total_key(other))
+        order_key(bfloat16_total_key(self), bfloat16_total_key(other))
     }
 
     pub pure fn min(self, other: Self) -> Self {
@@ -919,7 +903,7 @@ impl f32 {
     }
 
     pub pure fn total_cmp(self, other: Self) -> Order {
-        order_u32_key(float32_total_key(self), float32_total_key(other))
+        order_key(float32_total_key(self), float32_total_key(other))
     }
 
     pub pure fn min(self, other: Self) -> Self {
@@ -1287,7 +1271,7 @@ impl f64 {
     }
 
     pub pure fn total_cmp(self, other: Self) -> Order {
-        order_u64_key(float64_total_key(self), float64_total_key(other))
+        order_key(float64_total_key(self), float64_total_key(other))
     }
 
     pub pure fn min(self, other: Self) -> Self {

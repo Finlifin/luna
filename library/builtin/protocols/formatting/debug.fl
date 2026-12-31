@@ -64,75 +64,19 @@ impl Debug for void {
     }
 }
 
-impl Debug for u8 {
+impl Debug for T
+where
+    T: Type,
+    requires Type.predicates.is_integer(T) or Type.predicates.is_float(T),
+{
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.as(Display).fmt(output)
-    }
-}
-
-impl Debug for u16 {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.as(Display).fmt(output)
-    }
-}
-
-impl Debug for u32 {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.as(Display).fmt(output)
-    }
-}
-
-impl Debug for u64 {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.as(Display).fmt(output)
-    }
-}
-
-impl Debug for u128 {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.as(Display).fmt(output)
-    }
-}
-
-impl Debug for usize {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.as(Display).fmt(output)
-    }
-}
-
-impl Debug for i8 {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.as(Display).fmt(output)
-    }
-}
-
-impl Debug for i16 {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.as(Display).fmt(output)
-    }
-}
-
-impl Debug for i32 {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.as(Display).fmt(output)
-    }
-}
-
-impl Debug for i64 {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.as(Display).fmt(output)
-    }
-}
-
-impl Debug for i128 {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.as(Display).fmt(output)
-    }
-}
-
-impl Debug for isize {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.as(Display).fmt(output)
+        inline when {
+            T == f16 => float.write_f16(self.*, true, output),
+            T == bf16 => float.write_bf16(self.*, true, output),
+            T == f32 => float.write_f32(self.*, true, output),
+            T == f64 => float.write_f64(self.*, true, output),
+            else => self.as(Display).fmt(output),
+        }
     }
 }
 
@@ -182,30 +126,6 @@ impl Debug for Symbol {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_byte(46)!;
         self.as(Display).fmt(output)
-    }
-}
-
-impl Debug for f16 {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        float.write_f16(self.*, true, output)
-    }
-}
-
-impl Debug for bf16 {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        float.write_bf16(self.*, true, output)
-    }
-}
-
-impl Debug for f32 {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        float.write_f32(self.*, true, output)
-    }
-}
-
-impl Debug for f64 {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        float.write_f64(self.*, true, output)
     }
 }
 

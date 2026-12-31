@@ -97,7 +97,7 @@ pub mod target {
 pub pure fn fma(a: T, b: T, c: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     unsafe { target.Scalar.fma'intrinsic(a, b, c).as(T) }
 }
@@ -106,10 +106,10 @@ where
 pub pure fn sqrt(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { target.Scalar.sqrt'intrinsic(value.as(f32)).as(f32).as(T) }
+        sqrt(value.as(f32)).as(T)
     } else {
         unsafe { target.Scalar.sqrt'intrinsic(value).as(T) }
     }
@@ -119,10 +119,10 @@ where
 pub pure fn copysign(magnitude: T, sign: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { target.Scalar.copysign'intrinsic(magnitude.as(f32), sign.as(f32)).as(f32).as(T) }
+        copysign(magnitude.as(f32), sign.as(f32)).as(T)
     } else {
         unsafe { target.Scalar.copysign'intrinsic(magnitude, sign).as(T) }
     }
@@ -132,10 +132,10 @@ where
 pub pure fn floor(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { target.Scalar.floor'intrinsic(value.as(f32)).as(f32).as(T) }
+        floor(value.as(f32)).as(T)
     } else {
         unsafe { target.Scalar.floor'intrinsic(value).as(T) }
     }
@@ -145,10 +145,10 @@ where
 pub pure fn ceil(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { target.Scalar.ceil'intrinsic(value.as(f32)).as(f32).as(T) }
+        ceil(value.as(f32)).as(T)
     } else {
         unsafe { target.Scalar.ceil'intrinsic(value).as(T) }
     }
@@ -158,10 +158,10 @@ where
 pub pure fn trunc(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { target.Scalar.trunc'intrinsic(value.as(f32)).as(f32).as(T) }
+        trunc(value.as(f32)).as(T)
     } else {
         unsafe { target.Scalar.trunc'intrinsic(value).as(T) }
     }
@@ -171,10 +171,10 @@ where
 pub pure fn roundeven(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { target.Scalar.roundeven'intrinsic(value.as(f32)).as(f32).as(T) }
+        roundeven(value.as(f32)).as(T)
     } else {
         unsafe { target.Scalar.roundeven'intrinsic(value).as(T) }
     }
@@ -184,10 +184,10 @@ where
 pub pure fn sin(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { target.Scalar.sin'intrinsic(value.as(f32)).as(f32).as(T) }
+        sin(value.as(f32)).as(T)
     } else {
         unsafe { target.Scalar.sin'intrinsic(value).as(T) }
     }
@@ -197,10 +197,10 @@ where
 pub pure fn cos(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { target.Scalar.cos'intrinsic(value.as(f32)).as(f32).as(T) }
+        cos(value.as(f32)).as(T)
     } else {
         unsafe { target.Scalar.cos'intrinsic(value).as(T) }
     }
@@ -210,10 +210,10 @@ where
 pub pure fn exp(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { target.Scalar.exp'intrinsic(value.as(f32)).as(f32).as(T) }
+        exp(value.as(f32)).as(T)
     } else {
         unsafe { target.Scalar.exp'intrinsic(value).as(T) }
     }
@@ -223,10 +223,10 @@ where
 pub pure fn exp2(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { target.Scalar.exp2'intrinsic(value.as(f32)).as(f32).as(T) }
+        exp2(value.as(f32)).as(T)
     } else {
         unsafe { target.Scalar.exp2'intrinsic(value).as(T) }
     }
@@ -236,10 +236,10 @@ where
 pub pure fn log(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { target.Scalar.log'intrinsic(value.as(f32)).as(f32).as(T) }
+        log(value.as(f32)).as(T)
     } else {
         unsafe { target.Scalar.log'intrinsic(value).as(T) }
     }
@@ -249,7 +249,7 @@ where
 pub pure fn ln(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     log(value)
 }
@@ -258,10 +258,10 @@ where
 pub pure fn log2(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { target.Scalar.log2'intrinsic(value.as(f32)).as(f32).as(T) }
+        log2(value.as(f32)).as(T)
     } else {
         unsafe { target.Scalar.log2'intrinsic(value).as(T) }
     }
@@ -271,10 +271,10 @@ where
 pub pure fn log10(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { target.Scalar.log10'intrinsic(value.as(f32)).as(f32).as(T) }
+        log10(value.as(f32)).as(T)
     } else {
         unsafe { target.Scalar.log10'intrinsic(value).as(T) }
     }
@@ -284,10 +284,10 @@ where
 pub pure fn pow(base: T, exponent: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { target.Scalar.pow'intrinsic(base.as(f32), exponent.as(f32)).as(f32).as(T) }
+        pow(base.as(f32), exponent.as(f32)).as(T)
     } else {
         unsafe { target.Scalar.pow'intrinsic(base, exponent).as(T) }
     }
@@ -297,10 +297,10 @@ where
 pub pure fn abs(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { target.Scalar.fabs'intrinsic(value.as(f32)).as(f32).as(T) }
+        abs(value.as(f32)).as(T)
     } else {
         unsafe { target.Scalar.fabs'intrinsic(value).as(T) }
     }
@@ -310,10 +310,10 @@ where
 pub pure fn round(value: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { target.Scalar.round'intrinsic(value.as(f32)).as(f32).as(T) }
+        round(value.as(f32)).as(T)
     } else {
         unsafe { target.Scalar.round'intrinsic(value).as(T) }
     }
@@ -326,10 +326,10 @@ where
 pub pure fn minimum(a: T, b: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { target.Scalar.minimum'intrinsic(a.as(f32), b.as(f32)).as(f32).as(T) }
+        minimum(a.as(f32), b.as(f32)).as(T)
     } else {
         unsafe { target.Scalar.minimum'intrinsic(a, b).as(T) }
     }
@@ -338,10 +338,10 @@ where
 pub pure fn maximum(a: T, b: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     inline if T == f16 or T == bf16 {
-        unsafe { target.Scalar.maximum'intrinsic(a.as(f32), b.as(f32)).as(f32).as(T) }
+        maximum(a.as(f32), b.as(f32)).as(T)
     } else {
         unsafe { target.Scalar.maximum'intrinsic(a, b).as(T) }
     }
@@ -351,7 +351,7 @@ where
 pub pure fn bit_reverse(value: T) -> T
 where
     T,
-    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+    requires Type.predicates.is_unsigned_integer(T),
 {
     unsafe { target.Scalar.bitreverse'intrinsic(value).as(T) }
 }
@@ -360,7 +360,7 @@ where
 pub pure fn count_ones(value: T) -> T
 where
     T,
-    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+    requires Type.predicates.is_unsigned_integer(T),
 {
     unsafe { target.Scalar.ctpop'intrinsic(value).as(T) }
 }
@@ -369,7 +369,7 @@ where
 pub pure fn leading_zeros(value: T) -> T
 where
     T,
-    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+    requires Type.predicates.is_unsigned_integer(T),
 {
     unsafe { target.Scalar.ctlz'intrinsic(value).as(T) }
 }
@@ -377,7 +377,7 @@ where
 pub pure fn trailing_zeros(value: T) -> T
 where
     T,
-    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+    requires Type.predicates.is_unsigned_integer(T),
 {
     unsafe { target.Scalar.cttz'intrinsic(value).as(T) }
 }
@@ -390,7 +390,7 @@ where
 pub pure fn byte_swap(value: T) -> T
 where
     T,
-    requires T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+    requires Type.predicates.is_unsigned_integer(T) and T != u8,
 {
     unsafe { target.Scalar.bswap'intrinsic(value).as(T) }
 }
@@ -402,7 +402,7 @@ where
 pub pure fn funnel_shift_left(a: T, b: T, amount: T) -> T
 where
     T,
-    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+    requires Type.predicates.is_unsigned_integer(T),
 {
     unsafe { target.Scalar.fshl'intrinsic(a, b, amount).as(T) }
 }
@@ -411,7 +411,7 @@ where
 pub pure fn rotate_left(value: T, amount: T) -> T
 where
     T,
-    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+    requires Type.predicates.is_unsigned_integer(T),
 {
     funnel_shift_left(value, value, amount)
 }
@@ -423,7 +423,7 @@ where
 pub pure fn funnel_shift_right(a: T, b: T, amount: T) -> T
 where
     T,
-    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+    requires Type.predicates.is_unsigned_integer(T),
 {
     unsafe { target.Scalar.fshr'intrinsic(a, b, amount).as(T) }
 }
@@ -432,7 +432,7 @@ where
 pub pure fn rotate_right(value: T, amount: T) -> T
 where
     T,
-    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+    requires Type.predicates.is_unsigned_integer(T),
 {
     funnel_shift_right(value, value, amount)
 }
@@ -444,7 +444,7 @@ where
 pub pure fn minimumnum(a: T, b: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     unsafe { target.Scalar.minimumnum'intrinsic(a, b).as(T) }
 }
@@ -452,7 +452,7 @@ where
 pub pure fn maximumnum(a: T, b: T) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     unsafe { target.Scalar.maximumnum'intrinsic(a, b).as(T) }
 }
@@ -461,7 +461,7 @@ where
 pub pure fn isnan(value: T) -> bool
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     unsafe { target.Scalar.isnan'intrinsic(value).as(bool) }
 }
@@ -470,7 +470,7 @@ where
 pub pure fn isinf(value: T) -> bool
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     unsafe { target.Scalar.isinf'intrinsic(value).as(bool) }
 }
@@ -479,7 +479,7 @@ where
 pub pure fn isfinite(value: T) -> bool
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     unsafe { target.Scalar.isfinite'intrinsic(value).as(bool) }
 }
@@ -488,7 +488,7 @@ where
 pub pure fn isnormal(value: T) -> bool
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     unsafe { target.Scalar.isnormal'intrinsic(value).as(bool) }
 }
@@ -497,7 +497,7 @@ where
 pub pure fn issubnormal(value: T) -> bool
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     unsafe { target.Scalar.issubnormal'intrinsic(value).as(bool) }
 }
@@ -506,7 +506,7 @@ where
 pub pure fn signbit(value: T) -> bool
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     unsafe { target.Scalar.signbit'intrinsic(value).as(bool) }
 }
@@ -515,19 +515,7 @@ where
 pub pure fn saturating_add(a: T, b: T) -> T
 where
     T,
-    requires
-        T == u8
-            or T == u16
-            or T == u32
-            or T == u64
-            or T == u128
-            or T == i8
-            or T == i16
-            or T == i32
-            or T == i64
-            or T == i128
-            or T == usize
-            or T == isize,
+    requires Type.predicates.is_integer(T),
 {
     unsafe { target.Scalar.add_sat'intrinsic(a, b).as(T) }
 }
@@ -536,19 +524,7 @@ where
 pub pure fn saturating_sub(a: T, b: T) -> T
 where
     T,
-    requires
-        T == u8
-            or T == u16
-            or T == u32
-            or T == u64
-            or T == u128
-            or T == i8
-            or T == i16
-            or T == i32
-            or T == i64
-            or T == i128
-            or T == usize
-            or T == isize,
+    requires Type.predicates.is_integer(T),
 {
     unsafe { target.Scalar.sub_sat'intrinsic(a, b).as(T) }
 }
@@ -557,19 +533,7 @@ where
 pub pure fn min(a: T, b: T) -> T
 where
     T,
-    requires
-        T == u8
-            or T == u16
-            or T == u32
-            or T == u64
-            or T == u128
-            or T == i8
-            or T == i16
-            or T == i32
-            or T == i64
-            or T == i128
-            or T == usize
-            or T == isize,
+    requires Type.predicates.is_integer(T),
 {
     unsafe { target.Scalar.min'intrinsic(a, b).as(T) }
 }
@@ -578,19 +542,7 @@ where
 pub pure fn max(a: T, b: T) -> T
 where
     T,
-    requires
-        T == u8
-            or T == u16
-            or T == u32
-            or T == u64
-            or T == u128
-            or T == i8
-            or T == i16
-            or T == i32
-            or T == i64
-            or T == i128
-            or T == usize
-            or T == isize,
+    requires Type.predicates.is_integer(T),
 {
     unsafe { target.Scalar.max'intrinsic(a, b).as(T) }
 }
@@ -602,7 +554,7 @@ where
 pub pure fn wrapping_abs(value: T) -> result: T
 where
     T,
-    requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
+    requires Type.predicates.is_signed_integer(T),
     ensures result == value'old or result == -value'old,
 {
     unsafe { target.Scalar.abs'intrinsic(value).as(T) }
@@ -615,19 +567,7 @@ where
 pub pure fn bit_and(left: T, right: T) -> T
 where
     T,
-    requires
-        T == u8
-            or T == u16
-            or T == u32
-            or T == u64
-            or T == u128
-            or T == i8
-            or T == i16
-            or T == i32
-            or T == i64
-            or T == i128
-            or T == usize
-            or T == isize,
+    requires Type.predicates.is_integer(T),
 {
     unsafe { target.Scalar.bit_and'intrinsic(left, right).as(T) }
 }
@@ -639,19 +579,7 @@ where
 pub pure fn bit_or(left: T, right: T) -> T
 where
     T,
-    requires
-        T == u8
-            or T == u16
-            or T == u32
-            or T == u64
-            or T == u128
-            or T == i8
-            or T == i16
-            or T == i32
-            or T == i64
-            or T == i128
-            or T == usize
-            or T == isize,
+    requires Type.predicates.is_integer(T),
 {
     unsafe { target.Scalar.bit_or'intrinsic(left, right).as(T) }
 }
@@ -663,19 +591,7 @@ where
 pub pure fn bit_xor(left: T, right: T) -> T
 where
     T,
-    requires
-        T == u8
-            or T == u16
-            or T == u32
-            or T == u64
-            or T == u128
-            or T == i8
-            or T == i16
-            or T == i32
-            or T == i64
-            or T == i128
-            or T == usize
-            or T == isize,
+    requires Type.predicates.is_integer(T),
 {
     unsafe { target.Scalar.bit_xor'intrinsic(left, right).as(T) }
 }
@@ -687,7 +603,7 @@ where
 pub pure fn powi(base: T, exponent: i32) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     unsafe { target.Scalar.powi'intrinsic(base, exponent).as(T) }
 }
@@ -699,7 +615,7 @@ where
 pub pure fn ldexp(value: T, exponent: i32) -> T
 where
     T,
-    requires T == f16 or T == bf16 or T == f32 or T == f64,
+    requires Type.predicates.is_float(T),
 {
     unsafe { target.Scalar.ldexp'intrinsic(value, exponent).as(T) }
 }

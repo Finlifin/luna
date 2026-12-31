@@ -6,7 +6,6 @@ use builtin.{
     bf16,
     bool,
     char,
-    compiler,
     f16,
     f32,
     f64,
@@ -56,75 +55,13 @@ comptime impl ComptimeDefault for bool {
     }
 }
 
-comptime impl ComptimeDefault for u8 {
+comptime impl ComptimeDefault for T
+where
+    T: Type,
+    requires Type.predicates.is_integer(T) and T != Integer,
+{
     pure comptime fn default() -> Self {
-        0
-    }
-}
-
-comptime impl ComptimeDefault for u16 {
-    pure comptime fn default() -> Self {
-        0
-    }
-}
-
-comptime impl ComptimeDefault for u32 {
-    pure comptime fn default() -> Self {
-        0
-    }
-}
-
-comptime impl ComptimeDefault for u64 {
-    pure comptime fn default() -> Self {
-        0
-    }
-}
-
-comptime impl ComptimeDefault for u128 {
-    pure comptime fn default() -> Self {
-        0
-    }
-}
-
-comptime impl ComptimeDefault for usize {
-    pure comptime fn default() -> Self {
-        compiler.integer_to_usize(0)
-    }
-}
-
-comptime impl ComptimeDefault for i8 {
-    pure comptime fn default() -> Self {
-        0
-    }
-}
-
-comptime impl ComptimeDefault for i16 {
-    pure comptime fn default() -> Self {
-        0
-    }
-}
-
-comptime impl ComptimeDefault for i32 {
-    pure comptime fn default() -> Self {
-        0
-    }
-}
-
-comptime impl ComptimeDefault for i64 {
-    pure comptime fn default() -> Self {
-        0
-    }
-}
-
-comptime impl ComptimeDefault for i128 {
-    pure comptime fn default() -> Self {
-        0
-    }
-}
-
-comptime impl ComptimeDefault for isize {
-    pure comptime fn default() -> Self {
-        compiler.integer_to_isize(0)
+        0u8.as(T)
     }
 }
 
@@ -171,1501 +108,142 @@ where
     }
 }
 
-comptime impl ComptimeFrom<bool> for u8 {
+pure comptime fn try_int_convert(source: Src) -> !ConversionErr Dst
+where
+    Dst: Type,
+    Src: Type,
+    requires Type.predicates.is_integer(Src),
+    requires Type.predicates.is_integer(Dst),
+{
+    bindings.try_int_cast<Dst>(source) match {
+        value? => value,
+        null =>
+            if Type.predicates.is_signed_integer(Src) {
+                if source < 0u8.as(Src) {
+                    return error ConversionErr.Underflow;
+                } else {
+                    return error ConversionErr.Overflow;
+                }
+            } else {
+                return error ConversionErr.Overflow;
+            },
+    }
+}
+
+-- ── Infallible widening `ComptimeFrom` implementations ──────────────
+comptime impl ComptimeFrom<bool> for D
+where
+    D: Type,
+    requires Type.predicates.is_integer(D) and D != Integer,
+{
     pure comptime fn from(source: bool) -> Self {
         source.as(Self)
     }
 }
 
-comptime impl ComptimeFrom<bool> for u16 {
-    pure comptime fn from(source: bool) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<bool> for u32 {
-    pure comptime fn from(source: bool) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<bool> for u64 {
-    pure comptime fn from(source: bool) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<bool> for u128 {
-    pure comptime fn from(source: bool) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<bool> for usize {
-    pure comptime fn from(source: bool) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<bool> for i8 {
-    pure comptime fn from(source: bool) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<bool> for i16 {
-    pure comptime fn from(source: bool) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<bool> for i32 {
-    pure comptime fn from(source: bool) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<bool> for i64 {
-    pure comptime fn from(source: bool) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<bool> for i128 {
-    pure comptime fn from(source: bool) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<bool> for isize {
-    pure comptime fn from(source: bool) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<char> for u32 {
+comptime impl ComptimeFrom<char> for D
+where
+    D: Type,
+    requires D == u32 or D == u64 or D == u128,
+{
     pure comptime fn from(source: char) -> Self {
         source.as(Self)
     }
 }
 
-comptime impl ComptimeFrom<char> for u64 {
-    pure comptime fn from(source: char) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<char> for u128 {
-    pure comptime fn from(source: char) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeTryFrom<char> for usize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: char) -> !ConversionErr Self {
-        bindings.try_int_cast<usize>(source.as(u32)) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<u16> for u8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u16) -> !ConversionErr Self {
-        bindings.try_int_cast<u8>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<u32> for u8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u32) -> !ConversionErr Self {
-        bindings.try_int_cast<u8>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<u64> for u8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u64) -> !ConversionErr Self {
-        bindings.try_int_cast<u8>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<u128> for u8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u128) -> !ConversionErr Self {
-        bindings.try_int_cast<u8>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<usize> for u8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: usize) -> !ConversionErr Self {
-        bindings.try_int_cast<u8>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i8> for u8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i8) -> !ConversionErr Self {
-        bindings.try_int_cast<u8>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i16> for u8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i16) -> !ConversionErr Self {
-        bindings.try_int_cast<u8>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i32> for u8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i32) -> !ConversionErr Self {
-        bindings.try_int_cast<u8>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i64> for u8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i64) -> !ConversionErr Self {
-        bindings.try_int_cast<u8>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i128> for u8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i128) -> !ConversionErr Self {
-        bindings.try_int_cast<u8>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<isize> for u8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: isize) -> !ConversionErr Self {
-        bindings.try_int_cast<u8>(source) match {
-            value? => value,
-            null =>
-                if bindings.isize_representation(source) < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeFrom<u8> for u16 {
+comptime impl ComptimeFrom<u8> for D
+where
+    D: Type,
+    requires
+        D == u16
+            or D == u32
+            or D == u64
+            or D == u128
+            or D == usize
+            or D == i16
+            or D == i32
+            or D == i64
+            or D == i128
+            or D == isize
+            or D == f32
+            or D == f64,
+{
     pure comptime fn from(source: u8) -> Self {
         source.as(Self)
     }
 }
 
-comptime impl ComptimeTryFrom<u32> for u16 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u32) -> !ConversionErr Self {
-        bindings.try_int_cast<u16>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<u64> for u16 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u64) -> !ConversionErr Self {
-        bindings.try_int_cast<u16>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<u128> for u16 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u128) -> !ConversionErr Self {
-        bindings.try_int_cast<u16>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<usize> for u16 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: usize) -> !ConversionErr Self {
-        bindings.try_int_cast<u16>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i8> for u16 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i8) -> !ConversionErr Self {
-        bindings.try_int_cast<u16>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i16> for u16 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i16) -> !ConversionErr Self {
-        bindings.try_int_cast<u16>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i32> for u16 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i32) -> !ConversionErr Self {
-        bindings.try_int_cast<u16>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i64> for u16 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i64) -> !ConversionErr Self {
-        bindings.try_int_cast<u16>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i128> for u16 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i128) -> !ConversionErr Self {
-        bindings.try_int_cast<u16>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<isize> for u16 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: isize) -> !ConversionErr Self {
-        bindings.try_int_cast<u16>(source) match {
-            value? => value,
-            null =>
-                if bindings.isize_representation(source) < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeFrom<u8> for u32 {
+comptime impl ComptimeFrom<u8> for char {
     pure comptime fn from(source: u8) -> Self {
-        source.as(Self)
+        source.as(char)
     }
 }
 
-comptime impl ComptimeFrom<u16> for u32 {
+comptime impl ComptimeFrom<u16> for D
+where
+    D: Type,
+    requires
+        D == u32
+            or D == u64
+            or D == u128
+            or D == usize
+            or D == i32
+            or D == i64
+            or D == i128
+            or D == isize
+            or D == f32
+            or D == f64,
+{
     pure comptime fn from(source: u16) -> Self {
         source.as(Self)
     }
 }
 
-comptime impl ComptimeTryFrom<u64> for u32 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u64) -> !ConversionErr Self {
-        bindings.try_int_cast<u32>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<u128> for u32 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u128) -> !ConversionErr Self {
-        bindings.try_int_cast<u32>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<usize> for u32 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: usize) -> !ConversionErr Self {
-        bindings.try_int_cast<u32>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i8> for u32 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i8) -> !ConversionErr Self {
-        bindings.try_int_cast<u32>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i16> for u32 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i16) -> !ConversionErr Self {
-        bindings.try_int_cast<u32>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i32> for u32 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i32) -> !ConversionErr Self {
-        bindings.try_int_cast<u32>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i64> for u32 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i64) -> !ConversionErr Self {
-        bindings.try_int_cast<u32>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i128> for u32 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i128) -> !ConversionErr Self {
-        bindings.try_int_cast<u32>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<isize> for u32 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: isize) -> !ConversionErr Self {
-        bindings.try_int_cast<u32>(source) match {
-            value? => value,
-            null =>
-                if bindings.isize_representation(source) < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeFrom<u8> for u64 {
-    pure comptime fn from(source: u8) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<u16> for u64 {
-    pure comptime fn from(source: u16) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<u32> for u64 {
+comptime impl ComptimeFrom<u32> for D
+where
+    D: Type,
+    requires D == u64 or D == u128 or D == usize or D == i64 or D == i128 or D == f64,
+{
     pure comptime fn from(source: u32) -> Self {
         source.as(Self)
     }
 }
 
-comptime impl ComptimeTryFrom<u128> for u64 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u128) -> !ConversionErr Self {
-        bindings.try_int_cast<u64>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<usize> for u64 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: usize) -> !ConversionErr Self {
-        bindings.try_int_cast<u64>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i8> for u64 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i8) -> !ConversionErr Self {
-        bindings.try_int_cast<u64>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i16> for u64 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i16) -> !ConversionErr Self {
-        bindings.try_int_cast<u64>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i32> for u64 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i32) -> !ConversionErr Self {
-        bindings.try_int_cast<u64>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i64> for u64 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i64) -> !ConversionErr Self {
-        bindings.try_int_cast<u64>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i128> for u64 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i128) -> !ConversionErr Self {
-        bindings.try_int_cast<u64>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<isize> for u64 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: isize) -> !ConversionErr Self {
-        bindings.try_int_cast<u64>(source) match {
-            value? => value,
-            null =>
-                if bindings.isize_representation(source) < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeFrom<u8> for u128 {
-    pure comptime fn from(source: u8) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<u16> for u128 {
-    pure comptime fn from(source: u16) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<u32> for u128 {
-    pure comptime fn from(source: u32) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<u64> for u128 {
+comptime impl ComptimeFrom<u64> for D
+where
+    D: Type,
+    requires D == u128 or D == i128,
+{
     pure comptime fn from(source: u64) -> Self {
         source.as(Self)
     }
 }
 
-comptime impl ComptimeTryFrom<usize> for u128 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: usize) -> !ConversionErr Self {
-        bindings.try_int_cast<u128>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i8> for u128 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i8) -> !ConversionErr Self {
-        bindings.try_int_cast<u128>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i16> for u128 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i16) -> !ConversionErr Self {
-        bindings.try_int_cast<u128>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i32> for u128 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i32) -> !ConversionErr Self {
-        bindings.try_int_cast<u128>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i64> for u128 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i64) -> !ConversionErr Self {
-        bindings.try_int_cast<u128>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i128> for u128 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i128) -> !ConversionErr Self {
-        bindings.try_int_cast<u128>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<isize> for u128 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: isize) -> !ConversionErr Self {
-        bindings.try_int_cast<u128>(source) match {
-            value? => value,
-            null =>
-                if bindings.isize_representation(source) < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeFrom<u8> for usize {
-    pure comptime fn from(source: u8) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<u16> for usize {
-    pure comptime fn from(source: u16) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<u32> for usize {
-    pure comptime fn from(source: u32) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeTryFrom<u64> for usize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u64) -> !ConversionErr Self {
-        bindings.try_int_cast<usize>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<u128> for usize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u128) -> !ConversionErr Self {
-        bindings.try_int_cast<usize>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i8> for usize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i8) -> !ConversionErr Self {
-        bindings.try_int_cast<usize>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i16> for usize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i16) -> !ConversionErr Self {
-        bindings.try_int_cast<usize>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i32> for usize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i32) -> !ConversionErr Self {
-        bindings.try_int_cast<usize>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i64> for usize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i64) -> !ConversionErr Self {
-        bindings.try_int_cast<usize>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i128> for usize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i128) -> !ConversionErr Self {
-        bindings.try_int_cast<usize>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<isize> for usize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: isize) -> !ConversionErr Self {
-        bindings.try_int_cast<usize>(source) match {
-            value? => value,
-            null =>
-                if bindings.isize_representation(source) < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<u8> for i8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u8) -> !ConversionErr Self {
-        bindings.try_int_cast<i8>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<u16> for i8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u16) -> !ConversionErr Self {
-        bindings.try_int_cast<i8>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<u32> for i8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u32) -> !ConversionErr Self {
-        bindings.try_int_cast<i8>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<u64> for i8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u64) -> !ConversionErr Self {
-        bindings.try_int_cast<i8>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<u128> for i8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u128) -> !ConversionErr Self {
-        bindings.try_int_cast<i8>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<usize> for i8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: usize) -> !ConversionErr Self {
-        bindings.try_int_cast<i8>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i16> for i8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i16) -> !ConversionErr Self {
-        bindings.try_int_cast<i8>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i32> for i8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i32) -> !ConversionErr Self {
-        bindings.try_int_cast<i8>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i64> for i8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i64) -> !ConversionErr Self {
-        bindings.try_int_cast<i8>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i128> for i8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i128) -> !ConversionErr Self {
-        bindings.try_int_cast<i8>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<isize> for i8 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: isize) -> !ConversionErr Self {
-        bindings.try_int_cast<i8>(source) match {
-            value? => value,
-            null =>
-                if bindings.isize_representation(source) < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeFrom<u8> for i16 {
-    pure comptime fn from(source: u8) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeTryFrom<u16> for i16 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u16) -> !ConversionErr Self {
-        bindings.try_int_cast<i16>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<u32> for i16 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u32) -> !ConversionErr Self {
-        bindings.try_int_cast<i16>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<u64> for i16 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u64) -> !ConversionErr Self {
-        bindings.try_int_cast<i16>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<u128> for i16 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u128) -> !ConversionErr Self {
-        bindings.try_int_cast<i16>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<usize> for i16 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: usize) -> !ConversionErr Self {
-        bindings.try_int_cast<i16>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeFrom<i8> for i16 {
+comptime impl ComptimeFrom<i8> for D
+where
+    D: Type,
+    requires D == i16 or D == i32 or D == i64 or D == i128 or D == isize or D == f32 or D == f64,
+{
     pure comptime fn from(source: i8) -> Self {
         source.as(Self)
     }
 }
 
-comptime impl ComptimeTryFrom<i32> for i16 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i32) -> !ConversionErr Self {
-        bindings.try_int_cast<i16>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i64> for i16 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i64) -> !ConversionErr Self {
-        bindings.try_int_cast<i16>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i128> for i16 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i128) -> !ConversionErr Self {
-        bindings.try_int_cast<i16>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<isize> for i16 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: isize) -> !ConversionErr Self {
-        bindings.try_int_cast<i16>(source) match {
-            value? => value,
-            null =>
-                if bindings.isize_representation(source) < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeFrom<u8> for i32 {
-    pure comptime fn from(source: u8) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<u16> for i32 {
-    pure comptime fn from(source: u16) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeTryFrom<u32> for i32 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u32) -> !ConversionErr Self {
-        bindings.try_int_cast<i32>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<u64> for i32 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u64) -> !ConversionErr Self {
-        bindings.try_int_cast<i32>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<u128> for i32 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u128) -> !ConversionErr Self {
-        bindings.try_int_cast<i32>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<usize> for i32 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: usize) -> !ConversionErr Self {
-        bindings.try_int_cast<i32>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeFrom<i8> for i32 {
-    pure comptime fn from(source: i8) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<i16> for i32 {
+comptime impl ComptimeFrom<i16> for D
+where
+    D: Type,
+    requires D == i32 or D == i64 or D == i128 or D == isize or D == f32 or D == f64,
+{
     pure comptime fn from(source: i16) -> Self {
         source.as(Self)
     }
 }
 
-comptime impl ComptimeTryFrom<i64> for i32 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i64) -> !ConversionErr Self {
-        bindings.try_int_cast<i32>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i128> for i32 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i128) -> !ConversionErr Self {
-        bindings.try_int_cast<i32>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<isize> for i32 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: isize) -> !ConversionErr Self {
-        bindings.try_int_cast<i32>(source) match {
-            value? => value,
-            null =>
-                if bindings.isize_representation(source) < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeFrom<u8> for i64 {
-    pure comptime fn from(source: u8) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<u16> for i64 {
-    pure comptime fn from(source: u16) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<u32> for i64 {
-    pure comptime fn from(source: u32) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeTryFrom<u64> for i64 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u64) -> !ConversionErr Self {
-        bindings.try_int_cast<i64>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<u128> for i64 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u128) -> !ConversionErr Self {
-        bindings.try_int_cast<i64>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<usize> for i64 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: usize) -> !ConversionErr Self {
-        bindings.try_int_cast<i64>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeFrom<i8> for i64 {
-    pure comptime fn from(source: i8) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<i16> for i64 {
-    pure comptime fn from(source: i16) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<i32> for i64 {
-    pure comptime fn from(source: i32) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeTryFrom<i128> for i64 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i128) -> !ConversionErr Self {
-        bindings.try_int_cast<i64>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<isize> for i64 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: isize) -> !ConversionErr Self {
-        bindings.try_int_cast<i64>(source) match {
-            value? => value,
-            null =>
-                if bindings.isize_representation(source) < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeFrom<u8> for i128 {
-    pure comptime fn from(source: u8) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<u16> for i128 {
-    pure comptime fn from(source: u16) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<u32> for i128 {
-    pure comptime fn from(source: u32) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<u64> for i128 {
-    pure comptime fn from(source: u64) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeTryFrom<u128> for i128 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u128) -> !ConversionErr Self {
-        bindings.try_int_cast<i128>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<usize> for i128 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: usize) -> !ConversionErr Self {
-        bindings.try_int_cast<i128>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeFrom<i8> for i128 {
-    pure comptime fn from(source: i8) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<i16> for i128 {
-    pure comptime fn from(source: i16) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<i32> for i128 {
+comptime impl ComptimeFrom<i32> for D
+where
+    D: Type,
+    requires D == i64 or D == i128 or D == isize or D == f64,
+{
     pure comptime fn from(source: i32) -> Self {
         source.as(Self)
     }
@@ -1677,132 +255,49 @@ comptime impl ComptimeFrom<i64> for i128 {
     }
 }
 
-comptime impl ComptimeTryFrom<isize> for i128 {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: isize) -> !ConversionErr Self {
-        bindings.try_int_cast<i128>(source) match {
-            value? => value,
-            null =>
-                if bindings.isize_representation(source) < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeFrom<u8> for isize {
-    pure comptime fn from(source: u8) -> Self {
+comptime impl ComptimeFrom<f16> for D
+where
+    D: Type,
+    requires D == f32 or D == f64,
+{
+    pure comptime fn from(source: f16) -> Self {
         source.as(Self)
     }
 }
 
-comptime impl ComptimeFrom<u16> for isize {
-    pure comptime fn from(source: u16) -> Self {
+comptime impl ComptimeFrom<bf16> for D
+where
+    D: Type,
+    requires D == f32 or D == f64,
+{
+    pure comptime fn from(source: bf16) -> Self {
         source.as(Self)
     }
 }
 
-comptime impl ComptimeTryFrom<u32> for isize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u32) -> !ConversionErr Self {
-        bindings.try_int_cast<isize>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<u64> for isize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u64) -> !ConversionErr Self {
-        bindings.try_int_cast<isize>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<u128> for isize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u128) -> !ConversionErr Self {
-        bindings.try_int_cast<isize>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<usize> for isize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: usize) -> !ConversionErr Self {
-        bindings.try_int_cast<isize>(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
-    }
-}
-
-comptime impl ComptimeFrom<i8> for isize {
-    pure comptime fn from(source: i8) -> Self {
+comptime impl ComptimeFrom<f32> for f64 {
+    pure comptime fn from(source: f32) -> Self {
         source.as(Self)
     }
 }
 
-comptime impl ComptimeFrom<i16> for isize {
-    pure comptime fn from(source: i16) -> Self {
+comptime impl ComptimeFrom<S> for Integer
+where
+    S: Type,
+    requires Type.predicates.is_integer(S) and S != Integer,
+{
+    pure comptime fn from(source: S) -> Self {
         source.as(Self)
     }
 }
 
-comptime impl ComptimeFrom<i32> for isize {
-    pure comptime fn from(source: i32) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeTryFrom<i64> for isize {
+-- ── Checked `ComptimeTryFrom` implementations ───────────────────────
+-- Concrete `(S, D)` headers preserve higher structural precision than the
+-- blanket `comptime impl ComptimeTryFrom<Source> for Target where Source :- ComptimeInto<Target>`.
+comptime impl ComptimeTryFrom<char> for usize {
     assoc Err: Type = ConversionErr;
 
-    pure comptime fn try_from(source: i64) -> !ConversionErr Self {
-        bindings.try_int_cast<isize>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeTryFrom<i128> for isize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i128) -> !ConversionErr Self {
-        bindings.try_int_cast<isize>(source) match {
-            value? => value,
-            null =>
-                if source < 0 {
-                    return error ConversionErr.Underflow;
-                } else {
-                    return error ConversionErr.Overflow;
-                },
-        }
-    }
-}
-
-comptime impl ComptimeFrom<u8> for char {
-    pure comptime fn from(source: u8) -> Self {
-        source.as(Self)
-    }
+    pure comptime fn try_from(source: char) -> !ConversionErr Self = try_int_convert<usize>(source.as(u32));
 }
 
 comptime impl ComptimeTryFrom<u32> for char {
@@ -1816,164 +311,402 @@ comptime impl ComptimeTryFrom<u32> for char {
     }
 }
 
-comptime impl ComptimeFrom<f16> for f32 {
-    pure comptime fn from(source: f16) -> Self {
-        source.as(Self)
-    }
+-- Target: u8
+comptime impl ComptimeTryFrom<u16> for u8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u16) -> !ConversionErr Self = try_int_convert<u8>(source);
+}
+comptime impl ComptimeTryFrom<u32> for u8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u32) -> !ConversionErr Self = try_int_convert<u8>(source);
+}
+comptime impl ComptimeTryFrom<u64> for u8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u64) -> !ConversionErr Self = try_int_convert<u8>(source);
+}
+comptime impl ComptimeTryFrom<u128> for u8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u128) -> !ConversionErr Self = try_int_convert<u8>(source);
+}
+comptime impl ComptimeTryFrom<usize> for u8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: usize) -> !ConversionErr Self = try_int_convert<u8>(source);
+}
+comptime impl ComptimeTryFrom<i8> for u8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i8) -> !ConversionErr Self = try_int_convert<u8>(source);
+}
+comptime impl ComptimeTryFrom<i16> for u8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i16) -> !ConversionErr Self = try_int_convert<u8>(source);
+}
+comptime impl ComptimeTryFrom<i32> for u8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i32) -> !ConversionErr Self = try_int_convert<u8>(source);
+}
+comptime impl ComptimeTryFrom<i64> for u8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i64) -> !ConversionErr Self = try_int_convert<u8>(source);
+}
+comptime impl ComptimeTryFrom<i128> for u8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i128) -> !ConversionErr Self = try_int_convert<u8>(source);
+}
+comptime impl ComptimeTryFrom<isize> for u8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: isize) -> !ConversionErr Self = try_int_convert<u8>(source);
 }
 
-comptime impl ComptimeFrom<bf16> for f32 {
-    pure comptime fn from(source: bf16) -> Self {
-        source.as(Self)
-    }
+-- Target: u16
+comptime impl ComptimeTryFrom<u32> for u16 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u32) -> !ConversionErr Self = try_int_convert<u16>(source);
+}
+comptime impl ComptimeTryFrom<u64> for u16 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u64) -> !ConversionErr Self = try_int_convert<u16>(source);
+}
+comptime impl ComptimeTryFrom<u128> for u16 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u128) -> !ConversionErr Self = try_int_convert<u16>(source);
+}
+comptime impl ComptimeTryFrom<usize> for u16 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: usize) -> !ConversionErr Self = try_int_convert<u16>(source);
+}
+comptime impl ComptimeTryFrom<i8> for u16 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i8) -> !ConversionErr Self = try_int_convert<u16>(source);
+}
+comptime impl ComptimeTryFrom<i16> for u16 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i16) -> !ConversionErr Self = try_int_convert<u16>(source);
+}
+comptime impl ComptimeTryFrom<i32> for u16 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i32) -> !ConversionErr Self = try_int_convert<u16>(source);
+}
+comptime impl ComptimeTryFrom<i64> for u16 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i64) -> !ConversionErr Self = try_int_convert<u16>(source);
+}
+comptime impl ComptimeTryFrom<i128> for u16 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i128) -> !ConversionErr Self = try_int_convert<u16>(source);
+}
+comptime impl ComptimeTryFrom<isize> for u16 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: isize) -> !ConversionErr Self = try_int_convert<u16>(source);
 }
 
-comptime impl ComptimeFrom<u8> for f32 {
-    pure comptime fn from(source: u8) -> Self {
-        source.as(Self)
-    }
+-- Target: u32
+comptime impl ComptimeTryFrom<u64> for u32 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u64) -> !ConversionErr Self = try_int_convert<u32>(source);
+}
+comptime impl ComptimeTryFrom<u128> for u32 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u128) -> !ConversionErr Self = try_int_convert<u32>(source);
+}
+comptime impl ComptimeTryFrom<usize> for u32 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: usize) -> !ConversionErr Self = try_int_convert<u32>(source);
+}
+comptime impl ComptimeTryFrom<i8> for u32 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i8) -> !ConversionErr Self = try_int_convert<u32>(source);
+}
+comptime impl ComptimeTryFrom<i16> for u32 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i16) -> !ConversionErr Self = try_int_convert<u32>(source);
+}
+comptime impl ComptimeTryFrom<i32> for u32 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i32) -> !ConversionErr Self = try_int_convert<u32>(source);
+}
+comptime impl ComptimeTryFrom<i64> for u32 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i64) -> !ConversionErr Self = try_int_convert<u32>(source);
+}
+comptime impl ComptimeTryFrom<i128> for u32 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i128) -> !ConversionErr Self = try_int_convert<u32>(source);
+}
+comptime impl ComptimeTryFrom<isize> for u32 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: isize) -> !ConversionErr Self = try_int_convert<u32>(source);
 }
 
-comptime impl ComptimeFrom<i8> for f32 {
-    pure comptime fn from(source: i8) -> Self {
-        source.as(Self)
-    }
+-- Target: u64
+comptime impl ComptimeTryFrom<u128> for u64 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u128) -> !ConversionErr Self = try_int_convert<u64>(source);
+}
+comptime impl ComptimeTryFrom<usize> for u64 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: usize) -> !ConversionErr Self = try_int_convert<u64>(source);
+}
+comptime impl ComptimeTryFrom<i8> for u64 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i8) -> !ConversionErr Self = try_int_convert<u64>(source);
+}
+comptime impl ComptimeTryFrom<i16> for u64 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i16) -> !ConversionErr Self = try_int_convert<u64>(source);
+}
+comptime impl ComptimeTryFrom<i32> for u64 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i32) -> !ConversionErr Self = try_int_convert<u64>(source);
+}
+comptime impl ComptimeTryFrom<i64> for u64 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i64) -> !ConversionErr Self = try_int_convert<u64>(source);
+}
+comptime impl ComptimeTryFrom<i128> for u64 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i128) -> !ConversionErr Self = try_int_convert<u64>(source);
+}
+comptime impl ComptimeTryFrom<isize> for u64 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: isize) -> !ConversionErr Self = try_int_convert<u64>(source);
 }
 
-comptime impl ComptimeFrom<u16> for f32 {
-    pure comptime fn from(source: u16) -> Self {
-        source.as(Self)
-    }
+-- Target: u128
+comptime impl ComptimeTryFrom<usize> for u128 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: usize) -> !ConversionErr Self = try_int_convert<u128>(source);
+}
+comptime impl ComptimeTryFrom<i8> for u128 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i8) -> !ConversionErr Self = try_int_convert<u128>(source);
+}
+comptime impl ComptimeTryFrom<i16> for u128 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i16) -> !ConversionErr Self = try_int_convert<u128>(source);
+}
+comptime impl ComptimeTryFrom<i32> for u128 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i32) -> !ConversionErr Self = try_int_convert<u128>(source);
+}
+comptime impl ComptimeTryFrom<i64> for u128 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i64) -> !ConversionErr Self = try_int_convert<u128>(source);
+}
+comptime impl ComptimeTryFrom<i128> for u128 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i128) -> !ConversionErr Self = try_int_convert<u128>(source);
+}
+comptime impl ComptimeTryFrom<isize> for u128 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: isize) -> !ConversionErr Self = try_int_convert<u128>(source);
 }
 
-comptime impl ComptimeFrom<i16> for f32 {
-    pure comptime fn from(source: i16) -> Self {
-        source.as(Self)
-    }
+-- Target: usize
+comptime impl ComptimeTryFrom<u64> for usize {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u64) -> !ConversionErr Self = try_int_convert<usize>(source);
+}
+comptime impl ComptimeTryFrom<u128> for usize {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u128) -> !ConversionErr Self = try_int_convert<usize>(source);
+}
+comptime impl ComptimeTryFrom<i8> for usize {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i8) -> !ConversionErr Self = try_int_convert<usize>(source);
+}
+comptime impl ComptimeTryFrom<i16> for usize {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i16) -> !ConversionErr Self = try_int_convert<usize>(source);
+}
+comptime impl ComptimeTryFrom<i32> for usize {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i32) -> !ConversionErr Self = try_int_convert<usize>(source);
+}
+comptime impl ComptimeTryFrom<i64> for usize {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i64) -> !ConversionErr Self = try_int_convert<usize>(source);
+}
+comptime impl ComptimeTryFrom<i128> for usize {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i128) -> !ConversionErr Self = try_int_convert<usize>(source);
+}
+comptime impl ComptimeTryFrom<isize> for usize {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: isize) -> !ConversionErr Self = try_int_convert<usize>(source);
 }
 
-comptime impl ComptimeFrom<f16> for f64 {
-    pure comptime fn from(source: f16) -> Self {
-        source.as(Self)
-    }
+-- Target: i8
+comptime impl ComptimeTryFrom<u8> for i8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u8) -> !ConversionErr Self = try_int_convert<i8>(source);
+}
+comptime impl ComptimeTryFrom<u16> for i8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u16) -> !ConversionErr Self = try_int_convert<i8>(source);
+}
+comptime impl ComptimeTryFrom<u32> for i8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u32) -> !ConversionErr Self = try_int_convert<i8>(source);
+}
+comptime impl ComptimeTryFrom<u64> for i8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u64) -> !ConversionErr Self = try_int_convert<i8>(source);
+}
+comptime impl ComptimeTryFrom<u128> for i8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u128) -> !ConversionErr Self = try_int_convert<i8>(source);
+}
+comptime impl ComptimeTryFrom<usize> for i8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: usize) -> !ConversionErr Self = try_int_convert<i8>(source);
+}
+comptime impl ComptimeTryFrom<i16> for i8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i16) -> !ConversionErr Self = try_int_convert<i8>(source);
+}
+comptime impl ComptimeTryFrom<i32> for i8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i32) -> !ConversionErr Self = try_int_convert<i8>(source);
+}
+comptime impl ComptimeTryFrom<i64> for i8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i64) -> !ConversionErr Self = try_int_convert<i8>(source);
+}
+comptime impl ComptimeTryFrom<i128> for i8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i128) -> !ConversionErr Self = try_int_convert<i8>(source);
+}
+comptime impl ComptimeTryFrom<isize> for i8 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: isize) -> !ConversionErr Self = try_int_convert<i8>(source);
 }
 
-comptime impl ComptimeFrom<bf16> for f64 {
-    pure comptime fn from(source: bf16) -> Self {
-        source.as(Self)
-    }
+-- Target: i16
+comptime impl ComptimeTryFrom<u16> for i16 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u16) -> !ConversionErr Self = try_int_convert<i16>(source);
+}
+comptime impl ComptimeTryFrom<u32> for i16 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u32) -> !ConversionErr Self = try_int_convert<i16>(source);
+}
+comptime impl ComptimeTryFrom<u64> for i16 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u64) -> !ConversionErr Self = try_int_convert<i16>(source);
+}
+comptime impl ComptimeTryFrom<u128> for i16 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u128) -> !ConversionErr Self = try_int_convert<i16>(source);
+}
+comptime impl ComptimeTryFrom<usize> for i16 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: usize) -> !ConversionErr Self = try_int_convert<i16>(source);
+}
+comptime impl ComptimeTryFrom<i32> for i16 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i32) -> !ConversionErr Self = try_int_convert<i16>(source);
+}
+comptime impl ComptimeTryFrom<i64> for i16 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i64) -> !ConversionErr Self = try_int_convert<i16>(source);
+}
+comptime impl ComptimeTryFrom<i128> for i16 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i128) -> !ConversionErr Self = try_int_convert<i16>(source);
+}
+comptime impl ComptimeTryFrom<isize> for i16 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: isize) -> !ConversionErr Self = try_int_convert<i16>(source);
 }
 
-comptime impl ComptimeFrom<f32> for f64 {
-    pure comptime fn from(source: f32) -> Self {
-        source.as(Self)
-    }
+-- Target: i32
+comptime impl ComptimeTryFrom<u32> for i32 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u32) -> !ConversionErr Self = try_int_convert<i32>(source);
+}
+comptime impl ComptimeTryFrom<u64> for i32 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u64) -> !ConversionErr Self = try_int_convert<i32>(source);
+}
+comptime impl ComptimeTryFrom<u128> for i32 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u128) -> !ConversionErr Self = try_int_convert<i32>(source);
+}
+comptime impl ComptimeTryFrom<usize> for i32 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: usize) -> !ConversionErr Self = try_int_convert<i32>(source);
+}
+comptime impl ComptimeTryFrom<i64> for i32 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i64) -> !ConversionErr Self = try_int_convert<i32>(source);
+}
+comptime impl ComptimeTryFrom<i128> for i32 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i128) -> !ConversionErr Self = try_int_convert<i32>(source);
+}
+comptime impl ComptimeTryFrom<isize> for i32 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: isize) -> !ConversionErr Self = try_int_convert<i32>(source);
 }
 
-comptime impl ComptimeFrom<u8> for f64 {
-    pure comptime fn from(source: u8) -> Self {
-        source.as(Self)
-    }
+-- Target: i64
+comptime impl ComptimeTryFrom<u64> for i64 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u64) -> !ConversionErr Self = try_int_convert<i64>(source);
+}
+comptime impl ComptimeTryFrom<u128> for i64 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u128) -> !ConversionErr Self = try_int_convert<i64>(source);
+}
+comptime impl ComptimeTryFrom<usize> for i64 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: usize) -> !ConversionErr Self = try_int_convert<i64>(source);
+}
+comptime impl ComptimeTryFrom<i128> for i64 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i128) -> !ConversionErr Self = try_int_convert<i64>(source);
+}
+comptime impl ComptimeTryFrom<isize> for i64 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: isize) -> !ConversionErr Self = try_int_convert<i64>(source);
 }
 
-comptime impl ComptimeFrom<i8> for f64 {
-    pure comptime fn from(source: i8) -> Self {
-        source.as(Self)
-    }
+-- Target: i128
+comptime impl ComptimeTryFrom<u128> for i128 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u128) -> !ConversionErr Self = try_int_convert<i128>(source);
+}
+comptime impl ComptimeTryFrom<usize> for i128 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: usize) -> !ConversionErr Self = try_int_convert<i128>(source);
+}
+comptime impl ComptimeTryFrom<isize> for i128 {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: isize) -> !ConversionErr Self = try_int_convert<i128>(source);
 }
 
-comptime impl ComptimeFrom<u16> for f64 {
-    pure comptime fn from(source: u16) -> Self {
-        source.as(Self)
-    }
+-- Target: isize
+comptime impl ComptimeTryFrom<u32> for isize {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u32) -> !ConversionErr Self = try_int_convert<isize>(source);
 }
-
-comptime impl ComptimeFrom<i16> for f64 {
-    pure comptime fn from(source: i16) -> Self {
-        source.as(Self)
-    }
+comptime impl ComptimeTryFrom<u64> for isize {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u64) -> !ConversionErr Self = try_int_convert<isize>(source);
 }
-
-comptime impl ComptimeFrom<u32> for f64 {
-    pure comptime fn from(source: u32) -> Self {
-        source.as(Self)
-    }
+comptime impl ComptimeTryFrom<u128> for isize {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: u128) -> !ConversionErr Self = try_int_convert<isize>(source);
 }
-
-comptime impl ComptimeFrom<i32> for f64 {
-    pure comptime fn from(source: i32) -> Self {
-        source.as(Self)
-    }
+comptime impl ComptimeTryFrom<usize> for isize {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: usize) -> !ConversionErr Self = try_int_convert<isize>(source);
 }
-
-comptime impl ComptimeFrom<u8> for Integer {
-    pure comptime fn from(source: u8) -> Self {
-        source.as(Self)
-    }
+comptime impl ComptimeTryFrom<i64> for isize {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i64) -> !ConversionErr Self = try_int_convert<isize>(source);
 }
-
-comptime impl ComptimeFrom<u16> for Integer {
-    pure comptime fn from(source: u16) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<u32> for Integer {
-    pure comptime fn from(source: u32) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<u64> for Integer {
-    pure comptime fn from(source: u64) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<u128> for Integer {
-    pure comptime fn from(source: u128) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<usize> for Integer {
-    pure comptime fn from(source: usize) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<i8> for Integer {
-    pure comptime fn from(source: i8) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<i16> for Integer {
-    pure comptime fn from(source: i16) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<i32> for Integer {
-    pure comptime fn from(source: i32) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<i64> for Integer {
-    pure comptime fn from(source: i64) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<i128> for Integer {
-    pure comptime fn from(source: i128) -> Self {
-        source.as(Self)
-    }
-}
-
-comptime impl ComptimeFrom<isize> for Integer {
-    pure comptime fn from(source: isize) -> Self {
-        source.as(Self)
-    }
+comptime impl ComptimeTryFrom<i128> for isize {
+    assoc Err: Type = ConversionErr;
+    pure comptime fn try_from(source: i128) -> !ConversionErr Self = try_int_convert<isize>(source);
 }
