@@ -5,7 +5,7 @@
     Rebuild the edge ranges and the take-view operands in the new file.
 -}
 use graph.{HirClauseTag, HirElement, HirNode, HirNodeId, HirTakeView}
-use ir.{FileHir, HirExprId, HirItemId, HirOwnerRecord, HirPatId, HirPatRow}
+use ir.{FileHir, HirExprId, HirItemId, HirOwnerRecord, HirPatId, HirPatRow, pat_has_resolved_target}
 use luna_base.{DeclId, Digest128, ExtraSlice, FastHasher128, FnModifiers, ItemRelSpan, SymId, Visibility}
 use std.prelude.*;
 
@@ -244,7 +244,9 @@ impl Expansion {
             },
             .pattern(p) => {
                 let slot = HirPatId.new(self.out.pat_count().as(u32)).ok_or(DeriveErr.LimitExceeded)!;
-                self.out.pats.push(HirPatRow { tag: src.pat_tag(p).unwrap(), data: encoded });
+                let raw = src.pat_raw_data(p).unwrap_or(encoded);
+                let pat_data = if pat_has_resolved_target(raw) { raw } else { encoded }
+                self.out.pats.push(HirPatRow { tag: src.pat_tag(p).unwrap(), data: pat_data });
                 self.out.pat_spans.push(node.span);
                 node.element = .pattern(slot);
             },

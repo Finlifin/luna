@@ -377,6 +377,23 @@ pub struct HirExprRow {
 
 derive Clone, Copy, Eq, Debug, SoaRecord for HirExprRow;
 
+pub const PAT_DATA_RESOLVED_DEF_FLAG: u64 = 0x4000_0000_0000_0000u64;
+pub const PAT_DATA_RESOLVED_MOD_FLAG: u64 = 0x2000_0000_0000_0000u64;
+
+pub pure fn pat_has_resolved_target(raw: u64) -> bool =
+    builtin.math.bit_and(raw, PAT_DATA_RESOLVED_DEF_FLAG) != 0u64
+        or builtin.math.bit_and(raw, PAT_DATA_RESOLVED_MOD_FLAG) != 0u64;
+
+pub pure fn pat_resolved_decl(raw: u64) -> ?DeclId {
+    return null while builtin.math.bit_and(raw, PAT_DATA_RESOLVED_DEF_FLAG) == 0u64;
+    DeclId.new(raw.as(u32))
+}
+
+pub pure fn pat_resolved_module(raw: u64) -> ?ModuleId {
+    return null while builtin.math.bit_and(raw, PAT_DATA_RESOLVED_MOD_FLAG) == 0u64;
+    ModuleId.new(raw.as(u32))
+}
+
 pub struct HirPatRow {
     pub tag: HirPatTag,
     pub data: u64,
@@ -784,8 +801,11 @@ where use std.mem.alloc_binding
                 self.exprs.col_set(.data, e.index(), packed);
             }
         } else if self.element(node) is .pattern(p)? do {
-            let packed = (children.len()'bitvec ++ children.start()'bitvec).as(u64);
-            self.pats.col_set(.data, p.index(), packed);
+            let cur = self.pats.col_get(.data, p.index()).unwrap_or(0u64);
+            if not pat_has_resolved_target(cur) {
+                let packed = (children.len()'bitvec ++ children.start()'bitvec).as(u64);
+                self.pats.col_set(.data, p.index(), packed);
+            }
         }
     }
 

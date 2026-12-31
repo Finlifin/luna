@@ -249,6 +249,13 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where use std.mem.alloc_bin
         self.pats.col_get(.tag, id.index())
     }
 
+    pub fn pat_raw_data(*self, id: HirPatId) -> ?u64
+    where
+        outcomes read(self, self.pats.buffer()),
+    {
+        self.pats.col_get(.data, id.index())
+    }
+
     pub fn pat_span(*self, id: HirPatId) -> ?ItemRelSpan
     where
         outcomes read(self, self.pat_spans.buffer()),

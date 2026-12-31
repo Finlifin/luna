@@ -4,13 +4,23 @@
     snapshot. Invalid input still contributes a traversable error node.
 -}
 use graph.{HirElement, HirNode, HirNodeId, HirTakeView}
-use ir.{HirExprId, HirExprTag, HirPatId, HirPatRow, HirPatTag}
+use ir.{
+    HirExprId,
+    HirExprTag,
+    HirPatId,
+    HirPatRow,
+    HirPatTag,
+    PAT_DATA_RESOLVED_DEF_FLAG,
+    PAT_DATA_RESOLVED_MOD_FLAG,
+    pat_resolved_decl,
+    pat_resolved_module,
+}
 use lower.{Builder, Frame}
 use lower_clause.clause_kind;
 use lower_expr.expression_kind;
 use lower_item.item_kind;
 use lower_pat.pattern_kind;
-use luna_base.{ExtraSlice, ItemRelSpan, SymId}
+use luna_base.{ExtraSlice, ItemRelSpan, ModuleId, SymId}
 use luna_lex.{TokenId, TokenKind}
 use luna_syntax.{AstId, AstTag}
 use source_map.{FileId, SourceMap}
@@ -82,9 +92,67 @@ where
         self.ast.*.token_kind(next) == TokenKind.punct_lt
     }
 
-    fn add_pattern(*self, kind: HirPatTag, node: HirNode) -> !AllocErr HirElement {
+    fn pattern_target_data(*self, frame: Frame, kind: HirPatTag, node: HirNode) -> !AllocErr ?u64 {
+        let name? = node.name else { return null; }
+        if kind matches .expr_as or .binding {
+            if self.lexical_name_full(name) is (tag, raw, _)? do {
+                return PAT_DATA_RESOLVED_DEF_FLAG + raw while tag == .resolved_def;
+                return PAT_DATA_RESOLVED_MOD_FLAG + raw while tag == .resolved_module;
+                return null;
+            }
+            let target = self.resolved.*.tree.try_lookup(frame.module, name)! {
+                AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+                AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+                _ => return null,
+            }
+            return target match {
+                .decl(decl)? or .macro_def(decl)? => PAT_DATA_RESOLVED_DEF_FLAG + decl.raw_u32().as(u64),
+                .module_ref(child)? => PAT_DATA_RESOLVED_MOD_FLAG + child.raw_u32().as(u64),
+                .package_ref(pkg)? => {
+                    let root? = self.resolved.*.tree.package_root(pkg) else { return null; }
+                    PAT_DATA_RESOLVED_MOD_FLAG + root.raw_u32().as(u64)
+                },
+                _ => null,
+            };
+        }
+        if kind == .projection {
+            let base_id? = self.hir.*.edge(node.children, 0usize) else { return null; }
+            let .pattern(base_pat)? = self.hir.*.element(base_id) else { return null; }
+            let base_raw? = self.hir.*.pat_raw_data(base_pat) else { return null; }
+            let scope: ?ModuleId = if pat_resolved_module(base_raw) is m? do {
+                m
+            } else if pat_resolved_decl(base_raw) is d? do {
+                let tree = self.resolved.*.tree;
+                if tree.member_scope(d) is s? do {
+                    if tree.local(s, name).is_some() { s } else { null }
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+            let mod_scope? = scope else { return null; }
+            let target = self.resolved.*.tree.try_member(frame.module, mod_scope, name)! {
+                AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+                AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+                _ => return null,
+            }
+            return target match {
+                .decl(decl)? or .macro_def(decl)? => PAT_DATA_RESOLVED_DEF_FLAG + decl.raw_u32().as(u64),
+                .module_ref(child)? => PAT_DATA_RESOLVED_MOD_FLAG + child.raw_u32().as(u64),
+                _ => null,
+            };
+        }
+        null
+    }
+
+    fn add_pattern(*self, kind: HirPatTag, node: HirNode, .resolved_data: ?u64 = null) -> !AllocErr HirElement {
         let pat? = HirPatId.new(self.hir.*.pats.len().as(u32)) else { return error AllocErr.OutOfMemory; }
-        let data = (node.children.len()'bitvec ++ node.children.start()'bitvec).as(u64);
+        let data = if resolved_data is bits? do {
+            bits
+        } else {
+            (node.children.len()'bitvec ++ node.children.start()'bitvec).as(u64)
+        }
         self.hir.*.pats.try_push(HirPatRow { tag: kind, data: data })!;
         self.hir.*.pat_spans.try_push(node.span)!;
         HirElement.pattern(pat)
@@ -170,7 +238,8 @@ where
             return HirElement.clause(clause);
         }
         if pattern_kind(frame.tag) is pat? do {
-            return self.add_pattern(pat, node);
+            let resolved_data = self.pattern_target_data(frame, pat, node)!;
+            return self.add_pattern(pat, node, .resolved_data = resolved_data);
         }
         let (tag, data) = self.expression(frame, node)!;
         HirElement.expr(self.hir.*.try_push_expr(tag, data, node.span)!)

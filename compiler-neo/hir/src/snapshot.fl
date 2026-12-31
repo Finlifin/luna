@@ -14,6 +14,7 @@ use ir.{
     HirPatRow,
     HirPatTag,
     HirTakeViewKind,
+    pat_has_resolved_target,
 }
 use luna_base.{
     DeclId,
@@ -487,7 +488,9 @@ fn valid_snapshot(f: *FileHir, replaced: Slice<usize>) -> bool {
             },
             .pattern(p) => {
                 let row? = f.pats.get(p.index()) else { return false; }
-                return false while link.cold.is_some() or packed_range(row.data) != link.children;
+                return false while link.cold.is_some();
+                return false while not pat_has_resolved_target(row.data)
+                    and packed_range(row.data) != link.children;
             },
             _ => {
                 let slot? = link.cold else { return false; }
