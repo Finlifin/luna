@@ -1,0 +1,136 @@
+use copper_surface.{Rect, Screen, cluster_end, width}
+use copper_ui.Theme;
+use std.prelude.*;
+
+struct Line {
+    text: String = String.new(),
+    pos: usize = 0usize,
+    kill: String = String.new(),
+}
+
+fn delimiter(text: str, at: usize) -> bool {
+    let (ch, _)? = builtin.text.decode_utf8_char(text, at.as(u64)) else { return false; }
+    ch.is_whitespace() or ch == '/' or ch == '.' or ch == '-' or ch == '_'
+}
+
+fn slice(text: str, a: usize, b: usize) -> &text str = text.slice(a.as(u64), b.as(u64)).unwrap();
+
+impl Line {
+    fn set(*self, value: String) {
+        self.pos.* = value.len();
+        self.text.* = value;
+    }
+
+    fn before(*self, word: bool) -> usize {
+        let text = self.text.as_str();
+        var prev = 0usize;
+        var start = 0usize;
+        var between = true;
+        var i = 0usize;
+        while i < self.pos.* {
+            let sep = delimiter(text, i);
+            if not sep and between {
+                start = i;
+            }
+            between = sep;
+            prev = i;
+            i = cluster_end(text, i);
+        }
+        if word { start } else { prev }
+    }
+
+    fn after(*self, word: bool) -> usize {
+        let text = self.text.as_str();
+        var i = self.pos.*;
+        return i while i >= text.len();
+        return cluster_end(text, i) while not word;
+        while i < text.len() and delimiter(text, i) {
+            i = cluster_end(text, i);
+        }
+        while i < text.len() and not delimiter(text, i) {
+            i = cluster_end(text, i);
+        }
+        if text.byte(i.as(u64)).unwrap_or(0u8) == 47u8 {
+            i += 1usize;
+        }
+        i
+    }
+
+    fn cut(*self, a: usize, b: usize, save: bool) {
+        return while a == b;
+        let text = self.text.as_str();
+        if save {
+            self.kill.* = String.from_str(slice(text, a, b));
+        }
+        let tail = String.from_str(slice(text, b, text.len()));
+        if self.text.truncate(a) {
+            self.text.push_str(tail.as_str());
+            self.pos.* = a;
+        }
+    }
+
+    fn insert(*self, value: str) {
+        return while value.is_empty();
+        let end = self.text.len();
+        let i = self.pos.*;
+        if i == end {
+            self.text.push_str(value);
+            self.pos.* = self.text.len();
+            return;
+        }
+        let tail = String.from_str(slice(self.text.as_str(), i, end));
+        if self.text.truncate(i) {
+            self.text.push_str(value);
+            self.pos.* = self.text.len();
+            self.text.push_str(tail.as_str());
+            -- Text inserted before a combining mark can create a new cluster.
+            let start = self.before(false);
+            self.pos.* = cluster_end(self.text.as_str(), start);
+        }
+    }
+
+    fn type_char(*self, ch: char) {
+        if self.pos.* == self.text.len() {
+            self.text.push_char(ch);
+            self.pos.* = self.text.len();
+            return;
+        }
+        var s = String.new();
+        s.push_char(ch);
+        self.insert(s.as_str());
+    }
+
+    fn paint(*self, screen: *Screen, row: Rect, theme: Theme, hint: str)
+    where
+        outcomes screen.paint_effect() and read(self) and read(hint)
+    {
+        return while row.is_empty();
+        let text = self.text.as_str();
+        let pos = self.pos.*;
+        let next = self.after(false);
+        let caret = if pos == next { " " } else { slice(text, pos, next) }
+        let cw = width(caret);
+        let space = row.w.saturating_sub(cw);
+        var offset = 0usize;
+        var w = width(slice(text, 0usize, pos));
+        while w > space and offset < pos {
+            let stop = cluster_end(text, offset);
+            w = w.saturating_sub(width(slice(text, offset, stop)));
+            offset = stop;
+        }
+        screen.text(row.x, row.y, w, slice(text, offset, pos), theme.base);
+        let x = row.x + w;
+        if not hint.is_empty() and pos == text.len() {
+            let stop = cluster_end(hint, 0usize);
+            screen.text(x, row.y, row.w - w, hint, theme.muted);
+            screen.text(x, row.y, row.w - w, slice(hint, 0usize, stop), theme.focus);
+            return;
+        }
+        if cw > row.w {
+            screen.text(row.x, row.y, 1usize, " ", theme.focus);
+            return;
+        }
+        screen.text(x, row.y, cw, caret, theme.focus);
+        screen.text(x + cw, row.y, row.w - w - cw, slice(text, next, text.len()), theme.base);
+    }
+}

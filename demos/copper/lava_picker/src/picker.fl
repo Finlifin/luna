@@ -1,0 +1,278 @@
+use catalog.{Item, LIMIT, SOURCE_LIMIT, absolute, children, collect, parent, read_text, sort}
+use keys;
+use orderless.{literal, score, smart}
+use quickfix;
+use std.prelude.*;
+use view;
+
+pub enum Choice {
+    stay,
+    cancel,
+    open(String, usize),
+    pick(usize),
+}
+
+enum Mode {
+    list,
+    files,
+    grep,
+    directory,
+    tree
+}
+
+derive Clone, Copy, Eq for Mode;
+
+struct Hit {
+    index: usize,
+    rank: usize = 0usize,
+}
+
+derive Clone, Copy for Hit;
+
+fn compare(a: *Hit, b: *Hit) -> Order {
+    if a.rank.* == b.rank.* { a.index.cmp(b.index) } else { b.rank.cmp(a.rank) }
+}
+
+const MAX_HITS: usize = 4096usize;
+
+pub struct Picker {
+    mode: Mode = .list,
+    title: String = String.new(),
+    root: String = String.new(),
+    home: String = String.new(),
+    text: String = String.new(),
+    warning: String = String.new(),
+    items: Vec<Item> = Vec<Item>.new(),
+    hits: Vec<Hit> = Vec<Hit>.new(),
+    fileset: Vec<Item> = Vec<Item>.new(),
+    scan: usize = 0usize,
+    cursor: usize = 0usize,
+    first: usize = 0usize,
+    rows: usize = 10usize,
+    list_x: usize = 0usize,
+    list_y: usize = 0usize,
+    list_w: usize = 0usize,
+    sort_key: char = 'n',
+    reverse: bool = false,
+    hidden: bool = false,
+    filtering: bool = false,
+    single: bool = false,
+    chord: ?char = null,
+    siblings: Vec<Item> = Vec<Item>.new(),
+    cached: ?usize = null,
+    preview: Vec<String> = Vec<String>.new(),
+    preview_first: usize = 0usize,
+    past: Vec<String> = Vec<String>.new(),
+    future: Vec<String> = Vec<String>.new(),
+}
+
+impl Picker {
+    pub spec fn update_effect(*self) -> MemoryEffect =
+        modify(self)
+            and kill(
+                self.text,
+                self.items,
+                self.hits,
+                self.preview,
+                self.siblings,
+                self.fileset,
+                self.root,
+                self.warning,
+                self.past,
+                self.future,
+                self.title,
+                self.home,
+            )
+            and io_effect();
+
+    pub fn new() -> Self = Picker { mode: .list }
+
+    pub fn selected(*self) -> ?usize = self.hits.get(self.cursor.*)?.index;
+    pub fn query(*self) -> &self str = self.text.as_str();
+    pub fn count(*self) -> usize = self.hits.len();
+
+    pub fn list(*self, title: str, items: Vec<String>)
+    where
+        outcomes self.update_effect() and read(title)
+    {
+        self.* = Picker { mode: .list, title: String.from_str(title) }
+        for i in 0usize..items.len() {
+            let raw = items[i].as_str();
+            if raw.split_once("\t") is (label, note)? do {
+                self.items.push(Item { label: String.from_str(label), annotation: String.from_str(note) });
+            } else {
+                self.items.push(Item { label: String.from_str(raw) });
+            }
+        }
+        self.refresh();
+    }
+
+    pub fn files(*self, root: str)
+    where
+        outcomes self.update_effect() and read(root)
+    {
+        self.* = Picker { mode: .files, title: String.from_str("Find Files"), root: absolute(root) }
+        self.items.* = self.workspace();
+        self.refresh();
+    }
+
+    pub fn grep(*self, root: str)
+    where
+        outcomes self.update_effect() and read(root)
+    {
+        self.* = Picker { mode: .grep, title: String.from_str("Live Grep"), root: absolute(root) }
+        self.fileset.* = self.workspace();
+    }
+
+    fn workspace(*self) -> Vec<Item> {
+        let result = collect(self.root.as_str())! {
+            _ => {
+                self.warning.* = String.from_str("Cannot read directory");
+                return Vec<Item>.new();
+            },
+        }
+        if result.len() == LIMIT {
+            self.warning.* = String.from_str("File limit reached");
+        }
+        result
+    }
+
+    pub fn directory(*self, root: str)
+    where
+        outcomes self.update_effect() and read(root)
+    {
+        self.* = Picker { mode: .directory, title: String.from_str("Dirvish") }
+        let path = absolute(root);
+        let is_file = std.fs.metadata(path.as_str()) match {
+            m! => m.is_file(),
+            error _ => false,
+        }
+        if is_file {
+            self.browse(parent(path.as_str()), path.as_str());
+        } else {
+            self.browse(path.as_str(), "");
+        }
+        self.home.* = String.from_str(self.root.as_str());
+    }
+
+    pub fn tree(*self, root: str)
+    where
+        outcomes self.update_effect() and read(root)
+    {
+        self.* = Picker { mode: .tree, title: String.from_str("Neo-tree") }
+        let path = absolute(root);
+        self.browse(path.as_str(), "");
+        self.home.* = path;
+    }
+
+    fn browse(*self, path: str, select: str) {
+        self.root.* = String.from_str(path);
+        self.text.clear();
+        self.warning.clear();
+        self.filtering.* = false;
+        self.items.* = children(path, self.hidden.*, false, 0usize, LIMIT)! {
+            _ => {
+                self.warning.* = String.from_str("Cannot read directory");
+                Vec<Item>.new()
+            },
+        }
+        if self.mode.* == Mode.directory {
+            if self.sort_key.* != 'n' or self.reverse.* {
+                sort(self.items, self.sort_key.*, self.reverse.*);
+            }
+            self.siblings.* = children(parent(path), self.hidden.*, false, 0usize, LIMIT)! {
+                _ => Vec<Item>.new(),
+            }
+        }
+        self.refresh();
+        if not select.is_empty() {
+            for i in 0usize..self.items.len() {
+                if self.items[i].path.equals_str(select) {
+                    self.cursor.* = i;
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn change_query(*self, text: str)
+    where
+        outcomes modify(self) and kill(self.text, self.hits, self.items) and read(text) and io_effect()
+    {
+        self.text.* = String.from_str(text);
+        self.refresh();
+    }
+
+    fn refresh(*self) {
+        self.cached.* = null;
+        self.cursor.* = 0usize;
+        self.first.* = 0usize;
+        self.hits.clear();
+        if self.mode.* == Mode.grep {
+            self.items.clear();
+            self.scan.* = 0usize;
+            return;
+        }
+        let q = String.from_str(self.text.as_str());
+        let query = q.as_str();
+        let sensitive = smart(query);
+        for i in 0usize..self.items.len() {
+            if query.is_empty() {
+                self.hits.push(Hit { index: i });
+                continue;
+            }
+            let rank? = score(self.items[i].label.as_str(), query, sensitive) else { continue; }
+            self.hits.push(Hit { index: i, rank: rank });
+        }
+        if not query.is_empty() and self.mode.* != Mode.tree {
+            self.hits.as_slice().sort_unstable_by(compare);
+        }
+    }
+
+    pub fn pending(*self) -> bool =
+        self.mode.* == Mode.grep and not self.text.is_empty() and self.scan.* < self.fileset.len() and self.hits.len() < MAX_HITS;
+
+    -- Work in bounded batches. A query change drops all older hits and
+    -- rewinds the scan so stale work cannot race the visible selection.
+    pub fn advance(*self)
+    where
+        outcomes modify(self) and kill(self.hits.buffer(), self.items.buffer()) and io_effect()
+    {
+        return while not self.pending();
+        let q = String.from_str(self.text.as_str());
+        let query = q.as_str();
+        let sensitive = smart(query);
+        var bytes = 0u64;
+        for _ in 0usize..32usize {
+            break while not self.pending() or bytes >= 262144u64;
+            let index = self.scan.*;
+            self.scan.* += 1usize;
+            let file = self.fileset.get_ref(index).unwrap();
+            continue while file.size.* > SOURCE_LIMIT.as(u64);
+            bytes += file.size.*;
+            let source = String.from_str(file.path.as_str());
+            let label = String.from_str(file.label.as_str());
+            let path = source.as_str();
+            let data = read_text(path, SOURCE_LIMIT)! {
+                _ => continue,
+            }
+            var line = 0usize;
+            for row in data.as_str().lines() {
+                if literal(row, query, sensitive).is_some() {
+                    let cut = row.floor_char_boundary(row.byte_length().min(512u64));
+                    let snippet = row.slice(0u64, cut).unwrap().trim();
+                    let text = std.fmt.format("{}:{}  {}", label.as_str(), line + 1usize, snippet);
+                    let snippet_at = text.len() - snippet.len();
+                    self.hits.push(Hit { index: self.items.len() });
+                    self.items.push(Item { label: text, path: String.from_str(path), line: line, snippet_at: snippet_at });
+                    break while self.hits.len() == MAX_HITS;
+                }
+                line += 1usize;
+            }
+        }
+    }
+}
+
+impl use keys.navigation;
+impl use quickfix.export_hits;
+impl use view.paint;

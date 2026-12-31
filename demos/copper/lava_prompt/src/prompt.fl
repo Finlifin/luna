@@ -1,0 +1,213 @@
+use completion.{Completions, argument, parent, submitted}
+use copper_input.{Event, Key}
+use copper_surface.{Rect, Screen}
+use copper_ui.Theme;
+use history.History;
+use line.Line;
+use std.prelude.*;
+
+pub enum Reply {
+    stay,
+    cancel,
+    submit(String)
+}
+
+pub struct Prompt {
+    prefix: char = ':',
+    input: Line = Line {},
+    ex: History = History {},
+    search: History = History {},
+    menu: Completions = Completions {},
+}
+
+impl Prompt {
+    pub fn new() -> Self = Self {}
+
+    pub spec fn update_effect(*self) -> MemoryEffect = modify(self) and kill(self.input, self.menu, self.ex, self.search) and io_effect();
+
+    pub fn start(*self, prefix: char, initial: str, commands: Vec<String>, root: str, .buffers: Vec<String> = Vec<String>.new())
+    where
+        outcomes self.update_effect() and read(initial, root)
+    {
+        self.prefix.* = prefix;
+        self.input.set(String.from_str(initial));
+        self.menu.* = Completions {
+            commands: commands,
+            buffers: buffers,
+            root: String.from_str(root),
+        }
+        self.reset();
+    }
+
+    pub fn value(*self) -> &self str
+    where
+        outcomes read(self) and system() = self.input.text.as_str();
+
+    fn history(*self) -> &self *History = if self.prefix.* == ':' { self.ex } else { self.search }
+
+    fn refresh(*self) {
+        if self.prefix.* == ':' {
+            self.menu.refresh(self.value());
+        }
+    }
+
+    fn reset(*self) {
+        self.history().cursor.* = null;
+        self.refresh();
+    }
+
+    fn recall(*self, older: bool) {
+        let next? = self.history().step(self.value(), older) else { return; }
+        self.input.set(next);
+        self.refresh();
+    }
+
+    fn extend_from_history(*self) {
+        let extra = String.from_str(self.history().hint(self.value()));
+        return while extra.is_empty();
+        self.input.insert(extra.as_str());
+        self.reset();
+    }
+
+    fn tab(*self) {
+        if self.menu.items.is_empty() {
+            if self.input.pos.* == self.input.text.len() {
+                self.extend_from_history();
+            }
+            return;
+        }
+        if self.menu.current() == self.value() and not argument(self.value()) {
+            self.menu.step(false);
+        }
+        var result = String.from_str(self.menu.current());
+        let is_verb = not self.value().contains(" ");
+        if is_verb and argument(result.as_str()) {
+            result.push_char(' ');
+        }
+        let refresh = result.ends_with("/") or result.ends_with(" ");
+        self.input.set(result);
+        self.history().cursor.* = null;
+        if refresh {
+            self.refresh();
+        } else {
+            self.menu.touched.* = true;
+        }
+    }
+
+    fn chosen(*self) -> String {
+        let text = self.value();
+        return String.from_str(text) while self.prefix.* != ':';
+        return submitted(self.menu.current()) while self.menu.touched.* and not self.menu.items.is_empty();
+        if text.split_once(" ") is (verb, arg)? do {
+            let auto = verb == "Telescope" or verb == "colorscheme" or verb == "colo" or verb == "buffer" or verb == "b";
+            return submitted(self.menu.current()) while auto and not arg.is_empty() and not self.menu.items.is_empty();
+        }
+        submitted(text)
+    }
+
+    fn accept(*self) -> Reply {
+        let text = self.chosen();
+        self.history().record(text.as_str());
+        Reply.submit(text)
+    }
+
+    fn edit(*self, e: Event) -> Reply {
+        let line = self.input;
+        let at = line.pos.*;
+        let end = line.text.len();
+        if self.prefix.* == ':' and (e.control('l') or e.alt and (e.key == .backspace or e.key == .delete)) {
+            if parent(self.value()) is text? do {
+                line.set(text);
+                self.reset();
+                return .stay;
+            }
+        }
+        when {
+            at == end and (e.control('e') or e.control('f') or e.key == .end or e.key == .right and not e.alt) => {
+                self.extend_from_history();
+                return .stay;
+            },
+            e.key == .home or e.control('a') => {
+                line.pos.* = 0usize;
+                return .stay;
+            },
+            e.key == .end or e.control('e') => {
+                line.pos.* = end;
+                return .stay;
+            },
+            e.key == .left or e.control('b') or e.meta_key('b') => {
+                line.pos.* = line.before(e.alt);
+                return .stay;
+            },
+            e.key == .right or e.control('f') or e.meta_key('f') => {
+                line.pos.* = line.after(e.alt);
+                return .stay;
+            },
+            e.control('d') and at == end => return .cancel,
+            e.control('k') => line.cut(at, end, true),
+            e.control('u') => line.cut(0usize, if at == 0usize { end } else { at }, true),
+            e.control('w') or ((e.key == .backspace or e.key == .delete) and e.alt) => line.cut(line.before(true), at, true),
+            e.control('y') => {
+                let text = String.from_str(line.kill.as_str());
+                line.insert(text.as_str());
+            },
+            e.key == .backspace or e.control('h') => line.cut(line.before(false), at, false),
+            e.key == .delete or e.control('d') or e.meta_key('d') => line.cut(at, line.after(e.alt), e.alt),
+            e.is_char(' ') and self.menu.touched.* and not self.value().contains(" ") => {
+                var chosen = String.from_str(self.menu.current());
+                chosen.push_char(' ');
+                line.set(chosen);
+            },
+            e.key == .text and not e.alt and not e.ctrl and not e.super_mod => {
+                if e.ch.as(u32) >= 32u32 {
+                    line.type_char(e.ch);
+                } else if e.pasted {
+                    line.type_char(' ');
+                }
+                if e.pasted {
+                    return .stay;
+                }
+            },
+            e.key == .paste_end => {},
+            else => return .stay,
+        }
+        self.reset();
+        Reply.stay
+    }
+
+    pub fn handle(*self, e: Event) -> Reply
+    where
+        outcomes self.update_effect()
+    {
+        when {
+            e.key == .escape or e.control('g') or e.control('c') => return .cancel,
+            e.key == .enter or e.control('j') or e.control('m') => return self.accept(),
+            e.key == .up or (e.meta_key('p') and self.menu.items.is_empty()) => self.recall(true),
+            e.key == .down or (e.meta_key('n') and self.menu.items.is_empty()) => self.recall(false),
+            (e.control('s') or e.control('r')) and self.prefix.* != ':' and self.value().is_empty() => self.recall(true),
+            e.control('p') or e.meta_key('p') or e.key == .wheel_up or (e.key == .tab and e.shift) => self.menu.step(true),
+            e.control('n') or e.meta_key('n') or e.key == .wheel_down => self.menu.step(false),
+            e.key == .tab => self.tab(),
+            else => return self.edit(e),
+        }
+        Reply.stay
+    }
+
+    pub fn draw(*self, screen: *Screen, rect: Rect, theme: Theme)
+    where
+        outcomes screen.paint_effect() and read(self)
+    {
+        return while rect.is_empty();
+        let y = rect.bottom() - 1usize;
+        self.menu.draw(screen, Rect.new(rect.x, rect.y, rect.w, rect.h - 1usize), theme);
+        screen.fill(Rect.new(rect.x, y, rect.w, 1usize), theme.base);
+        let prefix = self.prefix.* match {
+            '/' => "/",
+            '?' => "?",
+            _ => ":"
+        }
+        screen.text(rect.x, y, 1usize, prefix, theme.accent);
+        let hint = self.history().hint(self.value());
+        self.input.paint(screen, Rect.new(rect.x + 1usize, y, rect.w - 1usize, 1usize), theme, hint);
+    }
+}

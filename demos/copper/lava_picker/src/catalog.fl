@@ -1,0 +1,191 @@
+use std.io.Reader;
+use std.path.Path;
+use std.prelude.*;
+
+const LIMIT: usize = 32768usize;
+const SOURCE_LIMIT: usize = 1048576usize;
+
+struct Item {
+    label: String,
+    path: String = String.new(),
+    annotation: String = String.new(),
+    folder: bool = false,
+    marked: bool = false,
+    expanded: bool = false,
+    depth: usize = 0usize,
+    line: usize = 0usize,
+    snippet_at: usize = 0usize,
+    size: u64 = 0u64,
+}
+
+fn absolute(path: str) -> String {
+    let full = if Path.new(path).is_absolute() {
+        String.from_str(path)
+    } else {
+        let cwd = std.env.current_dir()! {
+            _ => return String.from_str(path),
+        }
+        cwd.join(path).into_string()
+    }
+    Path.new(full.as_str()).normalize().into_string()
+}
+
+fn parent(path: str) -> &path str {
+    let dir? = Path.new(path).parent() else { return "/"; }
+    dir.as_str()
+}
+
+fn badge(size: u64) -> String {
+    when {
+        size >= 1048576u64 => std.fmt.format("{} MiB", size / 1048576u64),
+        size >= 1024u64 => std.fmt.format("{} KiB", size / 1024u64),
+        else => std.fmt.format("{} B", size),
+    }
+}
+
+fn less(a: *Item, b: *Item) -> Order {
+    return Order.less while a.folder.* and not b.folder.*;
+    return Order.greater while not a.folder.* and b.folder.*;
+    a.label.cmp_ref(b.label)
+}
+
+fn ignored(name: str) -> bool = name.starts_with(".") or name == "target" or name == "node_modules" or name == "__pycache__" or name == "build-cache";
+
+-- Never follow directory symlinks or try to preview sockets or FIFOs.
+fn children(path: str, hidden: bool, recursive: bool, depth: usize, limit: usize) -> !std.io.IoErr Vec<Item> {
+    var entries = std.fs.open_read_dir(path)!;
+    var items = Vec<Item>.new();
+    while items.len() < limit {
+        let result? = entries.next_entry() else { break; }
+        let entry = result! {
+            _ => return error std.io.IoErr.Os(5i64),
+        }
+        let name = entry.file_name()! {
+            _ => continue,
+        }
+        continue while entry.is_symlink() or not hidden and name.starts_with(".");
+        continue while recursive and ignored(name);
+        let full = Path.new(path).join(name);
+        let info = std.fs.symlink_metadata(full.as_str())! {
+            _ => continue,
+        }
+        continue while not info.is_dir() and not info.is_file();
+        let size = info.len();
+        let summary = if info.is_dir() or recursive { String.new() } else { badge(size) }
+        items
+            .push(
+                Item {
+                    path: full.into_string(),
+                    label: String.from_str(name),
+                    folder: info.is_dir(),
+                    annotation: summary,
+                    depth: depth,
+                    size: size,
+                }
+            );
+    }
+    items.as_slice().sort_unstable_by(less);
+    items
+}
+
+fn collect(root: str) -> !std.io.IoErr Vec<Item> {
+    var queue = Vec<String>.new();
+    queue.push(String.from_str(root));
+    var items = Vec<Item>.new();
+    var i = 0usize;
+    while i < queue.len() and items.len() < LIMIT {
+        let dir = queue[i].as_str();
+        let entries = children(dir, false, true, 0usize, LIMIT - items.len())! {
+            err => {
+                if i == 0usize {
+                    return error err;
+                }
+                i += 1usize;
+                continue;
+            },
+        }
+        i += 1usize;
+        for row in 0usize..entries.len() {
+            let item = entries.get_ref(row).unwrap();
+            let name = item.path.as_str();
+            if item.folder.* {
+                if queue.len() < LIMIT {
+                    queue.push(String.from_str(name));
+                }
+                continue;
+            }
+            let rel = name.strip_prefix(root).unwrap_or(name);
+            items
+                .push(
+                    Item {
+                        label: String.from_str(rel.strip_prefix("/").unwrap_or(rel)),
+                        path: String.from_str(name),
+                        size: item.size.*,
+                    }
+                );
+        }
+    }
+    items
+}
+
+enum ReadErr {
+    Binary,
+    Unreadable
+}
+
+derive Clone, Copy, Eq for ReadErr;
+
+fn read_text(path: str, limit: usize) -> !ReadErr String {
+    let info = std.fs.symlink_metadata(path)! {
+        _ => return error ReadErr.Unreadable,
+    }
+    return error ReadErr.Unreadable while not info.is_file();
+    var file = std.fs.open(path)! {
+        _ => return error ReadErr.Unreadable,
+    }
+    var bytes = Vec<u8>.new();
+    let size = info.len().as(usize).min(limit);
+    while bytes.len() < size {
+        let n = file.read_into(bytes.ref, size - bytes.len())! {
+            _ => return error ReadErr.Unreadable,
+        }
+        break while n == 0usize;
+    }
+    return error ReadErr.Binary while bytes.contains(0u8);
+    if info.len().as(usize) > limit {
+        -- The read budget can end inside a multibyte scalar.
+        return String.from_utf8_vec_lossy(bytes);
+    }
+    String.from_utf8_vec(bytes)! {
+        _ => return error ReadErr.Binary,
+    }
+}
+
+fn size_cmp(a: *Item, b: *Item) -> Order {
+    return less(a, b) while a.folder.* or b.folder.* or a.size.* == b.size.*;
+    a.size.cmp(b.size)
+}
+
+fn suffix_cmp(a: *Item, b: *Item) -> Order {
+    return less(a, b) while a.folder.* or b.folder.*;
+    let left = Path.new(a.label.as_str()).extension().unwrap_or("");
+    let right = Path.new(b.label.as_str()).extension().unwrap_or("");
+    return less(a, b) while left == right;
+    left.ref.cmp(right.ref)
+}
+
+fn sort(items: *Vec<Item>, key: char, descending: bool) {
+    when {
+        key == 's' => items.as_slice().sort_unstable_by(size_cmp),
+        key == 'e' => items.as_slice().sort_unstable_by(suffix_cmp),
+        else => items.as_slice().sort_unstable_by(less),
+    }
+    if descending {
+        var split = 0usize;
+        while split < items.len() and items[split].folder.* {
+            split += 1usize;
+        }
+        items.as_slice().slice(0usize, split).unwrap().reverse();
+        items.as_slice().slice(split, items.len()).unwrap().reverse();
+    }
+}

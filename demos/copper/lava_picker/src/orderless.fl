@@ -1,0 +1,128 @@
+use std.prelude.*;
+
+-- Match contiguous UTF-8 bytes, folding ASCII only for smart-case. An
+-- identical non-ASCII byte sequence on each side preserves scalar boundaries.
+fn fold(b: u8, sensitive: bool) -> u8 = if not sensitive and b >= 65u8 and b <= 90u8 { b + 32u8 } else { b }
+
+fn smart(text: str) -> bool {
+    for b in text.bytes() {
+        return true while b >= 65u8 and b <= 90u8;
+    }
+    false
+}
+
+fn at(text: str, token: str, pos: u64, exact: bool) -> bool {
+    return false while text.byte_length() - pos < token.byte_length();
+    for i in 0u64..token.byte_length() {
+        return false while fold(text.byte(pos + i).unwrap(), exact) != token.byte(i).unwrap();
+    }
+    true
+}
+
+fn literal(text: str, token: str, exact: bool) -> ?u64 {
+    if exact {
+        return text.find(token);
+    }
+    return 0u64 while token.is_empty();
+    return null while token.byte_length() > text.byte_length();
+    let first = token.byte(0u64).unwrap();
+    for i in 0u64..=(text.byte_length() - token.byte_length()) {
+        return i while fold(text.byte(i).unwrap(), false) == first and at(text, token, i, false);
+    }
+    null
+}
+
+-- Score without allocating positions. Replaying on the visible page with
+-- a byte map uses exactly the same match and can project it onto clusters.
+fn range(marks: ?*Vec<bool>, start: u64, word: str, rank: usize) -> usize {
+    if marks is bits? do {
+        for i in start..(start + word.byte_length()) {
+            bits[i.as(usize)].* = true;
+        }
+    }
+    rank
+}
+
+fn subsequence(text: str, token: str, exact: bool, acronym: bool, marks: ?*Vec<bool>) -> bool {
+    var pos = 0u64;
+    var boundary = true;
+    for (at, ch) in text.char_indices() {
+        if not acronym or boundary {
+            let (expected, next)? = builtin.text.decode_utf8_char(token, pos) else { return false; }
+            if (if exact { ch } else { ch.to_ascii_lowercase() }) == expected {
+                pos = next;
+                if marks is bits? do {
+                    bits[at.as(usize)].* = true;
+                }
+                return true while pos == token.byte_length();
+            }
+        }
+        boundary = ch == '/' or ch == '-' or ch == '_' or ch == ' ' or ch == '.';
+    }
+    false
+}
+
+fn weight(text: str, token: str, exact: bool, marks: ?*Vec<bool>) -> ?usize {
+    if token.strip_prefix("!") is word? do {
+        return null while literal(text, word, exact).is_some();
+        return 0usize;
+    }
+    if token.strip_prefix("=") is word? do {
+        let start? = literal(text, word, exact) else { return null; }
+        return range(marks, start, word, 4000usize);
+    }
+    if token.strip_prefix("^") is word? do {
+        return range(marks, 0u64, word, 8000usize) while at(text, word, 0u64, exact);
+        let slash? = text.rfind("/") else { return null; }
+        return null while not at(text, word, slash + 1u64, exact);
+        return range(marks, slash + 1u64, word, 8000usize);
+    }
+    if token.strip_suffix("$") is word? do {
+        return null while word.byte_length() > text.byte_length();
+        let start = text.byte_length() - word.byte_length();
+        return null while not at(text, word, start, exact);
+        return range(marks, start, word, 8000usize);
+    }
+    if at(text, token, 0u64, exact) {
+        let rank = if text.byte_length() == token.byte_length() { 10000usize } else { 8000usize }
+        return range(marks, 0u64, token, rank);
+    }
+    return null while token.byte_length() > text.byte_length();
+    if subsequence(text, token, exact, true, null) {
+        if marks.is_some() {
+            let _ = subsequence(text, token, exact, true, marks);
+        }
+        return 6000usize;
+    }
+    if literal(text, token, exact) is start? do {
+        return range(marks, start, token, 4000usize);
+    }
+    return 2000usize while subsequence(text, token, exact, false, marks);
+    null
+}
+
+fn score(text: str, query: str, exact: bool) -> ?usize {
+    var total = 0usize;
+    for token in query.split_whitespace() {
+        total += weight(text, token, exact, null)?;
+    }
+    total
+}
+
+fn matches_at(text: str, query: str, grep: bool) -> Vec<bool> {
+    var bits = Vec<bool>.with_capacity(text.len());
+    for _ in 0usize..text.len() {
+        bits.push(false);
+    }
+    let exact = smart(query);
+    if grep {
+        if literal(text, query, exact) is pos? do {
+            let _ = range(bits.ref, pos, query, 0usize);
+        }
+    } else {
+        for token in query.split_whitespace() {
+            let _ = weight(text, token, exact, bits.ref);
+        }
+    }
+    bits
+}

@@ -1,0 +1,15 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.demos",
+    name: "lava_picker",
+    version: "0.1.0",
+    license: "MPL-2.0",
+    authors: ["Finlifin"],
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        copper_input: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/copper_input" },
+        copper_ui: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/copper_ui" },
+        copper_surface: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/copper_surface" },
+    },
+}

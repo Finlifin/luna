@@ -1,0 +1,136 @@
+use copper_input.{Event, keys}
+use copper_surface.{Rect, Screen}
+use copper_ui.Theme;
+use prompt.{Prompt, Reply}
+use std.prelude.*;
+
+fn catalog() -> Vec<String> {
+    var commands = Vec<String>.new();
+    commands.push(String.from_str("edit\tOpen a file"));
+    commands.push(String.from_str("write\tSave buffer"));
+    commands.push(String.from_str("colorscheme\tChoose a theme"));
+    commands.push(String.from_str("Telescope live_grep\tSearch text"));
+    commands.push(String.from_str("Telescope find_files\tSearch files"));
+    commands
+}
+
+fn type_keys(p: *Prompt, sequence: str) {
+    let events = keys(sequence);
+    for i in 0usize..events.len() {
+        let reply = p.handle(events.get(i).unwrap());
+        reply match {
+            .stay => {},
+            _ => std.panic.assert(false),
+        }
+    }
+}
+
+fn submit(p: *Prompt) -> String {
+    p.handle(Event { key: .enter }) match {
+        .submit(value) => value,
+        _ => String.from_str("did not submit"),
+    }
+}
+
+test ex_context_and_no_implicit_file_replacement {
+    var p = Prompt.new();
+    p.start(':', "", catalog(), ".");
+    type_keys(p.ref, "col<Tab>");
+    std.panic.assert_eq(p.value(), "colorscheme ");
+    type_keys(p.ref, "tok<Tab>");
+    std.panic.assert_eq(p.value(), "colorscheme tokyo-night");
+    p.start(':', "", catalog(), ".");
+    type_keys(p.ref, "Teles<Tab>liv");
+    std.panic.assert(submit(p.ref).equals_str("Telescope live_grep"));
+    p.start(':', "write /dev/nul", catalog(), ".");
+    std.panic.assert(submit(p.ref).equals_str("write /dev/nul"));
+}
+
+test directory_then_file {
+    var p = Prompt.new();
+    p.start(':', "ed", catalog(), "/");
+    type_keys(p.ref, "<Tab>de<Tab>nul<Tab>");
+    std.panic.assert_eq(p.value(), "edit dev/null");
+    std.panic.assert(submit(p.ref).equals_str("edit dev/null"));
+    p.start(':', "e /dev/nul", catalog(), "/tmp");
+    type_keys(p.ref, "<Tab>");
+    std.panic.assert_eq(p.value(), "e /dev/null");
+}
+
+test history_prefix_restore_cancel_and_search_recall {
+    var p = Prompt.new();
+    p.start(':', "edit one", catalog(), ".");
+    let _ = submit(p.ref);
+    p.start(':', "write two", catalog(), ".");
+    let _ = submit(p.ref);
+    p.start(':', "e", catalog(), ".");
+    type_keys(p.ref, "<Up>");
+    std.panic.assert_eq(p.value(), "edit one");
+    type_keys(p.ref, "<Down>");
+    std.panic.assert_eq(p.value(), "e");
+    let reply = p.handle(Event { key: .text, ctrl: true, ch: 'g' });
+    reply match {
+        .cancel => {},
+        _ => std.panic.assert(false),
+    }
+    p.start('/', "汉字", Vec<String>.new(), ".");
+    let _ = submit(p.ref);
+    p.start('?', "", Vec<String>.new(), ".");
+    type_keys(p.ref, "<C-r>");
+    std.panic.assert_eq(p.value(), "汉字");
+}
+
+test cluster_motion_kill_and_paste {
+    var p = Prompt.new();
+    p.start('/', "", Vec<String>.new(), ".");
+    type_keys(p.ref, "a界éb<Left><BS><C-b>+<C-e>");
+    std.panic.assert_eq(p.value(), "a+界b");
+    type_keys(p.ref, "<C-u>alpha beta<C-w>");
+    std.panic.assert_eq(p.value(), "alpha ");
+    type_keys(p.ref, "<C-y><M-b><C-k>X");
+    std.panic.assert_eq(p.value(), "alpha X");
+    let _ = p.handle(Event { key: .text, ch: '\n', pasted: true });
+    let _ = p.handle(Event { key: .paste_end });
+    std.panic.assert_eq(p.value(), "alpha X ");
+}
+
+test themed_suggestions_and_narrow_repaint {
+    var p = Prompt.new();
+    p.start(':', "ed", catalog(), ".");
+    let theme = Theme.dark();
+    let screen = Screen.new(40usize, 6usize, theme.base);
+    p.draw(screen.ref, Rect.new(0usize, 0usize, 40usize, 6usize), theme);
+    let frame = screen.plain();
+    std.panic.assert(frame.contains(":ed"));
+    std.panic.assert(frame.contains("Open a file"));
+    p.start('?', "wide界", Vec<String>.new(), ".");
+    p.draw(screen.ref, Rect.new(0usize, 0usize, 0usize, 0usize), theme);
+    p.draw(screen.ref, Rect.new(0usize, 0usize, 1usize, 1usize), theme);
+    std.panic.assert(screen.plain().starts_with("?"));
+}
+
+test directory_up_and_history_hint {
+    var p = Prompt.new();
+    p.start(':', "edit /dev/nul", catalog(), ".");
+    type_keys(p.ref, "<C-l>");
+    std.panic.assert_eq(p.value(), "edit /dev/");
+    type_keys(p.ref, "<M-BackSpace>");
+    std.panic.assert_eq(p.value(), "edit /");
+    type_keys(p.ref, "<C-l>");
+    std.panic.assert_eq(p.value(), "edit /");
+    p.start('/', "copper", Vec<String>.new(), ".");
+    let _ = submit(p.ref);
+    p.start('?', "co", Vec<String>.new(), ".");
+    type_keys(p.ref, "<Right>");
+    std.panic.assert_eq(p.value(), "copper");
+}
+
+test select_annotated_command {
+    var p = Prompt.new();
+    p.start(':', "Telescope ", catalog(), ".");
+    type_keys(p.ref, "<C-p>");
+    std.panic.assert(submit(p.ref).equals_str("Telescope live_grep"));
+    p.start(':', "Telescope ", catalog(), ".");
+    type_keys(p.ref, "<Tab>");
+    std.panic.assert_eq(p.value(), "Telescope find_files");
+}

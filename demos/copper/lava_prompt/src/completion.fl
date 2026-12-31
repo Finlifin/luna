@@ -1,0 +1,270 @@
+use copper_surface.{Rect, Screen, width}
+use copper_ui.{Theme, VirtualWindow}
+use std.path.Path;
+use std.prelude.*;
+
+struct Item {
+    value: String,
+    badge: String,
+    rank: usize,
+}
+
+fn score(label: str, needle: str) -> ?usize {
+    return 0usize while needle.is_empty() or label == needle;
+    if label.len() >= needle.len() {
+        let head = label.slice(0u64, needle.byte_length()).unwrap_or("");
+        return 1usize while head.eq_ignore_ascii_case(needle);
+    }
+    var skip = 0usize;
+    var at = 0u64;
+    for ch in needle.chars() {
+        while true {
+            let (c, next)? = builtin.text.decode_utf8_char(label, at) else { return null; }
+            at = next;
+            break while c.to_ascii_lowercase() == ch.to_ascii_lowercase();
+            skip += 1usize;
+        }
+    }
+    2usize + skip
+}
+
+fn less(a: *Item, b: *Item) -> Order {
+    return Order.less while a.rank.* < b.rank.*;
+    return Order.greater while a.rank.* > b.rank.*;
+    a.value.cmp_ref(b.value)
+}
+
+fn file_verb(verb: str) -> bool =
+    verb match {
+        "e" or "edit" or "w" or "write" or "wq" or "sp" or "split" or "vs" or "vsp" or "vsplit" or "tabnew" or "tabe" or "Dirvish" => true,
+        _ => false,
+    }
+
+fn argument(verb: str) -> bool =
+    verb match {
+        "w" or "write" or "wq" => false,
+        "buffer" or "b" or "colorscheme" or "colo" or "Telescope" or "wincmd" or "help" or "h" or "Info" or "terminal" or "term" => true,
+        _ => file_verb(verb),
+    }
+
+fn parent(input: str) -> ?String {
+    let (verb, arg) = input.split_once(" ")?;
+    return null while not file_verb(verb.strip_suffix("!").unwrap_or(verb));
+    let trimmed = arg.strip_suffix("/").unwrap_or(arg);
+    let end = trimmed.rfind("/") match {
+        pos? => pos + 1u64,
+        null => if arg.starts_with("/") { 1u64 } else { 0u64 },
+    }
+    String.from_str(input.slice(0u64, verb.byte_length() + 1u64 + end).unwrap())
+}
+
+fn expand(path: str) -> String {
+    return String.from_str(path) while not (path == "~" or path.starts_with("~/"));
+    let home = std.env.env_var("HOME")! {
+        _ => return String.from_str(path),
+    }
+    var full = home;
+    full.push_str(path.strip_prefix("~").unwrap());
+    full
+}
+
+fn submitted(value: str) -> String {
+    let (name, arg)? = value.split_once(" ") else { return String.from_str(value); }
+    let verb = name.strip_suffix("!").unwrap_or(name);
+    return String.from_str(value) while not file_verb(verb) or not arg.starts_with("~");
+    let path = expand(arg);
+    std.fmt.format("{} {}", name, path.as_str())
+}
+
+struct Files {
+    dir: String = String.new(),
+    entries: Vec<String> = Vec<String>.new(),
+}
+
+impl Files {
+    fn load(*self, dir: str) -> ![std.io.IoErr, std.mem.AllocErr] void {
+        return while self.dir.equals_str(dir);
+        var scan = std.fs.open_read_dir(dir)!;
+        self.entries.clear();
+        self.dir.clear();
+        while self.entries.len() < 32768usize {
+            let next? = scan.next_entry() else { break; }
+            let entry = next!;
+            let name = entry.file_name()! {
+                _ => continue,
+            }
+            continue while name == "." or name == ".." or name.contains("\n") or name.contains("\r") or name.contains("\t");
+            var label = String.from_str(name);
+            if entry.is_dir() {
+                label.push_char('/');
+            }
+            self.entries.push(label);
+        }
+        self.dir.* = String.from_str(dir);
+    }
+}
+
+struct Completions {
+    commands: Vec<String> = Vec<String>.new(),
+    buffers: Vec<String> = Vec<String>.new(),
+    root: String = String.new(),
+    files: Files = Files {},
+    items: Vec<Item> = Vec<Item>.new(),
+    index: usize = 0usize,
+    touched: bool = false,
+    unavailable: bool = false,
+}
+
+impl Completions {
+    fn offer(*self, prefix: str, label: str, badge: str, query: str) {
+        let rank? = score(label, query) else { return; }
+        var full = String.from_str(prefix);
+        full.push_str(label);
+        self.items.push(Item { value: full, badge: String.from_str(badge), rank: rank });
+    }
+
+    fn names(*self, prefix: str, query: str, options: str, badge: str) {
+        for name in options.split(" ") {
+            self.offer(prefix, name, badge, query);
+        }
+    }
+
+    fn paths(*self, prefix: str, arg: str) {
+        let after = arg.rfind("/") match {
+            p? => p + 1u64,
+            null => 0u64,
+        }
+        let dir = arg.slice(0u64, after).unwrap();
+        let query = arg.slice(after, arg.byte_length()).unwrap();
+        let full = expand(dir);
+        let root = Path.new(self.root.as_str()).join(full.as_str());
+        self.files.load(root.as_str())! {
+            _ => {
+                self.unavailable.* = true;
+                return;
+            },
+        }
+        var lead = String.from_str(prefix);
+        lead.push_str(dir);
+        for i in 0usize..self.files.entries.len() {
+            let name = self.files.entries[i].as_str();
+            continue while name.starts_with(".") and not query.starts_with(".");
+            let badge = if name.ends_with("/") { "dir" } else { "file" }
+            self.offer(lead.as_str(), name, badge, query);
+        }
+    }
+
+    fn collect(*self, input: str) {
+        let (raw, arg)? = input.split_once(" ") else {
+            self.verbs("", input);
+            return;
+        }
+        let lead = input.slice(0u64, raw.byte_length() + 1u64).unwrap();
+        let name = raw.strip_suffix("!").unwrap_or(raw);
+        if file_verb(name) {
+            self.paths(lead, arg);
+            return;
+        }
+        name match {
+            "colorscheme"
+            or "colo" => self.names(lead, arg, "catppuccin-mocha tokyo-night rose-pine kanagawa nord gruvbox-dark one-dark solarized-light", "theme"),
+            "help" or "h" or "Info" => self.verbs(lead, arg),
+            "b" or "buffer" => {
+                for i in 0usize..self.buffers.len() {
+                    self.offer(lead, self.buffers[i].as_str(), "buffer", arg);
+                }
+            },
+            _ => {
+                -- Read actual registered subcommands, including user-defined
+                -- command families, so disabled commands never reappear.
+                for i in 0usize..self.commands.len() {
+                    let row = self.commands[i].as_str();
+                    let (label, badge) = row.split_once("\t").unwrap_or((row, ""));
+                    let option? = label.strip_prefix(lead) else { continue; }
+                    self.offer(lead, option, badge, arg);
+                }
+            },
+        }
+    }
+
+    fn verbs(*self, prefix: str, query: str) {
+        for i in 0usize..self.commands.len() {
+            let row = self.commands[i].as_str();
+            let (label, badge) = row.split_once("\t").unwrap_or((row, ""));
+            if not prefix.is_empty() {
+                self.offer(prefix, label, badge, query);
+                continue;
+            }
+            if label.split_once(" ") is (family, _)? do {
+                var duplicate = false;
+                for j in 0usize..self.items.len() {
+                    if self.items[j].value.equals_str(family) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if not duplicate {
+                    self.offer("", family, "commands", query);
+                }
+            } else {
+                self.offer(prefix, label, badge, query);
+            }
+        }
+    }
+
+    fn refresh(*self, input: str) {
+        self.touched.* = false;
+        self.index.* = 0usize;
+        self.unavailable.* = false;
+        self.items.clear();
+        self.collect(input);
+        self.items.as_slice().sort_unstable_by(less);
+    }
+
+    fn step(*self, older: bool) {
+        let n = self.items.len();
+        return while n == 0usize;
+        self.index.* = (self.index.* + (if older { n - 1usize } else { 1usize })) % n;
+        self.touched.* = true;
+    }
+
+    fn current(*self) -> &self str {
+        let item? = self.items.get_ref(self.index.*) else { return ""; }
+        item.value.as_str()
+    }
+
+    fn draw(*self, screen: *Screen, rect: Rect, theme: Theme)
+    where
+        outcomes screen.paint_effect() and read(self)
+    {
+        return while rect.is_empty();
+        if self.unavailable.* {
+            screen.fill(Rect.new(rect.x, rect.bottom() - 1usize, rect.w, 1usize), theme.base);
+            screen.text(rect.x, rect.bottom() - 1usize, rect.w, "  Cannot list directory", theme.muted);
+            return;
+        }
+        let n = self.items.len();
+        let rows = n.min(rect.h).min(7usize);
+        var view = VirtualWindow.new(n, rows, 0usize);
+        view.reveal(self.index.*);
+        let top = rect.bottom() - rows;
+        for i in view.first..view.end() {
+            let selected = i == self.index.*;
+            let style = if selected { theme.focus } else { theme.base }
+            let y = top + (i - view.first);
+            let item = self.items.get_ref(i).unwrap();
+            screen.fill(Rect.new(rect.x, y, rect.w, 1usize), style);
+            if selected {
+                screen.text(rect.x, y, 1usize, "›", style);
+            }
+            let badge = item.badge.as_str();
+            let w = width(badge);
+            let show = w > 0usize and rect.w > w + 6usize + width(item.value.as_str());
+            let limit = rect.w.saturating_sub(if show { w + 4usize } else { 2usize });
+            screen.text(rect.x + 2usize, y, limit, item.value.as_str(), style);
+            if show {
+                screen.text(rect.right() - w - 1usize, y, w, badge, if selected { style } else { theme.muted });
+            }
+        }
+    }
+}
