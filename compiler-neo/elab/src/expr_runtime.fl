@@ -119,6 +119,158 @@ impl RuntimeScope {
         }
         null
     }
+
+    fn field_origin(
+        *self,
+        fc: *Fcu,
+        input: UnitInput,
+        name: SymId,
+        field_name: SymId,
+    ) -> !ElabErr ?TermId {
+        var i = self.end.*;
+        while i > self.start.* {
+            i -= 1usize;
+            let slot = self.slots.*.get(i).ok_or(ElabErr.InvalidType)!;
+            let entry = self.body.*.locals_slice()[slot.index()].*;
+            continue while entry.name != name;
+            if entry.is_env_param or entry.is_comptime {
+                return null;
+            }
+            return error ElabErr.InvalidType while entry.is_mutable
+                or self.atoms.*.len() > u16.MAX.as(usize);
+
+            let pool = fc.pool;
+            let tag = pool.tag_of(entry.ty.core);
+            var field_idx: ?u32 = null;
+            var carrier: ?TypeRef = null;
+
+            if tag == RawTermTag.record {
+                let count = pool.extra_word(entry.ty.core, 0usize).unwrap().as(usize);
+                for k in 0usize..count {
+                    continue while pool.extra_word(entry.ty.core, k * 2usize + 1usize) != field_name.raw_u32();
+                    let ft = TermId.from_raw(pool.extra_word(entry.ty.core, k * 2usize + 2usize).unwrap()).unwrap();
+                    field_idx = k.as(u32);
+                    carrier = TypeRef.with_env(ft, entry.ty.env);
+                    break;
+                }
+            } else if tag == RawTermTag.nominal or tag == RawTermTag.nominal_nullary {
+                let decl_raw = if tag == RawTermTag.nominal_nullary {
+                    pool.data_of(entry.ty.core)
+                } else {
+                    pool.extra_word(entry.ty.core, 0usize).unwrap()
+                }
+                if DeclId.new(decl_raw) is decl? do {
+                    var args = Vec<TypeRef>.new();
+                    if tag == RawTermTag.nominal {
+                        let argc = pool.extra_word(entry.ty.core, 1usize).unwrap().as(usize);
+                        for k in 0usize..argc {
+                            let arg = TermId.from_raw(pool.extra_word(entry.ty.core, 2usize + k).unwrap()).unwrap();
+                            args.push(TypeRef.with_env(arg, entry.ty.env));
+                        }
+                    }
+                    var raw_ty: ?TermId = null;
+                    if input.for_decl(decl) is decl_input? do {
+                        if decl_input.owner(decl) is owner? do {
+                            if owner.item_tag == .struct_def {
+                                let root = decl_input.hir.node(owner.node).unwrap();
+                                var idx = 0usize;
+                                for k in 0usize..root.children.len_usize() {
+                                    let edge = decl_input.hir.child(owner.node, k).unwrap();
+                                    let fnode = decl_input.hir.node(edge).unwrap();
+                                    continue while not (fnode.element matches .clause(.field));
+                                    if fnode.name == field_name {
+                                        field_idx = idx.as(u32);
+                                        raw_ty = if fc.field_type(decl, idx) is pub_ty? do {
+                                            pub_ty
+                                        } else {
+                                            var binder = sigs.Binder.open(fc, decl_input, decl)!;
+                                            binder.resolve(binder.child(edge, 0usize)!)!
+                                        }
+                                        break;
+                                    }
+                                    idx += 1usize;
+                                }
+                            }
+                        }
+                    } else {
+                        if fc.metadata(decl) is meta! do {
+                            if meta.is_struct {
+                                let generated = fc.decls.generated_names(decl);
+                                for idx in 0usize..meta.fields.len_usize() {
+                                    let fname: ?SymId = if generated is names? do {
+                                        if pool.extra_word(names, idx + 3usize) is raw? do {
+                                            if TermId.from_raw(raw) is sym? do {
+                                                SymId.new(pool.data_of(sym))
+                                            } else {
+                                                null
+                                            }
+                                        } else {
+                                            null
+                                        }
+                                    } else {
+                                        fc.field_name(decl, idx)
+                                    }
+                                    continue while fname != field_name;
+                                    field_idx = idx.as(u32);
+                                    raw_ty = fc.field_type(decl, idx);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if raw_ty is ft? do {
+                        carrier = pool.try_instantiate(TypeRef.with_env(ft, entry.ty.env), args.as_slice())! {
+                            _ => return error ElabErr.InvalidType,
+                        }
+                    }
+                }
+            }
+
+            let idx? = field_idx else { return null; }
+            let field_carrier? = carrier else { return null; }
+            let hole = pool.runtime_hole(self.atoms.*.len().as(u16));
+            let atom = RuntimeAtom {
+                kind: .field_proj,
+                payload_a: slot.raw_u32(),
+                payload_b: idx,
+            }
+            self.atoms.*.push(atom);
+            self.carriers.push(field_carrier);
+            return hole;
+        }
+        null
+    }
+}
+
+fn strip_ref_deref(hir: *luna_hir.FileHir, start: HirNodeId) -> Tuple<HirNodeId, bool> {
+    var cur = start;
+    var peeled_refer_deref = false;
+    while true {
+        let node? = hir.node(cur) else { break; }
+        let .expr(e) = node.element else { break; }
+        let tag? = hir.expr_tag(e) else { break; }
+        if (tag == .refer or tag == .deref) and node.children.len() == 1u32 {
+            let child? = hir.child(cur, 0usize) else { break; }
+            let cnode? = hir.node(child) else { break; }
+            if cnode.element is .expr(ce) do {
+                let ctag = hir.expr_tag(ce);
+                if
+                    ((tag == .refer and ctag == .deref) or (tag == .deref and ctag == .refer))
+                        and cnode.children.len() == 1u32
+                {
+                    if hir.child(child, 0usize) is inner? do {
+                        if tag == .refer {
+                            peeled_refer_deref = true;
+                        }
+                        cur = inner;
+                        continue;
+                    }
+                }
+            }
+        }
+        break;
+    }
+    (cur, peeled_refer_deref)
 }
 
 struct Clauses {
@@ -330,13 +482,18 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let inner = if lifted { TermId.from_raw(fc.pool.data_of(formal)).unwrap() } else { formal }
 
         let any_carrier = lifted and inner == TermId.ty_any;
+        let (effective_source, peeled_refer_deref) = if defaulted {
+            (source, false)
+        } else {
+            strip_ref_deref(self.input.hir.*, source)
+        }
         if not defaulted {
-            let n = self.node(source);
-            let form = self.kind(source);
+            let n = self.node(effective_source);
+            let form = self.kind(effective_source);
             let owner_id = if form == .refer or form == .projection {
                 self.child(n, 0usize)!
             } else {
-                source
+                effective_source
             }
             let owner = self.node(owner_id);
 
@@ -393,6 +550,9 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         _ => read,
                     }
                     let actual = self.value_type(value);
+                    if peeled_refer_deref {
+                        return error ElabErr.InvalidCall while fc.pool.tag_of(actual.core) != RawTermTag.pointer;
+                    }
                     if not any_carrier {
                         self.check_carrier(inner, actual, clauses, domain.env)!;
                     }
@@ -440,18 +600,21 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let core = if defaulted {
             sigs.resolve_type(fc, input, decl, source)!
         } else {
-            self.type_at(source)!
+            self.type_at(effective_source)!
         }
 
         -- A quoted impl parameter keeps its declared carrier across
         -- specialization. An address origin's carrier is a pointer to
         -- storage while a value origin carries the stored type itself.
-        if not defaulted and self.kind(source) == .resolved_clause_param {
+        if not defaulted and self.kind(effective_source) == .resolved_clause_param {
             let global = fc.pool.tag_of(core).is_runtime_global();
             let tag = fc.pool.tag_of(core);
             return error ElabErr.InvalidType while not global
                 and not (tag matches .bound or .bound_large or .hole);
-            let value = self.check(source, null)!;
+            let value = self.check(effective_source, null)!;
+            if peeled_refer_deref {
+                return error ElabErr.InvalidCall while fc.pool.tag_of(self.value_type(value).core) != RawTermTag.pointer;
+            }
             if not any_carrier {
                 self.check_carrier(inner, self.value_type(value), clauses, domain.env)!;
             }
@@ -717,6 +880,37 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             _ => return error ElabErr.InvalidCall,
         }
         return error ElabErr.InvalidCall while local.index() >= body.locals_slice().len();
+        if a.kind matches .local_slot or .field_proj {
+            var in_scope = body.locals_slice()[local.index()].is_param.*;
+            if not in_scope {
+                for si in 0usize..self.unit.*.slots.len() {
+                    if self.unit.*.slots.get(si) == local {
+                        in_scope = true;
+                        break;
+                    }
+                }
+            }
+            if not in_scope {
+                for fi in 0usize..self.frames.len() {
+                    let frame = self.frames.get_ref(fi).unwrap();
+                    for ci in 0usize..frame.captures.len() {
+                        if frame.captures.get(ci) == local {
+                            in_scope = true;
+                            break;
+                        }
+                    }
+                    break while in_scope;
+                }
+            }
+            if not in_scope {
+                return error self
+                    .reject(
+                        .InvalidCall,
+                        luna_base.diag_codes.E2202,
+                        "runtime-dependent anchor is no longer in scope",
+                    );
+            }
+        }
         let read = self.unit.*.body.local_read(local, .span = n.span)! {
             _ => return error ElabErr.InvalidCall,
         }
@@ -821,14 +1015,15 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     -- Probe the independently known carrier type of an explicit `quote` argument
     -- without emitting `BodyIr` or mutating `RuntimeDelivery` (Proposal 0016 §4).
     fn probe_explicit_quote_carrier(*self, source: HirNodeId) -> ?TypeRef {
-        let n = self.node(source);
-        let form = self.kind(source);
+        let (effective_source, _) = strip_ref_deref(self.input.hir.*, source);
+        let n = self.node(effective_source);
+        let form = self.kind(effective_source);
         let owner_id = if form == .refer or form == .projection {
             self.child(n, 0usize)! {
                 _ => return null,
             }
         } else {
-            source
+            effective_source
         }
         let owner = self.node(owner_id);
         let selected = self.kind(owner_id) matches .resolved_def or .projection;
@@ -860,7 +1055,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 };
             }
         }
-        if self.kind(source) == .resolved_clause_param {
+        if self.kind(effective_source) == .resolved_clause_param {
             if n.name is key? do {
                 var cur =
                     sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)! {
@@ -872,7 +1067,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 return TypeRef.pure_core(dom);
             }
         }
-        let core = self.type_at(source)! {
+        let core = self.type_at(effective_source)! {
             _ => return null,
         }
         var b = sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)! {

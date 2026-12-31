@@ -219,6 +219,9 @@ where
     outcomes modify(fc) and kill(fc.pool.bindings_view()) and io_effect(),
 {
     return false while proven_scalar(fc.pool, ty.core, ptc);
+    return true while not scalar_carrier(fc.pool, ty.core)
+        and ty.has_runtime_env()
+        and not element_origins.env_all_global_singletons(fc.pool, ty.env);
     -- A projected or computed type can specialize to an aggregate with
     -- external dependencies. Keep the formal root while its representation
     -- is opaque. An empty origin set cannot prove separation at a call.
@@ -1285,6 +1288,48 @@ impl Analysis {
         false
     }
 
+    fn seed_runtime_env_origins(*self, graph: *DependencyGraph, id: ExprId) -> !VerifyErr bool {
+        let body = self.body.*;
+        let ty? = body.ty_of(id) else { return false; }
+        return false while not ty.has_runtime_env();
+        let pool = self.fc.*.pool;
+        var seeded = false;
+        for ai in 0usize..pool.env_len(ty.env) {
+            let atom? = pool.env_atom(ty.env, ai) else { continue; }
+            continue while atom.is_global();
+            atom.kind match {
+                .local_slot => {
+                    let local = LocalIdx.new(atom.payload_a).ok_or(VerifyErr.CfgMalformed)!;
+                    return error VerifyErr.CfgMalformed while local.index() >= body.locals_slice().len();
+                    if atom.payload_b == 1u32 {
+                        graph.depend(.register(id), Place { root: .stack, ordinal: local.raw_u32() });
+                        seeded = true;
+                    } else if graph.has_origin(.local(local)) {
+                        graph.transfer(.local(local), .register(id), id, .pack = true)!;
+                        seeded = true;
+                    } else if not body.locals_slice()[local.index()].is_param.* {
+                        graph.depend(.register(id), Place { root: .stack, ordinal: local.raw_u32() });
+                        seeded = true;
+                    }
+                },
+                .field_proj => {
+                    let local = LocalIdx.new(atom.payload_a).ok_or(VerifyErr.CfgMalformed)!;
+                    return error VerifyErr.CfgMalformed while local.index() >= body.locals_slice().len();
+                    let base = Place.local(body, local)!;
+                    if base.private_storage() {
+                        graph.depend(.register(id), base.project(atom.payload_b, id)!);
+                        seeded = true;
+                    } else if graph.has_origin(.local(local)) {
+                        graph.transfer(.local(local), .register(id), id, .pack = true)!;
+                        seeded = true;
+                    }
+                },
+                _ => {},
+            }
+        }
+        seeded
+    }
+
     fn aggregate(
         *self,
         graph: *DependencyGraph,
@@ -1315,6 +1360,10 @@ impl Analysis {
             {
                 all_isolated = false;
             }
+        }
+        let seeded = self.seed_runtime_env_origins(graph, id)!;
+        if seeded {
+            all_isolated = false;
         }
         if all_isolated {
             self.isolated_exprs.set(id.index(), true);
@@ -1415,18 +1464,20 @@ impl Analysis {
             or .bit_window
             or .bit_assign
             or .bit_update => {
+                let seeded = op == RawOp.variant_unit and self.seed_runtime_env_origins(graph, id)!;
                 if
-                    (op
-                        matches .unit
-                        or .optional_absent
-                        or .variant_unit
-                        or .lit_bool
-                        or .lit_char
-                        or .lit_f16
-                        or .lit_bf16
-                        or .lit_f32
-                        or .lit_f64)
-                        or ((op matches .lit_i64 or .lit_u64) and body.data_slice()[idx].* == 0u64)
+                    not seeded
+                        and ((op
+                            matches .unit
+                            or .optional_absent
+                            or .variant_unit
+                            or .lit_bool
+                            or .lit_char
+                            or .lit_f16
+                            or .lit_bf16
+                            or .lit_f32
+                            or .lit_f64)
+                            or ((op matches .lit_i64 or .lit_u64) and body.data_slice()[idx].* == 0u64))
                 {
                     self.isolated_exprs.set(idx, true);
                 }
@@ -1810,10 +1861,11 @@ impl Analysis {
             .control_flow(.leave { value: x?, ... }) => {
                 let edges = cfg.outgoing(id);
                 return error VerifyErr.CfgMalformed while edges.len() != 1usize;
+                let dst = edges[0usize].to.*;
+                graph.transfer(.register(x), .register(dst), id)!;
                 if self.enforce_error_reach.* {
-                    self.copy_error_origins(.register(x), .register(edges[0usize].to.*));
+                    self.copy_error_origins(.register(x), .register(dst));
                 }
-                graph.transfer(.register(x), .register(edges[0usize].to.*), id)!;
             },
 
             .error_op(.handle { value, before, after, handlers, ... }) => {
@@ -2784,7 +2836,7 @@ impl Analysis {
                 if f.action == .separated {
                     -- Check cheap disjointness and declared obligation relations first
                     -- before walking nominal layouts, drop traits, and buffer ownership.
-                    continue while self.output.resources.separated(p, t, .fc = self.fc.*);
+                    continue while self.output.resources.separated(p, t, .fc = self.fc.*, .body = self.body.*);
                     let formal = if p.indirect == 0u32 { f.place } else { f.target }
                     let direct_capture =
                         formal.root == .param and formal.depth == 0u32 and formal.projection.is_none()

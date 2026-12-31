@@ -638,6 +638,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
     fn block_body(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
         let mark = self.unit.*.slots.len();
+        let local_mark = self.unit.*.body.body.locals_slice().len();
         let overlay = self.unit.*.overlay.checkpoint();
         var statements = Vec<ExprId>.new();
         var result: ?ExprId = null;
@@ -712,6 +713,21 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         if failed is err? do {
             return error err;
+        }
+
+        if out.has_runtime_env() {
+            for i in 0usize..fc.pool.env_len(out.env) {
+                let atom? = fc.pool.env_atom(out.env, i) else { continue; }
+                continue while not (atom.kind matches .local_slot or .field_proj);
+                if atom.payload_a.as(usize) >= local_mark {
+                    return error self
+                        .reject(
+                            .InvalidType,
+                            luna_base.diag_codes.E2202,
+                            "runtime-dependent value cannot escape the scope of its anchor",
+                        );
+                }
+            }
         }
 
         let block = self.unit.*.body.block(statements.as_slice(), result, out, .span = n.span)! {

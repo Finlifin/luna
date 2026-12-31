@@ -967,6 +967,21 @@ impl:types Binder {
                         return hole;
                     }
                 }
+            } else if ty == .projection {
+                if node.name is field_name? do {
+                    let base_id = self.child(id, 0usize)!;
+                    let base_node = input.hir.node(base_id).unwrap();
+                    if base_node.element is .expr(be) do {
+                        let base_tag = input.hir.expr_tag(be).unwrap();
+                        if base_tag matches .resolved_local or .resolved_param or .path {
+                            if base_node.name is key? do {
+                                if scope.field_origin(self.fc.*, input, key, field_name)! is hole? do {
+                                    return hole;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -985,6 +1000,10 @@ impl:types Binder {
                 let .expr(expr) = row.element else { return error ElabErr.InvalidType; }
                 let kind = self.input.*.hir.expr_tag(expr).unwrap();
 
+                if kind == .deref and row.children.len() == 1u32 {
+                    return self.resolve(self.child(base, 0usize)!);
+                }
+
                 if kind matches .resolved_local or .resolved_param or .path {
                     if self.runtime_scope.* is live? do {
                         let name = row.name.ok_or(ElabErr.InvalidType)!;
@@ -1001,6 +1020,15 @@ impl:types Binder {
                     or .path
                     or .projection);
                 self.address(base)
+            },
+
+            .deref => {
+                let base = self.child(id, 0usize)!;
+                let row = self.input.*.hir.node(base).unwrap();
+                let .expr(expr) = row.element else { return error ElabErr.InvalidType; }
+                return error ElabErr.InvalidType while self.input.*.hir.expr_tag(expr) != .refer
+                    or row.children.len() != 1u32;
+                self.resolve(self.child(base, 0usize)!)
             },
 
             .self_value => self.formal_self(),
@@ -1111,6 +1139,9 @@ impl:types Binder {
             .ty_closure => {
                 let ctx_id = self.child(id, 0usize)!;
                 let sig_id = self.child(id, 1usize)!;
+                if self.input.*.hir.element(sig_id) is .expr(se)? do {
+                    return error ElabErr.InvalidType while self.input.*.hir.expr_tag(se) == .ty_closure;
+                }
                 let ctx_node = self.input.*.hir.node(ctx_id).unwrap();
                 let is_obj = if ctx_node.element is .expr(ce) do {
                     self.input.*.hir.expr_tag(ce) == .object_expr
@@ -1120,7 +1151,12 @@ impl:types Binder {
                 if is_obj {
                     let count = ctx_node.children.len_usize();
                     if count == 0usize {
-                        return self.resolve(sig_id);
+                        let sig = self.resolve(sig_id)!;
+                        let pool = self.fc.*.pool;
+                        let sig_base = pool.callback_base(sig);
+                        return error ElabErr.InvalidType while pool.tag_of(sig_base)
+                            matches .contextual_closure or .closure_qualified;
+                        return sig;
                     }
                     let mark = self.params.len();
                     self.frames.* += 1u32;
@@ -1165,6 +1201,9 @@ impl:types Binder {
                     self.params.truncate(mark);
                     let resolved_sig = sig!;
                     let pool = self.fc.*.pool;
+                    let sig_base = pool.callback_base(resolved_sig);
+                    return error ElabErr.InvalidType while pool.tag_of(sig_base)
+                        matches .contextual_closure or .closure_qualified;
                     var lowered_fields = Vec<u32>.with_capacity(fields.len());
                     lowered_fields.push(count.as(u32));
                     var can_lower = true;
@@ -1205,19 +1244,23 @@ impl:types Binder {
                         );
                 }
                 let ctx = self.resolve(ctx_id)!;
+                let pool = self.fc.*.pool;
+                let ctx_tag = pool.tag_of(ctx);
+                return error ElabErr.InvalidType while pool.sort(ctx) == .ty
+                    or (ctx != TermId.val_empty_closure_ctx
+                        and not (ctx_tag
+                            matches .closure_context_value
+                            or .bound
+                            or .bound_large
+                            or .comptime_call
+                            or .associated_type));
                 let sig = self.resolve(sig_id)!;
+                let sig_base = pool.callback_base(sig);
+                return error ElabErr.InvalidType while pool.tag_of(sig_base)
+                    matches .contextual_closure or .closure_qualified;
                 return sig while ctx == TermId.val_empty_closure_ctx;
                 let words = [ctx.raw_u32(), sig.raw_u32()];
-                self
-                    .fc
-                    .*
-                    .pool
-                    .intern(
-                        RawTermTag.contextual_closure,
-                        0u32,
-                        words.as_slice(),
-                        .local = self.pool_local.*,
-                    )
+                pool.intern(RawTermTag.contextual_closure, 0u32, words.as_slice(), .local = self.pool_local.*)
             },
 
             .ctx_expr_ty or .ctx_pat_ty => cmtt.contextual_type(self, id, ty),

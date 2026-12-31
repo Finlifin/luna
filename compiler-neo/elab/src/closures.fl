@@ -312,6 +312,25 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         self.unit.*.slots.truncate(mark);
         let body = checked_body!;
 
+        if self.phase() == .runtime_phase {
+            let top = self.frames.len() - 1usize;
+            var ci = 0usize;
+            while ci < self.frames.get_ref(top).unwrap().captures.len() {
+                let cap_local = self.frames.get_ref(top).unwrap().captures.get(ci).unwrap();
+                ci += 1usize;
+                let cap_ty = self.unit.*.body.body.locals_slice()[cap_local.index()].ty.*;
+                continue while not cap_ty.has_runtime_env();
+                for ai in 0usize..fc.pool.env_len(cap_ty.env) {
+                    let atom? = fc.pool.env_atom(cap_ty.env, ai) else { continue; }
+                    continue while atom.is_global() or atom.pending();
+                    if atom.inherited_slot().is_none() and atom.delivery_source().is_none() {
+                        continue;
+                    }
+                    let _ = self.inferred_delivery(n, atom, null)!;
+                }
+            }
+        }
+
         let frame = self.frames.pop().unwrap();
 
         -- A tail call's reachability path is relative to its own arguments.
@@ -321,6 +340,20 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             required
         } else {
             self.value_operand(self.value_type(body)).ok_or(ElabErr.InvalidType)!
+        }
+        if output.has_runtime_env() {
+            for i in 0usize..fc.pool.env_len(output.env) {
+                let atom? = fc.pool.env_atom(output.env, i) else { continue; }
+                continue while not (atom.kind matches .local_slot or .field_proj);
+                if atom.payload_a.as(usize) >= frame.base {
+                    return error self
+                        .reject(
+                            .InvalidType,
+                            luna_base.diag_codes.E2202,
+                            "runtime-dependent value cannot escape the closure of its anchor",
+                        );
+                }
+            }
         }
         var pending = Vec<Tuple<HirNodeId, TypeRef>>.new();
         for i in 0usize..frame.pending.len() {

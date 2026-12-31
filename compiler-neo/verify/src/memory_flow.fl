@@ -323,9 +323,15 @@ impl:origins Analysis {
                 graph.payload_view(storage, field, source)!;
             }
             let t = self.body.*.locals_slice()[local.index()].ty.*;
+            let src_only_env = if self.body.*.ty_of(source) is src_ty? do {
+                src_ty.has_runtime_env() and not t.has_runtime_env()
+            } else {
+                false
+            }
             let preserves_sum_view =
                 unwrapped_sum
                     and address.is_none()
+                    and not src_only_env
                     and not element_origins.scalar(self.fc.*.pool, t.core)
                     and not proven_scalar(self.fc.*.pool, t.core, self.ptc.*)
                     and graph.has_origin(.register(source))

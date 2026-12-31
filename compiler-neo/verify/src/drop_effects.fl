@@ -118,10 +118,13 @@ fn atom_origin(body: *BodyIr, atom: RuntimeAtom, id: ExprId) -> !VerifyErr ?Plac
         .global_addr or .global_val => Place { root: .global, ordinal: atom.payload_a },
         .rigid_param => Place { root: .env_param, ordinal: atom.payload_b },
         .bound_var => Place { root: .env_param, ordinal: atom.payload_a },
-        .local_slot or .field_proj => {
+        .local_slot => {
+            return Place { root: .stack, ordinal: atom.payload_a } while atom.payload_b == 1u32;
+            Place.local(body, LocalIdx.new(atom.payload_a).ok_or(VerifyErr.CfgMalformed)!)!
+        },
+        .field_proj => {
             let base = Place.local(body, LocalIdx.new(atom.payload_a).ok_or(VerifyErr.CfgMalformed)!)!;
-            return base.project(atom.payload_b, id)! while atom.kind == .field_proj;
-            base
+            base.project(atom.payload_b, id)!
         },
     }
 }
@@ -223,23 +226,35 @@ impl DropTarget {
             let delivery = witness_env(body, self.witness, p.ordinal)!;
             var local: ?u32 = null;
             var projection: ?u32 = null;
+            var addr_local: ?u32 = null;
 
             if delivery is .from_local_value(i)? do {
                 local = i;
             } else if delivery is .from_local_field { local: slot, field }? do {
                 local = slot;
                 projection = field;
+            } else if delivery is .from_local_addr(i)? do {
+                addr_local = i;
             }
 
             if atom is a? do {
-                if
-                    delivery.is_none()
-                        and (a.kind == .field_proj or (a.kind == .local_slot and a.payload_b == 0u32))
-                {
-                    local = a.payload_a;
-                    if a.kind == .field_proj {
-                        projection = a.payload_b;
+                if delivery.is_none() {
+                    if a.kind == .field_proj or (a.kind == .local_slot and a.payload_b == 0u32) {
+                        local = a.payload_a;
+                        if a.kind == .field_proj {
+                            projection = a.payload_b;
+                        }
+                    } else if a.kind == .local_slot and a.payload_b == 1u32 {
+                        addr_local = a.payload_a;
                     }
+                }
+            }
+
+            if addr_local is i? do {
+                for ei in 0usize..deps.edges.len() {
+                    let link = deps.edges[ei].*;
+                    continue while link.place.root != .stack or link.place.ordinal != i;
+                    link.validate(self.at)!;
                 }
             }
 
@@ -297,7 +312,7 @@ impl DropTarget {
                     continue;
                 }
                 if fact.action == .separated {
-                    resources.require_separation(place, target, self.at)!;
+                    resources.require_separation(place, target, self.at, .fc = fc, .body = body)!;
                     continue;
                 }
                 var relocated = base_fact;
@@ -432,6 +447,26 @@ fn implicit_drop(
     }
 
     let env = if w.subject.env.is_empty() { env_source } else { w.subject.env }
+    let deliveries = body.deliveries_slice();
+    if w.env_deliveries.end_usize() <= deliveries.len() {
+        for di in w.env_deliveries.start_usize()..w.env_deliveries.end_usize() {
+            deliveries[di].source.* match {
+                .from_local_addr(i) => {
+                    for ei in 0usize..deps.edges.len() {
+                        let link = deps.edges[ei].*;
+                        continue while link.place.root != .stack or link.place.ordinal != i;
+                        link.validate(site.site_expr)!;
+                    }
+                },
+                .from_local_value(i) or .from_local_field { local: i, field: _ } => {
+                    if LocalIdx.new(i) is slot? do {
+                        let _ = deps.origins(.local(slot), site.site_expr)!;
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
     let binding = DropTarget { slot: address, witness: w, env: env, at: site.site_expr }
     let result = oracle.resolve(fc, body.owner.*, decl)!;
     behavior.absorb(result.behavior);

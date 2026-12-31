@@ -177,6 +177,56 @@ impl Slot {
     }
 }
 
+fn site_uses_anchor(body: *BodyIr, site: CleanupSite, local: LocalIdx, field: ?u16) -> bool {
+    let wi? = site.witness else { return false; }
+    let witnesses = body.witnesses_slice();
+    return false while wi.index() >= witnesses.len();
+    let w = witnesses[wi.index()].*;
+    let deliveries = body.deliveries_slice();
+    return false while w.env_deliveries.end_usize() > deliveries.len();
+    for di in w.env_deliveries.start_usize()..w.env_deliveries.end_usize() {
+        deliveries[di].source.* match {
+            .from_local_value(i) or .from_local_addr(i) =>
+                return true while i == local.raw_u32() and field.is_none(),
+            .from_local_field { local: slot, field: f } => {
+                if slot == local.raw_u32() {
+                    return true while field.is_none();
+                    return true while field.unwrap().as(u32) == f;
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+fn check_anchor_sites(
+    m: *Machine,
+    body: *BodyIr,
+    start: usize,
+    end: usize,
+    local: LocalIdx,
+    field: ?u16,
+) -> !VerifyErr void {
+    for si in start..end {
+        let site = m.plan.sites.get(si).unwrap();
+        continue while not site_uses_anchor(body, site, local, field);
+        let cell = m.current(site.site_expr.index());
+        continue while cell.state == State.unseen;
+        if cell.state != State.live and cell.state != State.vacant {
+            return error VerifyErr
+                .UseAfterMove(
+                    OwnershipIssue {
+                        id: site.site_expr,
+                        local: local,
+                        previous: cell.moved_at,
+                        kind: .use_after_move,
+                    },
+                );
+        }
+    }
+}
+
 impl CleanupPlan {
     -- Keep the traversal scratch arena out of the persistent summary.
     -- A path reused by conditional and unwind sites is serialized once.
@@ -1227,6 +1277,11 @@ fn check_locals(
         }
 
         let context = ownership.begin(program.ref);
+        let region_sites_start = m.plan.sites.len();
+        var checked_up_to = Vec<usize>.with_capacity(locals.len());
+        for _ in 0usize..locals.len() {
+            checked_up_to.push(usize.MAX);
+        }
         var cursor = program.members[rid].len();
 
         while cursor > 0usize {
@@ -1426,6 +1481,17 @@ fn check_locals(
                 }
                 if not slot.copy {
                     m.check_borrows(slot, body, graph, program.ref)!;
+                    check_anchor_sites(
+                        m.ref,
+                        body,
+                        region_sites_start,
+                        m.plan.sites.len(),
+                        slot.local,
+                        slot.field,
+                    )!;
+                    if root {
+                        checked_up_to.set(slot.local.index(), m.plan.sites.len());
+                    }
                 }
 
                 part.end = m.plan.sites.len();
@@ -1480,6 +1546,42 @@ fn check_locals(
 
             if life.capture {
                 ownership.slots[context + life.capture_index].* = retained;
+            }
+        }
+
+        let region_sites_end = m.plan.sites.len();
+        let deliveries = body.deliveries_slice();
+        let witnesses = body.witnesses_slice();
+        for si in region_sites_start..region_sites_end {
+            let site = m.plan.sites.get(si).unwrap();
+            let wi? = site.witness else { continue; }
+            continue while wi.index() >= witnesses.len();
+            let w = witnesses[wi.index()].*;
+            continue while w.env_deliveries.end_usize() > deliveries.len();
+            for di in w.env_deliveries.start_usize()..w.env_deliveries.end_usize() {
+                let anchor_raw: ?u32 = deliveries[di].source.* match {
+                    .from_local_value(i) or .from_local_addr(i) or .from_local_field { local: i, field: _ } => i,
+                    _ => null,
+                }
+                let raw? = anchor_raw else { continue; }
+                let anchor_idx = raw.as(usize);
+                continue while anchor_idx >= locals.len();
+                let covered = checked_up_to.get(anchor_idx).unwrap_or(usize.MAX);
+                continue while covered == usize.MAX or covered >= region_sites_end;
+                let anchor_local = LocalIdx.new(raw).unwrap();
+                let life = program.locals.get(anchor_idx).unwrap();
+                let probe = Slot {
+                    local: anchor_local,
+                    ty: locals[anchor_idx].ty.*,
+                    life: life,
+                    param: life.param,
+                    linear: false,
+                    copy: false,
+                    drop: false,
+                }
+                let _ = m.run(probe, graph, program.ref)!;
+                check_anchor_sites(m.ref, body, covered, region_sites_end, anchor_local, null)!;
+                checked_up_to.set(anchor_idx, region_sites_end);
             }
         }
 
