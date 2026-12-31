@@ -1,0 +1,227 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_tui.{Application, DirtyMask, Event, Frame, Gesture, Key, Screen}
+use lava_edit.Mode;
+use model.{Lava, Panel}
+use std.prelude.*;
+
+fn begin(a: *Lava, marker: char) {
+    a.saved.* = a.ws.active().editing.editor.selection();
+    a.panel.* = Panel.prompt;
+    a.marker.* = marker;
+    a.prompt.start(marker, "", a.registry.commands(), a.root.as_str(), .buffers = a.ws.names());
+}
+
+fn prompt_key(a: *Lava, frame: *Frame, e: Event) {
+    let searching = a.marker.* != ':';
+    if searching {
+        let _ = a.ws.active().editing.editor.select(a.saved.anchor.*, a.saved.caret.*);
+    }
+    a.prompt.handle(e) match {
+        .stay => {
+            if searching and not a.prompt.value().is_empty() {
+                let _ = a.ws.active().editing.preview_search(a.prompt.value(), a.marker.* == '?');
+            }
+        },
+        .cancel => a.panel.* = .edit,
+        .submit(text) => {
+            a.panel.* = .edit;
+            if searching {
+                if not text.is_empty() {
+                    a.query.* = text;
+                }
+                if not a.ws.active().editing.search(a.query.as_str(), a.marker.* == '?') {
+                    a.message("Pattern not found");
+                }
+            } else {
+                commands.execute(a, frame, text.as_str());
+            }
+        },
+    }
+}
+
+fn dashboard(a: *Lava, frame: *Frame, ch: char) -> bool {
+    ch match {
+        'q' => commands.execute(a, frame, "quit"),
+        'f' => choose.show(a, frame, "files"),
+        'g' => choose.show(a, frame, "grep"),
+        'n' => commands.execute(a, frame, "enew"),
+        'l' => commands.execute(a, frame, "Lazy"),
+        's' => persistence.restore(a, frame),
+        '1'..='5' => {
+            let path? = a.session.recent.get_ref((ch.as(u32) - 49u32).as(usize)) else { return false; }
+            let name = String.from_str(path.as_str());
+            let _ = a.open(name.as_str());
+        },
+        _ => return false,
+    }
+    true
+}
+
+fn chord(a: *Lava, frame: *Frame, e: Event) -> bool {
+    let continuing = not a.prefix.is_empty();
+    if e.key != Key.text or e.pasted or e.control('g') {
+        a.prefix.clear();
+        return continuing;
+    }
+    if not continuing and not a.ws.active().editing.idle() {
+        -- Preserve typing, word deletion and Emacs region commands.
+        if not e.ctrl and not e.alt or e.control('w') {
+            return false;
+        }
+        if e.control('h') and a.ws.active().editing.mode.* != Mode.emacs {
+            return false;
+        }
+    }
+    when {
+        e.ctrl => a.prefix.push_str(std.fmt.format("<C-{}>", e.ch).as_str()),
+        e.alt => a.prefix.push_str(std.fmt.format("<M-{}>", e.ch).as_str()),
+        e.ch == ' ' => a.prefix.push_str("<Space>"),
+        else => a.prefix.push_char(e.ch),
+    }
+    if a.registry.lookup(a.prefix.as_str()) is action? do {
+        a.prefix.clear();
+        commands.execute(a, frame, action.as_str());
+        return true;
+    }
+    if a.registry.prefix(a.prefix.as_str()) {
+        a.echo.* = a.registry.hints(a.prefix.as_str());
+        return true;
+    }
+    if continuing {
+        a.echo.* = std.fmt.format("Unbound  {}", a.prefix.as_str());
+    }
+    a.prefix.clear();
+    continuing
+}
+
+fn dashboard_key(a: *Lava, frame: *Frame, e: Event) -> bool {
+    let count = 6usize + a.session.recent.len().min(5usize);
+    when {
+        e.key == Key.down or e.is_char('j') => a.choice.* = (a.choice.* + 1usize) % count,
+        e.key == Key.up or e.is_char('k') => a.choice.* = (a.choice.* + count - 1usize) % count,
+        e.key == Key.enter => return dashboard(a, frame, lava_view.welcome_key(a.choice.*).unwrap_or(' ')),
+        e.key == Key.click => {
+            let i? = lava_view.welcome_hit(a.content.*, e.x, e.y, .selected = a.choice.*) else { return true; }
+            if i < count {
+                return dashboard(a, frame, lava_view.welcome_key(i).unwrap_or(' '));
+            }
+        },
+        e.is_char(e.ch) => return dashboard(a, frame, e.ch),
+        else => return false,
+    }
+    true
+}
+
+fn edit(ws: *lava_windows.Workspace, event: Event, bank: *lava_edit.RegisterBank)
+where
+    requires separated(ws, bank),
+{
+    let _ = ws.active().editing.handle_shared(event, bank);
+}
+
+fn route(a: *Lava, frame: *Frame, e: Event, gesture: *Gesture) {
+    if a.shell.visible() and a.shell.handle(e, frame) {
+        if a.shell.take_yank() is text? do {
+            a.registers.copy_text(text.as_str());
+        }
+        return;
+    }
+    if e.control('\\') or e.meta_key('\\') {
+        commands.execute(a, frame, "ToggleTerm");
+        return;
+    }
+    if a.panel.* == Panel.prompt {
+        prompt_key(a, frame, e);
+        return;
+    }
+    if a.panel.* != Panel.edit {
+        choose.input(a, frame, e);
+        return;
+    }
+    if e.key == Key.focus_out {
+        a.ws.end_drag();
+        a.dragging.* = false;
+        a.selecting.* = false;
+        return;
+    }
+    if e.key == Key.focus_in {
+        return;
+    }
+    a.echo.clear();
+    if e.key == Key.click and a.tree_open.* and e.x < a.content.x.* {
+        a.panel.* = .tree;
+        choose.input(a, frame, e);
+        return;
+    }
+    if a.dashboard.* and a.prefix.is_empty() and dashboard_key(a, frame, e) {
+        return;
+    }
+    if view.mouse(a, e, gesture) {
+        return;
+    }
+    if chord(a, frame, e) {
+        return;
+    }
+    let idle = a.ws.active().editing.idle();
+    when {
+        e.meta_key('x') => choose.show(a, frame, "commands"),
+        e.control('s') and a.ws.active().editing.mode.* == Mode.emacs => begin(a, '/'),
+        e.control('s') => commands.execute(a, frame, "write"),
+        (e.control(' ') and a.ws.active().editing.mode.* != Mode.emacs) or e.meta_key('n') => choose.show(a, frame, "complete"),
+        idle and (e.is_char(':') or e.is_char('/') or e.is_char('?')) => begin(a, e.ch),
+        idle and e.is_char('-') => choose.show(a, frame, "directory"),
+        idle and e.is_char('K') => commands.inspect(a, frame, false),
+        idle and e.key == Key.enter and a.ws.active().path.equals_str("*Lazy*") => commands.inspect(a, frame, true),
+        idle
+            and e.key == Key.enter
+            and (a.ws.active().path.equals_str("*Info*") or a.ws.active().path.equals_str("*Help*")) => commands.inspect(a, frame, false),
+        idle and e.key == Key.enter and a.ws.active().path.equals_str("*Quickfix*") => choose.follow(a),
+        idle and e.control('o') => {
+            let _ = a.ws.jump_back();
+        },
+        idle and (e.control('i') or e.key == Key.tab) => {
+            let _ = a.ws.jump_forward();
+        },
+        idle and e.is_char('q') and a.ws.active().path.as_str().starts_with("*") => commands.execute(a, frame, "bdelete"),
+        else => {
+            a.dashboard.* = false;
+            edit(a.ws, e, a.registers);
+        },
+    }
+}
+
+impl Application for Lava {
+    fn input(*self, event: Event, gesture: *Gesture, frame: *Frame) {
+        let before = self.panel.*;
+        route(self, frame, event, gesture);
+        if before != self.panel.* and not self.headless.* {
+            frame.clock.animate(frame.now.*, 96u64, 3u8);
+        }
+        if not self.echo.is_empty() {
+            frame.clock.debounce(frame.now.*, 3500u64, 2u8);
+        }
+    }
+
+    fn update(*self, frame: *Frame, pending: DirtyMask) {
+        if pending.has(2u8) and self.prefix.is_empty() {
+            self.echo.clear();
+        }
+        if self.picker.pending() and self.panel.* == Panel.files {
+            self.picker.advance();
+            while self.headless.* and self.picker.pending() {
+                self.picker.advance();
+            }
+            if self.picker.pending() {
+                frame.clock.debounce(frame.now.*, 1u64, 5u8);
+            }
+        }
+        if self.shell.update(frame) is msg? do {
+            self.echo.* = msg;
+        }
+    }
+
+    fn paint(*self, frame: *Frame, screen: *Screen) {
+        view.paint(self, frame, screen);
+    }
+}

@@ -1,0 +1,136 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_tui.{DirtyMask, Frame, Mount, Rect, State}
+use lava_core.Kernel;
+use lava_picker.Picker;
+use lava_prompt.Prompt;
+use lava_session.Session;
+use lava_windows.{Pane, Workspace}
+use silver_editor.Selection;
+use std.prelude.*;
+use terminals.Terminals;
+
+enum Panel {
+    edit,
+    prompt,
+    files,
+    buffers,
+    themes,
+    commands,
+    bindings,
+    symbols,
+    complete,
+    docs,
+    marks,
+    undo,
+    tree
+}
+
+derive Clone, Copy, Eq for Panel;
+
+struct Offset {
+    id: usize,
+    buffer: usize,
+    top: usize = 0usize,
+    left: usize = 0usize,
+}
+
+derive Clone, Copy for Offset;
+
+struct Lava {
+    root: String,
+    ws: Workspace,
+    registry: Kernel,
+    session: Session,
+    picker: Picker,
+    tree: Picker,
+    tree_open: bool = false,
+    shell: Terminals,
+    layout: Mount = Mount.new(),
+    mounted_theme: ?usize = null,
+    registers: lava_edit.RegisterBank = lava_edit.RegisterBank.new(),
+    prompt: Prompt,
+    prefix: String = String.new(),
+    echo: String = String.new(),
+    panel: Panel = .edit,
+    dashboard: bool = true,
+    choice: usize = 0usize,
+    headless: bool,
+    persist: bool,
+    terms: Vec<String> = Vec<String>.new(),
+    lines: Vec<usize> = Vec<usize>.new(),
+    offsets: Vec<Offset> = Vec<Offset>.new(),
+    panes: Vec<Pane> = Vec<Pane>.new(),
+    content: Rect = Rect.new(0usize, 0usize, 0usize, 0usize),
+    tabbar: Rect = Rect.new(0usize, 0usize, 0usize, 0usize),
+    saved: Selection = Selection.default(),
+    marker: char = ':',
+    query: String = String.new(),
+    theme: State<usize>,
+    dragging: bool = false,
+    selecting: bool = false,
+}
+
+impl Lava {
+    fn new(root: str, headless: bool, persist: bool, .registry: Kernel = Kernel.new()) -> Self {
+        var session = Session.new(root);
+        var status = String.new();
+        if persist {
+            session.load()! {
+                _ => status = String.from_str("Cannot load session"),
+            }
+        }
+        let initial = session.theme % 8usize;
+        Self {
+            root: String.from_str(root),
+            ws: Workspace.new(),
+            registry: registry,
+            session: session,
+            picker: Picker.new(),
+            tree: Picker.new(),
+            shell: Terminals.new(),
+            prompt: Prompt.new(),
+            headless: headless,
+            persist: persist,
+            theme: State<usize>.new(initial, 1u8),
+            echo: status,
+        }
+    }
+
+    fn message(*self, text: str) {
+        self.echo.* = String.from_str(text);
+    }
+
+    fn recolor(*self, index: usize, frame: *Frame) {
+        var dirty = DirtyMask.empty();
+        if self.theme.set(index, dirty.ref) {
+            frame.clock.publish(dirty);
+        }
+    }
+
+    fn jump(*self, line: usize, column: usize) {
+        let doc = self.ws.active().editing.editor;
+        let pos = doc.hit(line.min(doc.line_count().saturating_sub(1usize)), column);
+        let _ = doc.move_to(pos, false);
+    }
+
+    fn visit(*self) {
+        self.dashboard.* = false;
+        let buf = self.ws.active();
+        if buf.is_file() {
+            self.session.visit(buf.path.as_str());
+        }
+    }
+
+    fn open(*self, file: str) -> bool {
+        let path = cli.path(self.root.as_str(), file);
+        self.ws.open(path.as_str())! {
+            e => {
+                self.echo.* = std.fmt.format("{} · {}", e.message(), path.as_str());
+                return false;
+            },
+        }
+        self.visit();
+        true
+    }
+}

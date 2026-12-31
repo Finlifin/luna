@@ -1,0 +1,23 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.demos",
+    name: "lava",
+    version: "0.1.0",
+    license: "MPL-2.0",
+    authors: ["Finlifin"],
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        copper_tui: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/copper_tui" },
+        copper_pty: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/copper_pty" },
+        silver_editor: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_editor" },
+        lava_edit: { namespace: "lang.flurry.demos", version: "^0.1.0", path: "../lava_edit" },
+        lava_core: { namespace: "lang.flurry.demos", version: "^0.1.0", path: "../lava_core" },
+        lava_windows: { namespace: "lang.flurry.demos", version: "^0.1.0", path: "../lava_windows" },
+        lava_session: { namespace: "lang.flurry.demos", version: "^0.1.0", path: "../lava_session" },
+        lava_tools: { namespace: "lang.flurry.demos", version: "^0.1.0", path: "../lava_tools" },
+        lava_view: { namespace: "lang.flurry.demos", version: "^0.1.0", path: "../lava_view" },
+        lava_picker: { namespace: "lang.flurry.demos", version: "^0.1.0", path: "../lava_picker" },
+        lava_prompt: { namespace: "lang.flurry.demos", version: "^0.1.0", path: "../lava_prompt" },
+    },
+}

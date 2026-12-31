@@ -113,8 +113,16 @@ impl:pages Kernel {
         rows
     }
 
+    -- The header occupies four rows. Resolve an entry by its position,
+    -- independently of status glyphs, translated labels, or dependencies.
+    pub fn extension_at(*self, line: usize) -> ?String {
+        return null while line < 4usize;
+        let ext = self.modules.get_ref(line - 4usize)?;
+        String.from_str(ext.name.as_str())
+    }
+
     pub fn extensions(*self) -> String {
-        var page = String.from_str("*Lazy*   /   Lava extensions\n\n:enable NAME    :disable NAME    :help NAME\n\n");
+        var page = String.from_str("*Lazy*   /   Lava extensions\n\nEnter  Toggle    K  Help    :enable NAME    :disable NAME    q  Close\n\n");
         for i in 0usize..self.modules.len() {
             let ext = self.modules.get_ref(i).unwrap();
             let status = if ext.active.* { "●  active    " } else { "○  disabled  " }

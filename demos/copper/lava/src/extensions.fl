@@ -1,0 +1,73 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+-- This profile is compiled along with the editor. Dependencies share
+-- the same graph and installation protocol as the built-ins.
+use lava_core.{Kernel, Plugin, Registrar, RegistryErr}
+use lava_core.catalog.{Document, Window}
+use meta;
+use std.prelude.*;
+
+fn registry() -> !RegistryErr Kernel = Kernel.with_plugins<.Ps = [TreeSJ, Lines, Diff, Occurrences, WorkspaceDocs]>();
+
+struct TreeSJ {}
+
+impl Plugin for TreeSJ {
+    pure comptime fn name() -> str = "treesj";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("TSJToggle", "Toggle a list between one and many lines", .keys = "<Space>j")!;
+        r.host("TSJSplit", "Split a list across lines")!;
+        r.host("TSJJoin", "Join a list onto one line")!;
+    }
+}
+
+struct Lines {}
+
+impl Plugin for Lines {
+    pure comptime fn name() -> str = "lines";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("MoveLineUp", "Move lines up", .keys = "<M-k>")!;
+        r.host("MoveLineDown", "Move lines down", .keys = "<M-j>")!;
+        r.host("DialIncrement", "Increment a value at the cursor", .keys = "<Space>+")!;
+        r.host("DialDecrement", "Decrement a value at the cursor", .keys = "<Space>-")!;
+    }
+}
+
+struct Diff {}
+
+impl Plugin for Diff {
+    pure comptime fn name() -> str = "diff";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("DiffNextHunk", "Next hunk in a unified diff", .keys = "<Space>g]")!;
+        r.host("DiffPrevHunk", "Previous hunk in a unified diff", .keys = "<Space>g[")!;
+    }
+}
+
+struct Occurrences {}
+
+impl Plugin for Occurrences {
+    pure comptime fn name() -> str = "occurrences";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("MCSkip", "Next occurrence of the selection or word", .keys = "<Space>mn")!;
+        r.host("MCReplaceAll", "Replace all occurrences in one edit")!;
+    }
+}
+
+-- A local extension can also compose existing commands in Flurry.
+struct WorkspaceDocs {}
+
+fn open_manual(topic: String) -> String {
+    return String.from_str("edit README.md") while topic.is_empty();
+    std.fmt.format("edit docs/{}.md", topic.as_str())
+}
+
+impl Plugin for WorkspaceDocs {
+    pure comptime fn name() -> str = "workspace_docs";
+    pure comptime fn dependencies() -> meta.List<Type> = [Window];
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.command("Manual", "Open README.md or docs/<topic>.md", open_manual, .keys = "<Space>hM")!;
+    }
+}

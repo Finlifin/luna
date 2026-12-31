@@ -1,0 +1,321 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_tui.{Event, Frame}
+use lava_picker.Choice;
+use lava_view.Palette;
+use model.{Lava, Panel}
+use std.prelude.*;
+
+-- The picker returns source indices even when matching changes the order.
+-- Keep dispatch targets separate from labels so custom keymaps, aliases and
+-- commands with spaces can all be selected without reparsing the screen.
+fn catalog(a: *Lava, which: str) {
+    let bindings = which == "bindings";
+    let docs = which == "docs";
+    let source = if bindings { a.registry.bindings() } else { a.registry.commands() }
+    var rows = Vec<String>.new();
+    for i in 0usize..source.len() {
+        let (name, note)? = source[i].as_str().split_once("\t") else { continue; }
+        if bindings {
+            a.terms.push(String.from_str(note));
+            rows.push(std.fmt.format("{}  {}", name, note));
+        } else {
+            a.terms.push(String.from_str(name));
+            if docs {
+                rows.push(std.fmt.format("{}  {}", name, note));
+            } else {
+                rows.push(String.from_str(source[i].as_str()));
+            }
+        }
+    }
+    a.panel.* = when {
+        bindings => Panel.bindings,
+        docs => Panel.docs,
+        else => Panel.commands,
+    }
+    let title = when {
+        bindings => "Keymaps",
+        docs => "Help Tags",
+        else => "Commands",
+    }
+    a.picker.list(title, rows);
+}
+
+fn bookmarks(a: *Lava) {
+    var rows = Vec<String>.new();
+    for i in 0usize..a.session.bookmarks.len() {
+        let line = a.session.bookmark_lines.get(i).unwrap_or(0usize);
+        let col = a.session.bookmark_columns.get(i).unwrap_or(0usize);
+        rows.push(std.fmt.format("{}\t{}:{}", a.session.bookmarks[i].as_str(), line + 1usize, col + 1usize));
+    }
+    a.panel.* = .marks;
+    a.picker.list("Harpoon", rows);
+}
+
+fn history(a: *Lava) {
+    let editing = a.ws.active().editing;
+    editing.checkpoint();
+    let current = editing.history_index();
+    var rows = Vec<String>.new();
+    -- Newest first, with explicit edges to distinguish parallel branches.
+    let n = editing.history_count();
+    for offset in 0usize..n {
+        let id = n - 1usize - offset;
+        let active = if current == id { "●" } else { " " }
+        if editing.history_parent(id) is parent? do {
+            rows.push(std.fmt.format("{} #{}\t← #{}", active, id, parent));
+        } else {
+            rows.push(std.fmt.format("{} #{}\tOriginal", active, id));
+        }
+        a.lines.push(id);
+    }
+    a.panel.* = .undo;
+    a.picker.list("UndoTree", rows);
+}
+
+fn locations(a: *Lava, which: str) {
+    let ed = a.ws.active().editing.editor;
+    let entries = if which == "trouble" { lava_tools.trouble(ed) } else { lava_tools.outline(ed, which == "todos") }
+    let title = which match {
+        "trouble" => "Trouble",
+        "todos" => "TODOs",
+        _ => "Symbols",
+    }
+    a.panel.* = .symbols;
+    a.lines.* = entries.lines;
+    a.picker.list(title, entries.names);
+}
+
+fn completion(a: *Lava) {
+    a.terms.* = lava_tools.complete(a.ws.active().editing.editor);
+    if a.terms.is_empty() {
+        a.panel.* = .edit;
+        a.message("No completions");
+        return;
+    }
+    var rows = Vec<String>.new();
+    for i in 0usize..a.terms.len() {
+        rows.push(String.from_str(a.terms[i].as_str()));
+    }
+    a.panel.* = .complete;
+    a.picker.list("Complete", rows);
+}
+
+fn preview(a: *Lava, frame: *Frame) {
+    let index = a.picker.selected().unwrap_or(a.session.theme.*);
+    a.recolor(index, frame);
+}
+
+fn show(a: *Lava, frame: *Frame, which: str) {
+    a.terms.clear();
+    a.lines.clear();
+    a.echo.clear();
+    which match {
+        "files" => {
+            a.panel.* = .files;
+            a.picker.files(a.root.as_str());
+        },
+        "grep" => {
+            a.panel.* = .files;
+            a.picker.grep(a.root.as_str());
+        },
+        "directory" => {
+            a.panel.* = .files;
+            let buf = a.ws.active();
+            if buf.is_file() {
+                a.picker.directory(buf.path.as_str());
+            } else {
+                a.picker.directory(a.root.as_str());
+            }
+        },
+        "tree" => {
+            a.tree_open.* = not a.tree_open.*;
+            if a.tree_open.* {
+                a.tree.tree(a.root.as_str());
+                a.panel.* = .tree;
+            } else {
+                a.panel.* = .edit;
+            }
+        },
+        "buffers" => {
+            a.panel.* = .buffers;
+            a.picker.list("Buffers", a.ws.names());
+        },
+        "themes" => {
+            a.panel.* = .themes;
+            var rows = Vec<String>.new();
+            for i in 0usize..8usize {
+                rows.push(String.from_str(Palette.at(i).name()));
+            }
+            a.picker.list("Colorscheme", rows);
+            preview(a, frame);
+        },
+        "commands" or "bindings" or "docs" => catalog(a, which),
+        "marks" => bookmarks(a),
+        "undo" => history(a),
+        "symbols" or "todos" or "trouble" => locations(a, which),
+        "complete" => completion(a),
+        _ => {
+            a.panel.* = .edit;
+            a.message("Unknown picker");
+        },
+    }
+    frame.refresh();
+}
+
+fn pick(a: *Lava, frame: *Frame, panel: Panel, index: usize) {
+    panel match {
+        .buffers => {
+            a.ws.switch_to(index);
+            a.visit();
+        },
+        .themes => {
+            a.session.theme.* = index;
+            a.recolor(index, frame);
+            a.echo.* = std.fmt.format("Theme: {}", Palette.at(index).name());
+        },
+        .commands or .bindings => {
+            -- Execution can immediately open another picker, replacing terms.
+            let cmd = String.from_str(a.terms[index].as_str());
+            commands.execute(a, frame, cmd.as_str());
+        },
+        .docs => {
+            let help = a.registry.help(a.terms[index].as_str());
+            a.ws.scratch("*Help*", help.as_str());
+            a.visit();
+        },
+        .marks => {
+            let path = String.from_str(a.session.bookmarks[index].as_str());
+            let line = a.session.bookmark_lines.get(index).unwrap_or(0usize);
+            let column = a.session.bookmark_columns.get(index).unwrap_or(0usize);
+            if a.open(path.as_str()) {
+                a.jump(line, column);
+            }
+        },
+        .symbols => {
+            let line = a.lines[index].*;
+            a.ws.remember();
+            a.jump(line, 0usize);
+            a.dashboard.* = false;
+        },
+        .undo => {
+            let id = a.lines[index].*;
+            if a.ws.active().editing.checkout(id) {
+                a.dashboard.* = false;
+                a.echo.* = std.fmt.format("UndoTree #{}", id);
+            } else {
+                a.message("Revision unavailable");
+            }
+        },
+        .complete => {
+            let editing = a.ws.active().editing;
+            if lava_tools.accept(editing.editor, a.terms[index].as_str()) {
+                editing.checkpoint();
+                a.dashboard.* = false;
+            } else {
+                a.message("Completion no longer matches");
+            }
+        },
+        _ => {},
+    }
+}
+
+fn input(a: *Lava, frame: *Frame, e: Event) {
+    let panel = a.panel.*;
+    if panel == Panel.files and e.control('q') {
+        if a.picker.quickfix() is list? do {
+            a.panel.* = .edit;
+            if list.is_empty() {
+                a.message("No matching locations");
+            } else {
+                a.ws.scratch("*Quickfix*", list.as_str());
+                a.visit();
+            }
+            return;
+        }
+    }
+    let choice = if panel == Panel.tree { a.tree.handle(e) } else { a.picker.handle(e) }
+    choice match {
+        .stay => {
+            if panel == Panel.themes {
+                preview(a, frame);
+            }
+        },
+        .cancel => {
+            a.panel.* = .edit;
+            if panel == Panel.themes {
+                a.recolor(a.session.theme.*, frame);
+            }
+            if panel == Panel.tree and e.is_char('q') {
+                a.tree_open.* = false;
+            }
+        },
+        .open(path, line) => {
+            if a.open(path.as_str()) {
+                a.panel.* = .edit;
+                a.jump(line, 0usize);
+            }
+        },
+        .pick(i) => {
+            a.panel.* = .edit;
+            pick(a, frame, panel, i);
+        },
+    }
+    frame.refresh();
+}
+
+fn follow(a: *Lava) {
+    let doc = a.ws.active().editing.editor;
+    let row? = doc.line(doc.cursor_line()) else { return; }
+    let target? = lava_picker.quickfix_target(row.as_str()) else {
+        a.message("Invalid Quickfix location");
+        return;
+    }
+    target match {
+        .open(path, line) => {
+            if a.open(path.as_str()) {
+                a.jump(line, 0usize);
+            }
+        },
+        _ => {},
+    }
+}
+
+test picker_theme_preview {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(80usize, 24usize);
+    show(a.ref, frame.ref, "themes");
+    input(a.ref, frame.ref, Event { key: .down });
+    assert(a.theme.read() == 1usize and a.session.theme == 0usize);
+    input(a.ref, frame.ref, Event { key: .escape });
+    assert(a.theme.read() == 0usize and a.panel == Panel.edit);
+    show(a.ref, frame.ref, "themes");
+    input(a.ref, frame.ref, Event { key: .end });
+    input(a.ref, frame.ref, Event { key: .enter });
+    assert(a.theme.read() == 7usize and a.session.theme == 7usize);
+}
+
+test picker_filtered_actions {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(80usize, 24usize);
+    a.ws.scratch("notes", "first");
+    a.ws.scratch("code", "fn alpha() {}\nfn beta() {}\nbe");
+    a.ws.switch_to(0usize);
+    show(a.ref, frame.ref, "buffers");
+    a.picker.change_query("code");
+    assert(a.ws.index() == 0usize and a.picker.selected() == 1usize);
+    input(a.ref, frame.ref, Event { key: .enter });
+    assert(a.ws.index() == 1usize);
+    show(a.ref, frame.ref, "symbols");
+    a.picker.change_query("beta");
+    input(a.ref, frame.ref, Event { key: .enter });
+    assert(a.ws.active().editing.editor.cursor_line() == 1usize);
+    a.ref.jump(2usize, 2usize);
+    show(a.ref, frame.ref, "complete");
+    input(a.ref, frame.ref, Event { key: .enter });
+    assert(a.ws.active().editing.editor.line(2usize).unwrap().equals_str("beta"));
+    show(a.ref, frame.ref, "undo");
+    input(a.ref, frame.ref, Event { key: .end });
+    input(a.ref, frame.ref, Event { key: .enter });
+    assert(a.ws.active().editing.editor.line(2usize).unwrap().equals_str("be"));
+}

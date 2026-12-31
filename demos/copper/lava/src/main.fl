@@ -1,0 +1,92 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+mod cli;
+mod extensions;
+mod model;
+mod choose;
+mod commands;
+mod persistence;
+mod controller;
+mod view;
+mod terminals;
+
+use cli.Options;
+use model.Lava;
+use std.prelude.*;
+
+fn report(msg: str) -> i32 {
+    std.fmt.eprintln("{}", msg)! {
+        _ => return 1i32,
+    }
+    1i32
+}
+
+fn print_text(text: str) -> i32 {
+    copper_tui.output(text)! {
+        _ => return 1i32,
+    }
+    0i32
+}
+
+fn configure(a: *Lava, config: str) -> bool {
+    let settings = std.fs.read_to_string(config)! {
+        _ => return false,
+    }
+    let result = a.registry.configure(settings.as_str());
+    if result.as_str().starts_with("Error") {
+        a.echo.* = result;
+        return false;
+    }
+    true
+}
+
+fn launch(opts: *Options) -> i32 {
+    return print_text(cli.HELP) while opts.help.*;
+    let registry = extensions.registry()! {
+        _ as err => return report(std.fmt.format("Extension registration failed: {}", err.message()).as_str()),
+    }
+    var app = Lava.new(opts.root.as_str(), opts.headless.*, not opts.clean.*, .registry = registry);
+    if not opts.config.is_empty() and not configure(app.ref, opts.config.as_str()) {
+        if not app.echo.is_empty() {
+            return report(app.echo.as_str());
+        }
+        return report("Cannot load Copper config");
+    }
+    if opts.list.* or opts.check.* {
+        return print_text(app.registry.extensions().as_str());
+    }
+    for i in 0usize..opts.files.len() {
+        if not app.ref.open(opts.files[i].as_str()) {
+            return report(app.echo.as_str());
+        }
+    }
+    if not opts.files.is_empty() {
+        app.ws.switch_to(0usize);
+    }
+    if opts.headless.* {
+        var screen = copper_tui.replay(app.ref, opts.keys.as_str(), opts.cols.*, opts.rows.*);
+        let text = if opts.ansi.* { screen.ref.ansi(null) } else { screen.ref.plain() }
+        if opts.dump.is_empty() or opts.dump.equals_str("-") {
+            return print_text(text.as_str());
+        }
+        std.fs.write_str(opts.dump.as_str(), text.as_str())! {
+            _ => return report("Cannot write frame"),
+        }
+        return 0i32;
+    }
+    copper_tui.run(app.ref, .initial = opts.keys.as_str())! {
+        _ => return report("Terminal unavailable. Use --headless for replay."),
+    }
+    if app.persist and not persistence.save(app.ref) {
+        return report(app.echo.as_str());
+    }
+    0i32
+}
+
+pub fn main() -> i32 {
+    var args = std.env.args()! {
+        _ => return report("Invalid arguments"),
+    }
+    var opts? = Options.parse(args.ref) else { return report(cli.HELP); }
+    launch(opts.ref)
+}

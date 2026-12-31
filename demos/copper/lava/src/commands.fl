@@ -1,0 +1,376 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_tui.Frame;
+use lava_view.Palette;
+use model.Lava;
+use std.prelude.*;
+
+fn write_buffer(a: *Lava, arg: str, force: bool) -> bool {
+    let path = cli.path(a.root.as_str(), arg);
+    if force {
+        a.ws.save_force(path.as_str())! {
+            _ as e => {
+                a.message(e.message());
+                return false;
+            },
+        }
+    } else {
+        a.ws.save(path.as_str())! {
+            _ as e => {
+                a.message(e.message());
+                return false;
+            },
+        }
+    }
+    a.visit();
+    a.echo.* = std.fmt.format("Written  {}", a.ws.active().path.as_str());
+    true
+}
+
+fn quit(a: *Lava, frame: *Frame, all: bool, force: bool) {
+    -- Closing a view keeps its buffer, even when no other view shows it.
+    -- Check hidden buffers too before leaving the last window.
+    if not all and (a.ws.close_pane() or a.ws.close_tab()) {
+        a.visit();
+        return;
+    }
+    -- :q! can discard the current document, never unrelated hidden edits.
+    if force and not all {
+        for i in 0usize..a.ws.count() {
+            if i != a.ws.index() and a.ws.buffer(i).unwrap().editing.editor.dirty() {
+                a.message("Another buffer has unsaved changes. Use :buffers or :qa!");
+                return;
+            }
+        }
+    }
+    if not force and a.ws.any_dirty() {
+        a.message("Unsaved changes. Save with :w or discard all with :qa!");
+        return;
+    }
+    frame.finished.* = true;
+}
+
+fn switch_buffer(a: *Lava, frame: *Frame, arg: str) {
+    if arg.is_empty() {
+        choose.show(a, frame, "buffers");
+        return;
+    }
+    if cli.number(arg) is n? do {
+        if n == 0usize or n > a.ws.count() {
+            a.message("No such buffer");
+            return;
+        }
+        a.ws.switch_to(n - 1usize);
+        a.visit();
+        return;
+    }
+    let path = cli.path(a.root.as_str(), arg);
+    let names = a.ws.names();
+    var found: ?usize = null;
+    var ambiguous = false;
+    for i in 0usize..names.len() {
+        if names[i].equals_str(arg) or names[i].equals_str(path.as_str()) {
+            a.ws.switch_to(i);
+            a.visit();
+            return;
+        }
+        if names[i].contains(arg) {
+            ambiguous = found.is_some();
+            found = i;
+        }
+    }
+    if ambiguous {
+        a.message("More than one buffer matches");
+        return;
+    }
+    let i? = found else {
+        a.message("No such buffer");
+        return;
+    }
+    a.ws.switch_to(i);
+    a.visit();
+}
+
+fn new_view(a: *Lava, name: str, arg: str) {
+    let tab = name == "tabnew";
+    if tab {
+        a.ws.new_tab();
+    } else {
+        a.ws.split(name == "vsplit");
+    }
+    if arg.is_empty() {
+        if tab {
+            a.ws.scratch("", "");
+        }
+        a.visit();
+    } else if not a.open(arg) {
+        -- Do not leave an extra copy of the original pane on an I/O error.
+        if tab {
+            let _ = a.ws.close_tab();
+        } else {
+            let _ = a.ws.close_pane();
+        }
+    }
+}
+
+fn window(a: *Lava, arg: str) {
+    arg match {
+        "h" => a.ws.focus('h'),
+        "j" => a.ws.focus('j'),
+        "k" => a.ws.focus('k'),
+        "l" => a.ws.focus('l'),
+        "w" => a.ws.focus('w'),
+        "=" => a.ws.balance(),
+        "+" or ">" => a.ws.adjust(1i32),
+        "-" or "<" => a.ws.adjust(-1i32),
+        _ => {
+            a.message("Expected wincmd h j k l w = + - > <");
+            return;
+        },
+    }
+    a.visit();
+}
+
+fn telescope(a: *Lava, frame: *Frame, arg: str) {
+    let which = arg match {
+        "" or "commands" => "commands",
+        "find_files" => "files",
+        "live_grep" => "grep",
+        "buffers" => "buffers",
+        "keymaps" => "bindings",
+        "colorscheme" => "themes",
+        "help_tags" => "docs",
+        _ => {
+            a.message("Unknown Telescope picker");
+            return;
+        },
+    }
+    choose.show(a, frame, which);
+}
+
+fn colorscheme(a: *Lava, frame: *Frame, arg: str) {
+    if arg.is_empty() {
+        choose.show(a, frame, "themes");
+        return;
+    }
+    for i in 0usize..8usize {
+        if Palette.at(i).name() == arg {
+            a.session.theme.* = i;
+            a.recolor(i, frame);
+            a.echo.* = std.fmt.format("Theme: {}", arg);
+            return;
+        }
+    }
+    a.message("Unknown colorscheme. Use :colorscheme to browse themes");
+}
+
+fn tool(a: *Lava, line: str) {
+    let editing = a.ws.active().editing;
+    let result? = lava_tools.command(editing.editor, line) else {
+        a.echo.* = std.fmt.format("Unknown command: {}", line);
+        return;
+    }
+    editing.checkpoint();
+    a.dashboard.* = false;
+    a.echo.* = result;
+}
+
+fn refresh_extensions(a: *Lava) {
+    let buf = a.ws.active();
+    return while not buf.path.equals_str("*Lazy*") or buf.editing.editor.dirty();
+    let row = buf.editing.editor.cursor_line();
+    let page = a.registry.extensions();
+    buf.editing.* = lava_edit.Editing.new(page.as_str());
+    a.jump(row, 0usize);
+}
+
+fn inspect(a: *Lava, frame: *Frame, toggle: bool) {
+    let buf = a.ws.active();
+    let row = buf.editing.editor.cursor_line();
+    if buf.path.equals_str("*Lazy*") {
+        if buf.editing.editor.dirty() {
+            a.message("Modified extension list. Reopen :Lazy to inspect it");
+            return;
+        }
+        let name? = a.registry.extension_at(row) else { return; }
+        let action = when {
+            not toggle => "help",
+            a.registry.active(name.as_str()) => "disable",
+            else => "enable",
+        }
+        let command = std.fmt.format("{} {}", action, name.as_str());
+        execute(a, frame, command.as_str());
+        return;
+    }
+    if buf.path.equals_str("*Info*") or buf.path.equals_str("*Help*") {
+        let text? = buf.editing.editor.line(row) else { return; }
+        let entry? = text.as_str().strip_prefix(":") else { return; }
+        let (name, _)? = entry.split_once("   [") else { return; }
+        let page = a.registry.help(name);
+        a.ws.scratch("*Help*", page.as_str());
+        a.visit();
+        return;
+    }
+    execute(a, frame, "help");
+}
+
+fn execute(a: *Lava, frame: *Frame, cmd: str) {
+    let raw = cmd.trim_ascii();
+    return while raw.is_empty();
+    a.echo.clear();
+    let resolved = a.registry.expand(raw)! {
+        _ as e => {
+            a.message(e.message());
+            return;
+        },
+    }
+    let line = resolved.as_str();
+    if a.registry.control(line) is status? do {
+        a.echo.* = status;
+        refresh_extensions(a);
+        return;
+    }
+    if cli.number(line) is row? do {
+        a.ws.remember();
+        a.jump(row.saturating_sub(1usize), 0usize);
+        a.dashboard.* = false;
+        return;
+    }
+    let (head, tail) = line.split_once(" ").unwrap_or((line, ""));
+    let arg = tail.trim_ascii();
+    let name = head.strip_suffix("!").unwrap_or(head);
+    let force = name != head;
+    name match {
+        "write" or "wq" => {
+            if write_buffer(a, arg, force) and name == "wq" {
+                -- :wq! forces this write only. Never discard other buffers.
+                quit(a, frame, false, false);
+            }
+        },
+        "quit" or "qa" or "qall" => {
+            if arg.is_empty() {
+                quit(a, frame, name != "quit", force);
+            } else {
+                a.message("Unexpected argument to quit");
+            }
+        },
+        "edit" => {
+            if arg.is_empty() {
+                choose.show(a, frame, "files");
+            } else {
+                let _ = a.open(arg);
+            }
+        },
+        "enew" => {
+            a.ws.scratch("", "");
+            a.visit();
+        },
+        "bdelete" => {
+            if not arg.is_empty() {
+                a.message("Use :buffer first to select a buffer");
+            } else if a.ws.close_buffer(force) {
+                a.visit();
+            } else {
+                a.message("Unsaved changes. Use :w or :bd!");
+            }
+        },
+        "buffers" => choose.show(a, frame, "buffers"),
+        "b" or "buffer" => switch_buffer(a, frame, arg),
+        "bnext" or "bprevious" => {
+            let n = a.ws.count();
+            let delta = if name == "bnext" { 1usize } else { n - 1usize }
+            a.ws.switch_to((a.ws.index() + delta) % n);
+            a.visit();
+        },
+        "undo" or "redo" => {
+            let editing = a.ws.active().editing;
+            let changed = if name == "undo" { editing.undo() } else { editing.redo() }
+            if not changed {
+                a.message("No more changes");
+            }
+            a.dashboard.* = false;
+        },
+        "UndoTree" => choose.show(a, frame, "undo"),
+        "split" or "vsplit" or "tabnew" => new_view(a, name, arg),
+        "only" => {
+            a.ws.only();
+            a.visit();
+        },
+        "wincmd" => window(a, arg),
+        "tabclose" => {
+            if a.ws.close_tab() {
+                a.visit();
+            } else {
+                a.message("Cannot close the last tab");
+            }
+        },
+        "tabnext" or "tabprevious" => {
+            a.ws.next_tab(name == "tabprevious");
+            a.visit();
+        },
+        "Telescope" => telescope(a, frame, arg),
+        "Dirvish" => choose.show(a, frame, "directory"),
+        "Neotree" => choose.show(a, frame, "tree"),
+        "HarpoonAdd" => persistence.bookmark(a),
+        "HarpoonMenu" => choose.show(a, frame, "marks"),
+        "HarpoonNav" => {
+            let n = cli.number(arg).unwrap_or(0usize);
+            if n == 0usize {
+                a.message("Expected a bookmark number");
+            } else {
+                persistence.navigate(a, n - 1usize);
+            }
+        },
+        "Info" or "help" => {
+            let page = a.registry.help(arg);
+            a.ws.scratch(if name == "Info" { "*Info*" } else { "*Help*" }, page.as_str());
+            a.visit();
+        },
+        "Lazy" or "CheckHealth" => {
+            let page = a.registry.extensions();
+            a.ws.scratch("*Lazy*", page.as_str());
+            a.visit();
+            a.jump(4usize, 0usize);
+        },
+        "terminal"
+        or "terminal-here"
+        or "TermInsert"
+        or "ToggleTerm"
+        or "TermSplit"
+        or "TermVSplit"
+        or "TermExec"
+        or "TermNext"
+        or "TermPrev"
+        or "TermNormal"
+        or "TermSend" => {
+            var input = String.from_str(arg);
+            if name == "TermSend" and input.is_empty() {
+                let doc = a.ws.active().editing.editor;
+                input = doc.selected();
+                if input.is_empty() {
+                    input = doc.line(doc.cursor_line()).unwrap_or(String.new());
+                }
+            }
+            if a.shell.command(frame, a.root.as_str(), name, input.as_str()) is err? do {
+                a.echo.* = err;
+            }
+        },
+        "Dashboard" => {
+            a.dashboard.* = true;
+            a.choice.* = 0usize;
+        },
+        "SessionSave" => {
+            if persistence.save(a) {
+                a.message("Session saved");
+            }
+        },
+        "SessionRestore" => persistence.restore(a, frame),
+        "colorscheme" => colorscheme(a, frame, arg),
+        "ZenMode" => a.session.zen.* = not a.session.zen.*,
+        "Aerial" => choose.show(a, frame, "symbols"),
+        "Trouble" => choose.show(a, frame, "trouble"),
+        "TodoQuickfix" => choose.show(a, frame, "todos"),
+        "Complete" => choose.show(a, frame, "complete"),
+        _ => tool(a, line),
+    }
+}

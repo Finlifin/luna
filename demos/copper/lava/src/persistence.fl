@@ -1,0 +1,131 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_tui.Frame;
+use model.Lava;
+use std.prelude.*;
+
+fn save(a: *Lava) -> bool {
+    if not a.persist.* {
+        a.message("Session persistence disabled");
+        return false;
+    }
+    -- Simply visiting the dashboard must not discard the last file list.
+    var started = false;
+    for i in 0usize..a.ws.count() {
+        let buf? = a.ws.buffer(i) else { continue; }
+        if not buf.is_file() {
+            continue;
+        }
+        if not started {
+            a.session.clear_files();
+            started = true;
+        }
+        if i == a.ws.index() {
+            a.session.selected.* = a.session.files.len();
+        }
+        let pos = buf.editing.editor.position();
+        a.session.record(buf.path.as_str(), pos.line, .column = pos.column);
+    }
+    a.session.save()! {
+        _ => {
+            a.message("Cannot save session");
+            return false;
+        },
+    }
+    true
+}
+
+fn restore(a: *Lava, frame: *Frame) {
+    if not a.persist.* {
+        a.message("Session persistence disabled");
+        return;
+    }
+    a.session.load()! {
+        _ => {
+            a.message("Cannot load session");
+            return;
+        },
+    }
+    a.session.theme.* %= 8usize;
+    a.recolor(a.session.theme.*, frame);
+    frame.refresh();
+    let count = a.session.files.len();
+    if count == 0usize {
+        a.message("No saved files");
+        return;
+    }
+    var selected: ?usize = null;
+    var restored = 0usize;
+    -- Reopening is not a new visit. Keep the MRU and existing edits intact,
+    -- and map the saved selection to the actual buffer after skipping stale paths.
+    for i in 0usize..count {
+        let path = cli.path(a.root.as_str(), a.session.files[i].as_str());
+        let info = std.fs.metadata(path.as_str())! {
+            _ => continue,
+        }
+        if not info.is_file() {
+            continue;
+        }
+        a.ws.open(path.as_str())! {
+            _ => continue,
+        }
+        a.jump(a.session.lines[i].*, a.session.columns[i].*);
+        if i == a.session.selected.* {
+            selected = a.ws.index();
+        }
+        restored += 1usize;
+    }
+    if selected is index? do {
+        a.ws.switch_to(index);
+    }
+    if restored > 0usize {
+        a.dashboard.* = false;
+    }
+    a.echo.* = std.fmt.format("Session restored · {}/{} files", restored, count);
+}
+
+fn bookmark(a: *Lava) {
+    let buf = a.ws.active();
+    if not buf.is_file() {
+        a.message("Open a file to bookmark it");
+        return;
+    }
+    let before = a.session.bookmarks.len();
+    let pos = buf.editing.editor.position();
+    a.session.toggle(buf.path.as_str(), .line = pos.line, .column = pos.column);
+    if a.session.bookmarks.len() > before {
+        a.echo.* = std.fmt.format("Bookmark {} added", before + 1usize);
+    } else {
+        a.message("Bookmark removed");
+    }
+}
+
+fn navigate(a: *Lava, index: usize) {
+    let mark? = a.session.bookmarks.get_ref(index) else {
+        a.message("No bookmark in this slot");
+        return;
+    }
+    let path = String.from_str(mark.as_str());
+    let line = a.session.bookmark_lines[index].*;
+    let column = a.session.bookmark_columns[index].*;
+    if a.open(path.as_str()) {
+        a.jump(line, column);
+    }
+}
+
+test ephemeral_bookmarks {
+    var a = Lava.new("/tmp", true, false);
+    let (seconds, nanos) = std.hal.monotonic_now();
+    let name = std.fmt.format("copper-bookmark-{}-{}-{}", std.hal.pid(), seconds, nanos);
+    assert(a.ref.open(name.as_str()));
+    bookmark(a.ref);
+    assert(a.session.bookmarks.len() == 1usize);
+    a.ws.scratch("notes", "temporary");
+    navigate(a.ref, 1usize);
+    assert(not a.ws.active().is_file());
+    navigate(a.ref, 0usize);
+    assert(a.ws.active().is_file() and a.ws.index() == 0usize);
+    bookmark(a.ref);
+    assert(a.session.bookmarks.is_empty());
+    assert(not save(a.ref) and a.session.files.is_empty());
+}
