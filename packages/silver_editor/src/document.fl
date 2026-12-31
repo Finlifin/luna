@@ -205,7 +205,7 @@ impl Editor {
 
     spec fn display_effect(*self) -> MemoryEffect = modify(self) and kill(self.display_buffer()) and heap_effect();
 
-    spec fn edit_effect(*self) -> MemoryEffect =
+    pub spec fn edit_effect(*self) -> MemoryEffect =
         modify(self) and kill(self.text, self.stops.live_view(), self.undo_stack.buffer(), self.redo_stack.live_view()) and heap_effect();
 
     pub fn viewport(*self, index: usize, column: usize, width: usize) -> ?LineWindow

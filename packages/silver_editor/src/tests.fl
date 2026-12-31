@@ -171,3 +171,17 @@ test sparse_display_boundaries {
     assert(doc.hit(1usize, 5117usize) == 5123usize);
     assert(doc.undo() and doc.hit(0usize, 5120usize) == 5122usize);
 }
+
+test emoji_presentation_columns_and_hit_testing {
+    var ed = Editor.new("❤❤️1️⃣☝🏽👩‍💻é");
+    ed.navigate(.right);
+    assert(ed.position().column == 1usize);
+    for i in 0usize..4usize {
+        let offset = ed.selection().caret;
+        assert(ed.hit(0usize, 2usize + i * 2usize) == offset);
+        ed.navigate(.right);
+        assert(ed.position().column == 3usize + i * 2usize);
+    }
+    ed.navigate(.right);
+    assert(ed.position().column == 10usize);
+}
