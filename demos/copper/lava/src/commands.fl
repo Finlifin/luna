@@ -5,7 +5,7 @@ use lava_view.Palette;
 use model.Lava;
 use std.prelude.*;
 
-fn write_buffer(a: *Lava, arg: str, force: bool) -> bool {
+fn write_buffer(a: *Lava, frame: *Frame, arg: str, force: bool) -> bool {
     let path = cli.path(a.root.as_str(), arg);
     if force {
         a.ws.save_force(path.as_str())! {
@@ -24,6 +24,9 @@ fn write_buffer(a: *Lava, arg: str, force: bool) -> bool {
     }
     a.visit();
     language.saved(a);
+    let path = String.from_str(a.ws.active().path.as_str());
+    let lines = a.ws.active().editing.editor.line_count();
+    noice.saved(a, frame, path.as_str(), lines);
     a.echo.* = std.fmt.format("Written  {}", a.ws.active().path.as_str());
     true
 }
@@ -152,6 +155,7 @@ fn colorscheme(a: *Lava, frame: *Frame, arg: str) {
         if Palette.at(i).name() == arg {
             a.session.theme.* = i;
             a.recolor(i, frame);
+            noice.theme_changed(a, frame, arg);
             a.echo.* = std.fmt.format("Theme: {}", arg);
             return;
         }
@@ -223,8 +227,11 @@ fn execute(a: *Lava, frame: *Frame, cmd: str) {
     let line = resolved.as_str();
     if a.registry.control(line) is status? do {
         a.echo.* = status;
-        if a.lsp.running.* and not a.registry.active("lsp") {
+        if a.lsp.running.* and (not a.registry.active("lsp") or (not a.registry.active("lspconfig") and a.lsp.preset.*.unwrap_or(0usize) != 0usize)) {
             language.stop(a);
+        }
+        if not a.registry.active("tablist") {
+            a.tablist.* = tablist.Sidebar {}
         }
         refresh_extensions(a);
         return;
@@ -239,7 +246,63 @@ fn execute(a: *Lava, frame: *Frame, cmd: str) {
     let arg = tail.trim_ascii();
     let name = head.strip_suffix("!").unwrap_or(head);
     let force = name != head;
+    if
+        oil.execute(a, frame, name, arg)
+            or remote.execute(a, frame, name, arg)
+            or spectre.execute(a, frame, name, arg)
+            or flash.execute(a, frame, name, arg)
+            or git_tools.execute(a, frame, name, arg)
+            or tablist.execute(a, frame, name, arg)
+            or lspconfig.execute(a, frame, name, arg)
+            or power.execute(a, frame, name, arg)
+            or noice.execute(a, frame, name, arg)
+            or overseer.execute(a, frame, name, arg)
+    {
+        return;
+    }
     name match {
+        "AutopairsToggle" => {
+            a.autopairs.* = not a.autopairs.*;
+            a.message(if a.autopairs.* { "Autopairs enabled" } else { "Autopairs disabled" });
+        },
+        "ColorizerToggle" => {
+            a.swatches.* = not a.swatches.*;
+            a.message(if a.swatches.* { "Colorizer swatches: ON" } else { "Colorizer swatches: OFF" });
+        },
+        "RainbowToggle" => {
+            a.rainbow.* = not a.rainbow.*;
+            a.message(if a.rainbow.* { "Rainbow delimiters: ON" } else { "Rainbow delimiters: OFF" });
+        },
+        "TSToggle" => {
+            a.highlighting.* = not a.highlighting.*;
+            a.message(if a.highlighting.* { "Syntax highlighting enabled" } else { "Syntax highlighting disabled" });
+        },
+        "TSStatus" => {
+            let status = if a.highlighting.* { "enabled" } else { "disabled" }
+            let text =
+                std
+                    .fmt
+                    .format(
+                        "Copper syntax · {}\nBackend: Flurry lexical scanner\nTree-sitter: unavailable\nFile: {}",
+                        status,
+                        a.ws.active().path.as_str(),
+                    );
+            a.ws.scratch("*TreeSitter*", text.as_str());
+            a.visit();
+        },
+        "FoldToggle"
+        or "Fold"
+        or "Unfold"
+        or "FoldAll"
+        or "UnfoldAll"
+        or "FoldNext"
+        or "FoldPrev"
+        or "FoldComments"
+        or "FoldImports"
+        or "FoldRegions"
+        or "FoldLevel" => {
+            a.echo.* = a.ws.active().fold(name, arg);
+        },
         "set" => minibuffer.set_option(a, arg),
         "query-replace" => minibuffer.begin(a, 'r', .initial = arg),
         "find-file-prompt" => minibuffer.begin(a, ':', .initial = "edit "),
@@ -270,7 +333,7 @@ fn execute(a: *Lava, frame: *Frame, cmd: str) {
             a.echo.* = std.fmt.format("Written {} buffers", n);
         },
         "write" or "write-file" or "wq" => {
-            if write_buffer(a, arg, force) and name == "wq" {
+            if write_buffer(a, frame, arg, force) and name == "wq" {
                 -- :wq! forces this write only. Never discard other buffers.
                 quit(a, frame, false, false);
             }

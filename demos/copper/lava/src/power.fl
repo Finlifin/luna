@@ -1,0 +1,276 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_tui.{Frame, width}
+use lava_core.catalog.Quickfix;
+use lava_core.{Plugin, Registrar, RegistryErr}
+use lava_picker.Picker;
+use meta;
+use model.Lava;
+use std.prelude.*;
+
+struct Tools {}
+
+impl Plugin for Tools {
+    pure comptime fn name() -> str = "tools";
+    pure comptime fn dependencies() -> meta.List<Type> = [Quickfix];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("occur", "List matching lines in this buffer", .aliases = "list-matching-lines", .keys = "<Space>so")!;
+        r.host("multi-occur", "List matches across open buffers")!;
+        r.host("count-matches", "Count non-overlapping matches in this buffer", .aliases = "how-many")!;
+        r.host("project-search", "Search project files for a literal · [--in DIR] TEXT", .keys = "<Space>sp")!;
+        r.host("goto-line", "Jump to LINE or LINE:COLUMN", .keys = "<M-g>g <M-g><M-g>")!;
+        r.host("quickfix-filter", "Keep quickfix entries matching a literal", .aliases = "cfilter")!;
+    }
+}
+
+-- Match the editor's ASCII smart-case convention. Folding preserves the
+-- byte offsets needed to compute the visible column in the original text.
+fn lowercase(text: str) -> String {
+    var s = String.with_capacity(text.len());
+    for ch in text.chars() {
+        s.push_char(ch.to_ascii_lowercase());
+    }
+    s
+}
+
+struct Pattern {
+    needle: String,
+    fold: bool,
+}
+
+impl Pattern {
+    fn new(a: *Lava, query: str) -> Self {
+        let lower = lowercase(query);
+        let fold = a.settings.ignore_case.* and (not a.settings.smart_case.* or lower.equals_str(query));
+        Self { needle: if fold { lower } else { String.from_str(query) }, fold: fold }
+    }
+
+    fn first(*self, line: str) -> ?u64 {
+        if self.fold.* { lowercase(line).as_str().find(self.needle.as_str()) } else { line.find(self.needle.as_str()) }
+    }
+
+    fn count(*self, line: str) -> usize {
+        let folded = if self.fold.* { lowercase(line) } else { String.new() }
+        var rest = if self.fold.* { folded.as_str() } else { line }
+        let needle = self.needle.as_str();
+        var total = 0usize;
+        while rest.find(needle) is at? do {
+            total += 1usize;
+            rest = rest.slice(at + needle.byte_length(), rest.byte_length()).unwrap();
+        }
+        total
+    }
+}
+
+const ROW_LIMIT = 4096usize;
+
+-- A long generated line should not be copied into the quickfix buffer
+-- in full. Keep enough preceding text to put the match in context.
+fn excerpt(text: str, at: u64) -> &text str {
+    let first = text.floor_char_boundary(at.saturating_sub(64u64));
+    let end = text.floor_char_boundary((first + 512u64).min(text.byte_length()));
+    text.slice(first, end).unwrap().trim()
+}
+
+fn occur(a: *Lava, name: str, query: str) {
+    let pattern = Pattern.new(a, query);
+    var rows = Vec<String>.new();
+    var total = 0usize;
+    for index in 0usize..a.ws.count() {
+        continue while name != "multi-occur" and index != a.ws.index();
+        let buf = a.ws.buffer(index).unwrap();
+        continue while buf.path.equals_str("*Quickfix*");
+        let doc = buf.editing.editor;
+        let area = buf.editing.limits();
+        let first = doc.position_at(area.start()).unwrap().line;
+        let last = doc.position_at(area.end()).unwrap().line;
+        let path = if buf.is_file() { buf.name() } else { std.fmt.format("buffer:{}", buf.name().as_str()) }
+        for line in first..=last {
+            let text = doc.line(line).unwrap();
+            if name == "count-matches" {
+                total += pattern.ref.count(text.as_str());
+                continue;
+            }
+            let at? = pattern.ref.first(text.as_str()) else { continue; }
+            let column = width(text.as_str().slice(0u64, at).unwrap());
+            rows.push(lava_picker.quickfix_row(path.as_str(), line, column, excerpt(text.as_str(), at)));
+            break while rows.len() == ROW_LIMIT;
+        }
+        break while rows.len() == ROW_LIMIT;
+    }
+    a.query.* = String.from_str(query);
+    if name == "count-matches" {
+        a.echo.* = std.fmt.format("{} matches for {}", total, query);
+        return;
+    }
+    let suffix = if rows.len() == ROW_LIMIT { " · limit reached" } else { "" }
+    let title = std.fmt.format("{} {}{}", name, query, suffix);
+    choose.show_quickfix(a, title.as_str(), rows);
+}
+
+fn filter(a: *Lava, query: str) {
+    let pattern = Pattern.new(a, query);
+    var rows = Vec<String>.new();
+    for i in 0usize..a.telescope.quickfix.len() {
+        let row = a.telescope.quickfix[i].as_str();
+        if pattern.ref.first(row).is_some() {
+            rows.push(String.from_str(row));
+        }
+    }
+    let title = std.fmt.format("Filter {}", query);
+    choose.show_quickfix(a, title.as_str(), rows);
+}
+
+fn goto_line(a: *Lava, arg: str) {
+    let (number, column) = arg.split_once(":").unwrap_or((arg, "1"));
+    let row = cli.number(number).unwrap_or(0usize);
+    let col = cli.number(column).unwrap_or(0usize);
+    if row == 0usize or col == 0usize {
+        a.message("Expected LINE or LINE:COLUMN, starting at 1");
+        return;
+    }
+    let editing = a.ws.active().editing;
+    let area = editing.limits();
+    let first = editing.editor.position_at(area.start()).unwrap().line;
+    let last = editing.editor.position_at(area.end()).unwrap().line;
+    if row - 1usize < first or row - 1usize > last {
+        a.echo.* = std.fmt.format("Line outside {}–{}", first + 1usize, last + 1usize);
+        return;
+    }
+    a.ws.remember();
+    a.jump(row - 1usize, col - 1usize);
+    a.dashboard.* = false;
+}
+
+-- Share Telescope's bounded directory walk, binary checks and smart-case
+-- matching. Export from a private picker so Telescope resume stays intact.
+fn project(a: *Lava, arg: str) {
+    let (dir, pattern) = if arg.strip_prefix("--in ") is rest? do { rest.split_once(" ").unwrap_or(("", "")) } else { (".", arg) }
+    let query = pattern.trim_ascii();
+    if dir.is_empty() or query.is_empty() {
+        a.message("Usage: project-search [--in DIR] TEXT");
+        return;
+    }
+    let root = cli.path(a.root.as_str(), dir);
+    let info = std.fs.metadata(root.as_str())! {
+        _ => {
+            a.message("Cannot read search directory");
+            return;
+        },
+    }
+    if not info.is_dir() {
+        a.message("Expected a directory");
+        return;
+    }
+    var picker = Picker.new();
+    picker.grep(root.as_str());
+    picker.change_query(query);
+    let list = picker.quickfix().unwrap();
+    var rows = Vec<String>.new();
+    for line in list.as_str().lines() {
+        if not line.is_empty() {
+            rows.push(String.from_str(line));
+        }
+    }
+    a.query.* = String.from_str(query);
+    let suffix = if rows.len() == ROW_LIMIT { " · limit reached" } else { "" }
+    let title = std.fmt.format("Project search {}{}", query, suffix);
+    choose.show_quickfix(a, title.as_str(), rows);
+}
+
+fn execute(a: *Lava, frame: *Frame, name: str, arg: str) -> bool {
+    name match {
+        "occur" or "multi-occur" or "count-matches" or "project-search" or "goto-line" or "quickfix-filter" => {},
+        _ => return false,
+    }
+    if arg.is_empty() {
+        let prefix = std.fmt.format("{} ", name);
+        minibuffer.begin(a, ':', .initial = prefix.as_str());
+        return true;
+    }
+    name match {
+        "goto-line" => goto_line(a, arg),
+        "project-search" => project(a, arg),
+        "quickfix-filter" => filter(a, arg),
+        _ => occur(a, name, arg),
+    }
+    true
+}
+
+test occur_and_follow {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(80usize, 24usize);
+    a.ws.scratch("note:100%", "铜 Host host\nbody\nhost");
+    assert(execute(a.ref, frame.ref, "count-matches", "host"));
+    assert(a.echo.starts_with("3 matches"));
+    assert(execute(a.ref, frame.ref, "occur", "host"));
+    assert(a.telescope.quickfix.len() == 2usize);
+    assert(a.telescope.quickfix[0usize].contains("note%3A100%25:1:4:"));
+    assert(a.query.equals_str("host"));
+    choose.follow(a.ref);
+    assert(a.ws.active().editing.editor.selection().caret == 4usize);
+    choose.quickfix_step(a.ref, false);
+    assert(a.ws.active().editing.editor.cursor_line() == 2usize);
+    assert(execute(a.ref, frame.ref, "occur", "Host"));
+    assert(a.telescope.quickfix.len() == 1usize);
+}
+
+test multi_occur_and_filter {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(80usize, 24usize);
+    a.ws.scratch("first", "alpha one");
+    a.ws.scratch("other", "beta\nalpha two");
+    assert(execute(a.ref, frame.ref, "multi-occur", "alpha"));
+    assert(a.telescope.quickfix.len() == 2usize);
+    assert(execute(a.ref, frame.ref, "quickfix-filter", "two"));
+    assert(a.telescope.quickfix.len() == 1usize);
+    choose.follow(a.ref);
+    assert(a.ws.active().name().equals_str("other"));
+    assert(a.ws.active().editing.editor.cursor_line() == 1usize);
+    assert(execute(a.ref, frame.ref, "multi-occur", "absent"));
+    assert(a.telescope.quickfix.is_empty());
+}
+
+test goto_and_prompt {
+    var a = Lava.new(".", true, false);
+    var frame = Frame.new(80usize, 24usize);
+    a.ws.scratch("test", "one\n铜x\nthree");
+    assert(not execute(a.ref, frame.ref, "unrelated", ""));
+    assert(execute(a.ref, frame.ref, "goto-line", "2:3"));
+    assert(a.ws.active().editing.editor.selection().caret == 7usize);
+    assert(execute(a.ref, frame.ref, "goto-line", "0:1"));
+    assert(a.ws.active().editing.editor.selection().caret == 7usize);
+    assert(execute(a.ref, frame.ref, "occur", ""));
+    assert(a.prompt.value() == "occur ");
+}
+
+test project_and_registered_tools {
+    let (seconds, nanos) = std.hal.monotonic_now();
+    let root = std.fmt.format("/tmp/lava-power-{}-{}-{}", std.hal.pid(), seconds, nanos);
+    std.fs.mkdir(root.as_str(), .mode = 0o700u32).unwrap();
+    let sub = cli.path(root.as_str(), "sub");
+    std.fs.mkdir(sub.as_str(), .mode = 0o700u32).unwrap();
+    let outer = cli.path(root.as_str(), "other");
+    let inner = cli.path(sub.as_str(), "a:b%");
+    std.fs.write_str(outer.as_str(), "two words").unwrap();
+    std.fs.write_str(inner.as_str(), "hello\n铜 Two words\n").unwrap();
+    var a = Lava.new(root.as_str(), true, false, .registry = extensions.registry().unwrap());
+    var frame = Frame.new(80usize, 24usize);
+    commands.execute(a.ref, frame.ref, "project-search --in sub two words");
+    assert(a.telescope.quickfix.len() == 1usize);
+    choose.follow(a.ref);
+    assert(a.ws.active().path.equals_str(inner.as_str()));
+    let pos = a.ws.active().editing.editor.position();
+    assert(pos.line == 1usize and pos.column == 3usize);
+    commands.execute(a.ref, frame.ref, "list-matching-lines hello");
+    assert(a.telescope.quickfix.len() == 1usize);
+    choose.follow(a.ref);
+    assert(a.ws.active().editing.editor.cursor_line() == 0usize);
+    commands.execute(a.ref, frame.ref, "project-search two words");
+    assert(a.telescope.quickfix.len() == 2usize);
+    std.fs.remove_file(inner.as_str()).unwrap();
+    std.fs.remove_file(outer.as_str()).unwrap();
+    std.fs.remove_dir(sub.as_str()).unwrap();
+    std.fs.remove_dir(root.as_str()).unwrap();
+}

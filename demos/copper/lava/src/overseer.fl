@@ -1,0 +1,765 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_pty.Shell;
+use copper_tui.{Event, Frame, Key, Rect, Screen, Theme}
+use json_kit_neo.{JsonErr, JsonReader}
+use lava_core.catalog.ToggleTerm;
+use lava_core.{Plugin, Registrar, RegistryErr}
+use lava_picker.{Choice, Picker, quickfix_column, quickfix_row, quickfix_target}
+use meta;
+use model.Lava;
+use std.io.Reader;
+use std.prelude.*;
+use terminals.{Layout, TerminalSession}
+
+struct Overseer {}
+
+impl Plugin for Overseer {
+    pure comptime fn name() -> str = "overseer";
+    pure comptime fn dependencies() -> meta.List<Type> = [ToggleTerm];
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.group("<Space>r", "run tasks")!;
+        r.host("OverseerRun", "Choose a workspace task or enter a shell command", .aliases = "overseer-run", .keys = "<Space>rt")!;
+        r.host("OverseerRerun", "Review and rerun the latest task", .aliases = "overseer-rerun", .keys = "<Space>rl")!;
+        r.host("Overseer", "Toggle the task dashboard", .aliases = "OverseerToggle overseer overseer-toggle", .keys = "<Space>ro")!;
+        r.host("OverseerQuickfix", "Open diagnostics from the selected task")!;
+        r.host("OverseerSelect", "Expand task output or visit the selected diagnostic", .aliases = "overseer-select")!;
+        r.host("OverseerRerunSelected", "Review and rerun the selected task", .aliases = "overseer-rerun-selected")!;
+    }
+}
+
+struct Task {
+    name: String = String.new(),
+    command: String = String.new(),
+    root: String = String.new(),
+}
+
+impl Task {
+    fn new(name: str, command: str, root: str) -> Self =
+        Self { name: String.from_str(name), command: String.from_str(command), root: String.from_str(root) }
+
+    fn duplicate(*self) -> Self = Self.new(self.name.as_str(), self.command.as_str(), self.root.as_str());
+}
+
+-- Discovery reads regular files only. No build tool, plugin or package script
+-- is invoked to enumerate commands, including when a picker is opened.
+fn manifest(root: str, name: str) -> ?String {
+    let path = cli.path(root, name);
+    let info = std.fs.symlink_metadata(path.as_str())! {
+        _ => return null,
+    }
+    return null while not info.is_file() or info.len() > 1048576u64;
+    var file = std.fs.open(path.as_str())! {
+        _ => return null,
+    }
+    var bytes = Vec<u8>.new();
+    let size = info.len().as(usize);
+    while bytes.len() < size {
+        let n = file.read_into(bytes.ref, size - bytes.len())! {
+            _ => return null,
+        }
+        break while n == 0usize;
+    }
+    String.from_utf8_vec(bytes)! {
+        _ => return null,
+    }
+}
+
+fn printable(s: str) -> bool {
+    return false while s.is_empty();
+    for ch in s.chars() {
+        let cp = ch.as(u32);
+        return false while cp < 32u32
+            or (cp >= 127u32 and cp <= 159u32)
+            or (cp >= 0x202au32 and cp <= 0x202eu32)
+            or (cp >= 0x2066u32 and cp <= 0x2069u32);
+    }
+    true
+}
+
+fn quote_arg(value: str) -> String {
+    var out = String.from_str("'");
+    for ch in value.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push_char(ch);
+        }
+    }
+    out.push_char('\'');
+    out
+}
+
+fn simple_name(s: str) -> bool {
+    return false while s.is_empty() or s.starts_with("-");
+    for c in s.chars() {
+        return false while not c.is_ascii_alphanumeric() and c != '_' and c != '-' and c != '.' and c != '/';
+    }
+    true
+}
+
+const MAX_TASKS: usize = 512usize;
+
+fn add(tasks: *Vec<Task>, root: str, source: str, name: str, command: str) {
+    return while tasks.len() >= MAX_TASKS;
+    let label = std.fmt.format("{}: {}", source, name);
+    for i in 0usize..tasks.len() {
+        return while tasks[i].name.equals_str(label.as_str());
+    }
+    tasks.push(Task.new(label.as_str(), command, root));
+}
+
+fn make_targets(tasks: *Vec<Task>, root: str, raw: str) {
+    for line in raw.lines() {
+        break while tasks.len() >= MAX_TASKS;
+        continue while line.starts_with(" ") or line.starts_with("\t") or line.starts_with("#");
+        let (lhs, rhs)? = line.split_once(":") else { continue; }
+        continue while rhs.starts_with("=") or lhs.contains("=") or lhs.contains("\$") or lhs.contains("#");
+        for item in lhs.split_ascii_whitespace() {
+            continue while item.starts_with(".") or not simple_name(item);
+            let cmd = std.fmt.format("make {}", item);
+            add(tasks, root, "make", item, cmd.as_str());
+        }
+    }
+}
+
+fn compare(a: *String, b: *String) -> Order = a.cmp_ref(b);
+
+fn package_scripts(data: str) -> !JsonErr Vec<String> {
+    var reader = JsonReader.from_str(data);
+    var names = Vec<String>.new();
+    reader.expect_byte(123u8)!;
+    if not reader.try_consume_byte(125u8) {
+        while true {
+            let key = reader.read_string()!;
+            reader.expect_byte(58u8)!;
+            if key.equals_str("scripts") and reader.try_consume_byte(123u8) {
+                if not reader.try_consume_byte(125u8) {
+                    while true {
+                        let item = reader.read_string()!;
+                        reader.expect_byte(58u8)!;
+                        if reader.peek_ws_byte()! == 34u8 {
+                            let _ = reader.read_string()!;
+                            if names.len() < MAX_TASKS and printable(item.as_str()) and not item.as_str().starts_with("-") {
+                                names.push(item);
+                            }
+                        } else {
+                            reader.skip_value(2usize, 32usize)!;
+                        }
+                        break while reader.try_consume_byte(125u8);
+                        reader.expect_byte(44u8)!;
+                    }
+                }
+            } else {
+                reader.skip_value(1usize, 32usize)!;
+            }
+            break while reader.try_consume_byte(125u8);
+            reader.expect_byte(44u8)!;
+        }
+    }
+    reader.expect_eof()!;
+    names.as_slice().sort_unstable_by(compare);
+    names
+}
+
+fn npm_scripts(tasks: *Vec<Task>, root: str, raw: str) {
+    let names = package_scripts(raw)! {
+        _ => return,
+    }
+    for i in 0usize..names.len() {
+        let key = names[i].as_str();
+        let arg = if simple_name(key) { String.from_str(key) } else { quote_arg(key) }
+        let cmd = std.fmt.format("npm run {}", arg.as_str());
+        add(tasks, root, "npm", key, cmd.as_str());
+    }
+}
+
+fn discover(root: str) -> Vec<Task> {
+    var tasks = Vec<Task>.new();
+    if manifest(root, "package.fl") != null {
+        for op in ["check", "build", "test", "run"] {
+            let cmd = std.fmt.format("luna {} .", op);
+            add(tasks.ref, root, "luna", op, cmd.as_str());
+        }
+    }
+    if manifest(root, "package.toml") != null {
+        for op in ["check", "run", "test"] {
+            let cmd = std.fmt.format("nessa {} .", op);
+            add(tasks.ref, root, "nessa", op, cmd.as_str());
+        }
+    }
+    if manifest(root, "Cargo.toml") != null {
+        for op in ["check", "test", "clippy", "build --release"] {
+            let cmd = std.fmt.format("cargo {}", op);
+            add(tasks.ref, root, "cargo", op, cmd.as_str());
+        }
+    }
+    if manifest(root, "Makefile") is raw? do {
+        make_targets(tasks.ref, root, raw.as_str());
+    }
+    if manifest(root, "package.json") is raw? do {
+        npm_scripts(tasks.ref, root, raw.as_str());
+    }
+    tasks
+}
+
+-- Preserve a compiler's headline until its location appears. The dashboard
+-- and *Quickfix* use the same path escaping and zero-based editor coordinates.
+fn diagnostic(root: str, raw: str, headline: str) -> ?String {
+    let pointer = raw.starts_with("--> ") or raw.starts_with("╭─[ ");
+    let line = raw.strip_prefix("--> ").unwrap_or(raw.strip_prefix("╭─[ ").unwrap_or(raw));
+    let trimmed = line.strip_suffix(" ]").unwrap_or(line).trim();
+    let (path, location)? = trimmed.split_once(":") else { return null; }
+    return null while path.is_empty() or not printable(path);
+    let (number, rest) = location.split_once(":").unwrap_or((location, ""));
+    let row? = cli.number(number) else { return null; }
+    return null while row == 0usize;
+    let (part, text) = rest.split_once(":").unwrap_or((rest, ""));
+    let col = cli.number(part);
+    let detail = if col == null { rest.trim() } else { text.trim() }
+    let msg = if pointer and not headline.is_empty() { headline } else { detail }
+    let full = cli.path(root, path);
+    let normalized = std.path.Path.new(full.as_str()).normalize();
+    quickfix_row(normalized.as_str(), row - 1usize, col.unwrap_or(1usize).saturating_sub(1usize), msg)
+}
+
+fn diagnostics(root: str, log: str) -> Vec<String> {
+    var fixes = Vec<String>.new();
+    var headline = "";
+    for raw in log.lines() {
+        break while fixes.len() >= 512usize;
+        let line = raw.trim();
+        if line.starts_with("error") or line.starts_with("warning") or line.starts_with("[E") {
+            headline = line;
+        }
+        if diagnostic(root, line, headline) is item? do {
+            fixes.push(item);
+            headline = "";
+        }
+    }
+    fixes
+}
+
+enum View {
+    hidden,
+    menu,
+    confirm,
+    history
+}
+
+derive Clone, Copy, Eq for View;
+
+enum Status {
+    running,
+    stopped,
+    success,
+    failure
+}
+
+derive Clone, Copy, Eq for Status;
+
+impl Status {
+    fn label(self) -> str =
+        self match {
+            .running => "RUNNING",
+            .stopped => "STOPPED",
+            .success => "SUCCESS",
+            .failure => "FAILURE",
+        }
+}
+
+struct Run {
+    id: usize,
+    terminal: usize,
+    task: Task,
+    launched: u64,
+    elapsed: u64 = 0u64,
+    status: Status = .running,
+    exit: ?usize = null,
+    expanded: bool = true,
+    log: String = String.new(),
+    fixes: Vec<String> = Vec<String>.new(),
+}
+
+struct Row {
+    run: usize,
+    fix: ?usize = null,
+}
+
+derive Clone, Copy for Row;
+
+struct Tasks {
+    view: View = .hidden,
+    picker: Picker = Picker.new(),
+    entries: Vec<Task> = Vec<Task>.new(),
+    runs: Vec<Run> = Vec<Run>.new(),
+    rows: Vec<Row> = Vec<Row>.new(),
+    pending: Task = Task {},
+    sequence: usize = 0usize,
+    offset: usize = 0usize,
+}
+
+impl Tasks {
+    fn prepare(*self, task: Task) {
+        self.pending.* = task;
+        self.offset.* = 0usize;
+        self.view.* = .confirm;
+    }
+
+    fn choose(*self, root: str, arg: str) {
+        self.entries.* = discover(root);
+        var labels = Vec<String>.new();
+        for i in 0usize..self.entries.len() {
+            let entry = self.entries[i];
+            if entry.name.equals_str(arg) {
+                self.prepare(entry.duplicate());
+                return;
+            }
+            labels.push(std.fmt.format("{}\t{}", entry.name.as_str(), entry.command.as_str()));
+        }
+        if not arg.is_empty() {
+            self.prepare(Task.new("custom", arg, root));
+            return;
+        }
+        labels.push(String.from_str("Custom command…\t:OverseerRun <command>"));
+        self.picker.list("Overseer · choose a task", labels);
+        self.view.* = .menu;
+    }
+
+    fn dashboard(*self, focus: usize) {
+        var labels = Vec<String>.new();
+        self.rows.clear();
+        var index = 0usize;
+        for j in 0usize..self.runs.len() {
+            let i = self.runs.len() - 1usize - j;
+            let run = self.runs[i];
+            if i == focus {
+                index = labels.len();
+            }
+            let mark = if run.expanded.* { "▾" } else { "▸" }
+            let info = if run.exit.* is code? do {
+                std.fmt.format("exit {} · {}ms", code, run.elapsed.*)
+            } else {
+                std.fmt.format("terminal #{}", run.terminal.*)
+            }
+            let row =
+                std
+                    .fmt
+                    .format(
+                        "{} #{} [{}] {} · {} · {} diagnostics",
+                        mark,
+                        run.id.*,
+                        run.status.*.label(),
+                        run.task.name.as_str(),
+                        info.as_str(),
+                        run.fixes.len(),
+                    );
+            labels.push(row);
+            self.rows.push(Row { run: i });
+            continue while not run.expanded.*;
+            labels.push(std.fmt.format("    ❯ {}", run.task.command.as_str()));
+            self.rows.push(Row { run: i });
+            for n in 0usize..run.fixes.len() {
+                labels.push(std.fmt.format("    ↗ {}", run.fixes[n].as_str()));
+                self.rows.push(Row { run: i, fix: n });
+            }
+            for line in run.log.as_str().lines() {
+                labels.push(std.fmt.format("    {}", line));
+                self.rows.push(Row { run: i });
+            }
+        }
+        if labels.is_empty() {
+            labels.push(String.from_str("No tasks yet · Space rt to choose a task"));
+        }
+        self.picker.list("Overseer · Enter expand/jump · r rerun · f quickfix · q close", labels);
+        self.picker.move_to(index);
+        self.view.* = .history;
+    }
+
+    fn selected(*self) -> ?Row {
+        return null while self.runs.is_empty();
+        if self.view.* == View.history {
+            return self.rows.get(self.picker.selected()?);
+        }
+        Row { run: self.runs.len() - 1usize }
+    }
+
+    fn rerun(*self, i: usize) {
+        self.prepare(self.runs[i].task.duplicate());
+    }
+}
+
+fn quickfix(a: *Lava, i: usize) {
+    let fixes = a.tasks.runs[i].fixes;
+    if fixes.is_empty() {
+        a.message("No task diagnostics");
+        return;
+    }
+    var out = String.new();
+    for j in 0usize..fixes.len() {
+        if j > 0usize {
+            out.push_char('\n');
+        }
+        out.push_str(fixes[j].as_str());
+    }
+    a.tasks.view.* = .hidden;
+    a.ws.scratch("*Quickfix*", out.as_str());
+    a.visit();
+}
+
+fn select(a: *Lava, row: Row) {
+    let run = a.tasks.runs[row.run];
+    if row.fix is n? do {
+        let raw = run.fixes[n].as_str();
+        let col = quickfix_column(raw);
+        if quickfix_target(raw) is choice? do {
+            if choice is .open(path, line) do {
+                a.tasks.view.* = .hidden;
+                a.ws.remember();
+                if a.open(path.as_str()) {
+                    a.jump(line, col);
+                }
+            }
+        }
+        return;
+    }
+    run.expanded.* = not run.expanded.*;
+    a.tasks.dashboard(row.run);
+}
+
+fn execute(a: *Lava, frame: *Frame, name: str, arg: str) -> bool {
+    let latest = a.tasks.runs.len().saturating_sub(1usize);
+    name match {
+        "OverseerRun" => a.tasks.choose(a.root.as_str(), arg.trim()),
+        "Overseer" or "OverseerToggle" => {
+            if a.tasks.view.* == View.history {
+                a.tasks.view.* = .hidden;
+            } else {
+                a.tasks.dashboard(latest);
+            }
+        },
+        "OverseerRerun" or "OverseerRerunSelected" or "OverseerSelect" or "OverseerQuickfix" => {
+            if a.tasks.selected() is row? do {
+                name match {
+                    "OverseerQuickfix" => quickfix(a, row.run),
+                    "OverseerSelect" => select(a, row),
+                    "OverseerRerun" => a.tasks.rerun(latest),
+                    _ => a.tasks.rerun(row.run),
+                }
+            } else {
+                a.message("No Overseer tasks yet");
+            }
+        },
+        _ => return false,
+    }
+    frame.refresh();
+    true
+}
+
+-- The initial interactive shell receives exactly one quoted command. A fresh
+-- /bin/sh child runs the requested script. Its parent reports the exit code
+-- in an OSC title, separate from diagnostic text and the PTY's input echo.
+fn launcher(cmd: str, id: usize) -> ?String {
+    return null while not printable(cmd) or cmd.len() > 3000usize;
+    let arg = quote_arg(cmd);
+    let body = std.fmt.format("printf '\\033[2J\\033[3J\\033[H'; /bin/sh -c {}; printf '\\033]2;overseer/{}/%s\\007' \"\$?\"", arg.as_str(), id);
+    let input = std.fmt.format("exec /bin/sh -c {}\r", quote_arg(body.as_str()).as_str());
+    -- Keep the entire line within the canonical Linux tty buffer.
+    return null while input.len() >= 4096usize;
+    input
+}
+
+fn free_slot(a: *Lava) -> ?usize {
+    for n in 0usize..9usize {
+        let id = 9usize - n;
+        return id while a.shell.index(id) == null;
+    }
+    null
+}
+
+-- This function is reachable from the confirmation key only, never from
+-- dispatch, discovery, history restoration or a headless event trace.
+fn start(a: *Lava, frame: *Frame) {
+    a.tasks.view.* = .hidden;
+    if a.headless.* {
+        a.message("Overseer requires interactive confirmation");
+        return;
+    }
+    let slot? = free_slot(a) else {
+        a.message("All nine terminals are in use");
+        return;
+    }
+    let task = a.tasks.pending.duplicate();
+    if not printable(task.root.as_str()) {
+        a.message("Invalid task directory");
+        return;
+    }
+    let id = a.tasks.sequence.* + 1usize;
+    let line? = launcher(task.command.as_str(), id) else {
+        a.message("Expected a single printable command fitting one terminal line");
+        return;
+    }
+    let layout = Layout.horizontal;
+    let area = layout.content(frame);
+    var shell = Shell.open_program(area.w.max(1usize), area.h.max(1usize), "/bin/sh", .cwd = task.root.as_str())! {
+        _ => {
+            a.message("Cannot open task terminal");
+            return;
+        },
+    }
+    shell.send_text(line.as_str())! {
+        _ => {
+            a.message("Cannot submit task");
+            return;
+        },
+    }
+    var pos = 0usize;
+    while pos < a.shell.sessions.len() and a.shell.sessions[pos].number.* < slot {
+        pos += 1usize;
+    }
+    let added = a.shell.sessions.insert(pos, TerminalSession { number: slot, shell: shell });
+    assert(added);
+    let _ = a.shell.activate(frame, layout, slot, "");
+    a.tasks.sequence.* = id;
+    -- A task may produce thousands of rows. Keep bounded session history
+    -- and retain every still-running job regardless of completion order.
+    if a.tasks.runs.len() >= 64usize {
+        for j in 0usize..a.tasks.runs.len() {
+            if a.tasks.runs[j].status.* != Status.running {
+                let _ = a.tasks.runs.remove(j);
+                break;
+            }
+        }
+    }
+    for j in 0usize..a.tasks.runs.len() {
+        a.tasks.runs[j].expanded.* = false;
+    }
+    a.tasks.runs.push(Run { id: id, task: task, terminal: slot, launched: frame.now.* });
+}
+
+fn exit_status(title: str, id: usize) -> ?usize {
+    let payload? = title.strip_prefix("overseer/") else { return null; }
+    let (key, code)? = payload.split_once("/") else { return null; }
+    return null while cli.number(key) != id;
+    let status? = cli.number(code) else { return null; }
+    if status <= 255usize { status } else { null }
+}
+
+fn finish(run: *Run, code: ?usize, output: String, now: u64) {
+    run.exit.* = code;
+    run.elapsed.* = now.saturating_sub(run.launched.*);
+    run.status.* = if code == null {
+        Status.stopped
+    } else if code == 0usize {
+        Status.success
+    } else {
+        Status.failure
+    }
+    let raw = output.as_str().trim_end();
+    let cut = raw.ceil_char_boundary(raw.byte_length().saturating_sub(131072u64));
+    run.log.* = String.from_str(raw.slice(cut, raw.byte_length()).unwrap());
+    run.fixes.* = diagnostics(run.task.root.as_str(), run.log.as_str());
+}
+
+fn update(a: *Lava, frame: *Frame) {
+    let t = a.tasks;
+    var show = false;
+    var focus = 0usize;
+    for i in 0usize..t.runs.len() {
+        let run = t.runs[i];
+        continue while run.status.* != Status.running;
+        if a.shell.index(run.terminal.*) is n? do {
+            let pane = a.shell.sessions[n].shell;
+            let code? = exit_status(pane.title(), run.id.*) else { continue; }
+            finish(run, code, pane.history_text(), frame.now.*);
+            if a.shell.selected.* == run.terminal.* and a.shell.focused() {
+                a.shell.hide();
+                show = t.view.* == View.hidden;
+            }
+        } else {
+            finish(run, null, String.new(), frame.now.*);
+        }
+        focus = i;
+        show = show or t.view.* == View.history;
+        a.echo.* = std.fmt.format("Overseer [{}] {}", run.status.*.label(), run.task.name.as_str());
+    }
+    if show {
+        t.dashboard(focus);
+    }
+}
+
+fn input(a: *Lava, frame: *Frame, e: Event) -> bool {
+    let view = a.tasks.view.*;
+    return false while view == View.hidden;
+    if e.key == Key.escape or e.control('g') or e.control('c') or (view != View.menu and e.is_char('q')) {
+        a.tasks.view.* = .hidden;
+        return true;
+    }
+    if view == View.confirm {
+        if e.is_char('y') {
+            start(a, frame);
+        } else if e.is_char('n') {
+            a.tasks.view.* = .hidden;
+        } else if e.key == Key.down or e.key == Key.wheel_down {
+            a.tasks.offset.* += 1usize;
+        } else if e.key == Key.up or e.key == Key.wheel_up {
+            a.tasks.offset.* = a.tasks.offset.*.saturating_sub(1usize);
+        }
+        return true;
+    }
+    var key = e;
+    if view == View.history {
+        if e.is_char('r') {
+            return execute(a, frame, "OverseerRerunSelected", "");
+        }
+        if e.is_char('f') {
+            return execute(a, frame, "OverseerQuickfix", "");
+        }
+        if e.is_char('j') {
+            key = Event { key: .down };
+        }
+        if e.is_char('k') {
+            key = Event { key: .up };
+        }
+    }
+    a.tasks.picker.handle(key) match {
+        .cancel => a.tasks.view.* = .hidden,
+        .pick(i) => {
+            if view == View.history {
+                if a.tasks.rows.get(i) is row? do {
+                    select(a, row);
+                }
+            } else if i < a.tasks.entries.len() {
+                a.tasks.prepare(a.tasks.entries[i].duplicate());
+            } else {
+                a.tasks.view.* = .hidden;
+                minibuffer.begin(a, ':', .initial = "OverseerRun ");
+            }
+        },
+        _ => {},
+    }
+    true
+}
+
+fn draw(a: *Lava, screen: *Screen, theme: Theme) {
+    let view = a.tasks.view.*;
+    return while view == View.hidden;
+    let bounds = Rect.new(0usize, 0usize, screen.width(), screen.height());
+    if view != View.confirm {
+        a.tasks.picker.draw(screen, bounds, theme);
+        return;
+    }
+    let area = bounds.inset(1usize);
+    screen.fill(bounds, theme.base);
+    screen.border(bounds, theme.accent);
+    return while area.is_empty();
+    let task = a.tasks.pending;
+    screen.text(area.x, bounds.y, area.w, " Overseer · Run task? ", theme.focus);
+    let details = std.fmt.format("{}\nDirectory  {}\nCommand    {}", task.name.as_str(), task.root.as_str(), task.command.as_str());
+    var lines = Vec<String>.new();
+    for line in details.as_str().lines() {
+        var start = 0usize;
+        var col = 0usize;
+        var at = 0usize;
+        while at < line.len() {
+            let next = copper_tui.cluster_end(line, at);
+            let width = copper_tui.width(line.slice(at.as(u64), next.as(u64)).unwrap());
+            if col + width > area.w and at > start {
+                lines.push(String.from_str(line.slice(start.as(u64), at.as(u64)).unwrap()));
+                start = at;
+                col = 0usize;
+            }
+            col += width;
+            at = next;
+        }
+        lines.push(String.from_str(line.slice(start.as(u64), line.byte_length()).unwrap()));
+    }
+    let top = a.tasks.offset.*.min(lines.len().saturating_sub(area.h));
+    a.tasks.offset.* = top;
+    for j in 0usize..area.h {
+        break while top + j >= lines.len();
+        screen.text(area.x, area.y + j, area.w, lines[top + j].as_str(), theme.base);
+    }
+    screen.text(area.x, area.bottom(), area.w, " y run · n cancel · ↑↓ scroll ", theme.accent);
+}
+
+test overseer_manifest_parsing {
+    var tasks = Vec<Task>.new();
+    make_targets(tasks.ref, "/project", ".PHONY: build\nX := def\nbuild test: src\n\techo ok\n%.o: %.c\n\$var: no\ntest:\n--help:\n");
+    assert(tasks.len() == 2usize);
+    assert(tasks[0usize].command.equals_str("make build"));
+    assert(tasks[1usize].name.equals_str("make: test"));
+    npm_scripts(
+        tasks.ref,
+        "/project",
+        "{\"extra\":[{},true],\"scripts\":{\"z\":\"\",\"ci:test\":\"x\",\"false\":false,\"--flag\":\"x\",\"a'b\":\"x\"}}",
+    );
+    assert(tasks.len() == 5usize);
+    assert(tasks[2usize].command.equals_str("npm run 'a'\\''b'"));
+    assert(tasks[3usize].name.equals_str("npm: ci:test"));
+    assert(tasks[4usize].command.equals_str("npm run z"));
+    npm_scripts(tasks.ref, "/project", "{\"scripts\":{\"build\":\"x\"},");
+    assert(tasks.len() == 5usize);
+    assert(launcher("echo first\necho second", 10usize) == null);
+}
+
+test overseer_requires_explicit_confirmation {
+    var a = Lava.new("/nonexistent-copper-overseer", true, false);
+    var f = Frame.new(88usize, 22usize);
+    assert(execute(a.ref, f.ref, "OverseerRun", "printf hello"));
+    assert(a.tasks.view == View.confirm and a.shell.sessions.is_empty());
+    let theme = Theme.dark();
+    var screen = Screen.new(88usize, 22usize, theme.base);
+    draw(a.ref, screen.ref, theme);
+    let text = screen.plain();
+    assert(text.contains("Run task?") and text.contains("printf hello"));
+    assert(input(a.ref, f.ref, Event { key: .text, ch: 'y', pasted: true }));
+    assert(a.tasks.view == View.confirm and a.shell.sessions.is_empty());
+    assert(input(a.ref, f.ref, Event { key: .text, ch: 'n' }));
+    assert(a.tasks.view == View.hidden and a.tasks.runs.is_empty());
+    assert(execute(a.ref, f.ref, "OverseerRun", "printf hello"));
+    assert(input(a.ref, f.ref, Event { key: .text, ch: 'y' }));
+    assert(a.tasks.runs.is_empty() and a.shell.sessions.is_empty());
+    assert(a.echo.contains("interactive"));
+}
+
+test overseer_status_and_quickfix {
+    var run = Run { id: 7usize, terminal: 9usize, task: Task.new("mock", "printf hello", "/project"), launched: 10u64 }
+    assert(exit_status("overseer/8/0", run.id) == null);
+    assert(exit_status("overseer/7/256", run.id) == null);
+    let output = String.from_str("error[E0001]: type mismatch\n  --> src/lib.rs:11:3\nfoo.c:8: warning: unused\nsrc/x.fl:7:6: missing\n");
+    finish(run.ref, exit_status("overseer/7/1", run.id), output, 31u64);
+    assert(run.status == Status.failure and run.elapsed == 21u64 and run.fixes.len() == 3usize);
+    assert(run.fixes[0usize].equals_str("/project/src/lib.rs:11:3: error[E0001]: type mismatch"));
+    assert(run.fixes[1usize].equals_str("/project/foo.c:8:1: warning: unused"));
+    assert(run.fixes[2usize].equals_str("/project/src/x.fl:7:6: missing"));
+    var a = Lava.new("/project", true, false);
+    var f = Frame.new(88usize, 22usize);
+    a.tasks.runs.push(run);
+    assert(execute(a.ref, f.ref, "Overseer", ""));
+    assert(a.tasks.view == View.history and a.tasks.rows.len() > 3usize);
+    assert(input(a.ref, f.ref, Event { key: .enter }));
+    assert(a.tasks.rows.len() == 1usize);
+    assert(input(a.ref, f.ref, Event { key: .text, ch: 'r' }));
+    assert(a.tasks.view == View.confirm and a.tasks.pending.name.equals_str("mock"));
+    assert(input(a.ref, f.ref, Event { key: .escape }));
+    assert(execute(a.ref, f.ref, "OverseerQuickfix", ""));
+    assert(a.ws.active().path.equals_str("*Quickfix*"));
+    assert(a.ws.active().editing.editor.contents().contains("type mismatch"));
+}
+
+test overseer_plugin_and_custom_choice {
+    var registry = lava_core.Kernel.with_plugins<.Ps = [Overseer]>().unwrap();
+    assert(registry.active("overseer"));
+    assert(registry.lookup("<Space>rt").unwrap().equals_str("OverseerRun"));
+    assert(registry.lookup("<Space>rl").unwrap().equals_str("OverseerRerun"));
+    assert(registry.lookup("<Space>ro").unwrap().equals_str("Overseer"));
+    assert(registry.expand("OverseerToggle").unwrap().equals_str("Overseer"));
+    var a = Lava.new("/nonexistent-copper-overseer", true, false, .registry = registry);
+    var f = Frame.new(72usize, 22usize);
+    assert(execute(a.ref, f.ref, "OverseerRun", ""));
+    assert(a.tasks.view == View.menu and a.tasks.picker.count() == 1usize);
+    assert(input(a.ref, f.ref, Event { key: .enter }));
+    assert(a.tasks.view == View.hidden and a.prompt.value() == "OverseerRun ");
+    assert(a.shell.sessions.is_empty());
+}

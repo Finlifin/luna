@@ -74,6 +74,8 @@ impl Plugin for App {
         r.group("<Space>q", "quit / session")!;
         r.group("<Space>s", "search")!;
         r.group("<Space>t", "terminal")!;
+        r.group("<Space>u", "UI and undo")!;
+        r.group("z", "folds")!;
         r.group("<Space>w", "window")!;
         r.group("<Space>x", "diagnostics")!;
         r
@@ -116,7 +118,7 @@ impl Plugin for Document {
         r.host("buffers", "List buffers", .aliases = "ls list-buffers", .keys = "<C-x><C-b>")!;
         r.host("undo", "Undo an edit", .aliases = "u")!;
         r.host("redo", "Redo an edit")!;
-        r.host("UndoTree", "Browse undo history", .aliases = "undotree undo-tree-visualize", .keys = "<Space>u")!;
+        r.host("UndoTree", "Browse undo history", .aliases = "undotree undo-tree-visualize", .keys = "<Space>uu")!;
     }
 }
 
@@ -508,8 +510,8 @@ impl Plugin for Quickfix {
 
     fn install(r: *Registrar) -> !RegistryErr void {
         r.host("copen", "Reopen the last quickfix list", .aliases = "cope")!;
-        r.host("cnext", "Next quickfix entry", .aliases = "cn", .keys = "]q")!;
-        r.host("cprev", "Previous quickfix entry", .aliases = "cp cprevious", .keys = "[q")!;
+        r.host("cnext", "Next quickfix entry", .aliases = "cn next-error", .keys = "]q")!;
+        r.host("cprev", "Previous quickfix entry", .aliases = "cp cprevious previous-error", .keys = "[q")!;
     }
 }
 
@@ -543,7 +545,9 @@ impl Plugin for Inspect {
     pure comptime fn dependencies() -> meta.List<Type> = [Document];
 
     fn install(r: *Registrar) -> !RegistryErr void {
-        r.host("TSInspect", "Inspect the token at the cursor", .aliases = "TSNode")!;
+        r.host("TSInspect", "Inspect the token at the cursor", .aliases = "TSNode treesitter-inspect", .keys = "<Space>uI")!;
+        r.host("TSToggle", "Toggle lexical highlighting", .aliases = "TSHighlightToggle treesitter-toggle", .keys = "<Space>uT")!;
+        r.host("TSStatus", "Show the active syntax backend", .aliases = "treesitter-status")!;
     }
 }
 

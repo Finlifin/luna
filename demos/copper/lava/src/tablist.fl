@@ -1,0 +1,297 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_tui.{Event, Frame, Key, Rect, Screen, VirtualWindow, width}
+use lava_core.catalog.{Document, Window}
+use lava_core.{Plugin, Registrar, RegistryErr}
+use lava_view.Palette;
+use lava_windows.Workspace;
+use meta;
+use model.{Lava, Panel}
+use std.prelude.*;
+
+struct Tablist {}
+
+impl Plugin for Tablist {
+    pure comptime fn name() -> str = "tablist";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document, Window];
+
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("tablist-toggle", "Toggle the vertical tab and buffer list", .keys = "<Space>bt <Space>tl")!;
+        r.host("tablist-open", "Show tabs and buffers in the left sidebar")!;
+        r.host("tablist-close", "Close the tab and buffer sidebar")!;
+        r.host("tablist", "Control the tab and buffer sidebar [toggle|open|close]")!;
+        r.host("tablist-refresh", "Refresh the tab and buffer list")!;
+    }
+}
+
+-- Use a single row mapping for drawing, scrolling and pointer selection.
+-- A single tab has no section, including no header.
+enum Row {
+    tabs,
+    buffers,
+    tab(usize),
+    buffer(usize),
+}
+
+struct Rows {
+    tabs: usize,
+    buffers: usize,
+    tab: usize,
+    buffer: usize,
+}
+
+derive Clone, Copy, Eq for Rows;
+
+impl Rows {
+    fn read(ws: *Workspace) -> Self {
+        Self { tabs: ws.tab_count(), buffers: ws.count(), tab: ws.tab_index(), buffer: ws.index() }
+    }
+
+    fn divider(self) -> usize = if self.tabs > 1usize { self.tabs + 1usize } else { 0usize }
+    fn count(self) -> usize = self.divider() + 1usize + self.buffers;
+    fn selected(self) -> usize = if self.tabs > 1usize { self.tab + 1usize } else { self.buffer + 1usize }
+
+    fn at(self, i: usize) -> ?Row {
+        let divider = self.divider();
+        return null while i >= self.count();
+        return Row.buffers while i == divider;
+        return Row.tabs while i == 0usize;
+        if i < divider { Row.tab(i - 1usize) } else { Row.buffer(i - divider - 1usize) }
+    }
+}
+
+struct Sidebar {
+    pub visible: bool = false,
+    area: Rect = Rect.new(0usize, 0usize, 0usize, 0usize),
+    first: usize = 0usize,
+    shown: ?Rows = null,
+}
+
+fn execute(a: *Lava, frame: *Frame, name: str, arg: str) -> bool {
+    let visible = a.tablist.visible.*;
+    let open = name match {
+        "tablist" => {
+            var sub = String.new();
+            for ch in arg.trim().chars() {
+                if ch == ' ' or ch == '\t' {
+                    break;
+                }
+                sub.push_char(ch.to_ascii_lowercase());
+            }
+            sub.as_str() match {
+                "open" => true,
+                "close" => false,
+                _ => not visible,
+            }
+        },
+        "tablist-open" => true,
+        "tablist-close" => false,
+        "tablist-toggle" => not visible,
+        "tablist-refresh" => {
+            a.tablist.shown.* = null;
+            frame.refresh();
+            return true;
+        },
+        _ => return false,
+    }
+    a.tablist.* = Sidebar { visible: open }
+    if open {
+        a.tree_open.* = false;
+        if a.panel.* == Panel.tree {
+            a.panel.* = .edit;
+        }
+        if name == "tablist-toggle" {
+            a.echo.* = std.fmt.format("Tablist opened ({} rows)", Rows.read(a.ws).count());
+        } else {
+            a.message("Tablist opened");
+        }
+    } else {
+        a.message("Tablist closed");
+    }
+    frame.refresh();
+    true
+}
+
+fn input(a: *Lava, frame: *Frame, e: Event) -> bool {
+    return false while not a.tablist.visible.* or not a.tablist.area.*.contains(e.x, e.y);
+    return false while e.key != Key.click and e.key != Key.wheel_down and e.key != Key.wheel_up;
+    return false while not a.registry.active("tablist");
+    let rows? = a.tablist.shown.* else { return false; }
+    frame.refresh();
+    -- A layout change between two events in one batch invalidates the hit.
+    return true while rows != Rows.read(a.ws);
+    let first = a.tablist.first.*;
+    if e.key != Key.click {
+        let last = rows.count().saturating_sub(a.tablist.area.h.*);
+        a.tablist.first.* = if e.key == Key.wheel_down { (first + 3usize).min(last) } else { first.saturating_sub(3usize) }
+        return true;
+    }
+    return true while e.button != 1usize;
+    let item? = rows.at(first + e.y - a.tablist.area.y.*) else { return true; }
+    item match {
+        .tab(i) => a.ws.select_tab(i),
+        .buffer(i) => a.ws.switch_to(i),
+        _ => return true,
+    }
+    a.visit();
+    true
+}
+
+fn entry(screen: *Screen, area: Rect, p: Palette, ws: *Workspace, kind: Row, selected: bool) {
+    let (index, buffer, current) = kind match {
+        .tabs => {
+            let header = std.fmt.format("▾ TABS ({})", ws.tab_count());
+            screen.text(area.x, area.y, area.w, header.as_str(), p.accent);
+            return;
+        },
+        .buffers => {
+            let header = std.fmt.format("▾ BUFFERS ({})", ws.count());
+            screen.text(area.x, area.y, area.w, header.as_str(), p.accent);
+            return;
+        },
+        .tab(i) => (i, ws.tab_buffer(i).unwrap(), i == ws.tab_index()),
+        .buffer(i) => (i, i, i == ws.index()),
+    }
+    let b = ws.buffer(buffer).unwrap();
+    let title = b.title();
+    let modified = b.editing.editor.dirty();
+    let prefix = if current { "● " } else { "  " }
+    let text = std.fmt.format("{}{}: {}", prefix, index + 1usize, title.as_str());
+    let tone = if selected { p.focus } else { p.panel }
+    if selected {
+        screen.fill(area, tone);
+    }
+    -- Preserve the dirty marker even if a long title runs past the edge.
+    let n = if modified and area.w >= 5usize { area.w - 4usize } else { area.w }
+    screen.text(area.x, area.y, n, text.as_str(), tone);
+    if n < area.w {
+        let x = area.x + width(text.as_str()).min(n);
+        screen.text(x, area.y, 4usize, " [+]", tone);
+    }
+}
+
+fn draw(a: *Lava, screen: *Screen, rect: Rect, p: Palette) {
+    return while not a.tablist.visible.* or not a.registry.active("tablist");
+    let area = rect.intersect(Rect.new(0usize, 0usize, screen.width(), screen.height()));
+    let rows = Rows.read(a.ws);
+    let framed = area.w >= 4usize and area.h >= 3usize;
+    let body = if framed { area.inset(1usize) } else { area }
+    var window = VirtualWindow.new(rows.count(), body.h, a.tablist.first.*);
+    if a.tablist.area.* != body or a.tablist.shown.* != rows {
+        window.reveal(rows.selected());
+    }
+    a.tablist.area.* = body;
+    a.tablist.first.* = window.first;
+    a.tablist.shown.* = rows;
+    return while area.is_empty();
+    screen.fill(area, p.panel);
+    if framed {
+        screen.border(area, p.border);
+        screen.text(area.x + 1usize, area.y, body.w, " Tablist ", p.accent);
+        if body.h < rows.count() {
+            let label = std.fmt.format(" {}–{} / {} ", window.first + 1usize, window.end(), window.total);
+            screen.text(body.x, area.bottom() - 1usize, body.w, label.as_str(), p.muted);
+        }
+    }
+    for i in window.first..window.end() {
+        let place = Rect.new(body.x, body.y + i - window.first, body.w, 1usize);
+        entry(screen, place, p, a.ws, rows.at(i).unwrap(), i == rows.selected());
+    }
+}
+
+fn test_app() -> Lava {
+    let k = extensions.registry()! {
+        _ => builtin.control.runtime_abort(),
+    }
+    Lava.new(".", true, false, .registry = k)
+}
+
+test tablist_controls {
+    var a = test_app();
+    var f = Frame.new(80usize, 24usize);
+    assert(not a.tablist.visible);
+    assert(a.registry.lookup("<Space>bt").unwrap().equals_str("tablist-toggle"));
+    assert(a.registry.lookup("<Space>tl").unwrap().equals_str("tablist-toggle"));
+    assert(not execute(a.ref, f.ref, "tabclose", ""));
+    a.tree_open = true;
+    a.panel = .tree;
+    assert(execute(a.ref, f.ref, "tablist-close", "") and a.tree_open);
+    assert(execute(a.ref, f.ref, "tablist-toggle", ""));
+    assert(a.tablist.visible and not a.tree_open and a.panel == Panel.edit);
+    assert(a.echo.equals_str("Tablist opened (2 rows)"));
+    commands.execute(a.ref, f.ref, "tablist OPEN");
+    assert(a.tablist.visible);
+    assert(execute(a.ref, f.ref, "tablist", "close") and not a.tablist.visible);
+    assert(execute(a.ref, f.ref, "tablist-refresh", "") and not a.tablist.visible);
+    assert(execute(a.ref, f.ref, "tablist-open", "") and a.tablist.visible);
+    assert(execute(a.ref, f.ref, "tablist", "") and not a.tablist.visible);
+    assert(a.registry.control("disable tablist").is_some());
+    assert(a.registry.lookup("<Space>bt").is_none());
+}
+
+test tablist_selection {
+    var a = test_app();
+    var f = Frame.new(50usize, 14usize);
+    let p = Palette.at(2usize);
+    var screen = Screen.new(50usize, 14usize, p.base);
+    let rect = Rect.new(2usize, 1usize, 28usize, 12usize);
+    a.ws.scratch("notes", "before");
+    a.ws.scratch("代码.fl", "fn one() {}");
+    a.ws.active().editing.editor.insert("pub ")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(execute(a.ref, f.ref, "tablist", ""));
+    draw(a.ref, screen.ref, rect, p);
+    let single = screen.plain();
+    assert(not single.contains("TABS") and single.contains("▾ BUFFERS (2)"));
+    assert(single.contains("● 2: 代码.fl [+]"));
+    assert(input(a.ref, f.ref, Event { key: .click, button: 1usize, x: 5usize, y: 2usize }));
+    assert(a.ws.index() == 1usize);
+    assert(input(a.ref, f.ref, Event { key: .click, button: 1usize, x: 5usize, y: 3usize }));
+    assert(a.ws.index() == 0usize and not a.dashboard);
+    a.ws.new_tab();
+    a.ws.switch_to(1usize);
+    draw(a.ref, screen.ref, rect, p);
+    let multiple = screen.plain();
+    assert(multiple.contains("▾ TABS (2)") and multiple.contains("▾ BUFFERS (2)"));
+    assert(input(a.ref, f.ref, Event { key: .click, button: 1usize, x: 5usize, y: 3usize }));
+    assert(a.ws.tab_index() == 0usize and a.ws.index() == 0usize);
+    draw(a.ref, screen.ref, rect, p);
+    assert(input(a.ref, f.ref, Event { key: .click, button: 1usize, x: 5usize, y: 7usize }));
+    assert(a.ws.tab_index() == 0usize and a.ws.index() == 1usize);
+    assert(not input(a.ref, f.ref, Event { key: .click, button: 1usize, x: 40usize, y: 3usize }));
+    assert(not input(a.ref, f.ref, Event { key: .text, ch: 'j' }));
+}
+
+test tablist_scroll_resize {
+    var a = test_app();
+    var f = Frame.new(60usize, 12usize);
+    let p = Palette.at(0usize);
+    var screen = Screen.new(60usize, 12usize, p.base);
+    let rect = Rect.new(0usize, 0usize, 28usize, 5usize);
+    for i in 0usize..8usize {
+        let name = std.fmt.format("doc-{}", i);
+        a.ws.scratch(name.as_str(), "");
+    }
+    a.ws.switch_to(0usize);
+    assert(execute(a.ref, f.ref, "tablist-open", ""));
+    draw(a.ref, screen.ref, rect, p);
+    assert(a.tablist.first == 0usize);
+    let click = Event { key: .click, button: 1usize, x: 2usize, y: 1usize }
+    assert(input(a.ref, f.ref, Event { key: .wheel_down, x: 2usize, y: 1usize }));
+    draw(a.ref, screen.ref, rect, p);
+    assert(a.tablist.first == 3usize and screen.plain().contains("3: doc-2"));
+    assert(input(a.ref, f.ref, click));
+    assert(a.ws.index() == 2usize);
+    a.ws.switch_to(7usize);
+    assert(input(a.ref, f.ref, click) and a.ws.index() == 7usize);
+    draw(a.ref, screen.ref, Rect.new(0usize, 0usize, 0usize, 0usize), p);
+    assert(not input(a.ref, f.ref, click));
+    draw(a.ref, screen.ref, rect, p);
+    assert(a.tablist.first == 6usize and screen.plain().contains("● 8: doc-7"));
+    assert(input(a.ref, f.ref, Event { key: .wheel_up, x: 2usize, y: 1usize }));
+    assert(a.tablist.first == 3usize);
+    assert(a.registry.control("disable tablist").is_some());
+    assert(not input(a.ref, f.ref, click));
+    assert(a.ws.index() == 7usize);
+}

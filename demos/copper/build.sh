@@ -47,5 +47,6 @@ elif [[ ${1:-} == test ]]; then
     timeout 60 python3 -B packages/copper_host/tests/test_pty.py "$out/host-probe"
     python3 -B packages/copper_ui/tests/properties.py "$STAGE1"
     python3 -B demos/copper/lava_core/tests/compile.py "$STAGE1"
+    python3 -B demos/copper/tests/plugins.py --bin "$out/lava"
     python3 -B demos/copper/tests/accept.py --bin "$out/lava" "$@"
 fi

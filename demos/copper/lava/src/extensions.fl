@@ -7,7 +7,76 @@ use lava_core.catalog.{Document, Window}
 use meta;
 use std.prelude.*;
 
-fn registry() -> !RegistryErr Kernel = Kernel.with_plugins<.Ps = [TreeSJ, Lines, Diff, Occurrences, WorkspaceDocs]>();
+fn registry() -> !RegistryErr Kernel =
+    Kernel
+        .with_plugins<
+            .Ps = [
+                TreeSJ,
+                Lines,
+                Diff,
+                Occurrences,
+                WorkspaceDocs,
+                AutoPairs,
+                Colorizer,
+                Folding,
+                remote.Remote,
+                oil.Oil,
+                spectre.Spectre,
+                flash.Flash,
+                tablist.Tablist,
+                lspconfig.LspConfig,
+                noice.Noice,
+                power.Tools,
+                git_tools.Magit,
+                git_tools.GitSigns,
+                overseer.Overseer,
+            ]>();
+
+struct AutoPairs {}
+
+impl Plugin for AutoPairs {
+    pure comptime fn name() -> str = "autopairs";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("AutopairsToggle", "Toggle automatic bracket and quote pairing", .aliases = "autopairs-toggle")!;
+    }
+}
+
+struct Colorizer {}
+
+impl Plugin for Colorizer {
+    pure comptime fn name() -> str = "colorizer";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("ColorizerToggle", "Toggle color swatches", .aliases = "colorizer-toggle", .keys = "<Space>uc")!;
+        r.host("RainbowToggle", "Toggle rainbow delimiters", .aliases = "rainbow-toggle", .keys = "<Space>ur")!;
+    }
+}
+
+struct Folding {}
+
+impl Plugin for Folding {
+    pure comptime fn name() -> str = "fold";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("FoldToggle", "Toggle the current fold", .aliases = "fold-toggle", .keys = "za")!;
+        r.host("Fold", "Close the current fold", .aliases = "fold-close", .keys = "zc")!;
+        r.host("Unfold", "Open the current fold", .aliases = "fold-open", .keys = "zo")!;
+        r.host("FoldAll", "Collapse all folds", .aliases = "fold-all", .keys = "zM")!;
+        r.host("UnfoldAll", "Expand all folds", .aliases = "unfold-all", .keys = "zR")!;
+        r.host("FoldNext", "Go to the next fold", .aliases = "fold-next", .keys = "zj")!;
+        r.host("FoldPrev", "Go to the previous fold", .aliases = "fold-prev", .keys = "zk")!;
+        r.host("FoldComments", "Collapse comment blocks", .aliases = "fold-comments")!;
+        r.host("FoldImports", "Collapse imports", .aliases = "fold-imports")!;
+        r.host("FoldRegions", "Collapse marked regions", .aliases = "fold-regions")!;
+        r.host("FoldLevel", "Collapse at the requested level", .aliases = "fold-level")!;
+        r.bind("z1", "FoldLevel 1")!;
+        r.bind("z2", "FoldLevel 2")!;
+        r.bind("z3", "FoldLevel 3")!;
+        r.bind("z4", "FoldLevel 4")!;
+        r.bind("z5", "FoldLevel 5")!;
+    }
+}
 
 struct TreeSJ {}
 

@@ -519,6 +519,7 @@ fn tree(a: *Lava, frame: *Frame, arg: str) {
         a.tree.tree_reveal(a.ws.active().path.as_str());
     }
     a.tree.protect_open(open_files(a));
+    a.tablist.visible.* = false;
     a.tree_open.* = true;
     a.panel.* = if arg == "show" { Panel.edit } else { Panel.tree }
     a.message("Neo-tree Explorer");
@@ -605,6 +606,7 @@ fn pick(a: *Lava, frame: *Frame, panel: Panel, index: usize) {
         .themes => {
             a.session.theme.* = index;
             a.recolor(index, frame);
+            noice.theme_changed(a, frame, Palette.at(index).name());
             a.echo.* = std.fmt.format("Theme: {}", Palette.at(index).name());
         },
         .commands or .bindings => {

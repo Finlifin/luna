@@ -12,6 +12,16 @@ mod terminals;
 mod language;
 mod lsp_view;
 mod minibuffer;
+mod lspconfig;
+mod noice;
+mod power;
+mod tablist;
+mod flash;
+mod remote;
+mod oil;
+mod spectre;
+mod git_tools;
+mod overseer;
 
 use cli.Options;
 use model.Lava;

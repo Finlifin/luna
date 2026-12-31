@@ -1,0 +1,1058 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use builtin.math.{bit_and, bit_or}
+use builtin.text.str_data_addr;
+use copper_tui.{Event, Frame, Key, Rect, Screen, Theme}
+use lava_core.catalog.Document;
+use lava_core.{Plugin, Registrar, RegistryErr}
+use lava_prompt.Line;
+use lava_windows.Workspace;
+use meta;
+use model.Lava;
+use std.fs.{Dir, File, Metadata}
+use std.hal.{OpenFlags, linux}
+use std.io.Reader;
+use std.prelude.*;
+
+struct Spectre {}
+
+impl Plugin for Spectre {
+    pure comptime fn name() -> str = "spectre";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("spectre-open", "Review and replace matches across workspace files", .aliases = "Spectre spectre", .keys = "<Space>sR")!;
+        r.host("spectre-toggle-item", "Toggle a Spectre match or file")!;
+        r.host("spectre-set-search", "Set the literal search pattern")!;
+        r.host("spectre-set-replace", "Set the replacement text")!;
+        r.host("spectre-set-filter", "Filter paths by substring or *.extension")!;
+        r.host("spectre-toggle-case", "Toggle case sensitivity")!;
+        r.host("spectre-jump", "Visit the selected match")!;
+        r.host("spectre-apply", "Confirm selected replacements")!;
+        r.host("spectre-close", "Close Spectre")!;
+    }
+}
+
+-- Keep the exact reviewed bytes, including CRLF and final newlines.
+const FILE_LIMIT: usize = 2097152usize;
+const SNAPSHOT_LIMIT: usize = 33554432usize;
+const HIT_LIMIT: usize = 4096usize;
+
+struct Source {
+    path: String,
+    info: Metadata,
+    text: String,
+    first: usize,
+    end: usize,
+}
+
+struct Hit {
+    file: usize,
+    header: bool = false,
+    enabled: bool = true,
+    line: usize = 0usize,
+    column: usize = 0usize,
+    at: usize = 0usize,
+    start: usize = 0usize,
+    end: usize = 0usize,
+}
+
+derive Clone, Copy for Hit;
+
+enum Mode {
+    closed,
+    review,
+    query,
+    replacement,
+    filter,
+    command,
+    confirm
+}
+
+derive Clone, Copy, Eq for Mode;
+
+struct Search {
+    mode: Mode = .closed,
+    line: Line = Line {},
+    query: String = String.new(),
+    value: String = String.new(),
+    filter: String = String.new(),
+    sensitive: bool = false,
+    files: Vec<Source> = Vec<Source>.new(),
+    rows: Vec<Hit> = Vec<Hit>.new(),
+    cursor: usize = 0usize,
+    top: usize = 0usize,
+    visible: usize = 0usize,
+    partial: bool = false,
+    status: String = String.new(),
+}
+
+-- O_NOFOLLOW applies at every level, including the workspace root.
+fn c_name(name: str) -> String {
+    var s = String.from_str(name);
+    s.push_char('\0');
+    s
+}
+
+fn open_at(dir: *Dir, name: str, flags: i32) -> ?File {
+    return null while name.is_empty() or name == ".." or name.contains("/") or name.contains("\0");
+    let path = c_name(name);
+    let mode = bit_or(flags, bit_or(linux.no_follow, linux.close_on_exec));
+    -- The NUL-terminated path stays alive throughout openat. Transfer the
+    -- unique returned descriptor straight to its owning File guard.
+    let fd = unsafe { linux.sys_openat(dir.as_raw_fd(), str_data_addr(path.as_str()), mode, 0u32) }
+    return null while fd < 0i64;
+    unsafe { File.from_raw_fd(fd.as(i32)) }
+}
+
+fn directory(path: str) -> ?Dir {
+    var dir = Dir.open(if path.starts_with("/") { "/" } else { "." })! {
+        _ => return null,
+    }
+    for part in path.split("/") {
+        continue while part.is_empty() or part == ".";
+        let next = open_at(dir.ref, part, linux.directory)?;
+        dir = Dir.from_owned_fd(next.into_owned_fd());
+    }
+    dir
+}
+
+fn leaf(path: str) -> &path str {
+    let (_, name) = path.rsplit_once("/").unwrap_or(("", path));
+    name
+}
+
+fn parent(path: str) -> ?Dir {
+    let (base, _) = path.rsplit_once("/").unwrap_or((".", path));
+    directory(if base.is_empty() { "/" } else { base })
+}
+
+fn same(a: Metadata, b: Metadata) -> bool =
+    a.dev() == b.dev() and a.inode() == b.inode() and a.mode() == b.mode() and a.uid() == b.uid() and a.gid() == b.gid() and b.nlink() == 1u64;
+
+fn read_snapshot(file: *File, expected: Metadata) -> ?String {
+    let info = file.metadata()! {
+        _ => return null,
+    }
+    return null while expected.modified_secs() != info.modified_secs();
+    return null while not info.is_file() or not same(expected, info) or info.len() != expected.len();
+    var bytes = Vec<u8>.new();
+    file.as(Reader).read_exact(bytes.ref, info.len().as(usize))! {
+        _ => return null,
+    }
+    let after = file.metadata()! {
+        _ => return null,
+    }
+    return null while not same(info, after) or after.len() != info.len() or after.modified_secs() != info.modified_secs();
+    let text = String.from_utf8_vec(bytes)! {
+        _ => return null,
+    }
+    return null while text.contains("\0");
+    text
+}
+
+fn fold(text: str) -> String {
+    var s = String.with_capacity(text.len());
+    for ch in text.chars() {
+        s.push_char(ch.to_ascii_lowercase());
+    }
+    s
+}
+
+fn accepts(path: str, filter: str) -> bool {
+    return true while filter.is_empty() or filter == "*";
+    let name = fold(path);
+    if filter.starts_with("*.") {
+        return name.ends_with(filter.strip_prefix("*").unwrap());
+    }
+    name.contains(filter)
+}
+
+fn less(a: *String, b: *String) -> Order = a.cmp_ref(b);
+
+fn gather(path: str, filter: str, files: *Vec<String>, depth: usize, remaining: *usize, root: usize) -> bool
+where
+    requires separated(files, remaining),
+{
+    let dir? = directory(path) else { return false; }
+    var stream = dir.read_dir()! {
+        _ => return false,
+    }
+    var complete = true;
+    while true {
+        let next? = stream.next_entry() else { break; }
+        let entry = next! {
+            _ => return false,
+        }
+        let name = entry.file_name()! {
+            _ => continue,
+        }
+        continue while name.starts_with(".") or name == "target" or name == "node_modules";
+        continue while name.contains("\n") or name.contains("\r") or name.contains("\t");
+        return false while remaining.* == 0usize;
+        remaining.* -= 1usize;
+        let child = std.path.join_paths(path, name).into_string();
+        if entry.is_dir() {
+            if depth >= 32usize or not gather(child.as_str(), filter, files, depth + 1usize, remaining, root) {
+                complete = false;
+            }
+        } else if entry.is_file() and accepts(child.as_str().slice(root.as(u64), child.len().as(u64)).unwrap_or(name), filter) {
+            files.push(child);
+        }
+    }
+    complete
+}
+
+fn part(text: str, start: usize, end: usize) -> &text str = text.slice(start.as(u64), end.as(u64)).unwrap();
+
+impl Search {
+    fn collect(*self, path: str, pattern: str, budget: *usize)
+    where
+        requires separated(self, budget),
+    {
+        let dir? = parent(path) else {
+            self.partial.* = true;
+            return;
+        }
+        let name = leaf(path);
+        let info = dir.symlink_metadata(name)! {
+            _ => {
+                self.partial.* = true;
+                return;
+            },
+        }
+        return while not info.is_file();
+        if info.len() > FILE_LIMIT.as(u64) or info.nlink() != 1u64 {
+            self.partial.* = true;
+            return;
+        }
+        var file? = open_at(dir.ref, name, linux.nonblock) else {
+            self.partial.* = true;
+            return;
+        }
+        let snapshot? = read_snapshot(file.ref, info) else { return; }
+        let lowered = if self.sensitive.* { String.new() } else { fold(snapshot.as_str()) }
+        let hay = if self.sensitive.* { snapshot.as_str() } else { lowered.as_str() }
+        let first = self.rows.len();
+        let id = self.files.len();
+        var line = 0usize;
+        var row = 0usize;
+        var pos = 0usize;
+        var col = 0usize;
+        var end = 0usize;
+        let columns = pattern.chars().count();
+        while pos < hay.len() {
+            let delta? = part(hay, pos, hay.len()).find(pattern) else { break; }
+            let at = pos + delta.as(usize);
+            for ch in part(hay, pos, at).chars() {
+                if ch == '\n' {
+                    line += 1usize;
+                    col = 0usize;
+                } else {
+                    col += 1usize;
+                }
+            }
+            if first == self.rows.len() {
+                if snapshot.len() > budget.* {
+                    self.partial.* = true;
+                    return;
+                }
+                budget.* -= snapshot.len();
+                self.rows.push(Hit { file: id, header: true });
+            }
+            let newline = part(hay, pos, at).rfind("\n");
+            if newline is at_line? do {
+                row = pos + at_line.as(usize) + 1usize;
+            }
+            let after = at + pattern.len();
+            if end < after {
+                let tail = part(hay, after, hay.len());
+                end = after + tail.find("\n").unwrap_or(tail.byte_length()).as(usize);
+            }
+            self.rows.push(Hit { file: id, line: line, column: col, at: at, start: row, end: end });
+            break while self.rows.len() - id > HIT_LIMIT;
+            pos = after;
+            col += columns;
+        }
+        if first < self.rows.len() {
+            self.files.push(Source { path: String.from_str(path), info: info, text: snapshot, first: first + 1usize, end: self.rows.len() });
+        }
+    }
+
+    fn refresh(*self, root: str) {
+        self.rows.clear();
+        self.files.clear();
+        self.status.clear();
+        self.cursor.* = 0usize;
+        self.top.* = 0usize;
+        self.partial.* = false;
+        return while self.query.is_empty();
+        var paths = Vec<String>.new();
+        var entries = 32000usize;
+        let filter = fold(self.filter.as_str().trim_ascii());
+        self.partial.* = not gather(root, filter.as_str(), paths.ref, 0usize, entries.ref, root.len());
+        paths.ref.as_slice().sort_unstable_by(less);
+        var budget = SNAPSHOT_LIMIT;
+        let needle = if self.sensitive.* { String.from_str(self.query.as_str()) } else { fold(self.query.as_str()) }
+        for i in 0usize..paths.len() {
+            self.collect(paths[i].as_str(), needle.as_str(), budget.ref);
+            if self.rows.len() - self.files.len() >= HIT_LIMIT {
+                self.partial.* = true;
+                break;
+            }
+        }
+        if not self.rows.is_empty() {
+            self.cursor.* = 1usize;
+        }
+    }
+}
+
+-- Exchange in place so the original inode survives until all writes succeed.
+struct Change {
+    id: usize,
+    dir: Dir,
+    lock: File,
+    stage: String,
+    output: String,
+    fresh: Metadata,
+    swapped: bool = false,
+}
+
+fn verify(dir: *Dir, name: str, info: Metadata, text: str) -> bool {
+    var file? = open_at(dir, name, linux.nonblock) else { return false; }
+    let bytes? = read_snapshot(file.ref, info) else { return false; }
+    bytes.equals_str(text)
+}
+
+fn exchange(dir: *Dir, name: str, stage: str) -> bool {
+    let fd = dir.as_raw_fd();
+    let a = c_name(name);
+    let b = c_name(stage);
+    -- Both names live until renameat2(RENAME_EXCHANGE) returns.
+    unsafe { linux.sys_renameat2(fd, str_data_addr(a.as_str()), fd, str_data_addr(b.as_str()), 2u32) == 0i64 }
+}
+
+fn write_stage(file: File, text: *String, info: Metadata) -> ?Metadata {
+    file.write_string(text)! {
+        _ => return null,
+    }
+    -- Linux x86-64 fchmod on the exclusive staging descriptor.
+    if unsafe { linux.raw_syscall2(91u64, file.as_raw_fd().as(u64), info.permissions().as(u64)) } != 0i64 {
+        return null;
+    }
+    file.sync_all()! {
+        _ => return null,
+    }
+    let fresh = file.metadata()! {
+        _ => return null,
+    }
+    file.close()! {
+        _ => return null,
+    }
+    return null while fresh.uid() != info.uid() or fresh.gid() != info.gid() or fresh.mode() != info.mode();
+    fresh
+}
+
+fn remove_owned(dir: *Dir, name: str, info: Metadata) -> bool {
+    let current = dir.symlink_metadata(name)! {
+        _ => return false,
+    }
+    return false while current.dev() != info.dev() or current.inode() != info.inode();
+    dir.remove_file(name)! {
+        _ => return false,
+    }
+    true
+}
+
+fn prepare(id: usize, src: *Source, output: String) -> ?Change {
+    let info = src.info.*;
+    return null while info.permissions() > 511u32 or bit_and(info.permissions(), 146u32) == 0u32;
+    let dir = parent(src.path.as_str())?;
+    let name = leaf(src.path.as_str());
+    let lock = open_at(dir.ref, name, bit_or(linux.read_write, linux.nonblock))?;
+    let fd = lock.as_raw_fd().as(u64);
+    -- Linux x86-64 flock(LOCK_EX|LOCK_NB). Refuse files carrying
+    -- extended attributes or ACLs that an inode exchange would lose.
+    return null while unsafe { linux.raw_syscall2(73u64, fd, 6u64) } != 0i64;
+    return null while unsafe { linux.raw_syscall3(196u64, fd, 0u64, 0u64) } != 0i64;
+    let bytes = read_snapshot(lock.ref, info)?;
+    return null while not bytes.equals(src.text);
+    let (seconds, nanos) = std.hal.monotonic_now();
+    let stage = std.fmt.format(".lava-spectre-{}-{}-{}-{}", std.hal.pid(), seconds, nanos, id);
+    let flags = OpenFlags.create_truncate().with_exclusive(true);
+    let file = dir.open_file_with(stage.as_str(), flags, .mode = 384u32)! {
+        _ => return null,
+    }
+    let created = file.metadata()! {
+        _ => return null,
+    }
+    let fresh? = write_stage(file, output.ref, info) else {
+        let _ = remove_owned(dir.ref, stage.as_str(), created);
+        return null;
+    }
+    Change { id: id, dir: dir, lock: lock, stage: stage, output: output, fresh: fresh }
+}
+
+fn clean(ws: *Workspace, source: *Source) -> bool {
+    for i in 0usize..ws.count() {
+        let b = ws.buffer(i).unwrap();
+        continue while not b.is_file() or not b.editing.editor.dirty();
+        return false while b.path.equals(source.path);
+        let st = std.fs.metadata(b.path.as_str())! {
+            _ => continue,
+        }
+        return false while st.inode() == source.info.inode() and st.dev() == source.info.dev();
+    }
+    true
+}
+
+impl Change {
+    fn install(*self, src: *Source) -> bool {
+        let name = leaf(src.path.as_str());
+        let stage = self.stage.as_str();
+        return false while not verify(self.dir, stage, self.fresh.*, self.output.as_str());
+        return false while not verify(self.dir, name, src.info.*, src.text.as_str());
+        return false while not exchange(self.dir, name, stage);
+        self.swapped.* = true;
+        self.intact(src)
+    }
+
+    fn intact(*self, src: *Source) -> bool {
+        let current? = parent(src.path.as_str()) else { return false; }
+        verify(current.ref, leaf(src.path.as_str()), self.fresh.*, self.output.as_str())
+            and verify(self.dir, self.stage.as_str(), src.info.*, src.text.as_str())
+    }
+
+    fn rollback(*self, src: *Source) -> bool {
+        let name = leaf(src.path.as_str());
+        if self.swapped.* {
+            -- If another writer replaced our output, leave both versions for
+            -- recovery instead of overwriting their work during cleanup.
+            return false while not verify(self.dir, name, self.fresh.*, self.output.as_str());
+            return false while not exchange(self.dir, name, self.stage.as_str());
+            self.swapped.* = false;
+        }
+        remove_owned(self.dir, self.stage.as_str(), self.fresh.*)
+    }
+}
+
+fn reload(ws: *Workspace, src: *Source) -> bool {
+    for i in 0usize..ws.count() {
+        let b = ws.buffer(i).unwrap();
+        if b.is_file() and b.path.equals(src.path) {
+            ws.reload_at(i, false)! {
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+impl Search {
+    fn selected(*self, first: usize, end: usize) -> usize {
+        var n = 0usize;
+        for i in first..end {
+            if not self.rows[i].header.* and self.rows[i].enabled.* {
+                n += 1usize;
+            }
+        }
+        n
+    }
+
+    fn replace(*self, src: *Source) -> String {
+        var text = String.new();
+        var from = 0usize;
+        for i in src.first.*..src.end.* {
+            let hit = self.rows[i].*;
+            continue while not hit.enabled;
+            text.push_str(part(src.text.as_str(), from, hit.at));
+            text.push_str(self.value.as_str());
+            from = hit.at + self.query.len();
+        }
+        text.push_str(part(src.text.as_str(), from, src.text.len()));
+        text
+    }
+
+    fn stage(*self, ws: *Workspace, changes: *Vec<Change>) -> ?usize
+    where
+        requires separated(self, ws),
+        requires separated(self, changes),
+        requires separated(ws, changes),
+    {
+        var count = 0usize;
+        var total = 0usize;
+        for i in 0usize..self.files.len() {
+            let src = self.files[i];
+            let n = self.selected(src.first.*, src.end.*);
+            continue while n == 0usize;
+            count += n;
+            total += src.text.len() - n * self.query.len() + n * self.value.len();
+            if total > SNAPSHOT_LIMIT {
+                self.status.* = String.from_str("Output too large · refine the filter");
+                return null;
+            }
+            if not clean(ws, src) {
+                self.status.* = std.fmt.format("Unsaved changes · {}", src.path.as_str());
+                return null;
+            }
+            let output = self.replace(src);
+            let item? = prepare(i, src, output) else {
+                self.status.* = std.fmt.format("Changed or protected file · {}", src.path.as_str());
+                return null;
+            }
+            changes.push(item);
+        }
+        count
+    }
+
+    fn commit(*self, ws: *Workspace, changes: *Vec<Change>) -> bool
+    where
+        requires separated(self, ws),
+        requires separated(self, changes),
+        requires separated(ws, changes),
+    {
+        for i in 0usize..changes.len() {
+            let change = changes[i];
+            return false while not change.install(self.files[change.id.*]);
+        }
+        for i in 0usize..changes.len() {
+            let change = changes[i];
+            return false while not change.intact(self.files[change.id.*]);
+        }
+        for i in 0usize..changes.len() {
+            return false while not reload(ws, self.files[changes[i].id.*]);
+        }
+        true
+    }
+
+    fn rollback(*self, ws: *Workspace, changes: *Vec<Change>) -> bool
+    where
+        requires separated(self, ws),
+        requires separated(self, changes),
+        requires separated(ws, changes),
+    {
+        var ok = true;
+        for n in 0usize..changes.len() {
+            let change = changes[changes.len() - n - 1usize];
+            let src = self.files[change.id.*];
+            let applied = change.swapped.*;
+            if not change.rollback(src) or applied and not reload(ws, src) {
+                ok = false;
+            }
+        }
+        ok
+    }
+
+    fn apply(*self, ws: *Workspace)
+    where
+        requires separated(self, ws),
+    {
+        return while self.mode.* != Mode.confirm;
+        self.mode.* = Mode.review;
+        var changes = Vec<Change>.new();
+        let count = self.stage(ws, changes.ref);
+        if count.is_none() or not self.commit(ws, changes.ref) {
+            if not self.rollback(ws, changes.ref) {
+                self.status.* = String.from_str("Recovery needed · inspect .lava-spectre-* files");
+            } else if count.is_some() {
+                self.status.* = String.from_str("Changed during apply · rolled back");
+            }
+            return;
+        }
+        var ok = true;
+        for i in 0usize..changes.len() {
+            let item = changes[i];
+            let src = self.files[item.id.*];
+            if
+                not verify(item.dir, item.stage.as_str(), src.info.*, src.text.as_str())
+                    or not remove_owned(item.dir, item.stage.as_str(), src.info.*)
+            {
+                ok = false;
+            }
+        }
+        self.status.* = if ok {
+            std.fmt.format("Replaced {} matches in {} files", count.unwrap(), changes.len())
+        } else {
+            String.from_str("Replaced · inspect retained .lava-spectre-* backups")
+        }
+        self.cursor.* = 0usize;
+        self.top.* = 0usize;
+        self.files.clear();
+        self.rows.clear();
+    }
+}
+
+fn word(ws: *Workspace) -> String {
+    let doc = ws.active().editing.editor;
+    let line = doc.cursor_line();
+    let text? = doc.line(line) else { return String.new(); }
+    let caret = (doc.selection().caret - doc.line_start(line).unwrap()).min(text.len().saturating_sub(1usize));
+    var start = 0usize;
+    var pos = 0usize;
+    while pos < text.len() {
+        let (ch, after) = builtin.text.decode_utf8_char(text.as_str(), pos.as(u64)).unwrap();
+        if not ch.is_alphanumeric() and ch != '_' {
+            if after.as(usize) > caret {
+                return if pos > caret { String.from_str(part(text.as_str(), start, pos)) } else { String.new() }
+            }
+            start = after.as(usize);
+        }
+        pos = after.as(usize);
+    }
+    String.from_str(part(text.as_str(), start, pos))
+}
+
+impl Search {
+    fn toggle(*self) {
+        let hit? = self.rows.get(self.cursor.*) else { return; }
+        if hit.header {
+            let doc = self.files[hit.file];
+            let on = self.selected(doc.first.*, doc.end.*) == 0usize;
+            for i in doc.first.*..doc.end.* {
+                self.rows[i].enabled.* = on;
+            }
+        } else {
+            self.rows[self.cursor.*].enabled.* = not hit.enabled;
+        }
+    }
+
+    fn edit(*self, mode: Mode) {
+        self.mode.* = mode;
+        self.line.set(String.new());
+        self.status.clear();
+    }
+
+    fn request(*self) {
+        let n = self.selected(0usize, self.rows.len());
+        if n == 0usize {
+            self.status.* = String.from_str("No matches selected");
+            return;
+        }
+        self.mode.* = Mode.confirm;
+        let action = if self.value.is_empty() { "deletions" } else { "replacements" }
+        self.status.* = std.fmt.format("Apply {} {} on disk?  y apply   n cancel", n, action);
+    }
+
+    fn submit(*self, root: str) {
+        let text = String.from_str(self.line.text.as_str());
+        let mode = self.mode.*;
+        self.mode.* = Mode.review;
+        mode match {
+            .query => {
+                self.query.* = text;
+                self.refresh(root);
+            },
+            .replacement => self.value.* = text,
+            .filter => {
+                self.filter.* = text;
+                self.refresh(root);
+            },
+            .command =>
+                text.as_str().trim_ascii() match {
+                    "w" or "write" or "spectre-apply" => self.request(),
+                    "q" or "quit" or "spectre-close" => self.close(),
+                    _ => self.status.* = String.from_str("Use :w to apply or :q to close"),
+                },
+            _ => {},
+        }
+    }
+
+    fn close(*self) {
+        self.mode.* = Mode.closed;
+        self.rows.clear();
+        self.files.clear();
+        self.status.clear();
+    }
+
+    fn typing(*self, e: Event, root: str) {
+        let line = self.line;
+        let p = line.pos.*;
+        when {
+            e.key == Key.escape or e.control('g') or e.control('c') => self.mode.* = Mode.review,
+            e.key == Key.enter or e.control('j') or e.control('m') => self.submit(root),
+            e.key == Key.home or e.control('a') => line.pos.* = 0usize,
+            e.key == Key.end or e.control('e') => line.pos.* = line.text.len(),
+            e.key == Key.left or e.control('b') => line.pos.* = line.before(e.alt),
+            e.key == Key.right or e.control('f') => line.pos.* = line.after(e.alt),
+            e.key == Key.backspace or e.control('h') => line.cut(line.before(e.alt), p, false),
+            e.key == Key.delete or e.control('d') => line.cut(p, line.after(e.alt), false),
+            e.control('w') => line.cut(line.before(true), p, true),
+            e.control('u') => line.cut(0usize, p, true),
+            e.control('k') => line.cut(p, line.text.len(), true),
+            e.key == Key.text and not e.ctrl and not e.alt and e.ch.as(u32) >= 32u32 and line.text.len() < 4096usize => line.type_char(e.ch),
+            else => {},
+        }
+    }
+}
+
+fn jump(a: *Lava) {
+    let hit? = a.spectre.rows.get(a.spectre.cursor.*) else { return; }
+    let file = a.spectre.files[hit.file];
+    let hit = if hit.header { a.spectre.rows[file.first.*].* } else { hit }
+    let path = String.from_str(file.path.as_str());
+    let dir? = parent(path.as_str()) else { return; }
+    if not verify(dir.ref, leaf(path.as_str()), file.info.*, file.text.as_str()) {
+        a.spectre.status.* = String.from_str("Changed on disk · refresh before jumping");
+        return;
+    }
+    a.ws.remember();
+    if a.open(path.as_str()) {
+        let doc = a.ws.active().editing.editor;
+        let start = doc.line_start(hit.line).unwrap_or(0usize);
+        let _ = doc.move_to(start + (hit.at - hit.start), false);
+        a.spectre.close();
+    } else {
+        a.spectre.status.* = String.from_str(a.echo.as_str());
+    }
+}
+
+fn execute(a: *Lava, frame: *Frame, name: str, arg: str) -> bool {
+    let s = a.spectre;
+    if name == "spectre-open" or name == "Spectre" or name == "spectre" {
+        let query = if arg.is_empty() { word(a.ws) } else { String.from_str(arg) }
+        if not query.is_empty() {
+            s.query.* = query;
+        }
+        s.mode.* = Mode.review;
+        s.refresh(a.root.as_str());
+        if s.query.is_empty() {
+            s.edit(Mode.query);
+        }
+        frame.refresh();
+        return true;
+    }
+    return false while not name.starts_with("spectre-") and not (name == "write" and s.mode.* != Mode.closed);
+    if s.mode.* == Mode.closed {
+        a.message("Open Spectre first");
+        return true;
+    }
+    name match {
+        "spectre-close" => s.close(),
+        "spectre-set-search" or "spectre-set-replace" or "spectre-set-filter" => {
+            let field = if name == "spectre-set-search" {
+                Mode.query
+            } else if name == "spectre-set-filter" {
+                Mode.filter
+            } else {
+                Mode.replacement
+            }
+            s.edit(field);
+            if not arg.is_empty() {
+                s.line.set(String.from_str(arg));
+                s.submit(a.root.as_str());
+            }
+        },
+        "spectre-toggle-item" => s.toggle(),
+        "spectre-toggle-case" => {
+            s.sensitive.* = not s.sensitive.*;
+            s.refresh(a.root.as_str());
+        },
+        "spectre-jump" => jump(a),
+        "spectre-apply" or "write" => s.request(),
+        _ => return false,
+    }
+    frame.refresh();
+    true
+}
+
+fn input(a: *Lava, frame: *Frame, e: Event) -> bool {
+    let s = a.spectre;
+    return false while s.mode.* == Mode.closed;
+    if s.mode.* == Mode.confirm {
+        if e.is_char('y') {
+            s.apply(a.ws);
+        } else if e.is_char('n') or e.is_char('q') or e.key == Key.escape or e.control('g') or e.control('c') {
+            s.mode.* = Mode.review;
+            s.status.* = String.from_str("Cancelled · no files changed");
+        }
+        return true;
+    }
+    if s.mode.* != Mode.review {
+        s.typing(e, a.root.as_str());
+        return true;
+    }
+    let last = s.rows.len().saturating_sub(1usize);
+    let step = frame.height.*.saturating_sub(7usize).max(1usize);
+    when {
+        e.is_char('q') or e.key == Key.escape or e.control('g') => s.close(),
+        e.is_char('j') or e.key == Key.down or e.key == Key.wheel_down => s.cursor.* = (s.cursor.* + 1usize).min(last),
+        e.is_char('k') or e.key == Key.up or e.key == Key.wheel_up => s.cursor.* = s.cursor.*.saturating_sub(1usize),
+        e.key == Key.page_down or e.control('f') => s.cursor.* = (s.cursor.* + step).min(last),
+        e.key == Key.page_up or e.control('b') => s.cursor.* = s.cursor.*.saturating_sub(step),
+        e.is_char('g') or e.key == Key.home => s.cursor.* = 0usize,
+        e.is_char('G') or e.key == Key.end => s.cursor.* = last,
+        e.is_char(' ') or e.is_char('t') or e.is_char('x') => s.toggle(),
+        e.key == Key.click and e.y >= s.visible.* => {
+            let idx = s.top.* + (e.y - s.visible.*);
+            if idx < s.rows.len() and e.y + 1usize < frame.height.* {
+                s.cursor.* = idx;
+                s.toggle();
+            }
+        },
+        e.is_char('s') => s.edit(Mode.query),
+        e.is_char('r') => s.edit(Mode.replacement),
+        e.is_char('f') => s.edit(Mode.filter),
+        e.is_char(':') => s.edit(Mode.command),
+        e.is_char('I') => return execute(a, frame, "spectre-toggle-case", ""),
+        e.is_char('R') => s.request(),
+        e.key == Key.enter => jump(a),
+        else => {},
+    }
+    true
+}
+
+fn row_text(s: *Search, row: Hit, root: str) -> String {
+    let file = s.files[row.file];
+    if row.header {
+        let n = s.selected(file.first.*, file.end.*);
+        let count = file.end.* - file.first.*;
+        let mark = if n == 0usize {
+            "[ ]"
+        } else if n == count {
+            "[x]"
+        } else {
+            "[-]"
+        }
+        let relative = file.path.as_str().strip_prefix(root).unwrap_or(file.path.as_str());
+        return std.fmt.format("{} {}  {}/{}", mark, relative.strip_prefix("/").unwrap_or(relative), n, count);
+    }
+    let text = file.text.as_str();
+    var left = row.at.saturating_sub(14usize).max(row.start);
+    while text.slice(left.as(u64), row.at.as(u64)).is_none() {
+        left += 1usize;
+    }
+    let end = row.at + s.query.len();
+    var right = row.end.min(end + 18usize);
+    while text.slice(end.as(u64), right.as(u64)).is_none() {
+        right -= 1usize;
+    }
+    let mark = if row.enabled { "[x]" } else { "[ ]" }
+    let before = part(text, left, row.at).trim_start();
+    let after = part(text, end, right).trim_end();
+    std
+        .fmt
+        .format(
+            "  {} {}:{}  {}{}{}  =>  {}{}{}",
+            mark,
+            row.line + 1usize,
+            row.column + 1usize,
+            before,
+            part(text, row.at, end),
+            after,
+            before,
+            s.value.as_str(),
+            after,
+        )
+}
+
+fn draw(a: *Lava, screen: *Screen, area: Rect, theme: Theme) {
+    let s = a.spectre;
+    return while s.mode.* == Mode.closed or area.is_empty();
+    screen.fill(area, theme.base);
+    let count = s.rows.len() - s.files.len();
+    let selected = s.selected(0usize, s.rows.len());
+    let notice = if s.partial.* { "  · partial scan" } else { "" }
+    let heading = std.fmt.format(" *Spectre*{}   {}/{} selected in {} files   Project Search & Replace", notice, selected, count, s.files.len());
+    let case_mode = if s.sensitive.* { "sensitive" } else { "insensitive" }
+    let filter = if s.filter.is_empty() { "*" } else { s.filter.as_str() }
+    let query = std.fmt.format(" Search: {}   Replace: {}", s.query.as_str(), s.value.as_str());
+    let info = std.fmt.format(" Filter: {}   Case: {}", filter, case_mode);
+    let footer = area.bottom() - 1usize;
+    let header = area.h.saturating_sub(2usize).min(4usize);
+    if header > 0usize {
+        screen.text(area.x, area.y, area.w, heading.as_str(), theme.accent);
+    }
+    if header > 1usize {
+        screen.text(area.x, area.y + 1usize, area.w, query.as_str(), theme.base);
+    }
+    if header > 2usize {
+        screen.text(area.x, area.y + 2usize, area.w, info.as_str(), theme.muted);
+    }
+    if header > 3usize {
+        screen
+            .text(area.x, area.y + 3usize, area.w, " s search  r replace  f filter  I case  x toggle  Enter jump  R/:w apply  q close", theme.muted);
+    }
+    s.visible.* = area.y + header;
+    let height = footer - s.visible.*;
+    s.top.* = s.top.*.min(s.cursor.*).max((s.cursor.* + 1usize).saturating_sub(height));
+    if count == 0usize and height > 0usize and s.status.is_empty() {
+        screen.text(area.x, s.visible.*, area.w, " No matches · press s to search", theme.muted);
+    }
+    for i in 0usize..height {
+        let idx = s.top.* + i;
+        let row? = s.rows.get(idx) else { break; }
+        let label = row_text(s, row, a.root.as_str());
+        let style = if idx == s.cursor.* {
+            theme.focus
+        } else if row.header {
+            theme.accent
+        } else if row.enabled {
+            theme.base
+        } else {
+            theme.muted
+        }
+        screen.text(area.x, s.visible.* + i, area.w, label.as_str(), style);
+    }
+    let prefix = s.mode.* match {
+        .query => "Search: ",
+        .replacement => "Replace: ",
+        .filter => "Filter: ",
+        .command => ":",
+        _ => "",
+    }
+    if prefix.is_empty() {
+        screen.text(area.x, footer, area.w, s.status.as_str(), theme.accent);
+    } else {
+        screen.text(area.x, footer, area.w, prefix, theme.accent);
+        let w = prefix.len().min(area.w);
+        s.line.paint(screen, Rect.new(area.x + w, footer, area.w - w, 1usize), theme, "");
+    }
+}
+
+fn temporary() -> String {
+    let (sec, ns) = std.hal.monotonic_now();
+    let path = std.fmt.format("/tmp/lava-spectre-{}-{}-{}", std.hal.pid(), sec, ns);
+    std.fs.mkdir(path.as_str(), .mode = 448u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    path
+}
+
+fn write(path: str, text: str) {
+    std.fs.write_str(path, text)! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+fn read(path: str) -> String {
+    std.fs.read_to_string(path)! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+fn remove(path: str) {
+    std.fs.remove_file(path)! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+fn keys(a: *Lava, frame: *Frame, sequence: str)
+where
+    requires separated(a, frame),
+{
+    let events = copper_tui.keys(sequence);
+    for i in 0usize..events.len() {
+        assert(input(a, frame, events[i].*));
+    }
+}
+
+test spectre_selective_confirm_and_reload {
+    let root = temporary();
+    let first = cli.path(root.as_str(), "a.txt");
+    let second = cli.path(root.as_str(), "b.txt");
+    write(first.as_str(), "α Test test\r\n");
+    write(second.as_str(), "TEST");
+    var a = Lava.new(root.as_str(), true, false);
+    var frame = Frame.new(72usize, 14usize);
+    assert(a.ref.open(second.as_str()));
+    assert(execute(a.ref, frame.ref, "spectre-open", "test"));
+    assert(a.spectre.files.len() == 2usize and a.spectre.rows.len() == 5usize);
+    keys(a.ref, frame.ref, "rnew<Enter>xRn");
+    assert(read(first.as_str()).equals_str("α Test test\r\n"));
+    assert(read(second.as_str()).equals_str("TEST"));
+    keys(a.ref, frame.ref, ":w<Enter>y");
+    assert(read(first.as_str()).equals_str("α Test new\r\n"));
+    assert(read(second.as_str()).equals_str("new"));
+    assert(a.ws.active().editing.editor.contents().equals_str("new"));
+    assert(not a.ws.active().editing.editor.dirty());
+    remove(first.as_str());
+    remove(second.as_str());
+    std.fs.remove_dir(root.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+test spectre_refuses_stale_and_dirty_targets {
+    let root = temporary();
+    let first = cli.path(root.as_str(), "a.txt");
+    let second = cli.path(root.as_str(), "b.txt");
+    write(first.as_str(), "old");
+    write(second.as_str(), "old");
+    var a = Lava.new(root.as_str(), true, false);
+    var frame = Frame.new(72usize, 14usize);
+    assert(execute(a.ref, frame.ref, "Spectre", "old"));
+    keys(a.ref, frame.ref, "rnew<Enter>R");
+    write(second.as_str(), "ext");
+    keys(a.ref, frame.ref, "y");
+    assert(read(first.as_str()).equals_str("old") and read(second.as_str()).equals_str("ext"));
+    write(second.as_str(), "old");
+    assert(a.ref.open(second.as_str()));
+    assert(execute(a.ref, frame.ref, "Spectre", "old"));
+    a.ws.active().editing.editor.insert("unsaved ")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    keys(a.ref, frame.ref, "Ry");
+    assert(a.spectre.status.contains("Unsaved"));
+    assert(read(first.as_str()).equals_str("old") and read(second.as_str()).equals_str("old"));
+    assert(a.ws.active().editing.editor.dirty());
+    remove(first.as_str());
+    remove(second.as_str());
+    std.fs.remove_dir(root.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+test spectre_rolls_back_first_exchange_if_second_becomes_a_link {
+    let root = temporary();
+    let first = cli.path(root.as_str(), "a.txt");
+    let second = cli.path(root.as_str(), "b.txt");
+    let external = cli.path(root.as_str(), "other.bin");
+    write(first.as_str(), "old");
+    write(second.as_str(), "old");
+    write(external.as_str(), "old");
+    var a = Lava.new(root.as_str(), true, false);
+    var frame = Frame.new(72usize, 14usize);
+    assert(execute(a.ref, frame.ref, "spectre", "old"));
+    keys(a.ref, frame.ref, "f*.txt<Enter>rnew<Enter>R");
+    var changes = Vec<Change>.new();
+    assert(a.spectre.stage(a.ws.ref, changes.ref) == 2usize);
+    remove(second.as_str());
+    let path = c_name(second.as_str());
+    let target = c_name(external.as_str());
+    -- Both names are private temporary paths with terminating NUL bytes.
+    let rc = unsafe { linux.sys_symlinkat(str_data_addr(target.as_str()), linux.AT_FDCWD, str_data_addr(path.as_str())) }
+    assert(rc == 0i64);
+    assert(not a.spectre.commit(a.ws.ref, changes.ref));
+    assert(read(first.as_str()).equals_str("new"));
+    assert(a.spectre.rollback(a.ws.ref, changes.ref));
+    assert(read(first.as_str()).equals_str("old") and read(external.as_str()).equals_str("old"));
+    keys(a.ref, frame.ref, "nsold<Enter>");
+    assert(a.spectre.files.len() == 1usize);
+    remove(first.as_str());
+    remove(second.as_str());
+    remove(external.as_str());
+    std.fs.remove_dir(root.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+test spectre_group_toggle_case_filter_and_header_jump {
+    let root = temporary();
+    let file = cli.path(root.as_str(), "notes.txt");
+    write(file.as_str(), "Note\nα needle Needle");
+    var a = Lava.new(root.as_str(), true, false);
+    var frame = Frame.new(80usize, 12usize);
+    assert(execute(a.ref, frame.ref, "spectre-open", "needle"));
+    keys(a.ref, frame.ref, "xkt");
+    assert(a.spectre.selected(0usize, a.spectre.rows.len()) == 0usize);
+    keys(a.ref, frame.ref, "t");
+    assert(a.spectre.selected(0usize, a.spectre.rows.len()) == 2usize);
+    keys(a.ref, frame.ref, "I");
+    assert(a.spectre.rows.len() == 2usize);
+    keys(a.ref, frame.ref, "g<Enter>");
+    assert(a.spectre.mode == Mode.closed);
+    assert(a.ws.active().editing.editor.selection().caret == 8usize);
+    remove(file.as_str());
+    std.fs.remove_dir(root.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+}

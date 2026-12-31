@@ -60,7 +60,9 @@ fn chord(a: *Lava, frame: *Frame, e: Event) -> bool {
         a.prefix.clear();
         return continuing;
     }
-    if not continuing and not a.ws.active().editing.idle() {
+    let mode = a.ws.active().editing.mode.*;
+    let visual_jump = e.is_char('g') and (mode == Mode.visual or mode == Mode.visual_line or mode == Mode.visual_block);
+    if not continuing and not visual_jump and not a.ws.active().editing.idle() {
         -- Preserve typing, word deletion and Emacs region commands.
         if not e.ctrl and not e.alt or e.control('w') {
             return false;
@@ -129,6 +131,9 @@ where
 }
 
 fn route(a: *Lava, frame: *Frame, e: Event, gesture: *Gesture) {
+    if overseer.input(a, frame, e) {
+        return;
+    }
     if a.shell.visible() and a.shell.handle(e, frame) {
         if a.shell.take_yank() is text? do {
             a.registers.copy_text(text.as_str());
@@ -137,6 +142,15 @@ fn route(a: *Lava, frame: *Frame, e: Event, gesture: *Gesture) {
     }
     if e.control('\\') or e.meta_key('\\') {
         commands.execute(a, frame, "ToggleTerm");
+        return;
+    }
+    if remote.input(a, frame, e) {
+        return;
+    }
+    if git_tools.input(a, frame, e) {
+        return;
+    }
+    if lspconfig.input(a, frame, e) {
         return;
     }
     if a.panel.* == Panel.language or a.panel.* == Panel.hover {
@@ -155,6 +169,15 @@ fn route(a: *Lava, frame: *Frame, e: Event, gesture: *Gesture) {
         choose.input(a, frame, e);
         return;
     }
+    if spectre.input(a, frame, e) {
+        return;
+    }
+    if flash.input(a, frame, e) {
+        return;
+    }
+    if noice.input(a, frame, e) or tablist.input(a, frame, e) {
+        return;
+    }
     if e.key == Key.focus_out {
         a.ws.end_drag();
         a.dragging.* = false;
@@ -165,6 +188,9 @@ fn route(a: *Lava, frame: *Frame, e: Event, gesture: *Gesture) {
         return;
     }
     a.echo.clear();
+    if oil.input(a, frame, e) {
+        return;
+    }
     if not a.prefix.is_empty() {
         if chord(a, frame, e) {
             return;
@@ -184,6 +210,10 @@ fn route(a: *Lava, frame: *Frame, e: Event, gesture: *Gesture) {
         return;
     }
     let buf = a.ws.active();
+    if buf.editing.mode.* == Mode.insert {
+        buf.editing.autopairs.* = a.autopairs.* and a.registry.active("autopairs");
+        buf.editing.rust_lifetimes.* = buf.path.ends_with(".rs");
+    }
     if e.key == Key.tab and buf.snippets.active() {
         a.echo.* = buf.snippets.jump(buf.editing.editor, e.shift);
         return;
@@ -239,6 +269,11 @@ impl Application for Lava {
         let before = self.panel.*;
         let revision = self.ws.active().editing.editor.revision();
         route(self, frame, event, gesture);
+        -- Hidden rows must open when the caret enters them, even if several
+        -- motions are coalesced into one paint.
+        if not self.ws.active().folds.closed.is_empty() {
+            self.ws.active().sync_folds();
+        }
         if not self.headless.* and self.lsp.running.* and self.ws.active().editing.editor.revision() != revision {
             frame.clock.debounce(frame.now.*, 180u64, 7u8);
         }
@@ -251,6 +286,8 @@ impl Application for Lava {
     }
 
     fn update(*self, frame: *Frame, pending: DirtyMask) {
+        remote.update(self, frame);
+        noice.update(self, frame, pending);
         if pending.has(7u8) {
             language.changed(self);
         }
@@ -272,6 +309,7 @@ impl Application for Lava {
         if self.shell.update(frame) is msg? do {
             self.echo.* = msg;
         }
+        overseer.update(self, frame);
     }
 
     fn paint(*self, frame: *Frame, screen: *Screen) {

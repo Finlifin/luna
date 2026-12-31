@@ -1,0 +1,1105 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use copper_tui.{Event, Frame, Key}
+use lava_core.catalog.Document;
+use lava_core.{Plugin, Registrar, RegistryErr}
+use meta;
+use model.{Lava, Panel}
+use std.fs.{Dir, File, Metadata, OpenOptions}
+use std.io.{IoErrKind, Reader}
+use std.os.fd.OwnedFd;
+use std.os.linux;
+use std.path.Path;
+use std.prelude.*;
+
+struct Oil {}
+
+impl Plugin for Oil {
+    pure comptime fn name() -> str = "oil";
+    pure comptime fn dependencies() -> meta.List<Type> = [Document];
+    fn install(r: *Registrar) -> !RegistryErr void {
+        r.host("Oil", "Edit a directory as text", .aliases = "oil")!;
+        r.host("oil-open-parent", "Open the parent directory in Oil", .keys = "<Space>fo")!;
+        r.host("oil-select-entry", "Open the entry on the current line")!;
+        r.host("oil-toggle-hidden", "Toggle hidden files in Oil")!;
+        r.host("OilWrite", "Preview directory edits and confirm", .aliases = "oil-write")!;
+    }
+}
+
+const BUFFER: str = "*Oil*";
+const LIMIT: usize = 32768usize;
+
+enum OilErr {
+    UnsafePath,
+    Changed,
+    Conflict,
+    Busy,
+    Nonempty,
+    InvalidLine,
+    Io,
+    Rollback,
+    Cleanup
+}
+
+derive Clone, Copy, Eq for OilErr;
+
+fn reason(err: OilErr) -> str {
+    err match {
+        .UnsafePath => "Oil: invalid relative name or symlink",
+        .Changed => "Oil: disk changed since listing, reopen the directory",
+        .Conflict => "Oil: conflicting destination, no files overwritten",
+        .Busy => "Oil: close affected file buffers first",
+        .Nonempty => "Oil: cannot delete a nonempty directory",
+        .InvalidLine => "Oil: keep the header and valid IDs, end directories with /",
+        .Io => "Oil: filesystem operation failed",
+        .Rollback => "Oil: restore incomplete, inspect .oil-stage- directory",
+        .Cleanup => "Oil: changes applied, inspect remaining .oil-stage- directory",
+    }
+}
+
+fn name_ok(name: str) -> bool =
+    not name.is_empty()
+        and name != "."
+        and name != ".."
+        and name == name.trim()
+        and not name.contains("/")
+        and not name.contains("\x{00}")
+        and not name.contains("\n")
+        and not name.contains("\r");
+
+fn c_name(name: str) -> String {
+    var buf = String.from_str(name);
+    buf.push_char('\x{00}');
+    buf
+}
+
+-- Pass one validated component at a time to openat. Each handle pins its
+-- parent, including across renames, and O_NOFOLLOW applies at every step.
+fn child_fd(dir: *Dir, name: str, folder: bool) -> !OilErr OwnedFd {
+    return error OilErr.UnsafePath while not name_ok(name);
+    let path = c_name(name);
+    let base = builtin.math.bit_or(linux.close_on_exec, linux.no_follow);
+    let flags = builtin.math.bit_or(base, if folder { linux.directory } else { linux.nonblock });
+    let rc = unsafe { linux.openat(dir.as_raw_fd(), path.as_bytes_addr(), flags, 0u32) }
+    return error OilErr.UnsafePath while rc < 0i64;
+    let fd? = unsafe { OwnedFd.try_from_raw_i32(rc.as(i32)) } else { return error OilErr.Io; }
+    fd
+}
+
+fn subdir(dir: *Dir, name: str) -> !OilErr Dir = Dir.from_owned_fd(child_fd(dir, name, true)!);
+
+fn root_dir(path: str) -> !OilErr Dir {
+    return error OilErr.UnsafePath while not path.starts_with("/");
+    var folder = Dir.open("/")! {
+        _ => return error OilErr.Io,
+    }
+    for component in path.split("/") {
+        continue while component.is_empty() or component == ".";
+        folder = subdir(folder.ref, component)!;
+    }
+    folder
+}
+
+fn relocate(from: *Dir, name: str, into: *Dir, target: str) -> !OilErr void {
+    return error OilErr.UnsafePath while not name_ok(name) or not name_ok(target);
+    let src = c_name(name);
+    let dst = c_name(target);
+    -- RENAME_NOREPLACE. Both C strings and descriptors live through the
+    -- syscall, and neither component can contain a slash or embedded NUL.
+    let rc = unsafe { linux.renameat2(from.as_raw_fd(), src.as_bytes_addr(), into.as_raw_fd(), dst.as_bytes_addr(), 1u32) }
+    if rc != 0i64 {
+        return error OilErr.Conflict;
+    }
+}
+
+fn same_file(a: Metadata, b: Metadata) -> bool = a.dev() == b.dev() and a.inode() == b.inode() and a.mode() == b.mode();
+fn unchanged(a: Metadata, b: Metadata) -> bool =
+    same_file(a, b)
+        and a.modified_secs() == b.modified_secs()
+        and a.created_secs() == b.created_secs()
+        and a.len() == b.len()
+        and a.nlink() == b.nlink();
+
+-- Metadata exposes ctime in seconds. Capture the fractional part too,
+-- since a same-length write can occur while the preview is open.
+fn change_fraction(root: *Dir, name: str, expected: Metadata) -> !OilErr u64 {
+    var stat = linux.LinuxStat.zeroed();
+    let value = c_name(name);
+    let rc = unsafe { linux.newfstatat(root.as_raw_fd(), value.as_bytes_addr(), stat.ref, linux.AT_SYMLINK_NOFOLLOW) }
+    return error OilErr.Changed while rc != 0i64 or stat.ino() != expected.inode() or stat.dev() != expected.dev();
+    -- Linux x86-64 struct stat places st_ctim.tv_nsec after the seconds
+    -- at byte 104. This reads one word from the initialized local stat.
+    unsafe { builtin.mem.raw_read(u64, builtin.mem.ptr_addr(stat.ref) + 112usize) }
+}
+
+struct Entry {
+    name: String,
+    info: Metadata,
+    fraction: u64,
+}
+
+enum Kind {
+    rename,
+    remove,
+    copy,
+    create,
+    mkdir
+}
+
+derive Clone, Copy, Eq for Kind;
+
+struct Change {
+    kind: Kind,
+    source: usize = 0usize,
+    target: String = String.new(),
+    slot: String = String.new(),
+    prepared: bool = false,
+    placed: bool = false,
+    identity: ?Metadata = null,
+}
+
+struct Directory {
+    path: String = String.new(),
+    title: String = String.new(),
+    stamp: ?Metadata = null,
+    items: Vec<Entry> = Vec<Entry>.new(),
+    hidden: bool = false,
+    changes: Vec<Change> = Vec<Change>.new(),
+    preview: String = String.new(),
+    focus: usize = 0usize,
+    confirming: bool = false,
+}
+
+fn order(a: *Entry, b: *Entry) -> Order {
+    if a.info.is_dir() != b.info.is_dir() {
+        return if a.info.is_dir() { Order.less } else { Order.greater };
+    }
+    a.name.cmp_ref(b.name)
+}
+
+fn permissions(info: Metadata) -> String {
+    var result = String.from_str(if info.is_dir() { "d" } else { "-" });
+    var mask = 256u32;
+    for ch in "rwxrwxrwx".chars() {
+        result.push_char(if builtin.math.bit_and(info.permissions(), mask) != 0u32 { ch } else { '-' });
+        mask /= 2u32;
+    }
+    result
+}
+
+fn snapshot(path: str, hidden: bool) -> !OilErr Directory {
+    var root = root_dir(path)!;
+    let stamp = root.metadata(".")! {
+        _ => return error OilErr.Io,
+    }
+    var entries = root.read_dir()! {
+        _ => return error OilErr.Io,
+    }
+    var state = Directory {
+        path: String.from_str(path),
+        hidden: hidden,
+        stamp: stamp,
+        title: std.fmt.format("-- oil://{}  <Return> open   - parent   H hidden   :w preview", path),
+    }
+    while entries.next_entry() is row? do {
+        let item = row! {
+            _ => return error OilErr.Io,
+        }
+        let name = item.file_name()! {
+            _ => continue,
+        }
+        continue while not name_ok(name) or name.starts_with(".oil-stage-") or not hidden and name.starts_with(".");
+        let info = root.symlink_metadata(name)! {
+            _ => return error OilErr.Changed,
+        }
+        continue while not info.is_file() and not info.is_dir();
+        return error OilErr.Io while state.items.len() >= LIMIT;
+        let fraction = change_fraction(root.ref, name, info)!;
+        state.items.push(Entry { name: String.from_str(name), info: info, fraction: fraction });
+    }
+    state.items.as_slice().sort_unstable_by(order);
+    state
+}
+
+impl Directory {
+    fn contents(*self) -> String {
+        var text = String.from_str(self.title.as_str());
+        for i in 0usize..self.items.len() {
+            let item = self.items[i];
+            let prefix = if i < 9usize {
+                "00"
+            } else if i < 99usize {
+                "0"
+            } else {
+                ""
+            }
+            let perms = permissions(item.info.*);
+            let suffix = if item.info.is_dir() { "/" } else { "" }
+            let line = std.fmt.format("\n/{}{} {} {}{}", prefix, i + 1usize, perms.as_str(), item.name.as_str(), suffix);
+            text.push_str(line.as_str());
+        }
+        text
+    }
+}
+
+fn valid_relative(path: str) -> bool {
+    return false while path.is_empty() or path.starts_with("/") or path.ends_with("/") or path.contains("//");
+    for part in path.split("/") {
+        return false while not name_ok(part) or part.starts_with(".oil-stage-");
+    }
+    true
+}
+
+fn indexed(line: str) -> &line ?Tuple<usize, str> {
+    let body? = line.strip_prefix("/") else { return null; }
+    let (number, text)? = body.split_once(" ") else { return null; }
+    let n? = cli.number(number) else { return null; }
+    return null while n == 0usize;
+    (n - 1usize, text.trim_start())
+}
+
+fn base(path: str) -> &path str = Path.new(path).file_name().unwrap_or("");
+
+fn source_change(kind: Kind) -> bool = kind == Kind.rename or kind == Kind.remove;
+
+fn lookup(dir: *Dir, name: str) -> !OilErr ?Metadata {
+    dir.symlink_metadata(name)! {
+        _ as e => {
+            return null while e.kind() == IoErrKind.not_found;
+            return error OilErr.Io;
+        },
+    }
+}
+
+fn empty_dir(root: *Dir, name: str) -> !OilErr void {
+    var dir = subdir(root, name)!;
+    var stream = dir.read_dir()! {
+        _ => return error OilErr.Io,
+    }
+    if stream.next_entry().is_some() {
+        return error OilErr.Nonempty;
+    }
+}
+
+fn original(root: *Dir, item: *Entry) -> !OilErr void {
+    let current = root.symlink_metadata(item.name.as_str())! {
+        _ => return error OilErr.Changed,
+    }
+    return error OilErr.Changed while not unchanged(current, item.info.*);
+    let fraction = change_fraction(root, item.name.as_str(), current)!;
+    return error OilErr.Changed while fraction != item.fraction.*;
+}
+
+impl Directory {
+    fn add(*self, kind: Kind, id: usize, name: str) -> !OilErr void {
+        return error OilErr.UnsafePath while kind != Kind.remove and not valid_relative(name);
+        let slot = if source_change(kind) { String.from_str(self.items[id].name.as_str()) } else { std.fmt.format(".oil-new-{}", self.changes.len()) }
+        self.changes.push(Change { kind: kind, source: id, target: String.from_str(name), slot: slot });
+    }
+
+    fn parse(*self, text: str) -> !OilErr void {
+        self.changes.clear();
+        self.focus.* = 0usize;
+        self.confirming.* = false;
+        var seen = Vec<bool>.with_capacity(self.items.len());
+        for _ in 0usize..self.items.len() {
+            seen.push(false);
+        }
+        var header = false;
+        for row in text.lines() {
+            if not header {
+                return error OilErr.InvalidLine while not self.title.equals_str(row);
+                header = true;
+                continue;
+            }
+            let line = row.trim();
+            continue while line.is_empty();
+            if line.starts_with("/") {
+                let (id, value)? = indexed(line) else { return error OilErr.InvalidLine; }
+                let entry? = self.items.get_ref(id) else { return error OilErr.InvalidLine; }
+                let perms = permissions(entry.info.*);
+                let label = if value.split_once(" ") is (token, rest)? do {
+                    if perms.equals_str(token) { rest.trim_start() } else { value }
+                } else {
+                    value
+                }
+                let folder = entry.info.is_dir();
+                return error OilErr.InvalidLine while folder != label.ends_with("/");
+                let name = label.strip_suffix("/").unwrap_or(label);
+                if seen[id].* {
+                    return error OilErr.InvalidLine while folder;
+                    self.add(.copy, id, name)!;
+                } else {
+                    seen[id].* = true;
+                    if not entry.name.equals_str(name) {
+                        self.add(.rename, id, name)!;
+                    }
+                }
+            } else {
+                let folder = line.ends_with("/");
+                self.add(if folder { Kind.mkdir } else { Kind.create }, 0usize, line.strip_suffix("/").unwrap_or(line))!;
+            }
+        }
+        return error OilErr.InvalidLine while not header;
+        for i in 0usize..seen.len() {
+            if not seen[i].* {
+                self.add(.remove, i, "")!;
+            }
+        }
+    }
+
+    fn changing(*self, name: str) -> ?Kind {
+        for i in 0usize..self.changes.len() {
+            let item = self.changes[i];
+            return item.kind.* while source_change(item.kind.*) and item.slot.equals_str(name);
+        }
+        null
+    }
+
+    fn check(*self, root: *Dir) -> !OilErr void {
+        let actual = root.metadata(".")! {
+            _ => return error OilErr.Io,
+        }
+        let expected? = self.stamp.* else { return error OilErr.Changed; }
+        return error OilErr.Changed while not same_file(actual, expected);
+        for i in 0usize..self.changes.len() {
+            let action = self.changes[i];
+            let kind = action.kind.*;
+            if source_change(kind) or kind == Kind.copy {
+                let item = self.items[action.source.*];
+                original(root, item)!;
+                if kind == Kind.remove and item.info.is_dir() {
+                    empty_dir(root, item.name.as_str())!;
+                }
+            }
+            continue while kind == Kind.remove;
+            let target = action.target.as_str();
+            for j in 0usize..i {
+                let other = self.changes[j];
+                continue while other.kind.* == Kind.remove;
+                let name = other.target.as_str();
+                return error OilErr.Conflict while name == target;
+                if target.strip_prefix(name) is tail? do {
+                    return error OilErr.Conflict while tail.starts_with("/") and other.kind.* != Kind.mkdir;
+                }
+                if name.strip_prefix(target) is tail? do {
+                    return error OilErr.Conflict while tail.starts_with("/") and kind != Kind.mkdir;
+                }
+            }
+            -- Moving directories cannot simultaneously serve as parents.
+            -- Missing parents are created and recorded during publication.
+            var folder = root.open_dir(".")! {
+                _ => return error OilErr.Io,
+            }
+            var rest = target;
+            var missing = false;
+            while rest.split_once("/") is (parent, tail)? do {
+                return error OilErr.Conflict while rest == target and self.changing(parent).is_some();
+                let info = lookup(folder.ref, parent)!;
+                if info.is_none() {
+                    missing = true;
+                    break;
+                }
+                folder = subdir(folder.ref, parent)!;
+                rest = tail;
+            }
+            if not missing {
+                let existing = lookup(folder.ref, rest)!;
+                if existing.is_some() {
+                    return error OilErr.Conflict while rest != target or self.changing(target) != Kind.rename;
+                }
+            }
+        }
+    }
+}
+
+fn target_order(a: *Change, b: *Change) -> Order = a.target.cmp_ref(b.target);
+
+fn destination(root: *Dir, path: str) -> !OilErr Dir {
+    var folder = root.open_dir(".")! {
+        _ => return error OilErr.Io,
+    }
+    var rest = path;
+    while rest.split_once("/") is (name, tail)? do {
+        folder = subdir(folder.ref, name)!;
+        rest = tail;
+    }
+    folder
+}
+
+fn copy_data(root: *Dir, item: *Entry, output: *File) -> !OilErr void {
+    var input = File.from_owned_fd(child_fd(root, item.name.as_str(), false)!);
+    let info = input.metadata()! {
+        _ => return error OilErr.Io,
+    }
+    return error OilErr.Changed while not info.is_file() or not unchanged(info, item.info.*);
+    var buf = Vec<u8>.with_capacity(65536usize);
+    var remain = info.len();
+    while remain > 0u64 {
+        buf.clear();
+        let n = input.read_into(buf.ref, remain.min(65536u64).as(usize))! {
+            _ => return error OilErr.Io,
+        }
+        return error OilErr.Changed while n == 0usize;
+        output.write_bytes(buf.ref)! {
+            _ => return error OilErr.Io,
+        }
+        remain -= n.as(u64);
+    }
+    let after = input.metadata()! {
+        _ => return error OilErr.Io,
+    }
+    return error OilErr.Changed while not unchanged(after, info);
+    original(root, item)!;
+    output.sync_all()! {
+        _ => return error OilErr.Io,
+    }
+}
+
+fn prepare_new(change: *Change, stage: *Dir, root: *Dir, entries: *Vec<Entry>) -> !OilErr void {
+    let slot = String.from_str(change.slot.as_str());
+    if change.kind.* == Kind.mkdir {
+        stage.create_dir(slot.as_str())! {
+            _ => return error OilErr.Io,
+        }
+        change.prepared.* = true;
+        change.identity.* = stage.symlink_metadata(slot.as_str())! {
+            _ => return error OilErr.Io,
+        }
+        return;
+    }
+    var opts = OpenOptions.new();
+    opts.write(true);
+    opts.create_new(true);
+    let mode = if change.kind.* == Kind.copy { entries[change.source.*].info.permissions() % 512u32 } else { 438u32 }
+    let flags = opts.to_open_flags()! {
+        _ => return error OilErr.Io,
+    }
+    var file = stage.open_file_with(slot.as_str(), flags, .mode = mode)! {
+        _ => return error OilErr.Io,
+    }
+    change.prepared.* = true;
+    change.identity.* = file.metadata()! {
+        _ => return error OilErr.Io,
+    }
+    if change.kind.* == Kind.copy {
+        copy_data(root, entries[change.source.*], file.ref)!;
+    }
+    file.close()! {
+        _ => return error OilErr.Io,
+    }
+}
+
+fn verify_identity(dir: *Dir, name: str, expected: ?Metadata) -> !OilErr void {
+    let stamp? = expected else { return error OilErr.Changed; }
+    let current = dir.symlink_metadata(name)! {
+        _ => return error OilErr.Changed,
+    }
+    return error OilErr.Changed while not same_file(stamp, current);
+}
+
+fn discard(stage: *Dir, change: *Change) -> !OilErr void {
+    let info? = change.identity.* else { return error OilErr.Changed; }
+    let name = change.slot.as_str();
+    verify_identity(stage, name, info)!;
+    if info.is_dir() {
+        stage.remove_dir(name)! {
+            _ => return error OilErr.Cleanup,
+        }
+    } else {
+        stage.remove_file(name)! {
+            _ => return error OilErr.Cleanup,
+        }
+    }
+    change.prepared.* = false;
+}
+
+impl Directory {
+    -- Record missing parent directories as real actions. Lexical ordering
+    -- publishes parents first and lets rollback visit descendants first.
+    fn expand_parents(*self, root: *Dir) -> !OilErr void {
+        let count = self.changes.len();
+        for i in 0usize..count {
+            let target = String.from_str(self.changes[i].target.as_str());
+            var folder = root.open_dir(".")! {
+                _ => return error OilErr.Io,
+            }
+            var missing = false;
+            var rest = target.as_str();
+            while rest.split_once("/") is (name, tail)? do {
+                if not missing {
+                    let info = lookup(folder.ref, name)!;
+                    if info.is_none() {
+                        missing = true;
+                    } else {
+                        folder = subdir(folder.ref, name)!;
+                    }
+                }
+                if missing {
+                    let end = target.len() - tail.len() - 1usize;
+                    let prefix = target.as_str().slice(0u64, end.as(u64)).unwrap();
+                    var found = false;
+                    for j in 0usize..self.changes.len() {
+                        if self.changes[j].target.equals_str(prefix) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if not found {
+                        self.add(.mkdir, 0usize, prefix)!;
+                    }
+                }
+                rest = tail;
+            }
+        }
+        self.changes.as_slice().sort_unstable_by(target_order);
+    }
+
+    fn publish(*self, root: *Dir, stage: *Dir) -> !OilErr void {
+        -- Copy bytes before relocating any sources. This also handles a
+        -- file renamed in one row and duplicated on another.
+        for i in 0usize..self.changes.len() {
+            let action = self.changes[i];
+            if not source_change(action.kind.*) {
+                prepare_new(action, stage, root, self.items)!;
+            }
+        }
+        for i in 0usize..self.changes.len() {
+            let action = self.changes[i];
+            continue while not source_change(action.kind.*);
+            let item = self.items[action.source.*];
+            original(root, item)!;
+            relocate(root, item.name.as_str(), stage, action.slot.as_str())!;
+            action.prepared.* = true;
+            action.identity.* = item.info.*;
+            verify_identity(stage, action.slot.as_str(), action.identity.*)!;
+            if action.kind.* == Kind.remove and item.info.is_dir() {
+                empty_dir(stage, action.slot.as_str())!;
+            }
+        }
+        for i in 0usize..self.changes.len() {
+            let action = self.changes[i];
+            continue while action.kind.* == Kind.remove;
+            let path = action.target.as_str();
+            var folder = destination(root, path)!;
+            verify_identity(stage, action.slot.as_str(), action.identity.*)!;
+            relocate(stage, action.slot.as_str(), folder.ref, base(path))!;
+            action.placed.* = true;
+        }
+    }
+
+    fn restore(*self, root: *Dir, stage: *Dir) -> bool {
+        var success = true;
+        var i = self.changes.len();
+        while i > 0usize {
+            i -= 1usize;
+            let change = self.changes[i];
+            continue while not change.placed.*;
+            let path = change.target.as_str();
+            var dir = destination(root, path)! {
+                _ => {
+                    success = false;
+                    continue;
+                },
+            }
+            verify_identity(dir.ref, base(path), change.identity.*)! {
+                _ => {
+                    success = false;
+                    continue;
+                },
+            }
+            relocate(dir.ref, base(path), stage, change.slot.as_str())! {
+                _ => {
+                    success = false;
+                    continue;
+                },
+            }
+            change.placed.* = false;
+        }
+        for j in 0usize..self.changes.len() {
+            let change = self.changes[j];
+            continue while not change.prepared.* or change.placed.*;
+            if source_change(change.kind.*) {
+                let old = change.slot.as_str();
+                relocate(stage, old, root, old)! {
+                    _ => {
+                        success = false;
+                        continue;
+                    },
+                }
+                change.prepared.* = false;
+            } else {
+                discard(stage, change)! {
+                    _ => success = false,
+                }
+            }
+        }
+        success
+    }
+
+    fn commit(*self) -> !OilErr void {
+        var root = root_dir(self.path.as_str())!;
+        self.check(root.ref)!;
+        let tmp = std.fmt.format(".oil-stage-{}", std.process.id());
+        root.create_dir(tmp.as_str(), .mode = 448u32)! {
+            _ => return error OilErr.Conflict,
+        }
+        var stage = subdir(root.ref, tmp.as_str())!;
+        self.publish(root.ref, stage.ref)! {
+            _ as err => {
+                return error OilErr.Rollback while not self.restore(root.ref, stage.ref);
+                root.remove_dir(tmp.as_str())! {
+                    _ => return error OilErr.Rollback,
+                }
+                return error err;
+            },
+        }
+        -- The namespace is now committed. An error during final cleanup
+        -- retains any remaining originals in the private recovery directory.
+        for i in 0usize..self.changes.len() {
+            let action = self.changes[i];
+            if action.kind.* == Kind.remove {
+                discard(stage.ref, action)! {
+                    _ => return error OilErr.Cleanup,
+                }
+            }
+        }
+        root.remove_dir(tmp.as_str())! {
+            _ => return error OilErr.Cleanup,
+        }
+    }
+}
+
+fn active(a: *Lava) -> bool {
+    let buf = a.ws.active();
+    not a.oil.path.is_empty() and not buf.is_file() and buf.path.equals_str(BUFFER)
+}
+
+fn absolute(root: str, arg: str) -> !OilErr String {
+    let src = if arg.is_empty() { String.from_str(root) } else { cli.path(root, arg) }
+    let value = if src.starts_with("/") {
+        String.from_str(src.as_str())
+    } else {
+        let cwd = std.env.current_dir()! {
+            _ => return error OilErr.Io,
+        }
+        cwd.join(src.as_str()).into_string()
+    }
+    for part in value.as_str().split("/") {
+        return error OilErr.UnsafePath while part == ".." or part.starts_with(".oil-stage-");
+    }
+    Path.new(value.as_str()).normalize().into_string()
+}
+
+fn render(a: *Lava, path: str, hidden: bool, select: str) -> !OilErr void {
+    let state = snapshot(path, hidden)!;
+    let text = state.contents();
+    let row = if state.items.is_empty() { 0usize } else { 1usize }
+    var focus = row;
+    for i in 0usize..state.items.len() {
+        if state.items[i].name.equals_str(select) {
+            focus = i + 1usize;
+            break;
+        }
+    }
+    if active(a) {
+        a.ws.active().editing.* = lava_edit.Editing.new(text.as_str());
+    } else {
+        a.ws.scratch(BUFFER, text.as_str());
+    }
+    a.oil.* = state;
+    a.visit();
+    a.jump(focus, 16usize);
+    a.echo.* = std.fmt.format("Oil: {}", path);
+}
+
+fn open(a: *Lava, arg: str, parent: bool) -> !OilErr void {
+    for i in 0usize..a.ws.count() {
+        let buf = a.ws.buffer(i).unwrap();
+        if not buf.is_file() and buf.path.equals_str(BUFFER) and buf.editing.editor.dirty() {
+            a.ws.switch_to(i);
+            a.visit();
+            a.message("Oil: save with :w or undo your edits first");
+            return;
+        }
+    }
+    let file = a.ws.active().is_file();
+    if parent and (active(a) or file) {
+        let current = if file { a.ws.active().name() } else { String.from_str(a.oil.path.as_str()) }
+        let path = Path.new(current.as_str());
+        let root? = path.parent() else {
+            a.message("Oil: filesystem root");
+            return;
+        }
+        let name = path.file_name().unwrap_or("");
+        return render(a, root.as_str(), a.oil.hidden.* or name.starts_with("."), name);
+    }
+    let path = absolute(a.root.as_str(), arg)!;
+    render(a, path.as_str(), a.oil.hidden.*, "")
+}
+
+fn select_entry(a: *Lava, toggle: bool) -> !OilErr void {
+    let ed = a.ws.active().editing.editor;
+    if ed.dirty() {
+        a.message("Oil: save with :w or undo your edits first");
+        return;
+    }
+    let path = String.from_str(a.oil.path.as_str());
+    let row = ed.cursor_line();
+    if toggle {
+        let name = if row > 0usize and row <= a.oil.items.len() { String.from_str(a.oil.items[row - 1usize].name.as_str()) } else { String.new() }
+        return render(a, path.as_str(), not a.oil.hidden.*, name.as_str());
+    }
+    return while row == 0usize or row > a.oil.items.len();
+    let entry = a.oil.items[row - 1usize];
+    var root = root_dir(path.as_str())!;
+    original(root.ref, entry)!;
+    let dest = Path.new(path.as_str()).join(entry.name.as_str());
+    if entry.info.is_dir() {
+        render(a, dest.as_str(), a.oil.hidden.*, "")!;
+    } else {
+        let _ = a.open(dest.as_str());
+    }
+}
+
+fn protects(a: *Lava, name: str) -> bool {
+    let absolute = Path.new(a.oil.path.as_str()).join(name);
+    for i in 0usize..a.ws.count() {
+        let buf = a.ws.buffer(i).unwrap();
+        continue while not buf.is_file();
+        if buf.path.as_str().strip_prefix(absolute.as_str()) is tail? do {
+            return true while tail.is_empty() or tail.starts_with("/");
+        }
+    }
+    false
+}
+
+fn buffers(a: *Lava) -> !OilErr void {
+    for i in 0usize..a.oil.changes.len() {
+        let action = a.oil.changes[i];
+        return error OilErr.Busy while source_change(action.kind.*) and protects(a, action.slot.as_str());
+        return error OilErr.Busy while action.kind.* != Kind.remove and protects(a, action.target.as_str());
+    }
+}
+
+fn describe(a: *Lava) {
+    let i = a.oil.focus.*;
+    let step = a.oil.changes[i];
+    let name = step.target.as_str();
+    let action = step.kind.* match {
+        .rename => std.fmt.format("rename {} → {}", step.slot.as_str(), name),
+        .copy => std.fmt.format("copy {} → {}", a.oil.items[step.source.*].name.as_str(), name),
+        .create => std.fmt.format("create {}", name),
+        .mkdir => std.fmt.format("mkdir {}", name),
+        .remove => std.fmt.format("delete {}", step.slot.as_str()),
+    }
+    a.echo.* = std.fmt.format("Oil {}/{}  {}  [j/k] y apply · n cancel", i + 1usize, a.oil.changes.len(), action.as_str());
+}
+
+fn preview(a: *Lava) -> !OilErr void {
+    let text = a.ws.active().editing.editor.contents();
+    a.oil.parse(text.as_str())!;
+    var root = root_dir(a.oil.path.as_str())!;
+    a.oil.expand_parents(root.ref)!;
+    a.oil.check(root.ref)!;
+    buffers(a)!;
+    if a.oil.changes.is_empty() {
+        let path = String.from_str(a.oil.path.as_str());
+        render(a, path.as_str(), a.oil.hidden.*, "")!;
+        a.message("Oil: no changes");
+        return;
+    }
+    a.oil.preview.* = text;
+    a.oil.confirming.* = true;
+    describe(a);
+}
+
+fn confirm(a: *Lava) -> !OilErr void {
+    a.oil.confirming.* = false;
+    let text = a.ws.active().editing.editor.contents();
+    return error OilErr.Changed while not text.equals_str(a.oil.preview.as_str());
+    buffers(a)!;
+    let path = String.from_str(a.oil.path.as_str());
+    let count = a.oil.changes.len();
+    let focus = String.from_str(a.oil.changes[a.oil.focus.*].target.as_str());
+    a.oil.commit()!;
+    render(a, path.as_str(), a.oil.hidden.*, focus.as_str())!;
+    a.echo.* = std.fmt.format("Oil: applied {} changes", count);
+}
+
+fn execute(a: *Lava, frame: *Frame, name: str, arg: str) -> bool {
+    let here = active(a);
+    let result = when {
+        name == "Oil" or name == "oil" => open(a, arg, false),
+        name == "oil-open-parent" => open(a, "", true),
+        not here => return false,
+        name == "oil-select-entry" or name == "oil-toggle-hidden" => select_entry(a, name == "oil-toggle-hidden"),
+        name == "OilWrite" or name == "oil-write" or name == "write" or name == "write-file" or name == "wq" => {
+            if not arg.is_empty() {
+                a.message("Oil: use :w without a filename");
+                return true;
+            }
+            preview(a)
+        },
+        else => return false,
+    }
+    result! {
+        _ as err => a.message(reason(err)),
+    }
+    frame.refresh();
+    true
+}
+
+fn input(a: *Lava, frame: *Frame, e: Event) -> bool {
+    return false while not active(a) or a.panel.* != Panel.edit;
+    if a.oil.confirming.* {
+        frame.refresh();
+        when {
+            e.is_char('y') =>
+                confirm(a)! {
+                    _ as err => a.message(reason(err)),
+                },
+            e.is_char('n') or e.key == Key.escape or e.control('g') or e.control('c') => {
+                a.oil.confirming.* = false;
+                a.message("Oil: cancelled");
+            },
+            e.is_char('j') or e.key == Key.down => {
+                a.oil.focus.* = (a.oil.focus.* + 1usize) % a.oil.changes.len();
+                describe(a);
+            },
+            e.is_char('k') or e.key == Key.up => {
+                let n = a.oil.changes.len();
+                a.oil.focus.* = (a.oil.focus.* + n - 1usize) % n;
+                describe(a);
+            },
+            else => describe(a),
+        }
+        return true;
+    }
+    return false while not a.prefix.is_empty() or not a.ws.active().editing.idle();
+    when {
+        e.key == Key.enter => execute(a, frame, "oil-select-entry", ""),
+        e.is_char('-') => execute(a, frame, "oil-open-parent", ""),
+        e.is_char('H') => execute(a, frame, "oil-toggle-hidden", ""),
+        else => false,
+    }
+}
+
+fn fixture() -> String {
+    let tmp = std.env.temp_dir();
+    let name = std.fmt.format("lava-oil-{}", std.process.id());
+    let path = tmp.join(name.as_str());
+    std.fs.create_dir(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    path.into_string()
+}
+
+fn joined(root: str, name: str) -> String = Path.new(root).join(name).into_string();
+
+fn seed(root: str, name: str, text: str) {
+    let path = joined(root, name);
+    std.fs.write_str(path.as_str(), text)! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+fn read_back(root: str, name: str) -> String {
+    let path = joined(root, name);
+    std.fs.read_to_string(path.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+fn remove_test(root: str, name: str, dir: bool) {
+    let path = joined(root, name);
+    if dir {
+        std.fs.remove_dir(path.as_str())! {
+            _ => builtin.control.runtime_abort(),
+        }
+    } else {
+        std.fs.remove_file(path.as_str())! {
+            _ => builtin.control.runtime_abort(),
+        }
+    }
+}
+
+fn test_plan(state: *Directory, rows: str) -> !OilErr void {
+    let full = std.fmt.format("{}\n{}", state.title.as_str(), rows);
+    state.parse(full.as_str())!;
+    var root = root_dir(state.path.as_str())!;
+    state.expand_parents(root.ref)!;
+    state.check(root.ref)
+}
+
+test oil_swaps_copy_and_nested_creation {
+    let dir = fixture();
+    let root = dir.as_str();
+    seed(root, "aa", "A");
+    seed(root, "bb", "B");
+    seed(root, "cc", "C");
+    var state = snapshot(root, false)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(state.contents().contains("/001 "));
+    test_plan(state.ref, "/001 bb\n/002 aa\n/001 new/copy\nnew/child\nmore/")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    state.commit()! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(read_back(root, "aa").equals_str("B"));
+    assert(read_back(root, "bb").equals_str("A"));
+    assert(read_back(root, "new/copy").equals_str("A"));
+    assert(read_back(root, "new/child").is_empty());
+    assert(not std.fs.path_exists(joined(root, "cc").as_str()));
+    remove_test(root, "aa", false);
+    remove_test(root, "bb", false);
+    remove_test(root, "new/copy", false);
+    remove_test(root, "new/child", false);
+    remove_test(root, "new", true);
+    remove_test(root, "more", true);
+    remove_test(root, "", true);
+}
+
+test oil_conflict_and_disk_change {
+    let dir = fixture();
+    let root = dir.as_str();
+    seed(root, "a", "A");
+    seed(root, "b", "B");
+    var state = snapshot(root, false)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(test_plan(state.ref, "/001 b\n/002 b") matches error OilErr.Conflict);
+    assert(test_plan(state.ref, "/001 ../escape") matches error OilErr.UnsafePath);
+    assert(test_plan(state.ref, "/001 /absolute") matches error OilErr.UnsafePath);
+    assert(test_plan(state.ref, "/099 strange") matches error OilErr.InvalidLine);
+    assert(test_plan(state.ref, "new\nnew") matches error OilErr.Conflict);
+    test_plan(state.ref, "/001 c\n/002 b")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    seed(root, "a", "changed");
+    assert(state.commit() matches error OilErr.Changed);
+    assert(read_back(root, "a").equals_str("changed"));
+    assert(read_back(root, "b").equals_str("B"));
+    remove_test(root, "a", false);
+    remove_test(root, "b", false);
+    remove_test(root, "", true);
+}
+
+test oil_no_symlink_or_nonempty_deletion {
+    let path = fixture();
+    let root = path.as_str();
+    let dir = root_dir(root)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    dir.create_dir("keep")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    seed(root, "keep/inside", "safe");
+    let target = c_name("keep");
+    let link = c_name("link");
+    let rc = unsafe { linux.symlinkat(target.as_bytes_addr(), dir.as_raw_fd(), link.as_bytes_addr()) }
+    assert(rc == 0i64);
+    var state = snapshot(root, true)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(state.items.len() == 1usize);
+    assert(test_plan(state.ref, "") matches error OilErr.Nonempty);
+    assert(test_plan(state.ref, "/001 keep/\nlink/file") matches error OilErr.UnsafePath);
+    assert(snapshot(joined(root, "link").as_str(), true) matches error OilErr.UnsafePath);
+    assert(read_back(root, "keep/inside").equals_str("safe"));
+    remove_test(root, "link", false);
+    remove_test(root, "keep/inside", false);
+    remove_test(root, "keep", true);
+    remove_test(root, "", true);
+}
+
+test oil_explicit_confirmation {
+    let dir = fixture();
+    let root = dir.as_str();
+    seed(root, "old", "preserve");
+    let registry = extensions.registry()! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var app = Lava.new(root, true, false, .registry = registry);
+    var frame = Frame.new(100usize, 30usize);
+    commands.execute(app.ref, frame.ref, "Oil");
+    assert(active(app.ref));
+    let changed = std.fmt.format("{}\n/001 updated", app.oil.title.as_str());
+    app.ws.active().editing.* = lava_edit.Editing.new(changed.as_str());
+    commands.execute(app.ref, frame.ref, "w");
+    assert(app.echo.contains("Oil 1/1") and app.echo.contains("rename old"));
+    assert(input(app.ref, frame.ref, Event { key: .escape }));
+    assert(app.echo.contains("cancelled"));
+    assert(read_back(root, "old").equals_str("preserve"));
+    commands.execute(app.ref, frame.ref, "w");
+    assert(input(app.ref, frame.ref, Event { key: .text, ch: 'y' }));
+    assert(read_back(root, "updated").equals_str("preserve"));
+    assert(app.echo.contains("applied"));
+    remove_test(root, "updated", false);
+    remove_test(root, "", true);
+}
+
+test oil_rollback_after_conflict {
+    let path = fixture();
+    let root = path.as_str();
+    seed(root, "old", "original");
+    seed(root, "removed", "untouched");
+    var state = snapshot(root, false)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    test_plan(state.ref, "/001 a-new\nz-new")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    -- Simulate a second writer arriving after preflight. Publication of
+    -- a-new succeeds before the no-replace rename of z-new fails.
+    seed(root, "z-new", "other writer");
+    var dir = root_dir(root)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    dir.create_dir(".oil-stage-test", .mode = 448u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var stage = subdir(dir.ref, ".oil-stage-test")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(state.publish(dir.ref, stage.ref) matches error OilErr.Conflict);
+    assert(read_back(root, "a-new").equals_str("original"));
+    assert(state.restore(dir.ref, stage.ref));
+    assert(read_back(root, "old").equals_str("original"));
+    assert(read_back(root, "removed").equals_str("untouched"));
+    assert(read_back(root, "z-new").equals_str("other writer"));
+    assert(not std.fs.path_exists(joined(root, "a-new").as_str()));
+    remove_test(root, ".oil-stage-test", true);
+    remove_test(root, "old", false);
+    remove_test(root, "removed", false);
+    remove_test(root, "z-new", false);
+    remove_test(root, "", true);
+}
+
+test oil_hidden_entries_and_open_buffers {
+    let dir = fixture();
+    let root = dir.as_str();
+    seed(root, "file", "first");
+    seed(root, ".dot", "hidden");
+    let registry = extensions.registry()! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var app = Lava.new(root, true, false, .registry = registry);
+    var frame = Frame.new(100usize, 30usize);
+    let file = joined(root, "file");
+    assert(app.open(file.as_str()));
+    assert(execute(app.ref, frame.ref, "oil-open-parent", ""));
+    assert(app.oil.items.len() == 1usize);
+    assert(input(app.ref, frame.ref, Event { key: .text, ch: 'H' }));
+    assert(app.oil.items.len() == 2usize and app.ws.active().editing.editor.cursor_line() == 2usize);
+    let changed = std.fmt.format("{}\n/001 .dot\n/002 other", app.oil.title.as_str());
+    app.ws.active().editing.* = lava_edit.Editing.new(changed.as_str());
+    assert(preview(app.ref) matches error OilErr.Busy);
+    assert(read_back(root, "file").equals_str("first"));
+    assert(read_back(root, ".dot").equals_str("hidden"));
+    remove_test(root, "file", false);
+    remove_test(root, ".dot", false);
+    remove_test(root, "", true);
+}
