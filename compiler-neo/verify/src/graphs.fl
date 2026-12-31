@@ -631,7 +631,9 @@ impl ResourceGraph {
     ) -> !VerifyErr void {
         let p = fact.place;
         let immutable = immutable_storage(fc, p, .allow_array = true);
-        let restricted = immutable or view_relations.read_only(self.obligations.as_slice(), p);
+        let restricted =
+            immutable
+                or (not self.obligations.is_empty() and view_relations.read_only(self.obligations.as_slice(), p));
         let issue = MemoryIssue {
             id: id,
             fact: fact,
@@ -1178,12 +1180,24 @@ struct DependencyGraph {
     -- snapshot used by conditional outcomes. Joins can only lose it.
     entry_preserved: bool = false,
 
+    -- True when at least one edge carries a layout_owner. Lets layout-only
+    -- invalidations (let/assign/write) skip scanning edges in O(1).
+    has_layout_owner: bool = false,
+
     -- Isolation must hold on every path. Mutation or connection revokes it.
     isolated: LocalBits = LocalBits {},
 
     -- A stack address can escape via a connect, pointer write, capture,
     -- copy, ptr-to-int, or opaque call. Mutation alone does not escape it.
     escaped: LocalBits = LocalBits {},
+
+    -- Temporaries whose address has been taken (`Place { root: .temporary }`).
+    -- Their `.register(id)` storage edges must remain live across dead-register pruning.
+    pinned_temps: LocalBits = LocalBits {},
+
+    -- Stack locals referenced as `Place { root: .stack, ordinal }` by at least
+    -- one edge. Lets `invalidate(stack(x))` skip scanning edges in O(1).
+    stack_places: LocalBits = LocalBits {},
     edges: Vec<Link> = Vec<Link>.new(),
     -- Links are ordered by row, even after swap removal. Place projection
     -- and invalidation never change a slot. Copies build this lazily.
@@ -1203,8 +1217,11 @@ impl DependencyGraph {
         Self {
             edges: edges,
             entry_preserved: self.entry_preserved.*,
+            has_layout_owner: self.has_layout_owner.*,
             isolated: self.isolated.copy(),
             escaped: self.escaped.copy(),
+            pinned_temps: self.pinned_temps.copy(),
+            stack_places: self.stack_places.copy(),
         }
     }
 
@@ -1366,6 +1383,14 @@ impl DependencyGraph {
     }
 
     fn push_row(*self, link: Link) {
+        if link.layout_owner.is_some() {
+            self.has_layout_owner.* = true;
+        }
+        if link.place.root == .temporary {
+            self.pinned_temps.set(link.place.ordinal, true);
+        } else if link.place.root == .stack {
+            self.stack_places.set(link.place.ordinal, true);
+        }
         let row = self.edges.len();
         self.edges.push(link);
         return while self.slots.is_empty();
@@ -1453,8 +1478,11 @@ impl DependencyGraph {
     fn join(*self, incoming: *Self, .scratch: ?*JoinScratch = null) -> bool {
         var changed = self.entry_preserved.* and not incoming.entry_preserved.*;
         self.entry_preserved.* = self.entry_preserved.* and incoming.entry_preserved.*;
+        self.has_layout_owner.* = self.has_layout_owner.* or incoming.has_layout_owner.*;
         changed = self.isolated.intersect(incoming.isolated) or changed;
         changed = self.escaped.include(incoming.escaped) or changed;
+        let _ = self.pinned_temps.include(incoming.pinned_temps);
+        let _ = self.stack_places.include(incoming.stack_places);
         let n = incoming.edges.len();
         if n < 12usize {
             for i in 0usize..n {
@@ -1570,6 +1598,7 @@ impl DependencyGraph {
             {
                 link.place.ordinal = to_ord;
                 self.edges.set(i, link);
+                self.stack_places.set(to_ord, true);
                 changed = true;
             }
         }
@@ -1848,6 +1877,7 @@ impl DependencyGraph {
         var row = self.find_slot(slot, usize.MAX);
         if row < limit {
             self.origins_index.heads.clear();
+            self.has_layout_owner.* = true;
         }
         while row < limit {
             let i = row;
@@ -1868,6 +1898,7 @@ impl DependencyGraph {
         var row = self.find_slot(slot, usize.MAX);
         if row < limit {
             self.origins_index.heads.clear();
+            self.has_layout_owner.* = true;
         }
         while row < limit {
             let i = row;
@@ -1894,7 +1925,9 @@ impl DependencyGraph {
     ) {
         self.clear_isolated_place(p);
         let scope = if resources is res? do { res.scope.* } else { null }
-        return while self.edges.is_empty();
+        return while self.edges.is_empty()
+            or (layout_only and not self.has_layout_owner.*)
+            or (p.root == .stack and not self.stack_places.has(p.ordinal));
         let private_root = p.private_storage();
         for i in 0usize..self.edges.len() {
             -- Direct overlap and indirect prefix matching both preserve

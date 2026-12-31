@@ -290,6 +290,7 @@ struct Schedule {
     consumers: Vec<Vec<usize>> = Vec<Vec<usize>>.new(),
     ready: Vec<usize> = Vec<usize>.new(),
     terminal: Vec<usize> = Vec<usize>.new(),
+    owner: Vec<usize> = Vec<usize>.new(),
 }
 
 impl Schedule {
@@ -339,6 +340,76 @@ impl Schedule {
             }
         }
     }
+
+    -- Compute reverse-DAG critical-path weight for every SCC component so
+    -- heavy stragglers and their prerequisite chains are dispatched first
+    -- at t=0 rather than stalling wave tails.
+    fn critical_path_weights(
+        *self,
+        order: Slice<Component>,
+        member_weights: Slice<u32>,
+    ) -> Vec<u64> {
+        let count = order.len();
+        var self_weight = Vec<u64>.with_capacity(count);
+        var indeg = Vec<usize>.with_capacity(count);
+        var topo = Vec<usize>.with_capacity(count);
+        var cp = Vec<u64>.with_capacity(count);
+        for c in 0usize..count {
+            let comp = order[c];
+            var max_w = 1u64;
+            var sum_w = 0u64;
+            for j in 0usize..comp.members.len() {
+                let k = comp.members[j].*;
+                let w = member_weights[k].*.max(1u32).as(u64);
+                if w > max_w {
+                    max_w = w;
+                }
+                sum_w += w;
+            }
+            let w = if comp.cyclic.* {
+                -- Cyclic SCCs execute multiple fixpoint rounds; amplify by the
+                -- dominant member weight so they start immediately once ready.
+                max_w * 4u64 + (sum_w / 16u64)
+            } else {
+                max_w
+            }
+            self_weight.push(w);
+            let rem = self.remaining[c].*;
+            indeg.push(rem);
+            if rem == 0usize {
+                topo.push(c);
+            }
+            cp.push(0u64);
+        }
+
+        var head = 0usize;
+        while head < topo.len() {
+            let c = topo[head].*;
+            head += 1usize;
+            let outgoing = self.consumers[c];
+            for i in 0usize..outgoing.len() {
+                let next = outgoing[i].*;
+                indeg[next].* -= 1usize;
+                if indeg[next].* == 0usize {
+                    topo.push(next);
+                }
+            }
+        }
+
+        for rev in 0usize..topo.len() {
+            let c = topo[topo.len() - 1usize - rev].*;
+            var best_consumer = 0u64;
+            let outgoing = self.consumers[c];
+            for i in 0usize..outgoing.len() {
+                let cw = cp[outgoing[i].*].*;
+                if cw > best_consumer {
+                    best_consumer = cw;
+                }
+            }
+            cp[c].* = self_weight[c].* + best_consumer;
+        }
+        cp
+    }
 }
 
 impl PrivateGroup {
@@ -377,6 +448,7 @@ impl PrivateGroup {
                 }
             }
         }
+        plan.owner = owner;
         plan.start();
         plan
     }
@@ -442,4 +514,48 @@ test private_schedule_obeys_dependency_direction_independently_of_component_numb
     plan.finish(1usize);
     std.panic.assert_eq(plan.ready.len(), 1usize);
     std.panic.assert_eq(plan.ready.pop().unwrap(), 0usize);
+}
+
+test critical_path_weights_prioritize_heavy_chains_and_cycles {
+    -- Graph:
+    --   0 (heavy caller, w=4000) -> 1 (light leaf, w=5)
+    --   2 (medium standalone, w=100)
+    --   3 <-> 4 (cyclic SCC, w=500, w=10) -> 5 (light leaf, w=5)
+    var graph = Graph<usize, u8>.new();
+    var owners = Vec<DeclId>.new();
+    for i in 0usize..6usize {
+        let _ = graph.add_node(i);
+        owners.push(DeclId.new(i.as(u32)).unwrap());
+    }
+    let _ = graph.add_edge(0usize, 1usize, 0u8).unwrap();
+    let _ = graph.add_edge(3usize, 4usize, 0u8).unwrap();
+    let _ = graph.add_edge(4usize, 3usize, 0u8).unwrap();
+    let _ = graph.add_edge(3usize, 5usize, 0u8).unwrap();
+    let deps = graph.csr();
+    let order = components(deps.ref, owners.as_slice());
+    let group = PrivateGroup {
+        indices: HashMap<DeclId, usize>.new(),
+        order: order,
+        calls: graph.csr(),
+        dependencies: deps,
+    }
+    let plan = group.schedule(6usize).unwrap();
+    let weights = [4000u32, 5u32, 100u32, 500u32, 10u32, 5u32];
+    let cp = plan.critical_path_weights(group.order.as_slice(), weights.as_slice());
+
+    let c_heavy = plan.owner[0usize].*;
+    let c_leaf_heavy = plan.owner[1usize].*;
+    let c_medium = plan.owner[2usize].*;
+    let c_cycle = plan.owner[3usize].*;
+    let c_leaf_cycle = plan.owner[5usize].*;
+    std.panic.assert_eq(c_cycle, plan.owner[4usize].*);
+
+    std.panic.assert_eq(cp[c_heavy].*, 4000u64);
+    std.panic.assert_eq(cp[c_leaf_heavy].*, 4005u64);
+    std.panic.assert_eq(cp[c_medium].*, 100u64);
+    std.panic.assert_eq(cp[c_cycle].*, 500u64 * 4u64 + (510u64 / 16u64));
+    std.panic.assert_eq(cp[c_leaf_cycle].*, 5u64 + cp[c_cycle].*);
+    -- Both critical-path leaves outrank the standalone medium function.
+    std.panic.assert(cp[c_leaf_heavy].* > cp[c_medium].*);
+    std.panic.assert(cp[c_leaf_cycle].* > cp[c_medium].*);
 }

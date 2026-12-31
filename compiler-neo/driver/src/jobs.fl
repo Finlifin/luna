@@ -198,6 +198,9 @@ fn remember_failure(
 enum Job {
     unit(UnitJob),
     signature_check { wave: *SignatureWave, index: usize },
+    init_discover { wave: *constants.DiscoveryWave, index: usize },
+    init_eval { wave: *constants.EvalWave, index: usize },
+    layout_check { wave: *LayoutWave, index: usize },
     member { task: *luna_verify.VerificationTask, trace: bool, cancel: ?*cancellation.Token },
     assumptions { task: verify_units.AssumptionsTask, cancel: ?*cancellation.Token },
 }
@@ -217,6 +220,9 @@ impl Task for Job {
         self match {
             .unit(job) => job.run(worker),
             .signature_check { wave, index } => wave.run(index, worker),
+            .init_discover { wave, index } => wave.run(index, worker),
+            .init_eval { wave, index } => wave.run(index, worker),
+            .layout_check { wave, index } => wave.run(index, worker),
             .member { task, trace, cancel } => {
                 return Control.cancel while cancellation.stopped(cancel);
                 task.run(worker, .trace = trace);
@@ -659,6 +665,30 @@ where
     dispatch(pool, group, count)
 }
 
+fn dispatch_init_discover(pool: *ThreadPool<Job>, wave: *constants.DiscoveryWave) -> bool
+where
+    outcomes modify(pool, wave) and kill(pool.submission_state()) and io_effect(),
+{
+    var group = TaskGroup<Job>.new();
+    let count = wave.results.*.len();
+    for i in 0usize..count {
+        group.push(Job.init_discover { wave: wave, index: i });
+    }
+    dispatch(pool, group, count)
+}
+
+fn dispatch_init_eval(pool: *ThreadPool<Job>, wave: *constants.EvalWave) -> bool
+where
+    outcomes modify(pool, wave) and kill(pool.submission_state()) and io_effect(),
+{
+    var group = TaskGroup<Job>.new();
+    let count = wave.results.*.len();
+    for i in 0usize..count {
+        group.push(Job.init_eval { wave: wave, index: i });
+    }
+    dispatch(pool, group, count)
+}
+
 fn check_impl_signatures(
     fc: *Fcu,
     inputs: Slice<UnitInput>,
@@ -839,9 +869,118 @@ fn verify_synthesized(fc: *Fcu, inputs: Slice<UnitInput>) -> !DriverErr void {
     }
 }
 
-fn check_layouts(inputs: Slice<UnitInput>, dirty: ?Slice<bool>) -> !DriverErr void where quote fc: *Fcu {
+struct LayoutResult {
+    invalid: bool = false,
+    diags: Vec<luna_base.CompilerDiag> = Vec<luna_base.CompilerDiag>.new(),
+}
+
+struct LayoutWave {
+    fc: *Fcu,
+    inputs: Slice<UnitInput>,
+    dirty: ?Slice<bool>,
+    width: usize,
+    results: Slice<LayoutResult>,
+    scratch: Slice<?WorkerScratch>,
+    cancel: ?*cancellation.Token,
+}
+
+impl LayoutWave {
+    fn run(*self, slot: usize, worker: usize) -> Control {
+        return Control.cancel while cancellation.stopped(self.cancel.*);
+        let fc = self.fc.*;
+        let start = slot * self.width.*;
+        let end = (start + self.width.*).min(self.inputs.*.len());
+        let lane = self.scratch.*[worker];
+        var pt = PerThread<fc>.from_scratch(worker.as(u16), lane.take());
+        var diags = Vec<luna_base.CompilerDiag>.new();
+        var invalid = false;
+        for i in start..end {
+            if cancellation.stopped(self.cancel.*) {
+                let _ = lane.replace(pt.retire());
+                return Control.cancel;
+            }
+            if self.dirty.* is mask? do {
+                continue while not mask[i].*;
+            }
+            var source = self.inputs.*[i].*;
+            source.query_worker = pt.tid;
+            let checked = luna_elab.validate_layouts(pt.ref, source)# {
+                emit_diag(d) => frontend.record(diags.ref, d),
+            }
+            checked! {
+                _ => invalid = true,
+            }
+        }
+        let _ = lane.replace(pt.retire());
+        let res = self.results.*[slot];
+        res.invalid.* = invalid;
+        res.diags.append(diags.ref);
+        Control.proceed
+    }
+}
+
+fn dispatch_layout_wave(pool: *ThreadPool<Job>, wave: *LayoutWave) -> bool
+where
+    outcomes modify(pool, wave) and kill(pool.submission_state()) and io_effect(),
+{
+    var group = TaskGroup<Job>.new();
+    let count = wave.results.*.len();
+    for i in 0usize..count {
+        group.push(Job.layout_check { wave: wave, index: i });
+    }
+    dispatch(pool, group, count)
+}
+
+fn check_layouts(
+    inputs: Slice<UnitInput>,
+    dirty: ?Slice<bool>,
+    pool: ?*ThreadPool<Job>,
+    cancel: ?*cancellation.Token,
+) -> !DriverErr void where quote fc: *Fcu {
     -- Validate by-value layout edges only once all referenced declarations
     -- have signatures. A bad cycle must not suppress independent files.
+    if pool is threads? do {
+        if inputs.len() >= 16usize {
+            cancellation.checkpoint(cancel)!;
+            let n = inputs.len();
+            let width = (n / (threads.workers() * 4usize)).max(1usize).min(64usize);
+            let count = 1usize + (n - 1usize) / width;
+            var slots = Vec<LayoutResult>.with_capacity(count);
+            for _ in 0usize..count {
+                slots.push(LayoutResult {});
+            }
+            let lanes = threads.workers();
+            var scratch = Vec<?WorkerScratch>.with_capacity(lanes);
+            for _ in 0usize..lanes {
+                scratch.push(null);
+            }
+            let wave = LayoutWave {
+                fc: fc,
+                inputs: inputs,
+                dirty: dirty,
+                width: width,
+                results: slots.as_slice(),
+                scratch: scratch.as_slice(),
+                cancel: cancel,
+            }
+            let joined = dispatch_layout_wave(threads, wave.ref);
+            cancellation.checkpoint(cancel)!;
+            return error DriverErr.CompilationFailed while not joined;
+            var invalid = false;
+            for i in 0usize..count {
+                let res = slots[i];
+                res.diags.reverse();
+                while res.diags.pop() is d? do {
+                    fc.report(d);
+                }
+                if res.invalid.* {
+                    invalid = true;
+                }
+            }
+            return error DriverErr.CompilationFailed while invalid;
+            return;
+        }
+    }
     do {
         var worker = PerThread<fc>.new(0u16);
         var invalid = false;
@@ -1182,7 +1321,7 @@ where
 
     cancellation.checkpoint(cancel)!;
     progress.ref.start("layouts", inputs.len(), .barrier = .layouts);
-    check_layouts<fc>(inputs, dirty)!;
+    check_layouts<fc>(inputs, dirty, pool, cancel)!;
 
     -- A dirty file may also contain unchanged generator bodies. Demand
     -- them before submitting their consumers, reusing clean FCU slots.
@@ -1196,6 +1335,7 @@ where
             .dirty = dirty,
             .cancel = cancel,
             .analysis = analysis,
+            .pool = pool,
         )!;
     cancellation.checkpoint(cancel)!;
 

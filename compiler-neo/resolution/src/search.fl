@@ -138,20 +138,27 @@ impl GoalTable {
         external_epoch: u64,
         overlay_mark: OverlayMark,
     ) -> !AllocErr GoalKey {
+        let subject = q.subject;
+        let trait_decl = q.trait_decl;
+        let phase = q.phase;
         var prefix = 0usize;
-        for i in 0usize..q.args.len() {
-            let step = ArgumentStep { prefix: prefix, argument: q.args[i].* }
-            if self.arguments.get(step) is known? do {
-                prefix = known;
-            } else {
-                prefix = self.arguments.len() + 1usize;
-                let _ = self.arguments.try_insert(step, prefix)!;
+        if not q.args.is_empty() {
+            var copied = Vec<TypeRef>.try_with_capacity(q.args.len())!;
+            copied.try_extend_from_slice(q.args)!;
+            for i in 0usize..copied.len() {
+                let step = ArgumentStep { prefix: prefix, argument: copied[i].* }
+                if self.arguments.get(step) is known? do {
+                    prefix = known;
+                } else {
+                    prefix = self.arguments.len() + 1usize;
+                    let _ = self.arguments.try_insert(step, prefix)!;
+                }
             }
         }
         GoalKey {
-            subject: q.subject,
-            trait_decl: q.trait_decl,
-            phase: q.phase,
+            subject: subject,
+            trait_decl: trait_decl,
+            phase: phase,
             arguments: prefix,
             classifying: classifying,
             bitwise_clone: bitwise_clone,
@@ -636,6 +643,21 @@ where
         }
         return Choice.failure(.budget_exceeded) while depth >= 64u32 or self.fuel.* == 0u32;
 
+        let in_subject = input.subject;
+        let in_trait = input.trait_decl;
+        let in_phase = input.phase;
+        var in_args = Vec<TypeRef>.new();
+        if not input.args.is_empty() {
+            in_args.try_extend_from_slice(input.args)! {
+                _ => return Choice.failure(.allocation_failed),
+            }
+        }
+        let local_input = Query {
+            subject: in_subject,
+            trait_decl: in_trait,
+            args: in_args.as_slice(),
+            phase: in_phase,
+        }
         if self.goals.call_stack.is_empty() and self.goals.scc_stack.is_empty() {
             self.goals.reset();
         }
@@ -643,7 +665,7 @@ where
             self
                 .goals
                 .key(
-                    input,
+                    local_input,
                     classifying,
                     self.bitwise_clone_ok.*,
                     self.ptc.*.external_epoch(),
@@ -672,10 +694,10 @@ where
             }
         }
 
-        let arg_range? = ExtraSlice.from_range(self.goals.stored_args.len(), input.args.len()) else {
+        let arg_range? = ExtraSlice.from_range(self.goals.stored_args.len(), local_input.args.len()) else {
             return Choice.failure(.allocation_failed);
         }
-        self.goals.stored_args.try_extend_from_slice(input.args)! {
+        self.goals.stored_args.try_extend_from_slice(local_input.args)! {
             _ => return Choice.failure(.allocation_failed),
         }
         let gid = self.goals.goals.len();
@@ -683,9 +705,9 @@ where
         self.goals.next_dfs_index.* = dfs.saturating_add(1u32);
         let stored = StoredGoal {
             key: key,
-            subject: input.subject,
-            trait_decl: input.trait_decl,
-            phase: input.phase,
+            subject: local_input.subject,
+            trait_decl: local_input.trait_decl,
+            phase: local_input.phase,
             args: arg_range,
             classifying: classifying,
             bitwise_clone: self.bitwise_clone_ok.*,
@@ -719,7 +741,7 @@ where
         }
         self.goals.stats.unique_expansions.* += 1usize;
 
-        var result = self.expand_goal(input, depth, classifying);
+        var result = self.expand_goal(local_input, depth, classifying);
         let _ = self.goals.call_stack.pop();
 
         if result.outcome matches .budget_exceeded or .allocation_failed or .invalid_image(_) {

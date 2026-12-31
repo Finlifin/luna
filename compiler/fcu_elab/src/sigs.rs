@@ -6728,8 +6728,18 @@ pub(crate) fn eval_deferred_default_term(
     else {
         return Ok(normalize_deferred_error_result(exec, pt, term));
     };
+    let raw_type_args: SmallVec<[TermId; 8]> = type_args.iter().copied().collect();
+    let raw_args: SmallVec<[TermId; 8]> = args.iter().copied().collect();
+    let mut eval_type_args: SmallVec<[TermId; 8]> = SmallVec::with_capacity(raw_type_args.len());
+    for a in raw_type_args {
+        eval_type_args.push(eval_deferred_default_term(exec, pt, a, file, span)?);
+    }
+    let mut eval_args: SmallVec<[TermId; 8]> = SmallVec::with_capacity(raw_args.len());
+    for a in raw_args {
+        eval_args.push(eval_deferred_default_term(exec, pt, a, file, span)?);
+    }
     let pool = &pt.fcu.pool;
-    let all_closed = type_args.iter().chain(args.iter()).all(|&a| {
+    let all_closed = eval_type_args.iter().chain(eval_args.iter()).all(|&a| {
         a != TermId::ANY_TYPE
             && !term_contains_any_marker(pool, a, 0)
             && !term_contains_symbolic(pool, a, 0)
@@ -6737,12 +6747,14 @@ pub(crate) fn eval_deferred_default_term(
     if !all_closed {
         return Ok(term);
     }
-    if type_args.is_empty() {
-        if let Some(v) = try_eval_mounted_allocator_error_row(pt, decl, &args) {
+    if eval_type_args.is_empty() {
+        if let Some(v) = try_eval_mounted_allocator_error_row(pt, decl, &eval_args) {
             return Ok(v);
         }
-        let vm_args: SmallVec<[comptime_vm::VmVal; 8]> =
-            args.iter().map(|&t| comptime_vm::VmVal::term(t)).collect();
+        let vm_args: SmallVec<[comptime_vm::VmVal; 8]> = eval_args
+            .iter()
+            .map(|&t| comptime_vm::VmVal::term(t))
+            .collect();
         return exec
             .eval_comptime_call(pt, decl, &vm_args)
             .map_err(|e| match e {
@@ -6753,11 +6765,13 @@ pub(crate) fn eval_deferred_default_term(
                 }
             });
     }
-    let Some(body) = exec.elaborate_specialized_fn_body(pt, decl, &type_args, false)? else {
+    let Some(body) = exec.elaborate_specialized_fn_body(pt, decl, &eval_type_args, false)? else {
         return Ok(term);
     };
-    let vm_args: SmallVec<[comptime_vm::VmVal; 8]> =
-        args.iter().map(|&t| comptime_vm::VmVal::term(t)).collect();
+    let vm_args: SmallVec<[comptime_vm::VmVal; 8]> = eval_args
+        .iter()
+        .map(|&t| comptime_vm::VmVal::term(t))
+        .collect();
     exec.eval_comptime_body(pt, decl, &body, &vm_args)
 }
 

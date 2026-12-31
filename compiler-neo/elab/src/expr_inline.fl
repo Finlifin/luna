@@ -242,6 +242,11 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let body = self.unit.*.body.body;
         let view = luna_body_ir.BodyExprView<.body = body> { id: id }
         view match {
+            .constant(.boolean(flag)) => return flag,
+            .constant(.comptime_value(v))
+                if not v.has_runtime_env()
+                    and (v.core == TermId.val_true or v.core == TermId.val_false) =>
+                return v.core == TermId.val_true,
             .residual(inner) => return self.fixed_representation_bool(inner, depth + 1u32),
             .arithmetic(.unary { op: .not_op, value }) =>
                 return not self.fixed_representation_bool(value, depth + 1u32)?,
@@ -259,6 +264,18 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             },
             .call(_) => {
                 return null while not self.nominal_attr_scalar(id, .projection = true);
+            },
+            .reflection(.query { op: .type_kind, operand, ... }) => {
+                let arg = luna_body_ir.BodyExprView<.body = body> { id: operand }
+                let .constant(.type_value(t)) = arg else { return null; }
+                return null while self.nominal(t.core).is_none()
+                    and not luna_pool.all_closed(fc.pool, [t.core].as_slice());
+                let folded = self.fold_term(id)! {
+                    _ => return null,
+                }
+                return true while folded == TermId.val_true;
+                return false while folded == TermId.val_false;
+                return null;
             },
             .reflection(.query { op: .reflect_unary, ... }) => {
                 return null while not self.nominal_attr_scalar(id, .projection = true);

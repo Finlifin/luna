@@ -14,7 +14,7 @@ def exercise(binary, root):
     sysroot = root / "sysroot"
     shutil.copytree(NEO / "driver/fixtures/wave5/sysroot", sysroot)
     with (sysroot / "builtin/lib.fl").open("a") as bindings:
-        bindings.write("\npub trait Linear {}\n")
+        bindings.write("\nconst lang_linear: AttrObject = .lang_linear'builtin;\n^lang_linear\npub trait Linear {}\n")
 
     def check(source, success=False):
         path = root / "use.fl"

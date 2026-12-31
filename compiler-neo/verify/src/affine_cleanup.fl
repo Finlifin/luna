@@ -5,8 +5,7 @@
     A single scratch vector serves all locals, avoiding a dense product of
     the number of instructions and the number of representation fields.
 -}
-use cfg.Cfg;
-use dataflow.Worklist;
+use cfg.{Cfg, WtoWorklist}
 use drop_effects.drop_method;
 use flow_slots.{EdgeConsume, Event, Lifetime, Program, SumKind, Transfer}
 use luna_base.{DeclId, ExtraSlice}
@@ -386,12 +385,13 @@ struct Machine {
     predecessors: CleanupPredecessors = CleanupPredecessors {},
     cells: Vec<FlowCell>,
     epoch: u32 = 0u32,
-    work: Worklist,
+    work: WtoWorklist = WtoWorklist.empty(),
     plan: CleanupPlan = CleanupPlan {},
 }
 
 impl Machine {
     fn begin_walk(*self, entry: usize, initial: State) {
+        self.work.clear();
         if self.epoch.* == u32.MAX {
             for i in 0usize..self.cells.len() {
                 self.cells[i].epoch.* = 0u32;
@@ -400,7 +400,7 @@ impl Machine {
         }
         self.epoch.* += 1u32;
         self.cells[entry].* = FlowCell { epoch: self.epoch.*, state: initial }
-        let _ = self.work.schedule(entry).unwrap();
+        self.work.schedule(entry);
     }
 
     ^attrs.compilation.inline_always
@@ -449,7 +449,7 @@ impl Machine {
                     or self.cells[k].epoch.* == self.epoch.*;
                 self.cells[k].* = self.cells[i].*;
                 if not self.work.is_empty() {
-                    let _ = self.work.schedule(k).unwrap();
+                    self.work.schedule(k);
                     i = usize.MAX;
                     break;
                 }
@@ -533,7 +533,7 @@ impl Machine {
                 dest.state = merged;
                 self.cells[k].* = dest;
 
-                let _ = self.work.schedule(k).unwrap();
+                self.work.schedule(k);
             }
         }
 
@@ -704,7 +704,7 @@ impl Machine {
                 continue while target == consume or self.cells[target.index()].epoch.* == self.epoch.*;
                 self.cells[target.index()].* = FlowCell { epoch: self.epoch.*, state: State.live }
 
-                let _ = self.work.schedule(target.index()).unwrap();
+                self.work.schedule(target.index());
             }
         }
     }
@@ -1161,7 +1161,7 @@ fn check_locals(
             evidence.frame = luna_resolution.FrameChoices { body: body, base: base }
         }
     }
-    var m = Machine { cells: Vec<FlowCell>.with_capacity(n), work: Worklist.new(n) }
+    var m = Machine { cells: Vec<FlowCell>.with_capacity(n) }
 
     m.plan.callback_evidence = callbacks.declared(body)!;
     if not body.contracts.outcomes_exprs.*.is_empty() {
@@ -1199,6 +1199,7 @@ fn check_locals(
     for position in 0usize..sequence.len() {
         let rid = sequence.get(position).unwrap();
         let region = graph.regions[rid].*;
+        m.work = WtoWorklist.build(graph, region.entry);
         program.prepare(fc, body, graph, rid, copy_locals.ref)!;
 
         -- Spec bodies observe values without acquiring runtime ownership.

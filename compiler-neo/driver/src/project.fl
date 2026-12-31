@@ -1685,6 +1685,7 @@ fn lower_inputs(
     diags: *Vec<CompilerDiag>,
     .recover: bool = false,
     .upstream_count: usize = 0usize,
+    .jobs: u16 = 1u16,
     .navigation: ?*outline.Builder = null,
     .revision: ?*revisions.Revision = null,
     .cancel: ?*cancellation.Token = null,
@@ -1717,12 +1718,20 @@ where
         current: Vec<FileHir>.with_capacity(project.asts.retained_count()),
     }
     let result =
-        lower_all(project, scope, sources, pool, diags, navigation, revision, upstream_count, cancel);
+        lower_all(project, scope, sources, pool, diags, jobs, navigation, revision, upstream_count, cancel);
     project.asts.clear();
     let files = project.lowering.take().unwrap();
     result!;
     return error DriverErr.CompilationFailed while not recover and has_errors(diags);
     files.current
+}
+
+fn take_snapshot(
+    asts: *ParsedAstCache,
+    module: luna_base.ModuleId,
+) -> ?luna_syntax.AstSnapshot where quote map: *SourceMap, quote file: FileId {
+    let cached? = asts.take<map, file>(module) else { return null; }
+    luna_syntax.AstSnapshot.detach<map, file>(cached)
 }
 
 fn lower_all(
@@ -1731,6 +1740,7 @@ fn lower_all(
     sources: *SourceMap,
     pool: *StringPool,
     diags: *Vec<CompilerDiag>,
+    jobs: u16,
     navigation: ?*outline.Builder,
     revision: ?*revisions.Revision,
     upstream_count: usize,
@@ -1756,6 +1766,41 @@ where
         let final_file = outputs.get(output.index().as(u32)).unwrap_or(output);
         let _ = outputs.insert(step.call.file.index().as(u32), final_file);
     }
+
+    let workers = requests.effective_workers(jobs)!;
+    if workers > 1usize and navigation.is_none() and revision.is_none() and project.original_files.* >= 4usize {
+        var items = Vec<lowering.HirTaskItem>.with_capacity(project.original_files.*);
+        for i in 0usize..project.original_files.* {
+            cancellation.checkpoint(cancel)!;
+            let raw = FileId.from_raw(i.as(u32)).unwrap();
+            let file = if outputs.is_empty() { raw } else { outputs.get(i.as(u32)).unwrap_or(raw) }
+            let module? = scope.tree.module_for_original_file(raw) else {
+                continue while upstream_count != 0usize;
+                return error DriverErr.CompilationFailed;
+            }
+            let pkg = scope.tree.get(module).unwrap().pkg;
+            continue while pkg.index() < upstream_count;
+            let snap = take_snapshot<sources, file>(project.asts, module);
+            items.push(lowering.HirTaskItem { file: file, module: module, pkg: pkg, snapshot: snap });
+        }
+        let files? = project.lowering else { return error DriverErr.CompilationFailed; }
+        scope.tree.set_frozen_lookups(true);
+        let lowered = lowering
+            .lower_files_parallel(
+                items.as_slice(),
+                scope,
+                sources,
+                pool,
+                workers,
+                cancel,
+                files.current,
+                diags,
+            );
+        scope.tree.set_frozen_lookups(false);
+        lowered!;
+        return;
+    }
+
     for i in 0usize..project.original_files.* {
         cancellation.checkpoint(cancel)!;
         let raw = FileId.from_raw(i.as(u32)).unwrap();

@@ -9,7 +9,7 @@
     layout, parameter and evaluation order stay intact.
 -}
 use graph.{HirElement, HirNodeId, HirTakeView, Link}
-use ir.{FileHir, HirExprTag, HirItemTag}
+use ir.{FileHir, HirExprTag, HirItemTag, pat_resolved_decl, pat_resolved_module}
 use luna_base.{DeclId, Digest128, FastHasher128, ModuleId, StringPool, Visibility}
 use luna_resolve.ResolvedPackageSet;
 use std.mem.AllocErr;
@@ -119,6 +119,17 @@ where
         }
         if tag == HirExprTag.resolved_def {
             let decl = DeclId.new(hir.expr_raw_data(expr).unwrap().as(u32)).unwrap();
+            if resolved.tree.canonical_decl(decl) is (module, key)? do {
+                path_hash(resolved, strings, hash, module);
+                return atom(hash, strings.get(key).unwrap());
+            }
+        }
+    } else if link.element is .pattern(pat) do {
+        let raw = hir.pat_raw_data(pat).unwrap_or(0u64);
+        if pat_resolved_module(raw) is module? do {
+            return path_hash(resolved, strings, hash, module);
+        }
+        if pat_resolved_decl(raw) is decl? do {
             if resolved.tree.canonical_decl(decl) is (module, key)? do {
                 path_hash(resolved, strings, hash, module);
                 return atom(hash, strings.get(key).unwrap());

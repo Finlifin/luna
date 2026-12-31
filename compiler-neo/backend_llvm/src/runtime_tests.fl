@@ -281,7 +281,7 @@ fn scoped_module(ctx: *llvm_kit.Context, m: *llvm_kit.Module, original: CodegenC
     let put = u.append(RawIirOp.fn_ref, 1u64, TypeId.from_term(pool.ref, release).unwrap(), e, s);
 
     let value = u.append(RawIirOp.lit_u64, 42u64, u.return_ty, e, s);
-    let args = [TermId.ty_u32.raw_u32(), 0u32];
+    let args = [TermId.ty_u32.raw_u32(), 1u32, TermId.ty_continuation.raw_u32()];
     let op = pool.intern(RawTermTag.function, 0u32, args.as_slice());
     let slots = [1u32, 0u32, 2u32, 0u32, 2u32, u32.MAX, op.raw_u32(), 0u32, 0u32];
     let computation = [value];

@@ -2,7 +2,7 @@ use crud.Table;
 use sqlite;
 use std.prelude.*;
 
-pub pure comptime fn Schema(...tables: meta.Object) -> Type {
+pub comptime fn Schema(...tables: meta.Object) -> Type {
     let database = Handles(tables, sqlite.Db);
     let name = meta.str_concat("SqlCatalog_", meta.int_to_str(meta.reflection.type_id(database).as(Integer)));
     var b = meta.StructBuilder.new(.name = meta.str_to_symbol(name));
@@ -11,7 +11,7 @@ pub pure comptime fn Schema(...tables: meta.Object) -> Type {
     b.Build()
 }
 
-pure comptime fn Handles(tables: meta.Object, E: Type) -> Type {
+comptime fn Handles(tables: meta.Object, E: Type) -> Type {
     var types: meta.List<Type> = [];
     for key in tables.keys() {
         if tables.get(key, definition.Definition) is item? do {

@@ -1,4 +1,4 @@
-use bindings.enum_encoding;
+use bindings.{NewtypeRepresentation, enum_encoding}
 use builtin.mem.{ManuallyDrop, read}
 use builtin.{Any, Clone, Default, Tuple, Type, usize}
 use compilation;
@@ -8,7 +8,7 @@ use reflection.struct_init.StructInit;
 ^attrs.derivation.default
 pub derive fn by_fields for Clone
 where
-    requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self),
+    requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self) or Type.predicates.is_newtype(Self),
 {
     spec fn clone_view(*self) -> MemoryView {
         inline if Type.predicates.is_struct(Self) {
@@ -31,8 +31,12 @@ where
                 acc
             }
         } else {
-            inline if enum_encoding(Self) == 2u8 or enums.fieldless(Self) {
-                empty_view()
+            inline if Type.predicates.is_newtype(Self) {
+                const inner = NewtypeRepresentation(Self);
+                inner.as(Clone).clone_view(spec_ptr_cast<Self, inner>(self))
+            } else {
+                inline if enum_encoding(Self) == 2u8 or enums.fieldless(Self) {
+                    empty_view()
             } else {
                 const variants = Self.variants();
                 var acc: MemoryView = empty_view();
@@ -59,6 +63,7 @@ where
                     }
                 }
                 acc
+            }
             }
         }
     }
@@ -91,8 +96,13 @@ where
                 }
             }
         } else {
-            inline if enum_encoding(Self) == 2u8 or enums.fieldless(Self) {
-                unsafe { read(self) }
+            inline if Type.predicates.is_newtype(Self) {
+                const inner = NewtypeRepresentation(Self);
+                let md = ManuallyDrop<inner>.new(inner.as(Clone).clone(unsafe { self.cast_ptr(inner) }));
+                unsafe { read(md.as_ptr().cast_ptr(Self)) }
+            } else {
+                inline if enum_encoding(Self) == 2u8 or enums.fieldless(Self) {
+                    unsafe { read(self) }
             } else {
                 const variants = Self.variants();
                 let lv = enums.enum_variant_index(self);
@@ -131,6 +141,7 @@ where
                     }
                 }
                 while true {}
+            }
             }
         }
     }

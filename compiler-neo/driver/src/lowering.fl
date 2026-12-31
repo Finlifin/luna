@@ -4,10 +4,13 @@
     and lowering use the same file, interner and diagnostic sink as parsing.
 -}
 use frontend.record;
-use luna_base.{CompilerDiag, ModuleId, PackageId, StringPool, SymId, emit_diag}
+use luna_base.{CompilerDiag, ExtraSlice, ModuleId, PackageId, StringPool, SymId, emit_diag}
+use luna_elab.UnitInput;
+use luna_fcu.Fcu;
 use luna_hir.{FileHir, dump_hir_sexpr, lower_file_to_hir}
 use luna_resolve.{ResolveErr, ResolvedPackageSet, resolve_file}
-use luna_syntax.AstTree;
+use luna_syntax.{AstSnapshot, AstTree}
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use requests.DriverErr;
 use source_map.{FileId, SourceMap}
 use std.prelude.*;
@@ -60,4 +63,238 @@ fn dump_hir(
         _ => return error DriverErr.CompilationFailed,
     }
     out
+}
+
+const FRONTEND_STACK_BYTES: usize = 8usize * 1024usize * 1024usize;
+
+struct HirTaskItem {
+    file: FileId,
+    module: ModuleId,
+    pkg: PackageId,
+    snapshot: ?AstSnapshot,
+}
+
+struct HirChunkResult {
+    hirs: Vec<FileHir> = Vec<FileHir>.new(),
+    diags: Vec<CompilerDiag> = Vec<CompilerDiag>.new(),
+    failed: bool = false,
+}
+
+struct HirWave {
+    items: Slice<HirTaskItem>,
+    scope: *ResolvedPackageSet,
+    sources: *SourceMap,
+    pool: *StringPool,
+    width: usize,
+    results: Slice<HirChunkResult>,
+    cancel: ?*cancellation.Token,
+}
+
+struct HirJob {
+    wave: *HirWave,
+    index: usize,
+}
+
+-- SAFETY: the coordinator keeps `wave`, `items`, `scope`, `sources`, `pool`,
+-- `results`, and `cancel` alive until the thread pool joins. `scope.tree` has
+-- `frozen_lookups = true` so lookups are strictly read-only, `sources` is
+-- read-only, `pool` has `seal_source()` called before dispatch, and each chunk
+-- owns disjoint `items[start..end]` and `results[index]`.
+unsafe impl Send for HirJob {}
+
+fn lower_one_item(
+    snapshot: ?AstSnapshot,
+    scope: *ResolvedPackageSet,
+    pool: *StringPool,
+    pkg: PackageId,
+    module: ModuleId,
+    diags: *Vec<CompilerDiag>,
+) -> !DriverErr FileHir where quote map: *SourceMap, quote file: FileId {
+    var tree = if snapshot is snap? do {
+        snap.restore<map, file>().ok_or(DriverErr.CompilationFailed)!
+    } else {
+        var parsed = Vec<CompilerDiag>.new();
+        var tokens = frontend.scan<map, file>(pool, parsed.ref)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        frontend.parse(tokens.ref, pool, parsed.ref)
+    }
+    lower(tree.ref, scope, pool, pkg, module, diags, .editor = false)
+}
+
+impl Task for HirJob {
+    fn run(self, _worker: usize) -> Control
+    where
+        outcomes modify(self'reach) and kill(self'reach) and io_effect(),
+    {
+        let HirJob { wave, index } = self;
+        return Control.cancel while cancellation.stopped(wave.cancel.*);
+        let start = index * wave.width.*;
+        let end = (start + wave.width.*).min(wave.items.*.len());
+        var hirs = Vec<FileHir>.with_capacity(end - start);
+        var diags = Vec<CompilerDiag>.new();
+        var failed = false;
+        let map = wave.sources.*;
+        for idx in start..end {
+            return Control.cancel while cancellation.stopped(wave.cancel.*);
+            let item = wave.items.*[idx];
+            let file = item.file.*;
+            let module = item.module.*;
+            let pkg = item.pkg.*;
+            let snap = item.snapshot.take();
+            let lowered = lower_one_item<map, file>(snap, wave.scope.*, wave.pool.*, pkg, module, diags.ref)! {
+                _ => {
+                    failed = true;
+                    break;
+                },
+            }
+            hirs.push(lowered);
+        }
+        let res = wave.results.*[index];
+        res.hirs.* = hirs;
+        res.diags.* = diags;
+        res.failed.* = failed;
+        Control.proceed
+    }
+}
+
+fn dispatch_hir_wave(pool: *ThreadPool<HirJob>, wave: *HirWave) -> bool
+where
+    outcomes modify(pool, wave) and kill(pool.submission_state()) and io_effect(),
+{
+    var group = TaskGroup<HirJob>.new();
+    let count = wave.results.*.len();
+    for i in 0usize..count {
+        group.push(HirJob { wave: wave, index: i });
+    }
+    let stats = pool.run_batch(group.ref, .ranked = true)! {
+        _ => return false,
+    }
+    not stats.cancelled() and stats.completed() == count
+}
+
+fn lower_files_parallel(
+    items: Slice<HirTaskItem>,
+    scope: *ResolvedPackageSet,
+    sources: *SourceMap,
+    pool: *StringPool,
+    workers: usize,
+    cancel: ?*cancellation.Token,
+    out_files: *Vec<FileHir>,
+    out_diags: *Vec<CompilerDiag>,
+) -> !DriverErr void {
+    return while items.is_empty();
+    pool.seal_source();
+    let n = items.len();
+    let active_workers = workers.min(n);
+    var threads = ThreadPool<HirJob>.new(active_workers, .stack_size = FRONTEND_STACK_BYTES)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    let width = (n / (active_workers * 4usize)).max(1usize).min(32usize);
+    let count = 1usize + (n - 1usize) / width;
+    var slots = Vec<HirChunkResult>.with_capacity(count);
+    for _ in 0usize..count {
+        slots.push(HirChunkResult {});
+    }
+    let wave = HirWave {
+        items: items,
+        scope: scope,
+        sources: sources,
+        pool: pool,
+        width: width,
+        results: slots.as_slice(),
+        cancel: cancel,
+    }
+    let joined = dispatch_hir_wave(threads.ref, wave.ref);
+    cancellation.checkpoint(cancel)!;
+    return error DriverErr.CompilationFailed while not joined;
+    for s in 0usize..count {
+        return error DriverErr.CompilationFailed while slots[s].failed.*;
+        out_files.append(slots[s].hirs);
+        out_diags.append(slots[s].diags);
+    }
+}
+
+struct PrepLiteralsWave {
+    fc: *Fcu,
+    files: Slice<FileHir>,
+    ranges: Slice<ExtraSlice>,
+    indices: Slice<usize>,
+    width: usize,
+    cancel: ?*cancellation.Token,
+}
+
+struct PrepLiteralsJob {
+    wave: *PrepLiteralsWave,
+    index: usize,
+}
+
+-- SAFETY: the coordinator keeps `wave`, `fc`, `files`, `ranges`, `indices`,
+-- and `cancel` alive until the pool joins. `files` and `ranges` are read-only,
+-- `fc.strings` is sealed (`seal_source()`), and `prepare_literals` only reads
+-- `FileHir` and interns into the synchronized `StringPool`.
+unsafe impl Send for PrepLiteralsJob {}
+
+impl Task for PrepLiteralsJob {
+    fn run(self, _worker: usize) -> Control
+    where
+        outcomes modify(self'reach) and kill(self'reach) and io_effect(),
+    {
+        let PrepLiteralsJob { wave, index } = self;
+        return Control.cancel while cancellation.stopped(wave.cancel.*);
+        let start = index * wave.width.*;
+        let end = (start + wave.width.*).min(wave.indices.*.len());
+        let fc = wave.fc.*;
+        for k in start..end {
+            return Control.cancel while cancellation.stopped(wave.cancel.*);
+            let fi = wave.indices.*[k].*;
+            let input = UnitInput.new(wave.files.*[fi], wave.ranges.*[fi].*).unwrap();
+            luna_elab.prepare_literals(fc, input);
+        }
+        Control.proceed
+    }
+}
+
+fn dispatch_prep_literals_wave(pool: *ThreadPool<PrepLiteralsJob>, wave: *PrepLiteralsWave, count: usize) -> bool
+where
+    outcomes modify(pool, wave) and kill(pool) and io_effect(),
+{
+    var group = TaskGroup<PrepLiteralsJob>.new();
+    for i in 0usize..count {
+        group.push(PrepLiteralsJob { wave: wave, index: i });
+    }
+    let stats = pool.run_batch(group.ref, .ranked = true)! {
+        _ => return false,
+    }
+    not stats.cancelled() and stats.completed() == count
+}
+
+fn prepare_literals_parallel(
+    fc: *Fcu,
+    files: Slice<FileHir>,
+    ranges: Slice<ExtraSlice>,
+    indices: Slice<usize>,
+    workers: usize,
+    cancel: ?*cancellation.Token,
+) -> !DriverErr void {
+    return while indices.is_empty();
+    let n = indices.len();
+    fc.strings.seal_source();
+    let active_workers = workers.min(n);
+    var threads = ThreadPool<PrepLiteralsJob>.new(active_workers)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    let width = (n / (active_workers * 4usize)).max(1usize).min(64usize);
+    let count = 1usize + (n - 1usize) / width;
+    let wave = PrepLiteralsWave {
+        fc: fc,
+        files: files,
+        ranges: ranges,
+        indices: indices,
+        width: width,
+        cancel: cancel,
+    }
+    let joined = dispatch_prep_literals_wave(threads.ref, wave.ref, count);
+    cancellation.checkpoint(cancel)!;
+    return error DriverErr.CompilationFailed while not joined;
 }

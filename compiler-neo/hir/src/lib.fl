@@ -16,7 +16,12 @@ pub use ir.{
     HirPatTag,
     HirTakeViewKind,
     LocalUse,
+    PAT_DATA_RESOLVED_DEF_FLAG,
+    PAT_DATA_RESOLVED_MOD_FLAG,
     WhereUseEdge,
+    pat_has_resolved_target,
+    pat_resolved_decl,
+    pat_resolved_module,
 }
 pub use lower.lower_file_to_hir;
 pub use lower_clause.ParameterFlags;

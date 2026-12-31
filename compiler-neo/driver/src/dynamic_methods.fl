@@ -11,6 +11,7 @@ use luna_iir.{CodegenMethod, IirInstId, IirInstView, IirUnit, MonoQueue, RawIirO
 use luna_pool.{InferenceArena, RawTermTag, TermId, TypeRef}
 use luna_resolution.{PtcSolver, select_trait_impl}
 use requests.DriverErr;
+use std.collections.HashMap;
 use std.prelude.*;
 
 fn runtime_signature(fc: *Fcu, id: DeclId) -> !DriverErr ?TermId {
@@ -105,8 +106,26 @@ fn cleanup(
     row
 }
 
+struct MethodKey {
+    interface_type: TermId,
+    subject: TermId,
+    impl_decl: DeclId,
+    slot: u32,
+}
+
+derive Clone, Copy, Eq, Hash for MethodKey;
+
+fn has_dyn_cast(unit: *IirUnit) -> bool {
+    let ops = unit.ops_slice();
+    for i in 0usize..ops.len() {
+        return true while ops[i].* == RawIirOp.dyn_cast;
+    }
+    false
+}
+
 struct Discovery {
     entries: Vec<CodegenMethod> = Vec<CodegenMethod>.new(),
+    index: HashMap<MethodKey, usize> = HashMap<MethodKey, usize>.new(),
 }
 
 impl Discovery {
@@ -137,22 +156,17 @@ impl Discovery {
         }
 
         if not borrowed {
-            var found = false;
-            for j in 0usize..self.entries.len() {
-                let row = self.entries[j];
-                if
-                    row.interface_type.* == erased
-                        and row.subject.* == subject
-                        and row.impl_decl.* == selected
-                        and row.slot.* == luna_iir.DESTRUCTOR_SLOT
-                {
-                    found = true;
-                    break;
-                }
+            let dkey = MethodKey {
+                interface_type: erased,
+                subject: subject,
+                impl_decl: selected,
+                slot: luna_iir.DESTRUCTOR_SLOT,
             }
-            if not found {
+            if not self.index.contains_key(dkey) {
                 let entry = cleanup(queue, bindings, owner, iface, erased, selected, subject)!;
+                let pos = self.entries.len();
                 self.entries.push(entry);
+                let _ = self.index.insert(dkey, pos);
             }
         }
 
@@ -223,13 +237,14 @@ impl Discovery {
                 body: .invoke { member: member, target: target.physical, signature: signature.core },
             }
 
-            var found = false;
-            for j in 0usize..self.entries.len() {
-                let prev = self.entries[j];
-                continue while prev.interface_type.* != erased
-                    or prev.subject.* != subject
-                    or prev.impl_decl.* != selected
-                    or prev.slot.* != slot;
+            let mkey = MethodKey {
+                interface_type: erased,
+                subject: subject,
+                impl_decl: selected,
+                slot: slot,
+            }
+            if self.index.get(mkey) is pos? do {
+                let prev = self.entries[pos];
                 return error codegen
                     .failure(
                         fc,
@@ -237,12 +252,10 @@ impl Discovery {
                         "dynamic dispatch",
                         "inconsistent specialization",
                     ) while prev.body.* != row.body;
-                found = true;
-                break;
-            }
-
-            if not found {
+            } else {
+                let pos = self.entries.len();
                 self.entries.push(row);
+                let _ = self.index.insert(mkey, pos);
             }
         }
     }
@@ -253,9 +266,10 @@ impl Discovery {
         unit: *IirUnit,
         bindings: *codegen.Bindings,
     ) -> !DriverErr void where quote fc: *Fcu {
-        for i in 0usize..unit.inst_count() {
+        let ops = unit.ops_slice();
+        for i in 0usize..ops.len() {
+            continue while ops[i].* != RawIirOp.dyn_cast;
             let id = IirInstId.new(i.as(u32)).unwrap();
-            continue while unit.op_of(id) != RawIirOp.dyn_cast;
 
             let view = IirInstView<.unit = unit> { id: id }
             let .dyn_cast(cast) = view else { return error DriverErr.CompilationFailed; }

@@ -3491,7 +3491,7 @@ fn build_cross_region_gvn_graph(
                         .encode_packet(
                             [cond].as_slice(),
                             Slice<StateChainId>.empty(),
-                            [ty64].as_slice(),
+                            [ty64, ty64].as_slice(),
                             Slice<StateChainId>.empty(),
                             Slice<u32>.empty(),
                         ),
@@ -3632,8 +3632,28 @@ fn build_cross_region_gvn_graph(
     var re_row = g.region_row(r_else).unwrap();
     re_row.nodes = g.push_extra_words([n_else_xor.raw_u32()].as_slice());
     re_row.results =
-        g.push_extra_words([FlowValId.out_at(n_else_xor.raw_u32()).unwrap().raw_u32()].as_slice());
+        g
+            .push_extra_words(
+                [
+                    FlowValId.out_at(n_sum_p.raw_u32()).unwrap().raw_u32(),
+                    FlowValId.out_at(n_else_xor.raw_u32()).unwrap().raw_u32(),
+                ].as_slice(),
+            );
     must_update_region(g.ref, r_else, re_row);
+
+    var gamma_hot = g.hot_row(n_gamma).unwrap();
+    gamma_hot.data =
+        g
+            .encode_packet(
+                [cond].as_slice(),
+                Slice<StateChainId>.empty(),
+                [ty64, ty64].as_slice(),
+                Slice<StateChainId>.empty(),
+                [r_then.raw_u32(), r_else.raw_u32()].as_slice(),
+            );
+    g.try_update_hot_row(n_gamma, gamma_hot)! {
+        _ => std.panic.panic("update gamma failed"),
+    }
 
     var rr_row = g.region_row(r_root).unwrap();
     rr_row.nodes =
@@ -4390,7 +4410,7 @@ test effectful_load_cse_store_forwarding_and_clobber_soundness {
             .append_region(
                 FlowRegionRow {
                     kind: .fn_region,
-                    purity_bound: .p1,
+                    purity_bound: .p0,
                     owner_node: null,
                     parent: null,
                     args: g.push_extra_words([p0.raw_u32(), p1.raw_u32(), p_alias.raw_u32()].as_slice()),
@@ -5976,7 +5996,7 @@ test statewalk_field_get_and_enum_tag_get_cse_slf_and_no_clobber {
             .append_region(
                 FlowRegionRow {
                     kind: .fn_region,
-                    purity_bound: .p3,
+                    purity_bound: .p0,
                     owner_node: null,
                     parent: null,
                     args: g.push_extra_words([p_obj.raw_u32()].as_slice()),

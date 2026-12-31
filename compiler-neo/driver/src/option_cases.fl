@@ -71,8 +71,106 @@ fn unit_atom_carrier(fc: *Fcu, unit: *IirUnit, atom: RuntimeAtom) -> ?TypeRef {
     }
 }
 
+struct OptionSubject {
+    optional_term: TermId,
+    subject: TypeRef,
+}
+
+derive Clone, Copy for OptionSubject;
+
+struct UnitOptionScan {
+    subjects: Vec<OptionSubject> = Vec<OptionSubject>.new(),
+    visited_closed: Vec<TermId> = Vec<TermId>.new(),
+}
+
+fn push_candidate(
+    pending: *Vec<TypeRef>,
+    seen: *HashSet<TermId>,
+    ty: TypeRef,
+) {
+    if ty.env.is_empty() {
+        return while ty.core.is_preinterned() or seen.contains(ty.core);
+    }
+    pending.push(ty);
+}
+
+fn scan_subjects(
+    fc: *Fcu,
+    unit: *IirUnit,
+    seen: *HashSet<TermId>,
+) -> !DriverErr UnitOptionScan {
+    var out = UnitOptionScan {}
+    var pending = Vec<TypeRef>.new();
+    let pool = fc.pool;
+    push_candidate(pending.ref, seen, TypeRef.with_env(unit.return_ty.*.term(), unit.return_env.*));
+
+    for i in 0usize..unit.params.len() {
+        let p = unit.params.get(i).unwrap();
+        push_candidate(pending.ref, seen, TypeRef.with_env(p.ty.term(), p.env));
+    }
+
+    for i in 0usize..unit.locals.len() {
+        push_candidate(pending.ref, seen, unit.locals.get(i).unwrap());
+    }
+
+    let n_insts = unit.inst_count();
+    for i in 0usize..n_insts {
+        let iid = IirInstId.from_index(i).unwrap();
+        let core = unit.ty_of(iid).unwrap().term();
+        let env = unit.env_of(iid).unwrap_or(RuntimeEnvId.empty);
+        if env.is_empty() {
+            continue while core.is_preinterned() or seen.contains(core);
+        }
+        pending.push(TypeRef.with_env(core, env));
+    }
+    return out while pending.is_empty();
+
+    var local_seen = HashSet<TermId>.new();
+    var open = HashSet<TypeRef>.new();
+    let base_seen = seen.len();
+    while pending.pop() is cur? do {
+        let core = cur.core;
+        let env = cur.env;
+        if env.is_empty() {
+            continue while core.is_preinterned() or seen.contains(core) or not local_seen.insert(core);
+            out.visited_closed.push(core);
+        } else {
+            continue while not open.insert(cur);
+        }
+        return error DriverErr.CompilationFailed while base_seen + local_seen.len() + open.len() >= 1048576usize;
+        let tag = pool.tag_of(core);
+        if luna_pool.data_is_term(tag) {
+            let child = TermId.from_raw(pool.data_of(core)).ok_or(DriverErr.CompilationFailed)!;
+            let child_ref = TypeRef.with_env(child, env);
+            if tag == RawTermTag.optional {
+                out.subjects.push(OptionSubject { optional_term: core, subject: child_ref });
+            }
+            push_candidate(pending.ref, seen, child_ref);
+        }
+        for i in 0usize..pool.extra_slice(core).len_usize() {
+            continue while not pool.extra_is_term(core, i);
+            let child =
+                TermId.from_raw(pool.extra_word(core, i).unwrap()).ok_or(DriverErr.CompilationFailed)!;
+            push_candidate(pending.ref, seen, TypeRef.with_env(child, env));
+        }
+
+        continue while tag != RawTermTag.nominal
+            and tag != RawTermTag.nominal_nullary
+            and tag != RawTermTag.normal_form_type;
+        let fields = luna_resolution.resource_fields(fc, cur, .all_layouts = true)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+
+        for i in 0usize..fields.len() {
+            push_candidate(pending.ref, seen, fields.get(i).unwrap());
+        }
+    }
+    out
+}
+
 struct Discovery {
     seen: HashSet<TermId> = HashSet<TermId>.new(),
+    seen_optionals: HashSet<TermId> = HashSet<TermId>.new(),
     entries: Vec<CodegenOptionCase> = Vec<CodegenOptionCase>.new(),
 }
 
@@ -237,7 +335,7 @@ impl Discovery {
             let core = cur.core;
             let env = cur.env;
             if env.is_empty() {
-                continue while not self.seen.insert(core);
+                continue while core.is_preinterned() or not self.seen.insert(core);
             } else {
                 continue while not open.ref.insert(cur);
             }

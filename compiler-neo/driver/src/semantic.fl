@@ -831,6 +831,7 @@ where
             fc.strings,
             diags,
             .upstream_count = tier.upstream_count,
+            .jobs = jobs,
             .cancel = cancel,
         )!;
     timings.add_hir_us(prof, t_hir);
@@ -1011,6 +1012,7 @@ where
     -- evaluating their strategy attributes. Generated owners are
     -- appended below and cannot change any of these declaration IDs.
     bind_module_identities<scope.ref>(fc, project, paths.as_slice())!;
+    var user_prep_indices = Vec<usize>.with_capacity(all_files.len() - pre_user_count);
     for i in pre_user_count..all_files.len() {
         let range = ingest_file(fc, all_files[i]);
         let input = UnitInput.new(all_files[i], range).unwrap();
@@ -1032,9 +1034,25 @@ where
                 return error err;
             },
         }
-        luna_elab.prepare_literals(fc, input);
-
+        user_prep_indices.push(i);
         all_ranges.push(range);
+    }
+    if flres_jobs.as(usize) > 1usize and user_prep_indices.len() >= 16usize {
+        lowering
+            .prepare_literals_parallel(
+                fc,
+                all_files.as_slice(),
+                all_ranges.as_slice(),
+                user_prep_indices.as_slice(),
+                flres_jobs.as(usize),
+                cancel,
+            )!;
+    } else {
+        for k in 0usize..user_prep_indices.len() {
+            let fi = user_prep_indices.get(k).unwrap();
+            let input = UnitInput.new(all_files[fi], all_ranges[fi].*).unwrap();
+            luna_elab.prepare_literals(fc, input);
+        }
     }
 
     if has_user_derive {
@@ -1609,6 +1627,7 @@ where
             fc.strings,
             diags,
             .recover = navigation.is_some(),
+            .jobs = jobs,
             .navigation = navigation,
             .revision = revision,
             .cancel = cancel,
@@ -1887,6 +1906,7 @@ where
     }
     bind_module_identities<scope>(fc, project, paths.as_slice())!;
 
+    var prep_indices = Vec<usize>.with_capacity(files.len());
     for i in 0usize..files.len() {
         cancellation.checkpoint(cancel)!;
         let range = if revision is edit? do {
@@ -1914,7 +1934,7 @@ where
             true
         }
         if prepare {
-            luna_elab.prepare_literals(fc, input);
+            prep_indices.push(i);
         }
 
         if not entry_name.is_empty() and input.hir.pkg.* == primary {
@@ -1928,6 +1948,25 @@ where
         }
 
         ranges.push(range);
+    }
+    let prep_workers = requests.effective_workers(jobs)!;
+    if prep_workers > 1usize and prep_indices.len() >= 16usize {
+        lowering
+            .prepare_literals_parallel(
+                fc,
+                files.as_slice(),
+                ranges.as_slice(),
+                prep_indices.as_slice(),
+                prep_workers,
+                cancel,
+            )!;
+    } else {
+        for k in 0usize..prep_indices.len() {
+            cancellation.checkpoint(cancel)!;
+            let fi = prep_indices.get(k).unwrap();
+            let input = UnitInput.new(files[fi], ranges[fi].*).unwrap();
+            luna_elab.prepare_literals(fc, input);
+        }
     }
     for i in 0usize..files.len() {
         let _ = luna_elab.publish_where_templates(fc, files[i], ranges[i].*, .links = links.ref);

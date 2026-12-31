@@ -8,10 +8,156 @@ use backend.LlvmBackendErr;
 use emit_fn.{FnCtx, find_unit_index}
 use ir_helpers.{Operand}
 use luna_base.{DeclId, GlobalRuntimeId}
-use luna_iir.{IirInstId, IirInstView}
-use luna_pool.{RawTermTag, TermId}
+use luna_iir.{CodegenInfo, IirInstId, IirInstView, IirUnit, PhysicalCodegenKey}
+use luna_pool.{RawTermTag, SemanticPool, TermId}
+use std.collections.HashMap;
 use std.prelude.*;
 use types.LlvmTypeKind;
+
+fn eval_const_term(
+    pool: *SemanticPool,
+    u: *IirUnit,
+    inst: IirInstId,
+    ty: TermId,
+    depth: u32,
+) -> ?TermId {
+    return null while depth > 64u32;
+    let view = IirInstView<.unit = u> { id: inst }
+    view match {
+        .unit_op => pool.alloc_term(RawTermTag.val_unit, 0u32),
+        .lit_bool(b) => pool.alloc_term(RawTermTag.val_bool, b.select(1u32, 0u32)),
+        .lit_char(c) => pool.alloc_term(RawTermTag.val_char, c),
+        .lit_f16(x) => pool.alloc_term(RawTermTag.val_f16, x.as(u32)),
+        .lit_bf16(x) => pool.alloc_term(RawTermTag.val_bf16, x.as(u32)),
+        .lit_f32(x) => pool.alloc_term(RawTermTag.val_f32, x.as(u32)),
+        .lit_f64(x) => {
+            let words = [x'bitvec[0..32].as(u32), x'bitvec[32..64].as(u32)];
+            pool.intern(RawTermTag.val_f64, 0u32, words.as_slice())
+        },
+        .lit_u64(x) =>
+            if x < 0x8000_0000u64 {
+                pool.alloc_term(RawTermTag.val_int, x.as(u32))
+            } else {
+                let words = [2u32, x'bitvec[0..32].as(u32), x'bitvec[32..64].as(u32)];
+                pool.intern(RawTermTag.val_int_big, 0u32, words.as_slice())
+            },
+        .lit_i64(x) =>
+            if x >= -2147483648i64 and x <= 2147483647i64 {
+                pool.alloc_term(RawTermTag.val_int, x'bitvec[0..32].as(u32))
+            } else if x >= 0i64 {
+                let uval = x'bitvec.as(u64);
+                let words = [2u32, uval'bitvec[0..32].as(u32), uval'bitvec[32..64].as(u32)];
+                pool.intern(RawTermTag.val_int_big, 0u32, words.as_slice())
+            } else {
+                let mag = 0u64.wrapping_sub(x'bitvec.as(u64));
+                let words = [0x8000_0002u32, mag'bitvec[0..32].as(u32), mag'bitvec[32..64].as(u32)];
+                pool.intern(RawTermTag.val_int_big, 0u32, words.as_slice())
+            },
+        .lit_str(s) => pool.alloc_term(RawTermTag.val_str, s.raw_u32()),
+        .lit_sym(s) => pool.alloc_term(RawTermTag.val_symbol, s.raw_u32()),
+        .lit_term(t) => t,
+        .return_op(v) =>
+            if v is expr? do {
+                eval_const_term(pool, u, expr, ty, depth + 1u32)
+            } else {
+                pool.alloc_term(RawTermTag.val_unit, 0u32)
+            },
+        .block(b) =>
+            if b.has_result and b.statements.len() == 1usize {
+                let only = u.input(b.statements, 0usize)?;
+                eval_const_term(pool, u, only, ty, depth + 1u32)
+            } else {
+                null
+            },
+        .unsafe_scope(inner) => eval_const_term(pool, u, inner, ty, depth + 1u32),
+        .unary_conv(c) =>
+            if c.kind == 0u32 or c.kind == 1u32 or c.kind == 3u32 {
+                let src_ty = u.ty_of(c.source)?;
+                eval_const_term(pool, u, c.source, src_ty.term(), depth + 1u32)
+            } else {
+                null
+            },
+        .optional_absent => pool.alloc_term(RawTermTag.val_opt_none, 0u32),
+        .optional_present(inner) => {
+            let child_ty = u.ty_of(inner)?;
+            let val = eval_const_term(pool, u, inner, child_ty.term(), depth + 1u32)?;
+            let words = [ty.raw_u32(), val.raw_u32()];
+            pool.intern(RawTermTag.val_opt_some, 0u32, words.as_slice())
+        },
+        .variant_unit(c) or .variant_value(c) => {
+            let code = u.extra_slice().get(c.shape.start_usize() + 1usize)?;
+            var words = Vec<u32>.with_capacity(3usize + c.fields.len());
+            words.push(ty.raw_u32());
+            words.push(code);
+            words.push(c.fields.len().as(u32));
+            for i in 0usize..c.fields.len() {
+                let child = u.input(c.fields, i)?;
+                let c_ty = u.ty_of(child)?;
+                let val = eval_const_term(pool, u, child, c_ty.term(), depth + 1u32)?;
+                words.push(val.raw_u32());
+            }
+            pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
+        },
+        .record_value(c) => {
+            var words = Vec<u32>.with_capacity(3usize + c.fields.len());
+            words.push(ty.raw_u32());
+            words.push(u32.MAX);
+            words.push(c.fields.len().as(u32));
+            for i in 0usize..c.fields.len() {
+                let child = u.input(c.fields, i)?;
+                let c_ty = u.ty_of(child)?;
+                let val = eval_const_term(pool, u, child, c_ty.term(), depth + 1u32)?;
+                words.push(val.raw_u32());
+            }
+            pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
+        },
+        .tuple_value(fields) or .array_value(fields) => {
+            var words = Vec<u32>.with_capacity(3usize + fields.len());
+            words.push(ty.raw_u32());
+            words.push(u32.MAX);
+            words.push(fields.len().as(u32));
+            for i in 0usize..fields.len() {
+                let child = u.input(fields, i)?;
+                let c_ty = u.ty_of(child)?;
+                let val = eval_const_term(pool, u, child, c_ty.term(), depth + 1u32)?;
+                words.push(val.raw_u32());
+            }
+            pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
+        },
+        _ => null,
+    }
+}
+
+-- Materialize compile-time constant `OptionCase.option_case_null` bodies into
+-- `CodegenOptionCase.null_image` across all units before CGU partitioning.
+-- This ensures static tables of `?T` fold directly into read-only constant bytes
+-- in every CGU, with zero `.ctor.opt` functions and zero `.init` guard globals.
+fn fold_constant_option_cases(units: Slice<IirUnit>, info: *CodegenInfo, pool: *SemanticPool) {
+    var pending = 0usize;
+    for i in 0usize..info.option_cases.len() {
+        let row = info.option_cases.get(i).unwrap();
+        if row.caller.is_none() and row.env_count == 0u16 and row.null_image.is_none() {
+            pending += 1usize;
+        }
+    }
+    return while pending == 0usize;
+
+    var by_key = HashMap<PhysicalCodegenKey, usize>.with_capacity(units.len());
+    for i in 0usize..units.len() {
+        let _ = by_key.insert(units[i].physical_key.*, i);
+    }
+
+    for i in 0usize..info.option_cases.len() {
+        let row = info.option_cases.get(i).unwrap();
+        continue while row.caller.is_some() or row.env_count != 0u16 or row.null_image.is_some();
+        let idx? = by_key.get(row.make_null) else { continue; }
+        let unit = units[idx];
+        let root? = unit.root.* else { continue; }
+        if eval_const_term(pool, unit, root, row.subject, 0u32) is frozen? do {
+            info.option_cases[i].null_image.* = frozen;
+        }
+    }
+}
 
 struct TextRelocation {
     offset: usize,

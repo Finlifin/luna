@@ -162,13 +162,25 @@ impl UnitInput {
     }
 
     pub fn resolved(self, node: HirNodeId) -> ?DeclId {
-        let .expr(e) = self.hir.element(node)? else { return null; }
-        return null while self.hir.expr_tag(e) != .resolved_def;
-        let raw = self.hir.expr_raw_data(e)?;
-        if raw >= 0x8000_0000_0000_0000u64 {
-            return DeclId.new(raw.as(u32));
+        self.hir.element(node)? match {
+            .expr(e) => {
+                return null while self.hir.expr_tag(e) != .resolved_def;
+                let raw = self.hir.expr_raw_data(e)?;
+                if raw >= 0x8000_0000_0000_0000u64 {
+                    return DeclId.new(raw.as(u32));
+                }
+                self.relocate(DeclId.new(raw.as(u32))?)
+            },
+            .pattern(p) => {
+                let raw = self.hir.pat_raw_data(p)?;
+                let decl = luna_hir.pat_resolved_decl(raw)?;
+                if raw >= 0x8000_0000_0000_0000u64 {
+                    return decl;
+                }
+                self.relocate(decl)
+            },
+            _ => null,
         }
-        self.relocate(DeclId.new(raw.as(u32))?)
     }
 
     pub fn relocate(self, source: DeclId) -> ?DeclId {

@@ -149,7 +149,7 @@ comptime fn check_refs(names: meta.List<str>, pred: Test) {
     }
 }
 
-pub pure comptime fn Select(...parts: meta.List<Clause>) -> Type {
+pub comptime fn Select(...parts: meta.List<Clause>) -> Type {
     var names: meta.List<str> = [];
     var nullable: meta.List<str> = [];
     var source = "";

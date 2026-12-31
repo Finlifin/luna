@@ -5,7 +5,8 @@
     Only the unwind subset publishes a node to the current execution
     context. It contains no pointers into the compiler's IIR storage.
 -}
-use backend.LlvmBackendErr;
+use abi;
+use backend.{CAbiParamPlan, LlvmBackendErr}
 use emit_fn.{Writer, pointer}
 use ir_helpers.{Operand, PtrRef, addr_of, kind_of}
 use luna_base.{DeclId, ExtraSlice}
@@ -760,7 +761,7 @@ impl:drops Writer {
         let m = thunk.frame.module.*;
         let key = thunk.frame.unit.*.callee_for(id).ok_or(LlvmBackendErr.UnsupportedIirOp)!;
         return error LlvmBackendErr.VerificationFailed while witness != key.decl;
-        let call_cc = m.call_cc(m.link(key).call_conv);
+        let conv = m.link(key).call_conv;
 
         let name = m.symbol(key);
         -- Populate the caller's capture record before the callback
@@ -796,7 +797,9 @@ impl:drops Writer {
         }
 
         var args = Vec<Operand>.new();
+        var reps = Vec<CAbiParamPlan>.new();
         args.push(target);
+        reps.push(abi.direct(.pointer));
         for i in 0usize..deliveries.len_usize() {
             let u = thunk.frame.unit.*;
             let item =
@@ -804,33 +807,54 @@ impl:drops Writer {
             if item.source is .from_global_val(global) do {
                 let value = thunk.frame.global_value(thunk.ir, global)!;
                 continue while kind_of(value) == .unit_type;
+                let gdecl = DeclId.new(global.raw_u32()).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let entry = m.decl(gdecl).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let gcore = entry.signature.ok_or(LlvmBackendErr.VerificationFailed)!;
                 args.push(value);
+                reps.push(m.abi(gcore, kind_of(value), conv, false)!);
                 continue;
             }
             if item.source is .from_global_static(global) do {
                 let address = thunk.frame.global_ptr(thunk.ir, global)!;
                 args.push(address);
+                reps.push(abi.direct(.pointer));
                 continue;
             }
             let (index, addr)? = locations.get(i).unwrap() else { continue; }
             let pos = (FIRST_DELIVERY + i.as(u32)) * WORD_BYTES;
             let base = thunk.ir.load(.pointer, thunk.ir.at_offset(addr_of(record), pos));
             let core = u.locals.get(index).ok_or(LlvmBackendErr.VerificationFailed)!.core;
-            let value = if addr {
-                base
+            let (value, arg_ty): Tuple<Operand, ?TermId> = if addr {
+                (base, null)
             } else {
                 let loaded = thunk.ir.load(m.kind(core)!, addr_of(base));
                 if item.source is .from_local_field { field, ... } do {
                     let part = thunk.frame.member(core, field.as(usize))!;
-                    thunk.project_value(loaded, core, field.as(usize), m.kind(part)!)!
+                    (thunk.project_value(loaded, core, field.as(usize), m.kind(part)!)!, part)
                 } else {
-                    loaded
+                    (loaded, core)
                 }
             }
             continue while kind_of(value) == .unit_type;
             args.push(value);
+            if arg_ty is t? do {
+                reps.push(m.abi(t, kind_of(value), conv, false)!);
+            } else {
+                reps.push(abi.direct(.pointer));
+            }
         }
-        let _ = thunk.simple(.unit_type, name.as_str(), args.as_slice(), call_cc)!;
+        let _ =
+            thunk
+                .invoke_abi(
+                    null,
+                    name.as_str(),
+                    conv,
+                    null,
+                    TermId.ty_void,
+                    args.as_slice(),
+                    reps.as_slice(),
+                    null,
+                )!;
     }
 
     fn register_drop(

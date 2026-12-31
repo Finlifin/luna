@@ -185,6 +185,190 @@ pub struct Cfg {
     pub pruned_branch: bool = false,
 }
 
+struct WtoFrame {
+    node: u32,
+    edge_idx: usize,
+    head: u32,
+    is_loop: bool,
+    in_component: bool,
+}
+
+derive Clone, Copy for WtoFrame;
+
+-- Bourdoncle Weak Topological Ordering (WTO) priority worklist backed by a
+-- word-level bitset. Every DAG join pops strictly after all predecessors, and
+-- every inner loop SCC stabilizes locally before any exit node is popped.
+pub struct WtoWorklist {
+    order: Vec<u32>,
+    rank: Vec<u32>,
+    words: Vec<u64>,
+    min_word: usize,
+    count: usize,
+}
+
+impl WtoWorklist {
+    pub fn empty() -> Self =
+        Self {
+            order: Vec<u32>.new(),
+            rank: Vec<u32>.new(),
+            words: Vec<u64>.new(),
+            min_word: 0usize,
+            count: 0usize,
+        }
+
+    pub fn build(cfg: *Cfg, entry: ExprId) -> Self {
+        let total = cfg.owner.len();
+        var dfn = Vec<u32>.with_capacity(total);
+        var rank = Vec<u32>.with_capacity(total);
+        for _ in 0usize..total {
+            dfn.push(0u32);
+            rank.push(u32.MAX);
+        }
+        var tarjan = Vec<u32>.new();
+        var frames = Vec<WtoFrame>.new();
+        var rev_wto = Vec<u32>.new();
+
+        let start = entry.index().as(u32);
+        var num = 1u32;
+        dfn[start.as(usize)].* = num;
+        tarjan.push(start);
+        frames.push(
+            WtoFrame {
+                node: start,
+                edge_idx: 0usize,
+                head: num,
+                is_loop: false,
+                in_component: false,
+            },
+        );
+
+        while not frames.is_empty() {
+            let top = frames.len() - 1usize;
+            let f = frames[top].*;
+            let v = f.node;
+            let edges = cfg.outgoing(ExprId.new(v).unwrap());
+            if f.edge_idx < edges.len() {
+                let w = edges[f.edge_idx].to.*.index().as(u32);
+                frames[top].edge_idx.* = f.edge_idx + 1usize;
+                let dw = dfn[w.as(usize)].*;
+                if dw == 0u32 {
+                    num += 1u32;
+                    dfn[w.as(usize)].* = num;
+                    tarjan.push(w);
+                    frames.push(
+                        WtoFrame {
+                            node: w,
+                            edge_idx: 0usize,
+                            head: num,
+                            is_loop: false,
+                            in_component: false,
+                        },
+                    );
+                } else if not f.in_component and dw <= f.head {
+                    frames[top].head.* = dw;
+                    frames[top].is_loop.* = true;
+                }
+                continue;
+            }
+            if f.in_component {
+                rev_wto.push(v);
+                let _ = frames.pop();
+                continue;
+            }
+            let v_dfn = dfn[v.as(usize)].*;
+            if f.head == v_dfn {
+                dfn[v.as(usize)].* = u32.MAX;
+                var elem = tarjan.pop().unwrap();
+                if f.is_loop {
+                    while elem != v {
+                        dfn[elem.as(usize)].* = 0u32;
+                        elem = tarjan.pop().unwrap();
+                    }
+                    frames[top].edge_idx.* = 0usize;
+                    frames[top].in_component.* = true;
+                    continue;
+                }
+                rev_wto.push(v);
+                let _ = frames.pop();
+                continue;
+            }
+            let ret_head = f.head;
+            let _ = frames.pop();
+            if not frames.is_empty() {
+                let ptop = frames.len() - 1usize;
+                if not frames[ptop].in_component.* and ret_head <= frames[ptop].head.* {
+                    frames[ptop].head.* = ret_head;
+                    frames[ptop].is_loop.* = true;
+                }
+            }
+        }
+
+        let n = rev_wto.len();
+        var order = Vec<u32>.with_capacity(n);
+        var i = n;
+        while i > 0usize {
+            i -= 1usize;
+            let node = rev_wto[i].*;
+            rank[node.as(usize)].* = order.len().as(u32);
+            order.push(node);
+        }
+
+        let word_count = (n + 63usize) / 64usize;
+        var words = Vec<u64>.with_capacity(word_count);
+        for _ in 0usize..word_count {
+            words.push(0u64);
+        }
+        Self { order: order, rank: rank, words: words, min_word: word_count, count: 0usize }
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn is_empty(*self) -> bool = self.count.* == 0usize;
+
+    ^attrs.compilation.inline_always
+    pub fn rank_of(*self, node: usize) -> u32 = self.rank[node].*;
+
+    pub fn clear(*self) {
+        return while self.count.* == 0usize;
+        for i in self.min_word.*..self.words.len() {
+            self.words[i].* = 0u64;
+        }
+        self.min_word.* = self.words.len();
+        self.count.* = 0usize;
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn schedule(*self, node: usize) {
+        let r = self.rank[node].*;
+        return while r == u32.MAX;
+        let ru = r.as(usize);
+        let w = ru / 64usize;
+        let mask = 1u64.wrapping_shl((ru % 64usize).as(u32));
+        let prev = self.words[w].*;
+        return while builtin.math.bit_and(prev, mask) != 0u64;
+        self.words[w].* = builtin.math.bit_or(prev, mask);
+        self.count.* += 1usize;
+        if w < self.min_word.* {
+            self.min_word.* = w;
+        }
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn pop(*self) -> ?usize {
+        return null while self.count.* == 0usize;
+        var w = self.min_word.*;
+        while w < self.words.len() and self.words[w].* == 0u64 {
+            w += 1usize;
+        }
+        return null while w >= self.words.len();
+        let bits = self.words[w].*;
+        let tz = bits.trailing_zeros().as(usize);
+        self.words[w].* = builtin.math.bit_and(bits, bits - 1u64);
+        self.min_word.* = w;
+        self.count.* -= 1usize;
+        self.order[w * 64usize + tz].*.as(usize)
+    }
+}
+
 impl Cfg {
     ^attrs.compilation.inline_always
     pub fn first(*self, id: ExprId) -> ExprId = self.first_expr[id.index()].*;
@@ -2170,4 +2354,53 @@ test cfg_dispatches_before_a_return_without_reaching_other_installed_slots {
         std.panic.assert(graph.reachable(arm));
         std.panic.assert(not graph.reachable(other));
     }
+}
+
+test wto_worklist_orders_diamonds_and_nested_loops {
+    var b = BodyIrBuilder.new(DeclId.new(9u32).unwrap());
+    let u = TypeRef.pure_core(TermId.ty_unit);
+    let flag = TypeRef.pure_core(TermId.ty_bool);
+    let never = TypeRef.pure_core(TermId.ty_noreturn);
+    let cond_local = b.push_local(parameter(flag)).unwrap();
+    var lbl_meta = parameter(u);
+    lbl_meta.is_param = false;
+    let lbl = b.push_local(lbl_meta).unwrap();
+
+    -- Diamond: both branches must precede join (`if_node`).
+    let c1 = b.local_read(cond_local).unwrap();
+    let t1 = b.push_expr(.unit, 0u64, u);
+    let t2 = b.push_expr(.unit, 0u64, u);
+    let then_blk = b.block([t1].as_slice(), t2, u).unwrap();
+    let else_leaf = b.push_expr(.unit, 0u64, u);
+    let br1 = [BodyOperand.expr(then_blk), .expr(else_leaf)];
+    let diamond = b.packet_expr(.if_op, .expr(c1), br1.as_slice(), u).unwrap();
+
+    -- Loop with exit: loop body must strictly precede post-loop `after`.
+    let c2 = b.local_read(cond_local).unwrap();
+    let brk = b.push_expr(.break_op, luna_body_ir.pack2(lbl.raw_u32(), 0u32), never);
+    let cont = b.push_expr(.continue_op, lbl.raw_u32().as(u64), never);
+    let lbr = [BodyOperand.expr(brk), .expr(cont)];
+    let lbody = b.packet_expr(.if_op, .expr(c2), lbr.as_slice(), never).unwrap();
+    let lp = b.push_expr(.loop_op, luna_body_ir.pack2(lbl.raw_u32(), lbody.raw_u32()), u);
+
+    let after = b.push_expr(.unit, 0u64, u);
+    let root = b.block([diamond, lp].as_slice(), after, u).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+
+    var work = WtoWorklist.build(graph.ref, graph.entry);
+    -- Diamond branches strictly precede diamond join.
+    std.panic.assert(work.rank_of(then_blk.index()) < work.rank_of(diamond.index()));
+    std.panic.assert(work.rank_of(else_leaf.index()) < work.rank_of(diamond.index()));
+    -- Loop interior (`c2`, `cont`) strictly precedes post-loop `after`.
+    std.panic.assert(work.rank_of(c2.index()) < work.rank_of(after.index()));
+    std.panic.assert(work.rank_of(cont.index()) < work.rank_of(after.index()));
+    -- Priority pop returns lowest WTO rank first regardless of schedule order.
+    work.schedule(after.index());
+    work.schedule(diamond.index());
+    work.schedule(c1.index());
+    std.panic.assert_eq(work.pop(), c1.index());
+    std.panic.assert_eq(work.pop(), diamond.index());
+    std.panic.assert_eq(work.pop(), after.index());
+    std.panic.assert(work.pop().is_none());
 }

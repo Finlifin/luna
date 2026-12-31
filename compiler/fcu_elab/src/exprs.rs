@@ -5758,6 +5758,7 @@ fn eval_const_local_init_impl(
     let prev_modal = elab.modal;
     let prev_probe = elab.in_const_eval_probe;
     let prev_rt_probe = elab.in_runtime_const_probe;
+    let prev_rt_limit = elab.comptime_block_runtime_local_limit;
     let saved_undo_mode = if !strict {
         Some(elab.undo.enter_mode(crate::undo::AttemptMode::Probe))
     } else {
@@ -5765,6 +5766,14 @@ fn eval_const_local_init_impl(
     };
     let mut probe_handles = rustc_hash::FxHashMap::default();
     let saved_clause_len = elab.clause_scope.len();
+    if elab.comptime_block_runtime_local_limit.is_none()
+        && !matches!(
+            elab.body.header.phase(),
+            Some(FunctionPhase::Comptime | FunctionPhase::NormalForm)
+        )
+    {
+        elab.comptime_block_runtime_local_limit = Some(elab.locals.slots.len());
+    }
     elab.in_runtime_const_probe = !prev_modal.contains(UnitModalFlags::IN_COMPTIME)
         || (prev_rt_probe && request == LocalInitRequest::Binding);
     elab.modal |= UnitModalFlags::IN_COMPTIME;
@@ -5781,6 +5790,7 @@ fn eval_const_local_init_impl(
     }
     // Type-valued constants belong to the temporary body's lexical scope.
     elab.clause_scope.truncate(saved_clause_len);
+    elab.comptime_block_runtime_local_limit = prev_rt_limit;
     elab.in_const_eval_probe = prev_probe;
     elab.in_runtime_const_probe = prev_rt_probe;
     elab.modal = prev_modal;
@@ -16645,6 +16655,21 @@ fn finish_decl_call_with_carried_env(
                 }
                 *has_dep = true;
             } else if p_sort != Sort::Runtime {
+                if let Some((cv_term, _)) = try_eval_const_local_init(
+                    exec,
+                    elab,
+                    file,
+                    arg_expr,
+                    param_exp,
+                    file.expr(arg_expr).span,
+                ) && cv_term != TermId::ANY_TYPE
+                {
+                    let ct_tr = clause_term_type_ref(elab, cv_term);
+                    dep_vals[param_idx] = ct_tr;
+                    if !caller_is_comptime_ctx {
+                        ir_a = elab.body.emit_comptime_value(ct_tr, a_ty, range);
+                    }
+                }
                 *has_dep = true;
             }
         }
@@ -26589,9 +26614,14 @@ fn enforce_instantiated_capabilities(
             }
             TermData::Nominal { args, .. }
             | TermData::NormalForm { args, .. }
-            | TermData::TraitObject { args, .. }
-            | TermData::ComptimeCall { args, .. } => args
+            | TermData::TraitObject { args, .. } => args
                 .into_iter()
+                .any(|a| term_contains_rigid(pool, a, depth + 1)),
+            TermData::ComptimeCall {
+                type_args, args, ..
+            } => type_args
+                .into_iter()
+                .chain(args)
                 .any(|a| term_contains_rigid(pool, a, depth + 1)),
             TermData::Tuple(elems) | TermData::ClosureContextValue(elems) => elems
                 .into_iter()
@@ -26646,9 +26676,14 @@ fn enforce_instantiated_capabilities(
             }
             TermData::Nominal { args, .. }
             | TermData::NormalForm { args, .. }
-            | TermData::TraitObject { args, .. }
-            | TermData::ComptimeCall { args, .. } => args
+            | TermData::TraitObject { args, .. } => args
                 .into_iter()
+                .any(|a| term_contains_bound(pool, a, depth + 1)),
+            TermData::ComptimeCall {
+                type_args, args, ..
+            } => type_args
+                .into_iter()
+                .chain(args)
                 .any(|a| term_contains_bound(pool, a, depth + 1)),
             TermData::Tuple(elems) | TermData::ClosureContextValue(elems) => elems
                 .into_iter()

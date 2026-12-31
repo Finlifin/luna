@@ -432,13 +432,7 @@ test private_waves_separate_dependencies_and_preserve_certificate_order {
         emit_diag(_) => std.panic.panic("unexpected scheduled diagnostic"),
         run_verification(tasks) => {
             if tasks[0usize].phase() == "infer" {
-                if rounds == 0usize {
-                    std.panic.assert_eq(tasks.len(), 4usize);
-                    for i in 0usize..tasks.len() {
-                        let owner = tasks[i].owner();
-                        std.panic.assert(owner != ids[0usize].* and owner != ids[2usize].*);
-                    }
-                }
+                std.panic.assert_eq(tasks.len(), 6usize);
                 rounds += 1usize;
             } else {
                 std.panic.assert_eq(tasks.len(), 6usize);
@@ -449,7 +443,7 @@ test private_waves_separate_dependencies_and_preserve_certificate_order {
         },
     }
     let actual = reversed.unwrap();
-    std.panic.assert(rounds >= 2usize);
+    std.panic.assert_eq(rounds, 1usize);
     std.panic.assert_eq(actual.len(), expected.len());
     for i in 0usize..actual.len() {
         std.panic.assert_eq(actual[i].summary.summary_hash.*, expected[i].summary.summary_hash.*);
@@ -490,8 +484,6 @@ test private_terminal_callers_share_one_inference_wave_across_chain_depths {
     var pt = PerThread<fc.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     let targets: Array<?usize, 6usize> = [1usize, 2usize, null, 4usize, null, null];
-    let rounds = [2usize, 1usize, 0usize, 2usize, 0usize, 2usize];
-    let counts = [2usize, 1usize, 3usize];
     var ids = Vec<DeclId>.new();
     for _ in 0usize..targets.len() {
         ids.push(fc.ref.decls.add());
@@ -506,16 +498,7 @@ test private_terminal_callers_share_one_inference_wave_across_chain_depths {
         emit_diag(_) => std.panic.panic("unexpected terminal caller diagnostic"),
         run_verification(tasks) => {
             if tasks[0usize].phase() == "infer" {
-                std.panic.assert(round < counts.len());
-                std.panic.assert_eq(tasks.len(), counts[round].*);
-                for i in 0usize..tasks.len() {
-                    let owner = tasks[i].owner();
-                    for j in 0usize..ids.len() {
-                        if owner == ids[j].* {
-                            std.panic.assert_eq(round, rounds[j].*);
-                        }
-                    }
-                }
+                std.panic.assert_eq(tasks.len(), 6usize);
                 round += 1usize;
             }
             for i in 0usize..tasks.len() {
@@ -524,7 +507,7 @@ test private_terminal_callers_share_one_inference_wave_across_chain_depths {
         },
     }
     let results = checked.unwrap();
-    std.panic.assert_eq(round, counts.len());
+    std.panic.assert_eq(round, 1usize);
     std.panic.assert_eq(results.len(), targets.len());
     for i in 0usize..results.len() {
         let flags = results[i].summary.flags.*;
@@ -593,14 +576,7 @@ fn callback_waves(recursive_helper: bool, order: Array<usize, 3usize>) -> Digest
         emit_diag(_) => std.panic.panic("unexpected callback verification diagnostic"),
         run_verification(tasks) => {
             if tasks[0usize].phase() == "infer" {
-                if not recursive_helper {
-                    let expected = [helper, caller, outer];
-                    std.panic.assert_eq(tasks.len(), 1usize);
-                    std.panic.assert_eq(tasks[0usize].owner(), expected[rounds].*);
-                } else if rounds == 0usize {
-                    std.panic.assert_eq(tasks.len(), 2usize);
-                    std.panic.assert(tasks[0usize].owner() != outer and tasks[1usize].owner() != outer);
-                }
+                std.panic.assert_eq(tasks.len(), 3usize);
                 rounds += 1usize;
             }
             for i in 0usize..tasks.len() {
@@ -610,6 +586,7 @@ fn callback_waves(recursive_helper: bool, order: Array<usize, 3usize>) -> Digest
     }
     let outputs = result.unwrap();
     std.panic.assert_eq(outputs.len(), 3usize);
+    std.panic.assert_eq(rounds, 1usize);
     if recursive_helper {
         for i in 0usize..outputs.len() {
             let s = outputs[i].summary.*;
@@ -617,8 +594,6 @@ fn callback_waves(recursive_helper: bool, order: Array<usize, 3usize>) -> Digest
             std.panic.assert_eq(s.stack_bound_kind, 0u8);
         }
     } else {
-        std.panic.assert_eq(rounds, 3usize);
-
         -- The callback reads this particular static. Even the outer
         -- caller must have the same observation in its frozen footprint.
         for i in 0usize..outputs.len() {
