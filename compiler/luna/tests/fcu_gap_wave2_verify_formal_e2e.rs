@@ -1482,6 +1482,128 @@ fn main() -> i32 {
 }
 
 #[test]
+fn exact_pointer_reborrows_preserve_the_owner_and_retire_buffer_views() {
+    let source = r#"
+use std.prelude.*;
+enum Mode { ready, done }
+struct Builder { rows: Vec<u32>, mode: Mode }
+impl Builder {
+    fn new() -> Self {
+        Self { rows: Vec<u32>.new(), mode: .ready }
+    }
+
+    pub fn grow(*self) -> &self *Self
+    where
+        outcomes modify(self) and kill(self.rows.buffer()) and heap_effect(),
+    {
+        self.rows.push(1u32);
+        self
+    }
+
+    pub fn keep(*self) -> &self *Self {
+        self
+    }
+}
+fn main() -> i32 {
+    var b = Builder.new();
+    INPUT
+}
+"#;
+    for (tag, body) in [
+        ("chain", "b.grow().grow().grow().grow().rows.len().as(i32)"),
+        (
+            "saved",
+            "let p = b.keep().grow(); let _ = b.grow(); p.rows.len().as(i32)",
+        ),
+    ] {
+        let report = check_source(tag, &source.replace("INPUT", body));
+        assert_eq!(report.error_count, 0, "{tag}: {:?}", report.diagnostics);
+    }
+    for (tag, body) in [
+        (
+            "old_buffer",
+            r#"let _ = b.grow();
+    let old = b.rows.as_slice();
+    let _ = b.keep().grow();
+    old[0usize].*.as(i32)"#,
+        ),
+        (
+            "rebound",
+            r#"let p = b.grow().keep();
+    b = Builder.new();
+    p.rows.len().as(i32)"#,
+        ),
+        (
+            "outer_buffer",
+            r#"var owners = Vec<Builder>.new();
+    owners.push(b);
+    let p? = owners.get_ref(0usize) else { return 1i32; }
+    let saved = p.keep().keep();
+    owners.push(Builder.new());
+    saved.rows.len().as(i32)"#,
+        ),
+    ] {
+        assert_has_error_code(
+            &check_source(tag, &source.replace("INPUT", body)),
+            7302,
+            tag,
+        );
+    }
+}
+
+#[test]
+fn recursive_owner_reborrow_can_point_into_the_instantiated_child_buffer() {
+    let source = r#"
+use std.prelude.*;
+struct Node where T {
+    data: T,
+    children: Vec<Node<T>>,
+}
+pub fn first(p: *Node<u32>) -> &p *Node<u32> {
+    p.children.get_ref(0usize).unwrap()
+}
+fn read(p: *Node<u32>) -> u32 {
+    let child = first(p);
+    CHANGE
+    child.data.*
+}
+"#;
+    let report = check_source("recursive_read", &source.replace("CHANGE", ""));
+    assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+    let stale = source.replace("CHANGE", "p.children.clear();");
+    assert_has_error_code(
+        &check_source("recursive_clear", &stale),
+        7302,
+        "recursive_clear",
+    );
+    let projected = stale
+        .replace("let child = first(p);", "let data = first(p).data;")
+        .replace("child.data.*", "data.*");
+    assert_has_error_code(
+        &check_source("recursive_clear_projected", &projected),
+        7302,
+        "recursive_clear_projected",
+    );
+}
+
+#[test]
+fn command_reborrows_survive_same_and_different_field_growth() {
+    let report = check_source(
+        "command_reborrows",
+        r#"
+use std.process.Command;
+fn main() -> i32 {
+    var cmd = Command.new("sh");
+    let _ = cmd.arg("-c").arg("pwd").env("MODE", "test").current_dir("/tmp");
+    let _ = cmd.env_clear().env("PATH", "/bin").env("MARK", "a").env("MARK", "b");
+    0i32
+}
+"#,
+    );
+    assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+}
+
+#[test]
 fn projected_buffer_kill_only_retires_slots_reachable_from_that_field() {
     let source = r#"
 use std.prelude.*;

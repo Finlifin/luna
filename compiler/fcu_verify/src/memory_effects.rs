@@ -13084,12 +13084,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
         }
 
-        let guarantees_owned: SmallVec<[u32; 16]> = self
-            .pt
-            .fcu
-            .decls
-            .sigs
-            .get(callee_decl.0)
+        let signature = self.pt.fcu.decls.sigs.get(callee_decl.0);
+        let sole_parameter_reach = signature
+            .is_some_and(|sig| sig.attrs.contains(fcu::DeclAttrBits::SOLE_PARAMETER_REACH));
+        let guarantees_owned: SmallVec<[u32; 16]> = signature
             .map(|sig| self.pt.fcu.pool.extra_slice(sig.result_guarantees).into())
             .unwrap_or_default();
         let guarantees: &[u32] = &guarantees_owned;
@@ -15418,6 +15416,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     {
                         continue;
                     }
+                    // Only an unprojected pointer formal has the implicit refcell
+                    // meaning of &p. A projected allocation or a union can encode
+                    // the same Reach(slot, []) and must keep its own provenance.
+                    let exact_pointer_slot = sole_parameter_reach
+                        && edge.field_index == Projection::Whole
+                        && type_is_pointer(self.pt.fcu, call_ret_ty)
+                        && arg_exprs.get(edge.param_slot as usize).is_some_and(|&arg| {
+                            arg.is_some()
+                                && arg.index() < self.body.node_count()
+                                && self.body.ty(arg) == self.body.ty(call_expr)
+                        })
+                        && SignatureGuarantee::decode(guarantees).any(|g| {
+                            matches!(g, SignatureGuarantee::Reach(slot, []) if slot == edge.param_slot)
+                        });
                     let is_deref_elem = edge.field_index.is_deref_value()
                         || edge.field_index == PARAMETRIC_ELEM_PROVENANCE_FIELD;
                     let rvalue_addr_expr: Option<ExprId> =
@@ -15752,6 +15764,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     ptr,
                                     call_ret_ty,
                                     &self.view_protocol_traits,
+                                    exact_pointer_slot,
                                 )
                             });
                             let declared_slot = SignatureGuarantee::decode(guarantees).any(|g| {
@@ -15759,14 +15772,33 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     if slot == edge.param_slot && edge.field_index.indices() == Some(path)
                                         && !edge.field_index.is_deref_value())
                             });
-                            let slot_only = (declared_slot
+                            // The receiver can own a reallocating buffer. Forward
+                            // its address only when the structural proof excludes
+                            // a second pointer to that same type. A live rebind
+                            // epoch protects the owning slot across repeated calls.
+                            let same_slot = exact_pointer_slot
+                                && is_slot_reborrow
+                                && adep.buffer_depth == 0
+                                && !adep.field_aliased
+                                && !adep.explicit_handle
+                                && !adep.env_witness
+                                && adep.abstract_view.is_none();
+                            let certified_slot = declared_slot
                                 || edge.source_kind == ReachSourceKind::ParamSlot
+                                || same_slot;
+                            let slot_only = (certified_slot
                                 || (edge.field_index == Projection::Whole && is_slot_reborrow))
                                 && edge.strength == DepStrength::Alive
                                 && adep.strength == DepStrength::Alive
                                 && !matches!(adep.field, Projection::DerefPath(_))
                                 && adep.interior_generation.is_none()
-                                && adep.rebind_generation.is_none()
+                                && adep.rebind_generation.is_none_or(|epoch| {
+                                    same_slot
+                                        && state
+                                            .nodes
+                                            .get(adep.node.0 as usize)
+                                            .is_some_and(|node| node.rebind_generation == epoch)
+                                })
                                 && !adep.indirect_deref
                                 && !adep.loaded_ptr
                                 && !adep.from_connect
@@ -15776,8 +15808,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             // Keep its local edge: loaded_view_deps (and the parametric
                             // element path) will recover the payload on an actual load.
                             let inline_address = slot_only
-                                && (declared_slot
-                                    || edge.source_kind == ReachSourceKind::ParamSlot)
+                                && certified_slot
                                 && !adep.field_aliased
                                 && !adep.explicit_handle
                                 && !adep.env_witness
@@ -15827,6 +15858,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 }
                             }
                             if slot_only
+                                && propagated.rebind_generation.is_none()
                                 && let Some(ptr) = ptr_ty
                                 && let semantic_pool::TermData::Pointer(slot_ty) =
                                     self.pt.fcu.pool.view(ptr)
@@ -15934,10 +15966,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             // A proven inline address was not loaded through
                             // the field. Forward its slot proof without changing
                             // the callee's own memory effects or permissions.
-                            let direct_slot = slot_only
-                                && arg_is_ptr
-                                && (declared_slot
-                                    || edge.source_kind == ReachSourceKind::ParamSlot);
+                            let direct_slot = slot_only && arg_is_ptr && certified_slot;
                             if !is_by_val_unwrap && !direct_slot {
                                 propagated.loaded_ptr |= is_parametric
                                     || edge.field_index != ReachabilityEdge::WHOLE_SLOT
@@ -15977,7 +16006,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 && !propagated.nested
                                 && !adep.field_aliased
                                 && !adep.from_connect;
-                            if (is_parametric
+                            // An unproven same-type reborrow may name a child
+                            // in recursive storage. Its field indices cannot
+                            // narrow the dependency on the original owner.
+                            let opaque_reborrow =
+                                exact_pointer_slot && !slot_only && !declared_allocation;
+                            if (opaque_reborrow
+                                || is_parametric
                                 || edge.field_index != ReachabilityEdge::WHOLE_SLOT
                                 || !arg_is_ptr)
                                 && adep.interior_generation.is_none()
@@ -27783,14 +27818,15 @@ fn is_inline_slot_reborrow(
     ptr: TermId,
     result: TermId,
     view_traits: &[DeclId],
+    exact_pointer_slot: bool,
 ) -> bool {
     let semantic_pool::TermData::Pointer(slot) = pt.fcu.pool.view(ptr) else {
         return false;
     };
     let mut budget = 256;
-    inline_slot_shape(pt, slot, ptr, 0, &mut budget) == Some(false)
-        && !slot_may_alias_self_ptr(pt.fcu, slot, view_traits)
-        && inline_slot_shape(pt, result, ptr, 0, &mut budget) == Some(true)
+    inline_slot_shape(pt, slot, ptr, 0, &mut budget, exact_pointer_slot) == Some(false)
+        && !slot_may_alias_self_ptr(pt, slot, view_traits)
+        && inline_slot_shape(pt, result, ptr, 0, &mut budget, false) == Some(true)
 }
 
 /// Returns `true` if `slot` itself is a view-protocol carrier or transitively references
@@ -27799,14 +27835,15 @@ fn is_inline_slot_reborrow(
 /// `*Slot` to point into an owned heap buffer or aliased storage rather than the inline slot.
 /// Unrelated concrete element pointers (such as `Vec<*u32>` inside `RwLock<Rows>`, #0392)
 /// cannot alias `*RwLock<Rows>` and return `false`.
-fn slot_may_alias_self_ptr(fcu: &fcu::Fcu, slot: TermId, view_traits: &[DeclId]) -> bool {
+fn slot_may_alias_self_ptr(pt: &PerThread<'_>, slot: TermId, view_traits: &[DeclId]) -> bool {
     fn may_alias_target(
-        fcu: &fcu::Fcu,
+        pt: &PerThread<'_>,
         ty: TermId,
         target: TermId,
         depth: u32,
         visited: &mut SmallVec<[TermId; 16]>,
     ) -> bool {
+        let fcu = pt.fcu;
         if depth > 16 {
             return true;
         }
@@ -27827,7 +27864,7 @@ fn slot_may_alias_self_ptr(fcu: &fcu::Fcu, slot: TermId, view_traits: &[DeclId])
                             | semantic_pool::TermData::Rigid { .. }
                             | semantic_pool::TermData::Bound { .. }
                     )
-                    || may_alias_target(fcu, inner, target, depth + 1, visited)
+                    || may_alias_target(pt, inner, target, depth + 1, visited)
             }
             semantic_pool::TermData::TraitObject { .. }
             | semantic_pool::TermData::Closure { .. }
@@ -27843,40 +27880,36 @@ fn slot_may_alias_self_ptr(fcu: &fcu::Fcu, slot: TermId, view_traits: &[DeclId])
             | semantic_pool::TermData::TypeCore { body: inner, .. }
             | semantic_pool::TermData::RefinedTrait { base: inner, .. }
             | semantic_pool::TermData::RefinedCallback { base: inner, .. } => {
-                may_alias_target(fcu, inner, target, depth + 1, visited)
+                may_alias_target(pt, inner, target, depth + 1, visited)
             }
             semantic_pool::TermData::Tuple(elems)
             | semantic_pool::TermData::NormalForm { args: elems, .. } => elems
                 .iter()
-                .any(|&e| may_alias_target(fcu, e, target, depth + 1, visited)),
+                .any(|&e| may_alias_target(pt, e, target, depth + 1, visited)),
             semantic_pool::TermData::Record(fields) => fields
                 .iter()
-                .any(|&(_, fty)| may_alias_target(fcu, fty, target, depth + 1, visited)),
+                .any(|&(_, fty)| may_alias_target(pt, fty, target, depth + 1, visited)),
             semantic_pool::TermData::Nominal { decl, args } => {
                 if args
                     .iter()
-                    .any(|&a| may_alias_target(fcu, a, target, depth + 1, visited))
+                    .any(|&a| may_alias_target(pt, a, target, depth + 1, visited))
                 {
                     return true;
                 }
-                let Some(hdr) = fcu.decls.nominals.get(decl.0) else {
-                    return false;
-                };
-                if !hdr.fields.is_empty() {
-                    let words = fcu.pool.extra_slice(hdr.fields);
-                    for pair in words.chunks_exact(2) {
-                        let fty = TermId(pair[1]);
-                        if may_alias_target(fcu, fty, target, depth + 1, visited) {
-                            return true;
-                        }
-                    }
-                }
-                false
+                // Compare instantiated fields, including variant payloads.
+                // A raw Node<T> inside Vec<Node<T>> differs from Node<u32>
+                // until the enclosing substitution has been applied.
+                crate::provider::nominal_owned_fields(pt, decl, &args).is_none_or(|fields| {
+                    fields
+                        .into_iter()
+                        .any(|ty| may_alias_target(pt, ty, target, depth + 1, visited))
+                })
             }
             _ => false,
         }
     }
 
+    let fcu = pt.fcu;
     let mut visited = SmallVec::<[TermId; 16]>::new();
     match fcu.pool.view(slot) {
         semantic_pool::TermData::Nominal { decl, args } => {
@@ -27887,31 +27920,23 @@ fn slot_may_alias_self_ptr(fcu: &fcu::Fcu, slot: TermId, view_traits: &[DeclId])
             }
             if args
                 .iter()
-                .any(|&a| may_alias_target(fcu, a, slot, 0, &mut visited))
+                .any(|&a| may_alias_target(pt, a, slot, 0, &mut visited))
             {
                 return true;
             }
-            let Some(hdr) = fcu.decls.nominals.get(decl.0) else {
-                return true;
-            };
-            if !hdr.fields.is_empty() {
-                let words = fcu.pool.extra_slice(hdr.fields);
-                for pair in words.chunks_exact(2) {
-                    let fty = TermId(pair[1]);
-                    if may_alias_target(fcu, fty, slot, 0, &mut visited) {
-                        return true;
-                    }
-                }
-            }
-            false
+            crate::provider::nominal_owned_fields(pt, decl, &args).is_none_or(|fields| {
+                fields
+                    .into_iter()
+                    .any(|ty| may_alias_target(pt, ty, slot, 0, &mut visited))
+            })
         }
         semantic_pool::TermData::Tuple(elems)
         | semantic_pool::TermData::NormalForm { args: elems, .. } => elems
             .iter()
-            .any(|&e| may_alias_target(fcu, e, slot, 0, &mut visited)),
+            .any(|&e| may_alias_target(pt, e, slot, 0, &mut visited)),
         semantic_pool::TermData::Record(fields) => fields
             .iter()
-            .any(|&(_, fty)| may_alias_target(fcu, fty, slot, 0, &mut visited)),
+            .any(|&(_, fty)| may_alias_target(pt, fty, slot, 0, &mut visited)),
         _ => false,
     }
 }
@@ -27924,6 +27949,7 @@ fn inline_slot_shape(
     pointer: TermId,
     depth: usize,
     budget: &mut usize,
+    exact_pointer_slot: bool,
 ) -> Option<bool> {
     use semantic_pool::TermData;
     if depth >= 16 || *budget == 0 {
@@ -27931,7 +27957,8 @@ fn inline_slot_shape(
     }
     *budget -= 1;
     let fcu = pt.fcu;
-    let mut direct = |field| inline_slot_shape(pt, field, pointer, depth + 1, budget);
+    let mut direct =
+        |field| inline_slot_shape(pt, field, pointer, depth + 1, budget, exact_pointer_slot);
     match fcu.pool.view(ty) {
         TermData::Pointer(_) => (ty == pointer).then_some(true),
         TermData::Primitive(p) => (p.fixed_integer_layout().is_some()
@@ -27960,6 +27987,21 @@ fn inline_slot_shape(
         TermData::Optional(inner) => direct(inner),
         TermData::Nominal { decl, args } => {
             let header = fcu.decls.nominals.get(decl.0)?;
+            // A scalar discriminant has no payload that could supply
+            // another target. Require a complete, fieldless variant table.
+            if exact_pointer_slot
+                && matches!(
+                    header.kind,
+                    fcu::DeclKind::Enum | fcu::DeclKind::SyntheticEnum
+                )
+                && header.fields.is_empty()
+            {
+                let (&count, rows) = fcu.pool.extra_slice(header.variants).split_first()?;
+                return (count != 0
+                    && (count as usize).checked_mul(3)? == rows.len()
+                    && rows.chunks_exact(3).all(|row| row[1] == 0 && row[2] == 0))
+                .then_some(false);
+            }
             if !matches!(
                 header.kind,
                 fcu::DeclKind::Struct | fcu::DeclKind::SyntheticStruct
