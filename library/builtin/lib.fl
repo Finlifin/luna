@@ -313,8 +313,6 @@ pub mod compiler {
         str_byte_length_comptime,
         str_slice,
         str_slice_comptime,
-        symbol_byte,
-        symbol_byte_length,
         try_i128_to_i16,
         try_i128_to_i32,
         try_i128_to_i64,

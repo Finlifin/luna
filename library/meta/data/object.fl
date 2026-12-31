@@ -9,8 +9,6 @@ use bindings.{
     compiler_object_get,
     compiler_object_key,
     compiler_object_length,
-    compiler_object_remove,
-    compiler_object_replace,
     compiler_object_slice,
     compiler_object_value,
     object_get_entry_as,
@@ -199,14 +197,14 @@ impl Object {
         if index < 0 or index >= self.len() {
             return error DataErr.IndexOutOfBounds;
         }
-        compiler_object_replace(T, self, index, value)
+        self.replaced_range(index, index + 1, Object.empty().appended(value, .key = self.key(index)))
     }
 
     pub pure comptime fn removed(self, index: Integer) -> !DataErr Object {
         if index < 0 or index >= self.len() {
             return error DataErr.IndexOutOfBounds;
         }
-        compiler_object_remove(self, index)
+        self.replaced_range(index, index + 1, Object.empty())
     }
 
     {-
@@ -291,7 +289,7 @@ impl Object {
         if index < 0 or index >= self.len() {
             return error DataErr.IndexOutOfBounds;
         }
-        self = compiler_object_replace(T, self, index, value);
+        self = self.replaced(index, value)!;
     }
 
     {-
@@ -317,7 +315,7 @@ impl Object {
             return null;
         }
         let entry = compiler_object_slice(self, index, index + 1);
-        self = compiler_object_remove(self, index);
+        self = self.removed(index)! { _ => return null };
         entry
     }
 

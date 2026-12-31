@@ -166,7 +166,7 @@ pub comptime fn invoke_fn(target_fn: F, input: In, comptime Out: Type, .max_fuel
    The target function accepts either `str` (the frozen IIR S-expr) or `meta.compilation.IIR.FuncSnapshot`
    and returns `str`, `void`, or `HostOutput`. -}
 pub comptime fn invoke(target_fn: F, access: IIR.AccessToken, .max_fuel: Integer = 1000000) -> !HostInvokeErr HostOutput where F: Type {
-    if not access.is_verified() or not bindings.iir_verify_handle(access.func_id()) {
+    if not access.is_verified() or bindings.iir_func_op_count(access.func_id()).is_none() {
         return error HostInvokeErr.PermissionDenied;
     }
     let (status, exit_code, stdout, stderr) = bindings.runtime_invoke_pipeline(target_fn, access.func_id(), max_fuel);
@@ -193,7 +193,7 @@ pub comptime fn invoke_pipeline_tool(
     args: List<str>,
     policy: HostInvocationPolicy,
 ) -> !HostInvokeErr HostOutput {
-    if not access.is_verified() or not bindings.iir_verify_handle(access.func_id()) {
+    if not access.is_verified() or bindings.iir_func_op_count(access.func_id()).is_none() {
         return error HostInvokeErr.PermissionDenied;
     }
     if not policy.permits(HostCapability.process) {

@@ -93,8 +93,8 @@ impl:target_ops Vm {
         args: Slice<ComptimeVal>,
     ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
         let first = args[0usize].*;
-        let optional = op == .str_slice or op == .str_byte or op == .symbol_byte;
-        let length = op == .str_byte_length or op == .symbol_byte_length;
+        let optional = op == .str_slice or op == .str_byte;
+        let length = op == .str_byte_length;
         let dest = when {
             optional => {
                 return error ComptimeErr.InvalidBody while self.pool.*.tag_of(ty) != RawTermTag.optional;
@@ -122,14 +122,6 @@ impl:target_ops Vm {
                         0usize,
                     ),
             .symbol_to_str => return self.string_id(self.name_id(first, true)!),
-            .int_to_str => {
-                let n = self.big(first)!;
-                let text = n.to_dec_str()! {
-                    _ => return error ComptimeErr.AllocationFailed,
-                }
-
-                return self.publish_text(text.as_str())#;
-            },
             .str_from_char => {
                 let c =
                     char
@@ -143,7 +135,7 @@ impl:target_ops Vm {
             _ => {},
         }
 
-        var source = self.read_text(first, op == .symbol_byte or op == .symbol_byte_length)#!;
+        var source = self.read_text(first, false)#!;
         return self.arena.unsigned(source.len().as(u64), ty) while length;
         if op == .str_concat {
             let suffix = self.read_text(args[1usize].*, false)#!;

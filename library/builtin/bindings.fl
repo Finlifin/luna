@@ -10,8 +10,6 @@ pub const str_byte_length_comptime: comptime fn(str) -> u64 = .str_byte_length'b
 pub const str_byte_comptime: comptime fn(str, u64) -> ?u8 = .str_byte'builtin;
 pub const str_slice_comptime: comptime fn(str, u64, u64) -> ?str = .str_slice'builtin;
 pub const try_u32_to_char_comptime: comptime fn(u32) -> ?char = .try_integer_convert'builtin;
-const symbol_byte_length_operation: pure fn(Symbol) -> u64 = .symbol_byte_length'builtin;
-const symbol_byte_operation: pure fn(Symbol, u64) -> ?u8 = .symbol_byte'builtin;
 const usize_representation_operation: pure fn(usize) -> u128 = .integer_representation'builtin;
 const isize_representation_operation: pure fn(isize) -> u128 = .integer_representation'builtin;
 const try_u8_to_u16_operation: pure fn(u8) -> ?u16 = .try_integer_convert'builtin;
@@ -180,14 +178,6 @@ fn invoke_one(comptime operation: pure fn(T) -> U, value: T) -> U where T, U {
 
 fn invoke_two(comptime operation: pure fn(T, U) -> V, first: T, second: U) -> V where T, U, V {
     operation(first, second)
-}
-
-pub pure fn symbol_byte_length(value: Symbol) -> u64 {
-    invoke_one(symbol_byte_length_operation, value)
-}
-
-pub pure fn symbol_byte(value: Symbol, index: u64) -> ?u8 {
-    invoke_two(symbol_byte_operation, value, index)
 }
 
 pub pure fn usize_representation(value: usize) -> u128 {
@@ -866,7 +856,6 @@ const lang_once: BuiltinAttrObject = .lang_once'builtin;
 const lang_clone: BuiltinAttrObject = .lang_clone'builtin;
 const lang_copy: BuiltinAttrObject = .lang_copy'builtin;
 const lang_drop: BuiltinAttrObject = .lang_drop'builtin;
-const lang_default: BuiltinAttrObject = .lang_default'builtin;
 const lang_option_case: BuiltinAttrObject = .lang_option_case'builtin;
 const lang_list_pattern_view: BuiltinAttrObject = .lang_list_pattern_view'builtin;
 const lang_stable_list_pattern_view: BuiltinAttrObject = .lang_stable_list_pattern_view'builtin;
@@ -937,7 +926,6 @@ const lang_range_from: BuiltinAttrObject = .lang_range_from'builtin;
 const lang_range_to: BuiltinAttrObject = .lang_range_to'builtin;
 const lang_range_to_inclusive: BuiltinAttrObject = .lang_range_to_inclusive'builtin;
 const lang_range_full: BuiltinAttrObject = .lang_range_full'builtin;
-const lang_slice: BuiltinAttrObject = .lang_slice'builtin;
 const lang_async_handle: BuiltinAttrObject = .lang_async_handle'builtin;
 const lang_async_scope_guard: BuiltinAttrObject = .lang_async_scope_guard'builtin;
 const lang_async_runtime_ops: BuiltinAttrObject = .lang_async_runtime_ops'builtin;

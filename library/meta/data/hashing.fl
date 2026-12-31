@@ -1,11 +1,9 @@
 use ..text.bindings.{
     byte as hash_str_byte,
     byte_length as hash_str_byte_length,
-    symbol_byte as hash_symbol_byte,
-    symbol_byte_length as hash_symbol_byte_length,
 }
 use List;
-use bindings.lang_comptime_hash;
+use bindings.symbol_to_str;
 use builtin.{Integer, Symbol, Type, bool, char, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize, void}
 use numeric.bindings.{
     integer_byte,
@@ -135,7 +133,6 @@ pub comptime trait ComptimeHasher {
     }
 }
 
-^lang_comptime_hash
 pub comptime trait ComptimeHash {
     comptime fn hash(self, state: H) -> H
     where
@@ -454,20 +451,7 @@ comptime impl ComptimeHash for Symbol {
         H: Type,
         requires H :- ComptimeHasher,
     {
-        var acc = state;
-        let name = self;
-        let length = hash_symbol_byte_length(name);
-        var index: u64 = 0;
-        while index < length {
-            let byte = hash_symbol_byte(name, index) match {
-                value? => value,
-                null => break,
-            }
-            acc.as(ComptimeHasher).write_u8(byte);
-            index = index + 1;
-        }
-        acc.as(ComptimeHasher).write_u8(255);
-        acc
+        symbol_to_str(self).as(ComptimeHash).hash(state)
     }
 }
 

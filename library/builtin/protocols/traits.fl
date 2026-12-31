@@ -16,11 +16,9 @@ pub use hash.{BuildHasher, Hash, Hasher}
 -- ── Conversion ─────────────────────────────────────────────────────────────
 pub use conversion.{AsMut, AsRef, ConversionErr, From, InfallibleErr, Into, ComptimeLiteralInto, LiteralInto, TryFrom, TryInto}
 
-use bindings.lang_default;
 use primitives.*;
 
 -- ── Default ────────────────────────────────────────────────────────────────
-^lang_default
 pub trait Default {
     fn default() -> Self;
 }

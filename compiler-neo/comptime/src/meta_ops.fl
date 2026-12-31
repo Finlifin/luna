@@ -68,7 +68,7 @@ impl:session_ops Vm {
         ty: TermId,
         args: Slice<ComptimeVal>,
     ) -> #comptime_side_effect !ComptimeErr ComptimeVal {
-        let flag = op == .iir_verify_handle or op == .iir_emit_artifact;
+        let flag = op == .iir_emit_artifact;
         return error ComptimeErr.InvalidBody while if flag {
             ty != TermId.ty_bool
         } else {
@@ -81,7 +81,6 @@ impl:session_ops Vm {
         return missing while session.id() != id;
 
         let fun? = session.function else { return missing; }
-        return ComptimeVal.TRUE while op == .iir_verify_handle;
         if op == .iir_emit_artifact {
             let artifact = PipelineArtifact {
                 kind: self.name_id(args[1usize].*, false)!,
@@ -148,8 +147,7 @@ impl:session_ops Vm {
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         if
             op
-                matches .iir_verify_handle
-                or .iir_emit_artifact
+                matches .iir_emit_artifact
                 or .iir_func_symbol
                 or .iir_func_return_type
                 or .iir_func_body_sexpr

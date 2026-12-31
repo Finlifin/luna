@@ -54,19 +54,6 @@ impl bool {
     }
 }
 
-impl Symbol {
-    pub fn len(self) -> usize {
-        bindings.try_u64_to_usize(bindings.symbol_byte_length(self)) match {
-            n? => n,
-            null => 0usize,
-        }
-    }
-
-    pub fn is_empty(self) -> bool {
-        bindings.symbol_byte_length(self) == 0u64
-    }
-}
-
 impl NoReturn {
     pub unsafe fn unreachable_unchecked() -> NoReturn {
         assumes false;

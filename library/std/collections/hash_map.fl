@@ -1744,31 +1744,6 @@ pure comptime fn hash_map_field_type(_property: Symbol) -> Type where V: Type {
     V
 }
 
-impl MapPatternView for HashMap<Symbol, V, .S = S, .A = A, .allocator = alloc>
-where
-    V :- Copy,
-    S: Type,
-    requires S :- BuildHasher,
-    requires S.HasherTy :- Hasher,
-    use mem.allocator.alloc_binding,
-{
-    assoc FieldType: pure comptime fn(Symbol) -> Type = hash_map_field_type<V>;
-
-    fn map_pattern_view_get(*self, comptime property: Symbol) -> ?FieldType(property) {
-        let key = property;
-        self.get_ref(key.ref)
-    }
-}
-
-unsafe impl StableMapPatternView for HashMap<Symbol, V, .S = S, .A = A, .allocator = alloc>
-where
-    V :- Copy,
-    S: Type,
-    requires S :- BuildHasher,
-    requires S.HasherTy :- Hasher,
-    use mem.allocator.alloc_binding,
-{}
-
 impl MapPatternView for HashMap<str, V, .S = S, .A = A, .allocator = alloc>
 where
     V :- Copy,

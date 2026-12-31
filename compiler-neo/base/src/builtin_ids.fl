@@ -38,7 +38,6 @@ pub enum BuiltinId {
     lang_drop = 204,
     lang_send = 205,
     lang_sync = 206,
-    lang_default = 207,
     lang_option_case = 208,
 
     -- Pattern View & Stable Pattern View Traits (210..=229)
@@ -128,7 +127,6 @@ pub enum BuiltinId {
     lang_range_to = 304,
     lang_range_to_inclusive = 305,
     lang_range_full = 306,
-    lang_slice = 307,
     lang_async_handle = 308,
     lang_async_scope_guard = 309,
     lang_async_runtime_ops = 310,
@@ -190,7 +188,6 @@ pub enum BuiltinId {
     lang_comptime_extended_variadic_collector = 395,
     lang_comptime_try_variadic_collector = 396,
     lang_comptime_literal_into = 397,
-    lang_comptime_hash = 398,
     lang_space_apply = 399,
 
     -- Runtime Builtin Callable Operations (400..=499)
@@ -234,7 +231,6 @@ impl BuiltinId {
             "lang_drop" => Self.lang_drop,
             "lang_send" => Self.lang_send,
             "lang_sync" => Self.lang_sync,
-            "lang_default" => Self.lang_default,
             "lang_option_case" => Self.lang_option_case,
 
             "lang_list_pattern_view" => Self.lang_list_pattern_view,
@@ -319,7 +315,6 @@ impl BuiltinId {
             "lang_range_to" => Self.lang_range_to,
             "lang_range_to_inclusive" => Self.lang_range_to_inclusive,
             "lang_range_full" => Self.lang_range_full,
-            "lang_slice" => Self.lang_slice,
             "lang_async_handle" => Self.lang_async_handle,
             "lang_async_scope_guard" => Self.lang_async_scope_guard,
             "lang_async_runtime_ops" => Self.lang_async_runtime_ops,
@@ -379,7 +374,6 @@ impl BuiltinId {
             "lang_comptime_extended_variadic_collector" => Self.lang_comptime_extended_variadic_collector,
             "lang_comptime_try_variadic_collector" => Self.lang_comptime_try_variadic_collector,
             "lang_comptime_literal_into" => Self.lang_comptime_literal_into,
-            "lang_comptime_hash" => Self.lang_comptime_hash,
             "lang_space_apply" => Self.lang_space_apply,
             _ => null,
         }
@@ -450,9 +444,10 @@ impl BuiltinId {
         }
     }
 
-    pub pure fn is_comptime_intrinsic_family(self) -> bool {
-        self matches .comptime_intrinsic_scalar or .host_intrinsic_scalar
-    }
+    pub pure fn is_comptime_intrinsic_family(self) -> bool = self == .comptime_intrinsic_scalar;
+
+    pub pure fn is_runtime_intrinsic_family(self) -> bool =
+        self.is_intrinsic_family() and self != .comptime_intrinsic_scalar;
 
     pub pure fn is_comptime_protocol(self) -> bool {
         let raw = self.code();
@@ -504,7 +499,6 @@ impl BuiltinId {
             .lang_drop => "Drop",
             .lang_send => "Send",
             .lang_sync => "Sync",
-            .lang_default => "Default",
             .lang_option_case => "OptionCase",
             .lang_list_pattern_view => "ListPatternView",
             .lang_stable_list_pattern_view => "StableListPatternView",
@@ -571,7 +565,6 @@ impl BuiltinId {
             .lang_range_to => "RangeTo",
             .lang_range_to_inclusive => "RangeToInclusive",
             .lang_range_full => "RangeFull",
-            .lang_slice => "Slice",
             .lang_async_handle => "AsyncHandle",
             .lang_async_scope_guard => "AsyncScopeGuard",
             .lang_call_context => "Context",
@@ -603,7 +596,6 @@ impl BuiltinId {
             "Drop" => Self.lang_drop,
             "Send" => Self.lang_send,
             "Sync" => Self.lang_sync,
-            "Default" => Self.lang_default,
             "OptionCase" => Self.lang_option_case,
             "ListPatternView" => Self.lang_list_pattern_view,
             "StableListPatternView" => Self.lang_stable_list_pattern_view,
@@ -670,7 +662,6 @@ impl BuiltinId {
             "RangeTo" => Self.lang_range_to,
             "RangeToInclusive" => Self.lang_range_to_inclusive,
             "RangeFull" => Self.lang_range_full,
-            "Slice" => Self.lang_slice,
             "AsyncHandle" => Self.lang_async_handle,
             "AsyncScopeGuard" => Self.lang_async_scope_guard,
             "Context" => Self.lang_call_context,
@@ -744,6 +735,5 @@ test staged_protocol_anchors_have_independent_wire_identities {
         std.panic.assert(id.is_comptime_protocol() == (raw != 399u32));
     }
     std.panic.assert_eq(BuiltinId.from_attr_sym("lang_comptime_list_pattern_view"), BuiltinId.lang_comptime_list_pattern_view);
-    std.panic.assert_eq(BuiltinId.from_attr_sym("lang_comptime_hash"), BuiltinId.lang_comptime_hash);
-    std.panic.assert(BuiltinId.from_attr_sym("ComptimeEq").is_none());
+    std.panic.assert_eq(BuiltinId.from_attr_sym("ComptimeEq").is_none(), true);
 }

@@ -1,4 +1,4 @@
-use ..bindings.lang_comptime_ord;
+use ..bindings.{lang_comptime_ord, symbol_to_str}
 use builtin.{Integer, Order, Symbol, TotalFloat, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize}
 use equality.ComptimeEq;
 use text.bindings;
@@ -275,7 +275,7 @@ comptime impl ComptimeOrd for str {
 
 comptime impl ComptimeOrd for Symbol {
     comptime fn cmp(self, other: Self) -> Order {
-        compare_bytes(self, other, bindings.symbol_byte_length, bindings.symbol_byte)
+        compare_bytes(symbol_to_str(self), symbol_to_str(other), bindings.byte_length, bindings.byte)
     }
 }
 

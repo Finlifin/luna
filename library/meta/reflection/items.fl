@@ -490,8 +490,8 @@ pub pure comptime fn reflect_union(subject: Type) -> !ReflectErr UnionInfo {
     let decl_span = bindings.declaration_span(subject);
     let names = bindings.union_field_names(subject);
     let types = bindings.union_field_types(subject);
-    let spans = bindings.union_field_spans(subject);
-    let attrs = bindings.union_field_attributes(subject);
+    let spans = bindings.struct_field_spans(subject);
+    let attrs = bindings.struct_field_attributes(subject);
     let is_c = bindings.union_is_c_abi(subject);
     var fields: List<UnionFieldInfo> = [];
     let count = names.len();

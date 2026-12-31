@@ -100,7 +100,7 @@ impl:object_ops Vm {
     ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
         let pool = self.pool.*;
         let lookup = op == .object_get or op == .object_value;
-        let typed = lookup or op == .object_append or op == .object_replace or op == .official_entry;
+        let typed = lookup or op == .object_append or op == .official_entry;
         let domain = if typed {
             let id = args[0usize].as_term_id().ok_or(ComptimeErr.InvalidValue)!;
             return error ComptimeErr.InvalidValue while not pool.contains(id) or pool.sort(id) != .ty;
@@ -268,31 +268,6 @@ impl:object_ops Vm {
                 let result = self.object_alloc(count + 1usize)!;
                 self.object_copy(result, 0usize, source, 0usize, count)!;
                 self.object_write(result, count, key, domain.raw_u32(), args[3usize].*)!;
-                result
-            },
-
-            .object_remove or .object_replace => {
-                let at = self.object_index(args[first + 1usize].*, count)!;
-                let replace = op == .object_replace;
-                let key = self.arena.data.get(row.words + at).unwrap();
-                if replace {
-                    self.check_object_key(key, false)#!;
-                }
-                let result = self.object_alloc(if replace { count } else { count - 1usize })!;
-                self.object_copy(result, 0usize, source, 0usize, at)!;
-
-                if replace {
-                    self.object_write(result, at, key, domain.raw_u32(), args[3usize].*)!;
-                }
-
-                self
-                    .object_copy(
-                        result,
-                        if replace { at + 1usize } else { at },
-                        source,
-                        at + 1usize,
-                        count,
-                    )!;
                 result
             },
 

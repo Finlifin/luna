@@ -1725,10 +1725,10 @@ pub pure comptime fn ascii_byte(s: str, index: Integer) -> u8 {
 
 impl Symbol {
     pub pure comptime fn byte_length(self) -> u64 {
-        str_bindings.symbol_byte_length(self)
+        str_bindings.byte_length(bindings.symbol_to_str(self))
     }
 
     pub pure comptime fn byte(self, index: u64) -> ?u8 {
-        str_bindings.symbol_byte(self, index)
+        str_bindings.byte(bindings.symbol_to_str(self), index)
     }
 }

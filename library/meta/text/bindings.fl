@@ -6,5 +6,3 @@ pub const byte: comptime fn(str, u64) -> ?u8 = .str_byte'builtin;
 pub const slice: comptime fn(str, u64, u64) -> ?str = .str_slice'builtin;
 pub const concat: comptime fn(str, str) -> str = .str_concat'builtin;
 pub const from_char: comptime fn(char) -> str = .str_from_char'builtin;
-pub const symbol_byte_length: comptime fn(Symbol) -> u64 = .symbol_byte_length'builtin;
-pub const symbol_byte: comptime fn(Symbol, u64) -> ?u8 = .symbol_byte'builtin;

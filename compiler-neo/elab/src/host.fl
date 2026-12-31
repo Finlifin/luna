@@ -665,6 +665,10 @@ where
         },
 
         .resolve_intrinsic { family, variant } => {
+            let meta = fc.metadata(family)! {
+                _ => return .rejected(.UnsupportedOp),
+            }
+            return .rejected(.UnsupportedOp) while meta.builtin_id != .comptime_intrinsic_scalar;
             let op? = fc.host_bindings.resolve(family, variant) else { return .rejected(.UnsupportedOp); }
             .host_operation(op)
         },

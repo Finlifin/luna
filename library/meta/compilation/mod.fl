@@ -331,7 +331,7 @@ pub mod IIR {
         if not ir.raw_is_frozen {
             return error CompileErr.UnfrozenIrObserved;
         }
-        if not bindings.iir_verify_handle(ir.raw_id) {
+        if bindings.iir_func_op_count(ir.raw_id).is_none() {
             return error CompileErr.InvalidAccessToken;
         }
         AccessToken { raw_func_id: ir.raw_id, raw_func_name: ir.raw_name, raw_is_verified: true, seal: Seal {} }

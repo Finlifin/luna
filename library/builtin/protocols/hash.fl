@@ -2,8 +2,6 @@ use bindings.{
     isize_representation as hash_isize_representation,
     str_byte as hash_str_byte,
     str_byte_length as hash_str_byte_length,
-    symbol_byte as hash_symbol_byte,
-    symbol_byte_length as hash_symbol_byte_length,
     usize_representation as hash_usize_representation,
 }
 use mem.raw.ptr_addr;
@@ -352,30 +350,5 @@ impl Hash for str {
         requires H :- Hasher,
     {
         state.as(Hasher).write_str(self.*);
-    }
-}
-
-{-
-    Symbol names have immutable storage independent of their local carrier.
-    Observe bytes directly and feed the same stream framing as `str`.
--}
-impl Hash for Symbol {
-    fn hash(*self, state: *H) -> void
-    where
-        H: Type,
-        requires H :- Hasher,
-    {
-        let name = self.*;
-        let length = hash_symbol_byte_length(name);
-        var index: u64 = 0;
-        while index < length {
-            let byte = hash_symbol_byte(name, index) match {
-                value? => value,
-                null => break,
-            }
-            state.as(Hasher).write_u8(byte);
-            index = index + 1;
-        }
-        state.as(Hasher).write_u8(255);
     }
 }

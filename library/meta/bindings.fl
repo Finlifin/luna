@@ -48,8 +48,6 @@ pub const compiler_object_value: comptime fn(comptime T: Type, Object, Integer) 
 pub const compiler_object_get: comptime fn(comptime T: Type, Object, Symbol) -> ?T = .object_get'builtin;
 pub const compiler_object_concat: comptime fn(Object, Object) -> Object = .object_concat'builtin;
 pub const compiler_object_append: comptime fn(comptime T: Type, Object, ?Symbol, T) -> Object = .object_append'builtin;
-pub const compiler_object_replace: comptime fn(comptime T: Type, Object, Integer, T) -> Object = .object_replace'builtin;
-pub const compiler_object_remove: comptime fn(Object, Integer) -> Object = .object_remove'builtin;
 pub const compiler_object_slice: comptime fn(Object, Integer, Integer) -> Object = .object_slice'builtin;
 
 const compiler_struct_field_types: comptime fn(Type) -> List<Type> = .struct_field_types'builtin;
@@ -65,8 +63,6 @@ const compiler_object_get_entry_as: comptime fn(comptime T: Type, Object, Symbol
 const compiler_enum_encoding: comptime fn(Type) -> u8 = .enum_encoding'builtin;
 const compiler_union_field_names: comptime fn(Type) -> List<Symbol> = .union_field_names'builtin;
 const compiler_union_field_types: comptime fn(Type) -> List<Type> = .union_field_types'builtin;
-const compiler_union_field_spans: comptime fn(Type) -> List<SourceSpan> = .union_field_spans'builtin;
-const compiler_union_field_attributes: comptime fn(Type) -> List<Object> = .union_field_attributes'builtin;
 const compiler_union_is_c_abi: comptime fn(Type) -> bool = .union_is_c_abi'builtin;
 const compiler_record_field_types: comptime fn(Type) -> List<Type> = .record_field_types'builtin;
 const compiler_record_field_names: comptime fn(Type) -> List<Symbol> = .record_field_names'builtin;
@@ -96,7 +92,6 @@ const compiler_build_module: comptime fn(Symbol, bool, List<List<Symbol>>, List<
 const compiler_link_library: comptime fn(str) -> void = .link_library'builtin;
 const compiler_symbol_to_str: comptime fn(Symbol) -> str = .symbol_to_str'builtin;
 const compiler_str_to_symbol: comptime fn(str) -> Symbol = .str_to_symbol'builtin;
-const compiler_int_to_str: comptime fn(Integer) -> str = .int_to_str'builtin;
 const compiler_abi_fn_type: comptime fn(Type, List<Type>, Symbol, bool, bool) -> Type = .abi_fn_type'builtin;
 const compiler_value_type: comptime fn(Any) -> Type = .value_type'builtin;
 const compiler_build_impl: comptime fn(Type, Any) -> ?bool = .build_impl'builtin;
@@ -200,14 +195,6 @@ pub pure comptime fn union_field_types(subject: Type) -> List<Type> {
     compiler_union_field_types(subject)
 }
 
-pub pure comptime fn union_field_spans(subject: Type) -> List<SourceSpan> {
-    compiler_union_field_spans(subject)
-}
-
-pub pure comptime fn union_field_attributes(subject: Type) -> List<Object> {
-    compiler_union_field_attributes(subject)
-}
-
 pub pure comptime fn union_is_c_abi(subject: Type) -> bool {
     compiler_union_is_c_abi(subject)
 }
@@ -301,7 +288,7 @@ pub pure comptime fn str_to_symbol(s: str) -> Symbol {
 }
 
 pub pure comptime fn int_to_str(n: Integer) -> str {
-    compiler_int_to_str(n)
+    formatting.helpers.format_integer_comptime(n, builtin.fmt.options.default_format_options())
 }
 
 pub pure comptime fn abi_fn_type(ret_ty: Type, arg_tys: List<Type>, callconv: Symbol, is_unsafe: bool, is_variadic: bool) -> Type {
@@ -496,10 +483,6 @@ pub comptime fn runtime_invoke_pipeline_tool(
     .meta_runtime_invoke_pipeline_tool'builtin(handle_id, program, args, allow_process, allow_env, max_output_bytes, timeout_ms)
 }
 
-pub pure comptime fn iir_verify_handle(handle_id: usize) -> bool {
-    .iir_verify_handle'builtin(handle_id)
-}
-
 pub pure comptime fn iir_func_symbol(handle_id: usize) -> ?str {
     .iir_func_symbol'builtin(handle_id)
 }
@@ -641,7 +624,6 @@ pub pure comptime fn pattern_input_constant_as_raw(comptime T: Type, session_id:
 const lang_tuple_pattern_view: Object = .lang_tuple_pattern_view'builtin;
 const lang_comptime_list_pattern_view: Object = .lang_comptime_list_pattern_view'builtin;
 const lang_comptime_stable_list_pattern_view: Object = .lang_comptime_stable_list_pattern_view'builtin;
-const lang_comptime_hash: Object = .lang_comptime_hash'builtin;
 const lang_comptime_eq: Object = .lang_comptime_eq'builtin;
 const lang_comptime_ord: Object = .lang_comptime_ord'builtin;
 const lang_comptime_add: Object = .lang_comptime_add'builtin;

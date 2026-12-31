@@ -63,8 +63,7 @@ fn snapshot(pool: *SemanticPool) -> MetaSession {
 
 test iir_snapshots_check_identity_and_materialize_each_query_in_both_tiers {
     let ops = [
-        BuiltinOperation.iir_verify_handle,
-        .iir_func_symbol,
+        BuiltinOperation.iir_func_symbol,
         .iir_func_return_type,
         .iir_func_body_sexpr,
         .iir_func_op_count,
@@ -72,21 +71,17 @@ test iir_snapshots_check_identity_and_materialize_each_query_in_both_tiers {
         .iir_func_param_names,
         .iir_func_param_types,
     ];
-    let expected = [0u32, 1u32, 2u32, 4u32, 17u32, 3u32, 5u32, 6u32];
+    let expected = [1u32, 2u32, 4u32, 17u32, 3u32, 5u32, 6u32];
     var pool = SemanticPool.new();
     var active = snapshot(pool.ref);
     var other = snapshot(pool.ref);
     for j in 0usize..ops.len() {
         let inner = j match {
-            4usize or 5usize => TermId.ty_usize,
-            6usize or 7usize => TermId.ty_object,
+            3usize or 4usize => TermId.ty_usize,
+            5usize or 6usize => TermId.ty_object,
             _ => TermId.ty_str,
         }
-        let t = if j == 0usize {
-            TermId.ty_bool
-        } else {
-            pool.alloc_term(RawTermTag.optional, inner.raw_u32())
-        }
+        let t = pool.alloc_term(RawTermTag.optional, inner.raw_u32());
         var b = builder();
         let handle = b.push_expr(RawOp.lit_u64, active.id(), ty(TermId.ty_usize));
         let root = call(b.ref, ops[j].*, [handle].as_slice(), t);
@@ -94,15 +89,10 @@ test iir_snapshots_check_identity_and_materialize_each_query_in_both_tiers {
         for tier in 0usize..2usize {
             let value = evaluate(pool.ref, body.ref, active.ref, tier != 0usize).unwrap();
             let stale = evaluate(pool.ref, body.ref, other.ref, tier != 0usize).unwrap();
-            if j == 0usize {
-                std.panic.assert_eq(value, TermId.val_true);
-                std.panic.assert_eq(stale, TermId.val_false);
-                continue;
-            }
             std.panic.assert_eq(pool.tag_of(value), RawTermTag.val_opt_some);
             std.panic.assert_eq(pool.tag_of(stale), RawTermTag.val_opt_none);
             let child = TermId.from_raw(pool.extra_word(value, 1usize).unwrap()).unwrap();
-            let payload = if j >= 6usize {
+            let payload = if j >= 5usize {
                 TermId.from_raw(pool.extra_word(child, 3usize).unwrap()).unwrap()
             } else {
                 child

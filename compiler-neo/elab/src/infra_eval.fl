@@ -352,6 +352,18 @@ fn ensure_builtin_kind(fc: *Fcu, input: UnitInput, decl: DeclId) -> !ElabErr voi
         .set_fields(decl, members.as_slice(), .kind = k);
 }
 
+fn is_comptime_fn_sig(fc: *Fcu, sig: TermId) -> bool {
+    var t = sig;
+    while true {
+        let tag = fc.pool.tag_of(t);
+        return true while tag == RawTermTag.comptime_function;
+        return false while not (tag matches .unsafe_function or .pure_function or .nf_function);
+        let next? = TermId.from_raw(fc.pool.data_of(t)) else { return false; }
+        t = next;
+    }
+    false
+}
+
 -- A binding to a compiler-supplied function has a declaration and a
 -- signature, but no executable initializer. Resolve the compiler symbol
 -- at its defining take-view, never through the public declaration name.
@@ -402,7 +414,7 @@ fn builtin_value(fc: *Fcu, input: UnitInput, decl: DeclId, node: luna_hir.HirNod
     }
     return error ElabErr.InvalidType while sigs.function_core(fc, sig).is_none();
     if callable is rt_op? do {
-        if rt_op.is_runtime_callable() {
+        if rt_op.is_runtime_callable() and not is_comptime_fn_sig(fc, sig) {
             return error ElabErr.InvalidDeclaration while not fc.decls.set_builtin_id(decl, rt_op);
         }
     }
