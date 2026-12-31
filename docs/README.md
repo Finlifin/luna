@@ -330,7 +330,7 @@ docs/
 ├── program-synthesis/                          # BitVec, matching automata, tensor, combinator IRs
 ├── code-organization/                          # Packages, modules, imports, visibility, sysroot
 ├── style/                                      # Idiomatic style, SOTA performance, API design
-└── proposal/                                   # Numbered architectural proposals (0001–0022)
+└── proposal/                                   # Numbered architectural proposals (0001–0023)
 ```
 
 ---
@@ -462,3 +462,9 @@ Proposals under `docs/proposal/` document major compiler, ABI, concurrency, veri
 | [0020 · Independent Comptime Traits](proposal/0020-independent-comptime-traits.md) | Discussion draft on context-sensitive lookup, builtin protocol identities and migration from two-phase traits |
 | [0021 · Attribute Evaluation and Consumption](proposal/0021-attribute-evaluation-and-consumption.md) | Discussion draft on one evaluation per attachment and shared checks across compiler stages |
 | [0022 · Checked Purity for Comptime Functions](proposal/0022-checked-comptime-purity.md) | Discussion draft on checked function contracts, task outputs and deterministic reuse |
+
+### Experimental features
+
+| Proposal | Status |
+|---|---|
+| [0023 · Bounded Cubic Inference and Runtime Refinement Types](proposal/0023-bounded-cubic-inference-and-runtime-refinements.md) | Awaiting author approval · Design only · Disabled |
