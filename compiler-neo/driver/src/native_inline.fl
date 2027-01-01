@@ -319,7 +319,7 @@ where
                     if
                         cg_ref.region_count() > 1usize
                             and not callee_sum.is_recursive.*
-                            and cg_ref.node_count() <= 2usize * DEFAULT_INLINE_COST_BUDGET.as(usize)
+                            and cg_ref.node_count() <= 4usize * DEFAULT_INLINE_COST_BUDGET.as(usize)
                     {
                         var preflight = cfg;
                         preflight.cost_budget = u32.MAX;

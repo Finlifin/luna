@@ -5676,7 +5676,7 @@ where
 {
     return false while source.region_count() <= 1usize
         or summary.is_recursive.*
-        or source.node_count() > 2usize * DEFAULT_INLINE_COST_BUDGET.as(usize);
+        or source.node_count() > 4usize * DEFAULT_INLINE_COST_BUDGET.as(usize);
     var preflight = cfg;
     preflight.cost_budget = u32.MAX;
     return false while not is_hot_inline_profitable(summary, preflight, in_loop);

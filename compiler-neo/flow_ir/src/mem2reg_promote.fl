@@ -18,6 +18,7 @@ use mem2reg_copies.{
     try_split_copy_fields,
     try_split_external_slot_inits,
     try_split_slot_copies,
+    try_split_wide_load_from_scalar_stores,
 }
 use mem2reg_gamma.{try_forward_local_slot_stores, try_promote_gamma_aggregates}
 use mem2reg_scan.{
@@ -1229,11 +1230,13 @@ where use std.mem.alloc_binding
     let ext_splits = try_split_external_slot_inits(graph, pointer_bytes)!;
     let elided_inits = try_elide_temp_slot_init_copy(graph)!;
     let fwd_whole = try_forward_readonly_whole_slot_copies(graph)!;
-    if split_copies > 0u32 or ext_splits > 0u32 or elided_inits > 0u32 or fwd_whole > 0u32 {
+    let wide_fwd = try_split_wide_load_from_scalar_stores(graph, root_rid)!;
+    if split_copies > 0u32 or ext_splits > 0u32 or elided_inits > 0u32 or fwd_whole > 0u32 or wide_fwd > 0u32 {
         redirected += try_split_private_fields(graph, pointer_bytes)!;
     }
     redirected += elided_inits + fwd_whole;
     var report = if prior is previous? do { previous } else { try_promote_simd_slots(graph, root_rid)! }
+    report.loads_eliminated += wide_fwd;
     report.stores_eliminated += redirected;
     report.slots_scanned += redirected;
     report.slots_promoted += redirected;
