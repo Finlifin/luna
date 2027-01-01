@@ -51,9 +51,15 @@ function verifyStaticAssets() {
   assert.strictEqual(tm.scopeName, "source.flurry");
   assert.ok(tm.repository && typeof tm.repository === "object");
   const tmStr = JSON.stringify(tm);
-  assert.ok(tmStr.includes("bitvec"), "grammar must cover 'bitvec take view");
-  assert.ok(tmStr.includes("tuple_indexed"), "grammar must cover 'tuple_indexed take view");
-  assert.ok(tmStr.includes("attribute"), "grammar must cover 'attribute take view");
+  const literals = tm.repository.characters_and_views.patterns;
+  const view = new RegExp(literals.find(p => p.captures?.[2]?.name === "keyword.other.view.flurry").match);
+  for (const name of ["bitvec", "tuple_indexed", "attribute"]) {
+    assert.strictEqual(view.exec("value'" + name)?.[2], name);
+  }
+  const char = new RegExp(literals.find(p => p.name === "string.quoted.single.char.flurry").match, "u");
+  for (const literal of ["'a'", "'\"'", "'🦀'", "'\\$'", "'\\x{22}'"]) {
+    assert.strictEqual(char.exec(literal)?.[0], literal);
+  }
   assert.ok(tmStr.includes("NoReturn"), "grammar must cover NoReturn type");
   assert.ok(tmStr.includes("bf16"), "grammar must cover bf16 type");
   assert.ok(tmStr.includes("outcomes"), "grammar must cover outcomes keyword");

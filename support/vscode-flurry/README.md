@@ -6,6 +6,12 @@ Official Visual Studio Code language extension for the **Flurry** programming la
 
 - **Lexical & Semantic Highlighting**:
   - Complete TextMate grammar covering `--` line comments, `--%` formatter directives, nested `{- ... -}` block comments, raw strings (`@builtin.str.raw { ... }`), string interpolation (`$var` / `${...}`), radix & typed-suffix numbers, `BitVec` literals (`0b'...'`), take views (`'bitvec`, `'tag_name`, `'old`, `'attribute`, `'type`, `'intrinsic`, `'tuple_enumerate`, `'tuple_indexed`, `'cell`, `'refcell`, `'unfold`, `'fold`), `%` / `~<...>` staged splices, `^attr` attributes, `impl:name` / `derive:name`, `case` views, and all current Flurry keywords and builtin types (`NoReturn`, `Any`, `Integer`, `Float`, `Symbol`, `f16`, `bf16`, `BitVec`, `Array`, `Slice`, `Tuple`, etc.).
+  - Character literals such as `'a'`, `'"'`, `'🦀'` and `'\x{22}'` have separate
+    character and escape scopes. Template bodies, macro arguments and token
+    buffers use the same rules, including inside string interpolation.
+    The grammar treats `@builtin.str.raw` and `@builtin.str.raw_aligned` blocks
+    and their short forms `@raw` and `@raw_aligned` as verbatim text. TextMate
+    cannot resolve renamed imports or detect shadowing of these short names.
   - Full semantic tokens from the language server.
 - **Diagnostics**: Live lexical, syntax, early-resolution, and HIR lowering diagnostics across multi-file packages, standalone `.fl` files, and the 6 Flurry sysroot packages (`builtin`, `meta`, `build`, `attrs`, `verification`, `std`), with an optional setting (`flurry.diagnostics.ignoreNameResolutionErrors`) to suppress name-resolution (`E4xxx`) diagnostics while keeping syntax and HIR diagnostics.
 - **Navigation & Refactoring**:
@@ -41,7 +47,7 @@ Official Visual Studio Code language extension for the **Flurry** programming la
    executable and arguments.
 2. Install locally into VS Code (copy or symlink into `~/.vscode/extensions/`):
    ```bash
-   ln -sfn /path/to/luna/support/vscode-flurry ~/.vscode/extensions/flurry-lang.vscode-flurry-0.2.1
+   ln -sfn /path/to/luna/support/vscode-flurry ~/.vscode/extensions/flurry-lang.vscode-flurry-0.2.2
    ```
    Or launch an Extension Development Host directly:
    ```bash
@@ -73,6 +79,17 @@ document changes or reopens before the reply arrives.
 | `flurry.trace.server` | `"off"` | Trace JSON-RPC traffic (`"off"`, `"messages"`, `"verbose"`) in the output channel. |
 
 ## Verification
+
+To run the smoke test and tokenize fixtures with VS Code's TextMate engine,
+install the test dependencies and run the suite from the extension directory.
+
+```bash
+cd support/vscode-flurry
+npm install
+npm test
+```
+
+The smoke test also runs on its own from the repository root without npm dependencies.
 
 ```bash
 node support/vscode-flurry/test/smoke_test.js

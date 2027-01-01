@@ -5,8 +5,8 @@
   "patterns": [
     { "include": "#comments" },
     { "include": "#raw_string" },
-    { "include": "#strings" },
     { "include": "#characters_and_views" },
+    { "include": "#strings" },
     { "include": "#numbers" },
     { "include": "#attributes" },
     { "include": "#macros" },
@@ -56,7 +56,7 @@
     },
     "raw_string": {
       "name": "string.quoted.other.raw.flurry",
-      "begin": "(@builtin\\.str\\.raw)\\s*(\\{)",
+      "begin": "(@(?:builtin\\.str\\.)?raw(?:_aligned)?)\\s*(\\{)",
       "beginCaptures": {
         "1": { "name": "entity.name.function.macro.flurry" },
         "2": { "name": "punctuation.section.braces.begin.flurry" }
@@ -82,14 +82,14 @@
       "beginCaptures": {
         "0": { "name": "punctuation.definition.string.begin.flurry" }
       },
-      "end": "\"",
+      "end": "(\")|$",
       "endCaptures": {
-        "0": { "name": "punctuation.definition.string.end.flurry" }
+        "1": { "name": "punctuation.definition.string.end.flurry" }
       },
       "patterns": [
         {
           "name": "constant.character.escape.flurry",
-          "match": "\\\\(?:x\\{[0-9a-fA-F_]+\\}|u\\{[0-9a-fA-F_]+\\}|[nrt\\\\\"'0$])"
+          "match": "\\\\(?:x\\{[0-9a-fA-F]{1,6}\\}|[nrt\\\\\"'0$])"
         },
         {
           "name": "meta.interpolation.flurry",
@@ -103,7 +103,8 @@
           },
           "contentName": "source.flurry.embedded",
           "patterns": [
-            { "include": "$self" }
+            { "include": "$self" },
+            { "include": "#interpolation_block" }
           ]
         },
         {
@@ -116,6 +117,14 @@
         }
       ]
     },
+    "interpolation_block": {
+      "begin": "\\{",
+      "end": "\\}",
+      "patterns": [
+        { "include": "$self" },
+        { "include": "#interpolation_block" }
+      ]
+    },
     "characters_and_views": {
       "patterns": [
         {
@@ -123,15 +132,25 @@
           "match": "\\b0[box]'[0-9a-fA-F_]+'"
         },
         {
-          "name": "string.quoted.single.char.flurry",
-          "match": "'(?:\\\\(?:x\\{[0-9a-fA-F_]+\\}|u\\{[0-9a-fA-F_]+\\}|[nrt\\\\\"'0])|[^'\\\\\\n])'"
-        },
-        {
-          "match": "(?<=[A-Za-z0-9_\\)\\]\\}])(')(bitvec|bit_vec|tag_name|old|attribute|type|intrinsic|tuple_enumerate|tuple_indexed|cell|refcell|unfold|fold|multi_deref|builtin)\\b",
+          "comment": "An attached view can start a chain like value'a'type. Leave a closed character to the literal rule.",
+          "match": "(?:(?<=[\\w)\\]}'\"!?#>])|(?<=\\.\\*))(')([A-Za-z_][A-Za-z0-9_]*)\\b(?!'(?![A-Za-z_]))",
           "captures": {
             "1": { "name": "keyword.operator.view.flurry" },
             "2": { "name": "keyword.other.view.flurry" }
           }
+        },
+        {
+          "name": "string.quoted.single.char.flurry",
+          "match": "'(?:(\\\\(?:x\\{[0-9a-fA-F]{1,6}\\}|[nrt\\\\\"'0$]))|([^'\\\\\\r\\n]))'",
+          "captures": {
+            "1": { "name": "constant.character.escape.flurry" },
+            "2": { "name": "constant.character.flurry" }
+          }
+        },
+        {
+          "comment": "While typing a character, suppress double-quote auto-pairing before a delimiter or line end.",
+          "name": "string.quoted.single.incomplete.flurry",
+          "match": "(?<![\\w)\\]}'\"!?#])'\"?(?=[ \\t]*(?:[,;)}\\]]|$))"
         }
       ]
     },
@@ -184,6 +203,13 @@
           "captures": {
             "1": { "name": "punctuation.definition.macro.flurry" },
             "2": { "name": "keyword.declaration.flurry" }
+          }
+        },
+        {
+          "match": "(\\$)([0-9]+)\\b",
+          "captures": {
+            "1": { "name": "punctuation.definition.macro.flurry" },
+            "2": { "name": "variable.parameter.macro.flurry" }
           }
         },
         {
