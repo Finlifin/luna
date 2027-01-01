@@ -1639,7 +1639,15 @@ where
     let memory_compare: ?MemoryCompare = if reuse_flags or (plan matches .hoist { pos: _, target: _ }) {
         null
     } else {
-        plan_memory_compare(func, index, b_id, inst_slice, live_in_gpr)
+        plan_memory_compare(
+            func,
+            index,
+            b_id,
+            inst_slice,
+            live_in_gpr,
+            .depth = code.fixed_frame_depth.*,
+            .omit_fp = code.omit_fp.*,
+        )
     }
     var scratch = ScalarScratch {}
     var reloads = ReloadState {}
@@ -3002,8 +3010,10 @@ fn try_emit_deferred_prologue(
 ) -> ![AllocErr, X86CodegenErr] void
 where use std.mem.alloc_binding
 {
-    code.try_push_r(Gpr64.rbp)!;
-    code.try_mov_rr64(Gpr64.rbp, Gpr64.rsp)!;
+    if not code.omit_fp.* {
+        code.try_push_r(Gpr64.rbp)!;
+        code.try_mov_rr64(Gpr64.rbp, Gpr64.rsp)!;
+    }
     for si in 0usize..saved_regs.len() {
         let gpr = saved_regs[si].*;
         let lbl = map_enc(code.try_alloc_label())!;
@@ -3035,6 +3045,38 @@ where use std.mem.alloc_binding
             code.try_sub_ri32(Gpr64.rsp, sub_imm.as(i32))!;
         }
     }
+}
+
+-- Return true when `func` has a fixed, un-realigned x86-64 stack frame with no
+-- dynamic `rsp` adjustments or fixed `rbp` uses, allowing `rbp` to be freed as a
+-- 13th allocable callee-saved GPR.
+pub fn can_omit_frame_pointer_x86(func: *MachFunc<.A = FA, .allocator = fa>) -> bool
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
+{
+    for si in 0usize..func.spill_slots.len() {
+        let slot = func.spill_slots.get(si).unwrap();
+        return false while slot.align_bytes > 16u32;
+    }
+    for vi in 0usize..func.vreg_count() {
+        let v = VReg.new(vi.as(u32)).unwrap();
+        if func.vreg_class(v) is cls? do {
+            return false while cls == .vec256 or cls == .vec512;
+        }
+    }
+    for ii in 0usize..func.inst_count() {
+        let iid? = MachInstId.from_index(ii) else { continue; }
+        let row? = func.inst_row(iid) else { continue; }
+        if X86MachOp.from_code(row.opcode) is mop? do {
+            return false while mop matches .sub_rsp_imm32 or .add_rsp_imm32 or .store_stack_arg;
+        }
+        let ops = func.inst_operands(iid);
+        for j in 0usize..ops.len() {
+            if ops[j].*.as_fixed_preg() is fp? do {
+                return false while fp == PReg.gp(5u8).unwrap();
+            }
+        }
+    }
+    true
 }
 
 pub spec fn emit_mach_func_outcomes(
@@ -3096,7 +3138,9 @@ where
     -- IPRA includes assigned registers, fixed definitions, explicit
     -- clobbers, edit destinations and edge copies. Stack adjustments
     -- for outgoing arguments have no register operand.
-    var stable_frame = builtin.math.bit_and(ipra_mach.gpr_clobber_mask, 0x30u32) == 0u32;
+    let allow_rbp = config.target.rbp_is_allocable();
+    let frame_reg_mask = if allow_rbp { 0x10u32 } else { 0x30u32 }
+    var stable_frame = builtin.math.bit_and(ipra_mach.gpr_clobber_mask, frame_reg_mask) == 0u32;
 
     -- Record implicit scratch clobbers for baseline bit operations and scalar SSE2 floats.
     for ii in 0usize..func.inst_count() {
@@ -3195,13 +3239,17 @@ where
 
     var patch_points = Vec<PatchPointEntry, .A = A, .allocator = alloc>.new();
     let has_frame = layout.total_frame_bytes > 0u32;
+    let aligned_below_rbp = layout.aligned_below_rbp;
+    let realigned = layout.realign_bytes != 0u32;
+    let omit_fp =
+        allow_rbp and stable_frame and not realigned and aligned_below_rbp <= i32.MAX.as(u32);
     var saved_regs = Vec<Gpr64, .A = A, .allocator = alloc>.new();
     let callee_used = builtin.math.bit_and(ipra_mach.gpr_clobber_mask, config.target.gpr_callee_saved_mask);
 
-    var saved_mask: u16 = if has_frame { 0x0020u16 } else { 0u16 }
+    var saved_mask: u16 = if has_frame and not omit_fp { 0x0020u16 } else { 0u16 }
     for r_idx in 0usize..16usize {
         let r_bit = r_idx.as(u8);
-        continue while r_bit == 5u8
+        continue while (not omit_fp and r_bit == 5u8)
             or builtin.math.bit_and(callee_used, 1u32.wrapping_shl(r_idx.as(u32))) == 0u32;
         let gpr = Gpr64.from_u8(r_bit).unwrap();
         saved_regs.try_push(gpr)!;
@@ -3209,17 +3257,21 @@ where
     }
 
     let saved_bytes = (saved_regs.len() * 8usize).as(u32);
-    let aligned_below_rbp = layout.aligned_below_rbp;
-    let realigned = layout.realign_bytes != 0u32;
     code.realigned_frame = realigned;
     cold_code.realigned_frame = realigned;
+    if omit_fp {
+        code.omit_fp = true;
+        cold_code.omit_fp = true;
+        code.fixed_frame_depth = aligned_below_rbp.as(i32);
+        cold_code.fixed_frame_depth = aligned_below_rbp.as(i32);
+    }
     let needs_stack_probe =
         layout.realign_bytes >= 4096u32
             or (aligned_below_rbp > saved_bytes and (aligned_below_rbp - saved_bytes) >= 4096u32);
     if aligned_below_rbp > saved_bytes {
         -- This includes all pushes following MOV RBP, RSP. The prologue
         -- push patches are unpaired and cannot be removed by IPRA.
-        if stable_frame and aligned_below_rbp > 128u32 and aligned_below_rbp <= i32.MAX.as(u32) {
+        if not omit_fp and stable_frame and aligned_below_rbp > 128u32 and aligned_below_rbp <= i32.MAX.as(u32) {
             code.fixed_frame_depth = aligned_below_rbp.as(i32);
             cold_code.fixed_frame_depth = aligned_below_rbp.as(i32);
         }
@@ -3269,7 +3321,7 @@ where
     let shrink_wrapped = sw_plan.save_block > 0usize;
 
     if not shrink_wrapped {
-        if has_frame {
+        if has_frame and not omit_fp {
             code.try_push_r(Gpr64.rbp)!;
             code.try_mov_rr64(Gpr64.rbp, Gpr64.rsp)!;
             if realigned {

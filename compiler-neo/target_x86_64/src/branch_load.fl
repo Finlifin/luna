@@ -49,6 +49,8 @@ fn adjacent_load(
     block: MachBlockId,
     insts: Slice<MachInstId>,
     pos: usize,
+    depth: i32,
+    omit_fp: bool,
 ) -> ?BranchLoad where use std.mem.alloc_binding as { A = FA, alloc = fa } {
     let (start, end) = edit_range(index, block.index(), pos);
     if end > start {
@@ -60,8 +62,15 @@ fn adjacent_load(
         let slot = func.spill_slots.get(edit.src.as_stack_slot()?.as(usize))?;
         return null while slot.kind != .spill or slot.size_bytes < 8u32;
         let reg = preg_to_gpr(edit.dst.as_reg()?)?;
+        let addr = if omit_fp {
+            MemAddr.disp(Gpr64.rsp, slot.rbp_offset + depth)
+        } else if slot.rbp_offset < -128i32 and depth > 0i32 and slot.rbp_offset + depth >= 0i32 and slot.rbp_offset + depth <= 127i32 {
+            MemAddr.disp(Gpr64.rsp, slot.rbp_offset + depth)
+        } else {
+            MemAddr.disp(Gpr64.rbp, slot.rbp_offset)
+        }
         return BranchLoad {
-            addr: MemAddr.disp(Gpr64.rbp, slot.rbp_offset),
+            addr: addr,
             reg: reg,
             bits: 64u8,
             from_edit: true,
@@ -124,7 +133,7 @@ fn adjacent_load(
     } else {
         0i32
     }
-    let addr = resolve_disp_addr(func, ops[1usize].*, disp)! {
+    let addr = resolve_disp_addr(func, ops[1usize].*, disp, .depth = depth, .omit_fp = omit_fp)! {
         _ => return null,
     }
     BranchLoad { addr: addr, reg: reg, bits: bits, from_edit: false }
@@ -136,6 +145,8 @@ fn plan_memory_compare(
     block: MachBlockId,
     insts: Slice<MachInstId>,
     live_in: Slice<u16>,
+    .depth: i32 = 0i32,
+    .omit_fp: bool = false,
 ) -> ?MemoryCompare where use std.mem.alloc_binding as { A = FA, alloc = fa } {
     let n = insts.len();
     return null while n < 3usize;
@@ -161,8 +172,8 @@ fn plan_memory_compare(
         or row.flags.is_call
         or row.flags.is_terminator;
     let pair = terminal_pair(func, insts)?;
-    let load = adjacent_load(func, index, block, insts, pos)?;
-    return null while load.reg == .rbp or load.reg == .rsp or pair.taken == pair.fall;
+    let load = adjacent_load(func, index, block, insts, pos, depth, omit_fp)?;
+    return null while (not omit_fp and load.reg == .rbp) or load.reg == .rsp or pair.taken == pair.fall;
     -- Keep the original access width. A zero extension preserves CF
     -- and ZF for an unsigned compare when both inputs fit that width.
     -- Other flags, in particular SF for a high byte, can change.

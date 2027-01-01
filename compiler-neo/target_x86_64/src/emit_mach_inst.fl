@@ -156,7 +156,10 @@ where use std.mem.alloc_binding as { A = FA, alloc = fa }
 
 -- RSP needs a SIB byte, so prefer RBP whenever its displacement
 -- already fits. Both bases select SS and name the same stack byte.
-fn frame_addr(off: i32, depth: i32) -> MemAddr {
+fn frame_addr(off: i32, depth: i32, .omit_fp: bool = false) -> MemAddr {
+    if omit_fp {
+        return MemAddr.disp(Gpr64.rsp, off + depth);
+    }
     if off < -128i32 and depth > 0i32 {
         let delta = off + depth;
         if delta >= 0i32 and delta <= 127i32 {
@@ -171,6 +174,7 @@ fn resolve_disp_addr(
     base: MachOperand,
     disp: i32,
     .depth: i32 = 0i32,
+    .omit_fp: bool = false,
 ) -> !X86CodegenErr MemAddr
 where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
@@ -179,7 +183,7 @@ where use std.mem.alloc_binding as { A = FA, alloc = fa }
             return error X86CodegenErr.InvalidMachOperand;
         }
         let off? = slot.rbp_offset.checked_add(disp) else { return error X86CodegenErr.InvalidMachOperand; }
-        return frame_addr(off, depth);
+        return frame_addr(off, depth, .omit_fp = omit_fp);
     }
     MemAddr.disp(resolve_operand_gpr(func, base)!, disp)
 }
@@ -271,11 +275,12 @@ fn edit_stack_addr(
     id: u32,
     reg_class: RegClass,
     depth: i32,
+    .omit_fp: bool = false,
 ) -> !X86CodegenErr MemAddr where use std.mem.alloc_binding as { A = FA, alloc = fa } {
     let slot? = func.spill_slots.get(id.as(usize)) else { return error X86CodegenErr.InvalidMachOperand; }
     let size = if slot.size_bytes == 0u32 { 8u32 } else { slot.size_bytes }
     return error X86CodegenErr.InvalidMachOperand while size < reg_class.byte_size();
-    frame_addr(slot.rbp_offset, depth)
+    frame_addr(slot.rbp_offset, depth, .omit_fp = omit_fp)
 }
 
 fn try_emit_phys_move(
@@ -347,7 +352,7 @@ where
                     let gpr? = preg_to_gpr(reg) else { return error X86CodegenErr.InvalidMachOperand; }
                     code.try_mov_ri32(gpr, value)!;
                 } else if dst_slot_opt is si? do {
-                    let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*)!;
+                    let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*, .omit_fp = code.omit_fp.*)!;
                     code.try_mov_ri32(Gpr64.r11, value)!;
                     code.try_mov_mr64(addr, Gpr64.r11)!;
                 }
@@ -358,7 +363,7 @@ where
                     let gpr? = preg_to_gpr(reg) else { return error X86CodegenErr.InvalidMachOperand; }
                     code.try_mov_ri64(gpr, value)!;
                 } else if dst_slot_opt is si? do {
-                    let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*)!;
+                    let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*, .omit_fp = code.omit_fp.*)!;
                     code.try_mov_ri64(Gpr64.r11, value)!;
                     code.try_mov_mr64(addr, Gpr64.r11)!;
                 }
@@ -367,13 +372,13 @@ where
                 return error X86CodegenErr.InvalidMachOperand while reg_class != .gpr64;
                 if dst_reg_opt is reg? do {
                     let gpr? = preg_to_gpr(reg) else { return error X86CodegenErr.InvalidMachOperand; }
-                    code.try_lea(gpr, resolve_disp_addr(func, base, disp, .depth = code.fixed_frame_depth.*)!)!;
+                    code.try_lea(gpr, resolve_disp_addr(func, base, disp, .depth = code.fixed_frame_depth.*, .omit_fp = code.omit_fp.*)!)!;
                 } else if dst_slot_opt is si? do {
-                    let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*)!;
+                    let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*, .omit_fp = code.omit_fp.*)!;
                     code
                         .try_lea(
                             Gpr64.r11,
-                            resolve_disp_addr(func, base, disp, .depth = code.fixed_frame_depth.*)!,
+                            resolve_disp_addr(func, base, disp, .depth = code.fixed_frame_depth.*, .omit_fp = code.omit_fp.*)!,
                         )!;
                     code.try_mov_mr64(addr, Gpr64.r11)!;
                 }
@@ -388,7 +393,7 @@ where
                     }
                     code.try_vpxorq_zzz(dz, dz, dz, WriteMask.none)!;
                     if dst_slot_opt is si? do {
-                        let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*)!;
+                        let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*, .omit_fp = code.omit_fp.*)!;
                         code.try_vmovdqu8_mz(addr, dz, MergeOnlyMask.none)!;
                     }
                 } else {
@@ -404,7 +409,7 @@ where
                         code.try_sse_p66_xx(0xEFu8, dx, dx)!;
                     }
                     if dst_slot_opt is si? do {
-                        let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*)!;
+                        let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*, .omit_fp = code.omit_fp.*)!;
                         if reg_class == .vec128 {
                             if use_vex {
                                 code.try_vmovdqu_mx(addr, dx)!;
@@ -426,7 +431,7 @@ where
                 }
                 code.try_vpternlogd_zzzi(dz, dz, dz, 0xFFu8, WriteMask.none)!;
                 if dst_slot_opt is si? do {
-                    let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*)!;
+                    let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*, .omit_fp = code.omit_fp.*)!;
                     code.try_vmovdqu8_mz(addr, dz, MergeOnlyMask.none)!;
                 }
             },
@@ -469,7 +474,7 @@ where
                 }
                 map_enc(code.try_vpbroadcast_z_rip_rel32(elem_bytes, dz, lbl))!;
                 if dst_slot_opt is si? do {
-                    let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*)!;
+                    let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*, .omit_fp = code.omit_fp.*)!;
                     code.try_vmovdqu8_mz(addr, dz, MergeOnlyMask.none)!;
                 }
             },
@@ -486,7 +491,7 @@ where
             return;
         }
         if dst.as_stack_slot() is si? do {
-            let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*)!;
+            let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*, .omit_fp = code.omit_fp.*)!;
             code.try_mov_mi(addr, MemImm.i64_sext32(literal.as(i32)))!;
             return;
         }
@@ -529,7 +534,7 @@ where
         if dst.as_stack_slot() is slot_i? do {
             return error X86CodegenErr.InvalidMachOperand while sp.bank_bits().as(usize)
                 != reg_class.bank_index();
-            let addr = edit_stack_addr(func, slot_i, reg_class, code.fixed_frame_depth.*)!;
+            let addr = edit_stack_addr(func, slot_i, reg_class, code.fixed_frame_depth.*, .omit_fp = code.omit_fp.*)!;
             if preg_to_gpr(sp) is sg? do {
                 if reg_class == .gpr32 {
                     code.try_mov_mr32(addr, sg)!;
@@ -564,7 +569,7 @@ where
         }
     }
     if src.as_stack_slot() is slot_i? do {
-        let addr = edit_stack_addr(func, slot_i, reg_class, code.fixed_frame_depth.*)!;
+        let addr = edit_stack_addr(func, slot_i, reg_class, code.fixed_frame_depth.*, .omit_fp = code.omit_fp.*)!;
         if dst.as_reg() is dp? do {
             return error X86CodegenErr.InvalidMachOperand while dp.bank_bits().as(usize)
                 != reg_class.bank_index();
@@ -601,7 +606,7 @@ where
             return error X86CodegenErr.InvalidMachOperand;
         }
         if dst.as_stack_slot() is dst_slot? do {
-            let to = edit_stack_addr(func, dst_slot, reg_class, code.fixed_frame_depth.*)!;
+            let to = edit_stack_addr(func, dst_slot, reg_class, code.fixed_frame_depth.*, .omit_fp = code.omit_fp.*)!;
             when {
                 reg_class == .gpr32 => {
                     code.try_mov_rm32(Gpr64.r11, addr)!;
@@ -648,6 +653,20 @@ where use std.mem.alloc_binding
 {
     if emit_vzeroupper {
         code.try_vzeroupper()!;
+    }
+    if code.omit_fp.* {
+        if has_frame {
+            let saved_bytes = (saved_regs.len() * 8usize).as(i32);
+            let sub_imm = code.fixed_frame_depth.* - saved_bytes;
+            if sub_imm > 0i32 {
+                code.try_add_ri32(Gpr64.rsp, sub_imm)!;
+            }
+        }
+        for step in 0usize..saved_regs.len() {
+            let idx = saved_regs.len() - 1usize - step;
+            code.try_pop_r(saved_regs[idx].*)!;
+        }
+        return;
     }
     if has_frame {
         let saved_bytes = (saved_regs.len() * 8usize).as(i32);
@@ -767,7 +786,7 @@ where
         },
         .mov_rm64 or .mov_rm32 or .movzx_r64_m8 or .movzx_r64_m16 => {
             let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
-            let addr = resolve_disp_addr(func, ops[1usize].*, disp, .depth = code.fixed_frame_depth.*)!;
+            let addr = resolve_disp_addr(func, ops[1usize].*, disp, .depth = code.fixed_frame_depth.*, .omit_fp = code.omit_fp.*)!;
             if ops[0usize].*.reg_class == RegClass.vec128 {
                 let xmm = resolve_operand_ymm(func, ops[0usize].*)!.as_xmm();
                 if use_vex {
@@ -842,7 +861,7 @@ where
                     func,
                     ops[0usize].*,
                     ops[2usize].*.payload'bitvec.as(i32),
-                    .depth = code.fixed_frame_depth.*,
+                    .depth = code.fixed_frame_depth.*, .omit_fp = code.omit_fp.*,
                 )!
             }
             code.try_mov_mi(addr, mem_imm)!;
@@ -850,7 +869,7 @@ where
         },
         .mov_mr64 or .mov_mr32 or .mov_mr16 or .mov_mr8 => {
             let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
-            let addr = resolve_disp_addr(func, ops[0usize].*, disp, .depth = code.fixed_frame_depth.*)!;
+            let addr = resolve_disp_addr(func, ops[0usize].*, disp, .depth = code.fixed_frame_depth.*, .omit_fp = code.omit_fp.*)!;
             if ops[1usize].*.reg_class == RegClass.vec128 {
                 return error X86CodegenErr.InvalidMachOperand while op != .mov_mr32 and op != .mov_mr64;
                 let xmm = resolve_operand_ymm(func, ops[1usize].*)!.as_xmm();
@@ -914,7 +933,7 @@ where
         or .osdc_drop_anchor => {
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
-            let addr = resolve_disp_addr(func, ops[1usize].*, disp, .depth = code.fixed_frame_depth.*)!;
+            let addr = resolve_disp_addr(func, ops[1usize].*, disp, .depth = code.fixed_frame_depth.*, .omit_fp = code.omit_fp.*)!;
             if op == .lea_disp32 {
                 code.try_lea32(dst, addr)!;
             } else {
@@ -1686,7 +1705,7 @@ where
         .vmovdqu_ym or .vmovdqa_ym or .vmovdqu_xm or .vmovdqa_xm => {
             let dst = resolve_operand_ymm(func, ops[0usize].*)!;
             let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
-            let addr = resolve_disp_addr(func, ops[1usize].*, disp, .depth = code.fixed_frame_depth.*)!;
+            let addr = resolve_disp_addr(func, ops[1usize].*, disp, .depth = code.fixed_frame_depth.*, .omit_fp = code.omit_fp.*)!;
             if not use_vex {
                 op match {
                     .vmovdqu_xm => code.try_movdqu_xm(dst.as_xmm(), addr)!,
@@ -1732,7 +1751,7 @@ where
         .vmovdqu_my or .vmovdqa_my or .vmovdqu_mx or .vmovdqa_mx => {
             let src = resolve_operand_ymm(func, ops[1usize].*)!;
             let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
-            let addr = resolve_disp_addr(func, ops[0usize].*, disp, .depth = code.fixed_frame_depth.*)!;
+            let addr = resolve_disp_addr(func, ops[0usize].*, disp, .depth = code.fixed_frame_depth.*, .omit_fp = code.omit_fp.*)!;
             if not use_vex {
                 op match {
                     .vmovdqu_mx => code.try_movdqu_mx(addr, src.as_xmm())!,
@@ -2452,7 +2471,7 @@ where
         .vmovdqu8_zm or .vmovdqa64_zm => {
             let dst = resolve_operand_zmm(func, ops[0usize].*)!;
             let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
-            let addr = resolve_disp_addr(func, ops[1usize].*, disp, .depth = code.fixed_frame_depth.*)!;
+            let addr = resolve_disp_addr(func, ops[1usize].*, disp, .depth = code.fixed_frame_depth.*, .omit_fp = code.omit_fp.*)!;
             if op == .vmovdqa64_zm {
                 code.try_vmovdqa64_zm(dst, addr, WriteMask.none)!;
             } else {
@@ -2480,7 +2499,7 @@ where
         .vmovdqu8_mz or .vmovdqa64_mz => {
             let src = resolve_operand_zmm(func, ops[1usize].*)!;
             let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
-            let addr = resolve_disp_addr(func, ops[0usize].*, disp, .depth = code.fixed_frame_depth.*)!;
+            let addr = resolve_disp_addr(func, ops[0usize].*, disp, .depth = code.fixed_frame_depth.*, .omit_fp = code.omit_fp.*)!;
             if op == .vmovdqa64_mz {
                 code.try_vmovdqa64_mz(addr, src, MergeOnlyMask.none)!;
             } else {
@@ -3215,6 +3234,12 @@ where
             let addr = if code.realigned_frame.* {
                 code.try_mov_rm64(dst, MemAddr.disp(Gpr64.rbp, 16i32))!;
                 MemAddr.disp(dst, 16i32 + arg_idx * 8i32)
+            } else if code.omit_fp.* {
+                if has_frame {
+                    MemAddr.disp(Gpr64.rsp, code.fixed_frame_depth.* + 8i32 + arg_idx * 8i32)
+                } else {
+                    MemAddr.disp(Gpr64.rsp, 8i32 + arg_idx * 8i32)
+                }
             } else if has_frame {
                 MemAddr.disp(Gpr64.rbp, 16i32 + arg_idx * 8i32)
             } else {

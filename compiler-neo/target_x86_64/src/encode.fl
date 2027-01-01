@@ -68,8 +68,10 @@ where use std.mem.alloc_params
     avx: bool = false,
     avx512f: bool = false,
 
-    -- Set by post-RA emission only for a body with invariant RBP - RSP.
+    -- Set by post-RA emission only for a body with invariant RBP - RSP
+    -- (or invariant entry-RSP - RSP when `omit_fp` is true).
     fixed_frame_depth: i32 = 0i32,
+    omit_fp: bool = false,
 
     impl use encode_mov.mov;
     impl use encode_alu.alu;
@@ -148,6 +150,7 @@ where use std.mem.alloc_binding
             ),
     {
         self.fixed_frame_depth.* = 0i32;
+        self.omit_fp.* = false;
         self.realigned_frame.* = false;
         self.bytes.clear();
         self.fixups.clear();
@@ -156,6 +159,20 @@ where use std.mem.alloc_binding
     pub fn len(*self) -> usize = self.bytes.len();
 
     pub fn is_empty(*self) -> bool = self.bytes.is_empty();
+
+    pub fn frame_addr(*self, off: i32) -> MemAddr {
+        let depth = self.fixed_frame_depth.*;
+        if self.omit_fp.* {
+            return MemAddr.disp(Gpr64.rsp, off + depth);
+        }
+        if off < -128i32 and depth > 0i32 {
+            let delta = off + depth;
+            if delta >= 0i32 and delta <= 127i32 {
+                return MemAddr.disp(Gpr64.rsp, delta);
+            }
+        }
+        MemAddr.disp(Gpr64.rbp, off)
+    }
 
     -- Crate-private access to in-progress bytes (used by relaxation/prologue rotation/Display);
     -- external consumers must call `finish(self) -> !X86EncodeErr ResolvedCode` to obtain bytes.

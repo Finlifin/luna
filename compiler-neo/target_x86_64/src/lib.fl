@@ -32,7 +32,13 @@ pub use abi.{
 }
 pub use branch_threading.try_thread_boolean_joins;
 pub use crocus_rules.{BUILTIN_CROCUS_RULE_COUNT, CrocusRule, builtin_crocus_rules, count_enabled_rules}
-pub use emit_mach.{EmitMachConfig, EmitMachOutput, emit_mach_func_x86, try_emit_mach_func_x86}
+pub use emit_mach.{
+    EmitMachConfig,
+    EmitMachOutput,
+    can_omit_frame_pointer_x86,
+    emit_mach_func_x86,
+    try_emit_mach_func_x86,
+}
 pub use encode.{CodeBuffer, CodeBufferDisplay, ResolvedCode}
 pub use errors.{X86CodegenErr, X86EncodeErr}
 pub use fixup.{

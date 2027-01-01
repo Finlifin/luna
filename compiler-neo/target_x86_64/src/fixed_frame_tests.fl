@@ -310,3 +310,59 @@ test realigned_frame_loads_the_first_stack_argument_from_the_original_frame {
         ].as_slice()
     );
 }
+
+test omit_fp_allocates_rbp_and_addresses_slots_via_rsp {
+    var f = MachFunc.new(SymId.empty);
+    let entry = f.add_block().unwrap();
+    let slot =
+        f
+            .add_spill_slot(
+                SpillSlotDesc {
+                    size_bytes: 8u32,
+                    align_bytes: 8u32,
+                    kind: .local_var,
+                }
+            )
+            .unwrap();
+    let v_rbp = f.new_vreg(.gpr64).unwrap();
+    let v_arg = f.new_vreg(.gpr64).unwrap();
+    f.assign_vreg(v_rbp, PhysLoc.from_reg(PReg.gp(5u8).unwrap())).unwrap();
+    f.assign_vreg(v_arg, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
+
+    var store_f = MachInstFlags.empty();
+    store_f.has_mem_write = true;
+    var term_f = MachInstFlags.empty();
+    term_f.is_terminator = true;
+
+    let i0 = f.push_inst(X86MachOp.mov_ri32.code(), [MachOperand.def_reg(v_rbp, .gpr64), MachOperand.imm_i32(42i32)].as_slice()).unwrap();
+    let i1 = f.push_inst(X86MachOp.mov_mr64.code(), [MachOperand.slot_ref(slot, .gpr64), MachOperand.use_reg(v_rbp, .gpr64)].as_slice(), .flags = store_f).unwrap();
+    let i2 = f.push_inst(X86MachOp.load_stack_arg.code(), [MachOperand.def_reg(v_arg, .gpr64), MachOperand.imm_i32(0i32)].as_slice()).unwrap();
+    let i3 = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term_f).unwrap();
+    let regs = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    f.set_block_contents(entry, [i0, i1, i2, i3].as_slice(), regs, blocks, blocks, regs).unwrap();
+
+    std.panic.assert(can_omit_frame_pointer_x86(f.ref));
+    let target = RegTargetConfig.x86_64_flurry_fast().with_allocable_rbp();
+    let out =
+        emit_mach_func_x86(
+            f.ref,
+            EmitMachConfig {
+                key: make_test_cgu_key(),
+                hydrate_group: HydrateGroupId.primary,
+                target: target,
+                features: IsaFeatureMask.x86_64_v3(),
+            }
+        )
+            .unwrap();
+    -- Saved rbp (8B) + local slot (8B) = 16B -> aligned_below_rbp = 24B (sub rsp, 16).
+    -- Prologue: `push rbp` (0x55), `sub rsp, 16` (48 83 EC 10) — NO `mov rbp, rsp`!
+    let .native_sections { sections, ... } = out.product.payload.ref else {
+        std.panic.panic("expected native code");
+    }
+    let bytes = sections[0usize].bytes.as_slice();
+    assert_bytes_eq(bytes.slice(0usize, 5usize).unwrap(), [0x55u8, 0x48u8, 0x83u8, 0xECu8, 0x10u8].as_slice());
+    -- Epilogue ends with: `add rsp, 16` (48 83 C4 10), `pop rbp` (5D), `ret` (C3).
+    let n = bytes.len();
+    assert_bytes_eq(bytes.slice(n - 6usize, n).unwrap(), [0x48u8, 0x83u8, 0xC4u8, 0x10u8, 0x5Du8, 0xC3u8].as_slice());
+}

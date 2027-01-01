@@ -60,6 +60,7 @@ use luna_target_wasm.{WasmFunction, WasmLowerConfig, lower_wasm_program}
 use luna_target_x86_64.{
     CallingConv,
     EmitMachConfig,
+    can_omit_frame_pointer_x86,
     IselConfig,
     TpdeConfig,
     compile_flow_tpde,
@@ -269,7 +270,12 @@ fn compile_flow_to_allocated_mach_x86(
         },
     }
 
-    let reg_target = x86_reg_target_for(cc, x86_feats);
+    let base_target = x86_reg_target_for(cc, x86_feats);
+    let reg_target = if can_omit_frame_pointer_x86(mfunc.ref) {
+        base_target.with_allocable_rbp()
+    } else {
+        base_target
+    }
 
     -- Pre-RA SSA copy propagation + trivial block-param cleanup + DCE + CC '22 DDG scheduling.
     let _cprop = propagate_ssa_mach_copies(mfunc.ref)! {
@@ -514,7 +520,12 @@ fn emit_user_x86(
         .fc = fc,
         .int128_import_idx = int128_idx,
     )!;
-    let reg_target = x86_reg_target_for(cc, x86_feats);
+    let base_target = x86_reg_target_for(cc, x86_feats);
+    let reg_target = if can_omit_frame_pointer_x86(mfunc.ref) {
+        base_target.with_allocable_rbp()
+    } else {
+        base_target
+    }
     let ecfg = EmitMachConfig {
         key: item.atom_key.*,
         hydrate_group: item.plan.hydrate_group.*,
@@ -699,7 +710,12 @@ fn compile_x86_synth_unit(
             return error codegen.failure(fc, decl, "synth isel", dmsg.as_str());
         },
     }
-    let reg_target = x86_reg_target_for(cc, x86_feats);
+    let base_target = x86_reg_target_for(cc, x86_feats);
+    let reg_target = if can_omit_frame_pointer_x86(mfunc.ref) {
+        base_target.with_allocable_rbp()
+    } else {
+        base_target
+    }
     let _cprop = propagate_ssa_mach_copies(mfunc.ref)! {
         _ => return error codegen.failure(fc, decl, "synth copy_prop", sname),
     }

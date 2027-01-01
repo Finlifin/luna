@@ -763,6 +763,23 @@ where
             aligned_below_rbp = fixed - policy.frame_record_bytes;
             sub_imm_bytes = raw_total;
         }
+    } else if target.rbp_is_allocable() and not realigned {
+        -- Frame-pointer-omitted SysV AMD64 (13 allocable GPRs including callee-saved RBP):
+        -- entry rsp % 16 == 8; no `push rbp`, so total frame depth below entry rsp
+        -- (`saved_bytes + sub_imm_bytes`) must be 8 mod 16 when `has_frame` is true
+        -- (`rsp % 16 == 0` at every call site), and 0 for frameless leaves.
+        let has_frame = cursor > 0u32 or has_calls;
+        if has_frame {
+            let min_depth = if cursor == 0u32 { 8u32 } else { cursor }
+            let aligned_plus_8 = extend_frame(min_depth, 8u32, policy.stack_align_bytes)!;
+            aligned_below_rbp = aligned_plus_8 - 8u32;
+            sub_imm_bytes = if aligned_below_rbp > callee_save_bytes {
+                aligned_below_rbp - callee_save_bytes
+            } else {
+                0u32
+            }
+            raw_total = aligned_below_rbp;
+        }
     } else {
         -- SysV AMD64 16B stack alignment (entry rsp % 16 == 8; push rbp makes rbp % 16 == 0).
         -- Align depth below rbp to 16B so `(callee_save_bytes + sub_imm_bytes) % 16 == 0` -> `rsp % 16 == 0`

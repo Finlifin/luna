@@ -236,7 +236,7 @@ fn try_emit_folded_reload(
     code: *CodeBuffer<.A = A, .allocator = alloc>,
     folded: FoldedReload,
 ) -> !AllocErr void where use std.mem.alloc_binding {
-    let addr = MemAddr.disp(Gpr64.rbp, folded.rbp_off);
+    let addr = code.frame_addr(folded.rbp_off);
     folded.op match {
         .mov_rr64 => code.try_mov_rm64(folded.dst, addr)!,
         .mov_rr32 => code.try_mov_rm32(folded.dst, addr)!,

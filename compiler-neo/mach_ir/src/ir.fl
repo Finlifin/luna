@@ -378,6 +378,28 @@ impl RegTargetConfig {
 
     pub pure fn x86_64_flurry_fast_avx512() -> Self = Self.x86_64_sysv_avx512();
 
+    -- Enable `rbp` (bit 5) as a 13th allocable callee-saved GPR for fixed-frame
+    -- x86-64 functions that omit the frame pointer.
+    pub pure fn with_allocable_rbp(self) -> Self {
+        Self {
+            gpr_allocable_mask: builtin.math.bit_or(self.gpr_allocable_mask, 0x0020u32),
+            gpr_callee_saved_mask: builtin.math.bit_or(self.gpr_callee_saved_mask, 0x0020u32),
+            gpr_caller_saved_mask: self.gpr_caller_saved_mask,
+            vec_allocable_mask: self.vec_allocable_mask,
+            vec_callee_saved_mask: self.vec_callee_saved_mask,
+            vec_caller_saved_mask: self.vec_caller_saved_mask,
+            gpr_scratch: self.gpr_scratch,
+            gpr_scratch2: self.gpr_scratch2,
+            vec_scratch: self.vec_scratch,
+            vec_scratch2: self.vec_scratch2,
+            issue_width: self.issue_width,
+            arch: self.arch,
+        }
+    }
+
+    pub pure fn rbp_is_allocable(self) -> bool =
+        self.arch == .x86_64 and builtin.math.bit_and(self.gpr_allocable_mask, 0x0020u32) != 0u32;
+
     -- True when an x86-64 target exposes the AVX-512 upper vector bank (ZMM16..ZMM31).
     pub pure fn has_avx512_zmm32(self) -> bool {
         return false while self.arch != .x86_64;

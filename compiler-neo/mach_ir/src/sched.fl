@@ -1260,7 +1260,7 @@ where
         lats.push(desc_of(op).latency.as(u16));
     }
 
-    if block_has_edits(func, block) or is_trivially_ordered_block(func, insts) {
+    if is_trivially_ordered_block(func, insts) {
         return build_baseline_post_ra_result(
             func,
             insts,
@@ -1456,7 +1456,7 @@ where
         lats.push(d.latency);
     }
 
-    if block_has_edits(func, block) or is_trivially_ordered_block(func, insts) {
+    if is_trivially_ordered_block(func, insts) {
         return build_baseline_post_ra_result(
             func,
             insts,
@@ -1623,10 +1623,38 @@ where
     outcomes func.mutate_outcomes(alloc) and read(res),
 {
     if func.blocks.get(block.index()) is blk? do {
-        if not block_has_edits(func, block) {
-            let slice = blk.insts;
-            let n = res.order.len();
-            if n == slice.len_usize() {
+        let slice = blk.insts;
+        let n = res.order.len();
+        if n == slice.len_usize() {
+            var changed = false;
+            for i in 0usize..n {
+                if func.block_insts.get(slice.start_usize() + i).unwrap() != res.order.get(i).unwrap() {
+                    changed = true;
+                    break;
+                }
+            }
+            if changed {
+                if block_has_edits(func, block) {
+                    var old_to_new = Vec<u32>.with_capacity(n);
+                    for old_i in 0usize..n {
+                        let old_id = func.block_insts.get(slice.start_usize() + old_i).unwrap();
+                        var mapped = old_i.as(u32);
+                        for new_i in 0usize..n {
+                            if res.order.get(new_i).unwrap() == old_id {
+                                mapped = new_i.as(u32);
+                                break;
+                            }
+                        }
+                        old_to_new.push(mapped);
+                    }
+                    for ei in 0usize..func.edits.len() {
+                        var ed = func.edits.get(ei).unwrap();
+                        if ed.block == block and ed.pos_in_block.as(usize) < n {
+                            ed.pos_in_block = old_to_new.get(ed.pos_in_block.as(usize)).unwrap();
+                            func.edits.set(ei, ed);
+                        }
+                    }
+                }
                 for i in 0usize..n {
                     func.block_insts.set(slice.start_usize() + i, res.order.get(i).unwrap());
                 }

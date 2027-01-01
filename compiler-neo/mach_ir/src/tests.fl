@@ -6886,3 +6886,98 @@ test post_ra_dead_overwritten_spill_store_elision {
         std.panic.assert(not (ed.pos_in_block == 1u32 and ed.dst == s_loc));
     }
 }
+
+test allocable_rbp_grants_13_gprs_and_16b_aligned_omit_fp_frame {
+    let target = RegTargetConfig.x86_64_flurry_fast().with_allocable_rbp();
+    std.panic.assert(target.rbp_is_allocable());
+    std.panic.assert_eq(target.allocable_count(0usize), 13usize);
+
+    let sym = SymId.new(903u32).unwrap();
+    var f = MachFunc.new(sym);
+    let b0 = f.add_block().unwrap();
+    var vs = Vec<VReg>.new();
+    var insts = Vec<MachInstId>.new();
+    for _ in 0usize..13usize {
+        let v = f.new_vreg(.gpr64).unwrap();
+        vs.push(v);
+        insts.push(f.push_inst(1u16, [MachOperand.def_reg(v, .gpr64)].as_slice()).unwrap());
+    }
+    var use_ops = Vec<MachOperand>.new();
+    for i in 0usize..13usize {
+        use_ops.push(MachOperand.use_reg(vs.get(i).unwrap(), .gpr64));
+    }
+    var ret_f = MachInstFlags.empty();
+    ret_f.is_terminator = true;
+    insts.push(f.push_inst(8u16, use_ops.as_slice(), .flags = ret_f).unwrap());
+    f
+        .set_block_contents(
+            b0,
+            insts.as_slice(),
+            Slice<VReg>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+
+    let res = allocate_chordal(f.ref, target).unwrap();
+    std.panic.assert_eq(res.spilled_vregs, 0u32);
+    verify_allocation(f.ref, target).unwrap();
+
+    var saw_rbp = false;
+    for i in 0usize..13usize {
+        if f.assigned_loc(vs.get(i).unwrap()) == PhysLoc.from_reg(PReg.gp(5u8).unwrap()) {
+            saw_rbp = true;
+        }
+    }
+    std.panic.assert(saw_rbp);
+
+    let layout = compute_frame_layout(f.ref, target).unwrap();
+    -- 6 callee-saved GPRs (rbx, rbp, r12..r15) = 48B -> aligned_below_rbp = 56B (56 % 16 == 8 -> rsp % 16 == 0).
+    std.panic.assert_eq(layout.aligned_below_rbp % 16u32, 8u32);
+    std.panic.assert_eq(layout.total_frame_bytes, layout.aligned_below_rbp);
+}
+
+test post_ra_sched_reorders_block_with_edits_and_remaps_positions {
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let sym = SymId.new(904u32).unwrap();
+    var f = MachFunc.new(sym);
+    let b0 = f.add_block().unwrap();
+    let rax = PReg.gp(0u8).unwrap();
+    let rcx = PReg.gp(1u8).unwrap();
+    let rdx = PReg.gp(2u8).unwrap();
+    let s0 = f.add_spill_slot(SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: .spill }).unwrap();
+    let s_loc = PhysLoc.from_stack(s0.raw_u32()).unwrap();
+
+    let v0 = f.new_vreg(.gpr64).unwrap();
+    let v1 = f.new_vreg(.gpr64).unwrap();
+    let v2 = f.new_vreg(.gpr64).unwrap();
+    f.assign_vreg(v0, PhysLoc.from_reg(rax)).unwrap();
+    f.assign_vreg(v1, PhysLoc.from_reg(rcx)).unwrap();
+    f.assign_vreg(v2, PhysLoc.from_reg(rdx)).unwrap();
+
+    var load_f = MachInstFlags.empty();
+    load_f.has_mem_read = true;
+    var ret_f = MachInstFlags.empty();
+    ret_f.is_terminator = true;
+
+    -- i0: 4-cycle load -> rax; i1: 1-cycle alu using rax -> rcx;
+    -- i2: independent 1-cycle alu -> rdx (with spill edit rdx -> s0).
+    -- Post-RA sched should hoist i2 between i0 and i1 to hide load latency and remap its edit pos from 2 -> 1!
+    let i0 = f.push_inst(4u16, [MachOperand.def_reg(v0, .gpr64)].as_slice(), .flags = load_f).unwrap();
+    let i1 = f.push_inst(1u16, [MachOperand.def_reg(v1, .gpr64), MachOperand.use_reg(v0, .gpr64)].as_slice()).unwrap();
+    let i2 = f.push_inst(1u16, [MachOperand.def_reg(v2, .gpr64)].as_slice()).unwrap();
+    let i3 = f.push_inst(8u16, [MachOperand.use_reg(v1, .gpr64), MachOperand.use_reg(v2, .gpr64)].as_slice(), .flags = ret_f).unwrap();
+    f.set_block_contents(b0, [i0, i1, i2, i3].as_slice(), Slice<VReg>.empty(), Slice<MachBlockId>.empty(), Slice<MachBlockId>.empty(), Slice<VReg>.empty()).unwrap();
+    f.ssa_valid = false;
+    f.try_record_edit(EditMove { block: b0, pos_in_block: 2u32, before_inst: false, src: PhysLoc.from_reg(rdx), dst: s_loc, reg_class: .gpr64 }).unwrap();
+
+    let post = schedule_post_ra(f.ref, b0, .zen4_5, test_sched_desc, target).unwrap();
+    std.panic.assert_eq(post.order.get(0usize).unwrap(), i0);
+    std.panic.assert_eq(post.order.get(1usize).unwrap(), i2);
+    std.panic.assert_eq(post.order.get(2usize).unwrap(), i1);
+    std.panic.assert_eq(post.order.get(3usize).unwrap(), i3);
+    apply_post_ra_schedule(f.ref, b0, post.ref);
+    std.panic.assert_eq(f.edits.get(0usize).unwrap().pos_in_block, 1u32);
+    verify_allocation(f.ref, target).unwrap();
+}
