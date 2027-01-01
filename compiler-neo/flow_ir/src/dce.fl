@@ -3050,6 +3050,85 @@ where use std.mem.alloc_binding
     any_changed
 }
 
+-- Eliminate wide `mem_store(dst, src, width > 8)` copies whose source `src` is a
+-- private non-escaping `stack_slot` that is NEVER written anywhere in the graph
+-- (e.g. `MaybeUninit.uninit()` default-slot copies before field-by-field init).
+fn try_eliminate_uninit_slot_copies_round(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    report: *DceReport,
+) -> ![AllocErr, FlowErr] bool
+where use std.mem.alloc_binding
+{
+    let n = graph.node_count();
+    let n_regs = graph.region_count();
+    var slot_disqualified = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        slot_disqualified.try_push(false)!;
+    }
+    for ri in 0usize..n_regs {
+        let row = graph.region_row(FlowRegionId.from_index(ri).unwrap()).unwrap();
+        for j in row.results.start_usize()..row.results.end_usize() {
+            let v? = FlowValId.new(graph.extra_word(j).unwrap()) else { continue; }
+            if v.is_node_out() and v.slot_index() < n {
+                slot_disqualified.set(v.slot_index(), true);
+            }
+        }
+    }
+    for i in 0usize..n {
+        let nid = FlowNodeId.from_index(i).unwrap();
+        let hot = graph.hot_row(nid).unwrap();
+        continue while hot.flags.is_dead or not hot.flags.is_packet;
+        let pkt = graph.decode_packet(nid).ok_or(FlowErr.MalformedPacket)!;
+        for k in 0usize..pkt.val_in.len_usize() {
+            let v = graph.packet_val_in(pkt, k).unwrap();
+            continue while not v.is_node_out() or v.slot_index() >= n;
+            let s_idx = v.slot_index();
+            let shot = graph.hot_row(FlowNodeId.from_index(s_idx).unwrap()).unwrap();
+            continue while shot.op != .stack_slot or shot.flags.is_packet;
+            -- Only a non-volatile wide `mem_store` reading `src` at `k == 1` (`width > 8`) is allowed.
+            let is_wide_src_copy =
+                k == 1usize
+                    and not hot.flags.is_volatile
+                    and hot.op == .mem_store
+                    and pkt.val_in.len_usize() == 2usize
+                    and pkt.aux.len_usize() == 2usize
+                    and graph.packet_aux(pkt, 1usize).unwrap_or(0u32) > 8u32;
+            if not is_wide_src_copy {
+                slot_disqualified.set(s_idx, true);
+            }
+        }
+    }
+    var changed = false;
+    for i in 0usize..n {
+        let nid = FlowNodeId.from_index(i).unwrap();
+        var hot = graph.hot_row(nid).unwrap();
+        continue while hot.flags.is_dead
+            or hot.flags.is_volatile
+            or not hot.flags.is_packet
+            or hot.op != .mem_store;
+        let pkt = graph.decode_packet(nid).ok_or(FlowErr.MalformedPacket)!;
+        continue while pkt.val_in.len_usize() != 2usize
+            or pkt.aux.len_usize() != 2usize
+            or graph.packet_aux(pkt, 1usize).unwrap_or(0u32) <= 8u32;
+        let src = graph.packet_val_in(pkt, 1usize).unwrap();
+        continue while not src.is_node_out() or src.slot_index() >= n;
+        let s_idx = src.slot_index();
+        continue while slot_disqualified[s_idx].*;
+        let snid = FlowNodeId.from_index(s_idx).unwrap();
+        let shot = graph.hot_row(snid).unwrap();
+        continue while shot.flags.is_dead
+            or shot.flags.is_volatile
+            or shot.op != .stack_slot
+            or shot.flags.is_packet
+            or not graph.env_of(snid).unwrap().is_empty();
+        hot.flags.is_dead = true;
+        graph.try_update_hot_row(nid, hot)!;
+        report.dead_stores_eliminated.* += 1u32;
+        changed = true;
+    }
+    changed
+}
+
 fn try_eliminate_dead_flow_nodes_body(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     cfg: DceConfig,
@@ -3072,6 +3151,10 @@ where use std.mem.alloc_binding
         if cfg.enable_dse {
             let dse_changed = try_eliminate_dead_stores_round(graph, report.ref)!;
             if dse_changed {
+                changed = true;
+            }
+            let uninit_changed = try_eliminate_uninit_slot_copies_round(graph, report.ref)!;
+            if uninit_changed {
                 changed = true;
             }
         }
