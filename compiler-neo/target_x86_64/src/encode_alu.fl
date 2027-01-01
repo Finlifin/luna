@@ -1121,30 +1121,30 @@ where use std.mem.alloc_binding
         outcomes self.emit_fixup_outcomes(alloc),
     {
         let cc = if is_signed { CondCode.o } else { CondCode.b }
-        if is_sub and dst == rhs and dst != lhs and lhs == Gpr64.r11 {
-            -- `lhs` occupies scratch `r11` and `dst` aliases `rhs`: subtract directly
-            -- into `r11`, branch on the fused `sub + jcc`, then move result to `dst`.
+        if is_sub and dst == rhs and dst != lhs and (lhs == Gpr64.r11 or (dst == Gpr64.r11 and lhs == Gpr64.r10)) {
+            -- `lhs` occupies a scratch register (`r11`, or `r10` when `dst == rhs == r11`):
+            -- subtract directly into `lhs`, branch on the fused `sub + jcc`, then move result to `dst`.
             bits match {
-                8u32 => self.try_sub_rr8(Gpr64.r11, dst)!,
-                16u32 => self.try_sub_rr16(Gpr64.r11, dst)!,
-                32u32 => self.try_sub_rr32(Gpr64.r11, dst)!,
-                _ => self.try_sub_rr64(Gpr64.r11, dst)!,
+                8u32 => self.try_sub_rr8(lhs, dst)!,
+                16u32 => self.try_sub_rr16(lhs, dst)!,
+                32u32 => self.try_sub_rr32(lhs, dst)!,
+                _ => self.try_sub_rr64(lhs, dst)!,
             }
             self.try_jcc_label(cc, trap_lbl)!;
             if bits == 8u32 {
                 if is_signed {
-                    self.try_movsx_r64_r8(dst, Gpr64.r11)!;
+                    self.try_movsx_r64_r8(dst, lhs)!;
                 } else {
-                    self.try_movzx_r64_r8(dst, Gpr64.r11)!;
+                    self.try_movzx_r64_r8(dst, lhs)!;
                 }
             } else if bits == 16u32 {
                 if is_signed {
-                    self.try_movsx_r64_r16(dst, Gpr64.r11)!;
+                    self.try_movsx_r64_r16(dst, lhs)!;
                 } else {
-                    self.try_movzx_r64_r16(dst, Gpr64.r11)!;
+                    self.try_movzx_r64_r16(dst, lhs)!;
                 }
             } else {
-                self.try_mov_rr64(dst, Gpr64.r11)!;
+                self.try_mov_rr64(dst, lhs)!;
             }
             return;
         }
@@ -1153,8 +1153,9 @@ where use std.mem.alloc_binding
                 -- Addition is commutative: `dst` already holds `rhs`, so add `lhs` directly.
                 (lhs, false)
             } else {
-                self.try_mov_rr64(Gpr64.r11, rhs)!;
-                (Gpr64.r11, true)
+                let tmp = if dst == Gpr64.r11 { Gpr64.r10 } else { Gpr64.r11 }
+                self.try_mov_rr64(tmp, rhs)!;
+                (tmp, true)
             }
         } else {
             (rhs, dst != lhs)
@@ -1223,6 +1224,70 @@ where use std.mem.alloc_binding
         if bits == 16u32 {
             self.try_movsx_r64_r16(dst, dst)!;
         }
+    }
+
+    -- Checked 64-bit unsigned multiply by constant power-of-two `2^k` (`k in 1..=63`).
+    -- Avoids fixed `rax`/`rdx` `mul` and constant materialization; scratches `r11` when `k >= 2`.
+    pub fn try_emit_checked_umul_pow2(
+        *self,
+        dst: Gpr64,
+        src: Gpr64,
+        shift: u32,
+        trap_lbl: LabelId,
+    ) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        if shift == 1u32 {
+            if dst != src {
+                self.try_mov_rr64(dst, src)!;
+            }
+            self.try_add_rr64(dst, dst)!;
+            self.try_jcc_label(CondCode.b, trap_lbl)!;
+            return;
+        }
+        let tmp = if src == Gpr64.r11 or dst == Gpr64.r11 { Gpr64.r10 } else { Gpr64.r11 }
+        self.try_mov_rr64(tmp, src)!;
+        self.try_shr_ri8(tmp, (64u32 - shift)'bitvec[0..6])!;
+        self.try_jcc_label(CondCode.ne, trap_lbl)!;
+        if dst != src {
+            self.try_mov_rr64(dst, src)!;
+        }
+        self.try_shl_ri8(dst, shift'bitvec[0..6])!;
+    }
+
+    -- Checked 32/64-bit `add`/`sub` with immediate operand (`add/sub dst, imm32; jcc trap`).
+    pub fn try_emit_checked_add_sub_ri(
+        *self,
+        dst: Gpr64,
+        lhs: Gpr64,
+        imm: i32,
+        bits: u32,
+        is_signed: bool,
+        is_sub: bool,
+        trap_lbl: LabelId,
+    ) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        let cc = if is_signed { CondCode.o } else { CondCode.b }
+        if dst != lhs {
+            self.try_mov_rr64(dst, lhs)!;
+        }
+        if is_sub {
+            if bits == 32u32 {
+                self.try_sub_ri32_w32(dst, imm)!;
+            } else {
+                self.try_sub_ri32(dst, imm)!;
+            }
+        } else {
+            if bits == 32u32 {
+                self.try_add_ri32_w32(dst, imm)!;
+            } else {
+                self.try_add_ri32(dst, imm)!;
+            }
+        }
+        self.try_jcc_label(cc, trap_lbl)!;
     }
 
     -- Fixed-`rax` checked multiply (unsigned 8/16/32/64 via `mul`, signed 8 via `imul r8`).

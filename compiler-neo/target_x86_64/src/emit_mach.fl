@@ -2195,7 +2195,10 @@ where use std.mem.alloc_binding as { A = FA, alloc = fa }
             .simd_swizzle_mem => {
                 gpr = builtin.math.bit_or(gpr, 0x0103u16); -- rax, rcx, r8
             },
-            .add_checked or .sub_checked or .imul_checked => {
+            .umul_pow2_checked or .sub_checked => {
+                gpr = builtin.math.bit_or(gpr, 0x0C00u16); -- r10, r11
+            },
+            .add_checked or .imul_checked => {
                 gpr = (gpr'bitvec or Gpr64.r11.bit_mask()).as(u16);
             },
             .mul_fixed_checked => {
@@ -3208,7 +3211,11 @@ where
                 ipra_mach.gpr_clobber_mask =
                     builtin.math.bit_or(ipra_mach.gpr_clobber_mask, Gpr64.r11.bit_mask().as(u16).as(u32));
             },
-            .add_checked or .sub_checked or .imul_checked or .int128_binop or .int128_neg => {
+            .umul_pow2_checked or .sub_checked => {
+                ipra_mach.gpr_clobber_mask =
+                    builtin.math.bit_or(ipra_mach.gpr_clobber_mask, 0x0C00u32);
+            },
+            .add_checked or .imul_checked or .int128_binop or .int128_neg => {
                 ipra_mach.gpr_clobber_mask =
                     builtin.math.bit_or(ipra_mach.gpr_clobber_mask, Gpr64.r11.bit_mask().as(u16).as(u32));
             },

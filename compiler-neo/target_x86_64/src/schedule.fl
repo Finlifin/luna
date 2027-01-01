@@ -70,14 +70,14 @@ pub pure fn x86_mach_op_llvm_inst(op: X86MachOp) -> ?Instruction {
         .lea_disp or .lea_sib or .lea_rip_sym or .osdc_drop_anchor => Instruction.lea64_r,
         .lea_disp32 or .lea_sib32 => Instruction.lea64_32r,
         .add_rr64 or .add_checked => Instruction.add64_rr,
-        .add_ri32 or .add_rsp_imm32 => Instruction.add64_ri32,
+        .add_ri32 or .add_rsp_imm32 or .add_checked_ri => Instruction.add64_ri32,
         .add_rr32 => Instruction.add32_rr,
         .add_ri32_w32 => Instruction.add32_ri,
         .sub_rr64 or .sub_checked => Instruction.sub64_rr,
-        .sub_ri32 or .sub_rsp_imm32 => Instruction.sub64_ri32,
+        .sub_ri32 or .sub_rsp_imm32 or .sub_checked_ri => Instruction.sub64_ri32,
         .sub_rr32 => Instruction.sub32_rr,
         .sub_ri32_w32 => Instruction.sub32_ri,
-        .imul_rr64 or .imul_checked => Instruction.imul64_rr,
+        .imul_rr64 or .imul_checked or .umul_pow2_checked => Instruction.imul64_rr,
         .imul_rri32 => Instruction.imul64_rri32,
         .imul_rr32 => Instruction.imul32_rr,
         .imul_rri32_w32 => Instruction.imul32_rri,
@@ -482,10 +482,15 @@ pub fn x86_post_ra_desc_for(model: Model, raw_op: u16) -> SchedInstDesc {
 
     -- Composite multi-instruction pseudo-ops: synthesize cost from LLVM component instructions.
     op match {
-        .add_checked or .sub_checked => {
+        .add_checked or .sub_checked or .add_checked_ri or .sub_checked_ri => {
             let alu = resolve_inst_desc(model, Instruction.add64_rr, SchedInstDesc.default_alu());
             let br = resolve_inst_desc(model, Instruction.jcc_1, SchedInstDesc.default_alu());
             return combine_serial_desc(alu, br);
+        },
+        .umul_pow2_checked => {
+            let sh = resolve_inst_desc(model, Instruction.shl64_ri, SchedInstDesc.default_alu());
+            let br = resolve_inst_desc(model, Instruction.jcc_1, SchedInstDesc.default_alu());
+            return combine_serial_desc(sh, br);
         },
         .neg_checked => {
             let alu = resolve_inst_desc(model, Instruction.neg64_r, SchedInstDesc.default_alu());

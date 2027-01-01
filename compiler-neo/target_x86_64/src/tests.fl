@@ -20476,3 +20476,164 @@ test multiword_copy_uses_32bit_chunks_after_recent_4b_stores_to_avoid_stlf {
     std.panic.assert_eq(saw_rm64, 0usize);
     let _ = ty_u32;
 }
+
+test checked_umul_pow2_and_add_sub_ri_lower_without_fixed_mul_or_imm_reg {
+    var pool = SemanticPool.new();
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let key = make_test_cgu_key();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    var g = FlowGraph.new(key.physical, SymId.empty);
+    let x = g.alloc_region_arg_val().unwrap();
+    let root = g.append_region(
+        FlowRegionRow {
+            kind: .fn_region,
+            purity_bound: PurityTier.p5,
+            owner_node: null,
+            parent: null,
+            args: g.push_extra_words([x.raw_u32()].as_slice()),
+            state_in: ExtraSlice.EMPTY,
+            nodes: ExtraSlice.EMPTY,
+            results: ExtraSlice.EMPTY,
+            state_out: ExtraSlice.EMPTY,
+        },
+    );
+    g.root_region = root;
+    let c8 = g.append_node(
+        FlowNodeHotRow { op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty_u64, data: 8u64 },
+        cold,
+        RuntimeEnvId.empty,
+    );
+    let c1 = g.append_node(
+        FlowNodeHotRow { op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty_u64, data: 1u64 },
+        cold,
+        RuntimeEnvId.empty,
+    );
+    -- checked_trap unsigned mul by 8 (aux = [op, overflow_mode = 1 (checked_trap)])
+    let n_mul = g.append_node(
+        FlowNodeHotRow {
+            op: .int_binary,
+            flags: FlowNodeFlags.PURE_PACKET,
+            region: root,
+            result_ty: ty_u64,
+            data: g.encode_packet(
+                [x, FlowValId.out_at(c8.raw_u32()).unwrap()].as_slice(),
+                Slice<StateChainId>.empty(),
+                Slice<TypeId>.empty(),
+                Slice<StateChainId>.empty(),
+                [FlowIntBinOp.int_mul.code_u8().as(u32), 0u32].as_slice(),
+            ),
+        },
+        cold,
+        RuntimeEnvId.empty,
+    );
+    let n_add = g.append_node(
+        FlowNodeHotRow {
+            op: .int_binary,
+            flags: FlowNodeFlags.PURE_PACKET,
+            region: root,
+            result_ty: ty_u64,
+            data: g.encode_packet(
+                [FlowValId.out_at(n_mul.raw_u32()).unwrap(), FlowValId.out_at(c1.raw_u32()).unwrap()].as_slice(),
+                Slice<StateChainId>.empty(),
+                Slice<TypeId>.empty(),
+                Slice<StateChainId>.empty(),
+                [FlowIntBinOp.int_add.code_u8().as(u32), 0u32].as_slice(),
+            ),
+        },
+        cold,
+        RuntimeEnvId.empty,
+    );
+    let n_ret = g.append_node(
+        FlowNodeHotRow {
+            op: .early_exit,
+            flags: FlowNodeFlags.PURE_PACKET,
+            region: root,
+            result_ty: ty_u64,
+            data: g.encode_packet(
+                [FlowValId.out_at(n_add.raw_u32()).unwrap()].as_slice(),
+                Slice<StateChainId>.empty(),
+                Slice<TypeId>.empty(),
+                Slice<StateChainId>.empty(),
+                Slice<u32>.empty(),
+            ),
+        },
+        cold,
+        RuntimeEnvId.empty,
+    );
+    var rr = g.region_row(root).unwrap();
+    rr.nodes = g.push_extra_words([c8.raw_u32(), c1.raw_u32(), n_mul.raw_u32(), n_add.raw_u32(), n_ret.raw_u32()].as_slice());
+    rr.results = g.push_extra_words([FlowValId.out_at(n_add.raw_u32()).unwrap().raw_u32()].as_slice());
+    g.try_update_region_row(root, rr)! { _ => std.panic.panic("root") }
+
+    var mfunc = lower_flow_to_mach_x86(g.ref, IselConfig { features: IsaFeatureMask.x86_64_v3() }).unwrap();
+    var saw_pow2: usize = 0usize;
+    var saw_add_ri: usize = 0usize;
+    var saw_mul_fixed: usize = 0usize;
+    for ii in 0usize..mfunc.inst_count() {
+        let op = mfunc.inst_row(MachInstId.new(ii.as(u32)).unwrap()).unwrap().opcode;
+        if op == X86MachOp.umul_pow2_checked.code() {
+            saw_pow2 += 1usize;
+        }
+        if op == X86MachOp.add_checked_ri.code() {
+            saw_add_ri += 1usize;
+        }
+        if op == X86MachOp.mul_fixed_checked.code() {
+            saw_mul_fixed += 1usize;
+        }
+    }
+    std.panic.assert_eq(saw_pow2, 1usize);
+    std.panic.assert_eq(saw_add_ri, 1usize);
+    std.panic.assert_eq(saw_mul_fixed, 0usize);
+
+    let target = RegTargetConfig.x86_64_flurry_fast().with_allocable_rbp();
+    let _ = allocate_chordal(mfunc.ref, target).unwrap();
+    verify_allocation(mfunc.ref, target).unwrap();
+    let _ = emit_mach_func_x86(
+        mfunc.ref,
+        EmitMachConfig {
+            key: key,
+            hydrate_group: HydrateGroupId.primary,
+            target: target,
+            features: IsaFeatureMask.x86_64_v3(),
+        },
+    ).unwrap();
+}
+
+test checked_sub_and_umul_pow2_preserve_operands_when_aliased_with_r11 {
+    -- Regression test for `folio` (`fill_rounded_rect__fl_0`): when `dst == rhs == r11`
+    -- in `try_emit_checked_add_sub` (is_sub = true), staging `rhs` into `r11` would
+    -- be overwritten by `mov r11, lhs`, turning `sub` into `sub r11, r11` (always 0!).
+    var code = CodeBuffer.new();
+    let trap = code.alloc_label().unwrap();
+    code.try_emit_checked_add_sub(Gpr64.r11, Gpr64.rax, Gpr64.r11, 32u32, false, true, trap)! {
+        _ => std.panic.panic("try_emit_checked_add_sub failed"),
+    }
+    code.bind_label(trap).unwrap();
+    let resolved = code.finish().unwrap();
+    let bytes = resolved.as_bytes();
+    -- Must emit `mov r10, r11` (`4D 89 DA`), `mov r11, rax` (`49 89 C3`), `sub r11d, r10d` (`45 29 D3`).
+    assert_bytes_eq(
+        bytes.slice(0usize, 9usize).unwrap(),
+        [0x4Du8, 0x89u8, 0xDAu8, 0x49u8, 0x89u8, 0xC3u8, 0x45u8, 0x29u8, 0xD3u8].as_slice(),
+    );
+
+    -- Also verify `try_emit_checked_umul_pow2` with `src == r11` stages overflow check into `r10`.
+    var code2 = CodeBuffer.new();
+    let trap2 = code2.alloc_label().unwrap();
+    code2.try_emit_checked_umul_pow2(Gpr64.rax, Gpr64.r11, 3u32, trap2)! {
+        _ => std.panic.panic("try_emit_checked_umul_pow2 failed"),
+    }
+    code2.bind_label(trap2).unwrap();
+    let resolved2 = code2.finish().unwrap();
+    let b2 = resolved2.as_bytes();
+    -- Starts with `mov r10, r11` (`4D 89 DA`), `shr r10, 61` (`49 C1 EA 3D`).
+    assert_bytes_eq(
+        b2.slice(0usize, 7usize).unwrap(),
+        [0x4Du8, 0x89u8, 0xDAu8, 0x49u8, 0xC1u8, 0xEAu8, 0x3Du8].as_slice(),
+    );
+}

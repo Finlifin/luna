@@ -403,6 +403,9 @@ pub enum X86MachOp {
     vextract_byte_rzi = 360,
     rol_ri8_w32 = 361,
     ror_ri8_w32 = 362,
+    umul_pow2_checked = 363,
+    add_checked_ri = 364,
+    sub_checked_ri = 365,
 }
 
 derive Clone, Copy, Eq, Debug for X86MachOp;

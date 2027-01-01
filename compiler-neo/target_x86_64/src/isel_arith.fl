@@ -824,6 +824,7 @@ where use std.mem.alloc_binding
         dst: VReg,
         out_slot: usize,
         is_w32: bool,
+        .is_bool_base: bool = false,
     ) -> ![AllocErr, X86CodegenErr] bool {
         bin_op match {
             .int_add or .int_sub or .bit_and or .bit_or or .bit_xor => {
@@ -899,10 +900,11 @@ where use std.mem.alloc_binding
                     }
                 }
                 -- Algebraic immediate identities and absorbing zero:
-                -- `x & -1`, `x | 0`, `x ^ 0`, `x + 0`, `x - 0` need no ALU instruction
-                -- (eliminating e.g. `and $0xffffffffffffffff, %reg` from 64-lane bitmasks).
+                -- `x & -1`, `bool & 1`, `x | 0`, `x ^ 0`, `x + 0`, `x - 0` need no ALU instruction
+                -- (eliminating e.g. `and $0xffffffffffffffff, %reg` from 64-lane bitmasks and
+                -- `and $1, %reg` after `setcc`).
                 let is_identity =
-                    (bin_op == .bit_and and imm == -1i32)
+                    (bin_op == .bit_and and (imm == -1i32 or (imm == 1i32 and is_bool_base)))
                         or ((bin_op == .bit_or
                             or bin_op == .bit_xor
                             or bin_op == .int_add
@@ -1462,11 +1464,88 @@ where use std.mem.alloc_binding
         -- Checked overflow (`OverflowMode.checked_trap`) for 8/16/32/64-bit signed & unsigned `add`/`sub`/`mul`.
         if is_checked_trap and (bin_op == .int_add or bin_op == .int_sub or bin_op == .int_mul) {
             let bits = scalar_int_bit_width(hot.result_ty).unwrap_or(64u32);
-            let l_r = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
-            let r_r = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
             var flags = MachInstFlags.empty();
             flags.has_side_effect = true;
             flags.defs_flags = true;
+            if bin_op == .int_mul and not is_signed and bits == 64u32 {
+                -- Unsigned 64-bit checked multiply by constant power-of-two `2^k` (`k in 1..=63`):
+                -- lower to `umul_pow2_checked` (no fixed `rax`/`rdx`, no `mul`, no constant load).
+                var p2_src: ?FlowValId = null;
+                var p2_shift: u32 = 0u32;
+                if self.node_const_u64_of(rhs_v) is rc? do {
+                    if rc >= 2u64 and builtin.math.bit_and(rc, rc - 1u64) == 0u64 {
+                        p2_src = lhs_v;
+                        p2_shift = rc.trailing_zeros();
+                    }
+                }
+                if p2_src.is_none() {
+                    if self.node_const_u64_of(lhs_v) is lc? do {
+                        if lc >= 2u64 and builtin.math.bit_and(lc, lc - 1u64) == 0u64 {
+                            p2_src = rhs_v;
+                            p2_shift = lc.trailing_zeros();
+                        }
+                    }
+                }
+                if p2_src is sv? do {
+                    let s_r = self.try_get_val_vreg(sv, RegClass.gpr64)!;
+                    let ops = [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.use_reg(s_r, RegClass.gpr64),
+                        MachOperand.imm_i32(p2_shift.as(i32)),
+                    ];
+                    let id = self
+                        .func
+                        .try_push_inst(X86MachOp.umul_pow2_checked.code(), ops.as_slice(), .flags = flags)! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(id)!;
+                    return;
+                }
+            }
+            if (bin_op == .int_add or bin_op == .int_sub) and (bits == 32u32 or bits == 64u32) {
+                -- Fold constant immediate into 32/64-bit checked `add`/`sub` (`add/sub dst, imm32; jcc trap`).
+                var imm_base: ?FlowValId = null;
+                var imm_val: i32 = 0i32;
+                if self.node_const_of(rhs_v) is ri? do {
+                    if bits == 32u32 or is_signed or ri >= 0i32 {
+                        imm_base = lhs_v;
+                        imm_val = ri;
+                    }
+                }
+                if imm_base.is_none() and bin_op == .int_add {
+                    if self.node_const_of(lhs_v) is li? do {
+                        if bits == 32u32 or is_signed or li >= 0i32 {
+                            imm_base = rhs_v;
+                            imm_val = li;
+                        }
+                    }
+                }
+                if imm_base is bv? do {
+                    let b_r = self.try_get_val_vreg(bv, RegClass.gpr64)!;
+                    let ck_op = if bin_op == .int_add {
+                        X86MachOp.add_checked_ri
+                    } else {
+                        X86MachOp.sub_checked_ri
+                    }
+                    let ops = [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.use_reg(b_r, RegClass.gpr64),
+                        MachOperand.imm_i32(imm_val),
+                        MachOperand.imm_i32(bits.as(i32)),
+                        MachOperand.imm_i32(if is_signed { 1i32 } else { 0i32 }),
+                    ];
+                    let id = self.func.try_push_inst(ck_op.code(), ops.as_slice(), .flags = flags)! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(id)!;
+                    if bits == 32u32 {
+                        self.node_is_zext32.set(out_slot, true);
+                    }
+                    return;
+                }
+            }
+            let l_r = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
+            let r_r = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
             if bin_op == .int_mul and (not is_signed or bits == 8u32) {
                 let l_c = self.try_copy_gpr(insts, l_r)!;
                 let r_c = self.try_copy_gpr(insts, r_r)!;
@@ -1723,6 +1802,14 @@ where use std.mem.alloc_binding
                     and self.node_scaled_src.get(base_v.slot_index()).unwrap().is_some();
             if not base_is_elided_scaled {
                 let l_r_imm = self.try_get_val_vreg(base_v, RegClass.gpr64)!;
+                let base_is_bool = if not base_v.is_region_arg() {
+                    graph
+                        .hot_row(FlowNodeId.from_index(base_v.slot_index()).unwrap())
+                        .map(|h| h.result_ty.term() == TermId.ty_bool)
+                        .unwrap_or(false)
+                } else {
+                    false
+                }
                 let folded =
                     self
                         .try_lower_int_binary_imm(
@@ -1734,6 +1821,7 @@ where use std.mem.alloc_binding
                             dst,
                             out_slot,
                             use_w32,
+                            .is_bool_base = base_is_bool,
                         )!;
                 if folded {
                     return;

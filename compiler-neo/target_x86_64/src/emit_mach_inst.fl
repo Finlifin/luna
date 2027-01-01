@@ -3056,6 +3056,24 @@ where
             let tl = try_get_or_alloc_trap_label(trap_label, code)!;
             map_enc(code.try_emit_checked_imul(dst, lhs, rhs, bits, tl))!;
         },
+        .umul_pow2_checked => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
+            let shift = ops[2usize].*.payload;
+            let tl = try_get_or_alloc_trap_label(trap_label, code)!;
+            map_enc(code.try_emit_checked_umul_pow2(dst, src, shift, tl))!;
+        },
+        .add_checked_ri or .sub_checked_ri => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
+            let imm = ops[2usize].*.payload'bitvec.as(i32);
+            let bits = ops[3usize].*.payload;
+            let is_signed = ops[4usize].*.payload != 0u32;
+            let tl = try_get_or_alloc_trap_label(trap_label, code)!;
+            map_enc(
+                code.try_emit_checked_add_sub_ri(dst, lhs, imm, bits, is_signed, op == .sub_checked_ri, tl),
+            )!;
+        },
         .mul_fixed_checked => {
             let rhs = resolve_operand_gpr(func, ops[2usize].*)!;
             let bits = ops[3usize].*.payload;
