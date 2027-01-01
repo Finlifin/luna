@@ -51,7 +51,15 @@ pub struct TuningFlags {
     pub _reserved: BitVec<36> = 0,
 }
 
-derive Clone, Copy, Eq, Debug for TuningFlags;
+derive Clone, Copy, Eq for TuningFlags;
+
+impl Debug for TuningFlags {
+    fn write_debug(*self, w: *W) -> !W.Err void where W :- ByteWriter {
+        w.write_str("TuningFlags(")!;
+        self.*'bitvec.as(u64).write_debug(w)!;
+        w.write_str(")")
+    }
+}
 
 unsafe impl Send for TuningFlags {}
 
