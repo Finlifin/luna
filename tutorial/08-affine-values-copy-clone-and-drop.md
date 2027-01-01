@@ -80,31 +80,30 @@ A `Copy` transfer duplicates representation bits verbatim and **never** invokes 
 
 ### Explicit Duplication with `Clone`
 
-`Clone` is an ordinary trait method (`expr.clone()`). Depending on the type's contract, `.clone()` may allocate an independent heap buffer (as `String.clone()` does), increment a reference count (as `Arc.clone()` does), or copy a non-owning pointer view:
+`Clone` is an ordinary trait method (`expr.clone()`). Depending on the type's contract, `.clone()` may allocate an independent heap buffer (as `String.clone()` does) or increment a reference count (as `Arc.clone()` does):
 
 ```flurry
 use std.prelude.*;
 
-struct CounterView {
-    slot: *i32,
-
-    fn read(*self) -> i32 {
-        self.slot.*.*
-    }
+struct Label {
+    name: String,
+    revision: u32,
 }
 
-impl Clone for CounterView {
+impl Clone for Label {
     fn clone(*self) -> Self {
-        Self { slot: self.slot.* }
+        Self {
+            name: self.name.*.clone(),
+            revision: self.revision.*,
+        }
     }
 }
 
-test clone_may_share_target {
-    var count = 10i32;
-    let first = CounterView { slot: count.ref }
-    let second = first.clone();
-    count = 25i32;
-    println("{} {}", first.read(), second.read()); -- prints: 25 25
+test clone_creates_independent_copy {
+    let first = Label { name: String.from_str("build"), revision: 1u32 }
+    var second = first.clone();
+    second.name.push_str("-v2");
+    println("{} {}", first.name.as_str(), second.name.as_str()); -- prints: build build-v2
 }
 ```
 
@@ -128,7 +127,8 @@ struct Message {
     body: String,
 }
 
-fn replace_header(msg: Message) -> Message {
+fn replace_header(input: Message) -> Message {
+    var msg = input;
     let old = msg.header;
     println("replacing: {}", old.as_str());
     -- `msg.header` is moved-out, while `msg.body` remains initialized.

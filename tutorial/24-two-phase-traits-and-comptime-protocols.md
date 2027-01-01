@@ -4,38 +4,33 @@
 
 Many types—such as `str`, `?T`, `!E T`, integers, and custom domain structs—live in both `runtime` and `comptime` code. Yet the two stages have different operational rules: runtime methods take `*self` pointers and may use runtime memory or effects, whereas compile-time methods are pointer-free and take value-reference `self`.
 
-Flurry handles cross-stage traits through two complementary patterns—**single-trait two-phase protocols** (`^attrs.comptime_phase` + `comptime impl`) and **dual-track `pure comptime trait`s** (`Eq` / `ComptimeEq`)—alongside custom `case` pattern views and two-phase variadic/property collection protocols.
+Flurry handles cross-stage traits through **ordinary `trait`s** (`impl` / `derive`) paired with **independent `comptime trait`s** (`comptime impl` / `comptime derive`, such as `Eq` / `ComptimeEq` and `ConcatPatternView` / `ComptimeConcatPatternView`), alongside custom `case` pattern views and staged variadic/property collection protocols.
 
-## Trait Phase Membership vs. Function Execution Stage
+## Trait Form vs. Function Execution Stage
 
 Flurry keeps two properties strictly separate:
 
-1. **Trait phase membership (`runtime phase` vs. `comptime phase`):** Determines whether a member is fulfilled by `impl` / `derive` or by `comptime impl` / `comptime derive`.
+1. **Trait declaration form (`trait` vs. `comptime trait`):** Determines whether implementations use `impl` / `derive` or `comptime impl` / `comptime derive`, and which lookup world applies first in runtime vs. comptime expressions.
 2. **Function execution stage (`fn` vs. `comptime fn`):** Determines whether a method's body executes at runtime or at compile time.
 
-| Trait Declaration | Member Annotation | Trait Phase | Fulfilled By |
-|---|---|---|---|
-| `trait Tr` | *(none)* | Runtime phase | `impl Tr for T` / `derive Tr for T` |
-| `trait Tr` | `^attrs.comptime_phase` | Comptime phase | `comptime impl Tr for T` / `comptime derive Tr for T` |
-| `pure comptime trait CTr` | *(all members implicitly comptime phase)* | Comptime phase only | `comptime impl CTr for T` / `comptime derive CTr for T` |
+| Trait Declaration | Lookup World | Fulfilled By |
+|---|---|---|
+| `trait Tr` | Runtime first (and comptime fallback) | `impl Tr for T` / `derive Tr for T` |
+| `comptime trait CTr` | Comptime only (Priority Tier 1 in comptime) | `comptime impl CTr for T` / `comptime derive CTr for T` |
 
-Inside a `comptime impl` (whether for a `^attrs.comptime_phase` member or for a `pure comptime trait`), every compile-time method **must explicitly declare `comptime fn`** and use pointer-free `self` (not `*self`). A `comptime impl` block does not rewrite an ordinary `fn` into `comptime fn`.
+Inside a `comptime impl`, every compile-time method **must explicitly declare `comptime fn` or `pure comptime fn`** and use pointer-free `self` (not `*self`). Neither `comptime trait` nor `comptime impl` silently rewrites an ordinary `fn` into `comptime fn`.
 
-## Single-Trait Two-Phase Protocols (`^attrs.comptime_phase`)
+## Pairing a Runtime `trait` with an Independent `comptime trait`
 
-When a protocol belongs logically to one trait—especially compiler-driven protocols where the compiler dispatches to the runtime or comptime phase automatically—annotate the compile-time members with `^attrs.comptime_phase` (exported by `attrs.prelude`):
+Each trait has one definition identity and one implementation world. When a type participates in both runtime and compile-time code, define an ordinary `trait` for runtime operations (`*self`) and an independent `comptime trait` for compile-time operations (pointer-free `self`):
 
 ```flurry
-use attrs.comptime_phase;
-
 trait CodecInfo {
-    -- Read-only signature-level associated item shared across both phases.
-    assoc WireWidth: usize;
+    fn wire_width(*self) -> usize;
+}
 
-    fn encode_len(*self) -> usize;
-
-    ^comptime_phase
-    comptime fn static_width(self) -> usize;
+comptime trait ComptimeCodecInfo {
+    pure comptime fn wire_width(self) -> usize;
 }
 
 struct FrameHeader {
@@ -43,48 +38,36 @@ struct FrameHeader {
 }
 
 impl CodecInfo for FrameHeader {
-    assoc WireWidth: usize = 2usize;
-
-    fn encode_len(*self) -> usize {
-        FrameHeader.as(CodecInfo).WireWidth
+    fn wire_width(*self) -> usize {
+        2usize
     }
 }
 
-comptime impl CodecInfo for FrameHeader {
-    assoc WireWidth: usize = 2usize;
-
-    ^comptime_phase
-    comptime fn static_width(self) -> usize {
-        FrameHeader.as(CodecInfo).WireWidth
+comptime impl ComptimeCodecInfo for FrameHeader {
+    pure comptime fn wire_width(self) -> usize {
+        2usize
     }
 }
 
-test two_phase_codec {
+test stage_dispatch_codec {
     let runtime_hdr = FrameHeader { tag: 7u16 }
     const STATIC_W: usize = comptime {
         let hdr = FrameHeader { tag: 7u16 }
-        hdr.static_width()
+        hdr.wire_width()
     }
-    let _ = (runtime_hdr.encode_len(), STATIC_W);
+    let _ = (runtime_hdr.wire_width(), STATIC_W);
 }
 ```
 
-### Shared Coherence and No Cross-Specificity Fallback
+In runtime code, `runtime_hdr.wire_width()` resolves to `CodecInfo.wire_width`. Inside `comptime { ... }`, `hdr.wire_width()` prioritizes visible `comptime trait` candidates and selects `ComptimeCodecInfo.wire_width`—with no `comptime_` method-name prefix.
 
-For an ordinary trait, `impl` and `comptime impl` live in **one shared implementation world**:
+## Standard Dual-Track `comptime trait`s (`Eq` / `ComptimeEq`)
 
-- Complementary `impl` and `comptime impl` blocks for the same head must agree on any shared signature-level `assoc` item (writing `assoc WireWidth: usize = 4usize;` in `comptime impl` above is a compile-time error).
-- Implementation resolution picks the **most specific relation first**, and only then checks whether that winning relation supplies the requested phase. If a specialized runtime `impl Inspect for Special` exists without a matching `comptime impl Inspect for Special`, calling a comptime-phase method on `Special` fails with a missing-phase error—it **never** falls back to a blanket `comptime impl Inspect for T`.
-
-## Dual-Track `pure comptime trait` (`Eq` / `ComptimeEq`)
-
-When a type exists in both stages and **users directly call identically named methods** (such as `eq`, `ne`, `hash`, `is_some`), putting two same-named methods inside one trait would collide. Flurry solves this with **dual-track traits**: an ordinary runtime trait paired with a `pure comptime trait`:
+The built-in and `meta` packages follow this exact pairing for everyday operations so users call the same method names in both stages:
 
 - `builtin.Eq` / `meta.ComptimeEq`
 - `builtin.Hash` / `meta.ComptimeHash`
 - `OptionalOps` / `meta.ComptimeOptionalOps`
-
-In `pure comptime trait`, the keyword `pure` means **comptime-phase-only** (not functional purity—methods still write `comptime fn` or `pure comptime fn` explicitly). Flurry has no standalone `comptime trait` syntax.
 
 ```flurry
 struct TagId {
@@ -98,7 +81,7 @@ impl Eq for TagId {
 }
 
 comptime impl ComptimeEq for TagId {
-    comptime fn eq(self, other: Self) -> bool {
+    pure comptime fn eq(self, other: Self) -> bool {
         self.raw == other.raw
     }
 }
@@ -108,27 +91,17 @@ fn runtime_same(a: TagId, b: TagId) -> bool {
 }
 
 comptime fn comptime_same(a: TagId, b: TagId) -> bool {
-    -- In comptime context, unqualified lookup prioritizes `pure comptime trait`
+    -- In comptime context, unqualified lookup prioritizes `comptime trait`
     -- (Tier 1), selecting `ComptimeEq.eq` without any `comptime_` prefix.
     a.eq(b)
 }
 ```
 
-Unqualified method lookup in a comptime expression checks visible `pure comptime trait` candidates first (Priority Tier 1) before ordinary traits (Tier 2):
+Unqualified method lookup in a comptime expression checks visible `comptime trait` candidates first (Priority Tier 1) before ordinary traits (Tier 2):
 
-- If exactly one `pure comptime trait` applies, it locks in; if it later fails signature or contract checking, lookup diagnoses that error directly rather than falling back to a runtime trait.
-- If two `pure comptime trait`s compete, lookup reports ambiguity (disambiguate with `value.as(ComptimeEq).eq(other)`).
-- Runtime expressions never consult `pure comptime trait` implementations.
-
-### Choosing Between Dual-Track and Single-Trait Two-Phase
-
-| Criterion | Dual-Track (`Trait` + `pure comptime trait`) | Single-Trait Two-Phase (`^attrs.comptime_phase`) |
-|---|---|---|
-| Primary caller | Users calling `x.method(...)` directly in both stages | Compiler-driven protocols dispatched by stage |
-| Method names | Identical user-facing names (`eq`, `hash`, `is_some`) with no `comptime_` prefix | Separate runtime and comptime protocol entries inside one trait |
-| Comptime lookup tier | Priority Tier 1 (`pure comptime trait`) | Ordinary trait tier (Tier 2) |
-| Shared coherence | Independent trait worlds | One shared implementation world (complementary halves) |
-| Built-in examples | `Eq`/`ComptimeEq`, `Hash`/`ComptimeHash`, `OptionalOps`/`ComptimeOptionalOps` | `ConcatPatternView`, `VariantPatternView`, `VariadicCollector`, `ExtendedVariadicCollector` |
+- If exactly one `comptime trait` applies, it locks in; if it later fails signature or contract checking, lookup diagnoses that error directly rather than falling back to a runtime trait.
+- If two `comptime trait`s compete, lookup reports ambiguity (disambiguate with `value.as(ComptimeEq).eq(other)`).
+- Runtime expressions never consult `comptime trait` implementations.
 
 ## Custom Pattern Views (`case`) and Two-Phase Pattern Protocols
 
@@ -164,20 +137,20 @@ fn route(req: HttpRequest) -> str {
 }
 ```
 
-### Two-Phase Compiler Pattern Protocols
+### Staged Compiler Pattern Protocols
 
-Built-in pattern syntax connects to single-trait two-phase protocols in `builtin` (see [`library/builtin/protocols/patterns.fl`](../library/builtin/protocols/patterns.fl)):
+Built-in pattern syntax connects to paired runtime `trait` and `comptime trait` protocols in `builtin` (see [`library/builtin/protocols/patterns.fl`](../library/builtin/protocols/patterns.fl)):
 
-- **`ConcatPatternView`** (`"prefix" ++ rest` / `head ++ ".fl"`): `impl ConcatPatternView for str` powers runtime matching using `*self`, while `comptime impl ConcatPatternView for str` powers compile-time string splitting using value-reference `self`.
-- **`ListPatternView`** (`[first, second, ...rest]`): provides runtime `*self` and `^attrs.comptime_phase` `self` hooks.
-- **`RangePatternView`** (`lo..hi`, `lo..=hi`): checks `RangeEnd<Bound>` in runtime and `RangeEnd<BoundComptime>` in comptime.
-- **`VariantPatternView`** (and marker `unsafe trait StableVariantPatternView`): lets compact data-oriented handles (such as an arena `NodeIndex`) match `.tag(p0, p1)` or `.tag { field: pat }` without an AoS `enum` layout, with `assoc View: pure comptime fn(Symbol) -> Type` computing each tag's payload view type.
+- **`ConcatPatternView` / `ComptimeConcatPatternView`** (`"prefix" ++ rest` / `head ++ ".fl"`): `impl ConcatPatternView for str` powers runtime matching using `*self`, while `comptime impl ComptimeConcatPatternView for str` powers compile-time string splitting using value-reference `self`.
+- **`ListPatternView` / `ComptimeListPatternView`** (`[first, second, ...rest]`): provides runtime `*self` and compile-time `self` hooks.
+- **`RangePatternView` / `ComptimeRangePatternView`** (`lo..hi`, `lo..=hi`): checks `RangeEnd<Bound>` in runtime and `RangeEnd<BoundComptime>` in comptime.
+- **`VariantPatternView` / `ComptimeVariantPatternView`** (and marker `unsafe trait StableVariantPatternView`): lets compact data-oriented handles (such as an arena `NodeIndex`) match `.tag(p0, p1)` or `.tag { field: pat }` without an AoS `enum` layout, with `assoc View: pure comptime fn(Symbol) -> Type` computing each tag's payload view type.
 
 Each protocol has a corresponding `unsafe trait Stable*` subtrait certifying referential stability so the compiler can deduplicate observations into a single decision DAG and prove exhaustiveness on closed tag sets.
 
 ## Variadic and Property Collection Protocols
 
-Variadic calls (`f(a, b, c)`) and extended property calls (`f { host: "localhost", port: 8080 }`) likewise use single-trait two-phase protocols in `builtin`:
+Variadic calls (`f(a, b, c)`) and extended property calls (`f { host: "localhost", port: 8080 }`) likewise pair runtime `trait`s with independent `comptime trait`s in `builtin`:
 
 ```flurry
 -- Excerpt from `library/builtin/protocols/ops.fl`:
@@ -185,8 +158,9 @@ Variadic calls (`f(a, b, c)`) and extended property calls (`f { host: "localhost
 --     assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { void }
 --     fn variadic_init() -> Tmp(S) where S;
 --     fn variadic_collect(tmp: *Tmp(S), args: S) -> ... Self where S;
+-- }
 --
---     ^attrs.comptime_phase
+-- pub comptime trait ComptimeVariadicCollector {
 --     comptime fn comptime_variadic_collect(args: S) -> Self where S;
 -- }
 --
@@ -194,19 +168,19 @@ Variadic calls (`f(a, b, c)`) and extended property calls (`f { host: "localhost
 --     assoc Tmp: for<Ps: Type> Type = |_ps: Type| -> Type { void }
 --     fn extended_variadic_init() -> Tmp<Ps> where Ps;
 --     fn extended_variadic_collect(tmp: *Tmp<Ps>, properties: Ps) -> &properties Self where Ps;
+-- }
 --
---     ^attrs.comptime_phase
+-- pub comptime trait ComptimeExtendedVariadicCollector {
 --     comptime fn comptime_extended_variadic_collect(properties: Ps) -> Self where Ps;
 -- }
 ```
 
-In a runtime variadic call, the compiler initializes caller-side temporary storage with `variadic_init()` and passes the evaluated argument tuple `args: S` into `variadic_collect`. In a compile-time call—such as a `comptime fn` taking `...items: meta.List<Type>` or a `meta.Object` property collector—the compiler routes automatically to the `^attrs.comptime_phase` hook (`comptime_variadic_collect` / `comptime_extended_variadic_collect`) with zero runtime staging overhead.
+In a runtime variadic call, the compiler initializes caller-side temporary storage with `variadic_init()` and passes the evaluated argument tuple `args: S` into `variadic_collect`. In a compile-time call—such as a `comptime fn` taking `...items: meta.List<Type>` or a `meta.Object` property collector—the compiler routes automatically to `ComptimeVariadicCollector` / `ComptimeExtendedVariadicCollector` with zero runtime staging overhead.
 
 ## Key Takeaways
 
-- Trait phase (`impl` vs. `comptime impl`) and function execution stage (`fn` vs. `comptime fn`) are orthogonal; methods inside `comptime impl` must explicitly write `comptime fn` and use pointer-free `self`.
-- Use **dual-track** (`Trait` + `pure comptime trait`) when users directly call identically named methods in both stages (`Eq`/`ComptimeEq`, `Hash`/`ComptimeHash`); comptime lookup prioritizes `pure comptime trait` without `comptime_` prefixes.
-- Use **single-trait two-phase** (`^attrs.comptime_phase` + `comptime impl`) for compiler-driven protocols (`ConcatPatternView`, `VariantPatternView`, `VariadicCollector`, `ExtendedVariadicCollector`), sharing one coherence world across both phases.
+- Trait declaration form (`trait` + `impl` vs. `comptime trait` + `comptime impl`) and function execution stage (`fn` vs. `comptime fn`) are orthogonal; methods inside `comptime impl` must explicitly write `comptime fn` (or `pure comptime fn`) and use pointer-free `self`.
+- Pair an ordinary runtime `trait` with an independent `comptime trait` whenever types participate in both stages (`Eq`/`ComptimeEq`, `Hash`/`ComptimeHash`, `ConcatPatternView`/`ComptimeConcatPatternView`, `VariadicCollector`/`ComptimeVariadicCollector`); comptime lookup prioritizes `comptime trait` without `comptime_` method-name prefixes.
 - Declare custom `case` views (annotated with `^attrs.purity.p3` when read-only and stable) for reusable destructuring patterns with cached observations and skipped wildcard fields.
 
 ---

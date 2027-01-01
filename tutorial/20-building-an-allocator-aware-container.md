@@ -54,7 +54,7 @@ pure fn ring_slot(head: usize, offset: usize, cap: usize) -> usize {
 }
 
 fn ring_layout(comptime T: Type, cap: usize) -> ?Layout {
-    let count_u64? = builtin.compiler.try_usize_to_u64(cap) else { return null; }
+    let count_u64? = builtin.compiler.try_int_cast<u64>(cap) else { return null; }
     let layout? = Layout.array(T, count_u64) else { return null; }
     let _? = layout.byte_size_usize() else { return null; }
     layout
@@ -251,6 +251,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes ring.grow_effect(alloc),
 {
     deliver_alloc<alloc>(try_push_pair(ring, first, second))
 }

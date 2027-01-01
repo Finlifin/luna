@@ -141,9 +141,8 @@ test structured_logging_without_globals {
     var recorded = 0u32;
     let count = recorded.ref;
 
-    (handle_request()# {
+    handle_request()# {
         trace_ctx() => ctx.ref,
-    })# {
         Log.emit(req_id, _level, _tag) => {
             if req_id == 42u64 {
                 count.* += 1u32;

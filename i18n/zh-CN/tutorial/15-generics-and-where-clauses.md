@@ -85,7 +85,7 @@ fn clone_pair(left: *T, right: *T) -> Tuple<T, T>
 where
     T :- Clone + Eq,
 {
-    (left.clone(), right.clone())
+    (left.*.clone(), right.*.clone())
 }
 ```
 

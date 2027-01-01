@@ -219,10 +219,8 @@ impl Serialize<.text> for Metric {
 test trait_disambiguation {
     let m = Metric { name: "cpu" }
 
-    -- Member shorthand applies `.json` to `Serialize`'s open parameter:
-    let a = m.serialize<.json>();
-
-    -- Explicit `.as(Trait)` disambiguates when multiple traits share a method name:
+    -- Disambiguate parameterized trait implementations with `.as(Trait<...>)`:
+    let a = m.as(Serialize<.json>).serialize();
     let b = m.as(Serialize<.text>).serialize();
 
     println("{} {}", a, b);

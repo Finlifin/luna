@@ -180,12 +180,11 @@ test simulate_retry_without_real_sleep {
     let tries = attempts.ref;
     let slept = slept_ms.ref;
 
-    let ok = (probe_with_backoff(7u32)# {
+    let ok = probe_with_backoff(7u32)# {
         rpc_ping(_node) => {
             tries.* += 1u32;
             if tries.* == 1u32 { error RpcErr.Unavailable } else { true }
         },
-    })# {
         Clock.now() => Instant.now(),
         Clock.system_now() => SystemTime.UNIX_EPOCH,
         Clock.sleep(dur) => {

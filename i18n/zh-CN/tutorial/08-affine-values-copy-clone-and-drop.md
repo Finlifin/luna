@@ -80,31 +80,30 @@ test copy_keeps_source_live {
 
 ### 使用 `Clone` 显式复制
 
-`Clone` 是普通的 trait 方法（`expr.clone()`）。根据具体类型的契约，`.clone()` 可能分配一份独立的堆缓冲区（如 `String.clone()`）、递增引用计数（如 `Arc.clone()`），或复制一个非所有权指针视图：
+`Clone` 是普通的 trait 方法（`expr.clone()`）。根据具体类型的契约，`.clone()` 可能分配一份独立的堆缓冲区（如 `String.clone()`），也可能递增引用计数（如 `Arc.clone()`）：
 
 ```flurry
 use std.prelude.*;
 
-struct CounterView {
-    slot: *i32,
-
-    fn read(*self) -> i32 {
-        self.slot.*.*
-    }
+struct Label {
+    name: String,
+    revision: u32,
 }
 
-impl Clone for CounterView {
+impl Clone for Label {
     fn clone(*self) -> Self {
-        Self { slot: self.slot.* }
+        Self {
+            name: self.name.*.clone(),
+            revision: self.revision.*,
+        }
     }
 }
 
-test clone_may_share_target {
-    var count = 10i32;
-    let first = CounterView { slot: count.ref }
-    let second = first.clone();
-    count = 25i32;
-    println("{} {}", first.read(), second.read()); -- 输出：25 25
+test clone_creates_independent_copy {
+    let first = Label { name: String.from_str("build"), revision: 1u32 }
+    var second = first.clone();
+    second.name.push_str("-v2");
+    println("{} {}", first.name.as_str(), second.name.as_str()); -- 输出：build build-v2
 }
 ```
 
@@ -128,7 +127,8 @@ struct Message {
     body: String,
 }
 
-fn replace_header(msg: Message) -> Message {
+fn replace_header(input: Message) -> Message {
+    var msg = input;
     let old = msg.header;
     println("replacing: {}", old.as_str());
     -- 此时 `msg.header` 已移出，`msg.body` 仍保持已初始化。

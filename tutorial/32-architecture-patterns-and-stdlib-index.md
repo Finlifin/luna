@@ -45,7 +45,10 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn try_push(*self, tag: u8, span: u32) -> !AllocErr usize {
+    pub fn try_push(*self, tag: u8, span: u32) -> !AllocErr usize
+    where
+        outcomes self.tags.grow_effect(alloc) and self.spans.grow_effect(alloc),
+    {
         self.tags.try_reserve(1usize)!;
         self.spans.try_reserve(1usize)!;
         let id = self.tags.len();
@@ -54,7 +57,10 @@ where
         id
     }
 
-    pub fn push(*self, tag: u8, span: u32) -> !DecideAllocErr(alloc) usize {
+    pub fn push(*self, tag: u8, span: u32) -> !DecideAllocErr(alloc) usize
+    where
+        outcomes self.tags.grow_effect(alloc) and self.spans.grow_effect(alloc),
+    {
         deliver_alloc<alloc>(self.try_push(tag, span))
     }
 }
@@ -105,7 +111,7 @@ Here `request_budget` passes read-only config with zero per-read handler dispatc
 
 Foundational libraries and accelerator kernels serve both compile-time and runtime callers across multiple targets:
 
-- Use two-phase traits (`^attrs.comptime_phase` + `comptime impl`) for compiler-invoked protocols, and pair runtime traits (`Eq`, `Display`) with `pure comptime trait` counterparts (`meta.ComptimeEq`, `meta.ComptimeDisplay`) when users invoke the same method in both stages.
+- Pair runtime traits (`Eq`, `Display`, `ConcatPatternView`, `VariadicCollector`) with independent `comptime trait` counterparts (`meta.ComptimeEq`, `meta.ComptimeDisplay`, `ComptimeConcatPatternView`, `ComptimeVariadicCollector`) implemented via `comptime impl` when types participate in both stages.
 - Share contracts and fixtures across implementations and tests using `template fn` and `template test`.
 - Gate target-specific `^attrs.compilation.intrinsic_enum` wrappers with `inline if build.target.features.get(.feat) matches true?` for compile-time pruning, `^attrs.compilation.target_feature(...)` for runtime CPU dispatch, and `^attrs.compilation.project(...)` for device pipelines.
 

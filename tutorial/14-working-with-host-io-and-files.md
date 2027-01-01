@@ -60,7 +60,11 @@ impl Display for ComponentSummary {
     where W :- ByteWriter
     {
         let _ = format;
-        write_fmt(output, "  {}: {} events", self.name.as_str(), self.hits.*)
+        output.write_str("  ")!;
+        output.write_str(self.name.as_str())!;
+        output.write_str(": ")!;
+        self.hits.as(Display).fmt(output)!;
+        output.write_str(" events")
     }
 }
 
@@ -137,7 +141,7 @@ pub fn index_log_file(path: Path) -> ![IoErr, Utf8Err] LogReport {
     var warn_count = 0u64;
     var err_count = 0u64;
     var skipped_lines = 0u64;
-    var counts: HashMap<String, u64> = HashMap.new();
+    var counts: HashMap<String, u64> = HashMap<String, u64>.new();
 
     for line in content.as_str().lines() {
         let parsed? = parse_log_line(line) else {
@@ -155,10 +159,10 @@ pub fn index_log_file(path: Path) -> ![IoErr, Utf8Err] LogReport {
         slot.* += 1u64;
     }
 
-    var components: Vec<ComponentSummary> = Vec.new();
+    var components: Vec<ComponentSummary> = Vec<ComponentSummary>.new();
     for (name_ptr, count_ptr) in counts.iter() {
         components.push(ComponentSummary {
-            name: name_ptr.clone(),
+            name: name_ptr.*.clone(),
             hits: count_ptr.*,
         });
     }
@@ -176,7 +180,7 @@ pub fn index_log_file(path: Path) -> ![IoErr, Utf8Err] LogReport {
 Several L1 ownership and pointer mechanics are working together here:
 
 - **`counts.entry(key).or_insert(0u64)`** returns `*u64` pointing directly into the map's bucket storage, so `slot.* += 1u64;` updates the count in place.
-- **`counts.iter()`** yields `Tuple<*String, *u64>` without consuming `counts`; calling `name_ptr.clone()` constructs an owned `String` for each `ComponentSummary` while `count_ptr.*` copies the `u64`.
+- **`counts.iter()`** yields `Tuple<*String, *u64>` without consuming `counts`; calling `name_ptr.*.clone()` constructs an owned `String` for each `ComponentSummary` while `count_ptr.*` copies the `u64`.
 - **Deterministic cleanup on exit**: When `index_log_file` returns `LogReport`, both `counts` and `content` drop automatically in reverse declaration order (`counts`, then `content`). Because every `ComponentSummary.name` is an owned `String`, `LogReport` carries zero dangling references to `content`.
 
 ### Streaming Large Files with `BufReader`
@@ -186,7 +190,7 @@ When a log file is too large to load into memory at once, open a `File` and wrap
 ```flurry
 pub fn count_lines_streaming(path: Path) -> ![IoErr, AllocErr, Utf8Err] u64 {
     let file = File.open(path)!;
-    var reader = BufReader.new(file);
+    var reader = BufReader<File>.new(file);
     var line = String.new();
     var total = 0u64;
 
@@ -210,7 +214,7 @@ Writing a report combines `PathBuf` construction, `File.create`, `BufWriter.new`
 ```flurry
 pub fn write_report(out_path: Path, report: *LogReport) -> !IoErr void {
     let file = File.create(out_path)!;
-    var writer = BufWriter.new(file);
+    var writer = BufWriter<File>.new(file);
 
     write_fmt(
         writer.ref,
@@ -252,16 +256,20 @@ fn run_indexer(log_dir: str, file_name: str) {
     println("indexing {} (ext: {})", input_path.as_str(), ext);
 
     let report = index_log_file(input_path.as_path())! {
-        (err: IoErr) => {
+        Utf8Err.IncompleteSequence { valid_up_to } => {
+            eprintln("incomplete UTF-8 at byte {}", valid_up_to);
+            return;
+        },
+        Utf8Err.InvalidByte { valid_up_to, error_len: _ } => {
+            eprintln("invalid UTF-8 at byte {}", valid_up_to);
+            return;
+        },
+        err => {
             if err.is_not_found() {
                 eprintln("log file not found: {}", input_path.as_str());
             } else {
                 eprintln("failed to read log ({}): {}", err.kind(), err);
             }
-            return;
-        },
-        (utf8_err: Utf8Err) => {
-            eprintln("invalid UTF-8 at byte {}", utf8_err.valid_up_to());
             return;
         },
     }

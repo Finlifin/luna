@@ -45,7 +45,10 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn try_push(*self, tag: u8, span: u32) -> !AllocErr usize {
+    pub fn try_push(*self, tag: u8, span: u32) -> !AllocErr usize
+    where
+        outcomes self.tags.grow_effect(alloc) and self.spans.grow_effect(alloc),
+    {
         self.tags.try_reserve(1usize)!;
         self.spans.try_reserve(1usize)!;
         let id = self.tags.len();
@@ -54,7 +57,10 @@ where
         id
     }
 
-    pub fn push(*self, tag: u8, span: u32) -> !DecideAllocErr(alloc) usize {
+    pub fn push(*self, tag: u8, span: u32) -> !DecideAllocErr(alloc) usize
+    where
+        outcomes self.tags.grow_effect(alloc) and self.spans.grow_effect(alloc),
+    {
         deliver_alloc<alloc>(self.try_push(tag, span))
     }
 }
@@ -105,7 +111,7 @@ fn fetch_quorum() -> #[request_budget, Clock, query_replica] !ServiceErr u64 {
 
 基础库与加速器核函数通常需要同时服务编译期与运行期调用方，并跨越多个目标架构：
 
-- 面向编译器调用的协议采用两相 Trait（`^attrs.comptime_phase` + `comptime impl`）；面向用户在双阶段直接调用同名方法的接口则将运行期 Trait（`Eq`、`Display`）与 `pure comptime trait`（`meta.ComptimeEq`、`meta.ComptimeDisplay`）配对提供。
+- 当类型同时参与编译期与运行期时，将运行期 Trait（`Eq`、`Display`、`ConcatPatternView`、`VariadicCollector`）与独立的 `comptime trait`（`meta.ComptimeEq`、`meta.ComptimeDisplay`、`ComptimeConcatPatternView`、`ComptimeVariadicCollector`）配对，并分别用 `impl` 与 `comptime impl` 实现。
 - 用 `template fn` 与 `template test` 在多份实现与多组测试之间复用契约与测试夹具。
 - 面向目标专属 `^attrs.compilation.intrinsic_enum` 封装，按场景分别使用 `inline if build.target.features.get(.feat) matches true?` 做编译期剪枝、`^attrs.compilation.target_feature(...)` 做运行期 CPU 动态分派，以及 `^attrs.compilation.project(...)` 路由至设备流水线。
 

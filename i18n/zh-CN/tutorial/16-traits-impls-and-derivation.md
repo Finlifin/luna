@@ -219,10 +219,8 @@ impl Serialize<.text> for Metric {
 test trait_disambiguation {
     let m = Metric { name: "cpu" }
 
-    -- 成员简写将 `.json` 应用于 `Serialize` 的开放参数：
-    let a = m.serialize<.json>();
-
-    -- 当多个 trait 共享同名方法时，用显式 `.as(Trait)` 消除歧义：
+    -- 当同一 trait 有多个参数化实现时，用显式 `.as(Trait<...>)` 消除歧义：
+    let a = m.as(Serialize<.json>).serialize();
     let b = m.as(Serialize<.text>).serialize();
 
     println("{} {}", a, b);

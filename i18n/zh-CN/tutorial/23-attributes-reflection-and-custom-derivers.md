@@ -125,9 +125,8 @@ trait FieldSummary {
 derive fn summary_default for FieldSummary
 where requires Type.predicates.is_struct(Self)
 {
-    const COUNT: usize = meta.struct_field_names(Self).len().as(usize);
-
     fn field_count(*self) -> usize {
+        const COUNT: usize = meta.struct_field_names(Self).len().as(usize);
         COUNT
     }
 
@@ -140,22 +139,21 @@ where requires Type.predicates.is_struct(Self)
 derive fn summary_with_tag(tag: str, .include_redacted: bool = true) for FieldSummary
 where requires Type.predicates.is_struct(Self)
 {
-    const COUNT: usize = comptime {
-        let field_attrs = meta.struct_field_attributes(Self);
-        var visible: Integer = 0;
-        for i in 0..field_attrs.len() {
-            let is_redacted = field_attrs[i].get(.redacted, bool) match {
-                flag? => flag,
-                null => false,
-            }
-            if include_redacted or not is_redacted {
-                visible = visible + 1;
-            }
-        }
-        visible.as(usize)
-    }
-
     fn field_count(*self) -> usize {
+        const COUNT: usize = comptime {
+            let field_attrs = meta.struct_field_attributes(Self);
+            var visible: Integer = 0;
+            for i in 0..field_attrs.len() {
+                let is_redacted = field_attrs[i].get(.redacted, bool) match {
+                    flag? => flag,
+                    null => false,
+                }
+                if include_redacted or not is_redacted {
+                    visible = visible + 1;
+                }
+            }
+            visible.as(usize)
+        }
         COUNT
     }
 
