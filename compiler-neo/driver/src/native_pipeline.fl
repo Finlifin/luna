@@ -653,8 +653,13 @@ where
     return 0i32 while req.list_tests;
 
     let count = selected.len();
-    let test_workers =
-        req.test_threads.as(usize).max(1usize).min(requests.effective_workers(opts.jobs)!).min(count);
+    let budget = requests.effective_workers(opts.jobs)!;
+    let requested = if req.test_threads == 0u16 {
+        budget
+    } else {
+        req.test_threads.as(usize)
+    }
+    let test_workers = requested.max(1usize).min(budget).min(count);
 
     if test_workers > 1usize {
         let work = Scratch.create(base.as_str())!;
