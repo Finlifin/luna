@@ -47,6 +47,7 @@ use native_lower.{
     FlowLowerer,
     SyntheticFlowUnit,
     align_up_8_u32,
+    closure_capture_offset,
     closure_fn_offset,
     effective_return_term,
     error_row_err_max_payload_bytes,
@@ -4070,6 +4071,60 @@ impl:calls FlowLowerer {
         let cur_term = cur_ref.core;
         let pool = self.fc.*.pool;
         let tag = pool.tag_of(cur_term);
+        if
+            tag == RawTermTag.contextual_closure
+                or tag == RawTermTag.closure_qualified
+                or tag == RawTermTag.closure_context_value
+        {
+            let foff = if tag == RawTermTag.closure_context_value {
+                layout_field_byte_offset(self.layouts.*, self.fc.*, cur_term, idx)
+            } else {
+                closure_capture_offset(self.layouts.*, self.fc.*, cur_term, idx.as(usize))
+            }
+            var next_ptr = cur_ptr;
+            if foff != 0i32 {
+                let vin = [cur_ptr];
+                let aux = [foff'bitvec.as(u32)];
+                next_ptr =
+                    self
+                        .emit_pure_packet(
+                            rid,
+                            .ptr_field,
+                            self.ty_u64.*,
+                            vin.as_slice(),
+                            aux.as_slice(),
+                            span,
+                            inst,
+                        );
+            }
+            let cpool = self.fc.*.pool;
+            let context = if tag == RawTermTag.contextual_closure {
+                cpool.extra_word(cur_term, 0usize).and_then(|r| TermId.from_raw(r)).unwrap_or(cur_term)
+            } else {
+                cur_term
+            }
+            let first = (tag == RawTermTag.closure_qualified).select(2usize, 1usize);
+            let next_term =
+                cpool
+                    .extra_word(context, first + idx.as(usize))
+                    .and_then(|r| TermId.from_raw(r))
+                    .unwrap_or(TermId.ty_u64);
+            let next_ref = project_component_ref(cpool, cur_ref, next_term);
+            self
+                .emit_projected_drop_rec(
+                    rid,
+                    next_ptr,
+                    next_ref,
+                    path,
+                    field,
+                    step_idx + 1usize,
+                    witness,
+                    deliveries,
+                    span,
+                    inst,
+                )!;
+            return;
+        }
         if tag == RawTermTag.optional {
             if TermId.from_raw(pool.data_of(cur_term)) is inner? do {
                 let inner_ref = project_component_ref(pool, cur_ref, inner);
