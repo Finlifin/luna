@@ -20,27 +20,27 @@ pure comptime fn reference() -> u64 {
     }
     var base = 0usize;
     for i in 1..20 {
-        roots.push(Frozen { lo: base, hi: i.as(usize), count: roots[base].count + 1u128, value: 0u64 });
+        roots.push(Frozen { lo: base, hi: i.as(usize), count: roots[base.as(Integer)].count + 1u128, value: 0u64 });
         base = roots.len().as(usize) - 1usize;
     }
     for i in 0..80 {
-        roots.push(Frozen { lo: base, hi: base, count: roots[base].count * 2u128, value: 0u64 });
+        roots.push(Frozen { lo: base, hi: base, count: roots[base.as(Integer)].count * 2u128, value: 0u64 });
         base = roots.len().as(usize) - 1usize;
     }
     var trace = 0u64;
     for i in 0..48 {
         var index = base;
         var at = i.as(u128);
-        while roots[index].count > 1u128 {
-            let x = roots[index];
-            if at < roots[x.lo].count {
+        while roots[index.as(Integer)].count > 1u128 {
+            let x = roots[index.as(Integer)];
+            if at < roots[x.lo.as(Integer)].count {
                 index = x.lo;
             } else {
-                at -= roots[x.lo].count;
+                at -= roots[x.lo.as(Integer)].count;
                 index = x.hi;
             }
         }
-        trace = trace *% 17u64 +% roots[index].value;
+        trace = trace *% 17u64 +% roots[index.as(Integer)].value;
     }
     trace
 }

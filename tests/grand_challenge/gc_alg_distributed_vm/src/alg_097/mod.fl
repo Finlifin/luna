@@ -111,7 +111,7 @@ impl Reply {
     fn handle(*self, m: Message) {
         let id = self.state.id.*;
         self.used.* = 0usize;
-        if (m.kind matches .start) {
+        if m.kind matches .start {
             self.transfer(1usize, m.amount, m.hops);
             self.transfer(2usize, m.amount + 1u64, m.hops);
         } else if (m.kind matches .record) or (m.kind matches .marker) {
@@ -126,10 +126,10 @@ impl Reply {
                     j += 1usize;
                 }
             }
-            if (m.kind matches .marker) {
+            if m.kind matches .marker {
                 self.state.inbox(m.from).closed.* = true;
             }
-        } else if (m.kind matches .transfer) {
+        } else if m.kind matches .transfer {
             if self.state.recorded.* and not self.state.inbox(m.from).closed.* {
                 self.state.inbox(m.from).coins.* += m.amount;
             }
@@ -142,7 +142,7 @@ impl Reply {
             if m.hops > 0usize {
                 self.transfer((id + 1usize) % 3usize, m.amount, m.hops - 1usize);
             }
-        } else if (m.kind matches .ack) {
+        } else if m.kind matches .ack {
             if self.state.pending.* == 0usize {
                 self.invalid.* = true;
                 return;
@@ -186,7 +186,7 @@ fn actor(id: usize, drops: *usize) -> #receive Fiber {
     }
     while true {
         let request = receive(out)#;
-        if (request.kind matches .stop) {
+        if request.kind matches .stop {
             break;
         }
         out.handle(request);

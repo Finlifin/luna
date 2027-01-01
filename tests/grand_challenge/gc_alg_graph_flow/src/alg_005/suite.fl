@@ -17,9 +17,9 @@ pure comptime fn reference() -> u64 {
         var score = 0i64;
         var used = 0usize;
         for i in 0..8 {
-            if mask'bitvec[i] == 1 {
+            if mask'bitvec[i.as(usize)] == 1 {
                 for j in 0..i {
-                    if mask'bitvec[j] == 1 and (U[i] == U[j] or U[i] == V[j] or V[i] == U[j] or V[i] == V[j]) {
+                    if mask'bitvec[j.as(usize)] == 1 and (U[i] == U[j] or U[i] == V[j] or V[i] == U[j] or V[i] == V[j]) {
                         valid = false;
                     }
                 }

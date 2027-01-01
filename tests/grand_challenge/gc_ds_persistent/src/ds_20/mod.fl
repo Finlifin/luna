@@ -56,6 +56,7 @@ struct Tag {
 }
 
 derive Clone, Copy, Eq for Tag;
+typealias LazyTag = Tag;
 
 impl Tag {
     pure fn identity() -> Self = Self { flipped: false, scale: 1u64, shift: 0u64 }
@@ -165,7 +166,7 @@ impl VariantPatternView
 
     fn variant_pattern_view_tag(*self) -> State {
         let pending = owner.cold.col_get(.pending, self.slot.*.index()).unwrap();
-        if pending == Tag.identity() { .clean } else { .deferred }
+        if pending == LazyTag.identity() { .clean } else { .deferred }
     }
 
     fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {

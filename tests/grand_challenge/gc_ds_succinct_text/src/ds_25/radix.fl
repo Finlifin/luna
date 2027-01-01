@@ -69,7 +69,7 @@ impl Directory<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
             let .pair { left, right } = node.links else { unreachable() }
             self.nodes[at].low.* = low;
             self.nodes[at].high.* = high;
-            at = if key'bitvec[31u32 - depth] == 0 { left } else { right }
+            at = if key'bitvec[(31u32 - depth).as(usize)] == 0 { left } else { right }
         }
     }
 }

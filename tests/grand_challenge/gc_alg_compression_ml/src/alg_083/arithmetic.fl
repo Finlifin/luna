@@ -1,6 +1,8 @@
 use alg_083.PpmErr;
 use std.prelude.*;
 
+typealias u1 = ArbitraryWidthInteger<1>;
+
 struct Event {
     start: u32,
     end: u32,

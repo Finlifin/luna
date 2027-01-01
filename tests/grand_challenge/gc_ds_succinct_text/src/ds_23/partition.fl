@@ -9,7 +9,7 @@ pure comptime fn permutations() -> Array<Array<u8, 4>, 16> {
         var indices: meta.List<u8> = [];
         for group in 0u8..2u8 {
             for lane in 0u8..4u8 {
-                if bits'bitvec[lane].as(u8) == group {
+                if bits'bitvec[lane.as(usize)].as(u8) == group {
                     indices.push(lane);
                 }
             }

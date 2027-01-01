@@ -195,7 +195,7 @@ impl NaiveOracle<Step, Reply> for Dynamic {
     }
 
     fn apply(*self, cmd: *Step) -> Reply {
-        self.step(cmd).use(OBSERVE)!
+        self.step(cmd).use(OBSERVE)
     }
 
     fn verify_invariants(*self) -> bool = self.tree.verify_invariants();

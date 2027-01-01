@@ -113,7 +113,10 @@ impl Counterexample<C, .A = A, .allocator = alloc> where C, A :- Allocator, quot
         self.holds(Comparison<S, M, C, R>, self.selected.as_slice(), self.len())
     }
 
-    fn keep(*self, indices: Slice<usize>, count: usize) {
+    fn keep(*self, indices: Slice<usize>, count: usize)
+    where
+        requires separated(self, indices),
+    {
         self.selected.truncate(count);
         for i in 0usize..count {
             self.selected[i].* = indices[i].*;

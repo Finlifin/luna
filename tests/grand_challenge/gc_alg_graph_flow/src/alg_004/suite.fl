@@ -30,7 +30,7 @@ pure comptime fn reference() -> u64 {
             var hits = 0usize;
             var other = 0usize;
             for k in 0..U.len() {
-                continue while mask'bitvec[k] == 0;
+                continue while mask'bitvec[k.as(usize)] == 0;
                 if U[k] == i or V[k] == i {
                     hits += 1usize;
                     other = if U[k] == i { V[k] } else { U[k] }

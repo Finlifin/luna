@@ -2,6 +2,8 @@ use alg_093.RecoveryErr;
 use hash_kit.crc32c;
 use std.prelude.*;
 
+typealias u1 = ArbitraryWidthInteger<1>;
+
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag

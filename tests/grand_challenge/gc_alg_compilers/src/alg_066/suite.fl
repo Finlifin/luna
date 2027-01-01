@@ -14,7 +14,7 @@ pure comptime fn misses(i: usize, a: usize, b: usize) -> u64 {
     if i == 6usize {
         return 0u64;
     }
-    let v = STREAM[i];
+    let v = STREAM[i.as(Integer)];
     if v == a or v == b {
         return misses(i + 1usize, a, b);
     }
@@ -34,7 +34,7 @@ pure comptime fn reference() -> u64 {
             continue while set'bitvec[u] == 0;
             n += 1u64;
             for v in 0usize..4usize {
-                if u != v and set'bitvec[v] == 1 and GRAPH[u]'bitvec[v] == 0 {
+                if u != v and set'bitvec[v] == 1 and GRAPH[u.as(Integer)]'bitvec[v] == 0 {
                     clique = false;
                 }
             }
@@ -45,10 +45,10 @@ pure comptime fn reference() -> u64 {
     }
     var moves = 5u64;
     for i in 0usize..5usize {
-        var x = SOURCES[i];
+        var x = SOURCES[i.as(Integer)];
         for step in 0usize..5usize {
             break while x <= i;
-            x = SOURCES[x];
+            x = SOURCES[x.as(Integer)];
         }
         if x == i {
             moves -= 1u64;
