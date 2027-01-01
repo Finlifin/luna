@@ -111,17 +111,13 @@ impl JsonFormat {
                 }
             },
             .custom(indent, _, _) => {
-                let n = indent.byte_length();
-                if n > 0u64 {
+                let n = indent.byte_length().as(usize);
+                if n > 0usize {
+                    var local_indent = indent;
+                    let addr = unsafe { builtin.mem.raw_read(usize, builtin.mem.ptr_addr(local_indent.ref)) }
                     var i: usize = 0usize;
                     while i < depth {
-                        var j: u64 = 0u64;
-                        while j < n {
-                            if indent.byte(j) is b? do {
-                                out.write_byte(b)!;
-                            }
-                            j = j.wrapping_add(1u64);
-                        }
+                        unsafe { out.write_raw_bytes(addr, n) }!;
                         i = i.wrapping_add(1usize);
                     }
                 }

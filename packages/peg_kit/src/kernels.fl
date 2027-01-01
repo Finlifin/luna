@@ -507,18 +507,18 @@ fn materialize_peg_output_typed(
     } else if mode_tag == 3usize {
         inline if Type.predicates.is_tuple(T) {
             let dst_ptr = unsafe { out.ref.as_mut_ptr() }
-            inline for i in 0usize..T.arity() {
-                const F: Type = T.ElementType(i);
+            inline for i in 0usize..builtin.compiler.tuple_len(T).unwrap_or(0usize) {
+                const F: Type = builtin.compiler.tuple_elem(T, i).unwrap_or(void);
                 let fp = dst_ptr.elem_ptr(i);
                 inline if F == str {
                     let s = slice_checked(input, frame.starts[i].*, frame.ends[i].*);
                     unsafe {
-                        fp.write_ptr(s);
+                        fp.cast_ptr(str).write_ptr(s);
                     }
                 } else {
                     let opt_s: ?str = if frame.sets[i].* { slice_checked(input, frame.starts[i].*, frame.ends[i].*) } else { null }
                     unsafe {
-                        fp.write_ptr(opt_s);
+                        fp.cast_ptr(?str).write_ptr(opt_s);
                     }
                 }
             }

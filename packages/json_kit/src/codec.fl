@@ -899,7 +899,11 @@ where
                     continue;
                 }
                 p = skip_ws_ptr(after, e);
-                if e.byte_diff(p) == 0usize or p.* == 93u8 {
+                if e.byte_diff(p) == 0usize {
+                    reader.set_position(p);
+                    return error DeserializeErr.UnexpectedEof;
+                }
+                if p.* == 93u8 {
                     reader.set_position(p);
                     return error DeserializeErr.SyntaxError;
                 }
@@ -925,7 +929,11 @@ where
             return error DeserializeErr.SyntaxError;
         }
         p = skip_ws_ptr(sep.padding_add(1usize), e);
-        if e.byte_diff(p) == 0usize or p.* == 93u8 {
+        if e.byte_diff(p) == 0usize {
+            reader.set_position(p);
+            return error DeserializeErr.UnexpectedEof;
+        }
+        if p.* == 93u8 {
             reader.set_position(p);
             return error DeserializeErr.SyntaxError;
         }
@@ -1477,7 +1485,6 @@ where
     T: Type,
     requires T :- JsonEncode,
     use std.mem.alloc_params,
-    outcomes modify(value) and read(allocator) and buf.grow_effect(allocator),
 {
     var sink = JsonRawSink.for_vec(buf);
     let result: ![AllocErr, SerializeErr] void = value.encode_json(sink.ref);

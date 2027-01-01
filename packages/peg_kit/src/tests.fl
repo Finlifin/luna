@@ -292,12 +292,12 @@ test layer_c_cst_climb_precedence_and_reuse {
     -- Custom allocator (`FixedBufferAllocator`) + OOM propagation (`DecideAllocErr`)
     var small_buf = Array<u8, 64>.from_repeat(0u8);
     var small_alloc = FixedBufferAllocator.from_slice(small_buf.as_slice());
-    let oom_res = parse_peg_doc(ARITH_GRAMMAR, src, .A = FixedBufferAllocator, .allocator = small_alloc.ref);
+    let oom_res = parse_peg_doc<.A = FixedBufferAllocator, .allocator = small_alloc.ref>(ARITH_GRAMMAR, src);
     expect(oom_res matches error AllocErr.OutOfMemory);
 
     var big_buf = Array<u8, 8192>.from_repeat(0u8);
     var big_alloc = FixedBufferAllocator.from_slice(big_buf.as_slice());
-    let custom_doc = parse_peg_doc(ARITH_GRAMMAR, "10 + 20", .A = FixedBufferAllocator, .allocator = big_alloc.ref)! {
+    let custom_doc = parse_peg_doc<.A = FixedBufferAllocator, .allocator = big_alloc.ref>(ARITH_GRAMMAR, "10 + 20")! {
         _ => fail(),
     }
     expect(custom_doc.root_id().is_some());

@@ -99,7 +99,7 @@ impl PegMatcher {
 -- ============================================================================
 -- `meta.patterns.TuplePatternView` Integration for `PegMatcher`
 -- ============================================================================
-fn parse_peg_opt_for_matcher(input: str, comptime grammar: str) -> &input ?PegTupleCaptureType(grammar)
+fn parse_peg_opt_for_matcher(input: str, comptime grammar: str) -> &input ?PegOutputTypeAt(grammar, DEFAULT_START_RULE)
 where
     requires peg_is_valid(grammar),
 {
@@ -109,9 +109,9 @@ where
     }
 }
 
-comptime fn compile_peg_for_matcher(comptime grammar: str) -> ExprCode<?PegTupleCaptureType(grammar)> {
-    let q: < matcher: PegMatcher |- ?PegTupleCaptureType(grammar) > = '(parse_peg_opt_for_matcher(matcher.input, grammar));
-    ExprCode<?PegTupleCaptureType(grammar)>.from_quoted(q)
+comptime fn compile_peg_for_matcher(comptime grammar: str) -> ExprCode<?PegOutputTypeAt(grammar, DEFAULT_START_RULE)> {
+    let q: < matcher: PegMatcher |- ?PegOutputTypeAt(grammar, DEFAULT_START_RULE) > = '(parse_peg_opt_for_matcher(matcher.input, grammar));
+    ExprCode<?PegOutputTypeAt(grammar, DEFAULT_START_RULE)>.from_quoted(q)
 }
 
 struct PegTuplePlan {

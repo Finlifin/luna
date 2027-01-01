@@ -718,7 +718,7 @@ where
     {
         let span = check_peg_prefix(grammar, cursor.source(), cursor.offset()).use(peg_err_to_parse_err)!;
         let slice = cursor.source().slice(span.start_byte().as(u64), span.end_byte().as(u64)).unwrap_or("");
-        let doc = try_parse_peg_doc(grammar, slice, .A = A, .allocator = allocator) match {
+        let doc = try_parse_peg_doc<.A = A, .allocator = allocator>(grammar, slice) match {
             d! => d,
             error AllocErr.OutOfMemory => return deliver_alloc<allocator>(error AllocErr.OutOfMemory),
             error AllocErr.InvalidLayout => return deliver_alloc<allocator>(error AllocErr.InvalidLayout),
@@ -742,7 +742,7 @@ where
     fn parse_all_with(*self, input: str) -> !DecideAllocErr(allocator) !ParseErr PegParseSummary
     where use std.mem.alloc_params
     {
-        let doc = try_parse_peg_doc(grammar, input, .A = A, .allocator = allocator) match {
+        let doc = try_parse_peg_doc<.A = A, .allocator = allocator>(grammar, input) match {
             d! => d,
             error AllocErr.OutOfMemory => return deliver_alloc<allocator>(error AllocErr.OutOfMemory),
             error AllocErr.InvalidLayout => return deliver_alloc<allocator>(error AllocErr.InvalidLayout),
@@ -803,7 +803,7 @@ where
     }
 }
 
-fn run_compiled_peg_any(comptime grammar: str, input: str) -> !ParseErr Any
+fn run_compiled_peg_any(comptime grammar: str, input: str) -> !ParseErr void
 where
     requires peg_is_valid(grammar),
 {

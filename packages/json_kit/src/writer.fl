@@ -604,22 +604,24 @@ pub fn sink_write_words2(out: *W, w0: u64, w1: u64, total_len: usize) -> !W.Err 
 pub unsafe fn sink_write_escaped_bytes(out: *W, src: *u8, len: usize) -> !W.Err void
 where
     W :- ByteWriter,
-    outcomes modify(out, out.*'reach) and read(src) and heap_effect(),
+    outcomes modify(out, out.*'reach) and read(src) and heap_effect() and W.as(ByteWriter).sink_effect(out),
 {
     inline if W == JsonRawSink {
         return out.write_byte(0) while not JsonRawSink.try_write_escaped_fast(out, src, len);
     } else {
+        let src_addr = src.addr();
         out.write_byte(34)!;
         var pos: usize = 0;
         var esc_buf: u64 = 0;
         while pos < len {
-            let clean = find_json_escape_fast(src.padding_add(pos), len.wrapping_sub(pos));
+            let cur_addr = src_addr.wrapping_add(pos);
+            let clean = find_json_escape_fast(builtin.mem.raw_ptr(u8, cur_addr), len.wrapping_sub(pos));
             if clean > 0 {
-                out.write_raw_bytes(src.padding_add(pos).addr(), clean)!;
+                out.write_raw_bytes(cur_addr, clean)!;
                 pos = pos.wrapping_add(clean);
             }
             if pos < len {
-                let b = src.padding_add(pos).*;
+                let b = builtin.mem.raw_read(u8, src_addr.wrapping_add(pos));
                 let esc_ptr = esc_buf.ref.cast_ptr(u8, .align = 1);
                 let esc_len = write_single_escape_raw(esc_ptr, b);
                 out.write_raw_bytes(esc_ptr.addr(), esc_len)!;

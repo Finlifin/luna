@@ -311,7 +311,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    lex_python_indentation_inner(source, .A = A, .allocator = allocator) match {
+    lex_python_indentation_inner<A, allocator>(source) match {
         ok! => ok,
         error AllocErr.OutOfMemory => deliver_alloc<allocator>(error AllocErr.OutOfMemory),
         error AllocErr.InvalidLayout => deliver_alloc<allocator>(error AllocErr.InvalidLayout),

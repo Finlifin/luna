@@ -795,7 +795,7 @@ where
         skip_trivia_check(grammar, false, ctx.ref, tr.ref)!;
     }
     return error PegErr.TrailingInput while ctx.pos < ctx.len;
-    materialize_peg_output_typed<K>(grammar, start, input, frame.ref)
+    materialize_peg_output_typed<PegOutputTypeAt(grammar, start), K>(grammar, start, input, frame.ref)
 }
 
 -- ============================================================================

@@ -3,6 +3,7 @@
     changing position. The ghost queue stores only keys. It reuses the bounded
     LRU list without touching on lookup, so consumption unlinks the key in O(1).
 -}
+use builtin.CloneValue;
 use effects.{CacheErr, Eviction, EvictionReason, on_evict}
 use lru.LruCache;
 use queue.{Node, NodeId, Queue}
@@ -34,7 +35,7 @@ pub struct S3FifoCache
 where
     K,
     V,
-    requires K :- Eq + Hash + Clone,
+    requires K :- Eq + Hash + CloneValue,
     use std.mem.alloc_params,
 {
     nodes: Vec<Node<K, V, Admission>, .A = A, .allocator = allocator>,
@@ -49,7 +50,7 @@ where
 
 impl S3FifoCache<K, V, .A = A, .allocator = alloc>
 where
-    K :- Eq + Hash + Clone,
+    K :- Eq + Hash + CloneValue,
     V,
     use std.mem.alloc_binding,
 {
@@ -105,23 +106,30 @@ where
 
     fn evict(*self, id: NodeId, reason: EvictionReason) -> Eviction<K, V> {
         self.detach(id);
+        if self.nodes[id.index].payload is p? do {
+            let _ = self.index.remove_ref(p.key);
+        }
         let slot = self.nodes[id.index];
         slot.next.* = self.free_head.*;
         self.free_head.* = id;
         let p = slot.payload.take().expect("resident slot");
-        let _ = self.index.remove_ref(p.key.ref);
         Eviction<K, V> { key: p.key, value: p.value, reason: reason }
     }
 
     fn evict_main(*self) -> Eviction<K, V> {
+        var victim = self.main_q.tail.*.expect("full main queue");
         while true {
             let id = self.main_q.tail.*.expect("full main queue");
             let freq = self.nodes[id.index].meta.freq.*;
-            return self.evict(id, EvictionReason.s3_main_evict) while freq == 0u8;
+            if freq == 0u8 {
+                victim = id;
+                break;
+            }
             self.detach(id);
             self.nodes[id.index].meta.freq.* = freq - 1u8;
             self.main_q.push_front(self.nodes.as_slice(), id);
         }
+        self.evict(victim, EvictionReason.s3_main_evict)
     }
 
     fn make_room(*self, destination: QueueKind) -> !AllocErr ?Eviction<K, V> {
@@ -135,7 +143,7 @@ where
             -- Publish ghost membership before unlinking the resident. A failed
             -- insertion leaves both lists and the resident index intact.
             let p? = self.nodes[id.index].payload else { std.process.abort() }
-            let key = K.clone(p.key);
+            let key = K.as(CloneValue).clone_value(p.key);
             let _ = self.ghosts.try_put(key, true)!;
             return self.evict(id, EvictionReason.s3_small_evict);
         }
@@ -191,13 +199,13 @@ where
         if self.free_head.*.is_none() and self.len() < self.capacity() {
             self.nodes.try_reserve(1usize)!;
         }
-        let evicted = self.make_room(destination)!;
         if readmit {
             let _ = self.ghosts.remove(key.ref);
         }
+        let evicted = self.make_room(destination)!;
         let id = self.free_head.*.unwrap_or(NodeId { index: self.nodes.len() });
         let meta = Admission { queue: destination, freq: 0u8 }
-        let incoming = Node<K, V, Admission>.occupied(K.clone(key.ref), value, meta);
+        let incoming = Node<K, V, Admission>.occupied(K.as(CloneValue).clone_value(key.ref), value, meta);
         let _ = self.index.insert(key, id)!;
         if self.free_head.*.is_some() {
             self.free_head.* = self.nodes[id.index].next.*;
