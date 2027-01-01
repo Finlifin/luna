@@ -22,8 +22,41 @@ fn env_is_set(name: str) -> bool {
     }
 }
 
+fn non_empty_env(name: str) -> ?String {
+    std.env.env_var(name) match {
+        val! => if val.is_empty() { null } else { val },
+        error _ => null,
+    }
+}
+
+fn current_exe_dir() -> ?String {
+    inline if build.target.is_linux() {
+        let exe = std.fs.read_link("/proc/self/exe")! {
+            _ => return null,
+        }
+        let parent = Path.new(exe.as_str()).parent()?;
+        return null while parent.is_empty();
+        String.from_str(parent.as_str())
+    } else {
+        null
+    }
+}
+
+fn is_lld_binary(program: str) -> bool {
+    let base = Path.new(program).file_name().unwrap_or(program);
+    base == "ld.lld" or base == "lld" or base.starts_with("ld.lld-")
+}
+
+fn is_generic_lld_driver(program: str) -> bool {
+    let base = Path.new(program).file_name().unwrap_or(program);
+    base == "lld"
+}
+
 fn probe_tool(program: str) -> bool {
     var probe = Command.new(program);
+    if is_generic_lld_driver(program) {
+        let _ = probe.arg("-flavor").arg("gnu");
+    }
     let _ = probe.arg("--version");
     let report = probe.output()! {
         _ => return false,
@@ -38,6 +71,223 @@ fn has_lld_available() -> bool {
     let ok = probe_tool("ld.lld");
     lld_avail_cache.store(if ok { 2u32 } else { 1u32 }, .release);
     ok
+}
+
+fn discover_lld_path(req: SemanticRequest) -> ?String {
+    return null while env_is_set("LUNA_DISABLE_LLD");
+    if not req.linker.is_empty() {
+        return if is_lld_binary(req.linker) { String.from_str(req.linker) } else { null }
+    }
+    if non_empty_env("LUNA_LINKER") is env_linker? do {
+        return if is_lld_binary(env_linker.as_str()) { env_linker } else { null }
+    }
+    if current_exe_dir() is exe_dir? do {
+        let ld_lld = join_paths(exe_dir.as_str(), "ld.lld");
+        if std.fs.path_exists(ld_lld.as_str()) {
+            return ld_lld.into_string();
+        }
+        let lld = join_paths(exe_dir.as_str(), "lld");
+        if std.fs.path_exists(lld.as_str()) {
+            return lld.into_string();
+        }
+    }
+    if has_lld_available() {
+        return String.from_str("ld.lld");
+    }
+    null
+}
+
+struct LinuxElfCrt {
+    crt1: String,
+    crti: String,
+    crtn: String,
+    crtbegin: String,
+    crtend: String,
+    dynamic_linker: String,
+    gcc_dir: String,
+    is_pie: bool,
+    search_dirs: Vec<String>,
+}
+
+fn first_existing_file(candidates: Slice<str>) -> ?String {
+    for i in 0usize..candidates.len() {
+        let p = candidates[i].*;
+        if std.fs.path_exists(p) {
+            return String.from_str(p);
+        }
+    }
+    null
+}
+
+fn parse_leading_version(name: str) -> u64 {
+    let bytes = luna_base.str_as_bytes(name);
+    var acc = 0u64;
+    var any = false;
+    for i in 0usize..bytes.len() {
+        let b = bytes[i].*;
+        break while b < 48u8 or b > 57u8;
+        any = true;
+        acc = acc * 10u64 + (b - 48u8).as(u64);
+    }
+    if any { acc } else { 0u64 }
+}
+
+fn find_gcc_lib_dir(target: luna_base.TargetSpec, is_pie: bool) -> ?String {
+    let begin_name = if is_pie { "crtbeginS.o" } else { "crtbegin.o" }
+    let x86_bases = [
+        "/usr/lib/gcc/x86_64-pc-linux-gnu",
+        "/usr/lib/gcc/x86_64-linux-gnu",
+        "/usr/lib/gcc/x86_64-redhat-linux",
+        "/usr/lib/gcc/x86_64-alpine-linux-musl",
+        "/usr/lib64/gcc/x86_64-pc-linux-gnu",
+        "/usr/lib64/gcc/x86_64-linux-gnu",
+        "/usr/lib64/gcc/x86_64-redhat-linux",
+    ];
+    let arm_bases = [
+        "/usr/lib/gcc/aarch64-linux-gnu",
+        "/usr/lib/gcc/aarch64-unknown-linux-gnu",
+        "/usr/lib/gcc/aarch64-redhat-linux",
+        "/usr/lib/gcc/aarch64-alpine-linux-musl",
+        "/usr/lib64/gcc/aarch64-linux-gnu",
+        "/usr/lib64/gcc/aarch64-redhat-linux",
+    ];
+    let bases = if target.arch == .aarch64 { arm_bases.as_slice() } else { x86_bases.as_slice() }
+
+    var best_dir = String.new();
+    var best_ver = 0u64;
+    for bi in 0usize..bases.len() {
+        let base = bases[bi].*;
+        continue while not std.fs.path_exists(base);
+        let entries = std.fs.read_dir(base)! {
+            _ => continue,
+        }
+        for ei in 0usize..entries.len() {
+            let name = entries[ei].file_name()! {
+                _ => continue,
+            }
+            let cand_dir = join_paths(base, name);
+            let cand_begin = join_paths(cand_dir.as_str(), begin_name);
+            continue while not std.fs.path_exists(cand_begin.as_str());
+            let ver = parse_leading_version(name);
+            if best_dir.is_empty() or ver >= best_ver {
+                best_ver = ver;
+                best_dir = cand_dir.into_string();
+            }
+        }
+        break while not best_dir.is_empty();
+    }
+    if best_dir.is_empty() { null } else { best_dir }
+}
+
+fn discover_linux_elf_crt(target: luna_base.TargetSpec) -> ?LinuxElfCrt {
+    return null while not is_host_linux_elf(target);
+
+    let x86_dyn = [
+        "/lib64/ld-linux-x86-64.so.2",
+        "/lib/ld-linux-x86-64.so.2",
+        "/lib/ld-musl-x86_64.so.1",
+    ];
+    let arm_dyn = [
+        "/lib/ld-linux-aarch64.so.1",
+        "/lib64/ld-linux-aarch64.so.1",
+        "/lib/ld-musl-aarch64.so.1",
+    ];
+    let dynamic_linker = first_existing_file(
+        if target.arch == .aarch64 { arm_dyn.as_slice() } else { x86_dyn.as_slice() },
+    )?;
+
+    let x86_dirs = [
+        "/usr/lib/x86_64-linux-gnu",
+        "/lib/x86_64-linux-gnu",
+        "/usr/lib64",
+        "/lib64",
+        "/usr/lib",
+        "/lib",
+    ];
+    let arm_dirs = [
+        "/usr/lib/aarch64-linux-gnu",
+        "/lib/aarch64-linux-gnu",
+        "/usr/lib64",
+        "/lib64",
+        "/usr/lib",
+        "/lib",
+    ];
+    let std_dirs = if target.arch == .aarch64 { arm_dirs.as_slice() } else { x86_dirs.as_slice() }
+
+    var crt1 = String.new();
+    var is_pie = false;
+    var crti = String.new();
+    var crtn = String.new();
+
+    for i in 0usize..std_dirs.len() {
+        let dir = std_dirs[i].*;
+        if crt1.is_empty() {
+            let scrt1 = join_paths(dir, "Scrt1.o");
+            if std.fs.path_exists(scrt1.as_str()) {
+                crt1 = scrt1.into_string();
+                is_pie = true;
+            }
+        }
+        if crti.is_empty() {
+            let p = join_paths(dir, "crti.o");
+            if std.fs.path_exists(p.as_str()) {
+                crti = p.into_string();
+            }
+        }
+        if crtn.is_empty() {
+            let p = join_paths(dir, "crtn.o");
+            if std.fs.path_exists(p.as_str()) {
+                crtn = p.into_string();
+            }
+        }
+    }
+    if crt1.is_empty() {
+        for i in 0usize..std_dirs.len() {
+            let p = join_paths(std_dirs[i].*, "crt1.o");
+            if std.fs.path_exists(p.as_str()) {
+                crt1 = p.into_string();
+                is_pie = false;
+                break;
+            }
+        }
+    }
+    return null while crt1.is_empty() or crti.is_empty() or crtn.is_empty();
+
+    var gcc_dir = String.new();
+    var crtbegin = String.new();
+    var crtend = String.new();
+    if find_gcc_lib_dir(target, is_pie) is gdir? do {
+        let begin_file = join_paths(gdir.as_str(), if is_pie { "crtbeginS.o" } else { "crtbegin.o" });
+        let end_file = join_paths(gdir.as_str(), if is_pie { "crtendS.o" } else { "crtend.o" });
+        if std.fs.path_exists(begin_file.as_str()) and std.fs.path_exists(end_file.as_str()) {
+            crtbegin = begin_file.into_string();
+            crtend = end_file.into_string();
+        }
+        gcc_dir = gdir;
+    }
+
+    var search_dirs = Vec<String>.new();
+    if not gcc_dir.is_empty() {
+        search_dirs.push(String.from_str(gcc_dir.as_str()));
+    }
+    for i in 0usize..std_dirs.len() {
+        let dir = std_dirs[i].*;
+        if std.fs.path_exists(dir) {
+            search_dirs.push(String.from_str(dir));
+        }
+    }
+
+    LinuxElfCrt {
+        crt1: crt1,
+        crti: crti,
+        crtn: crtn,
+        crtbegin: crtbegin,
+        crtend: crtend,
+        dynamic_linker: dynamic_linker,
+        gcc_dir: gcc_dir,
+        is_pie: is_pie,
+        search_dirs: search_dirs,
+    }
 }
 
 fn has_clang_available() -> bool {
@@ -62,6 +312,9 @@ fn is_host_linux_elf(target: luna_base.TargetSpec) -> bool {
 fn supports_thin_lto(req: SemanticRequest, target: luna_base.TargetSpec) -> bool {
     return false while env_is_set("LUNA_DISABLE_THINLTO") or env_is_set("LUNA_DISABLE_LLD");
     return false while not is_host_linux_elf(target);
+    if discover_lld_path(req).is_some() and discover_linux_elf_crt(target).is_some() {
+        return true;
+    }
     return false while not has_lld_available();
     if not req.linker.is_empty() {
         return req.linker.contains("clang");
@@ -117,6 +370,11 @@ fn driver_name(
     .full_lto: bool = false,
 ) -> !DriverErr String {
     return String.from_str(req.linker) while not req.linker.is_empty();
+    if non_empty_env("LUNA_LINKER") is env_linker? do {
+        if not is_lld_binary(env_linker.as_str()) {
+            return env_linker;
+        }
+    }
     let use_lto = thin or full_lto;
     if target.arch == .aarch64 and target.os == .linux and not use_lto {
         inline if not build.target.is_arch(.aarch64) {
@@ -166,6 +424,116 @@ fn test_dispatcher(tests: Slice<luna_base.DeclId>) -> String {
     code.push_str("    i = i * 10 + (*s - '0'); if (i >= n) return 125;\n");
     code.push_str("  }\n  return cases[i]();\n}\n");
     code
+}
+
+fn run_direct_lld_command(
+    lld_path: str,
+    crt: *LinuxElfCrt,
+    result: str,
+    input_paths: Slice<String>,
+    req: SemanticRequest,
+    target: luna_base.TargetSpec,
+    thin: bool,
+    jobs: u16,
+    cache_dir: str,
+    opt_level: u8,
+    log: *String,
+    .full_lto: bool = false,
+) -> !DriverErr std.process.Output {
+    var command = Command.new(lld_path);
+    if is_generic_lld_driver(lld_path) {
+        let _ = command.arg("-flavor").arg("gnu");
+    }
+    let emulation = if target.arch == .aarch64 { "aarch64linux" } else { "elf_x86_64" }
+    let _ = command
+        .arg("--eh-frame-hdr")
+        .arg("-m")
+        .arg(emulation)
+        .arg("-z")
+        .arg("now")
+        .arg("--dynamic-linker")
+        .arg(crt.dynamic_linker.as_str());
+    if crt.is_pie.* {
+        let _ = command.arg("-pie");
+    }
+    let _ = command.arg("-o").arg(result);
+
+    let workers = requests.effective_workers(jobs)!;
+    let threads_flag = std.fmt.format("--threads={}", workers);
+    let _ = command.arg(threads_flag.as_str());
+
+    if thin or full_lto {
+        if opt_level > 0u8 {
+            let level = opt_level.min(3u8);
+            let lto_flag = std.fmt.format("--lto-O{}", level);
+            let cgo_flag = std.fmt.format("--lto-CGO{}", level);
+            let _ = command.arg(lto_flag.as_str()).arg(cgo_flag.as_str());
+        }
+        if thin {
+            let jobs_flag = std.fmt.format("--thinlto-jobs={}", workers);
+            let _ = command.arg(jobs_flag.as_str());
+            if not cache_dir.is_empty() {
+                let lto_cache = join_paths(cache_dir, "thinlto");
+                if std.fs.create_dir_all(lto_cache.as_str()) is _! do {
+                    let cache_flag = std.fmt.format("--thinlto-cache-dir={}", lto_cache.as_str());
+                    let _ = command.arg(cache_flag.as_str());
+                }
+            }
+        }
+    }
+
+    let _ = command.arg(crt.crt1.as_str()).arg(crt.crti.as_str());
+    if not crt.crtbegin.is_empty() {
+        let _ = command.arg(crt.crtbegin.as_str());
+    }
+
+    for i in 0usize..crt.search_dirs.len() {
+        let dir_flag = std.fmt.format("-L{}", crt.search_dirs[i].as_str());
+        let _ = command.arg(dir_flag.as_str());
+    }
+
+    for i in 0usize..input_paths.len() {
+        let _ = command.arg(input_paths[i].as_str());
+    }
+
+    if req.link_args is flags? do {
+        for i in 0usize..flags.len() {
+            let arg = flags[i].*;
+            if arg.strip_prefix("-Wl,") is wl_rest? do {
+                for part in wl_rest.split(",") {
+                    if not part.is_empty() {
+                        let _ = command.arg(part);
+                    }
+                }
+            } else if arg == "-pthread" {
+                let _ = command.arg("-lpthread");
+            } else {
+                let _ = command.arg(arg);
+            }
+        }
+    }
+
+    let _ = command.arg("-lm").arg("-lc");
+    if not crt.gcc_dir.is_empty() {
+        let libgcc_a = join_paths(crt.gcc_dir.as_str(), "libgcc.a");
+        if std.fs.path_exists(libgcc_a.as_str()) {
+            let _ = command.arg("-lgcc");
+        }
+        let _ = command.arg("--as-needed").arg("-lgcc_s").arg("--no-as-needed");
+    }
+
+    if not crt.crtend.is_empty() {
+        let _ = command.arg(crt.crtend.as_str());
+    }
+    let _ = command.arg(crt.crtn.as_str());
+
+    command.output()! {
+        _ => {
+            log.push_str(std.fmt.format("luna: unable to start {}\n", lld_path).as_str());
+
+            return error DriverErr.LinkFailed;
+        },
+    }
 }
 
 fn run_link_command(
@@ -344,14 +712,6 @@ fn link(
     .tests: Slice<luna_base.DeclId> = Slice<luna_base.DeclId>.empty(),
     .full_lto: bool = false,
 ) -> !DriverErr String {
-    let program = driver_name(req, target, thin, .full_lto = full_lto)! {
-        _ => {
-            log.push_str("luna: no compiler driver for native linking\n");
-
-            return error DriverErr.LinkFailed;
-        },
-    }
-
     let result = join_paths(folder, "program");
     let input_paths = stage_objects(folder, objects, .jobs = jobs)!;
     var dispatch_storage = String.new();
@@ -365,6 +725,59 @@ fn link(
         dispatch_storage.as_str()
     } else {
         null
+    }
+
+    -- Prefer direct `ld.lld` linking on Linux ELF when no C dispatcher needs
+    -- compilation, host CRT objects are found, and the user did not select a
+    -- compiler driver such as `--linker clang`.
+    if dispatch_path.is_none() and is_host_linux_elf(target) {
+        if discover_lld_path(req) is lld_path? do {
+            if discover_linux_elf_crt(target) is crt? do {
+                let report = run_direct_lld_command(
+                    lld_path.as_str(),
+                    crt.ref,
+                    result.as_str(),
+                    input_paths.as_slice(),
+                    req,
+                    target,
+                    thin,
+                    jobs,
+                    cache_dir,
+                    opt_level,
+                    log,
+                    .full_lto = full_lto,
+                )!;
+                if not report.status.success() {
+                    log
+                        .push_str(
+                            std
+                                .fmt
+                                .format(
+                                    "luna: {} failed to link (exit {})\n",
+                                    lld_path.as_str(),
+                                    exit_code(report.status),
+                                )
+                                .as_str()
+                        );
+                    log
+                        .push_str(
+                            report.stderr_str()! {
+                                _ => "linker emitted invalid UTF-8\n",
+                            },
+                        );
+                    return error DriverErr.LinkFailed;
+                }
+                return result.into_string();
+            }
+        }
+    }
+
+    let program = driver_name(req, target, thin, .full_lto = full_lto)! {
+        _ => {
+            log.push_str("luna: no compiler driver for native linking\n");
+
+            return error DriverErr.LinkFailed;
+        },
     }
 
     let use_lto = thin or full_lto;
@@ -575,4 +988,30 @@ test thin_objects_go_directly_to_lld {
     std.panic.assert(full_plan.contains("--lto-O3") and full_plan.contains("--lto-CGO3"));
     std.panic.assert(not full_plan.contains("--thinlto-jobs"));
     std.panic.assert(full_plan.contains(paths[0usize].as_str()) and full_plan.contains(paths[1usize].as_str()));
+}
+
+test direct_lld_and_crt_discovery_on_linux_elf {
+    let opts = requests.SessionOptions.default_options();
+    return while not is_host_linux_elf(opts.target);
+
+    -- Explicit `--linker clang` disables direct `ld.lld` path.
+    let clang_req = SemanticRequest { path: "main.fl", linker: "clang" }
+    std.panic.assert(discover_lld_path(clang_req).is_none());
+
+    -- Explicit `--linker ld.lld` selects direct `ld.lld` path.
+    let lld_req = SemanticRequest { path: "main.fl", linker: "ld.lld" }
+    std.panic.assert(discover_lld_path(lld_req).is_some());
+
+    -- Default discovery finds host `ld.lld` when available and discovers host CRT objects.
+    let default_req = SemanticRequest { path: "main.fl" }
+    if has_lld_available() {
+        std.panic.assert(discover_lld_path(default_req).is_some());
+    }
+    if discover_linux_elf_crt(opts.target) is crt? do {
+        std.panic.assert(not crt.crt1.is_empty());
+        std.panic.assert(not crt.crti.is_empty());
+        std.panic.assert(not crt.crtn.is_empty());
+        std.panic.assert(not crt.dynamic_linker.is_empty());
+        std.panic.assert(not crt.search_dirs.is_empty());
+    }
 }

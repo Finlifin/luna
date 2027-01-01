@@ -22,6 +22,7 @@ use luna_driver.{
 }
 use std.io.Reader;
 use std.mem.AllocErr;
+use std.path.{Path, join_paths}
 use std.prelude.*;
 use zflags.{DiagOrder, ZFlags}
 
@@ -653,6 +654,72 @@ fn collect_remap_prefixes(parsed: *cli_kit.ParsedMatches, err: *CliError) -> !Cl
         remaps.push(rule);
     }
     remaps
+}
+
+fn non_empty_env(key: str) -> ?String {
+    std.env.env_var(key) match {
+        val! => if val.is_empty() { null } else { val },
+        error _ => null,
+    }
+}
+
+fn current_exe_dir() -> ?String {
+    inline if build.target.is_linux() {
+        let exe = std.fs.read_link("/proc/self/exe")! {
+            _ => return null,
+        }
+        let parent = Path.new(exe.as_str()).parent()?;
+        return null while parent.is_empty();
+        String.from_str(parent.as_str())
+    } else {
+        let args = std.env.args()! {
+            _ => return null,
+        }
+        return null while args.len() == 0usize;
+        let raw = args[0usize].as_str();
+        return null while not raw.contains("/");
+        let resolved = std.fs.read_link(raw)! {
+            _ => String.from_str(raw),
+        }
+        let parent = Path.new(resolved.as_str()).parent()?;
+        return null while parent.is_empty();
+        String.from_str(parent.as_str())
+    }
+}
+
+pub fn is_valid_sysroot_dir(dir: str) -> bool {
+    return false while dir.is_empty();
+    let pkg = join_paths(dir, "builtin/package.fl");
+    return true while std.fs.path_exists(pkg.as_str());
+    let lib = join_paths(dir, "builtin/lib.fl");
+    std.fs.path_exists(lib.as_str())
+}
+
+-- Discover default sysroot when `--sysroot` is not explicitly given:
+--   1) `LUNA_SYSROOT` / `FLURRY_SYSROOT` env var
+--   2) Relative to `realpath(current_exe)`: `<exe_dir>/../lib/flurry/sysroot`,
+--      `<exe_dir>/../library`, `<exe_dir>/sysroot`
+--   3) Existing `<cwd>/library` fallback.
+pub fn discover_default_sysroot() -> String {
+    if non_empty_env("LUNA_SYSROOT") is env_sys? do {
+        return env_sys;
+    }
+    if non_empty_env("FLURRY_SYSROOT") is env_sys? do {
+        return env_sys;
+    }
+    if current_exe_dir() is exe_dir? do {
+        let rels = ["../lib/flurry/sysroot", "../library", "sysroot"];
+        for i in 0usize..rels.as_slice().len() {
+            let candidate = join_paths(exe_dir.as_str(), rels[i].*);
+            if is_valid_sysroot_dir(candidate.as_str()) {
+                return candidate.into_string();
+            }
+        }
+    }
+    if is_valid_sysroot_dir("library") {
+        return String.from_str("library");
+    }
+    String.new()
 }
 
 fn build_session_options(

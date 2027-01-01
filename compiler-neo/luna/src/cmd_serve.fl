@@ -51,11 +51,18 @@ fn dispatch(protocol: ServeProtocol, parsed: *cli_kit.ParsedMatches, err: *CliEr
     if mode == "lsp" {
         engine.ref.set_resident_watermarks(ResidentWatermarks.editor_watermarks());
     }
+    var auto_sysroot = String.new();
+    let effective_sysroot = if not opts.no_sysroot and session.sysroot.is_empty() {
+        auto_sysroot = options.discover_default_sysroot();
+        auto_sysroot.as_str()
+    } else {
+        session.sysroot
+    }
     serve_stdio(
         engine.ref,
         mode,
         .cache_dir = session.cache_dir,
-        .sysroot = session.sysroot,
+        .sysroot = effective_sysroot,
         .ignore_resolve_errors = mode == "lsp" and global.z.lsp_ignore_resolve_errors,
     )
 }

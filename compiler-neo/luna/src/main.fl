@@ -95,6 +95,13 @@ fn execute_plan(plan: *BuildPlan, engine: *DriverEngine) -> !DriverErr DriverRes
         return error DriverErr.IoFailed while req.offset.is_none();
     }
 
+    var auto_sysroot = String.new();
+    if not plan.opts.no_sysroot.* and req.sysroot.is_empty() {
+        auto_sysroot = options.discover_default_sysroot();
+        if not auto_sysroot.is_empty() {
+            req.sysroot = auto_sysroot.as_str();
+        }
+    }
     if not plan.remap_prefixes.is_empty() {
         req.remap_path_prefixes = plan.remap_prefixes.as_slice();
     }

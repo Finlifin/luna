@@ -1,6 +1,8 @@
 use dynlib.{Binding, Library}
 use ir.LlvmErr;
 use std.ffi.c;
+use std.path.{Path, join_paths}
+use std.string.String;
 
 pub typealias Handle = c.Ptr<c.void>;
 pub typealias MessagePtr = c.Ptr<u8>;
@@ -905,6 +907,42 @@ impl Llvm {
         return (major, minor, patch);
     }
 
+    fn current_exe_dir() -> ?String {
+        inline if build.target.is_linux() {
+            let exe = std.fs.read_link("/proc/self/exe")! {
+                _ => return null,
+            }
+            let parent = Path.new(exe.as_str()).parent()?;
+            return null while parent.is_empty();
+            String.from_str(parent.as_str())
+        } else {
+            let args = std.env.args()! {
+                _ => return null,
+            }
+            return null while args.len() == 0usize;
+            let raw = args[0usize].as_str();
+            return null while not raw.contains("/");
+            let resolved = std.fs.read_link(raw)! {
+                _ => String.from_str(raw),
+            }
+            let parent = Path.new(resolved.as_str()).parent()?;
+            return null while parent.is_empty();
+            String.from_str(parent.as_str())
+        }
+    }
+
+    fn open_relative_to_exe(exe_dir: str, rel_paths: Slice<str>) -> ?Library {
+        for i in 0usize..rel_paths.len() {
+            let candidate = join_paths(exe_dir, rel_paths[i].*);
+            continue while not std.fs.path_exists(candidate.as_str());
+            let opened = unsafe { Library.open(candidate.as_str()) } match {
+                lib! => return lib,
+                error _ => continue,
+            }
+        }
+        null
+    }
+
     fn open_first(candidates: Slice<str>) -> !LlvmErr Library {
         for i in 0usize..candidates.len() {
             let opened = unsafe { Library.open(candidates[i].*) } match {
@@ -916,7 +954,61 @@ impl Llvm {
     }
 
     pub fn system_library() -> !LlvmErr Library {
-        -- Use only trusted system library search paths and standard package locations.
+        -- 1. Explicit `LUNA_LLVM_LIB` override.
+        if std.env.env_var("LUNA_LLVM_LIB") is env_lib! do {
+            if not env_lib.is_empty() {
+                let opened = unsafe { Library.open(env_lib.as_str()) } match {
+                    lib! => return lib,
+                    error _ => {},
+                }
+            }
+        }
+
+        -- 2. Relocatable bundle paths relative to `realpath(current_exe)`.
+        if Self.current_exe_dir() is exe_dir? do {
+            inline when {
+                build.target.is_linux() => {
+                    let rel = [
+                        "../lib/libLLVM.so.23",
+                        "../lib/libLLVM-23.so",
+                        "../lib/libLLVM.so",
+                        "libLLVM.so.23",
+                        "libLLVM-23.so",
+                        "libLLVM.so",
+                    ];
+                    if Self.open_relative_to_exe(exe_dir.as_str(), rel.as_slice()) is lib? do {
+                        return lib;
+                    }
+                },
+                build.target.is_macos() => {
+                    let rel = [
+                        "../lib/libLLVM.dylib",
+                        "../lib/libLLVM-23.dylib",
+                        "libLLVM.dylib",
+                        "libLLVM-23.dylib",
+                    ];
+                    if Self.open_relative_to_exe(exe_dir.as_str(), rel.as_slice()) is lib? do {
+                        return lib;
+                    }
+                },
+                build.target.is_windows() => {
+                    let rel = [
+                        "../lib/LLVM-C.dll",
+                        "../lib/libLLVM-23.dll",
+                        "../lib/libLLVM.dll",
+                        "LLVM-C.dll",
+                        "libLLVM-23.dll",
+                        "libLLVM.dll",
+                    ];
+                    if Self.open_relative_to_exe(exe_dir.as_str(), rel.as_slice()) is lib? do {
+                        return lib;
+                    }
+                },
+                else => {},
+            }
+        }
+
+        -- 3. Fallback to trusted system library search paths and standard package locations.
         inline when {
             build.target.is_linux() => {
                 let names = [

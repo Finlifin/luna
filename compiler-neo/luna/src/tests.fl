@@ -441,3 +441,14 @@ test json_envelope_has_no_double_escaping_and_one_based_positions {
     std.panic.assert(cmd_query.parse_position("x.fl:0:1").is_none());
     std.panic.assert(cmd_query.parse_position("x.fl:2:0").is_none());
 }
+
+test default_sysroot_discovery_validates_and_resolves {
+    std.panic.assert(not options.is_valid_sysroot_dir(""));
+    std.panic.assert(not options.is_valid_sysroot_dir("/nonexistent/flurry/sysroot"));
+    if std.fs.path_exists("library/builtin/lib.fl") {
+        std.panic.assert(options.is_valid_sysroot_dir("library"));
+        let discovered = options.discover_default_sysroot();
+        std.panic.assert(not discovered.is_empty());
+        std.panic.assert(options.is_valid_sysroot_dir(discovered.as_str()));
+    }
+}

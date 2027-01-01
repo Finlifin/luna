@@ -34,7 +34,7 @@ use luna_pool.{EffectRowId, ErrorRowId, RawTermTag, SemanticPool, TermId}
 use project.Project;
 use requests.{BackendKind, DriverCommand, DriverErr, SemanticRequest, SessionOptions}
 use std.collections.{HashMap, HashSet}
-use std.path.join_paths;
+use std.path.{Path, join_paths}
 use std.prelude.*;
 
 fn non_empty_env(key: str) -> ?String {
@@ -44,12 +44,29 @@ fn non_empty_env(key: str) -> ?String {
     }
 }
 
-fn directory(requested: str, disabled: bool) -> !DriverErr String {
-    return String.new() while disabled;
-    let path = if not requested.is_empty() {
-        String.from_str(requested)
-    } else if non_empty_env("LUNA_CACHE_DIR") is env_cache? do {
-        env_cache
+fn find_project_cache_dir() -> ?String {
+    let cwd = std.env.current_dir()! {
+        _ => return null,
+    }
+    var cur = cwd.into_string();
+    for _ in 0usize..64usize {
+        return null while cur.is_empty();
+        let manifest = join_paths(cur.as_str(), "package.fl");
+        if std.fs.path_exists(manifest.as_str()) {
+            return join_paths(cur.as_str(), ".luna-cache").into_string();
+        }
+        let parent? = Path.new(cur.as_str()).parent() else { return null; }
+        let next = parent.as_str();
+        return null while next.is_empty() or next == cur.as_str();
+        cur = String.from_str(next);
+    }
+    null
+}
+
+fn default_user_cache_dir() -> String {
+    inline if build.target.is_macos() {
+        let home? = non_empty_env("HOME") else { return String.new(); }
+        std.fmt.format("{}/Library/Caches/luna", home.as_str())
     } else {
         let root = if non_empty_env("XDG_CACHE_HOME") is xdg? do {
             xdg
@@ -57,7 +74,20 @@ fn directory(requested: str, disabled: bool) -> !DriverErr String {
             let home? = non_empty_env("HOME") else { return String.new(); }
             std.fmt.format("{}/.cache", home.as_str())
         }
-        std.fmt.format("{}/luna/objects", root.as_str())
+        std.fmt.format("{}/luna", root.as_str())
+    }
+}
+
+fn directory(requested: str, disabled: bool) -> !DriverErr String {
+    return String.new() while disabled;
+    let path = if not requested.is_empty() {
+        String.from_str(requested)
+    } else if non_empty_env("LUNA_CACHE_DIR") is env_cache? do {
+        env_cache
+    } else if find_project_cache_dir() is proj_cache? do {
+        proj_cache
+    } else {
+        default_user_cache_dir()
     }
     return String.new() while path.is_empty();
     std.fs.create_dir_all(path.as_str())! {
