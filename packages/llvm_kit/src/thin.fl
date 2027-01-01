@@ -35,14 +35,35 @@ fn compatible(program: str, expected: str) -> bool {
     version.contains(expected)
 }
 
+fn exe_sibling_opt() -> ?String {
+    let exe = inline if build.target.is_linux() {
+        std.fs.read_link("/proc/self/exe")! {
+            _ => return null,
+        }
+    } else {
+        let args = std.env.args()! {
+            _ => return null,
+        }
+        return null while args.len() == 0usize;
+        String.from_str(args[0usize].as_str())
+    }
+    let text = exe.as_str();
+    let sep? = text.rfind("/") else { return null; }
+    let dir = text.slice(0u64, sep + 1u64)?;
+    var out = String.from_str(dir);
+    out.push_str("opt");
+    out
+}
+
 fn opt_path_for_kind(kind: u32, major: u32) -> ?String {
     kind match {
-        1u32 => String.from_str("opt"),
-        2u32 => std.fmt.format("opt-{}", major),
-        3u32 => String.from_str("/opt/homebrew/opt/llvm/bin/opt"),
-        4u32 => std.fmt.format("/opt/homebrew/opt/llvm@{}/bin/opt", major),
-        5u32 => String.from_str("/usr/local/opt/llvm/bin/opt"),
-        6u32 => std.fmt.format("/usr/local/opt/llvm@{}/bin/opt", major),
+        1u32 => exe_sibling_opt(),
+        2u32 => String.from_str("opt"),
+        3u32 => std.fmt.format("opt-{}", major),
+        4u32 => String.from_str("/opt/homebrew/opt/llvm/bin/opt"),
+        5u32 => std.fmt.format("/opt/homebrew/opt/llvm@{}/bin/opt", major),
+        6u32 => String.from_str("/usr/local/opt/llvm/bin/opt"),
+        7u32 => std.fmt.format("/usr/local/opt/llvm@{}/bin/opt", major),
         _ => null,
     }
 }
@@ -63,7 +84,7 @@ fn cached_opt_tool(api: *Llvm) -> !LlvmErr String {
         }
     }
     let expected = std.fmt.format("LLVM version {}.{}.{}\n", major, minor, patch);
-    let max_kind = inline if build.target.is_macos() { 7u32 } else { 3u32 }
+    let max_kind = inline if build.target.is_macos() { 8u32 } else { 4u32 }
     for k in 1u32..max_kind {
         let candidate? = opt_path_for_kind(k, major) else { continue; }
         if compatible(candidate.as_str(), expected.as_str()) {

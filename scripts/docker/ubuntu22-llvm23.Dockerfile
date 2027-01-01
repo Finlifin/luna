@@ -63,13 +63,14 @@ RUN cmake -S /build/llvm-project/llvm -B /build/llvm-build -G Ninja \
     -DLLVM_ENABLE_ZLIB=OFF \
     -DLLVM_ENABLE_ZSTD=OFF \
     -DLLVM_PARALLEL_LINK_JOBS=${LINK_JOBS} \
-    && ninja -C /build/llvm-build -j ${BUILD_JOBS} LLVM lld \
+    && ninja -C /build/llvm-build -j ${BUILD_JOBS} LLVM lld opt \
     && mkdir -p /opt/llvm-23/bin /opt/llvm-23/lib \
     && cp -a /build/llvm-build/bin/lld /opt/llvm-23/bin/lld \
+    && cp -a /build/llvm-build/bin/opt /opt/llvm-23/bin/opt \
     && ln -sf lld /opt/llvm-23/bin/ld.lld \
     && cp -a /build/llvm-build/lib/libLLVM*.so* /opt/llvm-23/lib/ \
     && (cp -a /build/llvm-build/lib/liblld*.so* /opt/llvm-23/lib/ 2>/dev/null || true) \
-    && strip --strip-unneeded /opt/llvm-23/lib/libLLVM*.so* /opt/llvm-23/bin/lld \
+    && strip --strip-unneeded /opt/llvm-23/lib/libLLVM*.so* /opt/llvm-23/bin/lld /opt/llvm-23/bin/opt \
     && rm -rf /build/llvm-build /build/llvm-project
 
 ENV PATH="/opt/llvm-23/bin:${PATH}"

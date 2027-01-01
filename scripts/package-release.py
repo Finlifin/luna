@@ -704,7 +704,7 @@ def verify_bundle(artifact_path: Path, fmt: str) -> None:
         hello_fl.write_text(VERIFY_HELLO_FL, encoding="utf-8")
 
         build_proc = subprocess.run(
-            [str(luna_bin), "build", str(hello_fl), "-o", str(hello_bin)],
+            [str(luna_bin), "build", str(hello_fl), "--release", "-o", str(hello_bin)],
             cwd=str(work_dir),
             env=clean_env,
             capture_output=True,
@@ -747,6 +747,11 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         "--lld",
         default=None,
         help="Path to `ld.lld` binary (default: auto-detect via PATH).",
+    )
+    parser.add_argument(
+        "--opt",
+        default=None,
+        help="Path to LLVM opt binary for ThinLTO summary generation (default: auto-detect next to lld or PATH).",
     )
     parser.add_argument(
         "--llvm-lib",
@@ -809,6 +814,20 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     luna_path = discover_luna(repo_root, args.luna)
     lld_path = discover_lld(args.lld)
+    opt_path: Path | None = None
+    if args.opt:
+        cand = Path(args.opt).expanduser().resolve()
+        if not cand.is_file():
+            raise FileNotFoundError(f"--opt binary not found: {cand}")
+        opt_path = cand
+    else:
+        sibling_opt = lld_path.parent / "opt"
+        if sibling_opt.is_file():
+            opt_path = sibling_opt.resolve()
+        else:
+            found_opt = shutil.which("opt")
+            if found_opt:
+                opt_path = Path(found_opt).resolve()
     llvm_lib_path = discover_llvm_lib(args.llvm_lib)
     lld_deps = discover_lld_shared_deps(lld_path)
 
@@ -816,7 +835,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     plans: list[ComponentPlan] = []
 
     bin_plan = ComponentPlan(name="bin")
-    for src, rel in ((luna_path, "bin/luna"), (lld_path, "bin/ld.lld")):
+    bin_entries: list[tuple[Path, str]] = [(luna_path, "bin/luna"), (lld_path, "bin/ld.lld")]
+    if opt_path is not None:
+        bin_entries.append((opt_path, "bin/opt"))
+    for src, rel in bin_entries:
         bin_plan.files += 1
         bin_plan.bytes += src.stat().st_size
         bin_plan.entries.append((src, rel))
@@ -856,6 +878,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"  Output dir: {out_dir}")
     print(f"  luna:       {luna_path}")
     print(f"  ld.lld:     {lld_path}")
+    if opt_path is not None:
+        print(f"  opt:        {opt_path}")
     print(f"  libLLVM:    {llvm_lib_path}")
     if lld_deps:
         print(f"  lld libs:   {len(lld_deps)} shared library(s) ({', '.join(s for s, _ in lld_deps)})")
@@ -887,6 +911,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         copy_file_preserving_mode(luna_path, dst_luna, executable=True)
         copy_file_preserving_mode(lld_path, dst_lld, executable=True)
         patch_elf_rpath(dst_lld, "$ORIGIN/../lib")
+        dst_opt: Path | None = None
+        if opt_path is not None:
+            dst_opt = bundle_dir / "bin" / "opt"
+            copy_file_preserving_mode(opt_path, dst_opt, executable=True)
+            patch_elf_rpath(dst_opt, "$ORIGIN/../lib")
 
         # 2. Stage libLLVM (+ symlinks) and liblld*.so*
         staged_libs = stage_llvm_and_lld_libs(bundle_dir, llvm_lib_path, lld_deps)
@@ -912,7 +941,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         # 4. Generate MANIFEST.json
         binaries_manifest: dict[str, dict[str, object]] = {}
-        extra_hashed = [vsix_staged] if vsix_staged is not None else []
+        extra_hashed = [p for p in (dst_opt, vsix_staged) if p is not None]
         for bin_file in [dst_luna, dst_lld, *staged_libs, *extra_hashed]:
             rel = bin_file.relative_to(bundle_dir).as_posix()
             binaries_manifest[rel] = {

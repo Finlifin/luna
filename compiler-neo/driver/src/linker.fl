@@ -520,6 +520,29 @@ fn run_direct_lld_command(
             let _ = command.arg("-lgcc");
         }
         let _ = command.arg("--as-needed").arg("-lgcc_s").arg("--no-as-needed");
+    } else {
+        let libgcc_s_candidates = if target.arch == .aarch64 {
+            [
+                "/lib/aarch64-linux-gnu/libgcc_s.so.1",
+                "/usr/lib/aarch64-linux-gnu/libgcc_s.so.1",
+                "/lib64/libgcc_s.so.1",
+                "/usr/lib/libgcc_s.so.1",
+            ]
+        } else {
+            [
+                "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+                "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1",
+                "/lib64/libgcc_s.so.1",
+                "/usr/lib/libgcc_s.so.1",
+            ]
+        }
+        for i in 0usize..libgcc_s_candidates.as_slice().len() {
+            let cand = libgcc_s_candidates[i].*;
+            if std.fs.path_exists(cand) {
+                let _ = command.arg("--as-needed").arg(cand).arg("--no-as-needed");
+                break;
+            }
+        }
     }
 
     if not crt.crtend.is_empty() {
