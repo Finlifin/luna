@@ -1659,6 +1659,7 @@ fn lower_all_units(
     .prev_bundle: ?*codegen_cache.IncBundle = null,
     .allow_cached_products: bool = false,
     .skip_capturing_rt_synth: bool = false,
+    .roots: Slice<DeclId> = Slice<DeclId>.empty(),
 ) -> !DriverErr LoweredSession
 where
     quote fc: *Fcu,
@@ -1676,6 +1677,7 @@ where
                 opts,
                 bindings,
                 null,
+                .roots = roots,
                 .cases = option_cases.ref,
                 .methods = methods.ref,
                 .prof = prof,

@@ -254,6 +254,111 @@ fn emit_rodata_table(
     }
 }
 
+fn emit_test_wrapper(
+    ctx: *llvm_kit.Context,
+    module: *llvm_kit.Module,
+    target_fn: llvm_kit.Function,
+    abi_info: FlowFnAbiInfo,
+    symbol: str,
+    is_error_row: bool,
+    returns_i32: bool,
+    cfg: *CodegenConfig,
+) -> !LlvmBackendErr void {
+    let i32_t = ctx.integer(32u32)! {
+        e => return error map_llvm_err(e),
+    }
+    let i64_t = ctx.integer(64u32)! {
+        e => return error map_llvm_err(e),
+    }
+    let wrap_fn =
+        module.declare(symbol, i32_t, Slice<llvm_kit.Type>.empty(), .convention = .c, .reuse = true)! {
+            e => return error map_llvm_err(e),
+        }
+    wrap_fn.attribute(.nounwind)! {
+        e => return error map_llvm_err(e),
+    }
+    attach_target_attrs(ctx, cfg, wrap_fn)!;
+
+    let entry_bb = wrap_fn.entry();
+    let b = entry_bb.builder();
+    if abi_info.has_sret {
+        let i8_t = ctx.integer(8u32)! {
+            e => return error map_llvm_err(e),
+        }
+        let arr_t = ctx.array(i8_t, abi_info.sret_bytes.max(8u32).as(u64))! {
+            e => return error map_llvm_err(e),
+        }
+        let slot = wrap_fn.aligned_slot(arr_t, 8u32)! {
+            e => return error map_llvm_err(e),
+        }
+        let _ = b.call_site(target_fn, [slot.address()].as_slice())! {
+            e => return error map_llvm_err(e),
+        }
+        let code = if is_error_row {
+            let tag_slot = unsafe { b.indirect(slot.address(), i64_t) }! {
+                e => return error map_llvm_err(e),
+            }
+            let tag = b.load(tag_slot)! {
+                e => return error map_llvm_err(e),
+            }
+            let z64 = wrap_fn.constant_of(i64_t, 0u64)! {
+                e => return error map_llvm_err(e),
+            }
+            let failed = b.compare(.ne, tag, z64)! {
+                e => return error map_llvm_err(e),
+            }
+            b.cast(.zext, failed, i32_t)! {
+                e => return error map_llvm_err(e),
+            }
+        } else {
+            wrap_fn.constant_of(i32_t, 0u64)! {
+                e => return error map_llvm_err(e),
+            }
+        }
+        b.ret(code)! {
+            e => return error map_llvm_err(e),
+        }
+        return;
+    }
+
+    let site = b.call_site(target_fn, Slice<llvm_kit.Value>.empty())! {
+        e => return error map_llvm_err(e),
+    }
+    let code = if is_error_row {
+        let res = site.result()! {
+            e => return error map_llvm_err(e),
+        }
+        let tag = if abi_info.ret_abi == luna_flow_ir.FLOW_RET_ABI_SCALAR {
+            flow_types.coerce_to_i64(ctx, b.ref, res)!
+        } else {
+            b.extract(res, 0u32)! {
+                e => return error map_llvm_err(e),
+            }
+        }
+        let z64 = wrap_fn.constant_of(i64_t, 0u64)! {
+            e => return error map_llvm_err(e),
+        }
+        let failed = b.compare(.ne, tag, z64)! {
+            e => return error map_llvm_err(e),
+        }
+        b.cast(.zext, failed, i32_t)! {
+            e => return error map_llvm_err(e),
+        }
+    } else if returns_i32 {
+        let res = site.result()! {
+            e => return error map_llvm_err(e),
+        }
+        flow_types.coerce_to_type(ctx, b.ref, res, i32_t)!
+    } else {
+        wrap_fn.constant_of(i32_t, 0u64)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+    b.ret(code)! {
+        e => return error map_llvm_err(e),
+    }
+}
+
 fn emit_entry_main_wrapper(
     ctx: *llvm_kit.Context,
     module: *llvm_kit.Module,
@@ -418,6 +523,25 @@ pub fn emit_flow_cgu(
                 eprintln("[flow-llvm] emit_flow_fn failed in `{}`", fname);
                 return error e;
             },
+        }
+        if cfg.test_wrappers.* {
+            if u.unit.* is iu? do {
+                if iu.link_attrs.is_test.* {
+                    let sym_str = luna_iir.CodegenConfig.test_symbol(iu.key.decl.*);
+                    let is_err = iu.error_row.*.term() != luna_pool.TermId.val_empty_error_row;
+                    let ret_i32 = iu.return_ty.*.term() == luna_pool.TermId.ty_i32;
+                    emit_test_wrapper(
+                        ctx,
+                        module,
+                        f,
+                        abi_info,
+                        sym_str.as_str(),
+                        is_err,
+                        ret_i32,
+                        cfg,
+                    )!;
+                }
+            }
         }
     }
 

@@ -176,7 +176,7 @@ impl Native {
     {
         let opts = self.options.*;
         let test_wrappers = not tests.is_empty();
-        if opts.llvm_via_flow and not test_wrappers {
+        if opts.llvm_via_flow {
             let (cpu_owned, feat_str) = self.resolved_llvm_target()!;
             return flow_llvm_build
                 .build_products<fc>(
@@ -191,6 +191,7 @@ impl Native {
                     bindings,
                     cpu_owned.as_str(),
                     feat_str.as_str(),
+                    .tests = tests,
                 );
         }
         var cases = Vec<luna_iir.CodegenOptionCase>.new();

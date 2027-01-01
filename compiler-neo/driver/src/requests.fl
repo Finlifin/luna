@@ -235,25 +235,40 @@ impl SessionOptions {
     pub fn tune_cpu_str(*self) -> &self str = self.tune_cpu.as_str();
 }
 
--- Match the Stage-0 default without imposing the automatic cap on explicit
--- worker counts. Resolve on the host even when compiling for another target.
+pure fn default_workers_for_cpus(available: usize) -> usize {
+    let cpus = available.max(1usize);
+    if cpus <= 4usize {
+        cpus
+    } else {
+        (cpus / 2usize).max(1usize).min(luna_fcu.MAX_WORKERS.as(usize))
+    }
+}
+
+-- Default to half of the host's logical CPUs (or all cores when <= 4),
+-- without imposing the automatic cap on explicit worker counts.
 fn effective_workers(jobs: u16) -> !DriverErr usize {
     return error DriverErr.InvalidRequest while jobs > luna_fcu.MAX_WORKERS;
     return jobs.as(usize) while jobs != 0u16;
     let available = std.sync.thread.available_parallelism()! {
         _ => return 4usize,
     }
-    available.max(1usize).min(8usize)
+    default_workers_for_cpus(available)
 }
 
 test native_worker_budget_preserves_explicit_limits_and_defaults_to_host_capacity {
     let opts = SessionOptions.default_options();
     let automatic = effective_workers(opts.jobs).unwrap();
     if std.sync.thread.available_parallelism() is available! do {
-        std.panic.assert_eq(automatic, available.max(1usize).min(8usize));
+        std.panic.assert_eq(automatic, default_workers_for_cpus(available));
     } else {
         std.panic.assert_eq(automatic, 4usize);
     }
+    std.panic.assert_eq(default_workers_for_cpus(1usize), 1usize);
+    std.panic.assert_eq(default_workers_for_cpus(2usize), 2usize);
+    std.panic.assert_eq(default_workers_for_cpus(4usize), 4usize);
+    std.panic.assert_eq(default_workers_for_cpus(6usize), 3usize);
+    std.panic.assert_eq(default_workers_for_cpus(8usize), 4usize);
+    std.panic.assert_eq(default_workers_for_cpus(32usize), 16usize);
     std.panic.assert_eq(effective_workers(1u16).unwrap(), 1usize);
     std.panic.assert_eq(effective_workers(16u16).unwrap(), 16usize);
     std.panic.assert_eq(effective_workers(128u16).unwrap(), 128usize);

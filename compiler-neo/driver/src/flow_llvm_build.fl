@@ -446,12 +446,14 @@ fn build_products(
     bindings: *Bindings,
     cpu_owned: str,
     feat_str: str,
+    .tests: Slice<DeclId> = Slice<DeclId>.empty(),
 ) -> !DriverErr Vec<Vec<u8>>
 where
     quote fc: *Fcu,
     requires separated(fc, bindings),
 {
     let _ = req;
+    let has_tests = not tests.is_empty();
     timings.analysis_boundary("flow_lower");
     var atom_set = AtomicCguSet.new();
     var session =
@@ -465,6 +467,7 @@ where
                 bindings,
                 atom_set.ref,
                 .skip_capturing_rt_synth = true,
+                .roots = tests,
             )!;
 
     var placements = HashMap<SymId, FlowRodataPlacement>.new();
@@ -528,7 +531,7 @@ where
         include_runtime: single,
         artifact: kind,
         entry: entry,
-        test_wrappers: false,
+        test_wrappers: has_tests,
         info: null,
         target_cpu: cpu_owned,
         target_features: feat_str,

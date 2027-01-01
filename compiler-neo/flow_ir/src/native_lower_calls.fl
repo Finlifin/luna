@@ -1241,17 +1241,39 @@ impl:calls FlowLowerer {
         if after != u32.MAX {
             -- Proposal 0017 §2: trailing `catch` runs on both hit (after the
             -- matching arm completes normally) and miss, supplying the result.
-            self.bind_catch_error_pat(crid, after, err_slot, src_row, span, inst);
-            if not ec.handlers.is_empty() {
-                let last_inst =
-                    self
-                        .unit
-                        .*
-                        .input(ec.handlers, ec.handlers.len() - 1usize)
-                        .ok_or(LoweringErr.InvalidLowering)!;
-                let av = self.lower_inst(crid, last_inst)!;
-                if merge_slot is slot? do {
-                    self.emit_mem_store(crid, slot, av, ty, 0i32, false, span, last_inst);
+            -- If an earlier arm exited via `break`/`continue` to an active loop,
+            -- the loop guard slot is 0 and the trailing `catch` must be skipped.
+            if self.active_loop_guard_slot_for(inst) is active_slot? do {
+                let active_v = self.emit_mem_load(crid, active_slot, 0i32, self.ty_u64.*, false, span, null);
+                let do_rid = self.alloc_child_region(crid, .gamma);
+                let skip_rid = self.alloc_child_region(crid, .gamma);
+                self.bind_catch_error_pat(do_rid, after, err_slot, src_row, span, inst);
+                if not ec.handlers.is_empty() {
+                    let last_inst =
+                        self
+                            .unit
+                            .*
+                            .input(ec.handlers, ec.handlers.len() - 1usize)
+                            .ok_or(LoweringErr.InvalidLowering)!;
+                    let av = self.lower_inst(do_rid, last_inst)!;
+                    if merge_slot is slot? do {
+                        self.emit_mem_store(do_rid, slot, av, ty, 0i32, false, span, last_inst);
+                    }
+                }
+                let _ = self.emit_gamma_branch(crid, active_v, do_rid, skip_rid, true, span, inst)!;
+            } else {
+                self.bind_catch_error_pat(crid, after, err_slot, src_row, span, inst);
+                if not ec.handlers.is_empty() {
+                    let last_inst =
+                        self
+                            .unit
+                            .*
+                            .input(ec.handlers, ec.handlers.len() - 1usize)
+                            .ok_or(LoweringErr.InvalidLowering)!;
+                    let av = self.lower_inst(crid, last_inst)!;
+                    if merge_slot is slot? do {
+                        self.emit_mem_store(crid, slot, av, ty, 0i32, false, span, last_inst);
+                    }
                 }
             }
         } else {
